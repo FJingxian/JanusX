@@ -112,6 +112,8 @@ mod imp;
 mod imp_preflight;
 #[path = "io/imp_reader.rs"]
 mod imp_reader;
+#[path = "io/imp_vcf_index.rs"]
+mod imp_vcf_index;
 #[path = "io/imp_vcf_writer.rs"]
 mod imp_vcf_writer;
 #[path = "kmer/mod.rs"]

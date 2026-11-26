@@ -1915,15 +1915,6 @@ impl RegionFilter {
         Some(Self { by_chrom })
     }
 
-    pub fn chrom_count(&self) -> usize {
-        self.by_chrom.len()
-    }
-
-    pub fn contains_chromosome(&self, chrom: &str) -> bool {
-        self.by_chrom
-            .contains_key(&normalize_region_chromosome(chrom))
-    }
-
     pub fn interval_for(&self, chrom: &str, pos: u64) -> Option<(usize, Option<u64>, Option<u64>)> {
         let intervals = self.by_chrom.get(&normalize_region_chromosome(chrom))?;
         for (index, &(start, end)) in intervals.iter().enumerate() {
@@ -1936,13 +1927,6 @@ impl RegionFilter {
 
     pub fn contains(&self, chrom: &str, pos: u64) -> bool {
         self.interval_for(chrom, pos).is_some()
-    }
-
-    pub fn is_past_chrom_bounds(&self, chrom: &str, pos: u64) -> bool {
-        self.by_chrom
-            .get(&normalize_region_chromosome(chrom))
-            .and_then(|intervals| intervals.last())
-            .is_some_and(|(_, end)| end.is_some_and(|e| pos > e))
     }
 
     pub fn same_interval(&self, chrom_a: &str, pos_a: u64, chrom_b: &str, pos_b: u64) -> bool {

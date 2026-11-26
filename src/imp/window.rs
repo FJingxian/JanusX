@@ -213,8 +213,6 @@ where
     exhausted: bool,
     seen_chromosomes: HashMap<String, ()>,
     region_filter: Option<RegionFilter>,
-    seen_region_chroms: HashMap<String, ()>,
-    last_region_chrom: Option<String>,
     last_window_region_interval: Option<(String, usize)>,
 }
 
@@ -239,8 +237,6 @@ where
             exhausted: false,
             seen_chromosomes: HashMap::new(),
             region_filter: config.region_filter(),
-            seen_region_chroms: HashMap::new(),
-            last_region_chrom: None,
             last_window_region_interval: None,
         }
     }
@@ -445,6 +441,16 @@ where
                 return Ok(None);
             };
             let chrom = row.meta.chrom.clone();
+            // Normalized contig aliases can occupy separate blocks in the
+            // input. Passing the end of one block cannot exhaust the query.
+            let (start, end) = if let Some(filter) = self.region_filter.as_ref() {
+                let Some((_, start, end)) = filter.interval_for(&chrom, row.meta.pos) else {
+                    continue;
+                };
+                (start, end)
+            } else {
+                (None, None)
+            };
             if let Some(previous_chrom) = self.last_chromosome.as_ref() {
                 if chrom == *previous_chrom {
                     if row.meta.pos < self.last_pos {
@@ -478,39 +484,6 @@ where
             self.last_pos = row.meta.pos;
             self.last_cm = cm;
 
-            let Some(region_filter) = self.region_filter.as_ref() else {
-                return Ok(Some((row, cm)));
-            };
-            let chrom_key = normalize_region_chromosome(&chrom);
-            if !region_filter.contains_chromosome(&chrom) {
-                if let Some(prev_region_chrom) = self.last_region_chrom.take() {
-                    self.seen_region_chroms.insert(prev_region_chrom, ());
-                }
-                if self.seen_region_chroms.len() >= region_filter.chrom_count() {
-                    return Ok(None);
-                }
-                continue;
-            }
-            if self
-                .last_region_chrom
-                .as_deref()
-                .is_some_and(|prev| prev != chrom_key)
-            {
-                if let Some(prev_region_chrom) = self.last_region_chrom.take() {
-                    self.seen_region_chroms.insert(prev_region_chrom, ());
-                }
-            }
-            self.last_region_chrom = Some(chrom_key.clone());
-            let Some((_, start, end)) = region_filter.interval_for(&chrom, row.meta.pos) else {
-                if region_filter.is_past_chrom_bounds(&chrom, row.meta.pos) {
-                    self.seen_region_chroms.insert(chrom_key, ());
-                    self.last_region_chrom = None;
-                    if self.seen_region_chroms.len() >= region_filter.chrom_count() {
-                        return Ok(None);
-                    }
-                }
-                continue;
-            };
             // An explicit -bimrange is a hard analysis boundary, as Beagle's
             // chrom=CHROM:START-END argument is. Expanding the boundary by the
             // window length can join distant disjoint benchmark windows into

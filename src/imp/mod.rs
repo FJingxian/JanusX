@@ -812,6 +812,7 @@ where
     validate_output_paths(&config)?;
 
     let mut reader = crate::imp_reader::ImpReader::open(&config.target)?;
+    reader.set_target_regions(&config.effective_regions());
     reader.set_vcf_parse_threads(config.threads)?;
     let samples = reader.sample_ids().to_vec();
     progress(&ImpProgress {

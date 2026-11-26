@@ -780,7 +780,7 @@ fn decompress_bgzf_block(block: &[u8], hdr: BgzfBlockHeader) -> Option<Vec<u8>> 
     Some(out)
 }
 
-fn is_bgzf_file(path: &Path) -> bool {
+pub(crate) fn is_bgzf_file(path: &Path) -> bool {
     let Ok(mut file) = File::open(path) else {
         return false;
     };
@@ -878,10 +878,19 @@ fn find_next_bgzf_block_offset(
 }
 
 /// Read one BGZF block starting at the current file position.
-fn read_one_bgzf_block(file: &mut File) -> Result<Option<(usize, Vec<u8>)>, String> {
+pub(crate) fn read_one_bgzf_block(
+    file: &mut (impl Read + Seek),
+) -> Result<Option<(usize, Vec<u8>)>, String> {
     let start_pos = file.stream_position().map_err(|e| e.to_string())?;
     let mut hdr_buf = [0u8; 256];
-    let n = file.read(&mut hdr_buf).map_err(|e| e.to_string())?;
+    let mut n = 0;
+    while n < hdr_buf.len() {
+        let count = file.read(&mut hdr_buf[n..]).map_err(|e| e.to_string())?;
+        if count == 0 {
+            break;
+        }
+        n += count;
+    }
     if n == 0 {
         return Ok(None);
     }

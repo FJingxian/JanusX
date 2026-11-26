@@ -5,10 +5,12 @@
 //! `-bimrange` intervals without decompressing the entire `.vcf.gz` file.
 
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use flate2::read::MultiGzDecoder;
+
+use crate::imp_preflight::read_one_bgzf_block;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BgzfChunk {
@@ -315,6 +317,33 @@ impl VcfIndex {
     where
         F: Fn(&str) -> String,
     {
+        let mut merged: Vec<BgzfByteRange> = Vec::new();
+        for chunk in self.query_chunks(queries, normalize_chrom) {
+            let start_coff = chunk.beg >> 16;
+            let end_coff = chunk.end >> 16;
+            if let Some(last) = merged.last_mut() {
+                if start_coff <= last.end_coff_inclusive {
+                    last.end_coff_inclusive = last.end_coff_inclusive.max(end_coff);
+                    continue;
+                }
+            }
+            merged.push(BgzfByteRange {
+                start_coff,
+                start_uoff: (chunk.beg & 0xffff) as usize,
+                end_coff_inclusive: end_coff,
+            });
+        }
+        merged
+    }
+
+    pub(crate) fn query_chunks<F>(
+        &self,
+        queries: &[(String, Option<u64>, Option<u64>)],
+        normalize_chrom: F,
+    ) -> Vec<BgzfChunk>
+    where
+        F: Fn(&str) -> String,
+    {
         let mut raw_chunks: Vec<BgzfChunk> = Vec::new();
         let max_coord = 1u64
             .checked_shl(self.min_shift + 3 * self.depth)
@@ -402,25 +431,125 @@ impl VcfIndex {
 
         raw_chunks.sort_unstable_by_key(|c| (c.beg, c.end));
 
-        let mut merged: Vec<BgzfByteRange> = Vec::with_capacity(raw_chunks.len());
+        let mut merged: Vec<BgzfChunk> = Vec::with_capacity(raw_chunks.len());
         for c in raw_chunks {
-            let start_coff = c.beg >> 16;
-            let start_uoff = (c.beg & 0xffff) as usize;
-            let end_coff = c.end >> 16;
             if let Some(last) = merged.last_mut() {
-                if start_coff <= last.end_coff_inclusive {
-                    if end_coff > last.end_coff_inclusive {
-                        last.end_coff_inclusive = end_coff;
-                    }
+                if c.beg <= last.end {
+                    last.end = last.end.max(c.end);
                     continue;
                 }
             }
-            merged.push(BgzfByteRange {
-                start_coff,
-                start_uoff,
-                end_coff_inclusive: end_coff,
-            });
+            merged.push(c);
         }
         merged
+    }
+}
+
+/// Stream complete VCF lines from disjoint, half-open Tabix virtual chunks.
+pub(crate) struct IndexedBgzfReader {
+    file: BufReader<File>,
+    chunks: std::vec::IntoIter<BgzfChunk>,
+    active: Option<BgzfChunk>,
+    block: Vec<u8>,
+    cursor: usize,
+    limit: usize,
+    last_byte: Option<u8>,
+}
+
+impl IndexedBgzfReader {
+    pub(crate) fn open(path: &Path, chunks: Vec<BgzfChunk>) -> io::Result<Self> {
+        let mut reader = Self {
+            file: BufReader::with_capacity(128 * 1024, File::open(path)?),
+            chunks: chunks.into_iter(),
+            active: None,
+            block: Vec::new(),
+            cursor: 0,
+            limit: 0,
+            last_byte: None,
+        };
+        // Probe the first chunk before replacing the sequential reader.
+        reader.fill_block()?;
+        Ok(reader)
+    }
+
+    fn fill_block(&mut self) -> io::Result<bool> {
+        loop {
+            let (chunk, first) = if let Some(chunk) = self.active {
+                (chunk, false)
+            } else {
+                let Some(chunk) = self.chunks.next() else {
+                    return Ok(false);
+                };
+                if self.last_byte.is_some_and(|byte| byte != b'\n') {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "indexed VCF chunk ended inside a record",
+                    ));
+                }
+                self.last_byte = None;
+                self.file.seek(SeekFrom::Start(chunk.beg >> 16))?;
+                self.active = Some(chunk);
+                (chunk, true)
+            };
+            let block_offset = self.file.stream_position()?;
+            let end_block = chunk.end >> 16;
+            let end_in_block = (chunk.end & 0xffff) as usize;
+            if block_offset == end_block && end_in_block == 0 {
+                self.active = None;
+                continue;
+            }
+            if block_offset > end_block {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "indexed VCF chunk ends between BGZF blocks",
+                ));
+            }
+            let (_, block) = read_one_bgzf_block(&mut self.file)
+                .map_err(io::Error::other)?
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid BGZF block in indexed VCF chunk",
+                    )
+                })?;
+            let start = if first {
+                (chunk.beg & 0xffff) as usize
+            } else {
+                0
+            };
+            let end = if block_offset == end_block {
+                end_in_block
+            } else {
+                block.len()
+            };
+            if start > end || end > block.len() || (start > 0 && block[start - 1] != b'\n') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid virtual offset in indexed VCF chunk",
+                ));
+            }
+            if block_offset == end_block {
+                self.active = None;
+            }
+            if start < end {
+                self.last_byte = Some(block[end - 1]);
+                self.block = block;
+                self.cursor = start;
+                self.limit = end;
+                return Ok(true);
+            }
+        }
+    }
+}
+
+impl Read for IndexedBgzfReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() || (self.cursor == self.limit && !self.fill_block()?) {
+            return Ok(0);
+        }
+        let len = out.len().min(self.limit - self.cursor);
+        out[..len].copy_from_slice(&self.block[self.cursor..self.cursor + len]);
+        self.cursor += len;
+        Ok(len)
     }
 }

@@ -1,13 +1,18 @@
 //! Streaming, phase-preserving genotype readers for `jx imp`.
 
 use crate::gfcore::{self, BimChunkReader, ImpNumericReader, SiteInfo};
-use crate::imp::types::{DiploidCall, DiploidCalls, PhaseSetId, VariantMeta, VariantRow};
+use crate::imp::types::{
+    normalize_region_chromosome, DiploidCall, DiploidCalls, PhaseSetId, RegionFilter, RegionSpec,
+    VariantMeta, VariantRow,
+};
+use crate::imp_preflight::is_bgzf_file;
+use crate::imp_vcf_index::{load_companion_index, IndexedBgzfReader};
 use crate::pgen::{self, PgenReader};
 use rayon::prelude::*;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::fs::File;
-use std::io::{BufRead, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const PGEN_READ_CHUNK_VARIANTS: usize = 1 << 12;
@@ -64,6 +69,7 @@ enum ReaderKind {
         line_no: usize,
         line: String,
         pending: VecDeque<VariantRow>,
+        region: Option<RegionFilter>,
     },
     HapMap {
         path: PathBuf,
@@ -267,6 +273,44 @@ impl ImpReader {
         self.phase_provenance
     }
 
+    /// Configure the target VCF before reading the first variant. Reference
+    /// streams consume upstream sites to build their sequence-group state.
+    pub(crate) fn set_target_regions(&mut self, specs: &[RegionSpec]) {
+        let ReaderKind::Vcf {
+            path,
+            reader,
+            region,
+            ..
+        } = &mut self.inner
+        else {
+            return;
+        };
+        *region = RegionFilter::from_specs(specs);
+        if region.is_none() || !path.to_string_lossy().to_ascii_lowercase().ends_with(".gz") {
+            return;
+        }
+        let Some(index) = load_companion_index(path).filter(|_| is_bgzf_file(path)) else {
+            return;
+        };
+        let queries: Vec<_> = specs
+            .iter()
+            .map(|spec| {
+                (
+                    normalize_region_chromosome(&spec.chrom),
+                    spec.start,
+                    spec.end,
+                )
+            })
+            .collect();
+        let chunks = index.query_chunks(&queries, normalize_region_chromosome);
+        if let Ok(indexed) = IndexedBgzfReader::open(path, chunks) {
+            *reader = Box::new(BufReader::with_capacity(128 * 1024, indexed));
+            if std::env::var_os("JANUSX_IMP_HMM_PROFILE").is_some() {
+                eprintln!("JANUSX_IMP_TARGET_VCF_READER mode=indexed_bgzf");
+            }
+        }
+    }
+
     pub(crate) fn set_vcf_parse_threads(&mut self, workers: usize) -> Result<(), String> {
         if !matches!(self.inner, ReaderKind::Vcf { .. }) {
             return Ok(());
@@ -319,6 +363,7 @@ impl ImpReader {
                 line_no,
                 line,
                 pending,
+                region,
             } => next_vcf_row(
                 path,
                 reader.as_mut(),
@@ -328,6 +373,7 @@ impl ImpReader {
                 self.vcf_parse_pool.as_ref(),
                 self.samples.len(),
                 &mut self.phase_set_interner,
+                region.as_ref(),
             )?,
             ReaderKind::HapMap {
                 path,
@@ -406,6 +452,7 @@ impl ImpReader {
                 line_no: header_lines,
                 line,
                 pending: VecDeque::new(),
+                region: None,
             },
             row_index: 0,
             phase_provenance: PhaseProvenance::Vcf,
@@ -749,11 +796,13 @@ fn next_vcf_row(
     parse_pool: Option<&rayon::ThreadPool>,
     n_samples: usize,
     phase_set_interner: &mut PhaseSetInterner,
+    region: Option<&RegionFilter>,
 ) -> Result<Option<VariantRow>, String> {
     if let Some(row) = pending.pop_front() {
         return Ok(Some(row));
     }
-    let Some(parsed_rows) = read_vcf_block(reader, path, line_no, line, n_samples, parse_pool)?
+    let Some(parsed_rows) =
+        read_vcf_block_filtered(reader, path, line_no, line, n_samples, parse_pool, region)?
     else {
         return Ok(None);
     };
@@ -763,6 +812,7 @@ fn next_vcf_row(
     Ok(pending.pop_front())
 }
 
+#[cfg(test)]
 fn read_vcf_block(
     reader: &mut dyn BufRead,
     path: &Path,
@@ -770,6 +820,18 @@ fn read_vcf_block(
     line: &mut String,
     n_samples: usize,
     parse_pool: Option<&rayon::ThreadPool>,
+) -> Result<Option<Vec<ParsedVcfRow>>, String> {
+    read_vcf_block_filtered(reader, path, line_no, line, n_samples, parse_pool, None)
+}
+
+fn read_vcf_block_filtered(
+    reader: &mut dyn BufRead,
+    path: &Path,
+    line_no: &mut usize,
+    line: &mut String,
+    n_samples: usize,
+    parse_pool: Option<&rayon::ThreadPool>,
+    region: Option<&RegionFilter>,
 ) -> Result<Option<Vec<ParsedVcfRow>>, String> {
     let mut block = Vec::with_capacity(VCF_PARSE_BLOCK_ROWS);
     while block.len() < VCF_PARSE_BLOCK_ROWS {
@@ -783,6 +845,17 @@ fn read_vcf_block(
         *line_no += 1;
         if line.starts_with('#') || line.trim().is_empty() {
             continue;
+        }
+        if let Some(region) = region {
+            let mut fields = line.split('\t');
+            let chrom = fields.next().unwrap_or_default();
+            let pos = fields
+                .next()
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or_else(|| format!("{}:{}: invalid VCF POS", path.display(), *line_no))?;
+            if !region.contains(chrom, pos) {
+                continue;
+            }
         }
         block.push((*line_no, std::mem::take(line)));
     }

@@ -503,6 +503,8 @@ class _WindowInspection:
     max_initial_pbwt_chunk_markers: int = 0
     max_window_cm_span: float = 0.0
     estimated_peak_rss_bytes: int = 0
+    estimated: bool = False
+    mode: str = "exact"
 
 
 def _marker_in_region(
@@ -685,23 +687,73 @@ def _inspect_target_dimensions(
             max_window_cm_span,
         )
     if target_kind == "vcf":
+        if hasattr(jxrs, "imp_inspect_vcf"):
+            regions_payload = [
+                {
+                    "chrom": item.chrom_key,
+                    "start": item.start,
+                    "end": item.end,
+                }
+                for item in (
+                    region
+                    if isinstance(region, (list, tuple))
+                    else ((region,) if region else ())
+                )
+            ]
+            sample_threshold_bytes: int | None = None
+            exact_env = str(os.environ.get("JX_IMP_PREFLIGHT_EXACT", "")).strip().lower()
+            if exact_env in {"1", "true", "yes", "on"}:
+                sample_threshold_bytes = 0
+            else:
+                mb_env = str(os.environ.get("JX_IMP_PREFLIGHT_SAMPLE_MB", "")).strip()
+                if mb_env:
+                    try:
+                        sample_threshold_bytes = max(0, int(mb_env)) * 1024 * 1024
+                    except ValueError:
+                        sample_threshold_bytes = None
+            raw_json = jxrs.imp_inspect_vcf(
+                str(target),
+                json.dumps(regions_payload),
+                None if map_path is None else str(map_path),
+                float(window_cm),
+                float(overlap_cm),
+                int(window_markers),
+                int(max(1, threads)),
+                sample_threshold_bytes,
+            )
+            info = json.loads(raw_json)
+            return _WindowInspection(
+                samples=int(info["samples"]),
+                markers=int(info["markers"]),
+                windows=int(info["windows"]),
+                max_window_markers=int(info["max_window_markers"]),
+                max_initial_pbwt_chunk_markers=int(
+                    info["max_initial_pbwt_chunk_markers"]
+                ),
+                max_window_cm_span=float(info["max_window_cm_span"]),
+                estimated=bool(info.get("estimated", False)),
+                mode=str(info.get("mode", "exact")),
+            )
+
         samples = 0
 
         def records() -> Iterator[tuple[str, int]]:
             nonlocal samples
-            with _open_text_input(target) as handle:
+            is_gz = str(target).lower().endswith(".gz")
+            opener = gzip.open if is_gz else open
+            with opener(target, mode="rb") as handle:
                 for raw in handle:
-                    line = raw.strip()
-                    if not line:
+                    if not raw or raw.isspace():
                         continue
-                    if line.startswith("#"):
-                        if line.startswith("#CHROM"):
-                            samples = max(0, len(line.split("\t")) - 9)
+                    if raw.startswith(b"#"):
+                        if raw.startswith(b"#CHROM"):
+                            samples = max(0, len(raw.rstrip(b"\r\n").split(b"\t")) - 9)
                         continue
-                    fields = line.split("\t")
+                    # Only split the first two columns (CHROM, POS) instead of all sample genotypes.
+                    fields = raw.split(b"\t", 2)
                     if len(fields) < 2:
                         raise ValueError(f"{target}: malformed VCF marker row")
-                    chrom = str(fields[0])
+                    chrom = fields[0].decode("utf-8", errors="replace").strip()
                     position = int(fields[1])
                     if _marker_in_region(chrom, position, region):
                         yield chrom, position
@@ -832,10 +884,13 @@ def _emit_memory_preflight(
     logger: logging.Logger,
     inspection: _WindowInspection,
 ) -> None:
-    logger.info(f"windows                       {inspection.windows:,}")
+    suffix = " (sampled)" if inspection.estimated else ""
+    if inspection.windows > 0:
+        win_prefix = "~" if inspection.estimated else ""
+        logger.info(f"windows                       {win_prefix}{inspection.windows:,}{suffix}")
     logger.info(
         "estimated peak RSS            "
-        f"{inspection.estimated_peak_rss_bytes / (1024.0**3):.1f} GiB"
+        f"{inspection.estimated_peak_rss_bytes / (1024.0**3):.1f} GiB{suffix}"
     )
 
 
@@ -891,6 +946,8 @@ def _set_preflight_estimate(
         ),
         max_window_cm_span=inspection.max_window_cm_span,
         estimated_peak_rss_bytes=max(_process_rss_bytes(), 0) + window_bytes,
+        estimated=bool(inspection.estimated or (reference_inspection is not None and reference_inspection.estimated)),
+        mode=inspection.mode,
     )
 
 def _janusx_version() -> str:
@@ -1757,40 +1814,75 @@ def main() -> int:
             window_markers=int(args.window_markers),
             threads=int(args.threads),
         )
-        progress_total = int(inspection.markers) if inspection.markers > 0 else None
+        # Sampled preflight uses an unbounded progress bar so an approximate
+        # marker count never causes progress to stall at 100% early or jump.
+        progress_total = (
+            None
+            if inspection.estimated
+            else (int(inspection.markers) if inspection.markers > 0 else None)
+        )
         if progress_total is not None:
             report_logger.info(
                 f"  Progress denominator : {progress_total:,} target markers"
             )
+        elif inspection.estimated and inspection.markers > 0:
+            report_logger.info(
+                f"  Estimated markers    : ~{inspection.markers:,} target markers (sampled; unbounded progress)"
+            )
         try:
-            if inspection.markers == 0:
+            if inspection.markers == 0 and not inspection.estimated:
                 raise ValueError(
                     "no markers remain inside the requested -bimrange"
                 )
-            reference_inspection = _inspect_reference_dimensions(
-                reference,
-                regions,
-                map_path=None
-                if args.map is None
-                else safe_expanduser(args.map),
-                window_cm=float(args.window),
-                overlap_cm=float(args.overlap),
-                window_markers=int(args.window_markers),
-                threads=int(args.threads),
-            )
-            inspection = _set_preflight_estimate(
-                inspection,
-                options=options,
-                reference_inspection=reference_inspection,
-            )
+            if inspection.estimated and inspection.max_window_markers == 0:
+                message = (
+                    f"Peak-memory preflight skipped for large sampled .vcf.gz ({inspection.mode}); "
+                    "set JX_IMP_PREFLIGHT_EXACT=1 for exact window and peak-RSS preflight."
+                )
+                report_logger.info(message)
+            else:
+                reference_inspection = _inspect_reference_dimensions(
+                    reference,
+                    regions,
+                    map_path=None
+                    if args.map is None
+                    else safe_expanduser(args.map),
+                    window_cm=float(args.window),
+                    overlap_cm=float(args.overlap),
+                    window_markers=int(args.window_markers),
+                    threads=int(args.threads),
+                )
+                if (
+                    reference_inspection is not None
+                    and reference_inspection.estimated
+                    and reference_inspection.max_window_markers == 0
+                ):
+                    report_logger.info(
+                        f"Peak-memory preflight skipped for large sampled reference .vcf.gz "
+                        f"({reference_inspection.mode}); set JX_IMP_PREFLIGHT_EXACT=1 for exact preflight."
+                    )
+                else:
+                    inspection = _set_preflight_estimate(
+                        inspection,
+                        options=options,
+                        reference_inspection=reference_inspection,
+                    )
         except Exception as exc:
             message = f"Peak-memory preflight unavailable: {exc}"
             report_logger.warning(message)
             terminal_logger.warning(message)
         if count_task is not None:
+            if inspection.markers > 0:
+                snp_label = (
+                    f"~{inspection.markers:,}"
+                    if inspection.estimated
+                    else f"{inspection.markers:,}"
+                )
+                dim_summary = f"(n={inspection.samples:,}, nSNP={snp_label})"
+            else:
+                dim_summary = f"(n={inspection.samples:,})"
             count_task.complete(
-                f"Loading genotype from {progress_target_label} "
-                f"(n={inspection.samples:,}, nSNP={inspection.markers:,})"
+                f"Loading genotype from {progress_target_label} {dim_summary}"
             )
     except Exception as exc:
         message = (

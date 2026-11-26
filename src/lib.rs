@@ -108,6 +108,8 @@ mod gwriter;
 pub mod haploid;
 #[path = "imp/mod.rs"]
 mod imp;
+#[path = "io/imp_preflight.rs"]
+mod imp_preflight;
 #[path = "io/imp_reader.rs"]
 mod imp_reader;
 #[path = "io/imp_vcf_writer.rs"]
@@ -529,6 +531,41 @@ fn imp_estimate_window_bytes(
 }
 
 #[pyfunction]
+#[pyo3(signature = (path, regions_json="[]", map_path=None, window_cm=40.0, overlap_cm=2.0, window_markers=4_000_000, threads=1, sample_threshold_bytes=None))]
+fn imp_inspect_vcf(
+    py: Python<'_>,
+    path: String,
+    regions_json: &str,
+    map_path: Option<String>,
+    window_cm: f64,
+    overlap_cm: f64,
+    window_markers: usize,
+    threads: usize,
+    sample_threshold_bytes: Option<u64>,
+) -> PyResult<String> {
+    let regions: Vec<imp_preflight::PreflightRegion> = serde_json::from_str(regions_json)
+        .map_err(|error| PyRuntimeError::new_err(format!("invalid preflight regions: {error}")))?;
+    let path_buf = PathBuf::from(path);
+    let map_buf = map_path.map(PathBuf::from);
+    let result = py
+        .detach(move || {
+            imp_preflight::inspect_vcf_preflight(
+                &path_buf,
+                &regions,
+                map_buf.as_deref(),
+                window_cm,
+                overlap_cm,
+                window_markers,
+                threads,
+                sample_threshold_bytes,
+            )
+        })
+        .map_err(PyRuntimeError::new_err)?;
+    serde_json::to_string(&result)
+        .map_err(|error| PyRuntimeError::new_err(format!("cannot serialize preflight result: {error}")))
+}
+
+#[pyfunction]
 #[pyo3(signature = (input, output_prefix, progress_callback=None))]
 fn imp_convert_to_pgen(
     py: Python<'_>,
@@ -611,6 +648,7 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(haploid_ibd_run, m)?)?;
     m.add_function(wrap_pyfunction!(haploid_ibd_post_extract, m)?)?;
     m.add_function(wrap_pyfunction!(imp_estimate_window_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(imp_inspect_vcf, m)?)?;
     m.add_function(wrap_pyfunction!(imp_convert_to_pgen, m)?)?;
     m.add_function(wrap_pyfunction!(spgrm_bed_to_jxgrm, m)?)?;
     m.add_function(wrap_pyfunction!(spgrm_bed_to_jxgrm_from_meta, m)?)?;

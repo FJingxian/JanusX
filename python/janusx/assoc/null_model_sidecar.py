@@ -17,6 +17,7 @@ import struct
 from typing import Any, Iterable, Mapping
 
 from janusx._plink import detect_existing_plink_kind, pvar_path_for_prefix
+from janusx.script._common.pathcheck import safe_expanduser
 
 
 SIDECAR_SCHEMA_V1 = "janusx.gwas-null-model/v1"
@@ -119,7 +120,7 @@ __all__ = [
 def fingerprint_file(path: str | Path) -> FileFingerprintV1:
     """Return the canonical path, size, and streamed SHA-256 of *path*."""
 
-    canonical = Path(path).expanduser().resolve(strict=True)
+    canonical = safe_expanduser(path).resolve(strict=True)
     stat_result = canonical.stat()
     digest = hashlib.sha256()
     with canonical.open("rb") as handle:
@@ -252,7 +253,7 @@ def discover_matching_sidecar(
 ) -> GwasNullModelSidecarV1:
     """Discover exactly one matching sidecar from sorted sibling GWAS logs."""
 
-    result = Path(result_path).expanduser()
+    result = safe_expanduser(result_path)
     try:
         log_paths = sorted(
             result.parent.glob("*.gwas.log"),
@@ -411,7 +412,7 @@ def validate_sidecar_dependencies(
 
 
 def _normalize_genotype_prefix(path: str | Path) -> Path:
-    text = str(Path(path).expanduser())
+    text = str(safe_expanduser(path))
     lower = text.lower()
     for suffix in (".bed", ".bim", ".fam", ".pgen", ".pvar.zst", ".pvar", ".psam"):
         if lower.endswith(suffix):
@@ -447,7 +448,7 @@ def _dependency_search_roots(
     result_path: str | Path, genotype_prefix: str | Path
 ) -> tuple[Path, ...]:
     roots = {
-        Path(result_path).expanduser().resolve().parent,
+        safe_expanduser(result_path).resolve().parent,
         _normalize_genotype_prefix(genotype_prefix).parent,
     }
     return tuple(sorted(roots, key=str))
@@ -460,7 +461,7 @@ def _resolve_dependency_path(
 ) -> Path:
     """Resolve a dependency by exact path, then unique sibling identity."""
 
-    exact_path = Path(expected.canonical_path).expanduser().resolve()
+    exact_path = safe_expanduser(expected.canonical_path).resolve()
     exact_path_present = exact_path.exists()
     if _fingerprint_matches(expected, exact_path):
         return exact_path

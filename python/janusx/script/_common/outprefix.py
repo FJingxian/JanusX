@@ -12,29 +12,14 @@ def option_present(argv: Optional[Sequence[str]], *flags: str) -> bool:
     flag_set = {str(f).strip() for f in flags if str(f).strip()}
     for tok in tokens:
         t = str(tok).strip()
+        if t == "--":
+            break
         if t in flag_set:
             return True
         for f in flag_set:
             if t.startswith(f + "="):
                 return True
     return False
-
-
-def looks_like_output_directory_hint(path_value: str) -> bool:
-    raw = str(path_value).strip()
-    if raw == "":
-        return False
-    if raw.endswith(("/", "\\")):
-        return True
-    norm = os.path.normpath(raw)
-    tail = os.path.basename(norm)
-    if tail in {"", ".", ".."}:
-        return True
-    try:
-        expanded = safe_expanduser(raw)
-        return bool(expanded.exists() and expanded.is_dir())
-    except Exception:
-        return False
 
 
 def _is_directory_only_output_path(path_value: str) -> bool:
@@ -55,7 +40,7 @@ def validate_output_prefix_arg(
 ) -> str:
     """Validate and expand a ``-o/--out`` argument under unified output-prefix semantics."""
     raw = str(out_value).strip()
-    if _is_directory_only_output_path(raw):
+    if _is_directory_only_output_path(raw) or safe_expanduser(raw).is_dir():
         example_dir = raw.rstrip("/\\") or "."
         example_stem = str(auto_prefix).strip() or "output"
         raise ValueError(
@@ -105,8 +90,12 @@ def apply_output_prefix_compat(
     argv: Optional[Sequence[str]] = None,
     fallback_prefix: str = "JanusX",
 ) -> tuple[str, str, str]:
-    out_was_explicit = bool(option_present(argv, "-o", "--out"))
-    prefix_was_explicit = bool(option_present(argv, "-prefix", "--prefix"))
+    out_was_explicit = bool(
+        getattr(args, "_out_was_explicit", option_present(argv, "-o", "--out"))
+    )
+    prefix_was_explicit = bool(
+        getattr(args, "_prefix_was_explicit", option_present(argv, "-prefix", "--prefix"))
+    )
     legacy_prefix = getattr(args, "prefix", None) if prefix_was_explicit else None
     outdir, outprefix, outstem = resolve_output_prefix(
         getattr(args, "out", None),

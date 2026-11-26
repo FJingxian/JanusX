@@ -38,6 +38,7 @@ from ._common.cli_ranges import (
 from ._common.config_render import emit_cli_configuration
 from ._common.grmio import genotype_cache_prefix
 from ._common.log import get_log_path, setup_logging
+from ._common.pathcheck import safe_expanduser
 from ._common.progress import (
     CliStatus,
     _emit_to_file_handlers,
@@ -920,7 +921,7 @@ def _logger_handlers(
 
 
 def _output_destination(prefix: Path, output_format: str) -> Path:
-    prefix = Path(prefix).expanduser()
+    prefix = safe_expanduser(prefix)
     lower = str(prefix).lower()
     if output_format == "vcf":
         if lower.endswith(".vcf.gz") or lower.endswith(".vcf"):
@@ -934,7 +935,7 @@ def _output_destination(prefix: Path, output_format: str) -> Path:
 
 def _output_prefix(value: Path) -> Path:
     """Return the user-facing run prefix without a genotype output suffix."""
-    path = Path(value).expanduser()
+    path = safe_expanduser(value)
     lower = str(path).lower()
     for suffix in (".vcf.gz", ".vcf", ".pgen", ".pvar.zst", ".pvar", ".psam"):
         if lower.endswith(suffix):
@@ -945,7 +946,7 @@ def _output_prefix(value: Path) -> Path:
 def _resolve_reference_arg(value: str | None) -> Path | None:
     if value is None:
         return None
-    path = Path(value).expanduser()
+    path = safe_expanduser(value)
     lower = str(path).lower()
     if lower.endswith(".vcf") or lower.endswith(".vcf.gz"):
         if not path.is_file():
@@ -969,7 +970,7 @@ def _resolve_reference_arg(value: str | None) -> Path | None:
 
 
 def _hmp_cache_prefix(hmp: Path, cache_dir: str | Path | None = None) -> Path:
-    hmp = Path(hmp).expanduser()
+    hmp = safe_expanduser(hmp)
     stat = hmp.stat()
     resolved = str(hmp.resolve())
     digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:12]
@@ -995,7 +996,7 @@ def _selected_target(args: argparse.Namespace) -> tuple[str, Path]:
     for kind in ("bfile", "pfile", "vcf", "hmp"):
         value = getattr(args, kind)
         if value is not None:
-            path = Path(value).expanduser()
+            path = safe_expanduser(value)
             if kind == "bfile":
                 return kind, _strip_input_suffix(path, (".bed", ".bim", ".fam"))
             if kind == "pfile":
@@ -1685,7 +1686,7 @@ def main() -> int:
     options = {
         "target": str(target),
         "reference": None if reference is None else str(reference),
-        "map": None if args.map is None else str(Path(args.map).expanduser()),
+        "map": None if args.map is None else str(safe_expanduser(args.map)),
         "region": (
             {
                 "chrom": regions[0].chrom_key,
@@ -1750,7 +1751,7 @@ def main() -> int:
             regions,
             map_path=None
             if args.map is None
-            else Path(args.map).expanduser(),
+            else safe_expanduser(args.map),
             window_cm=float(args.window),
             overlap_cm=float(args.overlap),
             window_markers=int(args.window_markers),
@@ -1771,7 +1772,7 @@ def main() -> int:
                 regions,
                 map_path=None
                 if args.map is None
-                else Path(args.map).expanduser(),
+                else safe_expanduser(args.map),
                 window_cm=float(args.window),
                 overlap_cm=float(args.overlap),
                 window_markers=int(args.window_markers),

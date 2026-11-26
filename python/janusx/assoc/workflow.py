@@ -136,6 +136,7 @@ from janusx.script._common.genoio import (
     packed_preload_is_ready,
 )
 from janusx.script._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
+from janusx.script._common.outprefix import resolve_output_prefix
 from janusx.script._common.cli_ranges import normalize_chromosome_key, parse_cli_range
 from janusx.script._common.pathcheck import (
     ensure_all_true,
@@ -7923,29 +7924,14 @@ def _option_present(argv: Optional[list[str]], *flags: str) -> bool:
     flag_set = {str(f).strip() for f in flags if str(f).strip()}
     for tok in tokens:
         t = str(tok).strip()
+        if t == "--":
+            break
         if t in flag_set:
             return True
         for f in flag_set:
             if t.startswith(f + "="):
                 return True
     return False
-
-
-def _looks_like_output_directory_hint(path_value: str) -> bool:
-    raw = str(path_value).strip()
-    if raw == "":
-        return False
-    if raw.endswith(("/", "\\")):
-        return True
-    norm = os.path.normpath(raw)
-    tail = os.path.basename(norm)
-    if tail in {"", ".", ".."}:
-        return True
-    try:
-        expanded = safe_expanduser(raw)
-        return bool(expanded.exists() and expanded.is_dir())
-    except Exception:
-        return False
 
 
 def _resolve_gwas_output_prefix(
@@ -7955,28 +7941,10 @@ def _resolve_gwas_output_prefix(
     *,
     out_was_explicit: bool,
 ) -> tuple[str, str]:
-    auto_prefix_text = str(auto_prefix).strip() or "JanusX"
-    legacy_prefix_text = str(legacy_prefix).strip() if legacy_prefix is not None else ""
-    out_text = str(out_value).strip() if out_value is not None else ""
-
-    if legacy_prefix_text != "":
-        if out_was_explicit and out_text != "":
-            raw_prefix = os.path.join(out_text, legacy_prefix_text)
-        else:
-            raw_prefix = legacy_prefix_text
-    elif out_was_explicit and out_text != "":
-        if _looks_like_output_directory_hint(out_text):
-            raw_prefix = os.path.join(out_text, auto_prefix_text)
-        else:
-            raw_prefix = out_text
-    else:
-        raw_prefix = auto_prefix_text
-
-    outprefix = os.path.normpath(str(safe_expanduser(raw_prefix)))
-    outdir = os.path.dirname(outprefix)
-    if str(outdir).strip() == "":
-        outdir = "."
-    return str(outdir), str(outprefix)
+    outdir, outprefix, _ = resolve_output_prefix(
+        out_value, legacy_prefix, auto_prefix, out_was_explicit=out_was_explicit
+    )
+    return outdir, outprefix
 
 
 def parse_args(argv: Optional[list[str]] = None):
@@ -8340,7 +8308,7 @@ def parse_args(argv: Optional[list[str]] = None):
         )
 
     args, extras = parser.parse_known_args(argv)
-    args._out_was_explicit = bool(_option_present(raw_argv, "-o", "--out"))
+    args._out_was_explicit = bool(getattr(args, "_out_was_explicit", False))
     args._prefix_was_explicit = bool(_option_present(raw_argv, "-prefix", "--prefix"))
     has_genotype = bool(
         args.vcf or args.hmp or args.file or args.bfile or args.pfile or args.kfile or args.ibd

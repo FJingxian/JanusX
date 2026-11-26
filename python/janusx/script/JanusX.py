@@ -172,6 +172,12 @@ _CLI_MODULE_SECTIONS = [
             ("imp", "Windowed genotype phasing and reference imputation"),
             ("ibd", "Whole-chromosome PBWT IBD segmentation and ancestry painting"),
             ("postibd", "Post-process .jhibd ancestry archives and render diagnostic plots"),
+            ("hybrid", "Generate hybrid genotypes from parent samples"),
+            ("postbsa", "Process and plot bulked-segregant analysis results"),
+            ("refcheck", "Check reference citations"),
+            ("sim", "Simulate genotype and phenotype datasets"),
+            ("simulation", "Simulate phenotypes from existing genotypes"),
+            ("view", "Inspect genotype matrix files"),
         ],
     ),
 ]
@@ -447,7 +453,8 @@ def _resolve_launcher_executable() -> str:
     which = shutil.which(prog)
     if which:
         return str(Path(which).resolve())
-    cand = Path(argv0).expanduser()
+    from ._common.pathcheck import safe_expanduser
+    cand = safe_expanduser(argv0)
     if cand.exists() and cand.is_file():
         return str(cand.resolve())
     return ""
@@ -499,6 +506,7 @@ def main():
                 f"[bold red]Error:[/bold red] `{sys.argv[1]}` is launcher-only and not available in `jxpy`."
             )
             _CONSOLE.print(f"[yellow]Please use launcher command:[/yellow] `{launcher_cmd}`")
+            raise SystemExit(2)
         else:
             module_name = sys.argv[1]
             if module_name in _LAUNCHER_ONLY_MODULES:
@@ -508,7 +516,7 @@ def main():
                     f"[bold red]Error:[/bold red] module `{module_name}` is launcher-only and not available in `jxpy`."
                 )
                 _CONSOLE.print(f"[yellow]Please use launcher command:[/yellow] `{launcher_cmd}`")
-                return
+                raise SystemExit(2)
             if module_name in _MODULE_NAMES:
                 _apply_early_thread_env_from_cli(module_name, sys.argv[2:])
                 # Keep argparse usage as "jx <module> ..."
@@ -573,6 +581,7 @@ def main():
                         raise SystemExit(result)
             elif module_name not in _MODULE_NAMES:
                 _print_unknown_module_error(module_name)
+                raise SystemExit(2)
     else:
         _print_help()
 

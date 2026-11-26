@@ -393,7 +393,7 @@ def read_id_file(path: str) -> list[str]:
 
 def resolve_grm_id_path(grm_path: str, explicit: str | None = None) -> str | None:
     if explicit is not None and str(explicit).strip() != "":
-        p = str(Path(str(explicit).strip()).expanduser())
+        p = str(safe_expanduser(str(explicit).strip()))
         if not Path(p).is_file():
             raise FileNotFoundError(f"GRM ID file not found: {p}")
         return p

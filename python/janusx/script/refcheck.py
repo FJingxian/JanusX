@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
+from ._common.pathcheck import safe_expanduser
 
 
 @dataclass
@@ -249,7 +250,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
-    path = Path(args.input).expanduser().resolve()
+    path = safe_expanduser(args.input).resolve()
     if not path.is_file():
         raise FileNotFoundError(f"RIS file not found: {path}")
 

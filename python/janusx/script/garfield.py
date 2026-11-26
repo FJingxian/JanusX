@@ -79,6 +79,7 @@ from janusx.script._common.pathcheck import (
     ensure_file_exists,
     ensure_plink_prefix_exists,
     format_path_for_display,
+    safe_expanduser,
 )
 from janusx.script._common.progress import (
     CliStatus,
@@ -2836,7 +2837,7 @@ def main() -> None:
     out_dir, outprefix, out_stem = apply_output_prefix_compat(args, prefix)
     if bool(args.max6_screen_exceedance_audit) or bool(args.max6_screen_pot_audit):
         project_root = Path(__file__).resolve().parents[3]
-        resolved_output_prefix = Path(outprefix).expanduser().resolve()
+        resolved_output_prefix = safe_expanduser(outprefix).resolve()
         try:
             resolved_output_prefix.relative_to(project_root)
         except ValueError:

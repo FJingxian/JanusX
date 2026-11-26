@@ -16,6 +16,7 @@ from ._common.binsidecar import (
     LEGACY_BSITE_VERSION,
 )
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
+from ._common.pathcheck import safe_expanduser
 
 BKMER_MAGIC = b"JXBKMR1\x00"
 BKMER_HEADER_SIZE = 64
@@ -381,7 +382,7 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
     if args.model is not None:
-        files = [Path(str(x)).expanduser().resolve() for x in args.model]
+        files = [safe_expanduser(str(x)).resolve() for x in args.model]
         for p in files:
             if not p.is_file():
                 parser.error(f"Input model not found: {p}")
@@ -400,7 +401,7 @@ def main() -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
 
-    files = [Path(str(x)).expanduser().resolve() for x in args.bin]
+    files = [safe_expanduser(str(x)).resolve() for x in args.bin]
     for p in files:
         if not p.is_file():
             parser.error(f"Input file not found: {p}")

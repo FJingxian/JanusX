@@ -23,7 +23,7 @@ from ._common.config_render import emit_cli_configuration
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.log import setup_logging
 from ._common.outprefix import apply_output_prefix_compat
-from ._common.pathcheck import format_path_for_display
+from ._common.pathcheck import format_path_for_display, safe_expanduser
 from ._common.progress import CliStatus, format_elapsed, log_success, stdout_is_tty
 from ._common.threads import detect_effective_threads, format_requested_thread_usage
 
@@ -180,7 +180,7 @@ def _resolve_tool_binary(
             candidates.append(v)
 
     for cand in candidates:
-        p = Path(cand).expanduser()
+        p = safe_expanduser(cand)
         if p.is_file():
             return str(p.resolve())
         hit = shutil.which(cand)
@@ -661,7 +661,7 @@ def main() -> int:
         parser.error("-k/--kmer-len must be > 0.")
     _require_rust_backend()
 
-    input_files = [str(Path(x).expanduser()) for x in args.fa]
+    input_files = [str(safe_expanduser(x)) for x in args.fa]
     auto_prefix = _default_prefix_from_input(input_files)
     _out_dir_str, outprefix_raw, _out_stem = apply_output_prefix_compat(
         args,
@@ -669,7 +669,7 @@ def main() -> int:
         fallback_prefix="kmer",
     )
     output_prefix = _normalize_prefix(outprefix_raw)
-    out_dir = Path(str(Path(output_prefix).parent)).expanduser().resolve()
+    out_dir = safe_expanduser(Path(output_prefix).parent).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     out_parent = Path(output_prefix).parent
     if str(out_parent) not in {"", "."}:
@@ -696,7 +696,7 @@ def main() -> int:
                 raise FileNotFoundError(f"Input file not found: {p}")
         input_files = [str(Path(p).resolve()) for p in input_files]
 
-        tmp_dir = str(Path(args.tmp_dir).expanduser()) if args.tmp_dir else f"{output_prefix}.kmc_tmp"
+        tmp_dir = str(safe_expanduser(args.tmp_dir)) if args.tmp_dir else f"{output_prefix}.kmc_tmp"
         Path(tmp_dir).mkdir(parents=True, exist_ok=True)
         input_type = _infer_input_type(input_files)
 

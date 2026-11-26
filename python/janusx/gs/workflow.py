@@ -155,6 +155,7 @@ from janusx.script._common.pathcheck import (
     ensure_file_input_exists,
     format_path_for_display,
     ensure_plink_prefix_exists,
+    safe_expanduser,
 )
 from janusx.script._common.memory import (
     decode_memory_gb_to_mb as _common_decode_memory_gb_to_mb,
@@ -13449,7 +13450,7 @@ def _gs_model_paths_from_args(args: typing.Any) -> list[str]:
         return []
     values = list(raw) if isinstance(raw, (list, tuple)) else [raw]
     return [
-        os.path.expanduser(str(value).strip())
+        str(safe_expanduser(str(value).strip()))
         for value in values
         if str(value).strip() != ""
     ]
@@ -13459,7 +13460,7 @@ def _expand_model_only_paths(model_paths: typing.Sequence[str]) -> list[str]:
     expanded: list[str] = []
     seen: set[str] = set()
     for raw_path in model_paths:
-        path = os.path.expanduser(str(raw_path).strip())
+        path = str(safe_expanduser(str(raw_path).strip()))
         if os.path.isdir(path):
             candidates = sorted(glob.glob(os.path.join(path, "*.jxmodel")))
             if len(candidates) == 0:
@@ -19155,7 +19156,7 @@ def parse_args(argv: typing.Optional[list[str]] = None):
     has_genotype = bool(args.vcf or args.hmp or args.bfile or args.pfile or args.file)
     has_pheno = bool(args.pheno)
     model_paths = [
-        os.path.expanduser(str(path).strip())
+        str(safe_expanduser(str(path).strip()))
         for path in list(getattr(args, "model_paths", None) or [])
         if str(path).strip() != ""
     ]

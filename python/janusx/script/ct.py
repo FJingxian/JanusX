@@ -631,6 +631,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         validate_args(args)
     except ValueError as error:
         parser.error(str(error))
+    try:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        parser.error(f"Cannot create output directory: {error}")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logger = logging.getLogger("janusx.ct")
     try:

@@ -40,6 +40,8 @@ import time
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
+from ._common.pathcheck import safe_expanduser
+
 for _key in ("MPLBACKEND",):
     if _key in os.environ:
         del os.environ[_key]
@@ -109,7 +111,7 @@ def _normalize_chrom(name: str) -> str:
 
 
 def _resolve_input_jhibd(raw: str) -> Path:
-    p = Path(str(raw).strip()).expanduser()
+    p = safe_expanduser(str(raw).strip())
     if p.is_file():
         return p
     if not str(p).endswith(".jhibd"):
@@ -1857,7 +1859,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t0 = time.perf_counter()
     parent_groups: dict[str, str] = {}
     if args.group:
-        group_path = Path(str(args.group)).expanduser()
+        group_path = safe_expanduser(str(args.group))
         if not group_path.is_file():
             raise FileNotFoundError(f"Ancestry group file not found: {args.group}")
         parent_groups = _read_parent_group_file(group_path)
@@ -1946,7 +1948,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     ext_map = None
     if args.map:
-        map_path = Path(str(args.map)).expanduser()
+        map_path = safe_expanduser(str(args.map))
         if not map_path.is_file():
             raise FileNotFoundError(f"Genetic map file not found: {args.map}")
         ext_map = _read_plink_map(map_path)
@@ -2008,7 +2010,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.paper_style:
             order_override = None
             if args.paper_parent_order:
-                order_path = Path(str(args.paper_parent_order)).expanduser()
+                order_path = safe_expanduser(str(args.paper_parent_order))
                 if not order_path.is_file():
                     raise FileNotFoundError(f"Paper parent order file not found: {args.paper_parent_order}")
                 order_override = _read_paper_parent_order_file(order_path)

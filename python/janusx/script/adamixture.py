@@ -58,6 +58,7 @@ from ._common.pathcheck import (
     ensure_file_input_exists,
     ensure_plink_prefix_exists,
     format_path_for_display,
+    safe_expanduser,
 )
 from ._common.progress import (
     CliStatus,
@@ -360,7 +361,7 @@ def _write_p(path: str, matrix: np.ndarray) -> None:
 def _read_tag_values(raw: Optional[str]) -> list[str]:
     if not raw:
         return []
-    path = Path(str(raw)).expanduser()
+    path = safe_expanduser(str(raw))
     if path.is_file():
         return [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
     return [x.strip() for x in str(raw).split(",") if x.strip()]

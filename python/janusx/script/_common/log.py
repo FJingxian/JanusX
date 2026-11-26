@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterator
 
 import psutil
+from .pathcheck import safe_expanduser
 logging.getLogger('fontTools.subset').setLevel(logging.ERROR)
 logging.getLogger('matplotlib.font_manager').setLevel(logging.ERROR)
 
@@ -137,7 +138,7 @@ def reserve_log_path(log_file_path: str | os.PathLike[str]) -> str:
     created with ``O_EXCL`` so two processes cannot select the same path
     between checking and starting their live snapshots.
     """
-    requested = os.path.abspath(os.path.expanduser(os.fspath(log_file_path)))
+    requested = os.path.abspath(safe_expanduser(log_file_path))
     base, ext = os.path.splitext(requested)
     suffix = ext if ext else ".log"
     candidates = [requested]
@@ -288,7 +289,7 @@ def _local_temp_directory() -> str:
 
     seen: set[str] = set()
     for candidate in candidates:
-        path = os.path.realpath(os.path.expanduser(candidate))
+        path = os.path.realpath(safe_expanduser(candidate))
         if path in seen or not os.path.isdir(path) or not os.access(path, os.W_OK):
             continue
         seen.add(path)
@@ -314,8 +315,8 @@ def create_local_log_spool(run_id: str, *, prefix: str = "janusx-log") -> str:
 
 def publish_log_spool(spool_path: str, log_path: str) -> None:
     """Atomically publish a closed local spool to its requested destination."""
-    src = os.path.abspath(os.path.expanduser(str(spool_path)))
-    dst = os.path.abspath(os.path.expanduser(str(log_path)))
+    src = os.path.abspath(safe_expanduser(spool_path))
+    dst = os.path.abspath(safe_expanduser(log_path))
     if src == dst:
         return
     dst_dir = os.path.dirname(dst) or os.curdir
@@ -405,7 +406,7 @@ def publish_log_spool_stacked(
     ``prefix.1.log``, ``prefix.2.log``, ... path using exclusive creation.
     This lets all log-producing commands share the same collision policy.
     """
-    canonical = os.path.abspath(os.path.expanduser(str(canonical_path)))
+    canonical = os.path.abspath(safe_expanduser(canonical_path))
     current = log_file_fingerprint(canonical)
     if (
         initial_fingerprint != (-1, "unreadable")
@@ -451,7 +452,7 @@ class LogFileLease:
     """Serialize writers for one log path and recover confirmed stale runs."""
 
     def __init__(self, log_path: str, run_id: str) -> None:
-        self.log_path = os.path.abspath(os.path.expanduser(str(log_path)))
+        self.log_path = os.path.abspath(safe_expanduser(log_path))
         self.run_id = str(run_id)
         self.lock_path = f"{self.log_path}.lock"
         self.recovery_path = f"{self.lock_path}.recover"
@@ -559,7 +560,7 @@ class LogFileLease:
         legacy_incomplete_path = f"{self.log_path}.incomplete.{old_run_id}.log"
         spool_path = ""
         if spool:
-            spool_path = os.path.abspath(os.path.expanduser(spool))
+            spool_path = os.path.abspath(safe_expanduser(spool))
             expected = f"janusx-log-{old_run_id}-"
             if not os.path.basename(spool_path).startswith(expected):
                 raise LogFileBusy(
@@ -872,7 +873,7 @@ class NfsSafeFileHandler(logging.FileHandler):
         publish_interval: float | None = 5.0,
         process_lock_path: str | None = None,
     ) -> None:
-        self.log_path = os.path.abspath(os.path.expanduser(str(log_path)))
+        self.log_path = os.path.abspath(safe_expanduser(log_path))
         self.run_id = _safe_component(run_id)
         self.spool_path = (
             os.path.abspath(str(spool_path))
@@ -1156,7 +1157,7 @@ def local_log_capture(
     """Capture subprocess output locally with live, stacked publication."""
     if str(mode) not in {"w", "a"}:
         raise ValueError("local_log_capture mode must be 'w' or 'a'")
-    requested_target = os.path.abspath(os.path.expanduser(os.fspath(log_path)))
+    requested_target = os.path.abspath(safe_expanduser(log_path))
     # ``mode='a'`` is used by multi-stage benchmark workflows and must retain
     # the caller's existing file.  A fresh capture reserves a new numbered
     # path when the requested destination already exists.
@@ -1323,7 +1324,7 @@ def setup_logging(
     with _LOG_SESSIONS_LOCK:
         if not _LOG_SESSIONS:
             _LOG_FAILURE_OBSERVED = False
-    requested_path = os.path.abspath(os.path.expanduser(os.fspath(log_file_path)))
+    requested_path = os.path.abspath(safe_expanduser(log_file_path))
     chosen_log_path = requested_path
     fallback_note: str | None = None
     handler: NfsSafeFileHandler | None = None

@@ -106,11 +106,13 @@ def _expand_tilde_value(value: Any) -> Any:
     """Expand leading ``~``/``~/`` home paths while preserving ``~cache`` filenames."""
     if isinstance(value, str):
         if _is_tilde_home_path(value):
-            return os.path.expanduser(value)
+            from .pathcheck import safe_expanduser
+            return str(safe_expanduser(value))
         return value
     if isinstance(value, Path):
         if _is_tilde_home_path(str(value)):
-            return value.expanduser()
+            from .pathcheck import safe_expanduser
+            return safe_expanduser(value)
         return value
     if isinstance(value, list):
         expanded_list = [_expand_tilde_value(item) for item in value]
@@ -132,6 +134,25 @@ class CliArgumentParser(argparse.ArgumentParser):
     enforce unified ``-o/--out`` output-prefix semantics at parse time.
     """
 
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+
+    def _get_option_tuples(self, option_string):
+        options = super()._get_option_tuples(option_string)
+        if self.allow_abbrev or option_string.startswith("--"):
+            return options
+        # argparse's allow_abbrev=False only covers double-dash options.
+        # Reject a prefix of a long single-dash option even if argparse could
+        # reinterpret it as a short option with an attached value (-pre as
+        # -p ref). Keep unambiguous short forms such as -t8.
+        if any(len(item[1]) > 2 and item[1].startswith(option_string) for item in options):
+            return []
+        return [
+            item for item in options
+            if len(item[1]) <= 2 or option_string.startswith(item[1] + "=")
+        ]
+
     def parse_known_args(self, args=None, namespace=None):
         raw_argv = list(sys.argv[1:] if args is None else args)
         parsed, extras = super().parse_known_args(args, namespace)
@@ -143,9 +164,21 @@ class CliArgumentParser(argparse.ArgumentParser):
         if isinstance(out_val, str):
             from .outprefix import option_present, validate_output_prefix_arg
 
-            if option_present(raw_argv, "-o", "--out") and not option_present(
-                raw_argv, "-prefix", "--prefix"
-            ):
+            # argparse accepts compact short options such as -oresults.  Do
+            # not confuse them with registered single-dash options such as
+            # -only-phase or -overlap.
+            before_separator = raw_argv[:raw_argv.index("--")] if "--" in raw_argv else raw_argv
+            short_out = self._option_string_actions.get("-o")
+            compact_out = bool(short_out and short_out.dest == "out") and any(
+                isinstance(tok, str)
+                and tok.startswith("-o")
+                and len(tok) > 2
+                and tok.split("=", 1)[0] not in self._option_string_actions
+                for tok in before_separator
+            )
+            parsed._out_was_explicit = option_present(before_separator, "-o", "--out") or compact_out
+            parsed._prefix_was_explicit = option_present(before_separator, "-prefix", "--prefix")
+            if parsed._out_was_explicit and not parsed._prefix_was_explicit:
                 try:
                     validate_output_prefix_arg(out_val)
                 except ValueError as exc:

@@ -17,7 +17,7 @@ from ._common.config_render import emit_cli_configuration
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.log import get_log_spool_path, setup_logging
 from ._common.outprefix import apply_output_prefix_compat
-from ._common.pathcheck import format_kmc_db_pair_for_display, format_path_for_display
+from ._common.pathcheck import format_kmc_db_pair_for_display, format_path_for_display, safe_expanduser
 from ._common.progress import ProgressAdapter, log_success
 from ._common.threads import detect_effective_threads, format_requested_thread_usage
 
@@ -311,7 +311,7 @@ def main() -> int:
         "kstats",
         fallback_prefix="kstats",
     )
-    out_dir = Path(out_dir_str).expanduser().resolve()
+    out_dir = safe_expanduser(out_dir_str).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     log_path = f"{outprefix}.kstats.log"
     logger = setup_logging(log_path)
@@ -390,7 +390,7 @@ def main() -> int:
             kmc_pre, kmc_suf = format_kmc_db_pair_for_display(resolved_prefix)
             logger.info(f"  [{idx}] {sample_id}\t{kmc_pre} | {kmc_suf}")
     else:
-        kbin_prefix = str(Path(args.kbin).expanduser().resolve())
+        kbin_prefix = str(safe_expanduser(args.kbin).resolve())
         compare_specs = [str(x).strip() for x in args.compare]
         emit_cli_configuration(
             logger,
@@ -447,7 +447,7 @@ def main() -> int:
             venn=bool(args.venn),
             thread=using_threads,
             memory=memory_mb,
-            tmp_dir=(None if args.tmp_dir is None else str(Path(args.tmp_dir).expanduser().resolve())),
+            tmp_dir=(None if args.tmp_dir is None else str(safe_expanduser(args.tmp_dir).resolve())),
             max_run_size=int(args.max_run_size),
             bucket_bits=int(args.bucket_bits),
             batch_size=int(args.batch_size),

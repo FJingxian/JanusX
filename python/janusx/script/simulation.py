@@ -1749,8 +1749,8 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=minimal_help_epilog(
             [
                 "jx simulation -bfile geno_prefix -o out/demo",
-                "jx simulation -vcf geno.vcf.gz -causal 3 -cs-pve 0.15 -o out",
-                "jx simulation -bfile geno_prefix -logic-gate r 3,1,0.5 -causal 100 -bg-pve 0.4 -o out",
+                "jx simulation -vcf geno.vcf.gz -causal 3 -cs-pve 0.15 -o out/demo",
+                "jx simulation -bfile geno_prefix -logic-gate r 3,1,0.5 -causal 100 -bg-pve 0.4 -o out/demo",
                 "jx simulation -bfile geno_prefix -k panel.grm.npy -o out/demo",
             ]
         ),

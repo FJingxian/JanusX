@@ -48,6 +48,7 @@ from ._common.pathcheck import (
     ensure_file_input_site_metadata_exists,
     format_path_for_display,
     ensure_plink_prefix_exists,
+    safe_expanduser,
 )
 from ._common.progress import (
     CliStatus,
@@ -795,7 +796,7 @@ def _resolve_postgwas_fontstyle(value: object) -> tuple[str, str, str]:
     if generic is not None:
         return generic, generic, "generic"
 
-    font_path = os.path.abspath(os.path.expanduser(text))
+    font_path = os.path.abspath(safe_expanduser(text))
     if os.path.isfile(font_path):
         try:
             mpl_font_manager.fontManager.addfont(font_path)
@@ -1846,7 +1847,7 @@ def _postgwas_resolve_fvlmm_dependency(
                     label,
                 )
             )
-        path = Path(str(getattr(fingerprint, "canonical_path"))).expanduser()
+        path = safe_expanduser(str(getattr(fingerprint, "canonical_path")))
         if not path.is_file():
             raise FineMapSkip(f"{label} file not found: {path}")
         return path
@@ -1878,7 +1879,7 @@ def _postgwas_fvlmm_genotype_sample_path(
     for fingerprint in record.genotype_files:
         basename = str(getattr(fingerprint, "basename", "")).lower()
         if basename.endswith((".fam", ".psam")):
-            return Path(str(fingerprint.canonical_path)).expanduser()
+            return safe_expanduser(str(fingerprint.canonical_path))
     kind = _postgwas_plink_kind(record.genotype_prefix)
     prefix = _normalize_plink_prefix(record.genotype_prefix)
     suffix = ".psam" if kind == "pfile" else ".fam"
@@ -2511,7 +2512,7 @@ def _postgwas_reconstruct_fvlmm_context(
 
     roots = None
     if dependency_roots is not None:
-        roots = tuple(Path(root).expanduser().resolve() for root in dependency_roots)
+        roots = tuple(safe_expanduser(root).resolve() for root in dependency_roots)
 
     sample_path = _postgwas_fvlmm_genotype_sample_path(record, genotype_prefix)
     if not sample_path.is_file():

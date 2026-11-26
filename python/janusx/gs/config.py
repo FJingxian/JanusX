@@ -181,8 +181,15 @@ class GsConfig:
                 argv.extend(["-n", str(int(t))])
 
         out_use = self.out if out_dir is None else out_dir
-        argv.extend(["-o", _normalize_path_text(str(out_use))])
         pref_use = self.prefix if out_prefix is None else out_prefix
+        if not (pref_use is not None and str(pref_use).strip()) and _normalize_path_text(str(out_use)) != ".":
+            from janusx.script._common.genoio import determine_genotype_source
+
+            sources = dict.fromkeys(("vcf", "hmp", "file", "bfile", "pfile"))
+            sources[flag.lstrip("-")] = src
+            _, pref_use = determine_genotype_source(**sources)
+        if _normalize_path_text(str(out_use)) != "." or (pref_use is not None and str(pref_use).strip()):
+            argv.extend(["-o", _normalize_path_text(str(out_use))])
         if pref_use is not None and str(pref_use).strip() != "":
             argv.extend(["-prefix", str(pref_use).strip()])
         t_use = int(self.threads if threads is None else int(threads))

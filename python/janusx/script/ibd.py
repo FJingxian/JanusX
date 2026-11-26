@@ -25,6 +25,7 @@ from ._common.cli_core import (
 )
 from ._common.config_render import emit_cli_configuration
 from ._common.log import get_log_path, setup_logging
+from ._common.pathcheck import safe_expanduser
 from ._common.progress import (
     CliStatus,
     _emit_to_file_handlers,
@@ -118,7 +119,7 @@ def _selected_target(args: argparse.Namespace) -> tuple[str, Path]:
     for kind in ("bfile", "pfile", "vcf", "hmp"):
         value = getattr(args, kind)
         if value is not None:
-            path = Path(value).expanduser()
+            path = safe_expanduser(value)
             if kind == "bfile":
                 prefix = _strip_input_suffix(path, (".bed", ".bim", ".fam"))
                 if not _has_complete_bfile(prefix):
@@ -160,7 +161,7 @@ def _selected_target(args: argparse.Namespace) -> tuple[str, Path]:
 def _resolve_reference_arg(value: str | None) -> Path | None:
     if value is None:
         return None
-    path = Path(value).expanduser()
+    path = safe_expanduser(value)
     lower = str(path).lower()
     if lower.endswith((".vcf", ".vcf.gz", ".hmp", ".hmp.gz", ".hmp.txt", ".hmp.txt.gz")):
         if not path.is_file():
@@ -202,7 +203,7 @@ def _resolve_reference_arg(value: str | None) -> Path | None:
 
 
 def _output_prefix(value: Path) -> Path:
-    path = Path(value).expanduser()
+    path = safe_expanduser(value)
     lower = str(path).lower()
     if lower.endswith(".jhibd"):
         return Path(str(path)[: -len(".jhibd")])
@@ -238,7 +239,7 @@ def _resolve_mode(
 def _validate_parameters(args: argparse.Namespace) -> None:
     if args.threads <= 0:
         raise ValueError("-t/--thread must be a positive integer")
-    if args.map is not None and not Path(args.map).expanduser().is_file():
+    if args.map is not None and not safe_expanduser(args.map).is_file():
         raise ValueError(f"genetic map not found: {args.map}")
     if not math.isfinite(args.cm_per_mb) or args.cm_per_mb <= 0.0:
         raise ValueError("--cm-per-mb must be a finite positive number")
@@ -1032,7 +1033,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ("Genotype file", target_display),
         ("Input format", input_format),
         ("Reference", "None" if reference is None else str(reference)),
-        ("Genetic map", "None" if args.map is None else str(Path(args.map).expanduser())),
+        ("Genetic map", "None" if args.map is None else str(safe_expanduser(args.map))),
         ("Mode", mode_label),
         ("Ploidy", str(args.ploidy)),
         ("Min IBD length", f"{float(args.min_output_cm):g} cM"),
@@ -1073,7 +1074,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     options = {
         "target": str(target),
         "reference": None if reference is None else str(reference),
-        "map": None if args.map is None else str(Path(args.map).expanduser()),
+        "map": None if args.map is None else str(safe_expanduser(args.map)),
         "output": str(output_prefix),
         "threads": int(args.threads),
         "ploidy_mode": str(args.ploidy),

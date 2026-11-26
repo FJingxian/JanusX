@@ -17,7 +17,7 @@ from ._common.config_render import emit_cli_configuration
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.log import get_log_spool_path, setup_logging
 from ._common.outprefix import apply_output_prefix_compat
-from ._common.pathcheck import format_kmc_db_pair_for_display, format_path_for_display
+from ._common.pathcheck import format_kmc_db_pair_for_display, format_path_for_display, safe_expanduser
 from ._common.progress import ProgressAdapter, log_success
 from ._common.threads import detect_effective_threads, format_requested_thread_usage
 
@@ -282,7 +282,7 @@ def main() -> int:
         "kmerge",
         fallback_prefix="kmerge",
     )
-    out_dir = str(Path(out_dir_str).expanduser().resolve())
+    out_dir = str(safe_expanduser(out_dir_str).resolve())
     Path(out_dir).mkdir(parents=True, exist_ok=True)
     log_path = f"{outprefix}.kmerge.log"
     logger = setup_logging(log_path)
@@ -373,7 +373,7 @@ def main() -> int:
             thread=threads,
             memory=memory_mb,
             freq=float(args.freq),
-            tmp_dir=None if args.tmp_dir is None else str(Path(args.tmp_dir).expanduser().resolve()),
+            tmp_dir=None if args.tmp_dir is None else str(safe_expanduser(args.tmp_dir).resolve()),
             max_run_size=int(args.max_run_size),
             bucket_bits=int(args.bucket_bits),
             batch_size=int(args.batch_size),

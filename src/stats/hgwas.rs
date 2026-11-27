@@ -3397,6 +3397,7 @@ mod tests {
                 segments,
                 chrom_bins: vec![bins],
             },
+            divergent_segments: None,
         };
 
         let tmp_dir = std::env::temp_dir();

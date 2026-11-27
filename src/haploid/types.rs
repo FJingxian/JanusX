@@ -36,6 +36,20 @@ pub enum AncestryModel {
     #[default]
     Viterbi,
     Mott,
+    /// Experimental noise-adaptive open-set Forward-Backward ancestry model (NA-IBD V1).
+    NaFb,
+}
+
+/// Within-Known-run parent decoding mode for `na_fb` (`--na-decode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NaDecodeMode {
+    /// Stepwise parent argmax over merged marginal posteriors (default).
+    #[default]
+    Argmax,
+    /// Minimum-expected-risk path decoding with a switch penalty inside each
+    /// contiguous `Known` run, preserving `Missing`/`OutOfPanel`/`Ambiguous` boundaries.
+    Path,
 }
 
 fn default_threads() -> usize {
@@ -69,7 +83,7 @@ fn default_ancestry_step_cm() -> f64 {
     0.05
 }
 fn default_ancestry_step_max_markers() -> usize {
-    0
+    16
 }
 fn default_ancestry_error_rate() -> f64 {
     0.0025
@@ -91,6 +105,45 @@ fn default_mott_max_markers_per_chrom() -> usize {
 }
 fn default_mott_ambiguity_delta() -> f64 {
     0.02
+}
+fn default_na_unknown_prior() -> f64 {
+    0.05
+}
+fn default_na_overdispersion() -> f64 {
+    0.06
+}
+fn default_na_recomb_rate() -> f64 {
+    1.0
+}
+fn default_na_unknown_threshold() -> f64 {
+    0.50
+}
+fn default_na_ambiguity_margin() -> f64 {
+    0.10
+}
+fn default_na_min_posterior() -> f64 {
+    0.75
+}
+fn default_na_burst_prob() -> f64 {
+    0.02
+}
+fn default_na_unknown_llr_bias() -> f64 {
+    0.0
+}
+fn default_na_min_switch_cm() -> f64 {
+    0.5
+}
+fn default_na_emit_ambiguous_map() -> bool {
+    true
+}
+fn default_na_max_adaptive_err() -> f64 {
+    0.05
+}
+fn default_na_decode_switch_cost() -> f64 {
+    0.25
+}
+fn default_na_near_bg_weight() -> f64 {
+    0.50
 }
 fn default_cm_per_mb() -> f64 {
     1.0
@@ -118,8 +171,8 @@ pub struct HaploidIbdConfig {
     pub ancestry_switch_penalty: f32,
     pub ancestry_top_donors: usize,
     pub ancestry_step_cm: f64,
-    /// Optional per-step effective marker cap for high-density WGS ancestry
-    /// decoding (`0` = disabled / unscaled default).
+    /// Per-step effective marker cap for LD-calibrated ancestry decoding
+    /// (default: `16`; `0` = disabled / unscaled).
     pub ancestry_step_max_markers: usize,
     /// Per-site genotyping/imputation error rate for frequency-aware Viterbi
     /// ancestry LLR emissions (default: `0.0025`, must lie in `(0, 0.25)`).
@@ -132,6 +185,49 @@ pub struct HaploidIbdConfig {
     pub mott_write_posterior: bool,
     pub mott_write_diagnostics: bool,
     pub mott_ambiguity_delta: f64,
+    /// Total stationary prior mass `pi_U` of the explicit Unknown state in `na_fb`
+    /// (invariant to candidate count `K`, default: `0.05`, must lie in `(0, 1)`).
+    pub na_unknown_prior: f64,
+    /// Intra-step LD / error overdispersion parameter `rho >= 0` in `na_fb`
+    /// (`0.0` recovers exact independent-site frequency-aware LLR; default: `0.06`).
+    pub na_overdispersion: f64,
+    /// Effective genetic switch rate (switches per Morgan) in `na_fb` (default: `1.0`).
+    pub na_recomb_rate: f64,
+    /// Marginal Unknown posterior threshold `tau_U` for Out-of-panel calls in `na_fb`
+    /// (default: `0.50`, must lie in `(0, 1)`).
+    pub na_unknown_threshold: f64,
+    /// Minimum top-1 vs top-2 parent-level posterior margin in `na_fb` below which
+    /// an in-panel step is classified as Ambiguous (default: `0.10`, in `[0, 1)`).
+    pub na_ambiguity_margin: f64,
+    /// Minimum top-parent marginal posterior required for a `Known` call in `na_fb`
+    /// (default: `0.75`, must lie in `(0, 1)`).
+    pub na_min_posterior: f64,
+    /// Per-step local error-burst mixture probability in `na_fb` when `na_overdispersion > 0`
+    /// (`0.0` disables burst mixing; default: `0.02`, must lie in `[0, 0.5)`).
+    pub na_burst_prob: f64,
+    /// Per-effective-marker Unknown LLR baseline offset in `na_fb` (nats/eff_marker,
+    /// `>= 0.0`, default: `0.0`). Raising this shifts the open-set Pareto operating point
+    /// smoothly toward higher out-of-panel recall across both 40K chip and 12M WGS.
+    pub na_unknown_llr_bias: f64,
+    /// Minimum interior segment span in cM below which micro-switches or short ambiguous
+    /// dips flanked by the same founder are absorbed in `na_fb` (`0.0` disables; default: `0.5`).
+    pub na_min_switch_cm: f64,
+    /// Emit in-panel `Ambiguous` steps (`P(U) < na_unknown_threshold`) as MAP `Known`
+    /// segments with calibrated marginal `confidence` and `ambiguous_parents` (default: `true`).
+    pub na_emit_ambiguous_map: bool,
+    /// Upper cap for `na_fb`'s dedicated per-haplotype adaptive noise estimator
+    /// (`0.0` disables adaptation; default: `0.05`, must lie in `[0, 0.20]`).
+    pub na_max_adaptive_err: f64,
+    /// Within-Known-run parent decoding mode in `na_fb` (`argmax` or `path`, default: `argmax`).
+    pub na_decode: NaDecodeMode,
+    /// Parent-switch cost in cM for `--na-decode path` (`>= 0.0`, default: `0.25`).
+    pub na_decode_switch_cost: f64,
+    /// Mixture weight in `[0.0, 1.0)` for the window-level leave-one-reference-out (LORO)
+    /// near-related panel background in `na_fb`'s Unknown emission (`0.0` disables and
+    /// recovers pure independent-site `U_indep`; default: `0.50`).
+    pub na_near_bg_weight: f64,
+    /// Write per-sample 4-state diagnostic summary `<out>.na_diagnostics.tsv` in `na_fb`.
+    pub na_write_diagnostics: bool,
     pub cm_per_mb: f64,
     pub write_tsv: bool,
 }
@@ -165,6 +261,21 @@ impl Default for HaploidIbdConfig {
             mott_write_posterior: false,
             mott_write_diagnostics: false,
             mott_ambiguity_delta: default_mott_ambiguity_delta(),
+            na_unknown_prior: default_na_unknown_prior(),
+            na_overdispersion: default_na_overdispersion(),
+            na_recomb_rate: default_na_recomb_rate(),
+            na_unknown_threshold: default_na_unknown_threshold(),
+            na_ambiguity_margin: default_na_ambiguity_margin(),
+            na_min_posterior: default_na_min_posterior(),
+            na_burst_prob: default_na_burst_prob(),
+            na_unknown_llr_bias: default_na_unknown_llr_bias(),
+            na_min_switch_cm: default_na_min_switch_cm(),
+            na_emit_ambiguous_map: default_na_emit_ambiguous_map(),
+            na_max_adaptive_err: default_na_max_adaptive_err(),
+            na_decode: NaDecodeMode::Argmax,
+            na_decode_switch_cost: default_na_decode_switch_cost(),
+            na_near_bg_weight: default_na_near_bg_weight(),
+            na_write_diagnostics: false,
             cm_per_mb: default_cm_per_mb(),
             write_tsv: false,
         }
@@ -189,6 +300,8 @@ pub struct HaploidIbdSummary {
     pub posterior_path: Option<String>,
     #[serde(default)]
     pub mott_diagnostics_path: Option<String>,
+    #[serde(default)]
+    pub na_diagnostics_path: Option<String>,
     #[serde(default)]
     pub aligned_exact_markers: u64,
     #[serde(default)]
@@ -259,6 +372,22 @@ pub struct AncestrySegment {
     pub confidence: f32,
     /// Number of parents tied within epsilon of the winning Viterbi score.
     pub ambiguous_parents: u16,
+    pub n_markers: u32,
+}
+
+/// Contiguous uncalled region where observed genotypes exist yet no reference
+/// panel founder matched (e.g. out-of-panel founder, pollen contamination, or
+/// Rule B1/B2/B3 rejection), distinguishing panel-divergent tracts from pure
+/// missing or zero-marker gaps (such as centromeric deserts).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DivergentSegment {
+    pub target_sample: u32,
+    pub hap: u8,
+    pub chrom_idx: u16,
+    pub start_bp: u64,
+    pub end_bp: u64,
+    pub start_cm: f32,
+    pub end_cm: f32,
     pub n_markers: u32,
 }
 
@@ -405,8 +534,13 @@ impl GeneticMap {
         let reader = BufReader::new(file);
         let mut chrom_points: HashMap<String, Vec<(u64, f64)>> = HashMap::new();
         for (line_no, line_res) in reader.lines().enumerate() {
-            let line = line_res
-                .map_err(|err| format!("read genetic map {} line {}: {err}", path.display(), line_no + 1))?;
+            let line = line_res.map_err(|err| {
+                format!(
+                    "read genetic map {} line {}: {err}",
+                    path.display(),
+                    line_no + 1
+                )
+            })?;
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;

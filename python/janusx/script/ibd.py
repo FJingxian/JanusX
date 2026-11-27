@@ -216,9 +216,9 @@ def _resolve_mode(
     mode = str(requested_mode).strip().lower()
     model = str(ancestry_model).strip().lower()
     if mode == "pairwise":
-        if model == "mott":
+        if model in ("mott", "na_fb"):
             raise ValueError(
-                "--ancestry-model mott cannot be used with --mode pairwise; "
+                f"--ancestry-model {model} cannot be used with --mode pairwise; "
                 "use --mode ancestry (or omit --mode) with -ref/--reference"
             )
         if reference is not None:
@@ -231,8 +231,8 @@ def _resolve_mode(
         if reference is None:
             raise ValueError("--mode ancestry requires -ref/--reference")
         return "ancestry"
-    if model == "mott" and reference is None:
-        raise ValueError("--ancestry-model mott requires -ref/--reference")
+    if model in ("mott", "na_fb") and reference is None:
+        raise ValueError(f"--ancestry-model {model} requires -ref/--reference")
     return "ancestry" if reference is not None else "pairwise"
 
 
@@ -289,6 +289,48 @@ def _validate_parameters(args: argparse.Namespace) -> None:
             raise ValueError("--mott-max-markers-per-chrom must be a nonnegative integer")
         if not math.isfinite(args.mott_ambiguity_delta) or args.mott_ambiguity_delta < 0.0:
             raise ValueError("--mott-ambiguity-delta must be finite and nonnegative")
+    if str(args.ancestry_model).strip().lower() == "na_fb":
+        if not math.isfinite(args.na_unknown_prior) or not (0.0 < args.na_unknown_prior < 1.0):
+            raise ValueError("--na-unknown-prior must be in (0, 1)")
+        if not math.isfinite(args.na_overdispersion) or args.na_overdispersion < 0.0:
+            raise ValueError("--na-overdispersion must be finite and nonnegative")
+        if not math.isfinite(args.na_recomb_rate) or args.na_recomb_rate <= 0.0:
+            raise ValueError("--na-recomb-rate must be a finite positive number")
+        if not math.isfinite(args.na_unknown_threshold) or not (
+            0.0 < args.na_unknown_threshold < 1.0
+        ):
+            raise ValueError("--na-unknown-threshold must be in (0, 1)")
+        if not math.isfinite(args.na_ambiguity_margin) or not (
+            0.0 <= args.na_ambiguity_margin < 1.0
+        ):
+            raise ValueError("--na-ambiguity-margin must be in [0, 1)")
+        if not math.isfinite(args.na_min_posterior) or not (
+            0.0 < args.na_min_posterior < 1.0
+        ):
+            raise ValueError("--na-min-posterior must be in (0, 1)")
+        if not math.isfinite(args.na_burst_prob) or not (
+            0.0 <= args.na_burst_prob < 0.5
+        ):
+            raise ValueError("--na-burst-prob must be in [0, 0.5)")
+        if not math.isfinite(args.na_unknown_llr_bias) or args.na_unknown_llr_bias < 0.0:
+            raise ValueError("--na-unknown-llr-bias must be finite and nonnegative")
+        if not math.isfinite(args.na_min_switch_cm) or args.na_min_switch_cm < 0.0:
+            raise ValueError("--na-min-switch-cm must be finite and nonnegative")
+        if not math.isfinite(args.na_max_adaptive_err) or not (
+            0.0 <= args.na_max_adaptive_err <= 0.20
+        ):
+            raise ValueError("--na-max-adaptive-err must be in [0, 0.20]")
+        if (
+            not math.isfinite(args.na_decode_switch_cost)
+            or args.na_decode_switch_cost < 0.0
+        ):
+            raise ValueError(
+                "--na-decode-switch-cost must be finite and nonnegative"
+            )
+        if not math.isfinite(args.na_near_bg_weight) or not (
+            0.0 <= args.na_near_bg_weight < 1.0
+        ):
+            raise ValueError("--na-near-bg-weight must be in [0, 1)")
 
 
 def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
@@ -454,10 +496,10 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
     model.add_argument(
         "--ancestry-step-max-markers",
         type=int,
-        default=0,
+        default=16,
         help=help_text(
-            "Optional per-step effective marker cap for high-density WGS ancestry "
-            "decoding; 0 disables step scaling (default: %(default)s).",
+            "Per-step effective marker cap for LD-calibrated ancestry decoding; "
+            "0 disables step scaling (default: %(default)s).",
             advanced=True,
         ),
     )
@@ -493,11 +535,12 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
     mott_group = parser.add_argument_group("Ancestry Model Arguments")
     mott_group.add_argument(
         "--ancestry-model",
-        choices=("viterbi", "mott"),
+        choices=("viterbi", "mott", "na_fb"),
         default="viterbi",
         help=(
-            "Multi-parent ancestry inference model: 'viterbi' (default PBWT/Viterbi) "
-            "or 'mott' (author-compatible CUBIC Mott HMM) (default: %(default)s)."
+            "Multi-parent ancestry inference model: 'viterbi' (default PBWT/Viterbi), "
+            "'mott' (author-compatible CUBIC Mott HMM), or 'na_fb' (experimental "
+            "noise-adaptive open-set Forward-Backward) (default: %(default)s)."
         ),
     )
     mott_group.add_argument(
@@ -570,6 +613,141 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
         default=0.02,
         help=help_text(
             "Posterior-mean delta used for Mott ambiguous-parent diagnostics (default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    mott_group.add_argument(
+        "--na-unknown-prior",
+        type=float,
+        default=0.05,
+        help=help_text(
+            "Total stationary prior mass pi_U of the explicit Unknown state in na_fb (default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    mott_group.add_argument(
+        "--na-overdispersion",
+        type=float,
+        default=0.06,
+        help=help_text(
+            "Intra-step LD/error overdispersion rho >= 0 in na_fb; 0 recovers independent-site LLR (default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    mott_group.add_argument(
+        "--na-recomb-rate",
+        type=float,
+        default=1.0,
+        help=help_text(
+            "Effective genetic switch rate (switches per Morgan) in na_fb (default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    mott_group.add_argument(
+        "--na-unknown-threshold",
+        type=float,
+        default=0.50,
+        help=help_text(
+            "Marginal Unknown posterior threshold for Out-of-panel calls in na_fb (default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    mott_group.add_argument(
+        "--na-ambiguity-margin",
+        type=float,
+        default=0.10,
+        help=help_text(
+            "Minimum top1-top2 parent posterior margin in na_fb before marking Ambiguous (default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    mott_group.add_argument(
+        "--na-min-posterior",
+        type=float,
+        default=0.75,
+        help=help_text(
+            "Minimum top-parent marginal posterior required for Known calls in na_fb when --no-na-emit-ambiguous-map is set (default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    mott_group.add_argument(
+        "--na-burst-prob",
+        type=float,
+        default=0.02,
+        help=help_text(
+            "Per-step local error-burst mixture probability in na_fb when --na-overdispersion > 0; 0 disables burst mixing (default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    mott_group.add_argument(
+        "--na-unknown-llr-bias",
+        type=float,
+        default=0.0,
+        help=help_text(
+            "Per-effective-marker Unknown LLR baseline offset (>= 0) in na_fb to sweep open-set Pareto recall (default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    mott_group.add_argument(
+        "--na-min-switch-cm",
+        type=float,
+        default=0.5,
+        help=help_text(
+            "Minimum interior span in cM below which micro-switches or short ambiguous dips flanked by the same founder are smoothed in na_fb; 0 disables (default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    mott_group.add_argument(
+        "--na-emit-ambiguous-map",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=help_text(
+            "Emit in-panel Ambiguous steps as MAP Known segments with calibrated marginal confidence and ambiguous_parents in na_fb (default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    mott_group.add_argument(
+        "--na-max-adaptive-err",
+        type=float,
+        default=0.05,
+        help=help_text(
+            "Upper cap in [0, 0.20] for na_fb dedicated per-haplotype adaptive noise estimator; 0 disables adaptation (default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    mott_group.add_argument(
+        "--na-decode",
+        choices=("argmax", "path"),
+        default="argmax",
+        help=help_text(
+            "Within-Known-run parent decoding mode in na_fb: 'argmax' (stepwise parent argmax) or 'path' (minimum-expected-risk path decoding with switch cost) (default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    mott_group.add_argument(
+        "--na-decode-switch-cost",
+        type=float,
+        default=0.25,
+        help=help_text(
+            "Parent-switch cost in cM for --na-decode path (>= 0.0; default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    mott_group.add_argument(
+        "--na-near-bg-weight",
+        type=float,
+        default=0.50,
+        help=help_text(
+            "Mixture weight in [0, 1) for window-level LORO near-related panel Unknown background in na_fb; 0 disables (default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    mott_group.add_argument(
+        "--na-write-diagnostics",
+        action="store_true",
+        default=False,
+        help=help_text(
+            "Write <out>.na_diagnostics.tsv with per-sample 4-state fractions and calibration stats (default: %(default)s).",
             advanced=True,
         ),
     )
@@ -1106,6 +1284,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "mott_ambiguity_delta": float(args.mott_ambiguity_delta),
             }
         )
+    elif str(args.ancestry_model).strip().lower() == "na_fb":
+        options.update(
+            {
+                "na_unknown_prior": float(args.na_unknown_prior),
+                "na_overdispersion": float(args.na_overdispersion),
+                "na_recomb_rate": float(args.na_recomb_rate),
+                "na_unknown_threshold": float(args.na_unknown_threshold),
+                "na_ambiguity_margin": float(args.na_ambiguity_margin),
+                "na_min_posterior": float(args.na_min_posterior),
+                "na_burst_prob": float(args.na_burst_prob),
+                "na_unknown_llr_bias": float(args.na_unknown_llr_bias),
+                "na_min_switch_cm": float(args.na_min_switch_cm),
+                "na_emit_ambiguous_map": bool(args.na_emit_ambiguous_map),
+                "na_max_adaptive_err": float(args.na_max_adaptive_err),
+                "na_decode": str(args.na_decode),
+                "na_decode_switch_cost": float(args.na_decode_switch_cost),
+                "na_near_bg_weight": float(args.na_near_bg_weight),
+                "na_write_diagnostics": bool(args.na_write_diagnostics),
+            }
+        )
 
     inspected_samples: int | None = None
     progress_total: int | None = None
@@ -1200,6 +1398,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         generated_outputs.append(Path(str(summary["posterior_path"])))
     if summary.get("mott_diagnostics_path"):
         generated_outputs.append(Path(str(summary["mott_diagnostics_path"])))
+    if summary.get("na_diagnostics_path"):
+        generated_outputs.append(Path(str(summary["na_diagnostics_path"])))
 
     report_logger.info("")
     _report_block(report_logger, "Outputs Generated")
@@ -1246,14 +1446,63 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "Mott ambiguity delta",
                 float(args.mott_ambiguity_delta),
             )
-        else:
+        elif str(args.ancestry_model) == "na_fb":
             _report_kv(report_logger, "Ancestry step cM", float(args.ancestry_step_cm))
-            if int(args.ancestry_step_max_markers) > 0:
+            _report_kv(report_logger, "Ancestry error rate", float(args.ancestry_error_rate))
+            _report_kv(report_logger, "Top donors", int(args.ancestry_top_donors))
+            _report_kv(report_logger, "NA unknown prior", float(args.na_unknown_prior))
+            _report_kv(report_logger, "NA overdispersion", float(args.na_overdispersion))
+            _report_kv(report_logger, "NA recomb rate", float(args.na_recomb_rate))
+            _report_kv(report_logger, "NA unknown thresh", float(args.na_unknown_threshold))
+            _report_kv(report_logger, "NA ambiguity margin", float(args.na_ambiguity_margin))
+            _report_kv(report_logger, "NA min posterior", float(args.na_min_posterior))
+            _report_kv(report_logger, "NA burst prob", float(args.na_burst_prob))
+            _report_kv(
+                report_logger,
+                "NA unknown LLR bias",
+                float(args.na_unknown_llr_bias),
+            )
+            _report_kv(
+                report_logger,
+                "NA min switch cM",
+                float(args.na_min_switch_cm),
+            )
+            _report_kv(
+                report_logger,
+                "NA emit ambig MAP",
+                "Yes" if bool(args.na_emit_ambiguous_map) else "No",
+            )
+            _report_kv(
+                report_logger,
+                "NA max adaptive err",
+                float(args.na_max_adaptive_err),
+            )
+            _report_kv(report_logger, "NA decode", str(args.na_decode))
+            if str(args.na_decode) == "path":
                 _report_kv(
                     report_logger,
-                    "Step max markers",
-                    int(args.ancestry_step_max_markers),
+                    "NA decode switch cM",
+                    float(args.na_decode_switch_cost),
                 )
+            _report_kv(
+                report_logger,
+                "NA near-bg weight",
+                float(args.na_near_bg_weight),
+            )
+            _report_kv(
+                report_logger,
+                "NA diagnostics",
+                "Yes" if bool(args.na_write_diagnostics) else "No",
+            )
+        else:
+            _report_kv(report_logger, "Ancestry step cM", float(args.ancestry_step_cm))
+            _report_kv(
+                report_logger,
+                "Step max markers",
+                int(args.ancestry_step_max_markers)
+                if int(args.ancestry_step_max_markers) > 0
+                else "unscaled (0)",
+            )
             _report_kv(report_logger, "Ancestry error rate", float(args.ancestry_error_rate))
             _report_kv(report_logger, "Switch penalty", float(args.ancestry_switch_penalty))
             _report_kv(report_logger, "Top donors", int(args.ancestry_top_donors))

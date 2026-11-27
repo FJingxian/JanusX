@@ -68,7 +68,10 @@ from ._common.log import setup_logging
 from ._common.progress import CliStatus, format_elapsed, log_success
 
 _SUPPORTED_FORMATS = ("png", "pdf", "svg", "tif")
-_UNCALLED_COLOR = "#E5E7EB"
+_UNCALLED_COLOR = "#FFFFFF"
+_OUT_OF_PANEL_COLOR = "#111827"
+_MISSING_COLOR = "#FFFFFF"
+_MISSING_EDGE_COLOR = "#CBD5E1"
 _GAP_COLOR = "#FFFFFF"
 
 # 26 perceptually distinct founder colors (covers 24-founder CUBIC/NAM panels
@@ -296,10 +299,29 @@ def _attach_right_founder_legend(
     *,
     title: str = "Founders",
     order: Optional[Sequence[int]] = None,
+    has_divergent: bool = False,
 ) -> None:
     indices = list(order) if order is not None else list(range(len(parent_ids)))
     handles = [Patch(facecolor=parent_colors[p], label=parent_ids[p]) for p in indices]
-    handles.append(Patch(facecolor=_UNCALLED_COLOR, label="Uncalled"))
+    if has_divergent:
+        handles.append(Patch(facecolor=_OUT_OF_PANEL_COLOR, label="Out-of-panel"))
+        handles.append(
+            Patch(
+                facecolor=_MISSING_COLOR,
+                edgecolor=_MISSING_EDGE_COLOR,
+                linewidth=0.8,
+                label="Missing / No-data",
+            )
+        )
+    else:
+        handles.append(
+            Patch(
+                facecolor=_UNCALLED_COLOR,
+                edgecolor=_MISSING_EDGE_COLOR,
+                linewidth=0.8,
+                label="Uncalled",
+            )
+        )
     ncol = 1 if len(handles) <= 28 else 2
     fontsize = 7.6 if len(handles) <= 26 else 6.8
     ax.legend(
@@ -943,6 +965,8 @@ def _prepare_pop_mosaic_genome(
     chrom_lengths_bp: Sequence[int],
     pop_mosaics: Sequence[dict[str, Any]],
     ordered_c: Sequence[int],
+    *,
+    split_uncalled: bool = False,
 ) -> Optional[dict[str, Any]]:
     pop_by_c = {int(pm["chrom_idx"]): pm for pm in pop_mosaics}
     active_c = [c for c in ordered_c if c in pop_by_c]
@@ -956,6 +980,8 @@ def _prepare_pop_mosaic_genome(
         pm = pop_by_c[c]
         n_b = int(pm["n_bins"])
         block = np.asarray(pm["parent_matrix"], dtype=np.int16).reshape((n_s_genome, n_b))
+        if not split_uncalled:
+            block = np.where(block < 0, np.int16(-1), block)
         cluster_blocks.append(block)
         blocks_by_c[c] = block
     if not cluster_blocks:
@@ -991,6 +1017,7 @@ def _plot_pop_mosaic_panel(
     *,
     title: Optional[str] = None,
     legend_title: str = "Founders",
+    has_divergent: bool = False,
 ) -> None:
     n_parents = len(parent_ids)
     n_s_genome: int = genome_ctx["n_s_genome"]
@@ -1001,8 +1028,14 @@ def _plot_pop_mosaic_panel(
     row_order: np.ndarray = genome_ctx["row_order"]
     cluster_label: str = genome_ctx["cluster_label"]
 
-    cmap_genome = mcolors.ListedColormap([_UNCALLED_COLOR] + list(parent_colors))
-    norm_genome = mcolors.BoundaryNorm(np.arange(-1.5, n_parents + 0.5, 1.0), cmap_genome.N)
+    if has_divergent:
+        cmap_genome = mcolors.ListedColormap(
+            [_OUT_OF_PANEL_COLOR, _MISSING_COLOR] + list(parent_colors)
+        )
+        norm_genome = mcolors.BoundaryNorm(np.arange(-2.5, n_parents + 0.5, 1.0), cmap_genome.N)
+    else:
+        cmap_genome = mcolors.ListedColormap([_UNCALLED_COLOR] + list(parent_colors))
+        norm_genome = mcolors.BoundaryNorm(np.arange(-1.5, n_parents + 0.5, 1.0), cmap_genome.N)
 
     for c, x0, x1, _xc in spans_mb:
         block_sorted = blocks_by_c[c][row_order, :]
@@ -1026,7 +1059,9 @@ def _plot_pop_mosaic_panel(
     if title:
         ax.set_title(title, fontsize=11.5, fontweight="bold", pad=10)
     _style_clean_axes(ax)
-    _attach_right_founder_legend(ax, parent_ids, parent_colors, title=legend_title)
+    _attach_right_founder_legend(
+        ax, parent_ids, parent_colors, title=legend_title, has_divergent=has_divergent
+    )
 
 
 def _run_mosaic_outputs(
@@ -1041,6 +1076,7 @@ def _run_mosaic_outputs(
     recomb_ctx: Optional[dict[str, Any]] = None,
     ext_map: Optional[dict[str, tuple[np.ndarray, np.ndarray]]] = None,
     generations: Optional[float] = None,
+    split_uncalled: bool = False,
 ) -> list[Path]:
     chrom_names: list[str] = data["chrom_names"]
     chrom_lengths_bp: list[int] = data["chrom_lengths_bp"]
@@ -1048,8 +1084,10 @@ def _run_mosaic_outputs(
     n_parents = len(parent_ids)
     ancestry_label = _ancestry_count_label(data)
     legend_title = "Ancestry" if bool(data.get("grouped_parents", False)) else "Founders"
+    has_divergent = bool(split_uncalled and data.get("has_divergent_classification", False))
     mosaic_samples: list[dict[str, Any]] = data["mosaic_samples"]
     mosaic_segments: list[dict[str, Any]] = data["mosaic_segments"]
+    mosaic_divergent_segments: list[dict[str, Any]] = data.get("mosaic_divergent_segments", [])
     pop_mosaics: list[dict[str, Any]] = data["pop_mosaics"]
     ordered_c = _ordered_chrom_indices(chrom_names)
 
@@ -1058,7 +1096,9 @@ def _run_mosaic_outputs(
     # 3A: Whole-genome multi-chromosome clustered population mosaic (either
     # combined with the two recombination tracks aligned above it when both
     # -recomb and -mosaic are requested, or standalone mosaic_genome).
-    genome_ctx = _prepare_pop_mosaic_genome(chrom_lengths_bp, pop_mosaics, ordered_c)
+    genome_ctx = _prepare_pop_mosaic_genome(
+        chrom_lengths_bp, pop_mosaics, ordered_c, split_uncalled=has_divergent
+    )
     active_c = genome_ctx["active_c"] if genome_ctx is not None else []
     pop_by_c = genome_ctx["pop_by_c"] if genome_ctx is not None else {}
 
@@ -1105,6 +1145,7 @@ def _run_mosaic_outputs(
                 parent_colors,
                 title=None,
                 legend_title=legend_title,
+                has_divergent=has_divergent,
             )
             combined_path = _save_figure(
                 fig, Path(f"{out_prefix}.recomb_mosaic.{fmt}"), fmt, dpi
@@ -1124,6 +1165,7 @@ def _run_mosaic_outputs(
                     f"(n={n_s_genome} lines, {len(valid_c)} chroms, {total_mb:.1f} Mb, {ancestry_label})"
                 ),
                 legend_title=legend_title,
+                has_divergent=has_divergent,
             )
             genome_path = _save_figure(fig, Path(f"{out_prefix}.mosaic_genome.{fmt}"), fmt, dpi)
             written.append(genome_path)
@@ -1150,8 +1192,41 @@ def _run_mosaic_outputs(
                     bg_patches.append(Rectangle((x0, y_center - 0.36), x1 - x0, 0.33))
                     bg_patches.append(Rectangle((x0, y_center + 0.03), x1 - x0, 0.33))
         ax.add_collection(
-            PatchCollection(bg_patches, facecolor=_UNCALLED_COLOR, edgecolor="none", zorder=1)
+            PatchCollection(
+                bg_patches,
+                facecolor=_MISSING_COLOR if has_divergent else _UNCALLED_COLOR,
+                edgecolor=_MISSING_EDGE_COLOR,
+                linewidth=0.5,
+                zorder=1,
+            )
         )
+
+        if has_divergent and mosaic_divergent_segments:
+            div_rects: list[Rectangle] = []
+            for dseg in mosaic_divergent_segments:
+                c = int(dseg["chrom_idx"])
+                if c not in offsets:
+                    continue
+                s_local = int(dseg["local_sample_idx"])
+                if s_local >= n_show:
+                    continue
+                n_haps = int(mosaic_samples[s_local]["n_haps"])
+                hap = int(dseg["hap"])
+                x0 = offsets[c] + float(dseg["start_bp"]) / 1_000_000.0
+                w = max(float(dseg["end_bp"] - dseg["start_bp"] + 1) / 1_000_000.0, 0.05)
+                if n_haps <= 1:
+                    y0, h = float(s_local) - 0.34, 0.68
+                elif hap == 0:
+                    y0, h = float(s_local) - 0.36, 0.33
+                else:
+                    y0, h = float(s_local) + 0.03, 0.33
+                div_rects.append(Rectangle((x0, y0), w, h))
+            if div_rects:
+                ax.add_collection(
+                    PatchCollection(
+                        div_rects, facecolor=_OUT_OF_PANEL_COLOR, edgecolor="none", zorder=2
+                    )
+                )
 
         rects_by_parent: dict[int, list[Rectangle]] = {}
         for seg in mosaic_segments:
@@ -1178,7 +1253,7 @@ def _run_mosaic_outputs(
 
         for p, rects in rects_by_parent.items():
             ax.add_collection(
-                PatchCollection(rects, facecolor=parent_colors[p], edgecolor="none", zorder=2)
+                PatchCollection(rects, facecolor=parent_colors[p], edgecolor="none", zorder=3)
             )
 
         ax.set_xlim(0.0, total_x)
@@ -1186,7 +1261,7 @@ def _run_mosaic_outputs(
         ax.invert_yaxis()
         ax.set_yticks(np.arange(n_show))
         ax.set_yticklabels(
-            [f"{s['sample_id']} ({int(s['total_breakpoints'])} bp)" for s in mosaic_samples],
+            [f"{s['sample_id']} ({int(s['total_breakpoints'])} breaks)" for s in mosaic_samples],
             fontsize=8.5,
         )
         ax.set_xticks([xc for (_c, _x0, _x1, xc) in spans])
@@ -1199,15 +1274,23 @@ def _run_mosaic_outputs(
             pad=10,
         )
         _style_clean_axes(ax)
-        _attach_right_founder_legend(ax, parent_ids, parent_colors, title=legend_title)
+        _attach_right_founder_legend(
+            ax, parent_ids, parent_colors, title=legend_title, has_divergent=has_divergent
+        )
 
         karyo_path = _save_figure(fig, Path(f"{out_prefix}.mosaic_samples.{fmt}"), fmt, dpi)
         written.append(karyo_path)
 
     # 3C: Optional per-chromosome population mosaic heatmaps
     if per_chrom_mosaic and active_c:
-        cmap = mcolors.ListedColormap([_UNCALLED_COLOR] + list(parent_colors))
-        norm = mcolors.BoundaryNorm(np.arange(-1.5, n_parents + 0.5, 1.0), cmap.N)
+        if has_divergent:
+            cmap = mcolors.ListedColormap(
+                [_OUT_OF_PANEL_COLOR, _MISSING_COLOR] + list(parent_colors)
+            )
+            norm = mcolors.BoundaryNorm(np.arange(-2.5, n_parents + 0.5, 1.0), cmap.N)
+        else:
+            cmap = mcolors.ListedColormap([_UNCALLED_COLOR] + list(parent_colors))
+            norm = mcolors.BoundaryNorm(np.arange(-1.5, n_parents + 0.5, 1.0), cmap.N)
         for c in active_c:
             pm = pop_by_c[c]
             cname = chrom_names[c]
@@ -1215,6 +1298,8 @@ def _run_mosaic_outputs(
             n_b = int(pm["n_bins"])
             chrom_mb = max(float(pm["chrom_length_bp"]) / 1_000_000.0, 1e-6)
             mat = np.asarray(pm["parent_matrix"], dtype=np.int16).reshape((n_s, n_b))
+            if not has_divergent:
+                mat = np.where(mat < 0, np.int16(-1), mat)
             order, chrom_cluster_label = _cluster_pop_mosaic_rows(mat)
             mat_sorted = mat[order, :]
 
@@ -1236,7 +1321,9 @@ def _run_mosaic_outputs(
                 pad=10,
             )
             _style_clean_axes(ax)
-            _attach_right_founder_legend(ax, parent_ids, parent_colors, title=legend_title)
+            _attach_right_founder_legend(
+                ax, parent_ids, parent_colors, title=legend_title, has_divergent=has_divergent
+            )
 
             safe_cname = str(cname).replace("/", "_").replace(" ", "_")
             chrom_tag = safe_cname if safe_cname.lower().startswith("chr") else f"chr{safe_cname}"
@@ -1324,6 +1411,7 @@ def _run_paper_mosaic_outputs(
     *,
     parent_order_override: Optional[Sequence[str]] = None,
     logger: Optional[logging.Logger] = None,
+    split_uncalled: bool = False,
 ) -> list[Path]:
     """Render Liu et al. (2020) Fig. S5-style three-panel mosaic (panels a, b, c)."""
     chrom_names: list[str] = list(data["chrom_names"])
@@ -1536,9 +1624,16 @@ def _run_paper_mosaic_outputs(
     ref_id_set = set(parent_ids)
     zoom_row_idx: Optional[int] = None
 
+    has_divergent = bool(split_uncalled and data.get("has_divergent_classification", False))
     if active_c:
-        cmap_b = mcolors.ListedColormap([_PAPER_UNKNOWN_COLOR] + color_by_parent)
-        norm_b = mcolors.BoundaryNorm(np.arange(-1.5, n_parents + 0.5, 1.0), cmap_b.N)
+        if has_divergent:
+            cmap_b = mcolors.ListedColormap(
+                [_OUT_OF_PANEL_COLOR, _MISSING_COLOR] + color_by_parent
+            )
+            norm_b = mcolors.BoundaryNorm(np.arange(-2.5, n_parents + 0.5, 1.0), cmap_b.N)
+        else:
+            cmap_b = mcolors.ListedColormap([_UNCALLED_COLOR] + color_by_parent)
+            norm_b = mcolors.BoundaryNorm(np.arange(-1.5, n_parents + 0.5, 1.0), cmap_b.N)
         first_pm = pop_by_c[active_c[0]]
         sample_indices = [int(i) for i in first_pm.get("sample_indices", range(int(first_pm["n_samples"])))]
         keep_rows: list[int] = []
@@ -1564,6 +1659,8 @@ def _run_paper_mosaic_outputs(
             n_b = int(pm["n_bins"])
             mat = np.asarray(pm["parent_matrix"], dtype=np.int16).reshape((n_s, n_b))
             mat_sub = mat[keep_rows, :]
+            if not has_divergent:
+                mat_sub = np.where(mat_sub < 0, np.int16(-1), mat_sub)
             mat_disp = _resample_block_width(mat_sub, max(80, min(250, n_b)))
             x0 = idx_c * (col_width + col_gap)
             x1 = x0 + col_width
@@ -1600,7 +1697,26 @@ def _run_paper_mosaic_outputs(
             spine.set_visible(False)
         ax_b.tick_params(axis="x", length=0, pad=6)
 
-        handles = [Patch(facecolor=_PAPER_UNKNOWN_COLOR, label="unknown")] + [
+        if has_divergent:
+            unknown_handles = [
+                Patch(facecolor=_OUT_OF_PANEL_COLOR, label="Out-of-panel"),
+                Patch(
+                    facecolor=_MISSING_COLOR,
+                    edgecolor=_MISSING_EDGE_COLOR,
+                    linewidth=0.8,
+                    label="Missing / No-data",
+                ),
+            ]
+        else:
+            unknown_handles = [
+                Patch(
+                    facecolor=_UNCALLED_COLOR,
+                    edgecolor=_MISSING_EDGE_COLOR,
+                    linewidth=0.8,
+                    label="Uncalled",
+                )
+            ]
+        handles = unknown_handles + [
             Patch(facecolor=color_by_parent[p], label=parent_ids[p]) for p in display_order
         ]
         ax_b.legend(
@@ -1773,6 +1889,13 @@ def build_parser() -> CliArgumentParser:
         help="Total horizontal bin resolution distributed across chromosomes by physical length (default: 2000).",
     )
     opt_group.add_argument(
+        "--split-uncalled",
+        dest="split_uncalled",
+        action="store_true",
+        default=False,
+        help="Distinguish Out-of-panel (black) from Missing/No-data (white) in mosaic plots when supported by the archive (default: render all uncalled regions in white).",
+    )
+    opt_group.add_argument(
         "--paper-style",
         dest="paper_style",
         action="store_true",
@@ -1849,6 +1972,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     ("Min window cov", f"{args.min_window_coverage:g}"),
                     ("Reference map", str(args.map) if args.map else "embedded / none"),
                     ("Ancestry group", str(args.group) if args.group else "none"),
+                    (
+                        "Uncalled display",
+                        "split (Out-of-panel / Missing)"
+                        if args.split_uncalled
+                        else "merged (Uncalled, white)",
+                    ),
                 ],
             )
         ],
@@ -1946,6 +2075,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             int(data["total_segments"]),
         )
 
+    if args.split_uncalled and not bool(data.get("has_divergent_classification", False)):
+        logger.warning(
+            "--split-uncalled requested, but archive lacks Out-of-panel/Missing classification; "
+            "rendering merged Uncalled in white."
+        )
+
     ext_map = None
     if args.map:
         map_path = safe_expanduser(str(args.map))
@@ -1955,6 +2090,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     parent_colors = _build_parent_colors(len(data["reference_sample_ids"]))
     all_outputs: list[Path] = []
+
+    sample_qc_rows: list[dict[str, Any]] = list(data.get("sample_qc", []))
+    if sample_qc_rows:
+        qc_path = Path(f"{out_prefix}.sample_qc.tsv")
+        qc_sorted = sorted(
+            sample_qc_rows,
+            key=lambda r: (
+                -float(r.get("out_of_panel_frac", 0.0)),
+                -float(r.get("missing_frac", 0.0)),
+                str(r.get("sample_id", "")),
+            ),
+        )
+        with qc_path.open("w", encoding="utf-8") as fh:
+            fh.write(
+                "sample_id\tn_haps\tcalled_frac\tout_of_panel_frac\tmissing_frac\ttotal_breakpoints\n"
+            )
+            for r in qc_sorted:
+                fh.write(
+                    f"{r['sample_id']}\t{int(r['n_haps'])}\t"
+                    f"{float(r['called_frac']):.6f}\t{float(r['out_of_panel_frac']):.6f}\t"
+                    f"{float(r['missing_frac']):.6f}\t{int(r['total_breakpoints'])}\n"
+                )
+        all_outputs.append(qc_path)
+        logger.info("Sample QC table written: %s", qc_path)
     combine_recomb_mosaic = bool(
         not args.paper_style
         and want_recomb
@@ -2026,6 +2185,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             paper_samples=paper_zoom_samples or mosaic_samples or None,
                             parent_order_override=order_override,
                             logger=logger,
+                            split_uncalled=bool(args.split_uncalled),
                         )
                     )
                 except Exception:
@@ -2052,6 +2212,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             recomb_ctx=recomb_ctx if combine_recomb_mosaic else None,
                             ext_map=ext_map,
                             generations=args.generations,
+                            split_uncalled=bool(args.split_uncalled),
                         )
                     )
                 except Exception:

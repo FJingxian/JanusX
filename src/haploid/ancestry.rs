@@ -4,7 +4,7 @@
 
 use super::pbwt::scan_chromosome_seeds_cancellable;
 use super::phasing::SampleHaplotypeLayout;
-use super::types::{AncestrySegment, BitHaplotypeMatrix, HaploidIbdConfig};
+use super::types::{AncestrySegment, BitHaplotypeMatrix, DivergentSegment, HaploidIbdConfig};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -69,14 +69,14 @@ fn transpose_64x64(a: &mut [u64; 64]) {
 
 /// Haplotype-major 64-bit packed view of `BitHaplotypeMatrix` for O(M / 64)
 /// hardware-POPCNT mismatch counting with sequential L1 cache access.
-struct HaplotypeMajorBits {
-    words_per_hap: usize,
-    allele_words: Vec<u64>,
-    missing_words: Vec<u64>,
+pub(crate) struct HaplotypeMajorBits {
+    pub(crate) words_per_hap: usize,
+    pub(crate) allele_words: Vec<u64>,
+    pub(crate) missing_words: Vec<u64>,
 }
 
 impl HaplotypeMajorBits {
-    fn from_matrix(
+    pub(crate) fn from_matrix(
         matrix: &BitHaplotypeMatrix,
         cancelled: Option<&AtomicBool>,
     ) -> Result<Self, String> {
@@ -138,7 +138,7 @@ impl HaplotypeMajorBits {
     }
 
     #[inline]
-    fn count_mismatches(
+    pub(crate) fn count_mismatches(
         &self,
         hap_a: usize,
         hap_b: usize,
@@ -412,6 +412,7 @@ impl HaplotypeMajorBits {
         match_reward: f32,
         flat_mismatch_delta: f32,
         freq_mismatch_delta: f32,
+        freq_info_shift: f32,
     ) -> (u32, f32, f32) {
         if start_marker >= end_marker || self.words_per_hap == 0 {
             return (0, 0.0, 0.0);
@@ -473,7 +474,7 @@ impl HaplotypeMajorBits {
             accum_word(w_end, end_mask);
         }
         let comp_total = comp_freq + comp_flat;
-        let info_freq = qsum as f32 * (1.0 / 16.0);
+        let info_freq = (qsum as f32 * (1.0 / 16.0) + comp_freq as f32 * freq_info_shift).max(0.0);
         let info_flat = comp_flat as f32 * match_reward;
         let info_total = info_freq + info_flat;
         let raw_freq = info_freq - mis_freq as f32 * freq_mismatch_delta;
@@ -614,6 +615,102 @@ fn one_sided_binomial_deviance(m: f64, n: f64, p0: f64) -> f64 {
     (2.0 * (term1 + term2)).max(0.0)
 }
 
+/// Estimate a per-haplotype empirical genotyping/imputation error floor over
+/// coarse ~2.0 cM windows (`>= 100` comparable markers) where a single founder
+/// clearly dominates the panel (`r_best <= 0.06` and `r_best <= 0.35 * r_med`).
+/// Clean chip lines stay at `base_err`; noisy low-coverage imputed WGS lines
+/// automatically adapt up to `0.05` so genuine founder blocks are retained
+/// without rescuing genuinely out-of-panel haplotypes.
+pub(crate) fn estimate_haplotype_adaptive_error_rate(
+    hap_major: &HaplotypeMajorBits,
+    tgt_col: usize,
+    candidates: &[usize],
+    step_ranges: &[(usize, usize)],
+    cm_positions: &[f64],
+    base_err: f64,
+) -> f64 {
+    const ADAPTIVE_WINDOW_CM: f64 = 2.0;
+    const ADAPTIVE_MIN_COMP: u32 = 100;
+    const ADAPTIVE_MAX_BEST_RATE: f64 = 0.06;
+    const ADAPTIVE_MAX_MED_RATIO: f64 = 0.35;
+    const ADAPTIVE_ERR_CAP: f64 = 0.05;
+
+    let k = candidates.len();
+    if k < FREQ_MODEL_MIN_REF_HAPS || step_ranges.is_empty() || base_err >= ADAPTIVE_ERR_CAP {
+        return base_err;
+    }
+    let mut total_obs_comp = 0u64;
+    let mut qual_windows: Vec<(f64, u32)> = Vec::new();
+    let mut rates_buf = Vec::with_capacity(k);
+
+    let mut s_start = 0usize;
+    while s_start < step_ranges.len() {
+        let m_start = step_ranges[s_start].0;
+        let start_cm = cm_positions[m_start];
+        let mut s_end = s_start + 1;
+        while s_end < step_ranges.len() {
+            let m_last = step_ranges[s_end - 1].1 - 1;
+            if (cm_positions[m_last] - start_cm) >= ADAPTIVE_WINDOW_CM
+                && (step_ranges[s_end - 1].1 - m_start) >= ADAPTIVE_MIN_COMP as usize
+            {
+                break;
+            }
+            s_end += 1;
+        }
+        let m_end = step_ranges[s_end - 1].1;
+        rates_buf.clear();
+        let mut win_max_comp = 0u32;
+        let mut best_rate = f64::INFINITY;
+        let mut best_comp = 0u32;
+        for &ref_col in candidates {
+            let (comp, mis) = hap_major.count_mismatches(tgt_col, ref_col, m_start, m_end);
+            if comp > win_max_comp {
+                win_max_comp = comp;
+            }
+            if comp >= ADAPTIVE_MIN_COMP {
+                let r = mis as f64 / comp as f64;
+                rates_buf.push(r);
+                if r < best_rate {
+                    best_rate = r;
+                    best_comp = comp;
+                }
+            }
+        }
+        total_obs_comp = total_obs_comp.saturating_add(win_max_comp as u64);
+        if rates_buf.len() >= FREQ_MODEL_MIN_REF_HAPS && best_comp >= ADAPTIVE_MIN_COMP {
+            rates_buf.sort_by(|a, b| a.total_cmp(b));
+            let med_rate = rates_buf[rates_buf.len() / 2];
+            if best_rate <= ADAPTIVE_MAX_BEST_RATE
+                && med_rate > 0.0
+                && best_rate <= ADAPTIVE_MAX_MED_RATIO * med_rate
+            {
+                qual_windows.push((best_rate, best_comp));
+            }
+        }
+        s_start = s_end;
+    }
+
+    if qual_windows.is_empty() || total_obs_comp == 0 {
+        return base_err;
+    }
+    let qual_comp: u64 = qual_windows.iter().map(|&(_, c)| c as u64).sum();
+    if qual_comp * 2 < total_obs_comp {
+        return base_err;
+    }
+    qual_windows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let q25_target = qual_comp / 4;
+    let mut acc = 0u64;
+    let mut q25_rate = qual_windows[0].0;
+    for &(rate, comp) in &qual_windows {
+        acc += comp as u64;
+        if acc >= q25_target {
+            q25_rate = rate;
+            break;
+        }
+    }
+    base_err.max(q25_rate.min(ADAPTIVE_ERR_CAP))
+}
+
 pub fn paint_chromosome_ancestry(
     joint_matrix: &BitHaplotypeMatrix,
     ref_layout: &SampleHaplotypeLayout,
@@ -649,6 +746,40 @@ pub fn paint_chromosome_ancestry_cancellable(
     config: &HaploidIbdConfig,
     cancelled: Option<&AtomicBool>,
 ) -> Result<(Vec<AncestrySegment>, ChromosomeAncestryBinsSparse), String> {
+    let (segments, _divergent, bins) = paint_chromosome_ancestry_with_divergent_cancellable(
+        joint_matrix,
+        ref_layout,
+        target_layout,
+        chrom_idx,
+        positions_bp,
+        cm_positions,
+        config,
+        cancelled,
+    )?;
+    Ok((segments, bins))
+}
+
+/// Cancellable multi-parent Viterbi ancestry painter that also emits contiguous
+/// panel-divergent (`Out-of-panel`) uncalled segments separately from pure
+/// missing / zero-marker gaps.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_chromosome_ancestry_with_divergent_cancellable(
+    joint_matrix: &BitHaplotypeMatrix,
+    ref_layout: &SampleHaplotypeLayout,
+    target_layout: &SampleHaplotypeLayout,
+    chrom_idx: u16,
+    positions_bp: &[u64],
+    cm_positions: &[f64],
+    config: &HaploidIbdConfig,
+    cancelled: Option<&AtomicBool>,
+) -> Result<
+    (
+        Vec<AncestrySegment>,
+        Vec<DivergentSegment>,
+        ChromosomeAncestryBinsSparse,
+    ),
+    String,
+> {
     if is_cancelled(cancelled) {
         return Err("Interrupted".to_string());
     }
@@ -656,7 +787,11 @@ pub fn paint_chromosome_ancestry_cancellable(
     let n_ref_haps = ref_layout.total_haps;
     let n_target_haps = target_layout.total_haps;
     if n_markers == 0 || n_ref_haps == 0 || n_target_haps == 0 {
-        return Ok((Vec::new(), ChromosomeAncestryBinsSparse::default()));
+        return Ok((
+            Vec::new(),
+            Vec::new(),
+            ChromosomeAncestryBinsSparse::default(),
+        ));
     }
 
     // Step 1: Partition the chromosome into genetic steps (~0.05 cM) so even
@@ -790,7 +925,8 @@ pub fn paint_chromosome_ancestry_cancellable(
     let switch_penalty = config.ancestry_switch_penalty.max(0.5);
     let step_eff_markers_cap = config.ancestry_step_max_markers as f32;
 
-    let per_hap_segments: Result<Vec<Vec<AncestrySegment>>, String> = (0..n_target_haps)
+    let per_hap_results: Result<Vec<(Vec<AncestrySegment>, Vec<DivergentSegment>)>, String> = (0
+        ..n_target_haps)
         .into_par_iter()
         .map(|tgt_local_h| {
             if is_cancelled(cancelled) {
@@ -801,7 +937,7 @@ pub fn paint_chromosome_ancestry_cancellable(
             let candidates = &per_target_candidates[tgt_local_h];
             let k = candidates.len();
             if k == 0 || n_steps == 0 {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), Vec::new()));
             }
 
             // Standard (k + 1)-state Viterbi DP with neutral missing-data emission:
@@ -824,6 +960,30 @@ pub fn paint_chromosome_ancestry_cancellable(
             let mut step_max_comps = vec![0u32; n_steps];
             let mut step_max_infos = vec![0.0f32; n_steps];
             let mut cand_total_comp = vec![0u64; k];
+            let hap_err_rate = if ref_weights.is_some() {
+                estimate_haplotype_adaptive_error_rate(
+                    &hap_major,
+                    tgt_col,
+                    candidates,
+                    &step_ranges,
+                    cm_positions,
+                    err_rate,
+                )
+            } else {
+                err_rate
+            };
+            let hap_freq_mismatch_delta: f32 = if (hap_err_rate - err_rate).abs() < 1e-12 {
+                freq_mismatch_delta
+            } else {
+                ((1.0 - hap_err_rate) / hap_err_rate).ln() as f32
+            };
+            let hap_freq_info_shift: f32 = if (hap_err_rate - err_rate).abs() < 1e-12 {
+                0.0
+            } else {
+                ((1.0 - hap_err_rate).ln() - (1.0 - err_rate).ln()) as f32
+            };
+            let mut observed_steps = 0usize;
+            let mut scaled_steps = 0usize;
 
             // Precompute per-step raw LLR emissions (`step_scores`), match-information
             // potentials (`step_infos`), and comparable counts (`step_comparable`).
@@ -846,7 +1006,8 @@ pub fn paint_chromosome_ancestry_cancellable(
                             weights,
                             match_reward,
                             flat_mismatch_delta,
-                            freq_mismatch_delta,
+                            hap_freq_mismatch_delta,
+                            hap_freq_info_shift,
                         )
                     } else {
                         let (c, m) = hap_major.count_mismatches(tgt_col, ref_col, m_start, m_end);
@@ -866,7 +1027,11 @@ pub fn paint_chromosome_ancestry_cancellable(
                 }
                 step_max_comps[step_idx] = step_max_comp;
                 step_max_infos[step_idx] = step_max_info;
+                if step_max_comp > 0 {
+                    observed_steps += 1;
+                }
                 if step_eff_markers_cap > 0.0 && (step_max_comp as f32) > step_eff_markers_cap {
+                    scaled_steps += 1;
                     let step_scale = step_eff_markers_cap / step_max_comp as f32;
                     step_max_infos[step_idx] *= step_scale;
                     for score in &mut step_scores[row_off..row_off + k] {
@@ -1259,6 +1424,7 @@ pub fn paint_chromosome_ancestry_cancellable(
                 parent_sample: u32,
                 parent_hap: u8,
                 seg_comp: u32,
+                seg_info: f64,
                 seg_mis: u32,
                 mis_clusters: u32,
                 mis_span_cm: f64,
@@ -1298,6 +1464,7 @@ pub fn paint_chromosome_ancestry_cancellable(
                 }
 
                 let mut seg_comparable: u32 = 0;
+                let mut seg_info = 0.0f64;
                 let mut cand_totals = vec![0.0f64; k];
                 let mut cand_comp = vec![0u32; k];
                 for s_idx in seg_start_step..seg_end_step {
@@ -1305,6 +1472,7 @@ pub fn paint_chromosome_ancestry_cancellable(
                     let row_off = s_idx * k;
                     seg_comparable =
                         seg_comparable.saturating_add(step_comparable[row_off + chosen]);
+                    seg_info += step_infos[row_off + chosen] as f64;
                     for ci in 0..k {
                         cand_totals[ci] += step_scores[row_off + ci] as f64;
                         cand_comp[ci] = cand_comp[ci].saturating_add(step_comparable[row_off + ci]);
@@ -1366,6 +1534,7 @@ pub fn paint_chromosome_ancestry_cancellable(
                     parent_sample,
                     parent_hap,
                     seg_comp: seg_comparable,
+                    seg_info,
                     seg_mis,
                     mis_clusters,
                     mis_span_cm,
@@ -1386,7 +1555,17 @@ pub fn paint_chromosome_ancestry_cancellable(
 
             // Out-of-panel mosaic/excess-mismatch rejection & sample-baseline confidence
             // ranking adjustment (active only when the multi-parent frequency model is active).
-            let mut baseline_err = 0.003f64;
+            let mut baseline_err = hap_err_rate.clamp(0.003, 0.05);
+            let ld_capped_deviance = |mis: u32, comp: u32, span_cm: f64, p0: f64| -> f64 {
+                let n_eff_cap = (span_cm.max(0.5) * 20.0).max(60.0);
+                let (m_eff, n_eff) = if (comp as f64) > n_eff_cap {
+                    let scale = n_eff_cap / comp as f64;
+                    (mis as f64 * scale, n_eff_cap)
+                } else {
+                    (mis as f64, comp as f64)
+                };
+                one_sided_binomial_deviance(m_eff, n_eff, p0)
+            };
             if ref_weights.is_some() && !proto_segs.is_empty() {
                 // Mark which proto-segments border a *divergence* Uncalled gap (where the
                 // target had observed markers yet no panel founder beat Uncalled).
@@ -1418,8 +1597,9 @@ pub fn paint_chromosome_ancestry_cancellable(
 
                 // Estimate this target haplotype's own clean baseline mismatch rate from
                 // the lower quartile (25th percentile, marker-weighted) of substantial
-                // segments (`seg_comp >= 50`). Uniformly noisy samples automatically get
-                // a higher `baseline_err` so they are not falsely rejected.
+                // segments (`seg_comp >= 50`), floored by `hap_err_rate`. Uniformly noisy
+                // samples automatically get a higher `baseline_err` so they are not
+                // falsely rejected.
                 let mut substantial: Vec<(f64, u32)> = proto_segs
                     .iter()
                     .filter(|s| s.seg_comp >= 50)
@@ -1438,7 +1618,7 @@ pub fn paint_chromosome_ancestry_cancellable(
                             break;
                         }
                     }
-                    baseline_err = q25_rate.clamp(0.003, 0.05);
+                    baseline_err = q25_rate.max(hap_err_rate).clamp(0.003, 0.05);
                 }
 
                 // Rule B1: Reject contiguous rapid-switching mosaic runs whose full
@@ -1509,11 +1689,7 @@ pub fn paint_chromosome_ancestry_cancellable(
                             && run_mis >= 3
                             && run_mis_clusters >= 3
                             && run_mis_rate > (baseline_err * 2.0).max(0.006)
-                            && one_sided_binomial_deviance(
-                                run_mis as f64,
-                                run_comp as f64,
-                                baseline_err,
-                            ) >= 8.0
+                            && ld_capped_deviance(run_mis, run_comp, span_cm, baseline_err) >= 8.0
                         {
                             for seg in &mut proto_segs[idx..end] {
                                 if !is_strong_single_seg(seg) {
@@ -1536,12 +1712,28 @@ pub fn paint_chromosome_ancestry_cancellable(
                 // Rule B3: Reject standalone segments with *genetically dispersed* excess
                 // mismatch (`>= 3` marker-coordinate mismatch clusters separated by
                 // `>= 0.5 cM`, spanning `>= 1.0 cM` and `>= 35%` of segment genetic length).
-                // Fully invariant to `ancestry_step_cm` and preserves contiguous noise blocks.
+                // Fully invariant to `ancestry_step_cm` and preserves contiguous noise blocks,
+                // as well as long unambiguous true-founder segments with mild dispersed error
+                // (<= 2.5%) and overwhelming net LLR margin over Uncalled and all competitors.
+                let long_founder_mis_cap = (hap_err_rate * 2.0).clamp(0.025, 0.08);
                 for seg in &mut proto_segs {
                     if seg.rejected || seg.seg_comp < 60 || seg.seg_mis < 5 {
                         continue;
                     }
                     let mis_rate = seg.seg_mis as f64 / seg.seg_comp as f64;
+                    let margin_over_alt = seg.best_seg_score - seg.second_best_score.max(0.0);
+                    let unambiguous_long_founder = seg.seg_comp >= 200
+                        && seg.len_cm >= 10.0
+                        && mis_rate <= long_founder_mis_cap
+                        && seg.raw_conf >= 0.999
+                        && seg.best_seg_score > 0.0
+                        && seg.seg_info > 0.0
+                        && (seg.best_seg_score / seg.seg_info) >= 0.45
+                        && margin_over_alt >= (4.0 * sw_f64).max(40.0)
+                        && margin_over_alt >= 0.50 * seg.best_seg_score;
+                    if unambiguous_long_founder {
+                        continue;
+                    }
                     let span_frac = if seg.len_cm > 1e-6 {
                         seg.mis_span_cm / seg.len_cm
                     } else {
@@ -1551,11 +1743,8 @@ pub fn paint_chromosome_ancestry_cancellable(
                         && seg.mis_clusters >= 3
                         && seg.mis_span_cm >= 1.0
                         && span_frac >= 0.35
-                        && one_sided_binomial_deviance(
-                            seg.seg_mis as f64,
-                            seg.seg_comp as f64,
-                            baseline_err,
-                        ) >= 16.0
+                        && ld_capped_deviance(seg.seg_mis, seg.seg_comp, seg.len_cm, baseline_err)
+                            >= 16.0
                     {
                         seg.rejected = true;
                     }
@@ -1593,11 +1782,8 @@ pub fn paint_chromosome_ancestry_cancellable(
                         continue;
                     }
                     let mis_rate = seg.seg_mis as f64 / seg.seg_comp.max(1) as f64;
-                    let dev = one_sided_binomial_deviance(
-                        seg.seg_mis as f64,
-                        seg.seg_comp as f64,
-                        baseline_err,
-                    );
+                    let dev =
+                        ld_capped_deviance(seg.seg_mis, seg.seg_comp, seg.len_cm, baseline_err);
                     let sandwiched_reject = left_div
                         && right_div
                         && mis_rate > (baseline_err * 1.5).max(0.006)
@@ -1680,12 +1866,14 @@ pub fn paint_chromosome_ancestry_cancellable(
                 // compact 250-500 kb introgressions diluted by 0.05 cM step boundaries or
                 // slightly below `2 * switch_penalty` (e.g. 3-4 diagnostic SNPs) inside
                 // clean multi-parent background segments, without lowering global
-                // `switch_penalty`. Disabled when `ancestry_step_max_markers > 0` or on
-                // noisy segments/samples.
+                // `switch_penalty`. Disabled on high-density WGS chromosomes where step
+                // scaling was active or on noisy segments/samples.
+                let high_density_scaled =
+                    observed_steps > 0 && scaled_steps.saturating_mul(4) >= observed_steps;
                 let mut splices: Vec<(usize, usize, u32, u8, f32, u16, u32)> = Vec::new();
                 if let Some(ref weights) = ref_weights {
                     let seg_mis_rate = seg.seg_mis as f64 / seg.seg_comp.max(1) as f64;
-                    if config.ancestry_step_max_markers == 0
+                    if !high_density_scaled
                         && baseline_err <= 0.015
                         && seg.seg_mis >= 3
                         && seg.seg_comp >= 50
@@ -1708,7 +1896,8 @@ pub fn paint_chromosome_ancestry_cancellable(
                             while c_end < mis_markers.len() {
                                 let prev_m = mis_markers[c_end - 1];
                                 let next_m = mis_markers[c_end];
-                                let gap_bp = positions_bp[next_m].saturating_sub(positions_bp[prev_m]);
+                                let gap_bp =
+                                    positions_bp[next_m].saturating_sub(positions_bp[prev_m]);
                                 let gap_cm = (cm_positions[next_m] - cm_positions[prev_m]).max(0.0);
                                 if gap_bp <= CLUSTER_MAX_GAP_BP && gap_cm <= CLUSTER_MAX_GAP_CM {
                                     c_end += 1;
@@ -1730,9 +1919,13 @@ pub fn paint_chromosome_ancestry_cancellable(
                                     if m_lo < last_splice_end {
                                         continue;
                                     }
-                                    let span_bp = positions_bp[m_hi].saturating_sub(positions_bp[m_lo]);
-                                    let span_cm = (cm_positions[m_hi] - cm_positions[m_lo]).max(0.0);
-                                    if span_bp > CLUSTER_MAX_SPAN_BP || span_cm > CLUSTER_MAX_SPAN_CM {
+                                    let span_bp =
+                                        positions_bp[m_hi].saturating_sub(positions_bp[m_lo]);
+                                    let span_cm =
+                                        (cm_positions[m_hi] - cm_positions[m_lo]).max(0.0);
+                                    if span_bp > CLUSTER_MAX_SPAN_BP
+                                        || span_cm > CLUSTER_MAX_SPAN_CM
+                                    {
                                         continue;
                                     }
                                     let (_, _, bg_raw) = hap_major.count_mismatches_weighted(
@@ -1743,7 +1936,8 @@ pub fn paint_chromosome_ancestry_cancellable(
                                         weights,
                                         match_reward,
                                         flat_mismatch_delta,
-                                        freq_mismatch_delta,
+                                        hap_freq_mismatch_delta,
+                                        hap_freq_info_shift,
                                     );
                                     let mut best_alt: Option<(usize, u32, f32)> = None;
                                     let mut zero_mis_parents: Vec<u32> = Vec::new();
@@ -1765,7 +1959,8 @@ pub fn paint_chromosome_ancestry_cancellable(
                                         let obs_diag = cluster[lo_i..=hi_i]
                                             .iter()
                                             .filter(|&&dm| hap_major.is_observed(alt_ref_col, dm))
-                                            .count() as u32;
+                                            .count()
+                                            as u32;
                                         if obs_diag < 3 {
                                             continue;
                                         }
@@ -1781,11 +1976,14 @@ pub fn paint_chromosome_ancestry_cancellable(
                                             weights,
                                             match_reward,
                                             flat_mismatch_delta,
-                                            freq_mismatch_delta,
+                                            hap_freq_mismatch_delta,
+                                            hap_freq_info_shift,
                                         );
-                                        let min_alt_raw = if obs_diag == 3 { 3.5f32 } else { 3.0f32 };
+                                        let min_alt_raw =
+                                            if obs_diag == 3 { 3.5f32 } else { 3.0f32 };
                                         let min_ll_gain = 16.0f32
-                                            * (freq_mismatch_delta / default_freq_mismatch_delta);
+                                            * (hap_freq_mismatch_delta
+                                                / default_freq_mismatch_delta);
                                         let ll_gain = alt_raw - bg_raw;
                                         if alt_raw >= min_alt_raw && ll_gain >= min_ll_gain {
                                             if best_alt
@@ -1846,8 +2044,8 @@ pub fn paint_chromosome_ancestry_cancellable(
                                     if splice_start < splice_end {
                                         let (alt_parent, alt_hap) =
                                             ref_layout.hap_to_sample[alt_ref_col];
-                                        let (sp_comp, _, sp_best_raw) =
-                                            hap_major.count_mismatches_weighted(
+                                        let (sp_comp, _, sp_best_raw) = hap_major
+                                            .count_mismatches_weighted(
                                                 tgt_col,
                                                 alt_ref_col,
                                                 splice_start,
@@ -1855,7 +2053,8 @@ pub fn paint_chromosome_ancestry_cancellable(
                                                 weights,
                                                 match_reward,
                                                 flat_mismatch_delta,
-                                                freq_mismatch_delta,
+                                                hap_freq_mismatch_delta,
+                                                hap_freq_info_shift,
                                             );
                                         let mut sp_ambig = 0u16;
                                         let mut sp_exp_sum = 0.0f64;
@@ -1868,7 +2067,8 @@ pub fn paint_chromosome_ancestry_cancellable(
                                                 weights,
                                                 match_reward,
                                                 flat_mismatch_delta,
-                                                freq_mismatch_delta,
+                                                hap_freq_mismatch_delta,
+                                                hap_freq_info_shift,
                                             );
                                             if cc == 0 {
                                                 continue;
@@ -1955,7 +2155,8 @@ pub fn paint_chromosome_ancestry_cancellable(
                             }
                         }
                         let sp_s_bp = positions_bp[sp_start];
-                        let sp_has_right = sp_end < m_end || (followed_by_called && m_end < n_markers);
+                        let sp_has_right =
+                            sp_end < m_end || (followed_by_called && m_end < n_markers);
                         let (sp_e_bp, sp_e_cm) = if sp_has_right && sp_end < n_markers {
                             (
                                 positions_bp[sp_end].saturating_sub(1).max(sp_s_bp),
@@ -2011,10 +2212,98 @@ pub fn paint_chromosome_ancestry_cancellable(
                     }
                 }
             }
-            Ok(out)
+            // Extract contiguous *divergent* (out-of-panel) uncalled intervals where
+            // observed genotypes exist (`step_max_comps[s] > 0`) yet no reference
+            // founder was called (either directly in Viterbi DP or after Rule B1/B2/B3
+            // rejection). Pure missing gaps (`>= 10` markers AND `>= 0.5 cM`) and
+            // `>= 1 Mb` 0-marker physical deserts break divergent tracts so they remain
+            // classified as Missing / No-data.
+            const DIVERGENT_DESERT_BREAK_BP: u64 = 1_000_000;
+            let mut div_out: Vec<DivergentSegment> = Vec::new();
+            let mut u_step = 0usize;
+            while u_step < n_steps {
+                if called_path[u_step].is_some() || step_max_comps[u_step] == 0 {
+                    u_step += 1;
+                    continue;
+                }
+                let seg_first_obs = u_step;
+                let mut seg_last_obs = u_step;
+                let mut seg_obs_markers = step_max_comps[u_step];
+                let mut cursor = u_step + 1;
+                while cursor < n_steps && called_path[cursor].is_none() {
+                    if step_max_comps[cursor] > 0 {
+                        let prev_end_bp = positions_bp[step_ranges[seg_last_obs].1 - 1];
+                        let next_start_bp = positions_bp[step_ranges[cursor].0];
+                        if next_start_bp.saturating_sub(prev_end_bp) >= DIVERGENT_DESERT_BREAK_BP {
+                            break;
+                        }
+                        seg_last_obs = cursor;
+                        seg_obs_markers = seg_obs_markers.saturating_add(step_max_comps[cursor]);
+                        cursor += 1;
+                    } else {
+                        let miss_start = cursor;
+                        let mut miss_end = cursor + 1;
+                        while miss_end < n_steps
+                            && called_path[miss_end].is_none()
+                            && step_max_comps[miss_end] == 0
+                        {
+                            miss_end += 1;
+                        }
+                        let m_lo = step_ranges[miss_start].0;
+                        let m_hi = step_ranges[miss_end - 1].1;
+                        let miss_markers = m_hi.saturating_sub(m_lo);
+                        let miss_cm = if m_hi > m_lo {
+                            (cm_positions[m_hi - 1] - cm_positions[m_lo]).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        let is_long_miss = miss_markers >= LONG_MISSING_GAP_MIN_MARKERS
+                            && miss_cm >= LONG_MISSING_GAP_MIN_CM;
+                        if is_long_miss {
+                            cursor = miss_end;
+                            break;
+                        }
+                        if miss_end < n_steps && called_path[miss_end].is_none() {
+                            let prev_end_bp = positions_bp[step_ranges[seg_last_obs].1 - 1];
+                            let next_start_bp = positions_bp[step_ranges[miss_end].0];
+                            if next_start_bp.saturating_sub(prev_end_bp)
+                                >= DIVERGENT_DESERT_BREAK_BP
+                            {
+                                cursor = miss_end;
+                                break;
+                            }
+                            cursor = miss_end;
+                        } else {
+                            cursor = miss_end;
+                            break;
+                        }
+                    }
+                }
+                if seg_obs_markers >= ALT_EVIDENCE_MIN_MARKERS {
+                    let m_start = step_ranges[seg_first_obs].0;
+                    let m_end = step_ranges[seg_last_obs].1;
+                    div_out.push(DivergentSegment {
+                        target_sample,
+                        hap: target_hap,
+                        chrom_idx,
+                        start_bp: positions_bp[m_start],
+                        end_bp: positions_bp[m_end - 1],
+                        start_cm: cm_positions[m_start] as f32,
+                        end_cm: cm_positions[m_end - 1] as f32,
+                        n_markers: seg_obs_markers,
+                    });
+                }
+                u_step = cursor;
+            }
+            Ok((out, div_out))
         })
         .collect();
-    let segments: Vec<AncestrySegment> = per_hap_segments?.into_iter().flatten().collect();
+    let mut segments: Vec<AncestrySegment> = Vec::new();
+    let mut divergent_segments: Vec<DivergentSegment> = Vec::new();
+    for (segs, divs) in per_hap_results? {
+        segments.extend(segs);
+        divergent_segments.extend(divs);
+    }
     // Release the transposed haplotype-major bitplane before allocating sparse bins.
     drop(hap_major);
 
@@ -2029,10 +2318,10 @@ pub fn paint_chromosome_ancestry_cancellable(
         ref_layout.n_samples,
         &segments,
     );
-    Ok((segments, sparse_bins))
+    Ok((segments, divergent_segments, sparse_bins))
 }
 
-fn build_genetic_step_ranges(
+pub(crate) fn build_genetic_step_ranges(
     cm_positions: &[f64],
     positions_bp: &[u64],
     step_cm: f64,
@@ -2680,8 +2969,9 @@ mod tests {
 
     #[test]
     fn default_unscaled_ancestry_recovers_short_single_step_segment() {
-        // Default `ancestry_step_max_markers == 0` (unscaled): a true 0.05 cM (100-SNP)
-        // short segment from P1 embedded inside a P0 background must be recovered.
+        // Default `ancestry_step_max_markers == 16` for LD-calibrated WGS; explicit
+        // `ancestry_step_max_markers = 0` disables step scaling so a true 0.05 cM
+        // (100-SNP) single-step segment from P1 embedded inside P0 is recovered.
         let n_markers = 2_000usize;
         let ref_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true, true]);
         let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true]);
@@ -2699,8 +2989,11 @@ mod tests {
             joint.set_allele(m, 2, Some(tgt));
         }
 
-        let cfg = HaploidIbdConfig::default();
-        assert_eq!(cfg.ancestry_step_max_markers, 0);
+        assert_eq!(HaploidIbdConfig::default().ancestry_step_max_markers, 16);
+        let cfg = HaploidIbdConfig {
+            ancestry_step_max_markers: 0,
+            ..HaploidIbdConfig::default()
+        };
         let (segs, _) =
             paint_chromosome_ancestry(&joint, &ref_layout, &tgt_layout, 0, &pos, &cm, &cfg);
         assert_eq!(
@@ -4463,8 +4756,15 @@ mod tests {
             ancestry_error_rate: 0.02,
             ..HaploidIbdConfig::default()
         };
-        let (segs_tolerant, _) =
-            paint_chromosome_ancestry(&joint, &ref_layout, &tgt_layout, 0, &pos, &cm, &tolerant_cfg);
+        let (segs_tolerant, _) = paint_chromosome_ancestry(
+            &joint,
+            &ref_layout,
+            &tgt_layout,
+            0,
+            &pos,
+            &cm,
+            &tolerant_cfg,
+        );
         assert_eq!(
             segs_tolerant.len(),
             1,
@@ -4508,5 +4808,303 @@ mod tests {
         assert_eq!(segs[1].parent_sample, 1);
         assert_eq!(segs[1].n_markers, 2_000);
         assert_eq!(segs[0].end_bp + 1, segs[1].start_bp);
+    }
+
+    #[test]
+    fn b3_protects_long_unambiguous_true_founder_with_two_percent_error_while_rejecting_four_percent(
+    ) {
+        // 12 balanced founders over 600 markers (0.06 cM/marker = 36 cM, strictly >
+        // default ancestry_step_cm=0.05 so every marker is its own Viterbi step).
+        // [0..200) (12 cM): clean P0 (0 mismatches -> baseline_err = 0.003).
+        // [200..600) (24 cM, 400 SNPs): P1 with dispersed mismatches:
+        //   - At 2.0% (8/400, 8 clusters >= 0.5 cM, deviance ~20.4 >= 16.0): P1 still
+        //     has overwhelming LLR margin over Uncalled and all 11 other founders,
+        //     so the B3 long-segment guard must preserve [P0, P1].
+        //   - At 4.0% (16/400 > 2.5%): exceeds the 2.5% guard cap, so B3 must still
+        //     reject P1 to Uncalled, emitting only [P0].
+        let n_parents = 12usize;
+        let n_markers = 600usize;
+        let pos: Vec<u64> = (0..n_markers).map(|m| (m as u64 + 1) * 100_000).collect();
+        let cm: Vec<f64> = (0..n_markers).map(|m| m as f64 * 0.06).collect();
+        let cfg = HaploidIbdConfig::default();
+
+        let run = |flip_step: usize| {
+            let ref_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_parents]);
+            let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true]);
+            let mut joint =
+                BitHaplotypeMatrix::new(ref_layout.total_haps + tgt_layout.total_haps, n_markers);
+            for m in 0..n_markers {
+                for p in 0..n_parents {
+                    joint.set_allele(m, p, Some(balanced_founder_allele(m, p)));
+                }
+                if m < 200 {
+                    let p0 = joint.allele(m, 0).unwrap();
+                    // Ensure the exact boundary marker 199 distinguishes P0 from P1 so the
+                    // optimal Viterbi switch lies strictly between markers 199 and 200.
+                    if m == 199 {
+                        joint.set_allele(m, 1, Some(1 - p0));
+                    }
+                    joint.set_allele(m, n_parents, Some(p0));
+                } else {
+                    let off = m - 200;
+                    let p1 = joint.allele(m, 1).unwrap();
+                    if m == 200 {
+                        joint.set_allele(m, 0, Some(1 - p1));
+                    }
+                    let flip = (off % flip_step) == (flip_step / 2);
+                    joint.set_allele(m, n_parents, Some(if flip { 1 - p1 } else { p1 }));
+                }
+            }
+            paint_chromosome_ancestry(&joint, &ref_layout, &tgt_layout, 0, &pos, &cm, &cfg).0
+        };
+
+        // 8/400 = 2.0% dispersed mismatch -> protected by B3 guard
+        let segs_2pct = run(50);
+        assert_eq!(
+            segs_2pct.len(),
+            2,
+            "long unambiguous 2.0%-mismatch true founder must be protected by B3 guard, got {segs_2pct:?}"
+        );
+        assert_eq!(segs_2pct[0].parent_sample, 0);
+        assert_eq!(segs_2pct[1].parent_sample, 1);
+        assert_eq!(segs_2pct[1].n_markers, 400);
+
+        // 16/400 = 4.0% dispersed mismatch -> still rejected by B3
+        let segs_4pct = run(25);
+        assert_eq!(
+            segs_4pct.len(),
+            1,
+            "4.0% dispersed mismatch must still be rejected by B3, got {segs_4pct:?}"
+        );
+        assert_eq!(segs_4pct[0].parent_sample, 0);
+    }
+
+    #[test]
+    fn divergent_segments_distinguish_out_of_panel_from_missing_and_marker_deserts() {
+        // 4 regions along a chromosome for 2 founders (flat model, 120 markers):
+        //   [0..30): clean P0 (called)
+        //   [30..60): all-missing target (pure missing gap -> NOT divergent)
+        //   [60..90): observed target mismatching all founders (out-of-panel -> divergent #1)
+        //   >= 2 Mb 0-marker physical desert between marker 89 and marker 90
+        //   [90..120): observed target mismatching all founders (out-of-panel -> divergent #2)
+        let n_markers = 120usize;
+        let ref_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; 2]);
+        let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true]);
+        let mut joint =
+            BitHaplotypeMatrix::new(ref_layout.total_haps + tgt_layout.total_haps, n_markers);
+        let mut pos = vec![0u64; n_markers];
+        let mut cm = vec![0.0f64; n_markers];
+        for m in 0..n_markers {
+            let desert_shift = if m >= 90 { 2_000_000u64 } else { 0u64 };
+            pos[m] = (m as u64 + 1) * 10_000 + desert_shift;
+            cm[m] = m as f64 * 0.1;
+            if m < 30 {
+                let a = (m % 2) as u8;
+                joint.set_allele(m, 0, Some(a));
+                joint.set_allele(m, 1, Some(1 - a));
+                joint.set_allele(m, 2, Some(a));
+            } else if m < 60 {
+                joint.set_allele(m, 0, Some(0));
+                joint.set_allele(m, 1, Some(1));
+                joint.set_allele(m, 2, None);
+            } else {
+                // Both founders carry 0, target carries 1 -> out-of-panel divergent.
+                joint.set_allele(m, 0, Some(0));
+                joint.set_allele(m, 1, Some(0));
+                joint.set_allele(m, 2, Some(1));
+            }
+        }
+
+        let cfg = HaploidIbdConfig::default();
+        let (segs, divs, _) = super::paint_chromosome_ancestry_with_divergent_cancellable(
+            &joint,
+            &ref_layout,
+            &tgt_layout,
+            0,
+            &pos,
+            &cm,
+            &cfg,
+            None,
+        )
+        .unwrap();
+        assert_eq!(segs.len(), 1, "only [0..30) should be called, got {segs:?}");
+        assert_eq!(segs[0].parent_sample, 0);
+        assert_eq!(segs[0].end_bp, pos[29]);
+
+        assert_eq!(
+            divs.len(),
+            2,
+            "expected 2 divergent blocks split by the 2 Mb desert (and excluding missing [30..60)), got {divs:?}"
+        );
+        assert_eq!(divs[0].start_bp, pos[60]);
+        assert_eq!(divs[0].end_bp, pos[89]);
+        assert_eq!(divs[0].n_markers, 30);
+        assert_eq!(divs[1].start_bp, pos[90]);
+        assert_eq!(divs[1].end_bp, pos[119]);
+        assert_eq!(divs[1].n_markers, 30);
+    }
+
+    #[test]
+    fn adaptive_wgs_recovers_noisy_in_panel_founder_while_rejecting_out_of_panel() {
+        // High-density WGS-like chromosome: 12 balanced founders, 4,000 markers over
+        // 20 cM (10 markers per 0.05 cM step -> 200 markers/cM).
+        //   - Target 0 (noisy 1x imputed in-panel line): P0 on [0..2000) with 4.0%
+        //     imputation error and P1 on [2000..4000) with 4.5% imputation error.
+        //   - Target 1 (genuinely out-of-panel founder): independent alleles (~50%
+        //     mismatch to every founder).
+        // Under HaploidIbdConfig::default() (no manual --ancestry-error-rate tuning),
+        // adaptive per-haplotype error estimation + LD-capped B3 must recover [P0, P1]
+        // for Target 0 while still rejecting Target 1 completely to Uncalled.
+        let n_parents = 12usize;
+        let n_markers = 4_000usize;
+        let ref_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_parents]);
+        let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; 2]);
+        let mut joint =
+            BitHaplotypeMatrix::new(ref_layout.total_haps + tgt_layout.total_haps, n_markers);
+        let pos: Vec<u64> = (0..n_markers).map(|m| (m as u64 + 1) * 5_000).collect();
+        let cm: Vec<f64> = (0..n_markers).map(|m| m as f64 * 0.005).collect();
+
+        for m in 0..n_markers {
+            for p in 0..n_parents {
+                joint.set_allele(m, p, Some(balanced_founder_allele(m, p)));
+            }
+            let t0 = if m < 2_000 {
+                let base = joint.allele(m, 0).unwrap();
+                if m % 25 == 12 {
+                    1 - base
+                } else {
+                    base
+                } // 4.0% error
+            } else {
+                let base = joint.allele(m, 1).unwrap();
+                if (m - 2_000) % 22 == 11 {
+                    1 - base
+                } else {
+                    base
+                } // ~4.5% error
+            };
+            let t1 = balanced_founder_allele(m, 99);
+            joint.set_allele(m, n_parents, Some(t0));
+            joint.set_allele(m, n_parents + 1, Some(t1));
+        }
+
+        let cfg = HaploidIbdConfig::default();
+        let (segs, _) =
+            paint_chromosome_ancestry(&joint, &ref_layout, &tgt_layout, 0, &pos, &cm, &cfg);
+        let t0_segs: Vec<_> = segs.iter().filter(|s| s.target_sample == 0).collect();
+        let t1_segs: Vec<_> = segs.iter().filter(|s| s.target_sample == 1).collect();
+        assert_eq!(
+            t0_segs.len(),
+            2,
+            "noisy 4%-4.5% in-panel WGS target must recover [P0, P1] under defaults, got {t0_segs:?}"
+        );
+        assert_eq!(t0_segs[0].parent_sample, 0);
+        assert_eq!(t0_segs[1].parent_sample, 1);
+        assert!(
+            t1_segs.is_empty(),
+            "genuinely out-of-panel target must still be rejected to Uncalled, got {t1_segs:?}"
+        );
+    }
+
+    #[test]
+    fn short_500kb_introgression_preserved_across_default_zero_and_sixteen_with_isolated_dense_step(
+    ) {
+        // Chip-like chromosome (400 markers, 0.025 cM/marker) with one isolated dense
+        // hotspot step of 24 markers at [40..64) (same cM) exceeding default cap=16.
+        // A true 500 kb 4-diagnostic-SNP P1 introgression on [200..216) must be
+        // recovered identically under default (16), explicit 0, and explicit 16.
+        let n_parents = 12usize;
+        let n_markers = 400usize;
+        let ref_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_parents]);
+        let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true]);
+        let mut joint =
+            BitHaplotypeMatrix::new(ref_layout.total_haps + tgt_layout.total_haps, n_markers);
+        let pos: Vec<u64> = (0..n_markers).map(|m| (m as u64 + 1) * 31_250).collect();
+        let mut cm = vec![0.0f64; n_markers];
+        for m in 0..n_markers {
+            cm[m] = if (40..64).contains(&m) {
+                40.0 * 0.025
+            } else {
+                m as f64 * 0.025
+            };
+            for p in 0..n_parents {
+                joint.set_allele(m, p, Some(balanced_founder_allele(m, p)));
+            }
+            let p0 = joint.allele(m, 0).unwrap();
+            if (200..216).contains(&m) {
+                let diag = m == 201 || m == 205 || m == 210 || m == 214;
+                let p1 = if diag { 1 - p0 } else { p0 };
+                joint.set_allele(m, 1, Some(p1));
+                joint.set_allele(m, n_parents, Some(p1));
+            } else {
+                if m == 199 || m == 216 {
+                    joint.set_allele(m, 1, Some(1 - p0));
+                }
+                joint.set_allele(m, n_parents, Some(p0));
+            }
+        }
+
+        for cap in [HaploidIbdConfig::default().ancestry_step_max_markers, 0, 16] {
+            let cfg = HaploidIbdConfig {
+                ancestry_step_max_markers: cap,
+                ..HaploidIbdConfig::default()
+            };
+            let (segs, _) =
+                paint_chromosome_ancestry(&joint, &ref_layout, &tgt_layout, 0, &pos, &cm, &cfg);
+            assert_eq!(
+                segs.len(),
+                3,
+                "cap={cap}: 500 kb introgression must be recovered even with an isolated dense step, got {segs:?}"
+            );
+            assert_eq!(segs[0].parent_sample, 0);
+            assert_eq!(segs[1].parent_sample, 1);
+            assert_eq!(segs[2].parent_sample, 0);
+        }
+    }
+
+    #[test]
+    fn partial_ibs_out_of_panel_sample_does_not_inflate_adaptive_error_rate() {
+        // 12 balanced founders, 1,000 markers over 50 cM (0.05 cM/marker).
+        // Out-of-panel target shares moderate 4% mismatch IBS with P0 on only 30%
+        // of the chromosome [0..300) and diverges (~50% mismatch) on [300..1000).
+        // Requiring >= 50% qualifying in-panel coverage must prevent `hap_err_rate`
+        // from inflating above base_err (0.0025), so B3/Viterbi still reject the
+        // divergent 70% and do not soften rejection.
+        let n_parents = 12usize;
+        let n_markers = 1_000usize;
+        let ref_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_parents]);
+        let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true]);
+        let mut joint =
+            BitHaplotypeMatrix::new(ref_layout.total_haps + tgt_layout.total_haps, n_markers);
+        let pos: Vec<u64> = (0..n_markers).map(|m| (m as u64 + 1) * 50_000).collect();
+        let cm: Vec<f64> = (0..n_markers).map(|m| m as f64 * 0.05).collect();
+
+        for m in 0..n_markers {
+            for p in 0..n_parents {
+                joint.set_allele(m, p, Some(balanced_founder_allele(m, p)));
+            }
+            let tgt = if m < 300 {
+                let base = joint.allele(m, 0).unwrap();
+                if m % 25 == 12 {
+                    1 - base
+                } else {
+                    base
+                } // 4% accidental IBS
+            } else {
+                balanced_founder_allele(m, 77) // genuinely out-of-panel
+            };
+            joint.set_allele(m, n_parents, Some(tgt));
+        }
+
+        let hap_major = super::HaplotypeMajorBits::from_matrix(&joint, None).unwrap();
+        let steps = super::build_genetic_step_ranges(&cm, &pos, 0.05);
+        let cands: Vec<usize> = (0..n_parents).collect();
+        let adapted = super::estimate_haplotype_adaptive_error_rate(
+            &hap_major, n_parents, &cands, &steps, &cm, 0.0025,
+        );
+        assert!(
+            (adapted - 0.0025).abs() < 1e-12,
+            "30% accidental IBS must not inflate adaptive error rate above 0.0025, got {adapted}"
+        );
     }
 }

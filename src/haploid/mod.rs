@@ -8,6 +8,7 @@
 pub mod ancestry;
 pub mod ibd;
 pub mod mott;
+pub mod na_fb;
 pub mod pbwt;
 pub mod phasing;
 pub mod post;
@@ -16,7 +17,7 @@ pub mod types;
 
 use crate::imp::types::{PhaseSetId, VariantRow};
 use crate::imp_reader::ImpReader;
-use ancestry::paint_chromosome_ancestry_cancellable;
+use ancestry::paint_chromosome_ancestry_with_divergent_cancellable;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use ibd::{build_sparse_ibd_kinship_csr, detect_chromosome_ibd_cancellable};
@@ -24,11 +25,13 @@ use mott::{
     paint_chromosome_mott_cancellable, select_even_marker_indices, MottCoreConfig,
     MottPosteriorMatrix, MottSegmentDiagnostic,
 };
+use na_fb::{paint_chromosome_na_fb_cancellable, NaFbCoreConfig, NaSampleDiagnosticAcc};
 use phasing::{phase_unphased_diploids_one_pass, DisjointPhaseBlock, SampleHaplotypeLayout};
 use rayon::prelude::*;
 use sparse_io::{
     write_segments_tsv_gz_parallel, write_sparse_archive_v2_with_threads,
-    write_sparse_archive_with_threads, HaploidSparseArchive, HaploidSparsePayload,
+    write_sparse_archive_v3_with_threads, write_sparse_archive_with_threads, HaploidSparseArchive,
+    HaploidSparsePayload,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -37,8 +40,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use types::{
-    AncestryModel, AncestrySegment, BitHaplotypeMatrix, GeneticMap, HaploidIbdConfig,
-    HaploidIbdMode, HaploidIbdProgress, HaploidIbdSummary, IbdSegment, PloidyMode,
+    AncestryModel, AncestrySegment, BitHaplotypeMatrix, DivergentSegment, GeneticMap,
+    HaploidIbdConfig, HaploidIbdMode, HaploidIbdProgress, HaploidIbdSummary, IbdSegment,
+    PloidyMode,
 };
 
 #[inline]
@@ -134,6 +138,9 @@ where
             ));
         }
     }
+    if mode == HaploidIbdMode::MultiParentAncestry && config.ancestry_model == AncestryModel::NaFb {
+        NaFbCoreConfig::from_ibd_config(&config)?;
+    }
 
     let mut ref_reader_opt = if let Some(ref_path) = &config.reference {
         let mut r = ImpReader::open(ref_path)?;
@@ -194,10 +201,13 @@ where
 
     let mut all_ibd_segments: Vec<IbdSegment> = Vec::new();
     let mut all_ancestry_segments: Vec<AncestrySegment> = Vec::new();
+    let mut all_divergent_segments: Vec<DivergentSegment> = Vec::new();
     let mut total_sparse_bins: u64 = 0;
     let mut total_sparse_nnz: u64 = 0;
     let mut all_mott_posteriors: Vec<MottPosteriorMatrix> = Vec::new();
     let mut all_mott_diagnostics: Vec<MottSegmentDiagnostic> = Vec::new();
+    let mut all_na_diagnostics: Vec<NaSampleDiagnosticAcc> =
+        vec![NaSampleDiagnosticAcc::default(); target_sample_ids.len()];
 
     let mut emit_progress = |stage: &str,
                              chrom: &str,
@@ -383,9 +393,8 @@ where
                     continue;
                 }
 
-                let (mut aligned_pairs, align_stats) = pool.install(|| {
-                    align_chromosome_row_indices(&ref_rows, &target_rows, true)
-                });
+                let (mut aligned_pairs, align_stats) =
+                    pool.install(|| align_chromosome_row_indices(&ref_rows, &target_rows, true));
                 aligned_exact_markers += align_stats.exact;
                 aligned_swapped_markers += align_stats.swapped;
                 aligned_incompatible_markers += align_stats.incompatible;
@@ -518,8 +527,8 @@ where
                 )?;
                 let analyzed_chrom_markers = match config.ancestry_model {
                     AncestryModel::Viterbi => {
-                        let (segs, bins) = pool.install(|| {
-                            paint_chromosome_ancestry_cancellable(
+                        let (segs, divs, bins) = pool.install(|| {
+                            paint_chromosome_ancestry_with_divergent_cancellable(
                                 &joint_matrix,
                                 &ref_layout,
                                 &tgt_layout,
@@ -531,6 +540,7 @@ where
                             )
                         })?;
                         all_ancestry_segments.extend(segs);
+                        all_divergent_segments.extend(divs);
                         total_sparse_bins += bins.bin_starts_bp.len() as u64;
                         total_sparse_nnz += bins.dosage.len() as u64;
                         drop(bins);
@@ -559,6 +569,32 @@ where
                         }
                         mott_selected_markers += mott_out.selected_markers as u64;
                         mott_out.selected_markers as u64
+                    }
+                    AncestryModel::NaFb => {
+                        let na_out = pool.install(|| {
+                            paint_chromosome_na_fb_cancellable(
+                                &joint_matrix,
+                                &ref_layout,
+                                &tgt_layout,
+                                chrom_idx,
+                                &positions_bp,
+                                &cm_positions,
+                                &config,
+                                cancelled,
+                            )
+                        })?;
+                        all_ancestry_segments.extend(na_out.segments);
+                        all_divergent_segments.extend(na_out.divergent_segments);
+                        total_sparse_bins += na_out.bins.bin_starts_bp.len() as u64;
+                        total_sparse_nnz += na_out.bins.dosage.len() as u64;
+                        drop(na_out.bins);
+                        for (dst, src) in all_na_diagnostics
+                            .iter_mut()
+                            .zip(na_out.sample_diagnostics.iter())
+                        {
+                            dst.add_assign(src);
+                        }
+                        joint_matrix.n_markers as u64
                     }
                 };
                 raw_target_markers_scanned += chrom_raw_target_rows;
@@ -626,13 +662,23 @@ where
         }
     };
 
+    let write_v3_ancestry = mode == HaploidIbdMode::MultiParentAncestry
+        && matches!(
+            config.ancestry_model,
+            AncestryModel::Viterbi | AncestryModel::NaFb
+        );
     let archive = HaploidSparseArchive {
-        version: 2,
+        version: if write_v3_ancestry { 3 } else { 2 },
         mode,
         target_sample_ids: target_sample_ids.clone(),
         reference_sample_ids: reference_sample_ids.clone(),
         chrom_names: chrom_names.clone(),
         payload,
+        divergent_segments: if write_v3_ancestry {
+            Some(all_divergent_segments)
+        } else {
+            None
+        },
     };
 
     emit_progress(
@@ -649,6 +695,16 @@ where
         return Err("Interrupted".to_owned());
     }
     pool.install(|| match mode {
+        HaploidIbdMode::MultiParentAncestry if write_v3_ancestry => {
+            write_sparse_archive_v3_with_threads(
+                &output_path,
+                &archive,
+                archive.divergent_segments.as_deref().unwrap_or(&[]),
+                &target_is_inbred_any,
+                sparse_bins_written,
+                threads,
+            )
+        }
         HaploidIbdMode::MultiParentAncestry => write_sparse_archive_v2_with_threads(
             &output_path,
             &archive,
@@ -696,6 +752,22 @@ where
         None
     };
 
+    let na_diagnostics_path = if mode == HaploidIbdMode::MultiParentAncestry
+        && config.ancestry_model == AncestryModel::NaFb
+        && config.na_write_diagnostics
+    {
+        let diagnostics_path = na_diagnostics_tsv_output_path(&config.output);
+        write_na_diagnostics_tsv_atomic(
+            &diagnostics_path,
+            &target_sample_ids,
+            &all_na_diagnostics,
+            cancelled,
+        )?;
+        Some(diagnostics_path.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+
     emit_progress(
         "complete",
         "",
@@ -721,6 +793,7 @@ where
         tsv_path,
         posterior_path,
         mott_diagnostics_path,
+        na_diagnostics_path,
         aligned_exact_markers,
         aligned_swapped_markers,
         aligned_incompatible_markers,
@@ -733,6 +806,7 @@ where
 static SPOOL_COUNTER: AtomicU64 = AtomicU64::new(0);
 static MOTT_POSTERIOR_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static MOTT_DIAGNOSTICS_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static NA_DIAGNOSTICS_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Disk-backed per-chromosome reference spool that keeps peak RAM strictly
 /// bounded to a single chromosome even when target and reference files have
@@ -947,6 +1021,101 @@ fn mott_diagnostics_tsv_output_path(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
     let stem = s.strip_suffix(".jhibd").unwrap_or(&s);
     PathBuf::from(format!("{stem}.mott_diagnostics.tsv.gz"))
+}
+
+fn na_diagnostics_tsv_output_path(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    let stem = s.strip_suffix(".jhibd").unwrap_or(&s);
+    PathBuf::from(format!("{stem}.na_diagnostics.tsv"))
+}
+
+fn write_na_diagnostics_tsv_atomic(
+    path: &Path,
+    sample_ids: &[String],
+    diagnostics: &[NaSampleDiagnosticAcc],
+    cancelled: Option<&AtomicBool>,
+) -> Result<(), String> {
+    if is_cancelled(cancelled) {
+        return Err("Interrupted".to_owned());
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("create directory {}: {err}", parent.display()))?;
+        }
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("na_diagnostics.tsv");
+    let tmp_id = NA_DIAGNOSTICS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{tmp_id}", std::process::id()));
+    let write_res = (|| -> Result<(), String> {
+        let file = File::create(&tmp_path)
+            .map_err(|err| format!("create temp na diagnostics {}: {err}", tmp_path.display()))?;
+        let mut writer = BufWriter::new(file);
+        writer
+            .write_all(
+                b"sample_id\tknown_frac\tout_of_panel_frac\tambiguous_frac\tmissing_frac\tmean_known_confidence\tmean_unknown_posterior\tmean_hap_err_rate\n",
+            )
+            .map_err(|err| format!("write na diagnostics header {}: {err}", path.display()))?;
+        for (idx, (sid, acc)) in sample_ids.iter().zip(diagnostics.iter()).enumerate() {
+            if (idx & 1023) == 0 && is_cancelled(cancelled) {
+                return Err("Interrupted".to_owned());
+            }
+            let total = acc.total_bp;
+            let (known_f, oop_f, amb_f, miss_f) = if total > 0.0 {
+                (
+                    acc.known_bp / total,
+                    acc.out_of_panel_bp / total,
+                    acc.ambiguous_bp / total,
+                    acc.missing_bp / total,
+                )
+            } else {
+                (0.0, 0.0, 0.0, 1.0)
+            };
+            let mean_conf = if acc.known_bp > 0.0 {
+                acc.weighted_known_conf / acc.known_bp
+            } else {
+                0.0
+            };
+            let mean_unk = if acc.observed_bp > 0.0 {
+                acc.weighted_unknown_post / acc.observed_bp
+            } else {
+                0.0
+            };
+            let mean_err = if acc.n_tracks > 0 {
+                acc.hap_err_rate_sum / acc.n_tracks as f64
+            } else {
+                0.0
+            };
+            writeln!(
+                writer,
+                "{sid}\t{known_f:.6}\t{oop_f:.6}\t{amb_f:.6}\t{miss_f:.6}\t{mean_conf:.6}\t{mean_unk:.6}\t{mean_err:.6}"
+            )
+            .map_err(|err| format!("write na diagnostics {}: {err}", path.display()))?;
+        }
+        writer
+            .flush()
+            .map_err(|err| format!("flush na diagnostics {}: {err}", path.display()))?;
+        Ok(())
+    })();
+    if is_cancelled(cancelled) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err("Interrupted".to_owned());
+    }
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    std::fs::rename(&tmp_path, path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!(
+            "rename temp na diagnostics {} -> {}: {err}",
+            tmp_path.display(),
+            path.display()
+        )
+    })
 }
 
 fn write_mott_diagnostics_tsv_atomic(
@@ -2127,7 +2296,8 @@ mod tests {
             write_tsv: true,
             ..super::HaploidIbdConfig::default()
         };
-        let summary = super::run_haploid_ibd(cfg).expect("Viterbi must align swapped REF/ALT sites");
+        let summary =
+            super::run_haploid_ibd(cfg).expect("Viterbi must align swapped REF/ALT sites");
         assert_eq!(summary.aligned_exact_markers, 0);
         assert_eq!(summary.aligned_swapped_markers, 20);
         assert_eq!(summary.aligned_incompatible_markers, 0);

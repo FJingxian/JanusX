@@ -16,7 +16,7 @@ use super::sparse_io::{
     infer_target_is_inbred_from_segments, read_ancestry_segments_archive, AncestrySegmentsArchive,
     HaploidSparseArchive, HaploidSparsePayload,
 };
-use super::types::{AncestrySegment, HaploidIbdMode};
+use super::types::{AncestrySegment, DivergentSegment, HaploidIbdMode};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -148,6 +148,27 @@ pub struct MosaicSegmentCompact {
     pub parent_sample: u32,
 }
 
+/// Compact panel-divergent (`Out-of-panel`) interval for Python karyotype rendering.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MosaicDivergentSegmentCompact {
+    pub chrom_idx: u16,
+    pub local_sample_idx: u32,
+    pub hap: u8,
+    pub start_bp: u64,
+    pub end_bp: u64,
+}
+
+/// Per-sample ancestry coverage & out-of-panel QC breakdown.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SampleQcRow {
+    pub sample_id: String,
+    pub n_haps: u8,
+    pub called_frac: f64,
+    pub out_of_panel_frac: f64,
+    pub missing_frac: f64,
+    pub total_breakpoints: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PopMosaicChrom {
     pub chrom_idx: u16,
@@ -155,7 +176,9 @@ pub struct PopMosaicChrom {
     pub n_bins: usize,
     pub chrom_length_bp: u64,
     pub sample_indices: Vec<u32>,
-    /// Row-major `n_samples * n_bins` matrix of dominant parent index (`-1` = uncalled).
+    /// Row-major `n_samples * n_bins` matrix of dominant parent index:
+    /// `>= 0` = parent/group index, `-1` = missing/no-data (or legacy uncalled),
+    /// `-2` = out-of-panel / divergent (`JHIBD03` only).
     pub parent_matrix: Vec<i16>,
 }
 
@@ -173,12 +196,18 @@ pub struct PostIbdResult {
     pub reference_sample_ids: Vec<String>,
     #[serde(default)]
     pub grouped_parents: bool,
+    #[serde(default)]
+    pub has_divergent_classification: bool,
     pub recomb_windows: Vec<RecombWindowRow>,
     pub parent_contrib_chroms: Vec<ParentContributionChrom>,
     pub segregation_windows: Vec<SegregationWindowRow>,
     pub mosaic_samples: Vec<MosaicSampleInfo>,
     pub mosaic_segments: Vec<MosaicSegmentCompact>,
+    #[serde(default)]
+    pub mosaic_divergent_segments: Vec<MosaicDivergentSegmentCompact>,
     pub pop_mosaics: Vec<PopMosaicChrom>,
+    #[serde(default)]
+    pub sample_qc: Vec<SampleQcRow>,
 }
 
 /// Load a `.jhibd` archive from disk (`JHIBD01` or `JHIBD02`) and extract all
@@ -222,6 +251,10 @@ pub fn extract_post_ibd_from_archive(
     };
     let target_is_inbred =
         infer_target_is_inbred_from_segments(archive.target_sample_ids.len(), &segments);
+    let (divergent_segments, has_divergent_classification) = match &archive.divergent_segments {
+        Some(divs) => (divs.clone(), true),
+        None => (Vec::new(), false),
+    };
     let compact = AncestrySegmentsArchive {
         version: archive.version,
         mode: archive.mode,
@@ -230,6 +263,8 @@ pub fn extract_post_ibd_from_archive(
         chrom_names: archive.chrom_names.clone(),
         target_is_inbred,
         segments,
+        divergent_segments,
+        has_divergent_classification,
         fallback_chrom_bins: Vec::new(),
     };
     extract_post_ibd_from_segments(&compact, config)
@@ -242,6 +277,7 @@ pub fn extract_post_ibd_from_segments(
     config: &PostIbdConfig,
 ) -> Result<PostIbdResult, String> {
     let segments = archive.segments.as_slice();
+    let divergent_segments = archive.divergent_segments.as_slice();
     let n_chroms = archive.chrom_names.len();
     let n_samples = archive.target_sample_ids.len();
     let n_parents = archive.reference_sample_ids.len();
@@ -272,6 +308,16 @@ pub fn extract_post_ibd_from_segments(
             sample_n_haps[s] = 2;
         }
     }
+    for dseg in divergent_segments {
+        let c = dseg.chrom_idx as usize;
+        if c < n_chroms {
+            chrom_lengths_bp[c] = chrom_lengths_bp[c].max(dseg.end_bp);
+        }
+        let s = dseg.target_sample as usize;
+        if s < n_samples && dseg.hap > 0 {
+            sample_n_haps[s] = 2;
+        }
+    }
     let total_haplotype_tracks: usize = sample_n_haps.iter().map(|&h| h as usize).sum();
 
     // Partition segments by chromosome once so per-chromosome computations run in parallel.
@@ -280,6 +326,13 @@ pub fn extract_post_ibd_from_segments(
         let c = seg.chrom_idx as usize;
         if c < n_chroms {
             segs_by_chrom[c].push(seg);
+        }
+    }
+    let mut divs_by_chrom: Vec<Vec<&DivergentSegment>> = vec![Vec::new(); n_chroms];
+    for dseg in divergent_segments {
+        let c = dseg.chrom_idx as usize;
+        if c < n_chroms {
+            divs_by_chrom[c].push(dseg);
         }
     }
 
@@ -325,20 +378,65 @@ pub fn extract_post_ibd_from_segments(
     };
 
     // 3. Mosaic karyotype segments & population mosaic heatmaps.
-    let (mosaic_samples, mosaic_segments, pop_mosaics) = if config.want_mosaic {
-        compute_mosaic_data(
-            archive,
-            &segs_by_chrom,
-            &chrom_lengths_bp,
-            &sample_n_haps,
-            &sample_breakpoints,
-            n_groups,
-            &parent_to_group,
-            config,
-        )
-    } else {
-        (Vec::new(), Vec::new(), Vec::new())
-    };
+    let (mosaic_samples, mosaic_segments, mosaic_divergent_segments, pop_mosaics) =
+        if config.want_mosaic {
+            compute_mosaic_data(
+                archive,
+                &segs_by_chrom,
+                &divs_by_chrom,
+                &chrom_lengths_bp,
+                &sample_n_haps,
+                &sample_breakpoints,
+                n_groups,
+                &parent_to_group,
+                config,
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        };
+
+    // 4. Per-sample coverage / out-of-panel / missingness QC summary.
+    let total_genome_bp: f64 = chrom_lengths_bp.iter().map(|&l| l as f64).sum::<f64>();
+    let mut sample_called_bp = vec![0.0f64; n_samples];
+    let mut sample_div_bp = vec![0.0f64; n_samples];
+    for seg in segments {
+        let s = seg.target_sample as usize;
+        if s < n_samples && seg.end_bp >= seg.start_bp {
+            let w = if sample_n_haps[s] <= 1 { 1.0 } else { 0.5 };
+            sample_called_bp[s] += w * (seg.end_bp - seg.start_bp + 1) as f64;
+        }
+    }
+    for dseg in divergent_segments {
+        let s = dseg.target_sample as usize;
+        if s < n_samples && dseg.end_bp >= dseg.start_bp {
+            let w = if sample_n_haps[s] <= 1 { 1.0 } else { 0.5 };
+            sample_div_bp[s] += w * (dseg.end_bp - dseg.start_bp + 1) as f64;
+        }
+    }
+    let sample_qc: Vec<SampleQcRow> = (0..n_samples)
+        .map(|s| {
+            let called_frac = if total_genome_bp > 0.0 {
+                (sample_called_bp[s] / total_genome_bp).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let out_of_panel_frac = if total_genome_bp > 0.0 && archive.has_divergent_classification
+            {
+                (sample_div_bp[s] / total_genome_bp).clamp(0.0, (1.0 - called_frac).max(0.0))
+            } else {
+                0.0
+            };
+            let missing_frac = (1.0 - called_frac - out_of_panel_frac).clamp(0.0, 1.0);
+            SampleQcRow {
+                sample_id: archive.target_sample_ids[s].clone(),
+                n_haps: sample_n_haps[s],
+                called_frac,
+                out_of_panel_frac,
+                missing_frac,
+                total_breakpoints: sample_breakpoints[s],
+            }
+        })
+        .collect();
 
     Ok(PostIbdResult {
         mode: archive.mode,
@@ -351,12 +449,15 @@ pub fn extract_post_ibd_from_segments(
         target_sample_ids: archive.target_sample_ids.clone(),
         reference_sample_ids: group_names,
         grouped_parents,
+        has_divergent_classification: archive.has_divergent_classification,
         recomb_windows,
         parent_contrib_chroms,
         segregation_windows,
         mosaic_samples,
         mosaic_segments,
+        mosaic_divergent_segments,
         pop_mosaics,
+        sample_qc,
     })
 }
 
@@ -869,6 +970,7 @@ fn select_evenly_spaced(indices: &[usize], limit: usize) -> Vec<usize> {
 fn compute_mosaic_data(
     archive: &AncestrySegmentsArchive,
     segs_by_chrom: &[Vec<&AncestrySegment>],
+    divs_by_chrom: &[Vec<&DivergentSegment>],
     chrom_lengths_bp: &[u64],
     sample_n_haps: &[u8],
     sample_breakpoints: &[u64],
@@ -878,10 +980,12 @@ fn compute_mosaic_data(
 ) -> (
     Vec<MosaicSampleInfo>,
     Vec<MosaicSegmentCompact>,
+    Vec<MosaicDivergentSegmentCompact>,
     Vec<PopMosaicChrom>,
 ) {
     let n_samples = archive.target_sample_ids.len();
     let n_parents = n_groups;
+    let has_div = archive.has_divergent_classification;
 
     // Select samples for whole-genome karyotype mosaic.
     let selected_sample_indices: Vec<usize> = if !config.mosaic_samples.is_empty() {
@@ -932,6 +1036,7 @@ fn compute_mosaic_data(
         .collect();
 
     let mut mosaic_segments = Vec::new();
+    let mut mosaic_divergent_segments = Vec::new();
     for (c, chrom_segs) in segs_by_chrom.iter().enumerate() {
         if !target_chrom_set.is_empty()
             && !target_chrom_set.contains(&normalize_chrom_token(&archive.chrom_names[c]))
@@ -956,6 +1061,19 @@ fn compute_mosaic_data(
                 });
             }
         }
+        if has_div {
+            for dseg in &divs_by_chrom[c] {
+                if let Some(&local_idx) = sample_to_local.get(&dseg.target_sample) {
+                    mosaic_divergent_segments.push(MosaicDivergentSegmentCompact {
+                        chrom_idx: dseg.chrom_idx,
+                        local_sample_idx: local_idx,
+                        hap: dseg.hap,
+                        start_bp: dseg.start_bp,
+                        end_bp: dseg.end_bp,
+                    });
+                }
+            }
+        }
     }
 
     // Build population mosaic heatmaps across selected chromosomes, allocating
@@ -973,7 +1091,9 @@ fn compute_mosaic_data(
         .filter(|&c| {
             let keep_name = target_chrom_set.is_empty()
                 || target_chrom_set.contains(&normalize_chrom_token(&archive.chrom_names[c]));
-            keep_name && chrom_lengths_bp[c] > 0 && !segs_by_chrom[c].is_empty()
+            keep_name
+                && chrom_lengths_bp[c] > 0
+                && (!segs_by_chrom[c].is_empty() || (has_div && !divs_by_chrom[c].is_empty()))
         })
         .collect();
     let total_active_bp: f64 = active_chroms
@@ -988,7 +1108,11 @@ fn compute_mosaic_data(
         .filter_map(|c| {
             let max_bp = chrom_lengths_bp[c];
             let chrom_segs = &segs_by_chrom[c];
-            if max_bp == 0 || chrom_segs.is_empty() || n_pop_samples == 0 {
+            let chrom_divs = &divs_by_chrom[c];
+            if max_bp == 0
+                || (chrom_segs.is_empty() && (!has_div || chrom_divs.is_empty()))
+                || n_pop_samples == 0
+            {
                 return None;
             }
             let n_bins_out =
@@ -1027,6 +1151,29 @@ fn compute_mosaic_data(
             }
             pop_segs.sort_unstable_by_key(|&(s_bp, _, _, _, _)| s_bp);
 
+            let mut pop_divs: Vec<(u64, u64, usize, f32)> = Vec::new();
+            if has_div {
+                for dseg in chrom_divs {
+                    if dseg.end_bp < dseg.start_bp {
+                        continue;
+                    }
+                    let s_global = dseg.target_sample as usize;
+                    if s_global >= n_samples {
+                        continue;
+                    }
+                    let Some(s_local) = global_to_pop[s_global] else {
+                        continue;
+                    };
+                    let w = if sample_n_haps[s_global] <= 1 {
+                        1.0f32
+                    } else {
+                        0.5f32
+                    };
+                    pop_divs.push((dseg.start_bp, dseg.end_bp, s_local, w));
+                }
+                pop_divs.sort_unstable_by_key(|&(s_bp, _, _, _)| s_bp);
+            }
+
             // Accumulate total `dosage * overlap_bp` per `(sample, parent_or_group)` across ALL
             // segments overlapping each output heatmap bin so a parent or ancestry group
             // split into multiple sub-segments reflects its true summed coverage.
@@ -1039,6 +1186,13 @@ fn compute_mosaic_data(
             let mut sparse_acc: HashMap<(usize, usize), f32> = HashMap::new();
             let mut active: Vec<(u64, u64, usize, usize, f32)> = Vec::new();
             let mut seg_cursor = 0usize;
+            let mut div_acc = if has_div {
+                vec![0.0f32; n_pop_samples]
+            } else {
+                Vec::new()
+            };
+            let mut active_divs: Vec<(u64, u64, usize, f32)> = Vec::new();
+            let mut div_cursor = 0usize;
 
             for ob in 0..n_bins_out {
                 let ob_s = (ob as f64 * step_bp).floor() as u64 + 1;
@@ -1058,7 +1212,17 @@ fn compute_mosaic_data(
                         active.push(item);
                     }
                 }
-                if active.is_empty() {
+                if has_div {
+                    active_divs.retain(|&(_, e_bp, _, _)| e_bp >= ob_s);
+                    while div_cursor < pop_divs.len() && pop_divs[div_cursor].0 <= ob_e {
+                        let item = pop_divs[div_cursor];
+                        div_cursor += 1;
+                        if item.1 >= ob_s {
+                            active_divs.push(item);
+                        }
+                    }
+                }
+                if active.is_empty() && active_divs.is_empty() {
                     continue;
                 }
 
@@ -1066,6 +1230,16 @@ fn compute_mosaic_data(
                     dense_acc.fill(0.0);
                 } else {
                     sparse_acc.clear();
+                }
+                if has_div {
+                    div_acc.fill(0.0);
+                    for &(bs, be, s_local, dosage_w) in &active_divs {
+                        let ov0 = bs.max(ob_s);
+                        let ov1 = be.min(ob_e);
+                        if ov1 >= ov0 {
+                            div_acc[s_local] += dosage_w * ((ov1 - ov0 + 1) as f32);
+                        }
+                    }
                 }
 
                 for &(bs, be, s_local, p, dosage_w) in &active {
@@ -1081,29 +1255,62 @@ fn compute_mosaic_data(
                     }
                 }
 
+                // `dosage_w` is already normalized by `1 / n_haps` (1.0 for inbred, 0.5/hap for
+                // diploid), so full bin capacity for every sample is `bin_len = ob_e - ob_s + 1`.
+                let bin_len = (ob_e - ob_s + 1) as f32;
                 if use_dense {
                     for s_local in 0..n_pop_samples {
                         let row_off = s_local * n_parents;
                         let mut best_p = -1i16;
                         let mut best_w = 0.0f32;
+                        let mut total_called_w = 0.0f32;
                         for p in 0..n_parents {
                             let w = dense_acc[row_off + p];
+                            total_called_w += w;
                             if w > best_w {
                                 best_w = w;
                                 best_p = p as i16;
                             }
                         }
-                        parent_matrix[s_local * n_bins_out + ob] = best_p;
+                        let div_w = if has_div { div_acc[s_local] } else { 0.0 };
+                        let missing_w = (bin_len - total_called_w - div_w).max(0.0);
+                        let mut state = best_p;
+                        let mut win_w = best_w;
+                        if has_div && div_w > win_w {
+                            state = -2i16;
+                            win_w = div_w;
+                        }
+                        if missing_w > win_w {
+                            state = -1i16;
+                        }
+                        parent_matrix[s_local * n_bins_out + ob] = state;
                     }
                 } else {
                     let mut best_w = vec![0.0f32; n_pop_samples];
+                    let mut total_called_w = vec![0.0f32; n_pop_samples];
                     for (&(s_local, p), &w) in &sparse_acc {
+                        total_called_w[s_local] += w;
                         let cell = s_local * n_bins_out + ob;
                         let cur = best_w[s_local];
                         if w > cur || (w == cur && cur > 0.0 && (p as i16) < parent_matrix[cell]) {
                             best_w[s_local] = w;
                             parent_matrix[cell] = p as i16;
                         }
+                    }
+                    for s_local in 0..n_pop_samples {
+                        let cell = s_local * n_bins_out + ob;
+                        let div_w = if has_div { div_acc[s_local] } else { 0.0 };
+                        let missing_w = (bin_len - total_called_w[s_local] - div_w).max(0.0);
+                        let mut state = parent_matrix[cell];
+                        let mut win_w = best_w[s_local];
+                        if has_div && div_w > win_w {
+                            state = -2i16;
+                            win_w = div_w;
+                        }
+                        if missing_w > win_w {
+                            state = -1i16;
+                        }
+                        parent_matrix[cell] = state;
                     }
                 }
             }
@@ -1119,7 +1326,12 @@ fn compute_mosaic_data(
         })
         .collect();
 
-    (mosaic_samples, mosaic_segments, pop_mosaics)
+    (
+        mosaic_samples,
+        mosaic_segments,
+        mosaic_divergent_segments,
+        pop_mosaics,
+    )
 }
 
 fn normalize_chrom_token(s: &str) -> String {
@@ -1261,6 +1473,7 @@ mod tests {
                 segments,
                 chrom_bins: vec![bins],
             },
+            divergent_segments: None,
         }
     }
 
@@ -1374,6 +1587,7 @@ mod tests {
                 segments,
                 chrom_bins: vec![bins],
             },
+            divergent_segments: None,
         };
         let cfg = PostIbdConfig {
             window_bp: 1_000_000,
@@ -1478,6 +1692,7 @@ mod tests {
                 segments,
                 chrom_bins: vec![bins],
             },
+            divergent_segments: None,
         };
         let cfg = PostIbdConfig {
             window_bp: 1_000_000,
@@ -1571,6 +1786,7 @@ mod tests {
                 segments,
                 chrom_bins: vec![bins],
             },
+            divergent_segments: None,
         };
         let cfg = PostIbdConfig {
             window_bp: 1_000,
@@ -1637,6 +1853,7 @@ mod tests {
                 segments,
                 chrom_bins: vec![bins],
             },
+            divergent_segments: None,
         };
         let cfg = PostIbdConfig {
             window_bp: 1_000_000,
@@ -1730,6 +1947,7 @@ mod tests {
                 segments,
                 chrom_bins: vec![bins],
             },
+            divergent_segments: None,
         };
         let mut groups = HashMap::new();
         groups.insert("P0".to_owned(), "A".to_owned());
@@ -1772,5 +1990,179 @@ mod tests {
         let err = extract_post_ibd_from_archive(&archive, &cfg)
             .expect_err("mapping P0 -> P1 while P1 is unmapped must be rejected");
         assert!(err.contains("P1"), "unexpected error message: {err}");
+    }
+
+    #[test]
+    fn post_ibd_classifies_out_of_panel_vs_missing_in_mosaic_and_sample_qc() {
+        let compact = AncestrySegmentsArchive {
+            version: 3,
+            mode: HaploidIbdMode::MultiParentAncestry,
+            target_sample_ids: vec!["L0".to_owned()],
+            reference_sample_ids: vec!["P0".to_owned(), "P1".to_owned()],
+            chrom_names: vec!["chr1".to_owned()],
+            target_is_inbred: vec![true],
+            segments: vec![AncestrySegment {
+                target_sample: 0,
+                hap: 0,
+                chrom_idx: 0,
+                start_bp: 1,
+                end_bp: 1_000_000,
+                start_cm: 0.0,
+                end_cm: 1.0,
+                parent_sample: 0,
+                parent_hap: 0,
+                confidence: 0.99,
+                ambiguous_parents: 1,
+                n_markers: 50,
+            }],
+            divergent_segments: vec![DivergentSegment {
+                target_sample: 0,
+                hap: 0,
+                chrom_idx: 0,
+                start_bp: 2_000_001,
+                end_bp: 3_000_000,
+                start_cm: 2.0,
+                end_cm: 3.0,
+                n_markers: 40,
+            }],
+            has_divergent_classification: true,
+            fallback_chrom_bins: Vec::new(),
+        };
+        let cfg = PostIbdConfig {
+            window_bp: 1_000_000,
+            want_recomb: false,
+            want_segregation: false,
+            want_mosaic: true,
+            pop_mosaic_bins: 30,
+            max_pop_samples: 1,
+            ..PostIbdConfig::default()
+        };
+        let res = extract_post_ibd_from_segments(&compact, &cfg).unwrap();
+        assert!(res.has_divergent_classification);
+        assert_eq!(res.chrom_lengths_bp, vec![3_000_000]);
+        assert_eq!(res.mosaic_divergent_segments.len(), 1);
+        let pm = &res.pop_mosaics[0];
+        // Bin 5 (~0.5 Mb) = P0 (0), bin 15 (~1.5 Mb) = Missing (-1), bin 25 (~2.5 Mb) = Out-of-panel (-2)
+        assert_eq!(pm.parent_matrix[5], 0);
+        assert_eq!(pm.parent_matrix[15], -1);
+        assert_eq!(pm.parent_matrix[25], -2);
+        assert_eq!(res.sample_qc.len(), 1);
+        assert!((res.sample_qc[0].called_frac - (1.0 / 3.0)).abs() < 1e-4);
+        assert!((res.sample_qc[0].out_of_panel_frac - (1.0 / 3.0)).abs() < 1e-4);
+        assert!((res.sample_qc[0].missing_frac - (1.0 / 3.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn pop_mosaic_dominant_state_prefers_missing_when_missing_is_majority() {
+        // 1 inbred line, 2 parents, chromosome length 2,000 bp, 20 bins (100 bp/bin):
+        // - Bin 0 ([1..100]): 30% P0 ([1..30]) + 70% Missing -> must be -1 (Missing).
+        // - Bin 1 ([101..200]): 30% Out-of-panel ([101..130]) + 70% Missing -> must be -1 (Missing).
+        // - Bin 2 ([201..300]): 60% Out-of-panel ([201..260]) + 40% Missing -> must be -2 (Out-of-panel).
+        // - Bin 3..19 ([301..2000]): 60% P0 in bin 3 ([301..360]) + full P1 ([401..2000]).
+        let archive = HaploidSparseArchive {
+            version: 3,
+            mode: HaploidIbdMode::MultiParentAncestry,
+            target_sample_ids: vec!["L0".to_owned()],
+            reference_sample_ids: vec!["P0".to_owned(), "P1".to_owned()],
+            chrom_names: vec!["chr1".to_owned()],
+            payload: HaploidSparsePayload::MultiParentAncestry {
+                segments: vec![
+                    AncestrySegment {
+                        target_sample: 0,
+                        hap: 0,
+                        chrom_idx: 0,
+                        start_bp: 1,
+                        end_bp: 30,
+                        start_cm: 0.0,
+                        end_cm: 0.01,
+                        parent_sample: 0,
+                        parent_hap: 0,
+                        confidence: 0.99,
+                        ambiguous_parents: 1,
+                        n_markers: 5,
+                    },
+                    AncestrySegment {
+                        target_sample: 0,
+                        hap: 0,
+                        chrom_idx: 0,
+                        start_bp: 301,
+                        end_bp: 360,
+                        start_cm: 0.1,
+                        end_cm: 0.2,
+                        parent_sample: 0,
+                        parent_hap: 0,
+                        confidence: 0.99,
+                        ambiguous_parents: 1,
+                        n_markers: 10,
+                    },
+                    AncestrySegment {
+                        target_sample: 0,
+                        hap: 0,
+                        chrom_idx: 0,
+                        start_bp: 401,
+                        end_bp: 2_000,
+                        start_cm: 0.2,
+                        end_cm: 1.0,
+                        parent_sample: 1,
+                        parent_hap: 0,
+                        confidence: 0.99,
+                        ambiguous_parents: 1,
+                        n_markers: 50,
+                    },
+                ],
+                chrom_bins: Vec::new(),
+            },
+            divergent_segments: Some(vec![
+                DivergentSegment {
+                    target_sample: 0,
+                    hap: 0,
+                    chrom_idx: 0,
+                    start_bp: 101,
+                    end_bp: 130,
+                    start_cm: 0.03,
+                    end_cm: 0.04,
+                    n_markers: 5,
+                },
+                DivergentSegment {
+                    target_sample: 0,
+                    hap: 0,
+                    chrom_idx: 0,
+                    start_bp: 201,
+                    end_bp: 260,
+                    start_cm: 0.06,
+                    end_cm: 0.09,
+                    n_markers: 10,
+                },
+            ]),
+        };
+        let cfg = PostIbdConfig {
+            window_bp: 1_000,
+            want_recomb: false,
+            want_segregation: false,
+            want_mosaic: true,
+            pop_mosaic_bins: 20,
+            max_pop_samples: 1,
+            ..PostIbdConfig::default()
+        };
+        let res = extract_post_ibd_from_archive(&archive, &cfg).unwrap();
+        assert!(res.has_divergent_classification);
+        let pm = &res.pop_mosaics[0];
+        assert_eq!(
+            pm.parent_matrix[0], -1,
+            "30% called + 70% missing must be -1"
+        );
+        assert_eq!(
+            pm.parent_matrix[1], -1,
+            "30% out-of-panel + 70% missing must be -1"
+        );
+        assert_eq!(
+            pm.parent_matrix[2], -2,
+            "60% out-of-panel + 40% missing must be -2"
+        );
+        assert_eq!(
+            pm.parent_matrix[3], 0,
+            "60% P0 + 40% missing must be P0 (0)"
+        );
+        assert_eq!(pm.parent_matrix[4], 1, "100% P1 must be P1 (1)");
     }
 }

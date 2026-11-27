@@ -50,6 +50,7 @@ const NEAR_BG_HALF_WIN_CM: f64 = 1.0;
 const NEAR_BG_MIN_DIV: f64 = 0.02;
 const NEAR_BG_MIN_LORO_COMP: u32 = 16;
 const NEAR_BG_MAX_REF_SUBSET: usize = 64;
+const AMBIGUOUS_MAP_STICKY_SWITCH_CM: f64 = 0.50;
 
 fn merge_sorted_intervals(mut intervals: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     intervals.retain(|&(s, e)| s <= e);
@@ -1033,6 +1034,117 @@ pub(crate) fn decode_known_run_min_risk_path(
     path
 }
 
+/// Flank-sticky minimum-expected-risk resolution strictly inside a contiguous
+/// in-panel `Ambiguous` run `[r_start..r_end)` when `na_emit_ambiguous_map` is enabled.
+///
+/// Minimizes:
+///   `switch_cost * 1[left_anchor != Some(p_0)]`
+///   `+ sum_t delta_cm_t * (1 - g_t(p_t))`
+///   `+ switch_cost * sum_t 1[p_t != p_{t-1}]`
+///   `+ switch_cost * 1[right_anchor != Some(p_{end})]`
+///
+/// Confident `Known`, `OutOfPanel`, and `Missing` steps outside `[r_start..r_end)`
+/// are never modified. Inside a shared-IBS tie or transition band this eliminates
+/// alternating 50/50 micro-oscillations and spurious 3rd-parent transition islands
+/// while preserving genuinely dominant interior introgressions and exact calibrated
+/// marginal posteriors `g_t(p_t)`.
+pub(crate) fn decode_ambiguous_map_run_pinned(
+    parent_gamma: &[f64],
+    step_cm_lens: &[f64],
+    step_tgt_obs: &[u32],
+    r_start: usize,
+    r_end: usize,
+    n_parents: usize,
+    left_anchor: Option<usize>,
+    right_anchor: Option<usize>,
+    switch_cost: f64,
+) -> Vec<usize> {
+    let run_len = r_end.saturating_sub(r_start);
+    if run_len == 0 || n_parents == 0 {
+        return Vec::new();
+    }
+    let mut dp_prev = vec![0.0f64; n_parents];
+    let mut dp_curr = vec![0.0f64; n_parents];
+    let mut backptr = vec![0u32; run_len * n_parents];
+
+    let t0 = r_start;
+    let obs0 = step_tgt_obs[t0] > 0;
+    let g_row0 = &parent_gamma[t0 * n_parents..(t0 + 1) * n_parents];
+    let w0 = step_cm_lens[t0];
+    for p in 0..n_parents {
+        let entry_pen = if left_anchor.is_some_and(|la| la != p) {
+            switch_cost
+        } else {
+            0.0
+        };
+        let emit_risk = if obs0 {
+            w0 * (1.0 - g_row0[p]).max(0.0)
+        } else {
+            0.0
+        };
+        dp_prev[p] = entry_pen + emit_risk;
+    }
+
+    for i in 1..run_len {
+        let t = r_start + i;
+        let mut best_prev_p = 0usize;
+        let mut best_prev_val = dp_prev[0];
+        for (p, &val) in dp_prev.iter().enumerate().skip(1) {
+            if val < best_prev_val {
+                best_prev_val = val;
+                best_prev_p = p;
+            }
+        }
+        let sw_total = best_prev_val + switch_cost;
+        let obs = step_tgt_obs[t] > 0;
+        let g_row = &parent_gamma[t * n_parents..(t + 1) * n_parents];
+        let w = step_cm_lens[t];
+        let bp_row = &mut backptr[i * n_parents..(i + 1) * n_parents];
+        for p in 0..n_parents {
+            let emit_risk = if obs {
+                w * (1.0 - g_row[p]).max(0.0)
+            } else {
+                0.0
+            };
+            let stay_total = dp_prev[p];
+            if sw_total < stay_total {
+                dp_curr[p] = emit_risk + sw_total;
+                bp_row[p] = best_prev_p as u32;
+            } else {
+                dp_curr[p] = emit_risk + stay_total;
+                bp_row[p] = p as u32;
+            }
+        }
+        std::mem::swap(&mut dp_prev, &mut dp_curr);
+    }
+
+    if let Some(ra) = right_anchor {
+        for (p, val) in dp_prev.iter_mut().enumerate() {
+            if p != ra {
+                *val += switch_cost;
+            }
+        }
+    }
+
+    let mut best_end_p = 0usize;
+    let mut best_end_val = dp_prev[0];
+    for (p, &val) in dp_prev.iter().enumerate().skip(1) {
+        if val < best_end_val {
+            best_end_val = val;
+            best_end_p = p;
+        }
+    }
+    let mut path = vec![0usize; run_len];
+    let mut cur = best_end_p;
+    for i in (0..run_len).rev() {
+        path[i] = cur;
+        if i > 0 {
+            cur = backptr[i * n_parents + cur] as usize;
+        }
+    }
+    path
+}
+
 /// Paint multi-parent ancestry using NA-IBD V1 Open-Set Forward-Backward (`na_fb`).
 #[allow(clippy::too_many_arguments)]
 pub fn paint_chromosome_na_fb_cancellable(
@@ -1375,30 +1487,47 @@ pub fn paint_chromosome_na_fb_cancellable(
                     .map(|&ref_col| ref_layout.hap_to_sample[ref_col])
                     .collect();
 
-                // Pre-index unique parents in first-seen order when `path` decoding is active.
-                let mut unique_parents: Vec<u32> = Vec::new();
-                let mut parent_gamma: Vec<f64> = Vec::new();
-                let mut parent_best_hap: Vec<u8> = Vec::new();
-                if core.decode_mode == NaDecodeMode::Path {
-                    for &(ps, _) in &cand_info {
-                        if !unique_parents.contains(&ps) {
-                            unique_parents.push(ps);
-                        }
-                    }
-                    let n_unique = unique_parents.len();
-                    parent_gamma.resize(n_steps * n_unique, 0.0);
-                    parent_best_hap.resize(n_steps * n_unique, 0);
+                // Pre-index unique parents in first-seen order for O(1) per-step track merging
+                // and for `path` decoding / flank-sticky MAP tie-breaking.
+                let mut unique_parents: Vec<u32> = Vec::with_capacity(k);
+                let mut cand_to_parent_idx: Vec<usize> = Vec::with_capacity(k);
+                for &(ps, _) in &cand_info {
+                    let pidx = if let Some(existing) = unique_parents.iter().position(|&u| u == ps)
+                    {
+                        existing
+                    } else {
+                        let idx = unique_parents.len();
+                        unique_parents.push(ps);
+                        idx
+                    };
+                    cand_to_parent_idx.push(pidx);
                 }
                 let n_unique = unique_parents.len();
+                let need_parent_tables =
+                    core.decode_mode == NaDecodeMode::Path || core.emit_ambiguous_map;
+                let mut parent_gamma: Vec<f64> = if need_parent_tables {
+                    vec![0.0; n_steps * n_unique]
+                } else {
+                    Vec::new()
+                };
+                let mut parent_best_hap: Vec<u8> = if need_parent_tables {
+                    vec![0; n_steps * n_unique]
+                } else {
+                    Vec::new()
+                };
 
                 // 4-state classification per step:
                 //   1. Missing (zero target-observed markers)
                 //   2. OutOfPanel (`P(U) >= unknown_threshold`)
                 //   3. Merge haplotype tracks per parent -> Ambiguous vs Known
                 //      (when `emit_ambiguous_map` is true, in-panel Ambiguous steps emit
-                //       as MAP Known while preserving calibrated `parent_post` and `tied`)
+                //       as flank-sticky MAP Known while preserving calibrated `parent_post`
+                //       and `tied_parents`)
                 let mut decs = Vec::with_capacity(n_steps);
-                let mut parent_acc: Vec<(u32, f64, u8, f64)> = Vec::with_capacity(k);
+                let mut step_is_ambiguous = vec![false; n_steps];
+                let mut parent_sum_g = vec![0.0f64; n_unique];
+                let mut parent_top_hap = vec![0u8; n_unique];
+                let mut parent_top_hg = vec![-1.0f64; n_unique];
                 for t in 0..n_steps {
                     if step_tgt_obs[t] == 0 {
                         decs.push(StepDecision::Missing);
@@ -1410,53 +1539,50 @@ pub fn paint_chromosome_na_fb_cancellable(
                         decs.push(StepDecision::OutOfPanel { unknown_post: p_u });
                         continue;
                     }
-                    parent_acc.clear();
+                    parent_sum_g.fill(0.0);
+                    parent_top_hap.fill(0);
+                    parent_top_hg.fill(-1.0);
                     for c_idx in 0..k {
-                        let (ps, ph) = cand_info[c_idx];
+                        let pidx = cand_to_parent_idx[c_idx];
+                        let ph = cand_info[c_idx].1;
                         let g_val = g_row[c_idx];
-                        if let Some(entry) = parent_acc.iter_mut().find(|e| e.0 == ps) {
-                            entry.1 += g_val;
-                            if g_val > entry.3 {
-                                entry.2 = ph;
-                                entry.3 = g_val;
-                            }
-                        } else {
-                            parent_acc.push((ps, g_val, ph, g_val));
+                        parent_sum_g[pidx] += g_val;
+                        if g_val > parent_top_hg[pidx] {
+                            parent_top_hg[pidx] = g_val;
+                            parent_top_hap[pidx] = ph;
                         }
                     }
-                    if core.decode_mode == NaDecodeMode::Path {
+                    if need_parent_tables {
                         let pg_row = &mut parent_gamma[t * n_unique..(t + 1) * n_unique];
                         let ph_row = &mut parent_best_hap[t * n_unique..(t + 1) * n_unique];
-                        for &(ps, sum_g, ph, _) in &parent_acc {
-                            if let Some(pidx) = unique_parents.iter().position(|&u| u == ps) {
-                                pg_row[pidx] = sum_g;
-                                ph_row[pidx] = ph;
-                            }
-                        }
+                        pg_row.copy_from_slice(&parent_sum_g);
+                        ph_row.copy_from_slice(&parent_top_hap);
                     }
                     let mut best_p = 0u32;
                     let mut best_hap = 0u8;
                     let mut best_g = -1.0f64;
                     let mut second_g = 0.0f64;
-                    for &(ps, sum_g, ph, _) in &parent_acc {
+                    for pidx in 0..n_unique {
+                        let sum_g = parent_sum_g[pidx];
                         if sum_g > best_g {
                             if best_g >= 0.0 {
                                 second_g = best_g;
                             }
                             best_g = sum_g;
-                            best_p = ps;
-                            best_hap = ph;
+                            best_p = unique_parents[pidx];
+                            best_hap = parent_top_hap[pidx];
                         } else if sum_g > second_g {
                             second_g = sum_g;
                         }
                     }
-                    let tied = parent_acc
+                    let tied = parent_sum_g
                         .iter()
-                        .filter(|&&(_, sum_g, _, _)| (best_g - sum_g) <= core.ambiguity_margin)
+                        .filter(|&&sum_g| (best_g - sum_g) <= core.ambiguity_margin)
                         .count()
                         .max(1) as u16;
                     let is_ambiguous =
                         best_g < core.min_posterior || (best_g - second_g) < core.ambiguity_margin;
+                    step_is_ambiguous[t] = is_ambiguous;
                     if is_ambiguous && !core.emit_ambiguous_map {
                         decs.push(StepDecision::Ambiguous { unknown_post: p_u });
                     } else {
@@ -1469,6 +1595,123 @@ pub fn paint_chromosome_na_fb_cancellable(
                         });
                     }
                 }
+
+                // In default MAP argmax mode, resolve each contiguous in-panel ambiguous run
+                // with flank-sticky minimum-expected-risk DP pinned to adjacent confident Known
+                // anchors (peeking across short `< 10` markers OR `< 0.5 cM` Missing gaps).
+                // Confident Known, OutOfPanel, and Missing steps are never altered.
+                if core.emit_ambiguous_map
+                    && core.decode_mode == NaDecodeMode::Argmax
+                    && n_unique > 1
+                {
+                    const SHORT_GAP_MIN_MARKERS: usize = 10;
+                    const SHORT_GAP_MIN_CM: f64 = 0.5;
+                    let mut run_idx = 0usize;
+                    while run_idx < n_steps {
+                        if !step_is_ambiguous[run_idx] {
+                            run_idx += 1;
+                            continue;
+                        }
+                        let mut run_end = run_idx + 1;
+                        while run_end < n_steps && step_is_ambiguous[run_end] {
+                            run_end += 1;
+                        }
+                        let left_anchor = if run_idx > 0 {
+                            let mut probe = run_idx - 1;
+                            while probe > 0 && matches!(decs[probe], StepDecision::Missing) {
+                                probe -= 1;
+                            }
+                            let short_gap = if matches!(decs[run_idx - 1], StepDecision::Missing) {
+                                if matches!(decs[probe], StepDecision::Missing) {
+                                    false
+                                } else {
+                                    let m_lo = step_ranges[probe + 1].0;
+                                    let m_hi = step_ranges[run_idx - 1].1;
+                                    let gap_m = m_hi.saturating_sub(m_lo);
+                                    let gap_cm =
+                                        (cm_positions[m_hi - 1] - cm_positions[m_lo]).max(0.0);
+                                    !(gap_m >= SHORT_GAP_MIN_MARKERS && gap_cm >= SHORT_GAP_MIN_CM)
+                                }
+                            } else {
+                                true
+                            };
+                            if short_gap && !step_is_ambiguous[probe] {
+                                match decs[probe] {
+                                    StepDecision::Known { parent_sample, .. } => {
+                                        unique_parents.iter().position(|&u| u == parent_sample)
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let right_anchor = if run_end < n_steps {
+                            let mut probe = run_end;
+                            while probe + 1 < n_steps
+                                && matches!(decs[probe], StepDecision::Missing)
+                            {
+                                probe += 1;
+                            }
+                            let short_gap = if matches!(decs[run_end], StepDecision::Missing) {
+                                if matches!(decs[probe], StepDecision::Missing) {
+                                    false
+                                } else {
+                                    let m_lo = step_ranges[run_end].0;
+                                    let m_hi = step_ranges[probe - 1].1;
+                                    let gap_m = m_hi.saturating_sub(m_lo);
+                                    let gap_cm =
+                                        (cm_positions[m_hi - 1] - cm_positions[m_lo]).max(0.0);
+                                    !(gap_m >= SHORT_GAP_MIN_MARKERS && gap_cm >= SHORT_GAP_MIN_CM)
+                                }
+                            } else {
+                                true
+                            };
+                            if short_gap && !step_is_ambiguous[probe] {
+                                match decs[probe] {
+                                    StepDecision::Known { parent_sample, .. } => {
+                                        unique_parents.iter().position(|&u| u == parent_sample)
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
+                        let chosen = decode_ambiguous_map_run_pinned(
+                            &parent_gamma,
+                            &step_cm_lens,
+                            &step_tgt_obs,
+                            run_idx,
+                            run_end,
+                            n_unique,
+                            left_anchor,
+                            right_anchor,
+                            AMBIGUOUS_MAP_STICKY_SWITCH_CM,
+                        );
+                        for (i, &pidx) in chosen.iter().enumerate() {
+                            let t = run_idx + i;
+                            if let StepDecision::Known {
+                                ref mut parent_sample,
+                                ref mut parent_hap,
+                                ref mut parent_post,
+                                ..
+                            } = decs[t]
+                            {
+                                *parent_sample = unique_parents[pidx];
+                                *parent_hap = parent_best_hap[t * n_unique + pidx];
+                                *parent_post = parent_gamma[t * n_unique + pidx];
+                            }
+                        }
+                        run_idx = run_end;
+                    }
+                }
+
                 let p_tables = if core.decode_mode == NaDecodeMode::Path {
                     Some((unique_parents, parent_gamma, parent_best_hap))
                 } else {
@@ -3981,6 +4224,251 @@ mod tests {
         assert!(
             oop1 >= 0.70,
             "22%-divergent OOP target must still be rejected under BURST_ERR_RATE=0.12, got oop={oop1:.4}"
+        );
+    }
+
+    #[test]
+    fn flank_sticky_map_eliminates_shared_ibs_tie_oscillations_and_spurious_transition_islands() {
+        let n_parents = 3usize;
+        let obs = vec![10u32; 20];
+        let cm_lens = vec![0.10f64; 20]; // 2.0 cM run
+
+        // Case A: Same-parent flank (L=0, R=0) with alternating 0.47/0.52 tie between P0 and P1.
+        // Flank-sticky DP must hold P0 across all 20 steps (0 switches).
+        let mut gamma_a = vec![0.0f64; 20 * n_parents];
+        for t in 0..20 {
+            let (g0, g1) = if t % 2 == 0 {
+                (0.47, 0.52)
+            } else {
+                (0.51, 0.48)
+            };
+            gamma_a[t * n_parents] = g0;
+            gamma_a[t * n_parents + 1] = g1;
+            gamma_a[t * n_parents + 2] = 0.01;
+        }
+        let path_a = decode_ambiguous_map_run_pinned(
+            &gamma_a,
+            &cm_lens,
+            &obs,
+            0,
+            20,
+            n_parents,
+            Some(0),
+            Some(0),
+            AMBIGUOUS_MAP_STICKY_SWITCH_CM,
+        );
+        assert!(
+            path_a.iter().all(|&p| p == 0),
+            "same-flank 50/50 IBS tie must stick cleanly to P0, got {path_a:?}"
+        );
+
+        // Case B: Transition band (L=0, R=1) where P0 falls and P1 rises, while spurious 3rd
+        // parent P2 briefly leads at the midpoint. Must produce a single monotonic 0 -> 1 split
+        // with zero P2 island.
+        let mut gamma_b = vec![0.0f64; 10 * n_parents];
+        for t in 0..10 {
+            let frac = (t as f64 + 0.5) / 10.0;
+            if t == 4 || t == 5 {
+                gamma_b[t * n_parents] = 0.31;
+                gamma_b[t * n_parents + 1] = 0.31;
+                gamma_b[t * n_parents + 2] = 0.36;
+            } else {
+                gamma_b[t * n_parents] = 0.85 * (1.0 - frac);
+                gamma_b[t * n_parents + 1] = 0.85 * frac;
+                gamma_b[t * n_parents + 2] = 0.10;
+            }
+        }
+        let path_b = decode_ambiguous_map_run_pinned(
+            &gamma_b,
+            &cm_lens[..10],
+            &obs[..10],
+            0,
+            10,
+            n_parents,
+            Some(0),
+            Some(1),
+            AMBIGUOUS_MAP_STICKY_SWITCH_CM,
+        );
+        assert!(
+            !path_b.contains(&2),
+            "spurious 3rd parent P2 must not intrude into 0->1 transition: {path_b:?}"
+        );
+        let switches_b = path_b.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(
+            switches_b <= 1 && path_b[0] == 0 && path_b[9] == 1,
+            "transition band must make 1 clean monotonic 0->1 switch, got {path_b:?}"
+        );
+
+        // Case C: Same-parent flank (L=0, R=0) containing a genuine 2.0 cM interior introgression
+        // of P2 (P2=0.70, P0=0.05 -> regret 2.0 * 0.65 = 1.30 cM > 2 * 0.50 cM). Must preserve P2.
+        let mut gamma_c = vec![0.0f64; 20 * n_parents];
+        for t in 0..20 {
+            gamma_c[t * n_parents] = 0.05;
+            gamma_c[t * n_parents + 1] = 0.05;
+            gamma_c[t * n_parents + 2] = 0.70;
+        }
+        let path_c = decode_ambiguous_map_run_pinned(
+            &gamma_c,
+            &cm_lens,
+            &obs,
+            0,
+            20,
+            n_parents,
+            Some(0),
+            Some(0),
+            AMBIGUOUS_MAP_STICKY_SWITCH_CM,
+        );
+        assert!(
+            path_c.iter().all(|&p| p == 2),
+            "genuinely dominant 2.0 cM interior P2 block must be preserved, got {path_c:?}"
+        );
+
+        // Case D: Unanchored pure 50/50 alternating tie (L=None, R=None) collapses to 1 parent.
+        let path_d = decode_ambiguous_map_run_pinned(
+            &gamma_a,
+            &cm_lens,
+            &obs,
+            0,
+            20,
+            n_parents,
+            None,
+            None,
+            AMBIGUOUS_MAP_STICKY_SWITCH_CM,
+        );
+        let switches_d = path_d.windows(2).filter(|w| w[0] != w[1]).count();
+        assert_eq!(
+            switches_d, 0,
+            "unanchored alternating 50/50 tie must collapse to 1 segment, got {path_d:?}"
+        );
+    }
+
+    #[test]
+    fn flank_sticky_map_end_to_end_eliminates_ibs_tie_fragmentation_and_preserves_strict_and_oop() {
+        // 12 inbred founders, 2,000 markers over 20.0 cM (0.01 cM/marker, 10 kb/marker = 20 Mb):
+        //   - [0..500)     (5.0 cM): P0 clean (ConfidentKnown)
+        //   - [500..1100)  (6.0 cM): Shared IBS block where P1 == P2 (both ~50% posterior),
+        //                            with sparse alternating 1-SNP blips so naive stepwise MAP
+        //                            argmax would oscillate P1 <-> P2 across the block.
+        //   - [1100..1500) (4.0 cM): P3 clean (ConfidentKnown)
+        //   - [1500..2000) (5.0 cM): External Out-of-panel founder
+        let n_parents = 12usize;
+        let n_markers = 2_000usize;
+        let ref_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_parents]);
+        let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true]);
+        let mut joint = BitHaplotypeMatrix::new(n_parents + 1, n_markers);
+        let pos: Vec<u64> = (0..n_markers).map(|m| (m as u64 + 1) * 10_000).collect();
+        let cm: Vec<f64> = (0..n_markers).map(|m| m as f64 * 0.01).collect();
+
+        for m in 0..n_markers {
+            for p in 0..n_parents {
+                joint.set_allele(m, p, Some((splitmix_bits(m, 3000 + p) & 1) as u8));
+            }
+            if m < 500 {
+                let a0 = joint.allele(m, 0).unwrap();
+                if m >= 450 {
+                    joint.set_allele(m, 1, Some(1 - a0));
+                    joint.set_allele(m, 2, Some(1 - a0));
+                }
+                joint.set_allele(m, n_parents, Some(a0));
+            } else if m < 1100 {
+                let a1 = joint.allele(m, 1).unwrap();
+                let favor_p2 = m == 650 || m == 850;
+                let favor_p1 = m == 750 || m == 950;
+                let a2 = if favor_p2 || favor_p1 { 1 - a1 } else { a1 };
+                joint.set_allele(m, 2, Some(a2));
+                let tgt = if favor_p2 { a2 } else { a1 };
+                joint.set_allele(m, n_parents, Some(tgt));
+            } else if m < 1500 {
+                let a3 = joint.allele(m, 3).unwrap();
+                if m < 1150 {
+                    joint.set_allele(m, 1, Some(1 - a3));
+                    joint.set_allele(m, 2, Some(1 - a3));
+                }
+                joint.set_allele(m, n_parents, Some(a3));
+            } else {
+                joint.set_allele(m, n_parents, Some((splitmix_bits(m, 88888) & 1) as u8));
+            }
+        }
+
+        // Default MAP mode (with min_switch_cm = 0 to prove flank-sticky DP alone removes jitter)
+        let cfg_map = HaploidIbdConfig {
+            ancestry_model: super::super::types::AncestryModel::NaFb,
+            ancestry_error_rate: 0.05,
+            na_max_adaptive_err: 0.0,
+            na_min_switch_cm: 0.0,
+            na_emit_ambiguous_map: true,
+            ..HaploidIbdConfig::default()
+        };
+        let out_map = paint_chromosome_na_fb_cancellable(
+            &joint,
+            &ref_layout,
+            &tgt_layout,
+            0,
+            &pos,
+            &cm,
+            &cfg_map,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            out_map.segments.len(),
+            3,
+            "flank-sticky MAP must emit 3 clean segments [P0, P1|P2, P3] without IBS tie oscillations, got {:?}",
+            out_map.segments
+        );
+        assert_eq!(out_map.segments[0].parent_sample, 0);
+        assert!(
+            out_map.segments[1].parent_sample == 1 || out_map.segments[1].parent_sample == 2,
+            "middle IBS tie must resolve cleanly to P1 or P2, got {:?}",
+            out_map.segments[1]
+        );
+        assert!(
+            out_map.segments[1].ambiguous_parents >= 2,
+            "IBS tie must preserve ambiguous_parents >= 2, got {}",
+            out_map.segments[1].ambiguous_parents
+        );
+        assert_eq!(out_map.segments[2].parent_sample, 3);
+        assert_eq!(
+            out_map.divergent_segments.len(),
+            1,
+            "Out-of-panel tail must remain cleanly rejected: {:?}",
+            out_map.divergent_segments
+        );
+        let dm = &out_map.sample_diagnostics[0];
+        let oop_map = dm.out_of_panel_bp / dm.total_bp;
+        assert!(oop_map >= 0.22, "expected ~25% OOP, got {oop_map:.4}");
+        let sum_map =
+            (dm.known_bp + dm.out_of_panel_bp + dm.ambiguous_bp + dm.missing_bp) / dm.total_bp;
+        assert!((sum_map - 1.0).abs() < 1e-9, "4-state sum={sum_map}");
+
+        // Strict mode must remain completely untouched (IBS block stays Ambiguous, OOP identical).
+        let cfg_strict = HaploidIbdConfig {
+            na_emit_ambiguous_map: false,
+            ..cfg_map.clone()
+        };
+        let out_strict = paint_chromosome_na_fb_cancellable(
+            &joint,
+            &ref_layout,
+            &tgt_layout,
+            0,
+            &pos,
+            &cm,
+            &cfg_strict,
+            None,
+        )
+        .unwrap();
+        let ds = &out_strict.sample_diagnostics[0];
+        assert!(
+            ds.ambiguous_bp / ds.total_bp >= 0.20,
+            "strict mode must still mark shared IBS block as Ambiguous, got {:.4}",
+            ds.ambiguous_bp / ds.total_bp
+        );
+        assert!(
+            (dm.out_of_panel_bp - ds.out_of_panel_bp).abs() < 1e-6,
+            "flank-sticky MAP must not alter OutOfPanel boundaries: map={} strict={}",
+            dm.out_of_panel_bp,
+            ds.out_of_panel_bp
         );
     }
 }

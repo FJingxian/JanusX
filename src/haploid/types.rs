@@ -230,6 +230,9 @@ pub struct HaploidIbdConfig {
     pub naohmm_near_bg_weight: f64,
     /// Write per-sample 4-state diagnostic summary `<out>.naohmm_diagnostics.tsv` in `naohmm`.
     pub naohmm_write_diagnostics: bool,
+    /// Write per-step marginal posteriors `<out>.naohmm_step_posteriors.tsv.gz` in `naohmm`
+    /// (read-only diagnostic export; does not alter segmentation or diagnostics).
+    pub naohmm_write_step_posteriors: bool,
     pub cm_per_mb: f64,
     pub write_tsv: bool,
 }
@@ -278,6 +281,7 @@ impl Default for HaploidIbdConfig {
             naohmm_decode_switch_cost: default_naohmm_decode_switch_cost(),
             naohmm_near_bg_weight: default_naohmm_near_bg_weight(),
             naohmm_write_diagnostics: false,
+            naohmm_write_step_posteriors: false,
             cm_per_mb: default_cm_per_mb(),
             write_tsv: false,
         }
@@ -304,6 +308,8 @@ pub struct HaploidIbdSummary {
     pub mott_diagnostics_path: Option<String>,
     #[serde(default)]
     pub naohmm_diagnostics_path: Option<String>,
+    #[serde(default)]
+    pub naohmm_step_posteriors_path: Option<String>,
     #[serde(default)]
     pub aligned_exact_markers: u64,
     #[serde(default)]

@@ -25,7 +25,10 @@ use mott::{
     paint_chromosome_mott_cancellable, select_even_marker_indices, MottCoreConfig,
     MottPosteriorMatrix, MottSegmentDiagnostic,
 };
-use naohmm::{paint_chromosome_naohmm_cancellable, NaohmmCoreConfig, NaohmmSampleDiagnosticAcc};
+use naohmm::{
+    paint_chromosome_naohmm_cancellable, NaohmmCoreConfig, NaohmmSampleDiagnosticAcc,
+    NaohmmStepPosteriorRecord,
+};
 use phasing::{phase_unphased_diploids_one_pass, DisjointPhaseBlock, SampleHaplotypeLayout};
 use rayon::prelude::*;
 use sparse_io::{
@@ -209,6 +212,16 @@ where
     let mut all_mott_diagnostics: Vec<MottSegmentDiagnostic> = Vec::new();
     let mut all_naohmm_diagnostics: Vec<NaohmmSampleDiagnosticAcc> =
         vec![NaohmmSampleDiagnosticAcc::default(); target_sample_ids.len()];
+    let mut step_post_writer: Option<NaohmmStepPosteriorStreamWriter> = if mode
+        == HaploidIbdMode::MultiParentAncestry
+        && config.ancestry_model == AncestryModel::Naohmm
+        && config.naohmm_write_step_posteriors
+    {
+        let sp_path = naohmm_step_posteriors_tsv_output_path(&config.output);
+        Some(NaohmmStepPosteriorStreamWriter::create(sp_path)?)
+    } else {
+        None
+    };
 
     let mut emit_progress = |stage: &str,
                              chrom: &str,
@@ -595,6 +608,15 @@ where
                         {
                             dst.add_assign(src);
                         }
+                        if let Some(writer) = step_post_writer.as_mut() {
+                            writer.write_records(
+                                &naohmm_out.step_posteriors,
+                                &target_sample_ids,
+                                &reference_sample_ids,
+                                &chrom,
+                                cancelled,
+                            )?;
+                        }
                         joint_matrix.n_markers as u64
                     }
                 };
@@ -769,6 +791,11 @@ where
         None
     };
 
+    let naohmm_step_posteriors_path = match step_post_writer {
+        Some(writer) => Some(writer.finish()?.to_string_lossy().into_owned()),
+        None => None,
+    };
+
     emit_progress(
         "complete",
         "",
@@ -795,6 +822,7 @@ where
         posterior_path,
         mott_diagnostics_path,
         naohmm_diagnostics_path,
+        naohmm_step_posteriors_path,
         aligned_exact_markers,
         aligned_swapped_markers,
         aligned_incompatible_markers,
@@ -808,6 +836,7 @@ static SPOOL_COUNTER: AtomicU64 = AtomicU64::new(0);
 static MOTT_POSTERIOR_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static MOTT_DIAGNOSTICS_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static NAOHMM_DIAGNOSTICS_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static NAOHMM_STEP_POST_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Disk-backed per-chromosome reference spool that keeps peak RAM strictly
 /// bounded to a single chromosome even when target and reference files have
@@ -1028,6 +1057,157 @@ fn naohmm_diagnostics_tsv_output_path(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
     let stem = s.strip_suffix(".jhibd").unwrap_or(&s);
     PathBuf::from(format!("{stem}.naohmm_diagnostics.tsv"))
+}
+
+fn naohmm_step_posteriors_tsv_output_path(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    let stem = s.strip_suffix(".jhibd").unwrap_or(&s);
+    PathBuf::from(format!("{stem}.naohmm_step_posteriors.tsv.gz"))
+}
+
+struct NaohmmStepPosteriorStreamWriter {
+    final_path: PathBuf,
+    tmp_path: PathBuf,
+    writer: Option<BufWriter<GzEncoder<File>>>,
+}
+
+impl NaohmmStepPosteriorStreamWriter {
+    fn create(final_path: PathBuf) -> Result<Self, String> {
+        if let Some(parent) = final_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|err| format!("create directory {}: {err}", parent.display()))?;
+            }
+        }
+        let file_name = final_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("naohmm_step_posteriors.tsv.gz");
+        let tmp_id = NAOHMM_STEP_POST_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path =
+            final_path.with_file_name(format!(".{file_name}.tmp.{}.{tmp_id}", std::process::id()));
+        let file = File::create(&tmp_path).map_err(|err| {
+            format!(
+                "create temp naohmm step posteriors {}: {err}",
+                tmp_path.display()
+            )
+        })?;
+        let gz = GzEncoder::new(file, Compression::fast());
+        let mut writer = BufWriter::new(gz);
+        writer
+            .write_all(
+                b"sample_id\thap\tchrom\tstart_bp\tend_bp\tstart_cm\tend_cm\tn_obs\traw_state\tmap_parent_id\tmap_posterior\tsecond_posterior\tp_unknown\n",
+            )
+            .map_err(|err| {
+                let _ = std::fs::remove_file(&tmp_path);
+                format!(
+                    "write naohmm step posteriors header {}: {err}",
+                    final_path.display()
+                )
+            })?;
+        Ok(Self {
+            final_path,
+            tmp_path,
+            writer: Some(writer),
+        })
+    }
+
+    fn write_records(
+        &mut self,
+        records: &[NaohmmStepPosteriorRecord],
+        target_sample_ids: &[String],
+        reference_sample_ids: &[String],
+        chrom: &str,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<(), String> {
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| "step posterior writer already finalized".to_owned())?;
+        for (idx, rec) in records.iter().enumerate() {
+            if (idx & 4095) == 0 && is_cancelled(cancelled) {
+                return Err("Interrupted".to_owned());
+            }
+            let sid = target_sample_ids
+                .get(rec.target_sample as usize)
+                .map(String::as_str)
+                .unwrap_or("NA");
+            let state_str = match rec.raw_state {
+                0 => "KNOWN",
+                1 => "OUT_OF_PANEL",
+                2 => "AMBIGUOUS",
+                _ => "MISSING",
+            };
+            let parent_str = if rec.map_parent_sample == u32::MAX {
+                "NA"
+            } else {
+                reference_sample_ids
+                    .get(rec.map_parent_sample as usize)
+                    .map(String::as_str)
+                    .unwrap_or("NA")
+            };
+            writeln!(
+                writer,
+                "{sid}\t{}\t{chrom}\t{}\t{}\t{:.6}\t{:.6}\t{}\t{state_str}\t{parent_str}\t{:.6}\t{:.6}\t{:.6}",
+                rec.hap,
+                rec.start_bp,
+                rec.end_bp,
+                rec.start_cm,
+                rec.end_cm,
+                rec.n_obs,
+                rec.map_posterior,
+                rec.second_posterior,
+                rec.unknown_posterior
+            )
+            .map_err(|err| {
+                format!(
+                    "write naohmm step posteriors {}: {err}",
+                    self.final_path.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<PathBuf, String> {
+        if let Some(mut writer) = self.writer.take() {
+            writer.flush().map_err(|err| {
+                format!(
+                    "flush naohmm step posteriors {}: {err}",
+                    self.final_path.display()
+                )
+            })?;
+            let gz = writer.into_inner().map_err(|err| {
+                format!(
+                    "finish buffer naohmm step posteriors {}: {err}",
+                    self.final_path.display()
+                )
+            })?;
+            gz.finish().map_err(|err| {
+                format!(
+                    "finish gzip naohmm step posteriors {}: {err}",
+                    self.final_path.display()
+                )
+            })?;
+            std::fs::rename(&self.tmp_path, &self.final_path).map_err(|err| {
+                format!(
+                    "rename {} -> {}: {err}",
+                    self.tmp_path.display(),
+                    self.final_path.display()
+                )
+            })?;
+        }
+        Ok(self.final_path.clone())
+    }
+}
+
+impl Drop for NaohmmStepPosteriorStreamWriter {
+    fn drop(&mut self) {
+        if self.writer.is_some() {
+            self.writer.take();
+            let _ = std::fs::remove_file(&self.tmp_path);
+        }
+    }
 }
 
 fn write_naohmm_diagnostics_tsv_atomic(

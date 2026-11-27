@@ -276,12 +276,38 @@ impl NaohmmSampleDiagnosticAcc {
     }
 }
 
+/// Read-only per-step marginal posterior record exported when
+/// `--naohmm-write-step-posteriors` is enabled.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NaohmmStepPosteriorRecord {
+    pub target_sample: u32,
+    pub hap: u8,
+    pub chrom_idx: u16,
+    pub start_bp: u64,
+    pub end_bp: u64,
+    pub start_cm: f32,
+    pub end_cm: f32,
+    pub n_obs: u32,
+    /// Raw step classification prior to MAP ambiguity release:
+    /// `0` = KNOWN, `1` = OUT_OF_PANEL, `2` = AMBIGUOUS, `3` = MISSING.
+    pub raw_state: u8,
+    /// MAP parent sample index (or `u32::MAX` when `MISSING` or no active candidates).
+    pub map_parent_sample: u32,
+    /// Marginal posterior of `map_parent_sample` (summed across parent haplotypes).
+    pub map_posterior: f32,
+    /// Runner-up parent marginal posterior.
+    pub second_posterior: f32,
+    /// Marginal Unknown posterior `P(U)` at this step.
+    pub unknown_posterior: f32,
+}
+
 /// Output of `paint_chromosome_naohmm_cancellable`.
 pub struct NaohmmChromOutput {
     pub segments: Vec<AncestrySegment>,
     pub divergent_segments: Vec<DivergentSegment>,
     pub bins: ChromosomeAncestryBinsSparse,
     pub sample_diagnostics: Vec<NaohmmSampleDiagnosticAcc>,
+    pub step_posteriors: Vec<NaohmmStepPosteriorRecord>,
 }
 
 /// 10-bit fixed-point (`1/128` resolution) bitplanes storing `ln(1 / q_m(a))`
@@ -1171,6 +1197,7 @@ pub fn paint_chromosome_naohmm_cancellable(
             divergent_segments: Vec::new(),
             bins: ChromosomeAncestryBinsSparse::default(),
             sample_diagnostics: empty_diag,
+            step_posteriors: Vec::new(),
         });
     }
 
@@ -1315,11 +1342,14 @@ pub fn paint_chromosome_naohmm_cancellable(
         .saturating_sub(positions_bp[0])
         .saturating_add(1) as f64;
 
+    let export_step_posteriors = config.naohmm_write_step_posteriors;
+
     type HapOut = (
         u32,
         Vec<AncestrySegment>,
         Vec<DivergentSegment>,
         NaohmmSampleDiagnosticAcc,
+        Vec<NaohmmStepPosteriorRecord>,
     );
 
     let per_hap_results: Result<Vec<HapOut>, String> = (0..n_target_haps)
@@ -1337,6 +1367,7 @@ pub fn paint_chromosome_naohmm_cancellable(
                     Vec::new(),
                     Vec::new(),
                     NaohmmSampleDiagnosticAcc::default(),
+                    Vec::new(),
                 ));
             }
 
@@ -1358,12 +1389,53 @@ pub fn paint_chromosome_naohmm_cancellable(
                 step_tgt_obs[t] = count_observed_markers(&hap_major, tgt_col, m_start, m_end);
             }
 
+            let mut step_post_out: Vec<NaohmmStepPosteriorRecord> = if export_step_posteriors {
+                Vec::with_capacity(n_steps)
+            } else {
+                Vec::new()
+            };
+
             let (hap_err_rate, step_comp, cand_parent_info, decisions, path_tables) = if k == 0 {
                 let decs: Vec<StepDecision> = (0..n_steps)
                     .map(|t| {
+                        let (m_start, m_end) = step_ranges[t];
                         if step_tgt_obs[t] == 0 {
+                            if export_step_posteriors {
+                                step_post_out.push(NaohmmStepPosteriorRecord {
+                                    target_sample,
+                                    hap: target_hap,
+                                    chrom_idx,
+                                    start_bp: positions_bp[m_start],
+                                    end_bp: positions_bp[m_end - 1],
+                                    start_cm: cm_positions[m_start] as f32,
+                                    end_cm: cm_positions[m_end - 1] as f32,
+                                    n_obs: 0,
+                                    raw_state: 3,
+                                    map_parent_sample: u32::MAX,
+                                    map_posterior: 0.0,
+                                    second_posterior: 0.0,
+                                    unknown_posterior: 0.0,
+                                });
+                            }
                             StepDecision::Missing
                         } else {
+                            if export_step_posteriors {
+                                step_post_out.push(NaohmmStepPosteriorRecord {
+                                    target_sample,
+                                    hap: target_hap,
+                                    chrom_idx,
+                                    start_bp: positions_bp[m_start],
+                                    end_bp: positions_bp[m_end - 1],
+                                    start_cm: cm_positions[m_start] as f32,
+                                    end_cm: cm_positions[m_end - 1] as f32,
+                                    n_obs: step_tgt_obs[t],
+                                    raw_state: 1,
+                                    map_parent_sample: u32::MAX,
+                                    map_posterior: 0.0,
+                                    second_posterior: 0.0,
+                                    unknown_posterior: 1.0,
+                                });
+                            }
                             StepDecision::OutOfPanel { unknown_post: 1.0 }
                         }
                     })
@@ -1528,14 +1600,73 @@ pub fn paint_chromosome_naohmm_cancellable(
                 let mut parent_sum_g = vec![0.0f64; n_unique];
                 let mut parent_top_hap = vec![0u8; n_unique];
                 let mut parent_top_hg = vec![-1.0f64; n_unique];
+                let mut ro_oop_parent_sum = if export_step_posteriors {
+                    vec![0.0f64; n_unique]
+                } else {
+                    Vec::new()
+                };
                 for t in 0..n_steps {
+                    let (m_start, m_end) = step_ranges[t];
                     if step_tgt_obs[t] == 0 {
+                        if export_step_posteriors {
+                            step_post_out.push(NaohmmStepPosteriorRecord {
+                                target_sample,
+                                hap: target_hap,
+                                chrom_idx,
+                                start_bp: positions_bp[m_start],
+                                end_bp: positions_bp[m_end - 1],
+                                start_cm: cm_positions[m_start] as f32,
+                                end_cm: cm_positions[m_end - 1] as f32,
+                                n_obs: 0,
+                                raw_state: 3,
+                                map_parent_sample: u32::MAX,
+                                map_posterior: 0.0,
+                                second_posterior: 0.0,
+                                unknown_posterior: 0.0,
+                            });
+                        }
                         decs.push(StepDecision::Missing);
                         continue;
                     }
                     let g_row = &gamma[t * n_states..(t + 1) * n_states];
                     let p_u = g_row[k];
                     if p_u >= core.unknown_threshold {
+                        if export_step_posteriors {
+                            ro_oop_parent_sum.fill(0.0);
+                            for c_idx in 0..k {
+                                ro_oop_parent_sum[cand_to_parent_idx[c_idx]] += g_row[c_idx];
+                            }
+                            let mut oop_best_p = u32::MAX;
+                            let mut oop_best_g = -1.0f64;
+                            let mut oop_second_g = 0.0f64;
+                            for pidx in 0..n_unique {
+                                let sum_g = ro_oop_parent_sum[pidx];
+                                if sum_g > oop_best_g {
+                                    if oop_best_g >= 0.0 {
+                                        oop_second_g = oop_best_g;
+                                    }
+                                    oop_best_g = sum_g;
+                                    oop_best_p = unique_parents[pidx];
+                                } else if sum_g > oop_second_g {
+                                    oop_second_g = sum_g;
+                                }
+                            }
+                            step_post_out.push(NaohmmStepPosteriorRecord {
+                                target_sample,
+                                hap: target_hap,
+                                chrom_idx,
+                                start_bp: positions_bp[m_start],
+                                end_bp: positions_bp[m_end - 1],
+                                start_cm: cm_positions[m_start] as f32,
+                                end_cm: cm_positions[m_end - 1] as f32,
+                                n_obs: step_tgt_obs[t],
+                                raw_state: 1,
+                                map_parent_sample: oop_best_p,
+                                map_posterior: oop_best_g.max(0.0) as f32,
+                                second_posterior: oop_second_g.max(0.0) as f32,
+                                unknown_posterior: p_u as f32,
+                            });
+                        }
                         decs.push(StepDecision::OutOfPanel { unknown_post: p_u });
                         continue;
                     }
@@ -1583,6 +1714,23 @@ pub fn paint_chromosome_naohmm_cancellable(
                     let is_ambiguous =
                         best_g < core.min_posterior || (best_g - second_g) < core.ambiguity_margin;
                     step_is_ambiguous[t] = is_ambiguous;
+                    if export_step_posteriors {
+                        step_post_out.push(NaohmmStepPosteriorRecord {
+                            target_sample,
+                            hap: target_hap,
+                            chrom_idx,
+                            start_bp: positions_bp[m_start],
+                            end_bp: positions_bp[m_end - 1],
+                            start_cm: cm_positions[m_start] as f32,
+                            end_cm: cm_positions[m_end - 1] as f32,
+                            n_obs: step_tgt_obs[t],
+                            raw_state: if is_ambiguous { 2 } else { 0 },
+                            map_parent_sample: best_p,
+                            map_posterior: best_g.max(0.0) as f32,
+                            second_posterior: second_g.max(0.0) as f32,
+                            unknown_posterior: p_u as f32,
+                        });
+                    }
                     if is_ambiguous && !core.emit_ambiguous_map {
                         decs.push(StepDecision::Ambiguous { unknown_post: p_u });
                     } else {
@@ -2325,17 +2473,21 @@ pub fn paint_chromosome_naohmm_cancellable(
                 }
             }
 
-            Ok((target_sample, out_segs, div_out, diag))
+            Ok((target_sample, out_segs, div_out, diag, step_post_out))
         })
         .collect();
 
     let mut segments = Vec::new();
     let mut divergent_segments = Vec::new();
+    let mut step_posteriors = Vec::new();
     let mut sample_diagnostics =
         vec![NaohmmSampleDiagnosticAcc::default(); target_layout.n_samples];
-    for (sample_idx, segs, divs, diag) in per_hap_results? {
+    for (sample_idx, segs, divs, diag, sp) in per_hap_results? {
         segments.extend(segs);
         divergent_segments.extend(divs);
+        if export_step_posteriors {
+            step_posteriors.extend(sp);
+        }
         if (sample_idx as usize) < sample_diagnostics.len() {
             sample_diagnostics[sample_idx as usize].add_assign(&diag);
         }
@@ -2357,6 +2509,7 @@ pub fn paint_chromosome_naohmm_cancellable(
         divergent_segments,
         bins,
         sample_diagnostics,
+        step_posteriors,
     })
 }
 
@@ -4682,5 +4835,164 @@ mod tests {
         let _ = std::fs::remove_file(format!("{}.jhibd", out_path.display()));
         let _ = std::fs::remove_file(&tsv_path);
         let _ = std::fs::remove_file(&diag_path);
+    }
+
+    #[test]
+    fn step_posteriors_export_is_strictly_read_only_and_bit_identical() {
+        // Verify that enabling `--naohmm-write-step-posteriors` produces bit-identical
+        // segments, divergent_segments, bins, and sample_diagnostics across Known,
+        // Ambiguous, OutOfPanel, and Missing regions, while exporting valid step posteriors.
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let ref_path = dir.join(format!("janusx_naohmm_sp_ref_{pid}_{unique}.vcf"));
+        let tgt_path = dir.join(format!("janusx_naohmm_sp_tgt_{pid}_{unique}.vcf"));
+        let out_off = dir.join(format!("janusx_naohmm_sp_off_{pid}_{unique}"));
+        let out_on = dir.join(format!("janusx_naohmm_sp_on_{pid}_{unique}"));
+
+        let n_parents = 8usize;
+        let n_markers = 320usize;
+        let mut ref_vcf = String::from(
+            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT",
+        );
+        for p in 0..n_parents {
+            ref_vcf.push_str(&format!("\tP{p}"));
+        }
+        ref_vcf.push('\n');
+        let mut tgt_vcf = String::from(
+            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0\n",
+        );
+        for m in 0..n_markers {
+            let pos = (m as u64 + 1) * 100_000;
+            let mut pa = [0u8; 8];
+            for p in 0..n_parents {
+                pa[p] = (splitmix_bits(m, p + 31) & 1) as u8;
+            }
+            // Make P1 == P2 on [80..160) to trigger Ambiguous region.
+            if (80..160).contains(&m) {
+                pa[2] = pa[1];
+            }
+            ref_vcf.push_str(&format!("1\t{pos}\tv{m}\tA\tG\t.\tPASS\t.\tGT"));
+            for &a in &pa {
+                ref_vcf.push_str(&format!("\t{a}|{a}"));
+            }
+            ref_vcf.push('\n');
+            let gt = if m < 80 {
+                format!("{}|{}", pa[0], pa[0])
+            } else if m < 160 {
+                format!("{}|{}", pa[1], pa[1])
+            } else if m < 240 {
+                let oop = (splitmix_bits(m, 888) & 1) as u8;
+                format!("{oop}|{oop}")
+            } else {
+                ".|.".to_owned()
+            };
+            tgt_vcf.push_str(&format!("1\t{pos}\tv{m}\tA\tG\t.\tPASS\t.\tGT\t{gt}\n"));
+        }
+        std::fs::write(&ref_path, ref_vcf).unwrap();
+        std::fs::write(&tgt_path, tgt_vcf).unwrap();
+
+        let cfg_off = HaploidIbdConfig {
+            target: tgt_path.clone(),
+            reference: Some(ref_path.clone()),
+            output: out_off.clone(),
+            write_tsv: true,
+            naohmm_write_diagnostics: true,
+            naohmm_write_step_posteriors: false,
+            ..HaploidIbdConfig::default()
+        };
+        let cfg_on = HaploidIbdConfig {
+            output: out_on.clone(),
+            naohmm_write_step_posteriors: true,
+            ..cfg_off.clone()
+        };
+
+        let sum_off = super::super::run_haploid_ibd(cfg_off).unwrap();
+        let sum_on = super::super::run_haploid_ibd(cfg_on).unwrap();
+        assert!(sum_off.naohmm_step_posteriors_path.is_none());
+        let sp_path = sum_on
+            .naohmm_step_posteriors_path
+            .expect("step_posteriors_path present");
+        assert!(sp_path.ends_with(".naohmm_step_posteriors.tsv.gz"));
+
+        // Verify bit-identical TSV segments and diagnostics between off and on.
+        let read_gz = |p: &str| {
+            let f = std::fs::File::open(p).unwrap();
+            let mut dec = flate2::read::GzDecoder::new(f);
+            let mut s = String::new();
+            std::io::Read::read_to_string(&mut dec, &mut s).unwrap();
+            s
+        };
+        assert_eq!(
+            read_gz(sum_off.tsv_path.as_deref().unwrap()),
+            read_gz(sum_on.tsv_path.as_deref().unwrap()),
+            "segments TSV must be bit-identical when step posteriors export is toggled"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sum_off.naohmm_diagnostics_path.as_deref().unwrap()).unwrap(),
+            std::fs::read_to_string(sum_on.naohmm_diagnostics_path.as_deref().unwrap()).unwrap(),
+            "diagnostics TSV must be bit-identical when step posteriors export is toggled"
+        );
+        assert_eq!(sum_off.segments_written, sum_on.segments_written);
+        assert_eq!(sum_off.sparse_bins_written, sum_on.sparse_bins_written);
+        assert_eq!(sum_off.sparse_nnz, sum_on.sparse_nnz);
+
+        // Validate exported step posterior rows.
+        let sp_text = read_gz(&sp_path);
+        let mut n_known = 0usize;
+        let mut n_amb = 0usize;
+        let mut n_oop = 0usize;
+        let mut n_miss = 0usize;
+        for line in sp_text.lines().skip(1) {
+            let cols: Vec<&str> = line.split('\t').collect();
+            assert_eq!(cols.len(), 13, "expected 13 columns, got {cols:?}");
+            let n_obs: u32 = cols[7].parse().unwrap();
+            let raw_state = cols[8];
+            let map_p: f64 = cols[10].parse().unwrap();
+            let sec_p: f64 = cols[11].parse().unwrap();
+            let p_u: f64 = cols[12].parse().unwrap();
+            if n_obs == 0 {
+                assert_eq!(raw_state, "MISSING");
+                n_miss += 1;
+            } else {
+                assert!(
+                    map_p + p_u <= 1.0005 && map_p >= sec_p - 1e-5,
+                    "invalid posteriors: map={map_p} sec={sec_p} p_u={p_u}"
+                );
+                match raw_state {
+                    "KNOWN" => {
+                        assert!(p_u < 0.5);
+                        n_known += 1;
+                    }
+                    "AMBIGUOUS" => {
+                        assert!(p_u < 0.5);
+                        n_amb += 1;
+                    }
+                    "OUT_OF_PANEL" => {
+                        assert!(p_u >= 0.5);
+                        n_oop += 1;
+                    }
+                    other => panic!("unexpected raw_state: {other}"),
+                }
+            }
+        }
+        assert!(n_known > 0 && n_amb > 0 && n_oop > 0 && n_miss > 0);
+
+        for p in [
+            ref_path.to_string_lossy().into_owned(),
+            tgt_path.to_string_lossy().into_owned(),
+            sum_off.output_path,
+            sum_on.output_path,
+            sum_off.tsv_path.unwrap(),
+            sum_on.tsv_path.unwrap(),
+            sum_off.naohmm_diagnostics_path.unwrap(),
+            sum_on.naohmm_diagnostics_path.unwrap(),
+            sp_path,
+        ] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }

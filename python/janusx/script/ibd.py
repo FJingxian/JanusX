@@ -807,6 +807,15 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
             advanced=True,
         ),
     )
+    ancestry_model_group.add_argument(
+        "--naohmm-write-step-posteriors",
+        action="store_true",
+        default=False,
+        help=help_text(
+            "Write <out>.naohmm_step_posteriors.tsv.gz with read-only per-step marginal posteriors for calibration/PR analysis (default: %(default)s).",
+            advanced=True,
+        ),
+    )
 
     output = parser.add_argument_group("Output Arguments")
     output.add_argument(
@@ -1371,6 +1380,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "naohmm_decode_switch_cost": float(args.naohmm_decode_switch_cost),
                 "naohmm_near_bg_weight": float(args.naohmm_near_bg_weight),
                 "naohmm_write_diagnostics": bool(args.naohmm_write_diagnostics),
+                "naohmm_write_step_posteriors": bool(args.naohmm_write_step_posteriors),
             }
         )
 
@@ -1469,6 +1479,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         generated_outputs.append(Path(str(summary["mott_diagnostics_path"])))
     if summary.get("naohmm_diagnostics_path"):
         generated_outputs.append(Path(str(summary["naohmm_diagnostics_path"])))
+    if summary.get("naohmm_step_posteriors_path"):
+        generated_outputs.append(Path(str(summary["naohmm_step_posteriors_path"])))
 
     report_logger.info("")
     _report_block(report_logger, "Outputs Generated")
@@ -1590,6 +1602,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 report_logger,
                 "NAOHMM diagnostics",
                 "Yes" if bool(args.naohmm_write_diagnostics) else "No",
+            )
+            _report_kv(
+                report_logger,
+                "NAOHMM step post",
+                "Yes" if bool(args.naohmm_write_step_posteriors) else "No",
             )
         else:
             _report_kv(report_logger, "Ancestry step cM", float(args.ancestry_step_cm))

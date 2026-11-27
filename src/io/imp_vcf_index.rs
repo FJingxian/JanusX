@@ -4,11 +4,16 @@
 //! Used by `imp_preflight` to jump directly to BGZF byte ranges overlapping
 //! `-bimrange` intervals without decompressing the entire `.vcf.gz` file.
 
-use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::read::MultiGzDecoder;
+use flate2::write::DeflateEncoder;
+use flate2::{Compression, Crc};
 
 use crate::imp_preflight::read_one_bgzf_block;
 
@@ -49,6 +54,47 @@ pub(crate) struct VcfIndex {
     ref_names: Vec<String>,
     refs: Vec<RefIndex>,
 }
+
+#[derive(Default)]
+struct RefIndexBuilder {
+    name: String,
+    /// Single bin map: uses `TBI_DEPTH` until `VcfIndexBuilder::use_csi` flips true,
+    /// at which point existing keys are remapped 1-to-1 to `CSI_DEPTH`.
+    bins: BTreeMap<u32, Vec<BgzfChunk>>,
+    /// Linear 16 kb window lower bounds (TBI mode only).
+    linear_ioff: Vec<u64>,
+    /// Sparse 16 kb window minimum overlapping virtual offset (CSI mode only).
+    csi_linear_ioff: BTreeMap<u64, u64>,
+    first_voff: u64,
+    last_end_voff: u64,
+    n_mapped: u64,
+    last_pos: u64,
+}
+
+/// Builds a standard Tabix/CSI sidecar while the exact BGZF preflight already
+/// walks the file. It stores only coordinate chunks and linear offsets, not VCF
+/// records or sample genotypes.
+#[derive(Default)]
+pub(crate) struct VcfIndexBuilder {
+    refs: Vec<RefIndexBuilder>,
+    ref_lookup: HashMap<String, usize>,
+    closed_refs: HashSet<usize>,
+    current_ref: Option<usize>,
+    max_pos: u64,
+    use_csi: bool,
+}
+
+static INDEX_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+const TBI_MIN_SHIFT: u32 = 14;
+const TBI_DEPTH: u32 = 5;
+const TBI_MAX_COORD: u64 = 1u64 << (TBI_MIN_SHIFT + 3 * TBI_DEPTH);
+const CSI_DEPTH: u32 = 10;
+const CSI_MAX_COORD: u64 = 1u64 << (TBI_MIN_SHIFT + 3 * CSI_DEPTH);
+const BGZF_EOF_BLOCK: [u8; 28] = [
+    0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0xff, 0x06, 0, 0x42, 0x43, 0x02, 0, 0x1b, 0, 0x03, 0, 0,
+    0, 0, 0, 0, 0, 0, 0,
+];
 
 fn read_u32_le<R: Read>(r: &mut R) -> Result<u32, String> {
     let mut buf = [0u8; 4];
@@ -216,8 +262,474 @@ fn parse_csi<R: Read>(r: &mut R) -> Result<VcfIndex, String> {
     })
 }
 
+/// Exact 1-to-1 bin ID remapping from `TBI_DEPTH` (5) to `CSI_DEPTH` (10).
+/// Every bin at level `l` in depth 5 has the identical genomic span as level
+/// `l + (CSI_DEPTH - TBI_DEPTH)` in depth 10.
+fn remap_tbi_bin_to_csi(tbi_bin: u32) -> u32 {
+    let mut level_start: u64 = 0;
+    let b = tbi_bin as u64;
+    for l in 0..=TBI_DEPTH {
+        let level_count = 1u64 << (3 * l);
+        if b < level_start + level_count {
+            let local_idx = b - level_start;
+            let csi_level = l + (CSI_DEPTH - TBI_DEPTH);
+            let csi_start = ((1u64 << (3 * csi_level)) - 1) / 7;
+            return (csi_start + local_idx) as u32;
+        }
+        level_start += level_count;
+    }
+    tbi_bin
+}
+
+/// Return the first 16 kb linear window index (`beg >> min_shift`) covered by `bin`.
+fn bin_first_linear_window(bin: u32, depth: u32) -> u64 {
+    let mut level_start: u64 = 0;
+    let b = bin as u64;
+    for l in 0..=depth {
+        let level_count = 1u64 << (3 * l);
+        if b < level_start + level_count {
+            let local_idx = b - level_start;
+            return local_idx << (3 * (depth - l));
+        }
+        level_start += level_count;
+    }
+    0
+}
+
+/// Probe whether the directory containing `vcf_path` is writable so read-only
+/// shared directories skip full-file index building and use fast regional seek.
+pub(crate) fn can_write_companion_index(vcf_path: &Path) -> bool {
+    let probe = unique_temp_path(&append_suffix(vcf_path, ".tbi"));
+    match OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+impl VcfIndexBuilder {
+    fn upgrade_to_csi(&mut self) {
+        if self.use_csi {
+            return;
+        }
+        self.use_csi = true;
+        for reference in &mut self.refs {
+            let old_bins = std::mem::take(&mut reference.bins);
+            for (tbi_bin, chunks) in old_bins {
+                let csi_bin = remap_tbi_bin_to_csi(tbi_bin);
+                reference.bins.insert(csi_bin, chunks);
+            }
+            let old_linear = std::mem::take(&mut reference.linear_ioff);
+            for (win_idx, voff) in old_linear.into_iter().enumerate() {
+                if voff != 0 {
+                    reference.csi_linear_ioff.insert(win_idx as u64, voff);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn add_record(
+        &mut self,
+        chrom: &str,
+        pos: u64,
+        end_pos: u64,
+        beg_voff: u64,
+        end_voff: u64,
+    ) -> Result<(), String> {
+        if chrom.is_empty() || pos == 0 || beg_voff >= end_voff {
+            return Err("invalid VCF coordinate or virtual offset while building index".to_owned());
+        }
+        let beg = pos - 1;
+        let end = end_pos.max(pos);
+        if end > CSI_MAX_COORD {
+            return Err(format!(
+                "VCF coordinate {end} exceeds the maximum supported CSI coordinate {CSI_MAX_COORD}"
+            ));
+        }
+        if end > TBI_MAX_COORD && !self.use_csi {
+            self.upgrade_to_csi();
+        }
+
+        let ref_index = if let Some(&index) = self.ref_lookup.get(chrom) {
+            if self.current_ref != Some(index) && self.closed_refs.contains(&index) {
+                return Err(format!(
+                    "VCF contig {chrom:?} reappears after another contig; cannot create a coordinate index"
+                ));
+            }
+            index
+        } else {
+            if let Some(previous) = self.current_ref.replace(self.refs.len()) {
+                self.closed_refs.insert(previous);
+            }
+            let index = self.refs.len();
+            self.ref_lookup.insert(chrom.to_owned(), index);
+            self.refs.push(RefIndexBuilder {
+                name: chrom.to_owned(),
+                ..RefIndexBuilder::default()
+            });
+            index
+        };
+        if self.current_ref != Some(ref_index) {
+            if let Some(previous) = self.current_ref.replace(ref_index) {
+                self.closed_refs.insert(previous);
+            }
+        }
+
+        let reference = &mut self.refs[ref_index];
+        if pos < reference.last_pos {
+            return Err(format!(
+                "VCF positions are not sorted on {chrom}: {pos} follows {}",
+                reference.last_pos
+            ));
+        }
+        reference.last_pos = pos;
+        self.max_pos = self.max_pos.max(end);
+        if reference.n_mapped == 0 {
+            reference.first_voff = beg_voff;
+        }
+        reference.last_end_voff = reference.last_end_voff.max(end_voff);
+        reference.n_mapped = reference.n_mapped.saturating_add(1);
+
+        let depth = if self.use_csi { CSI_DEPTH } else { TBI_DEPTH };
+        push_index_chunk(
+            reference
+                .bins
+                .entry(reg2bin(beg, end, TBI_MIN_SHIFT, depth))
+                .or_default(),
+            beg_voff,
+            end_voff,
+        );
+
+        let first_win = beg >> TBI_MIN_SHIFT;
+        let last_win = (end - 1) >> TBI_MIN_SHIFT;
+        if !self.use_csi {
+            let last_idx = last_win as usize;
+            if reference.linear_ioff.len() <= last_idx {
+                reference.linear_ioff.resize(last_idx + 1, 0);
+            }
+            for w in (first_win as usize)..=last_idx {
+                if reference.linear_ioff[w] == 0 || beg_voff < reference.linear_ioff[w] {
+                    reference.linear_ioff[w] = beg_voff;
+                }
+            }
+        } else {
+            for w in first_win..=last_win {
+                reference
+                    .csi_linear_ioff
+                    .entry(w)
+                    .and_modify(|existing| {
+                        if beg_voff < *existing {
+                            *existing = beg_voff;
+                        }
+                    })
+                    .or_insert(beg_voff);
+            }
+        }
+        Ok(())
+    }
+
+    /// Write a standards-compatible BGZF-compressed `.tbi` (ordinary genomic
+    /// coordinates) or `.csi` (coordinates beyond TBI's 2^29 limit) sidecar.
+    /// The sidecar is written beside the source through a unique temporary file
+    /// and atomically renamed after it is complete.
+    pub(crate) fn write_companion_index(&self, vcf_path: &Path) -> Result<PathBuf, String> {
+        if self.refs.is_empty() {
+            return Err("VCF contains no indexable variant records".to_owned());
+        }
+        if self.max_pos > CSI_MAX_COORD {
+            return Err(format!(
+                "maximum VCF coordinate {} exceeds CSI index capacity {CSI_MAX_COORD}",
+                self.max_pos
+            ));
+        }
+        let use_tbi = !self.use_csi && self.max_pos <= TBI_MAX_COORD;
+        let payload = if use_tbi {
+            self.encode_tbi()?
+        } else {
+            self.encode_csi()?
+        };
+        let suffix = if use_tbi { ".tbi" } else { ".csi" };
+        let index_path = append_suffix(vcf_path, suffix);
+
+        // Another run may have finished the same index while this process was
+        // doing its exact scan. Keep that completed index when it is valid.
+        if let Some((existing_path, _)) = load_companion_index_with_path(vcf_path) {
+            return Ok(existing_path);
+        }
+
+        let temp_path = unique_temp_path(&index_path);
+        let temp_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(|e| {
+                format!(
+                    "cannot create temporary VCF index {}: {e}",
+                    temp_path.display()
+                )
+            })?;
+        let write_result = write_bgzf_payload(temp_file, &payload);
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(format!(
+                "cannot write VCF index {}: {error}",
+                temp_path.display()
+            ));
+        }
+
+        // On Unix rename replaces a stale sidecar atomically. Windows does not
+        // replace an existing destination, so remove only the stale index after
+        // the complete temporary file has been written.
+        if index_path.exists() {
+            if let Some((existing_path, _)) = load_companion_index_with_path(vcf_path) {
+                let _ = fs::remove_file(&temp_path);
+                return Ok(existing_path);
+            }
+            #[cfg(windows)]
+            fs::remove_file(&index_path).map_err(|e| {
+                let _ = fs::remove_file(&temp_path);
+                format!(
+                    "cannot replace stale VCF index {}: {e}",
+                    index_path.display()
+                )
+            })?;
+        }
+        if let Err(error) = fs::rename(&temp_path, &index_path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(format!(
+                "cannot install VCF index {}: {error}",
+                index_path.display()
+            ));
+        }
+        Ok(index_path)
+    }
+
+    fn encode_tbi(&self) -> Result<Vec<u8>, String> {
+        let names = encode_reference_names(&self.refs)?;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"TBI\x01");
+        write_i32(
+            &mut out,
+            checked_i32(self.refs.len(), "TBI reference count")?,
+        );
+        for value in [2, 1, 2, 0, b'#' as i32, 0] {
+            write_i32(&mut out, value);
+        }
+        write_i32(&mut out, checked_i32(names.len(), "TBI reference names")?);
+        out.extend_from_slice(&names);
+        let tbi_pseudo_bin: u32 = 37450;
+        for reference in &self.refs {
+            let include_meta = reference.n_mapped > 0;
+            let n_bins = reference.bins.len() + usize::from(include_meta);
+            write_i32(&mut out, checked_i32(n_bins, "TBI bin count")?);
+            for (&bin, chunks) in &reference.bins {
+                write_u32(&mut out, bin);
+                write_i32(&mut out, checked_i32(chunks.len(), "TBI chunk count")?);
+                for chunk in chunks {
+                    write_u64(&mut out, chunk.beg);
+                    write_u64(&mut out, chunk.end);
+                }
+            }
+            if include_meta {
+                write_u32(&mut out, tbi_pseudo_bin);
+                write_i32(&mut out, 2);
+                write_u64(&mut out, reference.first_voff);
+                write_u64(&mut out, reference.last_end_voff);
+                write_u64(&mut out, reference.n_mapped);
+                write_u64(&mut out, 0);
+            }
+            let mut linear = reference.linear_ioff.clone();
+            fill_linear_index_gaps(&mut linear);
+            write_i32(
+                &mut out,
+                checked_i32(linear.len(), "TBI linear index length")?,
+            );
+            for offset in linear {
+                write_u64(&mut out, offset);
+            }
+        }
+        Ok(out)
+    }
+
+    fn encode_csi(&self) -> Result<Vec<u8>, String> {
+        let names = encode_reference_names(&self.refs)?;
+        let mut aux = Vec::with_capacity(28 + names.len());
+        for value in [2, 1, 2, 0, b'#' as i32, 0] {
+            write_i32(&mut aux, value);
+        }
+        write_i32(&mut aux, checked_i32(names.len(), "CSI reference names")?);
+        aux.extend_from_slice(&names);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"CSI\x01");
+        write_i32(&mut out, TBI_MIN_SHIFT as i32);
+        write_i32(&mut out, CSI_DEPTH as i32);
+        write_i32(&mut out, checked_i32(aux.len(), "CSI auxiliary data")?);
+        out.extend_from_slice(&aux);
+        write_i32(
+            &mut out,
+            checked_i32(self.refs.len(), "CSI reference count")?,
+        );
+        let csi_pseudo_bin = ((((1u64 << (3 * CSI_DEPTH + 3)) - 1) / 7) + 1) as u32;
+        for reference in &self.refs {
+            let include_meta = reference.n_mapped > 0;
+            let n_bins = reference.bins.len() + usize::from(include_meta);
+            write_i32(&mut out, checked_i32(n_bins, "CSI bin count")?);
+            for (&bin, chunks) in &reference.bins {
+                write_u32(&mut out, bin);
+                // Spec-compliant CSI loffset: minimum virtual offset of any record
+                // overlapping the bin's first 16 kb window (including ancestor bins),
+                // never exceeding the bin's own earliest chunk.
+                let bin_min = chunks.iter().map(|chunk| chunk.beg).min().unwrap_or(0);
+                let first_win = bin_first_linear_window(bin, CSI_DEPTH);
+                let loffset = reference
+                    .csi_linear_ioff
+                    .get(&first_win)
+                    .copied()
+                    .map_or(0, |win_min| win_min.min(bin_min));
+                write_u64(&mut out, loffset);
+                write_i32(&mut out, checked_i32(chunks.len(), "CSI chunk count")?);
+                for chunk in chunks {
+                    write_u64(&mut out, chunk.beg);
+                    write_u64(&mut out, chunk.end);
+                }
+            }
+            if include_meta {
+                write_u32(&mut out, csi_pseudo_bin);
+                write_u64(&mut out, 0);
+                write_i32(&mut out, 2);
+                write_u64(&mut out, reference.first_voff);
+                write_u64(&mut out, reference.last_end_voff);
+                write_u64(&mut out, reference.n_mapped);
+                write_u64(&mut out, 0);
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn push_index_chunk(chunks: &mut Vec<BgzfChunk>, beg: u64, end: u64) {
+    if let Some(last) = chunks.last_mut() {
+        if beg <= last.end {
+            last.end = last.end.max(end);
+            return;
+        }
+    }
+    chunks.push(BgzfChunk { beg, end });
+}
+
+fn reg2bin(beg: u64, end: u64, min_shift: u32, depth: u32) -> u32 {
+    let end = end.saturating_sub(1);
+    for level in (0..=depth).rev() {
+        let shift = min_shift + 3 * (depth - level);
+        if (beg >> shift) == (end >> shift) {
+            let offset = if level == 0 {
+                0
+            } else {
+                ((1u64 << (3 * level)) - 1) / 7
+            };
+            return (offset + (beg >> shift)) as u32;
+        }
+    }
+    0
+}
+
+fn fill_linear_index_gaps(offsets: &mut [u64]) {
+    let mut previous = 0;
+    for offset in offsets {
+        if *offset == 0 {
+            *offset = previous;
+        } else {
+            previous = *offset;
+        }
+    }
+}
+
+fn encode_reference_names(refs: &[RefIndexBuilder]) -> Result<Vec<u8>, String> {
+    let mut names = Vec::new();
+    for reference in refs {
+        names.extend_from_slice(reference.name.as_bytes());
+        names.push(0);
+    }
+    if names.is_empty() {
+        return Err("VCF index has no reference names".to_owned());
+    }
+    Ok(names)
+}
+
+fn checked_i32(value: usize, label: &str) -> Result<i32, String> {
+    i32::try_from(value).map_err(|_| format!("{label} exceeds the index format limit"))
+}
+
+fn write_i32(out: &mut Vec<u8>, value: i32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn write_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn write_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut value = path.as_os_str().to_os_string();
+    value.push(suffix);
+    PathBuf::from(value)
+}
+
+fn unique_temp_path(index_path: &Path) -> PathBuf {
+    let mut value = index_path.as_os_str().to_os_string();
+    let sequence = INDEX_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    value.push(format!(
+        ".tmp.{}.{}.{}",
+        std::process::id(),
+        nanos,
+        sequence
+    ));
+    PathBuf::from(value)
+}
+
+fn write_bgzf_payload(file: File, payload: &[u8]) -> io::Result<()> {
+    let mut output = BufWriter::new(file);
+    for raw in payload.chunks(60_000) {
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(raw)?;
+        let compressed = encoder.finish()?;
+        let block_size = 18usize + compressed.len() + 8;
+        if block_size > 65_536 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "compressed TBI/CSI block exceeds BGZF limit",
+            ));
+        }
+        let mut header = [
+            0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0xff, 0x06, 0, 0x42, 0x43, 0x02, 0, 0, 0,
+        ];
+        header[16..18].copy_from_slice(&((block_size - 1) as u16).to_le_bytes());
+        let mut crc = Crc::new();
+        crc.update(raw);
+        output.write_all(&header)?;
+        output.write_all(&compressed)?;
+        output.write_all(&crc.sum().to_le_bytes())?;
+        output.write_all(&(raw.len() as u32).to_le_bytes())?;
+    }
+    output.write_all(&BGZF_EOF_BLOCK)?;
+    output.flush()
+}
+
 /// Locate and parse a companion `.tbi` or `.csi` index for `vcf_path`, if present.
 pub(crate) fn load_companion_index(vcf_path: &Path) -> Option<VcfIndex> {
+    load_companion_index_with_path(vcf_path).map(|(_, index)| index)
+}
+
+fn load_companion_index_with_path(vcf_path: &Path) -> Option<(PathBuf, VcfIndex)> {
     let source = vcf_path.metadata().ok()?;
     let source_modified = source.modified().ok()?;
     let base = vcf_path.to_string_lossy();
@@ -260,7 +772,7 @@ pub(crate) fn load_companion_index(vcf_path: &Path) -> Option<VcfIndex> {
                 && index.ref_names.len() == index.refs.len()
                 && index.offsets_fit(source.len())
             {
-                return Some(index);
+                return Some((cand, index));
             }
         }
     }

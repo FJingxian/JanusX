@@ -505,6 +505,7 @@ class _WindowInspection:
     estimated_peak_rss_bytes: int = 0
     estimated: bool = False
     mode: str = "exact"
+    index_status: str | None = None
 
 
 def _marker_in_region(
@@ -733,6 +734,11 @@ def _inspect_target_dimensions(
                 max_window_cm_span=float(info["max_window_cm_span"]),
                 estimated=bool(info.get("estimated", False)),
                 mode=str(info.get("mode", "exact")),
+                index_status=(
+                    None
+                    if info.get("index_status") is None
+                    else str(info["index_status"])
+                ),
             )
 
         samples = 0
@@ -948,6 +954,7 @@ def _set_preflight_estimate(
         estimated_peak_rss_bytes=max(_process_rss_bytes(), 0) + window_bytes,
         estimated=bool(inspection.estimated or (reference_inspection is not None and reference_inspection.estimated)),
         mode=inspection.mode,
+        index_status=inspection.index_status,
     )
 
 def _janusx_version() -> str:
@@ -1814,6 +1821,16 @@ def main() -> int:
             window_markers=int(args.window_markers),
             threads=int(args.threads),
         )
+        def _emit_index_status(label: str, status: str | None) -> None:
+            if not status:
+                return
+            msg = f"{label} {status}"
+            is_warn = status.startswith("not created:")
+            (report_logger.warning if is_warn else report_logger.info)(msg)
+            if terminal_logger is not report_logger:
+                (terminal_logger.warning if is_warn else terminal_logger.info)(msg)
+
+        _emit_index_status("VCF coordinate index", inspection.index_status)
         # Sampled preflight uses an unbounded progress bar so an approximate
         # marker count never causes progress to stall at 100% early or jump.
         progress_total = (
@@ -1852,6 +1869,11 @@ def main() -> int:
                     window_markers=int(args.window_markers),
                     threads=int(args.threads),
                 )
+                if reference_inspection is not None:
+                    _emit_index_status(
+                        "Reference VCF coordinate index",
+                        reference_inspection.index_status,
+                    )
                 if (
                     reference_inspection is not None
                     and reference_inspection.estimated

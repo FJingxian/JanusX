@@ -23,7 +23,9 @@ use flate2::Crc;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::imp_vcf_index::{load_companion_index, BgzfByteRange};
+use crate::imp_vcf_index::{
+    can_write_companion_index, load_companion_index, BgzfByteRange, VcfIndexBuilder,
+};
 
 const DEFAULT_SAMPLE_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 const BGZF_SAMPLE_PROBES: usize = 24;
@@ -48,6 +50,8 @@ pub struct VcfPreflightResult {
     pub max_window_cm_span: f64,
     pub estimated: bool,
     pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_status: Option<String>,
 }
 
 #[inline]
@@ -630,21 +634,24 @@ impl<'a> WindowAccumulator<'a> {
     }
 }
 
-/// Return the slice prefix up to (and including) the 2nd `\t` so arbitrarily long
-/// CHROM/POS tokens are never truncated while sample columns are discarded immediately.
+/// Return the slice prefix up to (and including) the 4th `\t` (`CHROM\tPOS\tID\tREF\t`)
+/// so arbitrarily long CHROM/POS/REF tokens are never truncated while sample columns
+/// are discarded immediately.
 #[inline]
-fn prefix_through_second_tab(slice: &[u8]) -> &[u8] {
+fn prefix_through_fourth_tab(slice: &[u8]) -> &[u8] {
     if slice.starts_with(b"#") {
         return b"#";
     }
-    let Some(t1) = slice.iter().position(|&b| b == b'\t') else {
-        return slice;
-    };
-    let rest = &slice[t1 + 1..];
-    match rest.iter().position(|&b| b == b'\t') {
-        Some(t2) => &slice[..t1 + 1 + t2 + 1],
-        None => slice,
+    let mut tabs = 0usize;
+    for (idx, &b) in slice.iter().enumerate() {
+        if b == b'\t' {
+            tabs += 1;
+            if tabs == 4 {
+                return &slice[..=idx];
+            }
+        }
     }
+    slice
 }
 
 #[inline]
@@ -652,10 +659,10 @@ fn count_tabs(slice: &[u8]) -> usize {
     slice.iter().filter(|&&b| b == b'\t').count()
 }
 
-/// Parse `(chrom, pos)` from a single VCF data line using raw byte scanning
-/// (stops at the 2nd `\t` without touching sample columns).
+/// Parse `(chrom, pos, end_pos_1based_inclusive)` from a single VCF data line using
+/// raw byte scanning (reads `CHROM`, `POS`, and `REF.len()` without touching sample columns).
 #[inline]
-fn parse_vcf_chrom_pos_bytes(line: &[u8]) -> Option<(&[u8], u64)> {
+fn parse_vcf_chrom_pos_end_bytes(line: &[u8]) -> Option<(&[u8], u64, u64)> {
     let mut start = 0usize;
     while start < line.len() && (line[start] == b' ' || line[start] == b'\r') {
         start += 1;
@@ -669,12 +676,12 @@ fn parse_vcf_chrom_pos_bytes(line: &[u8]) -> Option<(&[u8], u64)> {
     if chrom.is_empty() {
         return None;
     }
-    let rest = &slice[tab1 + 1..];
-    let tab2 = rest
+    let rest1 = &slice[tab1 + 1..];
+    let tab2 = rest1
         .iter()
         .position(|&b| b == b'\t' || b == b'\r' || b == b'\n')
-        .unwrap_or(rest.len());
-    let pos_bytes = &rest[..tab2];
+        .unwrap_or(rest1.len());
+    let pos_bytes = &rest1[..tab2];
     if pos_bytes.is_empty() {
         return None;
     }
@@ -685,7 +692,28 @@ fn parse_vcf_chrom_pos_bytes(line: &[u8]) -> Option<(&[u8], u64)> {
         }
         pos = pos.checked_mul(10)?.checked_add((b - b'0') as u64)?;
     }
-    Some((chrom, pos))
+    let mut ref_len = 1usize;
+    if tab2 < rest1.len() && rest1[tab2] == b'\t' {
+        let rest2 = &rest1[tab2 + 1..];
+        if let Some(tab3) = rest2.iter().position(|&b| b == b'\t') {
+            let rest3 = &rest2[tab3 + 1..];
+            let tab4 = rest3
+                .iter()
+                .position(|&b| b == b'\t' || b == b'\r' || b == b'\n')
+                .unwrap_or(rest3.len());
+            if tab4 > 0 {
+                ref_len = tab4;
+            }
+        }
+    }
+    let end_pos = pos.saturating_add(ref_len.saturating_sub(1) as u64);
+    Some((chrom, pos, end_pos))
+}
+
+/// Parse `(chrom, pos)` from a single VCF data line.
+#[inline]
+fn parse_vcf_chrom_pos_bytes(line: &[u8]) -> Option<(&[u8], u64)> {
+    parse_vcf_chrom_pos_end_bytes(line).map(|(chrom, pos, _)| (chrom, pos))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1036,6 +1064,7 @@ fn inspect_bgzf_sampled(
         max_window_cm_span: 0.0,
         estimated: true,
         mode: "bgzf_sample".to_string(),
+        index_status: None,
     })
 }
 
@@ -1055,6 +1084,7 @@ fn inspect_gzip_head_sampled(path: &Path) -> Result<VcfPreflightResult, String> 
         max_window_cm_span: 0.0,
         estimated: true,
         mode: "gzip_head_sample".to_string(),
+        index_status: None,
     })
 }
 
@@ -1062,49 +1092,116 @@ struct ParsedBgzfBlock {
     /// Leading prefix before the first `\n`, kept through the 2nd `\t` (never truncating CHROM/POS).
     leading: Vec<u8>,
     /// Complete `(chrom, pos)` records fully contained inside this block (after first `\n` and before last `\n`).
-    records: Vec<(String, u64)>,
+    records: Vec<ParsedBgzfRecord>,
+    /// Virtual-offset distance from the start of this block through the first newline.
+    leading_end_uoff: usize,
     /// Trailing suffix after the last `\n`, kept through the 2nd `\t` (never truncating CHROM/POS).
     trailing: Vec<u8>,
+    trailing_start_uoff: usize,
+    block_offset: u64,
+    block_size: usize,
+    uncompressed_len: usize,
     /// True if the block contained at least one `\n`.
     has_newline: bool,
 }
 
-fn parse_bgzf_block_records(raw: &[u8], hdr: BgzfBlockHeader) -> Result<ParsedBgzfBlock, String> {
+struct ParsedBgzfRecord {
+    chrom: String,
+    pos: u64,
+    end_pos: u64,
+    start_uoff: usize,
+    end_uoff: usize,
+}
+
+fn block_virtual_start(block: &ParsedBgzfBlock, uoff: usize) -> Result<u64, String> {
+    if uoff >= block.uncompressed_len {
+        return block
+            .block_offset
+            .checked_add(block.block_size as u64)
+            .and_then(|offset| offset.checked_mul(1 << 16))
+            .ok_or_else(|| "BGZF virtual offset overflow while indexing VCF".to_owned());
+    }
+    if uoff > u16::MAX as usize {
+        return Err("BGZF virtual offset exceeds 16-bit block offset".to_owned());
+    }
+    block
+        .block_offset
+        .checked_mul(1 << 16)
+        .and_then(|offset| offset.checked_add(uoff as u64))
+        .ok_or_else(|| "BGZF virtual offset overflow while indexing VCF".to_owned())
+}
+
+fn block_virtual_end(block: &ParsedBgzfBlock, uoff: usize) -> Result<u64, String> {
+    block_virtual_start(block, uoff)
+}
+
+fn parse_bgzf_block_records_at(
+    raw: &[u8],
+    hdr: BgzfBlockHeader,
+    start_uoff: usize,
+    block_offset: u64,
+) -> Result<ParsedBgzfBlock, String> {
     let decompressed = decompress_bgzf_block(raw, hdr)
         .ok_or_else(|| "corrupt BGZF block during VCF preflight".to_string())?;
-    let Some(first_nl) = decompressed.iter().position(|&b| b == b'\n') else {
+    if start_uoff > 0 && start_uoff >= decompressed.len() {
+        return Err("indexed virtual offset is outside its BGZF block".to_string());
+    }
+    let slice = &decompressed[start_uoff..];
+    let Some(first_nl) = slice.iter().position(|&b| b == b'\n') else {
         return Ok(ParsedBgzfBlock {
-            leading: prefix_through_second_tab(&decompressed).to_vec(),
+            leading: prefix_through_fourth_tab(slice).to_vec(),
             records: Vec::new(),
+            leading_end_uoff: start_uoff,
             trailing: Vec::new(),
+            trailing_start_uoff: start_uoff,
+            block_offset,
+            block_size: hdr.block_size,
+            uncompressed_len: decompressed.len(),
             has_newline: false,
         });
     };
-    let last_nl = decompressed
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .unwrap_or(first_nl);
-    let leading = prefix_through_second_tab(&decompressed[..first_nl]).to_vec();
+    let last_nl = slice.iter().rposition(|&b| b == b'\n').unwrap_or(first_nl);
+    let leading = prefix_through_fourth_tab(&slice[..first_nl]).to_vec();
 
     let mut records = Vec::new();
     if last_nl > first_nl {
-        let middle = &decompressed[first_nl + 1..last_nl];
-        for line in middle.split(|&b| b == b'\n') {
-            if let Some((chrom_b, pos)) = parse_vcf_chrom_pos_bytes(line) {
+        let mut line_start = first_nl + 1;
+        while line_start < last_nl {
+            let Some(relative_nl) = slice[line_start..=last_nl]
+                .iter()
+                .position(|&byte| byte == b'\n')
+            else {
+                break;
+            };
+            let line_end = line_start + relative_nl;
+            let line = &slice[line_start..line_end];
+            if let Some((chrom_b, pos, end_pos)) = parse_vcf_chrom_pos_end_bytes(line) {
                 let chrom = std::str::from_utf8(chrom_b)
                     .map_err(|_| "invalid UTF-8 chromosome in VCF".to_string())?;
-                records.push((chrom.to_string(), pos));
+                records.push(ParsedBgzfRecord {
+                    chrom: chrom.to_string(),
+                    pos,
+                    end_pos,
+                    start_uoff: start_uoff + line_start,
+                    end_uoff: start_uoff + line_end + 1,
+                });
             }
+            line_start = line_end + 1;
         }
     }
 
-    let tail_slice = &decompressed[last_nl + 1..];
-    let trailing = prefix_through_second_tab(tail_slice).to_vec();
+    let tail_slice = &slice[last_nl + 1..];
+    let trailing = prefix_through_fourth_tab(tail_slice).to_vec();
 
     Ok(ParsedBgzfBlock {
         leading,
         records,
+        leading_end_uoff: start_uoff + first_nl + 1,
         trailing,
+        trailing_start_uoff: start_uoff + last_nl + 1,
+        block_offset,
+        block_size: hdr.block_size,
+        uncompressed_len: decompressed.len(),
         has_newline: true,
     })
 }
@@ -1308,6 +1405,7 @@ fn inspect_bgzf_indexed_ranges(
             max_window_cm_span: 0.0,
             estimated: false,
             mode: "exact_bgzf_indexed".to_string(),
+            index_status: None,
         });
     }
 
@@ -1407,7 +1505,9 @@ fn inspect_bgzf_indexed_ranges(
                 }
                 carry_line.clear();
 
-                for (chrom, pos) in blk.records {
+                for record in blk.records {
+                    let chrom = record.chrom;
+                    let pos = record.pos;
                     acc.push(&chrom, pos)?;
                 }
 
@@ -1434,7 +1534,7 @@ fn inspect_bgzf_indexed_ranges(
                         break;
                     }
                     if let Some(nl) = cont_out.iter().position(|&b| b == b'\n') {
-                        carry_line.extend_from_slice(prefix_through_second_tab(&cont_out[..nl]));
+                        carry_line.extend_from_slice(prefix_through_fourth_tab(&cont_out[..nl]));
                         if let Some((chrom_b, pos)) = parse_vcf_chrom_pos_bytes(&carry_line) {
                             let chrom = std::str::from_utf8(chrom_b)
                                 .map_err(|_| "invalid UTF-8 chromosome in VCF".to_string())?;
@@ -1442,8 +1542,8 @@ fn inspect_bgzf_indexed_ranges(
                         }
                         carry_line.clear();
                         break;
-                    } else if !carry_line.starts_with(b"#") && count_tabs(&carry_line) < 2 {
-                        carry_line.extend_from_slice(prefix_through_second_tab(&cont_out));
+                    } else if !carry_line.starts_with(b"#") && count_tabs(&carry_line) < 4 {
+                        carry_line.extend_from_slice(prefix_through_fourth_tab(&cont_out));
                     }
                 }
                 break;
@@ -1461,6 +1561,7 @@ fn inspect_bgzf_indexed_ranges(
         max_window_cm_span: acc.max_window_cm_span,
         estimated: false,
         mode: "exact_bgzf_indexed".to_string(),
+        index_status: None,
     })
 }
 
@@ -1469,44 +1570,7 @@ fn parse_bgzf_block_records_from(
     hdr: BgzfBlockHeader,
     start_uoff: usize,
 ) -> Result<ParsedBgzfBlock, String> {
-    let decompressed = decompress_bgzf_block(raw, hdr)
-        .ok_or_else(|| "corrupt BGZF block during VCF preflight".to_string())?;
-    if start_uoff > 0 && start_uoff >= decompressed.len() {
-        return Err("indexed virtual offset is outside its BGZF block".to_string());
-    }
-    let slice = &decompressed[start_uoff..];
-    let Some(first_nl) = slice.iter().position(|&b| b == b'\n') else {
-        return Ok(ParsedBgzfBlock {
-            leading: prefix_through_second_tab(slice).to_vec(),
-            records: Vec::new(),
-            trailing: Vec::new(),
-            has_newline: false,
-        });
-    };
-    let last_nl = slice.iter().rposition(|&b| b == b'\n').unwrap_or(first_nl);
-    let leading = prefix_through_second_tab(&slice[..first_nl]).to_vec();
-
-    let mut records = Vec::new();
-    if last_nl > first_nl {
-        let middle = &slice[first_nl + 1..last_nl];
-        for line in middle.split(|&b| b == b'\n') {
-            if let Some((chrom_b, pos)) = parse_vcf_chrom_pos_bytes(line) {
-                let chrom = std::str::from_utf8(chrom_b)
-                    .map_err(|_| "invalid UTF-8 chromosome in VCF".to_string())?;
-                records.push((chrom.to_string(), pos));
-            }
-        }
-    }
-
-    let tail_slice = &slice[last_nl + 1..];
-    let trailing = prefix_through_second_tab(tail_slice).to_vec();
-
-    Ok(ParsedBgzfBlock {
-        leading,
-        records,
-        trailing,
-        has_newline: true,
-    })
+    parse_bgzf_block_records_at(raw, hdr, start_uoff, 0)
 }
 
 /// Exact parallel BGZF preflight scan using `rayon` + `flate2(zlib-rs)`,
@@ -1522,8 +1586,14 @@ fn inspect_bgzf_exact_parallel(
     overlap_cm: f64,
     window_markers: usize,
     threads: usize,
+    build_index_after_scan: bool,
 ) -> Result<VcfPreflightResult, String> {
     let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let source_metadata = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let source_len = source_metadata.len();
+    let source_modified = source_metadata.modified().ok();
     if start_offset > 0 {
         file.seek(SeekFrom::Start(start_offset))
             .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1536,14 +1606,27 @@ fn inspect_bgzf_exact_parallel(
 
     let mut acc =
         WindowAccumulator::new(map, region, window_cm, overlap_cm, window_markers, threads);
-    let mut early_stop = region.and_then(|filter| EarlyStopTracker::new(filter, declared_contigs));
+    // A newly generated companion index must describe the whole VCF. When
+    // building one, keep scanning after the requested region; the accumulator
+    // still counts only rows selected by `region`.
+    let mut early_stop = if build_index_after_scan {
+        None
+    } else {
+        region.and_then(|filter| EarlyStopTracker::new(filter, declared_contigs))
+    };
     let mut stopped_early = false;
     let mut discard_first_leading = start_offset > 0;
     let mut carry_line: Vec<u8> = Vec::with_capacity(256);
+    let mut carry_start_voff = None;
     let mut hdr_buf = [0u8; 256];
+    let mut index_builder =
+        (build_index_after_scan && start_offset == 0).then(VcfIndexBuilder::default);
+    let mut index_status = (build_index_after_scan && start_offset > 0)
+        .then(|| "not created: preflight scanned only a region".to_owned());
+    let mut last_data_end_voff = None;
 
     'outer: loop {
-        let mut batch: Vec<(Vec<u8>, BgzfBlockHeader)> = Vec::with_capacity(BGZF_BATCH_BLOCKS);
+        let mut batch: Vec<(u64, Vec<u8>, BgzfBlockHeader)> = Vec::with_capacity(BGZF_BATCH_BLOCKS);
         for _ in 0..BGZF_BATCH_BLOCKS {
             let start_pos = file
                 .stream_position()
@@ -1576,7 +1659,7 @@ fn inspect_bgzf_exact_parallel(
                 file.seek(SeekFrom::Start(start_pos + hdr.block_size as u64))
                     .map_err(|e| format!("{}: {e}", path.display()))?;
             }
-            batch.push((block, hdr));
+            batch.push((start_pos, block, hdr));
         }
 
         if batch.is_empty() {
@@ -1586,17 +1669,25 @@ fn inspect_bgzf_exact_parallel(
         let parsed_blocks: Result<Vec<ParsedBgzfBlock>, String> = pool.install(|| {
             batch
                 .par_iter()
-                .map(|(raw, hdr)| parse_bgzf_block_records(raw, *hdr))
+                .map(|(block_offset, raw, hdr)| {
+                    parse_bgzf_block_records_at(raw, *hdr, 0, *block_offset)
+                })
                 .collect()
         });
         let parsed_blocks = parsed_blocks?;
 
         for blk in parsed_blocks {
+            if blk.uncompressed_len > 0 {
+                last_data_end_voff = Some(block_virtual_end(&blk, blk.uncompressed_len)?);
+            }
             if !blk.has_newline {
                 if !discard_first_leading
                     && !carry_line.starts_with(b"#")
-                    && count_tabs(&carry_line) < 2
+                    && count_tabs(&carry_line) < 4
                 {
+                    if carry_start_voff.is_none() {
+                        carry_start_voff = Some(block_virtual_start(&blk, 0)?);
+                    }
                     carry_line.extend_from_slice(&blk.leading);
                 }
                 continue;
@@ -1604,11 +1695,15 @@ fn inspect_bgzf_exact_parallel(
             if discard_first_leading {
                 discard_first_leading = false;
                 carry_line.clear();
+                carry_start_voff = None;
             } else {
-                if !carry_line.starts_with(b"#") && count_tabs(&carry_line) < 2 {
+                if carry_line.is_empty() {
+                    carry_start_voff = Some(block_virtual_start(&blk, 0)?);
+                }
+                if !carry_line.starts_with(b"#") && count_tabs(&carry_line) < 4 {
                     carry_line.extend_from_slice(&blk.leading);
                 }
-                if let Some((chrom_b, pos)) = parse_vcf_chrom_pos_bytes(&carry_line) {
+                if let Some((chrom_b, pos, end_pos)) = parse_vcf_chrom_pos_end_bytes(&carry_line) {
                     let chrom = std::str::from_utf8(chrom_b)
                         .map_err(|_| "invalid UTF-8 chromosome in VCF".to_string())?;
                     if early_stop
@@ -1619,27 +1714,49 @@ fn inspect_bgzf_exact_parallel(
                         break 'outer;
                     }
                     acc.push(chrom, pos)?;
+                    if let Some(builder) = index_builder.as_mut() {
+                        let beg = carry_start_voff.unwrap_or(block_virtual_start(&blk, 0)?);
+                        let end = block_virtual_end(&blk, blk.leading_end_uoff)?;
+                        if let Err(error) = builder.add_record(chrom, pos, end_pos, beg, end) {
+                            index_builder = None;
+                            index_status = Some(format!("not created: {error}"));
+                        }
+                    }
                 }
                 carry_line.clear();
+                carry_start_voff = None;
             }
 
-            for (chrom, pos) in blk.records {
+            for record in &blk.records {
+                let chrom = &record.chrom;
+                let pos = record.pos;
                 if early_stop
                     .as_mut()
-                    .is_some_and(|t| t.should_stop(&chrom, pos))
+                    .is_some_and(|t| t.should_stop(chrom, pos))
                 {
                     stopped_early = true;
                     break 'outer;
                 }
-                acc.push(&chrom, pos)?;
+                acc.push(chrom, pos)?;
+                if let Some(builder) = index_builder.as_mut() {
+                    let beg = block_virtual_start(&blk, record.start_uoff)?;
+                    let end = block_virtual_end(&blk, record.end_uoff)?;
+                    if let Err(error) = builder.add_record(chrom, pos, record.end_pos, beg, end) {
+                        index_builder = None;
+                        index_status = Some(format!("not created: {error}"));
+                    }
+                }
             }
 
+            if !blk.trailing.is_empty() && carry_start_voff.is_none() {
+                carry_start_voff = Some(block_virtual_start(&blk, blk.trailing_start_uoff)?);
+            }
             carry_line.extend_from_slice(&blk.trailing);
         }
     }
 
     if !stopped_early && !carry_line.is_empty() {
-        if let Some((chrom_b, pos)) = parse_vcf_chrom_pos_bytes(&carry_line) {
+        if let Some((chrom_b, pos, end_pos)) = parse_vcf_chrom_pos_end_bytes(&carry_line) {
             let chrom = std::str::from_utf8(chrom_b)
                 .map_err(|_| "invalid UTF-8 chromosome in VCF".to_string())?;
             if !early_stop
@@ -1647,10 +1764,34 @@ fn inspect_bgzf_exact_parallel(
                 .is_some_and(|t| t.should_stop(chrom, pos))
             {
                 acc.push(chrom, pos)?;
+                if let Some(builder) = index_builder.as_mut() {
+                    let beg = carry_start_voff.unwrap_or(0);
+                    let end = last_data_end_voff.unwrap_or(0);
+                    if let Err(error) = builder.add_record(chrom, pos, end_pos, beg, end) {
+                        index_builder = None;
+                        index_status = Some(format!("not created: {error}"));
+                    }
+                }
             }
         }
     }
     acc.finish()?;
+
+    if stopped_early && index_builder.is_some() {
+        index_status = Some("not created: preflight stopped before end of VCF".to_owned());
+    } else if let Some(builder) = index_builder {
+        let source_unchanged = path.metadata().is_ok_and(|metadata| {
+            metadata.len() == source_len && metadata.modified().ok() == source_modified
+        });
+        index_status = Some(if !source_unchanged {
+            "not created: source file changed during preflight".to_owned()
+        } else {
+            match builder.write_companion_index(path) {
+                Ok(index_path) => format!("created {}", index_path.display()),
+                Err(error) => format!("not created: {error}"),
+            }
+        });
+    }
 
     Ok(VcfPreflightResult {
         samples,
@@ -1665,6 +1806,7 @@ fn inspect_bgzf_exact_parallel(
         } else {
             "exact_bgzf_parallel".to_string()
         },
+        index_status,
     })
 }
 
@@ -1746,6 +1888,7 @@ fn inspect_vcf_exact_stream(
         max_window_cm_span: acc.max_window_cm_span,
         estimated: false,
         mode: "exact_stream".to_string(),
+        index_status: None,
     })
 }
 
@@ -1782,7 +1925,9 @@ pub fn inspect_vcf_preflight(
         let (samples, mut declared_contigs) = read_vcf_header(path, true)?;
         if let Some(ref filter) = region_filter {
             // 1) Companion `.tbi` / `.csi` index jump (fastest, O(range_bytes)).
-            if let Some(index) = load_companion_index(path) {
+            let existing_index = load_companion_index(path);
+            let mut build_index_after_scan = existing_index.is_none();
+            if let Some(index) = existing_index {
                 let query_tuples = filter.query_tuples();
                 let byte_ranges = index.query_byte_ranges(&query_tuples, normalize_chrom_key);
                 if let Ok(indexed_res) = inspect_bgzf_indexed_ranges(
@@ -1798,7 +1943,29 @@ pub fn inspect_vcf_preflight(
                 ) {
                     return Ok(indexed_res);
                 }
+                build_index_after_scan = true;
             }
+            // Only perform a full-file scan to create a sidecar index when the
+            // source directory is actually writable; on read-only shared paths
+            // (e.g. HPC reference panels), keep the fast binary-search + early-stop path.
+            let dir_writable = build_index_after_scan && can_write_companion_index(path);
+            if dir_writable {
+                return inspect_bgzf_exact_parallel(
+                    path,
+                    samples,
+                    0,
+                    Some(filter),
+                    &declared_contigs,
+                    &map,
+                    window_cm,
+                    overlap_cm,
+                    window_markers,
+                    threads,
+                    true,
+                );
+            }
+            let readonly_status = build_index_after_scan
+                .then(|| "not created: target directory is not writable".to_owned());
             // 2) Index-free single-chromosome BGZF binary search + early stop.
             if !trust_contig_header() {
                 declared_contigs.clear();
@@ -1814,10 +1981,11 @@ pub fn inspect_vcf_preflight(
                         max_window_cm_span: 0.0,
                         estimated: false,
                         mode: "exact_bgzf_seek_parallel".to_string(),
+                        index_status: readonly_status,
                     });
                 }
                 BgzfSeekPlan::StartOffset(start_offset) => {
-                    return inspect_bgzf_exact_parallel(
+                    let mut res = inspect_bgzf_exact_parallel(
                         path,
                         samples,
                         start_offset,
@@ -1828,7 +1996,12 @@ pub fn inspect_vcf_preflight(
                         overlap_cm,
                         window_markers,
                         threads,
-                    );
+                        false,
+                    )?;
+                    if res.index_status.is_none() {
+                        res.index_status = readonly_status;
+                    }
+                    return Ok(res);
                 }
             }
         }
@@ -1843,6 +2016,7 @@ pub fn inspect_vcf_preflight(
             overlap_cm,
             window_markers,
             threads,
+            false,
         );
     }
 

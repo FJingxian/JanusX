@@ -33,17 +33,19 @@ pub enum HaploidIbdMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AncestryModel {
-    #[default]
+    /// PBWT-accelerated Viterbi ancestry inference.
     Viterbi,
+    /// Original CUBIC founder ancestry HMM (Mott et al.).
     Mott,
-    /// Experimental noise-adaptive open-set Forward-Backward ancestry model (NA-IBD V1).
-    NaFb,
+    /// Noise-adaptive open-set hidden Markov model with posterior-based ancestry inference.
+    #[default]
+    Naohmm,
 }
 
-/// Within-Known-run parent decoding mode for `na_fb` (`--na-decode`).
+/// Within-Known-run parent decoding mode for `naohmm` (`--naohmm-decode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum NaDecodeMode {
+pub enum NaohmmDecodeMode {
     /// Stepwise parent argmax over merged marginal posteriors (default).
     #[default]
     Argmax,
@@ -106,43 +108,43 @@ fn default_mott_max_markers_per_chrom() -> usize {
 fn default_mott_ambiguity_delta() -> f64 {
     0.02
 }
-fn default_na_unknown_prior() -> f64 {
+fn default_naohmm_unknown_prior() -> f64 {
     0.05
 }
-fn default_na_overdispersion() -> f64 {
+fn default_naohmm_overdispersion() -> f64 {
     0.06
 }
-fn default_na_recomb_rate() -> f64 {
+fn default_naohmm_recomb_rate() -> f64 {
     1.0
 }
-fn default_na_unknown_threshold() -> f64 {
+fn default_naohmm_unknown_threshold() -> f64 {
     0.50
 }
-fn default_na_ambiguity_margin() -> f64 {
+fn default_naohmm_ambiguity_margin() -> f64 {
     0.10
 }
-fn default_na_min_posterior() -> f64 {
+fn default_naohmm_min_posterior() -> f64 {
     0.75
 }
-fn default_na_burst_prob() -> f64 {
+fn default_naohmm_burst_prob() -> f64 {
     0.02
 }
-fn default_na_unknown_llr_bias() -> f64 {
+fn default_naohmm_unknown_llr_bias() -> f64 {
     0.0
 }
-fn default_na_min_switch_cm() -> f64 {
+fn default_naohmm_min_switch_cm() -> f64 {
     0.5
 }
-fn default_na_emit_ambiguous_map() -> bool {
+fn default_naohmm_emit_ambiguous_map() -> bool {
     true
 }
-fn default_na_max_adaptive_err() -> f64 {
+fn default_naohmm_max_adaptive_err() -> f64 {
     0.05
 }
-fn default_na_decode_switch_cost() -> f64 {
+fn default_naohmm_decode_switch_cost() -> f64 {
     0.25
 }
-fn default_na_near_bg_weight() -> f64 {
+fn default_naohmm_near_bg_weight() -> f64 {
     0.50
 }
 fn default_cm_per_mb() -> f64 {
@@ -185,49 +187,49 @@ pub struct HaploidIbdConfig {
     pub mott_write_posterior: bool,
     pub mott_write_diagnostics: bool,
     pub mott_ambiguity_delta: f64,
-    /// Total stationary prior mass `pi_U` of the explicit Unknown state in `na_fb`
+    /// Total stationary prior mass `pi_U` of the explicit Unknown state in `naohmm`
     /// (invariant to candidate count `K`, default: `0.05`, must lie in `(0, 1)`).
-    pub na_unknown_prior: f64,
-    /// Intra-step LD / error overdispersion parameter `rho >= 0` in `na_fb`
+    pub naohmm_unknown_prior: f64,
+    /// Intra-step LD / error overdispersion parameter `rho >= 0` in `naohmm`
     /// (`0.0` recovers exact independent-site frequency-aware LLR; default: `0.06`).
-    pub na_overdispersion: f64,
-    /// Effective genetic switch rate (switches per Morgan) in `na_fb` (default: `1.0`).
-    pub na_recomb_rate: f64,
-    /// Marginal Unknown posterior threshold `tau_U` for Out-of-panel calls in `na_fb`
+    pub naohmm_overdispersion: f64,
+    /// Effective genetic switch rate (switches per Morgan) in `naohmm` (default: `1.0`).
+    pub naohmm_recomb_rate: f64,
+    /// Marginal Unknown posterior threshold `tau_U` for Out-of-panel calls in `naohmm`
     /// (default: `0.50`, must lie in `(0, 1)`).
-    pub na_unknown_threshold: f64,
-    /// Minimum top-1 vs top-2 parent-level posterior margin in `na_fb` below which
+    pub naohmm_unknown_threshold: f64,
+    /// Minimum top-1 vs top-2 parent-level posterior margin in `naohmm` below which
     /// an in-panel step is classified as Ambiguous (default: `0.10`, in `[0, 1)`).
-    pub na_ambiguity_margin: f64,
-    /// Minimum top-parent marginal posterior required for a `Known` call in `na_fb`
+    pub naohmm_ambiguity_margin: f64,
+    /// Minimum top-parent marginal posterior required for a `Known` call in `naohmm`
     /// (default: `0.75`, must lie in `(0, 1)`).
-    pub na_min_posterior: f64,
-    /// Per-step local error-burst mixture probability in `na_fb` when `na_overdispersion > 0`
+    pub naohmm_min_posterior: f64,
+    /// Per-step local error-burst mixture probability in `naohmm` when `naohmm_overdispersion > 0`
     /// (`0.0` disables burst mixing; default: `0.02`, must lie in `[0, 0.5)`).
-    pub na_burst_prob: f64,
-    /// Per-effective-marker Unknown LLR baseline offset in `na_fb` (nats/eff_marker,
+    pub naohmm_burst_prob: f64,
+    /// Per-effective-marker Unknown LLR baseline offset in `naohmm` (nats/eff_marker,
     /// `>= 0.0`, default: `0.0`). Raising this shifts the open-set Pareto operating point
     /// smoothly toward higher out-of-panel recall across both 40K chip and 12M WGS.
-    pub na_unknown_llr_bias: f64,
+    pub naohmm_unknown_llr_bias: f64,
     /// Minimum interior segment span in cM below which micro-switches or short ambiguous
-    /// dips flanked by the same founder are absorbed in `na_fb` (`0.0` disables; default: `0.5`).
-    pub na_min_switch_cm: f64,
-    /// Emit in-panel `Ambiguous` steps (`P(U) < na_unknown_threshold`) as MAP `Known`
+    /// dips flanked by the same founder are absorbed in `naohmm` (`0.0` disables; default: `0.5`).
+    pub naohmm_min_switch_cm: f64,
+    /// Emit in-panel `Ambiguous` steps (`P(U) < naohmm_unknown_threshold`) as MAP `Known`
     /// segments with calibrated marginal `confidence` and `ambiguous_parents` (default: `true`).
-    pub na_emit_ambiguous_map: bool,
-    /// Upper cap for `na_fb`'s dedicated per-haplotype adaptive noise estimator
+    pub naohmm_emit_ambiguous_map: bool,
+    /// Upper cap for `naohmm`'s dedicated per-haplotype adaptive noise estimator
     /// (`0.0` disables adaptation; default: `0.05`, must lie in `[0, 0.20]`).
-    pub na_max_adaptive_err: f64,
-    /// Within-Known-run parent decoding mode in `na_fb` (`argmax` or `path`, default: `argmax`).
-    pub na_decode: NaDecodeMode,
-    /// Parent-switch cost in cM for `--na-decode path` (`>= 0.0`, default: `0.25`).
-    pub na_decode_switch_cost: f64,
+    pub naohmm_max_adaptive_err: f64,
+    /// Within-Known-run parent decoding mode in `naohmm` (`argmax` or `path`, default: `argmax`).
+    pub naohmm_decode: NaohmmDecodeMode,
+    /// Parent-switch cost in cM for `--naohmm-decode path` (`>= 0.0`, default: `0.25`).
+    pub naohmm_decode_switch_cost: f64,
     /// Mixture weight in `[0.0, 1.0)` for the window-level leave-one-reference-out (LORO)
-    /// near-related panel background in `na_fb`'s Unknown emission (`0.0` disables and
+    /// near-related panel background in `naohmm`'s Unknown emission (`0.0` disables and
     /// recovers pure independent-site `U_indep`; default: `0.50`).
-    pub na_near_bg_weight: f64,
-    /// Write per-sample 4-state diagnostic summary `<out>.na_diagnostics.tsv` in `na_fb`.
-    pub na_write_diagnostics: bool,
+    pub naohmm_near_bg_weight: f64,
+    /// Write per-sample 4-state diagnostic summary `<out>.naohmm_diagnostics.tsv` in `naohmm`.
+    pub naohmm_write_diagnostics: bool,
     pub cm_per_mb: f64,
     pub write_tsv: bool,
 }
@@ -247,7 +249,7 @@ impl Default for HaploidIbdConfig {
             max_gap_cm: default_max_gap_cm(),
             max_mismatch_rate: default_max_mismatch_rate(),
             min_markers: default_min_markers(),
-            ancestry_model: AncestryModel::Viterbi,
+            ancestry_model: AncestryModel::Naohmm,
             ancestry_switch_penalty: default_ancestry_switch_penalty(),
             ancestry_top_donors: default_ancestry_top_donors(),
             ancestry_step_cm: default_ancestry_step_cm(),
@@ -261,21 +263,21 @@ impl Default for HaploidIbdConfig {
             mott_write_posterior: false,
             mott_write_diagnostics: false,
             mott_ambiguity_delta: default_mott_ambiguity_delta(),
-            na_unknown_prior: default_na_unknown_prior(),
-            na_overdispersion: default_na_overdispersion(),
-            na_recomb_rate: default_na_recomb_rate(),
-            na_unknown_threshold: default_na_unknown_threshold(),
-            na_ambiguity_margin: default_na_ambiguity_margin(),
-            na_min_posterior: default_na_min_posterior(),
-            na_burst_prob: default_na_burst_prob(),
-            na_unknown_llr_bias: default_na_unknown_llr_bias(),
-            na_min_switch_cm: default_na_min_switch_cm(),
-            na_emit_ambiguous_map: default_na_emit_ambiguous_map(),
-            na_max_adaptive_err: default_na_max_adaptive_err(),
-            na_decode: NaDecodeMode::Argmax,
-            na_decode_switch_cost: default_na_decode_switch_cost(),
-            na_near_bg_weight: default_na_near_bg_weight(),
-            na_write_diagnostics: false,
+            naohmm_unknown_prior: default_naohmm_unknown_prior(),
+            naohmm_overdispersion: default_naohmm_overdispersion(),
+            naohmm_recomb_rate: default_naohmm_recomb_rate(),
+            naohmm_unknown_threshold: default_naohmm_unknown_threshold(),
+            naohmm_ambiguity_margin: default_naohmm_ambiguity_margin(),
+            naohmm_min_posterior: default_naohmm_min_posterior(),
+            naohmm_burst_prob: default_naohmm_burst_prob(),
+            naohmm_unknown_llr_bias: default_naohmm_unknown_llr_bias(),
+            naohmm_min_switch_cm: default_naohmm_min_switch_cm(),
+            naohmm_emit_ambiguous_map: default_naohmm_emit_ambiguous_map(),
+            naohmm_max_adaptive_err: default_naohmm_max_adaptive_err(),
+            naohmm_decode: NaohmmDecodeMode::Argmax,
+            naohmm_decode_switch_cost: default_naohmm_decode_switch_cost(),
+            naohmm_near_bg_weight: default_naohmm_near_bg_weight(),
+            naohmm_write_diagnostics: false,
             cm_per_mb: default_cm_per_mb(),
             write_tsv: false,
         }
@@ -301,7 +303,7 @@ pub struct HaploidIbdSummary {
     #[serde(default)]
     pub mott_diagnostics_path: Option<String>,
     #[serde(default)]
-    pub na_diagnostics_path: Option<String>,
+    pub naohmm_diagnostics_path: Option<String>,
     #[serde(default)]
     pub aligned_exact_markers: u64,
     #[serde(default)]

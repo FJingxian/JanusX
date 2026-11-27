@@ -8,7 +8,7 @@
 pub mod ancestry;
 pub mod ibd;
 pub mod mott;
-pub mod na_fb;
+pub mod naohmm;
 pub mod pbwt;
 pub mod phasing;
 pub mod post;
@@ -25,7 +25,7 @@ use mott::{
     paint_chromosome_mott_cancellable, select_even_marker_indices, MottCoreConfig,
     MottPosteriorMatrix, MottSegmentDiagnostic,
 };
-use na_fb::{paint_chromosome_na_fb_cancellable, NaFbCoreConfig, NaSampleDiagnosticAcc};
+use naohmm::{paint_chromosome_naohmm_cancellable, NaohmmCoreConfig, NaohmmSampleDiagnosticAcc};
 use phasing::{phase_unphased_diploids_one_pass, DisjointPhaseBlock, SampleHaplotypeLayout};
 use rayon::prelude::*;
 use sparse_io::{
@@ -138,8 +138,9 @@ where
             ));
         }
     }
-    if mode == HaploidIbdMode::MultiParentAncestry && config.ancestry_model == AncestryModel::NaFb {
-        NaFbCoreConfig::from_ibd_config(&config)?;
+    if mode == HaploidIbdMode::MultiParentAncestry && config.ancestry_model == AncestryModel::Naohmm
+    {
+        NaohmmCoreConfig::from_ibd_config(&config)?;
     }
 
     let mut ref_reader_opt = if let Some(ref_path) = &config.reference {
@@ -206,8 +207,8 @@ where
     let mut total_sparse_nnz: u64 = 0;
     let mut all_mott_posteriors: Vec<MottPosteriorMatrix> = Vec::new();
     let mut all_mott_diagnostics: Vec<MottSegmentDiagnostic> = Vec::new();
-    let mut all_na_diagnostics: Vec<NaSampleDiagnosticAcc> =
-        vec![NaSampleDiagnosticAcc::default(); target_sample_ids.len()];
+    let mut all_naohmm_diagnostics: Vec<NaohmmSampleDiagnosticAcc> =
+        vec![NaohmmSampleDiagnosticAcc::default(); target_sample_ids.len()];
 
     let mut emit_progress = |stage: &str,
                              chrom: &str,
@@ -570,9 +571,9 @@ where
                         mott_selected_markers += mott_out.selected_markers as u64;
                         mott_out.selected_markers as u64
                     }
-                    AncestryModel::NaFb => {
-                        let na_out = pool.install(|| {
-                            paint_chromosome_na_fb_cancellable(
+                    AncestryModel::Naohmm => {
+                        let naohmm_out = pool.install(|| {
+                            paint_chromosome_naohmm_cancellable(
                                 &joint_matrix,
                                 &ref_layout,
                                 &tgt_layout,
@@ -583,14 +584,14 @@ where
                                 cancelled,
                             )
                         })?;
-                        all_ancestry_segments.extend(na_out.segments);
-                        all_divergent_segments.extend(na_out.divergent_segments);
-                        total_sparse_bins += na_out.bins.bin_starts_bp.len() as u64;
-                        total_sparse_nnz += na_out.bins.dosage.len() as u64;
-                        drop(na_out.bins);
-                        for (dst, src) in all_na_diagnostics
+                        all_ancestry_segments.extend(naohmm_out.segments);
+                        all_divergent_segments.extend(naohmm_out.divergent_segments);
+                        total_sparse_bins += naohmm_out.bins.bin_starts_bp.len() as u64;
+                        total_sparse_nnz += naohmm_out.bins.dosage.len() as u64;
+                        drop(naohmm_out.bins);
+                        for (dst, src) in all_naohmm_diagnostics
                             .iter_mut()
-                            .zip(na_out.sample_diagnostics.iter())
+                            .zip(naohmm_out.sample_diagnostics.iter())
                         {
                             dst.add_assign(src);
                         }
@@ -665,7 +666,7 @@ where
     let write_v3_ancestry = mode == HaploidIbdMode::MultiParentAncestry
         && matches!(
             config.ancestry_model,
-            AncestryModel::Viterbi | AncestryModel::NaFb
+            AncestryModel::Viterbi | AncestryModel::Naohmm
         );
     let archive = HaploidSparseArchive {
         version: if write_v3_ancestry { 3 } else { 2 },
@@ -752,15 +753,15 @@ where
         None
     };
 
-    let na_diagnostics_path = if mode == HaploidIbdMode::MultiParentAncestry
-        && config.ancestry_model == AncestryModel::NaFb
-        && config.na_write_diagnostics
+    let naohmm_diagnostics_path = if mode == HaploidIbdMode::MultiParentAncestry
+        && config.ancestry_model == AncestryModel::Naohmm
+        && config.naohmm_write_diagnostics
     {
-        let diagnostics_path = na_diagnostics_tsv_output_path(&config.output);
-        write_na_diagnostics_tsv_atomic(
+        let diagnostics_path = naohmm_diagnostics_tsv_output_path(&config.output);
+        write_naohmm_diagnostics_tsv_atomic(
             &diagnostics_path,
             &target_sample_ids,
-            &all_na_diagnostics,
+            &all_naohmm_diagnostics,
             cancelled,
         )?;
         Some(diagnostics_path.to_string_lossy().into_owned())
@@ -793,7 +794,7 @@ where
         tsv_path,
         posterior_path,
         mott_diagnostics_path,
-        na_diagnostics_path,
+        naohmm_diagnostics_path,
         aligned_exact_markers,
         aligned_swapped_markers,
         aligned_incompatible_markers,
@@ -806,7 +807,7 @@ where
 static SPOOL_COUNTER: AtomicU64 = AtomicU64::new(0);
 static MOTT_POSTERIOR_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static MOTT_DIAGNOSTICS_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-static NA_DIAGNOSTICS_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static NAOHMM_DIAGNOSTICS_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Disk-backed per-chromosome reference spool that keeps peak RAM strictly
 /// bounded to a single chromosome even when target and reference files have
@@ -1023,16 +1024,16 @@ fn mott_diagnostics_tsv_output_path(path: &Path) -> PathBuf {
     PathBuf::from(format!("{stem}.mott_diagnostics.tsv.gz"))
 }
 
-fn na_diagnostics_tsv_output_path(path: &Path) -> PathBuf {
+fn naohmm_diagnostics_tsv_output_path(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
     let stem = s.strip_suffix(".jhibd").unwrap_or(&s);
-    PathBuf::from(format!("{stem}.na_diagnostics.tsv"))
+    PathBuf::from(format!("{stem}.naohmm_diagnostics.tsv"))
 }
 
-fn write_na_diagnostics_tsv_atomic(
+fn write_naohmm_diagnostics_tsv_atomic(
     path: &Path,
     sample_ids: &[String],
-    diagnostics: &[NaSampleDiagnosticAcc],
+    diagnostics: &[NaohmmSampleDiagnosticAcc],
     cancelled: Option<&AtomicBool>,
 ) -> Result<(), String> {
     if is_cancelled(cancelled) {
@@ -1047,18 +1048,22 @@ fn write_na_diagnostics_tsv_atomic(
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("na_diagnostics.tsv");
-    let tmp_id = NA_DIAGNOSTICS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        .unwrap_or("naohmm_diagnostics.tsv");
+    let tmp_id = NAOHMM_DIAGNOSTICS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{tmp_id}", std::process::id()));
     let write_res = (|| -> Result<(), String> {
-        let file = File::create(&tmp_path)
-            .map_err(|err| format!("create temp na diagnostics {}: {err}", tmp_path.display()))?;
+        let file = File::create(&tmp_path).map_err(|err| {
+            format!(
+                "create temp naohmm diagnostics {}: {err}",
+                tmp_path.display()
+            )
+        })?;
         let mut writer = BufWriter::new(file);
         writer
             .write_all(
                 b"sample_id\tknown_frac\tout_of_panel_frac\tambiguous_frac\tmissing_frac\tmean_known_confidence\tmean_unknown_posterior\tmean_hap_err_rate\n",
             )
-            .map_err(|err| format!("write na diagnostics header {}: {err}", path.display()))?;
+            .map_err(|err| format!("write naohmm diagnostics header {}: {err}", path.display()))?;
         for (idx, (sid, acc)) in sample_ids.iter().zip(diagnostics.iter()).enumerate() {
             if (idx & 1023) == 0 && is_cancelled(cancelled) {
                 return Err("Interrupted".to_owned());
@@ -2293,6 +2298,7 @@ mod tests {
             reference: Some(ref_path.clone()),
             output: out_path.clone(),
             ploidy_mode: PloidyMode::Inbred,
+            ancestry_model: super::types::AncestryModel::Viterbi,
             write_tsv: true,
             ..super::HaploidIbdConfig::default()
         };

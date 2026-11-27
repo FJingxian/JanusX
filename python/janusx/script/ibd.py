@@ -210,13 +210,52 @@ def _output_prefix(value: Path) -> Path:
     return path
 
 
+def _flag_explicitly_passed(argv_tokens: Sequence[str], *flags: str) -> bool:
+    for token in argv_tokens:
+        if token == "--":
+            break
+        for flag in flags:
+            if token == flag or token.startswith(f"{flag}="):
+                return True
+    return False
+
+
+def _ibd_help_formatter() -> type[argparse.HelpFormatter]:
+    base_cls = cli_help_formatter()
+
+    class _IbdHelpFormatter(base_cls):  # type: ignore[misc, valid-type]
+        def _split_lines(self, text: str, width: int) -> list[str]:
+            if "\n" not in text:
+                return super()._split_lines(text, width)
+            lines: list[str] = []
+            for raw_line in text.splitlines():
+                lines.append(raw_line)
+            return lines
+
+        if hasattr(base_cls, "_rich_split_lines"):
+
+            def _rich_split_lines(self, text, width: int):  # type: ignore[override]
+                if "\n" not in text.plain:
+                    return super()._rich_split_lines(text, width)
+                lines = []
+                for sub in text.split("\n"):
+                    lines.append(sub)
+                return lines
+
+    return _IbdHelpFormatter
+
+
 def _resolve_mode(
-    requested_mode: str, reference: Path | None, ancestry_model: str = "viterbi"
+    requested_mode: str,
+    reference: Path | None,
+    ancestry_model: str = "naohmm",
+    *,
+    ancestry_model_explicit: bool = False,
 ) -> str:
     mode = str(requested_mode).strip().lower()
     model = str(ancestry_model).strip().lower()
     if mode == "pairwise":
-        if model in ("mott", "na_fb"):
+        if ancestry_model_explicit or model == "mott":
             raise ValueError(
                 f"--ancestry-model {model} cannot be used with --mode pairwise; "
                 "use --mode ancestry (or omit --mode) with -ref/--reference"
@@ -231,7 +270,7 @@ def _resolve_mode(
         if reference is None:
             raise ValueError("--mode ancestry requires -ref/--reference")
         return "ancestry"
-    if model in ("mott", "na_fb") and reference is None:
+    if (ancestry_model_explicit or model == "mott") and reference is None:
         raise ValueError(f"--ancestry-model {model} requires -ref/--reference")
     return "ancestry" if reference is not None else "pairwise"
 
@@ -289,48 +328,62 @@ def _validate_parameters(args: argparse.Namespace) -> None:
             raise ValueError("--mott-max-markers-per-chrom must be a nonnegative integer")
         if not math.isfinite(args.mott_ambiguity_delta) or args.mott_ambiguity_delta < 0.0:
             raise ValueError("--mott-ambiguity-delta must be finite and nonnegative")
-    if str(args.ancestry_model).strip().lower() == "na_fb":
-        if not math.isfinite(args.na_unknown_prior) or not (0.0 < args.na_unknown_prior < 1.0):
-            raise ValueError("--na-unknown-prior must be in (0, 1)")
-        if not math.isfinite(args.na_overdispersion) or args.na_overdispersion < 0.0:
-            raise ValueError("--na-overdispersion must be finite and nonnegative")
-        if not math.isfinite(args.na_recomb_rate) or args.na_recomb_rate <= 0.0:
-            raise ValueError("--na-recomb-rate must be a finite positive number")
-        if not math.isfinite(args.na_unknown_threshold) or not (
-            0.0 < args.na_unknown_threshold < 1.0
+    if str(args.ancestry_model).strip().lower() == "naohmm":
+        if not math.isfinite(args.naohmm_unknown_prior) or not (
+            0.0 < args.naohmm_unknown_prior < 1.0
         ):
-            raise ValueError("--na-unknown-threshold must be in (0, 1)")
-        if not math.isfinite(args.na_ambiguity_margin) or not (
-            0.0 <= args.na_ambiguity_margin < 1.0
-        ):
-            raise ValueError("--na-ambiguity-margin must be in [0, 1)")
-        if not math.isfinite(args.na_min_posterior) or not (
-            0.0 < args.na_min_posterior < 1.0
-        ):
-            raise ValueError("--na-min-posterior must be in (0, 1)")
-        if not math.isfinite(args.na_burst_prob) or not (
-            0.0 <= args.na_burst_prob < 0.5
-        ):
-            raise ValueError("--na-burst-prob must be in [0, 0.5)")
-        if not math.isfinite(args.na_unknown_llr_bias) or args.na_unknown_llr_bias < 0.0:
-            raise ValueError("--na-unknown-llr-bias must be finite and nonnegative")
-        if not math.isfinite(args.na_min_switch_cm) or args.na_min_switch_cm < 0.0:
-            raise ValueError("--na-min-switch-cm must be finite and nonnegative")
-        if not math.isfinite(args.na_max_adaptive_err) or not (
-            0.0 <= args.na_max_adaptive_err <= 0.20
-        ):
-            raise ValueError("--na-max-adaptive-err must be in [0, 0.20]")
+            raise ValueError("--naohmm-unknown-prior must be in (0, 1)")
         if (
-            not math.isfinite(args.na_decode_switch_cost)
-            or args.na_decode_switch_cost < 0.0
+            not math.isfinite(args.naohmm_overdispersion)
+            or args.naohmm_overdispersion < 0.0
+        ):
+            raise ValueError("--naohmm-overdispersion must be finite and nonnegative")
+        if (
+            not math.isfinite(args.naohmm_recomb_rate)
+            or args.naohmm_recomb_rate <= 0.0
+        ):
+            raise ValueError("--naohmm-recomb-rate must be a finite positive number")
+        if not math.isfinite(args.naohmm_unknown_threshold) or not (
+            0.0 < args.naohmm_unknown_threshold < 1.0
+        ):
+            raise ValueError("--naohmm-unknown-threshold must be in (0, 1)")
+        if not math.isfinite(args.naohmm_ambiguity_margin) or not (
+            0.0 <= args.naohmm_ambiguity_margin < 1.0
+        ):
+            raise ValueError("--naohmm-ambiguity-margin must be in [0, 1)")
+        if not math.isfinite(args.naohmm_min_posterior) or not (
+            0.0 < args.naohmm_min_posterior < 1.0
+        ):
+            raise ValueError("--naohmm-min-posterior must be in (0, 1)")
+        if not math.isfinite(args.naohmm_burst_prob) or not (
+            0.0 <= args.naohmm_burst_prob < 0.5
+        ):
+            raise ValueError("--naohmm-burst-prob must be in [0, 0.5)")
+        if (
+            not math.isfinite(args.naohmm_unknown_llr_bias)
+            or args.naohmm_unknown_llr_bias < 0.0
+        ):
+            raise ValueError("--naohmm-unknown-llr-bias must be finite and nonnegative")
+        if (
+            not math.isfinite(args.naohmm_min_switch_cm)
+            or args.naohmm_min_switch_cm < 0.0
+        ):
+            raise ValueError("--naohmm-min-switch-cm must be finite and nonnegative")
+        if not math.isfinite(args.naohmm_max_adaptive_err) or not (
+            0.0 <= args.naohmm_max_adaptive_err <= 0.20
+        ):
+            raise ValueError("--naohmm-max-adaptive-err must be in [0, 0.20]")
+        if (
+            not math.isfinite(args.naohmm_decode_switch_cost)
+            or args.naohmm_decode_switch_cost < 0.0
         ):
             raise ValueError(
-                "--na-decode-switch-cost must be finite and nonnegative"
+                "--naohmm-decode-switch-cost must be finite and nonnegative"
             )
-        if not math.isfinite(args.na_near_bg_weight) or not (
-            0.0 <= args.na_near_bg_weight < 1.0
+        if not math.isfinite(args.naohmm_near_bg_weight) or not (
+            0.0 <= args.naohmm_near_bg_weight < 1.0
         ):
-            raise ValueError("--na-near-bg-weight must be in [0, 1)")
+            raise ValueError("--naohmm-near-bg-weight must be in [0, 1)")
 
 
 def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
@@ -342,7 +395,7 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
 
     parser = CliArgumentParser(
         prog="jx ibd",
-        formatter_class=cli_help_formatter(),
+        formatter_class=_ibd_help_formatter(),
         epilog=minimal_help_epilog(
             [
                 "jx ibd -vcf population.vcf.gz -o pop_ibd",
@@ -489,7 +542,7 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
         type=float,
         default=0.05,
         help=help_text(
-            "Genetic step size in cM for Viterbi ancestry decoding (default: %(default)s).",
+            "Genetic step size in cM for ancestry decoding (default: %(default)s).",
             advanced=True,
         ),
     )
@@ -498,7 +551,7 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
         type=int,
         default=16,
         help=help_text(
-            "Per-step effective marker cap for LD-calibrated ancestry decoding; "
+            "Per-step effective marker cap for LD-calibrated Viterbi ancestry decoding; "
             "0 disables step scaling (default: %(default)s).",
             advanced=True,
         ),
@@ -509,7 +562,7 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
         default=0.0025,
         help=help_text(
             "Per-site genotyping/imputation error rate in (0, 0.25) for frequency-aware "
-            "Viterbi ancestry emissions (default: %(default)s).",
+            "ancestry emissions (default: %(default)s).",
             advanced=True,
         ),
     )
@@ -532,18 +585,21 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
         ),
     )
 
-    mott_group = parser.add_argument_group("Ancestry Model Arguments")
-    mott_group.add_argument(
+    ancestry_model_group = parser.add_argument_group("Ancestry Model Arguments")
+    ancestry_model_group.add_argument(
         "--ancestry-model",
-        choices=("viterbi", "mott", "na_fb"),
-        default="viterbi",
+        choices=("viterbi", "mott", "naohmm"),
+        default="naohmm",
         help=(
-            "Multi-parent ancestry inference model: 'viterbi' (default PBWT/Viterbi), "
-            "'mott' (author-compatible CUBIC Mott HMM), or 'na_fb' (experimental "
-            "noise-adaptive open-set Forward-Backward) (default: %(default)s)."
+            "Multi-parent ancestry inference model:\n"
+            "  viterbi  PBWT-accelerated Viterbi ancestry inference\n"
+            "  mott     Original CUBIC founder ancestry HMM (Mott et al.)\n"
+            "  naohmm   Noise-adaptive open-set hidden Markov model\n"
+            "           with posterior-based ancestry inference\n"
+            "(default: %(default)s)"
         ),
     )
-    mott_group.add_argument(
+    ancestry_model_group.add_argument(
         "--mott-generations",
         type=float,
         default=9.0,
@@ -552,7 +608,7 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
             advanced=True,
         ),
     )
-    mott_group.add_argument(
+    ancestry_model_group.add_argument(
         "--mott-parent-match-prob",
         type=float,
         default=0.97,
@@ -561,7 +617,7 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
             advanced=True,
         ),
     )
-    mott_group.add_argument(
+    ancestry_model_group.add_argument(
         "--mott-map-scale-cm",
         type=float,
         default=50.0,
@@ -570,7 +626,7 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
             advanced=True,
         ),
     )
-    mott_group.add_argument(
+    ancestry_model_group.add_argument(
         "--mott-unknown-fold",
         type=float,
         default=2.0,
@@ -579,7 +635,7 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
             advanced=True,
         ),
     )
-    mott_group.add_argument(
+    ancestry_model_group.add_argument(
         "--mott-max-markers-per-chrom",
         type=int,
         default=0,
@@ -588,7 +644,7 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
             advanced=True,
         ),
     )
-    mott_group.add_argument(
+    ancestry_model_group.add_argument(
         "--mott-write-posterior",
         action="store_true",
         default=False,
@@ -597,7 +653,7 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
             advanced=True,
         ),
     )
-    mott_group.add_argument(
+    ancestry_model_group.add_argument(
         "--mott-write-diagnostics",
         action="store_true",
         default=False,
@@ -607,7 +663,7 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
             advanced=True,
         ),
     )
-    mott_group.add_argument(
+    ancestry_model_group.add_argument(
         "--mott-ambiguity-delta",
         type=float,
         default=0.02,
@@ -616,138 +672,138 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
             advanced=True,
         ),
     )
-    mott_group.add_argument(
-        "--na-unknown-prior",
+    ancestry_model_group.add_argument(
+        "--naohmm-unknown-prior",
         type=float,
         default=0.05,
         help=help_text(
-            "Total stationary prior mass pi_U of the explicit Unknown state in na_fb (default: %(default)s).",
+            "Total stationary prior mass pi_U of the explicit Unknown state in naohmm (default: %(default)s).",
             advanced=True,
         ),
     )
-    mott_group.add_argument(
-        "--na-overdispersion",
+    ancestry_model_group.add_argument(
+        "--naohmm-overdispersion",
         type=float,
         default=0.06,
         help=help_text(
-            "Intra-step LD/error overdispersion rho >= 0 in na_fb; 0 recovers independent-site LLR (default: %(default)s).",
+            "Intra-step LD/error overdispersion rho >= 0 in naohmm; 0 recovers independent-site LLR (default: %(default)s).",
             advanced=True,
         ),
     )
-    mott_group.add_argument(
-        "--na-recomb-rate",
+    ancestry_model_group.add_argument(
+        "--naohmm-recomb-rate",
         type=float,
         default=1.0,
         help=help_text(
-            "Effective genetic switch rate (switches per Morgan) in na_fb (default: %(default)s).",
+            "Effective genetic switch rate (switches per Morgan) in naohmm (default: %(default)s).",
             advanced=True,
         ),
     )
-    mott_group.add_argument(
-        "--na-unknown-threshold",
+    ancestry_model_group.add_argument(
+        "--naohmm-unknown-threshold",
         type=float,
         default=0.50,
         help=help_text(
-            "Marginal Unknown posterior threshold for Out-of-panel calls in na_fb (default: %(default)s).",
+            "Marginal Unknown posterior threshold for Out-of-panel calls in naohmm (default: %(default)s).",
             advanced=True,
         ),
     )
-    mott_group.add_argument(
-        "--na-ambiguity-margin",
+    ancestry_model_group.add_argument(
+        "--naohmm-ambiguity-margin",
         type=float,
         default=0.10,
         help=help_text(
-            "Minimum top1-top2 parent posterior margin in na_fb before marking Ambiguous (default: %(default)s).",
+            "Minimum top1-top2 parent posterior margin in naohmm before marking Ambiguous (default: %(default)s).",
             advanced=True,
         ),
     )
-    mott_group.add_argument(
-        "--na-min-posterior",
+    ancestry_model_group.add_argument(
+        "--naohmm-min-posterior",
         type=float,
         default=0.75,
         help=help_text(
-            "Minimum top-parent marginal posterior required for Known calls in na_fb when --no-na-emit-ambiguous-map is set (default: %(default)s).",
+            "Minimum top-parent marginal posterior required for Known calls in naohmm when --no-naohmm-emit-ambiguous-map is set (default: %(default)s).",
             advanced=True,
         ),
     )
-    mott_group.add_argument(
-        "--na-burst-prob",
+    ancestry_model_group.add_argument(
+        "--naohmm-burst-prob",
         type=float,
         default=0.02,
         help=help_text(
-            "Per-step local error-burst mixture probability in na_fb when --na-overdispersion > 0; 0 disables burst mixing (default: %(default)s).",
+            "Per-step local error-burst mixture probability in naohmm when --naohmm-overdispersion > 0; 0 disables burst mixing (default: %(default)s).",
             advanced=True,
         ),
     )
-    mott_group.add_argument(
-        "--na-unknown-llr-bias",
+    ancestry_model_group.add_argument(
+        "--naohmm-unknown-llr-bias",
         type=float,
         default=0.0,
         help=help_text(
-            "Per-effective-marker Unknown LLR baseline offset (>= 0) in na_fb to sweep open-set Pareto recall (default: %(default)s).",
+            "Per-effective-marker Unknown LLR baseline offset (>= 0) in naohmm to sweep open-set Pareto recall (default: %(default)s).",
             advanced=True,
         ),
     )
-    mott_group.add_argument(
-        "--na-min-switch-cm",
+    ancestry_model_group.add_argument(
+        "--naohmm-min-switch-cm",
         type=float,
         default=0.5,
         help=help_text(
-            "Minimum interior span in cM below which micro-switches or short ambiguous dips flanked by the same founder are smoothed in na_fb; 0 disables (default: %(default)s).",
+            "Minimum interior span in cM below which micro-switches or short ambiguous dips flanked by the same founder are smoothed in naohmm; 0 disables (default: %(default)s).",
             advanced=True,
         ),
     )
-    mott_group.add_argument(
-        "--na-emit-ambiguous-map",
+    ancestry_model_group.add_argument(
+        "--naohmm-emit-ambiguous-map",
         action=argparse.BooleanOptionalAction,
         default=True,
         help=help_text(
-            "Emit in-panel Ambiguous steps as MAP Known segments with calibrated marginal confidence and ambiguous_parents in na_fb (default: %(default)s).",
+            "Emit in-panel Ambiguous steps as MAP Known segments with calibrated marginal confidence and ambiguous_parents in naohmm (default: %(default)s).",
             advanced=True,
         ),
     )
-    mott_group.add_argument(
-        "--na-max-adaptive-err",
+    ancestry_model_group.add_argument(
+        "--naohmm-max-adaptive-err",
         type=float,
         default=0.05,
         help=help_text(
-            "Upper cap in [0, 0.20] for na_fb dedicated per-haplotype adaptive noise estimator; 0 disables adaptation (default: %(default)s).",
+            "Upper cap in [0, 0.20] for naohmm dedicated per-haplotype adaptive noise estimator; 0 disables adaptation (default: %(default)s).",
             advanced=True,
         ),
     )
-    mott_group.add_argument(
-        "--na-decode",
+    ancestry_model_group.add_argument(
+        "--naohmm-decode",
         choices=("argmax", "path"),
         default="argmax",
         help=help_text(
-            "Within-Known-run parent decoding mode in na_fb: 'argmax' (stepwise parent argmax) or 'path' (minimum-expected-risk path decoding with switch cost) (default: %(default)s).",
+            "Within-Known-run parent decoding mode in naohmm: 'argmax' (stepwise parent argmax) or 'path' (minimum-expected-risk path decoding with switch cost) (default: %(default)s).",
             advanced=True,
         ),
     )
-    mott_group.add_argument(
-        "--na-decode-switch-cost",
+    ancestry_model_group.add_argument(
+        "--naohmm-decode-switch-cost",
         type=float,
         default=0.25,
         help=help_text(
-            "Parent-switch cost in cM for --na-decode path (>= 0.0; default: %(default)s).",
+            "Parent-switch cost in cM for --naohmm-decode path (>= 0.0; default: %(default)s).",
             advanced=True,
         ),
     )
-    mott_group.add_argument(
-        "--na-near-bg-weight",
+    ancestry_model_group.add_argument(
+        "--naohmm-near-bg-weight",
         type=float,
         default=0.50,
         help=help_text(
-            "Mixture weight in [0, 1) for window-level LORO near-related panel Unknown background in na_fb; 0 disables (default: %(default)s).",
+            "Mixture weight in [0, 1) for window-level LORO near-related panel Unknown background in naohmm; 0 disables (default: %(default)s).",
             advanced=True,
         ),
     )
-    mott_group.add_argument(
-        "--na-write-diagnostics",
+    ancestry_model_group.add_argument(
+        "--naohmm-write-diagnostics",
         action="store_true",
         default=False,
         help=help_text(
-            "Write <out>.na_diagnostics.tsv with per-sample 4-state fractions and calibration stats (default: %(default)s).",
+            "Write <out>.naohmm_diagnostics.tsv with per-sample 4-state fractions and calibration stats (default: %(default)s).",
             advanced=True,
         ),
     )
@@ -1160,15 +1216,22 @@ class _IbdProgressReporter:
 
 def main(argv: Sequence[str] | None = None) -> int:
     wall_started = time.monotonic()
-    parser = build_parser(argv)
-    args = parser.parse_args(argv)
+    argv_tokens = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser(argv_tokens)
+    args = parser.parse_args(argv_tokens)
+    ancestry_model_explicit = _flag_explicitly_passed(argv_tokens, "--ancestry-model")
     if args.threads is None:
         args.threads = max(1, int(detect_effective_threads()))
     try:
         _validate_parameters(args)
         target_kind, target = _selected_target(args)
         reference = _resolve_reference_arg(args.reference)
-        resolved_mode = _resolve_mode(args.mode, reference, args.ancestry_model)
+        resolved_mode = _resolve_mode(
+            args.mode,
+            reference,
+            args.ancestry_model,
+            ancestry_model_explicit=ancestry_model_explicit,
+        )
         from ._common.outprefix import validate_output_prefix_arg
 
         args.out = validate_output_prefix_arg(str(args.out), auto_prefix="ibd")
@@ -1213,11 +1276,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         ("Reference", "None" if reference is None else str(reference)),
         ("Genetic map", "None" if args.map is None else str(safe_expanduser(args.map))),
         ("Mode", mode_label),
-        ("Ploidy", str(args.ploidy)),
-        ("Min IBD length", f"{float(args.min_output_cm):g} cM"),
-        ("Write TSV", "Yes" if bool(args.write_tsv) else "No"),
-        ("Threads", int(args.threads)),
     ]
+    if resolved_mode == "ancestry":
+        general_config_rows.append(("Ancestry model", str(args.ancestry_model)))
+    general_config_rows.extend(
+        [
+            ("Ploidy", str(args.ploidy)),
+            ("Min IBD length", f"{float(args.min_output_cm):g} cM"),
+            ("Write TSV", "Yes" if bool(args.write_tsv) else "No"),
+            ("Threads", int(args.threads)),
+        ]
+    )
     config_rows = [
         *general_config_rows,
         ("Output", f"{output_prefix}.jhibd"),
@@ -1284,24 +1353,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "mott_ambiguity_delta": float(args.mott_ambiguity_delta),
             }
         )
-    elif str(args.ancestry_model).strip().lower() == "na_fb":
+    elif str(args.ancestry_model).strip().lower() == "naohmm":
         options.update(
             {
-                "na_unknown_prior": float(args.na_unknown_prior),
-                "na_overdispersion": float(args.na_overdispersion),
-                "na_recomb_rate": float(args.na_recomb_rate),
-                "na_unknown_threshold": float(args.na_unknown_threshold),
-                "na_ambiguity_margin": float(args.na_ambiguity_margin),
-                "na_min_posterior": float(args.na_min_posterior),
-                "na_burst_prob": float(args.na_burst_prob),
-                "na_unknown_llr_bias": float(args.na_unknown_llr_bias),
-                "na_min_switch_cm": float(args.na_min_switch_cm),
-                "na_emit_ambiguous_map": bool(args.na_emit_ambiguous_map),
-                "na_max_adaptive_err": float(args.na_max_adaptive_err),
-                "na_decode": str(args.na_decode),
-                "na_decode_switch_cost": float(args.na_decode_switch_cost),
-                "na_near_bg_weight": float(args.na_near_bg_weight),
-                "na_write_diagnostics": bool(args.na_write_diagnostics),
+                "naohmm_unknown_prior": float(args.naohmm_unknown_prior),
+                "naohmm_overdispersion": float(args.naohmm_overdispersion),
+                "naohmm_recomb_rate": float(args.naohmm_recomb_rate),
+                "naohmm_unknown_threshold": float(args.naohmm_unknown_threshold),
+                "naohmm_ambiguity_margin": float(args.naohmm_ambiguity_margin),
+                "naohmm_min_posterior": float(args.naohmm_min_posterior),
+                "naohmm_burst_prob": float(args.naohmm_burst_prob),
+                "naohmm_unknown_llr_bias": float(args.naohmm_unknown_llr_bias),
+                "naohmm_min_switch_cm": float(args.naohmm_min_switch_cm),
+                "naohmm_emit_ambiguous_map": bool(args.naohmm_emit_ambiguous_map),
+                "naohmm_max_adaptive_err": float(args.naohmm_max_adaptive_err),
+                "naohmm_decode": str(args.naohmm_decode),
+                "naohmm_decode_switch_cost": float(args.naohmm_decode_switch_cost),
+                "naohmm_near_bg_weight": float(args.naohmm_near_bg_weight),
+                "naohmm_write_diagnostics": bool(args.naohmm_write_diagnostics),
             }
         )
 
@@ -1398,8 +1467,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         generated_outputs.append(Path(str(summary["posterior_path"])))
     if summary.get("mott_diagnostics_path"):
         generated_outputs.append(Path(str(summary["mott_diagnostics_path"])))
-    if summary.get("na_diagnostics_path"):
-        generated_outputs.append(Path(str(summary["na_diagnostics_path"])))
+    if summary.get("naohmm_diagnostics_path"):
+        generated_outputs.append(Path(str(summary["naohmm_diagnostics_path"])))
 
     report_logger.info("")
     _report_block(report_logger, "Outputs Generated")
@@ -1446,53 +1515,81 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "Mott ambiguity delta",
                 float(args.mott_ambiguity_delta),
             )
-        elif str(args.ancestry_model) == "na_fb":
+        elif str(args.ancestry_model) == "naohmm":
             _report_kv(report_logger, "Ancestry step cM", float(args.ancestry_step_cm))
             _report_kv(report_logger, "Ancestry error rate", float(args.ancestry_error_rate))
             _report_kv(report_logger, "Top donors", int(args.ancestry_top_donors))
-            _report_kv(report_logger, "NA unknown prior", float(args.na_unknown_prior))
-            _report_kv(report_logger, "NA overdispersion", float(args.na_overdispersion))
-            _report_kv(report_logger, "NA recomb rate", float(args.na_recomb_rate))
-            _report_kv(report_logger, "NA unknown thresh", float(args.na_unknown_threshold))
-            _report_kv(report_logger, "NA ambiguity margin", float(args.na_ambiguity_margin))
-            _report_kv(report_logger, "NA min posterior", float(args.na_min_posterior))
-            _report_kv(report_logger, "NA burst prob", float(args.na_burst_prob))
             _report_kv(
                 report_logger,
-                "NA unknown LLR bias",
-                float(args.na_unknown_llr_bias),
+                "NAOHMM unknown prior",
+                float(args.naohmm_unknown_prior),
             )
             _report_kv(
                 report_logger,
-                "NA min switch cM",
-                float(args.na_min_switch_cm),
+                "NAOHMM overdispersion",
+                float(args.naohmm_overdispersion),
             )
             _report_kv(
                 report_logger,
-                "NA emit ambig MAP",
-                "Yes" if bool(args.na_emit_ambiguous_map) else "No",
+                "NAOHMM recomb rate",
+                float(args.naohmm_recomb_rate),
             )
             _report_kv(
                 report_logger,
-                "NA max adaptive err",
-                float(args.na_max_adaptive_err),
+                "NAOHMM unknown thresh",
+                float(args.naohmm_unknown_threshold),
             )
-            _report_kv(report_logger, "NA decode", str(args.na_decode))
-            if str(args.na_decode) == "path":
+            _report_kv(
+                report_logger,
+                "NAOHMM ambiguity margin",
+                float(args.naohmm_ambiguity_margin),
+            )
+            _report_kv(
+                report_logger,
+                "NAOHMM min posterior",
+                float(args.naohmm_min_posterior),
+            )
+            _report_kv(
+                report_logger,
+                "NAOHMM burst prob",
+                float(args.naohmm_burst_prob),
+            )
+            _report_kv(
+                report_logger,
+                "NAOHMM unknown LLR bias",
+                float(args.naohmm_unknown_llr_bias),
+            )
+            _report_kv(
+                report_logger,
+                "NAOHMM min switch cM",
+                float(args.naohmm_min_switch_cm),
+            )
+            _report_kv(
+                report_logger,
+                "NAOHMM emit ambig MAP",
+                "Yes" if bool(args.naohmm_emit_ambiguous_map) else "No",
+            )
+            _report_kv(
+                report_logger,
+                "NAOHMM max adaptive err",
+                float(args.naohmm_max_adaptive_err),
+            )
+            _report_kv(report_logger, "NAOHMM decode", str(args.naohmm_decode))
+            if str(args.naohmm_decode) == "path":
                 _report_kv(
                     report_logger,
-                    "NA decode switch cM",
-                    float(args.na_decode_switch_cost),
+                    "NAOHMM decode switch cM",
+                    float(args.naohmm_decode_switch_cost),
                 )
             _report_kv(
                 report_logger,
-                "NA near-bg weight",
-                float(args.na_near_bg_weight),
+                "NAOHMM near-bg weight",
+                float(args.naohmm_near_bg_weight),
             )
             _report_kv(
                 report_logger,
-                "NA diagnostics",
-                "Yes" if bool(args.na_write_diagnostics) else "No",
+                "NAOHMM diagnostics",
+                "Yes" if bool(args.naohmm_write_diagnostics) else "No",
             )
         else:
             _report_kv(report_logger, "Ancestry step cM", float(args.ancestry_step_cm))

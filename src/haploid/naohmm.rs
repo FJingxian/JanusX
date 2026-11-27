@@ -1,5 +1,5 @@
-//! Experimental Noise-Adaptive Open-Set Forward-Backward multi-parent ancestry
-//! inference (`--ancestry-model na_fb`, NA-IBD V1 hard-genotype prototype).
+//! Noise-Adaptive Open-Set Hidden Markov Model (NAOHMM) for multi-parent
+//! ancestry inference (`--ancestry-model naohmm`).
 //!
 //! Key mathematical invariants:
 //! 1. **Aligned Known vs Unknown emissions over the same observed markers**:
@@ -18,13 +18,13 @@
 //!      - `rho > 0` caps variance inflation on dense LD WGS while still strictly
 //!        distinguishing rare-allele vs common-allele zero-mismatch windows.
 //! 3. **Normalized Li-Stephens + Open-Set transitions with `K`-invariant `pi_U`**:
-//!    `T_t(i -> j) = (1 - s_t) * I[i == j] + s_t * pi_j`, where `pi_U = na_unknown_prior`
+//!    `T_t(i -> j) = (1 - s_t) * I[i == j] + s_t * pi_j`, where `pi_U = naohmm_unknown_prior`
 //!    and `pi_k = (1 - pi_U) / K`, running exact Forward-Backward in `O(T * K)`.
 //! 4. **Four-state classification & parent-level track merging**:
 //!    `Missing` (no target observations) -> `Out-of-panel` (`P(U) >= tau_U`) ->
 //!    merge haplotype tracks per reference parent -> `Ambiguous` (margin `< delta`
-//!    or top parent posterior `< na_min_posterior`, default `0.75`; emitted as MAP
-//!    `Known` with calibrated `confidence` when `na_emit_ambiguous_map = true`,
+//!    or top parent posterior `< naohmm_min_posterior`, default `0.75`; emitted as MAP
+//!    `Known` with calibrated `confidence` when `naohmm_emit_ambiguous_map = true`,
 //!    the default) -> `Known` with physical-length-weighted mean step marginal
 //!    posterior as segment `confidence`.
 
@@ -35,7 +35,7 @@ use super::ancestry::{
 use super::pbwt::scan_chromosome_seeds_cancellable;
 use super::phasing::SampleHaplotypeLayout;
 use super::types::{
-    AncestrySegment, BitHaplotypeMatrix, DivergentSegment, HaploidIbdConfig, NaDecodeMode,
+    AncestrySegment, BitHaplotypeMatrix, DivergentSegment, HaploidIbdConfig, NaohmmDecodeMode,
 };
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -126,9 +126,9 @@ fn is_cancelled(cancelled: Option<&AtomicBool>) -> bool {
         .unwrap_or(false)
 }
 
-/// Validated core parameters for `na_fb`.
+/// Validated core parameters for `naohmm`.
 #[derive(Debug, Clone, Copy)]
-pub struct NaFbCoreConfig {
+pub struct NaohmmCoreConfig {
     pub base_err: f64,
     pub unknown_prior: f64,
     pub overdispersion: f64,
@@ -141,12 +141,12 @@ pub struct NaFbCoreConfig {
     pub min_switch_cm: f64,
     pub emit_ambiguous_map: bool,
     pub max_adaptive_err: f64,
-    pub decode_mode: NaDecodeMode,
+    pub decode_mode: NaohmmDecodeMode,
     pub decode_switch_cost: f64,
     pub near_bg_weight: f64,
 }
 
-impl NaFbCoreConfig {
+impl NaohmmCoreConfig {
     pub fn from_ibd_config(config: &HaploidIbdConfig) -> Result<Self, String> {
         let base_err = config.ancestry_error_rate;
         if !base_err.is_finite() || base_err <= 0.0 || base_err >= 0.25 {
@@ -154,76 +154,76 @@ impl NaFbCoreConfig {
                 "ancestry_error_rate must be in (0, 0.25), got {base_err}"
             ));
         }
-        let unknown_prior = config.na_unknown_prior;
+        let unknown_prior = config.naohmm_unknown_prior;
         if !unknown_prior.is_finite() || unknown_prior <= 0.0 || unknown_prior >= 1.0 {
             return Err(format!(
-                "na_unknown_prior must be in (0, 1), got {unknown_prior}"
+                "naohmm_unknown_prior must be in (0, 1), got {unknown_prior}"
             ));
         }
-        let overdispersion = config.na_overdispersion;
+        let overdispersion = config.naohmm_overdispersion;
         if !overdispersion.is_finite() || overdispersion < 0.0 {
             return Err(format!(
-                "na_overdispersion must be finite and >= 0, got {overdispersion}"
+                "naohmm_overdispersion must be finite and >= 0, got {overdispersion}"
             ));
         }
-        let recomb_rate = config.na_recomb_rate;
+        let recomb_rate = config.naohmm_recomb_rate;
         if !recomb_rate.is_finite() || recomb_rate <= 0.0 {
             return Err(format!(
-                "na_recomb_rate must be finite and > 0, got {recomb_rate}"
+                "naohmm_recomb_rate must be finite and > 0, got {recomb_rate}"
             ));
         }
-        let unknown_threshold = config.na_unknown_threshold;
+        let unknown_threshold = config.naohmm_unknown_threshold;
         if !unknown_threshold.is_finite() || unknown_threshold <= 0.0 || unknown_threshold >= 1.0 {
             return Err(format!(
-                "na_unknown_threshold must be in (0, 1), got {unknown_threshold}"
+                "naohmm_unknown_threshold must be in (0, 1), got {unknown_threshold}"
             ));
         }
-        let ambiguity_margin = config.na_ambiguity_margin;
+        let ambiguity_margin = config.naohmm_ambiguity_margin;
         if !ambiguity_margin.is_finite() || ambiguity_margin < 0.0 || ambiguity_margin >= 1.0 {
             return Err(format!(
-                "na_ambiguity_margin must be in [0, 1), got {ambiguity_margin}"
+                "naohmm_ambiguity_margin must be in [0, 1), got {ambiguity_margin}"
             ));
         }
-        let min_posterior = config.na_min_posterior;
+        let min_posterior = config.naohmm_min_posterior;
         if !min_posterior.is_finite() || min_posterior <= 0.0 || min_posterior >= 1.0 {
             return Err(format!(
-                "na_min_posterior must be in (0, 1), got {min_posterior}"
+                "naohmm_min_posterior must be in (0, 1), got {min_posterior}"
             ));
         }
-        let burst_prob = config.na_burst_prob;
+        let burst_prob = config.naohmm_burst_prob;
         if !burst_prob.is_finite() || burst_prob < 0.0 || burst_prob >= 0.5 {
             return Err(format!(
-                "na_burst_prob must be in [0, 0.5), got {burst_prob}"
+                "naohmm_burst_prob must be in [0, 0.5), got {burst_prob}"
             ));
         }
-        let unknown_llr_bias = config.na_unknown_llr_bias;
+        let unknown_llr_bias = config.naohmm_unknown_llr_bias;
         if !unknown_llr_bias.is_finite() || unknown_llr_bias < 0.0 {
             return Err(format!(
-                "na_unknown_llr_bias must be finite and >= 0, got {unknown_llr_bias}"
+                "naohmm_unknown_llr_bias must be finite and >= 0, got {unknown_llr_bias}"
             ));
         }
-        let min_switch_cm = config.na_min_switch_cm;
+        let min_switch_cm = config.naohmm_min_switch_cm;
         if !min_switch_cm.is_finite() || min_switch_cm < 0.0 {
             return Err(format!(
-                "na_min_switch_cm must be finite and >= 0, got {min_switch_cm}"
+                "naohmm_min_switch_cm must be finite and >= 0, got {min_switch_cm}"
             ));
         }
-        let max_adaptive_err = config.na_max_adaptive_err;
+        let max_adaptive_err = config.naohmm_max_adaptive_err;
         if !max_adaptive_err.is_finite() || !(0.0..=0.20).contains(&max_adaptive_err) {
             return Err(format!(
-                "na_max_adaptive_err must be in [0, 0.20], got {max_adaptive_err}"
+                "naohmm_max_adaptive_err must be in [0, 0.20], got {max_adaptive_err}"
             ));
         }
-        let decode_switch_cost = config.na_decode_switch_cost;
+        let decode_switch_cost = config.naohmm_decode_switch_cost;
         if !decode_switch_cost.is_finite() || decode_switch_cost < 0.0 {
             return Err(format!(
-                "na_decode_switch_cost must be finite and >= 0, got {decode_switch_cost}"
+                "naohmm_decode_switch_cost must be finite and >= 0, got {decode_switch_cost}"
             ));
         }
-        let near_bg_weight = config.na_near_bg_weight;
+        let near_bg_weight = config.naohmm_near_bg_weight;
         if !near_bg_weight.is_finite() || !(0.0..1.0).contains(&near_bg_weight) {
             return Err(format!(
-                "na_near_bg_weight must be in [0, 1), got {near_bg_weight}"
+                "naohmm_near_bg_weight must be in [0, 1), got {near_bg_weight}"
             ));
         }
         Ok(Self {
@@ -237,18 +237,18 @@ impl NaFbCoreConfig {
             burst_prob,
             unknown_llr_bias,
             min_switch_cm,
-            emit_ambiguous_map: config.na_emit_ambiguous_map,
+            emit_ambiguous_map: config.naohmm_emit_ambiguous_map,
             max_adaptive_err,
-            decode_mode: config.na_decode,
+            decode_mode: config.naohmm_decode,
             decode_switch_cost,
             near_bg_weight,
         })
     }
 }
 
-/// Per-sample 4-state diagnostic accumulators across chromosomes for `na_fb`.
+/// Per-sample 4-state diagnostic accumulators across chromosomes for `naohmm`.
 #[derive(Debug, Clone, Default)]
-pub struct NaSampleDiagnosticAcc {
+pub struct NaohmmSampleDiagnosticAcc {
     pub total_bp: f64,
     pub known_bp: f64,
     pub out_of_panel_bp: f64,
@@ -261,7 +261,7 @@ pub struct NaSampleDiagnosticAcc {
     pub n_tracks: u32,
 }
 
-impl NaSampleDiagnosticAcc {
+impl NaohmmSampleDiagnosticAcc {
     pub fn add_assign(&mut self, other: &Self) {
         self.total_bp += other.total_bp;
         self.known_bp += other.known_bp;
@@ -276,12 +276,12 @@ impl NaSampleDiagnosticAcc {
     }
 }
 
-/// Output of `paint_chromosome_na_fb_cancellable`.
-pub struct NaFbChromOutput {
+/// Output of `paint_chromosome_naohmm_cancellable`.
+pub struct NaohmmChromOutput {
     pub segments: Vec<AncestrySegment>,
     pub divergent_segments: Vec<DivergentSegment>,
     pub bins: ChromosomeAncestryBinsSparse,
-    pub sample_diagnostics: Vec<NaSampleDiagnosticAcc>,
+    pub sample_diagnostics: Vec<NaohmmSampleDiagnosticAcc>,
 }
 
 /// 10-bit fixed-point (`1/128` resolution) bitplanes storing `ln(1 / q_m(a))`
@@ -636,7 +636,7 @@ pub(crate) fn compute_window_loro_divergence(
     Ok(Some(out))
 }
 
-/// Dedicated per-haplotype adaptive noise estimator for `na_fb`.
+/// Dedicated per-haplotype adaptive noise estimator for `naohmm`.
 ///
 /// Scans 1.0 cM coarse windows across the chromosome and identifies windows where
 /// one reference founder clearly dominates the panel (`best_rate <= 0.35 * med_rate`
@@ -645,7 +645,7 @@ pub(crate) fn compute_window_loro_divergence(
 /// 12M WGS while still allowing uniformly noisy samples to adapt up to `max_adaptive_err`,
 /// and the `>= 20%` chromosome-coverage guardrail rescues partially-divergent chromosomes
 /// while still pinning near-100% out-of-panel or contaminated samples at `base_err`.
-pub(crate) fn estimate_na_haplotype_error_rate(
+pub(crate) fn estimate_naohmm_haplotype_error_rate(
     hap_major: &HaplotypeMajorBits,
     tgt_col: usize,
     candidates: &[usize],
@@ -1035,7 +1035,7 @@ pub(crate) fn decode_known_run_min_risk_path(
 }
 
 /// Flank-sticky minimum-expected-risk resolution strictly inside a contiguous
-/// in-panel `Ambiguous` run `[r_start..r_end)` when `na_emit_ambiguous_map` is enabled.
+/// in-panel `Ambiguous` run `[r_start..r_end)` when `naohmm_emit_ambiguous_map` is enabled.
 ///
 /// Minimizes:
 ///   `switch_cost * 1[left_anchor != Some(p_0)]`
@@ -1145,9 +1145,9 @@ pub(crate) fn decode_ambiguous_map_run_pinned(
     path
 }
 
-/// Paint multi-parent ancestry using NA-IBD V1 Open-Set Forward-Backward (`na_fb`).
+/// Paint multi-parent ancestry using the Noise-Adaptive Open-Set HMM (`naohmm`).
 #[allow(clippy::too_many_arguments)]
-pub fn paint_chromosome_na_fb_cancellable(
+pub fn paint_chromosome_naohmm_cancellable(
     joint_matrix: &BitHaplotypeMatrix,
     ref_layout: &SampleHaplotypeLayout,
     target_layout: &SampleHaplotypeLayout,
@@ -1156,17 +1156,17 @@ pub fn paint_chromosome_na_fb_cancellable(
     cm_positions: &[f64],
     config: &HaploidIbdConfig,
     cancelled: Option<&AtomicBool>,
-) -> Result<NaFbChromOutput, String> {
+) -> Result<NaohmmChromOutput, String> {
     if is_cancelled(cancelled) {
         return Err("Interrupted".to_owned());
     }
-    let core = NaFbCoreConfig::from_ibd_config(config)?;
+    let core = NaohmmCoreConfig::from_ibd_config(config)?;
     let n_markers = joint_matrix.n_markers;
     let n_ref_haps = ref_layout.total_haps;
     let n_target_haps = target_layout.total_haps;
-    let empty_diag = vec![NaSampleDiagnosticAcc::default(); target_layout.n_samples];
+    let empty_diag = vec![NaohmmSampleDiagnosticAcc::default(); target_layout.n_samples];
     if n_markers == 0 || n_ref_haps == 0 || n_target_haps == 0 {
-        return Ok(NaFbChromOutput {
+        return Ok(NaohmmChromOutput {
             segments: Vec::new(),
             divergent_segments: Vec::new(),
             bins: ChromosomeAncestryBinsSparse::default(),
@@ -1319,7 +1319,7 @@ pub fn paint_chromosome_na_fb_cancellable(
         u32,
         Vec<AncestrySegment>,
         Vec<DivergentSegment>,
-        NaSampleDiagnosticAcc,
+        NaohmmSampleDiagnosticAcc,
     );
 
     let per_hap_results: Result<Vec<HapOut>, String> = (0..n_target_haps)
@@ -1336,7 +1336,7 @@ pub fn paint_chromosome_na_fb_cancellable(
                     target_sample,
                     Vec::new(),
                     Vec::new(),
-                    NaSampleDiagnosticAcc::default(),
+                    NaohmmSampleDiagnosticAcc::default(),
                 ));
             }
 
@@ -1370,8 +1370,8 @@ pub fn paint_chromosome_na_fb_cancellable(
                     .collect();
                 (core.base_err, Vec::new(), Vec::new(), decs, None)
             } else {
-                // Dedicated guardrailed per-haplotype adaptive error estimator for `na_fb`.
-                let hap_err = estimate_na_haplotype_error_rate(
+                // Dedicated guardrailed per-haplotype adaptive error estimator for `naohmm`.
+                let hap_err = estimate_naohmm_haplotype_error_rate(
                     &hap_major,
                     tgt_col,
                     &active_candidates,
@@ -1504,7 +1504,7 @@ pub fn paint_chromosome_na_fb_cancellable(
                 }
                 let n_unique = unique_parents.len();
                 let need_parent_tables =
-                    core.decode_mode == NaDecodeMode::Path || core.emit_ambiguous_map;
+                    core.decode_mode == NaohmmDecodeMode::Path || core.emit_ambiguous_map;
                 let mut parent_gamma: Vec<f64> = if need_parent_tables {
                     vec![0.0; n_steps * n_unique]
                 } else {
@@ -1601,7 +1601,7 @@ pub fn paint_chromosome_na_fb_cancellable(
                 // anchors (peeking across short `< 10` markers OR `< 0.5 cM` Missing gaps).
                 // Confident Known, OutOfPanel, and Missing steps are never altered.
                 if core.emit_ambiguous_map
-                    && core.decode_mode == NaDecodeMode::Argmax
+                    && core.decode_mode == NaohmmDecodeMode::Argmax
                     && n_unique > 1
                 {
                     const SHORT_GAP_MIN_MARKERS: usize = 10;
@@ -1712,7 +1712,7 @@ pub fn paint_chromosome_na_fb_cancellable(
                     }
                 }
 
-                let p_tables = if core.decode_mode == NaDecodeMode::Path {
+                let p_tables = if core.decode_mode == NaohmmDecodeMode::Path {
                     Some((unique_parents, parent_gamma, parent_best_hap))
                 } else {
                     None
@@ -1778,7 +1778,7 @@ pub fn paint_chromosome_na_fb_cancellable(
                 g_idx = g_end;
             }
 
-            // When `--na-decode path` is enabled, run minimum-expected-risk path decoding
+            // When `--naohmm-decode path` is enabled, run minimum-expected-risk path decoding
             // over each contiguous in-panel run (`Known | Ambiguous`, breaking only at
             // `Missing` and `OutOfPanel`) so flanking linkage bridges short `Ambiguous`
             // transition bands around near-related jitter, while writing back ONLY to
@@ -1852,7 +1852,7 @@ pub fn paint_chromosome_na_fb_cancellable(
 
             // Downgrade any contiguous `Known` run that has zero comparable markers with
             // its called founder track BEFORE segment emission and diagnostic aggregation,
-            // guaranteeing 100% consistency between `.jhibd` archive and `.na_diagnostics.tsv`.
+            // guaranteeing 100% consistency between `.jhibd` archive and `.naohmm_diagnostics.tsv`.
             let mut check_idx = 0usize;
             while check_idx < n_steps {
                 let StepDecision::Known {
@@ -2209,18 +2209,18 @@ pub fn paint_chromosome_na_fb_cancellable(
             }
 
             // Accumulate diagnostics directly from the emitted archive intervals (`out_segs`,
-            // `div_out`) and tiling chromosome span so `.na_diagnostics.tsv` matches `.jhibd`
+            // `div_out`) and tiling chromosome span so `.naohmm_diagnostics.tsv` matches `.jhibd`
             // physical coordinates and segment filters (`MIN_DIVERGENT_MARKERS`, etc.) exactly.
             let track_weight = if target_layout.is_inbred[target_sample as usize] {
                 1.0
             } else {
                 0.5
             };
-            let mut diag = NaSampleDiagnosticAcc {
+            let mut diag = NaohmmSampleDiagnosticAcc {
                 total_bp: chrom_span_bp * track_weight,
                 hap_err_rate_sum: hap_err_rate,
                 n_tracks: 1,
-                ..NaSampleDiagnosticAcc::default()
+                ..NaohmmSampleDiagnosticAcc::default()
             };
             // Deduplicate emitted intervals defensively so even inputs with duplicate
             // physical coordinates (e.g. split multi-allelic sites) strictly conserve
@@ -2331,7 +2331,8 @@ pub fn paint_chromosome_na_fb_cancellable(
 
     let mut segments = Vec::new();
     let mut divergent_segments = Vec::new();
-    let mut sample_diagnostics = vec![NaSampleDiagnosticAcc::default(); target_layout.n_samples];
+    let mut sample_diagnostics =
+        vec![NaohmmSampleDiagnosticAcc::default(); target_layout.n_samples];
     for (sample_idx, segs, divs, diag) in per_hap_results? {
         segments.extend(segs);
         divergent_segments.extend(divs);
@@ -2351,7 +2352,7 @@ pub fn paint_chromosome_na_fb_cancellable(
         ref_layout.n_samples,
         &segments,
     );
-    Ok(NaFbChromOutput {
+    Ok(NaohmmChromOutput {
         segments,
         divergent_segments,
         bins,
@@ -2502,10 +2503,10 @@ mod tests {
         }
 
         let cfg = HaploidIbdConfig {
-            ancestry_model: super::super::types::AncestryModel::NaFb,
+            ancestry_model: super::super::types::AncestryModel::Naohmm,
             ..HaploidIbdConfig::default()
         };
-        let out = paint_chromosome_na_fb_cancellable(
+        let out = paint_chromosome_naohmm_cancellable(
             &joint,
             &ref_layout,
             &tgt_layout,
@@ -2564,11 +2565,11 @@ mod tests {
         }
 
         let cfg = HaploidIbdConfig {
-            ancestry_model: super::super::types::AncestryModel::NaFb,
-            na_emit_ambiguous_map: false,
+            ancestry_model: super::super::types::AncestryModel::Naohmm,
+            naohmm_emit_ambiguous_map: false,
             ..HaploidIbdConfig::default()
         };
-        let out = paint_chromosome_na_fb_cancellable(
+        let out = paint_chromosome_naohmm_cancellable(
             &joint,
             &ref_layout,
             &tgt_layout,
@@ -2650,13 +2651,13 @@ mod tests {
             joint.set_allele(m, n_parents, tgt);
         }
 
-        // Exercise default `na_burst_prob = 0.02` (`BURST_ERR_RATE = 0.12`) short burst absorption
+        // Exercise default `naohmm_burst_prob = 0.02` (`BURST_ERR_RATE = 0.12`) short burst absorption
         // alongside known breakpoints, scattered missingness, and a held-out external founder.
         let cfg = HaploidIbdConfig {
-            ancestry_model: super::super::types::AncestryModel::NaFb,
+            ancestry_model: super::super::types::AncestryModel::Naohmm,
             ..HaploidIbdConfig::default()
         };
-        let out = paint_chromosome_na_fb_cancellable(
+        let out = paint_chromosome_naohmm_cancellable(
             &joint,
             &ref_layout,
             &tgt_layout,
@@ -2721,10 +2722,10 @@ mod tests {
         }
 
         let cfg = HaploidIbdConfig {
-            ancestry_model: super::super::types::AncestryModel::NaFb,
+            ancestry_model: super::super::types::AncestryModel::Naohmm,
             ..HaploidIbdConfig::default()
         };
-        let out = paint_chromosome_na_fb_cancellable(
+        let out = paint_chromosome_naohmm_cancellable(
             &joint,
             &ref_layout,
             &tgt_layout,
@@ -2783,10 +2784,10 @@ mod tests {
         }
 
         let cfg = HaploidIbdConfig {
-            ancestry_model: super::super::types::AncestryModel::NaFb,
+            ancestry_model: super::super::types::AncestryModel::Naohmm,
             ..HaploidIbdConfig::default()
         };
-        let out = paint_chromosome_na_fb_cancellable(
+        let out = paint_chromosome_naohmm_cancellable(
             &joint,
             &ref_layout,
             &tgt_layout,
@@ -2829,10 +2830,10 @@ mod tests {
             joint_a.set_allele(m, 4, Some(1));
         }
         let cfg = HaploidIbdConfig {
-            ancestry_model: super::super::types::AncestryModel::NaFb,
+            ancestry_model: super::super::types::AncestryModel::Naohmm,
             ..HaploidIbdConfig::default()
         };
-        let out_a = paint_chromosome_na_fb_cancellable(
+        let out_a = paint_chromosome_naohmm_cancellable(
             &joint_a,
             &ref_layout,
             &tgt_layout,
@@ -2860,7 +2861,7 @@ mod tests {
             }
             joint_b.set_allele(m, 4, Some(1));
         }
-        let out_b = paint_chromosome_na_fb_cancellable(
+        let out_b = paint_chromosome_naohmm_cancellable(
             &joint_b,
             &ref_layout,
             &tgt_layout,
@@ -2915,10 +2916,10 @@ mod tests {
             }
         }
         let cfg = HaploidIbdConfig {
-            ancestry_model: super::super::types::AncestryModel::NaFb,
+            ancestry_model: super::super::types::AncestryModel::Naohmm,
             ..HaploidIbdConfig::default()
         };
-        let out = paint_chromosome_na_fb_cancellable(
+        let out = paint_chromosome_naohmm_cancellable(
             &joint,
             &ref_layout,
             &tgt_layout,
@@ -2993,11 +2994,11 @@ mod tests {
             }
         }
         let cfg = HaploidIbdConfig {
-            ancestry_model: super::super::types::AncestryModel::NaFb,
-            na_emit_ambiguous_map: false,
+            ancestry_model: super::super::types::AncestryModel::Naohmm,
+            naohmm_emit_ambiguous_map: false,
             ..HaploidIbdConfig::default()
         };
-        let out = paint_chromosome_na_fb_cancellable(
+        let out = paint_chromosome_naohmm_cancellable(
             &joint,
             &ref_layout,
             &tgt_layout,
@@ -3062,7 +3063,7 @@ mod tests {
             dip_joint.set_allele(m, n_parents, a);
             dip_joint.set_allele(m, n_parents + 1, a);
         }
-        let dip_out = paint_chromosome_na_fb_cancellable(
+        let dip_out = paint_chromosome_naohmm_cancellable(
             &dip_joint,
             &ref_layout,
             &dip_layout,
@@ -3115,10 +3116,10 @@ mod tests {
             }
         }
         let cfg = HaploidIbdConfig {
-            ancestry_model: super::super::types::AncestryModel::NaFb,
+            ancestry_model: super::super::types::AncestryModel::Naohmm,
             ..HaploidIbdConfig::default()
         };
-        let out = paint_chromosome_na_fb_cancellable(
+        let out = paint_chromosome_naohmm_cancellable(
             &joint,
             &ref_layout,
             &tgt_layout,
@@ -3162,11 +3163,11 @@ mod tests {
             }
         }
         let cfg = HaploidIbdConfig {
-            ancestry_model: super::super::types::AncestryModel::NaFb,
-            na_emit_ambiguous_map: false,
+            ancestry_model: super::super::types::AncestryModel::Naohmm,
+            naohmm_emit_ambiguous_map: false,
             ..HaploidIbdConfig::default()
         };
-        let out = paint_chromosome_na_fb_cancellable(
+        let out = paint_chromosome_naohmm_cancellable(
             &joint,
             &ref_layout,
             &tgt_layout,
@@ -3198,7 +3199,7 @@ mod tests {
     #[test]
     fn unknown_llr_bias_monotonically_increases_oop_recall_on_related_heldout_founder() {
         // Related held-out founder shares 92% alleles with P0 (8% divergence).
-        // At bias=0.0, P0 can still beat panmictic Unknown; raising `na_unknown_llr_bias`
+        // At bias=0.0, P0 can still beat panmictic Unknown; raising `naohmm_unknown_llr_bias`
         // monotonically shifts the call toward Out-of-panel while a clean in-panel P0
         // target stays 100% Known at moderate bias.
         let n_parents = 12usize;
@@ -3225,14 +3226,14 @@ mod tests {
         let mut clean_known_at_mid = 0.0f64;
         for bias in [0.0f64, 0.15, 0.35, 0.60] {
             let cfg = HaploidIbdConfig {
-                ancestry_model: super::super::types::AncestryModel::NaFb,
-                na_burst_prob: 0.0,
-                na_min_posterior: 0.50,
-                na_unknown_llr_bias: bias,
-                na_max_adaptive_err: 0.0,
+                ancestry_model: super::super::types::AncestryModel::Naohmm,
+                naohmm_burst_prob: 0.0,
+                naohmm_min_posterior: 0.50,
+                naohmm_unknown_llr_bias: bias,
+                naohmm_max_adaptive_err: 0.0,
                 ..HaploidIbdConfig::default()
             };
-            let out = paint_chromosome_na_fb_cancellable(
+            let out = paint_chromosome_naohmm_cancellable(
                 &joint,
                 &ref_layout,
                 &tgt_layout,
@@ -3306,14 +3307,14 @@ mod tests {
         }
 
         let cfg = HaploidIbdConfig {
-            ancestry_model: super::super::types::AncestryModel::NaFb,
-            na_burst_prob: 0.0,
-            na_min_posterior: 0.50,
-            na_min_switch_cm: 0.5,
-            na_recomb_rate: 4.0,
+            ancestry_model: super::super::types::AncestryModel::Naohmm,
+            naohmm_burst_prob: 0.0,
+            naohmm_min_posterior: 0.50,
+            naohmm_min_switch_cm: 0.5,
+            naohmm_recomb_rate: 4.0,
             ..HaploidIbdConfig::default()
         };
-        let out = paint_chromosome_na_fb_cancellable(
+        let out = paint_chromosome_naohmm_cancellable(
             &joint,
             &ref_layout,
             &tgt_layout,
@@ -3349,8 +3350,8 @@ mod tests {
     #[test]
     fn emit_ambiguous_map_recovers_inpanel_tied_blocks_with_calibrated_confidence() {
         // Two identical founders P0 == P1 across the whole chromosome + 6 distinct founders.
-        // With `na_emit_ambiguous_map = false`, the chromosome is 100% Ambiguous (0 Known).
-        // With `na_emit_ambiguous_map = true`, it emits 1 Known MAP segment with
+        // With `naohmm_emit_ambiguous_map = false`, the chromosome is 100% Ambiguous (0 Known).
+        // With `naohmm_emit_ambiguous_map = true`, it emits 1 Known MAP segment with
         // calibrated marginal confidence (~0.50) and `ambiguous_parents >= 2`.
         let n_parents = 8usize;
         let n_markers = 120usize;
@@ -3370,11 +3371,11 @@ mod tests {
         }
 
         let cfg_strict = HaploidIbdConfig {
-            ancestry_model: super::super::types::AncestryModel::NaFb,
-            na_emit_ambiguous_map: false,
+            ancestry_model: super::super::types::AncestryModel::Naohmm,
+            naohmm_emit_ambiguous_map: false,
             ..HaploidIbdConfig::default()
         };
-        let out_strict = paint_chromosome_na_fb_cancellable(
+        let out_strict = paint_chromosome_naohmm_cancellable(
             &joint,
             &ref_layout,
             &tgt_layout,
@@ -3388,11 +3389,11 @@ mod tests {
         assert!(out_strict.segments.is_empty());
 
         let cfg_map = HaploidIbdConfig {
-            ancestry_model: super::super::types::AncestryModel::NaFb,
-            na_emit_ambiguous_map: true,
+            ancestry_model: super::super::types::AncestryModel::Naohmm,
+            naohmm_emit_ambiguous_map: true,
             ..HaploidIbdConfig::default()
         };
-        let out_map = paint_chromosome_na_fb_cancellable(
+        let out_map = paint_chromosome_naohmm_cancellable(
             &joint,
             &ref_layout,
             &tgt_layout,
@@ -3418,10 +3419,10 @@ mod tests {
     }
 
     #[test]
-    fn na_adaptive_error_estimator_rescues_noisy_wgs_line_while_blocking_partial_oop_sample() {
+    fn naohmm_adaptive_error_estimator_rescues_noisy_wgs_line_while_blocking_partial_oop_sample() {
         // 10 founders, 1,000 markers across 10 cM (~10 coarse 1.0 cM windows of ~100 markers each):
         //   - Target 0 (noisy WGS line): true P0 with uniform 7% genotyping noise.
-        //     Dedicated `na_fb` estimator must raise `hap_err` to ~0.07 when `max_adaptive_err=0.08`.
+        //     Dedicated `naohmm` estimator must raise `hap_err` to ~0.07 when `max_adaptive_err=0.08`.
         //   - Target 1 (out-of-panel / contaminated sample): 100% hidden external founder.
         //     Guardrail must keep `hap_err` pinned at `base_err = 0.0025`.
         let n_parents = 10usize;
@@ -3444,7 +3445,7 @@ mod tests {
         let step_ranges = build_genetic_step_ranges(&cm, &pos, 0.05);
         let cands: Vec<usize> = (0..n_parents).collect();
 
-        let err_noisy = estimate_na_haplotype_error_rate(
+        let err_noisy = estimate_naohmm_haplotype_error_rate(
             &hap_major,
             n_parents,
             &cands,
@@ -3453,7 +3454,7 @@ mod tests {
             0.0025,
             0.08,
         );
-        let err_oop = estimate_na_haplotype_error_rate(
+        let err_oop = estimate_naohmm_haplotype_error_rate(
             &hap_major,
             n_parents + 1,
             &cands,
@@ -3474,8 +3475,8 @@ mod tests {
 
     #[test]
     fn path_decode_zero_switch_cost_matches_argmax_on_known_runs() {
-        // Mathematical sanity check: `NaDecodeMode::Path` with `na_decode_switch_cost = 0.0`
-        // must reproduce `NaDecodeMode::Argmax` identically across Known, bridged Missing,
+        // Mathematical sanity check: `NaohmmDecodeMode::Path` with `naohmm_decode_switch_cost = 0.0`
+        // must reproduce `NaohmmDecodeMode::Argmax` identically across Known, bridged Missing,
         // long Missing, Ambiguous, and OutOfPanel blocks.
         let n_parents = 10usize;
         let n_markers = 320usize;
@@ -3510,18 +3511,18 @@ mod tests {
         }
 
         let cfg_argmax = HaploidIbdConfig {
-            ancestry_model: super::super::types::AncestryModel::NaFb,
-            na_emit_ambiguous_map: false,
-            na_min_switch_cm: 0.0,
-            na_decode: NaDecodeMode::Argmax,
+            ancestry_model: super::super::types::AncestryModel::Naohmm,
+            naohmm_emit_ambiguous_map: false,
+            naohmm_min_switch_cm: 0.0,
+            naohmm_decode: NaohmmDecodeMode::Argmax,
             ..HaploidIbdConfig::default()
         };
         let cfg_path_zero = HaploidIbdConfig {
-            na_decode: NaDecodeMode::Path,
-            na_decode_switch_cost: 0.0,
+            naohmm_decode: NaohmmDecodeMode::Path,
+            naohmm_decode_switch_cost: 0.0,
             ..cfg_argmax.clone()
         };
-        let out_argmax = paint_chromosome_na_fb_cancellable(
+        let out_argmax = paint_chromosome_naohmm_cancellable(
             &joint,
             &ref_layout,
             &tgt_layout,
@@ -3532,7 +3533,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let out_path = paint_chromosome_na_fb_cancellable(
+        let out_path = paint_chromosome_naohmm_cancellable(
             &joint,
             &ref_layout,
             &tgt_layout,
@@ -3614,21 +3615,21 @@ mod tests {
         }
 
         let cfg_argmax = HaploidIbdConfig {
-            ancestry_model: super::super::types::AncestryModel::NaFb,
-            na_emit_ambiguous_map: false,
-            na_burst_prob: 0.0,
-            na_max_adaptive_err: 0.0,
-            na_min_switch_cm: 0.0,
-            na_decode: NaDecodeMode::Argmax,
+            ancestry_model: super::super::types::AncestryModel::Naohmm,
+            naohmm_emit_ambiguous_map: false,
+            naohmm_burst_prob: 0.0,
+            naohmm_max_adaptive_err: 0.0,
+            naohmm_min_switch_cm: 0.0,
+            naohmm_decode: NaohmmDecodeMode::Argmax,
             ..HaploidIbdConfig::default()
         };
         let cfg_path = HaploidIbdConfig {
-            na_decode: NaDecodeMode::Path,
-            na_decode_switch_cost: 0.25,
+            naohmm_decode: NaohmmDecodeMode::Path,
+            naohmm_decode_switch_cost: 0.25,
             ..cfg_argmax.clone()
         };
 
-        let out_argmax = paint_chromosome_na_fb_cancellable(
+        let out_argmax = paint_chromosome_naohmm_cancellable(
             &joint,
             &ref_layout,
             &tgt_layout,
@@ -3639,7 +3640,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let out_path = paint_chromosome_na_fb_cancellable(
+        let out_path = paint_chromosome_naohmm_cancellable(
             &joint,
             &ref_layout,
             &tgt_layout,
@@ -3770,14 +3771,14 @@ mod tests {
         let steps = build_genetic_step_ranges(&cm, &pos, 0.05);
         let cands: Vec<usize> = (0..n_parents).collect();
 
-        let est_capped = estimate_na_haplotype_error_rate(
+        let est_capped = estimate_naohmm_haplotype_error_rate(
             &hap_major, n_parents, &cands, &steps, &cm, 0.0025, 0.015,
         );
         assert!(
             (est_capped - 0.015).abs() < 1e-9,
             "expected noisy 3% target with cap=0.015 to clamp to 0.015, got {est_capped}"
         );
-        let est_disabled = estimate_na_haplotype_error_rate(
+        let est_disabled = estimate_naohmm_haplotype_error_rate(
             &hap_major, n_parents, &cands, &steps, &cm, 0.0025, 0.0,
         );
         assert!((est_disabled - 0.0025).abs() < 1e-12);
@@ -3869,19 +3870,19 @@ mod tests {
         let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_targets]);
 
         let cfg_indep = HaploidIbdConfig {
-            ancestry_model: super::super::types::AncestryModel::NaFb,
+            ancestry_model: super::super::types::AncestryModel::Naohmm,
             ancestry_error_rate: 0.025,
-            na_max_adaptive_err: 0.0,
-            na_min_switch_cm: 0.0,
-            na_near_bg_weight: 0.0,
+            naohmm_max_adaptive_err: 0.0,
+            naohmm_min_switch_cm: 0.0,
+            naohmm_near_bg_weight: 0.0,
             ..HaploidIbdConfig::default()
         };
         let cfg_near = HaploidIbdConfig {
-            na_near_bg_weight: 0.80,
+            naohmm_near_bg_weight: 0.80,
             ..cfg_indep.clone()
         };
 
-        let out_indep = paint_chromosome_na_fb_cancellable(
+        let out_indep = paint_chromosome_naohmm_cancellable(
             &joint,
             &ref_layout,
             &tgt_layout,
@@ -3892,7 +3893,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let out_near = paint_chromosome_na_fb_cancellable(
+        let out_near = paint_chromosome_naohmm_cancellable(
             &joint,
             &ref_layout,
             &tgt_layout,
@@ -3981,14 +3982,14 @@ mod tests {
         let ref_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_parents]);
         let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true]);
         let cfg = HaploidIbdConfig {
-            ancestry_model: super::super::types::AncestryModel::NaFb,
+            ancestry_model: super::super::types::AncestryModel::Naohmm,
             ancestry_error_rate: 0.025,
-            na_max_adaptive_err: 0.0,
-            na_min_switch_cm: 0.0,
-            na_near_bg_weight: 0.80,
+            naohmm_max_adaptive_err: 0.0,
+            naohmm_min_switch_cm: 0.0,
+            naohmm_near_bg_weight: 0.80,
             ..HaploidIbdConfig::default()
         };
-        let out = paint_chromosome_na_fb_cancellable(
+        let out = paint_chromosome_naohmm_cancellable(
             &joint,
             &ref_layout,
             &tgt_layout,
@@ -4054,14 +4055,14 @@ mod tests {
         let ref_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_parents]);
         let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true]);
         let cfg = HaploidIbdConfig {
-            ancestry_model: super::super::types::AncestryModel::NaFb,
+            ancestry_model: super::super::types::AncestryModel::Naohmm,
             ancestry_error_rate: 0.025,
-            na_max_adaptive_err: 0.0,
-            na_min_switch_cm: 0.0,
-            na_near_bg_weight: 0.80,
+            naohmm_max_adaptive_err: 0.0,
+            naohmm_min_switch_cm: 0.0,
+            naohmm_near_bg_weight: 0.80,
             ..HaploidIbdConfig::default()
         };
-        let out = paint_chromosome_na_fb_cancellable(
+        let out = paint_chromosome_naohmm_cancellable(
             &joint,
             &ref_layout,
             &tgt_layout,
@@ -4127,7 +4128,7 @@ mod tests {
         let step_ranges = build_genetic_step_ranges(&cm, &pos, 0.05);
         let cands: Vec<usize> = (0..n_parents).collect();
 
-        let err_partial = estimate_na_haplotype_error_rate(
+        let err_partial = estimate_naohmm_haplotype_error_rate(
             &hap_major,
             n_parents,
             &cands,
@@ -4136,7 +4137,7 @@ mod tests {
             0.0025,
             0.05,
         );
-        let err_sentinel = estimate_na_haplotype_error_rate(
+        let err_sentinel = estimate_naohmm_haplotype_error_rate(
             &hap_major,
             n_parents + 1,
             &cands,
@@ -4160,7 +4161,7 @@ mod tests {
         // 12 founders, 3,000 markers over 3.0 cM (50 markers/step, WGS-like density):
         //   - Target 0: true in-panel P0 with 2.5% baseline noise and a 10% local imputation-noise
         //     interior block on [1000..2000). Default heavy-tail (`BURST_ERR_RATE=0.12`,
-        //     `na_burst_prob=0.02`) keeps Target 0 >= 95% Known(P0).
+        //     `naohmm_burst_prob=0.02`) keeps Target 0 >= 95% Known(P0).
         //   - Target 1: 22%-divergent true out-of-panel haplotype. Default heavy-tail does NOT
         //     absorb true OOP (`oop >= 0.70`).
         let n_parents = 12usize;
@@ -4188,12 +4189,12 @@ mod tests {
         }
 
         let cfg = HaploidIbdConfig {
-            ancestry_model: super::super::types::AncestryModel::NaFb,
+            ancestry_model: super::super::types::AncestryModel::Naohmm,
             ancestry_error_rate: 0.025,
-            na_max_adaptive_err: 0.0,
+            naohmm_max_adaptive_err: 0.0,
             ..HaploidIbdConfig::default()
         };
-        let out = paint_chromosome_na_fb_cancellable(
+        let out = paint_chromosome_naohmm_cancellable(
             &joint,
             &ref_layout,
             &tgt_layout,
@@ -4392,14 +4393,14 @@ mod tests {
 
         // Default MAP mode (with min_switch_cm = 0 to prove flank-sticky DP alone removes jitter)
         let cfg_map = HaploidIbdConfig {
-            ancestry_model: super::super::types::AncestryModel::NaFb,
+            ancestry_model: super::super::types::AncestryModel::Naohmm,
             ancestry_error_rate: 0.05,
-            na_max_adaptive_err: 0.0,
-            na_min_switch_cm: 0.0,
-            na_emit_ambiguous_map: true,
+            naohmm_max_adaptive_err: 0.0,
+            naohmm_min_switch_cm: 0.0,
+            naohmm_emit_ambiguous_map: true,
             ..HaploidIbdConfig::default()
         };
-        let out_map = paint_chromosome_na_fb_cancellable(
+        let out_map = paint_chromosome_naohmm_cancellable(
             &joint,
             &ref_layout,
             &tgt_layout,
@@ -4444,10 +4445,10 @@ mod tests {
 
         // Strict mode must remain completely untouched (IBS block stays Ambiguous, OOP identical).
         let cfg_strict = HaploidIbdConfig {
-            na_emit_ambiguous_map: false,
+            naohmm_emit_ambiguous_map: false,
             ..cfg_map.clone()
         };
-        let out_strict = paint_chromosome_na_fb_cancellable(
+        let out_strict = paint_chromosome_naohmm_cancellable(
             &joint,
             &ref_layout,
             &tgt_layout,
@@ -4470,5 +4471,216 @@ mod tests {
             dm.out_of_panel_bp,
             ds.out_of_panel_bp
         );
+    }
+
+    #[test]
+    fn default_naohmm_end_to_end_diploid_phased_unphased_and_hemi_oop_validation() {
+        // End-to-end validation under `HaploidIbdConfig::default()` (`AncestryModel::Naohmm`):
+        // - Mixed inbred + diploid target panel (`PloidyMode::Auto`)
+        // - 50% swapped REF/ALT markers between target and reference VCFs
+        // - `F2_phased`: hap 0 = P0 -> P1 crossover, hap 1 = P2 -> OutOfPanel (hemi-OOP)
+        // - `F1_unphased`: unphased 0/1 diploid heterozygote (P3 + P4) phased via 1-pass PBWT
+        // - `Inbred_P5`: inbred target matching P5
+        // - Verifies `.naohmm_diagnostics.tsv` output and 4-state conservation.
+        assert_eq!(
+            HaploidIbdConfig::default().ancestry_model,
+            super::super::types::AncestryModel::Naohmm
+        );
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let ref_path = dir.join(format!("janusx_naohmm_dip_ref_{pid}_{unique}.vcf"));
+        let tgt_path = dir.join(format!("janusx_naohmm_dip_tgt_{pid}_{unique}.vcf"));
+        let out_path = dir.join(format!("janusx_naohmm_dip_out_{pid}_{unique}"));
+
+        let n_parents = 8usize;
+        let n_markers = 400usize;
+        let mut ref_vcf = String::from(
+            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT",
+        );
+        for p in 0..n_parents {
+            ref_vcf.push_str(&format!("\tP{p}"));
+        }
+        ref_vcf.push('\n');
+
+        let mut tgt_vcf = String::from(
+            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tF2_phased\tF1_unphased\tInbred_P5\n",
+        );
+
+        for m in 0..n_markers {
+            let pos = (m as u64 + 1) * 100_000; // 0.1 Mb = 0.1 cM per marker (40 cM total)
+            let mut pa = [0u8; 8];
+            for p in 0..n_parents {
+                pa[p] = (splitmix_bits(m, p + 10) & 1) as u8;
+            }
+            ref_vcf.push_str(&format!("1\t{pos}\tv{m}\tA\tG\t.\tPASS\t.\tGT"));
+            for &a in &pa {
+                ref_vcf.push_str(&format!("\t{a}|{a}"));
+            }
+            ref_vcf.push('\n');
+
+            // F2_phased: hap 0 = P0 [0..200) -> P1 [200..400), hap 1 = P2 [0..200) -> OOP [200..400)
+            let f2_h0 = if m < 200 { pa[0] } else { pa[1] };
+            let f2_h1 = if m < 200 {
+                pa[2]
+            } else {
+                (splitmix_bits(m, 999) & 1) as u8
+            };
+            // F1_unphased: unphased heterozygote of P3 + P4 with canonical allele order (0/1).
+            let f1_a = pa[3].min(pa[4]);
+            let f1_b = pa[3].max(pa[4]);
+            let inb_a = pa[5];
+
+            // Swap REF/ALT on odd markers in target VCF to exercise allele alignment.
+            let swap = (m & 1) == 1;
+            let (t_ref, t_alt, flip) = if swap {
+                ("G", "A", 1u8)
+            } else {
+                ("A", "G", 0u8)
+            };
+            let f2_h0_enc = f2_h0 ^ flip;
+            let f2_h1_enc = f2_h1 ^ flip;
+            let f1_a_enc = (f1_a ^ flip).min(f1_b ^ flip);
+            let f1_b_enc = (f1_a ^ flip).max(f1_b ^ flip);
+            let inb_enc = inb_a ^ flip;
+            tgt_vcf.push_str(&format!(
+                "1\t{pos}\tv{m}\t{t_ref}\t{t_alt}\t.\tPASS\t.\tGT\t{f2_h0_enc}|{f2_h1_enc}\t{f1_a_enc}/{f1_b_enc}\t{inb_enc}|{inb_enc}\n"
+            ));
+        }
+
+        std::fs::write(&ref_path, ref_vcf).unwrap();
+        std::fs::write(&tgt_path, tgt_vcf).unwrap();
+
+        let cfg = HaploidIbdConfig {
+            target: tgt_path.clone(),
+            reference: Some(ref_path.clone()),
+            output: out_path.clone(),
+            write_tsv: true,
+            naohmm_write_diagnostics: true,
+            ..HaploidIbdConfig::default()
+        };
+        let summary = super::super::run_haploid_ibd(cfg)
+            .expect("default naohmm end-to-end diploid run must succeed");
+        assert_eq!(summary.inbred_samples, 1);
+        assert_eq!(summary.diploid_samples, 2);
+        assert_eq!(summary.aligned_exact_markers, 200);
+        assert_eq!(summary.aligned_swapped_markers, 200);
+        assert_eq!(summary.aligned_incompatible_markers, 0);
+
+        let diag_path = summary
+            .naohmm_diagnostics_path
+            .expect("naohmm_diagnostics_path present");
+        assert!(
+            diag_path.ends_with(".naohmm_diagnostics.tsv"),
+            "unexpected diagnostics path: {diag_path}"
+        );
+        let diag_text = std::fs::read_to_string(&diag_path).unwrap();
+        let mut diag_by_sample: HashMap<String, (f64, f64, f64, f64)> = HashMap::new();
+        for line in diag_text.lines().skip(1) {
+            let cols: Vec<&str> = line.split('\t').collect();
+            let k: f64 = cols[1].parse().unwrap();
+            let o: f64 = cols[2].parse().unwrap();
+            let a: f64 = cols[3].parse().unwrap();
+            let ms: f64 = cols[4].parse().unwrap();
+            assert!(
+                (k + o + a + ms - 1.0).abs() < 1e-4,
+                "4-state fractions for {} must sum to 1.0: {}+{}+{}+{}",
+                cols[0],
+                k,
+                o,
+                a,
+                ms
+            );
+            diag_by_sample.insert(cols[0].to_owned(), (k, o, a, ms));
+        }
+
+        let (f2_k, f2_o, _, _) = diag_by_sample["F2_phased"];
+        assert!(
+            (0.70..=0.80).contains(&f2_k) && (0.20..=0.30).contains(&f2_o),
+            "F2_phased should be ~75% Known + ~25% OOP, got known={f2_k:.4} oop={f2_o:.4}"
+        );
+        let (f1_k, f1_o, _, _) = diag_by_sample["F1_unphased"];
+        assert!(
+            f1_k >= 0.90 && f1_o <= 0.05,
+            "F1_unphased should be >=90% Known with low OOP, got known={f1_k:.4} oop={f1_o:.4}"
+        );
+        let (inb_k, inb_o, _, _) = diag_by_sample["Inbred_P5"];
+        assert!(
+            inb_k >= 0.98 && inb_o <= 0.01,
+            "Inbred_P5 should be >=98% Known, got known={inb_k:.4} oop={inb_o:.4}"
+        );
+
+        // Verify per-haplotype parent assignments in exported TSV.
+        let tsv_path = summary.tsv_path.expect("tsv_path present");
+        let gz_file = std::fs::File::open(&tsv_path).unwrap();
+        let mut dec = flate2::read::GzDecoder::new(gz_file);
+        let mut tsv_text = String::new();
+        std::io::Read::read_to_string(&mut dec, &mut tsv_text).unwrap();
+
+        let mut span_by_key: HashMap<(String, String, String), u64> = HashMap::new();
+        for line in tsv_text.lines().skip(1) {
+            let cols: Vec<&str> = line.split('\t').collect();
+            let sample = cols[0].to_owned();
+            let hap = cols[1].to_owned();
+            let start_bp: u64 = cols[3].parse().unwrap();
+            let end_bp: u64 = cols[4].parse().unwrap();
+            let parent = cols[7].to_owned();
+            *span_by_key.entry((sample, hap, parent)).or_insert(0) += end_bp - start_bp + 1;
+        }
+        let f2_h0_p0 = *span_by_key
+            .get(&("F2_phased".into(), "0".into(), "P0".into()))
+            .unwrap_or(&0);
+        let f2_h0_p1 = *span_by_key
+            .get(&("F2_phased".into(), "0".into(), "P1".into()))
+            .unwrap_or(&0);
+        let f2_h1_p2 = *span_by_key
+            .get(&("F2_phased".into(), "1".into(), "P2".into()))
+            .unwrap_or(&0);
+        assert!(
+            f2_h0_p0 >= 18_000_000 && f2_h0_p1 >= 18_000_000,
+            "F2_phased hap 0 must recover P0 ({f2_h0_p0} bp) and P1 ({f2_h0_p1} bp)"
+        );
+        assert!(
+            (18_000_000..=22_000_000).contains(&f2_h1_p2),
+            "F2_phased hap 1 must recover ~20 Mb of P2 with right half OOP, got {f2_h1_p2} bp"
+        );
+
+        let f1_p3_total: u64 = ["0", "1"]
+            .iter()
+            .map(|h| {
+                *span_by_key
+                    .get(&("F1_unphased".into(), (*h).into(), "P3".into()))
+                    .unwrap_or(&0)
+            })
+            .sum();
+        let f1_p4_total: u64 = ["0", "1"]
+            .iter()
+            .map(|h| {
+                *span_by_key
+                    .get(&("F1_unphased".into(), (*h).into(), "P4".into()))
+                    .unwrap_or(&0)
+            })
+            .sum();
+        assert!(
+            f1_p3_total >= 35_000_000 && f1_p4_total >= 35_000_000,
+            "F1_unphased must recover both P3 ({f1_p3_total} bp) and P4 ({f1_p4_total} bp) after 1-pass PBWT phasing"
+        );
+        let inb_p5 = *span_by_key
+            .get(&("Inbred_P5".into(), "0".into(), "P5".into()))
+            .unwrap_or(&0);
+        assert!(
+            inb_p5 >= 39_000_000,
+            "Inbred_P5 must recover P5 across swapped REF/ALT markers, got {inb_p5} bp"
+        );
+
+        let _ = std::fs::remove_file(&ref_path);
+        let _ = std::fs::remove_file(&tgt_path);
+        let _ = std::fs::remove_file(format!("{}.jhibd", out_path.display()));
+        let _ = std::fs::remove_file(&tsv_path);
+        let _ = std::fs::remove_file(&diag_path);
     }
 }

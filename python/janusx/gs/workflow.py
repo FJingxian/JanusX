@@ -15074,6 +15074,20 @@ def _run_methods_parallel(
 
     def _resolve_blup_dispatch_runtime() -> BlupDispatch:
         n_train_local = int(np.asarray(train_pheno).reshape(-1).shape[0])
+        if isinstance(packed_ctx, dict) and bool(packed_ctx.get("__gblup_force_gblup_dispatch__", False)):
+            n_ibd_bins = int(packed_ctx.get("__gblup_ibd_bins__", 0))
+            return BlupDispatch(
+                requested_method=BLUP_METHOD,
+                effective_method=_GBLUP_METHOD_ADD,
+                rrblup_solver=None,
+                rrblup_exact_backend=None,
+                route_key="gblup_ibd_jhibd",
+                route_label="GBLUP (IBD .jhibd)",
+                n_samples=int(n_train_local),
+                n_markers=int(n_ibd_bins),
+                threshold_n=int(BLUP_SMALL_N),
+                threshold_m=0,
+            )
         n_snp_local = _marker_count_from_inputs(
             packed_ctx=packed_ctx,
             train_snp=train_snp_runtime,
@@ -18577,6 +18591,16 @@ def parse_args(argv: typing.Optional[list[str]] = None):
     genotype_group = parser.add_argument_group("Genotype Arguments (Required: Select exactly one)")
     geno_group = genotype_group.add_mutually_exclusive_group(required=False)
     add_common_genotype_source_args(geno_group, include_file=True)
+    geno_group.add_argument(
+        "-ibd",
+        "--ibd",
+        type=str,
+        default=None,
+        help=(
+            "JanusX binary ancestry .jhibd file for haplotype-IBD GBLUP "
+            "(currently supported only with -BLUP/-GBLUP)."
+        ),
+    )
     phenotype_group = parser.add_argument_group(
         "Phenotype Arguments (Required: Provide Phenotype or Saved Model)"
     )
@@ -19153,7 +19177,7 @@ def parse_args(argv: typing.Optional[list[str]] = None):
     )
 
     args, extras = parser.parse_known_args(argv)
-    has_genotype = bool(args.vcf or args.hmp or args.bfile or args.pfile or args.file)
+    has_genotype = bool(args.vcf or args.hmp or args.bfile or args.pfile or args.file or getattr(args, "ibd", None))
     has_pheno = bool(args.pheno)
     model_paths = [
         str(safe_expanduser(str(path).strip()))
@@ -19173,10 +19197,10 @@ def parse_args(argv: typing.Optional[list[str]] = None):
     if (not has_pheno) and (not has_model) and (not has_genotype):
         parser.error(
             "the following arguments are required: (-p/--pheno | -model/--model) & "
-            "(-vcf VCF | -hmp HMP | -file FILE | -bfile BFILE | -pfile PFILE)"
+            "(-vcf VCF | -hmp HMP | -file FILE | -bfile BFILE | -pfile PFILE | -ibd IBD)"
         )
     if not has_genotype:
-        parser.error("the following arguments are required: (-vcf VCF | -hmp HMP | -file FILE | -bfile BFILE | -pfile PFILE)")
+        parser.error("the following arguments are required: (-vcf VCF | -hmp HMP | -file FILE | -bfile BFILE | -pfile PFILE | -ibd IBD)")
     if (not has_pheno) and (not has_model):
         parser.error("the following arguments are required: (-p/--pheno | -model/--model)")
     if has_pheno and len(model_paths) > 1:
@@ -19353,10 +19377,10 @@ def _resolve_gs_pipeline_paths(
                 base = base[: -len(ext)]
                 break
         auto_prefix = base
-    elif args.bfile or args.pfile:
+    elif args.bfile or args.pfile or getattr(args, "ibd", None):
         gfile, auto_prefix = determine_genotype_source_from_args(args)
     else:
-        raise ValueError("No genotype input detected. Use -vcf, -hmp, -file, -bfile or -pfile.")
+        raise ValueError("No genotype input detected. Use -vcf, -hmp, -file, -bfile, -pfile or -ibd.")
 
     out_dir, outprefix, out_stem = apply_output_prefix_compat(args, auto_prefix, argv=argv)
     gs_model_dir = os.path.join(str(out_dir), f"{out_stem}.gs.model")
@@ -19558,11 +19582,13 @@ def _run_gs_pipeline_impl_body(
     manual_packed_preprocess_requested = bool(
         (args.hash_dim is not None) or (getattr(args, "ldprune_spec", None) is not None)
     )
+    ibd_mode = bool(getattr(args, "ibd", None))
     rr_solver_mode = str(rrblup_solver).strip().lower()
-    gfile_is_plink = _is_plink_prefix(str(gfile))
+    gfile_is_plink = False if ibd_mode else _is_plink_prefix(str(gfile))
     gfile_lower = str(gfile).strip().lower()
     bfile_non_plink_path = bool(
-        (args.bfile or args.pfile)
+        (not ibd_mode)
+        and (args.bfile or args.pfile)
         and (not gfile_is_plink)
         and os.path.isfile(str(gfile))
     )
@@ -19578,18 +19604,21 @@ def _run_gs_pipeline_impl_body(
             or gfile_lower.endswith(".bin")
         )
     )
-    file_input_requested = bool(args.file or bfile_file_fallback_requested)
+    file_input_requested = bool((not ibd_mode) and (args.file or bfile_file_fallback_requested))
     file_txt_like_requested = bool(file_input_requested and _is_txt_like_input(str(gfile)))
     input_vcf_hmp_requested = bool(
-        bool(args.vcf)
-        or bool(args.hmp)
-        or bool(bfile_vcf_hmp_fallback_requested)
-        or (
-            file_input_requested
-            and _is_vcf_or_hmp_like_input(str(gfile))
+        (not ibd_mode)
+        and (
+            bool(args.vcf)
+            or bool(args.hmp)
+            or bool(bfile_vcf_hmp_fallback_requested)
+            or (
+                file_input_requested
+                and _is_vcf_or_hmp_like_input(str(gfile))
+            )
         )
     )
-    input_cacheable_requested = bool(input_vcf_hmp_requested or file_input_requested)
+    input_cacheable_requested = bool((not ibd_mode) and (input_vcf_hmp_requested or file_input_requested))
     file_memmap_preferred = bool(
         file_input_requested
         and (
@@ -19815,6 +19844,22 @@ def _run_gs_pipeline_impl_body(
             "or provide --model with discoverable *.jxmodel files."
         )
         raise SystemExit(1)
+    if ibd_mode:
+        if model_mode:
+            raise ValueError("jx gs -ibd does not support --model yet; use -ibd with -BLUP/-GBLUP.")
+        allowed_ibd_methods = {BLUP_METHOD, _GBLUP_METHOD_ADD}
+        unsupported_ibd = [str(m) for m in methods if str(m) not in allowed_ibd_methods]
+        if len(unsupported_ibd) > 0:
+            raise ValueError(
+                "jx gs -ibd currently supports only -BLUP/-GBLUP "
+                f"(unsupported models: {', '.join(unsupported_ibd)})."
+            )
+        if getattr(args, "hash_dim", None) is not None:
+            raise ValueError("jx gs -ibd does not support --hash.")
+        if getattr(args, "ldprune_spec", None) is not None:
+            raise ValueError("jx gs -ibd does not support --ldprune.")
+        if bool(getattr(args, "save_model", False)):
+            raise ValueError("jx gs -ibd does not support --save-model yet.")
     if args.BLUP and (not model_mode):
         if getattr(args, "hash_dim", None) is not None:
             logger.error("GS BLUP no longer supports --hash. Use the direct packed path instead.")
@@ -19987,7 +20032,9 @@ def _run_gs_pipeline_impl_body(
             resolved=bool(args.memory is not None),
         )
         route_tags: list[str] = []
-        if gfile_is_plink:
+        if ibd_mode:
+            route_tags.append("IBD (.jhibd)")
+        elif gfile_is_plink:
             route_tags.append("PLINK")
         elif input_vcf_hmp_requested:
             route_tags.append("VCF/HMP")
@@ -20382,7 +20429,30 @@ def _run_gs_pipeline_impl_body(
     packed_qc_baseline_ctx: dict[str, typing.Any] | None = None
     geno_is_memmap = False
     geno_marker_meta: pd.DataFrame | None = None
-    if model_mode and loaded_model_payload_for_preprocess is not None:
+    ibd_n_bins: int = 0
+    if ibd_mode:
+        if _jxrs is None or not hasattr(_jxrs, "hgwas_inspect_jhibd"):
+            raise RuntimeError("Rust extension with hgwas_inspect_jhibd is required for jx gs -ibd.")
+        defer_geno_load_status = not bool(gs_config_emitted)
+        with CliStatus(
+            genotype_load_status_open(gsrc),
+            enabled=(bool(use_spinner) and (not bool(defer_geno_load_status))),
+        ) as task:
+            try:
+                ibd_meta = _jxrs.hgwas_inspect_jhibd(str(gfile))
+            except Exception:
+                task.fail(genotype_load_status_fail(gsrc))
+                raise
+        samples = np.asarray(ibd_meta["sample_ids"], dtype=str)
+        ibd_n_bins = int(ibd_meta["n_bins"])
+        geno = None
+        geno_raw = None
+        geno_add_raw = None
+        geno_ml_raw = None
+        packed_lmm_ctx = None
+        use_packed_lmm = False
+        _ensure_gs_memory_and_config(int(len(samples)), int(ibd_n_bins))
+    elif model_mode and loaded_model_payload_for_preprocess is not None:
         model_file = str(loaded_model_file_for_preprocess or args.model)
         payload = typing.cast(dict[str, typing.Any], loaded_model_payload_for_preprocess)
         model_state_raw = payload.get("model_state", None)
@@ -21350,26 +21420,70 @@ def _run_gs_pipeline_impl_body(
     single_trait_mode = (pheno.shape[1] == 1)
     trait_order = [str(x) for x in list(pheno.columns)]
     shared_additive_gblup_n_markers = (
-        int(_packed_ctx_active_rows(packed_lmm_ctx))
-        if packed_lmm_ctx is not None
+        int(ibd_n_bins)
+        if ibd_mode
         else (
-            int(np.asarray(geno_add_raw).shape[0])
-            if geno_add_raw is not None
-            else (int(np.asarray(geno).shape[0]) if geno is not None else 0)
+            int(_packed_ctx_active_rows(packed_lmm_ctx))
+            if packed_lmm_ctx is not None
+            else (
+                int(np.asarray(geno_add_raw).shape[0])
+                if geno_add_raw is not None
+                else (int(np.asarray(geno).shape[0]) if geno is not None else 0)
+            )
         )
     )
-    shared_additive_gblup_pending_traits: set[str] = _plan_shared_additive_gblup_traits(
-        pheno=pheno,
-        methods=list(methods),
-        n_markers=int(shared_additive_gblup_n_markers),
-        model_mode=bool(model_mode),
-        hash_gblup_only_mode=bool(hash_gblup_only_mode),
+    shared_additive_gblup_pending_traits: set[str] = (
+        set(trait_order)
+        if ibd_mode
+        else _plan_shared_additive_gblup_traits(
+            pheno=pheno,
+            methods=list(methods),
+            n_markers=int(shared_additive_gblup_n_markers),
+            model_mode=bool(model_mode),
+            hash_gblup_only_mode=bool(hash_gblup_only_mode),
+        )
     )
     shared_additive_gblup_cache: _SharedGblupFullGrmCache | None = None
     shared_additive_gblup_cache_file: str | None = None
     shared_additive_gblup_cache_id_file: str | None = None
     shared_additive_gblup_legacy_cache_file: str | None = None
-    if len(shared_additive_gblup_pending_traits) > 0:
+    if ibd_mode and len(shared_additive_gblup_pending_traits) > 0:
+        if _jxrs is None or not hasattr(_jxrs, "hgwas_grm_from_jhibd_f64"):
+            raise RuntimeError("Rust extension with hgwas_grm_from_jhibd_f64 is required for jx gs -ibd.")
+        with CliStatus(
+            f"Building haplotype-IBD GRM from {gsrc} (n={int(len(samples))}, bins={int(ibd_n_bins)})...",
+            enabled=use_spinner,
+        ) as task:
+            try:
+                ibd_idx = np.arange(int(len(samples)), dtype=np.int64)
+                ibd_grm_raw, ibd_eff_bins = _jxrs.hgwas_grm_from_jhibd_f64(
+                    str(gfile),
+                    sample_indices=ibd_idx,
+                    method=1,
+                    threads=max(1, int(args.thread)),
+                )
+                ibd_grm_f64 = np.ascontiguousarray(ibd_grm_raw, dtype=np.float64)
+                shared_additive_gblup_cache = _SharedGblupFullGrmCache(
+                    grm=ibd_grm_f64,
+                    n_samples=int(len(samples)),
+                    n_markers=int(ibd_eff_bins),
+                    storage="ibd-jhibd",
+                    slice_block_rows=int(len(samples)),
+                    persistent=False,
+                    path=str(gfile),
+                    pending_traits=set(shared_additive_gblup_pending_traits),
+                )
+            except Exception:
+                task.fail(failed_status_text("Building haplotype-IBD GRM"))
+                raise
+            task.complete(finished_status_text("Building haplotype-IBD GRM"))
+        if bool(debug_mode):
+            logger.info(
+                "[GS-DEBUG] haplotype-IBD full-GRM ready "
+                f"n={shared_additive_gblup_cache.n_samples} "
+                f"eff_bins={shared_additive_gblup_cache.n_markers}"
+            )
+    elif len(shared_additive_gblup_pending_traits) > 0:
         shared_source_tag = str(
             (
                 str(typing.cast(dict[str, typing.Any], packed_lmm_ctx).get("source_prefix", "")).strip()
@@ -21394,14 +21508,14 @@ def _run_gs_pipeline_impl_body(
             out_dir=str(args.out),
             cache_key=str(shared_cache_key),
         )
-    if bool(debug_mode) and len(shared_additive_gblup_pending_traits) > 0:
+    if (not ibd_mode) and bool(debug_mode) and len(shared_additive_gblup_pending_traits) > 0:
         logger.info(
             "[GS-DEBUG] shared additive GBLUP full-GRM plan "
             f"traits={len(shared_additive_gblup_pending_traits)} "
             f"markers={int(shared_additive_gblup_n_markers)} "
             f"cache={shared_additive_gblup_cache_file}"
         )
-    if len(shared_additive_gblup_pending_traits) > 0:
+    if (not ibd_mode) and len(shared_additive_gblup_pending_traits) > 0:
         shared_trait_n = int(len(shared_additive_gblup_pending_traits))
         shared_source_marker = (
             np.asarray(geno_add_raw, dtype=np.float32)
@@ -21474,20 +21588,26 @@ def _run_gs_pipeline_impl_body(
             )
     if bool(log):
         loaded_marker_count = (
-            int(_packed_ctx_active_rows(packed_lmm_ctx))
-            if packed_lmm_ctx is not None
+            int(ibd_n_bins)
+            if ibd_mode
             else (
-                int(np.asarray(geno_add_raw).shape[0])
-                if geno_add_raw is not None
+                int(_packed_ctx_active_rows(packed_lmm_ctx))
+                if packed_lmm_ctx is not None
                 else (
-                    int(np.asarray(geno_raw).shape[0])
-                    if geno_raw is not None
-                    else (int(np.asarray(geno).shape[0]) if geno is not None else 0)
+                    int(np.asarray(geno_add_raw).shape[0])
+                    if geno_add_raw is not None
+                    else (
+                        int(np.asarray(geno_raw).shape[0])
+                        if geno_raw is not None
+                        else (int(np.asarray(geno).shape[0]) if geno is not None else 0)
+                    )
                 )
             )
         )
         backend_tags: list[str] = []
-        if packed_lmm_ctx is not None:
+        if ibd_mode:
+            backend_tags.append("ibd-jhibd")
+        elif packed_lmm_ctx is not None:
             backend_tags.append("packed-meta" if packed_meta_only_main_requested else "packed")
         elif args.hash_dim is not None and geno is not None:
             backend_tags.append(f"hashed-dense(k={int(args.hash_dim)})")
@@ -21596,6 +21716,12 @@ def _run_gs_pipeline_impl_body(
                     f"[GS-DEBUG][{trait_name}] stage=build_sample_indices "
                     f"train={int(train_sample_idx.shape[0])} test={int(test_sample_idx.shape[0])}"
                 )
+        elif ibd_mode:
+            if _GS_DEBUG_STAGE:
+                logger.info(
+                    f"[GS-DEBUG][{trait_name}] stage=ibd_grm_indices "
+                    f"train={int(train_sample_idx.shape[0])} test={int(test_sample_idx.shape[0])}"
+                )
         else:
             t_stage = time.time()
             assert geno is not None
@@ -21627,6 +21753,9 @@ def _run_gs_pipeline_impl_body(
                     train_sample_indices=np.ascontiguousarray(train_sample_idx, dtype=np.int64),
                     test_sample_indices=np.ascontiguousarray(test_sample_idx, dtype=np.int64),
                 )
+                if ibd_mode:
+                    trait_packed_ctx["__gblup_force_gblup_dispatch__"] = True
+                    trait_packed_ctx["__gblup_ibd_bins__"] = int(ibd_n_bins)
 
         if hash_gblup_only_mode:
             gblup_prep_t0 = time.monotonic()

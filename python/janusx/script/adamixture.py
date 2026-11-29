@@ -226,16 +226,14 @@ def _count_pvar_sites(prefix: str) -> int:
         return 0
     if path.suffix == ".zst":
         try:
-            import zstandard as zstd
+            from janusx._plink import open_text_auto
 
-            with path.open("rb") as raw:
-                reader = zstd.ZstdDecompressor().stream_reader(raw)
-                with io.TextIOWrapper(reader, encoding="utf-8", errors="replace") as text:
-                    return sum(
-                        1
-                        for line in text
-                        if line.strip() and not line.startswith("#")
-                    )
+            with open_text_auto(str(path), encoding="utf-8", errors="replace") as text:
+                return sum(
+                    1
+                    for line in text
+                    if line.strip() and not line.startswith("#")
+                )
         except Exception:
             return 0
     elif path.suffix == ".gz":

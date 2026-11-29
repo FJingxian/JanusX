@@ -57,10 +57,7 @@ try:
 except Exception:
     _Bin01StreamWriter = None
 
-try:
-    from tqdm.auto import tqdm
-except Exception:
-    tqdm = None  # type: ignore[assignment]
+
 
 
 GENOTYPE_TEXT_SUFFIXES: tuple[str, ...] = (".txt", ".tsv", ".csv")
@@ -2266,16 +2263,7 @@ def _open_site_progress(desc: str, total_sites: int | None):
             )
             progress.start()
             return progress, task_id, None
-    if (not animate) or tqdm is None:
-        return None, None, None
-    pbar = tqdm(
-        total=(None if total_sites is None else max(0, int(total_sites))),
-        unit="SNP",
-        desc=str(desc),
-        disable=(not use_tty) or (total_sites is None),
-        bar_format="{desc}: {percentage:3.0f}%|{bar}| [{elapsed}<{remaining}, {rate_fmt}{postfix}]",
-    )
-    return None, None, pbar
+    return None, None, None
 
 
 def _advance_site_progress(progress, task_id, pbar, n_sites: int) -> None:

@@ -9,7 +9,6 @@ from .gfreader import load_genotype_chunks, inspect_genotype_file
 import numpy as np
 import pandas as pd
 import psutil
-from tqdm import tqdm
 import os
 import sys
 from time import monotonic
@@ -32,7 +31,7 @@ def get_process_info():
 
 class _LoadProgressAdapter:
     """
-    Genotype loading progress: rich-first, tqdm fallback.
+    Genotype loading progress: rich-first, plain completion fallback.
     """
     def __init__(self, total: int, desc: str, *, enabled: bool = True) -> None:
         self.total = int(max(0, total))
@@ -41,7 +40,6 @@ class _LoadProgressAdapter:
         self._backend = "none"
         self._progress = None
         self._task_id = None
-        self._tqdm = None
         self._start_ts = monotonic()
 
         if (not self.enabled):
@@ -68,26 +66,12 @@ class _LoadProgressAdapter:
                 self._progress = None
                 self._task_id = None
 
-        if self._backend == "none":
-            self._tqdm = tqdm(
-                total=self.total,
-                desc=self.desc,
-                ascii=True,
-                leave=False,
-                dynamic_ncols=True,
-                bar_format="{desc}: {percentage:3.0f}%|{bar}| "
-                           "[{elapsed}<{remaining}, {rate_fmt}{postfix}]",
-            )
-            self._backend = "tqdm"
-
     def update(self, n: int) -> None:
         step = int(max(0, n))
         if step == 0:
             return
         if self._backend == "rich" and self._progress is not None and self._task_id is not None:
             self._progress.update(self._task_id, advance=step)
-        elif self._backend == "tqdm" and self._tqdm is not None:
-            self._tqdm.update(step)
 
     def close(self, *, success: bool = True) -> None:
         elapsed_text = format_elapsed(max(0.0, float(monotonic() - self._start_ts)))
@@ -103,9 +87,6 @@ class _LoadProgressAdapter:
             self._progress.stop()
             self._progress = None
             self._task_id = None
-        elif self._backend == "tqdm" and self._tqdm is not None:
-            self._tqdm.close()
-            self._tqdm = None
         if not self.enabled:
             return
         if success:
@@ -304,33 +285,32 @@ def genotype2vcf(geno:pd.DataFrame,outPrefix:str=None,chunksize:int=10_000):
     sample_duploc = samples.duplicated()
     dupsamples = ','.join(samples[sample_duploc])
     assert sample_duploc.sum()==0, f'Duplicated samples: {dupsamples}'
+    from janusx.script._common.progress import ProgressBarAdapter
+
     with open(f'{outPrefix}.vcf','w') as f:
         f.writelines(vcfinfo())
-    pbar = tqdm(
-        total=m,
-        desc="Saving as VCF",
-        ascii=True,
-        bar_format="{desc}: {percentage:3.0f}%|{bar}| "
-                   "[{elapsed}<{remaining}, {rate_fmt}{postfix}]",
-    )
-    for i in range(0,m,chunksize):
-        i_end = np.min([i+chunksize,m])
-        g_chunk = np.full((i_end-i,n-2), './.', dtype=object)
-        g_chunk[geno.iloc[i:i_end,2:]==0] = '0/0'
-        g_chunk[geno.iloc[i:i_end,2:]==2] = '1/1'
-        g_chunk[geno.iloc[i:i_end,2:]==1] = '0/1'
-        info_chunk = geno.iloc[i:i_end,:2].reset_index()
-        info_chunk.columns = ['#CHROM','POS','REF','ALT']
-        vcf_chunk = pd.DataFrame([['.','.','.','PR','GT'] for i in range(i_end-i)],columns=vcf_head)
-        vcf_chunk = pd.concat([info_chunk[['#CHROM','POS']],vcf_chunk['ID'],info_chunk[['REF','ALT']],vcf_chunk[['QUAL','FILTER','INFO','FORMAT']],pd.DataFrame(g_chunk,columns=samples)],axis=1)
-        pbar.update(i_end-i)
-        if i % 10 == 0:
-            memory_usage = process.memory_info().rss / 1024**3
-            pbar.set_postfix(memory=f'{memory_usage:.2f} GB')
-        if i == 0:
-            vcf_chunk.to_csv(f'{outPrefix}.vcf',sep='\t',index=None,mode='a') # keep header
-        else:
-            vcf_chunk.to_csv(f'{outPrefix}.vcf',sep='\t',index=None,header=False,mode='a') # ignore header
+    pbar = ProgressBarAdapter(total=m, desc="Saving as VCF", emit_done=False)
+    try:
+        for i in range(0,m,chunksize):
+            i_end = np.min([i+chunksize,m])
+            g_chunk = np.full((i_end-i,n-2), './.', dtype=object)
+            g_chunk[geno.iloc[i:i_end,2:]==0] = '0/0'
+            g_chunk[geno.iloc[i:i_end,2:]==2] = '1/1'
+            g_chunk[geno.iloc[i:i_end,2:]==1] = '0/1'
+            info_chunk = geno.iloc[i:i_end,:2].reset_index()
+            info_chunk.columns = ['#CHROM','POS','REF','ALT']
+            vcf_chunk = pd.DataFrame([['.','.','.','PR','GT'] for i in range(i_end-i)],columns=vcf_head)
+            vcf_chunk = pd.concat([info_chunk[['#CHROM','POS']],vcf_chunk['ID'],info_chunk[['REF','ALT']],vcf_chunk[['QUAL','FILTER','INFO','FORMAT']],pd.DataFrame(g_chunk,columns=samples)],axis=1)
+            pbar.update(i_end-i)
+            if i % 10 == 0:
+                memory_usage = process.memory_info().rss / 1024**3
+                pbar.set_postfix(memory=f'{memory_usage:.2f} GB')
+            if i == 0:
+                vcf_chunk.to_csv(f'{outPrefix}.vcf',sep='\t',index=None,mode='a') # keep header
+            else:
+                vcf_chunk.to_csv(f'{outPrefix}.vcf',sep='\t',index=None,header=False,mode='a') # ignore header
+    finally:
+        pbar.close(show_done=False)
 
 if __name__ == "__main__":
     pass

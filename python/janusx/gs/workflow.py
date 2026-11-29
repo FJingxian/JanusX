@@ -237,12 +237,7 @@ try:
 except Exception:
     _jxrs = None
 
-try:
-    from tqdm.auto import tqdm
-    _HAS_TQDM = True
-except Exception:
-    tqdm = None  # type: ignore[assignment]
-    _HAS_TQDM = False
+
 
 
 # ======================================================================
@@ -14924,7 +14919,7 @@ def _run_methods_parallel(
         The process-pool branches used to pass a stale positional argument list
         that omitted ``seed`` and several optional hooks.  Keeping this in one
         place ensures the hidden Bayes chain setting is honored identically in
-        no-progress, Rich, and tqdm execution modes.
+        interactive Rich and plain execution modes.
         """
         bayes_pi_task = (
             None
@@ -15217,7 +15212,7 @@ def _run_methods_parallel(
             or any(rrblup_progress_enabled_by_method.values())
             or any(m in _ML_METHOD_MAP for m in methods)
         )
-        # The adapter selects Rich, tqdm, or plain operation itself. Keep the
+        # The adapter selects Rich or plain operation itself. Keep the
         # same callbacks and stage lifecycle in interactive and batch runs.
         if animate_method_progress:
             for m in methods:
@@ -15981,8 +15976,7 @@ def _run_methods_parallel(
                 rrblup_progress_enabled_by_method.get(str(m), False)
             )
             enable_tqdm_progress = bool(
-                _HAS_TQDM
-                and stdout_is_tty()
+                rich_progress_available()
                 and (show_method_progress or has_rrblup_iter_progress)
             )
             enable_method_spinner = bool(
@@ -16130,40 +16124,41 @@ def _run_methods_parallel(
                         rr_progress_bar = None
                     rr_progress_bar_indeterminate = True
                     if rr_progress_bar is None:
-                        assert tqdm is not None
-                        rr_progress_bar = tqdm(
+                        rr_progress_bar = ProgressAdapter(
                             total=None,
                             desc=desc,
-                            leave=False,
-                            dynamic_ncols=True,
-                            position=(1 if show_method_progress else 0),
-                            bar_format="{desc} [{elapsed}]",
+                            show_spinner=True,
+                            show_postfix=False,
+                            keep_display=False,
+                            show_remaining=False,
+                            emit_done=False,
+                            force_animate=True,
                         )
                     else:
                         rr_progress_bar.set_description_str(desc, refresh=False)
                     rr_progress_bar.refresh()
                     return
                 if (rr_progress_bar is not None) and rr_progress_bar_indeterminate:
-                    rr_progress_bar.close()
+                    rr_progress_bar.close(show_done=False)
                     rr_progress_bar = None
                 rr_progress_bar_indeterminate = False
                 rr_progress_done = int(target_done)
                 rr_progress_total = int(max(1, int(target_total)))
                 if rr_progress_bar is None:
-                    assert tqdm is not None
-                    unit = "iter" if str(rr_progress_stage) == "pcg" else "ep"
-                    rr_progress_bar = tqdm(
+                    rr_progress_bar = ProgressAdapter(
                         total=rr_progress_total,
                         desc=desc,
-                        unit=unit,
-                        leave=False,
-                        dynamic_ncols=True,
-                        position=(1 if show_method_progress else 0),
-                        bar_format="{desc}: |{bar}| {n_fmt}/{total_fmt} "
-                        "[{elapsed}, {rate_fmt}{postfix}]",
+                        show_spinner=True,
+                        show_postfix=True,
+                        keep_display=False,
+                        show_remaining=False,
+                        emit_done=False,
+                        force_animate=True,
                     )
-                rr_progress_bar.total = int(max(1, rr_progress_total))
-                rr_progress_bar.n = int(min(max(0, rr_progress_done), max(1, rr_progress_total)))
+                rr_progress_bar.set_progress(
+                    int(min(max(0, rr_progress_done), max(1, rr_progress_total))),
+                    total=int(max(1, rr_progress_total)),
+                )
                 rr_progress_bar.set_description_str(desc, refresh=False)
                 rr_progress_bar.set_postfix_str("", refresh=False)
                 rr_progress_bar.refresh()
@@ -16201,14 +16196,15 @@ def _run_methods_parallel(
                     lambda_bar = None
                 lambda_bar_indeterminate = True
                 if lambda_bar is None:
-                    assert tqdm is not None
-                    lambda_bar = tqdm(
+                    lambda_bar = ProgressAdapter(
                         total=None,
                         desc=desc,
-                        leave=False,
-                        dynamic_ncols=True,
-                        position=(1 if show_method_progress else 0),
-                        bar_format="{desc} [{elapsed}]",
+                        show_spinner=True,
+                        show_postfix=False,
+                        keep_display=False,
+                        show_remaining=False,
+                        emit_done=False,
+                        force_animate=True,
                     )
                 else:
                     lambda_bar.set_description_str(desc, refresh=False)
@@ -16404,15 +16400,15 @@ def _run_methods_parallel(
                 nonlocal search_bar, search_total
                 if (not enable_tqdm_progress) or search_bar is not None:
                     return
-                assert tqdm is not None
-                search_bar = tqdm(
+                search_bar = ProgressAdapter(
                     total=int(max(1, search_total)),
                     desc=f"{m_disp} search {search_done}/{max(1, int(search_total))}",
-                    unit="cfg",
-                    leave=False,
-                    dynamic_ncols=True,
-                    bar_format="{desc}: |{bar}| "
-                    "[{elapsed}, {rate_fmt}{postfix}]",
+                    show_spinner=True,
+                    show_postfix=True,
+                    keep_display=False,
+                    show_remaining=False,
+                    emit_done=False,
+                    force_animate=True,
                 )
 
             def _search_hook(event: str, payload: dict[str, typing.Any]) -> None:
@@ -16429,7 +16425,7 @@ def _run_methods_parallel(
                     search_total_fixed = True
                     _ensure_search_bar()
                     if search_bar is not None:
-                        search_bar.total = int(max(1, search_total))
+                        search_bar.set_total(int(max(1, search_total)))
                         search_bar.set_description_str(
                             f"{m_disp} search {search_done}/{max(1, int(search_total))}",
                             refresh=False,
@@ -16446,7 +16442,7 @@ def _run_methods_parallel(
                         search_total = count
                     _ensure_search_bar()
                     if search_bar is not None:
-                        search_bar.total = int(max(1, search_total))
+                        search_bar.set_total(int(max(1, search_total)))
                         search_bar.set_description_str(
                             f"{m_disp} search {search_done}/{max(1, int(search_total))}",
                             refresh=False,
@@ -16468,7 +16464,7 @@ def _run_methods_parallel(
                     adv = min(left, inc)
                     if adv > 0:
                         search_done += adv
-                        search_bar.total = int(max(1, search_total))
+                        search_bar.set_total(int(max(1, search_total)))
                         search_bar.set_description_str(
                             f"{m_disp} search {search_done}/{max(1, int(search_total))}",
                             refresh=False,
@@ -17008,77 +17004,7 @@ def _run_methods_parallel(
                     manager.shutdown()
                 except Exception:
                     pass
-    elif bool(show_method_progress and _HAS_TQDM and stdout_is_tty()):
-        method_total = int(len(methods))
-        methods_done = 0
-        pbar = tqdm(
-            total=method_total,
-            desc=f"Methods {methods_done}/{method_total}",
-            unit="method",
-            leave=False,
-            dynamic_ncols=True,
-            bar_format="{desc}: |{bar}| "
-                       "[{elapsed}, {rate_fmt}{postfix}]",
-        )
-        method_start_ts = {m: time.monotonic() for m in methods}
-        manager = mp.Manager()
-        prog_q = manager.Queue() if cv_splits is not None else None
-        try:
-            with cf.ProcessPoolExecutor(max_workers=method_parallel_jobs) as ex:
-                future_map = {
-                    _submit_method_task(ex, m, progress_queue=prog_q): m
-                    for m in methods
-                }
-                while len(future_map) > 0:
-                    done, _ = cf.wait(
-                        list(future_map.keys()),
-                        timeout=0.1,
-                        return_when=cf.FIRST_COMPLETED,
-                    )
-                    for fut in done:
-                        method = future_map.pop(fut)
-                        res = fut.result()
-                        _attach_method_detail_rows(str(method), res)
-                        results_by_method[method] = res
-                        if on_method_complete is not None:
-                            try:
-                                on_method_complete(str(method), res)
-                            except Exception:
-                                logging.getLogger(__name__).exception(
-                                    "GS on_method_complete callback failed for method=%s",
-                                    str(method),
-                                )
-                        methods_done = min(method_total, methods_done + 1)
-                        pbar.update(1)
-                        pbar.set_description_str(
-                            f"Methods {methods_done}/{method_total}",
-                            refresh=True,
-                        )
-                        pbar.set_postfix(method=_method_display(str(method)))
-                        elapsed = format_elapsed(
-                            (time.monotonic() - method_start_ts.get(method, time.monotonic()))
-                            + _method_offset(str(method))
-                        )
-                        if emit_method_summary:
-                            print_success(
-                                f"{_method_display(str(method))} ...Finished [{elapsed}]",
-                                force_color=True,
-                            )
-                            _emit_method_skipped_stage_lines_plain(
-                                res,
-                                line_printer=lambda s: print_skipped(s, force_color=True),
-                            )
-                            _emit_method_details_plain(
-                                method,
-                                res,
-                                line_printer=lambda s: print(s, flush=True),
-                            )
-        finally:
-            pbar.close()
-            try:
-                manager.shutdown()
-            except Exception:
-                pass
+
     else:
         with cf.ProcessPoolExecutor(max_workers=method_parallel_jobs) as ex:
             future_map = {

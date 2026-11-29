@@ -1,5 +1,5 @@
 import numpy as np
-from tqdm import tqdm
+from janusx.script._common.progress import ProgressBarAdapter
 import psutil
 import typing
 process = psutil.Process()
@@ -65,20 +65,23 @@ class QK:
         Mvar_sum = np.sum(self.Mvar)
         Mvar_r = 1/self.Mvar
         grm = np.zeros((n,n),dtype='float32')
-        if self.log:
-            pbar = tqdm(total=m, desc="Process of GRM",ascii=True)
-        for i in range(0,m,self.chunksize):
-            i_end = min(i+self.chunksize,m)
-            block_i = self.M[i:i_end]-self.Mmean[i:i_end]
-            if method == 1:
-                grm+=block_i.T@block_i/Mvar_sum
-            elif method == 2:
-                grm+=Mvar_r[i:i_end].T/m*block_i.T@block_i
-            if self.log:
-                pbar.update(i_end-i)
-                if i % 10 == 0:
-                    memory_usage = process.memory_info().rss / 1024**3
-                    pbar.set_postfix(memory=f'{memory_usage:.2f} GB')
+        pbar = ProgressBarAdapter(total=m, desc="Process of GRM", emit_done=False) if self.log else None
+        try:
+            for i in range(0,m,self.chunksize):
+                i_end = min(i+self.chunksize,m)
+                block_i = self.M[i:i_end]-self.Mmean[i:i_end]
+                if method == 1:
+                    grm+=block_i.T@block_i/Mvar_sum
+                elif method == 2:
+                    grm+=Mvar_r[i:i_end].T/m*block_i.T@block_i
+                if pbar is not None:
+                    pbar.update(i_end-i)
+                    if i % 10 == 0:
+                        memory_usage = process.memory_info().rss / 1024**3
+                        pbar.set_postfix(memory=f'{memory_usage:.2f} GB')
+        finally:
+            if pbar is not None:
+                pbar.close(show_done=False)
         return (grm+grm.T)/2
     def PCA(self):
         """
@@ -92,17 +95,20 @@ class QK:
         m,n = self.M.shape
         Mstd = np.sqrt(self.Mvar)
         MTM = np.zeros((n,n),dtype='float32')
-        if self.log:
-            pbar = tqdm(total=m, desc="Process of PCA",ascii=True)
-        for i in range(0,m,self.chunksize):
-            i_end = min(i + self.chunksize, m)
-            block_i = (self.M[i:i_end]-self.Mmean[i:i_end])/Mstd[i:i_end]
-            MTM += block_i.T @ block_i
-            if self.log:
-                pbar.update(i_end-i)
-                if i % 10 == 0:
-                    memory_usage = process.memory_info().rss / 1024**3
-                    pbar.set_postfix(memory=f'{memory_usage:.2f} GB')
+        pbar = ProgressBarAdapter(total=m, desc="Process of PCA", emit_done=False) if self.log else None
+        try:
+            for i in range(0,m,self.chunksize):
+                i_end = min(i + self.chunksize, m)
+                block_i = (self.M[i:i_end]-self.Mmean[i:i_end])/Mstd[i:i_end]
+                MTM += block_i.T @ block_i
+                if pbar is not None:
+                    pbar.update(i_end-i)
+                    if i % 10 == 0:
+                        memory_usage = process.memory_info().rss / 1024**3
+                        pbar.set_postfix(memory=f'{memory_usage:.2f} GB')
+        finally:
+            if pbar is not None:
+                pbar.close(show_done=False)
         MTM = (MTM + MTM.T)/2
         eigval,eigvec = np.linalg.eigh(MTM/m)
         idx = np.argsort(eigval)[::-1]
@@ -116,19 +122,22 @@ def GRM(M:np.ndarray,log=False,chunksize=50_000):
     Mmean = np.mean(M,axis=1,dtype='float32').reshape(-1,1)
     Mvar_sum = np.sum(Mvar,dtype='float32')
     grm = np.zeros((n,n),dtype='float32')
-    if log:
-        pbar = tqdm(total=m, desc="Process of GRM",ascii=True)
-    for i in range(0,m,chunksize):
-        i_end = min(i+chunksize,m)
-        block_i = M[i:i_end]-Mmean[i:i_end]
-        for j in range(0, n, 200):  # 内部分块
-            j_end = min(j + 200, n)
-            block_j = block_i[:, j:j_end]
-            grm[j:j_end, :] += np.dot(block_j.T, block_i) / Mvar_sum
-        # grm+=block_i.T@block_i/Mvar_sum
-        if log:
-            pbar.update(i_end-i)
-            if i % 10 == 0:
-                memory_usage = process.memory_info().rss / 1024**3
-                pbar.set_postfix(memory=f'{memory_usage:.2f} GB')
+    pbar = ProgressBarAdapter(total=m, desc="Process of GRM", emit_done=False) if log else None
+    try:
+        for i in range(0,m,chunksize):
+            i_end = min(i+chunksize,m)
+            block_i = M[i:i_end]-Mmean[i:i_end]
+            for j in range(0, n, 200):  # 内部分块
+                j_end = min(j + 200, n)
+                block_j = block_i[:, j:j_end]
+                grm[j:j_end, :] += np.dot(block_j.T, block_i) / Mvar_sum
+            # grm+=block_i.T@block_i/Mvar_sum
+            if pbar is not None:
+                pbar.update(i_end-i)
+                if i % 10 == 0:
+                    memory_usage = process.memory_info().rss / 1024**3
+                    pbar.set_postfix(memory=f'{memory_usage:.2f} GB')
+    finally:
+        if pbar is not None:
+            pbar.close(show_done=False)
     return (grm+grm.T)/2

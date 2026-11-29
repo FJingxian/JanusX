@@ -122,6 +122,9 @@ pub mod kmer;
 mod pgen;
 #[path = "io/pgen_writer.rs"]
 mod pgen_writer;
+#[path = "io/zstd_reader.rs"]
+mod zstd_reader;
+use zstd_reader::ZstdFileReader;
 #[path = "io/pipeline.rs"]
 mod pipeline;
 #[path = "io/sim.rs"]
@@ -634,6 +637,7 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<SimEngine>()?;
     m.add_class::<SimTraitAccumulator>()?;
     m.add_class::<SiteInfo>()?;
+    m.add_class::<ZstdFileReader>()?;
     m.add_class::<GffAnnotationIndex>()?;
     m.add_class::<FvLmmAssocCache>()?;
     m.add_class::<RrblupExactSnpCache>()?;

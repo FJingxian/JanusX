@@ -5,7 +5,6 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import numpy as np
 import re
-from tqdm import trange
 from matplotlib.artist import Artist
 from matplotlib import colors as mcolors
 from matplotlib.font_manager import FontProperties

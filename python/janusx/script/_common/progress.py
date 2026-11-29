@@ -48,13 +48,6 @@ except Exception:
         Text = None  # type: ignore[assignment]
     _HAS_RICH_PROGRESS = False
 
-try:
-    from tqdm.auto import tqdm as _tqdm_auto
-
-    _HAS_TQDM = True
-except Exception:
-    _tqdm_auto = None  # type: ignore[assignment]
-    _HAS_TQDM = False
 
 _SPINNER_NAME = "dots"
 _SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
@@ -904,7 +897,7 @@ def failed_status_text(desc: str) -> str:
     return f"{_normalize_status_base(desc)} ...Failed"
 
 
-class MaybeHiddenBarColumn(BarColumn):
+class MaybeHiddenBarColumn(BarColumn if BarColumn is not None else object):  # type: ignore[misc]
     """Rich bar column that can be hidden per-task via `hide_bar=True`."""
 
     def render(self, task: "Task"):  # type: ignore[override]
@@ -914,7 +907,7 @@ class MaybeHiddenBarColumn(BarColumn):
         return super().render(task)
 
 
-class FixedRateSpinnerColumn(SpinnerColumn):
+class FixedRateSpinnerColumn(SpinnerColumn if SpinnerColumn is not None else object):  # type: ignore[misc]
     """Spinner column with a fixed wall-clock animation cadence."""
 
     def __init__(
@@ -1111,7 +1104,7 @@ class ProgressBarAdapter:
 
     def __init__(
         self,
-        total: int,
+        total: Optional[int],
         desc: str,
         *,
         show_spinner: bool = True,
@@ -1127,14 +1120,13 @@ class ProgressBarAdapter:
         show_bar: bool = True,
         show_percentage: bool = True,
     ) -> None:
-        self.total = int(max(0, total))
+        self.total: Optional[int] = None if total is None else int(max(0, total))
         self.desc = _normalize_status_base(desc)
         self.emit_done = bool(emit_done)
         self.logger = logger
         self.log_unit = str(log_unit).strip() or "item"
         self._progress = None
         self._task_id = None
-        self._tqdm = None
         self._backend = "none"
         self._finished = False
         self._start_ts = time.monotonic()
@@ -1149,12 +1141,13 @@ class ProgressBarAdapter:
         self._done_elapsed_parts: Optional[list[object]] = None
 
         if self._animate:
+            determinate = self.total is not None
             progress = build_rich_progress(
                 description_template=description_template,
-                show_bar=bool(show_bar),
-                show_percentage=bool(show_percentage),
+                show_bar=bool(show_bar and determinate),
+                show_percentage=bool(show_percentage and determinate),
                 show_spinner=bool(show_spinner),
-                show_remaining=bool(show_remaining),
+                show_remaining=bool(show_remaining and determinate),
                 field_templates=["{task.fields[postfix]}"] if self._show_postfix else [],
                 bar_width=bar_width,
                 finished_text=" ",
@@ -1175,30 +1168,21 @@ class ProgressBarAdapter:
                     self._task_id = None
                     self._backend = "none"
 
-            if self._backend == "none" and _HAS_TQDM and self._stdout_is_tty:
-                assert _tqdm_auto is not None
-                self._tqdm = _tqdm_auto(
-                    total=self.total,
-                    desc=self.desc,
-                    ascii=True,
-                    leave=bool(self._keep_display),
-                    bar_format=(
-                        "{desc}: "
-                        + ("{percentage:3.0f}%" if show_percentage else "")
-                        + ("|{bar}| " if show_bar else "")
-                        + ("[{elapsed}<{remaining}, {rate_fmt}{postfix}]" if show_remaining else "[{elapsed}{postfix}]")
-                    ),
-                )
-                self._backend = "tqdm"
-
     def update(self, n: int) -> None:
         step = int(max(0, n))
         if step == 0:
             return
         if self._backend == "rich" and self._progress is not None and self._task_id is not None:
             self._progress.update(self._task_id, advance=step)
-        elif self._backend == "tqdm" and self._tqdm is not None:
-            self._tqdm.update(step)
+
+    def set_progress(self, completed: int, total: Optional[int] = None) -> None:
+        if total is not None:
+            self.total = int(max(0, total))
+        if self._backend == "rich" and self._progress is not None and self._task_id is not None:
+            kwargs: dict[str, object] = {"completed": int(max(0, completed))}
+            if total is not None:
+                kwargs["total"] = self.total
+            self._progress.update(self._task_id, **kwargs)
 
     def set_postfix(self, **kwargs: object) -> None:
         if not self._show_postfix or len(kwargs) == 0:
@@ -1206,17 +1190,24 @@ class ProgressBarAdapter:
         text = " ".join([f"{k}={v}" for k, v in kwargs.items()])
         if self._backend == "rich" and self._progress is not None and self._task_id is not None:
             self._progress.update(self._task_id, postfix=text)
-        elif self._backend == "tqdm" and self._tqdm is not None:
-            self._tqdm.set_postfix(kwargs)
+
+    def set_postfix_str(self, text: str, refresh: bool = True) -> None:
+        _ = refresh
+        if not self._show_postfix:
+            return
+        if self._backend == "rich" and self._progress is not None and self._task_id is not None:
+            self._progress.update(self._task_id, postfix=str(text))
 
     def set_desc(self, desc: str) -> None:
         self.desc = _normalize_status_base(desc)
         if self._backend == "rich" and self._progress is not None and self._task_id is not None:
             self._progress.update(self._task_id, description=self.desc)
-        elif self._backend == "tqdm" and self._tqdm is not None:
-            self._tqdm.set_description_str(self.desc)
 
     def set_description(self, desc: str) -> None:
+        self.set_desc(desc)
+
+    def set_description_str(self, desc: str, refresh: bool = True) -> None:
+        _ = refresh
         self.set_desc(desc)
 
     def set_total(self, total: int) -> None:
@@ -1224,9 +1215,13 @@ class ProgressBarAdapter:
         self.total = new_total
         if self._backend == "rich" and self._progress is not None and self._task_id is not None:
             self._progress.update(self._task_id, total=self.total)
-        elif self._backend == "tqdm" and self._tqdm is not None:
-            self._tqdm.total = self.total
-            self._tqdm.refresh()
+
+    def refresh(self) -> None:
+        if self._backend == "rich" and self._progress is not None:
+            try:
+                self._progress.refresh()
+            except Exception:
+                pass
 
     def emit_line(self, message: str, *, success: bool = False) -> None:
         """Print a line without breaking an active progress renderer.
@@ -1246,12 +1241,6 @@ class ProgressBarAdapter:
                 return
             except Exception:
                 pass
-        if self._backend == "tqdm" and self._tqdm is not None:
-            try:
-                self._tqdm.write(_safe_console_text(line))
-                return
-            except Exception:
-                pass
         if success:
             print_success(text, force_color=bool(self._stdout_is_tty))
         else:
@@ -1263,11 +1252,13 @@ class ProgressBarAdapter:
         message: Optional[str] = None,
         elapsed_parts: Optional[Iterable[object]] = None,
     ) -> None:
-        if self._backend == "rich" and self._progress is not None and self._task_id is not None:
+        if (
+            self._backend == "rich"
+            and self._progress is not None
+            and self._task_id is not None
+            and self.total is not None
+        ):
             self._progress.update(self._task_id, completed=self.total)
-        elif self._backend == "tqdm" and self._tqdm is not None and self._tqdm.total is not None:
-            self._tqdm.n = self._tqdm.total
-            self._tqdm.refresh()
         self._finished = True
         if message is not None:
             self._done_message = str(message)
@@ -1295,9 +1286,6 @@ class ProgressBarAdapter:
             self._progress.stop()
             self._progress = None
             self._task_id = None
-        elif self._backend == "tqdm" and self._tqdm is not None:
-            self._tqdm.close()
-            self._tqdm = None
         self._backend = "none"
 
         if not show_done:

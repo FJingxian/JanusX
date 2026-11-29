@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from scipy.linalg import cho_solve
 from scipy.optimize import minimize, minimize_scalar
 from scipy import sparse
-from tqdm import tqdm
+from janusx.script._common.progress import ProgressBarAdapter
 
 try:
     from janusx.janusx import ai_reml_multi_f64 as _rust_ai_reml_multi_f64
@@ -810,11 +810,11 @@ class BLUP:
                 pbar = None
                 callback = None
                 if self.progress:
-                    pbar = tqdm(total=self.maxiter, desc="REML", ncols=100)
+                    pbar = ProgressBarAdapter(total=self.maxiter, desc="REML", emit_done=False)
 
                     def callback(theta):
                         pbar.update(1)
-                        pbar.set_postfix({"theta": np.round(theta, 4)})
+                        pbar.set_postfix(theta=np.round(theta, 4))
 
                 result = minimize(
                     REML,

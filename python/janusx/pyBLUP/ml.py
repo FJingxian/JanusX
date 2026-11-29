@@ -6,8 +6,19 @@ import warnings
 from contextlib import ExitStack, nullcontext
 from typing import Any, Optional
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
-from joblib import Parallel, delayed, parallel_backend
+
+try:
+    from joblib import Parallel, delayed, parallel_backend
+
+    _HAS_JOBLIB = True
+except Exception:
+    Parallel = None  # type: ignore[assignment]
+    delayed = None  # type: ignore[assignment]
+    parallel_backend = None  # type: ignore[assignment]
+    _HAS_JOBLIB = False
 from janusx._optional_deps import (
     classify_import_failure,
     format_missing_dependency_message,
@@ -371,16 +382,21 @@ class MLGS:
         return 1
 
     def _thread_context(self):
-        use_joblib_backend = self.parallel_mode_ == "model" and self.method in {"rf", "et"}
+        use_joblib_backend = (
+            _HAS_JOBLIB
+            and parallel_backend is not None
+            and self.parallel_mode_ == "model"
+            and self.method in {"rf", "et"}
+        )
         use_threadpool_limit = threadpool_limits is not None
         if (not use_joblib_backend) and (not use_threadpool_limit):
             return nullcontext()
 
         stack = ExitStack()
-        if use_joblib_backend:
+        if use_joblib_backend and parallel_backend is not None:
             stack.enter_context(parallel_backend("threading", n_jobs=self._model_n_jobs()))
         if use_threadpool_limit:
-            # Search-mode candidates run concurrently in joblib workers, so
+            # Search-mode candidates run concurrently in worker threads, so
             # each worker must install its own serial numerical-runtime cap.
             # Model-mode fits can use the requested width directly.
             limit = self._model_n_jobs() if self.parallel_mode_ == "model" else 1
@@ -1182,10 +1198,14 @@ class MLGS:
         if self.parallel_mode_ == "search" and self.n_jobs > 1 and len(candidates) > 1:
             # SVM/ENET use candidate-level parallelism.  The evaluator's
             # _thread_context() serializes each worker's numeric runtime.
-            rows = Parallel(n_jobs=self.n_jobs, prefer="threads")(
-                delayed(eval_fn)(params)
-                for params in candidates
-            )
+            if _HAS_JOBLIB and Parallel is not None and delayed is not None:
+                rows = Parallel(n_jobs=self.n_jobs, prefer="threads")(
+                    delayed(eval_fn)(params)
+                    for params in candidates
+                )
+            else:
+                with ThreadPoolExecutor(max_workers=self.n_jobs) as pool:
+                    rows = list(pool.map(eval_fn, candidates))
             if len(rows) > 0:
                 self._emit_progress("search_advance", stage=stage, inc=int(len(rows)))
             return rows

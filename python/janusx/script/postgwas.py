@@ -225,12 +225,7 @@ _POSTGWAS_GENERIC_FONT_FAMILIES = {
 }
 _ANNOTATION_APPEND_BASE_COLS = ("start", "end", "nsnps", "MeanR2", "desc", "broaden", "LDclump")
 
-try:
-    from tqdm.auto import tqdm
-    _HAS_TQDM = True
-except Exception:
-    tqdm = None  # type: ignore[assignment]
-    _HAS_TQDM = False
+
 
 def _postgwas_status_enabled(args) -> bool:
     return not bool(getattr(args, "_postgwas_worker_mute_stream", False))
@@ -10272,7 +10267,6 @@ def _ldclump_significant_snps(
     use_rich_progress = bool(animate_progress and rich_progress_available())
     progress = None
     task_id = None
-    progress_tqdm = None
     clump_start_ts = time.monotonic()
     clump_success = False
     if use_rich_progress:
@@ -10285,16 +10279,6 @@ def _ldclump_significant_snps(
     with (progress if progress is not None else nullcontext()):
         if progress is not None:
             task_id = progress.add_task("LD clumping...", total=int(work.shape[0]))
-        elif bool(animate_progress and _HAS_TQDM and stdout_is_tty()):
-            progress_tqdm = tqdm(
-                total=int(work.shape[0]),
-                desc="LD clumping",
-                unit="snp",
-                leave=False,
-                dynamic_ncols=True,
-                bar_format="{desc}: {percentage:3.0f}%|{bar}| "
-                           "[{elapsed}<{remaining}, {rate_fmt}{postfix}]",
-            )
 
         try:
             for _, row in work.iterrows():
@@ -10465,11 +10449,8 @@ def _ldclump_significant_snps(
                 finally:
                     if progress is not None and task_id is not None:
                         progress.advance(task_id, 1)
-                    if progress_tqdm is not None:
-                        progress_tqdm.update(1)
         finally:
-            if progress_tqdm is not None:
-                progress_tqdm.close()
+            pass
         clump_success = True
     clump_elapsed = format_elapsed(time.monotonic() - clump_start_ts)
     if bool(show_progress):
@@ -15934,16 +15915,18 @@ def _run_postgwas_tasks(args, logger: logging.Logger) -> None:
         print_success(f"Task {done_count}/{n_total} ...Finished [{total_elapsed}]", force_color=True)
         return
 
-    if _HAS_TQDM and stdout_is_tty() and should_animate_status("Loading merged post-GWAS tasks..."):
+    if rich_progress_available() and should_animate_status("Loading merged post-GWAS tasks..."):
+        from janusx.script._common.progress import ProgressBarAdapter
+
         setattr(args, "_postgwas_job_workers", int(logical_workers))
-        pbar = tqdm(
+        pbar = ProgressBarAdapter(
             total=len(files),
             desc="PostGWAS tasks",
-            unit="file",
-            leave=False,
-            dynamic_ncols=True,
-            bar_format="{desc}: {percentage:3.0f}%|{bar}| "
-                       "[{elapsed}<{remaining}, {rate_fmt}{postfix}]",
+            show_postfix=True,
+            keep_display=False,
+            show_remaining=True,
+            emit_done=False,
+            force_animate=True,
         )
         task_start_ts: dict[str, float] = {}
         file_to_idx = {f: i for i, f in enumerate(files, start=1)}

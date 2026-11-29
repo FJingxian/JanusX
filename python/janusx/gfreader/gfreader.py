@@ -6,7 +6,6 @@ import shutil
 import sys
 import tempfile
 import numpy as np
-from tqdm import tqdm
 from janusx._plink import (
     detect_existing_plink_kind,
     explicit_plink_kind,
@@ -2635,7 +2634,6 @@ def save_genotype_streaming(
         w = VcfStreamWriter(str(out), sample_ids)
 
     use_rich = bool((_build_rich_progress is not None) and getattr(sys.stdout, "isatty", lambda: False)())
-    pbar = None
     progress = None
     task_id = None
     if use_rich:
@@ -2655,24 +2653,6 @@ def save_genotype_streaming(
                 total=(None if total_snps is None else float(total_snps)),
             )
             progress.start()
-    else:
-        pbar = tqdm(
-            total=total_snps,
-            unit="SNP",
-            desc=desc,
-            disable=(total_snps is None),
-            bar_format="{desc}: {percentage:3.0f}%|{bar}| "
-                       "[{elapsed}<{remaining}, {rate_fmt}{postfix}]",
-        )
-    if use_rich and progress is None:
-        pbar = tqdm(
-            total=total_snps,
-            unit="SNP",
-            desc=desc,
-            disable=(total_snps is None),
-            bar_format="{desc}: {percentage:3.0f}%|{bar}| "
-                       "[{elapsed}<{remaining}, {rate_fmt}{postfix}]",
-        )
 
     written = 0
     k = 0
@@ -2685,8 +2665,6 @@ def save_genotype_streaming(
             written += n
             if progress is not None and task_id is not None:
                 progress.update(task_id, advance=n)
-            elif pbar is not None:
-                pbar.update(n)
 
             k += 1
             if flush_every_chunks > 0 and (k % flush_every_chunks == 0):
@@ -2695,5 +2673,3 @@ def save_genotype_streaming(
         w.close()
         if progress is not None:
             progress.stop()
-        if pbar is not None:
-            pbar.close()

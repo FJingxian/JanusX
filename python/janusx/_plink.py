@@ -7,8 +7,6 @@ import os
 from contextlib import contextmanager
 from typing import Iterator, TextIO
 
-import zstandard
-
 
 _BFILE_SUFFIXES = (".bed", ".bim", ".fam")
 _PFILE_SUFFIXES = (".pgen", ".pvar.zst", ".pvar", ".psam")
@@ -98,6 +96,64 @@ def pvar_path_for_prefix(prefix: str) -> str:
     return f"{normalized}.pvar"
 
 
+class _RustZstdRawIO(io.RawIOBase):
+    """RawIOBase adapter over Rust's streaming `ZstdFileReader`."""
+
+    def __init__(self, reader: object) -> None:
+        super().__init__()
+        self._reader = reader
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int = -1) -> bytes:
+        if self.closed:
+            raise ValueError("I/O operation on closed file.")
+        if size is None or size < 0:
+            return bytes(self._reader.read(None))
+        if size == 0:
+            return b""
+        return bytes(self._reader.read(int(size)))
+
+    def readinto(self, b) -> int:
+        data = self.read(len(b))
+        n = len(data)
+        b[:n] = data
+        return n
+
+    def close(self) -> None:
+        if not self.closed:
+            try:
+                self._reader.close()
+            finally:
+                super().close()
+
+
+def _open_zstd_raw(path: str):
+    """Open a zstd stream via the bundled Rust extension (or optional zstandard fallback)."""
+    try:
+        from janusx.janusx import ZstdFileReader  # type: ignore[attr-defined]
+    except Exception:
+        ZstdFileReader = None
+    if ZstdFileReader is not None:
+        return io.BufferedReader(_RustZstdRawIO(ZstdFileReader(str(path))))
+    try:
+        import zstandard  # type: ignore[import-not-found]
+    except Exception as exc:
+        raise RuntimeError(
+            "Reading .zst files requires the Rust ZstdFileReader extension "
+            "(rebuild JanusX native extension) or optional `zstandard`."
+        ) from exc
+    raw = open(path, "rb")
+    try:
+        return zstandard.ZstdDecompressor().stream_reader(
+            raw, read_across_frames=True, closefd=True
+        )
+    except Exception:
+        raw.close()
+        raise
+
+
 @contextmanager
 def open_text_auto(
     path: str,
@@ -108,14 +164,11 @@ def open_text_auto(
 ) -> Iterator[TextIO]:
     """Open plain or zstd-compressed text with the same streaming interface."""
     if str(path).lower().endswith(".zst"):
-        with open(path, "rb", buffering=buffering) as raw:
-            with zstandard.ZstdDecompressor().stream_reader(
-                raw, read_across_frames=True
-            ) as decoder:
-                with io.TextIOWrapper(
-                    decoder, encoding=encoding, errors=errors
-                ) as text:
-                    yield text
+        with _open_zstd_raw(str(path)) as decoder:
+            with io.TextIOWrapper(
+                decoder, encoding=encoding, errors=errors
+            ) as text:
+                yield text
         return
     with open(
         path, "r", encoding=encoding, errors=errors, buffering=buffering

@@ -15975,14 +15975,14 @@ def _run_methods_parallel(
             has_rrblup_iter_progress = bool(
                 rrblup_progress_enabled_by_method.get(str(m), False)
             )
-            enable_tqdm_progress = bool(
+            enable_live_progress = bool(
                 rich_progress_available()
                 and (show_method_progress or has_rrblup_iter_progress)
             )
             enable_method_spinner = bool(
                 emit_method_summary
                 and
-                (not enable_tqdm_progress)
+                (not enable_live_progress)
                 and stdout_is_tty()
                 and (method_offset <= 0.0)
             )
@@ -16003,7 +16003,7 @@ def _run_methods_parallel(
             fit_status: CliStatus | None = None
             pred_status: CliStatus | None = None
             stage_lines_emitted = False
-            cv_line_emitted = bool(enable_tqdm_progress and show_method_progress)
+            cv_line_emitted = bool(enable_live_progress and show_method_progress)
             rr_subprogress_seen = False
             cv_units_per_fold = 1
             cv_total_units = int(max(1, cv_total * cv_units_per_fold))
@@ -16029,7 +16029,7 @@ def _run_methods_parallel(
                 nonlocal cv_bar
                 if not show_method_progress:
                     return
-                if (not enable_tqdm_progress) or cv_bar is not None:
+                if (not enable_live_progress) or cv_bar is not None:
                     return
                 cv_bar = ProgressAdapter(
                     total=cv_total_units,
@@ -16071,7 +16071,7 @@ def _run_methods_parallel(
                 _sync_cv_bar_desc()
 
             def _rr_inline_cv_active() -> bool:
-                return bool(show_method_progress and enable_tqdm_progress and (cv_bar is not None))
+                return bool(show_method_progress and enable_live_progress and (cv_bar is not None))
 
             def _advance_cv_units(target_units: int) -> None:
                 nonlocal cv_done_units
@@ -16111,7 +16111,7 @@ def _run_methods_parallel(
             ) -> None:
                 nonlocal rr_progress_bar, rr_progress_done, rr_progress_total, rr_progress_stage
                 nonlocal rr_progress_bar_indeterminate
-                if not enable_tqdm_progress:
+                if not enable_live_progress:
                     return
                 stage, target_done, target_total = _rrblup_progress_values(str(event), payload)
                 rr_progress_stage = str(stage)
@@ -16183,7 +16183,7 @@ def _run_methods_parallel(
             ) -> None:
                 nonlocal lambda_bar, lambda_done, lambda_total
                 nonlocal lambda_bar_indeterminate
-                if not enable_tqdm_progress:
+                if not enable_live_progress:
                     return
                 _ = event
                 _ = payload
@@ -16398,7 +16398,7 @@ def _run_methods_parallel(
 
             def _ensure_search_bar() -> None:
                 nonlocal search_bar, search_total
-                if (not enable_tqdm_progress) or search_bar is not None:
+                if (not enable_live_progress) or search_bar is not None:
                     return
                 search_bar = ProgressAdapter(
                     total=int(max(1, search_total)),
@@ -16413,7 +16413,7 @@ def _run_methods_parallel(
 
             def _search_hook(event: str, payload: dict[str, typing.Any]) -> None:
                 nonlocal search_done, search_total, search_total_fixed
-                if not enable_tqdm_progress:
+                if not enable_live_progress:
                     return
                 ev = str(event)
                 stage = str(payload.get("stage", "")).strip()
@@ -16673,7 +16673,7 @@ def _run_methods_parallel(
                     cv_done_folds += adv
                     _advance_cv_units(int(cv_done_folds * cv_units_per_fold))
 
-            if enable_tqdm_progress and show_method_progress and (not has_search_stage):
+            if enable_live_progress and show_method_progress and (not has_search_stage):
                 _ensure_cv_bar()
 
             method_status = (
@@ -16718,11 +16718,11 @@ def _run_methods_parallel(
                         test_sample_indices=test_sample_indices,
                         train_sample_ids=train_sample_ids,
                         progress_queue=None,
-                        progress_hook=telemetry.wrap_cv(_cv_hook if enable_tqdm_progress else None),
-                        search_progress_hook=telemetry.wrap_search(_search_hook if enable_tqdm_progress else None),
+                        progress_hook=telemetry.wrap_cv(_cv_hook if enable_live_progress else None),
+                        search_progress_hook=telemetry.wrap_search(_search_hook if enable_live_progress else None),
                         rrblup_progress_hook=telemetry.wrap_iterations(
                             _rrblup_progress_hook
-                            if (has_rrblup_iter_progress and enable_tqdm_progress)
+                            if (has_rrblup_iter_progress and enable_live_progress)
                             else None
                         ),
                         limit_predtrain=limit_predtrain,
@@ -16766,7 +16766,7 @@ def _run_methods_parallel(
                 _close_search_bar()
                 _close_lambda_bar()
                 _close_rr_phase()
-                if enable_tqdm_progress and show_method_progress:
+                if enable_live_progress and show_method_progress:
                     _ensure_cv_bar()
                     if cv_bar is not None:
                         left_cv_units = max(0, cv_total_units - int(cv_done_units))

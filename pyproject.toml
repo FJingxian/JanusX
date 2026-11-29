@@ -8,7 +8,6 @@ dependencies = [
     "pandas>=1.5",
     "matplotlib",
     "rich",
-    "rich-argparse",
     "threadpoolctl",
 ]
 authors = [

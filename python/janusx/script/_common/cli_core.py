@@ -11,12 +11,6 @@ import sys
 from pathlib import Path
 from typing import Any, Sequence
 
-try:
-    from rich_argparse import RichHelpFormatter, RawDescriptionRichHelpFormatter
-except Exception:
-    RichHelpFormatter = None  # type: ignore[assignment]
-    RawDescriptionRichHelpFormatter = None  # type: ignore[assignment]
-
 _CITATION_URL = "https://github.com/FJingxian/JanusX/"
 _ORANGE_ANSI = "\033[38;5;208m"
 _RESET_ANSI = "\033[0m"
@@ -29,8 +23,6 @@ __all__ = [
 
 
 def _heading_orange(text: str) -> str:
-    if RawDescriptionRichHelpFormatter is not None or RichHelpFormatter is not None:
-        return f"[orange3]{text}[/orange3]"
     if os.environ.get("NO_COLOR"):
         return text
     if str(os.environ.get("TERM", "")).lower() == "dumb":
@@ -67,33 +59,14 @@ def cli_help_formatter() -> type[argparse.HelpFormatter]:
     term_width = max(40, int(shutil.get_terminal_size((100, 20)).columns))
     help_pos = min(32, max(20, term_width // 3))
 
-    if RawDescriptionRichHelpFormatter is not None:
-
-        class _Formatter(RawDescriptionRichHelpFormatter):  # type: ignore[misc, valid-type]
-            styles = RawDescriptionRichHelpFormatter.styles.copy()  # type: ignore[attr-defined]
-            styles["argparse.groups"] = "orange3"
-            group_name_formatter = staticmethod(_format_help_group_name)
-
-            def __init__(self, prog: str) -> None:
-                super().__init__(prog, width=term_width, max_help_position=help_pos)
-
-        return _Formatter
-
-    if RichHelpFormatter is not None:
-
-        class _Formatter(RichHelpFormatter):  # type: ignore[misc, valid-type]
-            styles = RichHelpFormatter.styles.copy()  # type: ignore[attr-defined]
-            styles["argparse.groups"] = "orange3"
-            group_name_formatter = staticmethod(_format_help_group_name)
-
-            def __init__(self, prog: str) -> None:
-                super().__init__(prog, width=term_width, max_help_position=help_pos)
-
-        return _Formatter
-
     class _Formatter(argparse.RawDescriptionHelpFormatter):
         def __init__(self, prog: str) -> None:
             super().__init__(prog, width=term_width, max_help_position=help_pos)
+
+        def start_section(self, heading: str | None) -> None:
+            if heading is not None and heading is not argparse.SUPPRESS:
+                heading = _heading_orange(_format_help_group_name(heading))
+            super().start_section(heading)
 
     return _Formatter
 

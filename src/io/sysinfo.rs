@@ -312,6 +312,7 @@ mod platform {
 
     extern "C" {
         static mach_task_self_: libc::mach_port_t;
+        fn mach_host_self() -> libc::mach_port_t;
         fn mach_port_deallocate(
             task: libc::mach_port_t,
             name: libc::mach_port_t,
@@ -441,7 +442,7 @@ mod platform {
         let mut vm_stat = MaybeUninit::<libc::vm_statistics64>::zeroed();
         let mut count = (size_of::<libc::vm_statistics64>() / size_of::<libc::natural_t>())
             as libc::mach_msg_type_number_t;
-        let host_port = unsafe { libc::mach_host_self() };
+        let host_port = unsafe { mach_host_self() };
         let rc = if host_port != 0 {
             let r = unsafe {
                 libc::host_statistics64(
@@ -521,7 +522,7 @@ mod platform {
         if !pid_exists(pid) {
             return CreateTimeOutcome::NotFound;
         }
-        CreateTimeOutcome::PermissionDenied
+        CreateTimeOutcome::Unavailable
     }
 
     pub fn path_is_remote_fs(path: &str) -> bool {

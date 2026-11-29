@@ -4637,7 +4637,7 @@ mod tests {
         // - Verifies `.naohmm_diagnostics.tsv` output and 4-state conservation.
         assert_eq!(
             HaploidIbdConfig::default().ancestry_model,
-            super::super::types::AncestryModel::Naohmm
+            super::super::types::AncestryModel::Viterbi
         );
 
         let unique = std::time::SystemTime::now()
@@ -4712,6 +4712,7 @@ mod tests {
             target: tgt_path.clone(),
             reference: Some(ref_path.clone()),
             output: out_path.clone(),
+            ancestry_model: super::super::types::AncestryModel::Naohmm,
             write_tsv: true,
             naohmm_write_diagnostics: true,
             ..HaploidIbdConfig::default()
@@ -4899,6 +4900,7 @@ mod tests {
             target: tgt_path.clone(),
             reference: Some(ref_path.clone()),
             output: out_off.clone(),
+            ancestry_model: super::super::types::AncestryModel::Naohmm,
             write_tsv: true,
             naohmm_write_diagnostics: true,
             naohmm_write_step_posteriors: false,

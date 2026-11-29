@@ -248,7 +248,7 @@ def _ibd_help_formatter() -> type[argparse.HelpFormatter]:
 def _resolve_mode(
     requested_mode: str,
     reference: Path | None,
-    ancestry_model: str = "naohmm",
+    ancestry_model: str = "viterbi",
     *,
     ancestry_model_explicit: bool = False,
 ) -> str:
@@ -588,14 +588,12 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
     ancestry_model_group = parser.add_argument_group("Ancestry Model Arguments")
     ancestry_model_group.add_argument(
         "--ancestry-model",
-        choices=("viterbi", "mott", "naohmm"),
-        default="naohmm",
+        choices=("viterbi", "mott"),
+        default="viterbi",
         help=(
             "Multi-parent ancestry inference model:\n"
             "  viterbi  PBWT-accelerated Viterbi ancestry inference\n"
             "  mott     Original CUBIC founder ancestry HMM (Mott et al.)\n"
-            "  naohmm   Noise-adaptive open-set hidden Markov model\n"
-            "           with posterior-based ancestry inference\n"
             "(default: %(default)s)"
         ),
     )
@@ -676,145 +674,104 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
         "--naohmm-unknown-prior",
         type=float,
         default=0.05,
-        help=help_text(
-            "Total stationary prior mass pi_U of the explicit Unknown state in naohmm (default: %(default)s).",
-            advanced=True,
-        ),
+        help=argparse.SUPPRESS,
     )
     ancestry_model_group.add_argument(
         "--naohmm-overdispersion",
         type=float,
         default=0.06,
-        help=help_text(
-            "Intra-step LD/error overdispersion rho >= 0 in naohmm; 0 recovers independent-site LLR (default: %(default)s).",
-            advanced=True,
-        ),
+        help=argparse.SUPPRESS,
     )
     ancestry_model_group.add_argument(
         "--naohmm-recomb-rate",
         type=float,
         default=1.0,
-        help=help_text(
-            "Effective genetic switch rate (switches per Morgan) in naohmm (default: %(default)s).",
-            advanced=True,
-        ),
+        help=argparse.SUPPRESS,
     )
     ancestry_model_group.add_argument(
         "--naohmm-unknown-threshold",
         type=float,
         default=0.50,
-        help=help_text(
-            "Marginal Unknown posterior threshold for Out-of-panel calls in naohmm (default: %(default)s).",
-            advanced=True,
-        ),
+        help=argparse.SUPPRESS,
     )
     ancestry_model_group.add_argument(
         "--naohmm-ambiguity-margin",
         type=float,
         default=0.10,
-        help=help_text(
-            "Minimum top1-top2 parent posterior margin in naohmm before marking Ambiguous (default: %(default)s).",
-            advanced=True,
-        ),
+        help=argparse.SUPPRESS,
     )
     ancestry_model_group.add_argument(
         "--naohmm-min-posterior",
         type=float,
         default=0.75,
-        help=help_text(
-            "Minimum top-parent marginal posterior required for Known calls in naohmm when --no-naohmm-emit-ambiguous-map is set (default: %(default)s).",
-            advanced=True,
-        ),
+        help=argparse.SUPPRESS,
     )
     ancestry_model_group.add_argument(
         "--naohmm-burst-prob",
         type=float,
         default=0.02,
-        help=help_text(
-            "Per-step local error-burst mixture probability in naohmm when --naohmm-overdispersion > 0; 0 disables burst mixing (default: %(default)s).",
-            advanced=True,
-        ),
+        help=argparse.SUPPRESS,
     )
     ancestry_model_group.add_argument(
         "--naohmm-unknown-llr-bias",
         type=float,
         default=0.0,
-        help=help_text(
-            "Per-effective-marker Unknown LLR baseline offset (>= 0) in naohmm to sweep open-set Pareto recall (default: %(default)s).",
-            advanced=True,
-        ),
+        help=argparse.SUPPRESS,
     )
     ancestry_model_group.add_argument(
         "--naohmm-min-switch-cm",
         type=float,
         default=0.5,
-        help=help_text(
-            "Minimum interior span in cM below which micro-switches or short ambiguous dips flanked by the same founder are smoothed in naohmm; 0 disables (default: %(default)s).",
-            advanced=True,
-        ),
+        help=argparse.SUPPRESS,
     )
     ancestry_model_group.add_argument(
         "--naohmm-emit-ambiguous-map",
-        action=argparse.BooleanOptionalAction,
+        dest="naohmm_emit_ambiguous_map",
+        action="store_true",
         default=True,
-        help=help_text(
-            "Emit in-panel Ambiguous steps as MAP Known segments with calibrated marginal confidence and ambiguous_parents in naohmm (default: %(default)s).",
-            advanced=True,
-        ),
+        help=argparse.SUPPRESS,
+    )
+    ancestry_model_group.add_argument(
+        "--no-naohmm-emit-ambiguous-map",
+        dest="naohmm_emit_ambiguous_map",
+        action="store_false",
+        help=argparse.SUPPRESS,
     )
     ancestry_model_group.add_argument(
         "--naohmm-max-adaptive-err",
         type=float,
         default=0.05,
-        help=help_text(
-            "Upper cap in [0, 0.20] for naohmm dedicated per-haplotype adaptive noise estimator; 0 disables adaptation (default: %(default)s).",
-            advanced=True,
-        ),
+        help=argparse.SUPPRESS,
     )
     ancestry_model_group.add_argument(
         "--naohmm-decode",
         choices=("argmax", "path"),
         default="argmax",
-        help=help_text(
-            "Within-Known-run parent decoding mode in naohmm: 'argmax' (stepwise parent argmax) or 'path' (minimum-expected-risk path decoding with switch cost) (default: %(default)s).",
-            advanced=True,
-        ),
+        help=argparse.SUPPRESS,
     )
     ancestry_model_group.add_argument(
         "--naohmm-decode-switch-cost",
         type=float,
         default=0.25,
-        help=help_text(
-            "Parent-switch cost in cM for --naohmm-decode path (>= 0.0; default: %(default)s).",
-            advanced=True,
-        ),
+        help=argparse.SUPPRESS,
     )
     ancestry_model_group.add_argument(
         "--naohmm-near-bg-weight",
         type=float,
         default=0.50,
-        help=help_text(
-            "Mixture weight in [0, 1) for window-level LORO near-related panel Unknown background in naohmm; 0 disables (default: %(default)s).",
-            advanced=True,
-        ),
+        help=argparse.SUPPRESS,
     )
     ancestry_model_group.add_argument(
         "--naohmm-write-diagnostics",
         action="store_true",
         default=False,
-        help=help_text(
-            "Write <out>.naohmm_diagnostics.tsv with per-sample 4-state fractions and calibration stats (default: %(default)s).",
-            advanced=True,
-        ),
+        help=argparse.SUPPRESS,
     )
     ancestry_model_group.add_argument(
         "--naohmm-write-step-posteriors",
         action="store_true",
         default=False,
-        help=help_text(
-            "Write <out>.naohmm_step_posteriors.tsv.gz with read-only per-step marginal posteriors for calibration/PR analysis (default: %(default)s).",
-            advanced=True,
-        ),
+        help=argparse.SUPPRESS,
     )
 
     output = parser.add_argument_group("Output Arguments")

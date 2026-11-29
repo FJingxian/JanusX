@@ -34,11 +34,11 @@ pub enum HaploidIbdMode {
 #[serde(rename_all = "snake_case")]
 pub enum AncestryModel {
     /// PBWT-accelerated Viterbi ancestry inference.
+    #[default]
     Viterbi,
     /// Original CUBIC founder ancestry HMM (Mott et al.).
     Mott,
     /// Noise-adaptive open-set hidden Markov model with posterior-based ancestry inference.
-    #[default]
     Naohmm,
 }
 
@@ -252,7 +252,7 @@ impl Default for HaploidIbdConfig {
             max_gap_cm: default_max_gap_cm(),
             max_mismatch_rate: default_max_mismatch_rate(),
             min_markers: default_min_markers(),
-            ancestry_model: AncestryModel::Naohmm,
+            ancestry_model: AncestryModel::Viterbi,
             ancestry_switch_penalty: default_ancestry_switch_penalty(),
             ancestry_top_donors: default_ancestry_top_donors(),
             ancestry_step_cm: default_ancestry_step_cm(),

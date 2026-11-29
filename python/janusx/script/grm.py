@@ -25,7 +25,10 @@ Output:
 """
 
 import os
+import sys
 import time
+import uuid
+import shutil
 import socket
 import argparse
 import logging
@@ -139,6 +142,17 @@ try:
     from janusx.janusx import spgrm_kfile_to_jxgrm as _spgrm_kfile_to_jxgrm
 except Exception:
     _spgrm_kfile_to_jxgrm = None
+
+try:
+    from janusx.janusx import (
+        grm_jhibd_f32 as _grm_jhibd_f32,
+        grm_jhibd_f32_to_npy as _grm_jhibd_f32_to_npy,
+        hgwas_inspect_jhibd as _hgwas_inspect_jhibd,
+    )
+except Exception:
+    _grm_jhibd_f32 = None
+    _grm_jhibd_f32_to_npy = None
+    _hgwas_inspect_jhibd = None
 
 
 DEFAULT_BED_MEMORY_GB = 1.0
@@ -321,8 +335,8 @@ def _emit_grm_configuration(
         resolved=bool(memory_resolved),
     )
     plink_backend_policy = "auto: streaming primary, packed fallback"
-    general_rows = (
-        [
+    if getattr(args, "dense_grm", None):
+        general_rows = [
             ("Dense GRM file", gfile),
             ("Sparse GRM cutoff", "disabled" if args.sparse is None else args.sparse),
             (
@@ -335,8 +349,29 @@ def _emit_grm_configuration(
             ),
             ("Save as text", args.txt),
         ]
-        if getattr(args, "dense_grm", None)
-        else [
+    elif getattr(args, "ibd", None):
+        general_rows = [
+            ("IBD ancestry file", gfile),
+            (
+                "GRM method",
+                "Centered (span-weighted)" if args.method == 1 else "Standardized (span-weighted)",
+            ),
+            ("Weighting", "physical_span_bp"),
+            ("Sparse GRM cutoff", "disabled" if args.sparse is None else args.sparse),
+            ("Memory", memory_cfg),
+            ("Stage timing", bool(args.stage_timing or spgrm_timing_enabled)),
+            (
+                "Threads",
+                format_requested_thread_usage(
+                    requested_threads=int(requested_threads),
+                    using_threads=int(args.thread),
+                    detected_threads=int(detected_threads),
+                ),
+            ),
+            ("Save as text", args.txt),
+        ]
+    else:
+        general_rows = [
             ("Genotype file", gfile),
             ("GRM method", "Centered" if args.method == 1 else "Standardized/weighted"),
             ("Sparse GRM cutoff", "disabled" if args.sparse is None else args.sparse),
@@ -360,7 +395,6 @@ def _emit_grm_configuration(
             ("PLINK backend", plink_backend_policy),
             ("Save as text", args.txt),
         ]
-    )
     emit_cli_configuration(
         logger,
         app_title="JanusX - GRM",
@@ -1148,6 +1182,309 @@ def _kfile_progress_adapter(total: int, desc: str):
             state["done"] = current
 
     return pbar, callback
+
+
+def _jhibd_auto_prefix(path: str) -> str:
+    base = os.path.basename(str(path).rstrip("/\\"))
+    if base.lower().endswith(".jhibd"):
+        base = base[:-6]
+    return base or "ibd"
+
+
+def _resolve_ibd_block_cols(n_samples: int, memory_mb: float | None) -> int:
+    default_cols = 4096
+    if memory_mb is None:
+        return default_cols
+    budget_bytes = int(max(1.0, float(memory_mb)) * 1024.0 * 1024.0)
+    col_bytes = max(1, int(n_samples)) * 4
+    max_cols = max(64, budget_bytes // col_bytes)
+    return int(min(default_cols, max_cols))
+
+
+def _find_explicit_cli_flags(argv: list[str], flag_names: tuple[str, ...]) -> list[str]:
+    found: list[str] = []
+    for token in argv:
+        raw = str(token)
+        if raw == "--":
+            break
+        opt = raw.split("=", 1)[0]
+        if opt in flag_names and opt not in found:
+            found.append(opt)
+    return found
+
+
+def _stage_temp_path_beside(target_path: str, tag: str) -> str:
+    parent = os.path.dirname(target_path) or "."
+    base = os.path.basename(target_path)
+    return os.path.join(parent, f".{base}.{tag}.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+
+
+def _cleanup_temp_files(paths: list[str]) -> None:
+    for path in paths:
+        try:
+            if path and os.path.isfile(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def _backup_existing_file(final_path: str) -> str | None:
+    if not os.path.exists(final_path):
+        return None
+    backup_path = _stage_temp_path_beside(final_path, "bak")
+    try:
+        os.link(final_path, backup_path)
+    except OSError:
+        try:
+            shutil.copy2(final_path, backup_path)
+        except Exception:
+            _cleanup_temp_files([backup_path])
+            raise
+    return backup_path
+
+
+def _commit_staged_files(pairs: list[tuple[str, str]]) -> None:
+    """Publish multiple staged files and roll back already-replaced files on error."""
+    committed: list[tuple[str, str | None]] = []
+    backups_to_clean: list[str] = []
+    try:
+        for staged_path, final_path in pairs:
+            backup_path = _backup_existing_file(final_path)
+            if backup_path is not None:
+                backups_to_clean.append(backup_path)
+            os.replace(staged_path, final_path)
+            committed.append((final_path, backup_path))
+    except Exception as commit_err:
+        preserved_backups: set[str] = set()
+        rollback_errors: list[str] = []
+        for final_path, backup_path in reversed(committed):
+            try:
+                if backup_path is not None and os.path.exists(backup_path):
+                    os.replace(backup_path, final_path)
+                elif os.path.isfile(final_path):
+                    os.remove(final_path)
+            except OSError as rb_err:
+                if backup_path is not None and os.path.exists(backup_path):
+                    preserved_backups.add(backup_path)
+                    rollback_errors.append(
+                        f"failed to restore {final_path} from backup {backup_path}: {rb_err}"
+                    )
+                else:
+                    rollback_errors.append(
+                        f"failed to remove partially published {final_path}: {rb_err}"
+                    )
+        _cleanup_temp_files([p for p in backups_to_clean if p not in preserved_backups])
+        if rollback_errors:
+            raise RuntimeError(
+                f"Failed to publish GRM outputs ({commit_err}); "
+                f"rollback incomplete: {'; '.join(rollback_errors)}"
+            ) from commit_err
+        raise
+    _cleanup_temp_files(backups_to_clean)
+
+
+def _build_grm_from_jhibd(
+    *,
+    ibd_path: str,
+    outprefix: str,
+    method: int,
+    sparse_cutoff: float | None,
+    txt: bool,
+    block_cols: int,
+    threads: int,
+    stage_timing: bool,
+    logger,
+) -> tuple[str, np.ndarray, int, int | None]:
+    """Build a physical-span-weighted dense or sparse ancestry GRM from `.jhibd`."""
+    if _hgwas_inspect_jhibd is None:
+        raise RuntimeError(
+            "Native .jhibd inspection is unavailable. Rebuild/reinstall JanusX."
+        )
+    info = dict(_hgwas_inspect_jhibd(str(ibd_path)))
+    sample_ids = np.asarray(info.get("sample_ids", []), dtype=str).reshape(-1)
+    n_bins = int(info.get("n_bins", 0))
+    if sample_ids.size <= 0:
+        raise RuntimeError(".jhibd archive contains no target samples")
+    if n_bins <= 0:
+        raise RuntimeError(".jhibd archive contains no ancestry bins")
+    if int(method) not in (1, 2):
+        raise ValueError(f"GRM method must be 1 or 2, got {method}")
+
+    method_tag = _grm_method_tag(int(method))
+    output_base = f"{outprefix}.{method_tag}"
+    created_temps: list[str] = []
+
+    if sparse_cutoff is not None:
+        if not np.isfinite(float(sparse_cutoff)):
+            raise ValueError(f"Sparse GRM cutoff must be finite, got {sparse_cutoff}")
+        if _grm_jhibd_f32 is None or _spgrm_dense_f32_to_jxgrm is None:
+            raise RuntimeError(
+                "Native .jhibd sparse GRM conversion is unavailable. Rebuild/reinstall JanusX."
+            )
+        if bool(txt):
+            logger.warning("`--txt` is ignored for sparse GRM output; writing `.spgrm` CSC.")
+        final_spgrm_path = f"{output_base}.spgrm"
+        final_meta_path = f"{final_spgrm_path}.meta.json"
+        final_id_path = f"{final_spgrm_path}.id"
+        tmp_sparse_prefix = _stage_temp_path_beside(output_base, "stage")
+        tmp_spgrm_path = f"{tmp_sparse_prefix}.spgrm"
+        tmp_meta_path = f"{tmp_spgrm_path}.meta.json"
+        tmp_id_path = f"{tmp_spgrm_path}.id"
+        created_temps.extend([tmp_spgrm_path, tmp_meta_path, tmp_id_path])
+
+        pbar, progress_cb = _kfile_progress_adapter(n_bins, "Sparse GRM (jhibd span-weighted)")
+        started = time.monotonic()
+        try:
+            matrix, effective_bins, native_ids = _grm_jhibd_f32(
+                str(ibd_path),
+                method=int(method),
+                block_cols=max(1, int(block_cols)),
+                threads=max(1, int(threads)),
+                stage_timing=bool(stage_timing),
+                progress_callback=progress_cb,
+            )
+            native_ids = np.asarray(native_ids, dtype=str).reshape(-1)
+            if native_ids.tolist() != sample_ids.tolist():
+                raise RuntimeError(".jhibd GRM sample IDs do not match archive inspection")
+            matrix_array = np.ascontiguousarray(np.asarray(matrix, dtype=np.float32))
+            expected_shape = (int(sample_ids.size), int(sample_ids.size))
+            if matrix_array.shape != expected_shape:
+                raise RuntimeError(
+                    f".jhibd dense GRM shape mismatch: got {matrix_array.shape}, "
+                    f"expected {expected_shape}"
+                )
+            written_tmp_path, sparse_n, sparse_nnz = _spgrm_dense_f32_to_jxgrm(
+                matrix_array,
+                str(tmp_sparse_prefix),
+                float(sparse_cutoff),
+                False,
+                None,
+                1,
+            )
+            written_tmp_path = str(written_tmp_path)
+            if written_tmp_path not in created_temps:
+                created_temps.append(written_tmp_path)
+            if int(sparse_n) != int(sample_ids.size):
+                raise RuntimeError(
+                    f"Sparse GRM sample count mismatch: sparse={int(sparse_n)}, "
+                    f"expected={int(sample_ids.size)}"
+                )
+            _write_sparse_grm_meta(
+                written_tmp_path,
+                cutoff=float(sparse_cutoff),
+                source="jhibd_span_weighted",
+                method=int(method),
+                maf_threshold=None,
+                max_missing_rate=None,
+                het_threshold=None,
+                snps_only=False,
+                extra_meta={
+                    "source_path": str(ibd_path),
+                    "weighting": "physical_span_bp",
+                    "input_bins": int(n_bins),
+                    "effective_bins": int(effective_bins),
+                    "selected_samples": int(sample_ids.size),
+                },
+            )
+            np.savetxt(tmp_id_path, sample_ids, fmt="%s")
+            _commit_staged_files([
+                (written_tmp_path, final_spgrm_path),
+                (f"{written_tmp_path}.meta.json", final_meta_path),
+                (tmp_id_path, final_id_path),
+            ])
+            log_success(
+                logger,
+                f"Sparse GRM (jhibd, weighting=physical_span_bp, Effective bins: {int(effective_bins)}, "
+                f"NNZ: {int(sparse_nnz)}) ...Finished "
+                f"[{format_elapsed(max(0.0, time.monotonic() - started))}]",
+                force_color=True,
+            )
+            log_success(
+                logger,
+                f"Saved sparse GRM in CSC format (NNZ={int(sparse_nnz)}):\n"
+                f"  {format_path_for_display(final_id_path)}\n"
+                f"  {format_path_for_display(final_spgrm_path)}\n"
+                f"  {format_path_for_display(final_meta_path)}",
+            )
+            return final_spgrm_path, sample_ids, int(effective_bins), int(sparse_nnz)
+        except Exception:
+            _cleanup_temp_files(created_temps)
+            raise
+        finally:
+            pbar.finish()
+            pbar.close()
+
+    if _grm_jhibd_f32 is None or _grm_jhibd_f32_to_npy is None:
+        raise RuntimeError(
+            "Native .jhibd dense GRM is unavailable. Rebuild/reinstall JanusX."
+        )
+    matrix_path = f"{output_base}.txt" if bool(txt) else f"{output_base}.npy"
+    id_path = f"{matrix_path}.id"
+    tmp_matrix_path = _stage_temp_path_beside(matrix_path, "stage")
+    tmp_id_path = _stage_temp_path_beside(id_path, "stage")
+    created_temps.extend([tmp_matrix_path, tmp_id_path])
+
+    pbar, progress_cb = _kfile_progress_adapter(n_bins, "GRM (jhibd span-weighted)")
+    started = time.monotonic()
+    try:
+        if bool(txt):
+            matrix, effective_bins, native_ids = _grm_jhibd_f32(
+                str(ibd_path),
+                method=int(method),
+                block_cols=max(1, int(block_cols)),
+                threads=max(1, int(threads)),
+                stage_timing=bool(stage_timing),
+                progress_callback=progress_cb,
+            )
+            native_ids = np.asarray(native_ids, dtype=str).reshape(-1)
+            matrix_array = np.ascontiguousarray(np.asarray(matrix, dtype=np.float32))
+            expected_shape = (int(sample_ids.size), int(sample_ids.size))
+            if matrix_array.shape != expected_shape:
+                raise RuntimeError(
+                    f".jhibd dense GRM shape mismatch: got {matrix_array.shape}, "
+                    f"expected {expected_shape}"
+                )
+            if native_ids.tolist() != sample_ids.tolist():
+                raise RuntimeError(".jhibd dense GRM sample IDs do not match archive inspection")
+            np.savetxt(tmp_matrix_path, matrix_array, fmt="%.6f")
+        else:
+            effective_bins, n_samples, native_ids = _grm_jhibd_f32_to_npy(
+                str(ibd_path),
+                tmp_matrix_path,
+                method=int(method),
+                block_cols=max(1, int(block_cols)),
+                threads=max(1, int(threads)),
+                stage_timing=bool(stage_timing),
+                progress_callback=progress_cb,
+            )
+            native_ids = np.asarray(native_ids, dtype=str).reshape(-1)
+            if int(n_samples) != int(sample_ids.size) or native_ids.tolist() != sample_ids.tolist():
+                raise RuntimeError(".jhibd dense GRM sample IDs do not match archive inspection")
+        np.savetxt(tmp_id_path, sample_ids, fmt="%s")
+        _commit_staged_files([
+            (tmp_matrix_path, matrix_path),
+            (tmp_id_path, id_path),
+        ])
+    except Exception:
+        _cleanup_temp_files(created_temps)
+        raise
+    finally:
+        pbar.finish()
+        pbar.close()
+    log_success(
+        logger,
+        f"GRM (jhibd, weighting=physical_span_bp, Effective bins: {int(effective_bins)}) ...Finished "
+        f"[{format_elapsed(max(0.0, time.monotonic() - started))}]",
+        force_color=True,
+    )
+    fmt_label = "text" if bool(txt) else "NPY"
+    log_success(
+        logger,
+        f"Saved GRM in {fmt_label} format (weighting=physical_span_bp):\n"
+        f"  {format_path_for_display(id_path)}\n"
+        f"  {format_path_for_display(matrix_path)}",
+    )
+    return str(matrix_path), sample_ids, int(effective_bins), None
 
 
 def _build_grm_from_kfile(
@@ -2272,6 +2609,10 @@ def main(log: bool = True):
         "-kfile", "--kfile", type=str,
         help="Input JanusX kfile prefix (.meta.json/.bkmer/.bsite/.idv).",
     )
+    geno_group.add_argument(
+        "-ibd", "--ibd", type=str,
+        help="Input JanusX multi-parent ancestry `.jhibd` archive (physical-span-weighted GRM).",
+    )
 
     # ------------------------------------------------------------------
     # Optional arguments
@@ -2349,6 +2690,15 @@ def main(log: bool = True):
     )
 
     args = parser.parse_args()
+    if getattr(args, "ibd", None):
+        bad_filter_flags = _find_explicit_cli_flags(
+            sys.argv[1:],
+            ("-maf", "--maf", "-geno", "--geno", "-het", "--het", "-snps-only", "--snps-only"),
+        )
+        if bad_filter_flags:
+            parser.error(
+                "Variant QC filter options (" + ", ".join(bad_filter_flags) + ") are not supported with -ibd/--ibd."
+            )
     try:
         part_spec, part_group_spec, part_display = _parse_grm_part_cli(
             getattr(args, "part", None),
@@ -2375,6 +2725,9 @@ def main(log: bool = True):
     if getattr(args, "dense_grm", None):
         gfile = str(args.dense_grm)
         auto_prefix = _dense_grm_auto_prefix(gfile)
+    elif getattr(args, "ibd", None):
+        gfile = str(args.ibd)
+        auto_prefix = _jhibd_auto_prefix(gfile)
     else:
         gfile, auto_prefix = _determine_genotype_source(
             vcf=getattr(args, "vcf", None),
@@ -2392,6 +2745,8 @@ def main(log: bool = True):
             raise RuntimeError("`-part`/`-part-group` is only supported for genotype-driven GRM builds, not `-k/--dense-grm` input.")
         if getattr(args, "kfile", None):
             raise RuntimeError("`-part`/`-part-group` is not supported with `-kfile/--kfile`.")
+        if getattr(args, "ibd", None):
+            raise RuntimeError("`-part`/`-part-group` is not supported with `-ibd/--ibd`.")
         if args.sparse is not None:
             raise RuntimeError("`-part`/`-part-group` cannot be combined with `-sparse/--sparse`.")
         if bool(args.txt):
@@ -2547,6 +2902,71 @@ def main(log: bool = True):
             f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}"
         )
         log_success(logger, endinfo)
+        return
+
+    # ------------------------------------------------------------------
+    # Native .jhibd ancestry GRM route (physical-span-weighted dense/sparse)
+    # ------------------------------------------------------------------
+    if getattr(args, "ibd", None):
+        if int(args.method) not in (1, 2):
+            raise RuntimeError(f"GRM method must be 1 or 2, got {args.method}")
+        if _hgwas_inspect_jhibd is None:
+            raise RuntimeError(
+                "Native .jhibd inspection is unavailable. Rebuild/reinstall JanusX."
+            )
+        ibd_info = dict(_hgwas_inspect_jhibd(str(gfile)))
+        n_samples_ibd = len(ibd_info.get("sample_ids", []))
+        n_bins_ibd = int(ibd_info.get("n_bins", 0))
+        if n_samples_ibd <= 0 or n_bins_ibd <= 0:
+            raise RuntimeError(".jhibd archive contains no target samples or ancestry bins")
+        if args.memory is None:
+            auto_memory_gb = _memory_gb_for_target_decode_shape(
+                n_samples_ibd,
+                4096,
+                elem_bytes=4,
+                buffers=1,
+            )
+            args.memory = float(auto_memory_gb)
+            if defer_config_emit:
+                _emit_grm_configuration(
+                    logger=logger,
+                    gfile=gfile,
+                    args=args,
+                    requested_threads=int(requested_threads),
+                    detected_threads=int(detected_threads),
+                    outprefix=outprefix,
+                    auto_memory_requested=bool(memory_auto_requested),
+                    memory_resolved=True,
+                )
+        args.memory = _normalize_memory_gb(args.memory)
+        memory_mb = _memory_gb_to_mb(args.memory)
+        ibd_block_cols = _resolve_ibd_block_cols(n_samples_ibd, memory_mb)
+        _log_verbose_or_file_only(
+            logger,
+            verbose=bool(getattr(args, "verbose", False)),
+            msg=(
+                "Resolved .jhibd GRM plan: block_cols=%s, n_samples=%s, "
+                "n_bins=%s, weighting=physical_span_bp."
+            ),
+            args=(int(ibd_block_cols), int(n_samples_ibd), int(n_bins_ibd)),
+        )
+        _build_grm_from_jhibd(
+            ibd_path=str(gfile),
+            outprefix=str(outprefix),
+            method=int(args.method),
+            sparse_cutoff=(None if args.sparse is None else float(args.sparse)),
+            txt=bool(args.txt),
+            block_cols=int(ibd_block_cols),
+            threads=int(args.thread),
+            stage_timing=bool(args.stage_timing),
+            logger=logger,
+        )
+        lt = time.localtime()
+        log_success(
+            logger,
+            f"\nFinished GRM calculation. Total wall time: {round(time.time() - t_start, 2)} seconds\n"
+            f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} {lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}",
+        )
         return
 
     # ------------------------------------------------------------------

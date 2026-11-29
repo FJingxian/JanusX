@@ -26,9 +26,11 @@ use std::collections::HashMap;
 use std::fmt::Write as FmtWrite;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
+use numpy::ndarray::Array2;
 use numpy::{PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -36,10 +38,12 @@ use pyo3::types::PyDict;
 use rayon::prelude::*;
 
 use crate::blas::{
-    cblas_dgemm_dispatch, BlasThreadGuard, CblasInt, CBLAS_NO_TRANS, CBLAS_ROW_MAJOR, CBLAS_TRANS,
+    cblas_dgemm_dispatch, cblas_ssyrk_dispatch, BlasThreadGuard, CblasInt, CBLAS_COL_MAJOR,
+    CBLAS_NO_TRANS, CBLAS_ROW_MAJOR, CBLAS_TRANS, CBLAS_UPPER,
 };
 use crate::brent::brent_minimize_with_init;
 use crate::eigh::symmetric_eigh_f64_row_major;
+use crate::grm::{write_npy_f32_matrix, NpyTemporaryPath};
 use crate::haploid::ancestry::ChromosomeAncestryBinsSparse;
 use crate::haploid::sparse_io::{
     inspect_sparse_archive_meta, read_ancestry_segments_archive, AncestrySegmentsArchive,
@@ -55,6 +59,7 @@ const MIN_RSS_FLOOR: f64 = 1e-30;
 const TAU_LOG_LOW: f64 = -18.0;
 const TAU_LOG_HIGH: f64 = 18.0;
 const DEFAULT_BIN_BATCH_COLS: usize = 512;
+const DEFAULT_IBD_GRM_BLOCK_COLS: usize = 4096;
 /// Number of bins processed per independent incremental chunk (resets floating-point
 /// drift periodically while keeping chunk-init overhead < 1% of scan time).
 const CHUNK_BINS: usize = 1024;
@@ -84,6 +89,8 @@ pub(crate) struct HgwasBinResult {
 struct CompactChromEvents {
     chrom_idx: u16,
     bin_starts_bp: Vec<u64>,
+    /// Exact physical span `[start_bp, end_exclusive)` in base pairs for each emitted bin.
+    bin_widths_bp: Vec<u64>,
     /// Length `n_bins + 1`: delta entries for bin `b` lie in `delta_ptr[b]..delta_ptr[b+1]`.
     /// Always empty for chunk-start bins (`b % CHUNK_BINS == 0`), which initialize from
     /// `chunk_init_*`. Entries within each bin are sorted by `(sample, parent)`.
@@ -274,6 +281,7 @@ fn build_compact_events_from_segments(
     let mut out = CompactChromEvents {
         chrom_idx,
         bin_starts_bp: Vec::new(),
+        bin_widths_bp: Vec::new(),
         delta_ptr: vec![0u64],
         delta_sample: Vec::new(),
         delta_parent: Vec::new(),
@@ -369,7 +377,9 @@ fn build_compact_events_from_segments(
         let has_next_bp = group_end < total_ev;
         if has_next_bp && !active_map.is_empty() {
             let b = out.bin_starts_bp.len();
+            let next_bp = events[group_end].0;
             out.bin_starts_bp.push(bp);
+            out.bin_widths_bp.push(next_bp.saturating_sub(bp).max(1));
             if b % CHUNK_BINS == 0 {
                 snap_buf.clear();
                 for (&(s, p), &d) in &active_map {
@@ -439,9 +449,17 @@ fn build_compact_events_from_segments(
 /// for synthetic bin-only `JHIBD01` test fixtures where `segments` is empty).
 fn build_compact_events_from_sparse_bins(cb: &ChromosomeAncestryBinsSparse) -> CompactChromEvents {
     let n_bins = cb.bin_starts_bp.len();
+    let bin_widths_bp: Vec<u64> = (0..n_bins)
+        .map(|b| {
+            let s = cb.bin_starts_bp[b];
+            let e = cb.bin_ends_bp.get(b).copied().unwrap_or(s);
+            e.saturating_sub(s).saturating_add(1).max(1)
+        })
+        .collect();
     let mut out = CompactChromEvents {
         chrom_idx: cb.chrom_idx,
         bin_starts_bp: cb.bin_starts_bp.clone(),
+        bin_widths_bp,
         delta_ptr: Vec::with_capacity(n_bins + 1),
         delta_sample: Vec::new(),
         delta_parent: Vec::new(),
@@ -2075,6 +2093,340 @@ fn scan_chunk_lmm_events(
     tsv_buf
 }
 
+/// Stage timing breakdown for physical-span-weighted `.jhibd` GRM construction.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct IbdGrmStageTiming {
+    pub(crate) pack_secs: f64,
+    pub(crate) blas_secs: f64,
+    pub(crate) eff_bins: usize,
+    pub(crate) raw_cols: usize,
+    pub(crate) eff_cols: usize,
+    pub(crate) block_cols: usize,
+}
+
+/// Fast physical-span-weighted dense ancestry GRM builder using `f32` column-major
+/// `SSYRK` (`cblas_ssyrk_dispatch`, upper triangle) accumulated into `f64` and
+/// mirrored once at the end.
+///
+/// Uses exact per-founder span coalescing: across consecutive bins where founder `p`'s
+/// dosage vector is unchanged, its physical spans are summed into `pending_w_mb[p]`
+/// and emitted as a single BLAS column scaled by `sqrt(pending_w_mb[p])` right before
+/// `p` is mutated (or at chunk/chromosome boundaries). This is mathematically identical
+/// to per-bin emission while typically cutting SSYRK columns by ~3x.
+///
+/// Weighting rules:
+/// - `method == 1` (`.cGRM`): center each polymorphic founder column, scale by
+///   `sqrt(width_bp * 1e-6)`, accumulate `Z_w Z_w^T`, and divide by `trace(K) / n`.
+/// - `method == 2` (`.sGRM`): standardize each polymorphic founder column, scale by
+///   `sqrt(width_bp * 1e-6)`, accumulate `Z_w Z_w^T`, and divide by
+///   `sum_b (r_b * width_bp * 1e-6)` where `r_b` is the number of retained
+///   polymorphic founder columns in bin `b`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_ancestry_grm_span_weighted_f32<F>(
+    archive: &CompactHgwasArchive,
+    sample_indices: Option<&[i64]>,
+    method: i32,
+    block_cols: usize,
+    threads: usize,
+    mut on_progress: F,
+) -> Result<(Vec<f32>, usize, IbdGrmStageTiming), String>
+where
+    F: FnMut(usize, usize) -> Result<(), String>,
+{
+    if method != 1 && method != 2 {
+        return Err(format!("GRM method must be 1 or 2, got {}", method));
+    }
+    let (sample_remap, n) = build_sample_remap(archive.target_sample_ids.len(), sample_indices)?;
+    if n == 0 {
+        return Err("empty sample selection for ancestry GRM".to_string());
+    }
+    let matrix_len = n
+        .checked_mul(n)
+        .ok_or_else(|| "IBD GRM matrix size overflow".to_string())?;
+
+    let p_total = archive.reference_sample_ids.len().max(1);
+    let eff_block_cols = if block_cols == 0 {
+        DEFAULT_IBD_GRM_BLOCK_COLS
+    } else {
+        block_cols.max(1)
+    };
+    let batch_cap_elems = eff_block_cols
+        .checked_mul(n)
+        .ok_or_else(|| "IBD GRM batch buffer size overflow".to_string())?;
+    let mut z_batch: Vec<f32> = Vec::with_capacity(batch_cap_elems);
+    let mut grm_f64 = vec![0.0_f64; matrix_len];
+    let mut tmp_f32 = vec![0.0_f32; matrix_len];
+    let mut batch_cols = 0usize;
+    let mut eff_bins = 0usize;
+    let mut raw_cols = 0usize;
+    let mut eff_cols = 0usize;
+    let mut weighted_col_sum = 0.0_f64;
+    let inv_n = 1.0 / (n as f64);
+    let total_bins = archive.total_bins.max(1);
+    let mut bins_done = 0usize;
+    let mut pack_secs = 0.0_f64;
+    let mut blas_secs = 0.0_f64;
+
+    on_progress(0, total_bins)?;
+
+    let _blas_guard = BlasThreadGuard::enter(threads.max(1));
+    let flush_batch = |z_colmajor: &mut Vec<f32>,
+                       cols: &mut usize,
+                       grm_acc: &mut [f64],
+                       tmp: &mut [f32],
+                       blas_acc_secs: &mut f64| {
+        if *cols == 0 {
+            return;
+        }
+        let c = *cols;
+        let t0 = Instant::now();
+        unsafe {
+            cblas_ssyrk_dispatch(
+                CBLAS_COL_MAJOR,
+                CBLAS_UPPER,
+                CBLAS_NO_TRANS,
+                n as CblasInt,
+                c as CblasInt,
+                1.0,
+                z_colmajor.as_ptr(),
+                n as CblasInt,
+                0.0,
+                tmp.as_mut_ptr(),
+                n as CblasInt,
+            );
+        }
+        for col in 0..n {
+            let col_off = col * n;
+            for row in 0..=col {
+                grm_acc[col_off + row] += tmp[col_off + row] as f64;
+            }
+        }
+        *blas_acc_secs += t0.elapsed().as_secs_f64();
+        z_colmajor.clear();
+        *cols = 0;
+    };
+
+    let mut cur_z = vec![0.0_f64; p_total * n];
+    let mut p_sum = vec![0.0_f64; p_total];
+    let mut p_sq_sum = vec![0.0_f64; p_total];
+    let mut p_nnz = vec![0u32; p_total];
+    let mut p_poly = vec![false; p_total];
+    let mut pending_w_mb = vec![0.0_f64; p_total];
+    let mut n_poly_active = 0usize;
+
+    macro_rules! refresh_poly {
+        ($p:expr) => {{
+            let p = $p;
+            let was = p_poly[p];
+            let now = if p_nnz[p] == 0 {
+                false
+            } else {
+                let mean = p_sum[p] * inv_n;
+                let var = (p_sq_sum[p] - p_sum[p] * mean).max(0.0) * inv_n;
+                var > 1e-12
+            };
+            if was != now {
+                p_poly[p] = now;
+                if now {
+                    n_poly_active += 1;
+                } else {
+                    n_poly_active -= 1;
+                }
+            }
+        }};
+    }
+
+    macro_rules! flush_parent {
+        ($p:expr, $pack_t0:expr) => {{
+            let p = $p;
+            let acc_w = pending_w_mb[p];
+            if acc_w > 0.0 {
+                pending_w_mb[p] = 0.0;
+                if p_nnz[p] > 0 {
+                    let mean = p_sum[p] * inv_n;
+                    let var = (p_sq_sum[p] - p_sum[p] * mean).max(0.0) * inv_n;
+                    if var > 1e-12 {
+                        let scale = if method == 1 {
+                            acc_w.sqrt()
+                        } else {
+                            (acc_w / var).sqrt()
+                        };
+                        let col_off = z_batch.len();
+                        z_batch.resize(col_off + n, 0.0_f32);
+                        let src = &cur_z[p * n..(p + 1) * n];
+                        let dst = &mut z_batch[col_off..col_off + n];
+                        for i in 0..n {
+                            dst[i] = ((src[i] - mean) * scale) as f32;
+                        }
+                        eff_cols += 1;
+                        weighted_col_sum += acc_w;
+                        batch_cols += 1;
+                        if batch_cols >= eff_block_cols {
+                            pack_secs += $pack_t0.elapsed().as_secs_f64();
+                            flush_batch(
+                                &mut z_batch,
+                                &mut batch_cols,
+                                &mut grm_f64,
+                                &mut tmp_f32,
+                                &mut blas_secs,
+                            );
+                            $pack_t0 = Instant::now();
+                        }
+                    }
+                }
+            }
+        }};
+    }
+
+    for ce in &archive.chrom_events {
+        let n_bins = ce.bin_starts_bp.len();
+        for b in 0..n_bins {
+            let mut pack_t0 = Instant::now();
+            if b % CHUNK_BINS == 0 {
+                for p in 0..p_total {
+                    flush_parent!(p, pack_t0);
+                }
+                cur_z.fill(0.0);
+                p_sum.fill(0.0);
+                p_sq_sum.fill(0.0);
+                p_nnz.fill(0);
+                p_poly.fill(false);
+                n_poly_active = 0;
+                let chunk_idx = b / CHUNK_BINS;
+                let c0 = ce.chunk_init_ptr[chunk_idx] as usize;
+                let c1 = ce.chunk_init_ptr[chunk_idx + 1] as usize;
+                for pos in c0..c1 {
+                    let s_raw = ce.chunk_init_sample[pos] as usize;
+                    let p_raw = ce.chunk_init_parent[pos] as usize;
+                    if s_raw >= sample_remap.len() || p_raw >= p_total {
+                        continue;
+                    }
+                    let s_new = sample_remap[s_raw];
+                    if s_new < 0 {
+                        continue;
+                    }
+                    let d = ce.chunk_init_dosage[pos] as f64;
+                    if d == 0.0 || !d.is_finite() {
+                        continue;
+                    }
+                    cur_z[p_raw * n + s_new as usize] = d;
+                    p_sum[p_raw] += d;
+                    p_sq_sum[p_raw] += d * d;
+                    p_nnz[p_raw] = p_nnz[p_raw].saturating_add(1);
+                }
+                for p in 0..p_total {
+                    refresh_poly!(p);
+                }
+            } else {
+                let d0 = ce.delta_ptr[b] as usize;
+                let d1 = ce.delta_ptr[b + 1] as usize;
+                for pos in d0..d1 {
+                    let s_raw = ce.delta_sample[pos] as usize;
+                    let p_raw = ce.delta_parent[pos] as usize;
+                    if s_raw >= sample_remap.len() || p_raw >= p_total {
+                        continue;
+                    }
+                    let s_new = sample_remap[s_raw];
+                    if s_new < 0 {
+                        continue;
+                    }
+                    let old_v = ce.delta_old[pos] as f64;
+                    let new_v = ce.delta_new[pos] as f64;
+                    if (new_v - old_v).abs() <= 1e-12 {
+                        continue;
+                    }
+                    flush_parent!(p_raw, pack_t0);
+                    cur_z[p_raw * n + s_new as usize] = new_v;
+                    update_parent_stats(p_raw, old_v, new_v, &mut p_sum, &mut p_sq_sum, &mut p_nnz);
+                    refresh_poly!(p_raw);
+                }
+            }
+
+            // Scale physical span to Mb so sqrt(w) stays O(1) in f32 SSYRK.
+            // Both -m 1 (trace/n) and -m 2 (sum r_b * w_b) are strictly invariant
+            // to any positive constant rescaling of w_b.
+            let w_mb = (ce.bin_widths_bp.get(b).copied().unwrap_or(1).max(1) as f64) * 1e-6;
+            if n_poly_active > 0 {
+                eff_bins += 1;
+                raw_cols += n_poly_active;
+                for p in 0..p_total {
+                    if p_poly[p] {
+                        pending_w_mb[p] += w_mb;
+                    }
+                }
+            }
+            pack_secs += pack_t0.elapsed().as_secs_f64();
+
+            bins_done += 1;
+            if (bins_done & 0x3FF) == 0 || bins_done == total_bins {
+                on_progress(bins_done, total_bins)?;
+            }
+        }
+        let mut pack_t0 = Instant::now();
+        for p in 0..p_total {
+            flush_parent!(p, pack_t0);
+        }
+        pack_secs += pack_t0.elapsed().as_secs_f64();
+    }
+    flush_batch(
+        &mut z_batch,
+        &mut batch_cols,
+        &mut grm_f64,
+        &mut tmp_f32,
+        &mut blas_secs,
+    );
+
+    if eff_cols == 0 {
+        return Err("no polymorphic ancestry bins found in .jhibd archive".to_string());
+    }
+
+    let denom = if method == 1 {
+        let tr: f64 = (0..n).map(|i| grm_f64[i * n + i]).sum();
+        if !tr.is_finite() || tr <= 0.0 {
+            return Err("ancestry GRM has non-positive trace".to_string());
+        }
+        tr * inv_n
+    } else {
+        if !weighted_col_sum.is_finite() || weighted_col_sum <= 0.0 {
+            return Err("ancestry GRM has non-positive span weight sum".to_string());
+        }
+        weighted_col_sum
+    };
+    let inv_denom = 1.0 / denom;
+    // Mirror upper triangle (col-major `col * n + row`, row <= col) once into full symmetric matrix.
+    for col in 0..n {
+        let col_off = col * n;
+        let diag_v = grm_f64[col_off + col] * inv_denom;
+        if !diag_v.is_finite() {
+            return Err("ancestry GRM contains non-finite diagonal value".to_string());
+        }
+        grm_f64[col_off + col] = diag_v;
+        for row in 0..col {
+            let v = grm_f64[col_off + row] * inv_denom;
+            if !v.is_finite() {
+                return Err("ancestry GRM contains non-finite off-diagonal value".to_string());
+            }
+            grm_f64[col_off + row] = v;
+            grm_f64[row * n + col] = v;
+        }
+    }
+
+    let grm_f32: Vec<f32> = grm_f64.into_iter().map(|v| v as f32).collect();
+    on_progress(total_bins, total_bins)?;
+    Ok((
+        grm_f32,
+        n,
+        IbdGrmStageTiming {
+            pack_secs,
+            blas_secs,
+            eff_bins,
+            raw_cols,
+            eff_cols,
+            block_cols: eff_block_cols,
+        },
+    ))
+}
+
 /// Core streaming ancestry GRM builder from `CompactHgwasArchive`.
 ///
 /// `method == 1`: centered ancestry GRM `K = Z_c Z_c^T / (tr(Z_c Z_c^T) / n)`.
@@ -2683,6 +3035,204 @@ pub fn hgwas_inspect_jhibd(py: Python<'_>, jhibd_path: String) -> PyResult<Py<Py
     dict.set_item("n_bins", meta.n_bins)?;
     dict.set_item("version", meta.version)?;
     Ok(dict.into_any().unbind())
+}
+
+/// Build a physical-span-weighted dense ancestry GRM (`f32`) directly from `.jhibd`.
+#[pyfunction]
+#[pyo3(signature = (
+    jhibd_path,
+    sample_indices=None,
+    method=1,
+    block_cols=0,
+    threads=0,
+    stage_timing=false,
+    progress_callback=None
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn grm_jhibd_f32<'py>(
+    py: Python<'py>,
+    jhibd_path: String,
+    sample_indices: Option<PyReadonlyArray1<'py, i64>>,
+    method: i32,
+    block_cols: usize,
+    threads: usize,
+    stage_timing: bool,
+    progress_callback: Option<Py<PyAny>>,
+) -> PyResult<(Bound<'py, PyArray2<f32>>, usize, Vec<String>)> {
+    let sel_vec: Option<Vec<i64>> = sample_indices
+        .map(|arr| {
+            arr.as_slice()
+                .map(|sl| sl.to_vec())
+                .map_err(|_| PyValueError::new_err("sample_indices must be contiguous i64"))
+        })
+        .transpose()?;
+    let (matrix, n, eff_bins, sample_ids) = py
+        .detach(move || -> Result<(Vec<f32>, usize, usize, Vec<String>), String> {
+            let total_t0 = Instant::now();
+            let open_t0 = Instant::now();
+            let compact = CompactHgwasArchive::open(&jhibd_path)?;
+            let open_secs = open_t0.elapsed().as_secs_f64();
+            let sample_ids: Vec<String> = if let Some(ref sel) = sel_vec {
+                sel.iter()
+                    .map(|&idx| {
+                        compact
+                            .target_sample_ids
+                            .get(idx as usize)
+                            .cloned()
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            } else {
+                compact.target_sample_ids.clone()
+            };
+            let (grm, n, timing) = build_ancestry_grm_span_weighted_f32(
+                &compact,
+                sel_vec.as_deref(),
+                method,
+                block_cols,
+                threads,
+                |done, total| {
+                    if let Some(cb) = progress_callback.as_ref() {
+                        Python::attach(|py_inner| -> PyResult<()> {
+                            py_inner.check_signals()?;
+                            cb.call1(py_inner, (done, total))?;
+                            Ok(())
+                        })
+                        .map_err(|e| e.to_string())
+                    } else {
+                        Python::attach(|py_inner| py_inner.check_signals())
+                            .map_err(|e| e.to_string())
+                    }
+                },
+            )?;
+            if stage_timing {
+                let total_secs = total_t0.elapsed().as_secs_f64();
+                eprintln!(
+                    "IBD GRM stage timing: open/events={:.3}s, pack={:.3}s, blas={:.3}s, total={:.3}s, n_samples={}, eff_bins={}, raw_cols={}, blas_cols={}, block_cols={}, method={}, weighting=physical_span_bp",
+                    open_secs,
+                    timing.pack_secs,
+                    timing.blas_secs,
+                    total_secs,
+                    n,
+                    timing.eff_bins,
+                    timing.raw_cols,
+                    timing.eff_cols,
+                    timing.block_cols,
+                    method,
+                );
+            }
+            Ok((grm, n, timing.eff_bins, sample_ids))
+        })
+        .map_err(PyRuntimeError::new_err)?;
+    let array = PyArray2::from_owned_array(
+        py,
+        Array2::from_shape_vec((n, n), matrix)
+            .map_err(|e| PyRuntimeError::new_err(format!("failed to create GRM array: {e}")))?,
+    );
+    Ok((array, eff_bins, sample_ids))
+}
+
+/// Build a physical-span-weighted dense ancestry GRM (`f32`) from `.jhibd` and write
+/// directly to `.npy` via atomic temporary commit.
+#[pyfunction]
+#[pyo3(signature = (
+    jhibd_path,
+    out_npy_path,
+    sample_indices=None,
+    method=1,
+    block_cols=0,
+    threads=0,
+    stage_timing=false,
+    progress_callback=None
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn grm_jhibd_f32_to_npy<'py>(
+    py: Python<'py>,
+    jhibd_path: String,
+    out_npy_path: String,
+    sample_indices: Option<PyReadonlyArray1<'py, i64>>,
+    method: i32,
+    block_cols: usize,
+    threads: usize,
+    stage_timing: bool,
+    progress_callback: Option<Py<PyAny>>,
+) -> PyResult<(usize, usize, Vec<String>)> {
+    let sel_vec: Option<Vec<i64>> = sample_indices
+        .map(|arr| {
+            arr.as_slice()
+                .map(|sl| sl.to_vec())
+                .map_err(|_| PyValueError::new_err("sample_indices must be contiguous i64"))
+        })
+        .transpose()?;
+    let output_path = PathBuf::from(out_npy_path);
+    py.detach(move || -> Result<(usize, usize, Vec<String>), String> {
+        let total_t0 = Instant::now();
+        let open_t0 = Instant::now();
+        let compact = CompactHgwasArchive::open(&jhibd_path)?;
+        let open_secs = open_t0.elapsed().as_secs_f64();
+        let sample_ids: Vec<String> = if let Some(ref sel) = sel_vec {
+            sel.iter()
+                .map(|&idx| {
+                    compact
+                        .target_sample_ids
+                        .get(idx as usize)
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .collect()
+        } else {
+            compact.target_sample_ids.clone()
+        };
+        let (matrix, n, timing) = build_ancestry_grm_span_weighted_f32(
+            &compact,
+            sel_vec.as_deref(),
+            method,
+            block_cols,
+            threads,
+            |done, total| {
+                if let Some(cb) = progress_callback.as_ref() {
+                    Python::attach(|py_inner| -> PyResult<()> {
+                        py_inner.check_signals()?;
+                        cb.call1(py_inner, (done, total))?;
+                        Ok(())
+                    })
+                    .map_err(|e| e.to_string())
+                } else {
+                    Python::attach(|py_inner| py_inner.check_signals())
+                        .map_err(|e| e.to_string())
+                }
+            },
+        )?;
+        let write_t0 = Instant::now();
+        let temporary = NpyTemporaryPath::beside(output_path.as_path())?;
+        write_npy_f32_matrix(
+            temporary.path.to_string_lossy().as_ref(),
+            matrix.as_slice(),
+            n,
+            n,
+        )?;
+        temporary.commit(output_path.as_path())?;
+        let write_secs = write_t0.elapsed().as_secs_f64();
+        if stage_timing {
+            let total_secs = total_t0.elapsed().as_secs_f64();
+            eprintln!(
+                "IBD GRM stage timing: open/events={:.3}s, pack={:.3}s, blas={:.3}s, write={:.3}s, total={:.3}s, n_samples={}, eff_bins={}, raw_cols={}, blas_cols={}, block_cols={}, method={}, weighting=physical_span_bp",
+                open_secs,
+                timing.pack_secs,
+                timing.blas_secs,
+                write_secs,
+                total_secs,
+                n,
+                timing.eff_bins,
+                timing.raw_cols,
+                timing.eff_cols,
+                timing.block_cols,
+                method,
+            );
+        }
+        Ok((timing.eff_bins, n, sample_ids))
+    })
+    .map_err(PyRuntimeError::new_err)
 }
 
 /// Build an ancestry GRM directly from `.jhibd` founder dosage bins.
@@ -3544,5 +4094,262 @@ mod tests {
         let _ = std::fs::remove_file(fvlmm_v1);
         let _ = std::fs::remove_file(fvlmm_v2);
         let _ = std::fs::remove_file(lmm_v2);
+    }
+
+    /// Reference scalar f64 implementation of physical-span-weighted ancestry GRM
+    /// directly from bin dosages and exact bin widths `[start_bp, end_exclusive)`.
+    fn scalar_span_weighted_ibd_grm_f64(
+        bins_z: &[Vec<f64>],
+        bin_widths: &[u64],
+        n: usize,
+        p_total: usize,
+        method: i32,
+    ) -> Vec<f64> {
+        let mut grm = vec![0.0_f64; n * n];
+        let inv_n = 1.0 / (n as f64);
+        let mut weighted_col_sum = 0.0_f64;
+        for (z, &w_bp) in bins_z.iter().zip(bin_widths.iter()) {
+            let w = (w_bp.max(1) as f64) * 1e-6;
+            for p in 0..p_total {
+                let mut s1 = 0.0_f64;
+                let mut s2 = 0.0_f64;
+                for i in 0..n {
+                    let v = z[i * p_total + p];
+                    s1 += v;
+                    s2 += v * v;
+                }
+                let mean = s1 * inv_n;
+                let var = (s2 - s1 * mean).max(0.0) * inv_n;
+                if var <= 1e-12 {
+                    continue;
+                }
+                let scale = if method == 1 {
+                    w.sqrt()
+                } else {
+                    (w / var).sqrt()
+                };
+                weighted_col_sum += w;
+                for i in 0..n {
+                    let zi = (z[i * p_total + p] - mean) * scale;
+                    for j in 0..n {
+                        let zj = (z[j * p_total + p] - mean) * scale;
+                        grm[i * n + j] += zi * zj;
+                    }
+                }
+            }
+        }
+        let denom = if method == 1 {
+            let tr: f64 = (0..n).map(|i| grm[i * n + i]).sum();
+            tr * inv_n
+        } else {
+            weighted_col_sum
+        };
+        for v in &mut grm {
+            *v /= denom;
+        }
+        grm
+    }
+
+    #[test]
+    fn span_weighted_ibd_grm_invariant_to_bin_splitting_m1_and_m2() {
+        let n = 24usize;
+        let p_total = 5usize;
+        let is_inbred = vec![true; n];
+        let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(is_inbred.clone());
+
+        let mut segs_unsplit: Vec<AncestrySegment> = Vec::new();
+        let mut segs_split: Vec<AncestrySegment> = Vec::new();
+        for i in 0..n {
+            let p0 = (i % p_total) as u32;
+            let p1 = ((i * 2 + 1) % p_total) as u32;
+            let p2 = ((i * 3 + 2) % p_total) as u32;
+            let mk = |s_bp: u64, e_bp: u64, parent: u32| AncestrySegment {
+                target_sample: i as u32,
+                hap: 0,
+                chrom_idx: 0,
+                start_bp: s_bp,
+                end_bp: e_bp,
+                start_cm: 0.0,
+                end_cm: 1.0,
+                parent_sample: parent,
+                parent_hap: 0,
+                confidence: 0.99,
+                ambiguous_parents: 1,
+                n_markers: 10,
+            };
+            segs_unsplit.push(mk(1, 100_000, p0));
+            segs_unsplit.push(mk(100_001, 400_000, p1));
+            segs_unsplit.push(mk(500_001, 700_000, p2));
+
+            segs_split.push(mk(1, 100_000, p0));
+            segs_split.push(mk(100_001, 150_000, p1));
+            segs_split.push(mk(150_001, 250_000, p1));
+            segs_split.push(mk(250_001, 400_000, p1));
+            segs_split.push(mk(500_001, 700_000, p2));
+        }
+
+        let refs_a: Vec<&AncestrySegment> = segs_unsplit.iter().collect();
+        let ce_a = build_compact_events_from_segments(0, n, p_total, &is_inbred, &refs_a);
+        assert_eq!(
+            ce_a.bin_widths_bp,
+            vec![100_000u64, 300_000u64, 200_000u64],
+            "exact [start, end_exclusive) widths must exclude empty gap and keep final bin width"
+        );
+
+        let sparse_a = build_union_breakpoint_sparse_matrix(0, &tgt_layout, p_total, &segs_unsplit);
+        let ce_a_legacy = build_compact_events_from_sparse_bins(&sparse_a);
+        assert_eq!(ce_a_legacy.bin_widths_bp, ce_a.bin_widths_bp);
+
+        let sparse_b = build_union_breakpoint_sparse_matrix(0, &tgt_layout, p_total, &segs_split);
+        let ce_b = build_compact_events_from_sparse_bins(&sparse_b);
+        assert_eq!(ce_b.bin_widths_bp, vec![100_000, 50_000, 100_000, 150_000, 200_000]);
+
+        let mk_archive = |ce: CompactChromEvents| CompactHgwasArchive {
+            version: 2,
+            target_sample_ids: (0..n).map(|i| format!("S{i}")).collect(),
+            reference_sample_ids: (0..p_total).map(|p| format!("P{p}")).collect(),
+            chrom_names: vec!["chr1".to_string()],
+            total_bins: ce.bin_starts_bp.len(),
+            chrom_events: vec![ce],
+        };
+        let arc_a = mk_archive(ce_a);
+        let arc_b = mk_archive(ce_b);
+
+        for method in [1i32, 2i32] {
+            let (grm_a, na, timing_a) = build_ancestry_grm_span_weighted_f32(
+                &arc_a,
+                None,
+                method,
+                8,
+                1,
+                |_, _| Ok(()),
+            )
+            .expect("unsplit GRM");
+            let (grm_b, nb, timing_b) = build_ancestry_grm_span_weighted_f32(
+                &arc_b,
+                None,
+                method,
+                8,
+                1,
+                |_, _| Ok(()),
+            )
+            .expect("split GRM");
+            assert_eq!(na, n);
+            assert_eq!(nb, n);
+            assert_eq!(
+                timing_a.eff_cols, timing_b.eff_cols,
+                "method={method}: per-founder span coalescing should emit identical BLAS column count"
+            );
+            assert!(
+                timing_b.eff_cols < timing_b.raw_cols,
+                "method={method}: split bins should coalesce raw_cols={} into fewer blas_cols={}",
+                timing_b.raw_cols,
+                timing_b.eff_cols
+            );
+            let max_diff = grm_a
+                .iter()
+                .zip(&grm_b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "method={method}: bin-splitting changed span-weighted GRM by {max_diff}"
+            );
+        }
+    }
+
+    #[test]
+    fn span_weighted_ibd_grm_f32_syrk_matches_f64_reference() {
+        let n = 32usize;
+        let p_total = 6usize;
+        let is_inbred: Vec<bool> = (0..n).map(|i| i % 3 != 0).collect();
+        let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(is_inbred.clone());
+        let mut segs: Vec<AncestrySegment> = Vec::new();
+        let bin_specs: [(u64, u64); 4] = [
+            (1, 250_000),
+            (250_001, 1_500_000),
+            (1_500_001, 1_750_000),
+            (2_000_001, 4_500_000),
+        ];
+        for (b_idx, &(s_bp, e_bp)) in bin_specs.iter().enumerate() {
+            for i in 0..n {
+                let n_haps = if is_inbred[i] { 1u8 } else { 2u8 };
+                for h in 0..n_haps {
+                    let parent = ((i * (b_idx + 1) + h as usize + b_idx * 2) % p_total) as u32;
+                    segs.push(AncestrySegment {
+                        target_sample: i as u32,
+                        hap: h,
+                        chrom_idx: 0,
+                        start_bp: s_bp,
+                        end_bp: e_bp,
+                        start_cm: b_idx as f32,
+                        end_cm: (b_idx + 1) as f32,
+                        parent_sample: parent,
+                        parent_hap: 0,
+                        confidence: 0.99,
+                        ambiguous_parents: 1,
+                        n_markers: 20,
+                    });
+                }
+            }
+        }
+        let sparse = build_union_breakpoint_sparse_matrix(0, &tgt_layout, p_total, &segs);
+        let seg_refs: Vec<&AncestrySegment> = segs.iter().collect();
+        let ce = build_compact_events_from_segments(0, n, p_total, &is_inbred, &seg_refs);
+        let n_bins = sparse.bin_starts_bp.len();
+        let mut bins_z = vec![vec![0.0_f64; n * p_total]; n_bins];
+        for b in 0..n_bins {
+            let s0 = sparse.bin_ptr[b] as usize;
+            let s1 = sparse.bin_ptr[b + 1] as usize;
+            for pos in s0..s1 {
+                let si = sparse.sample_idx[pos] as usize;
+                let pi = sparse.parent_idx[pos] as usize;
+                bins_z[b][si * p_total + pi] = sparse.dosage[pos] as f64;
+            }
+        }
+        let widths = ce.bin_widths_bp.clone();
+        let arc = CompactHgwasArchive {
+            version: 2,
+            target_sample_ids: (0..n).map(|i| format!("S{i}")).collect(),
+            reference_sample_ids: (0..p_total).map(|p| format!("P{p}")).collect(),
+            chrom_names: vec!["chr1".to_string()],
+            total_bins: n_bins,
+            chrom_events: vec![ce],
+        };
+
+        for method in [1i32, 2i32] {
+            let ref_f64 = scalar_span_weighted_ibd_grm_f64(&bins_z, &widths, n, p_total, method);
+            let (got_f32, n_out, _) = build_ancestry_grm_span_weighted_f32(
+                &arc,
+                None,
+                method,
+                4,
+                2,
+                |_, _| Ok(()),
+            )
+            .expect("f32 SSYRK GRM");
+            assert_eq!(n_out, n);
+            let max_diff = got_f32
+                .iter()
+                .zip(&ref_f64)
+                .map(|(&a, &b)| ((a as f64) - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_diff < 1e-5,
+                "method={method}: f32 SSYRK differs from f64 reference by {max_diff}"
+            );
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    assert_eq!(got_f32[i * n + j], got_f32[j * n + i]);
+                }
+            }
+            if method == 1 {
+                let mean_diag: f64 = (0..n).map(|i| got_f32[i * n + i] as f64).sum::<f64>() / (n as f64);
+                assert!(
+                    (mean_diag - 1.0).abs() < 1e-5,
+                    "method=1 trace/n should be 1.0, got {mean_diag}"
+                );
+            }
+        }
     }
 }

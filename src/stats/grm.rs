@@ -1578,7 +1578,12 @@ fn grm_progress_notify(
     Ok(())
 }
 
-fn write_npy_f32_matrix(path: &str, data: &[f32], rows: usize, cols: usize) -> Result<(), String> {
+pub(crate) fn write_npy_f32_matrix(
+    path: &str,
+    data: &[f32],
+    rows: usize,
+    cols: usize,
+) -> Result<(), String> {
     let expected = rows.saturating_mul(cols);
     if data.len() != expected {
         return Err(format!(
@@ -1627,13 +1632,13 @@ fn write_npy_f32_matrix(path: &str, data: &[f32], rows: usize, cols: usize) -> R
     Ok(())
 }
 
-struct NpyTemporaryPath {
-    path: PathBuf,
+pub(crate) struct NpyTemporaryPath {
+    pub(crate) path: PathBuf,
     keep: bool,
 }
 
 impl NpyTemporaryPath {
-    fn beside(output: &Path) -> Result<Self, String> {
+    pub(crate) fn beside(output: &Path) -> Result<Self, String> {
         let parent = output.parent().unwrap_or_else(|| Path::new("."));
         let basename = output
             .file_name()
@@ -1650,7 +1655,7 @@ impl NpyTemporaryPath {
         Ok(Self { path, keep: false })
     }
 
-    fn commit(mut self, output: &Path) -> Result<(), String> {
+    pub(crate) fn commit(mut self, output: &Path) -> Result<(), String> {
         fs::rename(&self.path, output).map_err(|error| {
             format!(
                 "rename temporary NPY output {} -> {} failed: {error}",

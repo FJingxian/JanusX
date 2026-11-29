@@ -4,7 +4,7 @@ version = "2.0.2"
 description = "A Suite of Genotyping Tools for Genome-Wide Association Study and Genomic Selection"
 requires-python = ">=3.10"
 dependencies = [
-    "numpy", "scipy",
+    "numpy", "scipy>=1.8",
     "pandas>=1.5",
     "matplotlib",
     "rich",
@@ -25,14 +25,10 @@ ml = [
     "scikit-learn",
     "xgboost",
 ]
-stats = [
-    "statsmodels",
-]
 full = [
     "adamixture==1.9.6",
     "scikit-learn",
     "xgboost",
-    "statsmodels",
 ]
 
 [tool.uv]

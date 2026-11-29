@@ -14,7 +14,7 @@ are:
      `scipy.stats.ttest_ind(..., equal_var=False)`.
    - 3 or more haplotype groups:
      Tukey's honestly significant difference (Tukey HSD) multiple comparison
-     via `statsmodels.stats.multicomp.pairwise_tukeyhsd`, handled by
+     via `scipy.stats.tukey_hsd`, handled by
      `multiple_comparison_groupby(...)` in this module.
    - Compact-letter-display labels are derived from the pairwise significance
      matrix returned by the above tests.
@@ -39,7 +39,7 @@ are:
    - Plotting: `matplotlib`
    - Array/numerics: `numpy`
    - Tabular wrangling: `pandas`
-   - Continuous-group tests: `scipy`, `statsmodels`
+   - Continuous-group tests: `scipy`
    - Binary-group tests: `scipy`
 
 Short manuscript-ready wording for continuous phenotypes:
@@ -58,29 +58,6 @@ import numpy as np
 import pandas as pd
 from matplotlib.colors import hsv_to_rgb, to_rgba
 from scipy import stats
-from janusx._optional_deps import format_missing_dependency_message
-
-try:
-    from statsmodels.stats.multicomp import pairwise_tukeyhsd
-    _HAS_STATSMODELS = True
-    _STATSMODELS_IMPORT_ERROR: Exception | None = None
-except Exception as _statsmodels_exc:
-    pairwise_tukeyhsd = None  # type: ignore[assignment]
-    _HAS_STATSMODELS = False
-    _STATSMODELS_IMPORT_ERROR = _statsmodels_exc
-
-
-def _require_statsmodels() -> None:
-    if _HAS_STATSMODELS:
-        return
-    raise ImportError(
-        format_missing_dependency_message(
-            "statsmodels is required for Tukey HSD multiple-comparison tests.",
-            packages=("statsmodels",),
-            extra="stats",
-            original_error=_STATSMODELS_IMPORT_ERROR,
-        )
-    ) from _STATSMODELS_IMPORT_ERROR
 
 
 def _normalize_input(
@@ -129,7 +106,7 @@ def _tukey_test_matrices(
     alpha: float = 0.05,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Return symmetric matrices for Tukey HSD results.
+    Return symmetric matrices for Tukey HSD results via ``scipy.stats.tukey_hsd``.
 
     Returns
     -------
@@ -137,32 +114,54 @@ def _tukey_test_matrices(
         - sig_matrix.loc[g1, g2] == True means g1 and g2 are significantly different.
         - pvalue_matrix.loc[g1, g2] is the Tukey adjusted p-value.
     """
-    _require_statsmodels()
     groups = list(pd.unique(df["group"]))
     sig = pd.DataFrame(False, index=groups, columns=groups, dtype=bool)
     pvals = pd.DataFrame(np.nan, index=groups, columns=groups, dtype=float)
     for g in groups:
         pvals.at[g, g] = 0.0
 
-    tukey = pairwise_tukeyhsd(
-        endog=df["value"].values,
-        groups=df["group"].values,
-        alpha=alpha,
-    )
+    if len(groups) < 2:
+        return sig, pvals
 
-    # statsmodels summary rows:
-    # group1, group2, meandiff, p-adj, lower, upper, reject
-    summary_data = tukey.summary().data[1:]
-    for row in summary_data:
-        g1, g2, _meandiff, p_adj, _lower, _upper, reject = row
-        try:
-            p_adj_f = float(p_adj)
-        except (TypeError, ValueError):
-            p_adj_f = np.nan
-        sig.at[g1, g2] = bool(reject)
-        sig.at[g2, g1] = bool(reject)
-        pvals.at[g1, g2] = p_adj_f
-        pvals.at[g2, g1] = p_adj_f
+    samples: list[np.ndarray] = []
+    for g in groups:
+        arr = df.loc[df["group"] == g, "value"].to_numpy(dtype=float)
+        arr = arr[np.isfinite(arr)]
+        if arr.size == 0:
+            return sig, pvals
+        samples.append(arr)
+
+    sizes = np.array([arr.size for arr in samples], dtype=float)
+    error_df = int(sizes.sum()) - len(samples)
+    if error_df <= 0:
+        return sig, pvals
+
+    if np.any(sizes == 1):
+        # SciPy's wrapper rejects singleton samples. Tukey–Kramer can still
+        # use their means when other groups provide pooled residual variance.
+        means = np.array([sample.mean() for sample in samples])
+        mse = sum(np.sum((sample - mean) ** 2) for sample, mean in zip(samples, means)) / error_df
+        differences = np.abs(means[:, None] - means)
+        if mse == 0:
+            p_mat = np.where(differences == 0, np.nan, 0.0)
+        else:
+            inverse_sizes = 1.0 / sizes
+            standard_error = np.sqrt(mse * (inverse_sizes[:, None] + inverse_sizes) / 2.0)
+            p_mat = stats.studentized_range.sf(differences / standard_error, len(samples), error_df)
+    else:
+        p_mat = stats.tukey_hsd(*samples).pvalue
+    alpha_f = float(alpha)
+    n_groups = len(groups)
+    for i in range(n_groups):
+        gi = groups[i]
+        for j in range(i + 1, n_groups):
+            gj = groups[j]
+            p_adj_f = float(p_mat[i, j])
+            reject = bool(np.isfinite(p_adj_f) and p_adj_f < alpha_f)
+            sig.at[gi, gj] = reject
+            sig.at[gj, gi] = reject
+            pvals.at[gi, gj] = p_adj_f
+            pvals.at[gj, gi] = p_adj_f
 
     return sig, pvals
 
@@ -361,8 +360,8 @@ def multiple_comparison_groupby(
         out.attrs["alpha"] = float(alpha)
         return out
 
-    # statsmodels Tukey expects 1D group labels; tuple-like keys can be
-    # expanded into 2D arrays internally. Factorize to stable integer labels.
+    # Factorize tuple-like group keys to stable integer labels before
+    # computing Tukey HSD matrices and compact letter displays.
     group_labels, group_uniques = pd.factorize(df["_group_key"], sort=False)
     mc_df = pd.DataFrame({"value": df[value_col].values, "group": group_labels})
     sig_by_label, pvals_by_label = _tukey_test_matrices(mc_df, alpha=alpha)

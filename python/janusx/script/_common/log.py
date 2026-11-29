@@ -18,7 +18,7 @@ import warnings
 from datetime import datetime, timezone
 from typing import Any, Iterator
 
-import psutil
+from . import sysinfo
 from .pathcheck import safe_expanduser
 logging.getLogger('fontTools.subset').setLevel(logging.ERROR)
 logging.getLogger('matplotlib.font_manager').setLevel(logging.ERROR)
@@ -172,7 +172,7 @@ def _utc_now() -> str:
 
 def _process_start_time(pid: int) -> float | None:
     try:
-        return float(psutil.Process(int(pid)).create_time())
+        return float(sysinfo.Process(int(pid)).create_time())
     except Exception:
         return None
 
@@ -186,10 +186,10 @@ def _classify_owner(record: dict[str, Any]) -> tuple[str, str]:
     except (TypeError, ValueError):
         return "unverifiable", "The lock does not contain a valid PID."
     try:
-        current_start = float(psutil.Process(pid).create_time())
-    except psutil.NoSuchProcess:
+        current_start = float(sysinfo.Process(pid).create_time())
+    except ProcessLookupError:
         return "stale", "The recorded process no longer exists."
-    except (psutil.AccessDenied, OSError, ValueError):
+    except (PermissionError, OSError, ValueError):
         return "unverifiable", "The recorded process state cannot be inspected."
     try:
         recorded_start = float(record.get("process_start_time"))
@@ -260,32 +260,8 @@ def _local_temp_directory() -> str:
     else:
         candidates = ["/tmp", "/var/tmp", tempfile.gettempdir()]
 
-    remote_tokens = ("nfs", "cifs", "smb", "afp", "sshfs", "9p")
-    try:
-        partitions = psutil.disk_partitions(all=True)
-    except Exception:
-        partitions = []
-
     def is_remote(path: str) -> bool:
-        target = os.path.realpath(path)
-        matches = []
-        for part in partitions:
-            mount = os.path.realpath(str(part.mountpoint))
-            try:
-                if os.path.commonpath((target, mount)) == mount:
-                    matches.append((len(mount), part))
-            except (OSError, ValueError):
-                continue
-        if not matches:
-            return False
-        part = max(matches, key=lambda item: item[0])[1]
-        fs_type = str(getattr(part, "fstype", "")).lower()
-        device = str(getattr(part, "device", "")).lower()
-        if any(token in fs_type for token in remote_tokens):
-            return True
-        if os.name == "nt":
-            return device.startswith("\\\\")
-        return ":" in device and not device.startswith("/dev/")
+        return bool(sysinfo.path_is_remote_fs(os.path.realpath(path)))
 
     seen: set[str] = set()
     for candidate in candidates:

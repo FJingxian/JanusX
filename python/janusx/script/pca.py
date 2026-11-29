@@ -55,7 +55,7 @@ from contextlib import contextmanager
 
 import numpy as np
 import pandas as pd
-import psutil
+from janusx.script._common import sysinfo as psutil
 import janusx as jx_pkg
 from janusx._plink import canonical_plink_input_path, detect_existing_plink_kind
 from janusx import janusx as jxrs

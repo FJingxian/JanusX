@@ -19,7 +19,7 @@ from typing import Optional, Union
 
 import numpy as np
 import pandas as pd
-import psutil
+from janusx.script._common import sysinfo as psutil
 from janusx.assoc.workflow_cache import _cache_lock, _is_writable_dir, _resolve_gwas_cache_dir
 from janusx.script._common.grmio import format_grm_cache_num
 from janusx.script._common.memory import (

@@ -529,9 +529,9 @@ def _animate_plain_process(
         if int(parent_pid) > 0:
             alive = True
             try:
-                import psutil  # type: ignore
+                from .sysinfo import pid_exists
 
-                alive = bool(psutil.pid_exists(int(parent_pid)))
+                alive = bool(pid_exists(int(parent_pid)))
             except Exception:
                 try:
                     os.kill(int(parent_pid), 0)

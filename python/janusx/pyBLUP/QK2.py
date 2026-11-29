@@ -1,6 +1,6 @@
 import numpy as np
 from janusx.script._common.progress import ProgressBarAdapter
-import psutil
+from janusx.script._common import sysinfo as psutil
 import typing
 process = psutil.Process()
 class QK:

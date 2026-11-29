@@ -15,7 +15,7 @@ from typing import Optional, Union
 
 import numpy as np
 import pandas as pd
-import psutil
+from janusx.script._common import sysinfo as psutil
 from janusx.script._common.memory import (
     bed_block_target_env as _common_bed_block_target_env,
     resolve_decode_mmap_window_mb as _common_resolve_decode_mmap_window_mb,

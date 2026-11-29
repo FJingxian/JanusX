@@ -17,7 +17,7 @@ from urllib.parse import unquote
 
 import numpy as np
 import pandas as pd
-import psutil
+from janusx.script._common import sysinfo as psutil
 from janusx._plink import (
     canonical_plink_input_path,
     detect_existing_plink_kind,

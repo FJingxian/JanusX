@@ -447,7 +447,7 @@ def _emit_gs_resource_report(
 
 def _get_process_rss_bytes() -> int | None:
     try:
-        import psutil  # type: ignore
+        from janusx.script._common import sysinfo as psutil
 
         return int(psutil.Process(os.getpid()).memory_info().rss)
     except Exception:
@@ -545,7 +545,7 @@ def _detect_gs_memory_limit_bytes() -> int | None:
 def _detect_gs_available_memory_bytes() -> tuple[int | None, int | None, int | None]:
     """Return (available, effective_limit, current_rss) for GS route planning."""
     try:
-        import psutil  # type: ignore
+        from janusx.script._common import sysinfo as psutil
 
         available = int(psutil.virtual_memory().available)
     except Exception:
@@ -17315,7 +17315,7 @@ def _maybe_preload_gs_pgen_resident(
         return None
     total_bytes: int | None = None
     try:
-        import psutil  # type: ignore
+        from janusx.script._common import sysinfo as psutil
 
         total_bytes = int(psutil.virtual_memory().total)
     except Exception:

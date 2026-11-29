@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from typing import Optional
 from typing import Union
 
-import psutil
+from . import sysinfo as psutil
 from janusx.gfreader import auto_mmap_window_mb, calc_decode_block_rows_from_memory_mb
 
 try:

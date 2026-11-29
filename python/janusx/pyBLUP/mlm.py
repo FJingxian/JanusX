@@ -5,7 +5,7 @@ import time
 import numpy as np
 from scipy.optimize import minimize_scalar
 try:
-    import psutil as _psutil
+    from janusx.script._common import sysinfo as _psutil
 except Exception:
     _psutil = None
 try:

@@ -122,6 +122,13 @@ pub mod kmer;
 mod pgen;
 #[path = "io/pgen_writer.rs"]
 mod pgen_writer;
+#[path = "io/sysinfo.rs"]
+mod sysinfo;
+use sysinfo::{
+    sysinfo_path_is_remote_fs, sysinfo_pid_exists, sysinfo_process_cpu_times,
+    sysinfo_process_create_time, sysinfo_process_memory_bytes, sysinfo_terminate_descendants,
+    sysinfo_virtual_memory_bytes,
+};
 #[path = "io/zstd_reader.rs"]
 mod zstd_reader;
 use zstd_reader::ZstdFileReader;
@@ -638,6 +645,13 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<SimTraitAccumulator>()?;
     m.add_class::<SiteInfo>()?;
     m.add_class::<ZstdFileReader>()?;
+    m.add_function(wrap_pyfunction!(sysinfo_process_memory_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(sysinfo_process_cpu_times, m)?)?;
+    m.add_function(wrap_pyfunction!(sysinfo_virtual_memory_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(sysinfo_pid_exists, m)?)?;
+    m.add_function(wrap_pyfunction!(sysinfo_process_create_time, m)?)?;
+    m.add_function(wrap_pyfunction!(sysinfo_path_is_remote_fs, m)?)?;
+    m.add_function(wrap_pyfunction!(sysinfo_terminate_descendants, m)?)?;
     m.add_class::<GffAnnotationIndex>()?;
     m.add_class::<FvLmmAssocCache>()?;
     m.add_class::<RrblupExactSnpCache>()?;

@@ -93,7 +93,7 @@ try:
     from scipy.special import erfc as _sp_erfc
 except Exception:
     _sp_erfc = None
-import psutil
+from janusx.script._common import sysinfo as psutil
 import janusx as jx_pkg
 from janusx.gfreader import (
     load_genotype_chunks,

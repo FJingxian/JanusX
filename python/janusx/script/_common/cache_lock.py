@@ -96,30 +96,29 @@ def _same_host_pid_state(owner: dict[str, Any] | None) -> str:
     if pid <= 0:
         return "unverifiable"
 
-    # Prefer psutil when available: it lets us detect PID reuse using the
+    # Prefer native sysinfo: it lets us detect PID reuse using the
     # process creation time recorded by newer locks.  Fall back to kill(0) so
-    # the lock remains usable in minimal installations.
+    # the lock remains usable when native extension is unavailable.
     try:
-        import psutil  # type: ignore
+        from .sysinfo import Process, pid_exists
 
-        process = psutil.Process(pid)
+        if not pid_exists(pid):
+            return "dead"
         recorded = owner.get("process_started_at")
         if recorded is not None:
             try:
-                if abs(float(process.create_time()) - float(recorded)) > 5.0:
+                if abs(float(Process(pid).create_time()) - float(recorded)) > 5.0:
                     return "dead"
-            except (TypeError, ValueError, OSError, psutil.Error):
+            except ProcessLookupError:
+                return "dead"
+            except (TypeError, ValueError, OSError):
                 return "unverifiable"
         return "alive"
-    except ImportError:
-        pass
     except ProcessLookupError:
         return "dead"
     except PermissionError:
         return "unverifiable"
     except Exception:
-        # psutil raises platform-specific subclasses; do not make lock
-        # acquisition fail merely because process inspection is unavailable.
         pass
 
     try:
@@ -136,9 +135,9 @@ def _same_host_pid_state(owner: dict[str, Any] | None) -> str:
 def _owner_record_with_process_start(pid: int, token: str) -> dict[str, Any]:
     record = _owner_record(pid, token)
     try:
-        import psutil  # type: ignore
+        from .sysinfo import Process
 
-        record["process_started_at"] = float(psutil.Process(pid).create_time())
+        record["process_started_at"] = float(Process(pid).create_time())
     except Exception:
         pass
     return record

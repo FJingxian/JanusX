@@ -31,24 +31,9 @@ def _terminate_active_children() -> None:
 
     # Other child processes (subprocess, native workers).
     try:
-        import psutil  # type: ignore
+        from .sysinfo import terminate_descendants
 
-        current = psutil.Process(os.getpid())
-        children = current.children(recursive=True)
-        for proc in children:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-        try:
-            _, alive = psutil.wait_procs(children, timeout=0.5)
-        except Exception:
-            alive = []
-        for proc in alive:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+        terminate_descendants(os.getpid(), timeout_s=0.5)
     except Exception:
         pass
 

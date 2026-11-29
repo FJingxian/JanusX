@@ -8,7 +8,7 @@ from janusx._plink import normalize_plink_prefix
 from .gfreader import load_genotype_chunks, inspect_genotype_file
 import numpy as np
 import pandas as pd
-import psutil
+from janusx.script._common import sysinfo as psutil
 import os
 import sys
 from time import monotonic
@@ -22,9 +22,9 @@ from janusx.script._common.progress import (
 process = psutil.Process()
 def get_process_info():
     """Return current CPU utilization and resident memory usage."""
-    process = psutil.Process(os.getpid())
-    cpu_percent = psutil.cpu_percent(interval=None)
-    memory_info = process.memory_info()
+    proc = psutil.Process(os.getpid())
+    cpu_percent = 0.0
+    memory_info = proc.memory_info()
     memory_mb = memory_info.rss / 1024**3  # GB
     return cpu_percent, memory_mb
 

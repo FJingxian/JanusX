@@ -10,7 +10,7 @@ from typing import Union
 
 import numpy as np
 import pandas as pd
-import psutil
+from janusx.script._common import sysinfo as psutil
 from janusx._plink import canonical_plink_input_path
 from janusx.script._common.genoio import (
     determine_genotype_source_force_kind_from_args,

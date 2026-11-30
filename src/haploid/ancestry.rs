@@ -780,6 +780,58 @@ pub fn paint_chromosome_ancestry_with_divergent_cancellable(
     ),
     String,
 > {
+    let b1_di_env = std::env::var("JANUSX_VITERBI_B1_DI_PROTECT").ok();
+    let b1_di_protect = parse_b1_di_protect_flag(b1_di_env.as_deref());
+    paint_chromosome_ancestry_with_divergent_impl(
+        joint_matrix,
+        ref_layout,
+        target_layout,
+        chrom_idx,
+        positions_bp,
+        cm_positions,
+        config,
+        cancelled,
+        b1_di_protect,
+    )
+}
+
+/// Density-invariant B1 segment protection is enabled by default.
+/// Set `JANUSX_VITERBI_B1_DI_PROTECT=0` (or `false`/`off`/`no`) to fall back to
+/// legacy raw-count (`seg_mis <= 2`) B1 protection for post-release diff debugging.
+#[inline]
+fn parse_b1_di_protect_flag(val: Option<&str>) -> bool {
+    match val.map(str::trim) {
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        _ => true,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_chromosome_ancestry_with_divergent_impl(
+    joint_matrix: &BitHaplotypeMatrix,
+    ref_layout: &SampleHaplotypeLayout,
+    target_layout: &SampleHaplotypeLayout,
+    chrom_idx: u16,
+    positions_bp: &[u64],
+    cm_positions: &[f64],
+    config: &HaploidIbdConfig,
+    cancelled: Option<&AtomicBool>,
+    b1_di_protect: bool,
+) -> Result<
+    (
+        Vec<AncestrySegment>,
+        Vec<DivergentSegment>,
+        ChromosomeAncestryBinsSparse,
+    ),
+    String,
+> {
     if is_cancelled(cancelled) {
         return Err("Interrupted".to_string());
     }
@@ -1643,6 +1695,36 @@ pub fn paint_chromosome_ancestry_with_divergent_cancellable(
                             margin_over_alt >= contested_margin
                         }
                 };
+                // Default density-invariant B1 segment protection (opt-out via
+                // `JANUSX_VITERBI_B1_DI_PROTECT=0`; leaves Rule B2 untouched).
+                let is_b1_protected_seg = |seg: &ProtoSeg| -> bool {
+                    if is_strong_single_seg(seg) {
+                        return true;
+                    }
+                    if !b1_di_protect {
+                        return false;
+                    }
+                    let margin_over_alt = seg.best_seg_score - seg.second_best_score.max(0.0);
+                    let has_margin = if seg.second_best_score <= 0.0 {
+                        seg.best_seg_score >= uncontested_floor
+                    } else {
+                        margin_over_alt >= contested_margin
+                    };
+                    if seg.raw_conf < 0.99
+                        || !has_margin
+                        || seg.seg_comp == 0
+                        || seg.seg_info <= 0.0
+                    {
+                        return false;
+                    }
+                    let seg_mis_rate = seg.seg_mis as f64 / seg.seg_comp as f64;
+                    let seg_ld_dev =
+                        ld_capped_deviance(seg.seg_mis, seg.seg_comp, seg.len_cm, baseline_err);
+                    let best_over_info = seg.best_seg_score / seg.seg_info;
+                    seg_mis_rate <= baseline_err * 1.5
+                        && seg_ld_dev <= 1.0
+                        && best_over_info >= 0.70
+                };
                 let mut idx = 0usize;
                 while idx < proto_segs.len() {
                     if proto_segs[idx].len_cm > MOSAIC_SEG_MAX_CM {
@@ -1671,7 +1753,7 @@ pub fn paint_chromosome_ancestry_with_divergent_cancellable(
                             run_comp = run_comp.saturating_add(seg.seg_comp);
                             run_mis = run_mis.saturating_add(seg.seg_mis);
                             run_mis_clusters = run_mis_clusters.saturating_add(seg.mis_clusters);
-                            if !is_strong_single_seg(seg) {
+                            if !is_b1_protected_seg(seg) {
                                 weak_segs += 1;
                             }
                         }
@@ -1692,7 +1774,7 @@ pub fn paint_chromosome_ancestry_with_divergent_cancellable(
                             && ld_capped_deviance(run_mis, run_comp, span_cm, baseline_err) >= 8.0
                         {
                             for seg in &mut proto_segs[idx..end] {
-                                if !is_strong_single_seg(seg) {
+                                if !is_b1_protected_seg(seg) {
                                     seg.rejected = true;
                                 }
                             }
@@ -3898,6 +3980,156 @@ mod tests {
             segs[1].confidence
         );
         assert_eq!(bins.bin_starts_bp.len(), 2);
+    }
+
+    #[test]
+    fn b1_density_invariant_protection_preserves_high_density_true_founder_and_rejects_oop_mosaic()
+    {
+        // High-density regression (2,400 markers, 0.01125 cM/marker = 27 cM, 200 markers per 2.25 cM block):
+        //   - [0..1200) cleanly matches P0 with 1.0% baseline error (12 mismatches -> baseline_err ~ 0.01).
+        //   - [1200..2400) has 6 adjacent 2.25 cM (200-marker) blocks P1..P6:
+        //       * 5 OOP mosaic blocks (P1, P2, P3, P5, P6) carry 6.0% mismatch (12 mismatches / 200).
+        //       * 1 true-founder block (P4, [1800..2000)) carries normal 1.5% baseline error (3 mismatches / 200,
+        //         so raw `seg_mis <= 2` fails while `seg_mis_rate <= 1.5 * baseline_err`, `seg_ld_dev <= 1.0`,
+        //         and `best_over_info >= 0.70` all hold).
+        // Under legacy raw-count fallback (`b1_di_protect = false` / `JANUSX_VITERBI_B1_DI_PROTECT=0`),
+        // P4 is falsely rejected by B1.
+        // Under default density-invariant protection (`b1_di_protect = true`), P0 and P4 are both
+        // preserved while all 5 high-mismatch OOP blocks remain rejected to DivergentSegment.
+        assert!(super::parse_b1_di_protect_flag(None));
+        assert!(super::parse_b1_di_protect_flag(Some("")));
+        assert!(super::parse_b1_di_protect_flag(Some("1")));
+        assert!(super::parse_b1_di_protect_flag(Some("true")));
+        assert!(!super::parse_b1_di_protect_flag(Some("0")));
+        assert!(!super::parse_b1_di_protect_flag(Some(" 0 ")));
+        assert!(!super::parse_b1_di_protect_flag(Some("false")));
+        assert!(!super::parse_b1_di_protect_flag(Some("FALSE")));
+        assert!(!super::parse_b1_di_protect_flag(Some("off")));
+        assert!(!super::parse_b1_di_protect_flag(Some("no")));
+        let n_parents = 12usize;
+        let n_markers = 2_400usize;
+        let ref_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_parents]);
+        let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true]);
+        let mut joint =
+            BitHaplotypeMatrix::new(ref_layout.total_haps + tgt_layout.total_haps, n_markers);
+        let pos: Vec<u64> = (0..n_markers).map(|m| (m as u64 + 1) * 2_500).collect();
+        let cm: Vec<f64> = (0..n_markers).map(|m| m as f64 * 0.01125).collect();
+
+        for m in 0..n_markers {
+            for p in 0..n_parents {
+                joint.set_allele(m, p, Some(balanced_founder_allele(m, p)));
+            }
+            if m < 1_200 {
+                let src_a = joint.allele(m, 0).unwrap();
+                // 12 evenly spaced baseline errors (1.0%) on P0 anchor
+                let flip = m % 100 == 50;
+                joint.set_allele(m, n_parents, Some(if flip { 1 - src_a } else { src_a }));
+            } else {
+                let blk = (m - 1_200) / 200; // 0..6 -> P1..P6
+                let off = (m - 1_200) % 200;
+                let src_a = joint.allele(m, 1 + blk).unwrap();
+                let flip = if blk == 3 {
+                    // True-founder P4: 3 mismatches (> 2 raw count, 1.5% rate ~ baseline)
+                    off == 40 || off == 100 || off == 160
+                } else {
+                    // High-mismatch OOP mosaic blocks: 12 mismatches (6.0% rate)
+                    off % 16 == 8 && off < 192
+                };
+                joint.set_allele(m, n_parents, Some(if flip { 1 - src_a } else { src_a }));
+            }
+        }
+
+        let cfg = HaploidIbdConfig::default();
+        let (segs_ctrl, divs_ctrl, _) = super::paint_chromosome_ancestry_with_divergent_impl(
+            &joint,
+            &ref_layout,
+            &tgt_layout,
+            0,
+            &pos,
+            &cm,
+            &cfg,
+            None,
+            false,
+        )
+        .expect("ctrl viterbi");
+        assert_eq!(
+            segs_ctrl.len(),
+            1,
+            "legacy seg_mis <= 2 protection falsely drops 3-mismatch high-density P4, got {segs_ctrl:?}"
+        );
+        assert_eq!(segs_ctrl[0].parent_sample, 0);
+        assert!(!divs_ctrl.is_empty());
+
+        let (segs_di, divs_di, _) = super::paint_chromosome_ancestry_with_divergent_impl(
+            &joint,
+            &ref_layout,
+            &tgt_layout,
+            0,
+            &pos,
+            &cm,
+            &cfg,
+            None,
+            true,
+        )
+        .expect("b1_di viterbi");
+        assert_eq!(
+            segs_di.len(),
+            2,
+            "density-invariant B1 protection must preserve P0 and normal-error P4 while rejecting all 5 OOP blocks, got {segs_di:?}"
+        );
+        assert_eq!(segs_di[0].parent_sample, 0);
+        assert_eq!(segs_di[1].parent_sample, 4);
+        assert!(
+            segs_di[1].start_bp <= pos[1_810] && segs_di[1].end_bp >= pos[1_990],
+            "preserved P4 must span [1800..2000), got {:?}",
+            segs_di[1]
+        );
+        assert_eq!(
+            divs_di.len(),
+            2,
+            "the 3 left OOP blocks (P1..P3) and 2 right OOP blocks (P5..P6) must stay rejected as 2 DivergentSegments, got {divs_di:?}"
+        );
+        // Verify the two DivergentSegments cover the expected left/right OOP tracts and never overlap P4.
+        let p4_start = segs_di[1].start_bp;
+        let p4_end = segs_di[1].end_bp;
+        assert!(
+            divs_di[0].start_bp <= pos[1_210]
+                && divs_di[0].end_bp >= pos[1_790]
+                && divs_di[0].end_bp < p4_start,
+            "left DivergentSegment must cover P1..P3 without overlapping P4 [{p4_start}..{p4_end}], got {:?}",
+            divs_di[0]
+        );
+        assert!(
+            divs_di[1].start_bp > p4_end
+                && divs_di[1].start_bp <= pos[2_010]
+                && divs_di[1].end_bp >= pos[2_390],
+            "right DivergentSegment must cover P5..P6 without overlapping P4 [{p4_start}..{p4_end}], got {:?}",
+            divs_di[1]
+        );
+
+        // Verify the public default entry point matches density-invariant protection when env is unset.
+        if std::env::var_os("JANUSX_VITERBI_B1_DI_PROTECT").is_none() {
+            let (segs_def, divs_def, _) =
+                super::paint_chromosome_ancestry_with_divergent_cancellable(
+                    &joint,
+                    &ref_layout,
+                    &tgt_layout,
+                    0,
+                    &pos,
+                    &cm,
+                    &cfg,
+                    None,
+                )
+                .expect("default viterbi");
+            assert_eq!(segs_def.len(), segs_di.len());
+            assert_eq!(divs_def.len(), divs_di.len());
+            for (a, b) in segs_def.iter().zip(segs_di.iter()) {
+                assert_eq!((a.parent_sample, a.start_bp, a.end_bp), (b.parent_sample, b.start_bp, b.end_bp));
+            }
+            for (a, b) in divs_def.iter().zip(divs_di.iter()) {
+                assert_eq!((a.start_bp, a.end_bp), (b.start_bp, b.end_bp));
+            }
+        }
     }
 
     #[test]

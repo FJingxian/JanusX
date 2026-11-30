@@ -150,6 +150,27 @@ fn default_naohmm_near_bg_weight() -> f64 {
 fn default_cm_per_mb() -> f64 {
     1.0
 }
+fn default_oop_window_bp() -> u64 {
+    1_000_000
+}
+fn default_oop_max_tracks() -> usize {
+    8
+}
+fn default_oop_min_cluster_size() -> usize {
+    5
+}
+fn default_oop_max_mismatch_rate() -> f64 {
+    0.020
+}
+fn default_oop_merge_mismatch_rate() -> f64 {
+    0.025
+}
+fn default_oop_min_founder_dist() -> f64 {
+    0.05
+}
+fn default_oop_min_jaccard() -> f64 {
+    0.25
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -235,6 +256,31 @@ pub struct HaploidIbdConfig {
     pub naohmm_write_step_posteriors: bool,
     pub cm_per_mb: f64,
     pub write_tsv: bool,
+    /// Enable ARG-inspired 2-Pass *de novo* out-of-panel (OOP) ancestral haplotype
+    /// discovery in Viterbi ancestry mode (`--discover-oop`, default: `false`).
+    #[serde(default)]
+    pub discover_oop: bool,
+    /// Physical window size in bp for local OOP IBD clustering (default: `1_000_000`).
+    #[serde(default = "default_oop_window_bp")]
+    pub oop_window_bp: u64,
+    /// Maximum number of ARG-packed *de novo* OOP tracks per chromosome (default: `8`).
+    #[serde(default = "default_oop_max_tracks")]
+    pub oop_max_tracks: usize,
+    /// Minimum shared divergent haplotype count to form a *de novo* OOP cluster (default: `5`).
+    #[serde(default = "default_oop_min_cluster_size")]
+    pub oop_min_cluster_size: usize,
+    /// Maximum pairwise mismatch rate within an OOP IBD cluster (default: `0.020`).
+    #[serde(default = "default_oop_max_mismatch_rate")]
+    pub oop_max_mismatch_rate: f64,
+    /// Maximum consensus mismatch rate for intra-window OOP sub-cluster merging (default: `0.025`).
+    #[serde(default = "default_oop_merge_mismatch_rate")]
+    pub oop_merge_mismatch_rate: f64,
+    /// Minimum mismatch distance from all known panel founders to accept a TrueOOP cluster (default: `0.05`).
+    #[serde(default = "default_oop_min_founder_dist")]
+    pub oop_min_founder_dist: f64,
+    /// Minimum adjacent-window member Jaccard overlap to continue the same OOP track (default: `0.25`).
+    #[serde(default = "default_oop_min_jaccard")]
+    pub oop_min_jaccard: f64,
 }
 
 impl Default for HaploidIbdConfig {
@@ -284,6 +330,14 @@ impl Default for HaploidIbdConfig {
             naohmm_write_step_posteriors: false,
             cm_per_mb: default_cm_per_mb(),
             write_tsv: false,
+            discover_oop: false,
+            oop_window_bp: default_oop_window_bp(),
+            oop_max_tracks: default_oop_max_tracks(),
+            oop_min_cluster_size: default_oop_min_cluster_size(),
+            oop_max_mismatch_rate: default_oop_max_mismatch_rate(),
+            oop_merge_mismatch_rate: default_oop_merge_mismatch_rate(),
+            oop_min_founder_dist: default_oop_min_founder_dist(),
+            oop_min_jaccard: default_oop_min_jaccard(),
         }
     }
 }
@@ -320,6 +374,10 @@ pub struct HaploidIbdSummary {
     pub mott_informative_markers: u64,
     #[serde(default)]
     pub mott_selected_markers: u64,
+    #[serde(default)]
+    pub oop_tracks_discovered: usize,
+    #[serde(default)]
+    pub oop_tracks_path: Option<String>,
     pub elapsed_s: f64,
 }
 

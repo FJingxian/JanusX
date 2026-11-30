@@ -9,6 +9,7 @@ pub mod ancestry;
 pub mod ibd;
 pub mod mott;
 pub mod naohmm;
+pub mod oop;
 pub mod pbwt;
 pub mod phasing;
 pub mod post;
@@ -17,7 +18,10 @@ pub mod types;
 
 use crate::imp::types::{PhaseSetId, VariantRow};
 use crate::imp_reader::ImpReader;
-use ancestry::paint_chromosome_ancestry_with_divergent_cancellable;
+use ancestry::{
+    paint_chromosome_ancestry_with_divergent_cancellable,
+    paint_chromosome_ancestry_with_divergent_scoped_cancellable,
+};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use ibd::{build_sparse_ibd_kinship_csr, detect_chromosome_ibd_cancellable};
@@ -29,6 +33,7 @@ use naohmm::{
     paint_chromosome_naohmm_cancellable, NaohmmCoreConfig, NaohmmSampleDiagnosticAcc,
     NaohmmStepPosteriorRecord,
 };
+use oop::{discover_chromosome_oop_panel, OopTrackWindowRecord};
 use phasing::{phase_unphased_diploids_one_pass, DisjointPhaseBlock, SampleHaplotypeLayout};
 use rayon::prelude::*;
 use sparse_io::{
@@ -145,6 +150,69 @@ where
     {
         NaohmmCoreConfig::from_ibd_config(&config)?;
     }
+    if config.discover_oop {
+        if mode != HaploidIbdMode::MultiParentAncestry {
+            return Err(
+                "--discover-oop requires multi-parent ancestry mode (-ref/--reference)".to_owned(),
+            );
+        }
+        if config.ancestry_model != AncestryModel::Viterbi {
+            return Err(
+                "--discover-oop is currently only supported with --ancestry-model viterbi"
+                    .to_owned(),
+            );
+        }
+        if config.oop_window_bp < 100_000 {
+            return Err(format!(
+                "oop_window_bp must be >= 100000, got {}",
+                config.oop_window_bp
+            ));
+        }
+        if config.oop_max_tracks == 0 {
+            return Err("oop_max_tracks must be >= 1".to_owned());
+        }
+        if config.oop_min_cluster_size < 2 {
+            return Err(format!(
+                "oop_min_cluster_size must be >= 2, got {}",
+                config.oop_min_cluster_size
+            ));
+        }
+        if !config.oop_max_mismatch_rate.is_finite()
+            || config.oop_max_mismatch_rate <= 0.0
+            || config.oop_max_mismatch_rate >= 0.5
+        {
+            return Err(format!(
+                "oop_max_mismatch_rate must be in (0, 0.5), got {}",
+                config.oop_max_mismatch_rate
+            ));
+        }
+        if !config.oop_merge_mismatch_rate.is_finite()
+            || config.oop_merge_mismatch_rate <= 0.0
+            || config.oop_merge_mismatch_rate >= 0.5
+        {
+            return Err(format!(
+                "oop_merge_mismatch_rate must be in (0, 0.5), got {}",
+                config.oop_merge_mismatch_rate
+            ));
+        }
+        if !config.oop_min_founder_dist.is_finite()
+            || config.oop_min_founder_dist <= 0.0
+            || config.oop_min_founder_dist >= 0.5
+        {
+            return Err(format!(
+                "oop_min_founder_dist must be in (0, 0.5), got {}",
+                config.oop_min_founder_dist
+            ));
+        }
+        if !config.oop_min_jaccard.is_finite()
+            || !(0.0..=1.0).contains(&config.oop_min_jaccard)
+        {
+            return Err(format!(
+                "oop_min_jaccard must be in [0, 1], got {}",
+                config.oop_min_jaccard
+            ));
+        }
+    }
 
     let mut ref_reader_opt = if let Some(ref_path) = &config.reference {
         let mut r = ImpReader::open(ref_path)?;
@@ -153,7 +221,7 @@ where
     } else {
         None
     };
-    let reference_sample_ids = ref_reader_opt
+    let mut reference_sample_ids = ref_reader_opt
         .as_ref()
         .map(|r| r.sample_ids().to_vec())
         .unwrap_or_default();
@@ -206,6 +274,8 @@ where
     let mut all_ibd_segments: Vec<IbdSegment> = Vec::new();
     let mut all_ancestry_segments: Vec<AncestrySegment> = Vec::new();
     let mut all_divergent_segments: Vec<DivergentSegment> = Vec::new();
+    let mut max_oop_tracks: usize = 0;
+    let mut all_oop_records: Vec<OopTrackWindowRecord> = Vec::new();
     let mut total_sparse_bins: u64 = 0;
     let mut total_sparse_nnz: u64 = 0;
     let mut all_mott_posteriors: Vec<MottPosteriorMatrix> = Vec::new();
@@ -541,7 +611,7 @@ where
                 )?;
                 let analyzed_chrom_markers = match config.ancestry_model {
                     AncestryModel::Viterbi => {
-                        let (segs, divs, bins) = pool.install(|| {
+                        let (pass1_segs, pass1_divs, pass1_bins) = pool.install(|| {
                             paint_chromosome_ancestry_with_divergent_cancellable(
                                 &joint_matrix,
                                 &ref_layout,
@@ -553,6 +623,61 @@ where
                                 cancelled,
                             )
                         })?;
+                        let (segs, divs, bins) = if config.discover_oop {
+                            emit_progress(
+                                "oop_discover",
+                                &chrom,
+                                chrom_index,
+                                chrom_markers,
+                                raw_target_markers_scanned,
+                                markers_processed,
+                                all_ancestry_segments.len() as u64,
+                            )?;
+                            if let Some(oop_panel) = pool.install(|| {
+                                discover_chromosome_oop_panel(
+                                    &joint_matrix,
+                                    &ref_layout,
+                                    &tgt_layout,
+                                    &chrom,
+                                    &positions_bp,
+                                    &pass1_divs,
+                                    &config,
+                                    cancelled,
+                                )
+                            })? {
+                                max_oop_tracks = max_oop_tracks.max(oop_panel.n_oop_tracks);
+                                all_oop_records.extend(oop_panel.records);
+                                emit_progress(
+                                    "oop_pass2",
+                                    &chrom,
+                                    chrom_index,
+                                    chrom_markers,
+                                    raw_target_markers_scanned,
+                                    markers_processed,
+                                    all_ancestry_segments.len() as u64,
+                                )?;
+                                drop(pass1_segs);
+                                drop(pass1_divs);
+                                drop(pass1_bins);
+                                pool.install(|| {
+                                    paint_chromosome_ancestry_with_divergent_scoped_cancellable(
+                                        &oop_panel.augmented_matrix,
+                                        &oop_panel.augmented_ref_layout,
+                                        &tgt_layout,
+                                        chrom_idx,
+                                        &positions_bp,
+                                        &cm_positions,
+                                        &config,
+                                        cancelled,
+                                        Some(&oop_panel.scope),
+                                    )
+                                })?
+                            } else {
+                                (pass1_segs, pass1_divs, pass1_bins)
+                            }
+                        } else {
+                            (pass1_segs, pass1_divs, pass1_bins)
+                        };
                         all_ancestry_segments.extend(segs);
                         all_divergent_segments.extend(divs);
                         total_sparse_bins += bins.bin_starts_bp.len() as u64;
@@ -685,6 +810,12 @@ where
         }
     };
 
+    let n_known_reference_samples = reference_sample_ids.len();
+    if max_oop_tracks > 0 {
+        for k in 1..=max_oop_tracks {
+            reference_sample_ids.push(format!("OOP_{k}"));
+        }
+    }
     let write_v3_ancestry = mode == HaploidIbdMode::MultiParentAncestry
         && matches!(
             config.ancestry_model,
@@ -796,6 +927,19 @@ where
         None => None,
     };
 
+    let oop_tracks_path = if mode == HaploidIbdMode::MultiParentAncestry && config.discover_oop {
+        let tracks_path = oop_tracks_tsv_output_path(&config.output);
+        write_oop_tracks_tsv_atomic(
+            &tracks_path,
+            &all_oop_records,
+            &reference_sample_ids[..n_known_reference_samples],
+            cancelled,
+        )?;
+        Some(tracks_path.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+
     emit_progress(
         "complete",
         "",
@@ -823,6 +967,8 @@ where
         mott_diagnostics_path,
         naohmm_diagnostics_path,
         naohmm_step_posteriors_path,
+        oop_tracks_discovered: max_oop_tracks,
+        oop_tracks_path,
         aligned_exact_markers,
         aligned_swapped_markers,
         aligned_incompatible_markers,
@@ -837,6 +983,7 @@ static MOTT_POSTERIOR_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static MOTT_DIAGNOSTICS_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static NAOHMM_DIAGNOSTICS_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static NAOHMM_STEP_POST_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static OOP_TRACKS_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Disk-backed per-chromosome reference spool that keeps peak RAM strictly
 /// bounded to a single chromosome even when target and reference files have
@@ -1063,6 +1210,86 @@ fn naohmm_step_posteriors_tsv_output_path(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
     let stem = s.strip_suffix(".jhibd").unwrap_or(&s);
     PathBuf::from(format!("{stem}.naohmm_step_posteriors.tsv.gz"))
+}
+
+fn oop_tracks_tsv_output_path(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    let stem = s.strip_suffix(".jhibd").unwrap_or(&s);
+    PathBuf::from(format!("{stem}.oop_tracks.tsv"))
+}
+
+fn write_oop_tracks_tsv_atomic(
+    path: &Path,
+    records: &[OopTrackWindowRecord],
+    known_founder_ids: &[String],
+    cancelled: Option<&AtomicBool>,
+) -> Result<(), String> {
+    if is_cancelled(cancelled) {
+        return Err("Interrupted".to_owned());
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("create directory {}: {err}", parent.display()))?;
+        }
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("oop_tracks.tsv");
+    let tmp_id = OOP_TRACKS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{tmp_id}", std::process::id()));
+    let write_res = (|| -> Result<(), String> {
+        let file = File::create(&tmp_path)
+            .map_err(|err| format!("create temp oop tracks {}: {err}", tmp_path.display()))?;
+        let mut writer = BufWriter::new(file);
+        writer
+            .write_all(
+                b"chrom\ttrack_id\tstart_bp\tend_bp\tn_members\tmin_founder_dist\tnearest_founder_id\n",
+            )
+            .map_err(|err| format!("write oop tracks header {}: {err}", path.display()))?;
+        for (idx, rec) in records.iter().enumerate() {
+            if (idx & 1023) == 0 && is_cancelled(cancelled) {
+                return Err("Interrupted".to_owned());
+            }
+            let nearest_id = rec
+                .nearest_founder_sample
+                .and_then(|s| known_founder_ids.get(s as usize))
+                .map(String::as_str)
+                .unwrap_or("NA");
+            writeln!(
+                writer,
+                "{}\tOOP_{}\t{}\t{}\t{}\t{:.6}\t{nearest_id}",
+                rec.chrom,
+                rec.track_idx + 1,
+                rec.start_bp,
+                rec.end_bp,
+                rec.n_members,
+                rec.min_founder_dist
+            )
+            .map_err(|err| format!("write oop tracks {}: {err}", path.display()))?;
+        }
+        writer
+            .flush()
+            .map_err(|err| format!("flush oop tracks {}: {err}", path.display()))?;
+        Ok(())
+    })();
+    if is_cancelled(cancelled) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err("Interrupted".to_owned());
+    }
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    std::fs::rename(&tmp_path, path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!(
+            "rename temp oop tracks {} -> {}: {err}",
+            tmp_path.display(),
+            path.display()
+        )
+    })
 }
 
 struct NaohmmStepPosteriorStreamWriter {

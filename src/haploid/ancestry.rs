@@ -2,6 +2,7 @@
 //! whole-chromosome PBWT candidate narrowing + genetic-step Viterbi decoding,
 //! plus Union-of-Breakpoints sparse ancestry dosage matrix for `src/hgwas`.
 
+use super::oop::OopScope;
 use super::pbwt::scan_chromosome_seeds_cancellable;
 use super::phasing::SampleHaplotypeLayout;
 use super::types::{AncestrySegment, BitHaplotypeMatrix, DivergentSegment, HaploidIbdConfig};
@@ -32,11 +33,6 @@ pub struct ChromosomeAncestryBinsSparse {
     pub dosage: Vec<f32>,
 }
 
-/// Paint multi-parent ancestry mosaic segments for all target haplotypes on one
-/// chromosome against a reference parent panel.
-///
-/// `joint_matrix` lays out reference haplotypes in columns `0..ref_layout.total_haps`
-/// and target haplotypes in columns `ref_layout.total_haps..joint_matrix.n_haps`.
 #[inline]
 fn is_cancelled(cancelled: Option<&AtomicBool>) -> bool {
     cancelled
@@ -413,9 +409,9 @@ impl HaplotypeMajorBits {
         flat_mismatch_delta: f32,
         freq_mismatch_delta: f32,
         freq_info_shift: f32,
-    ) -> (u32, f32, f32) {
+    ) -> (u32, f32, f32, u32, u32, u32) {
         if start_marker >= end_marker || self.words_per_hap == 0 {
-            return (0, 0.0, 0.0);
+            return (0, 0.0, 0.0, 0, 0, 0);
         }
         let base_a = hap_a * self.words_per_hap;
         let base_b = hap_b * self.words_per_hap;
@@ -479,7 +475,14 @@ impl HaplotypeMajorBits {
         let info_total = info_freq + info_flat;
         let raw_freq = info_freq - mis_freq as f32 * freq_mismatch_delta;
         let raw_flat = info_flat - mis_flat as f32 * flat_mismatch_delta;
-        (comp_total, info_total, raw_freq + raw_flat)
+        (
+            comp_total,
+            info_total,
+            raw_freq + raw_flat,
+            comp_freq,
+            mis_freq,
+            mis_flat,
+        )
     }
 }
 
@@ -780,6 +783,43 @@ pub fn paint_chromosome_ancestry_with_divergent_cancellable(
     ),
     String,
 > {
+    paint_chromosome_ancestry_with_divergent_scoped_cancellable(
+        joint_matrix,
+        ref_layout,
+        target_layout,
+        chrom_idx,
+        positions_bp,
+        cm_positions,
+        config,
+        cancelled,
+        None,
+    )
+}
+
+/// Scoped variant of `paint_chromosome_ancestry_with_divergent_cancellable` used
+/// by 2-Pass de novo OOP discovery (`--discover-oop`). When `oop_scope` is `Some`,
+/// panel allele frequencies and adaptive error rates stay anchored strictly to
+/// known founders (`0..scope.start_sample_idx`), and local OOP tracks emit
+/// `f32::NEG_INFINITY` outside their discovered physical active intervals.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_chromosome_ancestry_with_divergent_scoped_cancellable(
+    joint_matrix: &BitHaplotypeMatrix,
+    ref_layout: &SampleHaplotypeLayout,
+    target_layout: &SampleHaplotypeLayout,
+    chrom_idx: u16,
+    positions_bp: &[u64],
+    cm_positions: &[f64],
+    config: &HaploidIbdConfig,
+    cancelled: Option<&AtomicBool>,
+    oop_scope: Option<&OopScope>,
+) -> Result<
+    (
+        Vec<AncestrySegment>,
+        Vec<DivergentSegment>,
+        ChromosomeAncestryBinsSparse,
+    ),
+    String,
+> {
     let b1_di_env = std::env::var("JANUSX_VITERBI_B1_DI_PROTECT").ok();
     let b1_di_protect = parse_b1_di_protect_flag(b1_di_env.as_deref());
     paint_chromosome_ancestry_with_divergent_impl(
@@ -792,6 +832,7 @@ pub fn paint_chromosome_ancestry_with_divergent_cancellable(
         config,
         cancelled,
         b1_di_protect,
+        oop_scope,
     )
 }
 
@@ -824,6 +865,7 @@ fn paint_chromosome_ancestry_with_divergent_impl(
     config: &HaploidIbdConfig,
     cancelled: Option<&AtomicBool>,
     b1_di_protect: bool,
+    oop_scope: Option<&OopScope>,
 ) -> Result<
     (
         Vec<AncestrySegment>,
@@ -848,14 +890,29 @@ fn paint_chromosome_ancestry_with_divergent_impl(
 
     // Step 1: Partition the chromosome into genetic steps (~0.05 cM) so even
     // 10M-SNP chromosomes decode in ~2,000-4,000 lightweight Viterbi steps.
-    let step_ranges =
+    // When scoped OOP states are present, split steps at every OOP active-window
+    // physical boundary before DP so no genetic step straddles a scope edge.
+    let raw_step_ranges =
         build_genetic_step_ranges(cm_positions, positions_bp, config.ancestry_step_cm);
+    let (step_ranges, raw_step_spans) = if let Some(scope) = oop_scope {
+        let boundaries = scope.all_boundary_bps();
+        split_step_ranges_at_bp_boundaries(&raw_step_ranges, positions_bp, &boundaries)
+    } else {
+        let spans = (0..raw_step_ranges.len()).map(|i| (i, i + 1)).collect();
+        (raw_step_ranges.clone(), spans)
+    };
     let n_steps = step_ranges.len();
 
     // Step 2: If reference panel is larger than `ancestry_top_donors`, run a
     // single whole-chromosome PBWT sweep (cross-group target->ref only) to
     // select the top candidate reference haplotypes per target haplotype.
-    let per_target_candidates: Vec<Vec<usize>> = if n_ref_haps <= config.ancestry_top_donors {
+    // When scoped local OOP lineage states are appended onto a compact known
+    // founder panel (`n_known_ref_haps <= ancestry_top_donors`), keep all
+    // candidates so neither known founders nor local OOP lineages are dropped.
+    let n_known_ref_haps_for_cands = oop_scope.map(|s| s.start_hap_col).unwrap_or(n_ref_haps);
+    let per_target_candidates: Vec<Vec<usize>> = if n_ref_haps <= config.ancestry_top_donors
+        || (oop_scope.is_some() && n_known_ref_haps_for_cands <= config.ancestry_top_donors)
+    {
         vec![(0..n_ref_haps).collect(); n_target_haps]
     } else {
         let seeds = scan_chromosome_seeds_cancellable(
@@ -959,8 +1016,26 @@ fn paint_chromosome_ancestry_with_divergent_impl(
     } else {
         FREQ_ERR_RATE
     };
+    // Anchor panel allele frequencies and adaptive error estimation strictly to
+    // known founders (`0..oop_start_sample_idx`) when de novo OOP tracks are
+    // appended, falling back to `JANUSX_OOP_START_SAMPLE_IDX` for prototype scripts.
+    let oop_start_sample_idx: Option<u32> = oop_scope.map(|s| s.start_sample_idx).or_else(|| {
+        std::env::var("JANUSX_OOP_START_SAMPLE_IDX")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+    });
+    let freq_ref_haps = if let Some(start_s) = oop_start_sample_idx {
+        let n = ref_layout
+            .hap_to_sample
+            .iter()
+            .take_while(|&&(s, _)| s < start_s)
+            .count();
+        if n > 0 { n } else { n_ref_haps }
+    } else {
+        n_ref_haps
+    };
     let ref_weights =
-        RefAlleleWeightPlanes::from_reference_panel(joint_matrix, n_ref_haps, err_rate);
+        RefAlleleWeightPlanes::from_reference_panel(joint_matrix, freq_ref_haps, err_rate);
     // Log-likelihood ratio scores relative to `Uncalled` background:
     //   - For multi-parent panels (`n_ref_haps >= 6`), use empirical reference allele
     //     frequencies `af(t)` with `err = ancestry_error_rate` (default `0.0025`):
@@ -977,8 +1052,16 @@ fn paint_chromosome_ancestry_with_divergent_impl(
     let switch_penalty = config.ancestry_switch_penalty.max(0.5);
     let step_eff_markers_cap = config.ancestry_step_max_markers as f32;
 
-    let per_hap_results: Result<Vec<(Vec<AncestrySegment>, Vec<DivergentSegment>)>, String> = (0
-        ..n_target_haps)
+    let trace_tsv_path = std::env::var_os("JANUSX_VITERBI_TRACE_TSV").filter(|v| !v.is_empty());
+    let trace_enabled = trace_tsv_path.is_some();
+
+    struct HapViterbiOut {
+        segs: Vec<AncestrySegment>,
+        divs: Vec<DivergentSegment>,
+        trace_rows: Vec<String>,
+    }
+
+    let per_hap_results: Result<Vec<HapViterbiOut>, String> = (0..n_target_haps)
         .into_par_iter()
         .map(|tgt_local_h| {
             if is_cancelled(cancelled) {
@@ -989,7 +1072,11 @@ fn paint_chromosome_ancestry_with_divergent_impl(
             let candidates = &per_target_candidates[tgt_local_h];
             let k = candidates.len();
             if k == 0 || n_steps == 0 {
-                return Ok((Vec::new(), Vec::new()));
+                return Ok(HapViterbiOut {
+                    segs: Vec::new(),
+                    divs: Vec::new(),
+                    trace_rows: Vec::new(),
+                });
             }
 
             // Standard (k + 1)-state Viterbi DP with neutral missing-data emission:
@@ -1012,12 +1099,27 @@ fn paint_chromosome_ancestry_with_divergent_impl(
             let mut step_max_comps = vec![0u32; n_steps];
             let mut step_max_infos = vec![0.0f32; n_steps];
             let mut cand_total_comp = vec![0u64; k];
+            let known_cands_buf: Vec<usize>;
+            let adaptive_cands: &[usize] = if let Some(start_s) = oop_start_sample_idx {
+                known_cands_buf = candidates
+                    .iter()
+                    .copied()
+                    .filter(|&ref_col| ref_layout.hap_to_sample[ref_col].0 < start_s)
+                    .collect();
+                if known_cands_buf.is_empty() {
+                    candidates
+                } else {
+                    &known_cands_buf
+                }
+            } else {
+                candidates
+            };
             let hap_err_rate = if ref_weights.is_some() {
                 estimate_haplotype_adaptive_error_rate(
                     &hap_major,
                     tgt_col,
-                    candidates,
-                    &step_ranges,
+                    adaptive_cands,
+                    &raw_step_ranges,
                     cm_positions,
                     err_rate,
                 )
@@ -1034,22 +1136,65 @@ fn paint_chromosome_ancestry_with_divergent_impl(
             } else {
                 ((1.0 - hap_err_rate).ln() - (1.0 - err_rate).ln()) as f32
             };
+            let oop_state_for_cand: Vec<Option<usize>> = if let Some(scope) = oop_scope {
+                candidates
+                    .iter()
+                    .map(|&ref_col| scope.oop_state_for_col(ref_col))
+                    .collect()
+            } else if let Some(start_s) = oop_start_sample_idx {
+                candidates
+                    .iter()
+                    .map(|&ref_col| {
+                        let sample_idx = ref_layout.hap_to_sample[ref_col].0;
+                        if sample_idx >= start_s {
+                            Some((sample_idx - start_s) as usize)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            } else {
+                vec![None; k]
+            };
+            let cand_active_at_step = |c_idx: usize, s_idx: usize| -> bool {
+                if let (Some(scope), Some(state_idx)) = (oop_scope, oop_state_for_cand[c_idx]) {
+                    let (ms, me) = step_ranges[s_idx];
+                    scope.is_step_active(state_idx, positions_bp[ms], positions_bp[me - 1])
+                } else {
+                    true
+                }
+            };
+            let oop_interval_key_at_step = |c_idx: usize, s_idx: usize| -> Option<(usize, usize)> {
+                let state_idx = oop_state_for_cand[c_idx]?;
+                if let Some(scope) = oop_scope {
+                    let (ms, me) = step_ranges[s_idx];
+                    scope
+                        .active_interval_index(state_idx, positions_bp[ms], positions_bp[me - 1])
+                        .map(|iv_idx| (state_idx, iv_idx))
+                } else {
+                    Some((state_idx, 0))
+                }
+            };
             let mut observed_steps = 0usize;
             let mut scaled_steps = 0usize;
 
             // Precompute per-step raw LLR emissions (`step_scores`), match-information
             // potentials (`step_infos`), and comparable counts (`step_comparable`).
-            // Raw `step_scores` are kept unmodified for worklist gap resolution and
-            // segment confidence/ambiguity reporting.
+            // Anchor `step_max_comp` / `step_max_info` to known founders (falling back
+            // to all candidates only when no known founder is observed in the step)
+            // and apply `step_eff_markers_cap` per unsplit raw genetic step so
+            // splitting steps at OOP boundaries never perturbs known-founder weights.
             for (step_idx, &(m_start, m_end)) in step_ranges.iter().enumerate() {
                 if (step_idx & 255) == 0 && is_cancelled(cancelled) {
                     return Err("Interrupted".to_string());
                 }
                 let row_off = step_idx * k;
-                let mut step_max_comp = 0u32;
-                let mut step_max_info = 0.0f32;
+                let mut known_max_comp = 0u32;
+                let mut known_max_info = 0.0f32;
+                let mut all_max_comp = 0u32;
+                let mut all_max_info = 0.0f32;
                 for (c_idx, &ref_col) in candidates.iter().enumerate() {
-                    let (comp, info_sum, raw_score) = if let Some(ref weights) = ref_weights {
+                    let (comp, info_sum, raw_score, ..) = if let Some(ref weights) = ref_weights {
                         hap_major.count_mismatches_weighted(
                             tgt_col,
                             ref_col,
@@ -1064,33 +1209,74 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                     } else {
                         let (c, m) = hap_major.count_mismatches(tgt_col, ref_col, m_start, m_end);
                         let info = c as f32 * match_reward;
-                        (c, info, info - m as f32 * flat_mismatch_delta)
+                        (c, info, info - m as f32 * flat_mismatch_delta, 0, 0, m)
                     };
                     step_comparable[row_off + c_idx] = comp;
                     step_infos[row_off + c_idx] = info_sum;
                     step_scores[row_off + c_idx] = raw_score;
                     cand_total_comp[c_idx] = cand_total_comp[c_idx].saturating_add(comp as u64);
-                    if comp > step_max_comp {
-                        step_max_comp = comp;
+                    if comp > all_max_comp {
+                        all_max_comp = comp;
                     }
-                    if info_sum > step_max_info {
-                        step_max_info = info_sum;
+                    if info_sum > all_max_info {
+                        all_max_info = info_sum;
+                    }
+                    if oop_state_for_cand[c_idx].is_none() {
+                        if comp > known_max_comp {
+                            known_max_comp = comp;
+                        }
+                        if info_sum > known_max_info {
+                            known_max_info = info_sum;
+                        }
                     }
                 }
-                step_max_comps[step_idx] = step_max_comp;
-                step_max_infos[step_idx] = step_max_info;
-                if step_max_comp > 0 {
+                if known_max_comp > 0 {
+                    step_max_comps[step_idx] = known_max_comp;
+                    step_max_infos[step_idx] = known_max_info;
+                } else {
+                    step_max_comps[step_idx] = all_max_comp;
+                    step_max_infos[step_idx] = all_max_info;
+                }
+            }
+            for (raw_idx, &(sub_start, sub_end)) in raw_step_spans.iter().enumerate() {
+                let mut raw_max_comp = 0u32;
+                for s_idx in sub_start..sub_end {
+                    raw_max_comp = raw_max_comp.saturating_add(step_max_comps[s_idx]);
+                }
+                if raw_max_comp > 0 {
                     observed_steps += 1;
                 }
-                if step_eff_markers_cap > 0.0 && (step_max_comp as f32) > step_eff_markers_cap {
+                // Preserve Pass-1's exact `step_eff_markers_cap` on unsplit steps and
+                // normal (< 4 Mb) split steps, while allowing multi-Mb low-recombination
+                // plateaus split by OOP boundaries to scale gently with physical span
+                // (`4 Mb` per `step_eff_markers_cap`, capped at `sub_end - sub_start`)
+                // so real OOP tracts inside giant pericentromeric plateaus are not starved
+                // below `switch_penalty`.
+                let raw_cap = if sub_end.saturating_sub(sub_start) > 1 {
+                    let (raw_m_start, raw_m_end) = raw_step_ranges[raw_idx];
+                    let raw_span_bp = if raw_m_end > raw_m_start {
+                        positions_bp[raw_m_end - 1].saturating_sub(positions_bp[raw_m_start])
+                    } else {
+                        0
+                    };
+                    let mult = (raw_span_bp as f32 / 4_000_000.0)
+                        .clamp(1.0, (sub_end - sub_start) as f32);
+                    step_eff_markers_cap * mult
+                } else {
+                    step_eff_markers_cap
+                };
+                if raw_cap > 0.0 && (raw_max_comp as f32) > raw_cap {
                     scaled_steps += 1;
-                    let step_scale = step_eff_markers_cap / step_max_comp as f32;
-                    step_max_infos[step_idx] *= step_scale;
-                    for score in &mut step_scores[row_off..row_off + k] {
-                        *score *= step_scale;
-                    }
-                    for info in &mut step_infos[row_off..row_off + k] {
-                        *info *= step_scale;
+                    let step_scale = raw_cap / raw_max_comp as f32;
+                    for s_idx in sub_start..sub_end {
+                        let row_off = s_idx * k;
+                        step_max_infos[s_idx] *= step_scale;
+                        for score in &mut step_scores[row_off..row_off + k] {
+                            *score *= step_scale;
+                        }
+                        for info in &mut step_infos[row_off..row_off + k] {
+                            *info *= step_scale;
+                        }
                     }
                 }
             }
@@ -1113,9 +1299,16 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                 let step_max_comp = step_max_comps[step_idx];
                 let step_max_info = step_max_infos[step_idx];
                 let dp_emit_for = |c_idx: usize| -> f32 {
+                    if !cand_active_at_step(c_idx, step_idx) {
+                        return f32::NEG_INFINITY;
+                    }
                     let raw = step_scores[row_off + c_idx];
                     if step_max_comp == 0 || cand_total_comp[c_idx] == 0 {
                         return raw;
+                    }
+                    if oop_state_for_cand[c_idx].is_some() && step_comparable[row_off + c_idx] == 0
+                    {
+                        return 0.0;
                     }
                     let missing_info = (step_max_info - step_infos[row_off + c_idx]).max(0.0);
                     if missing_info == 0.0 {
@@ -1202,6 +1395,25 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                     }
                 })
                 .collect();
+            // Opt-in layer-by-layer first-rejection-reason trace (zero overhead when disabled).
+            // 0=called_dp, 1=called_gap_alt, 2=rej_dp_missing_0m, 3=rej_dp_uncalled_obs,
+            // 4=rej_long_missing_gap, 5=rej_low_evidence_floor,
+            // 6=rej_b1_mosaic, 7=rej_b3_excess_mis, 8=rej_b2_bridge.
+            let mut step_reason: Vec<u8> = if trace_enabled {
+                (0..n_steps)
+                    .map(|s| {
+                        if called_path[s].is_some() {
+                            0u8
+                        } else if step_max_comps[s] == 0 {
+                            2u8
+                        } else {
+                            3u8
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let mut worklist: Vec<(usize, usize, usize)> = Vec::new();
             let mut gap_step = 0usize;
             while gap_step < n_steps {
@@ -1213,10 +1425,12 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                     gap_step += 1;
                     continue;
                 }
+                let gap_oop_key = oop_interval_key_at_step(st, gap_step);
                 let mut gap_end = gap_step + 1;
                 while gap_end < n_steps
                     && called_path[gap_end] == Some(st)
                     && step_comparable[gap_end * k + st] == 0
+                    && oop_interval_key_at_step(st, gap_end) == gap_oop_key
                 {
                     gap_end += 1;
                 }
@@ -1249,6 +1463,9 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                         let mut alt_comp = 0u32;
                         let mut alt_score = 0.0f64;
                         for s_idx in sub_start..sub_end {
+                            if !cand_active_at_step(ci, s_idx) {
+                                continue;
+                            }
                             let off = s_idx * k + ci;
                             let comp = step_comparable[off];
                             if comp > 0 {
@@ -1270,21 +1487,33 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                     if let Some(alt_ci) = best_qual_idx {
                         for s_idx in sub_start..sub_end {
                             let off = s_idx * k + alt_ci;
-                            if step_comparable[off] > 0 && step_scores[off] >= 0.0 {
+                            if cand_active_at_step(alt_ci, s_idx)
+                                && step_comparable[off] > 0
+                                && step_scores[off] >= 0.0
+                            {
                                 called_path[s_idx] = Some(alt_ci);
+                                if trace_enabled {
+                                    step_reason[s_idx] = 1;
+                                }
                             }
                         }
                         let mut rem_step = sub_start;
                         while rem_step < sub_end {
                             let off = rem_step * k + alt_ci;
-                            if step_comparable[off] > 0 && step_scores[off] >= 0.0 {
+                            if cand_active_at_step(alt_ci, rem_step)
+                                && step_comparable[off] > 0
+                                && step_scores[off] >= 0.0
+                            {
                                 rem_step += 1;
                                 continue;
                             }
                             let mut rem_end = rem_step + 1;
                             while rem_end < sub_end {
                                 let roff = rem_end * k + alt_ci;
-                                if step_comparable[roff] > 0 && step_scores[roff] >= 0.0 {
+                                if cand_active_at_step(alt_ci, rem_end)
+                                    && step_comparable[roff] > 0
+                                    && step_scores[roff] >= 0.0
+                                {
                                     break;
                                 }
                                 rem_end += 1;
@@ -1301,6 +1530,9 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                                 let mut o_comp = 0u32;
                                 let mut o_score = 0.0f64;
                                 for s_idx in rem_step..rem_end {
+                                    if !cand_active_at_step(other_ci, s_idx) {
+                                        continue;
+                                    }
                                     let o_off = s_idx * k + other_ci;
                                     let c = step_comparable[o_off];
                                     if c > 0 {
@@ -1317,29 +1549,51 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                                 worklist.push((rem_step, rem_end, alt_ci));
                             } else {
                                 for s_idx in rem_step..rem_end {
-                                    if step_comparable[s_idx * k + alt_ci] > 0 {
+                                    if cand_active_at_step(alt_ci, s_idx)
+                                        && step_comparable[s_idx * k + alt_ci] > 0
+                                    {
                                         called_path[s_idx] = Some(alt_ci);
+                                        if trace_enabled {
+                                            step_reason[s_idx] = 1;
+                                        }
                                     }
                                 }
                                 let mut z_step = rem_step;
                                 while z_step < rem_end {
-                                    if step_comparable[z_step * k + alt_ci] > 0 {
+                                    if cand_active_at_step(alt_ci, z_step)
+                                        && step_comparable[z_step * k + alt_ci] > 0
+                                    {
                                         z_step += 1;
                                         continue;
                                     }
                                     let mut z_end = z_step + 1;
                                     while z_end < rem_end
-                                        && step_comparable[z_end * k + alt_ci] == 0
+                                        && (!cand_active_at_step(alt_ci, z_end)
+                                            || step_comparable[z_end * k + alt_ci] == 0)
                                     {
                                         z_end += 1;
                                     }
+                                    let alt_iv_key = if z_step > sub_start {
+                                        oop_interval_key_at_step(alt_ci, z_step - 1)
+                                    } else {
+                                        None
+                                    };
                                     let internal_to_alt = z_step > sub_start
                                         && z_end < sub_end
                                         && called_path[z_step - 1] == Some(alt_ci)
-                                        && called_path[z_end] == Some(alt_ci);
+                                        && called_path[z_end] == Some(alt_ci)
+                                        && oop_interval_key_at_step(alt_ci, z_end) == alt_iv_key
+                                        && (z_step..z_end).all(|s_idx| {
+                                            cand_active_at_step(alt_ci, s_idx)
+                                                && oop_interval_key_at_step(alt_ci, s_idx)
+                                                    == alt_iv_key
+                                        });
                                     if internal_to_alt {
-                                        for slot in &mut called_path[z_step..z_end] {
-                                            *slot = Some(alt_ci);
+                                        for s_idx in z_step..z_end {
+                                            called_path[s_idx] = Some(alt_ci);
+                                            if trace_enabled {
+                                                step_reason[s_idx] = 1;
+                                            }
                                         }
                                         worklist.push((z_step, z_end, alt_ci));
                                     } else {
@@ -1351,8 +1605,20 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                             rem_step = rem_end;
                         }
                     } else if is_long_gap {
-                        for slot in &mut called_path[sub_start..sub_end] {
-                            *slot = None;
+                        for s_idx in sub_start..sub_end {
+                            called_path[s_idx] = None;
+                            if trace_enabled {
+                                step_reason[s_idx] = 4;
+                            }
+                        }
+                    } else if oop_state_for_cand[cur_st].is_some() {
+                        for s_idx in sub_start..sub_end {
+                            if !cand_active_at_step(cur_st, s_idx) {
+                                called_path[s_idx] = None;
+                                if trace_enabled {
+                                    step_reason[s_idx] = 4;
+                                }
+                            }
                         }
                     }
                 }
@@ -1373,13 +1639,17 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                         continue;
                     };
                     let (parent_sample, parent_hap) = ref_layout.hap_to_sample[candidates[c_idx]];
+                    let cur_oop_key = oop_interval_key_at_step(c_idx, run_start);
                     let mut run_end = run_start + 1;
                     while run_end < n_steps {
                         let Some(next_c) = called_path[run_end] else {
                             break;
                         };
                         let (np, nh) = ref_layout.hap_to_sample[candidates[next_c]];
-                        if np != parent_sample || nh != parent_hap {
+                        if np != parent_sample
+                            || nh != parent_hap
+                            || oop_interval_key_at_step(next_c, run_end) != cur_oop_key
+                        {
                             break;
                         }
                         run_end += 1;
@@ -1422,7 +1692,14 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                         let (flank, stands_without_credit) = match (left_c, right_c) {
                             (Some(lc), Some(rc))
                                 if ref_layout.hap_to_sample[candidates[lc]]
-                                    == ref_layout.hap_to_sample[candidates[rc]] =>
+                                    == ref_layout.hap_to_sample[candidates[rc]]
+                                    && oop_interval_key_at_step(lc, run_start - 1)
+                                        == oop_interval_key_at_step(rc, run_end)
+                                    && (run_start..run_end).all(|s_idx| {
+                                        cand_active_at_step(lc, s_idx)
+                                            && oop_interval_key_at_step(lc, s_idx)
+                                                == oop_interval_key_at_step(lc, run_start - 1)
+                                    }) =>
                             {
                                 let flank_raw = raw_for_cand(lc);
                                 let uncalled_val = -2.0 * sw;
@@ -1451,8 +1728,11 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                             (None, None) => (None, run_raw_score > 0.0),
                         };
                         if !stands_without_credit {
-                            for slot in &mut called_path[run_start..run_end] {
-                                *slot = flank;
+                            for s_idx in run_start..run_end {
+                                called_path[s_idx] = flank;
+                                if trace_enabled && flank.is_none() {
+                                    step_reason[s_idx] = 5;
+                                }
                             }
                             changed = true;
                         }
@@ -1491,6 +1771,7 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                 div_uncalled_right: bool,
                 interior_mosaic_ibs: bool,
                 rejected: bool,
+                reject_reason: u8,
             }
 
             let mut proto_segs: Vec<ProtoSeg> = Vec::new();
@@ -1502,6 +1783,7 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                 };
                 let ref_col = candidates[c_idx];
                 let (parent_sample, parent_hap) = ref_layout.hap_to_sample[ref_col];
+                let seg_oop_key = oop_interval_key_at_step(c_idx, seg_start_step);
                 let mut seg_end_step = seg_start_step + 1;
                 while seg_end_step < n_steps {
                     let Some(next_c_idx) = called_path[seg_end_step] else {
@@ -1509,7 +1791,10 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                     };
                     let next_ref = candidates[next_c_idx];
                     let (next_parent, next_parent_hap) = ref_layout.hap_to_sample[next_ref];
-                    if next_parent != parent_sample || next_parent_hap != parent_hap {
+                    if next_parent != parent_sample
+                        || next_parent_hap != parent_hap
+                        || oop_interval_key_at_step(next_c_idx, seg_end_step) != seg_oop_key
+                    {
                         break;
                     }
                     seg_end_step += 1;
@@ -1526,6 +1811,9 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                         seg_comparable.saturating_add(step_comparable[row_off + chosen]);
                     seg_info += step_infos[row_off + chosen] as f64;
                     for ci in 0..k {
+                        if !cand_active_at_step(ci, s_idx) {
+                            continue;
+                        }
                         cand_totals[ci] += step_scores[row_off + ci] as f64;
                         cand_comp[ci] = cand_comp[ci].saturating_add(step_comparable[row_off + ci]);
                     }
@@ -1601,6 +1889,7 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                     div_uncalled_right: false,
                     interior_mosaic_ibs: false,
                     rejected: false,
+                    reject_reason: 0,
                 });
                 seg_start_step = seg_end_step;
             }
@@ -1654,9 +1943,16 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                 // falsely rejected.
                 let mut substantial: Vec<(f64, u32)> = proto_segs
                     .iter()
-                    .filter(|s| s.seg_comp >= 50)
+                    .filter(|s| s.seg_comp >= 50 && oop_state_for_cand[s.c_idx].is_none())
                     .map(|s| (s.seg_mis as f64 / s.seg_comp as f64, s.seg_comp))
                     .collect();
+                if substantial.is_empty() {
+                    substantial = proto_segs
+                        .iter()
+                        .filter(|s| s.seg_comp >= 50)
+                        .map(|s| (s.seg_mis as f64 / s.seg_comp as f64, s.seg_comp))
+                        .collect();
+                }
                 if !substantial.is_empty() {
                     substantial.sort_by(|a, b| a.0.total_cmp(&b.0));
                     let total_sub_comp: u64 = substantial.iter().map(|&(_, c)| c as u64).sum();
@@ -1767,15 +2063,18 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                             && weak_segs >= 3
                             && avg_span_cm < 2.5)
                             || (has_internal_div_uncalled && weak_segs >= 2 && avg_span_cm < 3.0);
+                        let run_ld_dev =
+                            ld_capped_deviance(run_mis, run_comp, span_cm, baseline_err);
                         if density_qualifies
                             && run_mis >= 3
                             && run_mis_clusters >= 3
                             && run_mis_rate > (baseline_err * 2.0).max(0.006)
-                            && ld_capped_deviance(run_mis, run_comp, span_cm, baseline_err) >= 8.0
+                            && run_ld_dev >= 8.0
                         {
                             for seg in &mut proto_segs[idx..end] {
                                 if !is_b1_protected_seg(seg) {
                                     seg.rejected = true;
+                                    seg.reject_reason = 6;
                                 }
                             }
                             for pos in (idx + 1)..(end - 1) {
@@ -1802,33 +2101,38 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                     if seg.rejected || seg.seg_comp < 60 || seg.seg_mis < 5 {
                         continue;
                     }
-                    let mis_rate = seg.seg_mis as f64 / seg.seg_comp as f64;
+                    let mis_rate = seg.seg_mis as f64 / seg.seg_comp.max(1) as f64;
                     let margin_over_alt = seg.best_seg_score - seg.second_best_score.max(0.0);
+                    let best_over_info = if seg.seg_info > 0.0 {
+                        seg.best_seg_score / seg.seg_info
+                    } else {
+                        0.0
+                    };
                     let unambiguous_long_founder = seg.seg_comp >= 200
                         && seg.len_cm >= 10.0
                         && mis_rate <= long_founder_mis_cap
                         && seg.raw_conf >= 0.999
                         && seg.best_seg_score > 0.0
                         && seg.seg_info > 0.0
-                        && (seg.best_seg_score / seg.seg_info) >= 0.45
+                        && best_over_info >= 0.45
                         && margin_over_alt >= (4.0 * sw_f64).max(40.0)
                         && margin_over_alt >= 0.50 * seg.best_seg_score;
-                    if unambiguous_long_founder {
-                        continue;
-                    }
                     let span_frac = if seg.len_cm > 1e-6 {
                         seg.mis_span_cm / seg.len_cm
                     } else {
                         0.0
                     };
-                    if mis_rate >= (baseline_err * 3.0).max(0.015)
+                    let ld_dev =
+                        ld_capped_deviance(seg.seg_mis, seg.seg_comp, seg.len_cm, baseline_err);
+                    if !unambiguous_long_founder
+                        && mis_rate >= (baseline_err * 3.0).max(0.015)
                         && seg.mis_clusters >= 3
                         && seg.mis_span_cm >= 1.0
                         && span_frac >= 0.35
-                        && ld_capped_deviance(seg.seg_mis, seg.seg_comp, seg.len_cm, baseline_err)
-                            >= 16.0
+                        && ld_dev >= 16.0
                     {
                         seg.rejected = true;
+                        seg.reject_reason = 7;
                     }
                 }
 
@@ -1873,6 +2177,7 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                     let edge_reject = mis_rate > (baseline_err * 2.0).max(0.008) && dev >= 6.0;
                     if sandwiched_reject || edge_reject {
                         proto_segs[i].rejected = true;
+                        proto_segs[i].reject_reason = 8;
                     }
                 }
 
@@ -1880,13 +2185,19 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                 // cleanly at their own last marker rather than bleeding into Uncalled gaps.
                 for seg in &proto_segs {
                     if seg.rejected {
-                        for slot in &mut called_path[seg.start_step..seg.end_step] {
-                            *slot = None;
+                        for s_idx in seg.start_step..seg.end_step {
+                            called_path[s_idx] = None;
+                            if trace_enabled {
+                                step_reason[s_idx] = seg.reject_reason;
+                            }
                         }
                     }
                 }
             }
 
+            let high_density_scaled =
+                observed_steps > 0 && scaled_steps.saturating_mul(4) >= observed_steps;
+            let mut splice_trace_rows: Vec<String> = Vec::new();
             let mut out = Vec::with_capacity(proto_segs.len());
             for seg in &proto_segs {
                 if seg.rejected {
@@ -1950,9 +2261,7 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                 // clean multi-parent background segments, without lowering global
                 // `switch_penalty`. Disabled on high-density WGS chromosomes where step
                 // scaling was active or on noisy segments/samples.
-                let high_density_scaled =
-                    observed_steps > 0 && scaled_steps.saturating_mul(4) >= observed_steps;
-                let mut splices: Vec<(usize, usize, u32, u8, f32, u16, u32)> = Vec::new();
+                let mut splices: Vec<(usize, usize, usize, u32, u8, f32, u16, u32)> = Vec::new();
                 if let Some(ref weights) = ref_weights {
                     let seg_mis_rate = seg.seg_mis as f64 / seg.seg_comp.max(1) as f64;
                     if !high_density_scaled
@@ -2010,7 +2319,7 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                                     {
                                         continue;
                                     }
-                                    let (_, _, bg_raw) = hap_major.count_mismatches_weighted(
+                                    let (_, _, bg_raw, ..) = hap_major.count_mismatches_weighted(
                                         tgt_col,
                                         seg.ref_col,
                                         m_lo,
@@ -2026,6 +2335,17 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                                     for (alt_ci, &alt_ref_col) in candidates.iter().enumerate() {
                                         if alt_ci == seg.c_idx {
                                             continue;
+                                        }
+                                        if let (Some(scope), Some(st)) =
+                                            (oop_scope, oop_state_for_cand[alt_ci])
+                                        {
+                                            if !scope.is_step_active(
+                                                st,
+                                                positions_bp[m_lo],
+                                                positions_bp[m_hi],
+                                            ) {
+                                                continue;
+                                            }
                                         }
                                         let (alt_comp, alt_mis) = hap_major.count_mismatches(
                                             tgt_col,
@@ -2050,7 +2370,7 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                                         if alt_comp < min_comp {
                                             continue;
                                         }
-                                        let (_, _, alt_raw) = hap_major.count_mismatches_weighted(
+                                        let (_, _, alt_raw, ..) = hap_major.count_mismatches_weighted(
                                             tgt_col,
                                             alt_ref_col,
                                             m_lo,
@@ -2099,7 +2419,7 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                                         m_hi,
                                         m_end,
                                     );
-                                    let splice_start = prev_alt_mis
+                                    let mut splice_start = prev_alt_mis
                                         .map(|p| {
                                             let bp_l = positions_bp[p];
                                             let bp_r = positions_bp[m_lo];
@@ -2111,7 +2431,7 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                                         .unwrap_or(m_lo)
                                         .max(last_splice_end)
                                         .min(m_lo);
-                                    let splice_end = next_alt_mis
+                                    let mut splice_end = next_alt_mis
                                         .map(|n| {
                                             let bp_l = positions_bp[m_hi];
                                             let bp_r = positions_bp[n];
@@ -2123,10 +2443,32 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                                         .unwrap_or(m_hi + 1)
                                         .max(m_hi + 1)
                                         .min(m_end);
+                                    if let (Some(scope), Some(st)) =
+                                        (oop_scope, oop_state_for_cand[best_ci])
+                                    {
+                                        if let Some((win_s, win_e)) = scope
+                                            .active_interval_containing(
+                                                st,
+                                                positions_bp[m_lo],
+                                                positions_bp[m_hi],
+                                            )
+                                        {
+                                            while splice_start < m_lo
+                                                && positions_bp[splice_start] < win_s
+                                            {
+                                                splice_start += 1;
+                                            }
+                                            while splice_end > m_hi + 1
+                                                && positions_bp[splice_end - 1] > win_e
+                                            {
+                                                splice_end -= 1;
+                                            }
+                                        }
+                                    }
                                     if splice_start < splice_end {
                                         let (alt_parent, alt_hap) =
                                             ref_layout.hap_to_sample[alt_ref_col];
-                                        let (sp_comp, _, sp_best_raw) = hap_major
+                                        let (sp_comp, _, sp_best_raw, ..) = hap_major
                                             .count_mismatches_weighted(
                                                 tgt_col,
                                                 alt_ref_col,
@@ -2141,7 +2483,7 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                                         let mut sp_ambig = 0u16;
                                         let mut sp_exp_sum = 0.0f64;
                                         for &cand_ref_col in candidates {
-                                            let (cc, _, cs) = hap_major.count_mismatches_weighted(
+                                            let (cc, _, cs, ..) = hap_major.count_mismatches_weighted(
                                                 tgt_col,
                                                 cand_ref_col,
                                                 splice_start,
@@ -2171,6 +2513,7 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                                         splices.push((
                                             splice_start,
                                             splice_end,
+                                            best_ci,
                                             alt_parent,
                                             alt_hap,
                                             sp_conf,
@@ -2187,17 +2530,46 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                     }
                 }
 
+                let clamp_end_for_cand = |c_idx: usize,
+                                          start_bp: u64,
+                                          last_m_idx: usize,
+                                          next_m_idx: usize,
+                                          allow_extend: bool|
+                 -> (u64, f32) {
+                    let last_bp = positions_bp[last_m_idx];
+                    let last_cm = cm_positions[last_m_idx] as f32;
+                    let max_scope_end = if let (Some(scope), Some(st)) =
+                        (oop_scope, oop_state_for_cand[c_idx])
+                    {
+                        scope
+                            .active_interval_containing(st, start_bp, last_bp)
+                            .map(|(_, we)| we)
+                            .unwrap_or(last_bp)
+                    } else {
+                        u64::MAX
+                    };
+                    if allow_extend && next_m_idx < n_markers {
+                        let ext_bp = positions_bp[next_m_idx].saturating_sub(1).max(start_bp);
+                        if ext_bp <= max_scope_end {
+                            (ext_bp, cm_positions[next_m_idx] as f32)
+                        } else {
+                            (max_scope_end.max(last_bp), last_cm)
+                        }
+                    } else {
+                        (last_bp.min(max_scope_end).max(start_bp), last_cm)
+                    }
+                };
+
                 if splices.is_empty() {
                     let start_bp = positions_bp[m_start];
                     let start_cm = cm_positions[m_start] as f32;
-                    let (end_bp, end_cm) = if followed_by_called && m_end < n_markers {
-                        (
-                            positions_bp[m_end].saturating_sub(1).max(start_bp),
-                            cm_positions[m_end] as f32,
-                        )
-                    } else {
-                        (positions_bp[m_end - 1], cm_positions[m_end - 1] as f32)
-                    };
+                    let (end_bp, end_cm) = clamp_end_for_cand(
+                        seg.c_idx,
+                        start_bp,
+                        m_end - 1,
+                        m_end,
+                        followed_by_called,
+                    );
                     out.push(AncestrySegment {
                         target_sample,
                         hap: target_hap,
@@ -2214,20 +2586,29 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                     });
                 } else {
                     let mut cursor = m_start;
-                    for &(sp_start, sp_end, alt_p, alt_h, sp_conf, sp_ambig, sp_comp) in &splices {
+                    for &(sp_start, sp_end, sp_ci, alt_p, alt_h, sp_conf, sp_ambig, sp_comp) in
+                        &splices
+                    {
                         if cursor < sp_start {
                             let (left_comp, _) =
                                 hap_major.count_mismatches(tgt_col, seg.ref_col, cursor, sp_start);
                             if left_comp > 0 {
                                 let s_bp = positions_bp[cursor];
+                                let (l_e_bp, l_e_cm) = clamp_end_for_cand(
+                                    seg.c_idx,
+                                    s_bp,
+                                    sp_start - 1,
+                                    sp_start,
+                                    true,
+                                );
                                 out.push(AncestrySegment {
                                     target_sample,
                                     hap: target_hap,
                                     chrom_idx,
                                     start_bp: s_bp,
-                                    end_bp: positions_bp[sp_start].saturating_sub(1).max(s_bp),
+                                    end_bp: l_e_bp,
                                     start_cm: cm_positions[cursor] as f32,
-                                    end_cm: cm_positions[sp_start] as f32,
+                                    end_cm: l_e_cm,
                                     parent_sample: seg.parent_sample,
                                     parent_hap: seg.parent_hap,
                                     confidence,
@@ -2239,14 +2620,13 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                         let sp_s_bp = positions_bp[sp_start];
                         let sp_has_right =
                             sp_end < m_end || (followed_by_called && m_end < n_markers);
-                        let (sp_e_bp, sp_e_cm) = if sp_has_right && sp_end < n_markers {
-                            (
-                                positions_bp[sp_end].saturating_sub(1).max(sp_s_bp),
-                                cm_positions[sp_end] as f32,
-                            )
-                        } else {
-                            (positions_bp[sp_end - 1], cm_positions[sp_end - 1] as f32)
-                        };
+                        let (sp_e_bp, sp_e_cm) = clamp_end_for_cand(
+                            sp_ci,
+                            sp_s_bp,
+                            sp_end - 1,
+                            sp_end,
+                            sp_has_right,
+                        );
                         out.push(AncestrySegment {
                             target_sample,
                             hap: target_hap,
@@ -2261,6 +2641,16 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                             ambiguous_parents: sp_ambig,
                             n_markers: sp_comp,
                         });
+                        if trace_enabled {
+                            splice_trace_rows.push(format!(
+                                "{target_sample}\t{target_hap}\t{chrom_idx}\t{sp_s_bp}\t{sp_e_bp}\t{:.5}\t{:.5}\tcalled_short_splice\t0\t{alt_p}\t-2\t{sp_comp}\t{:.6}\t{:.6}\t{}",
+                                cm_positions[sp_start],
+                                sp_e_cm,
+                                baseline_err,
+                                hap_err_rate,
+                                usize::from(high_density_scaled),
+                            ));
+                        }
                         cursor = sp_end;
                     }
                     if cursor < m_end {
@@ -2268,14 +2658,13 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                             hap_major.count_mismatches(tgt_col, seg.ref_col, cursor, m_end);
                         if right_comp > 0 {
                             let s_bp = positions_bp[cursor];
-                            let (e_bp, e_cm) = if followed_by_called && m_end < n_markers {
-                                (
-                                    positions_bp[m_end].saturating_sub(1).max(s_bp),
-                                    cm_positions[m_end] as f32,
-                                )
-                            } else {
-                                (positions_bp[m_end - 1], cm_positions[m_end - 1] as f32)
-                            };
+                            let (e_bp, e_cm) = clamp_end_for_cand(
+                                seg.c_idx,
+                                s_bp,
+                                m_end - 1,
+                                m_end,
+                                followed_by_called,
+                            );
                             out.push(AncestrySegment {
                                 target_sample,
                                 hap: target_hap,
@@ -2302,6 +2691,11 @@ fn paint_chromosome_ancestry_with_divergent_impl(
             // classified as Missing / No-data.
             const DIVERGENT_DESERT_BREAK_BP: u64 = 1_000_000;
             let mut div_out: Vec<DivergentSegment> = Vec::new();
+            let mut step_div_exported: Vec<bool> = if trace_enabled {
+                vec![false; n_steps]
+            } else {
+                Vec::new()
+            };
             let mut u_step = 0usize;
             while u_step < n_steps {
                 if called_path[u_step].is_some() || step_max_comps[u_step] == 0 {
@@ -2364,6 +2758,11 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                 if seg_obs_markers >= ALT_EVIDENCE_MIN_MARKERS {
                     let m_start = step_ranges[seg_first_obs].0;
                     let m_end = step_ranges[seg_last_obs].1;
+                    if trace_enabled {
+                        for flag in &mut step_div_exported[seg_first_obs..=seg_last_obs] {
+                            *flag = true;
+                        }
+                    }
                     div_out.push(DivergentSegment {
                         target_sample,
                         hap: target_hap,
@@ -2377,14 +2776,103 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                 }
                 u_step = cursor;
             }
-            Ok((out, div_out))
+            let mut trace_rows: Vec<String> = Vec::new();
+            if trace_enabled {
+                let reason_name = |code: u8| -> &'static str {
+                    match code {
+                        0 => "called_dp",
+                        1 => "called_gap_alt",
+                        2 => "rej_dp_missing_0m",
+                        3 => "rej_dp_uncalled_obs",
+                        4 => "rej_long_missing_gap",
+                        5 => "rej_low_evidence_floor",
+                        6 => "rej_b1_mosaic",
+                        7 => "rej_b3_excess_mis",
+                        8 => "rej_b2_bridge",
+                        _ => "unknown",
+                    }
+                };
+                let parent_at = |s: usize| -> i64 {
+                    called_path[s]
+                        .map(|ci| ref_layout.hap_to_sample[candidates[ci]].0 as i64)
+                        .unwrap_or(-1)
+                };
+                let dp_parent_at = |s: usize| -> i64 {
+                    let st = path[s];
+                    if st < k {
+                        ref_layout.hap_to_sample[candidates[st]].0 as i64
+                    } else {
+                        -1
+                    }
+                };
+                let mut r_start = 0usize;
+                while r_start < n_steps {
+                    let r_code = step_reason[r_start];
+                    let r_div = step_div_exported[r_start];
+                    let r_parent = parent_at(r_start);
+                    let r_dp_parent = dp_parent_at(r_start);
+                    let mut r_end = r_start + 1;
+                    while r_end < n_steps
+                        && step_reason[r_end] == r_code
+                        && step_div_exported[r_end] == r_div
+                        && parent_at(r_end) == r_parent
+                        && dp_parent_at(r_end) == r_dp_parent
+                    {
+                        r_end += 1;
+                    }
+                    let m_lo = step_ranges[r_start].0;
+                    let m_hi = step_ranges[r_end - 1].1;
+                    let s_bp = positions_bp[m_lo];
+                    let e_bp = if r_parent >= 0 && r_end < n_steps && called_path[r_end].is_some() {
+                        positions_bp[step_ranges[r_end].0].saturating_sub(1).max(s_bp)
+                    } else {
+                        positions_bp[m_hi - 1]
+                    };
+                    let mut r_comp: u32 = 0;
+                    for s_idx in r_start..r_end {
+                        if let Some(ci) = called_path[s_idx] {
+                            r_comp = r_comp.saturating_add(step_comparable[s_idx * k + ci]);
+                        } else {
+                            r_comp = r_comp.saturating_add(step_max_comps[s_idx]);
+                        }
+                    }
+                    trace_rows.push(format!(
+                        "{target_sample}\t{target_hap}\t{chrom_idx}\t{s_bp}\t{e_bp}\t{:.5}\t{:.5}\t{}\t{}\t{r_parent}\t{r_dp_parent}\t{r_comp}\t{:.6}\t{:.6}\t{}",
+                        cm_positions[m_lo],
+                        cm_positions[m_hi - 1],
+                        reason_name(r_code),
+                        usize::from(r_div),
+                        baseline_err,
+                        hap_err_rate,
+                        usize::from(high_density_scaled),
+                    ));
+                    r_start = r_end;
+                }
+                trace_rows.extend(splice_trace_rows);
+            }
+            Ok(HapViterbiOut {
+                segs: out,
+                divs: div_out,
+                trace_rows,
+            })
         })
         .collect();
     let mut segments: Vec<AncestrySegment> = Vec::new();
     let mut divergent_segments: Vec<DivergentSegment> = Vec::new();
-    for (segs, divs) in per_hap_results? {
-        segments.extend(segs);
-        divergent_segments.extend(divs);
+    let mut all_trace_rows: Vec<String> = Vec::new();
+    for h_out in per_hap_results? {
+        segments.extend(h_out.segs);
+        divergent_segments.extend(h_out.divs);
+        if trace_enabled {
+            all_trace_rows.extend(h_out.trace_rows);
+        }
+    }
+    if let Some(path) = trace_tsv_path {
+        write_trace_tsv_atomic(
+            &path,
+            "target_sample_idx\thap\tchrom_idx\tstart_bp\tend_bp\tstart_cm\tend_cm\treason\tdiv_exported\tparent_sample_idx\tdp_parent_idx\tn_comp\tbaseline_err\thap_err_rate\thigh_density_scaled",
+            &all_trace_rows,
+        )?;
     }
     // Release the transposed haplotype-major bitplane before allocating sparse bins.
     drop(hap_major);
@@ -2401,6 +2889,38 @@ fn paint_chromosome_ancestry_with_divergent_impl(
         &segments,
     );
     Ok((segments, divergent_segments, sparse_bins))
+}
+
+/// Atomically write an opt-in diagnostic trace TSV (temp file + flush + rename),
+/// propagating any I/O failure so partial or stale trace files are never silently used.
+fn write_trace_tsv_atomic(
+    path: &std::ffi::OsStr,
+    header: &str,
+    rows: &[String],
+) -> Result<(), String> {
+    use std::io::Write;
+    let dest = std::path::Path::new(path);
+    let mut tmp_os = path.to_os_string();
+    tmp_os.push(format!(".tmp.{}", std::process::id()));
+    let tmp_path = std::path::PathBuf::from(tmp_os);
+    let write_res = (|| -> std::io::Result<()> {
+        let file = std::fs::File::create(&tmp_path)?;
+        let mut w = std::io::BufWriter::new(file);
+        writeln!(w, "{header}")?;
+        for row in rows {
+            writeln!(w, "{row}")?;
+        }
+        w.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write trace TSV {:?}: {e}", dest));
+    }
+    std::fs::rename(&tmp_path, dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("Failed to publish trace TSV {:?}: {e}", dest)
+    })
 }
 
 pub(crate) fn build_genetic_step_ranges(
@@ -2440,6 +2960,49 @@ pub(crate) fn build_genetic_step_ranges(
         start = end;
     }
     ranges
+}
+
+/// Split genetic step marker ranges `[m_start, m_end)` at every sorted physical
+/// boundary in `boundaries_bp` (`start_bp` and `end_bp + 1` of OOP active windows)
+/// so every step lies strictly inside or strictly outside each OOP scope interval.
+/// Also returns `raw_step_spans` mapping each original raw step to its contiguous
+/// sub-step range `[sub_start, sub_end)` so `step_eff_markers_cap` scaling remains
+/// invariant to boundary splitting.
+fn split_step_ranges_at_bp_boundaries(
+    step_ranges: &[(usize, usize)],
+    positions_bp: &[u64],
+    boundaries_bp: &[u64],
+) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    if step_ranges.is_empty() || boundaries_bp.is_empty() {
+        let spans = (0..step_ranges.len()).map(|i| (i, i + 1)).collect();
+        return (step_ranges.to_vec(), spans);
+    }
+    let mut out = Vec::with_capacity(step_ranges.len() + boundaries_bp.len());
+    let mut spans = Vec::with_capacity(step_ranges.len());
+    for &(m_start, m_end) in step_ranges {
+        let sub_start = out.len();
+        if m_start < m_end {
+            let step_lo_bp = positions_bp[m_start];
+            let step_hi_bp = positions_bp[m_end - 1];
+            // Find boundaries `b` with `step_lo_bp < b <= step_hi_bp`.
+            let mut b_idx = boundaries_bp.partition_point(|&b| b <= step_lo_bp);
+            let mut cur = m_start;
+            while b_idx < boundaries_bp.len() && boundaries_bp[b_idx] <= step_hi_bp {
+                let b = boundaries_bp[b_idx];
+                let split_m = cur + positions_bp[cur..m_end].partition_point(|&bp| bp < b);
+                if split_m > cur && split_m < m_end {
+                    out.push((cur, split_m));
+                    cur = split_m;
+                }
+                b_idx += 1;
+            }
+            if cur < m_end {
+                out.push((cur, m_end));
+            }
+        }
+        spans.push((sub_start, out.len()));
+    }
+    (out, spans)
 }
 
 /// Compress all ancestry segments on a chromosome into the exact population-wide
@@ -4050,6 +4613,7 @@ mod tests {
             &cfg,
             None,
             false,
+            None,
         )
         .expect("ctrl viterbi");
         assert_eq!(
@@ -4070,6 +4634,7 @@ mod tests {
             &cfg,
             None,
             true,
+            None,
         )
         .expect("b1_di viterbi");
         assert_eq!(

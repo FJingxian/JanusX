@@ -313,6 +313,33 @@ def _validate_parameters(args: argparse.Namespace) -> None:
         raise ValueError("--ancestry-switch-penalty must be a finite positive number")
     if args.ancestry_top_donors < 1:
         raise ValueError("--ancestry-top-donors must be a positive integer")
+    if args.discover_oop:
+        if str(args.ancestry_model).strip().lower() != "viterbi":
+            raise ValueError(
+                "--discover-oop is currently only supported with --ancestry-model viterbi"
+            )
+        if args.oop_window_bp < 100_000:
+            raise ValueError("--oop-window-bp must be >= 100000")
+        if args.oop_max_tracks < 1:
+            raise ValueError("--oop-max-tracks must be >= 1")
+        if args.oop_min_cluster_size < 2:
+            raise ValueError("--oop-min-cluster-size must be >= 2")
+        if not math.isfinite(args.oop_max_mismatch_rate) or not (
+            0.0 < args.oop_max_mismatch_rate < 0.5
+        ):
+            raise ValueError("--oop-max-mismatch-rate must be in (0, 0.5)")
+        if not math.isfinite(args.oop_merge_mismatch_rate) or not (
+            0.0 < args.oop_merge_mismatch_rate < 0.5
+        ):
+            raise ValueError("--oop-merge-mismatch-rate must be in (0, 0.5)")
+        if not math.isfinite(args.oop_min_founder_dist) or not (
+            0.0 < args.oop_min_founder_dist < 0.5
+        ):
+            raise ValueError("--oop-min-founder-dist must be in (0, 0.5)")
+        if not math.isfinite(args.oop_min_jaccard) or not (
+            0.0 <= args.oop_min_jaccard <= 1.0
+        ):
+            raise ValueError("--oop-min-jaccard must be in [0, 1]")
     if str(args.ancestry_model).strip().lower() == "mott":
         if not math.isfinite(args.mott_generations) or args.mott_generations <= 0.0:
             raise ValueError("--mott-generations must be a finite positive number")
@@ -595,6 +622,78 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
             "  viterbi  PBWT-accelerated Viterbi ancestry inference\n"
             "  mott     Original CUBIC founder ancestry HMM (Mott et al.)\n"
             "(default: %(default)s)"
+        ),
+    )
+    ancestry_model_group.add_argument(
+        "--discover-oop",
+        action="store_true",
+        default=False,
+        help=(
+            "Enable ARG-inspired 2-Pass de novo out-of-panel (OOP) ancestral haplotype "
+            "discovery in Viterbi ancestry mode (default: %(default)s)."
+        ),
+    )
+    ancestry_model_group.add_argument(
+        "--oop-window-bp",
+        type=int,
+        default=1_000_000,
+        help=help_text(
+            "Physical window size in bp for de novo OOP haplotype clustering (default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    ancestry_model_group.add_argument(
+        "--oop-max-tracks",
+        type=int,
+        default=8,
+        help=help_text(
+            "Maximum number of ARG-stitched local OOP tracks appended per chromosome (default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    ancestry_model_group.add_argument(
+        "--oop-min-cluster-size",
+        type=int,
+        default=5,
+        help=help_text(
+            "Minimum target haplotypes per OOP cluster in a window (default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    ancestry_model_group.add_argument(
+        "--oop-max-mismatch-rate",
+        type=float,
+        default=0.02,
+        help=help_text(
+            "Maximum intra-cluster mismatch rate when clustering OOP haplotypes (default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    ancestry_model_group.add_argument(
+        "--oop-merge-mismatch-rate",
+        type=float,
+        default=0.02,
+        help=help_text(
+            "Maximum consensus mismatch rate to merge split clusters within a window (default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    ancestry_model_group.add_argument(
+        "--oop-min-founder-dist",
+        type=float,
+        default=0.05,
+        help=help_text(
+            "Minimum distance to the closest known founder required for a TrueOOP cluster (default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    ancestry_model_group.add_argument(
+        "--oop-min-jaccard",
+        type=float,
+        default=0.25,
+        help=help_text(
+            "Minimum member Jaccard overlap to stitch OOP clusters across adjacent windows (default: %(default)s).",
+            advanced=True,
         ),
     )
     ancestry_model_group.add_argument(
@@ -1064,6 +1163,8 @@ class _IbdProgressReporter:
         "phase": "Phasing",
         "ibd": "IBD scan",
         "ancestry": "Ancestry",
+        "oop_discover": "OOP discovery",
+        "oop_pass2": "OOP Pass-2",
         "chrom_done": "Finished chrom",
         "kinship": "Kinship CSR",
         "write": "Writing",
@@ -1198,6 +1299,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.ancestry_model,
             ancestry_model_explicit=ancestry_model_explicit,
         )
+        if args.discover_oop and resolved_mode != "ancestry":
+            raise ValueError(
+                "--discover-oop requires multi-parent ancestry mode (-ref/--reference)"
+            )
         from ._common.outprefix import validate_output_prefix_arg
 
         args.out = validate_output_prefix_arg(str(args.out), auto_prefix="ibd")
@@ -1245,6 +1350,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     ]
     if resolved_mode == "ancestry":
         general_config_rows.append(("Ancestry model", str(args.ancestry_model)))
+        if bool(args.discover_oop):
+            general_config_rows.append(
+                ("Discover OOP", f"Yes (max_tracks={int(args.oop_max_tracks)})")
+            )
     general_config_rows.extend(
         [
             ("Ploidy", str(args.ploidy)),
@@ -1303,6 +1412,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         "ancestry_step_cm": float(args.ancestry_step_cm),
         "ancestry_step_max_markers": int(args.ancestry_step_max_markers),
         "ancestry_error_rate": float(args.ancestry_error_rate),
+        "discover_oop": bool(args.discover_oop),
+        "oop_window_bp": int(args.oop_window_bp),
+        "oop_max_tracks": int(args.oop_max_tracks),
+        "oop_min_cluster_size": int(args.oop_min_cluster_size),
+        "oop_max_mismatch_rate": float(args.oop_max_mismatch_rate),
+        "oop_merge_mismatch_rate": float(args.oop_merge_mismatch_rate),
+        "oop_min_founder_dist": float(args.oop_min_founder_dist),
+        "oop_min_jaccard": float(args.oop_min_jaccard),
         "cm_per_mb": float(args.cm_per_mb),
         "write_tsv": bool(args.write_tsv),
     }
@@ -1438,6 +1555,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         generated_outputs.append(Path(str(summary["naohmm_diagnostics_path"])))
     if summary.get("naohmm_step_posteriors_path"):
         generated_outputs.append(Path(str(summary["naohmm_step_posteriors_path"])))
+    if summary.get("oop_tracks_path"):
+        generated_outputs.append(Path(str(summary["oop_tracks_path"])))
 
     report_logger.info("")
     _report_block(report_logger, "Outputs Generated")
@@ -1577,6 +1696,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             _report_kv(report_logger, "Ancestry error rate", float(args.ancestry_error_rate))
             _report_kv(report_logger, "Switch penalty", float(args.ancestry_switch_penalty))
             _report_kv(report_logger, "Top donors", int(args.ancestry_top_donors))
+            if bool(args.discover_oop):
+                _report_kv(report_logger, "Discover OOP", "Yes")
+                _report_kv(report_logger, "OOP window bp", int(args.oop_window_bp))
+                _report_kv(report_logger, "OOP max tracks", int(args.oop_max_tracks))
+                _report_kv(report_logger, "OOP min cluster", int(args.oop_min_cluster_size))
+                _report_kv(report_logger, "OOP min founder dist", float(args.oop_min_founder_dist))
     report_logger.info("")
     _report_block(report_logger, "Execution Summary")
     _report_kv(report_logger, "Status", "done")
@@ -1612,6 +1737,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             report_logger,
             "Reference samples",
             f"{int(summary['reference_samples']):,}",
+        )
+    if int(summary.get("oop_tracks_discovered", 0)) > 0:
+        _report_kv(
+            report_logger,
+            "OOP tracks discovered",
+            f"{int(summary['oop_tracks_discovered']):,}",
         )
     _report_kv(report_logger, "Segments", f"{int(summary['segments_written']):,}")
     if int(summary["sparse_bins_written"]) > 0:

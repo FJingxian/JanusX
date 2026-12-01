@@ -42,7 +42,7 @@ use crate::gfcore::BimChunkReader;
 use crate::gfreader::{evaluate_packed_bed_row_qc, is_simple_snp_allele};
 use crate::gload::{PackedBedSourceReader, WindowedBedMatrix};
 use crate::kmer::KfileAssocSource;
-use crate::linalg::{chi2_sf_df1, cholesky_gram_inplace, cholesky_solve_into, normal_sf};
+use crate::linalg::{chi2_sf_df1, cholesky_gram_inplace, cholesky_solve_into, student_t_p_two_sided};
 use crate::lmm_common::{
     assoc_rotate_prefers_rayon_rowmajor_f32_kernel, dot_loop, elapsed_nanos_to_secs,
     env_positive_usize, fill_packed_missing_block, fvlmm_rotate_kernel_prefers_tiled,
@@ -1394,9 +1394,9 @@ fn assoc_fixed_lambda_rot_block_blas_f32(
             let rwr = (cache.ypy - (num * num) / schur).max(0.0);
             let sigma2 = rwr / (cache.df as f64);
             let se_g = (sigma2 / schur).sqrt();
-            let pval = if se_g.is_finite() && se_g > 0.0 && beta_g.is_finite() {
-                let z = (beta_g / se_g).abs();
-                (2.0 * normal_sf(z)).clamp(f64::MIN_POSITIVE, 1.0)
+            let pval = if se_g.is_finite() && se_g > 0.0 && beta_g.is_finite() && cache.df > 0 {
+                let t = beta_g / se_g;
+                student_t_p_two_sided(t, cache.df as i32)
             } else {
                 1.0
             };

@@ -1,9 +1,4 @@
 #[inline]
-pub(crate) fn normal_sf(z: f64) -> f64 {
-    0.5 * libm::erfc(z / std::f64::consts::SQRT_2)
-}
-
-#[inline]
 pub(crate) fn chi2_sf_df1(stat: f64) -> f64 {
     if !stat.is_finite() || stat <= 0.0 {
         return 1.0;

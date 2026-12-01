@@ -37,7 +37,7 @@ use crate::gfcore::BimChunkReader;
 use crate::gfreader::{evaluate_packed_bed_row_qc, is_simple_snp_allele};
 use crate::gload::WindowedBedMatrix;
 use crate::kmer::KfileAssocSource;
-use crate::linalg::{chi2_sf_df1, cholesky_gram_inplace, cholesky_solve_into, normal_sf};
+use crate::linalg::{chi2_sf_df1, cholesky_gram_inplace, cholesky_solve_into, student_t_p_two_sided};
 use crate::lmm_common::{
     choose_rotate_tile_rows, dot_loop, elapsed_nanos_to_secs, fill_packed_missing_block,
     missing_count_from_rate, missing_rate_from_count, record_elapsed_nanos, resolve_snp_name,
@@ -184,9 +184,10 @@ fn process_rotated_reml_assoc_row(
         last_eval_log10_lbd,
         &mut state.reml_workspace,
     );
-    let pwald = if beta.is_finite() && se.is_finite() && se > 0.0 {
-        let z = beta / se;
-        (2.0 * normal_sf(z.abs())).clamp(f64::MIN_POSITIVE, 1.0)
+    let df = n.saturating_sub(p_cov + 1) as i32;
+    let pwald = if beta.is_finite() && se.is_finite() && se > 0.0 && df > 0 {
+        let t = beta / se;
+        student_t_p_two_sided(t, df)
     } else {
         fill_invalid_rotated_assoc_row(out_row, with_plrt);
         return;
@@ -505,9 +506,10 @@ fn run_rotated_lmm2_assoc_block_f32(
                 last_eval_log10_lbd,
                 &mut state.reml_workspace,
             );
-            let pwald = if beta.is_finite() && se.is_finite() && se > 0.0 {
-                let z = beta / se;
-                (2.0 * normal_sf(z.abs())).clamp(f64::MIN_POSITIVE, 1.0)
+            let df = n.saturating_sub(p_cov + 1) as i32;
+            let pwald = if beta.is_finite() && se.is_finite() && se > 0.0 && df > 0 {
+                let t = beta / se;
+                student_t_p_two_sided(t, df)
             } else {
                 fill_invalid_rotated_lmm2_row(out_row);
                 return;
@@ -722,9 +724,10 @@ pub fn lmm_reml_chunk_f32<'py>(
                                 reml_workspace,
                             );
 
-                            let p = if beta.is_finite() && se.is_finite() && se > 0.0 {
-                                let z = beta / se;
-                                (2.0 * normal_sf(z.abs())).clamp(f64::MIN_POSITIVE, 1.0)
+                            let df = n.saturating_sub(p_cov + 1) as i32;
+                            let p = if beta.is_finite() && se.is_finite() && se > 0.0 && df > 0 {
+                                let t = beta / se;
+                                student_t_p_two_sided(t, df)
                             } else {
                                 1.0
                             };
@@ -1761,9 +1764,9 @@ pub fn lmm_assoc_chunk_f32<'py>(
                         let sigma2 = rwr / (df as f64);
 
                         let se_g = (sigma2 / schur).sqrt();
-                        let pval = if se_g.is_finite() && se_g > 0.0 && beta_g.is_finite() {
-                            let z = (beta_g / se_g).abs();
-                            (2.0 * normal_sf(z)).clamp(f64::MIN_POSITIVE, 1.0)
+                        let pval = if se_g.is_finite() && se_g > 0.0 && beta_g.is_finite() && df > 0 {
+                            let t = beta_g / se_g;
+                            student_t_p_two_sided(t, df as i32)
                         } else {
                             1.0
                         };
@@ -1986,9 +1989,9 @@ pub fn lmm_assoc_chunk_from_snp_f32<'py>(
                         let sigma2 = rwr / (df as f64);
 
                         let se_g = (sigma2 / schur).sqrt();
-                        let pval = if se_g.is_finite() && se_g > 0.0 && beta_g.is_finite() {
-                            let z = (beta_g / se_g).abs();
-                            (2.0 * normal_sf(z)).clamp(f64::MIN_POSITIVE, 1.0)
+                        let pval = if se_g.is_finite() && se_g > 0.0 && beta_g.is_finite() && df > 0 {
+                            let t = beta_g / se_g;
+                            student_t_p_two_sided(t, df as i32)
                         } else {
                             1.0
                         };

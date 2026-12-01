@@ -615,12 +615,13 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
     ancestry_model_group = parser.add_argument_group("Ancestry Model Arguments")
     ancestry_model_group.add_argument(
         "--ancestry-model",
-        choices=("viterbi", "mott"),
+        choices=("viterbi", "mott", "fb"),
         default="viterbi",
         help=(
             "Multi-parent ancestry inference model:\n"
             "  viterbi  PBWT-accelerated Viterbi ancestry inference\n"
             "  mott     Original CUBIC founder ancestry HMM (Mott et al.)\n"
+            "  fb       Self-calibrated Forward-Backward soft posterior dosage HMM\n"
             "(default: %(default)s)"
         ),
     )
@@ -693,6 +694,46 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
         default=0.25,
         help=help_text(
             "Minimum member Jaccard overlap to stitch OOP clusters across adjacent windows (default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    ancestry_model_group.add_argument(
+        "--fb-dosage-encoding",
+        choices=("f32", "u8"),
+        default="f32",
+        help=help_text(
+            "On-disk soft-dosage encoding for --ancestry-model fb (JHIBD05): "
+            "'f32' (lossless default) or 'u8' (sum-preserving share quantization) "
+            "(default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    ancestry_model_group.add_argument(
+        "--fb-viterbi-gate",
+        action="store_true",
+        default=False,
+        help=help_text(
+            "Gate --ancestry-model fb soft dosages at the haplotype level using Viterbi "
+            "DivergentSegment physical overlaps (default: %(default)s).",
+            advanced=True,
+        ),
+    )
+    ancestry_model_group.add_argument(
+        "--fb-bridge-same-founder-gaps",
+        action="store_true",
+        help=help_text(
+            "With --ancestry-model fb, retain smoothed dosages in internal missing gaps "
+            "up to 2 cM when both observed flanks support the same founder with posterior "
+            "at least 0.90.",
+            advanced=True,
+        ),
+    )
+    ancestry_model_group.add_argument(
+        "--fb-near-background",
+        action="store_true",
+        help=help_text(
+            "Experimental FB Unknown emission with a near-panel background "
+            "calibrated from reference founder divergence.",
             advanced=True,
         ),
     )
@@ -1457,6 +1498,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "naohmm_write_step_posteriors": bool(args.naohmm_write_step_posteriors),
             }
         )
+    elif str(args.ancestry_model).strip().lower() == "fb":
+        options["fb_dosage_encoding"] = str(args.fb_dosage_encoding)
+        options["fb_viterbi_gate"] = bool(args.fb_viterbi_gate)
+        options["fb_bridge_same_founder_gaps"] = bool(args.fb_bridge_same_founder_gaps)
+        options["fb_near_background"] = bool(args.fb_near_background)
 
     inspected_samples: int | None = None
     progress_total: int | None = None
@@ -1684,6 +1730,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "NAOHMM step post",
                 "Yes" if bool(args.naohmm_write_step_posteriors) else "No",
             )
+        elif str(args.ancestry_model) == "fb":
+            _report_kv(report_logger, "Ancestry step cM", float(args.ancestry_step_cm))
+            _report_kv(report_logger, "Ancestry error rate", float(args.ancestry_error_rate))
+            _report_kv(report_logger, "Top donors", int(args.ancestry_top_donors))
+            _report_kv(report_logger, "FB dosage encoding", str(args.fb_dosage_encoding))
+            _report_kv(
+                report_logger,
+                "FB Viterbi gate",
+                "Yes" if bool(args.fb_viterbi_gate) else "No",
+            )
+            _report_kv(
+                report_logger,
+                "FB same-founder gap bridge",
+                "Yes" if bool(args.fb_bridge_same_founder_gaps) else "No",
+            )
+            _report_kv(report_logger, "FB near background", "Yes" if args.fb_near_background else "No")
         else:
             _report_kv(report_logger, "Ancestry step cM", float(args.ancestry_step_cm))
             _report_kv(

@@ -2348,27 +2348,32 @@ def _postgwas_resolve_prepared_bim_rows(
     has_snp = "snp" in prepared.columns
     has_allele0 = "allele0" in prepared.columns
     has_allele1 = "allele1" in prepared.columns
-    for row_number, (_index, row) in enumerate(prepared.iterrows()):
-        chrom = _normalize_chr(row["chrom"])
-        try:
-            pos_float = float(pd.to_numeric(row["pos"], errors="coerce"))
-        except (TypeError, ValueError):
-            pos_float = float("nan")
+    n_prep = int(len(prepared))
+    chrom_vals = prepared["chrom"].to_numpy()
+    pos_vals = pd.to_numeric(prepared["pos"], errors="coerce").to_numpy(dtype=np.float64)
+    snp_vals = prepared["snp"].to_numpy() if has_snp else (None,) * n_prep
+    a0_vals = prepared["allele0"].to_numpy() if has_allele0 else (None,) * n_prep
+    a1_vals = prepared["allele1"].to_numpy() if has_allele1 else (None,) * n_prep
+    for row_number, (chrom_raw, pos_raw, snp_raw, a0_raw, a1_raw) in enumerate(
+        zip(chrom_vals, pos_vals, snp_vals, a0_vals, a1_vals)
+    ):
+        chrom = _normalize_chr(chrom_raw)
+        pos_float = float(pos_raw)
         if not np.isfinite(pos_float) or pos_float != np.floor(pos_float):
             raise FineMapSkip(
                 f"FvLMM variant identity has an invalid position at row {row_number}"
             )
         pos = int(pos_float)
         prepared_snp = (
-            _postgwas_variant_token(row["snp"]) if has_snp else None
+            _postgwas_variant_token(snp_raw) if has_snp else None
         )
         prepared_a0 = (
-            _postgwas_variant_token(row["allele0"], allele=True)
+            _postgwas_variant_token(a0_raw, allele=True)
             if has_allele0
             else None
         )
         prepared_a1 = (
-            _postgwas_variant_token(row["allele1"], allele=True)
+            _postgwas_variant_token(a1_raw, allele=True)
             if has_allele1
             else None
         )
@@ -3972,10 +3977,18 @@ def _postgwas_align_finemap_locus(
 
     gwas_by_site: dict[tuple[str, int], list[int]] = {}
     bed_by_site: dict[tuple[str, int], list[int]] = {}
-    for idx, row in gwas.iterrows():
-        gwas_by_site.setdefault((str(row["_chrom_norm"]), int(row["_pos_num"])), []).append(int(idx))
-    for idx, row in bed.iterrows():
-        bed_by_site.setdefault((str(row["_chrom_norm"]), int(row["_pos_num"])), []).append(int(idx))
+    for idx, chrom_val, pos_val in zip(
+        gwas.index.to_numpy(),
+        gwas["_chrom_norm"].to_numpy(),
+        gwas["_pos_num"].to_numpy(),
+    ):
+        gwas_by_site.setdefault((str(chrom_val), int(pos_val)), []).append(int(idx))
+    for idx, chrom_val, pos_val in zip(
+        bed.index.to_numpy(),
+        bed["_chrom_norm"].to_numpy(),
+        bed["_pos_num"].to_numpy(),
+    ):
+        bed_by_site.setdefault((str(chrom_val), int(pos_val)), []).append(int(idx))
 
     pair_for_bed: dict[int, int] = {}
     snp_conflicts = 0
@@ -4275,13 +4288,27 @@ _POSTGWAS_FINEMAP_CS_COVERAGE = 0.95
 _POSTGWAS_FINEMAP_PRIOR_TOL = 1e-9
 
 
-def _postgwas_finemap_row_key(row: pd.Series) -> tuple[str, int]:
+def _postgwas_finemap_row_key(row: pd.Series | dict[str, object]) -> tuple[str, int]:
     """Return the coordinate identity used by fine-mapping row joins."""
-    chrom_column = "chrom" if "chrom" in row.index else "chrom_norm"
+    chrom_column = "chrom" if "chrom" in row else "chrom_norm"
     return (
         _postgwas_finemap_normalize_chr(row[chrom_column]),
         int(row["pos"]),
     )
+
+
+def _postgwas_finemap_frame_keys(frame: pd.DataFrame) -> list[tuple[str, int]]:
+    """Vectorized coordinate-identity extraction matching _postgwas_finemap_row_key."""
+    if frame.empty:
+        return []
+    chrom_column = "chrom" if "chrom" in frame.columns else "chrom_norm"
+    return [
+        (_postgwas_finemap_normalize_chr(chrom_val), int(pos_val))
+        for chrom_val, pos_val in zip(
+            frame[chrom_column].to_numpy(),
+            frame["pos"].to_numpy(),
+        )
+    ]
 
 
 def _postgwas_sort_finemap_output_rows(frame: pd.DataFrame) -> pd.DataFrame:
@@ -4344,24 +4371,32 @@ def _postgwas_build_finemap_base_output(
         raise ValueError("Fine-mapping fitted arrays do not match fitted rows.")
 
     fitted_by_key: dict[tuple[str, int], int] = {}
-    for index, row in fitted.iterrows():
-        key = _postgwas_finemap_row_key(row)
+    for index, key in zip(fitted.index.to_numpy(), _postgwas_finemap_frame_keys(fitted)):
         if key not in fitted_by_key:
             fitted_by_key[key] = int(index)
 
     rows: list[dict[str, object]] = []
-    for _, row in prepared.iterrows():
-        fitted_index = fitted_by_key.get(_postgwas_finemap_row_key(row))
+    for key, chrom_val, pos_val, snp_val, a0_val, a1_val, beta_val, se_val in zip(
+        _postgwas_finemap_frame_keys(prepared),
+        prepared["chrom"].to_numpy(),
+        prepared["pos"].to_numpy(),
+        prepared["snp"].to_numpy(),
+        prepared["allele0"].to_numpy(),
+        prepared["allele1"].to_numpy(),
+        prepared["beta"].to_numpy(),
+        prepared["se"].to_numpy(),
+    ):
+        fitted_index = fitted_by_key.get(key)
         rows.append(
             {
                 "locus": locus,
-                "chrom": row["chrom"],
-                "pos": int(row["pos"]),
-                "snp": row["snp"],
-                "allele0": row["allele0"],
-                "allele1": row["allele1"],
-                "beta": float(row["beta"]),
-                "se": float(row["se"]),
+                "chrom": chrom_val,
+                "pos": int(pos_val),
+                "snp": snp_val,
+                "allele0": a0_val,
+                "allele1": a1_val,
+                "beta": float(beta_val),
+                "se": float(se_val),
                 "posterior_mean": (
                     float(posterior_array[fitted_index])
                     if fitted_index is not None
@@ -4892,19 +4927,18 @@ def _postgwas_build_finemap_cs_member_annotations(
         raise ValueError("Fine-mapping CS annotation fit arrays have invalid dimensions.")
 
     fitted_by_key: dict[tuple[str, int], int] = {}
-    for index, row in fitted.iterrows():
-        key = _postgwas_finemap_row_key(row)
+    for index, key in zip(fitted.index.to_numpy(), _postgwas_finemap_frame_keys(fitted)):
         if key in fitted_by_key:
             raise ValueError(
                 "Fine-mapping fitted rows contain duplicate coordinate identity: "
                 f"{key[0]}:{key[1]}"
             )
         fitted_by_key[key] = int(index)
-    prepared_by_key: dict[tuple[str, int], pd.Series] = {}
-    for _, row in prepared.iterrows():
-        key = _postgwas_finemap_row_key(row)
+    prepared_by_key: dict[tuple[str, int], dict[str, object]] = {}
+    for key, row in zip(_postgwas_finemap_frame_keys(prepared), prepared.to_dict("records")):
         if key not in prepared_by_key:
             prepared_by_key[key] = row
+    fitted_records = fitted.to_dict("records")
     rows: list[dict[str, object]] = []
     for (locus, cs_name, representative_snp), group in cs_rows.groupby(
         ["locus", "cs", "representative_snp"], sort=False, dropna=False
@@ -4921,7 +4955,7 @@ def _postgwas_build_finemap_cs_member_annotations(
             raise ValueError(
                 f"Fine-mapping CS {locus}/{cs_name} tag is absent from fitted rows: {tag_snp}"
             )
-        for _, member in group.iterrows():
+        for member in group.to_dict("records"):
             member_snp = str(member["snp"])
             member_key = _postgwas_finemap_row_key(member)
             fitted_index = fitted_by_key.get(member_key)
@@ -4934,7 +4968,7 @@ def _postgwas_build_finemap_cs_member_annotations(
                 member_beta = source_row.get("beta", np.nan)
                 member_se = source_row.get("se", np.nan)
             else:
-                source_row = fitted.iloc[int(fitted_index)]
+                source_row = fitted_records[int(fitted_index)]
                 member_beta = source_row.get("beta", np.nan)
                 member_se = source_row.get("se", np.nan)
             if fitted_index is None:
@@ -4999,21 +5033,23 @@ def _postgwas_merge_finemap_cs_members(
         member_rows = cs_rows.copy()
         member_rows["tag"] = member_rows["representative_snp"].astype(str)
         member_rows["rsqr"] = [
-            float(rsqr_by_member[(str(row["locus"]), str(row["snp"]))])
-            for _, row in member_rows.iterrows()
+            float(rsqr_by_member[(str(locus_val), str(snp_val))])
+            for locus_val, snp_val in zip(
+                member_rows["locus"].to_numpy(),
+                member_rows["snp"].to_numpy(),
+            )
         ]
         prepared_by_key = {
-            _postgwas_finemap_row_key(row): row
-            for _, row in prepared_rows.iterrows()
+            key: (beta_val, se_val)
+            for key, beta_val, se_val in zip(
+                _postgwas_finemap_frame_keys(prepared_rows),
+                prepared_rows["beta"].to_numpy(),
+                prepared_rows["se"].to_numpy(),
+            )
         }
-        member_rows["beta"] = [
-            prepared_by_key[_postgwas_finemap_row_key(row)]["beta"]
-            for _, row in member_rows.iterrows()
-        ]
-        member_rows["se"] = [
-            prepared_by_key[_postgwas_finemap_row_key(row)]["se"]
-            for _, row in member_rows.iterrows()
-        ]
+        member_keys = _postgwas_finemap_frame_keys(member_rows)
+        member_rows["beta"] = [prepared_by_key[key][0] for key in member_keys]
+        member_rows["se"] = [prepared_by_key[key][1] for key in member_keys]
         member_rows["posterior_mean"] = np.nan
         member_rows["pip"] = member_rows["pip"].astype(float)
         member_rows.loc[
@@ -5053,11 +5089,15 @@ def _postgwas_merge_finemap_cs_members(
         ["locus", "_merge_chrom", "_merge_pos"], keep="first"
     )
     cs_keys = {
-        (str(row["locus"]), str(row["_merge_chrom"]), int(row["_merge_pos"]))
-        for _, row in member_rows.iterrows()
+        (str(locus_val), str(chrom_val), int(pos_val))
+        for locus_val, chrom_val, pos_val in zip(
+            member_rows["locus"].to_numpy(),
+            member_rows["_merge_chrom"].to_numpy(),
+            member_rows["_merge_pos"].to_numpy(),
+        )
     }
     output_rows: list[dict[str, object]] = []
-    for _, member in member_rows.iterrows():
+    for member in member_rows.to_dict("records"):
         output_rows.append(
             {
                 "locus": member["locus"],
@@ -5076,7 +5116,7 @@ def _postgwas_merge_finemap_cs_members(
                 "coverage": member["coverage"],
             }
         )
-    for _, source in base.iterrows():
+    for source in base.to_dict("records"):
         key = (
             str(source["locus"]),
             _postgwas_finemap_normalize_chr(source["chrom"]),
@@ -7230,13 +7270,21 @@ def _project_gene_records_to_ld_spans(
         int(s["sid"]): s for s in ld_spans if int(s.get("count", 0)) > 0
     }
     rows: list[dict[str, object]] = []
-    for _, row in records.iterrows():
-        chrom = _normalize_chr(row["chrom_norm"])
-        r_start = int(min(int(row["start"]), int(row["end"])))
-        r_end = int(max(int(row["start"]), int(row["end"])))
-        feature = str(row["feature"])
-        strand = str(row["strand"])
-        attr = row["attribute"]
+    for chrom_raw, start_raw, end_raw, feature_raw, strand_raw, attr in zip(
+        records["chrom_norm"].to_numpy(),
+        records["start"].to_numpy(),
+        records["end"].to_numpy(),
+        records["feature"].to_numpy(),
+        records["strand"].to_numpy(),
+        records["attribute"].to_numpy(),
+    ):
+        chrom = _normalize_chr(chrom_raw)
+        s_val = int(start_raw)
+        e_val = int(end_raw)
+        r_start = s_val if s_val <= e_val else e_val
+        r_end = e_val if s_val <= e_val else s_val
+        feature = str(feature_raw)
+        strand = str(strand_raw)
         for sid, (bchrom, bstart, bend) in enumerate(bimrange_tuples):
             if chrom != _normalize_chr(bchrom):
                 continue
@@ -8076,10 +8124,11 @@ def _format_gene_annotation_dict(hits: pd.DataFrame) -> str:
     if hits is None or hits.shape[0] == 0:
         return "NA"
     out: dict[str, list[str]] = {}
-    for _, row in hits.iterrows():
-        gene = _clean_anno_token(row.iloc[3] if hits.shape[1] > 3 else "NA")
-        desc = _clean_anno_token(row.iloc[4] if hits.shape[1] > 4 else "NA")
-        add_desc = _clean_anno_token(row.iloc[5] if hits.shape[1] > 5 else "NA")
+    n_cols = int(hits.shape[1])
+    for row in hits.itertuples(index=False, name=None):
+        gene = _clean_anno_token(row[3] if n_cols > 3 else "NA")
+        desc = _clean_anno_token(row[4] if n_cols > 4 else "NA")
+        add_desc = _clean_anno_token(row[5] if n_cols > 5 else "NA")
         if gene not in out:
             out[gene] = [desc, add_desc]
         else:
@@ -8129,16 +8178,16 @@ def _normalize_bed_annotation_label(value: object) -> str:
 
 
 def _resolve_bed_annotation_row_meta(
-    row: pd.Series,
+    row: pd.Series | tuple[object, ...],
     *,
     chrom_norm: str,
     start: int,
     end: int,
 ) -> tuple[str, str, str, str]:
-    extras = [
-        _clean_anno_token(row.iloc[idx])
-        for idx in range(3, int(len(row)))
-    ]
+    if isinstance(row, pd.Series):
+        extras = [_clean_anno_token(row.iloc[idx]) for idx in range(3, int(len(row)))]
+    else:
+        extras = [_clean_anno_token(val) for val in row[3:]]
     feature_label = ""
     strand = "."
     named_tokens: list[str] = []
@@ -8627,10 +8676,10 @@ def _build_postgwas_bed_annotation_context(anno: pd.DataFrame) -> dict[str, obje
     feature_rows_by_chr: dict[str, list[tuple[int, int, str, str, str]]] = {}
     gene_meta: dict[str, dict[str, object]] = {}
 
-    for _, row in work.iterrows():
-        chrom_norm = str(row.iloc[0]).strip()
-        start = int(row.iloc[1])
-        end = int(row.iloc[2])
+    for row in work.itertuples(index=False, name=None):
+        chrom_norm = str(row[0]).strip()
+        start = int(row[1])
+        end = int(row[2])
         feature_label, gene_id, desc, strand = _resolve_bed_annotation_row_meta(
             row,
             chrom_norm=chrom_norm,
@@ -8727,8 +8776,13 @@ def _format_postgwas_gff_site_desc_direct_slow(
     gene_meta, row_gene_ids = _build_postgwas_local_gff_context(exact_hit)
     gene_features: dict[str, set[str]] = {}
     gene_order: list[str] = []
-    for idx, row in exact_hit.iterrows():
-        feature = str(row.get("feature", "")).strip().lower()
+    feature_vals = (
+        exact_hit["feature"].to_numpy()
+        if "feature" in exact_hit.columns
+        else ("",) * int(len(exact_hit))
+    )
+    for idx, feature_raw in zip(exact_hit.index.to_numpy(), feature_vals):
+        feature = str(feature_raw).strip().lower()
         if feature == "":
             continue
         for gene_id in row_gene_ids.get(int(idx), tuple()):
@@ -8762,14 +8816,29 @@ def _format_postgwas_gff_site_desc_direct_slow(
         nearby_hit["feature"].astype(str).str.strip().str.lower() == "gene"
     ].copy()
     nearby_records: list[tuple[int, int, str, str]] = []
-    for _, row in nearby_hit.iterrows():
-        attrs = row.get("attribute", [])
+    n_nearby = int(len(nearby_hit))
+    nearby_attrs = (
+        nearby_hit["attribute"].to_numpy()
+        if "attribute" in nearby_hit.columns
+        else ([],) * n_nearby
+    )
+    nearby_strands = (
+        nearby_hit["strand"].to_numpy()
+        if "strand" in nearby_hit.columns
+        else (".",) * n_nearby
+    )
+    for attrs, start_raw, end_raw, strand_raw in zip(
+        nearby_attrs,
+        nearby_hit["start"].to_numpy(),
+        nearby_hit["end"].to_numpy(),
+        nearby_strands,
+    ):
         gene_id = _normalize_gff_entity_id(_postgwas_attr_list_value(attrs, 0))
         if gene_id == "NA" or gene_id in exact_gene_ids:
             continue
-        start = int(row["start"])
-        end = int(row["end"])
-        strand = _clean_anno_token(row.get("strand", "."))
+        start = int(start_raw)
+        end = int(end_raw)
+        strand = _clean_anno_token(strand_raw)
         if pos_int < start:
             dist = int(start - pos_int)
             if dist > int(flank_bp):
@@ -9009,8 +9078,8 @@ def _format_postgwas_gff_broaden_direct(
         return "NA"
     out: list[str] = []
     seen: set[str] = set()
-    for _, row in hit.iterrows():
-        attrs = row.get("attribute", [])
+    attr_vals = hit["attribute"].to_numpy() if "attribute" in hit.columns else ()
+    for attrs in attr_vals:
         gene_id = _normalize_gff_entity_id(_postgwas_attr_list_value(attrs, 0))
         if gene_id == "NA" or gene_id in seen:
             continue
@@ -10281,10 +10350,14 @@ def _ldclump_significant_snps(
             task_id = progress.add_task("LD clumping...", total=int(work.shape[0]))
 
         try:
-            for _, row in work.iterrows():
+            for lead_chr_raw, lead_pos_raw, lead_p_raw in zip(
+                work[chr_col].to_numpy(),
+                work[pos_col].to_numpy(),
+                work[p_col].to_numpy(),
+            ):
                 try:
-                    lead_chr = str(row[chr_col])
-                    lead_pos = int(row[pos_col])
+                    lead_chr = str(lead_chr_raw)
+                    lead_pos = int(lead_pos_raw)
                     lead_key = (lead_chr, lead_pos)
                     lead_idx = key_to_row.get(lead_key)
                     if lead_idx is None or not bool(remaining[lead_idx]):
@@ -10437,7 +10510,7 @@ def _ldclump_significant_snps(
                         (
                             lead_chr,
                             lead_pos,
-                            float(row[p_col]),
+                            float(lead_p_raw),
                             ld_start,
                             ld_end,
                             nsnps,
@@ -10723,11 +10796,16 @@ def _postgwas_finemap_ldclump_from_matrix(
     clump_dict: dict[tuple[str, int], list[tuple[str, int]]] = {}
     fold_r2: dict[tuple[str, int], dict[tuple[str, int], float]] = {}
     window_bp = max(1, abs(int(locus[2]) - int(locus[1])))
-    for work_idx, row in work.iterrows():
+    for work_idx, lead_chr_raw, lead_pos_raw, lead_priority_raw in zip(
+        work.index.to_numpy(),
+        work["chrom_norm"].to_numpy(),
+        work["pos"].to_numpy(),
+        work["_finemap_priority"].to_numpy(),
+    ):
         if not bool(remaining[int(work_idx)]):
             continue
-        lead_chr = str(row["chrom_norm"])
-        lead_pos = int(row["pos"])
+        lead_chr = str(lead_chr_raw)
+        lead_pos = int(lead_pos_raw)
         start = lead_pos - window_bp
         end = lead_pos + window_bp
         win_idx = np.flatnonzero(
@@ -10770,7 +10848,7 @@ def _postgwas_finemap_ldclump_from_matrix(
             (
                 lead_chr,
                 lead_pos,
-                float(row["_finemap_priority"]),
+                float(lead_priority_raw),
                 ld_start,
                 ld_end,
                 len(clumped),
@@ -11110,10 +11188,9 @@ def _postgwas_build_susie_locus_plot_record(
     if not np.isfinite(scatter_size_value) or scatter_size_value <= 0.0:
         raise ValueError("SuSiE locus plot scatter size must be finite and > 0.")
 
-    annotation_by_key: dict[tuple[str, int], pd.Series] = {}
+    annotation_by_key: dict[tuple[str, int], dict[str, object]] = {}
     if not output.empty:
-        for _, row in output.iterrows():
-            key = _postgwas_finemap_row_key(row)
+        for key, row in zip(_postgwas_finemap_frame_keys(output), output.to_dict("records")):
             if key in annotation_by_key:
                 raise ValueError(
                     "SuSiE locus plot output contains duplicate coordinates: "
@@ -11121,7 +11198,7 @@ def _postgwas_build_susie_locus_plot_record(
                 )
             annotation_by_key[key] = row
 
-    def _annotation_value(row: pd.Series, name: str) -> object:
+    def _annotation_value(row: dict[str, object], name: str) -> object:
         value = row.get(name, pd.NA)
         return value
 
@@ -11131,10 +11208,7 @@ def _postgwas_build_susie_locus_plot_record(
         text_value = str(value).strip()
         return text_value if text_value else None
 
-    point_keys = [
-        _postgwas_finemap_row_key(row)
-        for _, row in prepared.iterrows()
-    ]
+    point_keys = _postgwas_finemap_frame_keys(prepared)
     point_chrom = prepared["chrom"].tolist()
     point_pos = pd.to_numeric(prepared["pos"], errors="raise").astype(np.int64).tolist()
     if layout is None:
@@ -11153,15 +11227,16 @@ def _postgwas_build_susie_locus_plot_record(
     point_rsqr = np.full(len(prepared), np.nan, dtype=np.float64)
     fitted_by_key: dict[tuple[str, int], int] = {}
     fitted_by_snp: dict[str, list[tuple[str, int]]] = {}
-    for index, (_, row) in enumerate(fitted.iterrows()):
-        fitted_key = _postgwas_finemap_row_key(row)
+    for index, (fitted_key, snp_val) in enumerate(
+        zip(_postgwas_finemap_frame_keys(fitted), fitted["snp"].to_numpy())
+    ):
         if fitted_key in fitted_by_key:
             raise ValueError(
                 "SuSiE locus plot fitted rows contain duplicate coordinates: "
                 f"{fitted_key[0]}:{fitted_key[1]}"
             )
         fitted_by_key[fitted_key] = int(index)
-        fitted_by_snp.setdefault(str(row["snp"]), []).append(fitted_key)
+        fitted_by_snp.setdefault(str(snp_val), []).append(fitted_key)
     for row_index, key in enumerate(point_keys):
         annotation = annotation_by_key.get(key)
         cs = _cs_name(_annotation_value(annotation, "cs_set")) if annotation is not None else None
@@ -11548,13 +11623,21 @@ def _project_gene_records_to_plot_x(
             seg_by_key[(str(seg["chrom_norm"]), sid)] = seg
 
     rows: list[dict[str, object]] = []
-    for _, row in records.iterrows():
-        chrom = _normalize_chr(row["chrom_norm"])
-        r_start = int(min(int(row["start"]), int(row["end"])))
-        r_end = int(max(int(row["start"]), int(row["end"])))
-        feature = str(row["feature"])
-        strand = str(row["strand"])
-        attr = row["attribute"]
+    for chrom_raw, start_raw, end_raw, feature_raw, strand_raw, attr in zip(
+        records["chrom_norm"].to_numpy(),
+        records["start"].to_numpy(),
+        records["end"].to_numpy(),
+        records["feature"].to_numpy(),
+        records["strand"].to_numpy(),
+        records["attribute"].to_numpy(),
+    ):
+        chrom = _normalize_chr(chrom_raw)
+        s_val = int(start_raw)
+        e_val = int(end_raw)
+        r_start = s_val if s_val <= e_val else e_val
+        r_end = e_val if s_val <= e_val else s_val
+        feature = str(feature_raw)
+        strand = str(strand_raw)
 
         for sid, (bchrom, bstart, bend) in enumerate(bimrange_tuples):
             bchrom_norm = _normalize_chr(bchrom)

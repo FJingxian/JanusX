@@ -3336,6 +3336,8 @@ def _is_vcf_or_hmp_like_input(path_or_prefix: str) -> bool:
 def _decode_packed_subset_to_dense_raw_f32(
     packed_ctx: dict[str, typing.Any],
     sample_indices: np.ndarray,
+    *,
+    impute_missing: bool = False,
 ) -> np.ndarray:
     if _jxrs is None or (
         (not hasattr(_jxrs, "bed_packed_decode_rows_f32"))
@@ -3370,6 +3372,7 @@ def _decode_packed_subset_to_dense_raw_f32(
             row_flip,
             maf,
             sidx,
+            impute_missing=bool(impute_missing),
         )
     else:
         source_prefix_raw = packed_ctx.get("source_prefix", None)
@@ -3383,6 +3386,7 @@ def _decode_packed_subset_to_dense_raw_f32(
             row_flip,
             maf,
             sidx,
+            impute_missing=bool(impute_missing),
         )
     dense = np.ascontiguousarray(np.asarray(decoded, dtype=np.float32), dtype=np.float32)
     if dense.ndim != 2 or int(dense.shape[0]) != m:

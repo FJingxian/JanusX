@@ -589,7 +589,8 @@ pub fn bed_stream_empirical_stats_subset_f64<'py>(
     row_indices,
     row_flip,
     row_maf,
-    sample_indices=None
+    sample_indices=None,
+    impute_missing=true
 ))]
 pub fn bed_packed_decode_rows_f32<'py>(
     py: Python<'py>,
@@ -599,6 +600,7 @@ pub fn bed_packed_decode_rows_f32<'py>(
     row_flip: PyReadonlyArray1<'py, bool>,
     row_maf: PyReadonlyArray1<'py, f32>,
     sample_indices: Option<PyReadonlyArray1<'py, i64>>,
+    impute_missing: bool,
 ) -> PyResult<Bound<'py, PyArray2<f32>>> {
     let packed_arr = packed.as_array();
     if packed_arr.ndim() != 2 {
@@ -656,7 +658,11 @@ pub fn bed_packed_decode_rows_f32<'py>(
             let row = &packed_flat[src_row * bytes_per_snp..(src_row + 1) * bytes_per_snp];
             let meta_row = if meta_is_packed_space { src_row } else { i_row };
             let flip = row_flip[meta_row];
-            let mean_g = (2.0_f32 * row_maf[meta_row]).max(0.0);
+            let missing_val = if impute_missing {
+                (2.0_f32 * row_maf[meta_row]).max(0.0)
+            } else {
+                f32::NAN
+            };
             for (j, &sidx) in sample_idx.iter().enumerate() {
                 let b = row[sidx >> 2];
                 let code = (b >> ((sidx & 3) * 2)) & 0b11;
@@ -664,7 +670,7 @@ pub fn bed_packed_decode_rows_f32<'py>(
                     0b00 => 0.0_f32,
                     0b10 => 1.0_f32,
                     0b11 => 2.0_f32,
-                    _ => mean_g,
+                    _ => missing_val,
                 };
                 if flip && code != 0b01 {
                     gv = 2.0_f32 - gv;
@@ -689,7 +695,8 @@ pub fn bed_packed_decode_rows_f32<'py>(
     row_flip,
     row_maf,
     sample_indices=None,
-    mmap_window_mb=None
+    mmap_window_mb=None,
+    impute_missing=true
 ))]
 pub fn bed_decode_rows_f32_from_meta<'py>(
     py: Python<'py>,
@@ -699,6 +706,7 @@ pub fn bed_decode_rows_f32_from_meta<'py>(
     row_maf: PyReadonlyArray1<'py, f32>,
     sample_indices: Option<PyReadonlyArray1<'py, i64>>,
     mmap_window_mb: Option<usize>,
+    impute_missing: bool,
 ) -> PyResult<Bound<'py, PyArray2<f32>>> {
     let row_idx_raw = row_indices.as_slice()?.to_vec();
     let row_flip_vec: Vec<bool> = match crate::stats_common::array_standard_slice(&row_flip) {
@@ -767,12 +775,16 @@ pub fn bed_decode_rows_f32_from_meta<'py>(
                     let src_row = rel_indices[i_row];
                     let row = &packed_slice[src_row * bytes_per_snp..(src_row + 1) * bytes_per_snp];
                     let flip = row_flip_vec[i_row];
-                    let mean_g = (2.0_f32 * row_maf_vec[i_row]).max(0.0);
+                    let missing_val = if impute_missing {
+                        (2.0_f32 * row_maf_vec[i_row]).max(0.0)
+                    } else {
+                        f32::NAN
+                    };
                     if full_sample_fast {
                         let value_lut = if flip {
-                            [2.0_f32, mean_g, 1.0_f32, 0.0_f32]
+                            [2.0_f32, missing_val, 1.0_f32, 0.0_f32]
                         } else {
-                            [0.0_f32, mean_g, 1.0_f32, 2.0_f32]
+                            [0.0_f32, missing_val, 1.0_f32, 2.0_f32]
                         };
                         decode_row_centered_full_lut(
                             row,
@@ -787,7 +799,7 @@ pub fn bed_decode_rows_f32_from_meta<'py>(
                             let code = (b >> ((sid & 3) * 2)) & 0b11;
                             let mut gv = decode_plink_bed_hardcall(code)
                                 .map(|v| v as f32)
-                                .unwrap_or(mean_g);
+                                .unwrap_or(missing_val);
                             if flip && code != 0b01 {
                                 gv = 2.0_f32 - gv;
                             }
@@ -2650,6 +2662,7 @@ mod tests {
                 row_flip.readonly(),
                 row_maf.readonly(),
                 Some(sample_indices.readonly()),
+                true,
             )
             .expect("empty sample subset should decode to an empty matrix");
 
@@ -2677,6 +2690,7 @@ mod tests {
                 row_flip.readonly(),
                 row_maf.readonly(),
                 None,
+                true,
             )
             .expect("compact metadata should be accepted");
 

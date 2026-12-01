@@ -329,9 +329,17 @@ class MLGS:
         self.sample_count_ = int(self.X_marker.shape[0])
         self.cov_count_ = 0 if self.cov is None else int(self.cov.shape[1])
 
-        self.X_marker, self.marker_means_ = _impute_matrix_with_means(self.X_marker)
-        if self.cov is not None:
-            self.cov, self.cov_means_ = _impute_matrix_with_means(self.cov.astype(np.float32, copy=False))
+        self._X_marker_raw = self.X_marker
+        self._cov_raw = (
+            self.cov.astype(np.float32, copy=False) if self.cov is not None else None
+        )
+        self._has_missing_features = bool(
+            (not np.isfinite(self._X_marker_raw).all())
+            or (self._cov_raw is not None and not np.isfinite(self._cov_raw).all())
+        )
+        self.X_marker, self.marker_means_ = _impute_matrix_with_means(self._X_marker_raw)
+        if self._cov_raw is not None:
+            self.cov, self.cov_means_ = _impute_matrix_with_means(self._cov_raw)
         else:
             self.cov_means_ = None
 
@@ -1083,6 +1091,19 @@ class MLGS:
             random_state=self.seed if random_state is None else int(random_state),
         )
 
+    def _fold_matrices(self, tr: np.ndarray, va: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if not self._has_missing_features:
+            return self.X[tr], self.X[va]
+        X_tr_m, m_means = _impute_matrix_with_means(self._X_marker_raw[tr])
+        X_va_m = _apply_column_means(self._X_marker_raw[va], m_means)
+        if self._cov_raw is not None:
+            X_tr_c, c_means = _impute_matrix_with_means(self._cov_raw[tr])
+            X_va_c = _apply_column_means(self._cov_raw[va], c_means)
+        else:
+            X_tr_c = None
+            X_va_c = None
+        return self._merge_features(X_tr_m, X_tr_c), self._merge_features(X_va_m, X_va_c)
+
     def _evaluate_candidate_once(
         self,
         params: dict[str, Any],
@@ -1099,25 +1120,46 @@ class MLGS:
 
         for fold_id, (tr, va) in enumerate(splitter.split(self.X), start=1):
             est = self._build_estimator(params)
-            X_tr = self.X[tr]
             y_tr = self.y[tr]
-            X_va = self.X[va]
             y_va = self.y[va]
 
             with self._thread_context():
                 with warnings.catch_warnings(record=True) as fit_warnings:
                     warnings.simplefilter("always", ConvergenceWarning)
                     if self.method == "xgb":
-                        est.fit(
-                            X_tr,
-                            y_tr,
-                            eval_set=[(X_va, y_va)],
-                            verbose=False,
-                        )
-                        best_iter = getattr(est, "best_iteration", None)
-                        if best_iter is not None:
-                            boost_rounds.append(int(best_iter) + 1)
+                        # Split an internal early-stopping holdout strictly from tr
+                        # before imputing missing values so neither X_es nor X_va
+                        # leaks into imputation or XGBoost early stopping.
+                        n_tr = int(y_tr.size)
+                        if n_tr >= 20:
+                            es_seed = int(self.seed if splitter_seed is None else splitter_seed) + fold_id * 1009
+                            es_rng = np.random.default_rng(es_seed)
+                            perm = es_rng.permutation(n_tr)
+                            n_es = max(4, int(round(n_tr * 0.15)))
+                            es_tr = tr[perm[:n_es]]
+                            fit_tr = tr[perm[n_es:]]
+                            X_fit, X_es = self._fold_matrices(fit_tr, es_tr)
+                            _, X_va = self._fold_matrices(fit_tr, va)
+                            est.fit(
+                                X_fit,
+                                self.y[fit_tr],
+                                eval_set=[(X_es, self.y[es_tr])],
+                                verbose=False,
+                            )
+                            best_iter = getattr(est, "best_iteration", None)
+                            if best_iter is not None:
+                                boost_rounds.append(int(best_iter) + 1)
+                        else:
+                            X_tr, X_va = self._fold_matrices(tr, va)
+                            capped_n = min(int(est.get_params().get("n_estimators", 200)), 200)
+                            est.set_params(
+                                early_stopping_rounds=None,
+                                n_estimators=capped_n,
+                            )
+                            est.fit(X_tr, y_tr, verbose=False)
+                            boost_rounds.append(int(capped_n))
                     else:
+                        X_tr, X_va = self._fold_matrices(tr, va)
                         est.fit(X_tr, y_tr)
                         if self.method == "gbdt":
                             best_iter = getattr(est, "n_iter_", None)
@@ -1281,30 +1323,33 @@ class MLGS:
             else None
         )
 
-        final_params = dict(self.best_params_)
-        if self.method == "gbdt" and self.best_boost_rounds_ is not None:
-            final_params["max_iter"] = int(max(50, self.best_boost_rounds_))
-            final_params["early_stopping"] = False
-        if self.method == "xgb" and self.best_boost_rounds_ is not None:
-            final_params["n_estimators"] = int(max(50, self.best_boost_rounds_))
-            final_params["early_stopping_rounds"] = None
-
+        final_params = self._resolve_final_params()
         self.model = self._build_estimator(final_params)
         with self._thread_context():
             self.model.fit(self.X, self.y)
         return self
 
-    def get_final_params(self) -> dict[str, Any]:
+    def _resolve_final_params(self) -> dict[str, Any]:
         if self.best_params_ is None:
             raise RuntimeError("MLGS model is not fitted. Call fit() first.")
         final_params = dict(self.best_params_)
-        if self.method == "gbdt" and self.best_boost_rounds_ is not None:
-            final_params["max_iter"] = int(max(50, self.best_boost_rounds_))
+        if self.method == "gbdt":
+            if self.best_boost_rounds_ is not None:
+                final_params["max_iter"] = int(max(50, self.best_boost_rounds_))
             final_params["early_stopping"] = False
-        if self.method == "xgb" and self.best_boost_rounds_ is not None:
-            final_params["n_estimators"] = int(max(50, self.best_boost_rounds_))
+        if self.method == "xgb":
+            if self.best_boost_rounds_ is not None:
+                final_params["n_estimators"] = int(max(50, self.best_boost_rounds_))
+            else:
+                final_params["n_estimators"] = min(
+                    int(final_params.get("n_estimators", 200)),
+                    200,
+                )
             final_params["early_stopping_rounds"] = None
         return final_params
+
+    def get_final_params(self) -> dict[str, Any]:
+        return self._resolve_final_params()
 
     def fit_with_params(self, params: dict[str, Any]) -> "MLGS":
         final_params = dict(params)

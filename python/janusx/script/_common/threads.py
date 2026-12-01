@@ -169,11 +169,17 @@ def _detect_sge_local_slots() -> int | None:
     return None
 
 
-def _first_positive_named(items: list[tuple[str, int | None]]) -> tuple[int | None, str | None]:
-    for name, value in items:
-        if value is not None and int(value) > 0:
-            return int(value), str(name)
-    return None, None
+def _min_positive_named(items: list[tuple[str, int | None]]) -> tuple[int | None, str | None]:
+    positive = [
+        (str(name), int(value))
+        for name, value in items
+        if value is not None and int(value) > 0
+    ]
+    if not positive:
+        return None, None
+    min_value = min(value for _, value in positive)
+    sources = ",".join(name for name, value in positive if value == min_value)
+    return int(min_value), sources
 
 
 def detect_thread_budget_info() -> dict[str, Any]:
@@ -191,10 +197,10 @@ def detect_thread_budget_info() -> dict[str, Any]:
         ("NCPUS", _parse_positive_env_int("NCPUS")),
     ]
 
-    scheduler_local_threads, scheduler_local_source = _first_positive_named(
+    scheduler_local_threads, scheduler_local_source = _min_positive_named(
         scheduler_local_candidates
     )
-    scheduler_total_threads, scheduler_total_source = _first_positive_named(
+    scheduler_total_threads, scheduler_total_source = _min_positive_named(
         scheduler_total_candidates
     )
     affinity_cpus = _detect_affinity_cpus()

@@ -449,17 +449,10 @@ fn build_compact_events_from_segments(
 /// for synthetic bin-only `JHIBD01` test fixtures where `segments` is empty).
 fn build_compact_events_from_sparse_bins(cb: &ChromosomeAncestryBinsSparse) -> CompactChromEvents {
     let n_bins = cb.bin_starts_bp.len();
-    let bin_widths_bp: Vec<u64> = (0..n_bins)
-        .map(|b| {
-            let s = cb.bin_starts_bp[b];
-            let e = cb.bin_ends_bp.get(b).copied().unwrap_or(s);
-            e.saturating_sub(s).saturating_add(1).max(1)
-        })
-        .collect();
     let mut out = CompactChromEvents {
         chrom_idx: cb.chrom_idx,
-        bin_starts_bp: cb.bin_starts_bp.clone(),
-        bin_widths_bp,
+        bin_starts_bp: Vec::with_capacity(n_bins),
+        bin_widths_bp: Vec::with_capacity(n_bins),
         delta_ptr: Vec::with_capacity(n_bins + 1),
         delta_sample: Vec::new(),
         delta_parent: Vec::new(),
@@ -477,7 +470,18 @@ fn build_compact_events_from_sparse_bins(cb: &ChromosomeAncestryBinsSparse) -> C
     for b in 0..n_bins {
         let cur_start = cb.bin_ptr[b] as usize;
         let cur_end = cb.bin_ptr[b + 1] as usize;
-        if b % CHUNK_BINS == 0 {
+        // Skip all-zero bins (retained in JHIBD05 for fixed-grid alignment and mass
+        // conservation) so GRM weights and hGWAS only evaluate bins with active dosage.
+        if cur_start == cur_end {
+            continue;
+        }
+        let out_b = out.bin_starts_bp.len();
+        let s = cb.bin_starts_bp[b];
+        let e = cb.bin_ends_bp.get(b).copied().unwrap_or(s);
+        out.bin_starts_bp.push(s);
+        out.bin_widths_bp
+            .push(e.saturating_sub(s).saturating_add(1).max(1));
+        if out_b % CHUNK_BINS == 0 {
             for pos in cur_start..cur_end {
                 let d = cb.dosage[pos];
                 if d != 0.0 && d.is_finite() {
@@ -559,7 +563,13 @@ impl CompactHgwasArchive {
         let n_samples = anc.target_sample_ids.len();
         let n_parents = anc.reference_sample_ids.len().max(1);
 
-        let chrom_events: Vec<CompactChromEvents> = if !anc.segments.is_empty() {
+        let chrom_events: Vec<CompactChromEvents> = if !anc.fallback_chrom_bins.is_empty() {
+            validate_incremental_sparse_bins(&anc.fallback_chrom_bins, n_samples, n_parents)?;
+            anc.fallback_chrom_bins
+                .par_iter()
+                .map(build_compact_events_from_sparse_bins)
+                .collect()
+        } else if !anc.segments.is_empty() {
             let mut segs_by_chrom: Vec<Vec<&crate::haploid::types::AncestrySegment>> =
                 vec![Vec::new(); n_chroms];
             for seg in &anc.segments {
@@ -582,11 +592,7 @@ impl CompactHgwasArchive {
                 })
                 .collect()
         } else {
-            validate_incremental_sparse_bins(&anc.fallback_chrom_bins, n_samples, n_parents)?;
-            anc.fallback_chrom_bins
-                .par_iter()
-                .map(build_compact_events_from_sparse_bins)
-                .collect()
+            Vec::new()
         };
 
         let total_bins: usize = chrom_events.iter().map(|ce| ce.bin_starts_bp.len()).sum();

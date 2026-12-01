@@ -40,6 +40,8 @@ pub enum AncestryModel {
     Mott,
     /// Noise-adaptive open-set hidden Markov model with posterior-based ancestry inference.
     Naohmm,
+    /// Self-calibrated Forward-Backward soft posterior dosage HMM (empirical kappa + map transitions).
+    Fb,
 }
 
 /// Within-Known-run parent decoding mode for `naohmm` (`--naohmm-decode`).
@@ -52,6 +54,17 @@ pub enum NaohmmDecodeMode {
     /// Minimum-expected-risk path decoding with a switch penalty inside each
     /// contiguous `Known` run, preserving `Missing`/`OutOfPanel`/`Ambiguous` boundaries.
     Path,
+}
+
+/// On-disk soft-posterior dosage encoding for `JHIBD05\0` archives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DosageEncoding {
+    /// Lossless `f32` soft dosages (default).
+    #[default]
+    F32,
+    /// Eight-bit founder dosage shares with a separately stored total kept mass.
+    U8,
 }
 
 fn default_threads() -> usize {
@@ -256,6 +269,18 @@ pub struct HaploidIbdConfig {
     pub naohmm_write_step_posteriors: bool,
     pub cm_per_mb: f64,
     pub write_tsv: bool,
+    #[serde(default)]
+    pub fb_dosage_encoding: DosageEncoding,
+    /// Gate FB soft dosages at the haplotype level using Viterbi `DivergentSegment`
+    /// physical overlaps (moving gated mass into `unknown_mass`, default: `false`).
+    #[serde(default)]
+    pub fb_viterbi_gate: bool,
+    /// Retain FB dosages across bounded missing gaps with confident same-founder flanks.
+    #[serde(default)]
+    pub fb_bridge_same_founder_gaps: bool,
+    /// Include a reference-calibrated near-panel component in the FB Unknown emission.
+    #[serde(default)]
+    pub fb_near_background: bool,
     /// Enable ARG-inspired 2-Pass *de novo* out-of-panel (OOP) ancestral haplotype
     /// discovery in Viterbi ancestry mode (`--discover-oop`, default: `false`).
     #[serde(default)]
@@ -330,6 +355,10 @@ impl Default for HaploidIbdConfig {
             naohmm_write_step_posteriors: false,
             cm_per_mb: default_cm_per_mb(),
             write_tsv: false,
+            fb_dosage_encoding: DosageEncoding::F32,
+            fb_viterbi_gate: false,
+            fb_bridge_same_founder_gaps: false,
+            fb_near_background: false,
             discover_oop: false,
             oop_window_bp: default_oop_window_bp(),
             oop_max_tracks: default_oop_max_tracks(),
@@ -578,7 +607,7 @@ impl BitHaplotypeMatrix {
 /// interpolation and constant-rate fallback.
 #[derive(Debug, Clone)]
 pub struct GeneticMap {
-    chrom_points: HashMap<String, Vec<(u64, f64)>>,
+    pub(crate) chrom_points: HashMap<String, Vec<(u64, f64)>>,
     cm_per_mb: f64,
 }
 
@@ -669,6 +698,43 @@ impl GeneticMap {
                     cm0 + frac * (cm1 - cm0)
                 }
             }
+        }
+    }
+
+    /// Monotone inverse of `interpolate_cm`: maps a genetic position `cm` back to
+    /// a physical `bp` coordinate using the same anchor points and `cm_per_mb`
+    /// tail extrapolation rate, ensuring identical grid `bp` boundaries across
+    /// marker densities sharing the same genetic map.
+    pub fn invert_cm_to_bp(&self, chrom: &str, cm: f64) -> u64 {
+        let cm = cm.max(0.0);
+        let Some(points) = self.chrom_points.get(chrom) else {
+            return ((cm / self.cm_per_mb) * 1_000_000.0).round().max(1.0) as u64;
+        };
+        if points.is_empty() {
+            return ((cm / self.cm_per_mb) * 1_000_000.0).round().max(1.0) as u64;
+        }
+        let (bp0, cm0) = points[0];
+        if cm <= cm0 {
+            let delta_bp = (((cm0 - cm) / self.cm_per_mb) * 1_000_000.0).round() as u64;
+            return bp0.saturating_sub(delta_bp).max(1);
+        }
+        let (bp_last, cm_last) = points[points.len() - 1];
+        if cm > cm_last {
+            let delta_bp = (((cm - cm_last) / self.cm_per_mb) * 1_000_000.0).round() as u64;
+            return bp_last.saturating_add(delta_bp).max(1);
+        }
+        let idx = points.partition_point(|&(_, c)| c < cm);
+        if idx == 0 {
+            return bp0.max(1);
+        }
+        let (b_lo, c_lo) = points[idx - 1];
+        let (b_hi, c_hi) = points[idx];
+        if c_hi <= c_lo || b_hi <= b_lo {
+            b_lo.max(1)
+        } else {
+            let frac = ((cm - c_lo) / (c_hi - c_lo)).clamp(0.0, 1.0);
+            b_lo.saturating_add((frac * (b_hi - b_lo) as f64).round() as u64)
+                .max(1)
         }
     }
 }

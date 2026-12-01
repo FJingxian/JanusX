@@ -490,7 +490,7 @@ fn count_observed_markers(
 }
 
 #[inline]
-fn log_sum_exp2(a: f64, b: f64) -> f64 {
+pub(crate) fn log_sum_exp2(a: f64, b: f64) -> f64 {
     let m = a.max(b);
     if !m.is_finite() {
         return m;
@@ -499,7 +499,7 @@ fn log_sum_exp2(a: f64, b: f64) -> f64 {
 }
 
 #[inline]
-fn log_mean_exp(vals: &[f64]) -> f64 {
+pub(crate) fn log_mean_exp(vals: &[f64]) -> f64 {
     if vals.is_empty() {
         return 0.0;
     }

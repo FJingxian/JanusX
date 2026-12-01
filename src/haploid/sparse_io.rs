@@ -3,7 +3,9 @@
 
 use super::ancestry::ChromosomeAncestryBinsSparse;
 use super::ibd::SparseIbdKinshipCsr;
-use super::types::{AncestrySegment, DivergentSegment, HaploidIbdMode, IbdSegment};
+use super::types::{
+    AncestrySegment, DivergentSegment, DosageEncoding, HaploidIbdMode, IbdSegment,
+};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use rayon::prelude::*;
@@ -18,6 +20,7 @@ pub const JHIBD_MAGIC: &[u8; 8] = b"JHIBD01\0";
 pub const JHIBD_MAGIC_V2: &[u8; 8] = b"JHIBD02\0";
 pub const JHIBD_MAGIC_V3: &[u8; 8] = b"JHIBD03\0";
 pub const JHIBD_MAGIC_V4: &[u8; 8] = b"JHIBD04\0";
+pub const JHIBD_MAGIC_V5: &[u8; 8] = b"JHIBD05\0";
 static TMP_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Raw chunk size (1 MiB) per independent zstd frame when multi-threaded
@@ -112,7 +115,7 @@ enum HaploidSparsePayloadV3 {
 }
 
 /// Frozen binary layout for `ChromosomeAncestryBinsSparse` in `JHIBD04\0`.
-/// Shared by legacy JHIBD01 and JHIBD04 to keep their bin layout stable.
+/// Preserved verbatim so legacy `JHIBD04\0` archives remain 100% readable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ChromosomeAncestryBinsSparseV4 {
     chrom_idx: u16,
@@ -142,6 +145,9 @@ impl From<ChromosomeAncestryBinsSparseV4> for ChromosomeAncestryBinsSparse {
             sample_idx: v4.sample_idx,
             parent_idx: v4.parent_idx,
             dosage: v4.dosage,
+            unknown_mass: Vec::new(),
+            pruned_mass: Vec::new(),
+            missing_mass: Vec::new(),
         }
     }
 }
@@ -260,6 +266,196 @@ impl From<HaploidSparseArchiveV1> for HaploidSparseArchive {
             divergent_segments: None,
         }
     }
+}
+
+/// Soft-dosage storage encoding for `JHIBD05\0`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum EncodedDosagesV5 {
+    F32(Vec<f32>),
+    /// Sum-preserving share quantization: for each `(bin, sample)`, stores the
+    /// kept-founder total mass in `kept_mass_u16` (`u16` fixed-point in `[0, 1]`)
+    /// and quantizes each kept founder's share within that total into `u8`
+    /// integers summing strictly to `255` via the largest-remainder method.
+    U8 {
+        shares: Vec<u8>,
+        kept_mass_u16: Vec<u16>,
+    },
+}
+
+/// Compact `JHIBD05\0` soft-posterior bins with explicit per-`(bin, sample)`
+/// mass-conservation arrays (`u16` fixed-point in `[0, 65535] -> [0.0, 1.0]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ChromosomeAncestryBinsSparseV5 {
+    chrom_idx: u16,
+    n_target_samples: usize,
+    n_parents: usize,
+    bin_starts_bp: Vec<u64>,
+    bin_ends_bp: Vec<u64>,
+    bin_starts_cm: Vec<f32>,
+    bin_ends_cm: Vec<f32>,
+    bin_ptr: Vec<u64>,
+    sample_idx: Vec<u32>,
+    parent_idx: Vec<u32>,
+    dosages: EncodedDosagesV5,
+    unknown_mass_u16: Vec<u16>,
+    pruned_mass_u16: Vec<u16>,
+    missing_mass_u16: Vec<u16>,
+}
+
+#[inline]
+fn f32_mass_to_u16(v: f32) -> u16 {
+    (v.clamp(0.0, 1.0) * 65535.0).round() as u16
+}
+
+#[inline]
+fn u16_mass_to_f32(q: u16) -> f32 {
+    q as f32 / 65535.0
+}
+
+/// Quantize a non-negative slice of kept-founder dosages for one `(bin, sample)`
+/// into `u8` shares that sum strictly to `255` using the largest-remainder
+/// (Hamilton) method, returning the quantized total kept mass as `u16`.
+fn quantize_sample_shares_u8(dosages: &[f32], out_shares: &mut [u8]) -> u16 {
+    debug_assert_eq!(dosages.len(), out_shares.len());
+    let total: f64 = dosages.iter().map(|&d| (d as f64).max(0.0)).sum();
+    if total <= 0.0 || dosages.is_empty() {
+        out_shares.fill(0);
+        return 0;
+    }
+    let total_u16 = f32_mass_to_u16(total as f32);
+    if dosages.len() == 1 {
+        out_shares[0] = 255;
+        return total_u16;
+    }
+    let mut sum_floor: u32 = 0;
+    let mut remainders: Vec<(f64, usize)> = Vec::with_capacity(dosages.len());
+    for (i, &d) in dosages.iter().enumerate() {
+        let scaled = ((d as f64).max(0.0) / total) * 255.0;
+        let fl = scaled.floor().min(255.0) as u8;
+        out_shares[i] = fl;
+        sum_floor += fl as u32;
+        remainders.push((scaled - fl as f64, i));
+    }
+    let deficit = 255u32.saturating_sub(sum_floor) as usize;
+    if deficit > 0 {
+        remainders.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for &(_, idx) in remainders.iter().take(deficit) {
+            out_shares[idx] = out_shares[idx].saturating_add(1);
+        }
+    }
+    total_u16
+}
+
+impl ChromosomeAncestryBinsSparseV5 {
+    fn from_sparse(cb: &ChromosomeAncestryBinsSparse, encoding: DosageEncoding) -> Self {
+        let dosages = match encoding {
+            DosageEncoding::F32 => EncodedDosagesV5::F32(cb.dosage.clone()),
+            DosageEncoding::U8 => {
+                let n_bins = cb.bin_starts_bp.len();
+                let n_samples = cb.n_target_samples;
+                let mut shares = vec![0u8; cb.dosage.len()];
+                let mut kept_mass_u16 = vec![0u16; n_bins * n_samples];
+                for b in 0..n_bins {
+                    let lo = cb.bin_ptr[b] as usize;
+                    let hi = cb.bin_ptr[b + 1] as usize;
+                    let base = b * n_samples;
+                    let mut cur = lo;
+                    while cur < hi {
+                        let s = cb.sample_idx[cur] as usize;
+                        let mut end = cur + 1;
+                        while end < hi && cb.sample_idx[end] as usize == s {
+                            end += 1;
+                        }
+                        let q_tot =
+                            quantize_sample_shares_u8(&cb.dosage[cur..end], &mut shares[cur..end]);
+                        if s < n_samples {
+                            kept_mass_u16[base + s] = q_tot;
+                        }
+                        cur = end;
+                    }
+                }
+                EncodedDosagesV5::U8 {
+                    shares,
+                    kept_mass_u16,
+                }
+            }
+        };
+        Self {
+            chrom_idx: cb.chrom_idx,
+            n_target_samples: cb.n_target_samples,
+            n_parents: cb.n_parents,
+            bin_starts_bp: cb.bin_starts_bp.clone(),
+            bin_ends_bp: cb.bin_ends_bp.clone(),
+            bin_starts_cm: cb.bin_starts_cm.clone(),
+            bin_ends_cm: cb.bin_ends_cm.clone(),
+            bin_ptr: cb.bin_ptr.clone(),
+            sample_idx: cb.sample_idx.clone(),
+            parent_idx: cb.parent_idx.clone(),
+            dosages,
+            unknown_mass_u16: cb.unknown_mass.iter().copied().map(f32_mass_to_u16).collect(),
+            pruned_mass_u16: cb.pruned_mass.iter().copied().map(f32_mass_to_u16).collect(),
+            missing_mass_u16: cb.missing_mass.iter().copied().map(f32_mass_to_u16).collect(),
+        }
+    }
+
+    fn into_sparse(self) -> ChromosomeAncestryBinsSparse {
+        let dosage = match self.dosages {
+            EncodedDosagesV5::F32(v) => v,
+            EncodedDosagesV5::U8 {
+                shares,
+                kept_mass_u16,
+            } => {
+                let n_bins = self.bin_starts_bp.len();
+                let n_samples = self.n_target_samples;
+                let mut out = vec![0.0_f32; shares.len()];
+                for b in 0..n_bins {
+                    let lo = self.bin_ptr[b] as usize;
+                    let hi = self.bin_ptr[b + 1] as usize;
+                    let base = b * n_samples;
+                    for idx in lo..hi {
+                        let s = self.sample_idx[idx] as usize;
+                        let tot = kept_mass_u16
+                            .get(base + s)
+                            .copied()
+                            .map(u16_mass_to_f32)
+                            .unwrap_or(0.0);
+                        out[idx] = tot * (shares[idx] as f32 / 255.0);
+                    }
+                }
+                out
+            }
+        };
+        ChromosomeAncestryBinsSparse {
+            chrom_idx: self.chrom_idx,
+            n_target_samples: self.n_target_samples,
+            n_parents: self.n_parents,
+            bin_starts_bp: self.bin_starts_bp,
+            bin_ends_bp: self.bin_ends_bp,
+            bin_starts_cm: self.bin_starts_cm,
+            bin_ends_cm: self.bin_ends_cm,
+            bin_ptr: self.bin_ptr,
+            sample_idx: self.sample_idx,
+            parent_idx: self.parent_idx,
+            dosage,
+            unknown_mass: self.unknown_mass_u16.into_iter().map(u16_mass_to_f32).collect(),
+            pruned_mass: self.pruned_mass_u16.into_iter().map(u16_mass_to_f32).collect(),
+            missing_mass: self.missing_mass_u16.into_iter().map(u16_mass_to_f32).collect(),
+        }
+    }
+}
+
+/// Compact zstd-compressed payload for `JHIBD05\0` archives.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum HaploidSparsePayloadV5 {
+    PairwiseIbd {
+        segments: Vec<IbdSegment>,
+        kinship_csr: SparseIbdKinshipCsr,
+    },
+    MultiParentAncestry {
+        segments: Vec<AncestrySegment>,
+        divergent_segments: Vec<DivergentSegment>,
+        chrom_bins: Vec<ChromosomeAncestryBinsSparseV5>,
+    },
 }
 
 /// Lightweight metadata returned by `inspect_sparse_archive_meta` without
@@ -915,8 +1111,122 @@ pub fn write_sparse_archive_v4_with_threads(
     Ok(())
 }
 
+/// Write compact `JHIBD05\0` format for MultiParentAncestry with soft-posterior
+/// `chrom_bins` (`F32` or `U8` dosage encoding) and per-`(bin, sample)` mass-conservation
+/// arrays (`unknown_mass`, `pruned_mass`, `missing_mass`).
+pub fn write_sparse_archive_v5_with_threads(
+    path: &Path,
+    archive: &HaploidSparseArchive,
+    divergent_segments: &[DivergentSegment],
+    target_is_inbred: &[bool],
+    n_bins: u64,
+    dosage_encoding: DosageEncoding,
+    threads: usize,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("create output directory {}: {err}", parent.display()))?;
+        }
+    }
+    let header = SparseArchiveHeaderV2 {
+        version: 5,
+        mode: archive.mode,
+        target_sample_ids: archive.target_sample_ids.clone(),
+        reference_sample_ids: archive.reference_sample_ids.clone(),
+        chrom_names: archive.chrom_names.clone(),
+        target_is_inbred: if target_is_inbred.len() == archive.target_sample_ids.len() {
+            target_is_inbred.to_vec()
+        } else {
+            vec![true; archive.target_sample_ids.len()]
+        },
+        n_bins,
+    };
+    let tmp_path = sibling_temp_path(path);
+    let write_res = (|| -> Result<(), String> {
+        let file = File::create(&tmp_path).map_err(|err| {
+            format!(
+                "create sparse IBD temp output {}: {err}",
+                tmp_path.display()
+            )
+        })?;
+        let mut writer = BufWriter::with_capacity(1 << 20, file);
+        writer
+            .write_all(JHIBD_MAGIC_V5)
+            .map_err(|err| format!("write magic header to {}: {err}", tmp_path.display()))?;
+        bincode::serialize_into(&mut writer, &header)
+            .map_err(|err| format!("serialize JHIBD05 header {}: {err}", tmp_path.display()))?;
+        let serialize_payload = |enc: &mut dyn Write| -> Result<(), String> {
+            match &archive.payload {
+                HaploidSparsePayload::PairwiseIbd {
+                    segments,
+                    kinship_csr,
+                } => bincode::serialize_into(&mut *enc, &0u32)
+                    .and_then(|()| bincode::serialize_into(&mut *enc, segments))
+                    .and_then(|()| bincode::serialize_into(&mut *enc, kinship_csr))
+                    .map_err(|err| {
+                        format!(
+                            "serialize JHIBD05 PairwiseIbd {}: {err}",
+                            tmp_path.display()
+                        )
+                    }),
+                HaploidSparsePayload::MultiParentAncestry {
+                    segments,
+                    chrom_bins,
+                } => {
+                    let bins_v5: Vec<ChromosomeAncestryBinsSparseV5> = chrom_bins
+                        .iter()
+                        .map(|cb| ChromosomeAncestryBinsSparseV5::from_sparse(cb, dosage_encoding))
+                        .collect();
+                    bincode::serialize_into(&mut *enc, &1u32)
+                        .and_then(|()| bincode::serialize_into(&mut *enc, segments))
+                        .and_then(|()| bincode::serialize_into(&mut *enc, divergent_segments))
+                        .and_then(|()| bincode::serialize_into(&mut *enc, &bins_v5))
+                        .map_err(|err| {
+                            format!(
+                                "serialize JHIBD05 MultiParentAncestry {}: {err}",
+                                tmp_path.display()
+                            )
+                        })
+                }
+            }
+        };
+        if threads > 1 {
+            let mut encoder = ParallelZstdFrameWriter::new(writer, 3, threads);
+            serialize_payload(&mut encoder)?;
+            encoder.finish().map_err(|err| {
+                format!("finish parallel zstd stream {}: {err}", tmp_path.display())
+            })?;
+        } else {
+            let mut encoder = zstd::stream::Encoder::new(writer, 3)
+                .map_err(|err| format!("init zstd encoder for {}: {err}", tmp_path.display()))?;
+            serialize_payload(&mut encoder)?;
+            let mut inner = encoder
+                .finish()
+                .map_err(|err| format!("finish zstd stream {}: {err}", tmp_path.display()))?;
+            inner
+                .flush()
+                .map_err(|err| format!("flush sparse IBD output {}: {err}", tmp_path.display()))?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    std::fs::rename(&tmp_path, path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!(
+            "finalize sparse IBD archive {} -> {}: {err}",
+            tmp_path.display(),
+            path.display()
+        )
+    })?;
+    Ok(())
+}
+
 /// Fast metadata inspection for `.jhibd` archives:
-/// - `JHIBD02\0` through `JHIBD04\0`: reads only the uncompressed header (<1 ms, zero zstd work).
+/// - `JHIBD02\0`..`JHIBD05\0`: reads only the uncompressed header (<1 ms, zero zstd work).
 /// - `JHIBD01\0`: reads header + `segments` only and stops before `chrom_bins`.
 pub fn inspect_sparse_archive_meta(path: &Path) -> Result<SparseArchiveMeta, String> {
     let file = File::open(path)
@@ -926,7 +1236,11 @@ pub fn inspect_sparse_archive_meta(path: &Path) -> Result<SparseArchiveMeta, Str
     reader
         .read_exact(&mut magic)
         .map_err(|err| format!("read magic header from {}: {err}", path.display()))?;
-    if &magic == JHIBD_MAGIC_V2 || &magic == JHIBD_MAGIC_V3 || &magic == JHIBD_MAGIC_V4 {
+    if &magic == JHIBD_MAGIC_V2
+        || &magic == JHIBD_MAGIC_V3
+        || &magic == JHIBD_MAGIC_V4
+        || &magic == JHIBD_MAGIC_V5
+    {
         let hdr: SparseArchiveHeaderV2 = bincode::deserialize_from(&mut reader)
             .map_err(|err| format!("deserialize JHIBD header {}: {err}", path.display()))?;
         return Ok(SparseArchiveMeta {
@@ -982,6 +1296,58 @@ pub fn read_ancestry_segments_archive(path: &Path) -> Result<AncestrySegmentsArc
     reader
         .read_exact(&mut magic)
         .map_err(|err| format!("read magic header from {}: {err}", path.display()))?;
+
+    if &magic == JHIBD_MAGIC_V5 {
+        let hdr: SparseArchiveHeaderV2 = bincode::deserialize_from(&mut reader)
+            .map_err(|err| format!("deserialize JHIBD05 header {}: {err}", path.display()))?;
+        if hdr.mode != HaploidIbdMode::MultiParentAncestry {
+            return Err(format!(
+                "input .jhibd archive is in {:?} mode; expected MultiParentAncestry",
+                hdr.mode
+            ));
+        }
+        let mut decoder = zstd::stream::Decoder::new(reader)
+            .map_err(|err| format!("init zstd decoder for {}: {err}", path.display()))?;
+        let payload: HaploidSparsePayloadV5 = bincode::deserialize_from(&mut decoder)
+            .map_err(|err| format!("deserialize JHIBD05 payload {}: {err}", path.display()))?;
+        let (segments, divergent_segments, chrom_bins) = match payload {
+            HaploidSparsePayloadV5::MultiParentAncestry {
+                segments,
+                divergent_segments,
+                chrom_bins,
+            } => (
+                segments,
+                divergent_segments,
+                chrom_bins
+                    .into_iter()
+                    .map(ChromosomeAncestryBinsSparseV5::into_sparse)
+                    .collect(),
+            ),
+            HaploidSparsePayloadV5::PairwiseIbd { .. } => {
+                return Err(
+                    "input .jhibd archive payload is PairwiseIbd; expected MultiParentAncestry"
+                        .to_owned(),
+                );
+            }
+        };
+        let target_is_inbred = if hdr.target_is_inbred.len() == hdr.target_sample_ids.len() {
+            hdr.target_is_inbred
+        } else {
+            infer_target_is_inbred_from_segments(hdr.target_sample_ids.len(), &segments)
+        };
+        return Ok(AncestrySegmentsArchive {
+            version: hdr.version,
+            mode: hdr.mode,
+            target_sample_ids: hdr.target_sample_ids,
+            reference_sample_ids: hdr.reference_sample_ids,
+            chrom_names: hdr.chrom_names,
+            target_is_inbred,
+            segments,
+            divergent_segments,
+            has_divergent_classification: true,
+            fallback_chrom_bins: chrom_bins,
+        });
+    }
 
     if &magic == JHIBD_MAGIC_V4 {
         let hdr: SparseArchiveHeaderV2 = bincode::deserialize_from(&mut reader)
@@ -1182,6 +1548,49 @@ pub fn read_sparse_archive(path: &Path) -> Result<HaploidSparseArchive, String> 
     reader
         .read_exact(&mut magic)
         .map_err(|err| format!("read magic header from {}: {err}", path.display()))?;
+    if &magic == JHIBD_MAGIC_V5 {
+        let hdr: SparseArchiveHeaderV2 = bincode::deserialize_from(&mut reader)
+            .map_err(|err| format!("deserialize JHIBD05 header {}: {err}", path.display()))?;
+        let decoder = zstd::stream::Decoder::new(reader)
+            .map_err(|err| format!("init zstd decoder for {}: {err}", path.display()))?;
+        let payload_v5: HaploidSparsePayloadV5 = bincode::deserialize_from(decoder)
+            .map_err(|err| format!("deserialize JHIBD05 payload {}: {err}", path.display()))?;
+        let (payload, divergent_segments) = match payload_v5 {
+            HaploidSparsePayloadV5::PairwiseIbd {
+                segments,
+                kinship_csr,
+            } => (
+                HaploidSparsePayload::PairwiseIbd {
+                    segments,
+                    kinship_csr,
+                },
+                None,
+            ),
+            HaploidSparsePayloadV5::MultiParentAncestry {
+                segments,
+                divergent_segments,
+                chrom_bins,
+            } => (
+                HaploidSparsePayload::MultiParentAncestry {
+                    segments,
+                    chrom_bins: chrom_bins
+                        .into_iter()
+                        .map(ChromosomeAncestryBinsSparseV5::into_sparse)
+                        .collect(),
+                },
+                Some(divergent_segments),
+            ),
+        };
+        return Ok(HaploidSparseArchive {
+            version: hdr.version,
+            mode: hdr.mode,
+            target_sample_ids: hdr.target_sample_ids,
+            reference_sample_ids: hdr.reference_sample_ids,
+            chrom_names: hdr.chrom_names,
+            payload,
+            divergent_segments,
+        });
+    }
     if &magic == JHIBD_MAGIC_V4 {
         let hdr: SparseArchiveHeaderV2 = bincode::deserialize_from(&mut reader)
             .map_err(|err| format!("deserialize JHIBD04 header {}: {err}", path.display()))?;
@@ -1609,8 +2018,10 @@ pub fn write_segments_tsv_gz_parallel(
 #[cfg(test)]
 mod tests {
     use super::{
-        read_sparse_archive, write_segments_tsv_gz_parallel, write_sparse_archive,
-        write_sparse_archive_with_threads, HaploidSparseArchive, HaploidSparsePayload,
+        inspect_sparse_archive_meta, read_ancestry_segments_archive, read_sparse_archive,
+        write_segments_tsv_gz_parallel, write_sparse_archive, write_sparse_archive_v4_with_threads,
+        write_sparse_archive_v5_with_threads, write_sparse_archive_with_threads,
+        ChromosomeAncestryBinsSparseV5, HaploidSparseArchive, HaploidSparsePayload,
     };
     use crate::haploid::ibd::SparseIbdKinshipCsr;
     use crate::haploid::types::{AncestrySegment, HaploidIbdMode, IbdSegment};
@@ -1885,5 +2296,204 @@ mod tests {
         assert!(loaded2.divergent_segments.is_empty());
         assert_eq!(loaded2.segments.len(), 1);
         assert!(generic2.divergent_segments.is_none());
+    }
+
+    #[test]
+    fn jhibd05_roundtrip_f32_u8_and_jhibd04_backward_compat() {
+        use super::super::ancestry::ChromosomeAncestryBinsSparse;
+        use super::super::types::DosageEncoding;
+
+        let bins = ChromosomeAncestryBinsSparse {
+            chrom_idx: 0,
+            n_target_samples: 2,
+            n_parents: 3,
+            bin_starts_bp: vec![1, 50_001],
+            bin_ends_bp: vec![50_000, 100_000],
+            bin_starts_cm: vec![0.0, 0.05],
+            bin_ends_cm: vec![0.05, 0.10],
+            bin_ptr: vec![0, 2, 3],
+            sample_idx: vec![0, 0, 0],
+            parent_idx: vec![0, 1, 2],
+            dosage: vec![0.73, 0.25, 0.40],
+            unknown_mass: vec![0.015, 0.0, 0.59, 0.0],
+            pruned_mass: vec![0.005, 0.0, 0.01, 0.0],
+            missing_mass: vec![0.0, 1.0, 0.0, 1.0],
+        };
+        assert!(bins.verify_mass_conservation(1e-5).unwrap() <= 1e-5);
+
+        let archive = HaploidSparseArchive {
+            version: 5,
+            mode: HaploidIbdMode::MultiParentAncestry,
+            target_sample_ids: vec!["S0".to_owned(), "S1".to_owned()],
+            reference_sample_ids: vec!["P0".to_owned(), "P1".to_owned(), "P2".to_owned()],
+            chrom_names: vec!["chr1".to_owned()],
+            payload: HaploidSparsePayload::MultiParentAncestry {
+                segments: vec![AncestrySegment {
+                    target_sample: 0,
+                    hap: 0,
+                    chrom_idx: 0,
+                    start_bp: 1,
+                    end_bp: 100_000,
+                    start_cm: 0.0,
+                    end_cm: 0.10,
+                    parent_sample: 0,
+                    parent_hap: 0,
+                    confidence: 0.9,
+                    ambiguous_parents: 1,
+                    n_markers: 20,
+                }],
+                chrom_bins: vec![bins],
+            },
+            divergent_segments: Some(Vec::new()),
+        };
+
+        let tmp = std::env::temp_dir();
+        let pid = std::process::id();
+        let v5_f32 = tmp.join(format!("janusx_v5_f32_{pid}.jhibd"));
+        let v5_u8 = tmp.join(format!("janusx_v5_u8_{pid}.jhibd"));
+        let v4_leg = tmp.join(format!("janusx_v4_leg_{pid}.jhibd"));
+
+        write_sparse_archive_v5_with_threads(
+            &v5_f32,
+            &archive,
+            &[],
+            &[true, true],
+            2,
+            DosageEncoding::F32,
+            1,
+        )
+        .unwrap();
+        let meta_f32 = inspect_sparse_archive_meta(&v5_f32).unwrap();
+        assert_eq!(meta_f32.version, 5);
+        let loaded_f32 = read_ancestry_segments_archive(&v5_f32).unwrap();
+        assert_eq!(loaded_f32.version, 5);
+        assert!(loaded_f32.fallback_chrom_bins[0].has_mass_conservation());
+        assert!(
+            loaded_f32.fallback_chrom_bins[0]
+                .verify_mass_conservation(5e-5)
+                .unwrap()
+                <= 5e-5
+        );
+        let _ = std::fs::remove_file(&v5_f32);
+
+        write_sparse_archive_v5_with_threads(
+            &v5_u8,
+            &archive,
+            &[],
+            &[true, true],
+            2,
+            DosageEncoding::U8,
+            1,
+        )
+        .unwrap();
+        let loaded_u8 = read_ancestry_segments_archive(&v5_u8).unwrap();
+        let cb_u8 = &loaded_u8.fallback_chrom_bins[0];
+        assert!(cb_u8.has_mass_conservation());
+        // Sum-preserving share quantization preserves per-(bin, sample) total mass to u16 precision.
+        assert!(cb_u8.verify_mass_conservation(1e-4).unwrap() <= 1e-4);
+        let _ = std::fs::remove_file(&v5_u8);
+
+        // 24 equal founders (1/24 each): sum-preserving U8 must sum to 1.000000 (not 1.035294).
+        let n_eq = 24usize;
+        let eq_bins = ChromosomeAncestryBinsSparse {
+            chrom_idx: 0,
+            n_target_samples: 1,
+            n_parents: n_eq,
+            bin_starts_bp: vec![1],
+            bin_ends_bp: vec![50_000],
+            bin_starts_cm: vec![0.0],
+            bin_ends_cm: vec![0.05],
+            bin_ptr: vec![0, n_eq as u64],
+            sample_idx: vec![0; n_eq],
+            parent_idx: (0..n_eq as u32).collect(),
+            dosage: vec![1.0_f32 / n_eq as f32; n_eq],
+            unknown_mass: vec![0.0],
+            pruned_mass: vec![0.0],
+            missing_mass: vec![0.0],
+        };
+        let eq_v5 = ChromosomeAncestryBinsSparseV5::from_sparse(&eq_bins, DosageEncoding::U8);
+        let eq_dec = eq_v5.into_sparse();
+        let eq_sum: f32 = eq_dec.dosage.iter().sum();
+        assert!(
+            (eq_sum - 1.0).abs() < 1e-5,
+            "24 equal founders under sum-preserving U8 must sum to 1.0, got {eq_sum}"
+        );
+        assert!(eq_dec.verify_mass_conservation(1e-4).unwrap() <= 1e-4);
+
+        // Legacy JHIBD04 write/read must remain 100% compatible.
+        write_sparse_archive_v4_with_threads(&v4_leg, &archive, &[], &[true, true], 2, 1).unwrap();
+        let meta_v4 = inspect_sparse_archive_meta(&v4_leg).unwrap();
+        assert_eq!(meta_v4.version, 4);
+        let loaded_v4 = read_ancestry_segments_archive(&v4_leg).unwrap();
+        assert_eq!(loaded_v4.version, 4);
+        assert!(!loaded_v4.fallback_chrom_bins[0].has_mass_conservation());
+        assert_eq!(loaded_v4.fallback_chrom_bins[0].dosage, vec![0.73, 0.25, 0.40]);
+        let _ = std::fs::remove_file(&v4_leg);
+
+        // JHIBD01 write/read regression with legacy chrom_bins and empty segments.
+        let v1_leg = tmp.join(format!("janusx_v1_leg_{pid}.jhibd"));
+        let v1_archive = HaploidSparseArchive {
+            version: 1,
+            mode: HaploidIbdMode::MultiParentAncestry,
+            target_sample_ids: vec!["S0".to_owned(), "S1".to_owned()],
+            reference_sample_ids: vec!["P0".to_owned(), "P1".to_owned(), "P2".to_owned()],
+            chrom_names: vec!["chr1".to_owned()],
+            payload: HaploidSparsePayload::MultiParentAncestry {
+                segments: Vec::new(),
+                chrom_bins: vec![eq_bins],
+            },
+            divergent_segments: None,
+        };
+        write_sparse_archive_with_threads(&v1_leg, &v1_archive, 1).unwrap();
+        let loaded_v1_seg = read_ancestry_segments_archive(&v1_leg).unwrap();
+        assert_eq!(loaded_v1_seg.version, 1);
+        assert_eq!(loaded_v1_seg.fallback_chrom_bins.len(), 1);
+        assert_eq!(loaded_v1_seg.fallback_chrom_bins[0].dosage.len(), n_eq);
+        assert!(!loaded_v1_seg.fallback_chrom_bins[0].has_mass_conservation());
+        let loaded_v1_full = read_sparse_archive(&v1_leg).unwrap();
+        assert_eq!(loaded_v1_full.version, 1);
+
+        // Independently encode the pre-V5 fields. The stream ends after the
+        // dosage vector, with no trailing divergent_segments Option tag.
+        let mut legacy_body = bincode::serialize(&(
+            1_u32,
+            1_u32,
+            vec!["S0"],
+            vec!["P0"],
+            vec!["chr1"],
+            1_u32,
+            Vec::<u8>::new(),
+            1_u64,
+        ))
+        .unwrap();
+        bincode::serialize_into(
+            &mut legacy_body,
+            &(
+                0_u16,
+                1_usize,
+                1_usize,
+                vec![1_u64],
+                vec![100_u64],
+                vec![0.0_f32],
+                vec![0.05_f32],
+                vec![0_u64, 1],
+                vec![0_u32],
+                vec![0_u32],
+                vec![0.5_f32],
+            ),
+        )
+        .unwrap();
+        let mut historical_bytes = b"JHIBD01\0".to_vec();
+        historical_bytes.extend(zstd::encode_all(legacy_body.as_slice(), 3).unwrap());
+        std::fs::write(&v1_leg, historical_bytes).unwrap();
+        let legacy_segments = read_ancestry_segments_archive(&v1_leg).unwrap();
+        assert_eq!(legacy_segments.fallback_chrom_bins[0].dosage, [0.5]);
+        let legacy_full = read_sparse_archive(&v1_leg).unwrap();
+        let HaploidSparsePayload::MultiParentAncestry { chrom_bins, .. } = legacy_full.payload else {
+            panic!("expected legacy ancestry payload");
+        };
+        assert_eq!(chrom_bins[0].dosage, [0.5]);
+        assert!(legacy_full.divergent_segments.is_none());
+        let _ = std::fs::remove_file(&v1_leg);
     }
 }

@@ -19,8 +19,9 @@ pub mod types;
 use crate::imp::types::{PhaseSetId, VariantRow};
 use crate::imp_reader::ImpReader;
 use ancestry::{
+    paint_chromosome_ancestry_fb_cancellable,
     paint_chromosome_ancestry_with_divergent_cancellable,
-    paint_chromosome_ancestry_with_divergent_scoped_cancellable,
+    paint_chromosome_ancestry_with_divergent_scoped_cancellable, ChromosomeAncestryBinsSparse,
 };
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -38,8 +39,8 @@ use phasing::{phase_unphased_diploids_one_pass, DisjointPhaseBlock, SampleHaplot
 use rayon::prelude::*;
 use sparse_io::{
     write_segments_tsv_gz_parallel, write_sparse_archive_v2_with_threads,
-    write_sparse_archive_v3_with_threads, write_sparse_archive_with_threads, HaploidSparseArchive,
-    HaploidSparsePayload,
+    write_sparse_archive_v3_with_threads, write_sparse_archive_v5_with_threads,
+    write_sparse_archive_with_threads, HaploidSparseArchive, HaploidSparsePayload,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -274,6 +275,7 @@ where
     let mut all_ibd_segments: Vec<IbdSegment> = Vec::new();
     let mut all_ancestry_segments: Vec<AncestrySegment> = Vec::new();
     let mut all_divergent_segments: Vec<DivergentSegment> = Vec::new();
+    let mut all_soft_chrom_bins: Vec<ChromosomeAncestryBinsSparse> = Vec::new();
     let mut max_oop_tracks: usize = 0;
     let mut all_oop_records: Vec<OopTrackWindowRecord> = Vec::new();
     let mut total_sparse_bins: u64 = 0;
@@ -744,6 +746,27 @@ where
                         }
                         joint_matrix.n_markers as u64
                     }
+                    AncestryModel::Fb => {
+                        let (segs, divs, bins) = pool.install(|| {
+                            paint_chromosome_ancestry_fb_cancellable(
+                                &joint_matrix,
+                                &ref_layout,
+                                &tgt_layout,
+                                chrom_idx,
+                                &positions_bp,
+                                &cm_positions,
+                                &config,
+                                Some((&map, chrom.as_str())),
+                                cancelled,
+                            )
+                        })?;
+                        all_ancestry_segments.extend(segs);
+                        all_divergent_segments.extend(divs);
+                        total_sparse_bins += bins.bin_starts_bp.len() as u64;
+                        total_sparse_nnz += bins.dosage.len() as u64;
+                        all_soft_chrom_bins.push(bins);
+                        joint_matrix.n_markers as u64
+                    }
                 };
                 raw_target_markers_scanned += chrom_raw_target_rows;
                 markers_processed += analyzed_chrom_markers;
@@ -804,7 +827,7 @@ where
                 total_sparse_nnz,
                 HaploidSparsePayload::MultiParentAncestry {
                     segments: all_ancestry_segments,
-                    chrom_bins: Vec::new(),
+                    chrom_bins: all_soft_chrom_bins,
                 },
             )
         }
@@ -816,19 +839,27 @@ where
             reference_sample_ids.push(format!("OOP_{k}"));
         }
     }
+    let write_v5_ancestry =
+        mode == HaploidIbdMode::MultiParentAncestry && config.ancestry_model == AncestryModel::Fb;
     let write_v3_ancestry = mode == HaploidIbdMode::MultiParentAncestry
         && matches!(
             config.ancestry_model,
             AncestryModel::Viterbi | AncestryModel::Naohmm
         );
     let archive = HaploidSparseArchive {
-        version: if write_v3_ancestry { 3 } else { 2 },
+        version: if write_v5_ancestry {
+            5
+        } else if write_v3_ancestry {
+            3
+        } else {
+            2
+        },
         mode,
         target_sample_ids: target_sample_ids.clone(),
         reference_sample_ids: reference_sample_ids.clone(),
         chrom_names: chrom_names.clone(),
         payload,
-        divergent_segments: if write_v3_ancestry {
+        divergent_segments: if write_v5_ancestry || write_v3_ancestry {
             Some(all_divergent_segments)
         } else {
             None
@@ -849,6 +880,17 @@ where
         return Err("Interrupted".to_owned());
     }
     pool.install(|| match mode {
+        HaploidIbdMode::MultiParentAncestry if write_v5_ancestry => {
+            write_sparse_archive_v5_with_threads(
+                &output_path,
+                &archive,
+                archive.divergent_segments.as_deref().unwrap_or(&[]),
+                &target_is_inbred_any,
+                sparse_bins_written,
+                config.fb_dosage_encoding,
+                threads,
+            )
+        }
         HaploidIbdMode::MultiParentAncestry if write_v3_ancestry => {
             write_sparse_archive_v3_with_threads(
                 &output_path,

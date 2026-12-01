@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub const JHIBD_MAGIC: &[u8; 8] = b"JHIBD01\0";
 pub const JHIBD_MAGIC_V2: &[u8; 8] = b"JHIBD02\0";
 pub const JHIBD_MAGIC_V3: &[u8; 8] = b"JHIBD03\0";
+pub const JHIBD_MAGIC_V4: &[u8; 8] = b"JHIBD04\0";
 static TMP_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Raw chunk size (1 MiB) per independent zstd frame when multi-threaded
@@ -108,6 +109,157 @@ enum HaploidSparsePayloadV3 {
         segments: Vec<AncestrySegment>,
         divergent_segments: Vec<DivergentSegment>,
     },
+}
+
+/// Frozen binary layout for `ChromosomeAncestryBinsSparse` in `JHIBD04\0`.
+/// Shared by legacy JHIBD01 and JHIBD04 to keep their bin layout stable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ChromosomeAncestryBinsSparseV4 {
+    chrom_idx: u16,
+    n_target_samples: usize,
+    n_parents: usize,
+    bin_starts_bp: Vec<u64>,
+    bin_ends_bp: Vec<u64>,
+    bin_starts_cm: Vec<f32>,
+    bin_ends_cm: Vec<f32>,
+    bin_ptr: Vec<u64>,
+    sample_idx: Vec<u32>,
+    parent_idx: Vec<u32>,
+    dosage: Vec<f32>,
+}
+
+impl From<ChromosomeAncestryBinsSparseV4> for ChromosomeAncestryBinsSparse {
+    fn from(v4: ChromosomeAncestryBinsSparseV4) -> Self {
+        Self {
+            chrom_idx: v4.chrom_idx,
+            n_target_samples: v4.n_target_samples,
+            n_parents: v4.n_parents,
+            bin_starts_bp: v4.bin_starts_bp,
+            bin_ends_bp: v4.bin_ends_bp,
+            bin_starts_cm: v4.bin_starts_cm,
+            bin_ends_cm: v4.bin_ends_cm,
+            bin_ptr: v4.bin_ptr,
+            sample_idx: v4.sample_idx,
+            parent_idx: v4.parent_idx,
+            dosage: v4.dosage,
+        }
+    }
+}
+
+/// Compact zstd-compressed payload for `JHIBD04\0` archives. Extends `JHIBD03`
+/// multi-parent ancestry with soft-posterior `chrom_bins` for `hgwas` and `grm`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum HaploidSparsePayloadV4 {
+    PairwiseIbd {
+        segments: Vec<IbdSegment>,
+        kinship_csr: SparseIbdKinshipCsr,
+    },
+    MultiParentAncestry {
+        segments: Vec<AncestrySegment>,
+        divergent_segments: Vec<DivergentSegment>,
+        chrom_bins: Vec<ChromosomeAncestryBinsSparseV4>,
+    },
+}
+
+/// Frozen binary layout for legacy `JHIBD01\0` payload (no mass-conservation vectors).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum HaploidSparsePayloadV1 {
+    PairwiseIbd {
+        segments: Vec<IbdSegment>,
+        kinship_csr: SparseIbdKinshipCsr,
+    },
+    MultiParentAncestry {
+        segments: Vec<AncestrySegment>,
+        chrom_bins: Vec<ChromosomeAncestryBinsSparseV4>,
+    },
+}
+
+/// Frozen binary layout for legacy `JHIBD01\0` archive.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HaploidSparseArchiveV1 {
+    version: u32,
+    mode: HaploidIbdMode,
+    target_sample_ids: Vec<String>,
+    reference_sample_ids: Vec<String>,
+    chrom_names: Vec<String>,
+    payload: HaploidSparsePayloadV1,
+}
+
+impl From<&ChromosomeAncestryBinsSparse> for ChromosomeAncestryBinsSparseV4 {
+    fn from(cb: &ChromosomeAncestryBinsSparse) -> Self {
+        Self {
+            chrom_idx: cb.chrom_idx,
+            n_target_samples: cb.n_target_samples,
+            n_parents: cb.n_parents,
+            bin_starts_bp: cb.bin_starts_bp.clone(),
+            bin_ends_bp: cb.bin_ends_bp.clone(),
+            bin_starts_cm: cb.bin_starts_cm.clone(),
+            bin_ends_cm: cb.bin_ends_cm.clone(),
+            bin_ptr: cb.bin_ptr.clone(),
+            sample_idx: cb.sample_idx.clone(),
+            parent_idx: cb.parent_idx.clone(),
+            dosage: cb.dosage.clone(),
+        }
+    }
+}
+
+impl From<&HaploidSparseArchive> for HaploidSparseArchiveV1 {
+    fn from(a: &HaploidSparseArchive) -> Self {
+        let payload = match &a.payload {
+            HaploidSparsePayload::PairwiseIbd {
+                segments,
+                kinship_csr,
+            } => HaploidSparsePayloadV1::PairwiseIbd {
+                segments: segments.clone(),
+                kinship_csr: kinship_csr.clone(),
+            },
+            HaploidSparsePayload::MultiParentAncestry {
+                segments,
+                chrom_bins,
+            } => HaploidSparsePayloadV1::MultiParentAncestry {
+                segments: segments.clone(),
+                chrom_bins: chrom_bins.iter().map(Into::into).collect(),
+            },
+        };
+        Self {
+            version: a.version,
+            mode: a.mode,
+            target_sample_ids: a.target_sample_ids.clone(),
+            reference_sample_ids: a.reference_sample_ids.clone(),
+            chrom_names: a.chrom_names.clone(),
+            payload,
+        }
+    }
+}
+
+impl From<HaploidSparseArchiveV1> for HaploidSparseArchive {
+    fn from(v1: HaploidSparseArchiveV1) -> Self {
+        let payload = match v1.payload {
+            HaploidSparsePayloadV1::PairwiseIbd {
+                segments,
+                kinship_csr,
+            } => HaploidSparsePayload::PairwiseIbd {
+                segments,
+                kinship_csr,
+            },
+            HaploidSparsePayloadV1::MultiParentAncestry {
+                segments,
+                chrom_bins,
+            } => HaploidSparsePayload::MultiParentAncestry {
+                segments,
+                chrom_bins: chrom_bins.into_iter().map(Into::into).collect(),
+            },
+        };
+        Self {
+            version: v1.version,
+            mode: v1.mode,
+            target_sample_ids: v1.target_sample_ids,
+            reference_sample_ids: v1.reference_sample_ids,
+            chrom_names: v1.chrom_names,
+            payload,
+            divergent_segments: None,
+        }
+    }
 }
 
 /// Lightweight metadata returned by `inspect_sparse_archive_meta` without
@@ -387,9 +539,10 @@ pub fn write_sparse_archive_v1_with_threads(
         writer
             .write_all(JHIBD_MAGIC)
             .map_err(|err| format!("write magic header to {}: {err}", tmp_path.display()))?;
+        let archive_v1 = HaploidSparseArchiveV1::from(archive);
         if threads > 1 {
             let mut encoder = ParallelZstdFrameWriter::new(writer, 3, threads);
-            bincode::serialize_into(&mut encoder, archive).map_err(|err| {
+            bincode::serialize_into(&mut encoder, &archive_v1).map_err(|err| {
                 format!("serialize sparse IBD archive {}: {err}", tmp_path.display())
             })?;
             encoder.finish().map_err(|err| {
@@ -398,7 +551,7 @@ pub fn write_sparse_archive_v1_with_threads(
         } else {
             let mut encoder = zstd::stream::Encoder::new(writer, 3)
                 .map_err(|err| format!("init zstd encoder for {}: {err}", tmp_path.display()))?;
-            bincode::serialize_into(&mut encoder, archive).map_err(|err| {
+            bincode::serialize_into(&mut encoder, &archive_v1).map_err(|err| {
                 format!("serialize sparse IBD archive {}: {err}", tmp_path.display())
             })?;
             let mut inner = encoder
@@ -637,8 +790,133 @@ pub fn write_sparse_archive_v3_with_threads(
     Ok(())
 }
 
+/// Write compact `JHIBD04\0` format for MultiParentAncestry with soft-posterior
+/// `chrom_bins`: uncompressed `SparseArchiveHeaderV2` (`version = 4`) followed
+/// by zstd-compressed `HaploidSparsePayloadV4` (`segments`, `divergent_segments`, `chrom_bins`).
+pub fn write_sparse_archive_v4_with_threads(
+    path: &Path,
+    archive: &HaploidSparseArchive,
+    divergent_segments: &[DivergentSegment],
+    target_is_inbred: &[bool],
+    n_bins: u64,
+    threads: usize,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("create output directory {}: {err}", parent.display()))?;
+        }
+    }
+    let header = SparseArchiveHeaderV2 {
+        version: 4,
+        mode: archive.mode,
+        target_sample_ids: archive.target_sample_ids.clone(),
+        reference_sample_ids: archive.reference_sample_ids.clone(),
+        chrom_names: archive.chrom_names.clone(),
+        target_is_inbred: if target_is_inbred.len() == archive.target_sample_ids.len() {
+            target_is_inbred.to_vec()
+        } else {
+            vec![true; archive.target_sample_ids.len()]
+        },
+        n_bins,
+    };
+    let tmp_path = sibling_temp_path(path);
+    let write_res = (|| -> Result<(), String> {
+        let file = File::create(&tmp_path).map_err(|err| {
+            format!(
+                "create sparse IBD temp output {}: {err}",
+                tmp_path.display()
+            )
+        })?;
+        let mut writer = BufWriter::with_capacity(1 << 20, file);
+        writer
+            .write_all(JHIBD_MAGIC_V4)
+            .map_err(|err| format!("write magic header to {}: {err}", tmp_path.display()))?;
+        bincode::serialize_into(&mut writer, &header)
+            .map_err(|err| format!("serialize JHIBD04 header {}: {err}", tmp_path.display()))?;
+        let serialize_payload = |enc: &mut dyn Write| -> Result<(), String> {
+            match &archive.payload {
+                HaploidSparsePayload::PairwiseIbd {
+                    segments,
+                    kinship_csr,
+                } => bincode::serialize_into(&mut *enc, &0u32)
+                    .and_then(|()| bincode::serialize_into(&mut *enc, segments))
+                    .and_then(|()| bincode::serialize_into(&mut *enc, kinship_csr))
+                    .map_err(|err| {
+                        format!(
+                            "serialize JHIBD04 PairwiseIbd {}: {err}",
+                            tmp_path.display()
+                        )
+                    }),
+                HaploidSparsePayload::MultiParentAncestry {
+                    segments,
+                    chrom_bins,
+                } => {
+                    let bins_v4: Vec<ChromosomeAncestryBinsSparseV4> = chrom_bins
+                        .iter()
+                        .map(|cb| ChromosomeAncestryBinsSparseV4 {
+                            chrom_idx: cb.chrom_idx,
+                            n_target_samples: cb.n_target_samples,
+                            n_parents: cb.n_parents,
+                            bin_starts_bp: cb.bin_starts_bp.clone(),
+                            bin_ends_bp: cb.bin_ends_bp.clone(),
+                            bin_starts_cm: cb.bin_starts_cm.clone(),
+                            bin_ends_cm: cb.bin_ends_cm.clone(),
+                            bin_ptr: cb.bin_ptr.clone(),
+                            sample_idx: cb.sample_idx.clone(),
+                            parent_idx: cb.parent_idx.clone(),
+                            dosage: cb.dosage.clone(),
+                        })
+                        .collect();
+                    bincode::serialize_into(&mut *enc, &1u32)
+                        .and_then(|()| bincode::serialize_into(&mut *enc, segments))
+                        .and_then(|()| bincode::serialize_into(&mut *enc, divergent_segments))
+                        .and_then(|()| bincode::serialize_into(&mut *enc, &bins_v4))
+                        .map_err(|err| {
+                            format!(
+                                "serialize JHIBD04 MultiParentAncestry {}: {err}",
+                                tmp_path.display()
+                            )
+                        })
+                }
+            }
+        };
+        if threads > 1 {
+            let mut encoder = ParallelZstdFrameWriter::new(writer, 3, threads);
+            serialize_payload(&mut encoder)?;
+            encoder.finish().map_err(|err| {
+                format!("finish parallel zstd stream {}: {err}", tmp_path.display())
+            })?;
+        } else {
+            let mut encoder = zstd::stream::Encoder::new(writer, 3)
+                .map_err(|err| format!("init zstd encoder for {}: {err}", tmp_path.display()))?;
+            serialize_payload(&mut encoder)?;
+            let mut inner = encoder
+                .finish()
+                .map_err(|err| format!("finish zstd stream {}: {err}", tmp_path.display()))?;
+            inner
+                .flush()
+                .map_err(|err| format!("flush sparse IBD output {}: {err}", tmp_path.display()))?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    std::fs::rename(&tmp_path, path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!(
+            "finalize sparse IBD archive {} -> {}: {err}",
+            tmp_path.display(),
+            path.display()
+        )
+    })?;
+    Ok(())
+}
+
 /// Fast metadata inspection for `.jhibd` archives:
-/// - `JHIBD02\0` / `JHIBD03\0`: reads only the uncompressed header (<1 ms, zero zstd work).
+/// - `JHIBD02\0` through `JHIBD04\0`: reads only the uncompressed header (<1 ms, zero zstd work).
 /// - `JHIBD01\0`: reads header + `segments` only and stops before `chrom_bins`.
 pub fn inspect_sparse_archive_meta(path: &Path) -> Result<SparseArchiveMeta, String> {
     let file = File::open(path)
@@ -648,7 +926,7 @@ pub fn inspect_sparse_archive_meta(path: &Path) -> Result<SparseArchiveMeta, Str
     reader
         .read_exact(&mut magic)
         .map_err(|err| format!("read magic header from {}: {err}", path.display()))?;
-    if &magic == JHIBD_MAGIC_V2 || &magic == JHIBD_MAGIC_V3 {
+    if &magic == JHIBD_MAGIC_V2 || &magic == JHIBD_MAGIC_V3 || &magic == JHIBD_MAGIC_V4 {
         let hdr: SparseArchiveHeaderV2 = bincode::deserialize_from(&mut reader)
             .map_err(|err| format!("deserialize JHIBD header {}: {err}", path.display()))?;
         return Ok(SparseArchiveMeta {
@@ -704,6 +982,55 @@ pub fn read_ancestry_segments_archive(path: &Path) -> Result<AncestrySegmentsArc
     reader
         .read_exact(&mut magic)
         .map_err(|err| format!("read magic header from {}: {err}", path.display()))?;
+
+    if &magic == JHIBD_MAGIC_V4 {
+        let hdr: SparseArchiveHeaderV2 = bincode::deserialize_from(&mut reader)
+            .map_err(|err| format!("deserialize JHIBD04 header {}: {err}", path.display()))?;
+        if hdr.mode != HaploidIbdMode::MultiParentAncestry {
+            return Err(format!(
+                "input .jhibd archive is in {:?} mode; expected MultiParentAncestry",
+                hdr.mode
+            ));
+        }
+        let mut decoder = zstd::stream::Decoder::new(reader)
+            .map_err(|err| format!("init zstd decoder for {}: {err}", path.display()))?;
+        let payload: HaploidSparsePayloadV4 = bincode::deserialize_from(&mut decoder)
+            .map_err(|err| format!("deserialize JHIBD04 payload {}: {err}", path.display()))?;
+        let (segments, divergent_segments, chrom_bins) = match payload {
+            HaploidSparsePayloadV4::MultiParentAncestry {
+                segments,
+                divergent_segments,
+                chrom_bins,
+            } => (
+                segments,
+                divergent_segments,
+                chrom_bins.into_iter().map(Into::into).collect(),
+            ),
+            HaploidSparsePayloadV4::PairwiseIbd { .. } => {
+                return Err(
+                    "input .jhibd archive payload is PairwiseIbd; expected MultiParentAncestry"
+                        .to_owned(),
+                );
+            }
+        };
+        let target_is_inbred = if hdr.target_is_inbred.len() == hdr.target_sample_ids.len() {
+            hdr.target_is_inbred
+        } else {
+            infer_target_is_inbred_from_segments(hdr.target_sample_ids.len(), &segments)
+        };
+        return Ok(AncestrySegmentsArchive {
+            version: hdr.version,
+            mode: hdr.mode,
+            target_sample_ids: hdr.target_sample_ids,
+            reference_sample_ids: hdr.reference_sample_ids,
+            chrom_names: hdr.chrom_names,
+            target_is_inbred,
+            segments,
+            divergent_segments,
+            has_divergent_classification: true,
+            fallback_chrom_bins: chrom_bins,
+        });
+    }
 
     if &magic == JHIBD_MAGIC_V3 {
         let hdr: SparseArchiveHeaderV2 = bincode::deserialize_from(&mut reader)
@@ -820,9 +1147,12 @@ pub fn read_ancestry_segments_archive(path: &Path) -> Result<AncestrySegmentsArc
     }
     let segments: Vec<AncestrySegment> = bincode::deserialize_from(&mut decoder)
         .map_err(|err| format!("deserialize JHIBD01 segments {}: {err}", path.display()))?;
-    let fallback_chrom_bins = if segments.is_empty() {
-        bincode::deserialize_from(&mut decoder)
-            .map_err(|err| format!("deserialize JHIBD01 chrom_bins {}: {err}", path.display()))?
+    let fallback_chrom_bins: Vec<ChromosomeAncestryBinsSparse> = if segments.is_empty() {
+        let legacy_bins: Vec<ChromosomeAncestryBinsSparseV4> =
+            bincode::deserialize_from(&mut decoder).map_err(|err| {
+                format!("deserialize JHIBD01 chrom_bins {}: {err}", path.display())
+            })?;
+        legacy_bins.into_iter().map(Into::into).collect()
     } else {
         // Stop immediately before the multi-GB `chrom_bins` tail!
         Vec::new()
@@ -852,6 +1182,46 @@ pub fn read_sparse_archive(path: &Path) -> Result<HaploidSparseArchive, String> 
     reader
         .read_exact(&mut magic)
         .map_err(|err| format!("read magic header from {}: {err}", path.display()))?;
+    if &magic == JHIBD_MAGIC_V4 {
+        let hdr: SparseArchiveHeaderV2 = bincode::deserialize_from(&mut reader)
+            .map_err(|err| format!("deserialize JHIBD04 header {}: {err}", path.display()))?;
+        let decoder = zstd::stream::Decoder::new(reader)
+            .map_err(|err| format!("init zstd decoder for {}: {err}", path.display()))?;
+        let payload_v4: HaploidSparsePayloadV4 = bincode::deserialize_from(decoder)
+            .map_err(|err| format!("deserialize JHIBD04 payload {}: {err}", path.display()))?;
+        let (payload, divergent_segments) = match payload_v4 {
+            HaploidSparsePayloadV4::PairwiseIbd {
+                segments,
+                kinship_csr,
+            } => (
+                HaploidSparsePayload::PairwiseIbd {
+                    segments,
+                    kinship_csr,
+                },
+                None,
+            ),
+            HaploidSparsePayloadV4::MultiParentAncestry {
+                segments,
+                divergent_segments,
+                chrom_bins,
+            } => (
+                HaploidSparsePayload::MultiParentAncestry {
+                    segments,
+                    chrom_bins: chrom_bins.into_iter().map(Into::into).collect(),
+                },
+                Some(divergent_segments),
+            ),
+        };
+        return Ok(HaploidSparseArchive {
+            version: hdr.version,
+            mode: hdr.mode,
+            target_sample_ids: hdr.target_sample_ids,
+            reference_sample_ids: hdr.reference_sample_ids,
+            chrom_names: hdr.chrom_names,
+            payload,
+            divergent_segments,
+        });
+    }
     if &magic == JHIBD_MAGIC_V3 {
         let hdr: SparseArchiveHeaderV2 = bincode::deserialize_from(&mut reader)
             .map_err(|err| format!("deserialize JHIBD03 header {}: {err}", path.display()))?;
@@ -935,8 +1305,9 @@ pub fn read_sparse_archive(path: &Path) -> Result<HaploidSparseArchive, String> 
     }
     let decoder = zstd::stream::Decoder::new(reader)
         .map_err(|err| format!("init zstd decoder for {}: {err}", path.display()))?;
-    bincode::deserialize_from(decoder)
-        .map_err(|err| format!("deserialize sparse IBD archive {}: {err}", path.display()))
+    let archive_v1: HaploidSparseArchiveV1 = bincode::deserialize_from(decoder)
+        .map_err(|err| format!("deserialize sparse IBD archive {}: {err}", path.display()))?;
+    Ok(archive_v1.into())
 }
 
 /// Export segments in human-readable gzipped TSV alongside the binary archive

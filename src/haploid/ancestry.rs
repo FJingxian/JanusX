@@ -822,7 +822,16 @@ pub fn paint_chromosome_ancestry_with_divergent_scoped_cancellable(
 > {
     let b1_di_env = std::env::var("JANUSX_VITERBI_B1_DI_PROTECT").ok();
     let b1_di_protect = parse_b1_di_protect_flag(b1_di_env.as_deref());
-    paint_chromosome_ancestry_with_divergent_impl(
+    let oop_credit_env = std::env::var("JANUSX_OOP_MISSING_CREDIT_RATIO").ok();
+    let oop_min_info_env = std::env::var("JANUSX_OOP_MIN_INFO_RATIO").ok();
+    let oop_emit_opts = OopEmitOptions {
+        missing_credit_ratio: parse_oop_emit_ratio(
+            oop_credit_env.as_deref(),
+            DEFAULT_OOP_MISSING_CREDIT_RATIO,
+        ),
+        min_info_ratio: parse_oop_emit_ratio(oop_min_info_env.as_deref(), 0.0),
+    };
+    paint_chromosome_ancestry_with_divergent_with_opts_impl(
         joint_matrix,
         ref_layout,
         target_layout,
@@ -833,7 +842,41 @@ pub fn paint_chromosome_ancestry_with_divergent_scoped_cancellable(
         cancelled,
         b1_di_protect,
         oop_scope,
+        oop_emit_opts,
     )
+}
+
+const DEFAULT_FOUNDER_MISSING_CREDIT_RATIO: f32 = 0.75;
+const DEFAULT_OOP_MISSING_CREDIT_RATIO: f32 = 0.0;
+
+#[derive(Clone, Copy, Debug)]
+struct OopEmitOptions {
+    /// Missing-information credit ratio applied to *de novo* OOP candidates in Pass-2 DP
+    /// (default `0.0`: no missing-info credit for consensus-derived OOP tracks; override via
+    /// `JANUSX_OOP_MISSING_CREDIT_RATIO`).
+    missing_credit_ratio: f32,
+    /// Minimum fraction of `step_max_info` that an OOP candidate must observe on a step
+    /// to earn positive match reward (default `0.0`; override via `JANUSX_OOP_MIN_INFO_RATIO`).
+    min_info_ratio: f32,
+}
+
+impl Default for OopEmitOptions {
+    fn default() -> Self {
+        Self {
+            missing_credit_ratio: DEFAULT_OOP_MISSING_CREDIT_RATIO,
+            min_info_ratio: 0.0,
+        }
+    }
+}
+
+#[inline]
+fn parse_oop_emit_ratio(val: Option<&str>, default: f32) -> f32 {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0))
+        .unwrap_or(default)
 }
 
 /// Density-invariant B1 segment protection is enabled by default.
@@ -854,6 +897,7 @@ fn parse_b1_di_protect_flag(val: Option<&str>) -> bool {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn paint_chromosome_ancestry_with_divergent_impl(
     joint_matrix: &BitHaplotypeMatrix,
@@ -866,6 +910,42 @@ fn paint_chromosome_ancestry_with_divergent_impl(
     cancelled: Option<&AtomicBool>,
     b1_di_protect: bool,
     oop_scope: Option<&OopScope>,
+) -> Result<
+    (
+        Vec<AncestrySegment>,
+        Vec<DivergentSegment>,
+        ChromosomeAncestryBinsSparse,
+    ),
+    String,
+> {
+    paint_chromosome_ancestry_with_divergent_with_opts_impl(
+        joint_matrix,
+        ref_layout,
+        target_layout,
+        chrom_idx,
+        positions_bp,
+        cm_positions,
+        config,
+        cancelled,
+        b1_di_protect,
+        oop_scope,
+        OopEmitOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_chromosome_ancestry_with_divergent_with_opts_impl(
+    joint_matrix: &BitHaplotypeMatrix,
+    ref_layout: &SampleHaplotypeLayout,
+    target_layout: &SampleHaplotypeLayout,
+    chrom_idx: u16,
+    positions_bp: &[u64],
+    cm_positions: &[f64],
+    config: &HaploidIbdConfig,
+    cancelled: Option<&AtomicBool>,
+    b1_di_protect: bool,
+    oop_scope: Option<&OopScope>,
+    oop_emit_opts: OopEmitOptions,
 ) -> Result<
     (
         Vec<AncestrySegment>,
@@ -1288,7 +1368,7 @@ fn paint_chromosome_ancestry_with_divergent_impl(
             // sites receive proportionally tiny credit, and founders missing
             // elsewhere get ZERO bonus where locally observed.
             // All-missing founders (`cand_total_comp[c] == 0`) always emit `0.0`.
-            const FOUNDER_MISSING_CREDIT_RATIO: f32 = 0.75;
+            const FOUNDER_MISSING_CREDIT_RATIO: f32 = DEFAULT_FOUNDER_MISSING_CREDIT_RATIO;
 
             for step_idx in 0..n_steps {
                 if (step_idx & 255) == 0 && is_cancelled(cancelled) {
@@ -1306,15 +1386,32 @@ fn paint_chromosome_ancestry_with_divergent_impl(
                     if step_max_comp == 0 || cand_total_comp[c_idx] == 0 {
                         return raw;
                     }
-                    if oop_state_for_cand[c_idx].is_some() && step_comparable[row_off + c_idx] == 0
-                    {
-                        return 0.0;
+                    let is_oop = oop_state_for_cand[c_idx].is_some();
+                    if is_oop {
+                        if step_comparable[row_off + c_idx] == 0 {
+                            return 0.0;
+                        }
+                        if oop_emit_opts.min_info_ratio > 0.0
+                            && step_max_info > 0.0
+                            && step_infos[row_off + c_idx]
+                                < oop_emit_opts.min_info_ratio * step_max_info
+                        {
+                            // Withhold positive match reward when an OOP consensus covers
+                            // less than `min_info_ratio` of step information, while keeping
+                            // any observed mismatch penalty intact.
+                            return raw.min(0.0);
+                        }
                     }
                     let missing_info = (step_max_info - step_infos[row_off + c_idx]).max(0.0);
-                    if missing_info == 0.0 {
+                    let credit_ratio = if is_oop {
+                        oop_emit_opts.missing_credit_ratio
+                    } else {
+                        FOUNDER_MISSING_CREDIT_RATIO
+                    };
+                    if missing_info == 0.0 || credit_ratio == 0.0 {
                         raw
                     } else {
-                        raw + FOUNDER_MISSING_CREDIT_RATIO * missing_info
+                        raw + credit_ratio * missing_info
                     }
                 };
 
@@ -5903,5 +6000,114 @@ mod tests {
             (adapted - 0.0025).abs() < 1e-12,
             "30% accidental IBS must not inflate adaptive error rate above 0.0025, got {adapted}"
         );
+    }
+
+    #[test]
+    fn oop_missing_credit_ab_toggle_blocks_sparse_oop_override_of_known_founder() {
+        assert!((super::parse_oop_emit_ratio(None, 0.75) - 0.75).abs() < 1e-6);
+        assert!((super::parse_oop_emit_ratio(Some(""), 0.75) - 0.75).abs() < 1e-6);
+        assert!((super::parse_oop_emit_ratio(Some("0"), 0.75) - 0.0).abs() < 1e-6);
+        assert!((super::parse_oop_emit_ratio(Some(" 0.5 "), 0.0) - 0.5).abs() < 1e-6);
+        assert!((super::parse_oop_emit_ratio(Some("1.5"), 0.0) - 1.0).abs() < 1e-6);
+        assert!((super::parse_oop_emit_ratio(Some("-0.2"), 0.75) - 0.0).abs() < 1e-6);
+        assert!((super::parse_oop_emit_ratio(Some("bad"), 0.75) - 0.75).abs() < 1e-6);
+
+        // 2 known founders + 1 active OOP candidate across 10 steps of 16 markers each.
+        // Per step (flat +0.7 / -4.5 model):
+        //   - Known Founder 0: 16/16 observed, 15 match + 1 mismatch -> raw = 6.0, info = 11.2
+        //   - Known Founder 1: 16/16 observed, 16 mismatch -> raw = -72.0
+        //   - OOP candidate: only 4/16 observed (25% info), 4/4 match -> raw = 2.8, info = 2.8
+        // With credit=0.75: OOP emits 2.8 + 0.75 * 8.4 = 9.1 > 6.0 (overrides Founder 0).
+        // With credit=0.0 (or min_info_ratio=0.5): OOP emits 2.8 (or 0.0) < 6.0 (Founder 0 wins).
+        let n_known = 2usize;
+        let n_markers = 160usize;
+        let ref_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_known + 1]);
+        let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true]);
+        let mut joint =
+            BitHaplotypeMatrix::new(ref_layout.total_haps + tgt_layout.total_haps, n_markers);
+        let pos: Vec<u64> = (0..n_markers).map(|m| (m as u64 + 1) * 10_000).collect();
+        let cm: Vec<f64> = (0..n_markers).map(|m| (m as f64) * 0.0625).collect();
+
+        for m in 0..n_markers {
+            let tgt = (m % 2) as u8;
+            let f0 = if (m % 16) == 15 { 1 - tgt } else { tgt };
+            joint.set_allele(m, 0, Some(f0));
+            joint.set_allele(m, 1, Some(1 - tgt));
+            if (m % 16) < 4 {
+                joint.set_allele(m, 2, Some(tgt));
+            } else {
+                joint.set_allele(m, 2, None);
+            }
+            joint.set_allele(m, 3, Some(tgt));
+        }
+
+        let scope = super::OopScope {
+            start_sample_idx: n_known as u32,
+            start_hap_col: n_known,
+            state_active_bp_ranges: vec![vec![(0, *pos.last().unwrap())]],
+        };
+        let cfg = HaploidIbdConfig {
+            ancestry_step_cm: 1.0,
+            ancestry_step_max_markers: 0,
+            ..HaploidIbdConfig::default()
+        };
+
+        let (segs_legacy_credit, _, _) =
+            super::paint_chromosome_ancestry_with_divergent_with_opts_impl(
+                &joint,
+                &ref_layout,
+                &tgt_layout,
+                0,
+                &pos,
+                &cm,
+                &cfg,
+                None,
+                true,
+                Some(&scope),
+                super::OopEmitOptions {
+                    missing_credit_ratio: super::DEFAULT_FOUNDER_MISSING_CREDIT_RATIO,
+                    min_info_ratio: 0.0,
+                },
+            )
+            .expect("legacy credit");
+        assert_eq!(segs_legacy_credit.len(), 1);
+        assert_eq!(segs_legacy_credit[0].parent_sample, n_known as u32);
+
+        let (segs_default, _, _) = super::paint_chromosome_ancestry_with_divergent_with_opts_impl(
+            &joint,
+            &ref_layout,
+            &tgt_layout,
+            0,
+            &pos,
+            &cm,
+            &cfg,
+            None,
+            true,
+            Some(&scope),
+            super::OopEmitOptions::default(),
+        )
+        .expect("default no-credit");
+        assert_eq!(segs_default.len(), 1);
+        assert_eq!(segs_default[0].parent_sample, 0);
+
+        let (segs_min_info, _, _) = super::paint_chromosome_ancestry_with_divergent_with_opts_impl(
+            &joint,
+            &ref_layout,
+            &tgt_layout,
+            0,
+            &pos,
+            &cm,
+            &cfg,
+            None,
+            true,
+            Some(&scope),
+            super::OopEmitOptions {
+                missing_credit_ratio: 0.0,
+                min_info_ratio: 0.5,
+            },
+        )
+        .expect("no credit + min info ratio");
+        assert_eq!(segs_min_info.len(), 1);
+        assert_eq!(segs_min_info[0].parent_sample, 0);
     }
 }

@@ -259,6 +259,117 @@ pub fn lmm_rotate_y_with_ut_f64<'py>(
 // LMM REML chunk (lmm_reml_chunk_f32)
 // =============================================================================
 
+/// Allocation-free REML objective for either a null model (`snp = None`) or a
+/// single rotated SNP (`snp = Some(...)`), reusing `workspace` buffers.
+pub(crate) fn reml_loglike_opt_snp_with_workspace(
+    log10_lbd: f64,
+    s: &[f64],
+    xcov: &[f64],
+    y: &[f64],
+    snp: Option<&[f64]>,
+    n: usize,
+    p_cov: usize,
+    workspace: &mut RemlWorkspace,
+) -> f64 {
+    if let Some(snp_slice) = snp {
+        return reml_loglike_with_workspace(
+            log10_lbd, s, xcov, y, snp_slice, n, p_cov, workspace,
+        );
+    }
+
+    workspace.last_log10_lbd = None;
+    workspace.residual_ss = f64::NAN;
+
+    let lbd = 10.0_f64.powf(log10_lbd);
+    if !lbd.is_finite()
+        || lbd <= 0.0
+        || s.len() != n
+        || y.len() != n
+        || xcov.len() != n.saturating_mul(p_cov)
+        || n <= p_cov
+    {
+        return -1e8;
+    }
+
+    let Some(log_det_v) = fast_logdet_variance(s, lbd).or_else(|| scalar_logdet_variance(s, lbd))
+    else {
+        return -1e8;
+    };
+
+    let dim = p_cov;
+    workspace.ensure_dim(dim);
+    let gram = &mut workspace.gram[..dim * dim];
+    gram.fill(0.0);
+    let rhs = &mut workspace.rhs[..dim];
+    rhs.fill(0.0);
+    let beta = &mut workspace.beta[..dim];
+    beta.fill(0.0);
+
+    for i in 0..n {
+        let vv = s[i] + lbd;
+        if !vv.is_finite() || vv <= 0.0 {
+            return -1e8;
+        }
+        let vi = 1.0 / vv;
+        let yi = y[i];
+        let row = i * p_cov;
+        for r in 0..dim {
+            let xir = xcov[row + r];
+            rhs[r] += vi * xir * yi;
+            for c in 0..=r {
+                gram[r * dim + c] += vi * xir * xcov[row + c];
+            }
+        }
+    }
+
+    for r in 0..dim {
+        for c in 0..r {
+            gram[c * dim + r] = gram[r * dim + c];
+        }
+    }
+
+    if dim > 0 {
+        if cholesky_gram_inplace(gram, dim).is_none() {
+            return -1e8;
+        }
+        cholesky_solve_into(gram, dim, rhs, beta);
+    }
+
+    let mut rtv_invr = 0.0_f64;
+    for i in 0..n {
+        let row = i * p_cov;
+        let mut xb = 0.0_f64;
+        for r in 0..dim {
+            xb += xcov[row + r] * beta[r];
+        }
+        let ri = y[i] - xb;
+        rtv_invr += ri * ri / (s[i] + lbd);
+    }
+    if !rtv_invr.is_finite() || rtv_invr <= 0.0 || !log_det_v.is_finite() {
+        return -1e8;
+    }
+
+    let log_det_xtv = if dim > 0 {
+        cholesky_logdet(gram, dim)
+    } else {
+        0.0
+    };
+    let n_f = n as f64;
+    let p_f = dim as f64;
+    let total_log = (n_f - p_f) * rtv_invr.ln() + log_det_v + log_det_xtv;
+    let c = (n_f - p_f) * ((n_f - p_f).ln() - 1.0 - (2.0 * PI).ln()) / 2.0;
+    let reml = c - 0.5 * total_log;
+
+    if !reml.is_finite() {
+        -1e8
+    } else {
+        workspace.last_log10_lbd = Some(log10_lbd);
+        workspace.residual_ss = rtv_invr;
+        reml
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn reml_loglike(
     log10_lbd: f64,
     s: &[f64],
@@ -268,102 +379,9 @@ pub(crate) fn reml_loglike(
     n: usize,
     p_cov: usize,
 ) -> f64 {
-    let use_snp = snp.is_some();
-    let snp = snp.unwrap_or(&[]);
-    let lbd = 10.0_f64.powf(log10_lbd);
-    if !lbd.is_finite() || lbd <= 0.0 {
-        return -1e8;
-    }
-
-    if use_snp && snp.len() != n {
-        return -1e8;
-    }
-    let p = p_cov + if use_snp { 1 } else { 0 };
-    if n <= p {
-        return -1e8;
-    }
-
-    let mut v = vec![0.0_f64; n];
-    let mut vinv = vec![0.0_f64; n];
-    for i in 0..n {
-        let vv = s[i] + lbd;
-        if vv <= 0.0 {
-            return -1e8;
-        }
-        v[i] = vv;
-        vinv[i] = 1.0 / vv;
-    }
-
-    let dim = p;
-    let mut xtv_inv_x = vec![0.0_f64; dim * dim];
-    let mut xtv_inv_y = vec![0.0_f64; dim];
-
-    for i in 0..n {
-        let vi = vinv[i];
-        let yi = y[i];
-        for r in 0..dim {
-            let xir = if r < p_cov {
-                xcov[i * p_cov + r]
-            } else {
-                snp[i]
-            };
-            xtv_inv_y[r] += vi * xir * yi;
-
-            for c in 0..=r {
-                let xic = if c < p_cov {
-                    xcov[i * p_cov + c]
-                } else {
-                    snp[i]
-                };
-                xtv_inv_x[r * dim + c] += vi * xir * xic;
-            }
-        }
-    }
-
-    for r in 0..dim {
-        for c in 0..r {
-            let vrc = xtv_inv_x[r * dim + c];
-            xtv_inv_x[c * dim + r] = vrc;
-        }
-    }
-
-    if cholesky_gram_inplace(&mut xtv_inv_x, dim).is_none() {
-        return -1e8;
-    }
-    let beta = cholesky_solve(&xtv_inv_x, dim, &xtv_inv_y);
-
-    let mut r_vec = vec![0.0_f64; n];
-    for i in 0..n {
-        let mut xb = 0.0;
-        for r in 0..dim {
-            let xir = if r < p_cov {
-                xcov[i * p_cov + r]
-            } else {
-                snp[i]
-            };
-            xb += xir * beta[r];
-        }
-        r_vec[i] = y[i] - xb;
-    }
-
-    let mut rtv_invr = 0.0_f64;
-    for i in 0..n {
-        rtv_invr += vinv[i] * r_vec[i] * r_vec[i];
-    }
-
-    let log_det_v: f64 = v.iter().map(|vv| vv.ln()).sum();
-    let log_det_xtv = cholesky_logdet(&xtv_inv_x, dim);
-    let n_f = n as f64;
-    let p_f = p as f64;
-    let total_log = (n_f - p_f) * (rtv_invr.ln()) + log_det_v + log_det_xtv;
-    let c = (n_f - p_f) * ((n_f - p_f).ln() - 1.0 - (2.0 * PI).ln()) / 2.0;
-    let reml = c - 0.5 * total_log;
-
-    if !reml.is_finite() {
-        -1e8
-    } else {
-        reml
-    }
+    let dim = p_cov + usize::from(snp.is_some());
+    let mut workspace = RemlWorkspace::new(dim);
+    reml_loglike_opt_snp_with_workspace(log10_lbd, s, xcov, y, snp, n, p_cov, &mut workspace)
 }
 
 /// Per-thread scratch space for per-SNP REML objective evaluations.
@@ -1035,7 +1053,10 @@ fn profile_reml_pve_se(
         return None;
     }
 
-    let eval = |theta| reml_loglike(theta, s, xcov, y, None, n, p_cov);
+    let mut workspace = RemlWorkspace::new(p_cov);
+    let mut eval = |theta| {
+        reml_loglike_opt_snp_with_workspace(theta, s, xcov, y, None, n, p_cov, &mut workspace)
+    };
     let f0 = eval(log10_lbd);
     let fm1 = eval(log10_lbd - STEP);
     let fp1 = eval(log10_lbd + STEP);
@@ -1685,17 +1706,31 @@ fn fit_lmm_null_f32<'py>(
     };
     validate_fixed_effect_design(&xcov_flat, n, p_cov).map_err(PyRuntimeError::new_err)?;
     let (best_log10_lbd, best_cost, ml_at_reml, ml_max) = py.detach(|| {
+        let mut reml_ws = RemlWorkspace::new(p_cov);
         let (best_log10_lbd, best_cost) = brent_minimize(
-            |x| -reml_loglike(x, s, &xcov_flat, y, None, n, p_cov),
+            |x| {
+                -reml_loglike_opt_snp_with_workspace(
+                    x,
+                    s,
+                    &xcov_flat,
+                    y,
+                    None,
+                    n,
+                    p_cov,
+                    &mut reml_ws,
+                )
+            },
             low,
             high,
             tol,
             max_iter,
         );
-        let ml_at_reml = ml_loglike(best_log10_lbd, s, &xcov_flat, y, None, n, p_cov);
+        let mut ml_ws = MlWorkspace::new(p_cov);
+        let ml_at_reml =
+            ml_loglike_with_workspace(best_log10_lbd, s, &xcov_flat, y, None, n, p_cov, &mut ml_ws);
         let ml_max = if maximize_ml {
             let (_, ml_cost) = brent_minimize(
-                |x| -ml_loglike(x, s, &xcov_flat, y, None, n, p_cov),
+                |x| -ml_loglike_with_workspace(x, s, &xcov_flat, y, None, n, p_cov, &mut ml_ws),
                 low,
                 high,
                 tol,

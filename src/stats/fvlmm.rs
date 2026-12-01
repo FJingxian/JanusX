@@ -50,7 +50,10 @@ use crate::lmm_common::{
     rotate_snp_block_with_ut_blas_fvlmm as rotate_snp_block_with_ut_blas, stage_assoc_threads_or,
     stage_proj_threads_or, AssocScratch, SnpCounts, StreamingChunk,
 };
-use crate::reml::{gwas_max_output_rows_env, reml_loglike, run_rotated_assoc_block_f32};
+use crate::reml::{
+    gwas_max_output_rows_env, reml_loglike_opt_snp_with_workspace, run_rotated_assoc_block_f32,
+    RemlWorkspace,
+};
 use crate::stats_common::{
     env_truthy, get_cached_pool, parse_index_vec_i64, parse_index_vec_i64_result, AsyncTsvWriter,
 };
@@ -3205,6 +3208,7 @@ pub fn fvlmm_assoc_packed_f32_to_tsv<'py>(
         }
     }
 
+    let mut reml_ws = RemlWorkspace::new(p);
     let (lbd, ml0, reml0) = if let Some(lbd_fixed) = fixed_lbd {
         if !(lbd_fixed.is_finite() && lbd_fixed > 0.0) {
             return Err(PyRuntimeError::new_err(
@@ -3214,14 +3218,34 @@ pub fn fvlmm_assoc_packed_f32_to_tsv<'py>(
         let log10_lbd = lbd_fixed.log10();
         let ml0 = fixed_ml0.unwrap_or(f64::NAN);
         let reml0 = if with_plrt {
-            reml_loglike(log10_lbd, &s_vec, &x_rot, &y_rot, None, n, p)
+            reml_loglike_opt_snp_with_workspace(
+                log10_lbd,
+                &s_vec,
+                &x_rot,
+                &y_rot,
+                None,
+                n,
+                p,
+                &mut reml_ws,
+            )
         } else {
             f64::NAN
         };
         (lbd_fixed, ml0, reml0)
     } else {
         let (best_log10_lbd, best_cost) = brent_minimize(
-            |x0| -reml_loglike(x0, &s_vec, &x_rot, &y_rot, None, n, p),
+            |x0| {
+                -reml_loglike_opt_snp_with_workspace(
+                    x0,
+                    &s_vec,
+                    &x_rot,
+                    &y_rot,
+                    None,
+                    n,
+                    p,
+                    &mut reml_ws,
+                )
+            },
             low,
             high,
             tol,

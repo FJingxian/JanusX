@@ -49,7 +49,7 @@ use crate::gfreader::{
 use crate::gload::WindowedBedMatrix;
 use crate::he::{row_major_block_mul_mat_f32, row_major_block_mul_mat_f32_small_rhs};
 use crate::kmer::KfileAssocSource;
-use crate::linalg::sanitize_assoc_pvalue;
+use crate::linalg::{chi2_sf_df1, sanitize_assoc_pvalue};
 use crate::stats_common::{check_ctrlc, get_cached_pool, parse_index_vec_i64, AsyncTsvWriter};
 
 
@@ -356,17 +356,6 @@ pub(crate) fn student_t_p_two_sided(t: f64, df: i32) -> f64 {
     p.clamp(f64::MIN_POSITIVE, 1.0)
 }
 
-#[inline]
-fn chi2_sf_df1(stat: f64) -> f64 {
-    if !stat.is_finite() || stat < 0.0 {
-        return f64::NAN;
-    }
-    let p = libm::erfc((0.5 * stat).sqrt());
-    if !p.is_finite() {
-        return 1.0;
-    }
-    p.clamp(f64::MIN_POSITIVE, 1.0)
-}
 
 #[inline]
 pub(crate) fn lm_plrt_from_t2(t2: f64, n_obs: usize, df: i32) -> f64 {

@@ -220,6 +220,11 @@ fn extract_anchor_bits(
     bits
 }
 
+#[inline]
+fn consensus_min_depth(n_members: usize) -> usize {
+    (n_members / 3).max(if n_members >= 3 { 3 } else { 2 })
+}
+
 fn build_anchor_consensus(
     member_bits: &[AnchorBits],
     n_anchors: usize,
@@ -250,6 +255,43 @@ fn build_anchor_consensus(
         }
     }
     cons
+}
+
+/// Iteratively rebuild the anchor consensus (using the exact same depth rule as Pass-2
+/// track synthesis) and filter members until both the member set and consensus stabilize.
+fn stabilize_cluster_consensus(
+    mut members: Vec<usize>,
+    hap_bits: &[AnchorBits],
+    n_anchors: usize,
+    min_comp: u32,
+    max_mismatch_rate: f64,
+    min_size: usize,
+) -> Option<(Vec<usize>, AnchorBits)> {
+    loop {
+        if members.len() < min_size {
+            return None;
+        }
+        let bits: Vec<AnchorBits> = members.iter().map(|&k| hap_bits[k]).collect();
+        let cons = build_anchor_consensus(&bits, n_anchors, consensus_min_depth(members.len()));
+        if cons.valid_count() < min_comp {
+            return None;
+        }
+        let kept: Vec<usize> = members
+            .iter()
+            .copied()
+            .filter(|&k| {
+                let (nm, nc) = hap_bits[k].pair_mismatch(&cons);
+                nc >= min_comp && (nm as f64 / nc as f64) <= max_mismatch_rate
+            })
+            .collect();
+        if kept.len() < min_size {
+            return None;
+        }
+        if kept.len() == members.len() {
+            return Some((members, cons));
+        }
+        members = kept;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -328,33 +370,27 @@ fn cluster_window_oop_haps(
             }
         }
 
-        let cand_bits: Vec<AnchorBits> = cand_idx.iter().map(|&k| hap_bits[k]).collect();
-        let mut cons = build_anchor_consensus(&cand_bits, n_anchors, (cand_idx.len() / 3).max(2));
-        if cons.valid_count() >= min_comp {
-            let kept: Vec<usize> = cand_idx
-                .iter()
-                .copied()
-                .filter(|&k| {
-                    let (nm, nc) = hap_bits[k].pair_mismatch(&cons);
-                    nc >= min_comp && (nm as f64 / nc as f64) <= tau
-                })
-                .collect();
-            if kept.len() >= min_seed_size {
-                cand_idx = kept;
-                let kept_bits: Vec<AnchorBits> = cand_idx.iter().map(|&k| hap_bits[k]).collect();
-                cons = build_anchor_consensus(&kept_bits, n_anchors, (cand_idx.len() / 3).max(2));
-            }
-        }
-
-        for &k in &cand_idx {
+        let Some((verified_kept, cons)) = stabilize_cluster_consensus(
+            cand_idx,
+            &hap_bits,
+            n_anchors,
+            min_comp,
+            tau,
+            min_seed_size,
+        ) else {
+            // Never fall back to unverified candidates; retire only the exemplar so
+            // remaining neighbors can still form valid clusters.
+            assigned[best_i] = true;
+            remaining -= 1;
+            continue;
+        };
+        for &k in &verified_kept {
             if !assigned[k] {
                 assigned[k] = true;
                 remaining -= 1;
             }
         }
-        if cand_idx.len() >= min_seed_size && cons.valid_count() >= min_comp {
-            raw_clusters.push((cand_idx, cons));
-        }
+        raw_clusters.push((verified_kept, cons));
     }
 
     if raw_clusters.is_empty() {
@@ -373,7 +409,8 @@ fn cluster_window_oop_haps(
                 m_idx.sort_unstable();
                 m_idx.dedup();
                 let mbits: Vec<AnchorBits> = m_idx.iter().map(|&k| hap_bits[k]).collect();
-                *m_cons = build_anchor_consensus(&mbits, n_anchors, (m_idx.len() / 3).max(3));
+                *m_cons =
+                    build_anchor_consensus(&mbits, n_anchors, consensus_min_depth(m_idx.len()));
                 attached = true;
                 break;
             }
@@ -389,26 +426,42 @@ fn cluster_window_oop_haps(
         .collect();
 
     let mut true_clusters: Vec<WindowCluster> = Vec::new();
-    for (m_idx, m_cons) in merged {
-        if m_idx.len() < min_cluster_size || m_cons.valid_count() < min_comp {
+    for (m_idx, _m_cons) in merged {
+        // Stabilize members and consensus together using the exact Pass-2 depth rule
+        // before evaluating distance against known founders.
+        let Some((m_idx, m_cons)) = stabilize_cluster_consensus(
+            m_idx,
+            &hap_bits,
+            n_anchors,
+            min_comp,
+            merge_tau,
+            min_cluster_size,
+        ) else {
             continue;
-        }
+        };
+
+        let cons_valid = m_cons.valid_count().max(min_comp) as f64;
         let mut min_dist = f64::INFINITY;
         let mut nearest_sample: Option<u32> = None;
+        let mut has_comparable_founder = false;
         for (rh, rbits) in ref_bits.iter().enumerate() {
             let (nm, nc) = m_cons.pair_mismatch(rbits);
             if nc >= min_comp {
-                let r = nm as f64 / nc as f64;
-                if nearest_sample.is_none() || r < min_dist {
-                    min_dist = r;
-                    nearest_sample = Some(ref_layout.hap_to_sample[rh].0);
-                }
+                has_comparable_founder = true;
+            }
+            // Evaluate every known founder on the same window-wide distance lower bound
+            // (`nm / cons_valid`, treating unobserved founder sites optimistically as
+            // matches). This eliminates any threshold discontinuity at `nc == min_comp`
+            // and guarantees every known founder is ruled out across the full window.
+            let lb = nm as f64 / cons_valid;
+            if nearest_sample.is_none() || lb < min_dist {
+                min_dist = lb;
+                nearest_sample = Some(ref_layout.hap_to_sample[rh].0);
             }
         }
-        // Require valid comparison evidence against at least one known founder before
-        // applying the TrueOOP distance threshold; windows with zero comparable founders
-        // are treated as insufficient evidence and rejected.
-        if nearest_sample.is_some() && min_dist >= min_founder_dist {
+        // Require at least one comparable known founder and a window-wide distance
+        // lower bound >= min_founder_dist against every known founder.
+        if has_comparable_founder && nearest_sample.is_some() && min_dist >= min_founder_dist {
             let mut members: Vec<usize> = m_idx.into_iter().map(|k| valid_haps[k]).collect();
             members.sort_unstable();
             members.dedup();
@@ -481,7 +534,14 @@ pub fn discover_chromosome_oop_panel(
         let w1 = ((seg.end_bp / win_bp) as usize).min(n_windows - 1);
         for w in w0..=w1 {
             let ws = w as u64 * win_bp;
-            let we = ws + win_bp - 1;
+            let we = if w + 1 == n_windows {
+                max_bp.min(ws + win_bp - 1)
+            } else {
+                ws + win_bp - 1
+            };
+            if seg.end_bp < ws || seg.start_bp > we {
+                continue;
+            }
             let ov = seg.end_bp.min(we).saturating_sub(seg.start_bp.max(ws)) + 1;
             if ov > 0 {
                 *hap_win_bp[h_idx].entry(w).or_insert(0) += ov;
@@ -489,10 +549,18 @@ pub fn discover_chromosome_oop_panel(
         }
     }
 
-    let req_bp = (win_bp as f64 * COV_FRAC_REQ).round() as u64;
+    let full_req_bp = (win_bp as f64 * COV_FRAC_REQ).round() as u64;
+    let last_win_start = ((n_windows - 1) as u64).saturating_mul(win_bp);
+    let last_eff_bp = max_bp.saturating_sub(last_win_start).saturating_add(1).min(win_bp);
+    let last_req_bp = ((last_eff_bp as f64) * COV_FRAC_REQ).round().max(1.0) as u64;
     let mut oop_haps_by_win: Vec<Vec<usize>> = vec![Vec::new(); n_windows];
     for (h_idx, wmap) in hap_win_bp.into_iter().enumerate() {
         for (w, bp) in wmap {
+            let req_bp = if w + 1 == n_windows {
+                last_req_bp
+            } else {
+                full_req_bp
+            };
             if bp >= req_bp {
                 oop_haps_by_win[w].push(h_idx);
             }
@@ -679,7 +747,11 @@ pub fn discover_chromosome_oop_panel(
         let mut ranges: Vec<(u64, u64)> = Vec::new();
         for &(w, ref c) in &lin.windows {
             let ws = w as u64 * win_bp;
-            let we = ws + win_bp - 1;
+            let we = if w + 1 == n_windows {
+                max_bp.min(ws + win_bp - 1)
+            } else {
+                ws + win_bp - 1
+            };
             records.push(OopTrackWindowRecord {
                 chrom: chrom_name.to_owned(),
                 track_idx: lin.slot,
@@ -699,7 +771,7 @@ pub fn discover_chromosome_oop_panel(
                 ranges.push((ws, we));
             }
             let tgt_cols: Vec<usize> = c.members.iter().map(|&h| n_known_ref_haps + h).collect();
-            let min_depth = (tgt_cols.len() / 3).max(if tgt_cols.len() >= 3 { 3 } else { 2 });
+            let min_depth = consensus_min_depth(tgt_cols.len());
             win_synth[w].push((state_idx, tgt_cols, min_depth));
         }
         state_active_bp_ranges.push(ranges);
@@ -1178,7 +1250,7 @@ mod tests {
         assert_eq!(panel.scope.state_active_bp_ranges[0], vec![(0, 4_999_999)]);
         assert_eq!(
             panel.scope.state_active_bp_ranges[1],
-            vec![(5_000_000, 9_999_999)]
+            vec![(5_000_000, *pos.last().unwrap())]
         );
 
         let (p2_segs, _, _) = paint_chromosome_ancestry_with_divergent_scoped_cancellable(
@@ -1455,6 +1527,353 @@ mod tests {
         assert!(
             res.is_none(),
             "known-founder mimic cluster must be filtered out by TrueOOP distance check"
+        );
+    }
+
+    #[test]
+    fn unverified_consensus_members_are_rejected_and_not_kept_as_cluster() {
+        // P1 #1 regression: 10 candidates where exemplar 0 connects to all 9 others
+        // (each sharing 15 matching anchors with exemplar 0), yet consensus is valid
+        // only on markers 0..20 (depth >= 3) while every non-exemplar member overlaps
+        // consensus on only 10 anchors (< MIN_COMP_ANCHORS = 15).
+        // Only 1/10 (< min_seed_size) passes consensus verification, so the cluster
+        // must be rejected instead of falling back to the unverified 10-member list.
+        let n_known = 2usize;
+        let n_target = 10usize;
+        let n_markers = 65usize;
+        let ref_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_known]);
+        let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_target]);
+        let mut joint =
+            BitHaplotypeMatrix::new(ref_layout.total_haps + tgt_layout.total_haps, n_markers);
+        let pos: Vec<u64> = (0..n_markers).map(|m| (m as u64) * 14_000 + 10_000).collect();
+
+        for m in 0..n_markers {
+            for f in 0..n_known {
+                joint.set_allele(m, f, Some(1));
+            }
+            // Exemplar 0 has allele 0 across all 65 markers; initialize all other targets to missing.
+            joint.set_allele(m, n_known, Some(0));
+            for t in 1..n_target {
+                joint.set_allele(m, n_known + t, None);
+            }
+        }
+        for t in 1..n_target {
+            // 10 shared anchors in 0..20 + 5 strictly disjoint private anchors in 20..65.
+            let shared_start = if t <= 5 { 0 } else { 10 };
+            for m in shared_start..shared_start + 10 {
+                joint.set_allele(m, n_known + t, Some(0));
+            }
+            let priv_start = 20 + (t - 1) * 5;
+            for m in priv_start..priv_start + 5 {
+                joint.set_allele(m, n_known + t, Some(0));
+            }
+        }
+
+        let fake_divs: Vec<DivergentSegment> = (0..n_target as u32)
+            .map(|t| DivergentSegment {
+                target_sample: t,
+                hap: 0,
+                chrom_idx: 0,
+                start_bp: 0,
+                end_bp: 999_999,
+                start_cm: 0.0,
+                end_cm: 2.0,
+                n_markers: n_markers as u32,
+            })
+            .collect();
+        let cfg = HaploidIbdConfig {
+            discover_oop: true,
+            oop_window_bp: 1_000_000,
+            oop_min_cluster_size: 5,
+            oop_min_founder_dist: 0.05,
+            ..HaploidIbdConfig::default()
+        };
+        let res = discover_chromosome_oop_panel(
+            &joint,
+            &ref_layout,
+            &tgt_layout,
+            "chr1",
+            &pos,
+            &fake_divs,
+            &cfg,
+            None,
+        )
+        .expect("discovery should succeed");
+        assert!(
+            res.is_none(),
+            "candidates failing consensus verification must be rejected rather than falling back to unverified members"
+        );
+    }
+
+    #[test]
+    fn under_covered_matching_known_founder_blocks_false_oop_call() {
+        // P1 #2 regression: known founder 0 matches 14/14 anchors (< MIN_COMP_ANCHORS=15)
+        // and is missing on the rest, while known founder 1 mismatches 100% of anchors.
+        // Because founder 0 cannot be excluded with insufficient comparable anchors, the
+        // cluster must be rejected rather than passing with min_founder_dist=1.0.
+        let n_known = 2usize;
+        let n_target = 10usize;
+        let n_markers = 100usize;
+        let ref_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_known]);
+        let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_target]);
+        let mut joint =
+            BitHaplotypeMatrix::new(ref_layout.total_haps + tgt_layout.total_haps, n_markers);
+        let pos: Vec<u64> = (0..n_markers).map(|m| (m as u64) * 9_000 + 10_000).collect();
+
+        for m in 0..n_markers {
+            let h = hash_bit(314, m);
+            if m < 14 {
+                joint.set_allele(m, 0, Some(h));
+            } else {
+                joint.set_allele(m, 0, None);
+            }
+            joint.set_allele(m, 1, Some(1 - h));
+            for t in 0..n_target {
+                joint.set_allele(m, n_known + t, Some(h));
+            }
+        }
+
+        let fake_divs: Vec<DivergentSegment> = (0..n_target as u32)
+            .map(|t| DivergentSegment {
+                target_sample: t,
+                hap: 0,
+                chrom_idx: 0,
+                start_bp: 0,
+                end_bp: 999_999,
+                start_cm: 0.0,
+                end_cm: 2.0,
+                n_markers: n_markers as u32,
+            })
+            .collect();
+        let cfg = HaploidIbdConfig {
+            discover_oop: true,
+            oop_window_bp: 1_000_000,
+            oop_min_cluster_size: 5,
+            oop_min_founder_dist: 0.05,
+            ..HaploidIbdConfig::default()
+        };
+        let res = discover_chromosome_oop_panel(
+            &joint,
+            &ref_layout,
+            &tgt_layout,
+            "chr1",
+            &pos,
+            &fake_divs,
+            &cfg,
+            None,
+        )
+        .expect("discovery should succeed");
+        assert!(
+            res.is_none(),
+            "an under-covered known founder matching 14/14 anchors must block a false OOP call"
+        );
+    }
+
+    #[test]
+    fn terminal_partial_window_recovers_oop_cluster_by_effective_span() {
+        // P2 #3 regression: chromosome ends at ~1.6 Mb with win_bp = 1.0 Mb, so the
+        // terminal window [1.0 Mb, 1.6 Mb] is only 0.6 Mb wide (< 0.8 Mb) yet holds
+        // 100 SNPs and 5 identical OOP targets fully covered across [1.0 Mb, 1.6 Mb].
+        // Effective-span 80% coverage must recover this terminal OOP cluster.
+        let n_known = 4usize;
+        let n_target = 5usize;
+        let n_markers = 200usize;
+        let ref_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_known]);
+        let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_target]);
+        let mut joint =
+            BitHaplotypeMatrix::new(ref_layout.total_haps + tgt_layout.total_haps, n_markers);
+        let mut pos = Vec::with_capacity(n_markers);
+        for m in 0..100usize {
+            pos.push((m as u64) * 9_800 + 10_000);
+        }
+        for m in 0..100usize {
+            pos.push(1_005_000 + (m as u64) * 5_950);
+        }
+        let last_bp = *pos.last().unwrap();
+        assert!(last_bp < 1_650_000 && last_bp > 1_550_000);
+
+        for m in 0..n_markers {
+            for f in 0..n_known {
+                joint.set_allele(m, f, Some(hash_bit(f, m)));
+            }
+            let h = if m < 100 {
+                hash_bit(0, m)
+            } else {
+                hash_bit(909, m)
+            };
+            for t in 0..n_target {
+                joint.set_allele(m, n_known + t, Some(h));
+            }
+        }
+
+        let fake_divs: Vec<DivergentSegment> = (0..n_target as u32)
+            .map(|t| DivergentSegment {
+                target_sample: t,
+                hap: 0,
+                chrom_idx: 0,
+                start_bp: pos[100],
+                end_bp: last_bp,
+                start_cm: 2.0,
+                end_cm: 3.2,
+                n_markers: 100,
+            })
+            .collect();
+        let cfg = HaploidIbdConfig {
+            discover_oop: true,
+            oop_window_bp: 1_000_000,
+            oop_min_cluster_size: 5,
+            oop_min_founder_dist: 0.05,
+            ..HaploidIbdConfig::default()
+        };
+        let panel = discover_chromosome_oop_panel(
+            &joint,
+            &ref_layout,
+            &tgt_layout,
+            "chr1",
+            &pos,
+            &fake_divs,
+            &cfg,
+            None,
+        )
+        .expect("discovery should succeed")
+        .expect("terminal 0.6 Mb partial window with 100 SNPs and full coverage must be recovered");
+        assert_eq!(panel.n_oop_tracks, 1);
+        assert_eq!(panel.records.len(), 1);
+        assert_eq!(panel.records[0].start_bp, 1_000_000);
+        assert_eq!(panel.records[0].end_bp, last_bp);
+        assert_eq!(panel.scope.state_active_bp_ranges[0], vec![(1_000_000, last_bp)]);
+        assert_eq!(panel.records[0].n_members, 5);
+    }
+
+    #[test]
+    fn screening_consensus_depth_matches_pass2_and_rejects_depth2_founder_mimic() {
+        // P1 #1 regression: 5 candidates match known founder 0 on 20 anchors, while
+        // 2 extra mismatching anchors are observed in only 2 of the 5 candidates.
+        // Pass-2 synthesis requires depth >= 3 for n=5; screening must use the exact
+        // same depth rule so those 2 anchors cannot trigger a false 2/22 = 9.09% OOP call.
+        let n_known = 2usize;
+        let n_target = 5usize;
+        let n_markers = 22usize;
+        let ref_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_known]);
+        let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_target]);
+        let mut joint =
+            BitHaplotypeMatrix::new(ref_layout.total_haps + tgt_layout.total_haps, n_markers);
+        let pos: Vec<u64> = (0..n_markers).map(|m| (m as u64) * 40_000 + 10_000).collect();
+
+        for m in 0..n_markers {
+            let f0 = hash_bit(101, m);
+            joint.set_allele(m, 0, Some(f0));
+            joint.set_allele(m, 1, Some(1 - f0));
+            for t in 0..n_target {
+                if m < 20 {
+                    joint.set_allele(m, n_known + t, Some(f0));
+                } else if t < 2 {
+                    joint.set_allele(m, n_known + t, Some(1 - f0));
+                } else {
+                    joint.set_allele(m, n_known + t, None);
+                }
+            }
+        }
+
+        let fake_divs: Vec<DivergentSegment> = (0..n_target as u32)
+            .map(|t| DivergentSegment {
+                target_sample: t,
+                hap: 0,
+                chrom_idx: 0,
+                start_bp: 0,
+                end_bp: 999_999,
+                start_cm: 0.0,
+                end_cm: 2.0,
+                n_markers: n_markers as u32,
+            })
+            .collect();
+        let cfg = HaploidIbdConfig {
+            discover_oop: true,
+            oop_window_bp: 1_000_000,
+            oop_min_cluster_size: 5,
+            oop_min_founder_dist: 0.05,
+            ..HaploidIbdConfig::default()
+        };
+        let res = discover_chromosome_oop_panel(
+            &joint,
+            &ref_layout,
+            &tgt_layout,
+            "chr1",
+            &pos,
+            &fake_divs,
+            &cfg,
+            None,
+        )
+        .expect("discovery should succeed");
+        assert!(
+            res.is_none(),
+            "depth-2 mismatching anchors unsupported in Pass 2 must not trigger a false OOP call"
+        );
+    }
+
+    #[test]
+    fn partial_founder_coverage_above_min_comp_cannot_jump_to_false_oop() {
+        // P1 #2 regression: 256 consensus anchors; known founder 0 is observed on 15
+        // anchors (14 match + 1 mismatch -> 1/15 = 6.67% >= 5%, yet window-wide lower
+        // bound is only 1/256 = 0.39% < 5%), while founder 1 mismatches 256/256.
+        // Eliminating the discontinuity at nc == 15 must reject this cluster.
+        let n_known = 2usize;
+        let n_target = 6usize;
+        let n_markers = 256usize;
+        let ref_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_known]);
+        let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_target]);
+        let mut joint =
+            BitHaplotypeMatrix::new(ref_layout.total_haps + tgt_layout.total_haps, n_markers);
+        let pos: Vec<u64> = (0..n_markers).map(|m| (m as u64) * 3_500 + 10_000).collect();
+
+        for m in 0..n_markers {
+            let h = hash_bit(555, m);
+            if m == 0 {
+                joint.set_allele(m, 0, Some(1 - h));
+            } else if m < 15 {
+                joint.set_allele(m, 0, Some(h));
+            } else {
+                joint.set_allele(m, 0, None);
+            }
+            joint.set_allele(m, 1, Some(1 - h));
+            for t in 0..n_target {
+                joint.set_allele(m, n_known + t, Some(h));
+            }
+        }
+
+        let fake_divs: Vec<DivergentSegment> = (0..n_target as u32)
+            .map(|t| DivergentSegment {
+                target_sample: t,
+                hap: 0,
+                chrom_idx: 0,
+                start_bp: 0,
+                end_bp: 999_999,
+                start_cm: 0.0,
+                end_cm: 2.0,
+                n_markers: n_markers as u32,
+            })
+            .collect();
+        let cfg = HaploidIbdConfig {
+            discover_oop: true,
+            oop_window_bp: 1_000_000,
+            oop_min_cluster_size: 5,
+            oop_min_founder_dist: 0.05,
+            ..HaploidIbdConfig::default()
+        };
+        let res = discover_chromosome_oop_panel(
+            &joint,
+            &ref_layout,
+            &tgt_layout,
+            "chr1",
+            &pos,
+            &fake_divs,
+            &cfg,
+            None,
+        )
+        .expect("discovery should succeed");
+        assert!(
+            res.is_none(),
+            "a founder with 1/15 observed mismatch out of 256 consensus anchors (lower bound 0.39%) must not jump to a false OOP call"
         );
     }
 }

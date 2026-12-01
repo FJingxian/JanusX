@@ -4840,55 +4840,6 @@ def _mlgs_inner_cv(n_samples: int) -> int:
     return 2
 
 
-def _apply_optional_pca(
-    Xtrain: np.ndarray,
-    Xtest: np.ndarray,
-    enabled: bool,
-) -> tuple[np.ndarray, np.ndarray]:
-    if not enabled:
-        return Xtrain, Xtest
-    train = np.asarray(Xtrain)
-    test = np.asarray(Xtest)
-    if train.ndim != 2 or test.ndim != 2:
-        raise ValueError("PCA expects marker-by-sample 2D genotype matrices.")
-    if int(train.shape[0]) != int(test.shape[0]):
-        raise ValueError(
-            f"PCA marker dimension mismatch: train={train.shape[0]}, test={test.shape[0]}."
-        )
-    n_markers, n_train = map(int, train.shape)
-    if n_markers <= 0 or n_train <= 0:
-        raise ValueError("PCA requires at least one marker and one training sample.")
-
-    # Fit all PCA preprocessing on training samples only.  The held-out/test
-    # samples are projected into this fixed basis so they cannot influence the
-    # components or the 90% variance cutoff.
-    mean = np.mean(train, axis=1, keepdims=True)
-    scale = np.std(train, axis=1, keepdims=True) + 1e-8
-    train_scaled = (train - mean) / scale
-    test_scaled = (test - mean) / scale
-    train_kernel = train_scaled.T @ train_scaled / float(n_markers)
-    val, vec = np.linalg.eigh(train_kernel)
-    idx = np.argsort(val)[::-1]
-    val, vec = val[idx], vec[:, idx]
-    val = np.maximum(val, 0.0)
-    total_variance = float(np.sum(val, dtype=np.float64))
-    if not np.isfinite(total_variance) or total_variance <= 0.0:
-        raise ValueError("PCA cannot retain components because training variance is zero.")
-
-    cumulative_variance = np.cumsum(val, dtype=np.float64) / total_variance
-    # Keep the smallest number of PCs whose cumulative variance reaches 90%.
-    dim = int(np.searchsorted(cumulative_variance, 0.9, side="left") + 1)
-    dim = min(max(dim, 1), int(val.shape[0]))
-    basis = vec[:, :dim]
-    train_scores = (train_kernel @ basis).T
-    if int(test.shape[1]) == 0:
-        test_scores = np.zeros((dim, 0), dtype=train_scores.dtype)
-    else:
-        test_kernel = test_scaled.T @ train_scaled / float(n_markers)
-        test_scores = (test_kernel @ basis).T
-    return train_scores, test_scores
-
-
 def _looks_like_packed_payload(obj: typing.Any) -> bool:
     return (
         isinstance(obj, dict)
@@ -5844,14 +5795,10 @@ def _tune_ml_method_once(
     method: str,
     Y: np.ndarray,
     Xtrain: np.ndarray,
-    PCAdec: bool,
     n_jobs: int,
     seed: int = 42,
     progress_hook: typing.Any = None,
 ) -> dict[str, typing.Any]:
-    empty_test = np.zeros((Xtrain.shape[0], 0), dtype=Xtrain.dtype)
-    Xtrain_tuned, _ = _apply_optional_pca(Xtrain, empty_test, enabled=PCAdec)
-
     def _on_ml_search_progress(event: str, payload: dict[str, typing.Any]) -> None:
         if progress_hook is None:
             return
@@ -5862,7 +5809,7 @@ def _tune_ml_method_once(
 
     model = MLGS(
         y=Y.reshape(-1),
-        M=Xtrain_tuned,
+        M=Xtrain,
         method=typing.cast(typing.Any, _ML_METHOD_MAP[method]),
         seed=int(seed),
         cv=_mlgs_inner_cv(int(Y.shape[0])),
@@ -8273,7 +8220,6 @@ def GSapi(
     Xtrain: typing.Any,
     Xtest: typing.Any,
     method: typing.Literal["GBLUP", "rrBLUP", "BayesA", "BayesB", "BayesC", "BayesR", "RF", "ET", "GBDT", "XGB", "SVM", "ENET", "PLS", "KRR"],
-    PCAdec: bool = False,
     n_jobs: int = 1,
     seed: int = 42,
     force_fast: bool = False,
@@ -8309,10 +8255,6 @@ def GSapi(
         Genotype matrix for test individuals, shape (m_markers, n_test).
     method : {'GBLUP', 'rrBLUP', 'BayesA', 'BayesB', 'BayesC', 'BayesR', 'RF', 'ET', 'GBDT', 'XGB', 'SVM', 'ENET', 'PLS', 'KRR'}
         Prediction model.
-    PCAdec : bool, optional
-        If True, perform PCA-based dimensionality reduction before modeling.
-        PCA is fit on Xtrain; Xtest is projected using the training-derived
-        centering, scaling, and principal-component basis.
     n_jobs : int, optional
         Thread count for ML models. Non-ML models currently ignore this setting.
     seed : int, optional
@@ -8382,15 +8324,9 @@ def GSapi(
         int(Y.reshape(-1).shape[0]),
     )
     is_packed_input = _looks_like_packed_ctx(Xtrain) or _looks_like_packed_ctx(Xtest)
-    if is_packed_input:
-        if PCAdec:
-            raise ValueError("PCAdec is not supported with packed genotype payloads.")
-    else:
-        Xtrain, Xtest = _apply_optional_pca(
-            np.asarray(Xtrain),
-            np.asarray(Xtest),
-            enabled=PCAdec,
-        )
+    if not is_packed_input:
+        Xtrain = np.asarray(Xtrain)
+        Xtest = np.asarray(Xtest)
 
     if str(method) in {_GBLUP_METHOD_DOM, _GBLUP_METHOD_AD}:
         raise ValueError(
@@ -11201,7 +11137,6 @@ def _run_method_task(
     test_snp_add: np.ndarray | None,
     train_snp_ml: np.ndarray | None,
     test_snp_ml: np.ndarray | None,
-    pca_dec: bool,
     cv_splits: typing.Optional[list[tuple[np.ndarray, np.ndarray]]],
     n_jobs: int,
     seed: int,
@@ -11938,17 +11873,14 @@ def _run_method_task(
                     fold_test = packed_method_ctx
                     fold_train_idx_arg = np.ascontiguousarray(train_sample_indices[fold_train_idx], dtype=np.int64)
                     fold_test_idx_arg = np.ascontiguousarray(train_sample_indices[fold_test_idx], dtype=np.int64)
-                    fold_pca = False
                 elif method in _ML_METHOD_MAP:
                     if train_snp_ml is None:
                         raise ValueError(f"{method} requires raw genotype matrix.")
                     fold_train = train_snp_ml[:, fold_train_idx]
                     fold_test = train_snp_ml[:, fold_test_idx]
-                    fold_pca = pca_dec
                 else:
                     fold_train = train_snp[:, fold_train_idx]
                     fold_test = train_snp[:, fold_test_idx]
-                    fold_pca = pca_dec
                 rr_cfg_call: dict[str, typing.Any] | None = rrblup_cfg
                 rr_state_call: dict[str, typing.Any] | None = None
                 if method == "rrBLUP":
@@ -11996,7 +11928,6 @@ def _run_method_task(
                     fold_train,
                     fold_test,
                     method=method,
-                    PCAdec=fold_pca,
                     n_jobs=n_jobs,
                     seed=int(seed),
                     force_fast=force_fast,
@@ -12345,7 +12276,6 @@ def _run_method_task(
             raise ValueError("Packed LMM requires train/test sample indices.")
         final_train = packed_method_ctx
         final_test = packed_method_ctx
-        final_pca = False
         final_train_idx_arg = np.ascontiguousarray(train_sample_indices, dtype=np.int64)
         final_test_idx_arg = np.ascontiguousarray(test_sample_indices, dtype=np.int64)
     elif method in _ML_METHOD_MAP:
@@ -12353,11 +12283,9 @@ def _run_method_task(
             raise ValueError(f"{method} requires raw genotype matrices.")
         final_train = train_snp_ml
         final_test = test_snp_ml
-        final_pca = pca_dec
     else:
         final_train = train_snp
         final_test = test_snp
-        final_pca = pca_dec
 
     # In CV mode with no external holdout (n_test == 0), the extra final
     # full-data fit does not contribute to fold metrics and only adds runtime.
@@ -12652,7 +12580,6 @@ def _run_method_task(
             final_train,
             final_test,
             method=method,
-            PCAdec=final_pca,
             n_jobs=n_jobs,
             seed=int(seed),
             force_fast=force_fast,
@@ -14349,7 +14276,6 @@ def _run_methods_parallel(
     test_snp_add: np.ndarray | None,
     train_snp_ml: np.ndarray | None,
     test_snp_ml: np.ndarray | None,
-    pca_dec: bool,
     cv_splits: typing.Optional[list[tuple[np.ndarray, np.ndarray]]],
     n_jobs: int,
     seed: int,
@@ -14940,7 +14866,6 @@ def _run_methods_parallel(
             test_snp_add,
             train_snp_ml,
             test_snp_ml,
-            pca_dec,
             cv_splits,
             model_n_jobs,
             int(seed),
@@ -15875,7 +15800,6 @@ def _run_methods_parallel(
                         test_snp_add_cur,
                         train_snp_ml_cur,
                         test_snp_ml_cur,
-                        pca_dec,
                         cv_splits,
                         model_n_jobs,
                         seed,
@@ -16710,7 +16634,6 @@ def _run_methods_parallel(
                         test_snp_add_cur,
                         train_snp_ml_cur,
                         test_snp_ml_cur,
-                        pca_dec,
                         cv_splits,
                         model_n_jobs,
                         seed,
@@ -18979,12 +18902,6 @@ def parse_args(argv: typing.Optional[list[str]] = None):
         help=argparse.SUPPRESS,
     )
     optional_group.add_argument(
-        "-pcd", "--pcd",
-        action="store_true",
-        default=False,
-        help="Enable PCA-based dimensionality reduction on genotypes before fitting (default: %(default)s).",
-    )
-    optional_group.add_argument(
         "-ldprune", "--ldprune",
         nargs=3,
         default=None,
@@ -20013,7 +19930,6 @@ def _run_gs_pipeline_impl_body(
                             ("Missing", float(args.geno)),
                             ("LD prune", ld_cfg),
                             ("Hash", hash_cfg),
-                            ("PCA", ("on" if bool(args.pcd) else "off")),
                         ],
                     ),
                     (
@@ -23239,7 +23155,6 @@ def _run_gs_pipeline_impl_body(
                 test_snp_add=test_snp_add,
                 train_snp_ml=train_snp_ml,
                 test_snp_ml=test_snp_ml,
-                pca_dec=args.pcd,
                 cv_splits=cv_splits,
                 n_jobs=int(max(1, args.thread)),
                 seed=int(args.seed),

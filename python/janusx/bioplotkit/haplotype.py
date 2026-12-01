@@ -188,7 +188,7 @@ def _compact_letter_display(
         for i, members in enumerate(letter_sets):
             # Can join this letter group only if g is NOT significantly different
             # from all existing members in that letter group.
-            if all(not sig_matrix.loc[g, m] for m in members):
+            if all(not bool(sig_matrix.at[g, m]) for m in members):
                 members.add(g)
                 group_letters[g].add(i)
                 placed = True
@@ -205,13 +205,13 @@ def _compact_letter_display(
         for g in groups:
             if g in members:
                 continue
-            if all(not sig_matrix.loc[g, m] for m in members):
+            if all(not bool(sig_matrix.at[g, m]) for m in members):
                 members.add(g)
                 group_letters[g].add(i)
 
-    letters = "abcdefghijklmnopqrstuvwxyz"
+    letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
     if len(letter_sets) > len(letters):
-        raise ValueError("Too many letter groups (>26). Extend the letter set manually.")
+        raise ValueError("Too many significance letter groups (>52).")
 
     out = {}
     for g in groups:
@@ -361,19 +361,27 @@ def multiple_comparison_groupby(
         return out
 
     # Factorize tuple-like group keys to stable integer labels before
-    # computing Tukey HSD matrices and compact letter displays.
+    # computing Tukey HSD matrices and compact letter displays once.
+    if posthoc != "tukey":
+        raise ValueError("Currently only posthoc='tukey' is implemented.")
     group_labels, group_uniques = pd.factorize(df["_group_key"], sort=False)
     mc_df = pd.DataFrame({"value": df[value_col].values, "group": group_labels})
     sig_by_label, pvals_by_label = _tukey_test_matrices(mc_df, alpha=alpha)
-    letters_by_label = multiple_comparison_letters(
-        mc_df,
-        value_col="value",
-        group_col="group",
-        alpha=alpha,
-        omnibus=omnibus,
-        posthoc=posthoc,
-        check_omnibus=check_omnibus,
-    )
+    omnibus_ns = False
+    if check_omnibus:
+        grouped_vals = [g["value"].values for _, g in mc_df.groupby("group")]
+        if omnibus == "anova":
+            _, p_omnibus = stats.f_oneway(*grouped_vals)
+        elif omnibus == "kruskal":
+            _, p_omnibus = stats.kruskal(*grouped_vals)
+        else:
+            raise ValueError("omnibus must be 'anova' or 'kruskal'.")
+        omnibus_ns = bool(p_omnibus >= alpha)
+    if omnibus_ns:
+        letters_by_label = {int(i): "a" for i in range(len(group_uniques))}
+    else:
+        means_by_label = mc_df.groupby("group")["value"].mean()
+        letters_by_label = _compact_letter_display(sig_by_label, means_by_label)
     letters = {
         group_uniques[int(k)]: v
         for k, v in letters_by_label.items()
@@ -770,7 +778,7 @@ def _convert_call_to_allele(value: object, ref: str, alt: str) -> str:
     if pd.isna(value):
         return "NA"
 
-    if isinstance(value, (int, np.integer, float, np.floating)) and np.isfinite(value):
+    if isinstance(value, (bool, np.bool_, int, np.integer, float, np.floating)) and np.isfinite(value):
         v = int(round(float(value)))
         if v == 0:
             return ref
@@ -882,19 +890,21 @@ def _genotype_dataframe_to_sample_site(
     if not keep_samples:
         raise ValueError("No overlapping samples between phenotype and genotype.")
 
-    site_keys = []
-    site_calls = []
-    for _, row in work.iterrows():
-        chrom = str(row[chrom_col])
-        pos = int(row[pos_col])
-        ref = str(row[ref_col])
-        alt = str(row[alt_col])
-        site_key = (chrom, pos)
-        calls = [
-            _convert_call_to_allele(row[sample_cols_map[s]], ref, alt) for s in keep_samples
-        ]
-        site_keys.append(site_key)
-        site_calls.append(calls)
+    chrom_vals = work[chrom_col].to_numpy()
+    pos_vals = work[pos_col].to_numpy()
+    ref_vals = work[ref_col].to_numpy()
+    alt_vals = work[alt_col].to_numpy()
+    sample_col_keys = [sample_cols_map[s] for s in keep_samples]
+    sample_mat = work[sample_col_keys].to_numpy()
+
+    site_keys = [
+        (str(chrom), int(pos))
+        for chrom, pos in zip(chrom_vals, pos_vals)
+    ]
+    site_calls = [
+        [_convert_call_to_allele(val, str(ref), str(alt)) for val in row_vals]
+        for ref, alt, row_vals in zip(ref_vals, alt_vals, sample_mat)
+    ]
 
     if not site_calls:
         raise ValueError("No SNP sites available in genotype input.")
@@ -989,42 +999,6 @@ def _holm_adjust(pvals: np.ndarray) -> np.ndarray:
         adjusted[idx] = min(1.0, val)
     return adjusted
 
-
-def _compact_letter_display_local(
-    sig_matrix: pd.DataFrame,
-    means: pd.Series,
-) -> dict[object, str]:
-    groups = list(means.sort_values(ascending=False).index)
-    letter_sets: list[set] = []
-    group_letters: dict[object, set] = {g: set() for g in groups}
-
-    for g in groups:
-        placed = False
-        for i, members in enumerate(letter_sets):
-            if all(not bool(sig_matrix.at[g, m]) for m in members):
-                members.add(g)
-                group_letters[g].add(i)
-                placed = True
-        if not placed:
-            letter_sets.append({g})
-            group_letters[g].add(len(letter_sets) - 1)
-
-    for i, members in enumerate(letter_sets):
-        for g in groups:
-            if g in members:
-                continue
-            if all(not bool(sig_matrix.at[g, m]) for m in members):
-                members.add(g)
-                group_letters[g].add(i)
-
-    letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-    if len(letter_sets) > len(letters):
-        raise ValueError("Too many significance letter groups (>52).")
-    out: dict[object, str] = {}
-    for g in groups:
-        idxs = sorted(group_letters[g])
-        out[g] = "".join(letters[i] for i in idxs)
-    return out
 
 
 def _build_binomial_summary(
@@ -1133,7 +1107,7 @@ def _build_binomial_summary(
                     sig.at[gi, gj] = reject
                     sig.at[gj, gi] = reject
 
-        letters_map = _compact_letter_display_local(sig, means)
+        letters_map = _compact_letter_display(sig, means)
         out["letters"] = [letters_map.get(g, "") for g in out.index]
         out.attrs["p_omnibus"] = float(p_omnibus) if np.isfinite(p_omnibus) else np.nan
         out.attrs["pairwise_pvalues"] = pairwise_pvalues.reindex(index=order, columns=order)

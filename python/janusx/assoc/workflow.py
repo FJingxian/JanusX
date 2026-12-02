@@ -457,7 +457,7 @@ def _packed_model_fused_qc_eligible(
     n_snps: Union[int, None] = None,
     bimranges: Optional[Sequence[tuple[str, int, int]]] = None,
 ) -> bool:
-    """Gate full packed QC loads; fused loading stays off unless explicitly enabled."""
+    """Gate packed fused QC loads; auto-enabled for -bimrange when within memory budget."""
     model_key = str(model_token).strip().lower()
     route_key = str(route_name).strip().lower()
     env_key = {
@@ -468,20 +468,21 @@ def _packed_model_fused_qc_eligible(
         return False
     raw_value = os.environ.get(env_key)
     if raw_value is None or str(raw_value).strip() == "":
-        return False
-    value = str(raw_value).strip().lower()
-    if value in {"0", "false", "no", "off"}:
-        return False
-    if value not in {"1", "true", "yes", "on"}:
-        raise ValueError(
-            f"Invalid {env_key} value {raw_value!r}; expected "
-            "1/true/yes/on or 0/false/no/off."
-        )
-    _ = bimranges
+        if not bool(bimranges):
+            return False
+    else:
+        value = str(raw_value).strip().lower()
+        if value in {"0", "false", "no", "off"}:
+            return False
+        if value not in {"1", "true", "yes", "on"}:
+            raise ValueError(
+                f"Invalid {env_key} value {raw_value!r}; expected "
+                "1/true/yes/on or 0/false/no/off."
+            )
     if (
         not bool(fused_binding_available)
         or str(genetic_model).strip().lower() != "add"
-        or str(row_stat_mode).strip().lower() not in {"strict-train", "global"}
+        or str(row_stat_mode).strip().lower() != "strict-train"
         or not bed_prefix
         or bool(packed_preload_ready)
     ):
@@ -919,21 +920,6 @@ def _format_gwas_packed_route_status(
         auto_tags.append("ALGWAS Auto-selected")
     if len(auto_tags) > 0:
         return f"Enabled ({'; '.join(auto_tags)})"
-    trait_level_packed_candidate = bool(
-        getattr(args, "trait_level", False)
-        and str(getattr(args, "model", "")).lower() == "add"
-        and (
-            bool(getattr(args, "lm", False))
-            or bool(getattr(args, "lmm", False))
-        )
-    )
-    if trait_level_packed_candidate:
-        source_is_plink = bool(_as_plink_prefix(str(gfile)) is not None)
-        if source_is_plink:
-            return "Candidate (trait-level shared packed scan)"
-        if bool(len(requested_stream_models) > 0 or qtn_input_requested):
-            return "Deferred (trait-level shared packed scan; PLINK cache on demand)"
-        return "Deferred (trait-level shared packed scan)"
     return "Disabled"
 
 
@@ -955,19 +941,6 @@ def _format_gwas_packed_route_resolution(
         tags.append("PLINK input ready" if same_prefix else "PLINK cache ready")
     if packed_preload_is_ready(preloaded_packed):
         tags.append("packed preload ready")
-    trait_level_packed_candidate = bool(
-        getattr(args, "trait_level", False)
-        and str(getattr(args, "model", "")).lower() == "add"
-        and (
-            bool(getattr(args, "lm", False))
-            or bool(getattr(args, "lmm", False))
-        )
-    )
-    if trait_level_packed_candidate:
-        if packed_preload_is_ready(preloaded_packed):
-            tags.append("trait-level shared packed path ready")
-        elif stream_prefix is not None:
-            tags.append("trait-level shared packed candidate")
     if len(tags) == 0:
         return None
     return "; ".join(tags)
@@ -7411,16 +7384,8 @@ def run_lm_stream_bed_single_entry(*args, **kwargs):
     from janusx.assoc.workflow_model_packed import run_lm_stream_bed_single_entry as _impl
     return _impl(*args, **kwargs)
 
-def run_lm_trait_bed_multi_entry(*args, **kwargs):
-    from janusx.assoc.workflow_model_packed import run_lm_trait_bed_multi_entry as _impl
-    return _impl(*args, **kwargs)
-
 def run_lmm_packed_fullrank(*args, **kwargs):
     from janusx.assoc.workflow_model_packed import run_lmm_packed_fullrank as _impl
-    return _impl(*args, **kwargs)
-
-def run_lmm_trait_packed_multi_entry(*args, **kwargs):
-    from janusx.assoc.workflow_model_packed import run_lmm_trait_packed_multi_entry as _impl
     return _impl(*args, **kwargs)
 
 def run_algwas_packed_fullrank(*args, **kwargs):
@@ -8071,7 +8036,6 @@ def parse_args(argv: Optional[list[str]] = None):
     enable_qtn_hmp_arg = bool(show_dev_help or _option_present(argv, "-qhmp", "--qtn-hmp"))
     enable_qtn_bfile_arg = bool(show_dev_help or _option_present(argv, "-qbfile", "--qtn-bfile"))
     enable_qtn_file_arg = bool(show_dev_help or _option_present(argv, "-qfile", "--qtn-file"))
-    enable_trait_level_arg = bool(show_dev_help or _option_present(argv, "-trait-level", "--trait-level"))
     parser = CliArgumentParser(
         prog="jx gwas",
         formatter_class=cli_help_formatter(),
@@ -8090,7 +8054,6 @@ def parse_args(argv: Optional[list[str]] = None):
         qtn_hmp=None,
         qtn_bfile=None,
         qtn_file=None,
-        trait_level=False,
     )
     parser.add_argument(
         "-dev", "--dev", action="store_true", default=False, help=argparse.SUPPRESS
@@ -8360,19 +8323,6 @@ def parse_args(argv: Optional[list[str]] = None):
             if show_dev_help else argparse.SUPPRESS
         ),
     )
-    if enable_trait_level_arg:
-        optional_group.add_argument(
-            "-trait-level", "--trait-level",
-            dest="trait_level",
-            action="store_true",
-            default=False,
-            help=(
-                "Enable additive multi-trait trait-level fast paths for LM/LMM "
-                "with a single combined TSV output. When traits share the same "
-                "non-missing sample mask, JanusX reuses shared metadata and "
-                "mixed-model eigendecomposition across traits."
-            ),
-        )
     optional_group.add_argument(
         "-strict-train", "--strict-train",
         "-strict-trait", "--strict-trait",
@@ -8380,18 +8330,6 @@ def parse_args(argv: Optional[list[str]] = None):
         action="store_true",
         default=False,
         help=argparse.SUPPRESS,
-    )
-    optional_group.add_argument(
-        "-global", "--global",
-        dest="global_stats",
-        action="store_true",
-        default=False,
-        help=(
-            "Reuse a single full-sample GWAS row-stat pass in memory across traits/folds "
-            "instead of recomputing row statistics on each training subset. "
-            "Default is strict-train."
-            if show_dev_help else argparse.SUPPRESS
-        ),
     )
     add_common_thread_arg(optional_group, default_threads=detect_effective_threads())
     optional_group.add_argument(
@@ -8437,11 +8375,7 @@ def parse_args(argv: Optional[list[str]] = None):
         )
     if not has_pheno:
         parser.error("the following arguments are required: -p/--pheno")
-    if bool(getattr(args, "trait_level", False)) and bool(getattr(args, "fvlmm", False)):
-        parser.error(
-            "`-trait-level` currently supports only `-lm` and `-lmm`; "
-            "`-fvlmm` is not supported on the trait-level search path."
-        )
+
     if not has_genotype:
         parser.error(
             "the following arguments are required: "
@@ -9136,12 +9070,8 @@ def _run_gwas_pipeline_impl(
     algwas_auto_fast = bool(args.algwas)
     packed_model_routes_enabled = bool(args.farmcpu or args.algwas)
     packed_model_startup_preload = False
-    gwas_row_stat_mode = "global" if bool(getattr(args, "global_stats", False)) else "strict-train"
-    defer_genotype_success_until_scanmeta = bool(
-        (standard_stream_models_requested or farmcpu_auto_fast or algwas_auto_fast)
-        and gwas_row_stat_mode == "global"
-        and str(args.model).lower() == "add"
-    )
+    gwas_row_stat_mode = "strict-train"
+    defer_genotype_success_until_scanmeta = False
     fast_mode = bool(
         farmcpu_auto_fast or algwas_auto_fast
     )
@@ -10311,14 +10241,7 @@ def _run_gwas_pipeline_impl(
                         requested_models=list(requested_memory_models),
                         qcov_needs_grm=bool(qcov_needs_grm),
                     ),
-                    prewarm_global_scanmeta=bool(
-                        gwas_row_stat_mode == "global"
-                        and str(args.model).lower() == "add"
-                        and any(
-                            str(model).strip().lower() != "algwas"
-                            for model in requested_stream_models
-                        )
-                    ),
+                    prewarm_global_scanmeta=False,
                     scanmeta_outprefix=str(outprefix),
                     inverse_normal=bool(getattr(args, "intrans", False)),
                 )
@@ -10931,7 +10854,7 @@ def _run_gwas_pipeline_impl(
                     stream_model_routes = {"lm_stream", "lmm_stream", "lmm2_stream", "fvlmm_stream"}
                     meta_capable_routes = stream_model_routes | {"splmm", "algwas", "farmcpu"}
                     trait_shared_meta_cache: dict[str, dict[str, object]] = {}
-                    global_trait_meta_shared: Union[dict[str, object], None] = None
+
                     normalized_tasks: list[dict[str, object]] = []
                     for task_item in task_plan:
                         mk = str(task_item.get("model", "")).lower().strip()
@@ -11349,7 +11272,7 @@ def _run_gwas_pipeline_impl(
                         sample_idx_meta_prefetched: Union[np.ndarray, None] = None,
                         model_token: Optional[str] = None,
                     ) -> Union[dict[str, object], None]:
-                        nonlocal global_trait_meta_shared
+
                         route_key = str(route_name).lower().strip()
                         if (
                             _splmm_fused_qc_bypasses_prepared_meta(
@@ -11377,34 +11300,7 @@ def _run_gwas_pipeline_impl(
                             )
                         ):
                             return None
-                        if gwas_row_stat_mode != "strict-train":
-                            if global_trait_meta_shared is not None:
-                                global_trait_meta_shared = _filter_trait_prepared_meta_by_bimranges(
-                                    global_trait_meta_shared,
-                                    prefix=str(prefix_meta),
-                                    bimranges=scan_bimranges,
-                                    logger=logger,
-                                    route_label=str(route_name).upper(),
-                                )
-                                return global_trait_meta_shared
-                            global_trait_meta_shared = _gwas_logic_meta_global_cached(
-                                str(prefix_meta),
-                                maf_threshold=float(maf_threshold_scan),
-                                max_missing_rate=float(max_missing_rate_scan),
-                                het_threshold=float(het_threshold_scan),
-                                snps_only=bool(args.snps_only),
-                                outprefix=str(outprefix),
-                                logger=logger,
-                                use_spinner=False,
-                            )
-                            global_trait_meta_shared = _filter_trait_prepared_meta_by_bimranges(
-                                global_trait_meta_shared,
-                                prefix=str(prefix_meta),
-                                bimranges=scan_bimranges,
-                                logger=logger,
-                                route_label=str(route_name).upper(),
-                            )
-                            return global_trait_meta_shared
+
 
                         cached_meta = trait_shared_meta_cache.get(trait_token)
                         if cached_meta is not None:
@@ -11455,507 +11351,10 @@ def _run_gwas_pipeline_impl(
                         trait_shared_meta_cache[trait_token] = cached_meta
                         return cached_meta
 
-                    trait_level_lm_requested = bool(getattr(args, "trait_level", False))
-                    trait_level_lm_handled = False
-                    if trait_level_lm_requested:
-                        unique_trait_tasks: list[dict[str, object]] = []
-                        seen_trait_tokens_fastpath: set[str] = set()
-                        for task_item in normalized_tasks:
-                            trait_tok_fast = str(task_item.get("trait_token", ""))
-                            if trait_tok_fast in seen_trait_tokens_fastpath:
-                                continue
-                            seen_trait_tokens_fastpath.add(trait_tok_fast)
-                            unique_trait_tasks.append(task_item)
-                        trait_level_same_model = (
-                            len(unique_trait_tasks) > 1
-                            and len(normalized_tasks) == len(unique_trait_tasks)
-                            and len(
-                                {
-                                    (
-                                        str(item.get("route", "")).lower().strip(),
-                                        str(item.get("model", "")).lower().strip(),
-                                    )
-                                    for item in normalized_tasks
-                                }
-                            )
-                            == 1
-                        )
-                        trait_level_route_key = (
-                            str(unique_trait_tasks[0].get("route", "")).lower().strip()
-                            if len(unique_trait_tasks) > 0
-                            else ""
-                        )
-                        trait_level_model_key = (
-                            str(unique_trait_tasks[0].get("model", "")).lower().strip()
-                            if len(unique_trait_tasks) > 0
-                            else ""
-                        )
-                        trait_level_shared_route_eligible = bool(
-                            prefix_meta is not None
-                            and str(args.model).lower() == "add"
-                            and len(scan_bimranges) == 0
-                            and (not bool(args.plot))
-                            and len(unique_trait_tasks) > 1
-                            and trait_level_same_model
-                            and (
-                                (trait_level_route_key == "lm_stream" and trait_level_model_key == "lm")
-                                or (trait_level_route_key == "lmm_stream" and trait_level_model_key == "lmm")
-                            )
-                        )
-                        trait_level_lm_eligible = bool(
-                            trait_level_shared_route_eligible
-                            and trait_level_route_key == "lm_stream"
-                            and trait_level_model_key == "lm"
-                        )
-                        trait_level_lmm_eligible = bool(
-                            trait_level_shared_route_eligible
-                            and trait_level_route_key == "lmm_stream"
-                            and trait_level_model_key == "lmm"
-                        )
-                        if trait_level_shared_route_eligible:
-                            trait_level_task_specs: list[dict[str, object]] = []
-                            trait_level_meta_map: dict[str, dict[str, object]] = {}
-                            shared_sample_idx_meta_fast: Union[np.ndarray, None] = None
-                            shared_trait_fast_ctx: Union[dict[str, object], None] = (
-                                _build_shared_trait_fast_context(
-                                    pheno,
-                                    [
-                                        task_item.get("trait", "")
-                                        for task_item in unique_trait_tasks
-                                    ],
-                                    ids_aligned=ids_arr_meta,
-                                    id_to_full_index=id_to_full_meta,
-                                    qmatrix=qmatrix,
-                                    cov_all=cov_all,
-                                )
-                            )
-                            if isinstance(shared_trait_fast_ctx, dict):
-                                shared_sample_idx_meta_fast = shared_trait_fast_ctx.get(
-                                    "sample_idx_full"
-                                )
-                            if shared_sample_idx_meta_fast is None:
-                                shared_sample_idx_meta_fast = _build_shared_trait_sample_indices(
-                                    [
-                                        task_item.get("trait", "")
-                                        for task_item in unique_trait_tasks
-                                    ]
-                                )
-                            if (
-                                shared_sample_idx_meta_fast is not None
-                                and int(shared_sample_idx_meta_fast.shape[0]) > 0
-                            ):
-                                _log_file_only(
-                                    logger,
-                                    logging.INFO,
-                                    f"{str(trait_level_model_key).upper()} trait-level shared sample-index fast path active "
-                                    f"(n={int(shared_sample_idx_meta_fast.shape[0])}).",
-                                )
-                            shared_trait_row_by_pos_fast = (
-                                shared_trait_fast_ctx.get("trait_row_by_pos", {})
-                                if isinstance(shared_trait_fast_ctx, dict)
-                                else {}
-                            )
-                            shared_trait_full_cover = bool(
-                                isinstance(shared_trait_fast_ctx, dict)
-                                and len(shared_trait_row_by_pos_fast) == len(unique_trait_tasks)
-                            )
-                            shared_sample_idx_meta_global = bool(
-                                shared_sample_idx_meta_fast is not None
-                                and not isinstance(shared_trait_fast_ctx, dict)
-                            )
-                            for task_pos, task_item in enumerate(unique_trait_tasks):
-                                trait_name_use = task_item.get("trait", "")
-                                trait_token_use = str(task_item.get("trait_token", ""))
-                                trait_label_use = str(
-                                    task_item.get("trait_label", trait_name_use)
-                                )
-                                sample_idx_meta = None
-                                if (
-                                    shared_sample_idx_meta_fast is not None
-                                    and int(task_pos) in shared_trait_row_by_pos_fast
-                                ):
-                                    sample_idx_meta = np.asarray(
-                                        shared_sample_idx_meta_fast,
-                                        dtype=np.int64,
-                                    )
-                                elif shared_sample_idx_meta_global:
-                                    sample_idx_meta = np.asarray(
-                                        shared_sample_idx_meta_fast,
-                                        dtype=np.int64,
-                                    )
-                                else:
-                                    sample_idx_meta = _build_trait_sample_indices(
-                                        trait_name_use
-                                    )
-                                if (
-                                    sample_idx_meta is None
-                                    or int(sample_idx_meta.shape[0]) == 0
-                                ):
-                                    logger.warning(
-                                        f"{trait_label_use}: no overlapping samples, skipped."
-                                    )
-                                    eff_snp_by_trait[str(trait_name_use)] = 0
-                                    continue
-                                trait_level_task_specs.append(
-                                    {
-                                        "task": task_item,
-                                        "trait_name": trait_name_use,
-                                        "trait_token": trait_token_use,
-                                        "trait_label": trait_label_use,
-                                        "sample_idx_meta": sample_idx_meta,
-                                    }
-                                )
-
-                            if trait_level_shared_route_eligible and len(trait_level_task_specs) > 1:
-                                if gwas_row_stat_mode != "strict-train":
-                                    shared_meta = _resolve_trait_prepared_meta(
-                                        str(trait_level_task_specs[0]["trait_token"]),
-                                        trait_level_task_specs[0]["trait_name"],
-                                        str(trait_level_route_key),
-                                        sample_idx_meta_prefetched=np.asarray(
-                                            trait_level_task_specs[0]["sample_idx_meta"],
-                                            dtype=np.int64,
-                                        ),
-                                    )
-                                    if shared_meta is None:
-                                        trait_level_shared_route_eligible = False
-                                        trait_level_lm_eligible = False
-                                        trait_level_lmm_eligible = False
-                                        _log_file_only(
-                                            logger,
-                                            logging.INFO,
-                                            f"{str(trait_level_model_key).upper()} trait-level fast path disabled: "
-                                            "prepared row metadata unavailable; falling back to serial per-trait stream.",
-                                        )
-                                    else:
-                                        for spec_item in trait_level_task_specs:
-                                            trait_level_meta_map[
-                                                str(spec_item["trait_name"])
-                                            ] = shared_meta
-                                else:
-                                    meta_pending_specs: list[dict[str, object]] = []
-                                    for spec_item in trait_level_task_specs:
-                                        cached_meta = trait_shared_meta_cache.get(
-                                            str(spec_item["trait_token"])
-                                        )
-                                        if cached_meta is not None:
-                                            trait_level_meta_map[
-                                                str(spec_item["trait_name"])
-                                            ] = cached_meta
-                                        else:
-                                            meta_pending_specs.append(spec_item)
-                                    if len(meta_pending_specs) > 0:
-                                        if (
-                                            shared_sample_idx_meta_fast is not None
-                                            and shared_trait_full_cover
-                                        ):
-                                            with CliStatus(
-                                                "Computing trait-level row statistics...",
-                                                enabled=bool(use_spinner),
-                                                use_process=True,
-                                            ) as task:
-                                                try:
-                                                    meta_local = _gwas_logic_meta_selected_cached(
-                                                        str(prefix_meta),
-                                                        sample_indices=np.asarray(
-                                                            shared_sample_idx_meta_fast,
-                                                            dtype=np.int64,
-                                                        ),
-                                                        maf_threshold=float(
-                                                            maf_threshold_scan
-                                                        ),
-                                                        max_missing_rate=float(
-                                                            max_missing_rate_scan
-                                                        ),
-                                                        het_threshold=float(
-                                                            het_threshold_scan
-                                                        ),
-                                                        snps_only=bool(args.snps_only),
-                                                        mmap_window_mb=int(
-                                                            gwas_meta_window_mb
-                                                        ),
-                                                        outprefix=str(outprefix),
-                                                        logger=logger,
-                                                        threads=int(max(1, int(args.thread))),
-                                                        use_cache=False,
-                                                    )
-                                                except Exception:
-                                                    task.fail(
-                                                        "Computing trait-level row statistics ...Failed"
-                                                    )
-                                                    raise
-                                                task.complete(
-                                                    "Computing trait-level row statistics ...Finished"
-                                                )
-                                            for spec_item in trait_level_task_specs:
-                                                trait_token_local = str(
-                                                    spec_item["trait_token"]
-                                                )
-                                                trait_name_local = str(
-                                                    spec_item["trait_name"]
-                                                )
-                                                trait_shared_meta_cache[
-                                                    trait_token_local
-                                                ] = meta_local
-                                                trait_level_meta_map[
-                                                    trait_name_local
-                                                ] = meta_local
-                                        else:
-                                            meta_workers = min(
-                                                len(meta_pending_specs),
-                                                max(1, int(args.thread)),
-                                            )
-                                            meta_threads_per_worker = max(
-                                                1,
-                                                int(max(1, int(args.thread))) // max(1, meta_workers),
-                                            )
-
-                                            def _build_trait_meta_fastpath(
-                                                spec_item: dict[str, object],
-                                            ) -> tuple[str, str, dict[str, object]]:
-                                                trait_token_local = str(
-                                                    spec_item["trait_token"]
-                                                )
-                                                trait_name_local = str(
-                                                    spec_item["trait_name"]
-                                                )
-                                                meta_local = _gwas_logic_meta_selected_cached(
-                                                    str(prefix_meta),
-                                                    sample_indices=np.asarray(
-                                                        spec_item["sample_idx_meta"],
-                                                        dtype=np.int64,
-                                                    ),
-                                                    maf_threshold=float(
-                                                        maf_threshold_scan
-                                                    ),
-                                                    max_missing_rate=float(
-                                                        max_missing_rate_scan
-                                                    ),
-                                                    het_threshold=float(
-                                                        het_threshold_scan
-                                                    ),
-                                                    snps_only=bool(args.snps_only),
-                                                    mmap_window_mb=int(
-                                                        gwas_meta_window_mb
-                                                    ),
-                                                    outprefix=str(outprefix),
-                                                    logger=logger,
-                                                    threads=int(
-                                                        meta_threads_per_worker
-                                                    ),
-                                                    use_cache=False,
-                                                )
-                                                return (
-                                                    trait_token_local,
-                                                    trait_name_local,
-                                                    meta_local,
-                                                )
-
-                                            with CliStatus(
-                                                "Computing trait-level row statistics...",
-                                                enabled=bool(use_spinner),
-                                                use_process=True,
-                                            ) as task:
-                                                try:
-                                                    if meta_workers <= 1:
-                                                        for spec_item in meta_pending_specs:
-                                                            (
-                                                                trait_token_local,
-                                                                trait_name_local,
-                                                                meta_local,
-                                                            ) = _build_trait_meta_fastpath(
-                                                                spec_item
-                                                            )
-                                                            trait_shared_meta_cache[
-                                                                trait_token_local
-                                                            ] = meta_local
-                                                            trait_level_meta_map[
-                                                                trait_name_local
-                                                            ] = meta_local
-                                                    else:
-                                                        with cf.ThreadPoolExecutor(
-                                                            max_workers=int(
-                                                                meta_workers
-                                                            ),
-                                                            thread_name_prefix="jx-gwas-meta",
-                                                        ) as ex:
-                                                            future_map = {
-                                                                ex.submit(
-                                                                    _build_trait_meta_fastpath,
-                                                                    spec_item,
-                                                                ): spec_item
-                                                                for spec_item in meta_pending_specs
-                                                            }
-                                                            try:
-                                                                for fut in cf.as_completed(
-                                                                    future_map
-                                                                ):
-                                                                    (
-                                                                        trait_token_local,
-                                                                        trait_name_local,
-                                                                        meta_local,
-                                                                    ) = fut.result()
-                                                                    trait_shared_meta_cache[
-                                                                        trait_token_local
-                                                                    ] = meta_local
-                                                                    trait_level_meta_map[
-                                                                        trait_name_local
-                                                                    ] = meta_local
-                                                            except Exception:
-                                                                for fut in future_map:
-                                                                    fut.cancel()
-                                                                raise
-                                                except Exception:
-                                                    task.fail(
-                                                        "Computing trait-level row statistics ...Failed"
-                                                    )
-                                                    raise
-                                                task.complete(
-                                                    "Computing trait-level row statistics ...Finished"
-                                                )
-
-                                trait_level_names = [
-                                    spec_item["trait_name"]
-                                    for spec_item in trait_level_task_specs
-                                    if str(spec_item["trait_name"])
-                                    in trait_level_meta_map
-                                ]
-                            else:
-                                trait_level_names = []
-
-                            if trait_level_shared_route_eligible and len(trait_level_names) > 1:
-                                precomputed_shared_input = None
-                                if isinstance(shared_trait_fast_ctx, dict):
-                                    shared_labels = list(
-                                        shared_trait_fast_ctx.get("trait_labels", [])
-                                    )
-                                    if shared_labels == [
-                                        str(x) for x in trait_level_names
-                                    ]:
-                                        precomputed_shared_input = {
-                                            "trait_labels": list(shared_labels),
-                                            "trait_matrix_t": np.ascontiguousarray(
-                                                np.asarray(
-                                                    shared_trait_fast_ctx[
-                                                        "trait_matrix_t"
-                                                    ],
-                                                    dtype=np.float64,
-                                                ),
-                                                dtype=np.float64,
-                                            ),
-                                            "keep_idx": np.ascontiguousarray(
-                                                np.asarray(
-                                                    shared_trait_fast_ctx[
-                                                        "keep_idx_local"
-                                                    ],
-                                                    dtype=np.int64,
-                                                ),
-                                                dtype=np.int64,
-                                            ),
-                                            "sample_idx_full": np.ascontiguousarray(
-                                                np.asarray(
-                                                    shared_trait_fast_ctx[
-                                                        "sample_idx_full"
-                                                    ],
-                                                    dtype=np.int64,
-                                                ),
-                                                dtype=np.int64,
-                                            ) if shared_trait_fast_ctx.get("sample_idx_full", None) is not None else None,
-                                            "x_cov": np.ascontiguousarray(
-                                                np.asarray(
-                                                    shared_trait_fast_ctx[
-                                                        "x_cov"
-                                                    ],
-                                                    dtype=np.float64,
-                                                ),
-                                                dtype=np.float64,
-                                            ),
-                                            "x_design": np.ascontiguousarray(
-                                                np.asarray(
-                                                    shared_trait_fast_ctx[
-                                                        "x_design"
-                                                    ],
-                                                    dtype=np.float64,
-                                                ),
-                                                dtype=np.float64,
-                                            ),
-                                            "n_idv": int(
-                                                shared_trait_fast_ctx["n_idv"]
-                                            ),
-                                        }
-                                if trait_level_lm_eligible:
-                                    run_lm_trait_bed_multi_entry(
-                                        genofile=genofile_stream,
-                                        pheno=pheno,
-                                        ids=ids,
-                                        n_snps=n_snps,
-                                        outprefix=outprefix,
-                                        maf_threshold=maf_threshold_scan,
-                                        max_missing_rate=max_missing_rate_scan,
-                                        genetic_model=args.model,
-                                        het_threshold=het_threshold_scan,
-                                        chunk_size=args.chunksize,
-                                        qmatrix=qmatrix,
-                                        cov_all=cov_all,
-                                        plot=False,
-                                        threads=args.thread,
-                                        logger=logger,
-                                        use_spinner=use_spinner,
-                                        snps_only=bool(args.snps_only),
-                                        eff_snp_by_trait=eff_snp_by_trait,
-                                        summary_rows=gwas_summary_rows,
-                                        saved_paths=saved_result_paths,
-                                        trait_names=list(trait_level_names),
-                                        emit_trait_header=False,
-                                        chunk_size_user_set=bool(
-                                            getattr(args, "_chunksize_user_set", True)
-                                        ),
-                                        mmap_limit=mmap_limit_effective,
-                                        trait_prepared_meta_by_trait=trait_level_meta_map,
-                                        precomputed_shared_input=precomputed_shared_input,
-                                    )
-                                elif trait_level_lmm_eligible:
-                                    run_lmm_trait_packed_multi_entry(
-                                        genofile=genofile_stream,
-                                        pheno=pheno,
-                                        ids=ids,
-                                        grm=grm,
-                                        outprefix=outprefix,
-                                        maf_threshold=maf_threshold_scan,
-                                        max_missing_rate=max_missing_rate_scan,
-                                        genetic_model=args.model,
-                                        het_threshold=het_threshold_scan,
-                                        chunk_size=args.chunksize,
-                                        qmatrix=qmatrix,
-                                        cov_all=cov_all,
-                                        plot=False,
-                                        threads=args.thread,
-                                        logger=logger,
-                                        use_spinner=use_spinner,
-                                        snps_only=bool(args.snps_only),
-                                        eff_snp_by_trait=eff_snp_by_trait,
-                                        summary_rows=gwas_summary_rows,
-                                        saved_paths=saved_result_paths,
-                                        trait_names=list(trait_level_names),
-                                        emit_trait_header=False,
-                                        preloaded_packed=preloaded_packed,
-                                        force_model=bool(args.force_model),
-                                        trait_prepared_meta_by_trait=trait_level_meta_map,
-                                        precomputed_shared_input=precomputed_shared_input,
-                                    )
-                                if gwas_row_stat_mode == "strict-train":
-                                    for task_item in unique_trait_tasks:
-                                        trait_shared_meta_cache.pop(
-                                            str(task_item.get("trait_token", "")),
-                                            None,
-                                        )
-                                trait_level_lm_handled = True
-
-                    if not trait_level_lm_handled:
-                        task_idx = 0
-                        current_trait_summary_name = ""
-                        current_trait_summary_start = len(gwas_summary_rows)
-                    while (not trait_level_lm_handled) and task_idx < len(normalized_tasks):
+                    task_idx = 0
+                    current_trait_summary_name = ""
+                    current_trait_summary_start = len(gwas_summary_rows)
+                    while task_idx < len(normalized_tasks):
                         task_item = normalized_tasks[task_idx]
                         mk = str(task_item.get("model", "")).lower().strip()
                         route = str(task_item.get("route", "")).lower().strip()
@@ -12191,11 +11590,8 @@ def _run_gwas_pipeline_impl(
             strict_prefix_meta = None
             strict_ids_arr_meta = None
             strict_id_to_full_meta = None
-            global_trait_meta_single: Union[dict[str, object], None] = None
-            global_fused_qc_load = False
             if (
-                gwas_row_stat_mode == "strict-train"
-                and str(args.model).lower() == "add"
+                str(args.model).lower() == "add"
                 and pheno is not None
                 and ids is not None
             ):
@@ -12215,59 +11611,6 @@ def _run_gwas_pipeline_impl(
                         strict_prefix_meta = None
                         strict_ids_arr_meta = None
                         strict_id_to_full_meta = None
-            elif (
-                gwas_row_stat_mode == "global"
-                and (
-                    str(args.model).lower() == "add"
-                    or len(scan_bimranges) > 0
-                )
-            ):
-                global_prefix_meta = _as_plink_input_path(genofile_stream)
-                global_fused_qc_load = bool(
-                    global_prefix_meta is not None
-                    and _packed_model_fused_qc_eligible(
-                        model_token="farmcpu",
-                        route_name="farmcpu",
-                        genetic_model=str(args.model),
-                        row_stat_mode=gwas_row_stat_mode,
-                        bed_prefix=str(global_prefix_meta),
-                        packed_preload_ready=bool(
-                            packed_preload_is_ready(preloaded_packed)
-                            or packed_preload_is_ready(qtn_preloaded_packed)
-                        ),
-                        fused_binding_available=hasattr(
-                            jxrs, "prepare_bed_fused_qc_packed"
-                        ),
-                        memory_budget_mb=getattr(args, "_memory_mb", None),
-                        snps_only=bool(args.snps_only),
-                        n_samples=(
-                            None
-                            if preinspect_ids is None
-                            else int(len(preinspect_ids))
-                        ),
-                        n_snps=(None if n_snps is None else int(n_snps)),
-                        bimranges=scan_bimranges,
-                    )
-                )
-                if global_prefix_meta is not None:
-                    if not global_fused_qc_load:
-                        global_trait_meta_single = _gwas_logic_meta_global_cached(
-                            str(global_prefix_meta),
-                            maf_threshold=float(maf_threshold_scan),
-                            max_missing_rate=float(max_missing_rate_scan),
-                            het_threshold=float(het_threshold_scan),
-                            snps_only=bool(args.snps_only),
-                            outprefix=str(outprefix),
-                            logger=logger,
-                            use_spinner=False,
-                        )
-                        global_trait_meta_single = _filter_trait_prepared_meta_by_bimranges(
-                            global_trait_meta_single,
-                            prefix=str(global_prefix_meta),
-                            bimranges=scan_bimranges,
-                            logger=logger,
-                            route_label="FARMCPU",
-                        )
             if bool(strict_trait_meta_ready) and len(trait_names_seq) > 0:
                 gwas_meta_window_mb = int(
                     max(
@@ -12408,10 +11751,6 @@ def _run_gwas_pipeline_impl(
                     if trait_idx_use < (len(trait_names_seq) - 1):
                         logger.info("")
             else:
-                if global_trait_meta_single is not None or bool(global_fused_qc_load):
-                    farmcpu_cache_runtime = _force_farmcpu_trait_prepared_deferred_load(
-                        farmcpu_cache_runtime,
-                    )
                 trait_names_seq = [] if trait_names_full is None else list(trait_names_full)
                 for trait_idx_use, trait_name_use in enumerate(trait_names_seq):
                     trait_summary_start = len(gwas_summary_rows)
@@ -12434,8 +11773,8 @@ def _run_gwas_pipeline_impl(
                         emit_trait_header=bool(emit_farmcpu_trait_header),
                         preloaded_packed=preloaded_packed,
                         qtn_preloaded_packed=qtn_preloaded_packed,
-                        trait_prepared_meta=global_trait_meta_single,
-                        fused_qc_load=bool(global_fused_qc_load),
+                        trait_prepared_meta=None,
+                        fused_qc_load=False,
                         fused_qc_sample_indices=None,
                     )
                     _emit_gwas_trait_summary(

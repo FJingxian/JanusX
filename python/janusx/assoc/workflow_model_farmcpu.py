@@ -827,10 +827,7 @@ def run_farmcpu_fullmem(
                     fused_qc_load=True,
                     stats_sample_indices=(
                         np.asarray(stats_sample_indices, dtype=np.int64).reshape(-1)
-                        if (
-                            stats_sample_indices is not None
-                            and not bool(getattr(args, "global_stats", False))
-                        )
+                        if stats_sample_indices is not None
                         else None
                     ),
                     bimranges=(scan_bimranges if scan_bimranges else None),
@@ -845,10 +842,7 @@ def run_farmcpu_fullmem(
             return packed_ctx_loaded, ref_alt_loaded
 
         if effective_scan_meta is None:
-            if (
-                stats_sample_indices is not None
-                and not bool(getattr(args, "global_stats", False))
-            ):
+            if stats_sample_indices is not None:
                 effective_scan_meta = _gwas_logic_meta_selected_cached(
                     str(packed_prefix),
                     sample_indices=np.asarray(stats_sample_indices, dtype=np.int64).reshape(-1),

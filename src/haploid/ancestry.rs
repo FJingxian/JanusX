@@ -919,6 +919,48 @@ pub fn paint_chromosome_ancestry_with_divergent_scoped_cancellable(
     ),
     String,
 > {
+    paint_chromosome_ancestry_with_divergent_scoped_posterior_cancellable(
+        joint_matrix,
+        ref_layout,
+        target_layout,
+        chrom_idx,
+        positions_bp,
+        cm_positions,
+        config,
+        cancelled,
+        oop_scope,
+        false,
+    )
+}
+
+/// Scoped Viterbi ancestry painter with optional exact whole-path Gibbs
+/// Forward-Backward marginal posterior dosage emission (`emit_posterior = true`).
+///
+/// When `emit_posterior` is `true`, hard `AncestrySegment`s and `DivergentSegment`s
+/// remain bit-for-bit identical to standard Viterbi / Pass-2 Viterbi-OOP, while the
+/// returned `ChromosomeAncestryBinsSparse` carries soft posterior dosages and exact
+/// 4-way mass conservation (`kept + pruned + unknown + missing == 1.0`) over the
+/// shared `step_ranges` grid for `JHIBD05`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_chromosome_ancestry_with_divergent_scoped_posterior_cancellable(
+    joint_matrix: &BitHaplotypeMatrix,
+    ref_layout: &SampleHaplotypeLayout,
+    target_layout: &SampleHaplotypeLayout,
+    chrom_idx: u16,
+    positions_bp: &[u64],
+    cm_positions: &[f64],
+    config: &HaploidIbdConfig,
+    cancelled: Option<&AtomicBool>,
+    oop_scope: Option<&OopScope>,
+    emit_posterior: bool,
+) -> Result<
+    (
+        Vec<AncestrySegment>,
+        Vec<DivergentSegment>,
+        ChromosomeAncestryBinsSparse,
+    ),
+    String,
+> {
     let b1_di_env = std::env::var("JANUSX_VITERBI_B1_DI_PROTECT").ok();
     let b1_di_protect = parse_b1_di_protect_flag(b1_di_env.as_deref());
     let oop_credit_env = std::env::var("JANUSX_OOP_MISSING_CREDIT_RATIO").ok();
@@ -942,6 +984,7 @@ pub fn paint_chromosome_ancestry_with_divergent_scoped_cancellable(
         b1_di_protect,
         oop_scope,
         oop_emit_opts,
+        emit_posterior,
     )
 }
 
@@ -1029,7 +1072,217 @@ fn paint_chromosome_ancestry_with_divergent_impl(
         b1_di_protect,
         oop_scope,
         OopEmitOptions::default(),
+        false,
     )
+}
+
+#[inline]
+fn logsumexp_f64_slice(vals: &[f64]) -> f64 {
+    let mut max_v = f64::NEG_INFINITY;
+    for &v in vals {
+        if v.is_finite() && v > max_v {
+            max_v = v;
+        }
+    }
+    if !max_v.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+    let mut sum = 0.0_f64;
+    for &v in vals {
+        if v.is_finite() {
+            sum += (v - max_v).exp();
+        }
+    }
+    max_v + sum.ln()
+}
+
+#[inline]
+fn log_add_exp_f64(a: f64, b: f64) -> f64 {
+    if !a.is_finite() {
+        return b;
+    }
+    if !b.is_finite() {
+        return a;
+    }
+    let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
+    hi + (lo - hi).exp().ln_1p()
+}
+
+/// Exact O(T * K) log-domain whole-path Gibbs Forward-Backward over the Viterbi DP
+/// scoring model:
+///   log P(z_{0:T-1} | x) = sum_t E_t(z_t) - switch_penalty * sum_t I[z_t != z_{t+1}] - log Z
+///
+/// - `dp_emits` has row-major shape `[n_steps * k]` with exact DP effective emissions `E_t(c)`
+///   (`f32::NEG_INFINITY` when a scoped OOP lineage state is inactive at step `t`).
+/// - State `k` (`uncalled_state`) is always active with emission `0.0`.
+/// - Step 0 uses uniform initialization matching Viterbi DP, and no per-step transition-row
+///   renormalization is applied across OOP scope boundaries so whole-path Gibbs weights stay exact.
+/// Returns row-major marginal posteriors `gamma` of shape `[n_steps * (k + 1)]`.
+fn run_scoped_gibbs_fb(
+    dp_emits: &[f32],
+    n_steps: usize,
+    k: usize,
+    switch_penalty: f32,
+) -> Vec<f32> {
+    if n_steps == 0 || k == 0 {
+        return Vec::new();
+    }
+    let n_states = k + 1;
+    let unc = k;
+    let sw = (switch_penalty as f64).max(0.0);
+    let log_stay_diff = if sw <= 0.0 {
+        f64::NEG_INFINITY
+    } else {
+        (-(-sw).exp_m1()).ln()
+    };
+
+    let mut alpha = vec![f64::NEG_INFINITY; n_steps * n_states];
+    // Step 0: uniform initialization matching Viterbi DP.
+    {
+        let mut max_a = 0.0_f64;
+        for c in 0..k {
+            let e = dp_emits[c] as f64;
+            if e.is_finite() {
+                alpha[c] = e;
+                if e > max_a {
+                    max_a = e;
+                }
+            }
+        }
+        alpha[unc] = 0.0;
+        for a in &mut alpha[0..n_states] {
+            if a.is_finite() {
+                *a -= max_a;
+            }
+        }
+    }
+
+    // Forward pass.
+    for t in 1..n_steps {
+        let prev_off = (t - 1) * n_states;
+        let cur_off = t * n_states;
+        let emit_off = t * k;
+        let m_prev = logsumexp_f64_slice(&alpha[prev_off..prev_off + n_states]);
+        let sw_term = m_prev - sw;
+        let mut max_a = f64::NEG_INFINITY;
+
+        for c in 0..k {
+            let e = dp_emits[emit_off + c] as f64;
+            if !e.is_finite() {
+                alpha[cur_off + c] = f64::NEG_INFINITY;
+                continue;
+            }
+            let prev_c = alpha[prev_off + c];
+            let tr = if prev_c.is_finite() {
+                log_add_exp_f64(prev_c + log_stay_diff, sw_term)
+            } else {
+                sw_term
+            };
+            let v = e + tr;
+            alpha[cur_off + c] = v;
+            if v > max_a {
+                max_a = v;
+            }
+        }
+        let prev_u = alpha[prev_off + unc];
+        let v_u = if prev_u.is_finite() {
+            log_add_exp_f64(prev_u + log_stay_diff, sw_term)
+        } else {
+            sw_term
+        };
+        alpha[cur_off + unc] = v_u;
+        if v_u > max_a {
+            max_a = v_u;
+        }
+        if max_a.is_finite() {
+            for a in &mut alpha[cur_off..cur_off + n_states] {
+                if a.is_finite() {
+                    *a -= max_a;
+                }
+            }
+        }
+    }
+
+    // Backward pass + exact marginal posteriors.
+    let mut gamma = vec![0.0_f32; n_steps * n_states];
+    let mut beta = vec![0.0_f64; n_states];
+    let mut u_next = vec![f64::NEG_INFINITY; n_states];
+    let mut b_new = vec![f64::NEG_INFINITY; n_states];
+    let mut log_post = vec![f64::NEG_INFINITY; n_states];
+
+    {
+        let last_off = (n_steps - 1) * n_states;
+        let lse = logsumexp_f64_slice(&alpha[last_off..last_off + n_states]);
+        for s in 0..n_states {
+            let lp = alpha[last_off + s];
+            gamma[last_off + s] = if lp.is_finite() && lse.is_finite() {
+                (lp - lse).exp() as f32
+            } else {
+                0.0
+            };
+        }
+    }
+
+    for t in (0..n_steps - 1).rev() {
+        let next_emit_off = (t + 1) * k;
+        for c in 0..k {
+            let e = dp_emits[next_emit_off + c] as f64;
+            u_next[c] = if e.is_finite() && beta[c].is_finite() {
+                e + beta[c]
+            } else {
+                f64::NEG_INFINITY
+            };
+        }
+        u_next[unc] = beta[unc];
+
+        let b_all = logsumexp_f64_slice(&u_next);
+        let sw_term = b_all - sw;
+        let mut max_b = f64::NEG_INFINITY;
+        for s in 0..n_states {
+            let v = if u_next[s].is_finite() {
+                log_add_exp_f64(u_next[s] + log_stay_diff, sw_term)
+            } else {
+                sw_term
+            };
+            b_new[s] = v;
+            if v.is_finite() && v > max_b {
+                max_b = v;
+            }
+        }
+        if max_b.is_finite() {
+            for s in 0..n_states {
+                beta[s] = if b_new[s].is_finite() {
+                    b_new[s] - max_b
+                } else {
+                    f64::NEG_INFINITY
+                };
+            }
+        } else {
+            beta.fill(0.0);
+        }
+
+        let cur_off = t * n_states;
+        for s in 0..n_states {
+            let a = alpha[cur_off + s];
+            let b = beta[s];
+            log_post[s] = if a.is_finite() && b.is_finite() {
+                a + b
+            } else {
+                f64::NEG_INFINITY
+            };
+        }
+        let lse = logsumexp_f64_slice(&log_post);
+        for s in 0..n_states {
+            let lp = log_post[s];
+            gamma[cur_off + s] = if lp.is_finite() && lse.is_finite() {
+                (lp - lse).exp() as f32
+            } else {
+                0.0
+            };
+        }
+    }
+
+    gamma
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1045,6 +1298,7 @@ fn paint_chromosome_ancestry_with_divergent_with_opts_impl(
     b1_di_protect: bool,
     oop_scope: Option<&OopScope>,
     oop_emit_opts: OopEmitOptions,
+    emit_posterior: bool,
 ) -> Result<
     (
         Vec<AncestrySegment>,
@@ -1238,6 +1492,11 @@ fn paint_chromosome_ancestry_with_divergent_with_opts_impl(
         segs: Vec<AncestrySegment>,
         divs: Vec<DivergentSegment>,
         trace_rows: Vec<String>,
+        target_sample: u32,
+        soft_entries: Vec<(u32, u32, u32, f32)>,
+        step_unknown: Vec<f32>,
+        step_pre_pruned: Vec<f32>,
+        step_missing: Vec<f32>,
     }
 
     let per_hap_results: Result<Vec<HapViterbiOut>, String> = (0..n_target_haps)
@@ -1248,6 +1507,11 @@ fn paint_chromosome_ancestry_with_divergent_with_opts_impl(
             }
             let tgt_col = n_ref_haps + tgt_local_h;
             let (target_sample, target_hap) = target_layout.hap_to_sample[tgt_local_h];
+            let hap_weight = if target_layout.is_inbred[target_sample as usize] {
+                1.0_f32
+            } else {
+                0.5_f32
+            };
             let candidates = &per_target_candidates[tgt_local_h];
             let k = candidates.len();
             if k == 0 || n_steps == 0 {
@@ -1255,6 +1519,23 @@ fn paint_chromosome_ancestry_with_divergent_with_opts_impl(
                     segs: Vec::new(),
                     divs: Vec::new(),
                     trace_rows: Vec::new(),
+                    target_sample,
+                    soft_entries: Vec::new(),
+                    step_unknown: if emit_posterior {
+                        vec![0.0; n_steps]
+                    } else {
+                        Vec::new()
+                    },
+                    step_pre_pruned: if emit_posterior {
+                        vec![0.0; n_steps]
+                    } else {
+                        Vec::new()
+                    },
+                    step_missing: if emit_posterior {
+                        vec![hap_weight; n_steps]
+                    } else {
+                        Vec::new()
+                    },
                 });
             }
 
@@ -1468,6 +1749,11 @@ fn paint_chromosome_ancestry_with_divergent_with_opts_impl(
             // elsewhere get ZERO bonus where locally observed.
             // All-missing founders (`cand_total_comp[c] == 0`) always emit `0.0`.
             const FOUNDER_MISSING_CREDIT_RATIO: f32 = DEFAULT_FOUNDER_MISSING_CREDIT_RATIO;
+            let mut dp_emits: Vec<f32> = if emit_posterior {
+                vec![f32::NEG_INFINITY; n_steps * k]
+            } else {
+                Vec::new()
+            };
 
             for step_idx in 0..n_steps {
                 if (step_idx & 255) == 0 && is_cancelled(cancelled) {
@@ -1516,7 +1802,11 @@ fn paint_chromosome_ancestry_with_divergent_with_opts_impl(
 
                 if step_idx == 0 {
                     for c_idx in 0..k {
-                        curr_dp[c_idx] = dp_emit_for(c_idx);
+                        let emit = dp_emit_for(c_idx);
+                        if emit_posterior {
+                            dp_emits[row_off + c_idx] = emit;
+                        }
+                        curr_dp[c_idx] = emit;
                         backptr[bp_off + c_idx] = c_idx as u32;
                     }
                     curr_dp[uncalled_state] = 0.0;
@@ -1533,7 +1823,15 @@ fn paint_chromosome_ancestry_with_divergent_with_opts_impl(
                     }
                     let switch_val = best_prev_val - switch_penalty;
                     for s_idx in 0..n_states {
-                        let emit = if s_idx < k { dp_emit_for(s_idx) } else { 0.0 };
+                        let emit = if s_idx < k {
+                            let e = dp_emit_for(s_idx);
+                            if emit_posterior {
+                                dp_emits[row_off + s_idx] = e;
+                            }
+                            e
+                        } else {
+                            0.0
+                        };
                         let stay = prev_dp[s_idx];
                         if stay >= switch_val {
                             curr_dp[s_idx] = stay + emit;
@@ -2887,7 +3185,7 @@ fn paint_chromosome_ancestry_with_divergent_with_opts_impl(
             // classified as Missing / No-data.
             const DIVERGENT_DESERT_BREAK_BP: u64 = 1_000_000;
             let mut div_out: Vec<DivergentSegment> = Vec::new();
-            let mut step_div_exported: Vec<bool> = if trace_enabled {
+            let mut step_div_exported: Vec<bool> = if trace_enabled || emit_posterior {
                 vec![false; n_steps]
             } else {
                 Vec::new()
@@ -2954,7 +3252,7 @@ fn paint_chromosome_ancestry_with_divergent_with_opts_impl(
                 if seg_obs_markers >= ALT_EVIDENCE_MIN_MARKERS {
                     let m_start = step_ranges[seg_first_obs].0;
                     let m_end = step_ranges[seg_last_obs].1;
-                    if trace_enabled {
+                    if trace_enabled || emit_posterior {
                         for flag in &mut step_div_exported[seg_first_obs..=seg_last_obs] {
                             *flag = true;
                         }
@@ -3046,21 +3344,138 @@ fn paint_chromosome_ancestry_with_divergent_with_opts_impl(
                 }
                 trace_rows.extend(splice_trace_rows);
             }
+            const SOFT_HAP_PRE_PRUNE: f32 = 1e-4;
+            let mut soft_entries: Vec<(u32, u32, u32, f32)> = Vec::new();
+            let mut step_unknown: Vec<f32> = Vec::new();
+            let mut step_pre_pruned: Vec<f32> = Vec::new();
+            let mut step_missing: Vec<f32> = Vec::new();
+            if emit_posterior {
+                step_unknown.resize(n_steps, 0.0);
+                step_pre_pruned.resize(n_steps, 0.0);
+                step_missing.resize(n_steps, 0.0);
+                if step_max_comps.iter().all(|&c| c == 0) {
+                    step_missing.fill(hap_weight);
+                } else {
+                    let gamma = run_scoped_gibbs_fb(&dp_emits, n_steps, k, switch_penalty);
+                    // Classify unflanked chromosome-edge missing runs and long internal
+                    // zero-observation gaps (`>= 10 markers && >= 0.5 cM`) as Missing so
+                    // missing spans never leak prior mass into founder/OOP dosages.
+                    let mut missing_mask = vec![false; n_steps];
+                    let mut ms = 0usize;
+                    while ms < n_steps {
+                        if step_max_comps[ms] > 0 {
+                            ms += 1;
+                            continue;
+                        }
+                        let mut me = ms + 1;
+                        while me < n_steps && step_max_comps[me] == 0 {
+                            me += 1;
+                        }
+                        let flanked_both = ms > 0 && me < n_steps;
+                        let m_lo = step_ranges[ms].0;
+                        let m_hi = step_ranges[me - 1].1;
+                        let gap_markers = m_hi.saturating_sub(m_lo);
+                        let gap_cm = if m_hi > m_lo {
+                            (cm_positions[m_hi - 1] - cm_positions[m_lo]).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        let is_long_miss = gap_markers >= LONG_MISSING_GAP_MIN_MARKERS
+                            && gap_cm >= LONG_MISSING_GAP_MIN_CM;
+                        if !flanked_both || is_long_miss {
+                            missing_mask[ms..me].fill(true);
+                        }
+                        ms = me;
+                    }
+                    for s in 0..n_steps {
+                        if called_path[s].is_none()
+                            && !step_div_exported[s]
+                            && step_max_comps[s] == 0
+                        {
+                            missing_mask[s] = true;
+                        }
+                    }
+
+                    soft_entries.reserve(n_steps * 2);
+                    for t in 0..n_steps {
+                        if missing_mask[t] {
+                            step_missing[t] = hap_weight;
+                            continue;
+                        }
+                        if step_div_exported[t] {
+                            step_unknown[t] = hap_weight;
+                            continue;
+                        }
+                        let row = &gamma[t * n_states..(t + 1) * n_states];
+                        step_unknown[t] = hap_weight * row[uncalled_state];
+                        let mut pre_pruned = 0.0_f32;
+                        for c in 0..k {
+                            let p = row[c];
+                            if p >= SOFT_HAP_PRE_PRUNE {
+                                let (parent_sample, _) = ref_layout.hap_to_sample[candidates[c]];
+                                soft_entries.push((t as u32, target_sample, parent_sample, p * hap_weight));
+                            } else if p > 0.0 {
+                                pre_pruned += p * hap_weight;
+                            }
+                        }
+                        step_pre_pruned[t] = pre_pruned;
+                    }
+                }
+            }
+
             Ok(HapViterbiOut {
                 segs: out,
                 divs: div_out,
                 trace_rows,
+                target_sample,
+                soft_entries,
+                step_unknown,
+                step_pre_pruned,
+                step_missing,
             })
         })
         .collect();
     let mut segments: Vec<AncestrySegment> = Vec::new();
     let mut divergent_segments: Vec<DivergentSegment> = Vec::new();
     let mut all_trace_rows: Vec<String> = Vec::new();
+    let n_target_samples = target_layout.n_samples;
+    let mut per_step_entries: Vec<Vec<(u32, u32, f32)>> = if emit_posterior {
+        vec![Vec::new(); n_steps]
+    } else {
+        Vec::new()
+    };
+    let mut step_unknown_all: Vec<f32> = if emit_posterior {
+        vec![0.0_f32; n_steps * n_target_samples]
+    } else {
+        Vec::new()
+    };
+    let mut step_pruned_all: Vec<f32> = if emit_posterior {
+        vec![0.0_f32; n_steps * n_target_samples]
+    } else {
+        Vec::new()
+    };
+    let mut step_missing_all: Vec<f32> = if emit_posterior {
+        vec![0.0_f32; n_steps * n_target_samples]
+    } else {
+        Vec::new()
+    };
     for h_out in per_hap_results? {
         segments.extend(h_out.segs);
         divergent_segments.extend(h_out.divs);
         if trace_enabled {
             all_trace_rows.extend(h_out.trace_rows);
+        }
+        if emit_posterior {
+            for (t, s, p, d) in h_out.soft_entries {
+                per_step_entries[t as usize].push((s, p, d));
+            }
+            let s_idx = h_out.target_sample as usize;
+            for t in 0..n_steps {
+                let slot = t * n_target_samples + s_idx;
+                step_unknown_all[slot] += h_out.step_unknown[t];
+                step_pruned_all[slot] += h_out.step_pre_pruned[t];
+                step_missing_all[slot] += h_out.step_missing[t];
+            }
         }
     }
     if let Some(path) = trace_tsv_path {
@@ -3077,13 +3492,166 @@ fn paint_chromosome_ancestry_with_divergent_with_opts_impl(
         return Err("Interrupted".to_string());
     }
 
-    // Step 4: Build exact Union-of-Breakpoints sparse ancestry dosage matrix.
-    let sparse_bins = build_union_breakpoint_sparse_matrix(
-        chrom_idx,
-        target_layout,
-        ref_layout.n_samples,
-        &segments,
-    );
+    // Step 4: Either assemble exact 4-way mass-conserving soft-posterior JHIBD05 bins
+    // over the shared `step_ranges` grid (`emit_posterior = true`), or build the legacy
+    // Union-of-Breakpoints hard-segment sparse matrix (`emit_posterior = false`).
+    let sparse_bins = if emit_posterior {
+        const SOFT_DOSAGE_MIN_PROB: f32 = 0.01;
+        let coalesced: Vec<(Vec<(u32, u32, f32)>, Vec<f32>)> = per_step_entries
+            .into_par_iter()
+            .map(|mut entries| {
+                let mut extra_pruned = vec![0.0_f32; n_target_samples];
+                if entries.is_empty() {
+                    return (Vec::new(), extra_pruned);
+                }
+                entries.sort_unstable_by_key(|&(s, p, _)| (s, p));
+                let mut merged: Vec<(u32, u32, f32)> = Vec::with_capacity(entries.len());
+                let mut cur_s = entries[0].0;
+                let mut cur_p = entries[0].1;
+                let mut cur_d = entries[0].2;
+                for &(s, p, d) in &entries[1..] {
+                    if s == cur_s && p == cur_p {
+                        cur_d += d;
+                    } else {
+                        if cur_d >= SOFT_DOSAGE_MIN_PROB {
+                            merged.push((cur_s, cur_p, cur_d));
+                        } else {
+                            extra_pruned[cur_s as usize] += cur_d;
+                        }
+                        cur_s = s;
+                        cur_p = p;
+                        cur_d = d;
+                    }
+                }
+                if cur_d >= SOFT_DOSAGE_MIN_PROB {
+                    merged.push((cur_s, cur_p, cur_d));
+                } else {
+                    extra_pruned[cur_s as usize] += cur_d;
+                }
+                (merged, extra_pruned)
+            })
+            .collect();
+
+        let mut bin_starts_bp = Vec::with_capacity(n_steps);
+        let mut bin_ends_bp = Vec::with_capacity(n_steps);
+        let mut bin_starts_cm = Vec::with_capacity(n_steps);
+        let mut bin_ends_cm = Vec::with_capacity(n_steps);
+        let mut bin_ptr = Vec::with_capacity(n_steps + 1);
+        let mut sample_idx = Vec::new();
+        let mut parent_idx = Vec::new();
+        let mut dosage = Vec::new();
+        let mut unknown_mass = Vec::with_capacity(n_steps * n_target_samples);
+        let mut pruned_mass = Vec::with_capacity(n_steps * n_target_samples);
+        let mut missing_mass = Vec::with_capacity(n_steps * n_target_samples);
+        bin_ptr.push(0u64);
+        for (t, (entries, extra_pruned)) in coalesced.into_iter().enumerate() {
+            let (m_start, m_end) = step_ranges[t];
+            let s_bp = positions_bp[m_start];
+            let last_bp = positions_bp[m_end - 1];
+            let full_e_bp = if t + 1 < n_steps {
+                positions_bp[step_ranges[t + 1].0]
+                    .saturating_sub(1)
+                    .max(s_bp)
+            } else {
+                last_bp
+            };
+            let s_cm = cm_positions[m_start] as f32;
+            let full_e_cm = if t + 1 < n_steps {
+                (cm_positions[step_ranges[t + 1].0] as f32).max(s_cm)
+            } else {
+                (cm_positions[m_end - 1] as f32).max(s_cm)
+            };
+
+            // Never extend an active OOP state's soft posterior across its physical
+            // scope end into an inter-SNP gap before the next step's first marker.
+            // If any OOP lineage active on step `t` ends strictly before `full_e_bp`,
+            // split `[s_bp, full_e_bp]` at `min_active_oop_end_bp` and emit the
+            // marker-less cross-boundary tail `[cut_e_bp + 1, full_e_bp]` as an
+            // explicit zero-dosage `missing_mass = 1.0` gap bin.
+            let oop_cut_bp: Option<u64> = oop_scope.and_then(|scope| {
+                scope
+                    .state_active_bp_ranges
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(st, _)| {
+                        scope
+                            .active_interval_containing(st, s_bp, last_bp)
+                            .map(|(_, we)| we)
+                    })
+                    .min()
+                    .filter(|&we| we < full_e_bp)
+            });
+
+            let (e_bp, e_cm) = if let Some(cut_bp) = oop_cut_bp {
+                let cut_e_bp = cut_bp.max(last_bp);
+                let last_cm = cm_positions[m_end - 1];
+                let next_bp = positions_bp[step_ranges[t + 1].0];
+                let next_cm = cm_positions[step_ranges[t + 1].0];
+                let cut_e_cm = if next_bp > last_bp && cut_e_bp > last_bp {
+                    let frac =
+                        ((cut_e_bp - last_bp) as f64 / (next_bp - last_bp) as f64).clamp(0.0, 1.0);
+                    (last_cm + frac * (next_cm - last_cm)) as f32
+                } else {
+                    last_cm as f32
+                }
+                .clamp(s_cm, full_e_cm);
+                (cut_e_bp, cut_e_cm)
+            } else {
+                (full_e_bp, full_e_cm)
+            };
+
+            bin_starts_bp.push(s_bp);
+            bin_ends_bp.push(e_bp);
+            bin_starts_cm.push(s_cm);
+            bin_ends_cm.push(e_cm);
+            for (s, p, d) in entries {
+                sample_idx.push(s);
+                parent_idx.push(p);
+                dosage.push(d);
+            }
+            bin_ptr.push(sample_idx.len() as u64);
+            let base = t * n_target_samples;
+            unknown_mass.extend_from_slice(&step_unknown_all[base..base + n_target_samples]);
+            missing_mass.extend_from_slice(&step_missing_all[base..base + n_target_samples]);
+            for s in 0..n_target_samples {
+                pruned_mass.push(step_pruned_all[base + s] + extra_pruned[s]);
+            }
+
+            if e_bp < full_e_bp {
+                bin_starts_bp.push(e_bp + 1);
+                bin_ends_bp.push(full_e_bp);
+                bin_starts_cm.push(e_cm);
+                bin_ends_cm.push(full_e_cm);
+                bin_ptr.push(sample_idx.len() as u64);
+                unknown_mass.extend(std::iter::repeat_n(0.0_f32, n_target_samples));
+                pruned_mass.extend(std::iter::repeat_n(0.0_f32, n_target_samples));
+                missing_mass.extend(std::iter::repeat_n(1.0_f32, n_target_samples));
+            }
+        }
+        ChromosomeAncestryBinsSparse {
+            chrom_idx,
+            n_target_samples,
+            n_parents: ref_layout.n_samples,
+            bin_starts_bp,
+            bin_ends_bp,
+            bin_starts_cm,
+            bin_ends_cm,
+            bin_ptr,
+            sample_idx,
+            parent_idx,
+            dosage,
+            unknown_mass,
+            pruned_mass,
+            missing_mass,
+        }
+    } else {
+        build_union_breakpoint_sparse_matrix(
+            chrom_idx,
+            target_layout,
+            ref_layout.n_samples,
+            &segments,
+        )
+    };
     Ok((segments, divergent_segments, sparse_bins))
 }
 
@@ -8713,6 +9281,7 @@ mod tests {
                     missing_credit_ratio: super::DEFAULT_FOUNDER_MISSING_CREDIT_RATIO,
                     min_info_ratio: 0.0,
                 },
+                false,
             )
             .expect("legacy credit");
         assert_eq!(segs_legacy_credit.len(), 1);
@@ -8730,6 +9299,7 @@ mod tests {
             true,
             Some(&scope),
             super::OopEmitOptions::default(),
+            false,
         )
         .expect("default no-credit");
         assert_eq!(segs_default.len(), 1);
@@ -8750,9 +9320,568 @@ mod tests {
                 missing_credit_ratio: 0.0,
                 min_info_ratio: 0.5,
             },
+            false,
         )
         .expect("no credit + min info ratio");
         assert_eq!(segs_min_info.len(), 1);
         assert_eq!(segs_min_info[0].parent_sample, 0);
+    }
+
+    #[test]
+    fn scoped_gibbs_fb_matches_exact_exhaustive_whole_path_enumeration_with_oop_scope_and_slot_reuse(
+    ) {
+        // 6 steps, 4 candidate states + 1 Uncalled state (index 4):
+        //   - states 0, 1: always-active known founders
+        //   - state 2: OOP lineage A (active only on steps 1..=3)
+        //   - state 3: OOP lineage B reusing the same OOP_1 slot (active only on steps 3..=5)
+        // This explicitly tests mid-chromosome scope entry (t=1, t=3), scope exit (t=4 for state 2),
+        // and distinct-lineage switching across a reused OOP_k output slot.
+        let n_steps = 6usize;
+        let k = 4usize;
+        let n_states = k + 1;
+        let neg_inf = f32::NEG_INFINITY;
+        #[rustfmt::skip]
+        let dp_emits: Vec<f32> = vec![
+            // t=0: states 2 and 3 inactive
+             1.2,  1.2, neg_inf, neg_inf,
+            // t=1: state 2 enters scope
+            -0.5,  0.3,     2.8, neg_inf,
+            // t=2: state 2 dominates
+            -1.0, -0.4,     2.5, neg_inf,
+            // t=3: state 2 about to leave, state 3 enters scope
+            -0.2,  0.4,     1.9,     2.1,
+            // t=4: state 2 inactive (left scope), state 3 active
+             0.1, -0.3, neg_inf,     2.6,
+            // t=5: state 3 active alongside known founders
+             0.9,  0.6, neg_inf,     1.4,
+        ];
+
+        for sw in [2.5_f32, 12.0_f32] {
+            let got = super::run_scoped_gibbs_fb(&dp_emits, n_steps, k, sw);
+            assert_eq!(got.len(), n_steps * n_states);
+
+            // Brute-force enumerate all 5^6 = 15,625 paths under the exact whole-path Gibbs energy.
+            let total_paths = n_states.pow(n_steps as u32);
+            let mut path_scores = Vec::with_capacity(total_paths);
+            let mut path_states = Vec::with_capacity(total_paths);
+            let mut max_score = f64::NEG_INFINITY;
+            for mut code in 0..total_paths {
+                let mut seq = [0usize; 6];
+                for t in 0..n_steps {
+                    seq[t] = code % n_states;
+                    code /= n_states;
+                }
+                let mut score = 0.0_f64;
+                let mut valid = true;
+                for t in 0..n_steps {
+                    let s = seq[t];
+                    let e = if s < k { dp_emits[t * k + s] as f64 } else { 0.0 };
+                    if !e.is_finite() {
+                        valid = false;
+                        break;
+                    }
+                    score += e;
+                    if t > 0 && seq[t] != seq[t - 1] {
+                        score -= sw as f64;
+                    }
+                }
+                if valid {
+                    if score > max_score {
+                        max_score = score;
+                    }
+                    path_scores.push(score);
+                    path_states.push(seq);
+                }
+            }
+
+            let mut z = 0.0_f64;
+            let mut exact = vec![0.0_f64; n_steps * n_states];
+            for (&sc, seq) in path_scores.iter().zip(path_states.iter()) {
+                let w = (sc - max_score).exp();
+                z += w;
+                for t in 0..n_steps {
+                    exact[t * n_states + seq[t]] += w;
+                }
+            }
+            for t in 0..n_steps {
+                let mut row_sum = 0.0_f64;
+                for s in 0..n_states {
+                    let ex = exact[t * n_states + s] / z;
+                    let g = got[t * n_states + s] as f64;
+                    row_sum += g;
+                    assert!(
+                        (g - ex).abs() < 1e-6,
+                        "sw={sw} t={t} s={s}: got={g:.9} exact={ex:.9} diff={:.3e}",
+                        (g - ex).abs()
+                    );
+                }
+                assert!((row_sum - 1.0).abs() < 1e-5, "row sum must be 1, got {row_sum}");
+            }
+            // Inactive states must have strictly zero marginal probability.
+            assert_eq!(got[0 * n_states + 2], 0.0);
+            assert_eq!(got[0 * n_states + 3], 0.0);
+            assert_eq!(got[4 * n_states + 2], 0.0);
+            assert_eq!(got[5 * n_states + 2], 0.0);
+        }
+
+        // Verify per-step transition-row normalization would distort boundary marginals at sw=2.5,
+        // confirming why whole-path Gibbs normalization is required across scope boundaries.
+        let sw = 2.5_f64;
+        let got = super::run_scoped_gibbs_fb(&dp_emits, n_steps, k, sw as f32);
+        let total_paths = n_states.pow(n_steps as u32);
+        let active_count = |t: usize| -> usize {
+            (0..k).filter(|&c| dp_emits[t * k + c].is_finite()).count() + 1
+        };
+        let mut row_norm_exact = vec![0.0_f64; n_steps * n_states];
+        let mut rn_scores = Vec::new();
+        let mut rn_seqs = Vec::new();
+        let mut rn_max = f64::NEG_INFINITY;
+        for mut code in 0..total_paths {
+            let mut seq = [0usize; 6];
+            for t in 0..n_steps {
+                seq[t] = code % n_states;
+                code /= n_states;
+            }
+            let mut score = 0.0_f64;
+            let mut valid = true;
+            for t in 0..n_steps {
+                let s = seq[t];
+                let e = if s < k { dp_emits[t * k + s] as f64 } else { 0.0 };
+                if !e.is_finite() {
+                    valid = false;
+                    break;
+                }
+                score += e;
+                if t > 0 {
+                    let prev = seq[t - 1];
+                    let prev_alive = prev == k || dp_emits[t * k + prev].is_finite();
+                    let n_act = active_count(t) as f64;
+                    let denom = if prev_alive {
+                        (1.0 + (n_act - 1.0) * (-sw).exp()).ln()
+                    } else {
+                        (n_act * (-sw).exp()).ln()
+                    };
+                    let tr = if s == prev { 0.0 } else { -sw } - denom;
+                    score += tr;
+                }
+            }
+            if valid {
+                if score > rn_max {
+                    rn_max = score;
+                }
+                rn_scores.push(score);
+                rn_seqs.push(seq);
+            }
+        }
+        let mut z_rn = 0.0_f64;
+        for (&sc, seq) in rn_scores.iter().zip(rn_seqs.iter()) {
+            let w = (sc - rn_max).exp();
+            z_rn += w;
+            for t in 0..n_steps {
+                row_norm_exact[t * n_states + seq[t]] += w;
+            }
+        }
+        let max_scope_diff = (0..n_steps * n_states)
+            .map(|i| (got[i] as f64 - row_norm_exact[i] / z_rn).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_scope_diff > 1e-2,
+            "counterexample must separate whole-path Gibbs from per-step row normalization, got diff={max_scope_diff}"
+        );
+    }
+
+    #[test]
+    fn viterbi_emit_posterior_preserves_mass_conservation_missing_unknown_ties_and_oop_slot_coalescing(
+    ) {
+        // 8 known founders (F0 and F1 identical on [0..40) for IBS tie, distinct on [40..160))
+        // + 2 distinct scoped OOP lineage haplotypes sharing the SAME output track slot (parent_sample = 8).
+        let n_known = 8usize;
+        let n_markers = 160usize;
+        let mut ref_inbred = vec![true; n_known];
+        // Sample index 8 is non-inbred (2 hap columns: cols 8 and 9 -> lineage A and lineage B
+        // sharing the same parent_sample=8 slot).
+        ref_inbred.push(false);
+        let ref_layout = SampleHaplotypeLayout::from_inbred_flags(ref_inbred);
+        assert_eq!(ref_layout.total_haps, n_known + 2);
+        assert_eq!(ref_layout.hap_to_sample[n_known].0, n_known as u32);
+        assert_eq!(ref_layout.hap_to_sample[n_known + 1].0, n_known as u32);
+
+        // 4 targets:
+        //   - S0 (diploid): hap0 = F0 (tied with F1 on [0..40)); hap1 = F2 on [0..60), unflanked edge missing [60..160)
+        //   - S1 (inbred): F3 on [0..50), long missing gap [50..85), rejected out-of-panel [85..160)
+        //   - S2 (inbred): all-missing
+        //   - S3 (inbred): F4 [0..20), OOP_1 lineage A [20..70), OOP_1 lineage B [70..130), F4 [130..160)
+        let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![false, true, true, true]);
+        let mut joint =
+            BitHaplotypeMatrix::new(ref_layout.total_haps + tgt_layout.total_haps, n_markers);
+        let pos: Vec<u64> = (0..n_markers).map(|m| (m as u64 + 1) * 20_000).collect();
+        let cm: Vec<f64> = (0..n_markers).map(|m| m as f64 * 0.05).collect();
+
+        for m in 0..n_markers {
+            for p in 0..n_known {
+                let a = if p == 1 && m < 40 {
+                    balanced_founder_allele(m, 0)
+                } else {
+                    balanced_founder_allele(m, p)
+                };
+                joint.set_allele(m, p, Some(a));
+            }
+            // OOP_1 lineage A (col 8) and lineage B (col 9): distinct out-of-panel patterns
+            joint.set_allele(m, n_known, Some(balanced_founder_allele(m, 55)));
+            joint.set_allele(m, n_known + 1, Some(balanced_founder_allele(m, 66)));
+
+            let base_t = ref_layout.total_haps;
+            // S0 hap0 (base_t + 0), S0 hap1 (base_t + 1)
+            joint.set_allele(m, base_t, joint.allele(m, 0));
+            joint.set_allele(
+                m,
+                base_t + 1,
+                if m < 60 { joint.allele(m, 2) } else { None },
+            );
+            // S1 (base_t + 2)
+            let s1 = if m < 50 {
+                joint.allele(m, 3)
+            } else if m < 85 {
+                None
+            } else {
+                Some(balanced_founder_allele(m, 99))
+            };
+            joint.set_allele(m, base_t + 2, s1);
+            // S2 (base_t + 3): all missing
+            joint.set_allele(m, base_t + 3, None);
+            // S3 (base_t + 4)
+            let s3 = if m < 20 || m >= 130 {
+                joint.allele(m, 4)
+            } else if m < 70 {
+                joint.allele(m, n_known)
+            } else {
+                joint.allele(m, n_known + 1)
+            };
+            joint.set_allele(m, base_t + 4, s3);
+        }
+
+        let scope = super::OopScope {
+            start_sample_idx: n_known as u32,
+            start_hap_col: n_known,
+            state_active_bp_ranges: vec![
+                vec![(pos[20], pos[69])],
+                vec![(pos[70], pos[129])],
+            ],
+        };
+        let cfg = HaploidIbdConfig {
+            ancestry_step_cm: 0.25,
+            ancestry_switch_penalty: 12.0,
+            ..HaploidIbdConfig::default()
+        };
+
+        let (hard_segs, hard_divs, _) =
+            super::paint_chromosome_ancestry_with_divergent_scoped_posterior_cancellable(
+                &joint,
+                &ref_layout,
+                &tgt_layout,
+                0,
+                &pos,
+                &cm,
+                &cfg,
+                None,
+                Some(&scope),
+                false,
+            )
+            .unwrap();
+        let (soft_segs, soft_divs, soft_bins) =
+            super::paint_chromosome_ancestry_with_divergent_scoped_posterior_cancellable(
+                &joint,
+                &ref_layout,
+                &tgt_layout,
+                0,
+                &pos,
+                &cm,
+                &cfg,
+                None,
+                Some(&scope),
+                true,
+            )
+            .unwrap();
+
+        // 1) Hard segments & divergent segments must be byte-for-byte identical.
+        assert_eq!(
+            bincode::serialize(&hard_segs).unwrap(),
+            bincode::serialize(&soft_segs).unwrap(),
+            "hard AncestrySegments must not change when emit_posterior=true"
+        );
+        assert_eq!(
+            bincode::serialize(&hard_divs).unwrap(),
+            bincode::serialize(&soft_divs).unwrap(),
+            "hard DivergentSegments must not change when emit_posterior=true"
+        );
+
+        // 2) Exact 4-way mass conservation everywhere.
+        assert!(soft_bins.has_mass_conservation());
+        let max_err = soft_bins.verify_mass_conservation(1e-4).unwrap();
+        assert!(max_err <= 1e-4, "mass conservation error {max_err}");
+
+        let dosage_of = |b: usize, sample: u32, parent: u32| -> f32 {
+            let lo = soft_bins.bin_ptr[b] as usize;
+            let hi = soft_bins.bin_ptr[b + 1] as usize;
+            for idx in lo..hi {
+                if soft_bins.sample_idx[idx] == sample && soft_bins.parent_idx[idx] == parent {
+                    return soft_bins.dosage[idx];
+                }
+            }
+            0.0
+        };
+
+        let mut checked_tie = 0usize;
+        let mut checked_edge_miss = 0usize;
+        let mut checked_gap_miss = 0usize;
+        let mut checked_oop_rej = 0usize;
+        let mut checked_oop_a = 0usize;
+        let mut checked_oop_b = 0usize;
+        for b in 0..soft_bins.bin_starts_bp.len() {
+            let s_bp = soft_bins.bin_starts_bp[b];
+            let e_bp = soft_bins.bin_ends_bp[b];
+            let base = b * soft_bins.n_target_samples;
+            // S2 (all missing) -> missing_mass == 1.0 everywhere.
+            assert!((soft_bins.missing_mass[base + 2] - 1.0).abs() < 1e-5);
+
+            // S0 on IBS tie [0..25): hap0 is tied between F0 and F1, hap1 is F2 (0.5).
+            // With switch_penalty = 12, F0 continues into [40..160), so F0 beats F1 slightly via right flank,
+            // while near the start of [0..20) F1 still retains non-zero soft probability if penalty is small;
+            // verify S0 hap1 = F2 ~ 0.5 and F0 + F1 ~ 0.5.
+            if e_bp <= pos[20] {
+                let d0 = dosage_of(b, 0, 0);
+                let d1 = dosage_of(b, 0, 1);
+                let d2 = dosage_of(b, 0, 2);
+                assert!(d2 > 0.45, "S0 hap1 must carry F2 ~ 0.5, got {d2}");
+                assert!(d0 + d1 > 0.45, "S0 hap0 must carry F0+F1 ~ 0.5, got {}", d0 + d1);
+                checked_tie += 1;
+            }
+            // S0 unflanked edge missing [80..155]: on marker-bearing bins, hap1 missing -> missing_mass == 0.5.
+            // Cross-boundary 0-SNP gap bins have zero dosages and missing_mass == 1.0 for all samples.
+            let bin_has_dosage = soft_bins.bin_ptr[b] < soft_bins.bin_ptr[b + 1];
+            if s_bp >= pos[80] && e_bp <= pos[155] && bin_has_dosage {
+                assert!(
+                    (soft_bins.missing_mass[base] - 0.5).abs() < 1e-5,
+                    "S0 half-missing edge must have missing_mass=0.5, got {}",
+                    soft_bins.missing_mass[base]
+                );
+                checked_edge_miss += 1;
+            }
+            // S1 long internal missing gap [55..80]: missing_mass == 1.0, unknown_mass == 0.0.
+            if s_bp >= pos[55] && e_bp <= pos[80] {
+                assert!((soft_bins.missing_mass[base + 1] - 1.0).abs() < 1e-5);
+                assert!(soft_bins.unknown_mass[base + 1] < 1e-5);
+                checked_gap_miss += 1;
+            }
+            // S1 explicit DivergentSegment [105..150]: on marker-bearing bins, unknown_mass == 1.0, zero known founder dosage.
+            if s_bp >= pos[105] && e_bp <= pos[150] && bin_has_dosage {
+                assert!(
+                    (soft_bins.unknown_mass[base + 1] - 1.0).abs() < 1e-5,
+                    "S1 explicit out-of-panel rejection must have unknown_mass=1.0, got {}",
+                    soft_bins.unknown_mass[base + 1]
+                );
+                for p in 0..=n_known as u32 {
+                    assert_eq!(dosage_of(b, 1, p), 0.0);
+                }
+                checked_oop_rej += 1;
+            }
+            // Every non-zero OOP_1 dosage bin must lie strictly inside lineage A or lineage B scope.
+            if dosage_of(b, 3, n_known as u32) > 0.0 {
+                assert!(
+                    scope.is_step_active(0, s_bp, e_bp) || scope.is_step_active(1, s_bp, e_bp),
+                    "OOP_1 soft dosage leaked outside scope on bin [{s_bp}, {e_bp}]"
+                );
+            }
+            // S3 scoped OOP_1 lineage A [30..60] and lineage B [80..120] coalesced onto parent_sample=8.
+            if s_bp >= pos[30] && e_bp <= pos[60] && bin_has_dosage {
+                assert!(
+                    dosage_of(b, 3, n_known as u32) > 0.9,
+                    "S3 must carry OOP_1 lineage A dosage > 0.9"
+                );
+                checked_oop_a += 1;
+            }
+            if s_bp >= pos[80] && e_bp <= pos[120] && bin_has_dosage {
+                assert!(
+                    dosage_of(b, 3, n_known as u32) > 0.9,
+                    "S3 must carry OOP_1 lineage B dosage > 0.9"
+                );
+                checked_oop_b += 1;
+            }
+            // Outside OOP scope ([0..15] and [140..155]), OOP_1 dosage must be strictly 0.0.
+            if e_bp <= pos[15] || s_bp >= pos[140] {
+                assert_eq!(dosage_of(b, 3, n_known as u32), 0.0);
+            }
+        }
+        assert!(
+            checked_tie > 0
+                && checked_edge_miss > 0
+                && checked_gap_miss > 0
+                && checked_oop_rej > 0
+                && checked_oop_a > 0
+                && checked_oop_b > 0
+        );
+    }
+
+    #[test]
+    fn viterbi_emit_posterior_clips_oop_scope_between_snps_without_overrun() {
+        // Regression for P1: OOP scope end falls strictly between two SNPs.
+        // Last SNP inside OOP_1 scope is at 999,000 bp; OOP_1 scope ends at 999,999 bp;
+        // OOP_2 scope ends at 1,004,999 bp; next SNP starts at 1,010,000 bp (10 kb gap).
+        // Soft archive must split at 999,999 bp and emit [1,000,000..=1,009,999] as an
+        // explicit zero-dosage missing_mass=1.0 cross-boundary gap bin, never writing
+        // non-zero OOP dosage past its lineage scope.
+        let mut pos = Vec::new();
+        // 40 SNPs inside [960,000 ..= 999,000] spaced by 1,000 bp.
+        for i in 0..40u64 {
+            pos.push(960_000 + i * 1_000);
+        }
+        assert_eq!(*pos.last().unwrap(), 999_000);
+        // 40 SNPs after the gap inside [1,010,000 ..= 1,049,000] spaced by 1,000 bp.
+        for i in 0..40u64 {
+            pos.push(1_010_000 + i * 1_000);
+        }
+        let n_markers = pos.len();
+        let cm: Vec<f64> = pos.iter().map(|&bp| (bp - 960_000) as f64 * 1e-6).collect();
+
+        // 8 known inbred founders + 2 scoped OOP lineage tracks (OOP_1, OOP_2) + 3 targets:
+        //   T0 = carries OOP_1 on [960k..999k], F0 on [1010k..1049k]
+        //   T1 = carries OOP_2 on [960k..999k], F1 on [1010k..1049k]
+        //   T2 = carries F2 across the entire chromosome
+        let n_known = 8usize;
+        let ref_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_known + 2]);
+        let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; 3]);
+        let mut joint = BitHaplotypeMatrix::with_capacity(
+            ref_layout.total_haps + tgt_layout.total_haps,
+            n_markers,
+        );
+        let bit_for = |seed: usize, m: usize| -> u8 {
+            let x = (seed as u64)
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add((m as u64).wrapping_mul(1442695040888963407));
+            ((x >> 33) & 1) as u8
+        };
+        for m in 0..n_markers {
+            let mut row = vec![None; ref_layout.total_haps + tgt_layout.total_haps];
+            for f in 0..n_known {
+                row[f] = Some(bit_for(f + 1, m));
+            }
+            // OOP_1 (col 8) and OOP_2 (col 9) distinct from all known founders and each other.
+            row[8] = Some(bit_for(501, m));
+            row[9] = Some(bit_for(709, m));
+            // T0 (col 10): OOP_1 on first 40 SNPs, F0 on last 40 SNPs.
+            row[10] = if m < 40 { row[8] } else { row[0] };
+            // T1 (col 11): OOP_2 on first 40 SNPs, F1 on last 40 SNPs.
+            row[11] = if m < 40 { row[9] } else { row[1] };
+            // T2 (col 12): F2 everywhere.
+            row[12] = row[2];
+            joint.push_marker_row(&row);
+        }
+
+        let scope = super::OopScope {
+            start_sample_idx: n_known as u32,
+            start_hap_col: n_known,
+            state_active_bp_ranges: vec![
+                vec![(960_000, 999_999)],     // OOP_1 ends at 999,999 (10 kb before 1,010,000)
+                vec![(960_000, 1_004_999)],   // OOP_2 ends at 1,004,999 (5 kb before 1,010,000)
+            ],
+        };
+
+        let mut cfg = HaploidIbdConfig::default();
+        cfg.ancestry_step_cm = 0.01;
+        cfg.ancestry_step_max_markers = 16;
+        cfg.ancestry_switch_penalty = 6.0;
+        cfg.min_output_cm = 0.0;
+        cfg.min_markers = 4;
+
+        let (hard_segs, hard_divs, _) =
+            super::paint_chromosome_ancestry_with_divergent_scoped_posterior_cancellable(
+                &joint,
+                &ref_layout,
+                &tgt_layout,
+                0,
+                &pos,
+                &cm,
+                &cfg,
+                None,
+                Some(&scope),
+                false,
+            )
+            .unwrap();
+        let (soft_segs, soft_divs, soft_bins) =
+            super::paint_chromosome_ancestry_with_divergent_scoped_posterior_cancellable(
+                &joint,
+                &ref_layout,
+                &tgt_layout,
+                0,
+                &pos,
+                &cm,
+                &cfg,
+                None,
+                Some(&scope),
+                true,
+            )
+            .unwrap();
+
+        assert_eq!(
+            bincode::serialize(&hard_segs).unwrap(),
+            bincode::serialize(&soft_segs).unwrap()
+        );
+        assert_eq!(
+            bincode::serialize(&hard_divs).unwrap(),
+            bincode::serialize(&soft_divs).unwrap()
+        );
+        let max_err = soft_bins.verify_mass_conservation(1e-4).unwrap();
+        assert!(max_err <= 1e-4, "mass conservation err {max_err}");
+
+        let n_bins = soft_bins.bin_starts_bp.len();
+        let mut saw_oop1 = false;
+        let mut saw_oop2 = false;
+        let mut saw_gap_bin = false;
+        for b in 0..n_bins {
+            let s_bp = soft_bins.bin_starts_bp[b];
+            let e_bp = soft_bins.bin_ends_bp[b];
+            assert!(s_bp <= e_bp);
+            if b + 1 < n_bins {
+                assert_eq!(
+                    e_bp + 1,
+                    soft_bins.bin_starts_bp[b + 1],
+                    "bins must tile continuously without gaps or overlaps"
+                );
+            }
+            let lo = soft_bins.bin_ptr[b] as usize;
+            let hi = soft_bins.bin_ptr[b + 1] as usize;
+            if s_bp == 1_000_000 && e_bp == 1_009_999 {
+                saw_gap_bin = true;
+                assert_eq!(lo, hi, "cross-boundary 0-SNP gap bin must carry zero dosages");
+                let base = b * soft_bins.n_target_samples;
+                for s in 0..soft_bins.n_target_samples {
+                    assert!((soft_bins.missing_mass[base + s] - 1.0).abs() < 1e-6);
+                    assert_eq!(soft_bins.unknown_mass[base + s], 0.0);
+                    assert_eq!(soft_bins.pruned_mass[base + s], 0.0);
+                }
+            }
+            for idx in lo..hi {
+                let p = soft_bins.parent_idx[idx];
+                let d = soft_bins.dosage[idx];
+                if d > 0.0 && p >= scope.start_sample_idx {
+                    let st = (p - scope.start_sample_idx) as usize;
+                    assert!(
+                        scope.is_step_active(st, s_bp, e_bp),
+                        "OOP state {st} (parent {p}) leaked outside scope on bin [{s_bp}, {e_bp}] with dosage {d}"
+                    );
+                    if st == 0 {
+                        saw_oop1 = true;
+                    } else if st == 1 {
+                        saw_oop2 = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_oop1, "expected non-zero OOP_1 dosage within [960k, 999,999]");
+        assert!(saw_oop2, "expected non-zero OOP_2 dosage within [960k, 999,999]");
+        assert!(
+            saw_gap_bin,
+            "expected explicit no-evidence cross-boundary gap bin [1,000,000, 1,009,999]"
+        );
     }
 }

@@ -21,7 +21,8 @@ use crate::imp_reader::ImpReader;
 use ancestry::{
     paint_chromosome_ancestry_fb_cancellable,
     paint_chromosome_ancestry_with_divergent_cancellable,
-    paint_chromosome_ancestry_with_divergent_scoped_cancellable, ChromosomeAncestryBinsSparse,
+    paint_chromosome_ancestry_with_divergent_scoped_posterior_cancellable,
+    ChromosomeAncestryBinsSparse,
 };
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -150,6 +151,20 @@ where
     if mode == HaploidIbdMode::MultiParentAncestry && config.ancestry_model == AncestryModel::Naohmm
     {
         NaohmmCoreConfig::from_ibd_config(&config)?;
+    }
+    if config.viterbi_emit_posterior {
+        if mode != HaploidIbdMode::MultiParentAncestry {
+            return Err(
+                "--viterbi-emit-posterior requires multi-parent ancestry mode (-ref/--reference)"
+                    .to_owned(),
+            );
+        }
+        if config.ancestry_model != AncestryModel::Viterbi {
+            return Err(
+                "--viterbi-emit-posterior is only supported with --ancestry-model viterbi"
+                    .to_owned(),
+            );
+        }
     }
     if config.discover_oop {
         if mode != HaploidIbdMode::MultiParentAncestry {
@@ -613,17 +628,34 @@ where
                 )?;
                 let analyzed_chrom_markers = match config.ancestry_model {
                     AncestryModel::Viterbi => {
+                        let pass1_emit_posterior =
+                            config.viterbi_emit_posterior && !config.discover_oop;
                         let (pass1_segs, pass1_divs, pass1_bins) = pool.install(|| {
-                            paint_chromosome_ancestry_with_divergent_cancellable(
-                                &joint_matrix,
-                                &ref_layout,
-                                &tgt_layout,
-                                chrom_idx,
-                                &positions_bp,
-                                &cm_positions,
-                                &config,
-                                cancelled,
-                            )
+                            if pass1_emit_posterior {
+                                paint_chromosome_ancestry_with_divergent_scoped_posterior_cancellable(
+                                    &joint_matrix,
+                                    &ref_layout,
+                                    &tgt_layout,
+                                    chrom_idx,
+                                    &positions_bp,
+                                    &cm_positions,
+                                    &config,
+                                    cancelled,
+                                    None,
+                                    true,
+                                )
+                            } else {
+                                paint_chromosome_ancestry_with_divergent_cancellable(
+                                    &joint_matrix,
+                                    &ref_layout,
+                                    &tgt_layout,
+                                    chrom_idx,
+                                    &positions_bp,
+                                    &cm_positions,
+                                    &config,
+                                    cancelled,
+                                )
+                            }
                         })?;
                         let (segs, divs, bins) = if config.discover_oop {
                             emit_progress(
@@ -662,7 +694,7 @@ where
                                 drop(pass1_divs);
                                 drop(pass1_bins);
                                 pool.install(|| {
-                                    paint_chromosome_ancestry_with_divergent_scoped_cancellable(
+                                    paint_chromosome_ancestry_with_divergent_scoped_posterior_cancellable(
                                         &oop_panel.augmented_matrix,
                                         &oop_panel.augmented_ref_layout,
                                         &tgt_layout,
@@ -672,6 +704,27 @@ where
                                         &config,
                                         cancelled,
                                         Some(&oop_panel.scope),
+                                        config.viterbi_emit_posterior,
+                                    )
+                                })?
+                            } else if config.viterbi_emit_posterior {
+                                // No OOP tracks discovered on this chromosome: compute soft
+                                // posteriors on the final ordinary Viterbi decoding.
+                                drop(pass1_segs);
+                                drop(pass1_divs);
+                                drop(pass1_bins);
+                                pool.install(|| {
+                                    paint_chromosome_ancestry_with_divergent_scoped_posterior_cancellable(
+                                        &joint_matrix,
+                                        &ref_layout,
+                                        &tgt_layout,
+                                        chrom_idx,
+                                        &positions_bp,
+                                        &cm_positions,
+                                        &config,
+                                        cancelled,
+                                        None,
+                                        true,
                                     )
                                 })?
                             } else {
@@ -684,7 +737,11 @@ where
                         all_divergent_segments.extend(divs);
                         total_sparse_bins += bins.bin_starts_bp.len() as u64;
                         total_sparse_nnz += bins.dosage.len() as u64;
-                        drop(bins);
+                        if config.viterbi_emit_posterior {
+                            all_soft_chrom_bins.push(bins);
+                        } else {
+                            drop(bins);
+                        }
                         joint_matrix.n_markers as u64
                     }
                     AncestryModel::Mott => {
@@ -839,9 +896,20 @@ where
             reference_sample_ids.push(format!("OOP_{k}"));
         }
     }
-    let write_v5_ancestry =
-        mode == HaploidIbdMode::MultiParentAncestry && config.ancestry_model == AncestryModel::Fb;
+    let write_v5_ancestry = mode == HaploidIbdMode::MultiParentAncestry
+        && (config.ancestry_model == AncestryModel::Fb
+            || (config.ancestry_model == AncestryModel::Viterbi && config.viterbi_emit_posterior));
+    let mut payload = payload;
+    if write_v5_ancestry {
+        if let HaploidSparsePayload::MultiParentAncestry { chrom_bins, .. } = &mut payload {
+            let total_parents = reference_sample_ids.len();
+            for cb in chrom_bins.iter_mut() {
+                cb.n_parents = total_parents;
+            }
+        }
+    }
     let write_v3_ancestry = mode == HaploidIbdMode::MultiParentAncestry
+        && !write_v5_ancestry
         && matches!(
             config.ancestry_model,
             AncestryModel::Viterbi | AncestryModel::Naohmm
@@ -2774,5 +2842,208 @@ mod tests {
         let _ = std::fs::remove_file(&ref_path);
         let _ = std::fs::remove_file(format!("{}.jhibd", out_path.display()));
         let _ = std::fs::remove_file(&tsv_path);
+    }
+
+    #[test]
+    fn viterbi_emit_posterior_jhibd05_roundtrip_and_byte_exact_hard_payload() {
+        use super::sparse_io::read_ancestry_segments_archive;
+        use super::types::{AncestryModel, DosageEncoding};
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir();
+        let ref_path = dir.join(format!("janusx_vit_post_ref_{}_{unique}.vcf", std::process::id()));
+        let tgt_path = dir.join(format!("janusx_vit_post_tgt_{}_{unique}.vcf", std::process::id()));
+        let out_hard = dir.join(format!("janusx_vit_post_hard_{}_{unique}", std::process::id()));
+        let out_f32 = dir.join(format!("janusx_vit_post_f32_{}_{unique}", std::process::id()));
+        let out_u8 = dir.join(format!("janusx_vit_post_u8_{}_{unique}", std::process::id()));
+
+        let hash_bit = |m: usize, seed: usize| -> u8 {
+            let mut x = (m as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ (seed as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x ^= x >> 30;
+            x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x ^= x >> 27;
+            (x & 1) as u8
+        };
+
+        // 8 known founders, 8 targets across 2 chromosomes:
+        //   - chr1 (120 SNPs, 2.4 Mb): targets t0..t5 share an out-of-panel tract in [40..100) so
+        //     `--discover-oop` discovers OOP_1 on chr1; t6 is pure F0; t7 has an unshared OOP tract.
+        //   - chr2 (80 SNPs, 1.6 Mb): all targets match known founders (zero OOP tracks on chr2),
+        //     testing the no-OOP chromosome fallback when `--discover-oop --viterbi-emit-posterior`.
+        let n_ref = 8usize;
+        let n_tgt = 8usize;
+        let mut ref_vcf = String::from("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT");
+        for p in 0..n_ref {
+            ref_vcf.push_str(&format!("\tf{p}"));
+        }
+        ref_vcf.push('\n');
+        let mut tgt_vcf = String::from("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT");
+        for t in 0..n_tgt {
+            tgt_vcf.push_str(&format!("\tt{t}"));
+        }
+        tgt_vcf.push('\n');
+
+        for m in 0..120usize {
+            let pos = (m + 1) * 20_000;
+            let mut f_alleles = [0u8; 8];
+            ref_vcf.push_str(&format!("1\t{pos}\tc1_{m}\tA\tG\t.\tPASS\t.\tGT"));
+            for p in 0..n_ref {
+                let a = hash_bit(m, p + 1);
+                f_alleles[p] = a;
+                ref_vcf.push_str(&format!("\t{a}|{a}"));
+            }
+            ref_vcf.push('\n');
+            let oop_shared = hash_bit(m, 101);
+            let oop_solo = hash_bit(m, 202);
+            tgt_vcf.push_str(&format!("1\t{pos}\tc1_{m}\tA\tG\t.\tPASS\t.\tGT"));
+            for t in 0..n_tgt {
+                let a = if t < 6 && (40..100).contains(&m) {
+                    oop_shared
+                } else if t == 7 && (40..100).contains(&m) {
+                    oop_solo
+                } else {
+                    f_alleles[t % n_ref]
+                };
+                tgt_vcf.push_str(&format!("\t{a}|{a}"));
+            }
+            tgt_vcf.push('\n');
+        }
+        for m in 0..80usize {
+            let pos = (m + 1) * 20_000;
+            let mut f_alleles = [0u8; 8];
+            ref_vcf.push_str(&format!("2\t{pos}\tc2_{m}\tA\tG\t.\tPASS\t.\tGT"));
+            for p in 0..n_ref {
+                // Make f0 and f1 identical on [0..30) of chr2 to create an IBS tie.
+                let a = if p == 1 && m < 30 {
+                    f_alleles[0]
+                } else {
+                    hash_bit(m + 500, p + 1)
+                };
+                f_alleles[p] = a;
+                ref_vcf.push_str(&format!("\t{a}|{a}"));
+            }
+            ref_vcf.push('\n');
+            tgt_vcf.push_str(&format!("2\t{pos}\tc2_{m}\tA\tG\t.\tPASS\t.\tGT"));
+            for t in 0..n_tgt {
+                let a = f_alleles[t % n_ref];
+                tgt_vcf.push_str(&format!("\t{a}|{a}"));
+            }
+            tgt_vcf.push('\n');
+        }
+        std::fs::write(&ref_path, ref_vcf).unwrap();
+        std::fs::write(&tgt_path, tgt_vcf).unwrap();
+
+        let base_cfg = super::HaploidIbdConfig {
+            target: tgt_path.clone(),
+            reference: Some(ref_path.clone()),
+            output: out_hard.clone(),
+            ploidy_mode: PloidyMode::Inbred,
+            ancestry_model: AncestryModel::Viterbi,
+            discover_oop: true,
+            oop_window_bp: 600_000,
+            oop_min_cluster_size: 4,
+            ancestry_step_cm: 0.1,
+            ..super::HaploidIbdConfig::default()
+        };
+        let sum_hard = super::run_haploid_ibd(base_cfg.clone()).expect("hard Viterbi-OOP run");
+        assert!(sum_hard.oop_tracks_discovered >= 1, "chr1 must discover >= 1 OOP track");
+
+        let mut cfg_f32 = base_cfg.clone();
+        cfg_f32.output = out_f32.clone();
+        cfg_f32.viterbi_emit_posterior = true;
+        cfg_f32.fb_dosage_encoding = DosageEncoding::F32;
+        let sum_f32 = super::run_haploid_ibd(cfg_f32).expect("soft F32 Viterbi-OOP run");
+
+        let mut cfg_u8 = base_cfg.clone();
+        cfg_u8.output = out_u8.clone();
+        cfg_u8.viterbi_emit_posterior = true;
+        cfg_u8.fb_dosage_encoding = DosageEncoding::U8;
+        let sum_u8 = super::run_haploid_ibd(cfg_u8).expect("soft U8 Viterbi-OOP run");
+
+        let anc_hard = read_ancestry_segments_archive(std::path::Path::new(&sum_hard.output_path))
+            .expect("read JHIBD03");
+        let anc_f32 = read_ancestry_segments_archive(std::path::Path::new(&sum_f32.output_path))
+            .expect("read JHIBD05 F32");
+        let anc_u8 = read_ancestry_segments_archive(std::path::Path::new(&sum_u8.output_path))
+            .expect("read JHIBD05 U8");
+
+        assert_eq!(anc_hard.version, 3);
+        assert_eq!(anc_f32.version, 5);
+        assert_eq!(anc_u8.version, 5);
+        assert_eq!(anc_hard.reference_sample_ids, anc_f32.reference_sample_ids);
+        assert_eq!(anc_hard.reference_sample_ids, anc_u8.reference_sample_ids);
+
+        // Byte-for-byte identity of decoded hard segments and divergent_segments payloads.
+        assert_eq!(
+            bincode::serialize(&anc_hard.segments).unwrap(),
+            bincode::serialize(&anc_f32.segments).unwrap(),
+            "JHIBD05 F32 hard segments must match JHIBD03 byte-for-byte"
+        );
+        assert_eq!(
+            bincode::serialize(&anc_hard.divergent_segments).unwrap(),
+            bincode::serialize(&anc_f32.divergent_segments).unwrap(),
+            "JHIBD05 F32 divergent_segments must match JHIBD03 byte-for-byte"
+        );
+        assert_eq!(
+            bincode::serialize(&anc_hard.segments).unwrap(),
+            bincode::serialize(&anc_u8.segments).unwrap(),
+            "JHIBD05 U8 hard segments must match JHIBD03 byte-for-byte"
+        );
+        assert_eq!(
+            bincode::serialize(&anc_hard.divergent_segments).unwrap(),
+            bincode::serialize(&anc_u8.divergent_segments).unwrap(),
+            "JHIBD05 U8 divergent_segments must match JHIBD03 byte-for-byte"
+        );
+
+        // Both chromosomes (chr1 with OOP Pass-2, chr2 with no-OOP fallback) must carry
+        // JHIBD05 soft bins with consistent n_parents and exact 4-way mass conservation.
+        for (label, anc, tol) in [("F32", &anc_f32, 2e-4_f32), ("U8", &anc_u8, 2e-3_f32)] {
+            assert_eq!(
+                anc.fallback_chrom_bins.len(),
+                2,
+                "{label}: expected soft bins for both chr1 and chr2"
+            );
+            for cb in &anc.fallback_chrom_bins {
+                assert_eq!(cb.n_parents, anc.reference_sample_ids.len());
+                assert!(cb.has_mass_conservation());
+                let err = cb.verify_mass_conservation(tol).unwrap_or_else(|e| {
+                    panic!("{label} chrom={} mass conservation failed: {e}", cb.chrom_idx)
+                });
+                assert!(err <= tol, "{label} chrom={} err={err}", cb.chrom_idx);
+            }
+        }
+
+        // Verify zero-modification hgwas consumption of JHIBD05 Viterbi-OOP archive.
+        let compact = crate::hgwas::CompactHgwasArchive::from_segments_archive(anc_f32)
+            .expect("CompactHgwasArchive must load Viterbi-OOP JHIBD05 directly");
+        assert!(compact.total_bins > 0);
+
+        // Reject invalid combination with non-Viterbi model.
+        let mut bad_cfg = base_cfg;
+        bad_cfg.ancestry_model = AncestryModel::Fb;
+        bad_cfg.discover_oop = false;
+        bad_cfg.viterbi_emit_posterior = true;
+        assert!(super::run_haploid_ibd(bad_cfg).is_err());
+
+        for p in [
+            ref_path,
+            tgt_path,
+            std::path::PathBuf::from(&sum_hard.output_path),
+            std::path::PathBuf::from(&sum_f32.output_path),
+            std::path::PathBuf::from(&sum_u8.output_path),
+        ] {
+            let _ = std::fs::remove_file(&p);
+        }
+        for tracks in [sum_hard.oop_tracks_path, sum_f32.oop_tracks_path, sum_u8.oop_tracks_path]
+            .into_iter()
+            .flatten()
+        {
+            let _ = std::fs::remove_file(&tracks);
+        }
     }
 }

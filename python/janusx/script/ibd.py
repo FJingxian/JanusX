@@ -313,6 +313,11 @@ def _validate_parameters(args: argparse.Namespace) -> None:
         raise ValueError("--ancestry-switch-penalty must be a finite positive number")
     if args.ancestry_top_donors < 1:
         raise ValueError("--ancestry-top-donors must be a positive integer")
+    if args.viterbi_emit_posterior:
+        if str(args.ancestry_model).strip().lower() != "viterbi":
+            raise ValueError(
+                "--viterbi-emit-posterior is only supported with --ancestry-model viterbi"
+            )
     if args.discover_oop:
         if str(args.ancestry_model).strip().lower() != "viterbi":
             raise ValueError(
@@ -635,6 +640,17 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
         ),
     )
     ancestry_model_group.add_argument(
+        "--viterbi-emit-posterior",
+        action="store_true",
+        default=False,
+        help=(
+            "With --ancestry-model viterbi (optionally combined with --discover-oop), "
+            "additionally compute exact whole-path Gibbs Forward-Backward marginal "
+            "posterior dosages over the final Viterbi state space and write them to "
+            "JHIBD05 while leaving hard MAP segments unchanged (default: %(default)s)."
+        ),
+    )
+    ancestry_model_group.add_argument(
         "--oop-window-bp",
         type=int,
         default=1_000_000,
@@ -702,7 +718,8 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
         choices=("f32", "u8"),
         default="f32",
         help=help_text(
-            "On-disk soft-dosage encoding for --ancestry-model fb (JHIBD05): "
+            "On-disk soft-dosage encoding for JHIBD05 outputs (--ancestry-model fb and "
+            "--ancestry-model viterbi --viterbi-emit-posterior): "
             "'f32' (lossless default) or 'u8' (sum-preserving share quantization) "
             "(default: %(default)s).",
             advanced=True,
@@ -1344,6 +1361,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError(
                 "--discover-oop requires multi-parent ancestry mode (-ref/--reference)"
             )
+        if args.viterbi_emit_posterior and resolved_mode != "ancestry":
+            raise ValueError(
+                "--viterbi-emit-posterior requires multi-parent ancestry mode (-ref/--reference)"
+            )
         from ._common.outprefix import validate_output_prefix_arg
 
         args.out = validate_output_prefix_arg(str(args.out), auto_prefix="ibd")
@@ -1454,6 +1475,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "ancestry_step_max_markers": int(args.ancestry_step_max_markers),
         "ancestry_error_rate": float(args.ancestry_error_rate),
         "discover_oop": bool(args.discover_oop),
+        "viterbi_emit_posterior": bool(args.viterbi_emit_posterior),
+        "fb_dosage_encoding": str(args.fb_dosage_encoding),
         "oop_window_bp": int(args.oop_window_bp),
         "oop_max_tracks": int(args.oop_max_tracks),
         "oop_min_cluster_size": int(args.oop_min_cluster_size),
@@ -1758,6 +1781,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             _report_kv(report_logger, "Ancestry error rate", float(args.ancestry_error_rate))
             _report_kv(report_logger, "Switch penalty", float(args.ancestry_switch_penalty))
             _report_kv(report_logger, "Top donors", int(args.ancestry_top_donors))
+            if bool(args.viterbi_emit_posterior):
+                _report_kv(report_logger, "Viterbi posterior", f"Yes ({args.fb_dosage_encoding})")
             if bool(args.discover_oop):
                 _report_kv(report_logger, "Discover OOP", "Yes")
                 _report_kv(report_logger, "OOP window bp", int(args.oop_window_bp))

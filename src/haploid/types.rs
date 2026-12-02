@@ -271,6 +271,11 @@ pub struct HaploidIbdConfig {
     pub write_tsv: bool,
     #[serde(default)]
     pub fb_dosage_encoding: DosageEncoding,
+    /// Compute exact whole-path Gibbs Forward-Backward marginal posterior dosages
+    /// over the final Viterbi (or Pass-2 `--discover-oop`) state space and persist
+    /// them into `JHIBD05` while keeping hard MAP segments identical (default: `false`).
+    #[serde(default)]
+    pub viterbi_emit_posterior: bool,
     /// Gate FB soft dosages at the haplotype level using Viterbi `DivergentSegment`
     /// physical overlaps (moving gated mass into `unknown_mass`, default: `false`).
     #[serde(default)]
@@ -356,6 +361,7 @@ impl Default for HaploidIbdConfig {
             cm_per_mb: default_cm_per_mb(),
             write_tsv: false,
             fb_dosage_encoding: DosageEncoding::F32,
+            viterbi_emit_posterior: false,
             fb_viterbi_gate: false,
             fb_bridge_same_founder_gaps: false,
             fb_near_background: false,

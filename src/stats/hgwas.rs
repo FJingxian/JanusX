@@ -445,8 +445,13 @@ fn build_compact_events_from_segments(
     out
 }
 
-/// Fallback converter from pre-expanded `ChromosomeAncestryBinsSparse` (only used
-/// for synthetic bin-only `JHIBD01` test fixtures where `segments` is empty).
+/// Build compact sweep-line events from pre-expanded `ChromosomeAncestryBinsSparse`
+/// (used for `JHIBD04`/`JHIBD05` soft-posterior bins and legacy bin-only `JHIBD01`
+/// archives).
+///
+/// Tracks the exact materialized `(sample, parent, dosage)` state currently held by
+/// downstream chunk scans so adjacent sub-`1e-6` dosage drifts never accumulate error
+/// or emit mismatched `(delta_old, delta_new)` pairs.
 fn build_compact_events_from_sparse_bins(cb: &ChromosomeAncestryBinsSparse) -> CompactChromEvents {
     let n_bins = cb.bin_starts_bp.len();
     let mut out = CompactChromEvents {
@@ -465,14 +470,29 @@ fn build_compact_events_from_sparse_bins(cb: &ChromosomeAncestryBinsSparse) -> C
     };
     out.delta_ptr.push(0u64);
 
-    let mut prev_start = 0usize;
-    let mut prev_end = 0usize;
+    // Exact materialized active state `(sample, parent, dosage)` held by the
+    // current sweep-line chunk. Swapped with `next_state` after each bin to avoid
+    // per-bin allocations while guaranteeing zero cumulative drift.
+    let mut prev_state: Vec<(u32, u32, f32)> = Vec::new();
+    let mut next_state: Vec<(u32, u32, f32)> = Vec::new();
+    let mut cur_valid: Vec<(u32, u32, f32)> = Vec::new();
+
     for b in 0..n_bins {
         let cur_start = cb.bin_ptr[b] as usize;
         let cur_end = cb.bin_ptr[b + 1] as usize;
         // Skip all-zero bins (retained in JHIBD05 for fixed-grid alignment and mass
         // conservation) so GRM weights and hGWAS only evaluate bins with active dosage.
         if cur_start == cur_end {
+            continue;
+        }
+        cur_valid.clear();
+        for pos in cur_start..cur_end {
+            let d = cb.dosage[pos];
+            if d != 0.0 && d.is_finite() {
+                cur_valid.push((cb.sample_idx[pos], cb.parent_idx[pos], d));
+            }
+        }
+        if cur_valid.is_empty() {
             continue;
         }
         let out_b = out.bin_starts_bp.len();
@@ -482,77 +502,72 @@ fn build_compact_events_from_sparse_bins(cb: &ChromosomeAncestryBinsSparse) -> C
         out.bin_widths_bp
             .push(e.saturating_sub(s).saturating_add(1).max(1));
         if out_b % CHUNK_BINS == 0 {
-            for pos in cur_start..cur_end {
-                let d = cb.dosage[pos];
-                if d != 0.0 && d.is_finite() {
-                    out.chunk_init_sample.push(cb.sample_idx[pos]);
-                    out.chunk_init_parent.push(cb.parent_idx[pos]);
-                    out.chunk_init_dosage.push(d);
-                }
+            prev_state.clear();
+            for &(si, pi, d) in &cur_valid {
+                prev_state.push((si, pi, d));
+                out.chunk_init_sample.push(si);
+                out.chunk_init_parent.push(pi);
+                out.chunk_init_dosage.push(d);
             }
             out.chunk_init_ptr.push(out.chunk_init_sample.len() as u64);
             out.delta_ptr.push(out.delta_sample.len() as u64);
         } else {
-            let mut i = prev_start;
-            let mut j = cur_start;
-            while i < prev_end && j < cur_end {
-                let ki = (cb.sample_idx[i], cb.parent_idx[i]);
-                let kj = (cb.sample_idx[j], cb.parent_idx[j]);
+            next_state.clear();
+            let mut i = 0usize;
+            let mut j = 0usize;
+            while i < prev_state.len() && j < cur_valid.len() {
+                let (si, pi, d_old) = prev_state[i];
+                let (sj, pj, d_new) = cur_valid[j];
+                let ki = (si, pi);
+                let kj = (sj, pj);
                 if ki == kj {
-                    let d_old = cb.dosage[i];
-                    let d_new = cb.dosage[j];
-                    if (d_new - d_old).abs() > 1e-6 {
-                        out.delta_sample.push(ki.0);
-                        out.delta_parent.push(ki.1);
+                    if ((d_new as f64) - (d_old as f64)).abs() > 1e-12 {
+                        out.delta_sample.push(si);
+                        out.delta_parent.push(pi);
                         out.delta_old.push(d_old);
                         out.delta_new.push(d_new);
+                        next_state.push((si, pi, d_new));
+                    } else {
+                        // Preserve exact materialized value so skipped differences never accumulate.
+                        next_state.push((si, pi, d_old));
                     }
                     i += 1;
                     j += 1;
                 } else if ki < kj {
-                    let d_old = cb.dosage[i];
-                    if d_old != 0.0 {
-                        out.delta_sample.push(ki.0);
-                        out.delta_parent.push(ki.1);
-                        out.delta_old.push(d_old);
-                        out.delta_new.push(0.0);
-                    }
+                    out.delta_sample.push(si);
+                    out.delta_parent.push(pi);
+                    out.delta_old.push(d_old);
+                    out.delta_new.push(0.0);
                     i += 1;
                 } else {
-                    let d_new = cb.dosage[j];
-                    if d_new != 0.0 {
-                        out.delta_sample.push(kj.0);
-                        out.delta_parent.push(kj.1);
-                        out.delta_old.push(0.0);
-                        out.delta_new.push(d_new);
-                    }
+                    out.delta_sample.push(sj);
+                    out.delta_parent.push(pj);
+                    out.delta_old.push(0.0);
+                    out.delta_new.push(d_new);
+                    next_state.push((sj, pj, d_new));
                     j += 1;
                 }
             }
-            while i < prev_end {
-                let d_old = cb.dosage[i];
-                if d_old != 0.0 {
-                    out.delta_sample.push(cb.sample_idx[i]);
-                    out.delta_parent.push(cb.parent_idx[i]);
-                    out.delta_old.push(d_old);
-                    out.delta_new.push(0.0);
-                }
+            while i < prev_state.len() {
+                let (si, pi, d_old) = prev_state[i];
+                out.delta_sample.push(si);
+                out.delta_parent.push(pi);
+                out.delta_old.push(d_old);
+                out.delta_new.push(0.0);
                 i += 1;
             }
-            while j < cur_end {
-                let d_new = cb.dosage[j];
-                if d_new != 0.0 {
-                    out.delta_sample.push(cb.sample_idx[j]);
-                    out.delta_parent.push(cb.parent_idx[j]);
-                    out.delta_old.push(0.0);
-                    out.delta_new.push(d_new);
-                }
+            while j < cur_valid.len() {
+                let (sj, pj, d_new) = cur_valid[j];
+                out.delta_sample.push(sj);
+                out.delta_parent.push(pj);
+                out.delta_old.push(0.0);
+                out.delta_new.push(d_new);
+                next_state.push((sj, pj, d_new));
                 j += 1;
             }
+            std::mem::swap(&mut prev_state, &mut next_state);
             out.delta_ptr.push(out.delta_sample.len() as u64);
         }
-        prev_start = cur_start;
-        prev_end = cur_end;
     }
     out
 }
@@ -4356,6 +4371,234 @@ mod tests {
                     "method=1 trace/n should be 1.0, got {mean_diag}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sparse_bins_continuous_sub_1e6_drift_matches_dense_grm_and_lrt() {
+        // Regression for P2: consecutive soft-dosage increments strictly below 1e-6
+        // (+9e-7 per bin for 200 bins inside one CHUNK_BINS=1024 chunk, followed by
+        // sharp transitions and a return to zero) must reconstruct bit-exact dosages,
+        // span-weighted GRM (M1 & M2), and FvLMM/LMM LRT against dense f64 references.
+        let n = 24usize;
+        let p_total = 4usize;
+        let n_bins = 220usize;
+        assert!(n_bins < CHUNK_BINS);
+
+        let mut bin_starts_bp = Vec::with_capacity(n_bins);
+        let mut bin_ends_bp = Vec::with_capacity(n_bins);
+        let mut bin_starts_cm = Vec::with_capacity(n_bins);
+        let mut bin_ends_cm = Vec::with_capacity(n_bins);
+        let mut bin_ptr = Vec::with_capacity(n_bins + 1);
+        let mut sample_idx = Vec::new();
+        let mut parent_idx = Vec::new();
+        let mut dosage = Vec::new();
+        bin_ptr.push(0u64);
+
+        let mut bins_z = vec![vec![0.0_f64; n * p_total]; n_bins];
+        let mut widths = Vec::with_capacity(n_bins);
+
+        for b in 0..n_bins {
+            let s_bp = (b as u64) * 50_000 + 1;
+            let e_bp = ((b + 1) as u64) * 50_000;
+            bin_starts_bp.push(s_bp);
+            bin_ends_bp.push(e_bp);
+            bin_starts_cm.push(b as f32 * 0.05);
+            bin_ends_cm.push((b + 1) as f32 * 0.05);
+            widths.push(50_000u64);
+
+            for s in 0..n {
+                let p_primary = s % p_total;
+                let p_secondary = (s + 1) % p_total;
+                let (d_prim, d_sec): (f32, f32) = if b < 200 {
+                    // Sub-1e-6 step drift (+9e-7 / -9e-7) accumulating ~1.8e-4 across 200 bins.
+                    let base = 0.55_f32 + 0.01_f32 * ((s % 5) as f32);
+                    let delta = (b as f32) * 9.0e-7_f32 * if s % 2 == 0 { 1.0 } else { -1.0 };
+                    let dp = (base + delta).clamp(0.05, 0.95);
+                    (dp, 1.0_f32 - dp)
+                } else if b < 210 {
+                    // Sharp jump after 200 drifted bins (exposes stale delta_old corruption!).
+                    (0.85_f32, 0.15_f32)
+                } else {
+                    // Drop secondary parent back to 0.0 cleanly.
+                    (1.0_f32, 0.0_f32)
+                };
+
+                let mut entries: Vec<(u32, f32)> = Vec::new();
+                if d_prim > 0.0 {
+                    entries.push((p_primary as u32, d_prim));
+                }
+                if d_sec > 0.0 {
+                    entries.push((p_secondary as u32, d_sec));
+                }
+                entries.sort_unstable_by_key(|&(p, _)| p);
+                for (p, d) in entries {
+                    sample_idx.push(s as u32);
+                    parent_idx.push(p);
+                    dosage.push(d);
+                    bins_z[b][s * p_total + p as usize] = d as f64;
+                }
+            }
+            bin_ptr.push(sample_idx.len() as u64);
+        }
+
+        let cb = ChromosomeAncestryBinsSparse {
+            chrom_idx: 0,
+            n_target_samples: n,
+            n_parents: p_total,
+            bin_starts_bp,
+            bin_ends_bp,
+            bin_starts_cm,
+            bin_ends_cm,
+            bin_ptr,
+            sample_idx,
+            parent_idx,
+            dosage,
+            unknown_mass: vec![0.0; n_bins * n],
+            pruned_mass: vec![0.0; n_bins * n],
+            missing_mass: vec![0.0; n_bins * n],
+        };
+        let ce = build_compact_events_from_sparse_bins(&cb);
+        assert_eq!(ce.bin_starts_bp.len(), n_bins);
+
+        // 1) Replay sweep-line chunk_init + deltas and assert exact per-bin dosage parity.
+        let mut cur = vec![0.0_f64; n * p_total];
+        for b in 0..n_bins {
+            if b % CHUNK_BINS == 0 {
+                cur.fill(0.0);
+                let c_idx = b / CHUNK_BINS;
+                let c0 = ce.chunk_init_ptr[c_idx] as usize;
+                let c1 = ce.chunk_init_ptr[c_idx + 1] as usize;
+                for pos in c0..c1 {
+                    let s = ce.chunk_init_sample[pos] as usize;
+                    let p = ce.chunk_init_parent[pos] as usize;
+                    cur[s * p_total + p] = ce.chunk_init_dosage[pos] as f64;
+                }
+            } else {
+                let d0 = ce.delta_ptr[b] as usize;
+                let d1 = ce.delta_ptr[b + 1] as usize;
+                for pos in d0..d1 {
+                    let s = ce.delta_sample[pos] as usize;
+                    let p = ce.delta_parent[pos] as usize;
+                    let old_v = ce.delta_old[pos] as f64;
+                    let new_v = ce.delta_new[pos] as f64;
+                    assert!(
+                        (cur[s * p_total + p] - old_v).abs() <= 1e-12,
+                        "bin {b} sample {s} parent {p}: stale delta_old={old_v} vs materialized={}",
+                        cur[s * p_total + p]
+                    );
+                    cur[s * p_total + p] = new_v;
+                }
+            }
+            for i in 0..(n * p_total) {
+                assert!(
+                    (cur[i] - bins_z[b][i]).abs() <= 1e-12,
+                    "bin {b} idx {i}: replayed {} != archived {}",
+                    cur[i],
+                    bins_z[b][i]
+                );
+            }
+        }
+
+        // 2) Verify span-weighted GRM (M1 & M2) matches dense f64 reference.
+        let arc = CompactHgwasArchive {
+            version: 5,
+            target_sample_ids: (0..n).map(|i| format!("S{i}")).collect(),
+            reference_sample_ids: (0..p_total).map(|p| format!("P{p}")).collect(),
+            chrom_names: vec!["chr1".to_string()],
+            total_bins: n_bins,
+            chrom_events: vec![ce.clone()],
+        };
+        for method in [1i32, 2i32] {
+            let ref_grm = scalar_span_weighted_ibd_grm_f64(&bins_z, &widths, n, p_total, method);
+            let (got_grm, _, _) =
+                build_ancestry_grm_span_weighted_f32(&arc, None, method, 8, 1, |_, _| Ok(()))
+                    .expect("GRM f32");
+            let max_diff = got_grm
+                .iter()
+                .zip(&ref_grm)
+                .map(|(&a, &b)| ((a as f64) - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_diff < 1e-5,
+                "method={method}: drifted sparse bins GRM differs from dense f64 reference by {max_diff}"
+            );
+        }
+
+        // 3) Verify FvLMM LRT matches dense REML reference at drifted, jumped, and post-drop bins.
+        let k = scalar_span_weighted_ibd_grm_f64(&bins_z, &widths, n, p_total, 1);
+        let (s_eig, u, _) = symmetric_eigh_f64_row_major(&k, n).expect("eigh");
+        let mut u_t = vec![0.0_f64; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                u_t[i * n + j] = u[j * n + i];
+            }
+        }
+        let x = vec![1.0_f64; n];
+        let y: Vec<f64> = (0..n)
+            .map(|i| {
+                2.0 * bins_z[199][i * p_total]
+                    - 1.5 * bins_z[199][i * p_total + 1]
+                    + 0.25 * ((i as f64) * 0.73).sin()
+            })
+            .collect();
+        let mut x_rot = vec![0.0_f64; n];
+        let mut y_rot = vec![0.0_f64; n];
+        for i in 0..n {
+            for j in 0..n {
+                x_rot[i] += u_t[i * n + j] * x[j];
+                y_rot[i] += u_t[i * n + j] * y[j];
+            }
+        }
+        let c_k = (0..n).map(|i| s_eig[i]).sum::<f64>() / (n as f64);
+        let null_bg = fit_null_reml_background(&s_eig, &x_rot, &y_rot, n, 1, -5.0, 5.0, None)
+            .expect("null bg");
+        let (m0, v0) = build_original_space_projection(&u, &null_bg, n, 1, 1);
+        let sample_remap: Vec<i32> = (0..n as i32).collect();
+        let tsv = scan_chunk_fvlmm_events(
+            &ce,
+            "chr1",
+            0,
+            0,
+            n_bins,
+            &sample_remap,
+            n,
+            1,
+            p_total,
+            c_k,
+            &null_bg,
+            &m0,
+            &v0,
+        );
+        let header = "chrom\tpos\tn_parents\tsigma_g2\tsigma_b2\tsigma_e2\th2_bin\tlrt\tplrt\n";
+        let rows = parse_tsv_rows(&format!("{header}{tsv}"));
+        assert_eq!(rows.len(), n_bins);
+        for b in [0usize, 50, 120, 199, 200, 205, 210, 219] {
+            let dense_ll0 =
+                dense_reml_ll(&k, &bins_z[b], &x, &y, n, 1, p_total, null_bg.lambda_g, 0.0);
+            let tau_hat = if rows[b].4 > 0.0 {
+                rows[b].3 / rows[b].4
+            } else {
+                0.0
+            };
+            let dense_ll1 = dense_reml_ll(
+                &k,
+                &bins_z[b],
+                &x,
+                &y,
+                n,
+                1,
+                p_total,
+                null_bg.lambda_g,
+                tau_hat,
+            );
+            let dense_lrt = (2.0 * (dense_ll1 - dense_ll0)).max(0.0);
+            assert!(
+                (rows[b].5 - dense_lrt).abs() < 1e-5,
+                "bin {b} FvLMM LRT mismatch after sub-1e-6 drift: fast={} vs dense={}",
+                rows[b].5,
+                dense_lrt
+            );
         }
     }
 }

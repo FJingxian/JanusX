@@ -8666,67 +8666,20 @@ def run_splmm_windowed_fullrank(
                         error_text = str(fused_error)
                         if "SPLMM_FUSED_FALLBACK:" not in error_text:
                             raise
-                        wrote_direct_tsv = False
+                        fallback_reason = error_text.split("SPLMM_FUSED_FALLBACK:", 1)[-1].strip()
                         _cleanup_gwas_result_tmp(tmp_tsv)
-                        _emit_warning_line(
-                            logger,
-                            (
-                                "SparseLMM fused BED/PGEN scan could not complete; reverting to the "
-                                "established QC metadata "
-                                f"scan. reason={error_text.split('SPLMM_FUSED_FALLBACK:', 1)[-1].strip()}"
-                            ),
-                            use_spinner=bool(use_spinner),
-                        )
-                        scan_meta, scan_meta_secs = _run_sparse_scan_meta_task()
-                        scan_meta = _filter_trait_prepared_meta_by_bimranges(
-                            scan_meta,
-                            prefix=str(kinship_prefix),
-                            bimranges=scan_bimranges,
-                            logger=logger,
-                            route_label="SparseLMM",
-                        )
-                        trait_row_idx = np.ascontiguousarray(
-                            np.asarray(scan_meta["row_indices"], dtype=np.int64).reshape(-1),
-                            dtype=np.int64,
-                        )
-                        trait_scan_maf = np.ascontiguousarray(
-                            np.asarray(scan_meta["maf"], dtype=np.float32).reshape(-1),
-                            dtype=np.float32,
-                        )
-                        trait_scan_miss = np.ascontiguousarray(
-                            np.asarray(scan_meta["missing_rate"], dtype=np.float32).reshape(-1),
-                            dtype=np.float32,
-                        )
-                        trait_scan_row_flip = np.ascontiguousarray(
-                            np.asarray(scan_meta["row_flip"], dtype=np.bool_).reshape(-1),
-                            dtype=np.bool_,
-                        )
-                        scan_site_keep = scan_meta.get("site_keep", None)
-                        trait_site_keep = (
-                            np.ascontiguousarray(
-                                np.asarray(scan_site_keep, dtype=np.bool_).reshape(-1),
-                                dtype=np.bool_,
-                            )
-                            if scan_site_keep is not None
-                            else None
-                        )
-                        n_trait_sites = int(trait_row_idx.shape[0])
-                        n_scan_sites_hint = int(n_trait_sites)
-                        mmap_window_mb = _common_resolve_decode_mmap_window_mb(
-                            genofile,
-                            len(ids),
-                            n_trait_sites,
-                            _current_bed_memory_mb(),
-                            needs_copy=False,
-                        )
-                        if int(n_trait_sites) < int(_SPLMM_APPROX_RHAT_MARKERS_DEFAULT):
+                        recovered_with_fused_exact = False
+                        if (
+                            effective_scan_mode == "approx"
+                            and bool(scan_bimranges)
+                            and hasattr(jxrs, "splmm_assoc_pcg_bed_to_tsv_fused_exact")
+                            and "no snps left after fused" not in fallback_reason.lower()
+                        ):
                             _emit_warning_line(
                                 logger,
                                 (
-                                    "SparseLMM approx scan has fewer filtered markers than the "
-                                    f"default gamma sample size ({int(n_trait_sites)} < "
-                                    f"{int(_SPLMM_APPROX_RHAT_MARKERS_DEFAULT)}); "
-                                    "falling back to splmm-exact for this trait."
+                                    "SparseLMM fused approx scan fell back to fused exact scan "
+                                    f"for -bimrange. reason={fallback_reason}"
                                 ),
                                 use_spinner=bool(use_spinner),
                             )
@@ -8744,10 +8697,119 @@ def run_splmm_windowed_fullrank(
                                     "SparseLMM exact fallback null fit returned invalid "
                                     f"variance components for trait {pname}."
                                 )
-                        use_fused_raw_scan = False
-                        scan_route_desc = (
-                            "sparse Cholesky scan (memmap; bounded fused-QC fallback)"
-                        )
+                            exact_kwargs = dict(fused_scan_kwargs)
+                            exact_kwargs["lbd"] = float(scan_lbd_arg)
+                            exact_kwargs.pop("rhat_markers", None)
+                            exact_kwargs.pop("rhat_seed", None)
+                            exact_kwargs["stage1_progress_callback"] = None
+                            try:
+                                splmm_out = jxrs.splmm_assoc_pcg_bed_to_tsv_fused_exact(
+                                    **exact_kwargs
+                                )
+                                scan_route_desc = (
+                                    "sparse Cholesky exact scan "
+                                    "(fused BED/PGEN QC+association; fallback from approx); "
+                                    "Rust TSV writer"
+                                )
+                                wrote_direct_tsv = True
+                                recovered_with_fused_exact = True
+                            except Exception as exact_fused_error:
+                                exact_err_text = str(exact_fused_error)
+                                if "SPLMM_FUSED_FALLBACK:" not in exact_err_text:
+                                    raise
+                                fallback_reason = exact_err_text.split(
+                                    "SPLMM_FUSED_FALLBACK:", 1
+                                )[-1].strip()
+                                _cleanup_gwas_result_tmp(tmp_tsv)
+                        if not recovered_with_fused_exact:
+                            if (
+                                bool(scan_bimranges)
+                                and "no snps left after fused" in fallback_reason.lower()
+                            ):
+                                raise ValueError(
+                                    "No SNPs left after SparseLMM QC within -bimrange/--bimrange."
+                                )
+                            wrote_direct_tsv = False
+                            _emit_warning_line(
+                                logger,
+                                (
+                                    "SparseLMM fused BED/PGEN scan could not complete; reverting to the "
+                                    "established QC metadata "
+                                    f"scan. reason={fallback_reason}"
+                                ),
+                                use_spinner=bool(use_spinner),
+                            )
+                            scan_meta, scan_meta_secs = _run_sparse_scan_meta_task()
+                            scan_meta = _filter_trait_prepared_meta_by_bimranges(
+                                scan_meta,
+                                prefix=str(kinship_prefix),
+                                bimranges=scan_bimranges,
+                                logger=logger,
+                                route_label="SparseLMM",
+                            )
+                            trait_row_idx = np.ascontiguousarray(
+                                np.asarray(scan_meta["row_indices"], dtype=np.int64).reshape(-1),
+                                dtype=np.int64,
+                            )
+                            trait_scan_maf = np.ascontiguousarray(
+                                np.asarray(scan_meta["maf"], dtype=np.float32).reshape(-1),
+                                dtype=np.float32,
+                            )
+                            trait_scan_miss = np.ascontiguousarray(
+                                np.asarray(scan_meta["missing_rate"], dtype=np.float32).reshape(-1),
+                                dtype=np.float32,
+                            )
+                            trait_scan_row_flip = np.ascontiguousarray(
+                                np.asarray(scan_meta["row_flip"], dtype=np.bool_).reshape(-1),
+                                dtype=np.bool_,
+                            )
+                            scan_site_keep = scan_meta.get("site_keep", None)
+                            trait_site_keep = (
+                                np.ascontiguousarray(
+                                    np.asarray(scan_site_keep, dtype=np.bool_).reshape(-1),
+                                    dtype=np.bool_,
+                                )
+                                if scan_site_keep is not None
+                                else None
+                            )
+                            n_trait_sites = int(trait_row_idx.shape[0])
+                            n_scan_sites_hint = int(n_trait_sites)
+                            mmap_window_mb = _common_resolve_decode_mmap_window_mb(
+                                genofile,
+                                len(ids),
+                                n_trait_sites,
+                                _current_bed_memory_mb(),
+                                needs_copy=False,
+                            )
+                            if int(n_trait_sites) < int(_SPLMM_APPROX_RHAT_MARKERS_DEFAULT):
+                                _emit_warning_line(
+                                    logger,
+                                    (
+                                        "SparseLMM approx scan has fewer filtered markers than the "
+                                        f"default gamma sample size ({int(n_trait_sites)} < "
+                                        f"{int(_SPLMM_APPROX_RHAT_MARKERS_DEFAULT)}); "
+                                        "falling back to splmm-exact for this trait."
+                                    ),
+                                    use_spinner=bool(use_spinner),
+                                )
+                                null_fit_obj, null_fit_secs = _run_sparse_null_fit_task(
+                                    residualized_approx=False,
+                                )
+                                null_fit = dict(null_fit_obj)
+                                for _buf_key in ("grm", "eigvals", "eigvecs"):
+                                    null_fit.pop(_buf_key, None)
+                                effective_scan_mode = "exact"
+                                null_secs = max(time.monotonic() - null_prepare_t0, 0.0)
+                                _refresh_null_fit_scalars()
+                                if not _splmm_null_components_valid(sigma_g2, sigma_e2):
+                                    raise RuntimeError(
+                                        "SparseLMM exact fallback null fit returned invalid "
+                                        f"variance components for trait {pname}."
+                                    )
+                            use_fused_raw_scan = False
+                            scan_route_desc = (
+                                "sparse Cholesky scan (memmap; bounded fused-QC fallback)"
+                            )
                 if supports_direct_tsv and not use_fused_raw_scan:
                     wrote_direct_tsv = True
                     scan_route_desc = f"{scan_route_desc}; Rust async TSV writer"

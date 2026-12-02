@@ -2326,13 +2326,14 @@ where
     timing.send_secs = send_secs;
     timing.finish_secs = finish_secs;
     timing.total_wall_secs = start_t0.elapsed().as_secs_f64();
+    let scan_out = scan_result?;
     let rows_written = writer_result?.0;
     if rows_written == 0 {
         return Err(
             "SPLMM_FUSED_FALLBACK: no SNPs left after fused SparseLMM BED filtering.".to_string(),
         );
     }
-    Ok((scan_result?, rows_written, timing))
+    Ok((scan_out, rows_written, timing))
 }
 
 fn filter_meta_with_site_keep(
@@ -6751,27 +6752,46 @@ fn splmm_fused_approx_assoc_to_tsv(
                 progress_every.max(1)
             };
             let mut next_progress = progress_step;
-            run_splmm_raw_bed_prefetch(
-                reader,
-                n_snps,
-                read_block_rows,
-                bytes_per_snp,
-                |source_start, rows_here, packed_block| {
-                    for compute_offset in (0..rows_here).step_by(compute_block_rows) {
-                        let compute_rows = compute_block_rows.min(rows_here - compute_offset);
-                        let compute_start = source_start + compute_offset;
-                        let compute_end = compute_start + compute_rows;
-                        let packed_start = compute_offset * bytes_per_snp;
-                        let packed_end = packed_start + compute_rows * bytes_per_snp;
-                        let compute_block = &packed_block[packed_start..packed_end];
-                        let block_sites = source_bim
-                            .as_mut()
-                            .map(|bim| bim.read_range(compute_start, compute_end))
-                            .transpose()?;
-                        let block = splmm_raw_process_assoc_block_single_buffer(
-                            compute_block,
-                            compute_start,
-                            compute_rows,
+            if !bimranges.is_empty() {
+                // Filter BIM/PVAR coordinates BEFORE reading genotype rows so
+                // out-of-range PGEN/BED records are never decoded.
+                let bim = source_bim
+                    .as_mut()
+                    .ok_or_else(|| "internal error: missing BIM reader for bimranges".to_string())?;
+                let mut ranged_packed = Vec::<u8>::new();
+                let mut chunk_start = 0usize;
+                while chunk_start < n_snps {
+                    let chunk_end = (chunk_start + compute_block_rows).min(n_snps);
+                    let (ranged_sites, _) = bim.read_range_filtered(
+                        chunk_start,
+                        chunk_end,
+                        |_, chrom, pos| {
+                            let norm = splmm_raw_bim_chrom_norm(chrom);
+                            let pos_i64 = i64::from(pos);
+                            Ok(if bimranges.iter().any(|r| {
+                                r.chrom == norm && pos_i64 >= r.start && pos_i64 <= r.end
+                            }) {
+                                crate::gfcore::BimRangeSelection::Keep
+                            } else {
+                                crate::gfcore::BimRangeSelection::Skip
+                            })
+                        },
+                    )?;
+                    if !ranged_sites.is_empty() {
+                        let (matched_rows, matched_sites): (Vec<usize>, Vec<crate::gfcore::SiteInfo>) =
+                            ranged_sites.into_iter().unzip();
+                        let byte_len = matched_rows.len().saturating_mul(bytes_per_snp);
+                        if ranged_packed.len() < byte_len {
+                            ranged_packed.resize(byte_len, 0);
+                        }
+                        reader.read_source_rows_sparse(
+                            matched_rows.as_slice(),
+                            &mut ranged_packed[..byte_len],
+                        )?;
+                        let mut block = splmm_raw_process_assoc_block_single_buffer(
+                            &ranged_packed[..byte_len],
+                            0,
+                            matched_rows.len(),
                             n_samples_full,
                             &scan_sample_idx,
                             sample_identity,
@@ -6781,8 +6801,8 @@ fn splmm_fused_approx_assoc_to_tsv(
                             max_missing_rate,
                             het_threshold,
                             snps_only,
-                            &bimranges,
-                            block_sites.as_deref(),
+                            &[],
+                            Some(matched_sites.as_slice()),
                             &model,
                             &score_f32,
                             x_design_f32.as_deref(),
@@ -6792,6 +6812,9 @@ fn splmm_fused_approx_assoc_to_tsv(
                             &mut raw_scan_timing,
                             packed_stage_timing,
                         )?;
+                        for r in &mut block.source_rows {
+                            *r = matched_rows[*r];
+                        }
                         if !block.source_rows.is_empty() {
                             let sink_t0 = packed_stage_timing.then(Instant::now);
                             sink(SplmmRawTsvBlockPayload {
@@ -6804,28 +6827,103 @@ fn splmm_fused_approx_assoc_to_tsv(
                                 raw_scan_timing.sink_secs += t0.elapsed().as_secs_f64();
                             }
                         }
-                        if scan_progress_callback.is_some()
-                            && (compute_end == n_snps || compute_end >= next_progress)
-                        {
-                            emit_progress_callback(
-                                scan_progress_callback.as_ref(),
-                                9,
-                                compute_end,
-                                n_snps.max(1),
-                            )?;
-                            while next_progress <= compute_end {
-                                next_progress = next_progress.saturating_add(progress_step);
-                                if next_progress == usize::MAX {
-                                    break;
-                                }
+                    }
+                    if scan_progress_callback.is_some()
+                        && (chunk_end == n_snps || chunk_end >= next_progress)
+                    {
+                        emit_progress_callback(
+                            scan_progress_callback.as_ref(),
+                            9,
+                            chunk_end,
+                            n_snps.max(1),
+                        )?;
+                        while next_progress <= chunk_end {
+                            next_progress = next_progress.saturating_add(progress_step);
+                            if next_progress == usize::MAX {
+                                break;
                             }
                         }
                     }
-                    Ok(())
-                },
-            )?;
-            if let Some(bim) = source_bim.as_mut() {
+                    chunk_start = chunk_end;
+                }
                 bim.ensure_exhausted(n_snps)?;
+            } else {
+                run_splmm_raw_bed_prefetch(
+                    reader,
+                    n_snps,
+                    read_block_rows,
+                    bytes_per_snp,
+                    |source_start, rows_here, packed_block| {
+                        for compute_offset in (0..rows_here).step_by(compute_block_rows) {
+                            let compute_rows = compute_block_rows.min(rows_here - compute_offset);
+                            let compute_start = source_start + compute_offset;
+                            let compute_end = compute_start + compute_rows;
+                            let packed_start = compute_offset * bytes_per_snp;
+                            let packed_end = packed_start + compute_rows * bytes_per_snp;
+                            let compute_block = &packed_block[packed_start..packed_end];
+                            let block_sites = source_bim
+                                .as_mut()
+                                .map(|bim| bim.read_range(compute_start, compute_end))
+                                .transpose()?;
+                            let block = splmm_raw_process_assoc_block_single_buffer(
+                                compute_block,
+                                compute_start,
+                                compute_rows,
+                                n_samples_full,
+                                &scan_sample_idx,
+                                sample_identity,
+                                excluded_sample_indices.as_deref(),
+                                n,
+                                maf_threshold,
+                                max_missing_rate,
+                                het_threshold,
+                                snps_only,
+                                &bimranges,
+                                block_sites.as_deref(),
+                                &model,
+                                &score_f32,
+                                x_design_f32.as_deref(),
+                                &packed_byte_lut().code4,
+                                &decode_plan,
+                                pool.as_ref(),
+                                &mut raw_scan_timing,
+                                packed_stage_timing,
+                            )?;
+                            if !block.source_rows.is_empty() {
+                                let sink_t0 = packed_stage_timing.then(Instant::now);
+                                sink(SplmmRawTsvBlockPayload {
+                                    source_rows: block.source_rows,
+                                    alt_freq: block.alt_freq,
+                                    missing_rate: block.missing_rate,
+                                    results: block.results,
+                                })?;
+                                if let Some(t0) = sink_t0 {
+                                    raw_scan_timing.sink_secs += t0.elapsed().as_secs_f64();
+                                }
+                            }
+                            if scan_progress_callback.is_some()
+                                && (compute_end == n_snps || compute_end >= next_progress)
+                            {
+                                emit_progress_callback(
+                                    scan_progress_callback.as_ref(),
+                                    9,
+                                    compute_end,
+                                    n_snps.max(1),
+                                )?;
+                                while next_progress <= compute_end {
+                                    next_progress = next_progress.saturating_add(progress_step);
+                                    if next_progress == usize::MAX {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+                if let Some(bim) = source_bim.as_mut() {
+                    bim.ensure_exhausted(n_snps)?;
+                }
             }
             Ok(n_snps)
         },
@@ -7000,7 +7098,7 @@ fn splmm_fused_exact_assoc_to_tsv(
     let input_prepare_secs = total_t0.elapsed().as_secs_f64();
     emit_progress_callback(stage1_progress_callback.as_ref(), 0, 0, 1)?;
 
-    let reader = PackedBedSourceReader::open(&bed_prefix, n_samples_full)?;
+    let mut reader = PackedBedSourceReader::open(&bed_prefix, n_samples_full)?;
     let n_snps = reader.n_snps();
     if n_snps == 0 {
         return Err("no SNP sites found in PLINK BED input".to_string());
@@ -7072,23 +7170,48 @@ fn splmm_fused_exact_assoc_to_tsv(
         block_plan.write_rows,
         |sink| {
             let mut next_progress = progress_step.max(1);
-            run_splmm_raw_bed_prefetch(
-                reader,
-                n_snps,
-                read_block_rows,
-                bytes_per_snp,
-                |source_start, rows_here, packed_block| {
-                    for compute_offset in (0..rows_here).step_by(exact_capacity) {
-                        let compute_rows = exact_capacity.min(rows_here - compute_offset);
-                        let compute_start = source_start + compute_offset;
-                        let compute_end = compute_start + compute_rows;
-                        let packed_start = compute_offset * bytes_per_snp;
-                        let packed_end = packed_start + compute_rows * bytes_per_snp;
-                        let compute_block = &packed_block[packed_start..packed_end];
-                        let block_sites = source_bim
-                            .as_mut()
-                            .map(|bim| bim.read_range(compute_start, compute_end))
-                            .transpose()?;
+            if !bimranges.is_empty() {
+                // Filter BIM/PVAR coordinates BEFORE reading genotype rows so
+                // out-of-range PGEN/BED records are never decoded.
+                let bim = source_bim
+                    .as_mut()
+                    .ok_or_else(|| "internal error: missing BIM reader for bimranges".to_string())?;
+                let mut ranged_packed = Vec::<u8>::new();
+                let mut chunk_start = 0usize;
+                while chunk_start < n_snps {
+                    let chunk_end = (chunk_start + exact_capacity).min(n_snps);
+                    let (ranged_sites, _) = bim.read_range_filtered(
+                        chunk_start,
+                        chunk_end,
+                        |_, chrom, pos| {
+                            let norm = splmm_raw_bim_chrom_norm(chrom);
+                            let pos_i64 = i64::from(pos);
+                            Ok(if bimranges.iter().any(|r| {
+                                r.chrom == norm && pos_i64 >= r.start && pos_i64 <= r.end
+                            }) {
+                                crate::gfcore::BimRangeSelection::Keep
+                            } else {
+                                crate::gfcore::BimRangeSelection::Skip
+                            })
+                        },
+                    )?;
+                    if !ranged_sites.is_empty() {
+                        let (matched_rows, matched_sites): (Vec<usize>, Vec<crate::gfcore::SiteInfo>) =
+                            ranged_sites.into_iter().unzip();
+                        let byte_len = matched_rows.len().saturating_mul(bytes_per_snp);
+                        if ranged_packed.len() < byte_len {
+                            ranged_packed.resize(byte_len, 0);
+                        }
+                        reader.read_source_rows_sparse(
+                            matched_rows.as_slice(),
+                            &mut ranged_packed[..byte_len],
+                        )?;
+                        let mut mapped_sink = |mut payload: SplmmRawTsvBlockPayload| -> Result<(), String> {
+                            for r in &mut payload.source_rows {
+                                *r = matched_rows[*r];
+                            }
+                            sink(payload)
+                        };
                         splmm_raw_scan_exact_block_single_buffer(
                             &factor,
                             &mut exact_workspace,
@@ -7100,9 +7223,9 @@ fn splmm_fused_exact_assoc_to_tsv(
                             null_state.null_model.ypy,
                             null_state.null_model.df,
                             &null_state.null_model.xt_w_x_chol,
-                            compute_block,
-                            compute_start,
-                            compute_rows,
+                            &ranged_packed[..byte_len],
+                            0,
+                            matched_rows.len(),
                             n_samples_full,
                             &scan_sample_idx,
                             scan_sample_identity,
@@ -7111,37 +7234,107 @@ fn splmm_fused_exact_assoc_to_tsv(
                             max_missing_rate,
                             het_threshold,
                             snps_only,
-                            &bimranges,
-                            block_sites.as_deref(),
+                            &[],
+                            Some(matched_sites.as_slice()),
                             &decode_plan,
                             threads,
                             pool.as_ref(),
                             &mut raw_scan_timing,
                             packed_stage_timing,
-                            sink,
+                            &mut mapped_sink,
                         )?;
-                        if scan_progress_callback.is_some()
-                            && (compute_end == n_snps || compute_end >= next_progress)
-                        {
-                            emit_progress_callback(
-                                scan_progress_callback.as_ref(),
-                                9,
-                                compute_end,
-                                n_snps.max(1),
-                            )?;
-                            while next_progress <= compute_end {
-                                next_progress = next_progress.saturating_add(progress_step.max(1));
-                                if next_progress == usize::MAX {
-                                    break;
-                                }
+                    }
+                    if scan_progress_callback.is_some()
+                        && (chunk_end == n_snps || chunk_end >= next_progress)
+                    {
+                        emit_progress_callback(
+                            scan_progress_callback.as_ref(),
+                            9,
+                            chunk_end,
+                            n_snps.max(1),
+                        )?;
+                        while next_progress <= chunk_end {
+                            next_progress = next_progress.saturating_add(progress_step.max(1));
+                            if next_progress == usize::MAX {
+                                break;
                             }
                         }
                     }
-                    Ok(())
-                },
-            )?;
-            if let Some(bim) = source_bim.as_mut() {
+                    chunk_start = chunk_end;
+                }
                 bim.ensure_exhausted(n_snps)?;
+            } else {
+                run_splmm_raw_bed_prefetch(
+                    reader,
+                    n_snps,
+                    read_block_rows,
+                    bytes_per_snp,
+                    |source_start, rows_here, packed_block| {
+                        for compute_offset in (0..rows_here).step_by(exact_capacity) {
+                            let compute_rows = exact_capacity.min(rows_here - compute_offset);
+                            let compute_start = source_start + compute_offset;
+                            let compute_end = compute_start + compute_rows;
+                            let packed_start = compute_offset * bytes_per_snp;
+                            let packed_end = packed_start + compute_rows * bytes_per_snp;
+                            let compute_block = &packed_block[packed_start..packed_end];
+                            let block_sites = source_bim
+                                .as_mut()
+                                .map(|bim| bim.read_range(compute_start, compute_end))
+                                .transpose()?;
+                            splmm_raw_scan_exact_block_single_buffer(
+                                &factor,
+                                &mut exact_workspace,
+                                &mut solve_workspace,
+                                &x_design,
+                                &null_state.x_design_col_major,
+                                &null_state.null_model.py,
+                                &score_f32,
+                                null_state.null_model.ypy,
+                                null_state.null_model.df,
+                                &null_state.null_model.xt_w_x_chol,
+                                compute_block,
+                                compute_start,
+                                compute_rows,
+                                n_samples_full,
+                                &scan_sample_idx,
+                                scan_sample_identity,
+                                excluded_sample_indices.as_deref(),
+                                maf_threshold,
+                                max_missing_rate,
+                                het_threshold,
+                                snps_only,
+                                &bimranges,
+                                block_sites.as_deref(),
+                                &decode_plan,
+                                threads,
+                                pool.as_ref(),
+                                &mut raw_scan_timing,
+                                packed_stage_timing,
+                                sink,
+                            )?;
+                            if scan_progress_callback.is_some()
+                                && (compute_end == n_snps || compute_end >= next_progress)
+                            {
+                                emit_progress_callback(
+                                    scan_progress_callback.as_ref(),
+                                    9,
+                                    compute_end,
+                                    n_snps.max(1),
+                                )?;
+                                while next_progress <= compute_end {
+                                    next_progress = next_progress.saturating_add(progress_step.max(1));
+                                    if next_progress == usize::MAX {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+                if let Some(bim) = source_bim.as_mut() {
+                    bim.ensure_exhausted(n_snps)?;
+                }
             }
             Ok(n_snps)
         },

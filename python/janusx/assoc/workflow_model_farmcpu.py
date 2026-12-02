@@ -801,6 +801,7 @@ def run_farmcpu_fullmem(
             _filter_trait_prepared_meta_by_bimranges,
             _gwas_logic_meta_global_cached,
             _gwas_logic_meta_selected_cached,
+            _prepare_packed_bed_once_for_gwas,
         )
 
         packed_load_t0 = time.monotonic()
@@ -808,6 +809,41 @@ def run_farmcpu_fullmem(
         effective_scan_meta = (
             trait_prepared_meta if prepared_scan_meta is not None else None
         )
+        scan_bimranges = list(getattr(args, "bimrange_ranges", []) or [])
+        if bool(fused_qc_load) and effective_scan_meta is None:
+            _prefix_loaded, _full_ids_loaded, packed_ctx_loaded, ref_alt_loaded = (
+                _prepare_packed_bed_once_for_gwas(
+                    genofile=str(packed_prefix),
+                    maf_threshold=float(args.maf),
+                    max_missing_rate=float(args.geno),
+                    het_threshold=float(args.het),
+                    snps_only=bool(snps_only),
+                    use_spinner=bool(use_spinner),
+                    preloaded_packed=None,
+                    load_site_meta=False,
+                    status_label=status_label,
+                    trait_prepared_meta=None,
+                    emit_status=bool(emit_status),
+                    fused_qc_load=True,
+                    stats_sample_indices=(
+                        np.asarray(stats_sample_indices, dtype=np.int64).reshape(-1)
+                        if (
+                            stats_sample_indices is not None
+                            and not bool(getattr(args, "global_stats", False))
+                        )
+                        else None
+                    ),
+                    bimranges=(scan_bimranges if scan_bimranges else None),
+                )
+            )
+            _log_file_only(
+                logger,
+                logging.INFO,
+                f"{status_label} (fused QC, {int(packed_ctx_loaded['n_samples'])} samples) "
+                f"[{format_elapsed(time.monotonic() - packed_load_t0)}]",
+            )
+            return packed_ctx_loaded, ref_alt_loaded
+
         if effective_scan_meta is None:
             if (
                 stats_sample_indices is not None
@@ -838,7 +874,6 @@ def run_farmcpu_fullmem(
                     emit_status=bool(emit_status),
                 )
 
-        scan_bimranges = list(getattr(args, "bimrange_ranges", []) or [])
         if scan_bimranges:
             effective_scan_meta = _filter_trait_prepared_meta_by_bimranges(
                 effective_scan_meta,

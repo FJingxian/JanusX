@@ -117,6 +117,88 @@ pub(crate) enum BimRangeSelection {
     Stop,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct NormalizedBimRange {
+    pub(crate) chrom_key: String,
+    pub(crate) start: i64,
+    pub(crate) end: i64,
+}
+
+pub(crate) fn normalize_bim_chrom_key(chrom: &str) -> String {
+    let trimmed = chrom.trim();
+    let stripped = if trimmed
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("chr"))
+    {
+        &trimmed[3..]
+    } else {
+        trimmed
+    };
+    if stripped.is_ascii() {
+        stripped.to_ascii_uppercase()
+    } else {
+        stripped.to_uppercase()
+    }
+}
+
+pub(crate) fn normalize_bimranges(
+    bimranges: Option<Vec<(String, i64, i64)>>,
+) -> Result<Vec<NormalizedBimRange>, String> {
+    let Some(raw) = bimranges else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(raw.len());
+    for (idx, (chrom, start, end)) in raw.into_iter().enumerate() {
+        let chrom_key = normalize_bim_chrom_key(&chrom);
+        if chrom_key.is_empty() {
+            return Err(format!("bimranges[{idx}] chromosome must not be empty"));
+        }
+        if start < 0 || end < 0 {
+            return Err(format!(
+                "bimranges[{idx}] has invalid bounds ({start}, {end})"
+            ));
+        }
+        let (lo, hi) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        out.push(NormalizedBimRange {
+            chrom_key,
+            start: lo,
+            end: hi,
+        });
+    }
+    Ok(out)
+}
+
+#[inline]
+pub(crate) fn site_matches_bimranges(
+    chrom: &str,
+    pos: i32,
+    ranges: &[NormalizedBimRange],
+) -> bool {
+    let trimmed = chrom.trim();
+    let stripped = if trimmed
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("chr"))
+    {
+        &trimmed[3..]
+    } else {
+        trimmed
+    };
+    let pos = i64::from(pos);
+    ranges.iter().any(|r| {
+        pos >= r.start
+            && pos <= r.end
+            && if stripped.is_ascii() {
+                r.chrom_key.eq_ignore_ascii_case(stripped)
+            } else {
+                r.chrom_key == stripped.to_uppercase()
+            }
+    })
+}
+
 pub struct BimChunkReader {
     path: PathBuf,
     reader: Box<dyn BufRead + Send>,
@@ -337,6 +419,30 @@ impl BimChunkReader {
             }
         }
         Ok((sites, scanned))
+    }
+
+    /// Count sites matching any normalized BIM/PVAR range without allocating
+    /// per-site metadata strings.
+    pub(crate) fn count_matching_sites(
+        &mut self,
+        ranges: &[NormalizedBimRange],
+    ) -> Result<usize, String> {
+        let mut line = String::new();
+        let mut matched = 0usize;
+        while let Some(row_idx) = self.read_next_line_into(&mut line)? {
+            let trimmed = line.trim_end();
+            let (chrom, pos) = if let Some(columns) = self.pvar_columns {
+                let fields = parse_pvar_fields(&self.path, row_idx + 1, trimmed, columns)?;
+                (fields.chrom, fields.pos)
+            } else {
+                let fields = parse_bim_fields(&self.path, row_idx + 1, trimmed)?;
+                (fields.chrom, fields.pos)
+            };
+            if ranges.is_empty() || site_matches_bimranges(chrom, pos, ranges) {
+                matched = matched.saturating_add(1);
+            }
+        }
+        Ok(matched)
     }
 
     /// Read a sequential BIM range while materializing only rows selected by
@@ -4891,7 +4997,8 @@ impl TxtSnpIter {
 #[cfg(test)]
 mod tests {
     use super::{
-        process_snp_row_with_stats, process_snp_row_with_stats_preserve_alt, read_bim, BedSnpIter,
+        normalize_bimranges, process_snp_row_with_stats,
+        process_snp_row_with_stats_preserve_alt, read_bim, site_matches_bimranges, BedSnpIter,
         BimChunkReader, TxtSnpIter, BIN01_MAGIC, BIN_SITE_MAGIC, LEGACY_BSITE_HEADER_LEN,
         LEGACY_BSITE_MAGIC, LEGACY_BSITE_VERSION,
     };
@@ -5364,5 +5471,32 @@ mod tests {
         assert_eq!(it.sites[1].alt_allele, "N");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_and_match_bimranges_handles_chr_prefix_case_and_bounds() {
+        let ranges = normalize_bimranges(Some(vec![
+            ("chr1".to_string(), 100, 200),
+            ("CHR2".to_string(), 500, 300),
+            ("chrX".to_string(), 10, 20),
+        ]))
+        .unwrap();
+
+        assert_eq!(ranges[0].chrom_key, "1");
+        assert_eq!((ranges[0].start, ranges[0].end), (100, 200));
+        assert_eq!(ranges[1].chrom_key, "2");
+        assert_eq!((ranges[1].start, ranges[1].end), (300, 500));
+        assert_eq!(ranges[2].chrom_key, "X");
+
+        assert!(site_matches_bimranges("1", 150, &ranges));
+        assert!(site_matches_bimranges("chr1", 150, &ranges));
+        assert!(site_matches_bimranges("CHR1", 100, &ranges));
+        assert!(site_matches_bimranges("2", 400, &ranges));
+        assert!(site_matches_bimranges("chrx", 15, &ranges));
+        assert!(!site_matches_bimranges("1", 201, &ranges));
+        assert!(!site_matches_bimranges("3", 150, &ranges));
+
+        assert!(normalize_bimranges(Some(vec![("chr".to_string(), 1, 10)])).is_err());
+        assert!(normalize_bimranges(Some(vec![("1".to_string(), -1, 10)])).is_err());
     }
 }

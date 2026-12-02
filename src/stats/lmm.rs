@@ -815,6 +815,7 @@ fn run_unified_bed_scan_to_tsv_common<RunRows, FormatRows>(
     progress_every: usize,
     mmap_window_mb: Option<usize>,
     prepared_meta: Option<&PreparedBedScanMeta>,
+    bimranges: &[gfcore::NormalizedBimRange],
     header: &[u8],
     text_capacity_per_row: usize,
     mut run_rows: RunRows,
@@ -993,6 +994,7 @@ where
     };
 
     let mut chunk_start = 0usize;
+    let mut matched_range_rows = false;
     let mut rel_row_indices: Vec<usize> = Vec::with_capacity(scan_chunk_snps);
     let mut prepared_chunk_rows: Vec<usize> =
         Vec::with_capacity(if prepared_source_rows.is_some() {
@@ -1051,20 +1053,54 @@ where
             .as_ref()
             .and_then(|(source_rows, _, _, _)| source_rows.first().copied());
         let prepared_uses_window = prepared_batch.is_some() && bed_window.is_some();
-        let chunk_packed = if let Some((source_rows, _, _, _)) = prepared_batch.as_ref() {
-            if source_rows.is_empty() {
+        if prepared_batch
+            .as_ref()
+            .is_some_and(|(source_rows, _, _, _)| source_rows.is_empty())
+        {
+            chunk.scanned_to = chunk_end;
+            chunk_start = chunk_end;
+            return chunk_start < total_scan_units;
+        }
+        let ranged_sites = if bimranges.is_empty() {
+            None
+        } else {
+            let sites = match bim_reader.read_range_filtered(
+                chunk_start,
+                chunk_end,
+                |_, chrom, pos| {
+                    Ok(if gfcore::site_matches_bimranges(chrom, pos, bimranges) {
+                        gfcore::BimRangeSelection::Keep
+                    } else {
+                        gfcore::BimRangeSelection::Skip
+                    })
+                },
+            ) {
+                Ok((sites, _)) => sites,
+                Err(e) => {
+                    let _ = producer_err_bg.set(e);
+                    return false;
+                }
+            };
+            if sites.is_empty() {
                 chunk.scanned_to = chunk_end;
                 chunk_start = chunk_end;
                 return chunk_start < total_scan_units;
             }
+            matched_range_rows = true;
+            Some(sites)
+        };
+        let (source_start, source_end) = if let Some(sites) = ranged_sites.as_ref() {
+            (sites[0].0, sites[sites.len() - 1].0 + 1)
+        } else if let Some((source_rows, _, _, _)) = prepared_batch.as_ref() {
+            (source_rows[0], source_rows[source_rows.len() - 1] + 1)
+        } else {
+            (chunk_start, chunk_end)
+        };
+        let chunk_packed = if let Some((source_rows, _, _, _)) = prepared_batch.as_ref() {
             if let Some(res) = resident_bed.as_ref() {
-                let src_start = source_rows[0];
-                let src_end = source_rows[source_rows.len() - 1] + 1;
-                &res.packed[src_start * bytes_per_snp..src_end * bytes_per_snp]
+                &res.packed[source_start * bytes_per_snp..source_end * bytes_per_snp]
             } else if pgen_source {
-                let src_start = source_rows[0];
-                let src_end = source_rows[source_rows.len() - 1] + 1;
-                let rows = src_end - src_start;
+                let rows = source_end - source_start;
                 pgen_packed.resize(rows * bytes_per_snp, 0);
                 let reader = match pgen_reader.as_mut() {
                     Some(reader) => reader,
@@ -1075,7 +1111,7 @@ where
                     }
                 };
                 if let Err(e) =
-                    reader.read_source_block(src_start, rows, pgen_packed.as_mut_slice())
+                    reader.read_source_block(source_start, rows, pgen_packed.as_mut_slice())
                 {
                     let _ = producer_err_bg.set(e);
                     return false;
@@ -1102,18 +1138,14 @@ where
                             }
                         };
                         let packed = &mmap[3..];
-                        let src_start = source_rows[0];
-                        let src_end = source_rows[source_rows.len() - 1] + 1;
-                        let start_byte = src_start * bytes_per_snp;
-                        let end_byte = src_end * bytes_per_snp;
-                        &packed[start_byte..end_byte]
+                        &packed[source_start * bytes_per_snp..source_end * bytes_per_snp]
                     }
                 }
             }
         } else if let Some(res) = resident_bed.as_ref() {
-            &res.packed[chunk_start * bytes_per_snp..chunk_end * bytes_per_snp]
+            &res.packed[source_start * bytes_per_snp..source_end * bytes_per_snp]
         } else if pgen_source {
-            let rows = chunk_end - chunk_start;
+            let rows = source_end - source_start;
             pgen_packed.resize(rows * bytes_per_snp, 0);
             let reader = match pgen_reader.as_mut() {
                 Some(reader) => reader,
@@ -1122,7 +1154,7 @@ where
                     return false;
                 }
             };
-            if let Err(e) = reader.read_source_block(chunk_start, rows, pgen_packed.as_mut_slice())
+            if let Err(e) = reader.read_source_block(source_start, rows, pgen_packed.as_mut_slice())
             {
                 let _ = producer_err_bg.set(e);
                 return false;
@@ -1130,7 +1162,7 @@ where
             pgen_packed.as_slice()
         } else {
             match bed_window.as_mut() {
-                Some(window) => match window.read_source_range(chunk_start, chunk_end) {
+                Some(window) => match window.read_source_range(source_start, source_end) {
                     Ok(slice) => slice,
                     Err(e) => {
                         let _ = producer_err_bg.set(e);
@@ -1147,15 +1179,18 @@ where
                         }
                     };
                     let packed = &mmap[3..];
-                    let start_byte = chunk_start * bytes_per_snp;
-                    let end_byte = chunk_end * bytes_per_snp;
-                    &packed[start_byte..end_byte]
+                    &packed[source_start * bytes_per_snp..source_end * bytes_per_snp]
                 }
             }
         };
-        let chunk_sites = if let Some((source_rows, _, _, _)) = prepared_batch.as_ref() {
+        let (scan_offsets, chunk_sites) = if let Some(sites) = ranged_sites {
+            sites
+                .into_iter()
+                .map(|(row, site)| (row - source_start, site))
+                .unzip()
+        } else if let Some((source_rows, _, _, _)) = prepared_batch.as_ref() {
             match bim_reader.read_selected_rows(source_rows) {
-                Ok(sites) => sites,
+                Ok(sites) => (Vec::new(), sites),
                 Err(e) => {
                     let _ = producer_err_bg.set(e);
                     return false;
@@ -1163,7 +1198,7 @@ where
             }
         } else {
             match bim_reader.read_range(chunk_start, chunk_end) {
-                Ok(sites) => sites,
+                Ok(sites) => (Vec::new(), sites),
                 Err(e) => {
                     let _ = producer_err_bg.set(e);
                     return false;
@@ -1196,10 +1231,10 @@ where
             }
         } else {
             let count_t0 = Instant::now();
-            let counts: Vec<Option<SnpCounts>> = (chunk_start..chunk_end)
+            let counts: Vec<Option<SnpCounts>> = (0..chunk_sites.len())
                 .into_par_iter()
-                .map(|snp_idx| {
-                    let local_idx = snp_idx - chunk_start;
+                .map(|offset| {
+                    let local_idx = scan_offsets.get(offset).copied().unwrap_or(offset);
                     let row =
                         &chunk_packed[local_idx * bytes_per_snp..(local_idx + 1) * bytes_per_snp];
                     let qc = evaluate_packed_bed_row_qc(
@@ -1248,7 +1283,9 @@ where
                     continue;
                 }
                 let snp_name = resolve_snp_name(&site.snp, &site.chrom, site.pos);
-                chunk.indices.push(offset);
+                chunk
+                    .indices
+                    .push(scan_offsets.get(offset).copied().unwrap_or(offset));
                 chunk.flip.push(cnts.flip);
                 chunk.maf.push(cnts.maf);
                 chunk.miss_rate.push(cnts.miss_rate);
@@ -1353,6 +1390,9 @@ where
     }
     if prepared_meta.is_none() {
         bim_reader.ensure_exhausted(n_snps)?;
+    }
+    if !bimranges.is_empty() && !matched_range_rows {
+        return Err("No SNPs match -bimrange/--bimrange.".to_string());
     }
 
     if let Some(ref cb) = progress_callback {
@@ -2089,6 +2129,7 @@ pub fn lmm_assoc_chunk_from_snp_f32<'py>(
     progress_callback = None,
     progress_every = 0,
     mmap_window_mb = None,
+    bimranges = None,
 ))]
 pub fn lmm_reml_assoc_bed_to_tsv_f32<'py>(
     py: Python<'py>,
@@ -2119,6 +2160,7 @@ pub fn lmm_reml_assoc_bed_to_tsv_f32<'py>(
     progress_callback: Option<Py<PyAny>>,
     progress_every: usize,
     mmap_window_mb: Option<usize>,
+    bimranges: Option<Vec<(String, i64, i64)>>,
 ) -> PyResult<usize> {
     if low >= high {
         return Err(PyRuntimeError::new_err("low must be < high"));
@@ -2154,6 +2196,7 @@ pub fn lmm_reml_assoc_bed_to_tsv_f32<'py>(
     let init_log10_lbd = init_log10_lbd
         .filter(|v| v.is_finite())
         .map(|v| v.clamp(low, high));
+    let bimranges = gfcore::normalize_bimranges(bimranges).map_err(PyRuntimeError::new_err)?;
     let prepared_meta = match (row_indices, row_flip, row_missing, row_maf) {
         (None, None, None, None) => None,
         (Some(row_idx), Some(row_flip), Some(row_missing), Some(row_maf)) => {
@@ -2207,6 +2250,11 @@ pub fn lmm_reml_assoc_bed_to_tsv_f32<'py>(
     let (seed_with_null_lambda, carry_snp_lambda) =
         unified_lmm_reml_start_policy(env_truthy("JX_LMM_UNIFIED_NO_WARM_START"));
 
+    if !bimranges.is_empty() && prepared_meta.is_some() {
+        return Err(PyRuntimeError::new_err(
+            "bimranges cannot be combined with prepared row metadata",
+        ));
+    }
     py.detach(move || -> Result<usize, String> {
         let assoc_threads = stage_assoc_threads_or(threads, threads);
         let assoc_pool = get_cached_pool(assoc_threads).map_err(|e| format!("{e}"))?;
@@ -2281,6 +2329,7 @@ pub fn lmm_reml_assoc_bed_to_tsv_f32<'py>(
             progress_every,
             mmap_window_mb,
             prepared_meta.as_ref(),
+            &bimranges,
             header,
             128,
             run_rows,
@@ -2599,6 +2648,7 @@ pub fn lmm_reml_assoc_kfile_to_tsv_f32<'py>(
     progress_callback = None,
     progress_every = 0,
     mmap_window_mb = None,
+    bimranges = None,
 ))]
 pub fn lmm_reml_lmm2_assoc_bed_to_tsv_f32<'py>(
     py: Python<'py>,
@@ -2630,6 +2680,7 @@ pub fn lmm_reml_lmm2_assoc_bed_to_tsv_f32<'py>(
     progress_callback: Option<Py<PyAny>>,
     progress_every: usize,
     mmap_window_mb: Option<usize>,
+    bimranges: Option<Vec<(String, i64, i64)>>,
 ) -> PyResult<usize> {
     if low >= high {
         return Err(PyRuntimeError::new_err("low must be < high"));
@@ -2666,6 +2717,7 @@ pub fn lmm_reml_lmm2_assoc_bed_to_tsv_f32<'py>(
     let init_log10_lbd_ml = init_log10_lbd_ml
         .filter(|v| v.is_finite())
         .map(|v| v.clamp(low, high));
+    let bimranges = gfcore::normalize_bimranges(bimranges).map_err(PyRuntimeError::new_err)?;
     let prepared_meta = match (row_indices, row_flip, row_missing, row_maf) {
         (None, None, None, None) => None,
         (Some(row_idx), Some(row_flip), Some(row_missing), Some(row_maf)) => {
@@ -2715,6 +2767,11 @@ pub fn lmm_reml_lmm2_assoc_bed_to_tsv_f32<'py>(
 
     let bed_prefix_owned = bed_prefix.to_string();
     let out_tsv_owned = out_tsv.to_string();
+    if !bimranges.is_empty() && prepared_meta.is_some() {
+        return Err(PyRuntimeError::new_err(
+            "bimranges cannot be combined with prepared row metadata",
+        ));
+    }
     let stage_timing =
         env_truthy("JX_LMM2_UNIFIED_STAGE_TIMING") || env_truthy("JX_LMM_UNIFIED_STAGE_TIMING");
     py.detach(move || -> Result<usize, String> {
@@ -2768,6 +2825,7 @@ pub fn lmm_reml_lmm2_assoc_bed_to_tsv_f32<'py>(
             progress_every,
             mmap_window_mb,
             prepared_meta.as_ref(),
+            &bimranges,
             header,
             160,
             |g_block, rows, out_block| {

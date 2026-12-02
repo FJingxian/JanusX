@@ -1392,13 +1392,26 @@ def run_chunked_gwas_lmm_lm(
         )
     _ = bool(prefer_packed_fullrust)
     if model_key == "lm":
+        lm_input_path = _as_plink_input_path(genofile)
+        lm_is_pgen = bool(lm_input_path is not None and str(lm_input_path).lower().endswith(".pgen"))
+        lm_rust_fn = getattr(
+            jxrs,
+            "lm_pgen_to_tsv_f32" if lm_is_pgen else "lm_stream_bed_to_tsv",
+            None,
+        )
+        lm_range_single_entry = bool(
+            bimranges
+            and trait_prepared_meta is None
+            and lm_rust_fn is not None
+            and "bimranges" in (getattr(lm_rust_fn, "__text_signature__", "") or "")
+        )
         can_single_entry = (
             _as_plink_prefix(genofile) is not None
             and (
                 hasattr(jxrs, "lm_stream_bed_to_tsv")
                 or hasattr(jxrs, "lm_pgen_to_tsv_f32")
             )
-            and not bool(bimranges)
+            and (not bool(bimranges) or lm_range_single_entry)
         )
         if can_single_entry:
             _log_file_only(
@@ -1434,6 +1447,7 @@ def run_chunked_gwas_lmm_lm(
                 mmap_limit=bool(mmap_limit),
                 trait_prepared_meta=trait_prepared_meta,
                 fused_qc=bool(fused_qc),
+                bimranges=(bimranges if lm_range_single_entry else None),
             )
             return
         _log_file_only(
@@ -1463,17 +1477,34 @@ def run_chunked_gwas_lmm_lm(
     multi_trait_mode = len(trait_iter) > 1
 
     bed_prefix = _as_plink_input_path(genofile)
+    lmm_range_fused = bool(
+        model_key == "lmm"
+        and bimranges
+        and fused_qc
+        and trait_prepared_meta is None
+        and "bimranges" in (getattr(getattr(jxrs, "lmm_reml_assoc_bed_to_tsv_f32", None), "__text_signature__", "") or "")
+    )
+    lmm2_range_fused = bool(
+        model_key == "lmm2"
+        and bimranges
+        and fused_qc
+        and trait_prepared_meta is None
+        and "bimranges" in (getattr(getattr(jxrs, "lmm_reml_lmm2_assoc_bed_to_tsv_f32", None), "__text_signature__", "") or "")
+    )
     lmm_has_dedicated_bed_fastpath = bool(
         bed_prefix is not None
-        and (not bool(bimranges) or trait_prepared_meta is not None)
+        and (not bool(bimranges) or trait_prepared_meta is not None or lmm_range_fused)
         and hasattr(jxrs, "lmm_reml_assoc_bed_to_tsv_f32")
         and os.environ.get("JX_DISABLE_LMM_UNIFIED") != "1"
     )
     lmm2_has_dedicated_bed_fastpath = bool(
         bed_prefix is not None
-        and (not bool(bimranges) or trait_prepared_meta is not None)
+        and (not bool(bimranges) or trait_prepared_meta is not None or lmm2_range_fused)
         and hasattr(jxrs, "lmm_reml_lmm2_assoc_bed_to_tsv_f32")
         and os.environ.get("JX_DISABLE_LMM2_UNIFIED") != "1"
+    )
+    fvlmm_range_fused = bool(
+        model_key == "fvlmm" and bimranges and fused_qc and trait_prepared_meta is None
     )
     fvlmm_has_dedicated_bed_fastpath = bool(
         bed_prefix is not None
@@ -1484,7 +1515,7 @@ def run_chunked_gwas_lmm_lm(
                 and os.environ.get("JX_DISABLE_FVLMM_TSV_FASTPATH") != "1"
             )
             or (
-                (not bool(bimranges) or trait_prepared_meta is not None)
+                (not bool(bimranges) or trait_prepared_meta is not None or fvlmm_range_fused)
                 and hasattr(jxrs, "fvlmm_assoc_bed_to_tsv_f32")
                 and os.environ.get("JX_DISABLE_FVLMM_UNIFIED") != "1"
             )
@@ -1696,15 +1727,16 @@ def run_chunked_gwas_lmm_lm(
         # immediately instead of a "Waiting ..." warmup spinner.
         prestart_unified_lmm_pbar = bool(
             use_spinner
-            and (not bool(bimranges) or trait_prepared_meta is not None)
             and (
                 (
                     str(effective_model_key).lower() == "lmm"
+                    and (not bool(bimranges) or trait_prepared_meta is not None or lmm_range_fused)
                     and hasattr(jxrs, "lmm_reml_assoc_bed_to_tsv_f32")
                     and os.environ.get("JX_DISABLE_LMM_UNIFIED") != "1"
                 )
                 or (
                     str(effective_model_key).lower() == "lmm2"
+                    and (not bool(bimranges) or trait_prepared_meta is not None or lmm2_range_fused)
                     and hasattr(jxrs, "lmm_reml_lmm2_assoc_bed_to_tsv_f32")
                     and os.environ.get("JX_DISABLE_LMM2_UNIFIED") != "1"
                 )
@@ -1809,19 +1841,19 @@ def run_chunked_gwas_lmm_lm(
 
         _use_fvlmm_unified = (
             str(effective_model_key).lower() == "fvlmm"
-            and (not bool(bimranges) or trait_prepared_meta is not None)
+            and (not bool(bimranges) or trait_prepared_meta is not None or fvlmm_range_fused)
             and hasattr(jxrs, "fvlmm_assoc_bed_to_tsv_f32")
             and os.environ.get("JX_DISABLE_FVLMM_UNIFIED") != "1"
         )
         _use_lmm_unified = (
             str(effective_model_key).lower() == "lmm"
-            and (not bool(bimranges) or trait_prepared_meta is not None)
+            and (not bool(bimranges) or trait_prepared_meta is not None or lmm_range_fused)
             and hasattr(jxrs, "lmm_reml_assoc_bed_to_tsv_f32")
             and os.environ.get("JX_DISABLE_LMM_UNIFIED") != "1"
         )
         _use_lmm2_unified = (
             str(effective_model_key).lower() == "lmm2"
-            and (not bool(bimranges) or trait_prepared_meta is not None)
+            and (not bool(bimranges) or trait_prepared_meta is not None or lmm2_range_fused)
             and hasattr(jxrs, "lmm_reml_lmm2_assoc_bed_to_tsv_f32")
             and os.environ.get("JX_DISABLE_LMM2_UNIFIED") != "1"
         )
@@ -2048,6 +2080,7 @@ def run_chunked_gwas_lmm_lm(
                         )
                     ),
                     mmap_window_mb=(int(mmap_window_mb) if mmap_window_mb is not None else None),
+                    **({"bimranges": bimranges} if fvlmm_range_fused else {}),
                 )
                 done_snps = int(rows_written)
                 has_results = done_snps > 0
@@ -2150,6 +2183,7 @@ def run_chunked_gwas_lmm_lm(
                         )
                     ),
                     mmap_window_mb=(int(mmap_window_mb) if mmap_window_mb is not None else None),
+                    **({"bimranges": bimranges} if lmm_range_fused else {}),
                 )
                 done_snps = int(rows_written)
                 has_results = done_snps > 0
@@ -2258,6 +2292,7 @@ def run_chunked_gwas_lmm_lm(
                         )
                     ),
                     mmap_window_mb=(int(mmap_window_mb) if mmap_window_mb is not None else None),
+                    **({"bimranges": bimranges} if lmm2_range_fused else {}),
                 )
                 done_snps = int(rows_written)
                 has_results = done_snps > 0

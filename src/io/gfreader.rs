@@ -6475,10 +6475,8 @@ pub(crate) fn prepare_bed_logic_meta_and_packed_owned_for_stats_samples_with_ran
         );
     }
 
+    let is_pgen = crate::pgen::path_uses_pgen(prefix);
     let bed_prefix = normalize_plink_prefix_local(prefix);
-    if crate::pgen::path_uses_pgen(&bed_prefix) {
-        return Err("Fused PGEN loading does not support BIM range filters".to_string());
-    }
     let mut normalized_ranges = Vec::<(String, i32, i32)>::with_capacity(bimranges.len());
     for (index, (chrom, start, end)) in bimranges.iter().enumerate() {
         if chrom.trim().is_empty() {
@@ -6505,17 +6503,21 @@ pub(crate) fn prepare_bed_logic_meta_and_packed_owned_for_stats_samples_with_ran
         return Err("No SNPs can match the requested BIM ranges.".to_string());
     }
 
-    let shape_reader = BedSnpIter::new_for_grm_window(&bed_prefix, 1)?;
-    let n_samples = shape_reader.n_samples();
-    let n_snps_total = shape_reader.n_snps();
-    drop(shape_reader);
+    let (n_samples, n_snps_total) = if is_pgen {
+        let n_samples = core::read_fam(prefix)?.len();
+        let n_snps_total = crate::pgen::count_pgen_variants(prefix, n_samples)?;
+        (n_samples, n_snps_total)
+    } else {
+        let shape_reader = BedSnpIter::new_for_grm_window(&bed_prefix, 1)?;
+        (shape_reader.n_samples(), shape_reader.n_snps())
+    };
     if n_samples == 0 || n_snps_total == 0 {
-        return Err("PLINK BED input has no samples or SNPs".to_string());
+        return Err("PLINK input has no samples or SNPs".to_string());
     }
 
     let (row_source_indices, candidate_snp_flags) =
         collect_bed_interval_candidate_rows_and_snp_flags_local(
-            &bed_prefix,
+            prefix,
             &[normalized_ranges],
             n_snps_total,
             snps_only,
@@ -6525,7 +6527,7 @@ pub(crate) fn prepare_bed_logic_meta_and_packed_owned_for_stats_samples_with_ran
     }
 
     prepare_bed_logic_meta_and_packed_owned_for_candidate_rows(
-        &bed_prefix,
+        prefix,
         maf_threshold,
         max_missing_rate,
         het_threshold,
@@ -6580,8 +6582,9 @@ fn prepare_bed_logic_meta_and_packed_owned_for_candidate_rows(
         ));
     }
 
+    let is_pgen = crate::pgen::path_uses_pgen(prefix);
     let bed_prefix = normalize_plink_prefix_local(prefix);
-    let samples = core::read_fam(&bed_prefix)?;
+    let samples = core::read_fam(prefix)?;
     let n_samples = samples.len();
     if n_samples == 0 || n_samples != expected_n_samples {
         return Err(format!(
@@ -6609,11 +6612,31 @@ fn prepare_bed_logic_meta_and_packed_owned_for_candidate_rows(
     };
 
     const BIM_RANGE_QC_WINDOW_MB: usize = 128;
-    let mut bed_iter = BedSnpIter::new_for_grm_window(&bed_prefix, BIM_RANGE_QC_WINDOW_MB)?;
-    if bed_iter.n_samples() != n_samples || bed_iter.n_snps() != n_snps_total {
-        return Err("BED shape changed while preparing BIM range QC".to_string());
-    }
-    let bytes_per_snp = bed_iter.bytes_per_snp();
+    let mut bed_iter = if is_pgen {
+        None
+    } else {
+        let iter = BedSnpIter::new_for_grm_window(&bed_prefix, BIM_RANGE_QC_WINDOW_MB)?;
+        if iter.n_samples() != n_samples || iter.n_snps() != n_snps_total {
+            return Err("BED shape changed while preparing BIM range QC".to_string());
+        }
+        Some(iter)
+    };
+    let mut pgen_reader = if is_pgen {
+        let pgen_prefix = crate::pgen::normalize_pgen_prefix(&bed_prefix);
+        let pgen_path = std::path::PathBuf::from(format!("{pgen_prefix}.pgen"));
+        Some(crate::pgen::PgenReader::open(
+            &pgen_path,
+            n_samples,
+            n_snps_total,
+        )?)
+    } else {
+        None
+    };
+    let bytes_per_snp = if let Some(iter) = bed_iter.as_ref() {
+        iter.bytes_per_snp()
+    } else {
+        n_samples.div_ceil(4)
+    };
     let reserve_bytes = row_source_indices
         .len()
         .checked_mul(bytes_per_snp)
@@ -6634,86 +6657,145 @@ fn prepare_bed_logic_meta_and_packed_owned_for_candidate_rows(
     row_source_kept.reserve(row_source_indices.len());
     missing_rate_kept.reserve(row_source_indices.len());
     maf_kept.reserve(row_source_indices.len());
+    // Cap PGEN range decode batches to 32 MiB (aligned with Python's 32 MiB
+    // decode workspace budget) and read only candidate rows via
+    // read_source_rows_sparse so variable-length PGENs never load full
+    // variant-block payloads (which can exceed 50+ MiB for 2 sparse hits).
+    const PGEN_RANGE_QC_MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
+    let pgen_max_batch_rows =
+        (PGEN_RANGE_QC_MAX_BATCH_BYTES / bytes_per_snp.max(1)).clamp(1, 65_536);
+    let mut pgen_batch_buf = Vec::<u8>::new();
+    if pgen_reader.is_some() {
+        let alloc_rows = row_source_indices.len().min(pgen_max_batch_rows);
+        let alloc_bytes = alloc_rows
+            .checked_mul(bytes_per_snp)
+            .ok_or_else(|| "PGEN BIM range decode buffer length overflow".to_string())?;
+        pgen_batch_buf
+            .try_reserve_exact(alloc_bytes)
+            .map_err(|error| {
+                format!(
+                    "unable to reserve {alloc_bytes} bytes for PGEN BIM range decode buffer: {error}"
+                )
+            })?;
+        pgen_batch_buf.resize(alloc_bytes, 0);
+    }
+
+    let eval_row = |row: &[u8], candidate_index: usize| -> (bool, f32, f32) {
+        let (missing, het, hom_alt) = if stats_identity {
+            count_packed_row_counts(row, n_samples)
+        } else {
+            count_packed_row_counts_selected_with_excluded(
+                row,
+                n_samples,
+                selected_samples,
+                excluded_samples.as_deref(),
+            )
+        };
+        let non_missing = stats_n_samples.saturating_sub(missing);
+        let alt_sum = het.saturating_add(hom_alt.saturating_mul(2));
+        let missing_rate = if stats_n_samples > 0 {
+            (missing as f32) / (stats_n_samples as f32)
+        } else {
+            1.0_f32
+        };
+        let alt_freq = if non_missing > 0 {
+            (alt_sum as f32) / (2.0_f32 * non_missing as f32)
+        } else {
+            0.0_f32
+        };
+        let pass_num = if !rate_within_threshold(f64::from(missing_rate), max_missing_rate) {
+            false
+        } else if non_missing == 0 {
+            maf_threshold <= 0.0_f32
+        } else if apply_het_filter
+            && !rate_within_threshold((het as f64) / (non_missing as f64), het_threshold)
+        {
+            false
+        } else {
+            maf_passes_threshold_from_counts(alt_sum as f64, non_missing, maf_threshold)
+        };
+        let pass_snp =
+            !snps_only || candidate_snp_flags.is_some_and(|flags| flags[candidate_index]);
+        (pass_num && pass_snp, missing_rate, alt_freq)
+    };
 
     let mut evaluated = 0usize;
     while evaluated < row_source_indices.len() {
         let first_row = row_source_indices[evaluated];
-        bed_iter.ensure_window_for_snp(first_row)?;
-        let window_end = first_row + bed_iter.mapped_contiguous_snps_from(first_row);
-        let mut batch_end = evaluated + 1;
-        while batch_end < row_source_indices.len()
-            && row_source_indices[batch_end] >= first_row
-            && row_source_indices[batch_end] < window_end
-        {
-            batch_end += 1;
-        }
-        let batch_len = batch_end - evaluated;
-        row_eval_batch.resize(batch_len, (false, 0.0_f32, 0.0_f32));
-
-        let bed_ref = &bed_iter;
-        row_eval_batch
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(offset, destination)| {
-                let candidate_index = evaluated + offset;
-                let source_row = row_source_indices[candidate_index];
-                let row = bed_ref
-                    .packed_snp_bytes_at(source_row)
-                    .expect("validated BIM range BED row must be in mapped window");
-                let (missing, het, hom_alt) = if stats_identity {
-                    count_packed_row_counts(&row, n_samples)
-                } else {
-                    count_packed_row_counts_selected_with_excluded(
-                        &row,
-                        n_samples,
-                        selected_samples,
-                        excluded_samples.as_deref(),
-                    )
-                };
-                let non_missing = stats_n_samples.saturating_sub(missing);
-                let alt_sum = het.saturating_add(hom_alt.saturating_mul(2));
-                let missing_rate = if stats_n_samples > 0 {
-                    (missing as f32) / (stats_n_samples as f32)
-                } else {
-                    1.0_f32
-                };
-                let alt_freq = if non_missing > 0 {
-                    (alt_sum as f32) / (2.0_f32 * non_missing as f32)
-                } else {
-                    0.0_f32
-                };
-                let pass_num = if !rate_within_threshold(f64::from(missing_rate), max_missing_rate)
-                {
-                    false
-                } else if non_missing == 0 {
-                    maf_threshold <= 0.0_f32
-                } else if apply_het_filter
-                    && !rate_within_threshold((het as f64) / (non_missing as f64), het_threshold)
-                {
-                    false
-                } else {
-                    maf_passes_threshold_from_counts(alt_sum as f64, non_missing, maf_threshold)
-                };
-                let pass_snp =
-                    !snps_only || candidate_snp_flags.is_some_and(|flags| flags[candidate_index]);
-                *destination = (pass_num && pass_snp, missing_rate, alt_freq);
-            });
-
-        for (offset, &(keep, missing_rate, alt_freq)) in row_eval_batch.iter().enumerate() {
-            if !keep {
-                continue;
+        if let Some(reader) = pgen_reader.as_mut() {
+            let batch_end = (evaluated + pgen_max_batch_rows).min(row_source_indices.len());
+            let batch_rows = &row_source_indices[evaluated..batch_end];
+            let batch_len = batch_rows.len();
+            let batch_bytes = batch_len.saturating_mul(bytes_per_snp);
+            reader.read_source_rows_sparse(batch_rows, &mut pgen_batch_buf[..batch_bytes])?;
+            row_eval_batch.resize(batch_len, (false, 0.0_f32, 0.0_f32));
+            let batch_slice = &pgen_batch_buf[..batch_bytes];
+            row_eval_batch
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(offset, destination)| {
+                    let candidate_index = evaluated + offset;
+                    let row = &batch_slice[offset * bytes_per_snp..(offset + 1) * bytes_per_snp];
+                    *destination = eval_row(row, candidate_index);
+                });
+            for (offset, &(keep, missing_rate, alt_freq)) in row_eval_batch.iter().enumerate() {
+                if !keep {
+                    continue;
+                }
+                let source_row = batch_rows[offset];
+                packed_all_rows.extend_from_slice(
+                    &batch_slice[offset * bytes_per_snp..(offset + 1) * bytes_per_snp],
+                );
+                row_source_kept.push(source_row);
+                missing_rate_kept.push(missing_rate);
+                maf_kept.push(alt_freq);
             }
-            let source_row = row_source_indices[evaluated + offset];
-            let source_bytes = bed_iter
-                .packed_snp_bytes_at(source_row)
-                .ok_or_else(|| format!("BIM range BED row {source_row} left its mapped window"))?;
-            packed_all_rows.extend_from_slice(&source_bytes);
-            row_source_kept.push(source_row);
-            missing_rate_kept.push(missing_rate);
-            // Preserve the fused packed loader's A2-frequency orientation.
-            maf_kept.push(alt_freq);
+            evaluated = batch_end;
+        } else {
+            let iter = bed_iter
+                .as_mut()
+                .ok_or_else(|| "internal error: missing BED iterator".to_string())?;
+            iter.ensure_window_for_snp(first_row)?;
+            let window_end = first_row + iter.mapped_contiguous_snps_from(first_row);
+            let mut batch_end = evaluated + 1;
+            while batch_end < row_source_indices.len()
+                && row_source_indices[batch_end] >= first_row
+                && row_source_indices[batch_end] < window_end
+            {
+                batch_end += 1;
+            }
+            let batch_len = batch_end - evaluated;
+            row_eval_batch.resize(batch_len, (false, 0.0_f32, 0.0_f32));
+
+            let bed_ref = &*iter;
+            row_eval_batch
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(offset, destination)| {
+                    let candidate_index = evaluated + offset;
+                    let source_row = row_source_indices[candidate_index];
+                    let row = bed_ref
+                        .packed_snp_bytes_at(source_row)
+                        .expect("validated BIM range BED row must be in mapped window");
+                    *destination = eval_row(&row, candidate_index);
+                });
+
+            for (offset, &(keep, missing_rate, alt_freq)) in row_eval_batch.iter().enumerate() {
+                if !keep {
+                    continue;
+                }
+                let source_row = row_source_indices[evaluated + offset];
+                let source_bytes = iter
+                    .packed_snp_bytes_at(source_row)
+                    .ok_or_else(|| format!("BIM range BED row {source_row} left its mapped window"))?;
+                packed_all_rows.extend_from_slice(&source_bytes);
+                row_source_kept.push(source_row);
+                missing_rate_kept.push(missing_rate);
+                // Preserve the fused packed loader's A2-frequency orientation.
+                maf_kept.push(alt_freq);
+            }
+            evaluated = batch_end;
         }
-        evaluated = batch_end;
     }
 
     if row_source_kept.is_empty() {
@@ -9298,6 +9380,22 @@ pub fn prepare_bed_logic_meta_selected<'py>(
         prepared.n_samples,
         prepared.n_snps_total,
     ))
+}
+
+#[pyfunction]
+#[pyo3(signature = (prefix, bimranges))]
+pub fn count_bimrange_sites(
+    py: Python<'_>,
+    prefix: String,
+    bimranges: Vec<(String, i64, i64)>,
+) -> PyResult<usize> {
+    let normalized =
+        core::normalize_bimranges(Some(bimranges)).map_err(PyValueError::new_err)?;
+    py.detach(move || {
+        let mut reader = core::BimChunkReader::open(&prefix)?;
+        reader.count_matching_sites(&normalized)
+    })
+    .map_err(PyRuntimeError::new_err)
 }
 
 #[pyfunction]

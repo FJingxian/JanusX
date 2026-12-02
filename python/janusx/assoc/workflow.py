@@ -437,6 +437,11 @@ def _pgen_stream_qc_bypasses_prepared_meta(
     )
 
 
+_BIMRANGE_SITE_COUNT_CACHE: dict[
+    tuple[str, int, int, tuple[tuple[str, int, int], ...]], int
+] = {}
+
+
 def _packed_model_fused_qc_eligible(
     *,
     model_token: str,
@@ -472,13 +477,13 @@ def _packed_model_fused_qc_eligible(
             f"Invalid {env_key} value {raw_value!r}; expected "
             "1/true/yes/on or 0/false/no/off."
         )
+    _ = bimranges
     if (
         not bool(fused_binding_available)
         or str(genetic_model).strip().lower() != "add"
         or str(row_stat_mode).strip().lower() not in {"strict-train", "global"}
         or not bed_prefix
         or bool(packed_preload_ready)
-        or bool(bimranges)
     ):
         return False
 
@@ -487,6 +492,84 @@ def _packed_model_fused_qc_eligible(
         return False
     source_kind, source_prefix = resolved_source
 
+    range_list = (
+        [(str(chrom), int(start), int(end)) for chrom, start, end in bimranges]
+        if bimranges
+        else []
+    )
+
+    def _estimate_range_site_count(source_input: str) -> Union[int, None]:
+        if not range_list:
+            return None
+        meta_path = (
+            f"{source_prefix}.bim"
+            if source_kind == "bfile"
+            else pvar_path_for_prefix(source_prefix)
+        )
+        cache_key: Union[
+            tuple[str, int, int, tuple[tuple[str, int, int], ...]], None
+        ] = None
+        try:
+            st = os.stat(meta_path)
+            cache_key = (
+                os.path.abspath(meta_path),
+                int(st.st_mtime_ns),
+                int(st.st_size),
+                tuple(range_list),
+            )
+            cached = _BIMRANGE_SITE_COUNT_CACHE.get(cache_key)
+            if cached is not None:
+                return int(cached)
+        except OSError:
+            cache_key = None
+
+        matched: Union[int, None] = None
+        counter = getattr(jxrs, "count_bimrange_sites", None)
+        if callable(counter):
+            try:
+                matched = max(0, int(counter(str(source_input), range_list)))
+            except Exception:
+                matched = None
+        if matched is None:
+            # Pure-Python fallback for plain .bim / .pvar when extension lacks count_bimrange_sites.
+            if not os.path.isfile(meta_path) or str(meta_path).lower().endswith(".zst"):
+                return None
+            norm_ranges = [
+                (_normalize_bimrange_chr(c), min(s, e), max(s, e))
+                for c, s, e in range_list
+            ]
+            count = 0
+            chrom_col = 0
+            pos_col = 3 if source_kind == "bfile" else 1
+            with open(meta_path, "r", encoding="utf-8", errors="replace") as fh:
+                for raw in fh:
+                    line = raw.strip()
+                    if not line or line.startswith("##"):
+                        continue
+                    if line.startswith("#"):
+                        header = line.lstrip("#").split()
+                        upper = [h.upper() for h in header]
+                        if "CHROM" in upper and "POS" in upper:
+                            chrom_col = upper.index("CHROM")
+                            pos_col = upper.index("POS")
+                        continue
+                    parts = line.split()
+                    if len(parts) <= max(chrom_col, pos_col):
+                        continue
+                    try:
+                        pos_val = int(parts[pos_col])
+                    except ValueError:
+                        continue
+                    ck = _normalize_bimrange_chr(parts[chrom_col])
+                    if any(ck == rc and rs <= pos_val <= re for rc, rs, re in norm_ranges):
+                        count += 1
+            matched = count
+        if cache_key is not None:
+            if len(_BIMRANGE_SITE_COUNT_CACHE) >= 256:
+                _BIMRANGE_SITE_COUNT_CACHE.clear()
+            _BIMRANGE_SITE_COUNT_CACHE[cache_key] = int(matched)
+        return matched
+
     try:
         budget_mb = float(memory_budget_mb)
         if not np.isfinite(budget_mb) or budget_mb <= 0.0:
@@ -494,11 +577,37 @@ def _packed_model_fused_qc_eligible(
         bed_path = f"{source_prefix}.bed"
         pgen_path = f"{source_prefix}.pgen"
         if source_kind == "bfile" and os.path.isfile(bed_path):
-            packed_bytes = max(0, int(os.path.getsize(bed_path)) - 3)
-            required_bytes = int(np.ceil(float(packed_bytes) * 1.06))
-            if bool(snps_only):
-                bim_bytes = int(os.path.getsize(f"{source_prefix}.bim"))
-                required_bytes += int(np.ceil(float(bim_bytes) * 1.5))
+            if range_list:
+                bed_input = canonical_plink_input_path(source_prefix, "bfile")
+                if n_samples is None or int(n_samples) <= 0:
+                    try:
+                        n_samples = len(_plink_fam_sample_ids(bed_input))
+                    except (OSError, TypeError, ValueError, OverflowError):
+                        return False
+                if int(n_samples) <= 0:
+                    return False
+                range_snps = _estimate_range_site_count(bed_input)
+                if range_snps is None:
+                    packed_bytes = max(0, int(os.path.getsize(bed_path)) - 3)
+                    required_bytes = int(np.ceil(float(packed_bytes) * 1.06))
+                else:
+                    packed_bytes = ((int(n_samples) + 3) // 4) * int(range_snps)
+                    packed_metadata_bytes = 17 * int(range_snps)
+                    decode_workspace_bytes = min(
+                        128 * 1024 * 1024,
+                        max(32 * 1024 * 1024, packed_bytes),
+                    )
+                    required_bytes = (
+                        int(np.ceil(float(packed_bytes) * 1.06))
+                        + packed_metadata_bytes
+                        + decode_workspace_bytes
+                    )
+            else:
+                packed_bytes = max(0, int(os.path.getsize(bed_path)) - 3)
+                required_bytes = int(np.ceil(float(packed_bytes) * 1.06))
+                if bool(snps_only):
+                    bim_bytes = int(os.path.getsize(f"{source_prefix}.bim"))
+                    required_bytes += int(np.ceil(float(bim_bytes) * 1.5))
         elif (
             source_kind == "pfile"
             and os.path.isfile(pgen_path)
@@ -507,25 +616,32 @@ def _packed_model_fused_qc_eligible(
             and n_snps is not None
             and int(n_snps) > 0
         ):
+            pgen_input = canonical_plink_input_path(source_prefix, "pfile")
             if n_samples is None or int(n_samples) <= 0:
                 # Explicit -mem skips the early genotype inspection. In that
                 # case, count the full PGEN sample table rather than using the
                 # phenotype/GRM intersection, which can understate the packed
                 # matrix size FarmCPU will retain.
                 try:
-                    pgen_input = canonical_plink_input_path(source_prefix, "pfile")
                     n_samples = len(_plink_fam_sample_ids(pgen_input))
                 except (OSError, TypeError, ValueError, OverflowError):
                     return False
             if int(n_samples) <= 0:
                 return False
+            effective_n_snps = int(n_snps)
+            if range_list:
+                range_snps = _estimate_range_site_count(pgen_input)
+                if range_snps is not None:
+                    effective_n_snps = int(range_snps)
             # PGEN can be substantially smaller on disk than its decoded
             # packed hard-call matrix. Budget against the unpacked matrix, the
             # compact QC metadata, a decode block, and Vec growth headroom.
-            packed_bytes = ((int(n_samples) + 3) // 4) * int(n_snps)
-            pvar_mask_bytes = int(n_snps) if bool(snps_only) else 0
-            packed_metadata_bytes = 17 * int(n_snps)
-            decode_workspace_bytes = 32 * 1024 * 1024
+            bytes_per_snp = (int(n_samples) + 3) // 4
+            packed_bytes = bytes_per_snp * effective_n_snps
+            pvar_mask_bytes = effective_n_snps if bool(snps_only) else 0
+            packed_metadata_bytes = 17 * effective_n_snps
+            # Matches PGEN_RANGE_QC_MAX_SPAN_BYTES (32 MiB) in gfreader.rs.
+            decode_workspace_bytes = max(32 * 1024 * 1024, bytes_per_snp)
             required_bytes = (
                 2 * packed_bytes
                 + packed_metadata_bytes
@@ -10592,6 +10708,7 @@ def _run_gwas_pipeline_impl(
                         trait_one: list[str],
                         emit_trait_header_model: bool,
                         trait_prepared_meta: Union[dict[str, object], None] = None,
+                        fused_qc: bool = False,
                     ) -> None:
                         run_chunked_gwas_lmm_lm(
                             model_name="fvlmm",
@@ -10626,6 +10743,7 @@ def _run_gwas_pipeline_impl(
                             force_model=bool(args.force_model),
                             trait_prepared_meta=trait_prepared_meta,
                             bimranges=scan_bimranges,
+                            fused_qc=fused_qc,
                         )
 
                     def _run_route_lm_stream(
@@ -10674,6 +10792,7 @@ def _run_gwas_pipeline_impl(
                         trait_one: list[str],
                         emit_trait_header_model: bool,
                         trait_prepared_meta: Union[dict[str, object], None] = None,
+                        fused_qc: bool = False,
                     ) -> None:
                         run_chunked_gwas_lmm_lm(
                             model_name="lmm",
@@ -10708,12 +10827,14 @@ def _run_gwas_pipeline_impl(
                             force_model=bool(args.force_model),
                             trait_prepared_meta=trait_prepared_meta,
                             bimranges=scan_bimranges,
+                            fused_qc=bool(fused_qc),
                         )
 
                     def _run_route_lmm2_stream(
                         trait_one: list[str],
                         emit_trait_header_model: bool,
                         trait_prepared_meta: Union[dict[str, object], None] = None,
+                        fused_qc: bool = False,
                     ) -> None:
                         run_chunked_gwas_lmm_lm(
                             model_name="lmm2",
@@ -10748,6 +10869,7 @@ def _run_gwas_pipeline_impl(
                             force_model=bool(args.force_model),
                             trait_prepared_meta=trait_prepared_meta,
                             bimranges=scan_bimranges,
+                            fused_qc=bool(fused_qc),
                         )
 
                     def _run_route_farmcpu(
@@ -11033,10 +11155,6 @@ def _run_gwas_pipeline_impl(
                     ) -> bool:
                         route_key = str(route_name).lower().strip()
                         model_key = str(model_token or "").lower().strip()
-                        if len(scan_bimranges) > 0 and model_key in {"lmm", "lmm2", "fvlmm"}:
-                            # Unified LMM/LMM2/FvLMM Rust pipelines filter -bimrange via
-                            # precomputed row_indices rather than an inline range argument.
-                            return False
                         if model_key == "lm":
                             binding_available = hasattr(jxrs, "lm_stream_bed_to_tsv")
                         elif model_key == "lmm":
@@ -11044,16 +11162,35 @@ def _run_gwas_pipeline_impl(
                                 hasattr(jxrs, "lmm_reml_assoc_bed_to_tsv_f32")
                                 and os.environ.get("JX_DISABLE_LMM_UNIFIED") != "1"
                             )
+                            if scan_bimranges and binding_available:
+                                signature = getattr(
+                                    jxrs.lmm_reml_assoc_bed_to_tsv_f32,
+                                    "__text_signature__",
+                                    "",
+                                ) or ""
+                                binding_available = "bimranges" in signature
                         elif model_key == "lmm2":
                             binding_available = bool(
                                 hasattr(jxrs, "lmm_reml_lmm2_assoc_bed_to_tsv_f32")
                                 and os.environ.get("JX_DISABLE_LMM2_UNIFIED") != "1"
                             )
+                            if scan_bimranges and binding_available:
+                                signature = getattr(
+                                    jxrs.lmm_reml_lmm2_assoc_bed_to_tsv_f32,
+                                    "__text_signature__",
+                                    "",
+                                ) or ""
+                                binding_available = "bimranges" in signature
                         elif model_key == "fvlmm":
                             binding_available = bool(
                                 hasattr(jxrs, "fvlmm_assoc_bed_to_tsv_f32")
                                 and os.environ.get("JX_DISABLE_FVLMM_UNIFIED") != "1"
                             )
+                            if scan_bimranges and binding_available:
+                                signature = getattr(
+                                    jxrs.fvlmm_assoc_bed_to_tsv_f32, "__text_signature__", ""
+                                ) or ""
+                                binding_available = "bimranges" in signature
                         else:
                             binding_available = False
                         resolved_source = (
@@ -11872,7 +12009,7 @@ def _run_gwas_pipeline_impl(
                                     trait_prepared_meta=trait_meta_shared,
                                 )
                             elif route in stream_model_routes:
-                                if mk == "lm":
+                                if mk in {"lm", "lmm", "lmm2", "fvlmm"}:
                                     route_handler(
                                         trait_one,
                                         bool(emit_trait_header_model),

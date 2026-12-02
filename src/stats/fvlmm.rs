@@ -38,7 +38,7 @@ use crate::decode::{
     decode_centered_block_packed_model_f32, AdditiveDecodePlan, PackedGeneticModel,
 };
 use crate::gfcore;
-use crate::gfcore::BimChunkReader;
+use crate::gfcore::{BimChunkReader, BimRangeSelection};
 use crate::gfreader::{evaluate_packed_bed_row_qc, is_simple_snp_allele};
 use crate::gload::{PackedBedSourceReader, WindowedBedMatrix};
 use crate::kmer::KfileAssocSource;
@@ -2067,6 +2067,7 @@ pub fn fvlmm_assoc_chunk_from_snp_to_tsv_f32<'py>(
     progress_callback = None,
     progress_every = 0,
     mmap_window_mb = None,
+    bimranges = None,
 ))]
 pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
     py: Python<'py>,
@@ -2093,6 +2094,7 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
     progress_callback: Option<Py<PyAny>>,
     progress_every: usize,
     mmap_window_mb: Option<usize>,
+    bimranges: Option<Vec<(String, i64, i64)>>,
 ) -> PyResult<(usize, f64, f64)> {
     let s_slice = s.as_slice()?;
     let xcov_arr = xcov.as_array();
@@ -2187,6 +2189,12 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
         }
     };
 
+    let bimranges = gfcore::normalize_bimranges(bimranges).map_err(PyRuntimeError::new_err)?;
+    if !bimranges.is_empty() && prepared_meta_input.is_some() {
+        return Err(PyRuntimeError::new_err(
+            "bimranges cannot be combined with prepared row metadata",
+        ));
+    }
     let bed_prefix_owned = bed_prefix.to_string();
     let out_tsv_owned = out_tsv.to_string();
 
@@ -2374,14 +2382,15 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
 
             // --- Producer: count (rayon) + filter + metadata + decode ---
             let mut chunk_start = 0usize;
+            let mut matched_range_rows = false;
             let producer_err = Arc::new(OnceLock::<String>::new());
             let producer_err_bg = Arc::clone(&producer_err);
             let producer = |chunk: &mut StreamingChunk| -> bool {
+                chunk.clear();
                 if chunk_start >= total_scan_units {
                     return false;
                 }
                 let decode_t0 = stage_timing.then(Instant::now);
-                chunk.clear();
                 let nominal_chunk_end = (chunk_start + scan_chunk_snps).min(total_scan_units);
                 let chunk_end = if use_pread_bed {
                     prepared_meta
@@ -2420,14 +2429,42 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                     chunk_start = chunk_end;
                     return chunk_start < total_scan_units;
                 }
-                let chunk_packed: &[u8] = if use_pread_bed {
-                    let (source_start, source_end) = match prepared_batch.as_ref() {
-                        Some((source_rows, _, _, _)) => (
-                            source_rows[0],
-                            source_rows[source_rows.len() - 1].saturating_add(1),
-                        ),
-                        None => (chunk_start, chunk_end),
+                let ranged_sites = if bimranges.is_empty() {
+                    None
+                } else {
+                    let sites = match bim_reader.read_range_filtered(
+                        chunk_start,
+                        chunk_end,
+                        |_, chrom, pos| {
+                            Ok(if gfcore::site_matches_bimranges(chrom, pos, &bimranges) {
+                                BimRangeSelection::Keep
+                            } else {
+                                BimRangeSelection::Skip
+                            })
+                        },
+                    ) {
+                        Ok((sites, _)) => sites,
+                        Err(e) => {
+                            let _ = producer_err_bg.set(e);
+                            return false;
+                        }
                     };
+                    if sites.is_empty() {
+                        chunk.scanned_to = chunk_end;
+                        chunk_start = chunk_end;
+                        return chunk_start < total_scan_units;
+                    }
+                    matched_range_rows = true;
+                    Some(sites)
+                };
+                let (source_start, source_end) = if let Some(sites) = ranged_sites.as_ref() {
+                    (sites[0].0, sites[sites.len() - 1].0 + 1)
+                } else if let Some((rows, _, _, _)) = prepared_batch.as_ref() {
+                    (rows[0], rows[rows.len() - 1] + 1)
+                } else {
+                    (chunk_start, chunk_end)
+                };
+                let chunk_packed: &[u8] = if use_pread_bed {
                     let reader = match packed_reader.as_mut() {
                         Some(reader) => reader,
                         None => {
@@ -2468,7 +2505,7 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                             .set("internal error: missing windowed BED reader".to_string());
                         return false;
                     };
-                    match window.read_source_range(chunk_start, chunk_end) {
+                    match window.read_source_range(source_start, source_end) {
                         Ok(slice) => slice,
                         Err(e) => {
                             let _ = producer_err_bg.set(e);
@@ -2476,9 +2513,14 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                         }
                     }
                 };
-                let chunk_sites = if let Some((source_rows, _, _, _)) = prepared_batch.as_ref() {
+                let (scan_offsets, chunk_sites) = if let Some(sites) = ranged_sites {
+                    sites
+                        .into_iter()
+                        .map(|(row, site)| (row - source_start, site))
+                        .unzip()
+                } else if let Some((source_rows, _, _, _)) = prepared_batch.as_ref() {
                     match bim_reader.read_selected_rows(source_rows) {
-                        Ok(sites) => sites,
+                        Ok(sites) => (Vec::new(), sites),
                         Err(e) => {
                             let _ = producer_err_bg.set(e);
                             return false;
@@ -2486,7 +2528,7 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                     }
                 } else {
                     match bim_reader.read_range(chunk_start, chunk_end) {
-                        Ok(sites) => sites,
+                        Ok(sites) => (Vec::new(), sites),
                         Err(e) => {
                             let _ = producer_err_bg.set(e);
                             return false;
@@ -2519,10 +2561,10 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                     }
                 } else {
                     // ---- rayon parallel: per-SNP counting + numeric filter ----
-                    let counts: Vec<Option<SnpCounts>> = (chunk_start..chunk_end)
+                    let counts: Vec<Option<SnpCounts>> = (0..chunk_sites.len())
                         .into_par_iter()
-                        .map(|snp_idx| {
-                            let local_idx = snp_idx - chunk_start;
+                        .map(|offset| {
+                            let local_idx = scan_offsets.get(offset).copied().unwrap_or(offset);
                             let row = &chunk_packed
                                 [local_idx * bytes_per_snp..(local_idx + 1) * bytes_per_snp];
                             let qc = evaluate_packed_bed_row_qc(
@@ -2571,7 +2613,9 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                             }
                         }
                         let snp_name = resolve_snp_name(&site.snp, &site.chrom, site.pos);
-                        chunk.indices.push(offset);
+                        chunk
+                            .indices
+                            .push(scan_offsets.get(offset).copied().unwrap_or(offset));
                         chunk.flip.push(cnts.flip);
                         chunk.maf.push(cnts.maf);
                         chunk.miss_rate.push(cnts.miss_rate);
@@ -2694,6 +2738,9 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
             }
             if prepared_meta.is_none() {
                 bim_reader.ensure_exhausted(n_snps)?;
+            }
+            if !bimranges.is_empty() && !matched_range_rows {
+                return Err("No SNPs match -bimrange/--bimrange.".to_string());
             }
 
             if let Some(ref cb) = progress_callback {

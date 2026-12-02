@@ -218,8 +218,9 @@ use gblup::{
 };
 use gffanno::GffAnnotationIndex;
 use gfreader::{
-    bed_filter_to_plink_rust, bed_mmap_filter_to_plink_rust, count_hmp_snps, count_vcf_snps,
-    load_bed_2bit_packed, load_bim_columns, prepare_bed_2bit_packed, prepare_bed_fused_qc_packed,
+    bed_filter_to_plink_rust, bed_mmap_filter_to_plink_rust, count_bimrange_sites,
+    count_hmp_snps, count_vcf_snps, load_bed_2bit_packed, load_bim_columns,
+    prepare_bed_2bit_packed, prepare_bed_fused_qc_packed,
     prepare_bed_logic_keep_mask, prepare_bed_logic_keep_mask_pure_line,
     prepare_bed_logic_meta_selected, scan_bed_2bit_packed_stats, BedChunkReader,
     BedChunkReaderFromMeta, HmpChunkReader, PgenChunkReader, SiteInfo, TxtChunkReader,
@@ -701,6 +702,7 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(prepare_bed_logic_keep_mask_pure_line, m)?)?;
     m.add_function(wrap_pyfunction!(prepare_bed_logic_meta_selected, m)?)?;
     m.add_function(wrap_pyfunction!(prepare_bed_fused_qc_packed, m)?)?;
+    m.add_function(wrap_pyfunction!(count_bimrange_sites, m)?)?;
     m.add_function(wrap_pyfunction!(load_bim_columns, m)?)?;
     m.add_function(wrap_pyfunction!(g2p_simulate_py, m)?)?;
 

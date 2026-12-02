@@ -4706,6 +4706,7 @@ def run_lm_stream_bed_single_entry(
     mmap_limit: bool = False,
     trait_prepared_meta: Union[dict[str, object], None] = None,
     fused_qc: bool = False,
+    bimranges: Optional[list[tuple[str, int, int]]] = None,
 ) -> None:
     if str(genetic_model).strip().lower() != "add":
         raise ValueError("GWAS currently supports only additive coding (model='add').")
@@ -4923,6 +4924,11 @@ def run_lm_stream_bed_single_entry(
                     lm_base_kwargs["row_flip"] = prepared_row_flip
                     lm_base_kwargs["row_missing"] = prepared_row_missing
                     lm_base_kwargs["row_maf"] = prepared_row_maf
+                elif bimranges:
+                    lm_base_kwargs["bimranges"] = [
+                        (str(chrom), int(start), int(end))
+                        for chrom, start, end in bimranges
+                    ]
                 if bool(fused_qc) and not is_pgen:
                     lm_base_kwargs["fused_qc"] = True
 

@@ -1399,6 +1399,14 @@ def run_chunked_gwas_lmm_lm(
             "lm_pgen_to_tsv_f32" if lm_is_pgen else "lm_stream_bed_to_tsv",
             None,
         )
+        lm_has_prepared_meta_binding = bool(
+            trait_prepared_meta is not None
+            and lm_rust_fn is not None
+            and (
+                not lm_is_pgen
+                or "row_indices" in (getattr(lm_rust_fn, "__text_signature__", "") or "")
+            )
+        )
         lm_range_single_entry = bool(
             bimranges
             and trait_prepared_meta is None
@@ -1411,7 +1419,11 @@ def run_chunked_gwas_lmm_lm(
                 hasattr(jxrs, "lm_stream_bed_to_tsv")
                 or hasattr(jxrs, "lm_pgen_to_tsv_f32")
             )
-            and (not bool(bimranges) or lm_range_single_entry)
+            and (
+                (not bool(bimranges) and (trait_prepared_meta is None or lm_has_prepared_meta_binding))
+                or lm_range_single_entry
+                or lm_has_prepared_meta_binding
+            )
         )
         if can_single_entry:
             _log_file_only(

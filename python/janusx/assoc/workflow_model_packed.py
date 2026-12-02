@@ -4871,7 +4871,12 @@ def run_lm_stream_bed_single_entry(
         prepared_row_flip = None
         prepared_row_missing = None
         prepared_row_maf = None
-        if isinstance(trait_prepared_meta, dict) and not is_pgen:
+        pgen_supports_prepared_meta = bool(
+            not is_pgen
+            or "row_indices"
+            in (getattr(getattr(jxrs, "lm_pgen_to_tsv_f32", None), "__text_signature__", "") or "")
+        )
+        if isinstance(trait_prepared_meta, dict) and pgen_supports_prepared_meta:
             try:
                 prepared_row_indices = np.ascontiguousarray(
                     np.asarray(trait_prepared_meta["row_indices"], dtype=np.int64).reshape(-1),

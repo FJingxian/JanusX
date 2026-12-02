@@ -1141,29 +1141,47 @@ impl PgenReader {
             .anchor_rows
             .get(first_anchor_idx)
             .ok_or_else(|| format!("PGEN block {block_idx} has no preceding anchor"))?;
-        let byte_start = self.block_meta.record_offsets[anchor_row];
-        let byte_end = self.block_meta.record_offsets[local_row + 1];
-        let mut record_bytes = vec![0u8; byte_end - byte_start];
-        if !record_bytes.is_empty() {
-            let file_offset = self.variant_block_offsets[block_idx]
-                .checked_add(byte_start as u64)
-                .ok_or_else(|| "PGEN sparse row offset overflow".to_string())?;
-            crate::gload::read_file_exact_at(self.file.get_ref(), &mut record_bytes, file_offset)?;
-        }
+        let read_and_decode_row =
+            |row: usize,
+             record_buf: &mut Vec<u8>,
+             current: &mut [u8],
+             base: &mut [u8]|
+             -> Result<(), String> {
+                let rec_start = self.block_meta.record_offsets[row];
+                let rec_end = self.block_meta.record_offsets[row + 1];
+                let rec_len = rec_end - rec_start;
+                record_buf.clear();
+                record_buf.resize(rec_len, 0);
+                if rec_len > 0 {
+                    let file_offset = self.variant_block_offsets[block_idx]
+                        .checked_add(rec_start as u64)
+                        .ok_or_else(|| "PGEN sparse row offset overflow".to_string())?;
+                    crate::gload::read_file_exact_at(
+                        self.file.get_ref(),
+                        &mut record_buf[..rec_len],
+                        file_offset,
+                    )?;
+                }
+                decode_packed_record(
+                    self.block_meta.record_types[row],
+                    &record_buf[..rec_len],
+                    self.n_samples,
+                    block_start + row,
+                    &self.path,
+                    current,
+                    base,
+                )
+            };
+        let mut record_bytes = Vec::<u8>::new();
         let mut current = vec![0u8; self.bytes_per_variant];
         let mut base = vec![0u8; self.bytes_per_variant];
-        for row in anchor_row..=local_row {
-            let start = self.block_meta.record_offsets[row] - byte_start;
-            let end = self.block_meta.record_offsets[row + 1] - byte_start;
-            decode_packed_record(
-                self.block_meta.record_types[row],
-                &record_bytes[start..end],
-                self.n_samples,
-                block_start + row,
-                &self.path,
-                &mut current,
-                &mut base,
-            )?;
+        // Every record strictly between `anchor_row` and `local_row` is an LD
+        // difflist (type 2 or 3) that reads `base` without modifying it.
+        // Reading only the anchor record and (when distinct) the target record
+        // avoids allocating or decoding long intermediate LD chains.
+        read_and_decode_row(anchor_row, &mut record_bytes, &mut current, &mut base)?;
+        if local_row != anchor_row {
+            read_and_decode_row(local_row, &mut record_bytes, &mut current, &mut base)?;
         }
         for (dst, &category_byte) in out[..self.bytes_per_variant].iter_mut().zip(&current) {
             *dst = pgen_category_byte_to_row_byte(category_byte);

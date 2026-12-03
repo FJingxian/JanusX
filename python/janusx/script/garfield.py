@@ -683,7 +683,6 @@ def _prepare_site_keep(
     snps_only: bool,
     threads: int,
     use_spinner: bool,
-    global_stats: bool,
 ) -> np.ndarray:
     if len(sample_ids) == 0:
         raise ValueError("GARFIELD metadata statistics require at least one sample.")
@@ -691,14 +690,9 @@ def _prepare_site_keep(
         [int(sample_index_map[str(sid)]) for sid in sample_ids],
         dtype=np.int64,
     )
-    if bool(global_stats):
-        task_label = "Computing global row statistics..."
-        fail_label = "Computing global row statistics ...Failed"
-        done_label = "Computing global row statistics ...Finished"
-    else:
-        task_label = "Computing trait-subset row statistics..."
-        fail_label = "Computing trait-subset row statistics ...Failed"
-        done_label = "Computing trait-subset row statistics ...Finished"
+    task_label = "Computing trait-subset row statistics..."
+    fail_label = "Computing trait-subset row statistics ...Failed"
+    done_label = "Computing trait-subset row statistics ...Finished"
     mmap_window_mb = _common_resolve_decode_mmap_window_mb(
         str(genofile),
         int(len(sample_ids)),
@@ -734,8 +728,7 @@ def _prepare_site_keep(
         except BaseException:
             task.fail(fail_label)
             raise
-        suffix = "; reused across traits" if bool(global_stats) else ""
-        task.complete(f"{done_label} (nSNP={kept_n}{suffix})")
+        task.complete(f"{done_label} (nSNP={kept_n})")
     return site_keep
 
 
@@ -2199,17 +2192,6 @@ def main() -> None:
             "or the order-2 AllPair stage of pair-triple; default: off)."
         ),
     )
-    optional_group.add_argument(
-        "-global",
-        "--global",
-        dest="global_stats",
-        action="store_true",
-        default=False,
-        help=(
-            "Compute GARFIELD pure-line row statistics once on the full overlapping sample pool "
-            "and reuse the keep mask across traits. Default is per-trait row statistics."
-        ),
-    )
     optional_group.add_argument("-layer", "--layer", type=int, default=None, help="Maximum beam-search rule depth (default: 2).")
     dev_group = parser.add_argument_group("Development Arguments (show with -dev)")
     dev_group.add_argument(
@@ -3065,14 +3047,12 @@ def main() -> None:
         and _is_ld_tag_max6_backend(args.search_backend)
         and bool(args.grm_int)
         and not max6_audit_requested
-        and not bool(args.global_stats)
     )
     fused_max6_gene = bool(
         str(args.scan_mode).lower() in {"gene", "geneset"}
         and _is_ld_tag_max6_backend(args.search_backend)
         and bool(args.grm_int)
         and not max6_audit_requested
-        and not bool(args.global_stats)
     )
     fused_max6_stream = fused_max6_window or fused_max6_gene
     use_prepared_max6 = bool(
@@ -3096,20 +3076,6 @@ def main() -> None:
         scan_unit_total = 1
     global_site_keep: Optional[np.ndarray] = None
     prepared_max6_qc_mask: Optional[np.ndarray] = None
-    if bool(args.global_stats) and not use_prepared_max6:
-        global_site_keep = _prepare_site_keep(
-            genofile=gfile,
-            sample_ids=list(sample_pool),
-            sample_index_map=sample_index_map,
-            n_snps=int(_n_snps),
-            maf_threshold=float(args.maf),
-            max_missing_rate=float(args.geno),
-            het_threshold=float(args.het),
-            snps_only=False,
-            threads=int(args.thread),
-            use_spinner=use_spinner,
-            global_stats=True,
-        )
     if args.scan_mode in {"gene", "geneset"}:
         if len(args.genefiles) <= 0 or not args.gff3:
             raise ValueError(
@@ -3209,12 +3175,7 @@ def main() -> None:
                 "Unique-pair family ready "
                 f"(N_unique={format_max6_count(prepared_max6_universe.unique_pair_count)})...Finished"
             )
-        if bool(args.global_stats) and aligned_grm is None:
-            prepared_max6_qc_mask = np.asarray(
-                prepared_max6_universe.global_site_keep,
-                dtype=np.bool_,
-            )
-            global_site_keep = prepared_max6_qc_mask
+
         prepared_max6_tags = None
 
     _emit_plain_info_line(
@@ -3307,7 +3268,6 @@ def main() -> None:
                 snps_only=False,
                 threads=int(args.thread),
                 use_spinner=use_spinner,
-                global_stats=False,
             )
         # Binary traits are accepted: LMM residualization produces continuous residuals,
         # and centered-gain scoring is valid on any finite y (including 0/1).

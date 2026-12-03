@@ -4,7 +4,7 @@ use crate::kmer::jxk::{
 };
 use crate::kmer::progress::ProgressFn;
 use crate::kmer::record::read_rec_opt;
-use crate::pgen_writer::encode_presence_samples_record;
+use crate::pgen_writer::{encode_presence_samples_record_with_scratch, PresenceEncodeScratch};
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 use rayon::ThreadPoolBuilder;
@@ -258,6 +258,7 @@ fn heap_merge_sample_kmers(
     pgen_lengths_part: &Path,
     present_samples: &mut Vec<u32>,
     record_buf: &mut Vec<u8>,
+    encode_scratch: &mut PresenceEncodeScratch,
     written: &mut u64,
     pgen_max_record_len: &mut u32,
     pgen_max_record_type: &mut u8,
@@ -308,8 +309,13 @@ fn heap_merge_sample_kmers(
         }
 
         writers.bkmer.write_all(&current_kmer.to_le_bytes())?;
-        let rtype = encode_presence_samples_record(n_samples, present_samples, record_buf)
-            .map_err(anyhow::Error::msg)?;
+        let rtype = encode_presence_samples_record_with_scratch(
+            n_samples,
+            present_samples,
+            record_buf,
+            encode_scratch,
+        )
+        .map_err(anyhow::Error::msg)?;
         let rlen = u32::try_from(record_buf.len())
             .context("PGEN presence record exceeds u32 length limit")?;
         writers.rec.write_all(record_buf)?;
@@ -344,6 +350,7 @@ fn merge_bucket_from_jxk_single_pass(
     let mut writers_opt = None;
     let mut present_samples = Vec::<u32>::with_capacity(n_samples);
     let mut record_buf = Vec::<u8>::new();
+    let mut encode_scratch = PresenceEncodeScratch::default();
     let mut written = 0u64;
     let mut pgen_max_record_len = 0u32;
     let mut pgen_max_record_type = 0u8;
@@ -359,6 +366,7 @@ fn merge_bucket_from_jxk_single_pass(
         &pgen_lengths_part,
         &mut present_samples,
         &mut record_buf,
+        &mut encode_scratch,
         &mut written,
         &mut pgen_max_record_len,
         &mut pgen_max_record_type,
@@ -411,6 +419,7 @@ fn merge_bucket_from_jxk_bounded(
     let mut writers_opt = None;
     let mut present_samples = Vec::<u32>::with_capacity(n_samples);
     let mut record_buf = Vec::<u8>::new();
+    let mut encode_scratch = PresenceEncodeScratch::default();
     let mut written = 0u64;
     let mut pgen_max_record_len = 0u32;
     let mut pgen_max_record_type = 0u8;
@@ -445,6 +454,7 @@ fn merge_bucket_from_jxk_bounded(
             &pgen_lengths_part,
             &mut present_samples,
             &mut record_buf,
+            &mut encode_scratch,
             &mut written,
             &mut pgen_max_record_len,
             &mut pgen_max_record_type,
@@ -515,8 +525,13 @@ fn merge_bucket_from_jxk_bounded(
                 )?),
             };
             writers.bkmer.write_all(&current_kmer.to_le_bytes())?;
-            let rtype = encode_presence_samples_record(n_samples, present, &mut record_buf)
-                .map_err(anyhow::Error::msg)?;
+            let rtype = encode_presence_samples_record_with_scratch(
+                n_samples,
+                present,
+                &mut record_buf,
+                &mut encode_scratch,
+            )
+            .map_err(anyhow::Error::msg)?;
             let rlen = u32::try_from(record_buf.len())
                 .context("PGEN presence record exceeds u32 length limit")?;
             writers.rec.write_all(&record_buf)?;
@@ -612,6 +627,7 @@ fn merge_bucket(
 
     let mut present_samples = Vec::<u32>::new();
     let mut record_buf = Vec::<u8>::new();
+    let mut encode_scratch = PresenceEncodeScratch::default();
     let mut written = 0u64;
     let mut pgen_max_record_len = 0u32;
     let mut pgen_max_record_type = 0u8;
@@ -642,9 +658,13 @@ fn merge_bucket(
         }
 
         bkmer_writer.write_all(&current_kmer.to_le_bytes())?;
-        let rtype =
-            encode_presence_samples_record(config.n_samples, &present_samples, &mut record_buf)
-                .map_err(anyhow::Error::msg)?;
+        let rtype = encode_presence_samples_record_with_scratch(
+            config.n_samples,
+            &present_samples,
+            &mut record_buf,
+            &mut encode_scratch,
+        )
+        .map_err(anyhow::Error::msg)?;
         let rlen = u32::try_from(record_buf.len())
             .context("PGEN presence record exceeds u32 length limit")?;
         rec_writer.write_all(&record_buf)?;

@@ -46,7 +46,6 @@ pub fn run_stage3(config: &Stage3Config<'_>) -> Result<Stage3Summary> {
         .collect::<Vec<_>>();
     let bytes_per_col = config.samples.len().div_ceil(8);
     let mut progress_done = 0u64;
-    let mut id_buf = Vec::with_capacity(40);
 
     let bucket_parts = config
         .parts
@@ -61,24 +60,35 @@ pub fn run_stage3(config: &Stage3Config<'_>) -> Result<Stage3Summary> {
         })
         .collect::<Vec<_>>();
     let mut row_idx = 0u64;
+    let mut line_buf = Vec::with_capacity(64);
+    let mut read_buf = vec![0u8; 64 * 1024];
     assemble_pgen_fileset_from_parts(&prefix, &sample_ids, &bucket_parts, false, |pvar| {
-        let mut code_bytes = [0u8; 8];
         for part in config.parts.iter() {
-            let mut bkmer = BufReader::new(
+            let mut bkmer = BufReader::with_capacity(
+                256 * 1024,
                 File::open(&part.bkmer_part)
                     .map_err(|e| format!("failed to open {}: {e}", part.bkmer_part))?,
             );
-            for _ in 0..part.n_kmers {
+            let mut rem = part.n_kmers as usize;
+            while rem > 0 {
+                let take = rem.min(read_buf.len() / 8);
+                let byte_len = take * 8;
                 bkmer
-                    .read_exact(&mut code_bytes)
+                    .read_exact(&mut read_buf[..byte_len])
                     .map_err(|e| format!("read {}: {e}", part.bkmer_part))?;
-                let code = u64::from_le_bytes(code_bytes);
-                append_compact_kmer_id(&mut id_buf, config.k, code);
-                row_idx += 1;
-                write!(pvar, "0\t{row_idx}\t")
-                    .and_then(|_| pvar.write_all(&id_buf))
-                    .and_then(|_| pvar.write_all(b"\tA\tG\tPR\n"))
-                    .map_err(|e| format!("write pvar row: {e}"))?;
+                for chunk in read_buf[..byte_len].chunks_exact(8) {
+                    let code = u64::from_le_bytes(chunk.try_into().unwrap());
+                    row_idx += 1;
+                    line_buf.clear();
+                    line_buf.extend_from_slice(b"0\t");
+                    push_u64_ascii(&mut line_buf, row_idx);
+                    line_buf.push(b'\t');
+                    append_compact_kmer_id(&mut line_buf, config.k, code);
+                    line_buf.extend_from_slice(b"\tA\tG\tPR\n");
+                    pvar.write_all(&line_buf)
+                        .map_err(|e| format!("write pvar row: {e}"))?;
+                }
+                rem -= take;
             }
             emit_progress_tick(config, &mut progress_done, 1).map_err(|e| e.to_string())?;
         }
@@ -110,10 +120,27 @@ pub fn run_stage3(config: &Stage3Config<'_>) -> Result<Stage3Summary> {
     })
 }
 
+#[inline]
+fn push_u64_ascii(out: &mut Vec<u8>, mut value: u64) {
+    let mut tmp = [0u8; 20];
+    let mut len = 0usize;
+    loop {
+        tmp[len] = b'0' + (value % 10) as u8;
+        len += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    for &b in tmp[..len].iter().rev() {
+        out.push(b);
+    }
+}
+
+#[inline]
 fn append_compact_kmer_id(out: &mut Vec<u8>, k: u32, code: u64) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.clear();
-    out.extend_from_slice(b"k");
+    out.push(b'k');
     if k >= 10 {
         out.push(b'0' + (k / 10) as u8);
     }

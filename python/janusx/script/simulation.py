@@ -213,16 +213,22 @@ def _load_gene_catalog_from_gff(
     dfgff3 = readanno(str(gff3_path), "ID").iloc[:, :4].set_index(3)
     dfgff3 = dfgff3.loc[~dfgff3.index.duplicated()]
     out: list[tuple[str, tuple[str, int, int]]] = []
-    for gene_id, row in dfgff3.iterrows():
+    ext_bp = int(extension)
+    for gene_id, chrom_raw, start_raw, end_raw in zip(
+        dfgff3.index.tolist(),
+        dfgff3.iloc[:, 0].tolist(),
+        dfgff3.iloc[:, 1].tolist(),
+        dfgff3.iloc[:, 2].tolist(),
+    ):
         gene = str(gene_id).strip()
         if gene == "" or gene.lower() == "nan":
             continue
-        chrom = str(row[0]).strip()
+        chrom = str(chrom_raw).strip()
         if chrom == "" or chrom.lower() == "nan":
             continue
-        start = int(row[1]) - int(extension)
-        end = int(row[2]) + int(extension)
-        out.append((gene, (chrom, int(start), int(end))))
+        start = int(start_raw) - ext_bp
+        end = int(end_raw) + ext_bp
+        out.append((gene, (chrom, start, end)))
     if len(out) == 0:
         raise ValueError(f"No valid gene intervals were parsed from GFF3: {gff3_path}")
     return out

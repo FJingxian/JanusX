@@ -2416,9 +2416,15 @@ def _selected_qtn_active_indices(
                 return active, meta
     snp_to_order: dict[str, list[int]] = {}
     pos_to_order: dict[tuple[str, int], list[int]] = {}
-    for i, row in qtn_rows.iterrows():
-        snp_to_order.setdefault(str(row["snp"]), []).append(int(i))
-        pos_to_order.setdefault((str(row["chrom"]), int(row["pos"])), []).append(int(i))
+    for i, (snp_val, chrom_val, pos_val) in enumerate(
+        zip(
+            qtn_rows["snp"].tolist(),
+            qtn_rows["chrom"].tolist(),
+            qtn_rows["pos"].tolist(),
+        )
+    ):
+        snp_to_order.setdefault(str(snp_val), []).append(i)
+        pos_to_order.setdefault((str(chrom_val), int(pos_val)), []).append(i)
     selected: dict[int, tuple[int, dict[str, object]]] = {}
     for active_i, _source_i, chrom, pos, snp, a0, a1 in _iter_bim_active_rows(qtn_prefix, qtn_active_row_idx):
         orders = snp_to_order.get(str(snp), [])

@@ -2,14 +2,26 @@ use anyhow::{bail, Result};
 
 pub const ENCODING_NAME: &str = "ACGT_2BIT_A00_C01_G10_T11";
 
-#[inline]
+const BASE_LUT: [u8; 256] = {
+    let mut lut = [0xFFu8; 256];
+    lut[b'A' as usize] = 0;
+    lut[b'a' as usize] = 0;
+    lut[b'C' as usize] = 1;
+    lut[b'c' as usize] = 1;
+    lut[b'G' as usize] = 2;
+    lut[b'g' as usize] = 2;
+    lut[b'T' as usize] = 3;
+    lut[b't' as usize] = 3;
+    lut
+};
+
+#[inline(always)]
 pub fn encode_base_acgt(base: u8) -> Option<u8> {
-    match base {
-        b'A' | b'a' => Some(0),
-        b'C' | b'c' => Some(1),
-        b'G' | b'g' => Some(2),
-        b'T' | b't' => Some(3),
-        _ => None,
+    let v = BASE_LUT[base as usize];
+    if v < 4 {
+        Some(v)
+    } else {
+        None
     }
 }
 
@@ -65,9 +77,10 @@ pub fn canonical_code(code: u64, k: u32) -> u64 {
     code.min(rc)
 }
 
-pub fn bucket_id_from_code(code: u64, k: u32, bucket_bits: u8) -> usize {
+#[inline(always)]
+pub fn bucket_shift_and_mask(k: u32, bucket_bits: u8) -> (u32, u64) {
     if bucket_bits == 0 {
-        return 0;
+        return (0, 0);
     }
     let used_bits = 2 * k;
     let effective_bits = bucket_bits.min(used_bits as u8);
@@ -77,6 +90,12 @@ pub fn bucket_id_from_code(code: u64, k: u32, bucket_bits: u8) -> usize {
     } else {
         (1u64 << effective_bits) - 1
     };
+    (shift, mask)
+}
+
+#[inline(always)]
+pub fn bucket_id_from_code(code: u64, k: u32, bucket_bits: u8) -> usize {
+    let (shift, mask) = bucket_shift_and_mask(k, bucket_bits);
     ((code >> shift) & mask) as usize
 }
 

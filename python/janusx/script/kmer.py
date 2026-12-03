@@ -147,8 +147,9 @@ def build_parser() -> argparse.ArgumentParser:
         "-fa",
         "--fa",
         nargs="+",
+        action="append",
         required=True,
-        help="Input FASTQ/FASTA(.gz/.zst) files (one or more). Multiple files are counted into one .jxk database.",
+        help="Input FASTQ/FASTA(.gz/.zst) files (supports multiple paths or repeated -fa). Multiple files are counted into one .jxk database.",
     )
 
     add_common_thread_arg(common_group, default_threads=8, help_profile="default")
@@ -245,7 +246,7 @@ def main() -> int:
         parser.error("-cx/--cutoff-max must be >= -ci/--cutoff-min.")
     _require_rust_backend()
 
-    input_files = [str(safe_expanduser(x)) for x in args.fa]
+    input_files = [str(safe_expanduser(x)) for group in args.fa for x in group]
     auto_prefix = _default_prefix_from_input(input_files)
     _out_dir_str, outprefix_raw, _out_stem = apply_output_prefix_compat(
         args,

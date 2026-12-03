@@ -1,8 +1,12 @@
 use crate::gload::read_file_exact_at;
+use crate::kmer::encode::bucket_shift_and_mask;
 use anyhow::{bail, Context, Result};
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::fs::{self, File};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 
 pub const JXK_MAGIC: &[u8; 8] = b"JXKMER1\0";
 pub const JXK_VERSION: u32 = 1;
@@ -157,6 +161,31 @@ fn read_varint_u64(data: &[u8], pos: &mut usize) -> Result<u64> {
     }
 }
 
+#[inline]
+fn read_varint_u64_from_bufread<R: BufRead>(reader: &mut R) -> Result<u64> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let buf = reader
+            .fill_buf()
+            .context("failed to read varint byte from .jxk bucket")?;
+        if buf.is_empty() {
+            bail!("unexpected EOF while decoding varint in .jxk bucket");
+        }
+        let byte = buf[0];
+        reader.consume(1);
+        let low = u64::from(byte & 0x7F);
+        if shift >= 64 || (shift == 63 && low > 1) {
+            bail!("varint overflow in .jxk bucket");
+        }
+        val |= low << shift;
+        if (byte & 0x80) == 0 {
+            return Ok(val);
+        }
+        shift += 7;
+    }
+}
+
 /// Encode a strictly-ascending slice of `(kmer, count)` pairs into a zstd-compressed
 /// column-split `.jxk` bucket payload (`delta-varint u64 kmers` + `u16 LE counts`).
 pub fn encode_jxk_bucket_u16(kmers: &[u64], counts: &[u16]) -> Result<Vec<u8>> {
@@ -265,6 +294,147 @@ pub fn decode_jxk_bucket(
         other => bail!("unsupported .jxk counter_bytes {other}"),
     }
     Ok(())
+}
+
+/// Decode only surviving k-mers from a `.jxk` bucket payload, applying optional `min_count`
+/// and half-open `key_range = [lo, hi)` filtering.
+/// When `min_count <= 1`, skips decoding the count array and stops early once `code >= hi`.
+pub fn decode_jxk_bucket_filtered(
+    payload: &[u8],
+    n_kmers: usize,
+    counter_bytes: u8,
+    zstd_compressed: bool,
+    min_count: u32,
+    key_range: Option<(u64, u64)>,
+    kmers_out: &mut Vec<u64>,
+) -> Result<usize> {
+    kmers_out.clear();
+    if n_kmers == 0 {
+        return Ok(0);
+    }
+    let owned_raw;
+    let raw: &[u8] = if zstd_compressed {
+        let mut decoder = zstd::stream::read::Decoder::new(payload)
+            .context("failed to open zstd decoder for .jxk bucket")?;
+        let mut buf = Vec::with_capacity(n_kmers.saturating_mul(6));
+        decoder
+            .read_to_end(&mut buf)
+            .context("failed to decompress .jxk bucket")?;
+        owned_raw = buf;
+        &owned_raw
+    } else {
+        payload
+    };
+
+    let cbytes = usize::from(counter_bytes);
+    let expected_count_bytes = n_kmers
+        .checked_mul(cbytes)
+        .ok_or_else(|| anyhow::anyhow!("jxk bucket count byte length overflow"))?;
+
+    if min_count <= 1 {
+        if key_range.is_none() {
+            kmers_out.reserve(n_kmers);
+        }
+        let mut pos = 0usize;
+        let mut prev = 0u64;
+        let mut stopped_early = false;
+        for idx in 0..n_kmers {
+            let delta = read_varint_u64(raw, &mut pos)?;
+            let code = if idx == 0 {
+                delta
+            } else {
+                if delta == 0 {
+                    bail!("corrupted .jxk bucket: duplicate k-mer delta=0");
+                }
+                prev.checked_add(delta)
+                    .ok_or_else(|| anyhow::anyhow!("corrupted .jxk bucket: k-mer delta overflow"))?
+            };
+            prev = code;
+            if let Some((lo, hi)) = key_range {
+                if code < lo {
+                    continue;
+                }
+                if code >= hi {
+                    stopped_early = true;
+                    break;
+                }
+            }
+            kmers_out.push(code);
+        }
+        if !stopped_early && raw.len().saturating_sub(pos) != expected_count_bytes {
+            bail!(
+                "corrupted .jxk bucket: trailing count bytes mismatch (got {}, expected {})",
+                raw.len().saturating_sub(pos),
+                expected_count_bytes
+            );
+        }
+        return Ok(kmers_out.len());
+    }
+
+    if key_range.is_none() {
+        kmers_out.reserve(n_kmers);
+    }
+    let mut first_match_idx: Option<usize> = None;
+    let mut pos = 0usize;
+    let mut prev = 0u64;
+    for idx in 0..n_kmers {
+        let delta = read_varint_u64(raw, &mut pos)?;
+        let code = if idx == 0 {
+            delta
+        } else {
+            if delta == 0 {
+                bail!("corrupted .jxk bucket: duplicate k-mer delta=0");
+            }
+            prev.checked_add(delta)
+                .ok_or_else(|| anyhow::anyhow!("corrupted .jxk bucket: k-mer delta overflow"))?
+        };
+        prev = code;
+        if let Some((lo, hi)) = key_range {
+            if code < lo || code >= hi {
+                continue;
+            }
+        }
+        if first_match_idx.is_none() {
+            first_match_idx = Some(idx);
+        }
+        kmers_out.push(code);
+    }
+
+    if raw.len().saturating_sub(pos) != expected_count_bytes {
+        bail!(
+            "corrupted .jxk bucket: trailing count bytes mismatch (got {}, expected {})",
+            raw.len().saturating_sub(pos),
+            expected_count_bytes
+        );
+    }
+    let Some(base_idx) = first_match_idx else {
+        return Ok(0);
+    };
+    let count_slice = &raw[pos..];
+    let mut write_idx = 0usize;
+    match counter_bytes {
+        1 => {
+            for j in 0..kmers_out.len() {
+                if u32::from(count_slice[base_idx + j]) >= min_count {
+                    kmers_out[write_idx] = kmers_out[j];
+                    write_idx += 1;
+                }
+            }
+        }
+        2 => {
+            for j in 0..kmers_out.len() {
+                let off = (base_idx + j) * 2;
+                let cnt = u32::from(u16::from_le_bytes([count_slice[off], count_slice[off + 1]]));
+                if cnt >= min_count {
+                    kmers_out[write_idx] = kmers_out[j];
+                    write_idx += 1;
+                }
+            }
+        }
+        other => bail!("unsupported .jxk counter_bytes {other}"),
+    }
+    kmers_out.truncate(write_idx);
+    Ok(write_idx)
 }
 
 /// Atomic writer for `.jxk` files. Writes to `<final_path>.tmp` and renames on `finish()`.
@@ -492,6 +662,851 @@ impl JxkFile {
     }
 }
 
+const MAX_OPEN_JXK_POOL_FILES: usize = 128;
+
+fn current_nofile_soft_limit() -> Option<usize> {
+    #[cfg(unix)]
+    {
+        let mut rl = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) };
+        if rc == 0 {
+            return Some(usize::try_from(rl.rlim_cur).unwrap_or(usize::MAX));
+        }
+    }
+    None
+}
+
+/// Compute a unified `(max_concurrent_buckets, input_pool_fd_cap)` budget from `RLIMIT_NOFILE`
+/// so concurrent output part writers and open `.jxk` input handles never exceed the process limit.
+pub fn compute_jxk_stage2_fd_budget(
+    requested_threads: usize,
+    output_fds_per_bucket: usize,
+) -> (usize, usize) {
+    const BASE_RESERVED_FDS: usize = 16;
+    let threads = requested_threads.max(1);
+    let soft_limit = current_nofile_soft_limit().unwrap_or(1024);
+    let available = soft_limit.saturating_sub(BASE_RESERVED_FDS).max(8);
+    let max_concurrent_buckets = if output_fds_per_bucket == 0 {
+        threads
+    } else {
+        let for_outputs = available.saturating_sub(4);
+        (for_outputs / output_fds_per_bucket).clamp(1, threads)
+    };
+    let output_fds_used = max_concurrent_buckets.saturating_mul(output_fds_per_bucket);
+    let input_pool_cap = available
+        .saturating_sub(output_fds_used)
+        .clamp(2, MAX_OPEN_JXK_POOL_FILES);
+    (max_concurrent_buckets, input_pool_cap)
+}
+
+fn effective_jxk_fd_cap(reserved_fds: usize) -> usize {
+    if let Some(soft) = current_nofile_soft_limit() {
+        return soft
+            .saturating_sub(reserved_fds)
+            .clamp(4, MAX_OPEN_JXK_POOL_FILES);
+    }
+    MAX_OPEN_JXK_POOL_FILES
+}
+
+/// Bounded-FD multi-sample `.jxk` reader pool supporting thousands of `.jxk` files
+/// without hitting `RLIMIT_NOFILE`, while keeping a lock-free fast path for small cohorts.
+pub struct JxkBucketPool {
+    paths: Vec<PathBuf>,
+    headers: Vec<JxkHeader>,
+    indices: Vec<Vec<JxkBucketIndexEntry>>,
+    direct_files: Option<Vec<Arc<File>>>,
+    fd_cache: Mutex<Vec<(usize, Arc<File>)>>,
+    fd_cv: Condvar,
+    max_open_files: usize,
+}
+
+impl JxkBucketPool {
+    pub fn open(paths: &[PathBuf], reserved_fds: usize) -> Result<Self> {
+        Self::open_with_fd_cap(paths, effective_jxk_fd_cap(reserved_fds))
+    }
+
+    pub fn open_with_fd_cap(paths: &[PathBuf], max_open_files: usize) -> Result<Self> {
+        if paths.is_empty() {
+            bail!("JxkBucketPool requires at least one .jxk file");
+        }
+        let cap = max_open_files.max(1);
+        let keep_direct = paths.len() <= cap;
+        let mut headers = Vec::with_capacity(paths.len());
+        let mut indices = Vec::with_capacity(paths.len());
+        let mut direct_files = if keep_direct {
+            Some(Vec::with_capacity(paths.len()))
+        } else {
+            None
+        };
+
+        for path in paths {
+            let mut file = File::open(path)
+                .with_context(|| format!("failed to open .jxk file: {}", path.display()))?;
+            let mut hdr_buf = [0u8; JXK_HEADER_SIZE];
+            file.read_exact(&mut hdr_buf)
+                .with_context(|| format!("failed to read .jxk header: {}", path.display()))?;
+            let header = JxkHeader::decode(&hdr_buf)
+                .with_context(|| format!("invalid .jxk header in {}", path.display()))?;
+            let n_buckets = header.n_buckets();
+            let index_bytes = n_buckets
+                .checked_mul(JxkBucketIndexEntry::BYTE_SIZE)
+                .ok_or_else(|| anyhow::anyhow!(".jxk index size overflow"))?;
+            let mut raw_index = vec![0u8; index_bytes];
+            file.seek(SeekFrom::Start(header.index_offset))
+                .with_context(|| format!("failed to seek .jxk index in {}", path.display()))?;
+            file.read_exact(&mut raw_index)
+                .with_context(|| format!("failed to read .jxk index in {}", path.display()))?;
+            let mut index = Vec::with_capacity(n_buckets);
+            for chunk in raw_index.chunks_exact(JxkBucketIndexEntry::BYTE_SIZE) {
+                index.push(JxkBucketIndexEntry::decode(chunk));
+            }
+            headers.push(header);
+            indices.push(index);
+            if let Some(direct) = direct_files.as_mut() {
+                direct.push(Arc::new(file));
+            }
+        }
+
+        Ok(Self {
+            paths: paths.to_vec(),
+            headers,
+            indices,
+            direct_files,
+            fd_cache: Mutex::new(Vec::with_capacity(cap)),
+            fd_cv: Condvar::new(),
+            max_open_files: cap,
+        })
+    }
+
+    pub fn n_samples(&self) -> usize {
+        self.paths.len()
+    }
+
+    pub fn k(&self) -> u32 {
+        self.headers[0].k
+    }
+
+    pub fn bucket_bits(&self) -> u8 {
+        self.headers[0].bucket_bits
+    }
+
+    pub fn bucket_total_kmers(&self, bucket_id: usize) -> u64 {
+        self.indices
+            .iter()
+            .map(|idx| idx.get(bucket_id).map(|e| e.n_kmers).unwrap_or(0))
+            .sum()
+    }
+
+    pub fn sample_bucket_kmers(&self, sample_idx: usize, bucket_id: usize) -> u64 {
+        self.indices
+            .get(sample_idx)
+            .and_then(|idx| idx.get(bucket_id))
+            .map(|e| e.n_kmers)
+            .unwrap_or(0)
+    }
+
+    /// Estimate peak working-set bytes required to decode `(sample_idx, bucket_id)` in RAM,
+    /// accounting for compressed payload, zstd decompression buffer, and output `Vec<u64>`.
+    pub fn sample_bucket_decode_bytes(&self, sample_idx: usize, bucket_id: usize) -> u64 {
+        let Some(entry) = self
+            .indices
+            .get(sample_idx)
+            .and_then(|idx| idx.get(bucket_id))
+        else {
+            return 0;
+        };
+        if entry.n_kmers == 0 || entry.compressed_len == 0 {
+            return 0;
+        }
+        let header = &self.headers[sample_idx];
+        let keys_bytes = entry.n_kmers.saturating_mul(8);
+        let decompress_bytes = if header.is_zstd_buckets() {
+            entry
+                .n_kmers
+                .saturating_mul(12u64.saturating_add(u64::from(header.counter_bytes)))
+        } else {
+            0
+        };
+        entry
+            .compressed_len
+            .saturating_add(keys_bytes)
+            .saturating_add(decompress_bytes)
+    }
+
+    /// Estimate total peak working-set bytes to decode all samples for `bucket_id` together.
+    pub fn bucket_decode_bytes(&self, bucket_id: usize) -> u64 {
+        (0..self.paths.len())
+            .map(|s| self.sample_bucket_decode_bytes(s, bucket_id))
+            .sum()
+    }
+
+    /// Return `(lo_inclusive, span)` for all valid k-mer codes belonging to `bucket_id`.
+    pub fn bucket_key_bounds(&self, bucket_id: usize) -> (u64, u64) {
+        let (shift, _) = bucket_shift_and_mask(self.k(), self.bucket_bits());
+        let lo = (bucket_id as u64) << shift;
+        let span = 1u64 << shift;
+        (lo, span)
+    }
+
+    fn read_exact_at(&self, sample_idx: usize, offset: u64, buf: &mut [u8]) -> Result<()> {
+        if let Some(direct) = &self.direct_files {
+            return read_file_exact_at(&direct[sample_idx], buf, offset).map_err(|err| {
+                anyhow::anyhow!(
+                    "failed to read .jxk file {} at offset {}: {err}",
+                    self.paths[sample_idx].display(),
+                    offset
+                )
+            });
+        }
+
+        let file = {
+            let mut cache = self.fd_cache.lock().unwrap();
+            loop {
+                if let Some(pos) = cache.iter().position(|(idx, _)| *idx == sample_idx) {
+                    let entry = cache.remove(pos);
+                    let handle = Arc::clone(&entry.1);
+                    cache.push(entry);
+                    break handle;
+                }
+                if cache.len() < self.max_open_files {
+                    let path = &self.paths[sample_idx];
+                    let opened = Arc::new(File::open(path).with_context(|| {
+                        format!("failed to open .jxk file: {}", path.display())
+                    })?);
+                    cache.push((sample_idx, Arc::clone(&opened)));
+                    break opened;
+                }
+                if let Some(evict_pos) = cache.iter().position(|(_, f)| Arc::strong_count(f) == 1) {
+                    cache.remove(evict_pos);
+                    let path = &self.paths[sample_idx];
+                    match File::open(path) {
+                        Ok(f) => {
+                            let opened = Arc::new(f);
+                            cache.push((sample_idx, Arc::clone(&opened)));
+                            break opened;
+                        }
+                        Err(err) => {
+                            self.fd_cv.notify_one();
+                            return Err(err).with_context(|| {
+                                format!("failed to open .jxk file: {}", path.display())
+                            });
+                        }
+                    }
+                }
+                cache = self.fd_cv.wait(cache).unwrap();
+            }
+        };
+
+        let read_res = read_file_exact_at(&file, buf, offset).map_err(|err| {
+            anyhow::anyhow!(
+                "failed to read .jxk file {} at offset {}: {err}",
+                self.paths[sample_idx].display(),
+                offset
+            )
+        });
+        drop(file);
+        let _guard = self.fd_cache.lock().unwrap();
+        self.fd_cv.notify_one();
+        drop(_guard);
+        read_res
+    }
+
+    pub fn read_bucket_filtered(
+        &self,
+        sample_idx: usize,
+        bucket_id: usize,
+        min_count: u32,
+        key_range: Option<(u64, u64)>,
+        kmers_out: &mut Vec<u64>,
+    ) -> Result<usize> {
+        let entry = self.indices[sample_idx]
+            .get(bucket_id)
+            .ok_or_else(|| anyhow::anyhow!("bucket_id {bucket_id} out of range"))?;
+        let n_kmers = usize::try_from(entry.n_kmers)
+            .map_err(|_| anyhow::anyhow!("bucket n_kmers overflow"))?;
+        if n_kmers == 0 || entry.compressed_len == 0 {
+            kmers_out.clear();
+            return Ok(0);
+        }
+        let comp_len = usize::try_from(entry.compressed_len)
+            .map_err(|_| anyhow::anyhow!("bucket compressed_len overflow"))?;
+        let mut payload = vec![0u8; comp_len];
+        self.read_exact_at(sample_idx, entry.offset, &mut payload)?;
+        let header = &self.headers[sample_idx];
+        decode_jxk_bucket_filtered(
+            &payload,
+            n_kmers,
+            header.counter_bytes,
+            header.is_zstd_buckets(),
+            min_count,
+            key_range,
+            kmers_out,
+        )
+    }
+
+    /// Stream a single oversized sample bucket directly into a `PresenceSubrunWriter` in O(1)
+    /// RAM without allocating a whole-bucket payload or k-mer vector.
+    pub fn stream_bucket_into_subrun(
+        &self,
+        sample_idx: usize,
+        bucket_id: usize,
+        min_count: u32,
+        writer: &mut PresenceSubrunWriter,
+    ) -> Result<()> {
+        let entry = self.indices[sample_idx]
+            .get(bucket_id)
+            .ok_or_else(|| anyhow::anyhow!("bucket_id {bucket_id} out of range"))?;
+        let n_kmers = usize::try_from(entry.n_kmers)
+            .map_err(|_| anyhow::anyhow!("bucket n_kmers overflow"))?;
+        if n_kmers == 0 || entry.compressed_len == 0 {
+            return Ok(());
+        }
+        if min_count > 1 {
+            bail!(
+                "single sample bucket {bucket_id} in {} ({n_kmers} k-mers) exceeds memory budget when min_count > 1; increase memory budget",
+                self.paths[sample_idx].display()
+            );
+        }
+        let header = &self.headers[sample_idx];
+        let slice_reader = JxkPoolSliceReader {
+            pool: self,
+            sample_idx,
+            next_offset: entry.offset,
+            remaining: entry.compressed_len,
+        };
+        if header.is_zstd_buckets() {
+            let buf_in = BufReader::with_capacity(64 * 1024, slice_reader);
+            let decoder = zstd::stream::read::Decoder::with_buffer(buf_in)
+                .context("failed to open streaming zstd decoder for .jxk bucket")?;
+            let mut buf_dec = BufReader::with_capacity(64 * 1024, decoder);
+            writer.append_single_sample_stream(
+                sample_idx,
+                n_kmers,
+                header.counter_bytes,
+                &mut buf_dec,
+            )
+        } else {
+            let mut buf_in = BufReader::with_capacity(64 * 1024, slice_reader);
+            writer.append_single_sample_stream(
+                sample_idx,
+                n_kmers,
+                header.counter_bytes,
+                &mut buf_in,
+            )
+        }
+    }
+}
+
+struct JxkPoolSliceReader<'a> {
+    pool: &'a JxkBucketPool,
+    sample_idx: usize,
+    next_offset: u64,
+    remaining: u64,
+}
+
+impl Read for JxkPoolSliceReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let to_read = (self.remaining as usize).min(buf.len());
+        self.pool
+            .read_exact_at(self.sample_idx, self.next_offset, &mut buf[..to_read])
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err.to_string()))?;
+        self.next_offset += to_read as u64;
+        self.remaining -= to_read as u64;
+        Ok(to_read)
+    }
+}
+
+const PRESENCE_SUBRUN_REC_BYTES: usize = 12; // kmer: u64 + sample_id: u32
+const PRESENCE_SUBRUN_READ_BUDGET: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct BatchHeapItem {
+    kmer: u64,
+    local_idx: usize,
+    pos: usize,
+}
+
+impl Ord for BatchHeapItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .kmer
+            .cmp(&self.kmer)
+            .then_with(|| other.local_idx.cmp(&self.local_idx))
+    }
+}
+
+impl PartialOrd for BatchHeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Single-file temporary sub-run writer for merging an oversized bucket in sample batches
+/// without key-space skew sensitivity and using only 1 OS file descriptor.
+pub struct PresenceSubrunWriter {
+    path: PathBuf,
+    writer: Option<BufWriter<File>>,
+    cursor: u64,
+    slices: Vec<(u64, u64)>,
+    transferred: bool,
+}
+
+impl PresenceSubrunWriter {
+    pub fn create(path: PathBuf) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create subrun parent dir: {}", parent.display())
+                })?;
+            }
+        }
+        let file = File::create(&path)
+            .with_context(|| format!("failed to create bucket subrun file: {}", path.display()))?;
+        Ok(Self {
+            path,
+            writer: Some(BufWriter::with_capacity(256 * 1024, file)),
+            cursor: 0,
+            slices: Vec::new(),
+            transferred: false,
+        })
+    }
+
+    /// Heap-merge a decoded batch of samples (`sample_offset .. sample_offset + sample_kmers.len()`)
+    /// into one sorted `(kmer, sample_id)` slice in the single temporary sub-run file.
+    pub fn append_sample_batch(
+        &mut self,
+        sample_offset: usize,
+        sample_kmers: &mut [Vec<u64>],
+    ) -> Result<()> {
+        let mut heap = BinaryHeap::<BatchHeapItem>::with_capacity(sample_kmers.len());
+        for (local_idx, kmers) in sample_kmers.iter().enumerate() {
+            if let Some(&first_kmer) = kmers.first() {
+                heap.push(BatchHeapItem {
+                    kmer: first_kmer,
+                    local_idx,
+                    pos: 0,
+                });
+            }
+        }
+        if heap.is_empty() {
+            return Ok(());
+        }
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("subrun writer already closed"))?;
+        let start_offset = self.cursor;
+        let mut rec_buf = [0u8; PRESENCE_SUBRUN_REC_BYTES];
+        let mut written_bytes = 0u64;
+
+        while let Some(item) = heap.pop() {
+            let sample_id = u32::try_from(sample_offset + item.local_idx)
+                .map_err(|_| anyhow::anyhow!("sample_id exceeds u32"))?;
+            rec_buf[0..8].copy_from_slice(&item.kmer.to_le_bytes());
+            rec_buf[8..12].copy_from_slice(&sample_id.to_le_bytes());
+            writer.write_all(&rec_buf)?;
+            written_bytes += PRESENCE_SUBRUN_REC_BYTES as u64;
+            let next_pos = item.pos + 1;
+            if let Some(&nk) = sample_kmers[item.local_idx].get(next_pos) {
+                heap.push(BatchHeapItem {
+                    kmer: nk,
+                    local_idx: item.local_idx,
+                    pos: next_pos,
+                });
+            } else {
+                sample_kmers[item.local_idx] = Vec::new();
+            }
+        }
+        self.cursor = self
+            .cursor
+            .checked_add(written_bytes)
+            .ok_or_else(|| anyhow::anyhow!("subrun file offset overflow"))?;
+        self.slices.push((start_offset, written_bytes));
+        Ok(())
+    }
+
+    /// Stream-decode a single sample's delta-varint k-mer list into one sorted slice in O(1) RAM.
+    pub fn append_single_sample_stream<R: BufRead>(
+        &mut self,
+        sample_idx: usize,
+        n_kmers: usize,
+        counter_bytes: u8,
+        reader: &mut R,
+    ) -> Result<()> {
+        if n_kmers == 0 {
+            return Ok(());
+        }
+        let sample_id =
+            u32::try_from(sample_idx).map_err(|_| anyhow::anyhow!("sample_id exceeds u32"))?;
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("subrun writer already closed"))?;
+        let start_offset = self.cursor;
+        let mut rec_buf = [0u8; PRESENCE_SUBRUN_REC_BYTES];
+        rec_buf[8..12].copy_from_slice(&sample_id.to_le_bytes());
+        let mut written_bytes = 0u64;
+        let mut prev = 0u64;
+
+        for idx in 0..n_kmers {
+            let delta = read_varint_u64_from_bufread(reader)?;
+            let code = if idx == 0 {
+                delta
+            } else {
+                if delta == 0 {
+                    bail!("corrupted .jxk bucket: duplicate k-mer delta=0");
+                }
+                prev.checked_add(delta)
+                    .ok_or_else(|| anyhow::anyhow!("corrupted .jxk bucket: k-mer delta overflow"))?
+            };
+            prev = code;
+            rec_buf[0..8].copy_from_slice(&code.to_le_bytes());
+            writer.write_all(&rec_buf)?;
+            written_bytes += PRESENCE_SUBRUN_REC_BYTES as u64;
+        }
+
+        let expected_count_bytes = (n_kmers as u64)
+            .checked_mul(u64::from(counter_bytes))
+            .ok_or_else(|| anyhow::anyhow!("jxk bucket count byte length overflow"))?;
+        let mut trailing_bytes = 0u64;
+        loop {
+            let buf = reader
+                .fill_buf()
+                .context("failed to verify trailing count bytes in .jxk bucket")?;
+            if buf.is_empty() {
+                break;
+            }
+            let n = buf.len();
+            trailing_bytes = trailing_bytes.saturating_add(n as u64);
+            reader.consume(n);
+        }
+        if trailing_bytes != expected_count_bytes {
+            bail!(
+                "corrupted .jxk bucket: trailing count bytes mismatch (got {trailing_bytes}, expected {expected_count_bytes})"
+            );
+        }
+
+        self.cursor = self
+            .cursor
+            .checked_add(written_bytes)
+            .ok_or_else(|| anyhow::anyhow!("subrun file offset overflow"))?;
+        self.slices.push((start_offset, written_bytes));
+        Ok(())
+    }
+
+    fn append_merged_slices(
+        &mut self,
+        src_file: &File,
+        src_path: &Path,
+        src_slices: &[(u64, u64)],
+    ) -> Result<()> {
+        if src_slices.is_empty() {
+            return Ok(());
+        }
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("subrun writer already closed"))?;
+        let per_slice_buf = compute_presence_subrun_slice_buf(src_slices.len());
+        let mut cursors = Vec::with_capacity(src_slices.len());
+        let mut heap = BinaryHeap::<SubrunHeapItem>::with_capacity(src_slices.len());
+        for (slice_idx, &(offset, byte_len)) in src_slices.iter().enumerate() {
+            let mut cur =
+                PresenceSliceCursor::new(src_file, src_path, offset, byte_len, per_slice_buf)?;
+            if let Some((kmer, sample_id)) = cur.read_next()? {
+                heap.push(SubrunHeapItem {
+                    kmer,
+                    sample_id,
+                    slice_idx,
+                });
+            }
+            cursors.push(cur);
+        }
+        if heap.is_empty() {
+            return Ok(());
+        }
+        let start_offset = self.cursor;
+        let mut rec_buf = [0u8; PRESENCE_SUBRUN_REC_BYTES];
+        let mut written_bytes = 0u64;
+        while let Some(item) = heap.pop() {
+            rec_buf[0..8].copy_from_slice(&item.kmer.to_le_bytes());
+            rec_buf[8..12].copy_from_slice(&item.sample_id.to_le_bytes());
+            writer.write_all(&rec_buf)?;
+            written_bytes += PRESENCE_SUBRUN_REC_BYTES as u64;
+            if let Some((nk, ns)) = cursors[item.slice_idx].read_next()? {
+                heap.push(SubrunHeapItem {
+                    kmer: nk,
+                    sample_id: ns,
+                    slice_idx: item.slice_idx,
+                });
+            }
+        }
+        self.cursor = self
+            .cursor
+            .checked_add(written_bytes)
+            .ok_or_else(|| anyhow::anyhow!("subrun file offset overflow"))?;
+        self.slices.push((start_offset, written_bytes));
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<PresenceSubrunReader> {
+        if let Some(mut w) = self.writer.take() {
+            w.flush()?;
+        }
+        let file = File::open(&self.path).with_context(|| {
+            format!(
+                "failed to reopen bucket subrun file: {}",
+                self.path.display()
+            )
+        })?;
+        self.transferred = true;
+        Ok(PresenceSubrunReader {
+            path: self.path.clone(),
+            file,
+            slices: std::mem::take(&mut self.slices),
+        })
+    }
+}
+
+impl Drop for PresenceSubrunWriter {
+    fn drop(&mut self) {
+        let _ = self.writer.take();
+        if !self.transferred {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct PresenceSliceCursor<'a> {
+    file: &'a File,
+    path: &'a Path,
+    next_offset: u64,
+    end_offset: u64,
+    buf: Vec<u8>,
+    pos: usize,
+    cap: usize,
+}
+
+impl<'a> PresenceSliceCursor<'a> {
+    fn new(
+        file: &'a File,
+        path: &'a Path,
+        offset: u64,
+        byte_len: u64,
+        max_buf: usize,
+    ) -> Result<Self> {
+        let aligned = (max_buf / PRESENCE_SUBRUN_REC_BYTES).max(1) * PRESENCE_SUBRUN_REC_BYTES;
+        let buf_len = aligned
+            .min(byte_len as usize)
+            .max(PRESENCE_SUBRUN_REC_BYTES);
+        Ok(Self {
+            file,
+            path,
+            next_offset: offset,
+            end_offset: offset.saturating_add(byte_len),
+            buf: vec![0u8; buf_len],
+            pos: 0,
+            cap: 0,
+        })
+    }
+
+    fn read_next(&mut self) -> Result<Option<(u64, u32)>> {
+        if self.pos == self.cap {
+            let remaining = self.end_offset.saturating_sub(self.next_offset);
+            if remaining == 0 {
+                return Ok(None);
+            }
+            let to_read = (remaining as usize).min(self.buf.len());
+            let aligned = to_read - (to_read % PRESENCE_SUBRUN_REC_BYTES);
+            read_file_exact_at(self.file, &mut self.buf[..aligned], self.next_offset).map_err(
+                |err| {
+                    anyhow::anyhow!(
+                        "failed to read bucket subrun {} at offset {}: {err}",
+                        self.path.display(),
+                        self.next_offset
+                    )
+                },
+            )?;
+            self.next_offset += aligned as u64;
+            self.pos = 0;
+            self.cap = aligned;
+        }
+        let chunk = &self.buf[self.pos..self.pos + PRESENCE_SUBRUN_REC_BYTES];
+        self.pos += PRESENCE_SUBRUN_REC_BYTES;
+        let kmer = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+        let sample_id = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
+        Ok(Some((kmer, sample_id)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SubrunHeapItem {
+    kmer: u64,
+    sample_id: u32,
+    slice_idx: usize,
+}
+
+impl Ord for SubrunHeapItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .kmer
+            .cmp(&self.kmer)
+            .then_with(|| other.sample_id.cmp(&self.sample_id))
+            .then_with(|| other.slice_idx.cmp(&self.slice_idx))
+    }
+}
+
+impl PartialOrd for SubrunHeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Single-FD streaming reader over all sample-batch sub-runs of one bucket; removes its
+/// temporary file automatically on drop.
+pub struct PresenceSubrunReader {
+    path: PathBuf,
+    file: File,
+    slices: Vec<(u64, u64)>,
+}
+
+const PRESENCE_SUBRUN_MIN_SLICE_BUF: usize = 1020; // multiple of PRESENCE_SUBRUN_REC_BYTES (12)
+
+impl PresenceSubrunReader {
+    pub fn merge_each_kmer<F>(&self, n_samples: usize, on_kmer: F) -> Result<()>
+    where
+        F: FnMut(u64, &[u32]) -> Result<()>,
+    {
+        self.merge_each_kmer_with_fanin(n_samples, max_subrun_merge_fanin(), on_kmer)
+    }
+
+    fn merge_each_kmer_with_fanin<F>(
+        &self,
+        n_samples: usize,
+        max_fanin: usize,
+        mut on_kmer: F,
+    ) -> Result<()>
+    where
+        F: FnMut(u64, &[u32]) -> Result<()>,
+    {
+        if self.slices.is_empty() {
+            return Ok(());
+        }
+        let fanin = max_fanin.max(2);
+        let mut compacted: Option<PresenceSubrunReader> = None;
+        let mut pass = 0usize;
+        loop {
+            let (src_file, src_path, src_slices) = match compacted.as_ref() {
+                Some(r) => (&r.file, r.path.as_path(), r.slices.as_slice()),
+                None => (&self.file, self.path.as_path(), self.slices.as_slice()),
+            };
+            if src_slices.len() <= fanin {
+                return merge_presence_slices(
+                    src_file,
+                    src_path,
+                    src_slices,
+                    n_samples,
+                    &mut on_kmer,
+                );
+            }
+            let compact_path = PathBuf::from(format!("{}.compact_{pass}.tmp", self.path.display()));
+            let mut compact_writer = PresenceSubrunWriter::create(compact_path)?;
+            for chunk in src_slices.chunks(fanin) {
+                compact_writer.append_merged_slices(src_file, src_path, chunk)?;
+            }
+            compacted = Some(compact_writer.finish()?);
+            pass += 1;
+        }
+    }
+}
+
+fn merge_presence_slices<F>(
+    file: &File,
+    path: &Path,
+    slices: &[(u64, u64)],
+    n_samples: usize,
+    on_kmer: &mut F,
+) -> Result<()>
+where
+    F: FnMut(u64, &[u32]) -> Result<()>,
+{
+    let per_slice_buf = compute_presence_subrun_slice_buf(slices.len());
+    let mut cursors = Vec::with_capacity(slices.len());
+    let mut heap = BinaryHeap::<SubrunHeapItem>::with_capacity(slices.len());
+    for (slice_idx, &(offset, byte_len)) in slices.iter().enumerate() {
+        let mut cur = PresenceSliceCursor::new(file, path, offset, byte_len, per_slice_buf)?;
+        if let Some((kmer, sample_id)) = cur.read_next()? {
+            heap.push(SubrunHeapItem {
+                kmer,
+                sample_id,
+                slice_idx,
+            });
+        }
+        cursors.push(cur);
+    }
+    let mut present_samples = Vec::<u32>::with_capacity(n_samples);
+    while let Some(item) = heap.pop() {
+        let current_kmer = item.kmer;
+        present_samples.clear();
+        present_samples.push(item.sample_id);
+        if let Some((nk, ns)) = cursors[item.slice_idx].read_next()? {
+            heap.push(SubrunHeapItem {
+                kmer: nk,
+                sample_id: ns,
+                slice_idx: item.slice_idx,
+            });
+        }
+        while let Some(next) = heap.peek().copied() {
+            if next.kmer != current_kmer {
+                break;
+            }
+            let next = heap.pop().unwrap();
+            present_samples.push(next.sample_id);
+            if let Some((nk, ns)) = cursors[next.slice_idx].read_next()? {
+                heap.push(SubrunHeapItem {
+                    kmer: nk,
+                    sample_id: ns,
+                    slice_idx: next.slice_idx,
+                });
+            }
+        }
+        on_kmer(current_kmer, &present_samples)?;
+    }
+    Ok(())
+}
+
+impl Drop for PresenceSubrunReader {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn max_subrun_merge_fanin() -> usize {
+    let per_slice_meta =
+        std::mem::size_of::<PresenceSliceCursor<'_>>() + std::mem::size_of::<SubrunHeapItem>();
+    let per_slice_min = per_slice_meta.saturating_add(PRESENCE_SUBRUN_MIN_SLICE_BUF);
+    (PRESENCE_SUBRUN_READ_BUDGET / per_slice_min).max(2)
+}
+
+fn compute_presence_subrun_slice_buf(n_slices: usize) -> usize {
+    if n_slices == 0 {
+        return 0;
+    }
+    let per_slice_meta =
+        std::mem::size_of::<PresenceSliceCursor<'_>>() + std::mem::size_of::<SubrunHeapItem>();
+    let meta_bytes = n_slices.saturating_mul(per_slice_meta);
+    let buf_budget = PRESENCE_SUBRUN_READ_BUDGET.saturating_sub(meta_bytes);
+    let raw_per_slice = (buf_budget / n_slices).min(48 * 1024);
+    let aligned = (raw_per_slice / PRESENCE_SUBRUN_REC_BYTES) * PRESENCE_SUBRUN_REC_BYTES;
+    aligned.max(PRESENCE_SUBRUN_REC_BYTES)
+}
+
 /// Normalize a user-supplied prefix or `.jxk` path into the canonical `.jxk` file path.
 pub fn resolve_jxk_path(path_or_prefix: &str) -> PathBuf {
     let trimmed = path_or_prefix.trim();
@@ -554,6 +1569,133 @@ mod tests {
         assert_eq!(reader.read_bucket(3, &mut kmers, &mut counts).unwrap(), 3);
         assert_eq!(kmers, b3_k);
         assert_eq!(counts, vec![3, 42, 7]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jxk_bucket_pool_bounded_fd_and_subrange_filtering() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("janusx_jxk_pool_test_{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut paths = Vec::new();
+        for s in 0..4u64 {
+            let path = dir.join(format!("s{s}.jxk"));
+            let mut writer = JxkWriter::create(&path, 8, 2, true, 1, 65535).unwrap();
+            // k=8, bucket_bits=2 -> shift=14, bucket 0 covers [0, 16384)
+            let kmers = vec![10 + s, 1000 + s, 9000 + s, 15000 + s];
+            let counts = vec![1u16, 5, 20, 2];
+            let payload = encode_jxk_bucket_u16(&kmers, &counts).unwrap();
+            writer
+                .write_compressed_bucket(0, kmers.len() as u64, &payload)
+                .unwrap();
+            writer.finish(kmers.len() as u64, 28).unwrap();
+            paths.push(path);
+        }
+
+        let pool = JxkBucketPool::open_with_fd_cap(&paths, 1).unwrap();
+        assert_eq!(pool.n_samples(), 4);
+        assert_eq!(pool.bucket_total_kmers(0), 16);
+        let (lo, span) = pool.bucket_key_bounds(0);
+        assert_eq!((lo, span), (0, 1 << 14));
+
+        let mut out = Vec::new();
+        // Split [0, 16384) into [0, 8192) and [8192, 16384)
+        let mut combined = Vec::new();
+        pool.read_bucket_filtered(2, 0, 1, Some((0, 8192)), &mut out)
+            .unwrap();
+        combined.extend_from_slice(&out);
+        pool.read_bucket_filtered(2, 0, 1, Some((8192, 16384)), &mut out)
+            .unwrap();
+        combined.extend_from_slice(&out);
+        assert_eq!(combined, vec![12, 1002, 9002, 15002]);
+
+        // min_count = 5 keeps only counts 5 and 20
+        pool.read_bucket_filtered(1, 0, 5, None, &mut out).unwrap();
+        assert_eq!(out, vec![1001, 9001]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_bucket_into_subrun_and_read_budget_cap() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("janusx_jxk_stream_test_{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let path = dir.join("s0.jxk");
+        let mut writer = JxkWriter::create(&path, 8, 2, true, 1, 65535).unwrap();
+        let kmers = vec![10u64, 500, 4096, 12345];
+        let counts = vec![1u16, 3, 2, 7];
+        let payload = encode_jxk_bucket_u16(&kmers, &counts).unwrap();
+        writer
+            .write_compressed_bucket(0, kmers.len() as u64, &payload)
+            .unwrap();
+        writer.finish(kmers.len() as u64, 13).unwrap();
+
+        let pool = JxkBucketPool::open_with_fd_cap(&[path], 1).unwrap();
+        let subrun_path = dir.join("subrun.tmp");
+        let mut sub_writer = PresenceSubrunWriter::create(subrun_path).unwrap();
+
+        // min_count > 1 must fail fast before allocating.
+        assert!(pool
+            .stream_bucket_into_subrun(0, 0, 2, &mut sub_writer)
+            .is_err());
+
+        // min_count <= 1 streams all k-mers identically.
+        pool.stream_bucket_into_subrun(0, 0, 1, &mut sub_writer)
+            .unwrap();
+        let reader = sub_writer.finish().unwrap();
+        let mut observed = Vec::new();
+        reader
+            .merge_each_kmer(1, |kmer, present| {
+                assert_eq!(present, &[0]);
+                observed.push(kmer);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(observed, kmers);
+        drop(reader);
+
+        // Verify max_subrun_merge_fanin stays strictly within the 4 MiB budget.
+        let max_fanin = max_subrun_merge_fanin();
+        let per_slice_buf = compute_presence_subrun_slice_buf(max_fanin);
+        assert_eq!(per_slice_buf % PRESENCE_SUBRUN_REC_BYTES, 0);
+        let per_slice_meta =
+            std::mem::size_of::<PresenceSliceCursor<'_>>() + std::mem::size_of::<SubrunHeapItem>();
+        assert!(max_fanin * (per_slice_buf + per_slice_meta) <= PRESENCE_SUBRUN_READ_BUDGET);
+
+        // Verify multi-pass compaction when slices exceed max_fanin.
+        let mp_path = dir.join("multipass.tmp");
+        let mut mp_writer = PresenceSubrunWriter::create(mp_path.clone()).unwrap();
+        for s in 0..25usize {
+            let mut batch = vec![vec![100u64, 200 + (s as u64 % 5)]];
+            mp_writer.append_sample_batch(s, &mut batch).unwrap();
+        }
+        let mp_reader = mp_writer.finish().unwrap();
+        let mut merged = Vec::<(u64, Vec<u32>)>::new();
+        mp_reader
+            .merge_each_kmer_with_fanin(25, 4, |kmer, present| {
+                merged.push((kmer, present.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+        drop(mp_reader);
+        assert_eq!(merged.len(), 6);
+        assert_eq!(merged[0].0, 100);
+        assert_eq!(merged[0].1.len(), 25);
+        for idx in 0..5usize {
+            assert_eq!(merged[idx + 1].0, 200 + idx as u64);
+            assert_eq!(merged[idx + 1].1.len(), 5);
+        }
+        assert!(!mp_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

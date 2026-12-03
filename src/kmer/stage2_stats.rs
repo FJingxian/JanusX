@@ -1,5 +1,5 @@
 use crate::kmer::format::SampleEntry;
-use crate::kmer::jxk::JxkFile;
+use crate::kmer::jxk::{compute_jxk_stage2_fd_budget, JxkBucketPool, PresenceSubrunWriter};
 use crate::kmer::progress::ProgressFn;
 use crate::kmer::record::{read_rec_opt, KmerPresenceRec};
 use anyhow::{Context, Result};
@@ -12,6 +12,70 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static KSTATS_RUN_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct KstatsTempDirGuard {
+    base_dir: PathBuf,
+    run_dir: PathBuf,
+    created_base: bool,
+}
+
+impl KstatsTempDirGuard {
+    fn create(base_dir: &Path) -> Result<Self> {
+        let created_base = !base_dir.exists();
+        if created_base {
+            fs::create_dir_all(base_dir).with_context(|| {
+                format!("failed to create kstats temp dir: {}", base_dir.display())
+            })?;
+        }
+        let pid = std::process::id();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for _ in 0..64 {
+            let seq = KSTATS_RUN_DIR_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+            let run_dir = base_dir.join(format!(".jx_kstats_run_{pid}_{stamp}_{seq}"));
+            match fs::create_dir(&run_dir) {
+                Ok(()) => {
+                    return Ok(Self {
+                        base_dir: base_dir.to_path_buf(),
+                        run_dir,
+                        created_base,
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed to create exclusive kstats temp subdir: {}",
+                            run_dir.display()
+                        )
+                    });
+                }
+            }
+        }
+        anyhow::bail!(
+            "failed to allocate exclusive kstats temp subdir under {}",
+            base_dir.display()
+        )
+    }
+
+    fn path(&self) -> &Path {
+        &self.run_dir
+    }
+}
+
+impl Drop for KstatsTempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.run_dir);
+        if self.created_base {
+            let _ = fs::remove_dir(&self.base_dir);
+        }
+    }
+}
 
 pub struct Stage2StatsConfig<'a> {
     pub tmp_dir: &'a Path,
@@ -24,10 +88,12 @@ pub struct Stage2StatsConfig<'a> {
 }
 
 pub struct Stage2StatsJxkConfig<'a> {
+    pub tmp_dir: &'a Path,
     pub samples: &'a [SampleEntry],
     pub min_count: u32,
     pub bucket_bits: u8,
     pub threads: usize,
+    pub memory_mb: usize,
     pub collect_patterns: bool,
     pub progress_callback: Option<ProgressFn>,
     pub progress_total: u64,
@@ -90,17 +156,16 @@ pub fn run_stage2_stats(config: &Stage2StatsConfig<'_>) -> Result<Stage2StatsRes
 }
 
 /// Direct bucket-by-bucket parallel stats from pre-bucketed canonical `.jxk` files,
-/// bypassing Stage 1 temporary runs completely.
+/// bypassing Stage 1 temporary runs completely for any sample count.
 pub fn run_stage2_stats_from_jxk(config: &Stage2StatsJxkConfig<'_>) -> Result<Stage2StatsResult> {
     let n_samples = config.samples.len();
-    let files: Vec<JxkFile> = config
+    let paths: Vec<PathBuf> = config
         .samples
         .iter()
-        .map(|s| {
-            JxkFile::open(Path::new(&s.jxk_path))
-                .with_context(|| format!("failed to open .jxk for sample {}", s.sample_id))
-        })
-        .collect::<Result<Vec<_>>>()?;
+        .map(|s| PathBuf::from(&s.jxk_path))
+        .collect();
+    let (_max_buckets, input_pool_cap) = compute_jxk_stage2_fd_budget(config.threads, 0);
+    let jxk_pool = JxkBucketPool::open_with_fd_cap(&paths, input_pool_cap)?;
 
     let counts = Arc::new(
         (0..lower_tri_len(n_samples)?)
@@ -113,35 +178,76 @@ pub fn run_stage2_stats_from_jxk(config: &Stage2StatsJxkConfig<'_>) -> Result<St
         None
     };
     let n_buckets = 1usize << config.bucket_bits;
-    let bucket_ids = (0..n_buckets).collect::<Vec<_>>();
+    let threads = config.threads.max(1);
     let pool = ThreadPoolBuilder::new()
-        .num_threads(config.threads.max(1))
+        .num_threads(threads)
         .build()
         .context("failed to build kstats direct-.jxk thread pool")?;
     let progress_done = Arc::new(AtomicU64::new(0));
 
-    pool.install(|| {
-        bucket_ids
-            .into_par_iter()
-            .map(|bucket_id| {
-                let local_patterns =
-                    process_bucket_from_jxk(bucket_id, &files, config, counts.as_ref())?;
-                if let (Some(global), Some(local)) = (&pattern_counts, local_patterns) {
-                    let mut guard = global
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("failed to lock venn pattern accumulator"))?;
-                    for (bit_words, count) in local {
-                        *guard.entry(bit_words).or_insert(0) += count;
+    let ram_budget_bytes = (config.memory_mb.max(1) as u64)
+        .saturating_mul(1024 * 1024 / 2)
+        .max(64 * 1024);
+    let max_bucket_bytes = (0..n_buckets)
+        .map(|b| jxk_pool.bucket_decode_bytes(b))
+        .max()
+        .unwrap_or(0);
+
+    if max_bucket_bytes == 0 || max_bucket_bytes.saturating_mul(threads as u64) <= ram_budget_bytes
+    {
+        let bucket_ids = (0..n_buckets).collect::<Vec<_>>();
+        pool.install(|| {
+            bucket_ids
+                .into_par_iter()
+                .map(|bucket_id| {
+                    let local_patterns = process_bucket_from_jxk_single_pass(
+                        bucket_id,
+                        &jxk_pool,
+                        config,
+                        counts.as_ref(),
+                    )?;
+                    if let (Some(global), Some(local)) = (&pattern_counts, local_patterns) {
+                        let mut guard = global.lock().map_err(|_| {
+                            anyhow::anyhow!("failed to lock venn pattern accumulator")
+                        })?;
+                        for (bit_words, count) in local {
+                            *guard.entry(bit_words).or_insert(0) += count;
+                        }
                     }
+                    if let Some(cb) = &config.progress_callback {
+                        let done = progress_done.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                        cb(done.min(config.progress_total), config.progress_total)?;
+                    }
+                    Ok(())
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+    } else {
+        let mut run_tmp_dir: Option<KstatsTempDirGuard> = None;
+        for bucket_id in 0..n_buckets {
+            let local_patterns = process_bucket_from_jxk_bounded(
+                bucket_id,
+                &jxk_pool,
+                ram_budget_bytes,
+                config,
+                &mut run_tmp_dir,
+                counts.as_ref(),
+                &pool,
+            )?;
+            if let (Some(global), Some(local)) = (&pattern_counts, local_patterns) {
+                let mut guard = global
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("failed to lock venn pattern accumulator"))?;
+                for (bit_words, count) in local {
+                    *guard.entry(bit_words).or_insert(0) += count;
                 }
-                if let Some(cb) = &config.progress_callback {
-                    let done = progress_done.fetch_add(1, AtomicOrdering::Relaxed) + 1;
-                    cb(done.min(config.progress_total), config.progress_total)?;
-                }
-                Ok(())
-            })
-            .collect::<Result<Vec<_>>>()
-    })?;
+            }
+            if let Some(cb) = &config.progress_callback {
+                let done = progress_done.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                cb(done.min(config.progress_total), config.progress_total)?;
+            }
+        }
+    }
 
     finalize_stats_result(counts.as_ref(), pattern_counts)
 }
@@ -205,46 +311,23 @@ impl PartialOrd for JxkHeapItem {
     }
 }
 
-fn process_bucket_from_jxk(
-    bucket_id: usize,
-    files: &[JxkFile],
-    config: &Stage2StatsJxkConfig<'_>,
+fn accumulate_stats_from_sample_kmers(
+    sample_kmers: &mut [Vec<u64>],
+    n_samples: usize,
     counts: &[AtomicU64],
-) -> Result<Option<HashMap<Vec<u64>, u64>>> {
-    let n_samples = files.len();
-    let mut sample_kmers: Vec<Vec<u64>> = Vec::with_capacity(n_samples);
+    pattern_counts: &mut Option<HashMap<Vec<u64>, u64>>,
+    present_samples: &mut Vec<u32>,
+) {
     let mut heap = BinaryHeap::<JxkHeapItem>::with_capacity(n_samples);
-    let mut tmp_kmers = Vec::new();
-    let mut tmp_counts = Vec::new();
-
-    for (sample_idx, jxk) in files.iter().enumerate() {
-        let n = jxk.read_bucket(bucket_id, &mut tmp_kmers, &mut tmp_counts)?;
-        let mut filtered = Vec::new();
-        if n > 0 {
-            if config.min_count <= 1 {
-                filtered.extend_from_slice(&tmp_kmers);
-            } else {
-                filtered.reserve(n);
-                for (&kmer, &cnt) in tmp_kmers.iter().zip(tmp_counts.iter()) {
-                    if cnt >= config.min_count {
-                        filtered.push(kmer);
-                    }
-                }
-            }
-        }
-        if let Some(&first_kmer) = filtered.first() {
+    for (sample_idx, kmers) in sample_kmers.iter().enumerate() {
+        if let Some(&first_kmer) = kmers.first() {
             heap.push(JxkHeapItem {
                 kmer: first_kmer,
                 sample_idx: sample_idx as u32,
                 pos: 0,
             });
         }
-        sample_kmers.push(filtered);
     }
-
-    let mut pattern_counts = config.collect_patterns.then(HashMap::new);
-    let mut present_samples = Vec::<u32>::with_capacity(n_samples);
-
     while let Some(item) = heap.pop() {
         let current_kmer = item.kmer;
         present_samples.clear();
@@ -256,6 +339,8 @@ fn process_bucket_from_jxk(
                 sample_idx: item.sample_idx,
                 pos: next_pos,
             });
+        } else {
+            sample_kmers[item.sample_idx as usize] = Vec::new();
         }
 
         while let Some(next) = heap.peek().copied() {
@@ -271,10 +356,12 @@ fn process_bucket_from_jxk(
                     sample_idx: next.sample_idx,
                     pos: np,
                 });
+            } else {
+                sample_kmers[next.sample_idx as usize] = Vec::new();
             }
         }
 
-        for &sample_id in &present_samples {
+        for &sample_id in present_samples.iter() {
             counts[tri_index(sample_id as usize, sample_id as usize)]
                 .fetch_add(1, AtomicOrdering::Relaxed);
         }
@@ -286,9 +373,151 @@ fn process_bucket_from_jxk(
             }
         }
         if let Some(local) = pattern_counts.as_mut() {
-            let bit_words = build_presence_words(n_samples, &present_samples);
+            let bit_words = build_presence_words(n_samples, present_samples);
             *local.entry(bit_words).or_insert(0) += 1;
         }
+    }
+}
+
+fn process_bucket_from_jxk_single_pass(
+    bucket_id: usize,
+    jxk_pool: &JxkBucketPool,
+    config: &Stage2StatsJxkConfig<'_>,
+    counts: &[AtomicU64],
+) -> Result<Option<HashMap<Vec<u64>, u64>>> {
+    let n_samples = jxk_pool.n_samples();
+    let mut sample_kmers: Vec<Vec<u64>> = Vec::with_capacity(n_samples);
+    for sample_idx in 0..n_samples {
+        let mut kmers = Vec::new();
+        jxk_pool.read_bucket_filtered(sample_idx, bucket_id, config.min_count, None, &mut kmers)?;
+        sample_kmers.push(kmers);
+    }
+    let mut pattern_counts = config.collect_patterns.then(HashMap::new);
+    let mut present_samples = Vec::<u32>::with_capacity(n_samples);
+    accumulate_stats_from_sample_kmers(
+        &mut sample_kmers,
+        n_samples,
+        counts,
+        &mut pattern_counts,
+        &mut present_samples,
+    );
+    Ok(pattern_counts)
+}
+
+fn process_bucket_from_jxk_bounded(
+    bucket_id: usize,
+    jxk_pool: &JxkBucketPool,
+    ram_budget_bytes: u64,
+    config: &Stage2StatsJxkConfig<'_>,
+    run_tmp_dir: &mut Option<KstatsTempDirGuard>,
+    counts: &[AtomicU64],
+    pool: &rayon::ThreadPool,
+) -> Result<Option<HashMap<Vec<u64>, u64>>> {
+    let n_samples = jxk_pool.n_samples();
+    let total_kmers = jxk_pool.bucket_total_kmers(bucket_id);
+    let mut pattern_counts = config.collect_patterns.then(HashMap::new);
+    if total_kmers == 0 {
+        return Ok(pattern_counts);
+    }
+    let est_bytes = jxk_pool.bucket_decode_bytes(bucket_id);
+    let mut present_samples = Vec::<u32>::with_capacity(n_samples);
+
+    if est_bytes <= ram_budget_bytes {
+        let mut sample_kmers: Vec<Vec<u64>> = pool.install(|| {
+            (0..n_samples)
+                .into_par_iter()
+                .map(|sample_idx| -> Result<Vec<u64>> {
+                    let mut kmers = Vec::new();
+                    jxk_pool.read_bucket_filtered(
+                        sample_idx,
+                        bucket_id,
+                        config.min_count,
+                        None,
+                        &mut kmers,
+                    )?;
+                    Ok(kmers)
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        accumulate_stats_from_sample_kmers(
+            &mut sample_kmers,
+            n_samples,
+            counts,
+            &mut pattern_counts,
+            &mut present_samples,
+        );
+    } else {
+        let batch_budget = (ram_budget_bytes / 2).max(16 * 1024);
+        let tmp_guard = match run_tmp_dir.as_ref() {
+            Some(g) => g,
+            None => run_tmp_dir.insert(KstatsTempDirGuard::create(config.tmp_dir)?),
+        };
+        let subrun_path = tmp_guard
+            .path()
+            .join(format!(".kstats_bucket_{bucket_id:04}.subruns.tmp"));
+        let mut subrun_writer = PresenceSubrunWriter::create(subrun_path)?;
+        let mut s_start = 0usize;
+        while s_start < n_samples {
+            let first_sample_bytes = jxk_pool.sample_bucket_decode_bytes(s_start, bucket_id);
+            if first_sample_bytes > ram_budget_bytes {
+                jxk_pool.stream_bucket_into_subrun(
+                    s_start,
+                    bucket_id,
+                    config.min_count,
+                    &mut subrun_writer,
+                )?;
+                s_start += 1;
+                continue;
+            }
+            let mut batch_bytes = first_sample_bytes;
+            let mut s_end = s_start + 1;
+            while s_end < n_samples {
+                let sample_bytes = jxk_pool.sample_bucket_decode_bytes(s_end, bucket_id);
+                if batch_bytes.saturating_add(sample_bytes) > batch_budget {
+                    break;
+                }
+                batch_bytes = batch_bytes.saturating_add(sample_bytes);
+                s_end += 1;
+            }
+            let mut batch_kmers: Vec<Vec<u64>> = pool.install(|| {
+                (s_start..s_end)
+                    .into_par_iter()
+                    .map(|sample_idx| -> Result<Vec<u64>> {
+                        let mut kmers = Vec::new();
+                        jxk_pool.read_bucket_filtered(
+                            sample_idx,
+                            bucket_id,
+                            config.min_count,
+                            None,
+                            &mut kmers,
+                        )?;
+                        Ok(kmers)
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?;
+            subrun_writer.append_sample_batch(s_start, &mut batch_kmers)?;
+            s_start = s_end;
+        }
+        let subrun_reader = subrun_writer.finish()?;
+        subrun_reader.merge_each_kmer(n_samples, |_kmer, present| {
+            for &sample_id in present {
+                counts[tri_index(sample_id as usize, sample_id as usize)]
+                    .fetch_add(1, AtomicOrdering::Relaxed);
+            }
+            for hi_pos in 1..present.len() {
+                let hi = present[hi_pos] as usize;
+                for &lo_u32 in &present[..hi_pos] {
+                    let lo = lo_u32 as usize;
+                    counts[tri_index(hi, lo)].fetch_add(1, AtomicOrdering::Relaxed);
+                }
+            }
+            if let Some(local) = pattern_counts.as_mut() {
+                let bit_words = build_presence_words(n_samples, present);
+                *local.entry(bit_words).or_insert(0) += 1;
+            }
+            Ok(())
+        })?;
+        drop(subrun_reader);
     }
     Ok(pattern_counts)
 }

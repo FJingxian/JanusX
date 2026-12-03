@@ -16,8 +16,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const DIRECT_JXK_MAX_SAMPLES: usize = 128;
-
 #[derive(Debug)]
 pub struct KmergeArgs {
     pub db_inputs: Vec<String>,
@@ -166,7 +164,7 @@ pub fn run_kmerge(args: KmergeArgs) -> Result<Stage3Summary> {
         return load_existing_summary(&out_dir, &args.prefix, k, samples.len() as u64);
     }
 
-    let direct_jxk_bits = if samples.len() <= DIRECT_JXK_MAX_SAMPLES && inspect.all_canonical {
+    let direct_jxk_bits = if inspect.all_canonical {
         inspect.common_bucket_bits
     } else {
         None
@@ -240,6 +238,7 @@ pub fn run_kmerge(args: KmergeArgs) -> Result<Stage3Summary> {
             freq: args.freq,
             bucket_bits: shared_bits,
             threads: args.threads,
+            memory_mb: args.memory_mb,
             progress_callback: stage2_progress.clone(),
             progress_total: stage2_total.max(1),
         })?

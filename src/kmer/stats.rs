@@ -14,8 +14,6 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const DIRECT_JXK_MAX_SAMPLES: usize = 128;
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PairMode {
     Union,
@@ -209,7 +207,7 @@ fn run_kstats_jxk(args: KstatsArgs, mode: StatsMode) -> Result<KstatsSummary> {
         .and_then(|x| x.checked_mul(8))
         .ok_or_else(|| anyhow::anyhow!("pairwise matrix byte size overflow"))?;
 
-    let direct_jxk_bits = if samples.len() <= DIRECT_JXK_MAX_SAMPLES && inspect.all_canonical {
+    let direct_jxk_bits = if inspect.all_canonical {
         inspect.common_bucket_bits
     } else {
         None
@@ -262,10 +260,12 @@ fn run_kstats_jxk(args: KstatsArgs, mode: StatsMode) -> Result<KstatsSummary> {
         let stage2_total = 1u64 << shared_bits;
         emit_progress_callback(progress_callback, 2, 0, stage2_total.max(1) as usize)?;
         run_stage2_stats_from_jxk(&Stage2StatsJxkConfig {
+            tmp_dir: &tmp_dir,
             samples: &samples,
             min_count: args.min_count,
             bucket_bits: shared_bits,
             threads: args.threads,
+            memory_mb: args.memory_mb,
             collect_patterns: matches!(mode, StatsMode::Venn) && samples.len() > 2,
             progress_callback: stage2_progress.clone(),
             progress_total: stage2_total.max(1),

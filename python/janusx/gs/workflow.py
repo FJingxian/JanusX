@@ -16869,11 +16869,120 @@ def _load_plink_packed_for_lmm(
     packed_ctx : dict
         Keys: packed(uint8), missing_rate(float32), maf(float32), n_samples(int)
     """
+    from janusx import janusx as jxrs
     from janusx.assoc.workflow_model_packed import _gwas_logic_meta_global_cached
 
     filter_mode_key = normalize_packed_filter_mode(filter_mode)
     sample_ids_raw, n_snps_total = inspect_genotype_file(str(genotype_prefix))
     sample_ids_arr = np.asarray(sample_ids_raw, dtype=str)
+    source_is_pgen = str(genotype_prefix).strip().lower().endswith(".pgen")
+    if (
+        hasattr(jxrs, "prepare_bed_fused_qc_packed")
+        and (
+            filter_mode_key == "compact"
+            or (source_is_pgen and filter_mode_key not in {"lazy", "lazy_owned"})
+        )
+    ):
+        (
+            packed_raw,
+            row_idx_raw,
+            miss_raw,
+            maf_raw,
+            row_flip_raw,
+            n_samples_raw,
+            n_snps_raw,
+        ) = jxrs.prepare_bed_fused_qc_packed(
+            str(genotype_prefix),
+            sample_indices=None,
+            maf_threshold=float(maf),
+            max_missing_rate=float(missing_rate),
+            het_threshold=float(het_threshold),
+            snps_only=False,
+        )
+        row_idx = np.ascontiguousarray(
+            np.asarray(row_idx_raw, dtype=np.int64).reshape(-1),
+            dtype=np.int64,
+        )
+        miss_arr = np.ascontiguousarray(
+            np.asarray(miss_raw, dtype=np.float32).reshape(-1),
+            dtype=np.float32,
+        )
+        maf_arr = np.ascontiguousarray(
+            np.asarray(maf_raw, dtype=np.float32).reshape(-1),
+            dtype=np.float32,
+        )
+        row_flip_arr = np.ascontiguousarray(
+            np.asarray(row_flip_raw, dtype=np.bool_).reshape(-1),
+            dtype=np.bool_,
+        )
+        n_samples = int(n_samples_raw)
+        n_total_sites = int(n_snps_raw)
+        if int(n_total_sites) != int(n_snps_total):
+            raise ValueError(
+                "Packed BED metadata site count mismatch: "
+                f"inspect={int(n_snps_total)}, meta={int(n_total_sites)}."
+            )
+        packed_arr = np.ascontiguousarray(np.asarray(packed_raw, dtype=np.uint8), dtype=np.uint8)
+        # Preserve legacy strict f32 threshold comparison semantics (without
+        # Rust's HALF_F32_ULP tolerance) at exact boundary values for missingness,
+        # MAF, and heterozygosity.
+        maf_min = np.minimum(maf_arr, np.float32(1.0) - maf_arr)
+        exact_keep = (miss_arr <= np.float32(missing_rate)) & (maf_min >= np.float32(maf))
+        if (
+            0.0 < float(het_threshold) < 1.0
+            and int(packed_arr.shape[0]) > 0
+            and int(n_samples) > 0
+        ):
+            from janusx.script._common.genoio import _HET_LUT, _NONMISS_LUT
+
+            full_bytes, tail_samples = divmod(n_samples, 4)
+            tail_mask = (1 << (2 * tail_samples)) - 1
+            # Encode unused lanes as missing before applying the full-byte LUTs.
+            tail_padding = 0x55 & ~tail_mask
+            block_rows = max(1, (64 * 1024**2) // packed_arr.shape[1])
+            het_cutoff = np.float32(het_threshold)
+            for start in range(0, packed_arr.shape[0], block_rows):
+                end = min(start + block_rows, packed_arr.shape[0])
+                block = packed_arr[start:end]
+                het_count = _HET_LUT[block[:, :full_bytes]].sum(axis=1, dtype=np.int64)
+                called_count = _NONMISS_LUT[block[:, :full_bytes]].sum(axis=1, dtype=np.int64)
+                if tail_samples:
+                    tail = (block[:, full_bytes] & tail_mask) | tail_padding
+                    het_count += _HET_LUT[tail]
+                    called_count += _NONMISS_LUT[tail]
+                het_rate = np.divide(
+                    het_count.astype(np.float32),
+                    called_count.astype(np.float32),
+                    out=np.zeros(end - start, dtype=np.float32),
+                    where=called_count > 0,
+                )
+                exact_keep[start:end] &= het_rate <= het_cutoff
+        if not bool(np.all(exact_keep)):
+            packed_arr = np.ascontiguousarray(packed_arr[exact_keep], dtype=np.uint8)
+            row_idx = np.ascontiguousarray(row_idx[exact_keep], dtype=np.int64)
+            miss_arr = np.ascontiguousarray(miss_arr[exact_keep], dtype=np.float32)
+            maf_arr = np.ascontiguousarray(maf_arr[exact_keep], dtype=np.float32)
+            row_flip_arr = np.ascontiguousarray(row_flip_arr[exact_keep], dtype=np.bool_)
+        site_keep = np.zeros((int(n_total_sites),), dtype=np.bool_)
+        site_keep[row_idx] = True
+        packed_ctx: dict[str, typing.Any] = {
+            "packed": packed_arr,
+            "missing_rate": miss_arr,
+            "af": maf_arr,
+            "maf": maf_arr,
+            "row_flip": row_flip_arr,
+            "site_keep": site_keep,
+            "active_row_idx": row_idx,
+            "row_indices": row_idx,
+            "packed_filter_mode": "compact",
+            "packed_storage": "owned",
+            "n_samples": n_samples,
+            "n_total_sites": int(n_total_sites),
+            "n_active_sites": int(row_idx.shape[0]),
+            "source_prefix": str(genotype_prefix),
+        }
+        return sample_ids_arr, packed_ctx
+
     meta = _gwas_logic_meta_global_cached(
         str(genotype_prefix),
         maf_threshold=float(maf),

@@ -513,6 +513,62 @@ fn haploid_ibd_post_extract(py: Python<'_>, options_json: String) -> PyResult<St
 }
 
 #[pyfunction]
+#[pyo3(signature = (path, mode="auto", include_header=false, region=None, samples=None, min_dosage=0.0))]
+fn haploid_ibd_view_stream(
+    py: Python<'_>,
+    path: String,
+    mode: &str,
+    include_header: bool,
+    region: Option<String>,
+    samples: Option<Vec<String>>,
+    min_dosage: f32,
+) -> PyResult<()> {
+    if !min_dosage.is_finite() {
+        return Err(PyRuntimeError::new_err(format!(
+            "invalid min_dosage '{min_dosage}': must be a finite number"
+        )));
+    }
+    let parsed_mode =
+        haploid::sparse_io::JhibdViewMode::parse(mode).map_err(PyRuntimeError::new_err)?;
+    let (region_chrom, region_start, region_end) = match region.as_deref() {
+        Some(r) if !r.trim().is_empty() => {
+            let (c, s, e) =
+                haploid::sparse_io::parse_jhibd_region(r).map_err(PyRuntimeError::new_err)?;
+            (Some(c), s, e)
+        }
+        _ => (None, None, None),
+    };
+    let sample_set = samples.and_then(|v| {
+        let set: std::collections::HashSet<String> = v
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if set.is_empty() {
+            None
+        } else {
+            Some(set)
+        }
+    });
+    let opts = haploid::sparse_io::JhibdViewOptions {
+        mode: parsed_mode,
+        include_header,
+        region_chrom,
+        region_start,
+        region_end,
+        samples: sample_set,
+        min_dosage,
+    };
+    let path_buf = PathBuf::from(path);
+    py.detach(move || {
+        let stdout = std::io::stdout();
+        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, stdout.lock());
+        haploid::sparse_io::stream_jhibd_view(&path_buf, &opts, &mut writer)
+    })
+    .map_err(PyRuntimeError::new_err)
+}
+
+#[pyfunction]
 fn imp_estimate_window_bytes(
     options_json: String,
     target_samples: usize,
@@ -664,6 +720,7 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(imp_run, m)?)?;
     m.add_function(wrap_pyfunction!(haploid_ibd_run, m)?)?;
     m.add_function(wrap_pyfunction!(haploid_ibd_post_extract, m)?)?;
+    m.add_function(wrap_pyfunction!(haploid_ibd_view_stream, m)?)?;
     m.add_function(wrap_pyfunction!(imp_estimate_window_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(imp_inspect_vcf, m)?)?;
     m.add_function(wrap_pyfunction!(imp_convert_to_pgen, m)?)?;

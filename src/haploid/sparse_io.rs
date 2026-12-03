@@ -411,34 +411,105 @@ impl ChromosomeAncestryBinsSparseV5 {
         }
     }
 
-    fn into_sparse(self) -> ChromosomeAncestryBinsSparse {
+    fn try_into_sparse(self) -> Result<ChromosomeAncestryBinsSparse, String> {
+        let n_bins = self.bin_starts_bp.len();
+        let n_samples = self.n_target_samples;
+        if self.bin_ends_bp.len() != n_bins || self.bin_ptr.len() != n_bins + 1 {
+            return Err(format!(
+                "inconsistent bin metadata lengths (starts={n_bins}, ends={}, bin_ptr={})",
+                self.bin_ends_bp.len(),
+                self.bin_ptr.len()
+            ));
+        }
+        let expected_cells = n_bins.checked_mul(n_samples).ok_or_else(|| {
+            format!("bin x sample cell count overflow (n_bins={n_bins}, n_samples={n_samples})")
+        })?;
+        if self.unknown_mass_u16.len() != expected_cells {
+            return Err(format!(
+                "invalid unknown_mass_u16 length={} (expected n_bins * n_samples = {expected_cells})",
+                self.unknown_mass_u16.len()
+            ));
+        }
+        if self.pruned_mass_u16.len() != expected_cells {
+            return Err(format!(
+                "invalid pruned_mass_u16 length={} (expected n_bins * n_samples = {expected_cells})",
+                self.pruned_mass_u16.len()
+            ));
+        }
+        if self.missing_mass_u16.len() != expected_cells {
+            return Err(format!(
+                "invalid missing_mass_u16 length={} (expected n_bins * n_samples = {expected_cells})",
+                self.missing_mass_u16.len()
+            ));
+        }
+        let nnz = self.sample_idx.len();
+        if self.parent_idx.len() != nnz {
+            return Err(format!(
+                "mismatched sparse vector lengths (sample_idx={nnz}, parent_idx={})",
+                self.parent_idx.len()
+            ));
+        }
+        if self.bin_ptr[0] != 0 || self.bin_ptr[n_bins] as usize != nnz {
+            return Err(format!(
+                "invalid bin_ptr boundaries: start={}, end={} (expected 0..={nnz})",
+                self.bin_ptr[0], self.bin_ptr[n_bins]
+            ));
+        }
+        for b in 0..n_bins {
+            let lo = self.bin_ptr[b] as usize;
+            let hi = self.bin_ptr[b + 1] as usize;
+            if lo > hi || hi > nnz {
+                return Err(format!(
+                    "bin[{b}] has out-of-range bin_ptr=({lo}, {hi}) (expected <= {nnz})"
+                ));
+            }
+        }
         let dosage = match self.dosages {
-            EncodedDosagesV5::F32(v) => v,
+            EncodedDosagesV5::F32(v) => {
+                if v.len() != nnz {
+                    return Err(format!(
+                        "mismatched F32 dosage length={} (expected {nnz})",
+                        v.len()
+                    ));
+                }
+                v
+            }
             EncodedDosagesV5::U8 {
                 shares,
                 kept_mass_u16,
             } => {
-                let n_bins = self.bin_starts_bp.len();
-                let n_samples = self.n_target_samples;
-                let mut out = vec![0.0_f32; shares.len()];
+                if shares.len() != nnz {
+                    return Err(format!(
+                        "mismatched U8 shares length={} (expected {nnz})",
+                        shares.len()
+                    ));
+                }
+                if kept_mass_u16.len() != expected_cells {
+                    return Err(format!(
+                        "invalid kept_mass_u16 length={} (expected n_bins * n_samples = {expected_cells})",
+                        kept_mass_u16.len()
+                    ));
+                }
+                let mut out = vec![0.0_f32; nnz];
                 for b in 0..n_bins {
                     let lo = self.bin_ptr[b] as usize;
                     let hi = self.bin_ptr[b + 1] as usize;
                     let base = b * n_samples;
                     for idx in lo..hi {
                         let s = self.sample_idx[idx] as usize;
-                        let tot = kept_mass_u16
-                            .get(base + s)
-                            .copied()
-                            .map(u16_mass_to_f32)
-                            .unwrap_or(0.0);
+                        if s >= n_samples {
+                            return Err(format!(
+                                "entry[{idx}] has out-of-range sample_idx={s} (expected < {n_samples})"
+                            ));
+                        }
+                        let tot = u16_mass_to_f32(kept_mass_u16[base + s]);
                         out[idx] = tot * (shares[idx] as f32 / 255.0);
                     }
                 }
                 out
             }
         };
-        ChromosomeAncestryBinsSparse {
+        Ok(ChromosomeAncestryBinsSparse {
             chrom_idx: self.chrom_idx,
             n_target_samples: self.n_target_samples,
             n_parents: self.n_parents,
@@ -465,7 +536,7 @@ impl ChromosomeAncestryBinsSparseV5 {
                 .into_iter()
                 .map(u16_mass_to_f32)
                 .collect(),
-        }
+        })
     }
 }
 
@@ -1340,14 +1411,17 @@ pub fn read_ancestry_segments_archive(path: &Path) -> Result<AncestrySegmentsArc
                 segments,
                 divergent_segments,
                 chrom_bins,
-            } => (
-                segments,
-                divergent_segments,
-                chrom_bins
+            } => {
+                let decoded = chrom_bins
                     .into_iter()
-                    .map(ChromosomeAncestryBinsSparseV5::into_sparse)
-                    .collect(),
-            ),
+                    .enumerate()
+                    .map(|(i, cb)| {
+                        cb.try_into_sparse()
+                            .map_err(|err| format!("corrupted JHIBD05 chrom_bins[{i}]: {err}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                (segments, divergent_segments, decoded)
+            }
             HaploidSparsePayloadV5::PairwiseIbd { .. } => {
                 return Err(
                     "input .jhibd archive payload is PairwiseIbd; expected MultiParentAncestry"
@@ -1595,16 +1669,23 @@ pub fn read_sparse_archive(path: &Path) -> Result<HaploidSparseArchive, String> 
                 segments,
                 divergent_segments,
                 chrom_bins,
-            } => (
-                HaploidSparsePayload::MultiParentAncestry {
-                    segments,
-                    chrom_bins: chrom_bins
-                        .into_iter()
-                        .map(ChromosomeAncestryBinsSparseV5::into_sparse)
-                        .collect(),
-                },
-                Some(divergent_segments),
-            ),
+            } => {
+                let decoded = chrom_bins
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, cb)| {
+                        cb.try_into_sparse()
+                            .map_err(|err| format!("corrupted JHIBD05 chrom_bins[{i}]: {err}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                (
+                    HaploidSparsePayload::MultiParentAncestry {
+                        segments,
+                        chrom_bins: decoded,
+                    },
+                    Some(divergent_segments),
+                )
+            }
         };
         return Ok(HaploidSparseArchive {
             version: hdr.version,
@@ -2040,6 +2121,720 @@ pub fn write_segments_tsv_gz_parallel(
     Ok(())
 }
 
+// ============================================================================
+// Streaming `samtools view`-aligned `.jhibd` text exporter (`jx view`)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JhibdViewMode {
+    Auto,
+    Posterior,
+    Segments,
+    Mass,
+    HeaderOnly,
+}
+
+impl JhibdViewMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "posterior" | "post" | "soft" => Ok(Self::Posterior),
+            "segments" | "segment" | "seg" => Ok(Self::Segments),
+            "mass" | "audit" => Ok(Self::Mass),
+            "summary" | "header" | "header-only" => Ok(Self::HeaderOnly),
+            other => Err(format!(
+                "unsupported view mode '{other}': expected auto, posterior, segments, mass, or summary"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct JhibdViewOptions {
+    pub mode: JhibdViewMode,
+    pub include_header: bool,
+    pub region_chrom: Option<String>,
+    pub region_start: Option<u64>,
+    pub region_end: Option<u64>,
+    pub samples: Option<std::collections::HashSet<String>>,
+    pub min_dosage: f32,
+}
+
+impl Default for JhibdViewOptions {
+    fn default() -> Self {
+        Self {
+            mode: JhibdViewMode::Auto,
+            include_header: false,
+            region_chrom: None,
+            region_start: None,
+            region_end: None,
+            samples: None,
+            min_dosage: 0.0,
+        }
+    }
+}
+
+#[inline]
+fn norm_chrom_name(name: &str) -> String {
+    let s = name.trim();
+    if s.len() >= 3 && s.as_bytes()[..3].eq_ignore_ascii_case(b"chr") {
+        s[3..].to_lowercase()
+    } else {
+        s.to_lowercase()
+    }
+}
+
+pub fn parse_jhibd_region(raw: &str) -> Result<(String, Option<u64>, Option<u64>), String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err("empty region specification".to_owned());
+    }
+    let Some((chr_part, coord_part)) = text.split_once(':') else {
+        return Ok((norm_chrom_name(text), None, None));
+    };
+    let chr_norm = norm_chrom_name(chr_part);
+    let clean = coord_part.replace(',', "");
+    let clean = clean.trim();
+    let (start_bp, end_bp) = if let Some((s_str, e_str)) = clean.split_once('-') {
+        let s = if s_str.trim().is_empty() {
+            1u64
+        } else {
+            s_str
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("invalid region start in '{raw}'"))?
+        };
+        let e = if e_str.trim().is_empty() {
+            u64::MAX
+        } else {
+            e_str
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("invalid region end in '{raw}'"))?
+        };
+        (s, e)
+    } else {
+        let p = clean
+            .parse::<u64>()
+            .map_err(|_| format!("invalid region coordinate in '{raw}'"))?;
+        (p, p)
+    };
+    if end_bp < start_bp {
+        return Err(format!(
+            "invalid region '{raw}': end ({end_bp}) < start ({start_bp})"
+        ));
+    }
+    Ok((chr_norm, Some(start_bp), Some(end_bp)))
+}
+
+#[inline]
+fn map_write_err(err: io::Error) -> Result<bool, String> {
+    if err.kind() == io::ErrorKind::BrokenPipe {
+        Ok(true) // cleanly terminate streaming on downstream pipe close (e.g. `| head`)
+    } else {
+        Err(format!("write output failed: {err}"))
+    }
+}
+
+fn write_jhibd_meta_header<W: Write>(
+    out: &mut W,
+    path: &Path,
+    fmt_ver: u32,
+    hdr: &SparseArchiveHeaderV2,
+) -> Result<bool, String> {
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("archive.jhibd");
+    let n_inbred = hdr.target_is_inbred.iter().filter(|&&b| b).count();
+    let mode_name = match hdr.mode {
+        HaploidIbdMode::PairwiseIbd => "PairwiseIbd",
+        HaploidIbdMode::MultiParentAncestry => "MultiParentAncestry",
+    };
+    let res = (|| -> io::Result<()> {
+        writeln!(out, "##format=janusx.ibd.jhibd.v{fmt_ver}")?;
+        writeln!(out, "##file={fname}")?;
+        writeln!(out, "##mode={mode_name}")?;
+        writeln!(out, "##n_targets={}", hdr.target_sample_ids.len())?;
+        writeln!(out, "##n_references={}", hdr.reference_sample_ids.len())?;
+        writeln!(out, "##n_chroms={}", hdr.chrom_names.len())?;
+        writeln!(out, "##n_bins={}", hdr.n_bins)?;
+        writeln!(out, "##n_inbred={n_inbred}")?;
+        if !hdr.chrom_names.is_empty() {
+            writeln!(out, "##chroms={}", hdr.chrom_names.join(","))?;
+        }
+        if !hdr.reference_sample_ids.is_empty() {
+            if hdr.reference_sample_ids.len() <= 40 {
+                writeln!(out, "##references={}", hdr.reference_sample_ids.join(","))?;
+            } else {
+                let head = hdr.reference_sample_ids[..40].join(",");
+                writeln!(
+                    out,
+                    "##references={head},...(+{})",
+                    hdr.reference_sample_ids.len() - 40
+                )?;
+            }
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => Ok(false),
+        Err(e) => map_write_err(e),
+    }
+}
+
+#[inline]
+fn checked_archive_id<'a>(
+    ids: &'a [String],
+    idx: usize,
+    field: &str,
+    record_label: &str,
+) -> Result<&'a str, String> {
+    ids.get(idx).map(|s| s.as_str()).ok_or_else(|| {
+        format!(
+            "corrupted .jhibd archive: {record_label} has out-of-range {field}={idx} (expected < {})",
+            ids.len()
+        )
+    })
+}
+
+/// Stream a `.jhibd` archive (`JHIBD02\0`..`JHIBD05\0`) directly to `out` using
+/// JanusX's built-in `zstd::stream::Decoder` without materializing the full
+/// decompressed payload in memory.
+///
+/// - `HeaderOnly`: reads only the uncompressed header (<1 ms, zero zstd work).
+/// - `Segments`: streams segments one-by-one for BOTH `MultiParentAncestry`
+///   and `PairwiseIbd`, byte-identical to `write_segments_tsv_gz` when
+///   `include_header == false`. Note: on this Rust streaming path, export stops
+///   as soon as all segment records are emitted without reading trailing
+///   `kinship_csr`, `divergent_segments`, or `chrom_bins` frames, so exit
+///   status 0 confirms segment export rather than full-archive tail integrity.
+/// - `Posterior`: streams soft posterior bins chromosome-by-chromosome (`JHIBD04`/`JHIBD05`).
+/// - `Mass`: streams every `(bin, sample)` 4-way mass-conservation record (`JHIBD05`),
+///   including empty/all-missing/all-unknown windows with `kept_mass == 0`.
+pub fn stream_jhibd_view<W: Write>(
+    path: &Path,
+    opts: &JhibdViewOptions,
+    out: &mut W,
+) -> Result<(), String> {
+    if !opts.min_dosage.is_finite() {
+        return Err(format!(
+            "invalid --min-dosage value: {} (must be finite)",
+            opts.min_dosage
+        ));
+    }
+    let file = File::open(path)
+        .map_err(|err| format!("open sparse IBD archive {}: {err}", path.display()))?;
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut magic = [0u8; 8];
+    reader
+        .read_exact(&mut magic)
+        .map_err(|err| format!("read magic header from {}: {err}", path.display()))?;
+
+    let fmt_ver: u32 = if &magic == JHIBD_MAGIC_V2 {
+        2
+    } else if &magic == JHIBD_MAGIC_V3 {
+        3
+    } else if &magic == JHIBD_MAGIC_V4 {
+        4
+    } else if &magic == JHIBD_MAGIC_V5 {
+        5
+    } else {
+        return Err(format!(
+            "unsupported .jhibd magic header in {}: {:?} (expected JHIBD02..JHIBD05)",
+            path.display(),
+            magic
+        ));
+    };
+
+    let hdr: SparseArchiveHeaderV2 = bincode::deserialize_from(&mut reader).map_err(|err| {
+        format!(
+            "deserialize JHIBD0{fmt_ver} header {}: {err}",
+            path.display()
+        )
+    })?;
+
+    if opts.mode == JhibdViewMode::HeaderOnly || opts.include_header {
+        if write_jhibd_meta_header(out, path, fmt_ver, &hdr)? {
+            return Ok(());
+        }
+    }
+    if opts.mode == JhibdViewMode::HeaderOnly {
+        if let Err(e) = out.flush() {
+            let _ = map_write_err(e)?;
+        }
+        return Ok(());
+    }
+
+    let eff_mode = match opts.mode {
+        JhibdViewMode::Auto => {
+            if hdr.mode == HaploidIbdMode::PairwiseIbd || fmt_ver < 4 {
+                JhibdViewMode::Segments
+            } else {
+                JhibdViewMode::Posterior
+            }
+        }
+        m => m,
+    };
+
+    if hdr.mode == HaploidIbdMode::PairwiseIbd && eff_mode != JhibdViewMode::Segments {
+        return Err(format!(
+            "archive {} is PairwiseIbd; mode {:?} only applies to MultiParentAncestry (use -m segments or -H)",
+            path.display(),
+            eff_mode
+        ));
+    }
+    if eff_mode == JhibdViewMode::Posterior && fmt_ver < 4 {
+        return Err(format!(
+            "archive {} is JHIBD0{fmt_ver} (hard segments only, no soft posterior bins); use -m segments or -H",
+            path.display()
+        ));
+    }
+    if eff_mode == JhibdViewMode::Mass && fmt_ver < 5 {
+        return Err(format!(
+            "archive {} is JHIBD0{fmt_ver}; mass-conservation audit (-m mass) requires JHIBD05",
+            path.display()
+        ));
+    }
+
+    let chrom_norms: Vec<String> = hdr.chrom_names.iter().map(|c| norm_chrom_name(c)).collect();
+    let keep_sample_mask: Option<Vec<bool>> = opts.samples.as_ref().map(|set| {
+        hdr.target_sample_ids
+            .iter()
+            .map(|sid| set.contains(sid))
+            .collect()
+    });
+
+    let mut decoder = zstd::stream::Decoder::new(reader)
+        .map_err(|err| format!("init zstd decoder for {}: {err}", path.display()))?;
+    let variant: u32 = bincode::deserialize_from(&mut decoder)
+        .map_err(|err| format!("deserialize payload variant {}: {err}", path.display()))?;
+
+    let region_match = |c_idx: usize, s_bp: u64, e_bp: u64| -> bool {
+        if let Some(ref rc) = opts.region_chrom {
+            if chrom_norms.get(c_idx).map(|s| s.as_str()) != Some(rc.as_str()) {
+                return false;
+            }
+            if let Some(rs) = opts.region_start {
+                if e_bp < rs {
+                    return false;
+                }
+            }
+            if let Some(re) = opts.region_end {
+                if s_bp > re {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    if variant == 0 {
+        // PairwiseIbd: stream IbdSegment records one-by-one (exact match to write_segments_tsv_gz)
+        if let Err(e) = writeln!(
+            out,
+            "sample1\thap1\tsample2\thap2\tibd2_hap1\tibd2_hap2\tchrom\tstart_bp\tend_bp\tstart_cm\tend_cm\tibd_type\tn_markers\tmismatch_rate"
+        ) {
+            if map_write_err(e)? {
+                return Ok(());
+            }
+        }
+        let n_segs: u64 = bincode::deserialize_from(&mut decoder)
+            .map_err(|err| format!("deserialize PairwiseIbd segment count: {err}"))?;
+        for seg_i in 0..n_segs {
+            let seg: IbdSegment = bincode::deserialize_from(&mut decoder)
+                .map_err(|err| format!("deserialize IbdSegment[{seg_i}]: {err}"))?;
+            let rec_label = format!("IbdSegment[{seg_i}]");
+            let s1 = checked_archive_id(
+                &hdr.target_sample_ids,
+                seg.sample1 as usize,
+                "sample1",
+                &rec_label,
+            )?;
+            let s2 = checked_archive_id(
+                &hdr.target_sample_ids,
+                seg.sample2 as usize,
+                "sample2",
+                &rec_label,
+            )?;
+            let chrom = checked_archive_id(
+                &hdr.chrom_names,
+                seg.chrom_idx as usize,
+                "chrom_idx",
+                &rec_label,
+            )?;
+            if let Some(ref mask) = keep_sample_mask {
+                let ok1 = mask.get(seg.sample1 as usize).copied().unwrap_or(false);
+                let ok2 = mask.get(seg.sample2 as usize).copied().unwrap_or(false);
+                if !ok1 && !ok2 {
+                    continue;
+                }
+            }
+            if !region_match(seg.chrom_idx as usize, seg.start_bp, seg.end_bp) {
+                continue;
+            }
+            let wr = match seg.track2 {
+                Some((a, b)) => writeln!(
+                    out,
+                    "{s1}\t{}\t{s2}\t{}\t{a}\t{b}\t{chrom}\t{}\t{}\t{:.4}\t{:.4}\t{}\t{}\t{:.6}",
+                    seg.hap1,
+                    seg.hap2,
+                    seg.start_bp,
+                    seg.end_bp,
+                    seg.start_cm,
+                    seg.end_cm,
+                    seg.ibd_type,
+                    seg.n_markers,
+                    seg.mismatch_rate,
+                ),
+                None => writeln!(
+                    out,
+                    "{s1}\t{}\t{s2}\t{}\t.\t.\t{chrom}\t{}\t{}\t{:.4}\t{:.4}\t{}\t{}\t{:.6}",
+                    seg.hap1,
+                    seg.hap2,
+                    seg.start_bp,
+                    seg.end_bp,
+                    seg.start_cm,
+                    seg.end_cm,
+                    seg.ibd_type,
+                    seg.n_markers,
+                    seg.mismatch_rate,
+                ),
+            };
+            if let Err(e) = wr {
+                if map_write_err(e)? {
+                    return Ok(());
+                }
+            }
+        }
+        if let Err(e) = out.flush() {
+            let _ = map_write_err(e)?;
+        }
+        return Ok(());
+    }
+
+    if variant != 1 {
+        return Err(format!(
+            "unexpected payload variant {variant} in {}",
+            path.display()
+        ));
+    }
+
+    let n_segs: u64 = bincode::deserialize_from(&mut decoder)
+        .map_err(|err| format!("deserialize AncestrySegment count: {err}"))?;
+
+    if eff_mode == JhibdViewMode::Segments {
+        if let Err(e) = writeln!(
+            out,
+            "target\thap\tchrom\tstart_bp\tend_bp\tstart_cm\tend_cm\tparent\tparent_hap\tconfidence\tambiguous_parents\tn_markers"
+        ) {
+            if map_write_err(e)? {
+                return Ok(());
+            }
+        }
+        for seg_i in 0..n_segs {
+            let seg: AncestrySegment = bincode::deserialize_from(&mut decoder)
+                .map_err(|err| format!("deserialize AncestrySegment[{seg_i}]: {err}"))?;
+            let rec_label = format!("AncestrySegment[{seg_i}]");
+            let target = checked_archive_id(
+                &hdr.target_sample_ids,
+                seg.target_sample as usize,
+                "target_sample",
+                &rec_label,
+            )?;
+            let parent = checked_archive_id(
+                &hdr.reference_sample_ids,
+                seg.parent_sample as usize,
+                "parent_sample",
+                &rec_label,
+            )?;
+            let chrom = checked_archive_id(
+                &hdr.chrom_names,
+                seg.chrom_idx as usize,
+                "chrom_idx",
+                &rec_label,
+            )?;
+            if let Some(ref mask) = keep_sample_mask {
+                if !mask
+                    .get(seg.target_sample as usize)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+            }
+            if !region_match(seg.chrom_idx as usize, seg.start_bp, seg.end_bp) {
+                continue;
+            }
+            if let Err(e) = writeln!(
+                out,
+                "{target}\t{}\t{chrom}\t{}\t{}\t{:.4}\t{:.4}\t{parent}\t{}\t{:.4}\t{}\t{}",
+                seg.hap,
+                seg.start_bp,
+                seg.end_bp,
+                seg.start_cm,
+                seg.end_cm,
+                seg.parent_hap,
+                seg.confidence,
+                seg.ambiguous_parents,
+                seg.n_markers,
+            ) {
+                if map_write_err(e)? {
+                    return Ok(());
+                }
+            }
+        }
+        if let Err(e) = out.flush() {
+            let _ = map_write_err(e)?;
+        }
+        return Ok(());
+    }
+
+    // Skip segments & divergent_segments without allocating vectors
+    const ANCESTRY_SEG_BYTES: u64 = 46;
+    const DIVERGENT_SEG_BYTES: u64 = 35;
+    io::copy(
+        &mut (&mut decoder).take(n_segs.saturating_mul(ANCESTRY_SEG_BYTES)),
+        &mut io::sink(),
+    )
+    .map_err(|err| format!("skip ancestry segments: {err}"))?;
+    let n_divs: u64 = bincode::deserialize_from(&mut decoder)
+        .map_err(|err| format!("deserialize divergent_segments count: {err}"))?;
+    io::copy(
+        &mut (&mut decoder).take(n_divs.saturating_mul(DIVERGENT_SEG_BYTES)),
+        &mut io::sink(),
+    )
+    .map_err(|err| format!("skip divergent segments: {err}"))?;
+
+    let n_chrom_bins: u64 = bincode::deserialize_from(&mut decoder)
+        .map_err(|err| format!("deserialize chrom_bins count: {err}"))?;
+
+    if eff_mode == JhibdViewMode::Mass {
+        if let Err(e) = writeln!(
+            out,
+            "chrom\tstart_bp\tend_bp\tsample\tkept_mass\tunknown_mass\tpruned_mass\tmissing_mass"
+        ) {
+            if map_write_err(e)? {
+                return Ok(());
+            }
+        }
+    } else if fmt_ver >= 5 {
+        if let Err(e) = writeln!(
+            out,
+            "chrom\tstart_bp\tend_bp\tsample\tparent\tdosage\tunknown_mass\tpruned_mass\tmissing_mass"
+        ) {
+            if map_write_err(e)? {
+                return Ok(());
+            }
+        }
+    } else if let Err(e) = writeln!(out, "chrom\tstart_bp\tend_bp\tsample\tparent\tdosage") {
+        if map_write_err(e)? {
+            return Ok(());
+        }
+    }
+
+    for cb_i in 0..n_chrom_bins {
+        let cb_label = format!("chrom_bins[{cb_i}]");
+        let cb: ChromosomeAncestryBinsSparse = if fmt_ver == 4 {
+            let v4: ChromosomeAncestryBinsSparseV4 = bincode::deserialize_from(&mut decoder)
+                .map_err(|err| format!("deserialize JHIBD04 {cb_label}: {err}"))?;
+            v4.into()
+        } else {
+            let v5: ChromosomeAncestryBinsSparseV5 = bincode::deserialize_from(&mut decoder)
+                .map_err(|err| format!("deserialize JHIBD05 {cb_label}: {err}"))?;
+            v5.try_into_sparse()
+                .map_err(|err| format!("corrupted .jhibd archive: {cb_label}: {err}"))?
+        };
+
+        let c_idx = cb.chrom_idx as usize;
+        let chrom = checked_archive_id(&hdr.chrom_names, c_idx, "chrom_idx", &cb_label)?;
+        if let Some(ref rc) = opts.region_chrom {
+            if chrom_norms.get(c_idx).map(|s| s.as_str()) != Some(rc.as_str()) {
+                continue;
+            }
+        }
+        let n_b = cb.bin_starts_bp.len();
+        let n_s = cb.n_target_samples;
+        if n_s > hdr.target_sample_ids.len() {
+            return Err(format!(
+                "corrupted .jhibd archive: {cb_label} has n_target_samples={n_s} (expected <= {})",
+                hdr.target_sample_ids.len()
+            ));
+        }
+        if cb.bin_ends_bp.len() != n_b || cb.bin_ptr.len() != n_b + 1 {
+            return Err(format!(
+                "corrupted .jhibd archive: {cb_label} has inconsistent bin metadata lengths (starts={n_b}, ends={}, ptr={})",
+                cb.bin_ends_bp.len(),
+                cb.bin_ptr.len()
+            ));
+        }
+        let nnz = cb
+            .sample_idx
+            .len()
+            .min(cb.parent_idx.len())
+            .min(cb.dosage.len());
+        if cb.sample_idx.len() != cb.parent_idx.len() || cb.sample_idx.len() != cb.dosage.len() {
+            return Err(format!(
+                "corrupted .jhibd archive: {cb_label} has mismatched sparse vector lengths (sample_idx={}, parent_idx={}, dosage={})",
+                cb.sample_idx.len(),
+                cb.parent_idx.len(),
+                cb.dosage.len()
+            ));
+        }
+        let expected_cells = n_b.checked_mul(n_s).ok_or_else(|| {
+            format!("corrupted .jhibd archive: {cb_label} bin x sample cell count overflow")
+        })?;
+        if cb.bin_ptr[0] != 0 || cb.bin_ptr[n_b] as usize != nnz {
+            return Err(format!(
+                "corrupted .jhibd archive: {cb_label} has invalid bin_ptr boundaries (start={}, end={}, expected 0..={nnz})",
+                cb.bin_ptr[0],
+                cb.bin_ptr[n_b]
+            ));
+        }
+        for b in 0..n_b {
+            let lo = cb.bin_ptr[b] as usize;
+            let hi = cb.bin_ptr[b + 1] as usize;
+            if lo > hi || hi > nnz {
+                return Err(format!(
+                    "corrupted .jhibd archive: {cb_label} bin[{b}] has out-of-range bin_ptr=({lo}, {hi}) (expected <= {nnz})"
+                ));
+            }
+        }
+        if fmt_ver >= 5
+            && (cb.unknown_mass.len() != expected_cells
+                || cb.pruned_mass.len() != expected_cells
+                || cb.missing_mass.len() != expected_cells)
+        {
+            return Err(format!(
+                "corrupted .jhibd archive: {cb_label} has invalid mass array lengths (unknown={}, pruned={}, missing={}, expected={expected_cells})",
+                cb.unknown_mass.len(),
+                cb.pruned_mass.len(),
+                cb.missing_mass.len()
+            ));
+        }
+
+        if eff_mode == JhibdViewMode::Mass {
+            let mut kept_buf = vec![0.0_f32; n_s];
+            for b in 0..n_b {
+                let s_bp = cb.bin_starts_bp[b];
+                let e_bp = cb.bin_ends_bp[b];
+                if !region_match(c_idx, s_bp, e_bp) {
+                    continue;
+                }
+                kept_buf.fill(0.0);
+                let lo = cb.bin_ptr[b] as usize;
+                let hi = cb.bin_ptr[b + 1] as usize;
+                if lo > hi || hi > nnz {
+                    return Err(format!(
+                        "corrupted .jhibd archive: {cb_label} bin[{b}] has out-of-range bin_ptr=({lo}, {hi}) (expected <= {nnz})"
+                    ));
+                }
+                for idx in lo..hi {
+                    let s_i = cb.sample_idx[idx] as usize;
+                    if s_i >= n_s {
+                        return Err(format!(
+                            "corrupted .jhibd archive: {cb_label} entry[{idx}] has out-of-range sample_idx={s_i} (expected < {n_s})"
+                        ));
+                    }
+                    kept_buf[s_i] += cb.dosage[idx];
+                }
+                let base = b * n_s;
+                for s_i in 0..n_s {
+                    if let Some(ref mask) = keep_sample_mask {
+                        if !mask.get(s_i).copied().unwrap_or(false) {
+                            continue;
+                        }
+                    }
+                    let sample_name =
+                        checked_archive_id(&hdr.target_sample_ids, s_i, "sample_idx", &cb_label)?;
+                    let cell = base + s_i;
+                    let u_m = cb.unknown_mass[cell];
+                    let p_m = cb.pruned_mass[cell];
+                    let m_m = cb.missing_mass[cell];
+                    if let Err(e) = writeln!(
+                        out,
+                        "{chrom}\t{s_bp}\t{e_bp}\t{sample_name}\t{:.6}\t{:.6}\t{:.6}\t{:.6}",
+                        kept_buf[s_i], u_m, p_m, m_m
+                    ) {
+                        if map_write_err(e)? {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        let has_mass = fmt_ver >= 5;
+        for b in 0..n_b {
+            let s_bp = cb.bin_starts_bp[b];
+            let e_bp = cb.bin_ends_bp[b];
+            if !region_match(c_idx, s_bp, e_bp) {
+                continue;
+            }
+            let lo = cb.bin_ptr[b] as usize;
+            let hi = cb.bin_ptr[b + 1] as usize;
+            if lo > hi || hi > nnz {
+                return Err(format!(
+                    "corrupted .jhibd archive: {cb_label} bin[{b}] has out-of-range bin_ptr=({lo}, {hi}) (expected <= {nnz})"
+                ));
+            }
+            if lo == hi {
+                continue;
+            }
+            let base = b * n_s;
+            for idx in lo..hi {
+                let s_i = cb.sample_idx[idx] as usize;
+                let p_i = cb.parent_idx[idx] as usize;
+                let entry_label = format!("{cb_label} entry[{idx}]");
+                let sample_name =
+                    checked_archive_id(&hdr.target_sample_ids, s_i, "sample_idx", &entry_label)?;
+                let parent_name =
+                    checked_archive_id(&hdr.reference_sample_ids, p_i, "parent_idx", &entry_label)?;
+                if s_i >= n_s {
+                    return Err(format!(
+                        "corrupted .jhibd archive: {entry_label} has out-of-range sample_idx={s_i} (expected < {n_s})"
+                    ));
+                }
+                if let Some(ref mask) = keep_sample_mask {
+                    if !mask.get(s_i).copied().unwrap_or(false) {
+                        continue;
+                    }
+                }
+                let dos = cb.dosage[idx];
+                if dos < opts.min_dosage {
+                    continue;
+                }
+                let wr = if has_mass {
+                    let cell = base + s_i;
+                    let u_m = cb.unknown_mass[cell];
+                    let p_m = cb.pruned_mass[cell];
+                    let m_m = cb.missing_mass[cell];
+                    writeln!(
+                        out,
+                        "{chrom}\t{s_bp}\t{e_bp}\t{sample_name}\t{parent_name}\t{dos:.6}\t{u_m:.6}\t{p_m:.6}\t{m_m:.6}"
+                    )
+                } else {
+                    writeln!(
+                        out,
+                        "{chrom}\t{s_bp}\t{e_bp}\t{sample_name}\t{parent_name}\t{dos:.6}"
+                    )
+                };
+                if let Err(e) = wr {
+                    if map_write_err(e)? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    if let Err(e) = out.flush() {
+        let _ = map_write_err(e)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2437,7 +3232,7 @@ mod tests {
             missing_mass: vec![0.0],
         };
         let eq_v5 = ChromosomeAncestryBinsSparseV5::from_sparse(&eq_bins, DosageEncoding::U8);
-        let eq_dec = eq_v5.into_sparse();
+        let eq_dec = eq_v5.try_into_sparse().unwrap();
         let eq_sum: f32 = eq_dec.dosage.iter().sum();
         assert!(
             (eq_sum - 1.0).abs() < 1e-5,
@@ -2524,5 +3319,279 @@ mod tests {
         assert_eq!(chrom_bins[0].dosage, [0.5]);
         assert!(legacy_full.divergent_segments.is_none());
         let _ = std::fs::remove_file(&v1_leg);
+    }
+
+    #[test]
+    fn stream_jhibd_view_matches_write_segments_tsv_gz_and_handles_mass_audit() {
+        use super::super::ancestry::ChromosomeAncestryBinsSparse;
+        use super::super::types::DosageEncoding;
+        use super::{parse_jhibd_region, stream_jhibd_view, JhibdViewMode, JhibdViewOptions};
+
+        let tmp = std::env::temp_dir();
+        let pid = std::process::id();
+
+        // 1) PairwiseIbd byte-for-byte equivalence with write_segments_tsv_gz
+        let pw_archive = HaploidSparseArchive {
+            version: 2,
+            mode: HaploidIbdMode::PairwiseIbd,
+            target_sample_ids: vec!["L1".to_owned(), "L2".to_owned()],
+            reference_sample_ids: Vec::new(),
+            chrom_names: vec!["chr1".to_owned()],
+            payload: HaploidSparsePayload::PairwiseIbd {
+                segments: vec![IbdSegment {
+                    sample1: 0,
+                    hap1: 0,
+                    sample2: 1,
+                    hap2: 0,
+                    track2: Some((1, 1)),
+                    chrom_idx: 0,
+                    start_bp: 1000,
+                    end_bp: 500_000,
+                    start_cm: 0.1,
+                    end_cm: 5.0,
+                    ibd_type: 2,
+                    n_markers: 250,
+                    mismatch_rate: 0.002,
+                }],
+                kinship_csr: SparseIbdKinshipCsr {
+                    n_samples: 2,
+                    total_genome_cm: 10.0,
+                    row_ptr: vec![0, 1, 1],
+                    col_idx: vec![1],
+                    ibd1_frac: vec![0.0],
+                    ibd2_frac: vec![0.49],
+                    kinship: vec![0.245],
+                },
+            },
+            divergent_segments: None,
+        };
+        let pw_jhibd = tmp.join(format!("janusx_view_pw_{pid}.jhibd"));
+        let pw_tsv = tmp.join(format!("janusx_view_pw_{pid}.tsv.gz"));
+        write_sparse_archive(&pw_jhibd, &pw_archive).unwrap();
+        write_segments_tsv_gz_parallel(&pw_tsv, &pw_archive, 1, None).unwrap();
+        let mut expected_pw = String::new();
+        GzDecoder::new(File::open(&pw_tsv).unwrap())
+            .read_to_string(&mut expected_pw)
+            .unwrap();
+        let mut got_pw = Vec::new();
+        stream_jhibd_view(&pw_jhibd, &JhibdViewOptions::default(), &mut got_pw).unwrap();
+        assert_eq!(String::from_utf8(got_pw).unwrap(), expected_pw);
+        let _ = std::fs::remove_file(&pw_jhibd);
+        let _ = std::fs::remove_file(&pw_tsv);
+
+        // 2) MultiParentAncestry JHIBD05 (U8): segments byte-for-byte equivalence + empty/missing cell in `mass` mode
+        let bins = ChromosomeAncestryBinsSparse {
+            chrom_idx: 0,
+            n_target_samples: 2,
+            n_parents: 3,
+            bin_starts_bp: vec![1, 50_001],
+            bin_ends_bp: vec![50_000, 100_000],
+            bin_starts_cm: vec![0.0, 0.05],
+            bin_ends_cm: vec![0.05, 0.10],
+            bin_ptr: vec![0, 2, 3],
+            sample_idx: vec![0, 0, 0],
+            parent_idx: vec![0, 1, 2],
+            dosage: vec![0.73, 0.25, 0.40],
+            unknown_mass: vec![0.015, 0.0, 0.59, 0.0],
+            pruned_mass: vec![0.005, 0.0, 0.01, 0.0],
+            missing_mass: vec![0.0, 1.0, 0.0, 1.0],
+        };
+        let anc_archive = HaploidSparseArchive {
+            version: 5,
+            mode: HaploidIbdMode::MultiParentAncestry,
+            target_sample_ids: vec!["S0".to_owned(), "S1".to_owned()],
+            reference_sample_ids: vec!["P0".to_owned(), "P1".to_owned(), "P2".to_owned()],
+            chrom_names: vec!["chr1".to_owned()],
+            payload: HaploidSparsePayload::MultiParentAncestry {
+                segments: vec![AncestrySegment {
+                    target_sample: 0,
+                    hap: 0,
+                    chrom_idx: 0,
+                    start_bp: 1,
+                    end_bp: 100_000,
+                    start_cm: 0.0,
+                    end_cm: 0.10,
+                    parent_sample: 0,
+                    parent_hap: 0,
+                    confidence: 0.9,
+                    ambiguous_parents: 1,
+                    n_markers: 20,
+                }],
+                chrom_bins: vec![bins],
+            },
+            divergent_segments: Some(Vec::new()),
+        };
+        let anc_jhibd = tmp.join(format!("janusx_view_v5_{pid}.jhibd"));
+        let anc_tsv = tmp.join(format!("janusx_view_v5_{pid}.tsv.gz"));
+        write_sparse_archive_v5_with_threads(
+            &anc_jhibd,
+            &anc_archive,
+            &[],
+            &[true, true],
+            2,
+            DosageEncoding::U8,
+            1,
+        )
+        .unwrap();
+        write_segments_tsv_gz_parallel(&anc_tsv, &anc_archive, 1, None).unwrap();
+        let mut expected_anc = String::new();
+        GzDecoder::new(File::open(&anc_tsv).unwrap())
+            .read_to_string(&mut expected_anc)
+            .unwrap();
+
+        let mut got_seg = Vec::new();
+        stream_jhibd_view(
+            &anc_jhibd,
+            &JhibdViewOptions {
+                mode: JhibdViewMode::Segments,
+                ..Default::default()
+            },
+            &mut got_seg,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(got_seg).unwrap(), expected_anc);
+
+        let (rc, rs, re) = parse_jhibd_region("1:1-50000").unwrap();
+        let mut got_mass = Vec::new();
+        stream_jhibd_view(
+            &anc_jhibd,
+            &JhibdViewOptions {
+                mode: JhibdViewMode::Mass,
+                include_header: true,
+                region_chrom: Some(rc),
+                region_start: rs,
+                region_end: re,
+                ..Default::default()
+            },
+            &mut got_mass,
+        )
+        .unwrap();
+        let mass_txt = String::from_utf8(got_mass).unwrap();
+        assert!(mass_txt.contains("##format=janusx.ibd.jhibd.v5"));
+        assert!(mass_txt.contains("chr1\t1\t50000\tS1\t0.000000\t0.000000\t0.000000\t1.000000"));
+
+        let mut got_hdr = Vec::new();
+        stream_jhibd_view(
+            &anc_jhibd,
+            &JhibdViewOptions {
+                mode: JhibdViewMode::HeaderOnly,
+                ..Default::default()
+            },
+            &mut got_hdr,
+        )
+        .unwrap();
+        let hdr_txt = String::from_utf8(got_hdr).unwrap();
+        assert!(hdr_txt.contains("##n_targets=2"));
+        assert!(!hdr_txt.contains("chrom\tstart_bp"));
+
+        // Reject non-finite min_dosage (NaN / Inf)
+        let mut sink_buf = Vec::new();
+        assert!(stream_jhibd_view(
+            &anc_jhibd,
+            &JhibdViewOptions {
+                min_dosage: f32::NAN,
+                ..Default::default()
+            },
+            &mut sink_buf,
+        )
+        .is_err());
+
+        // Non-ASCII UTF-8 chromosome names (e.g. "éé7") must never panic in norm_chrom_name
+        assert_eq!(parse_jhibd_region("éé7").unwrap().0, "éé7");
+        assert_eq!(parse_jhibd_region("CHRéé7:1-100").unwrap().0, "éé7");
+
+        // Corrupted out-of-range parent_sample index must return a parse Err instead of panicking
+        let bad_archive = HaploidSparseArchive {
+            version: 2,
+            mode: HaploidIbdMode::MultiParentAncestry,
+            target_sample_ids: vec!["S0".to_owned()],
+            reference_sample_ids: vec!["P0".to_owned(), "P1".to_owned()],
+            chrom_names: vec!["chr1".to_owned()],
+            payload: HaploidSparsePayload::MultiParentAncestry {
+                segments: vec![AncestrySegment {
+                    target_sample: 0,
+                    hap: 0,
+                    chrom_idx: 0,
+                    start_bp: 1,
+                    end_bp: 1000,
+                    start_cm: 0.0,
+                    end_cm: 0.01,
+                    parent_sample: 25,
+                    parent_hap: 0,
+                    confidence: 0.9,
+                    ambiguous_parents: 1,
+                    n_markers: 10,
+                }],
+                chrom_bins: Vec::new(),
+            },
+            divergent_segments: None,
+        };
+        let bad_jhibd = tmp.join(format!("janusx_view_bad_parent_{pid}.jhibd"));
+        write_sparse_archive(&bad_jhibd, &bad_archive).unwrap();
+        let mut bad_out = Vec::new();
+        let bad_err = stream_jhibd_view(
+            &bad_jhibd,
+            &JhibdViewOptions {
+                mode: JhibdViewMode::Segments,
+                ..Default::default()
+            },
+            &mut bad_out,
+        )
+        .unwrap_err();
+        assert!(
+            bad_err.contains("parent_sample=25"),
+            "unexpected error: {bad_err}"
+        );
+        let _ = std::fs::remove_file(&bad_jhibd);
+
+        // Corrupted JHIBD05 U8 bins: short bin_ptr, out-of-range bin_ptr end, and missing mass arrays
+        let make_u8_v5 = |bin_ptr: Vec<u64>, kept_u16: Vec<u16>, unk_u16: Vec<u16>| {
+            ChromosomeAncestryBinsSparseV5 {
+                chrom_idx: 0,
+                n_target_samples: 1,
+                n_parents: 2,
+                bin_starts_bp: vec![1],
+                bin_ends_bp: vec![50_000],
+                bin_starts_cm: vec![0.0],
+                bin_ends_cm: vec![0.05],
+                bin_ptr,
+                sample_idx: vec![0, 0],
+                parent_idx: vec![0, 1],
+                dosages: super::EncodedDosagesV5::U8 {
+                    shares: vec![128, 127],
+                    kept_mass_u16: kept_u16,
+                },
+                unknown_mass_u16: unk_u16,
+                pruned_mass_u16: vec![0],
+                missing_mass_u16: vec![0],
+            }
+        };
+        assert!(make_u8_v5(vec![0], vec![65535], vec![0])
+            .try_into_sparse()
+            .unwrap_err()
+            .contains("bin_ptr=1"));
+        assert!(make_u8_v5(vec![0, 3], vec![65535], vec![0])
+            .try_into_sparse()
+            .unwrap_err()
+            .contains("invalid bin_ptr boundaries"));
+        assert!(make_u8_v5(vec![1, 2], vec![65535], vec![0])
+            .try_into_sparse()
+            .unwrap_err()
+            .contains("start=1, end=2"));
+        assert!(make_u8_v5(vec![0, 1], vec![65535], vec![0])
+            .try_into_sparse()
+            .unwrap_err()
+            .contains("start=0, end=1"));
+        assert!(make_u8_v5(vec![0, 2], vec![], vec![0])
+            .try_into_sparse()
+            .unwrap_err()
+            .contains("kept_mass_u16"));
+        assert!(make_u8_v5(vec![0, 2], vec![65535], vec![])
+            .try_into_sparse()
+            .unwrap_err()
+            .contains("unknown_mass_u16"));
+
+        let _ = std::fs::remove_file(&anc_jhibd);
+        let _ = std::fs::remove_file(&anc_tsv);
     }
 }

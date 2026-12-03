@@ -1,7 +1,7 @@
 use crate::gload::read_file_exact_at;
 use crate::kmer::encode::{bucket_shift_and_mask, encode_base_acgt};
 use crate::kmer::jxk::{
-    encode_jxk_bucket_u16, resolve_jxk_path, JxkWriter, JXK_DEFAULT_BUCKET_BITS,
+    encode_jxk_bucket_u16, resolve_jxk_path, JxkWriter, LoserTree, JXK_DEFAULT_BUCKET_BITS,
 };
 use anyhow::{bail, Context, Result};
 use flate2::read::{GzDecoder, MultiGzDecoder};
@@ -10,8 +10,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rayon::prelude::*;
 use rayon::ThreadPoolBuilder;
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -19,24 +18,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOr
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const MAX_VARINT_REC_BYTES: usize = 15; // max 10 bytes (delta u64) + 5 bytes (count u32)
+const MAX_VARINT_REC_BYTES: usize = 20; // max 10 bytes (delta u64) + 10 bytes (count u64)
 const RADIX_SORT_THRESHOLD: usize = 2048;
 static TEMP_RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn encode_varint_u64(mut v: u64, out: &mut [u8; 10]) -> usize {
-    let mut i = 0usize;
-    while v >= 0x80 {
-        out[i] = ((v as u8) & 0x7F) | 0x80;
-        v >>= 7;
-        i += 1;
-    }
-    out[i] = v as u8;
-    i + 1
-}
-
-#[inline]
-fn encode_varint_u32(mut v: u32, out: &mut [u8; 5]) -> usize {
     let mut i = 0usize;
     while v >= 0x80 {
         out[i] = ((v as u8) & 0x7F) | 0x80;
@@ -69,31 +56,9 @@ fn decode_varint_u64(data: &[u8], pos: &mut usize) -> Result<u64> {
     }
 }
 
-#[inline]
-fn decode_varint_u32(data: &[u8], pos: &mut usize) -> Result<u32> {
-    let mut val = 0u32;
-    let mut shift = 0u32;
-    loop {
-        if *pos >= data.len() {
-            bail!("truncated varint u32 in spill slice");
-        }
-        let byte = data[*pos];
-        *pos += 1;
-        let low = u32::from(byte & 0x7F);
-        if shift >= 32 || (shift == 28 && low > 0x0F) {
-            bail!("varint u32 overflow in spill slice");
-        }
-        val |= low << shift;
-        if (byte & 0x80) == 0 {
-            return Ok(val);
-        }
-        shift += 7;
-    }
-}
-
-fn write_delta_varint_pairs(writer: &mut BufWriter<File>, entries: &[(u64, u32)]) -> Result<u64> {
+fn write_delta_varint_pairs(writer: &mut BufWriter<File>, entries: &[(u64, u64)]) -> Result<u64> {
     let mut kbuf = [0u8; 10];
-    let mut cbuf = [0u8; 5];
+    let mut cbuf = [0u8; 10];
     let mut written = 0u64;
     let mut prev = 0u64;
     for (idx, &(kmer, count)) in entries.iter().enumerate() {
@@ -107,7 +72,7 @@ fn write_delta_varint_pairs(writer: &mut BufWriter<File>, entries: &[(u64, u32)]
         };
         prev = kmer;
         let kn = encode_varint_u64(delta, &mut kbuf);
-        let cn = encode_varint_u32(count, &mut cbuf);
+        let cn = encode_varint_u64(count, &mut cbuf);
         writer.write_all(&kbuf[..kn])?;
         writer.write_all(&cbuf[..cn])?;
         written = written
@@ -125,10 +90,10 @@ fn write_delta_varint_sorted_codes(
         return Ok(0);
     }
     let mut kbuf = [0u8; 10];
-    let mut cbuf = [0u8; 5];
+    let mut cbuf = [0u8; 10];
     let mut written = 0u64;
     let mut cur = sorted_codes[0];
-    let mut cnt = 1u32;
+    let mut cnt = 1u64;
     let mut prev = 0u64;
     let mut first = true;
 
@@ -144,7 +109,7 @@ fn write_delta_varint_sorted_codes(
             };
             prev = cur;
             let kn = encode_varint_u64(delta, &mut kbuf);
-            let cn = encode_varint_u32(cnt, &mut cbuf);
+            let cn = encode_varint_u64(cnt, &mut cbuf);
             writer.write_all(&kbuf[..kn])?;
             writer.write_all(&cbuf[..cn])?;
             written = written
@@ -156,13 +121,441 @@ fn write_delta_varint_sorted_codes(
     }
     let delta = if first { cur } else { cur - prev };
     let kn = encode_varint_u64(delta, &mut kbuf);
-    let cn = encode_varint_u32(cnt, &mut cbuf);
+    let cn = encode_varint_u64(cnt, &mut cbuf);
     writer.write_all(&kbuf[..kn])?;
     writer.write_all(&cbuf[..cn])?;
     written = written
         .checked_add((kn + cn) as u64)
         .ok_or_else(|| anyhow::anyhow!("spill bucket byte length overflow"))?;
     Ok(written)
+}
+
+const PACKED_COUNT_BITS: u32 = 16;
+const PACKED_COUNT_MASK: u64 = (1u64 << PACKED_COUNT_BITS) - 1;
+const PACKED_COUNT_OVERFLOW: u64 = PACKED_COUNT_MASK;
+const PACKED_INITIAL_SLOTS: usize = 64;
+const SUB_BUCKET_BITS: u32 = 4;
+const SUB_BUCKETS_MAX: usize = 1usize << SUB_BUCKET_BITS;
+const SUB_SCATTER_CAP: usize = 256;
+
+#[inline(always)]
+fn mix_suffix(suffix: u64) -> usize {
+    let h = (suffix ^ (suffix >> 23)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (h ^ (h >> 32)) as usize
+}
+
+/// Radix-sort unique packed `(low_suffix << 16) | count` entries in ascending `low_suffix` order.
+/// Because every `low_suffix` is distinct and occupies bytes `2..end_byte`, the entire 16-bit
+/// count in bytes `0..2` is skipped completely.
+fn radix_sort_packed_entries(entries: &mut [u64], scratch: &mut Vec<u64>, end_byte: usize) {
+    let n = entries.len();
+    if n <= 1 {
+        return;
+    }
+    if n <= RADIX_SORT_THRESHOLD || end_byte <= 2 {
+        entries.sort_unstable();
+        return;
+    }
+    let limit = end_byte.min(8);
+    let mut counts = [[0usize; 256]; 8];
+    for &val in entries.iter() {
+        for (p, hist) in counts.iter_mut().enumerate().take(limit).skip(2) {
+            hist[((val >> (p * 8)) & 0xFF) as usize] += 1;
+        }
+    }
+
+    scratch.resize(n, 0);
+    let mut from_entries = true;
+    for (p, hist) in counts.iter().enumerate().take(limit).skip(2) {
+        if hist.iter().any(|&c| c == n) {
+            continue;
+        }
+        let mut offsets = [0usize; 256];
+        let mut sum = 0usize;
+        for i in 0..256 {
+            offsets[i] = sum;
+            sum += hist[i];
+        }
+        let shift = p * 8;
+        if from_entries {
+            for &val in entries.iter() {
+                let b = ((val >> shift) & 0xFF) as usize;
+                scratch[offsets[b]] = val;
+                offsets[b] += 1;
+            }
+        } else {
+            for &val in scratch.iter() {
+                let b = ((val >> shift) & 0xFF) as usize;
+                entries[offsets[b]] = val;
+                offsets[b] += 1;
+            }
+        }
+        from_entries = !from_entries;
+    }
+    if !from_entries {
+        entries.copy_from_slice(&scratch[..n]);
+    }
+}
+
+/// L2-cache-resident open-addressing sub-table packing `(low_suffix: 48 bits | count: 16 bits)`
+/// into a single `u64` slot (8 bytes/slot). Counts >= 65_535 spill into exact `u64` `overflow`.
+struct PackedSubTable {
+    slots: Vec<u64>,
+    len: usize,
+    grow_at: usize,
+    overflow: HashMap<u64, u64>,
+}
+
+impl PackedSubTable {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            len: 0,
+            grow_at: 0,
+            overflow: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    fn ram_bytes(&self) -> usize {
+        self.slots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u64>())
+            .saturating_add(self.overflow.capacity().saturating_mul(24))
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let new_cap = if self.slots.is_empty() {
+            PACKED_INITIAL_SLOTS
+        } else {
+            self.slots
+                .len()
+                .checked_mul(2)
+                .expect("packed sub-table capacity overflow")
+        };
+        let mut new_slots = vec![0u64; new_cap];
+        let mask = new_cap - 1;
+        for &entry in &self.slots {
+            if entry != 0 {
+                let low_suffix = entry >> PACKED_COUNT_BITS;
+                let mut idx = mix_suffix(low_suffix) & mask;
+                while new_slots[idx] != 0 {
+                    idx = (idx + 1) & mask;
+                }
+                new_slots[idx] = entry;
+            }
+        }
+        self.slots = new_slots;
+        self.grow_at = (new_cap * 7) / 10;
+    }
+
+    #[inline]
+    fn insert_low_suffix(&mut self, low_suffix: u64) {
+        if self.len >= self.grow_at {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = mix_suffix(low_suffix) & mask;
+        let key_shifted = low_suffix << PACKED_COUNT_BITS;
+        loop {
+            let slot = self.slots[idx];
+            if slot == 0 {
+                self.slots[idx] = key_shifted | 1;
+                self.len += 1;
+                return;
+            }
+            if (slot & !PACKED_COUNT_MASK) == key_shifted {
+                let cnt = slot & PACKED_COUNT_MASK;
+                if cnt < PACKED_COUNT_OVERFLOW - 1 {
+                    self.slots[idx] = slot + 1;
+                } else if cnt == PACKED_COUNT_OVERFLOW - 1 {
+                    self.slots[idx] = key_shifted | PACKED_COUNT_OVERFLOW;
+                    self.overflow.insert(low_suffix, PACKED_COUNT_OVERFLOW);
+                } else if let Some(v) = self.overflow.get_mut(&low_suffix) {
+                    *v = v.saturating_add(1);
+                }
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn into_sorted_slots(
+        mut self,
+        scratch: &mut Vec<u64>,
+        end_byte: usize,
+    ) -> (Vec<u64>, HashMap<u64, u64>) {
+        if self.len == 0 {
+            return (Vec::new(), HashMap::new());
+        }
+        self.slots.retain(|&v| v != 0);
+        radix_sort_packed_entries(&mut self.slots, scratch, end_byte);
+        (self.slots, self.overflow)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drain_sorted_into_delta_varint(
+        &mut self,
+        sub_prefix: u64,
+        end_byte: usize,
+        scratch: &mut Vec<u64>,
+        out: &mut Vec<u8>,
+        prev: &mut u64,
+        first: &mut bool,
+    ) {
+        if self.len == 0 {
+            self.slots = Vec::new();
+            self.grow_at = 0;
+            self.overflow.clear();
+            return;
+        }
+        let mut slots = std::mem::take(&mut self.slots);
+        let overflow = std::mem::take(&mut self.overflow);
+        self.len = 0;
+        self.grow_at = 0;
+        slots.retain(|&v| v != 0);
+        radix_sort_packed_entries(&mut slots, scratch, end_byte);
+
+        let mut kbuf = [0u8; 10];
+        let mut cbuf = [0u8; 10];
+        for &entry in &slots {
+            let low_suffix = entry >> PACKED_COUNT_BITS;
+            let kmer = sub_prefix | low_suffix;
+            let raw_cnt = entry & PACKED_COUNT_MASK;
+            let count = if raw_cnt == PACKED_COUNT_OVERFLOW {
+                overflow[&low_suffix]
+            } else {
+                raw_cnt
+            };
+            let delta = if *first {
+                *first = false;
+                kmer
+            } else {
+                kmer - *prev
+            };
+            *prev = kmer;
+            let kn = encode_varint_u64(delta, &mut kbuf);
+            let cn = encode_varint_u64(count, &mut cbuf);
+            out.extend_from_slice(&kbuf[..kn]);
+            out.extend_from_slice(&cbuf[..cn]);
+        }
+    }
+}
+
+/// Per-bucket micro-partitioned hash table (16 L2-resident sub-tables when `bucket_shift >= 4`).
+/// Sub-tables are ordered by the top 4 bits of `suffix`, so spilling or finalizing streams
+/// sorted sub-tables sequentially without cross-sub-table merging.
+struct PackedBucketTable {
+    subs: Vec<PackedSubTable>,
+    sub_shift: u32,
+    low_suffix_mask: u64,
+    end_byte: usize,
+}
+
+impl PackedBucketTable {
+    fn new(bucket_shift: u32) -> Self {
+        let (n_subs, sub_shift) = if bucket_shift >= SUB_BUCKET_BITS {
+            (SUB_BUCKETS_MAX, bucket_shift - SUB_BUCKET_BITS)
+        } else {
+            (1, bucket_shift)
+        };
+        let low_suffix_mask = if sub_shift >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << sub_shift) - 1
+        };
+        let end_byte = ((sub_shift + PACKED_COUNT_BITS) as usize)
+            .div_ceil(8)
+            .clamp(3, 8);
+        Self {
+            subs: (0..n_subs).map(|_| PackedSubTable::new()).collect(),
+            sub_shift,
+            low_suffix_mask,
+            end_byte,
+        }
+    }
+
+    fn total_len(&self) -> usize {
+        self.subs.iter().map(|s| s.len).sum()
+    }
+
+    #[cfg(test)]
+    fn total_slots(&self) -> usize {
+        self.subs.iter().map(PackedSubTable::slot_count).sum()
+    }
+
+    #[cfg(test)]
+    fn insert_suffix(&mut self, suffix: u64) {
+        if self.subs.len() == 1 {
+            self.subs[0].insert_low_suffix(suffix);
+        } else {
+            let sub = (suffix >> self.sub_shift) as usize;
+            self.subs[sub].insert_low_suffix(suffix & self.low_suffix_mask);
+        }
+    }
+
+    /// Scatter one bucket's raw codes through bounded L1-hot sub-buffers (`SUB_SCATTER_CAP`
+    /// entries = 32 KiB fixed per worker), flushing each sub-buffer into its L2-resident
+    /// sub-table as soon as it fills so even extreme single-bucket skew uses O(1) scratch RAM.
+    fn insert_batch_from_workers(
+        &mut self,
+        worker_raws: &[Vec<Vec<u64>>],
+        bucket_id: usize,
+        suffix_mask: u64,
+        sub_bufs: &mut [Vec<u64>; SUB_BUCKETS_MAX],
+    ) -> (usize, usize, usize) {
+        if self.subs.len() == 1 {
+            let sub = &mut self.subs[0];
+            for w in worker_raws {
+                for &code in &w[bucket_id] {
+                    sub.insert_low_suffix(code & suffix_mask);
+                }
+            }
+            return (sub.len, sub.slot_count(), sub.ram_bytes());
+        }
+        for buf in sub_bufs.iter_mut() {
+            buf.clear();
+        }
+        let sub_shift = self.sub_shift;
+        let low_mask = self.low_suffix_mask;
+        for w in worker_raws {
+            for &code in &w[bucket_id] {
+                let suffix = code & suffix_mask;
+                let sub_idx = (suffix >> sub_shift) as usize;
+                let buf = &mut sub_bufs[sub_idx];
+                buf.push(suffix & low_mask);
+                if buf.len() == SUB_SCATTER_CAP {
+                    let sub_table = &mut self.subs[sub_idx];
+                    for &low_suffix in buf.iter() {
+                        sub_table.insert_low_suffix(low_suffix);
+                    }
+                    buf.clear();
+                }
+            }
+        }
+        let mut total_len = 0usize;
+        let mut total_slots = 0usize;
+        let mut total_bytes = 0usize;
+        for (sub_table, buf) in self.subs.iter_mut().zip(sub_bufs.iter_mut()) {
+            for &low_suffix in buf.iter() {
+                sub_table.insert_low_suffix(low_suffix);
+            }
+            buf.clear();
+            total_len += sub_table.len;
+            total_slots += sub_table.slot_count();
+            total_bytes += sub_table.ram_bytes();
+        }
+        (total_len, total_slots, total_bytes)
+    }
+
+    /// Compact, sort, delta-varint encode, and immediately release slot RAM for spill.
+    fn drain_into_delta_varint(&mut self, bucket_prefix: u64, scratch: &mut Vec<u64>) -> Vec<u8> {
+        let total_entries = self.total_len();
+        if total_entries == 0 {
+            for sub in &mut self.subs {
+                sub.slots = Vec::new();
+                sub.grow_at = 0;
+                sub.overflow.clear();
+            }
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(total_entries.saturating_mul(3) + 16);
+        let mut prev = 0u64;
+        let mut first = true;
+        for (sub_idx, sub) in self.subs.iter_mut().enumerate() {
+            let sub_prefix = bucket_prefix | ((sub_idx as u64) << self.sub_shift);
+            sub.drain_sorted_into_delta_varint(
+                sub_prefix,
+                self.end_byte,
+                scratch,
+                &mut out,
+                &mut prev,
+                &mut first,
+            );
+        }
+        out
+    }
+}
+
+enum MemBucket {
+    Pairs(Vec<(u64, u64)>),
+    Packed {
+        table: PackedBucketTable,
+        bucket_prefix: u64,
+    },
+}
+
+impl Default for MemBucket {
+    fn default() -> Self {
+        Self::Pairs(Vec::new())
+    }
+}
+
+enum SortedMemIter {
+    Pairs(std::vec::IntoIter<(u64, u64)>),
+    Packed {
+        subs: Vec<PackedSubTable>,
+        sub_idx: usize,
+        cur_slots: std::vec::IntoIter<u64>,
+        cur_overflow: HashMap<u64, u64>,
+        cur_prefix: u64,
+        bucket_prefix: u64,
+        sub_shift: u32,
+        end_byte: usize,
+        scratch: Vec<u64>,
+    },
+}
+
+impl Iterator for SortedMemIter {
+    type Item = (u64, u64);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Pairs(iter) => iter.next(),
+            Self::Packed {
+                subs,
+                sub_idx,
+                cur_slots,
+                cur_overflow,
+                cur_prefix,
+                bucket_prefix,
+                sub_shift,
+                end_byte,
+                scratch,
+            } => loop {
+                if let Some(entry) = cur_slots.next() {
+                    let low_suffix = entry >> PACKED_COUNT_BITS;
+                    let raw_cnt = entry & PACKED_COUNT_MASK;
+                    let count = if raw_cnt == PACKED_COUNT_OVERFLOW {
+                        cur_overflow[&low_suffix]
+                    } else {
+                        raw_cnt
+                    };
+                    return Some((*cur_prefix | low_suffix, count));
+                }
+                while *sub_idx < subs.len() && subs[*sub_idx].len == 0 {
+                    *sub_idx += 1;
+                }
+                if *sub_idx >= subs.len() {
+                    return None;
+                }
+                let idx = *sub_idx;
+                *sub_idx += 1;
+                let sub = std::mem::replace(&mut subs[idx], PackedSubTable::new());
+                let (slots, overflow) = sub.into_sorted_slots(scratch, *end_byte);
+                *cur_prefix = *bucket_prefix | ((idx as u64) << *sub_shift);
+                *cur_slots = slots.into_iter();
+                *cur_overflow = overflow;
+            },
+        }
+    }
 }
 
 fn radix_sort_u64(codes: &mut [u64], scratch: &mut Vec<u64>, varying_bytes: usize) {
@@ -266,7 +659,7 @@ impl Drop for TempRunDirGuard {
 }
 
 struct SharedMemBuckets {
-    buckets: Vec<Vec<(u64, u32)>>,
+    buckets: Vec<Vec<(u64, u64)>>,
     total_entries: usize,
     spilled: bool,
 }
@@ -414,7 +807,7 @@ impl SpillStore {
         self.commit_spill_file(spill_path, writer, cursor, local_slices)
     }
 
-    fn write_buckets_spill(&self, buckets: &[Vec<(u64, u32)>]) -> Result<()> {
+    fn write_buckets_spill(&self, buckets: &[Vec<(u64, u64)>]) -> Result<()> {
         let mut writer_opt: Option<(PathBuf, BufWriter<File>)> = None;
         let mut cursor = 0u64;
         let mut local_slices = Vec::<(usize, u64, u64)>::new();
@@ -436,6 +829,41 @@ impl SpillStore {
             };
             let offset = cursor;
             let byte_len = write_delta_varint_pairs(writer, entries)?;
+            cursor = cursor
+                .checked_add(byte_len)
+                .ok_or_else(|| anyhow::anyhow!("spill file offset overflow"))?;
+            local_slices.push((b, offset, byte_len));
+        }
+
+        let Some((spill_path, writer)) = writer_opt else {
+            return Ok(());
+        };
+        self.commit_spill_file(spill_path, writer, cursor, local_slices)
+    }
+
+    fn write_preencoded_buckets_spill(&self, encoded_buckets: &[Vec<u8>]) -> Result<()> {
+        let mut writer_opt: Option<(PathBuf, BufWriter<File>)> = None;
+        let mut cursor = 0u64;
+        let mut local_slices = Vec::<(usize, u64, u64)>::new();
+
+        for (b, bytes) in encoded_buckets.iter().enumerate() {
+            if bytes.is_empty() {
+                continue;
+            }
+            let (_, writer) = match writer_opt.as_mut() {
+                Some(pair) => pair,
+                None => {
+                    let file_id = self.next_file_id.fetch_add(1, AtomicOrdering::SeqCst);
+                    let spill_path = self.dir.join(format!("spill_{file_id:06}.bin"));
+                    let file = File::create(&spill_path).with_context(|| {
+                        format!("failed to create spill file: {}", spill_path.display())
+                    })?;
+                    writer_opt.insert((spill_path, BufWriter::with_capacity(4 << 20, file)))
+                }
+            };
+            let offset = cursor;
+            let byte_len = bytes.len() as u64;
+            writer.write_all(bytes)?;
             cursor = cursor
                 .checked_add(byte_len)
                 .ok_or_else(|| anyhow::anyhow!("spill file offset overflow"))?;
@@ -612,13 +1040,13 @@ impl<'a> SpillSliceReader<'a> {
         Ok(())
     }
 
-    fn read_next(&mut self) -> Result<Option<(u64, u32)>> {
+    fn read_next(&mut self) -> Result<Option<(u64, u64)>> {
         self.refill_if_needed()?;
         if self.pos == self.cap {
             return Ok(None);
         }
         let delta = decode_varint_u64(&self.buf[..self.cap], &mut self.pos)?;
-        let count = decode_varint_u32(&self.buf[..self.cap], &mut self.pos)?;
+        let count = decode_varint_u64(&self.buf[..self.cap], &mut self.pos)?;
         let kmer = if self.has_prev {
             if delta == 0 {
                 bail!(
@@ -806,7 +1234,7 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
     let worker_budget_bytes = (total_ram_bytes / 2 / active_workers / 2).max(4 * 1024 * 1024);
     let flush_raw_codes_limit = (worker_budget_bytes / std::mem::size_of::<u64>()).max(262_144);
     let global_mem_entries_limit =
-        (total_ram_bytes / 4 / std::mem::size_of::<(u64, u32)>()).max(500_000);
+        (total_ram_bytes / 4 / std::mem::size_of::<(u64, u64)>()).max(500_000);
 
     let spill_store = SpillStore::new(run_tmp_dir, n_buckets);
     let n_sequences = AtomicU64::new(0);
@@ -816,7 +1244,7 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
     // When fewer files than threads (e.g. 1 genome or 2 paired-end/genome files on 16 cores),
     // run a 3-stage async pipeline (concurrent readers -> all-core Rayon extract/sort -> async spill writer)
     // so decompression, extraction/sorting, and disk I/O overlap across all cores.
-    let in_memory_buckets: Vec<Vec<(u64, u32)>> = if args.input_files.len() >= threads
+    let in_memory_buckets: Vec<MemBucket> = if args.input_files.len() >= threads
         && args.input_files.len() > 1
     {
         let shared = Mutex::new(SharedMemBuckets {
@@ -870,7 +1298,7 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
                         return Ok(());
                     }
 
-                    let spill_now: Option<(Vec<Vec<(u64, u32)>>, Option<Vec<Vec<(u64, u32)>>>)> = {
+                    let spill_now: Option<(Vec<Vec<(u64, u64)>>, Option<Vec<Vec<(u64, u64)>>>)> = {
                         let mut guard = shared.lock().unwrap();
                         if guard.spilled
                             || guard.total_entries.saturating_add(local_entries)
@@ -914,12 +1342,18 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
                     Ok(())
                 })
         })?;
-        shared.into_inner().unwrap().buckets
+        shared
+            .into_inner()
+            .unwrap()
+            .buckets
+            .into_iter()
+            .map(MemBucket::Pairs)
+            .collect()
     } else {
-        let chunk_bytes = (total_ram_bytes / 64).clamp(4 << 20, 16 << 20);
-        // Account for up to 2 live batches (1 active + 1 writing via rendezvous channel)
-        // plus Vec capacity growth and worker scratch buffers.
-        let pipelined_mem_entries_limit = (global_mem_entries_limit / 3).max(500_000);
+        let chunk_bytes = (total_ram_bytes / 64).clamp(4 << 20, 8 << 20);
+        let raw_flush_limit =
+            (total_ram_bytes / 32 / std::mem::size_of::<u64>()).clamp(2_000_000, 32_000_000);
+        let table_ram_budget = (total_ram_bytes / 2).max(64 << 20);
         count_files_pipelined(
             &args.input_files,
             &args.input_type,
@@ -928,7 +1362,8 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
             args.min_qual,
             bucket_bits,
             chunk_bytes,
-            pipelined_mem_entries_limit,
+            raw_flush_limit,
+            table_ram_budget,
             &spill_store,
             &n_sequences,
             &pool,
@@ -954,8 +1389,7 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
     let mut total_below_min = 0u64;
     let mut total_above_max = 0u64;
 
-    let mem_slots: Vec<Mutex<Vec<(u64, u32)>>> =
-        in_memory_buckets.into_iter().map(Mutex::new).collect();
+    let mem_slots: Vec<Mutex<MemBucket>> = in_memory_buckets.into_iter().map(Mutex::new).collect();
     let next_bucket = AtomicUsize::new(0);
     let cancelled = AtomicBool::new(false);
     let max_in_flight_buckets = (threads * 2).clamp(8, 64);
@@ -1797,14 +2231,14 @@ fn aggregate_raw_codes_with_scratch(
     codes: &mut Vec<u64>,
     scratch: &mut Vec<u64>,
     varying_bytes: usize,
-) -> Vec<(u64, u32)> {
+) -> Vec<(u64, u64)> {
     if codes.is_empty() {
         return Vec::new();
     }
     radix_sort_u64(codes, scratch, varying_bytes);
     let mut out = Vec::with_capacity(codes.len() / 2 + 1);
     let mut cur = codes[0];
-    let mut cnt = 1u32;
+    let mut cnt = 1u64;
     for &c in &codes[1..] {
         if c == cur {
             cnt = cnt.saturating_add(1);
@@ -1820,7 +2254,7 @@ fn aggregate_raw_codes_with_scratch(
 }
 
 #[cfg(test)]
-fn aggregate_raw_codes(codes: &mut Vec<u64>) -> Vec<(u64, u32)> {
+fn aggregate_raw_codes(codes: &mut Vec<u64>) -> Vec<(u64, u64)> {
     let mut scratch = Vec::new();
     aggregate_raw_codes_with_scratch(codes, &mut scratch, 8)
 }
@@ -1837,7 +2271,7 @@ fn count_file_into_buckets(
     parallel_sort: bool,
     spill_store: &SpillStore,
     n_sequences: &AtomicU64,
-) -> Result<Option<Vec<Vec<(u64, u32)>>>> {
+) -> Result<Option<Vec<Vec<(u64, u64)>>>> {
     let n_buckets = 1usize << bucket_bits;
     let mut reader = open_sequence_reader(path, None)?;
     let fmt = detect_seq_format(input_type, reader.as_mut(), path)?;
@@ -1952,6 +2386,23 @@ fn count_file_into_buckets(
     }
 }
 
+fn clear_worker_raws(
+    worker_raws: &mut [Vec<Vec<u64>>],
+    max_worker_bucket_cap: usize,
+    pool: &rayon::ThreadPool,
+) {
+    pool.install(|| {
+        worker_raws.par_iter_mut().for_each(|buckets| {
+            for codes in buckets.iter_mut() {
+                codes.clear();
+                if codes.capacity() > max_worker_bucket_cap {
+                    codes.shrink_to(max_worker_bucket_cap);
+                }
+            }
+        });
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn count_files_pipelined(
     paths: &[String],
@@ -1961,29 +2412,38 @@ fn count_files_pipelined(
     min_qual: u8,
     bucket_bits: u8,
     chunk_bytes: usize,
-    mem_entries_limit: usize,
+    raw_flush_limit: usize,
+    table_ram_budget: usize,
     spill_store: &SpillStore,
     n_sequences: &AtomicU64,
     pool: &rayon::ThreadPool,
-) -> Result<Vec<Vec<(u64, u32)>>> {
+) -> Result<Vec<MemBucket>> {
     let n_buckets = 1usize << bucket_bits;
-    let mem_entries_limit = mem_entries_limit.max(500_000);
+    let table_ram_budget = table_ram_budget.max(64 << 20);
+    let raw_flush_limit = raw_flush_limit.max(1_000_000);
     let overlap_len = (k as usize).saturating_sub(1);
     let n_threads = pool.current_num_threads().max(1);
+    let max_worker_bucket_cap = (raw_flush_limit / n_threads / n_buckets.max(1) * 2).max(256);
     let max_segment_bytes = (chunk_bytes / n_threads).clamp(512 << 10, 4 << 20);
     let (bucket_shift, bucket_mask) = bucket_shift_and_mask(k, bucket_bits);
-    let varying_bytes = (bucket_shift as usize).div_ceil(8);
+    let suffix_mask = if bucket_shift >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bucket_shift) - 1
+    };
 
     let cancelled = AtomicBool::new(false);
-    std::thread::scope(|scope| -> Result<Vec<Vec<(u64, u32)>>> {
+    std::thread::scope(|scope| -> Result<Vec<MemBucket>> {
         let chunk_chan_cap = (paths.len() * 2).clamp(2, 4);
         let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Result<(SeqChunk, u64)>>(chunk_chan_cap);
-        let (spill_tx, spill_rx) = mpsc::sync_channel::<Vec<Vec<(u64, u32)>>>(0);
+        // Pre-encoded delta-varint batches are ~4x smaller than raw hash tables,
+        // so a depth-1 channel overlaps disk writes without stalling all compute cores.
+        let (spill_tx, spill_rx) = mpsc::sync_channel::<Vec<Vec<u8>>>(1);
 
         let cancelled_spill = &cancelled;
         let spill_handle = scope.spawn(move || -> Result<()> {
-            for buckets_to_spill in spill_rx {
-                if let Err(err) = spill_store.write_buckets_spill(&buckets_to_spill) {
+            for encoded_buckets in spill_rx {
+                if let Err(err) = spill_store.write_preencoded_buckets_spill(&encoded_buckets) {
                     cancelled_spill.store(true, AtomicOrdering::Relaxed);
                     return Err(err);
                 }
@@ -2030,9 +2490,14 @@ fn count_files_pipelined(
         }
         drop(chunk_tx);
 
-        let mut mem_buckets: Vec<Vec<(u64, u32)>> = (0..n_buckets).map(|_| Vec::new()).collect();
-        let mut total_mem_entries = 0usize;
-        let mut did_spill = false;
+        // Persistent per-worker staging buffers + L2-resident 16-way micro-partitioned hash tables.
+        let mut worker_raws: Vec<Vec<Vec<u64>>> = (0..n_threads)
+            .map(|_| (0..n_buckets).map(|_| Vec::new()).collect())
+            .collect();
+        let mut raw_buffered = 0usize;
+        let mut bucket_tables: Vec<PackedBucketTable> = (0..n_buckets)
+            .map(|_| PackedBucketTable::new(bucket_shift))
+            .collect();
         let mut spill_tx = Some(spill_tx);
         let mut read_err: Option<anyhow::Error> = None;
 
@@ -2053,82 +2518,99 @@ fn count_files_pipelined(
             let n_parts = n_threads.min(n_seqs.max(1));
             let part_size = n_seqs.div_ceil(n_parts);
 
-            let partial: Vec<Vec<Vec<(u64, u32)>>> = pool.install(|| {
-                (0..n_parts)
-                    .into_par_iter()
-                    .map_init(
-                        || (vec![Vec::<u64>::new(); n_buckets], Vec::<u64>::new()),
-                        |(local_raw, scratch), part| {
-                            let start = part * part_size;
-                            let end = (start + part_size).min(n_seqs);
-                            for seq_idx in start..end {
-                                let _ = extract_kmers_into_buckets_fast(
-                                    seqs.seq(seq_idx),
-                                    k,
-                                    canonical,
-                                    bucket_shift,
-                                    bucket_mask,
-                                    local_raw,
-                                );
-                            }
-                            local_raw
-                                .iter_mut()
-                                .map(|codes| {
-                                    aggregate_raw_codes_with_scratch(codes, scratch, varying_bytes)
-                                })
-                                .collect::<Vec<_>>()
-                        },
-                    )
-                    .collect()
-            });
-
-            for worker_buckets in partial {
-                for (b, mut entries) in worker_buckets.into_iter().enumerate() {
-                    if !entries.is_empty() {
-                        total_mem_entries += entries.len();
-                        if mem_buckets[b].is_empty() {
-                            mem_buckets[b] = entries;
-                        } else {
-                            mem_buckets[b].append(&mut entries);
+            // Step 1: all-core parallel extraction directly into persistent per-worker buckets.
+            let chunk_emitted: usize = pool.install(|| {
+                worker_raws[..n_parts]
+                    .par_iter_mut()
+                    .enumerate()
+                    .map(|(part, local_raw)| {
+                        let mut emitted = 0usize;
+                        let start = part * part_size;
+                        let end = (start + part_size).min(n_seqs);
+                        for seq_idx in start..end {
+                            emitted += extract_kmers_into_buckets_fast(
+                                seqs.seq(seq_idx),
+                                k,
+                                canonical,
+                                bucket_shift,
+                                bucket_mask,
+                                local_raw,
+                            );
                         }
-                    }
-                }
-            }
+                        emitted
+                    })
+                    .sum()
+            });
+            raw_buffered = raw_buffered.saturating_add(chunk_emitted);
 
-            if total_mem_entries >= mem_entries_limit {
-                let mut to_spill = std::mem::replace(
-                    &mut mem_buckets,
-                    (0..n_buckets).map(|_| Vec::new()).collect(),
-                );
-                pool.install(|| {
-                    to_spill
+            // Step 2: scatter into L1 sub-buffers and probe L2-resident sub-tables in parallel.
+            if raw_buffered >= raw_flush_limit {
+                let (total_entries, total_slots, total_table_bytes) = pool.install(|| {
+                    bucket_tables
                         .par_iter_mut()
-                        .for_each(collapse_sorted_pairs_in_place);
+                        .enumerate()
+                        .map_init(
+                            || {
+                                std::array::from_fn::<Vec<u64>, SUB_BUCKETS_MAX, _>(|_| {
+                                    Vec::with_capacity(SUB_SCATTER_CAP)
+                                })
+                            },
+                            |sub_bufs, (b, table)| {
+                                table.insert_batch_from_workers(
+                                    &worker_raws,
+                                    b,
+                                    suffix_mask,
+                                    sub_bufs,
+                                )
+                            },
+                        )
+                        .reduce(
+                            || (0usize, 0usize, 0usize),
+                            |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
+                        )
                 });
-                total_mem_entries = 0;
-                did_spill = true;
-                if let Some(tx) = spill_tx.as_ref() {
-                    if tx.send(to_spill).is_err() {
-                        cancelled.store(true, AtomicOrdering::Relaxed);
-                        break;
+                clear_worker_raws(&mut worker_raws, max_worker_bucket_cap, pool);
+                raw_buffered = 0;
+
+                // Spill once hash tables fill >=62% at budget (before next power-of-2 doubling)
+                // or if skew pushes total table RAM above 125% of budget.
+                let should_spill = total_table_bytes >= (table_ram_budget * 5) / 4
+                    || (total_table_bytes >= table_ram_budget
+                        && total_entries.saturating_mul(100) >= total_slots.saturating_mul(62));
+                if should_spill {
+                    let encoded_buckets: Vec<Vec<u8>> = pool.install(|| {
+                        bucket_tables
+                            .par_iter_mut()
+                            .enumerate()
+                            .map_init(Vec::<u64>::new, |scratch, (b, table)| {
+                                table.drain_into_delta_varint((b as u64) << bucket_shift, scratch)
+                            })
+                            .collect()
+                    });
+                    if let Some(tx) = spill_tx.as_ref() {
+                        if tx.send(encoded_buckets).is_err() {
+                            cancelled.store(true, AtomicOrdering::Relaxed);
+                            break;
+                        }
                     }
                 }
             }
         }
 
-        if read_err.is_none() && did_spill && total_mem_entries > 0 {
-            let mut to_spill = std::mem::replace(
-                &mut mem_buckets,
-                (0..n_buckets).map(|_| Vec::new()).collect(),
-            );
+        if read_err.is_none() && raw_buffered > 0 {
             pool.install(|| {
-                to_spill
-                    .par_iter_mut()
-                    .for_each(collapse_sorted_pairs_in_place);
+                bucket_tables.par_iter_mut().enumerate().for_each_init(
+                    || {
+                        std::array::from_fn::<Vec<u64>, SUB_BUCKETS_MAX, _>(|_| {
+                            Vec::with_capacity(SUB_SCATTER_CAP)
+                        })
+                    },
+                    |sub_bufs, (b, table)| {
+                        let _ =
+                            table.insert_batch_from_workers(&worker_raws, b, suffix_mask, sub_bufs);
+                    },
+                );
             });
-            if let Some(tx) = spill_tx.as_ref() {
-                let _ = tx.send(to_spill);
-            }
         }
 
         drop(spill_tx.take());
@@ -2137,15 +2619,18 @@ fn count_files_pipelined(
             return Err(err);
         }
         spill_res?;
-        if did_spill {
-            Ok(vec![Vec::new(); n_buckets])
-        } else {
-            Ok(mem_buckets)
-        }
+        Ok(bucket_tables
+            .into_iter()
+            .enumerate()
+            .map(|(b, table)| MemBucket::Packed {
+                table,
+                bucket_prefix: (b as u64) << bucket_shift,
+            })
+            .collect())
     })
 }
 
-fn collapse_sorted_pairs_in_place(entries: &mut Vec<(u64, u32)>) {
+fn collapse_sorted_pairs_in_place(entries: &mut Vec<(u64, u64)>) {
     if entries.len() <= 1 {
         return;
     }
@@ -2163,36 +2648,44 @@ fn collapse_sorted_pairs_in_place(entries: &mut Vec<(u64, u32)>) {
     entries.truncate(write_idx + 1);
 }
 
-fn collapse_sorted_pairs(entries: &mut Vec<(u64, u32)>) -> Vec<(u64, u32)> {
+fn collapse_sorted_pairs(entries: &mut Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     collapse_sorted_pairs_in_place(entries);
     std::mem::take(entries)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct RunHeapItem {
-    kmer: u64,
-    count: u32,
-    run_idx: usize,
-}
-
-impl Ord for RunHeapItem {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .kmer
-            .cmp(&self.kmer)
-            .then_with(|| other.run_idx.cmp(&self.run_idx))
-    }
-}
-
-impl PartialOrd for RunHeapItem {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+fn into_sorted_mem_iter(mem_bucket: MemBucket) -> (SortedMemIter, usize) {
+    match mem_bucket {
+        MemBucket::Pairs(mut entries) => {
+            let collapsed = collapse_sorted_pairs(&mut entries);
+            let len = collapsed.len();
+            (SortedMemIter::Pairs(collapsed.into_iter()), len)
+        }
+        MemBucket::Packed {
+            table,
+            bucket_prefix,
+        } => {
+            let len = table.total_len();
+            (
+                SortedMemIter::Packed {
+                    subs: table.subs,
+                    sub_idx: 0,
+                    cur_slots: Vec::new().into_iter(),
+                    cur_overflow: HashMap::new(),
+                    cur_prefix: bucket_prefix,
+                    bucket_prefix,
+                    sub_shift: table.sub_shift,
+                    end_byte: table.end_byte,
+                    scratch: Vec::new(),
+                },
+                len,
+            )
+        }
     }
 }
 
 fn finalize_bucket(
     bucket_id: usize,
-    mut mem_entries: Vec<(u64, u32)>,
+    mem_bucket: MemBucket,
     spill_reader: &SpillReader,
     cutoff_min: u64,
     cutoff_max: u64,
@@ -2208,12 +2701,16 @@ fn finalize_bucket(
     let max_store = counter_max.min(u16::MAX as u64);
 
     if slices.is_empty() {
-        if !mem_entries.is_empty() {
-            let collapsed = collapse_sorted_pairs(&mut mem_entries);
-            kmers_out.reserve(collapsed.len());
-            counts_out.reserve(collapsed.len());
-            for (kmer, cnt_u32) in collapsed {
-                let cnt = u64::from(cnt_u32);
+        let (mem_iter, mem_len) = into_sorted_mem_iter(mem_bucket);
+        if mem_len > 0 {
+            let reserve_hint = if cutoff_min <= 1 {
+                mem_len
+            } else {
+                mem_len / 4 + 1
+            };
+            kmers_out.reserve(reserve_hint);
+            counts_out.reserve(reserve_hint);
+            for (kmer, cnt) in mem_iter {
                 n_total = n_total.saturating_add(cnt);
                 if cnt < cutoff_min {
                     n_below_min += 1;
@@ -2229,26 +2726,26 @@ fn finalize_bucket(
         let per_slice_buf =
             (BUCKET_READ_BUF_BUDGET / slices.len().max(1)).clamp(4 * 1024, 48 * 1024);
         let mut readers: Vec<SpillSliceReader<'_>> = Vec::with_capacity(slices.len());
-        let mut heap = BinaryHeap::<RunHeapItem>::new();
+        let mut initial_keys = Vec::with_capacity(slices.len().next_power_of_two());
+        let mut head_counts = vec![0u64; slices.len()];
         for (idx, &slice) in slices.iter().enumerate() {
             let mut r = SpillSliceReader::new(spill_reader, slice, per_slice_buf)?;
             if let Some((kmer, count)) = r.read_next()? {
-                heap.push(RunHeapItem {
-                    kmer,
-                    count,
-                    run_idx: idx,
-                });
+                initial_keys.push(Some(kmer));
+                head_counts[idx] = count;
+            } else {
+                initial_keys.push(None);
             }
             readers.push(r);
         }
-        // Any remaining in-memory entries (normally empty when spilled) are also merged.
-        let mem_sorted = collapse_sorted_pairs(&mut mem_entries);
-        let mut mem_iter = mem_sorted.into_iter().peekable();
+        let mut tree = LoserTree::new(initial_keys);
+        let (mem_sorted_iter, _) = into_sorted_mem_iter(mem_bucket);
+        let mut mem_iter = mem_sorted_iter.peekable();
 
         loop {
-            let next_kmer = match (heap.peek(), mem_iter.peek()) {
-                (Some(h), Some(&(mk, _))) => Some(h.kmer.min(mk)),
-                (Some(h), None) => Some(h.kmer),
+            let next_kmer = match (tree.peek_winner(), mem_iter.peek()) {
+                (Some((_, hk)), Some(&(mk, _))) => Some(hk.min(mk)),
+                (Some((_, hk)), None) => Some(hk),
                 (None, Some(&(mk, _))) => Some(mk),
                 (None, None) => None,
             };
@@ -2256,25 +2753,23 @@ fn finalize_bucket(
                 break;
             };
             let mut sum_cnt = 0u64;
-            while let Some(h) = heap.peek().copied() {
-                if h.kmer != cur_k {
+            while let Some((run_idx, hk)) = tree.peek_winner() {
+                if hk != cur_k {
                     break;
                 }
-                let item = heap.pop().unwrap();
-                sum_cnt = sum_cnt.saturating_add(u64::from(item.count));
-                if let Some((nk, nc)) = readers[item.run_idx].read_next()? {
-                    heap.push(RunHeapItem {
-                        kmer: nk,
-                        count: nc,
-                        run_idx: item.run_idx,
-                    });
+                sum_cnt = sum_cnt.saturating_add(head_counts[run_idx]);
+                if let Some((nk, nc)) = readers[run_idx].read_next()? {
+                    head_counts[run_idx] = nc;
+                    tree.replace_winner(Some(nk));
+                } else {
+                    tree.replace_winner(None);
                 }
             }
             while let Some(&(mk, mc)) = mem_iter.peek() {
                 if mk != cur_k {
                     break;
                 }
-                sum_cnt = sum_cnt.saturating_add(u64::from(mc));
+                sum_cnt = sum_cnt.saturating_add(mc);
                 mem_iter.next();
             }
 
@@ -2403,17 +2898,17 @@ mod tests {
         // read through bounded FD cache (max_open_files = 2 < 3 spill files).
         let entries_per_run = 30_000u64;
         let spill_store = SpillStore::new(&dir, 3);
-        let b0_r0: Vec<(u64, u32)> = (0..entries_per_run).map(|i| (i * 2, 1)).collect();
-        let b1_r0: Vec<(u64, u32)> = (0..200u64).map(|i| (100_000 + i, 4)).collect();
-        let b2_r0: Vec<(u64, u32)> = (0..150u64).map(|i| (200_000 + i, 2)).collect();
+        let b0_r0: Vec<(u64, u64)> = (0..entries_per_run).map(|i| (i * 2, 1)).collect();
+        let b1_r0: Vec<(u64, u64)> = (0..200u64).map(|i| (100_000 + i, 4)).collect();
+        let b2_r0: Vec<(u64, u64)> = (0..150u64).map(|i| (200_000 + i, 2)).collect();
 
-        let b0_r1: Vec<(u64, u32)> = (0..entries_per_run).map(|i| (i * 2 + 1, 2)).collect();
-        let b1_r1: Vec<(u64, u32)> = (0..200u64).map(|i| (100_000 + i, 5)).collect();
-        let b2_r1: Vec<(u64, u32)> = Vec::new();
+        let b0_r1: Vec<(u64, u64)> = (0..entries_per_run).map(|i| (i * 2 + 1, 2)).collect();
+        let b1_r1: Vec<(u64, u64)> = (0..200u64).map(|i| (100_000 + i, 5)).collect();
+        let b2_r1: Vec<(u64, u64)> = Vec::new();
 
-        let b0_r2: Vec<(u64, u32)> = (0..entries_per_run).map(|i| (i * 2, 3)).collect();
-        let b1_r2: Vec<(u64, u32)> = Vec::new();
-        let b2_r2: Vec<(u64, u32)> = (0..150u64).map(|i| (200_000 + i, 7)).collect();
+        let b0_r2: Vec<(u64, u64)> = (0..entries_per_run).map(|i| (i * 2, 3)).collect();
+        let b1_r2: Vec<(u64, u64)> = Vec::new();
+        let b2_r2: Vec<(u64, u64)> = (0..150u64).map(|i| (200_000 + i, 7)).collect();
 
         spill_store
             .write_buckets_spill(&[b0_r0, b1_r0, b2_r0])
@@ -2436,15 +2931,18 @@ mod tests {
         assert!(spill_reader.bucket_slices[1][0].offset > 0);
         assert!(spill_reader.bucket_slices[2][0].offset > spill_reader.bucket_slices[1][0].offset);
 
-        let res0 = finalize_bucket(0, Vec::new(), &spill_reader, 1, 1_000_000, 65_535).unwrap();
+        let res0 =
+            finalize_bucket(0, MemBucket::default(), &spill_reader, 1, 1_000_000, 65_535).unwrap();
         assert_eq!(res0.n_unique, 2 * entries_per_run);
         assert_eq!(res0.n_total, 6 * entries_per_run);
 
-        let res1 = finalize_bucket(1, Vec::new(), &spill_reader, 1, 1_000_000, 65_535).unwrap();
+        let res1 =
+            finalize_bucket(1, MemBucket::default(), &spill_reader, 1, 1_000_000, 65_535).unwrap();
         assert_eq!(res1.n_unique, 200);
         assert_eq!(res1.n_total, 200 * (4 + 5));
 
-        let res2 = finalize_bucket(2, Vec::new(), &spill_reader, 1, 1_000_000, 65_535).unwrap();
+        let res2 =
+            finalize_bucket(2, MemBucket::default(), &spill_reader, 1, 1_000_000, 65_535).unwrap();
         assert_eq!(res2.n_unique, 150);
         assert_eq!(res2.n_total, 150 * (2 + 7));
 
@@ -2499,12 +2997,8 @@ mod tests {
 
         let spill_store = SpillStore::new(&dir, 4);
         for run in 0..4u64 {
-            let buckets: Vec<Vec<(u64, u32)>> = (0..4u64)
-                .map(|b| {
-                    (0..1_000u64)
-                        .map(|i| (b * 100_000 + i, (run + 1) as u32))
-                        .collect()
-                })
+            let buckets: Vec<Vec<(u64, u64)>> = (0..4u64)
+                .map(|b| (0..1_000u64).map(|i| (b * 100_000 + i, run + 1)).collect())
                 .collect();
             spill_store.write_buckets_spill(&buckets).unwrap();
         }
@@ -2516,7 +3010,16 @@ mod tests {
             .install(|| {
                 (0..4usize)
                     .into_par_iter()
-                    .map(|b| finalize_bucket(b, Vec::new(), &spill_reader, 1, 1_000_000, 65_535))
+                    .map(|b| {
+                        finalize_bucket(
+                            b,
+                            MemBucket::default(),
+                            &spill_reader,
+                            1,
+                            1_000_000,
+                            65_535,
+                        )
+                    })
                     .collect::<Result<Vec<_>>>()
             })
             .unwrap();
@@ -2643,14 +3146,14 @@ mod tests {
         }
         assert_eq!(total_seqs, 2);
 
-        let mut observed = BTreeMap::<u64, u32>::new();
+        let mut observed = BTreeMap::<u64, u64>::new();
         for bucket in &mut raw_buckets {
             for (code, cnt) in aggregate_raw_codes(bucket) {
                 *observed.entry(code).or_insert(0) += cnt;
             }
         }
 
-        let mut expected = BTreeMap::<u64, u32>::new();
+        let mut expected = BTreeMap::<u64, u64>::new();
         for seq in ["ACGTACGT", "TTGGCCAACCGATTACA", "ACGTACGT"] {
             for w in seq.as_bytes().windows(5) {
                 let c =
@@ -2695,14 +3198,14 @@ mod tests {
             }
             assert_eq!(total_seqs, 1);
 
-            let mut observed = BTreeMap::<u64, u32>::new();
+            let mut observed = BTreeMap::<u64, u64>::new();
             for bucket in &mut raw_buckets {
                 for (code, cnt) in aggregate_raw_codes(bucket) {
                     *observed.entry(code).or_insert(0) += cnt;
                 }
             }
 
-            let mut expected = BTreeMap::<u64, u32>::new();
+            let mut expected = BTreeMap::<u64, u64>::new();
             for seq in ["ACGTACGT", "TTGGCCAACCGATTACA"] {
                 if seq.len() >= k as usize {
                     for w in seq.as_bytes().windows(k as usize) {
@@ -2923,6 +3426,90 @@ mod tests {
         assert_eq!(s21.n_sequences, 2);
         assert_eq!(s21.n_total_kmers, 1); // only "ACGTA" from r1
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packed_bucket_table_handles_overflow_grow_and_delta_spill_exact() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("janusx_packed_table_test_{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let bucket_bits = JXK_DEFAULT_BUCKET_BITS;
+        let (bucket_shift, _) = bucket_shift_and_mask(31, bucket_bits);
+        let bucket_id = 5usize;
+        let bucket_prefix = (bucket_id as u64) << bucket_shift;
+        let max_suffix = (1u64 << bucket_shift) - 1;
+
+        // Round 1: insert 3,000 unique suffixes across all 16 sub-tables plus >65,535x
+        // high-copy suffixes (suffix=0 and max_suffix) to exercise 16-bit -> u64 overflow.
+        let mut table = PackedBucketTable::new(bucket_shift);
+        let mut expected = BTreeMap::<u64, u64>::new();
+        for _ in 0..70_000u64 {
+            table.insert_suffix(0);
+            *expected.entry(bucket_prefix).or_insert(0) += 1;
+            table.insert_suffix(max_suffix);
+            *expected.entry(bucket_prefix | max_suffix).or_insert(0) += 1;
+        }
+        // Directly push suffix=0 past u32::MAX to verify 64-bit overflow carries through spill.
+        let extra_above_u32 = u64::from(u32::MAX) + 34 - 70_000;
+        *table.subs[0].overflow.get_mut(&0).unwrap() += extra_above_u32;
+        *expected.entry(bucket_prefix).or_insert(0) += extra_above_u32;
+        for i in 1..=3_000u64 {
+            let s = (i.wrapping_mul(2654435761) & max_suffix).max(1);
+            let reps = (i % 7) + 1;
+            for _ in 0..reps {
+                table.insert_suffix(s);
+            }
+            *expected.entry(bucket_prefix | s).or_insert(0) += reps;
+        }
+
+        let mut scratch = Vec::new();
+        let spill_bytes = table.drain_into_delta_varint(bucket_prefix, &mut scratch);
+        assert_eq!(table.total_len(), 0);
+        assert_eq!(table.total_slots(), 0);
+
+        let spill_store = SpillStore::new(&dir, 1usize << bucket_bits);
+        let mut encoded = vec![Vec::new(); 1usize << bucket_bits];
+        encoded[bucket_id] = spill_bytes;
+        spill_store
+            .write_preencoded_buckets_spill(&encoded)
+            .unwrap();
+        let (spill_reader, _) = spill_store.into_reader().unwrap();
+
+        // Round 2: keep a second batch in memory (overlapping with Round 1) and merge in Stage 2.
+        for _ in 0..4_200u64 {
+            table.insert_suffix(0);
+            *expected.entry(bucket_prefix).or_insert(0) += 1;
+        }
+        for i in 2_500..=4_000u64 {
+            let s = (i.wrapping_mul(2654435761) & max_suffix).max(1);
+            table.insert_suffix(s);
+            *expected.entry(bucket_prefix | s).or_insert(0) += 1;
+        }
+
+        let res = finalize_bucket(
+            bucket_id,
+            MemBucket::Packed {
+                table,
+                bucket_prefix,
+            },
+            &spill_reader,
+            2,
+            u64::MAX,
+            65_535,
+        )
+        .unwrap();
+
+        let expected_kept: u64 = expected.values().filter(|&&c| c >= 2).count() as u64;
+        let expected_total: u64 = expected.values().copied().sum();
+        assert_eq!(res.n_unique, expected_kept);
+        assert_eq!(res.n_total, expected_total);
+
+        drop(spill_reader);
         let _ = fs::remove_dir_all(&dir);
     }
 }

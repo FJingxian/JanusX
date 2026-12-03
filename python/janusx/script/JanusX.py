@@ -26,9 +26,8 @@ Modules:
 
     K-mer:
     kmer          K-mer counting workflow via KMC
-    kmerge        Merge multi-sample KMC databases into genotype matrix
+    kmerge        Merge multi-sample KMC databases into PLINK 2 pfile
     kstats        Compute pairwise KMC k-mer statistics
-    kformat       Filter and convert JanusX kfile bitmatrices
 
     Population Analysis:
     adamixture    Population structure inference via ADAMIXTURE
@@ -147,9 +146,8 @@ _CLI_MODULE_SECTIONS = [
         "K-mer",
         [
             ("kmer", "K-mer counting workflow via KMC"),
-            ("kmerge", "Merge multi-sample KMC databases into genotype matrix"),
+            ("kmerge", "Merge multi-sample KMC databases into PLINK 2 pfile"),
             ("kstats", "Compute pairwise KMC k-mer statistics"),
-            ("kformat", "Filter and convert JanusX kfile bitmatrices"),
         ],
     ),
     (
@@ -186,7 +184,7 @@ _MODULE_NAMES = [
     "gwas", "ct", "postgwas", "postgarfield", "postbsa", "postibd",
     "garfield", "grm", "pca", "gstats", "gs", "reml", "postgs",
     "sim", "simulation", "adamixture", "fst", "xpclr", "gformat", "gmerge", "imp", "ibd", "hybrid",
-    "kmer", "kmerge", "kstats", "kformat", "view", "refcheck",
+    "kmer", "kmerge", "kstats", "view", "refcheck",
 ]
 _SCRIPT_MODULE_ALIASES = {
     # Keep CLI surface stable (`jx gwas` / `jx gs`) while routing heavy

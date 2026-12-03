@@ -1,4 +1,4 @@
-use crate::kmer::format::{KmergeMeta, SampleEntry};
+use crate::kmer::format::SampleEntry;
 use crate::kmer::inputs::{inspect_kmc_inputs, resolve_samples};
 use crate::kmer::progress::ProgressFn;
 use crate::kmer::stage1_bucket::{run_stage1, Stage1Config};
@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,7 +26,6 @@ pub struct KmergeArgs {
     pub tmp_dir: Option<PathBuf>,
     pub max_run_size_mb: usize,
     pub bucket_bits: u8,
-    pub out_format: String,
     pub batch_size: usize,
     pub min_count: u32,
     pub resume: bool,
@@ -54,7 +53,6 @@ pub struct KmergeArgs {
         resume = false,
         keep_tmp = false,
         force = false,
-        out_format = "kfile",
         log_path = None,
         progress_callback = None
     )
@@ -76,7 +74,6 @@ pub fn kmerge_run_py(
     resume: bool,
     keep_tmp: bool,
     force: bool,
-    out_format: &str,
     log_path: Option<String>,
     progress_callback: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyDict>> {
@@ -96,7 +93,6 @@ pub fn kmerge_run_py(
         resume,
         keep_tmp,
         force,
-        out_format: out_format.to_ascii_lowercase(),
         log_path: log_path.map(PathBuf::from),
         progress_callback: progress_callback.map(Arc::new),
     };
@@ -107,27 +103,9 @@ pub fn kmerge_run_py(
 
     let out = PyDict::new(py);
     out.set_item("format", &summary.output_format)?;
-    if let Some(path) = summary.idv_path.as_ref() {
-        out.set_item("idv", path.to_string_lossy().as_ref())?;
-    }
-    if let Some(path) = summary.bkmer_path.as_ref() {
-        out.set_item("bkmer", path.to_string_lossy().as_ref())?;
-    }
-    if let Some(path) = summary.bsite_path.as_ref() {
-        out.set_item("bsite", path.to_string_lossy().as_ref())?;
-    }
-    if let Some(path) = summary.meta_path.as_ref() {
-        out.set_item("meta", path.to_string_lossy().as_ref())?;
-    }
-    if let Some(path) = summary.pgen_path.as_ref() {
-        out.set_item("pgen", path.to_string_lossy().as_ref())?;
-    }
-    if let Some(path) = summary.pvar_path.as_ref() {
-        out.set_item("pvar", path.to_string_lossy().as_ref())?;
-    }
-    if let Some(path) = summary.psam_path.as_ref() {
-        out.set_item("psam", path.to_string_lossy().as_ref())?;
-    }
+    out.set_item("pgen", summary.pgen_path.to_string_lossy().as_ref())?;
+    out.set_item("pvar", summary.pvar_path.to_string_lossy().as_ref())?;
+    out.set_item("psam", summary.psam_path.to_string_lossy().as_ref())?;
     out.set_item("n_samples", summary.n_samples)?;
     out.set_item("n_kmers", summary.n_kmers)?;
     out.set_item("bytes_per_col", summary.bytes_per_col)?;
@@ -147,9 +125,6 @@ pub fn run_kmerge(args: KmergeArgs) -> Result<Stage3Summary> {
     }
     if args.bucket_bits == 0 {
         bail!("bucket_bits must be > 0");
-    }
-    if args.out_format != "kfile" && args.out_format != "pfile" {
-        bail!("out_format must be kfile or pfile");
     }
 
     let out_dir = args
@@ -176,26 +151,16 @@ pub fn run_kmerge(args: KmergeArgs) -> Result<Stage3Summary> {
 
     prepare_output_space(&out_dir, &tmp_dir, &args, &samples)?;
 
-    let final_ready = if args.out_format == "pfile" {
-        out_dir.join(format!("{}.pgen", args.prefix)).is_file()
-            && out_dir.join(format!("{}.psam", args.prefix)).is_file()
-            && (out_dir.join(format!("{}.pvar", args.prefix)).is_file()
-                || out_dir.join(format!("{}.pvar.zst", args.prefix)).is_file())
-    } else {
-        out_dir.join(format!("{}.meta.json", args.prefix)).is_file()
-    };
+    let final_ready = out_dir.join(format!("{}.pgen", args.prefix)).is_file()
+        && out_dir.join(format!("{}.psam", args.prefix)).is_file()
+        && (out_dir.join(format!("{}.pvar", args.prefix)).is_file()
+            || out_dir.join(format!("{}.pvar.zst", args.prefix)).is_file());
     if args.resume && is_stage_done(&tmp_dir.join("stage3.done")) && final_ready {
         emit_run_line(
             log_path,
             "Stage 3/3: resume hit, reusing existing final outputs",
         )?;
-        return load_existing_summary(
-            &out_dir,
-            &args.prefix,
-            &args.out_format,
-            k,
-            samples.len() as u64,
-        );
+        return load_existing_summary(&out_dir, &args.prefix, k, samples.len() as u64);
     }
 
     let max_records_per_flush =
@@ -242,34 +207,30 @@ pub fn run_kmerge(args: KmergeArgs) -> Result<Stage3Summary> {
     }
 
     let cached_parts = if args.resume && is_stage_done(&tmp_dir.join("stage2.done")) {
-        let loaded = load_stage2_manifest(&tmp_dir)?;
-        let compatible = if args.out_format == "kfile" {
-            loaded
-                .iter()
-                .all(|part| !part.bsite_part.is_empty() && Path::new(&part.bsite_part).is_file())
-        } else {
-            loaded.iter().all(|part| {
-                (!part.pgen_records_part.is_empty()
-                    && Path::new(&part.pgen_records_part).is_file()
-                    && !part.pgen_types_part.is_empty()
-                    && Path::new(&part.pgen_types_part).is_file()
-                    && !part.pgen_lengths_part.is_empty()
-                    && Path::new(&part.pgen_lengths_part).is_file())
-                    || (!part.bsite_part.is_empty() && Path::new(&part.bsite_part).is_file())
-            })
-        };
-        if compatible {
-            emit_run_line(
-                log_path,
-                "Stage 2/3: resume hit, reusing existing bucket parts",
-            )?;
-            Some(loaded)
-        } else {
-            emit_run_line(
-                log_path,
-                "Stage 2/3: cached bucket parts do not match target format; rebuilding Stage 2 from Stage 1 runs",
-            )?;
-            None
+        match load_stage2_manifest(&tmp_dir) {
+            Ok(loaded)
+                if loaded.iter().all(|part| {
+                    !part.pgen_records_part.is_empty()
+                        && Path::new(&part.pgen_records_part).is_file()
+                        && !part.pgen_types_part.is_empty()
+                        && Path::new(&part.pgen_types_part).is_file()
+                        && !part.pgen_lengths_part.is_empty()
+                        && Path::new(&part.pgen_lengths_part).is_file()
+                }) =>
+            {
+                emit_run_line(
+                    log_path,
+                    "Stage 2/3: resume hit, reusing existing PGEN bucket parts",
+                )?;
+                Some(loaded)
+            }
+            _ => {
+                emit_run_line(
+                    log_path,
+                    "Stage 2/3: cached bucket parts are incomplete; rebuilding Stage 2 from Stage 1 runs",
+                )?;
+                None
+            }
         }
     } else {
         None
@@ -278,14 +239,9 @@ pub fn run_kmerge(args: KmergeArgs) -> Result<Stage3Summary> {
     let parts = if let Some(parts) = cached_parts {
         parts
     } else {
-        let emit_pgen = args.out_format == "pfile";
         emit_run_line(
             log_path,
-            if emit_pgen {
-                "Stage 2/3: bucket merge -> compressed PGEN part files"
-            } else {
-                "Stage 2/3: bucket merge -> .bkmer.part / .bsite.part"
-            },
+            "Stage 2/3: bucket merge -> compressed PGEN part files",
         )?;
         let stage2_total = 1u64 << args.bucket_bits;
         emit_progress_callback(progress_callback, 2, 0, stage2_total as usize)?;
@@ -295,7 +251,6 @@ pub fn run_kmerge(args: KmergeArgs) -> Result<Stage3Summary> {
             freq: args.freq,
             bucket_bits: args.bucket_bits,
             threads: args.threads,
-            emit_pgen,
             progress_callback: stage2_progress.clone(),
             progress_total: stage2_total.max(1),
         })?
@@ -305,12 +260,8 @@ pub fn run_kmerge(args: KmergeArgs) -> Result<Stage3Summary> {
         bail!("no k-mers survived filters across all buckets");
     }
 
-    emit_run_line(log_path, "Stage 3/3: concat parts -> final matrix")?;
-    let stage3_total = if args.out_format == "pfile" {
-        (parts.len() as u64).saturating_add(1)
-    } else {
-        (parts.len() as u64).saturating_mul(2).saturating_add(2)
-    };
+    emit_run_line(log_path, "Stage 3/3: assemble PGEN fileset")?;
+    let stage3_total = (parts.len() as u64).saturating_add(1);
     emit_progress_callback(progress_callback, 3, 0, stage3_total as usize)?;
     let summary = run_stage3(&Stage3Config {
         out_dir: &out_dir,
@@ -319,10 +270,6 @@ pub fn run_kmerge(args: KmergeArgs) -> Result<Stage3Summary> {
         samples: &samples,
         parts: &parts,
         k,
-        min_count: args.min_count,
-        freq: args.freq,
-        bucket_bits: args.bucket_bits,
-        out_format: &args.out_format,
         progress_callback: stage3_progress.clone(),
         progress_total: stage3_total.max(1),
     })?;
@@ -384,21 +331,12 @@ fn prepare_output_space(
     fs::create_dir_all(out_dir)
         .with_context(|| format!("failed to create output dir: {}", out_dir.display()))?;
 
-    let outputs = if args.out_format == "pfile" {
-        vec![
-            out_dir.join(format!("{}.pgen", args.prefix)),
-            out_dir.join(format!("{}.pvar", args.prefix)),
-            out_dir.join(format!("{}.pvar.zst", args.prefix)),
-            out_dir.join(format!("{}.psam", args.prefix)),
-        ]
-    } else {
-        vec![
-            out_dir.join(format!("{}.idv", args.prefix)),
-            out_dir.join(format!("{}.bkmer", args.prefix)),
-            out_dir.join(format!("{}.bsite", args.prefix)),
-            out_dir.join(format!("{}.meta.json", args.prefix)),
-        ]
-    };
+    let outputs = [
+        out_dir.join(format!("{}.pgen", args.prefix)),
+        out_dir.join(format!("{}.pvar", args.prefix)),
+        out_dir.join(format!("{}.pvar.zst", args.prefix)),
+        out_dir.join(format!("{}.psam", args.prefix)),
+    ];
 
     if !args.resume {
         for path in outputs.iter() {
@@ -442,62 +380,36 @@ fn prepare_output_space(
 fn load_existing_summary(
     out_dir: &Path,
     prefix: &str,
-    out_format: &str,
     k: u32,
     n_samples: u64,
 ) -> Result<Stage3Summary> {
-    if out_format == "pfile" {
-        let pgen_path = out_dir.join(format!("{prefix}.pgen"));
-        let pvar_path = if out_dir.join(format!("{prefix}.pvar.zst")).is_file() {
-            out_dir.join(format!("{prefix}.pvar.zst"))
-        } else {
-            out_dir.join(format!("{prefix}.pvar"))
-        };
-        let psam_path = out_dir.join(format!("{prefix}.psam"));
-        let n_kmers = count_pgen_variants(pgen_path.to_string_lossy().as_ref(), n_samples as usize)
-            .map_err(anyhow::Error::msg)? as u64;
-        let psam_samples = count_psam_samples(psam_path.to_string_lossy().as_ref())
-            .map_err(anyhow::Error::msg)? as u64;
-        if psam_samples != n_samples {
-            bail!(
-                "pfile sample count mismatch: psam={}, expected={}",
-                psam_samples,
-                n_samples
-            );
-        }
-        return Ok(Stage3Summary {
-            output_format: "pfile".to_string(),
-            idv_path: None,
-            bkmer_path: None,
-            bsite_path: None,
-            meta_path: None,
-            pgen_path: Some(pgen_path),
-            pvar_path: Some(pvar_path),
-            psam_path: Some(psam_path),
-            n_samples,
-            n_kmers,
-            bytes_per_col: n_samples.div_ceil(8),
-            k,
-        });
+    let pgen_path = out_dir.join(format!("{prefix}.pgen"));
+    let pvar_path = if out_dir.join(format!("{prefix}.pvar.zst")).is_file() {
+        out_dir.join(format!("{prefix}.pvar.zst"))
+    } else {
+        out_dir.join(format!("{prefix}.pvar"))
+    };
+    let psam_path = out_dir.join(format!("{prefix}.psam"));
+    let n_kmers = count_pgen_variants(pgen_path.to_string_lossy().as_ref(), n_samples as usize)
+        .map_err(anyhow::Error::msg)? as u64;
+    let psam_samples = count_psam_samples(psam_path.to_string_lossy().as_ref())
+        .map_err(anyhow::Error::msg)? as u64;
+    if psam_samples != n_samples {
+        bail!(
+            "pfile sample count mismatch: psam={}, expected={}",
+            psam_samples,
+            n_samples
+        );
     }
-    let meta_path = out_dir.join(format!("{}.meta.json", prefix));
-    let file = File::open(&meta_path)
-        .with_context(|| format!("failed to open meta file: {}", meta_path.display()))?;
-    let meta: KmergeMeta = serde_json::from_reader(file)
-        .with_context(|| format!("failed to parse meta file: {}", meta_path.display()))?;
     Ok(Stage3Summary {
-        output_format: "kfile".to_string(),
-        idv_path: Some(out_dir.join(meta.idv_file)),
-        bkmer_path: Some(out_dir.join(meta.bkmer_file)),
-        bsite_path: Some(out_dir.join(meta.bsite_file)),
-        meta_path: Some(meta_path),
-        pgen_path: None,
-        pvar_path: None,
-        psam_path: None,
-        n_samples: meta.n_samples,
-        n_kmers: meta.n_kmers,
-        bytes_per_col: meta.bytes_per_col,
-        k: meta.k,
+        output_format: "pfile".to_string(),
+        pgen_path,
+        pvar_path,
+        psam_path,
+        n_samples,
+        n_kmers,
+        bytes_per_col: n_samples.div_ceil(8),
+        k,
     })
 }
 

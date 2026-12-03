@@ -175,9 +175,8 @@ The command groups below mirror the sections printed by `jx -h`.
 **K-mer**:
 
 - `kmer` — Run the K-mer counting workflow through KMC
-- `kmerge` — Merge multi-sample KMC databases into a genotype matrix
+- `kmerge` — Merge multi-sample KMC databases into a compressed PLINK 2 pfile
 - `kstats` — Compute pairwise KMC K-mer statistics
-- `kformat` — Filter and convert JanusX K-mer bitmatrices
 
 **Population Analysis**:
 

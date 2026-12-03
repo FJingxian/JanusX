@@ -327,9 +327,8 @@ The main reporting modules are:
 ### 4.5 K-mer
 
 - `kmer`: KMC counting workflow entry
-- `kmerge`: merge KMC outputs into a genotype-like matrix
+- `kmerge`: merge KMC outputs into a compressed PLINK 2 pfile
 - `kstats`: compute pairwise KMC k-mer statistics
-- `kformat`: filter and convert JanusX kfile bitmatrices
 
 ### 4.6 Simulation
 

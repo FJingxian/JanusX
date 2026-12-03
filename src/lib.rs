@@ -202,8 +202,8 @@ use fst::fst_bed_window_to_tsv;
 use fvlmm::{
     fvlmm_assoc_bed_to_tsv_f32, fvlmm_assoc_chunk_f32, fvlmm_assoc_chunk_from_snp_f32,
     fvlmm_assoc_chunk_from_snp_to_tsv_f32, fvlmm_assoc_chunk_from_snp_with_cache_f32,
-    fvlmm_assoc_chunk_with_cache_f32, fvlmm_assoc_kfile_to_tsv_f32, fvlmm_assoc_packed_f32_to_tsv,
-    fvlmm_assoc_prepare_cache_f32, FvLmmAssocCache,
+    fvlmm_assoc_chunk_with_cache_f32, fvlmm_assoc_packed_f32_to_tsv, fvlmm_assoc_prepare_cache_f32,
+    FvLmmAssocCache,
 };
 
 use garfield::{
@@ -226,15 +226,13 @@ use gfreader::{
     PgenChunkReader, SiteInfo, TxtChunkReader, VcfChunkReader,
 };
 use glm::{
-    lm_assoc_kfile_to_tsv_f32, lm_block_assoc_f32, lm_block_assoc_packed,
-    lm_block_assoc_packed_to_tsv, lm_pgen_to_tsv_f32, lm_stream_bed_segments_compact_to_tsv,
-    lm_stream_bed_to_tsv,
+    lm_block_assoc_f32, lm_block_assoc_packed, lm_block_assoc_packed_to_tsv, lm_pgen_to_tsv_f32,
+    lm_stream_bed_segments_compact_to_tsv, lm_stream_bed_to_tsv,
 };
 use gmerge::{convert_genotypes, merge_genotypes, PyConvertStats, PyMergeStats};
 use grm::{
-    grm_bed_f64_from_meta, grm_kfile_f32, grm_kfile_f32_to_npy, grm_packed_bed_f32, grm_packed_f32,
-    grm_packed_f32_with_stats, grm_packed_f64_with_stats, grm_stream_bed_f32,
-    grm_stream_bed_f32_to_npy,
+    grm_bed_f64_from_meta, grm_packed_bed_f32, grm_packed_f32, grm_packed_f32_with_stats,
+    grm_packed_f64_with_stats, grm_stream_bed_f32, grm_stream_bed_f32_to_npy,
 };
 use gstats::{
     gstats_bed_individual_stats, gstats_bed_joint_stats, gstats_bed_ldscore, gstats_bed_site_stats,
@@ -250,10 +248,7 @@ use hgwas::{
     grm_jhibd_f32, grm_jhibd_f32_to_npy, hgwas_grm_from_jhibd_f64, hgwas_inspect_jhibd,
     hgwas_scan_jhibd_to_tsv_f64, HgwasArchive,
 };
-use kmer::{
-    kfile_inspect_py, kfile_read_rows_f32_py, kformat_run_py, kmer_count_run_py,
-    kmer_resolve_inputs_py, kmerge_run_py, kstats_run_py,
-};
+use kmer::{kmer_count_run_py, kmer_resolve_inputs_py, kmerge_run_py, kstats_run_py};
 use ld::{
     bed_fam_founder_indices, bed_ldblock_r2_rust, bed_packed_ld_prune_maf_priority,
     bed_prune_mask_to_plink_rust, bed_prune_selected_to_plink_rust, bed_prune_to_plink_rust,
@@ -262,8 +257,8 @@ use ld::{
 use lm_trait::{lm_trait_assoc_bed_matrix_to_tsv, lm_trait_assoc_bed_to_tsv};
 use lmm::{
     lmm_assoc_chunk_f32, lmm_assoc_chunk_from_snp_f32, lmm_reml_assoc_bed_to_tsv_f32,
-    lmm_reml_assoc_kfile_to_tsv_f32, lmm_reml_assoc_packed_f32, lmm_reml_assoc_packed_f32_to_tsv,
-    lmm_reml_chunk_f32, lmm_reml_chunk_from_snp_f32, lmm_reml_lmm2_assoc_bed_to_tsv_f32,
+    lmm_reml_assoc_packed_f32, lmm_reml_assoc_packed_f32_to_tsv, lmm_reml_chunk_f32,
+    lmm_reml_chunk_from_snp_f32, lmm_reml_lmm2_assoc_bed_to_tsv_f32,
     lmm_reml_lmm2_chunk_from_snp_f32,
 };
 use mixed_ld::fvlmm_effective_ld_spectral_f64;
@@ -297,13 +292,13 @@ use sim_g2p::g2p_simulate_py;
 use spgrm::{
     grm_bed_f32_row_band_from_meta, grm_bed_f32_row_band_from_meta_to_npy,
     grm_bed_f32_tiled_from_meta_to_npy, spgrm_bed_to_jxgrm, spgrm_bed_to_jxgrm_from_meta,
-    spgrm_dense_f32_to_jxgrm, spgrm_dense_npy_to_jxgrm, spgrm_kfile_to_jxgrm,
+    spgrm_dense_f32_to_jxgrm, spgrm_dense_npy_to_jxgrm,
 };
 use splmm::{
     splmm_assoc_pcg_bed, splmm_assoc_pcg_bed_to_tsv, splmm_assoc_pcg_bed_to_tsv_fused_approx,
     splmm_assoc_pcg_bed_to_tsv_fused_exact, splmm_assoc_pcg_dense_f32,
-    splmm_assoc_pcg_kfile_to_tsv, splmm_load_sparse_grm_subset_dense,
-    splmm_residualized_approx_null_fit_from_jxgrm, splmm_sparse_grm_diag_stats,
+    splmm_load_sparse_grm_subset_dense, splmm_residualized_approx_null_fit_from_jxgrm,
+    splmm_sparse_grm_diag_stats,
 };
 use spreml::{
     spreml_sparse_fastgwa_fixed_vp_brent_from_jxgrm, spreml_sparse_reml_brent_from_jxgrm,
@@ -674,21 +669,15 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(imp_convert_to_pgen, m)?)?;
     m.add_function(wrap_pyfunction!(spgrm_bed_to_jxgrm, m)?)?;
     m.add_function(wrap_pyfunction!(spgrm_bed_to_jxgrm_from_meta, m)?)?;
-    m.add_function(wrap_pyfunction!(spgrm_kfile_to_jxgrm, m)?)?;
     m.add_function(wrap_pyfunction!(grm_bed_f32_row_band_from_meta, m)?)?;
     m.add_function(wrap_pyfunction!(grm_bed_f32_row_band_from_meta_to_npy, m)?)?;
     m.add_function(wrap_pyfunction!(grm_bed_f32_tiled_from_meta_to_npy, m)?)?;
     m.add_function(wrap_pyfunction!(spgrm_dense_f32_to_jxgrm, m)?)?;
     m.add_function(wrap_pyfunction!(spgrm_dense_npy_to_jxgrm, m)?)?;
-    m.add_function(wrap_pyfunction!(grm_kfile_f32, m)?)?;
-    m.add_function(wrap_pyfunction!(grm_kfile_f32_to_npy, m)?)?;
     m.add_function(wrap_pyfunction!(kmer_count_run_py, m)?)?;
     m.add_function(wrap_pyfunction!(kmerge_run_py, m)?)?;
     m.add_function(wrap_pyfunction!(kmer_resolve_inputs_py, m)?)?;
     m.add_function(wrap_pyfunction!(kstats_run_py, m)?)?;
-    m.add_function(wrap_pyfunction!(kfile_inspect_py, m)?)?;
-    m.add_function(wrap_pyfunction!(kfile_read_rows_f32_py, m)?)?;
-    m.add_function(wrap_pyfunction!(kformat_run_py, m)?)?;
 
     m.add_function(wrap_pyfunction!(merge_genotypes, m)?)?;
     m.add_function(wrap_pyfunction!(convert_genotypes, m)?)?;
@@ -710,7 +699,6 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(algwas_packed_to_tsv, m)?)?;
     m.add_function(wrap_pyfunction!(lm_stream_bed_to_tsv, m)?)?;
     m.add_function(wrap_pyfunction!(lm_pgen_to_tsv_f32, m)?)?;
-    m.add_function(wrap_pyfunction!(lm_assoc_kfile_to_tsv_f32, m)?)?;
     m.add_function(wrap_pyfunction!(lm_trait_assoc_bed_to_tsv, m)?)?;
     m.add_function(wrap_pyfunction!(lm_trait_assoc_bed_matrix_to_tsv, m)?)?;
     m.add_function(wrap_pyfunction!(lm_stream_bed_segments_compact_to_tsv, m)?)?;
@@ -752,7 +740,6 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     )?)?;
     m.add_function(wrap_pyfunction!(splmm_assoc_pcg_bed_to_tsv_fused_exact, m)?)?;
     m.add_function(wrap_pyfunction!(splmm_assoc_pcg_dense_f32, m)?)?;
-    m.add_function(wrap_pyfunction!(splmm_assoc_pcg_kfile_to_tsv, m)?)?;
     m.add_function(wrap_pyfunction!(splmm_load_sparse_grm_subset_dense, m)?)?;
     m.add_function(wrap_pyfunction!(splmm_sparse_grm_diag_stats, m)?)?;
     m.add_function(wrap_pyfunction!(
@@ -852,7 +839,6 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fvlmm_assoc_chunk_from_snp_f32, m)?)?;
     m.add_function(wrap_pyfunction!(fvlmm_assoc_chunk_from_snp_to_tsv_f32, m)?)?;
     m.add_function(wrap_pyfunction!(fvlmm_assoc_bed_to_tsv_f32, m)?)?;
-    m.add_function(wrap_pyfunction!(fvlmm_assoc_kfile_to_tsv_f32, m)?)?;
     m.add_function(wrap_pyfunction!(fvlmm_assoc_prepare_cache_f32, m)?)?;
     m.add_function(wrap_pyfunction!(
         fvlmm_assoc_chunk_from_snp_with_cache_f32,
@@ -862,7 +848,6 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(lmm_rotate_x_y_with_ut_f64, m)?)?;
     m.add_function(wrap_pyfunction!(lmm_rotate_y_with_ut_f64, m)?)?;
     m.add_function(wrap_pyfunction!(lmm_reml_assoc_bed_to_tsv_f32, m)?)?;
-    m.add_function(wrap_pyfunction!(lmm_reml_assoc_kfile_to_tsv_f32, m)?)?;
     m.add_function(wrap_pyfunction!(lmm_reml_lmm2_assoc_bed_to_tsv_f32, m)?)?;
     m.add_function(wrap_pyfunction!(lmm_reml_assoc_packed_f32, m)?)?;
     m.add_function(wrap_pyfunction!(lmm_reml_assoc_packed_f32_to_tsv, m)?)?;

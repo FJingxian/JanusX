@@ -18,7 +18,6 @@ Supported outputs
 - `-fmt hmp`   : gzipped HapMap text (.hmp.gz)
 - `-fmt txt`   : `prefix.txt` + `prefix.id` + `prefix.site`
 - `-fmt npy`   : `prefix.npy` + `prefix.id` + `prefix.site`
-- `-fmt kfile` : `prefix.bsite` + `prefix.idv` + `prefix.bim` + `prefix.meta.json`
 
 Default output format is BED (`-fmt bfile`) when `-fmt` is omitted.
 
@@ -28,8 +27,6 @@ Notes
 - `-file -> vcf/hmp/bfile/pfile` requires real site metadata via `prefix.bsite`/`prefix.site` or `prefix.bim`.
 - `txt/npy` outputs always write headerless `prefix.site` as four columns:
   `CHR POS REF ALT`.
-- `kfile` output treats genotype `1` as missing, filters with `--geno`,
-  imputes with the mode of `{0,2}`, and writes dosage `2` as a presence bit.
 """
 
 from __future__ import annotations
@@ -123,8 +120,6 @@ from ._common.genoio import (
     determine_genotype_source_from_args as determine_genotype_source,
     discover_id_sidecar_path,
     discover_site_path,
-    resolve_kfile_chunk_size,
-    write_kfile_output,
     write_npy_output,
     write_text_output,
 )
@@ -1236,12 +1231,10 @@ def _resolve_output_target(args) -> tuple[str, str, str]:
         return fmt, base, f"{base}.txt"
     if fmt == "npy":
         return fmt, base, f"{base}.npy"
-    if fmt == "kfile":
-        return fmt, base, base
     if fmt in {"bfile", "pfile"}:
         return fmt, base, base
     raise ValueError(
-        "Unsupported output format. Use one of: bfile, pfile, vcf, hmp, txt, npy, kfile."
+        "Unsupported output format. Use one of: bfile, pfile, vcf, hmp, txt, npy."
     )
 
 def _iter_filtered_chunks(
@@ -2418,9 +2411,9 @@ def build_parser() -> CliArgumentParser:
         "-fmt",
         "--fmt",
         dest="format",
-        choices=["bfile", "pfile", "vcf", "hmp", "txt", "npy", "kfile"],
+        choices=["bfile", "pfile", "vcf", "hmp", "txt", "npy"],
         default="bfile",
-        help="Output genotype format: bfile (BED), pfile (PGEN), vcf, hmp (.hmp.gz), txt, npy, kfile (default: bfile).",
+        help="Output genotype format: bfile (BED), pfile (PGEN), vcf, hmp (.hmp.gz), txt, npy (default: bfile).",
     )
     add_common_out_arg(opt, default=".", help_profile="converted_results")
     add_common_prefix_arg(opt, default=None, help_profile="input_basename")
@@ -2742,13 +2735,9 @@ def main() -> None:
 
     reader_model = "add"
     reader_het = float(args.het)
-    kfile_output = out_fmt == "kfile"
-    # Kfile has a different QC contract: heterozygotes are recoded as
-    # missing before --geno/--maf are evaluated.  Disable reader-side
-    # filtering so the streaming kfile writer can apply that contract once.
-    reader_maf = 0.0 if kfile_output else float(args.maf)
-    reader_missing = 1.0 if kfile_output else float(args.geno)
-    reader_het_for_input = 1.0 if kfile_output else reader_het
+    reader_maf = float(args.maf)
+    reader_missing = float(args.geno)
+    reader_het_for_input = reader_het
     site_type_snps_only = _simple_snp_only_requested(
         snps_only=bool(args.snps_only),
         biallelic_only=bool(args.biallelic_only),
@@ -2955,13 +2944,8 @@ def main() -> None:
             miss_preview = ", ".join(keep_list[:10])
             raise ValueError(f"--keep selected 0 samples. Missing examples: {miss_preview}")
 
-    decode_chunk_size = (
-        resolve_kfile_chunk_size(
-            len(keep_sample_ids) if keep_sample_ids is not None else len(sample_ids)
-        )
-        if kfile_output
-        else 50_000
-    )
+
+    decode_chunk_size = 50_000
 
     use_rust_convert_direct = bool(
         _rust_convert_fastpath_enabled()
@@ -3683,11 +3667,6 @@ def main() -> None:
         # Single-pass mode: write and count simultaneously, then backfill site count.
         selected_n_sites = None
 
-    # The kfile writer applies its own post-decode QC after recoding dosage 1
-    # to missing, so the reader's pre-filtered site count is not usable.
-    if kfile_output:
-        selected_n_sites = None
-
     out_sample_ids = keep_sample_ids if keep_sample_ids is not None else [str(s) for s in sample_ids]
     print(f"Genotype source: {format_path_for_display(gfile)}")
     if selected_n_sites is not None:
@@ -3706,75 +3685,6 @@ def main() -> None:
                 snp_name_template,
             )
         return _iter_snp_named_chunks(_make_chunks(), snp_name_template)
-
-    if out_fmt == "kfile":
-        t0 = time.time()
-        kfile_progress = None
-        kfile_progress_state = {"scanned": 0, "reported": 0}
-        if status_enabled:
-            kfile_progress = ProgressAdapter(
-                total=max(1, int(n_sites)),
-                desc="Converting kfile",
-                force_animate=True,
-                keep_display=False,
-                show_remaining=True,
-                emit_done=False,
-                log_unit="site",
-            )
-
-            def _on_kfile_progress(
-                scanned: int,
-                total: int,
-                kept: int,
-                filtered: int,
-            ) -> None:
-                scanned_i = max(0, int(scanned))
-                total_i = max(1, int(total), scanned_i)
-                if total_i != int(kfile_progress.total):
-                    kfile_progress.set_total(total_i)
-                previous = int(kfile_progress_state["reported"])
-                if scanned_i > previous:
-                    kfile_progress.update(scanned_i - previous)
-                    kfile_progress_state["reported"] = scanned_i
-                kfile_progress_state["scanned"] = scanned_i
-                kfile_progress.set_postfix(
-                    kept=int(kept),
-                    filtered=int(filtered),
-                )
-
-        try:
-            written = write_kfile_output(
-                str(out_prefix),
-                out_sample_ids,
-                _make_output_chunks(),
-                total_sites=int(n_sites),
-                max_missing_rate=float(args.geno),
-                maf_threshold=float(args.maf),
-                progress_callback=(
-                    _on_kfile_progress if kfile_progress is not None else None
-                ),
-                progress_every=max(1, int(decode_chunk_size)),
-            )
-            if kfile_progress is not None:
-                scanned_final = int(kfile_progress_state["scanned"])
-                if scanned_final > 0 and scanned_final != int(kfile_progress.total):
-                    kfile_progress.set_total(scanned_final)
-                if scanned_final > int(kfile_progress_state["reported"]):
-                    kfile_progress.update(
-                        scanned_final - int(kfile_progress_state["reported"])
-                    )
-                kfile_progress.set_postfix(
-                    kept=int(written),
-                    filtered=max(0, scanned_final - int(written)),
-                )
-                kfile_progress.finish()
-        finally:
-            if kfile_progress is not None:
-                kfile_progress.close()
-        print(f"Samples: {len(out_sample_ids)}, sites: {int(written)}")
-        log_success(logger, f"Format conversion completed in {time.time() - t0:.2f} s")
-        log_success(logger, f"Output written: {output_display}")
-        return
 
     if rust_prune_direct_done:
         _rewrite_plink_bim_snp_names(str(out_prefix), snp_name_template)

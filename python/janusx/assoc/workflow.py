@@ -1488,19 +1488,11 @@ def _align_pheno_to_sample_order(
     return pheno.reindex(sid_index), ids
 
 
-def _align_kfile_pheno_to_sample_order(
+def _align_pheno_intersection_in_sample_order(
     pheno: pd.DataFrame,
     sample_ids: np.ndarray,
 ) -> tuple[pd.DataFrame, np.ndarray]:
-    """Align k-file phenotype rows by intersection, like the BED workflow.
-
-    Unlike the generic model helpers, k-file preparation happens before a
-    trait mask is available.  Reindexing to every k-file ID would therefore
-    manufacture all-NaN rows for samples absent from the phenotype table and
-    report an incorrect ``common`` count.  Keep only IDs present in both
-    inputs, preserving k-file order; per-trait finite-value filtering remains
-    the responsibility of the scan stage.
-    """
+    """Align phenotype rows by intersection while preserving source sample order."""
     ids = np.asarray(sample_ids, dtype=str).reshape(-1)
     pheno_use = pheno.copy()
     pheno_use.index = pheno_use.index.astype(str)
@@ -2216,9 +2208,8 @@ def _parse_qcov_dim(qcov_opt: object) -> int:
 def _validate_qcov_dim_for_n(qdim: int, n_samples: int) -> None:
     """Validate a requested PCA dimension before an eigendecomposition.
 
-    The BED path already performs this check.  Keeping the contract in a
-    small helper lets the k-file path fail before building a GRM instead of
-    producing an opaque slice/linear-algebra error.
+    Shared by streaming genotype routes (such as IBD) so invalid PCA dimensions
+    fail before building a GRM instead of producing an opaque linear-algebra error.
     """
     q = int(qdim)
     n = int(n_samples)
@@ -2230,46 +2221,6 @@ def _validate_qcov_dim_for_n(qdim: int, n_samples: int) -> None:
         raise ValueError(
             f"Q/PC dimension must be smaller than the aligned sample count: "
             f"requested {q}, samples {n}."
-        )
-
-
-def _validate_kfile_cli_contract(
-    *,
-    maf_threshold: float,
-    max_missing_rate: float,
-    het_threshold: float,
-    bimranges: Optional[list[tuple[str, int, int]]],
-) -> None:
-    """Reject BED-only scan filters that a stored k-file cannot reapply.
-
-    A k-file is the post-QC 0/2 matrix produced by ``gformat``.  Its native
-    scanners intentionally consume exactly those stored rows; silently
-    accepting a different BED filter would therefore report a misleading
-    configuration.  Until row-level filtering/metadata is added to every
-    native k-file scanner, fail early with an actionable message.
-    """
-    if bimranges:
-        raise ValueError(
-            "-bimrange/--bimrange is not supported with -kfile yet: "
-            "the k-file native scanner consumes its complete stored marker set. "
-            "Use a filtered k-file (or a BED/BIM/FAM input) for a range-restricted scan."
-        )
-    checks = (
-        ("-maf", float(maf_threshold), 0.02),
-        ("-geno", float(max_missing_rate), 0.05),
-        ("-het", float(het_threshold), 1.0),
-    )
-    changed = [
-        f"{flag}={value:g} (k-file conversion already fixed this filter)"
-        for flag, value, default in checks
-        if not np.isclose(value, default, rtol=0.0, atol=1e-12)
-    ]
-    if changed:
-        raise ValueError(
-            "BED-side variant filters cannot be changed for -kfile because "
-            "the stored marker set has already been QC-filtered and imputed: "
-            + ", ".join(changed)
-            + ". Rebuild the k-file with the desired filters."
         )
 
 
@@ -2300,94 +2251,11 @@ def _format_scan_bimrange_summary(
     return ",".join(_format_scan_bimrange(item) for item in bimranges)
 
 
-def _format_cov_display(cov_inputs: Union[list[str], None]) -> str:
-    if cov_inputs is None:
-        return ""
-    parts: list[str] = []
-    for item in cov_inputs:
-        token = str(item).strip()
-        if token == "":
-            continue
-        parsed = _parse_cov_site_token(token)
-        if parsed is not None:
-            chrom, pos = parsed
-            parts.append(f"{chrom}:{int(pos)}")
-        else:
-            parts.append(_basename_only(token))
-    return ";".join(parts)
-
-
 def _canon_site_key(chrom: str, pos: int) -> tuple[str, int]:
     c = str(chrom).strip().lower()
     if c.startswith("chr"):
         c = c[3:]
     return c, int(pos)
-
-
-def _kfile_site_row_indices(
-    prefix: str,
-    site_specs: list[tuple[str, int]],
-) -> list[int]:
-    """Map requested ``chrom:pos`` tokens to source-row indices in PLINK metadata."""
-    variant_path = _resolve_gwas_snp_bim_path(prefix)
-    if variant_path is None:
-        raise ValueError(
-            "k-file site covariates require a sibling .bim or .pvar site header: "
-            f"{_display_path(_resolve_kfile_prefix(prefix))}"
-        )
-    requested = {_canon_site_key(chrom, pos) for chrom, pos in site_specs}
-    found: dict[tuple[str, int], int] = {}
-    for row_index, (chrom, pos, _snp, _allele0, _allele1) in enumerate(
-        _iter_plink_variant_sites(variant_path)
-    ):
-        key = _canon_site_key(chrom, pos)
-        if key in requested and key not in found:
-            found[key] = int(row_index)
-    missing = [
-        f"{chrom}:{int(pos)}"
-        for chrom, pos in site_specs
-        if _canon_site_key(chrom, pos) not in found
-    ]
-    if missing:
-        show = ", ".join(missing[:10])
-        if len(missing) > 10:
-            show += f", ... ({len(missing)} missing)"
-        raise ValueError(f"Some --cov SNP site(s) were not found in k-file BIM: {show}")
-    return [found[_canon_site_key(chrom, pos)] for chrom, pos in site_specs]
-
-
-def _load_kfile_site_covariates(
-    prefix: str,
-    site_specs: list[tuple[str, int]],
-    sample_ids: np.ndarray,
-) -> np.ndarray:
-    """Decode a small set of k-file BIM rows as raw additive dosage."""
-    if not hasattr(jxrs, "kfile_read_rows_f32"):
-        raise RuntimeError(
-            "Rust extension missing kfile_read_rows_f32; rebuild/reinstall JanusX."
-        )
-    source_ids, _n_kmers, _info = _inspect_kfile_source(_resolve_kfile_prefix(prefix))
-    source_pos = {sid: i for i, sid in enumerate(source_ids.tolist())}
-    selected_ids = np.asarray(sample_ids, dtype=str).reshape(-1)
-    missing = [sid for sid in selected_ids.tolist() if sid not in source_pos]
-    if missing:
-        raise ValueError(f"k-file site covariate samples are missing: {missing[:5]}")
-    sample_indices = [source_pos[sid] for sid in selected_ids.tolist()]
-    row_indices = _kfile_site_row_indices(prefix, site_specs)
-    decoded = np.asarray(
-        jxrs.kfile_read_rows_f32(
-            str(_resolve_kfile_prefix(prefix)),
-            sample_indices=[int(i) for i in sample_indices],
-            row_indices=[int(i) for i in row_indices],
-        ),
-        dtype=np.float32,
-    )
-    expected = (len(row_indices), len(sample_indices))
-    if decoded.shape != expected:
-        raise ValueError(
-            f"k-file site covariate shape mismatch: got {decoded.shape}, expected {expected}"
-        )
-    return np.ascontiguousarray(decoded.T, dtype=np.float32)
 
 
 def _read_cov_file_flexible(
@@ -2493,13 +2361,6 @@ def _load_site_covariates(
     """
     if len(site_specs) == 0:
         return np.zeros((len(sample_ids), 0), dtype="float32")
-
-    if _is_kfile_prefix(genofile):
-        return _load_kfile_site_covariates(
-            _resolve_kfile_prefix(genofile),
-            site_specs,
-            np.asarray(sample_ids, dtype=str),
-        )
 
     sample_ids = np.asarray(sample_ids, dtype=str)
     unique_sites: list[tuple[str, int]] = []
@@ -4346,41 +4207,6 @@ def prepare_streaming_context(
     """
     if str(genetic_model).strip().lower() != "add":
         raise ValueError("GWAS currently supports only additive coding (model='add').")
-    if _is_kfile_prefix(genofile):
-        k_chunk = max(
-            1,
-            min(
-                10_000,
-                int(preinspected_n_snps)
-                if preinspected_n_snps is not None
-                else 10_000,
-            ),
-        )
-        pheno_k, ids_k, n_k, grm_k, q_k, cov_k, eff_k = _prepare_kfile_stream_context(
-            prefix=_resolve_kfile_prefix(genofile),
-            phenofile=phenofile,
-            pheno_cols=pheno_cols,
-            cov_inputs=cov_inputs,
-            chunk_size=k_chunk,
-            grm_option=str(mgrm),
-            qcov=str(pcdim),
-            threads=int(threads),
-            logger=logger,
-            use_spinner=bool(use_spinner),
-            require_grm=bool(require_kinship),
-            inverse_normal=bool(inverse_normal),
-        )
-        return (
-            pheno_k,
-            ids_k,
-            n_k,
-            grm_k,
-            q_k,
-            cov_k,
-            eff_k,
-            str(_resolve_kfile_prefix(genofile)),
-            None,
-        )
     delay_pheno_complete = bool(prewarm_global_scanmeta)
     pheno_src = _basename_only(phenofile)
     pheno_t0 = time.monotonic() if delay_pheno_complete else None
@@ -4883,195 +4709,6 @@ def _as_plink_input_path(path_or_prefix: str) -> Union[str, None]:
     return canonical_plink_input_path(p, resolved[0])
 
 
-def _is_kfile_prefix(path_or_prefix: object) -> bool:
-    raw = str(path_or_prefix or "").strip()
-    if raw == "":
-        return False
-    meta = raw if raw.lower().endswith(".meta.json") else f"{raw}.meta.json"
-    return os.path.isfile(meta)
-
-
-def _resolve_kfile_prefix(path_or_prefix: object) -> str:
-    raw = str(path_or_prefix or "").strip()
-    if raw.lower().endswith(".meta.json"):
-        return raw[: -len(".meta.json")]
-    return raw
-
-
-def _inspect_kfile_source(prefix: str) -> tuple[np.ndarray, int, dict[str, object]]:
-    if not hasattr(jxrs, "kfile_inspect"):
-        raise RuntimeError(
-            "Rust extension missing kfile_inspect; rebuild/reinstall JanusX."
-        )
-    info = dict(jxrs.kfile_inspect(str(prefix)))
-    ids = np.asarray(info.get("sample_ids", []), dtype=str).reshape(-1)
-    n_samples = int(info.get("n_samples", ids.shape[0]))
-    n_kmers = int(info.get("n_kmers", 0))
-    if ids.shape[0] != n_samples:
-        raise ValueError(
-            f"k-file .idv sample count mismatch: ids={ids.shape[0]}, metadata={n_samples}"
-        )
-    if n_samples == 0 or n_kmers == 0:
-        raise ValueError("k-file metadata contains no samples or k-mers.")
-    if len(set(ids.tolist())) != int(ids.shape[0]):
-        raise ValueError("k-file .idv contains duplicate sample IDs.")
-    return ids, n_kmers, info
-
-
-def _build_kfile_grm_streaming(
-    prefix: str,
-    *,
-    sample_indices: np.ndarray,
-    n_kmers: int,
-    chunk_size: int,
-    method: int,
-    threads: int = 1,
-    logger: Optional[logging.Logger] = None,
-    use_spinner: bool = False,
-) -> tuple[np.ndarray, int]:
-    """Build a kfile GRM through the shared native kernel.
-
-    The native implementation owns block decoding, filtering, and mixed-
-    precision accumulation so GWAS and ``jx grm`` use identical formulas.
-    ``maf_threshold=0`` preserves the historical GWAS wrapper's no-MAF-filter
-    behavior while still excluding monomorphic rows required for a valid GRM.
-    """
-    if int(method) not in {1, 2}:
-        raise ValueError("k-file GRM method must be 1 (centered) or 2 (standardized).")
-    idx = np.asarray(sample_indices, dtype=np.int64).reshape(-1)
-    if idx.size == 0:
-        raise ValueError("k-file GRM sample selection is empty.")
-    if not hasattr(jxrs, "grm_kfile_f32"):
-        raise RuntimeError(
-            "Rust extension missing grm_kfile_f32; rebuild/reinstall JanusX."
-        )
-    progress_total = max(1, int(n_kmers))
-    progress_done = 0
-    pbar = _ProgressAdapter(
-        total=progress_total,
-        desc="K-file GRM",
-        force_animate=True,
-        logger=logger,
-    )
-
-    def _progress_callback(done: int, total: int) -> None:
-        nonlocal progress_total, progress_done
-        try:
-            total_use = max(1, int(total))
-            done_use = max(0, int(done))
-        except Exception:
-            return
-        if total_use != progress_total:
-            pbar.set_total(total_use)
-            progress_total = total_use
-        done_use = min(done_use, progress_total)
-        step = done_use - progress_done
-        if step > 0:
-            pbar.update(step)
-            progress_done = done_use
-
-    try:
-        matrix, eff_m, native_ids = jxrs.grm_kfile_f32(
-            str(prefix),
-            sample_indices=np.ascontiguousarray(idx, dtype=np.int64),
-            method=int(method),
-            maf_threshold=0.0,
-            block_rows=max(1, int(chunk_size)),
-            threads=max(1, int(threads)),
-            progress_callback=_progress_callback,
-            progress_every=_progress_callback_step(progress_total),
-        )
-        pbar.finish()
-    finally:
-        pbar.close(show_done=False)
-    out = np.ascontiguousarray(np.asarray(matrix, dtype=np.float32))
-    n = int(idx.shape[0])
-    if out.shape != (n, n):
-        raise ValueError(
-            f"native k-file GRM shape mismatch: got {out.shape}, expected {(n, n)}"
-        )
-    if len(np.asarray(native_ids, dtype=str).reshape(-1)) != n:
-        raise ValueError("native k-file GRM sample ID count mismatch.")
-    if logger is not None and bool(getattr(logger, "_janusx_gwas_verbose", False)):
-        _log_file_only(
-            logger,
-            logging.INFO,
-            f"k-file native GRM: retained {int(eff_m)} of {int(n_kmers)} rows.",
-        )
-    return out, int(eff_m)
-
-
-def _load_kfile_external_grm(
-    grm_path: str,
-    *,
-    ids: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    path = str(grm_path)
-    matrix = np.asarray(load_grm_matrix(path), dtype=np.float64)
-    id_path = resolve_grm_id_path(path, None)
-    if id_path is None:
-        if matrix.shape[0] != int(ids.shape[0]):
-            raise ValueError(
-                "External GRM has no .id sidecar and its size does not match k-file samples."
-            )
-        return matrix, np.asarray(ids, dtype=str)
-    grm_ids = np.asarray(_read_grm_id_file(id_path), dtype=str)
-    if matrix.shape[0] != int(grm_ids.shape[0]):
-        raise ValueError("External GRM matrix and .id sidecar have different sample counts.")
-    pos = {sid: i for i, sid in enumerate(grm_ids.tolist())}
-    missing = [sid for sid in np.asarray(ids, dtype=str).tolist() if sid not in pos]
-    if missing:
-        raise ValueError(f"External GRM is missing k-file samples: {missing[:5]}")
-    order = np.asarray([pos[sid] for sid in np.asarray(ids, dtype=str)], dtype=np.int64)
-    return np.ascontiguousarray(matrix[np.ix_(order, order)]), np.asarray(ids, dtype=str)
-
-
-def _kfile_sparse_sample_hash(sample_ids: np.ndarray) -> str:
-    """Return a stable, order-sensitive cache key for k-file sample IDs."""
-    ids = np.asarray(sample_ids, dtype=str).reshape(-1)
-    digest = hashlib.blake2b(digest_size=12)
-    for sid in ids.tolist():
-        encoded = str(sid).encode("utf-8")
-        digest.update(len(encoded).to_bytes(8, "little", signed=False))
-        digest.update(encoded)
-    digest.update(int(ids.shape[0]).to_bytes(8, "little", signed=False))
-    return digest.hexdigest()
-
-
-def _kfile_sparse_cache_prefix(
-    source_prefix: str,
-    sample_ids: np.ndarray,
-    cutoff: float,
-    method: int,
-) -> str:
-    """Return a source-scoped SparseLMM cache prefix.
-
-    The output prefix is a publication target, not an input identity.  Using
-    it for the sparse-GRM cache caused every GWAS output name to trigger a
-    fresh dense-to-sparse conversion.  Scope the cache to the k-file and the
-    aligned sample subset instead, while retaining cutoff/method in the name.
-    """
-    source = _resolve_kfile_prefix(source_prefix)
-    cutoff_f = float(cutoff)
-    cutoff_tag = f"{cutoff_f:.8g}".replace("-", "m").replace(".", "p")
-    return (
-        f"{source}.splmm.m{int(method)}.c{cutoff_tag}.n{int(len(sample_ids))}."
-        f"{_kfile_sparse_sample_hash(np.asarray(sample_ids, dtype=str))}"
-    )
-
-
-def _hash_f32_array(values: np.ndarray, *, digest_size: int = 16) -> str:
-    """Hash a float32 array without materializing a second full byte copy."""
-    arr = np.ascontiguousarray(np.asarray(values, dtype=np.float32))
-    raw = arr.view(np.uint8).reshape(-1)
-    digest = hashlib.blake2b(digest_size=int(digest_size))
-    # 64 MiB keeps the temporary memory bounded even for a large GRM.
-    step = 64 * 1024 * 1024
-    for start in range(0, int(raw.size), step):
-        digest.update(memoryview(raw[start : min(start + step, int(raw.size))]))
-    return digest.hexdigest()
-
-
 def _stream_model_pve(model_key: object, model: object) -> Optional[float]:
     """Read PVE consistently from dense and sparse null-model wrappers."""
     key = str(model_key).strip().lower()
@@ -5095,314 +4732,29 @@ def _stream_model_pve(model_key: object, model: object) -> Optional[float]:
     return None
 
 
-def _ensure_kfile_sparse_grm(
+def _load_external_grm_for_ids(
+    grm_path: str,
     *,
-    dense_grm: np.ndarray,
-    sample_ids: np.ndarray,
-    out_prefix: str,
-    cutoff: float,
-    method: int = 1,
-    dense_grm_path: Optional[str] = None,
-    logger: Optional[logging.Logger] = None,
-    use_spinner: bool = False,
-) -> str:
-    """Persist one cropped dense GRM as a reusable SparseLMM GRM.
-
-    The k-file route has no BED prefix that can be handed to the shared BED
-    sparse-GRM builder.  More importantly, the phenotype/covariate alignment
-    may leave only a subset of the k-file samples.  This helper therefore
-    receives the already aligned dense matrix, writes the exact subset once,
-    and stores an ID sidecar so every trait can select its finite phenotype
-    subset without rebuilding the sparse matrix.
-    """
-    ids = np.asarray(sample_ids, dtype=str).reshape(-1)
-    matrix = np.asarray(dense_grm, dtype=np.float32)
-    if matrix.ndim != 2 or int(matrix.shape[0]) != int(matrix.shape[1]):
-        raise ValueError(f"k-file dense GRM must be square, got shape={matrix.shape}")
-    if int(matrix.shape[0]) != int(ids.shape[0]):
-        raise ValueError(
-            "k-file dense GRM/sample ID mismatch: "
-            f"matrix_n={int(matrix.shape[0])}, ids_n={int(ids.shape[0])}"
-        )
-    if ids.shape[0] == 0:
-        raise ValueError("k-file sparse GRM requires at least one aligned sample")
-    cutoff_f = float(cutoff)
-    if not np.isfinite(cutoff_f):
-        raise ValueError(f"SparseLMM cutoff must be finite, got {cutoff}")
-    if not hasattr(jxrs, "spgrm_dense_f32_to_jxgrm"):
-        raise RuntimeError(
-            "Rust extension missing spgrm_dense_f32_to_jxgrm required for k-file SparseLMM. "
-            "Rebuild/reinstall JanusX."
-        )
-
-    out_prefix_use = str(out_prefix).strip()
-    if out_prefix_use == "":
-        raise ValueError("k-file sparse GRM output prefix must not be empty")
-    sparse_path = _splmm_normalize_sparse_grm_path(out_prefix_use)
-    meta_path = f"{sparse_path}.meta.json"
-    id_path = f"{sparse_path}.id"
-    parent = os.path.dirname(os.path.abspath(sparse_path))
-    if parent != "":
-        os.makedirs(parent, exist_ok=True)
-
-    source_path = str(dense_grm_path or "").strip()
-    source_stat: dict[str, object] = {}
-    if source_path != "":
-        try:
-            stat = os.stat(source_path)
-            source_stat = {
-                "source_path": os.path.normpath(source_path),
-                "source_mtime_ns": int(stat.st_mtime_ns),
-                "source_size": int(stat.st_size),
-            }
-        except OSError:
-            source_stat = {"source_path": os.path.normpath(source_path)}
-    ids_hash = _kfile_sparse_sample_hash(ids)
-    matrix_digest = _hash_f32_array(matrix, digest_size=16)
-    spec: dict[str, object] = {
-        "builder_revision": "kfile_dense_crop_v1",
-        "source": "dense_grm_kfile_cropped",
-        "cutoff": cutoff_f,
-        "abs_threshold": False,
-        "sample_n": int(ids.shape[0]),
-        "sample_hash": ids_hash,
-        "matrix_shape": [int(matrix.shape[0]), int(matrix.shape[1])],
-        "matrix_digest": matrix_digest,
-        **source_stat,
-    }
-
-    if os.path.isfile(sparse_path) and os.path.isfile(meta_path) and os.path.isfile(id_path):
-        existing_spec: object = None
-        try:
-            with open(meta_path, "r", encoding="utf-8") as fh:
-                existing_spec = json.load(fh)
-        except Exception:
-            existing_spec = None
-        existing_ids: list[str] = []
-        try:
-            existing_ids = [str(x).strip() for x in np.loadtxt(id_path, dtype=str, ndmin=1).tolist()]
-        except Exception:
-            existing_ids = []
-        if existing_spec == spec and existing_ids == ids.tolist() and os.path.getsize(sparse_path) >= 16:
-            if logger is not None:
-                _log_file_only(
-                    logger,
-                    logging.INFO,
-                    f"SparseLMM sparse GRM reused (k-file cropped): {_display_path(sparse_path)}",
-                )
-            return sparse_path
-
-    for stale_path in (sparse_path, id_path, meta_path):
-        try:
-            os.remove(stale_path)
-        except OSError:
-            pass
-
-    progress_total = max(1, int(matrix.shape[0]))
-    progress_done = 0
-    pbar = _ProgressAdapter(
-        total=progress_total,
-        desc="Sparse GRM (k-file cropped)",
-        force_animate=True,
-        logger=logger,
-    )
-
-    def _progress_callback(done: int, total: int) -> None:
-        nonlocal progress_total, progress_done
-        try:
-            total_use = max(1, int(total))
-            done_use = max(0, int(done))
-        except Exception:
-            return
-        if total_use != progress_total:
-            pbar.set_total(total_use)
-            progress_total = total_use
-        done_use = min(done_use, progress_total)
-        if done_use > progress_done:
-            pbar.update(done_use - progress_done)
-            progress_done = done_use
-
-    build_ok = False
-    build_t0 = time.monotonic()
-    try:
-        result = jxrs.spgrm_dense_f32_to_jxgrm(
-            np.ascontiguousarray(matrix, dtype=np.float32),
-            out_prefix_use,
-            threshold=cutoff_f,
-            abs_threshold=False,
-            progress_callback=_progress_callback,
-            progress_every=1,
-        )
-        build_ok = True
-    finally:
-        if build_ok and progress_done < progress_total:
-            pbar.update(progress_total - progress_done)
-        if build_ok:
-            pbar.finish()
-        pbar.close(show_done=False)
-
-    built_path = sparse_path
-    if isinstance(result, (tuple, list)) and len(result) > 0:
-        candidate = _splmm_normalize_sparse_grm_path(str(result[0]))
-        if candidate != "":
-            built_path = candidate
-    if not os.path.isfile(built_path):
-        raise RuntimeError(
-            "k-file sparse GRM builder returned without creating the output: "
-            f"{_display_path(built_path)}"
-        )
-    sparse_path = built_path
-    id_path = f"{sparse_path}.id"
-    meta_path = f"{sparse_path}.meta.json"
-    np.savetxt(id_path, ids, fmt="%s")
-    with open(meta_path, "w", encoding="utf-8") as fh:
-        json.dump(spec, fh, ensure_ascii=True, sort_keys=True)
-    if logger is not None:
-        _log_file_only(
-            logger,
-            logging.INFO,
-            "SparseLMM sparse GRM ready (k-file cropped): "
-            f"{_display_path(sparse_path)} (n={int(ids.shape[0])}, "
-            f"time={format_elapsed(max(0.0, time.monotonic() - build_t0))})",
-        )
-    return sparse_path
-
-
-def _prepare_kfile_stream_context(
-    *,
-    prefix: str,
-    phenofile: str,
-    pheno_cols: Union[list[int], None],
-    cov_inputs: Union[str, list[str], None],
-    chunk_size: int,
-    grm_option: str,
-    qcov: str,
-    threads: int,
-    logger: logging.Logger,
-    use_spinner: bool = False,
-    require_grm: bool = False,
-    inverse_normal: bool = False,
-) -> tuple[pd.DataFrame, np.ndarray, int, Optional[np.ndarray], np.ndarray, Optional[np.ndarray], int]:
-    k_ids, n_kmers, _info = _inspect_kfile_source(prefix)
-    pheno = _load_phenotype_with_status(
-        phenofile,
-        pheno_cols,
-        logger,
-        id_col=0,
-        use_spinner=use_spinner,
-    )
-    pheno_n_input = int(pheno.shape[0])
-    pheno, ids = _align_kfile_pheno_to_sample_order(pheno, k_ids)
-    any_finite = False
-    for col in pheno.columns:
-        values = pd.to_numeric(pheno[col], errors="coerce").to_numpy(dtype=np.float64)
-        any_finite |= bool(np.any(np.isfinite(values)))
-    if not any_finite:
-        raise ValueError("No finite phenotype samples overlap k-file .idv IDs.")
-    id_pos = {sid: i for i, sid in enumerate(k_ids.tolist())}
-    sample_indices = np.asarray([id_pos[sid] for sid in ids], dtype=np.int64)
-    cov_all, cov_ids = _load_covariate_for_streaming(
-        cov_inputs,
-        prefix,
-        ids,
-        max(1, int(chunk_size)),
-        logger,
-        use_spinner=use_spinner,
-        snps_only=False,
-    )
-    if cov_ids is not None:
-        cov_pos = {sid: i for i, sid in enumerate(np.asarray(cov_ids, dtype=str))}
-        keep_cov = np.asarray([sid in cov_pos for sid in ids], dtype=np.bool_)
-        if not np.all(keep_cov):
-            ids = np.asarray(ids[keep_cov], dtype=str)
-            pheno = pheno.loc[ids]
-            sample_indices = np.asarray([id_pos[sid] for sid in ids], dtype=np.int64)
-        cov_all = np.asarray(
-            cov_all[[cov_pos[sid] for sid in ids]],
-            dtype=np.float32,
-        )
-    _set_pending_gwas_overlap_line(
-        logger,
-        (
-            f"Sample overlap: geno={int(k_ids.shape[0])}, pheno={pheno_n_input}, "
-            f"cov={(int(len(cov_ids)) if cov_ids is not None else 'NA')}, "
-            f"common={int(ids.shape[0])}"
-        ),
-    )
-    if bool(inverse_normal):
-        pheno = inverse_normal_transform(pheno, logger=logger)
-        logger.info(
-            "Phenotype transform: inverse-normal rank transform "
-            "(average ties; finite values only; transformed scale)."
-        )
-    qdim = _parse_qcov_dim(qcov)
-    _validate_qcov_dim_for_n(qdim, int(len(ids)))
-    grm = None
-    eff_m = int(n_kmers)
-    grm_option_text = str(grm_option).strip()
-    if (bool(require_grm) or qdim > 0) and grm_option_text not in {"", "1", "2"}:
-        grm_t0 = time.monotonic()
-        with CliStatus(
-            grm_load_status_open(grm_option_text),
-            enabled=bool(use_spinner),
-        ) as task:
-            try:
-                grm, _grm_ids = _load_kfile_external_grm(grm_option_text, ids=ids)
-            except Exception:
-                task.fail(grm_load_status_fail(grm_option_text))
-                raise
-            task.complete(grm_load_status_done(grm_option_text, int(grm.shape[0])))
-        _log_file_only(
-            logger,
-            logging.INFO,
-            f"Loading GRM from {_basename_only(grm_option_text)} "
-            f"(n={int(grm.shape[0])}) [{format_elapsed(time.monotonic() - grm_t0)}]",
-        )
-    elif grm_option_text in {"1", "2"} and (bool(require_grm) or qdim > 0):
-        grm_t0 = time.monotonic()
-        grm, eff_m = _build_kfile_grm_streaming(
-            prefix,
-            sample_indices=sample_indices,
-            n_kmers=n_kmers,
-            chunk_size=max(1, int(chunk_size)),
-            method=int(grm_option_text),
-            threads=max(1, int(threads)),
-            logger=logger,
-            use_spinner=use_spinner,
-        )
-        grm_msg = (
-            f"Calculating GRM from k-file (n={int(grm.shape[0])}) "
-            f"...Finished [{format_elapsed(time.monotonic() - grm_t0)}]"
-        )
-        _log_file_only(logger, logging.INFO, grm_msg)
-        print_success(grm_msg, force_color=bool(use_spinner))
-    qmatrix = np.zeros((len(ids), 0), dtype=np.float32)
-    if qdim > 0:
-        if grm is None:
-            raise ValueError("k-file Q/PC preparation requires a GRM.")
-        _eval, eigvec, _backend, _elapsed = _gwas_eigh_from_grm(
-            grm,
-            threads=max(1, int(threads)),
-            logger=logger,
-            stage_label="k-file GWAS-Q",
-            require_rust=True,
-        )
-        qmatrix = np.asarray(eigvec[:, -int(qdim):], dtype=np.float32)
-    else:
-        _emit_warning_line(
-            logger,
-            "PC dimension set to 0; using empty Q matrix.",
-            use_spinner=bool(use_spinner),
-        )
-    return (
-        pheno,
-        np.asarray(ids, dtype=str),
-        int(n_kmers),
-        grm,
-        qmatrix,
-        (None if cov_all is None else np.asarray(cov_all, dtype=np.float32)),
-        int(eff_m),
-    )
+    ids: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    path = str(grm_path)
+    matrix = np.asarray(load_grm_matrix(path), dtype=np.float64)
+    id_path = resolve_grm_id_path(path, None)
+    if id_path is None:
+        if matrix.shape[0] != int(ids.shape[0]):
+            raise ValueError(
+                "External GRM has no .id sidecar and its size does not match genotype samples."
+            )
+        return matrix, np.asarray(ids, dtype=str)
+    grm_ids = np.asarray(_read_grm_id_file(id_path), dtype=str)
+    if matrix.shape[0] != int(grm_ids.shape[0]):
+        raise ValueError("External GRM matrix and .id sidecar have different sample counts.")
+    pos = {sid: i for i, sid in enumerate(grm_ids.tolist())}
+    missing = [sid for sid in np.asarray(ids, dtype=str).tolist() if sid not in pos]
+    if missing:
+        raise ValueError(f"External GRM is missing genotype samples: {missing[:5]}")
+    order = np.asarray([pos[sid] for sid in np.asarray(ids, dtype=str)], dtype=np.int64)
+    return np.ascontiguousarray(matrix[np.ix_(order, order)]), np.asarray(ids, dtype=str)
 
 
 def _inspect_ibd_source(ibd_path: str) -> tuple[np.ndarray, int, dict[str, object]]:
@@ -5452,7 +4804,7 @@ def _prepare_ibd_stream_context(
         use_spinner=use_spinner,
     )
     pheno_n_input = int(pheno.shape[0])
-    pheno, ids = _align_kfile_pheno_to_sample_order(pheno, ibd_ids)
+    pheno, ids = _align_pheno_intersection_in_sample_order(pheno, ibd_ids)
     any_finite = False
     for col in pheno.columns:
         values = pd.to_numeric(pheno[col], errors="coerce").to_numpy(dtype=np.float64)
@@ -5517,7 +4869,7 @@ def _prepare_ibd_stream_context(
             enabled=bool(use_spinner),
         ) as task:
             try:
-                grm, _grm_ids = _load_kfile_external_grm(grm_option_text, ids=ids)
+                grm, _grm_ids = _load_external_grm_for_ids(grm_option_text, ids=ids)
             except Exception:
                 task.fail(grm_load_status_fail(grm_option_text))
                 raise
@@ -6214,14 +5566,6 @@ def _resolve_gwas_snp_bim_path(genofile: str) -> Union[str, None]:
     if low_path.endswith((".bim", ".pvar", ".pvar.zst")) and os.path.isfile(path):
         return path
 
-    # Marker-oriented kfiles produced by ``gformat -fmt kfile`` intentionally
-    # have no ``.bkmer`` payload.  Their sibling BIM is the site header, so
-    # check the logical prefix before falling back to PLINK/FILE resolution.
-    is_kfile_meta = low_path.endswith(".meta.json")
-    is_kfile_source = is_kfile_meta or _is_kfile_prefix(path)
-    if is_kfile_meta:
-        path = path[: -len(".meta.json")]
-
     selected_kind = explicit_plink_kind(path)
     if selected_kind is not None:
         plink_prefix = normalize_plink_prefix(path)
@@ -6231,11 +5575,6 @@ def _resolve_gwas_snp_bim_path(genofile: str) -> Union[str, None]:
             else f"{plink_prefix}.bim"
         )
         return variant_path if os.path.isfile(variant_path) else None
-
-    if is_kfile_source:
-        bim_from_prefix = f"{path}.bim"
-        if os.path.isfile(bim_from_prefix):
-            return bim_from_prefix
 
     resolved = detect_existing_plink_kind(path)
     if resolved is not None:
@@ -6247,11 +5586,6 @@ def _resolve_gwas_snp_bim_path(genofile: str) -> Union[str, None]:
         )
         if os.path.isfile(variant_path):
             return variant_path
-
-    # Retain the legacy sibling-BIM lookup for kfiles passed as a bare prefix.
-    bim_from_prefix = f"{path}.bim"
-    if os.path.isfile(bim_from_prefix):
-        return bim_from_prefix
 
     file_prefix, _matrix_path = _resolve_file_input_matrix(path)
     if file_prefix:
@@ -6299,119 +5633,6 @@ def _iter_bim_named_sites(bim_path: str) -> Iterator[tuple[str, int, str]]:
     for chrom, pos, snp, _allele0, _allele1 in _iter_plink_variant_sites(bim_path):
         yield chrom, pos, snp
 
-
-def _iter_bim_assoc_sites(
-    bim_path: str,
-) -> Iterator[tuple[str, int, str, str, str]]:
-    """Stream PLINK BIM/PVAR rows for compact k-file GWAS publication.
-
-    The native k-file scanners intentionally write only ``maf/beta/se/pwald``
-    to keep the scan writer small.  A sibling BIM is the authoritative marker
-    header for kfiles produced by ``gformat -fmt kfile``; stream it one row at
-    a time so expanding the result never materializes millions of sites.
-    """
-    yield from _iter_plink_variant_sites(bim_path)
-
-
-def _expand_compact_kfile_gwas_tsv(
-    tmp_tsv: str,
-    out_tsv: str,
-    genofile: str,
-    *,
-    logger: Union[logging.Logger, None] = None,
-) -> bool:
-    """Publish compact native kfile results with the standard BIM schema.
-
-    Native kfile scanners emit four columns (``maf``, ``beta``, ``se``,
-    ``pwald``).  When a sibling BIM is available, merge its marker identity
-    and alleles into the result using the same eleven-column schema used by
-    bfile SparseLMM output.  The kfile conversion has already filtered and
-    imputed the stored 0/2 calls, therefore its published missing-rate column
-    is ``0.0000``.
-    """
-    source_path = str(tmp_tsv)
-    bim_path = _resolve_gwas_snp_bim_path(str(genofile))
-    if bim_path is None:
-        return False
-    if not os.path.isfile(source_path):
-        return False
-
-    with open(source_path, "r", encoding="utf-8", errors="replace") as fin:
-        header_raw = fin.readline()
-    header = header_raw.rstrip("\r\n")
-    if header.split("\t") != ["maf", "beta", "se", "pwald"]:
-        return False
-
-    expanded_tmp = f"{str(out_tsv)}.bim.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-    rows_written = 0
-    try:
-        bim_iter = _iter_bim_assoc_sites(str(bim_path))
-        with open(source_path, "r", encoding="utf-8", errors="replace") as fin, open(
-            expanded_tmp, "w", encoding="utf-8", newline=""
-        ) as fout:
-            source_header = fin.readline()
-            if source_header == "":
-                raise ValueError(f"Empty compact kfile GWAS result: {source_path}")
-            fout.write(
-                "chrom\tpos\tsnp\tallele0\tallele1\taf\tmiss\t"
-                "beta\tse\tchisq\tpwald\n"
-            )
-            for source_line_no, raw in enumerate(fin, start=2):
-                line = raw.rstrip("\r\n")
-                if line == "":
-                    continue
-                parts = line.split("\t")
-                if len(parts) != 4:
-                    raise ValueError(
-                        f"Malformed compact kfile GWAS row at {source_path}:{source_line_no}: "
-                        f"expected 4 columns, got {len(parts)}"
-                    )
-                site = next(bim_iter, None)
-                if site is None:
-                    raise ValueError(
-                        "kfile GWAS result has more rows than its sibling BIM: "
-                        f"result_row={rows_written + 1}, bim={bim_path}"
-                    )
-                chrom, pos, snp, allele0, allele1 = site
-                try:
-                    maf = float(parts[0])
-                    beta = float(parts[1])
-                    se = float(parts[2])
-                    pwald = float(parts[3])
-                except ValueError as ex:
-                    raise ValueError(
-                        f"Non-numeric compact kfile GWAS row at "
-                        f"{source_path}:{source_line_no}"
-                    ) from ex
-                chisq = float("nan")
-                if np.isfinite(beta) and np.isfinite(se) and se > 0.0:
-                    chisq = float((beta / se) ** 2)
-                fout.write(
-                    f"{chrom}\t{int(pos)}\t{snp}\t{allele0}\t{allele1}\t"
-                    f"{maf:.4f}\t0.0000\t{beta:.4f}\t{se:.4f}\t"
-                    f"{chisq:.4e}\t{pwald:.4e}\n"
-                )
-                rows_written += 1
-
-            if next(bim_iter, None) is not None:
-                raise ValueError(
-                    "sibling BIM has more rows than the compact kfile GWAS result: "
-                    f"result_rows={rows_written}, bim={bim_path}"
-                )
-
-        _replace_file_with_retry(expanded_tmp, str(out_tsv))
-        _cleanup_gwas_result_tmp(source_path)
-        if logger is not None:
-            _log_file_only(
-                logger,
-                logging.INFO,
-                "Expanded kfile GWAS result with BIM metadata: "
-                f"{_display_path(str(out_tsv))} (rows={rows_written})",
-            )
-        return True
-    except Exception:
-        _cleanup_gwas_result_tmp(expanded_tmp)
-        raise
 
 
 def _augment_gwas_tsv_with_snp_names(
@@ -6509,13 +5730,6 @@ def _finalize_gwas_result_tsv(
     *,
     logger: Union[logging.Logger, None] = None,
 ) -> None:
-    if _expand_compact_kfile_gwas_tsv(
-        str(tmp_tsv),
-        str(out_tsv),
-        str(genofile),
-        logger=logger,
-    ):
-        return
     if os.path.abspath(str(tmp_tsv)) == os.path.abspath(str(out_tsv)):
         return
     _replace_file_with_retry(str(tmp_tsv), str(out_tsv))
@@ -7424,11 +6638,6 @@ def run_chunked_gwas_lmm_lm(*args, **kwargs):
     return _impl(*args, **kwargs)
 
 
-def run_chunked_gwas_kfile(*args, **kwargs):
-    from janusx.assoc.workflow_model_stream import run_chunked_gwas_kfile as _impl
-    return _impl(*args, **kwargs)
-
-
 def run_chunked_gwas_ibd(*args, **kwargs):
     from janusx.assoc.workflow_model_stream import run_chunked_gwas_ibd as _impl
     return _impl(*args, **kwargs)
@@ -8063,15 +7272,6 @@ def parse_args(argv: Optional[list[str]] = None):
     geno_group = genotype_group.add_mutually_exclusive_group(required=False)
     add_common_genotype_source_args(geno_group, include_file=True)
     geno_group.add_argument(
-        "-kfile",
-        "--kfile",
-        type=str,
-        help=(
-            "JanusX k-mer bitmatrix prefix. Reads only <prefix>.bsite and <prefix>.idv "
-            "through the streaming k-file GWAS route; <prefix>.bkmer is not required."
-        ),
-    )
-    geno_group.add_argument(
         "-ibd",
         "--ibd",
         type=str,
@@ -8365,13 +7565,13 @@ def parse_args(argv: Optional[list[str]] = None):
     args._out_was_explicit = bool(getattr(args, "_out_was_explicit", False))
     args._prefix_was_explicit = bool(_option_present(raw_argv, "-prefix", "--prefix"))
     has_genotype = bool(
-        args.vcf or args.hmp or args.file or args.bfile or args.pfile or args.kfile or args.ibd
+        args.vcf or args.hmp or args.file or args.bfile or args.pfile or args.ibd
     )
     has_pheno = bool(args.pheno)
     if (not has_pheno) and (not has_genotype):
         parser.error(
             "the following arguments are required: -p/--pheno & "
-            "(-vcf VCF | -hmp HMP | -file FILE | -bfile BFILE | -pfile PFILE | -kfile KFILE | -ibd IBD)"
+            "(-vcf VCF | -hmp HMP | -file FILE | -bfile BFILE | -pfile PFILE | -ibd IBD)"
         )
     if not has_pheno:
         parser.error("the following arguments are required: -p/--pheno")
@@ -8379,7 +7579,7 @@ def parse_args(argv: Optional[list[str]] = None):
     if not has_genotype:
         parser.error(
             "the following arguments are required: "
-            "(-vcf VCF | -hmp HMP | -file FILE | -bfile BFILE | -pfile PFILE | -kfile KFILE | -ibd IBD)"
+            "(-vcf VCF | -hmp HMP | -file FILE | -bfile BFILE | -pfile PFILE | -ibd IBD)"
         )
     if len(extras) > 0:
         parser.error("unrecognized arguments: " + " ".join(extras))
@@ -8591,7 +7791,6 @@ def _resolve_gwas_output_for_runlog(args) -> tuple[str, str, str]:
         file=getattr(args, "file", None),
         bfile=getattr(args, "bfile", None),
         pfile=getattr(args, "pfile", None),
-        kfile=getattr(args, "kfile", None),
         ibd=getattr(args, "ibd", None),
         prefix=None,
         snps_only=bool(getattr(args, "snps_only", False)),
@@ -8599,9 +7798,6 @@ def _resolve_gwas_output_for_runlog(args) -> tuple[str, str, str]:
         apply_cache=False,
         threads=int(getattr(args, "thread", 0) or 0),
     )
-    if bool(getattr(args, "kfile", None)):
-        gfile = _resolve_kfile_prefix(args.kfile)
-        prefix = os.path.basename(str(gfile).rstrip("/\\"))
     out_dir, outprefix = _resolve_gwas_output_prefix(
         getattr(args, "out", None),
         legacy_prefix,
@@ -8793,9 +7989,6 @@ def _run_gwas_pipeline_impl(
         args = parse_args(argv)
     # Plotting is enabled by default for GWAS CLI, but benchmarks can disable
     # it to keep visualization out of end-to-end runtime comparisons.
-    # Keep kfile plotting on the same default path as BED GWAS.  The kfile
-    # finalizer now expands sibling BIM metadata before invoking the shared
-    # fastplot reader, so it no longer needs a special plot-disabled route.
     args.plot = _gwas_plot_enabled()
     args.cov = _normalize_cov_inputs(args.cov)
     thread_budget = detect_thread_budget_info()
@@ -8818,18 +8011,7 @@ def _run_gwas_pipeline_impl(
     finally:
         setattr(args, "prefix", legacy_prefix)
 
-    kfile_mode = bool(getattr(args, "kfile", None))
     ibd_mode = bool(getattr(args, "ibd", None))
-    if kfile_mode:
-        gfile = _resolve_kfile_prefix(args.kfile)
-        prefix = os.path.basename(gfile.rstrip("/\\"))
-        # Keep the public filter values unchanged so the configuration and
-        # genotype status are rendered exactly like the BED route.  Kfile
-        # conversion has already recoded dosage 1 to missing, applied its
-        # post-recoding MAF/missingness filters, and imputed the remaining
-        # calls to binary 0/2; the scan itself therefore consumes the stored
-        # marker set without re-running BED-side QC.
-
     out_dir, outprefix = _resolve_gwas_output_prefix(
         getattr(args, "out", None),
         legacy_prefix,
@@ -8982,8 +8164,6 @@ def _run_gwas_pipeline_impl(
     advanced_config_rows: list[tuple[str, object]] = []
     _, _file_matrix_path_cli = _resolve_file_input_matrix(gfile)
     input_is_file_matrix = bool(_file_matrix_path_cli is not None)
-    if kfile_mode:
-        input_is_file_matrix = False
     qtn_input_requested = _qtn_source_from_args(args) is not None
     requested_stream_models: list[str] = []
     scan_bimranges = list(getattr(args, "bimrange_ranges", []) or [])
@@ -9004,39 +8184,6 @@ def _run_gwas_pipeline_impl(
     requested_memory_models = list(requested_stream_models)
     if bool(args.farmcpu):
         requested_memory_models.append("farmcpu")
-    if kfile_mode:
-        unsupported_kfile_models = [
-            str(model)
-            for model in requested_stream_models
-            if str(model).strip().lower() not in {"lm", "lmm", "fvlmm", "splmm", "splmm2"}
-        ]
-        if len(unsupported_kfile_models) > 0 or bool(args.farmcpu) or bool(args.algwas):
-            unsupported_kfile_models.extend(
-                model
-                for model, enabled in (("farmcpu", args.farmcpu), ("algwas", args.algwas))
-                if bool(enabled) and model not in unsupported_kfile_models
-            )
-            raise ValueError(
-                "-kfile currently supports only -lm, -lmm, -fvlmm, -splmm and -splmm-exact; "
-                f"unsupported model(s): {', '.join(unsupported_kfile_models)}"
-            )
-        if len(requested_stream_models) != 1:
-            raise ValueError(
-                "-kfile native GWAS requires exactly one model "
-                "(-lm, -lmm, -fvlmm, -splmm, or -splmm-exact); "
-                "the Python fallback has been removed."
-            )
-        if str(args.model).strip().lower() != "add":
-            raise ValueError(
-                "-kfile native GWAS currently supports only the additive model "
-                "(-model add); the Python fallback has been removed."
-            )
-        _validate_kfile_cli_contract(
-            maf_threshold=float(args.maf),
-            max_missing_rate=float(args.geno),
-            het_threshold=float(args.het),
-            bimranges=scan_bimranges,
-        )
     if ibd_mode:
         unsupported_ibd_models = [
             str(model)
@@ -9131,36 +8278,6 @@ def _run_gwas_pipeline_impl(
             args.memory = float(DEFAULT_BED_MEMORY_GB)
             args._memory_mb = _bed_memory_gb_to_mb(args.memory)
             args._memory_auto_reason = "hGWAS streaming .jhibd default"
-        elif kfile_mode:
-            preinspect_t0 = time.monotonic()
-            try:
-                preinspect_ids, preinspect_n_snps, _kfile_info = _inspect_kfile_source(gfile)
-            except Exception as ex:
-                _abort_cli_input_error(logger, ex)
-            preinspect_elapsed_secs = max(time.monotonic() - preinspect_t0, 0.0)
-            preinspect_src_for_merge = _basename_only(gfile)
-            qcov_needs_grm = _gwas_qcov_prefers_grm_route(
-                args.qcov,
-                int(len(preinspect_ids)),
-            )
-            kfile_status = genotype_load_status_done(
-                preinspect_src_for_merge,
-                n_samples=len(preinspect_ids),
-                n_snps=int(preinspect_n_snps),
-            )
-            _queue_preconfig_success(
-                f"{kfile_status} "
-                f"[{format_elapsed(preinspect_elapsed_secs)}]"
-            )
-            auto_memory_gb, auto_memory_reason = _resolve_gwas_auto_decode_memory_gb(
-                n_samples_total=int(len(preinspect_ids)),
-                n_markers_total=int(preinspect_n_snps),
-                requested_models=list(requested_memory_models),
-                qcov_needs_grm=bool(qcov_needs_grm),
-            )
-            args.memory = float(auto_memory_gb)
-            args._memory_mb = _bed_memory_gb_to_mb(args.memory)
-            args._memory_auto_reason = str(auto_memory_reason)
         else:
             inspect_force_kind = determine_genotype_source_force_kind_from_args(args)
             preinspect_src = _basename_only(gfile)
@@ -9243,27 +8360,6 @@ def _run_gwas_pipeline_impl(
         )
         _queue_preconfig_success(
             f"{ibd_status} [{format_elapsed(preinspect_elapsed_secs)}]"
-        )
-    elif kfile_mode:
-        preinspect_t0 = time.monotonic()
-        try:
-            preinspect_ids, preinspect_n_snps, _kfile_info = _inspect_kfile_source(gfile)
-        except Exception as ex:
-            _abort_cli_input_error(logger, ex)
-        preinspect_elapsed_secs = max(time.monotonic() - preinspect_t0, 0.0)
-        preinspect_src_for_merge = _basename_only(gfile)
-        qcov_needs_grm = _gwas_qcov_prefers_grm_route(
-            args.qcov,
-            int(len(preinspect_ids)),
-        )
-        kfile_status = genotype_load_status_done(
-            preinspect_src_for_merge,
-            n_samples=len(preinspect_ids),
-            n_snps=int(preinspect_n_snps),
-        )
-        _queue_preconfig_success(
-            f"{kfile_status} "
-            f"[{format_elapsed(preinspect_elapsed_secs)}]"
         )
     elif preinspect_ids is not None:
         qcov_needs_grm = _gwas_qcov_prefers_grm_route(args.qcov, int(len(preinspect_ids)))
@@ -9475,14 +8571,6 @@ def _run_gwas_pipeline_impl(
                 logger,
                 gfile,
                 "Haploid IBD archive (.jhibd)",
-            )
-        )
-    elif args.kfile:
-        checks.append(
-            ensure_file_exists(
-                logger,
-                f"{gfile}.meta.json",
-                "Genotype k-file metadata",
             )
         )
     elif args.bfile or args.pfile:
@@ -9801,204 +8889,7 @@ def _run_gwas_pipeline_impl(
                         _prepare_qtn_after_grm(stream_genofile_ready, loaded_dense_grm_path)
 
                     post_grm_hook = _prepare_splmm_then_qtn_after_grm
-            if kfile_mode:
-                if terminal_rich:
-                    _section(terminal_logger, "GWAS task")
-                if (not bool(preconfig_successes_flushed)) and len(preconfig_terminal_successes) > 0:
-                    _flush_preconfig_successes()
-                kfile_sparse_grm = None
-                for cfg in splmm_prepared_run_cfgs.values():
-                    raw_sparse_path = cfg.get("sparse_jxgrm_path", None)
-                    if raw_sparse_path is None:
-                        continue
-                    sparse_path_text = str(raw_sparse_path).strip()
-                    if sparse_path_text != "":
-                        kfile_sparse_grm = sparse_path_text
-                        break
-                kfile_chunk_size = max(1, int(args.chunksize))
-                if preinspect_ids is not None and preinspect_n_snps is not None:
-                    kfile_chunk_size = _resolve_bed_block_rows_from_memory(
-                        float(args._memory_mb),
-                        int(len(preinspect_ids)),
-                        int(preinspect_n_snps),
-                        streaming=True,
-                        working_buffers=_gwas_requested_working_buffers(
-                            requested_models=list(requested_memory_models),
-                            qcov_needs_grm=bool(qcov_needs_grm),
-                        ),
-                    )
-                args.chunksize = int(kfile_chunk_size)
-                pheno, ids, n_snps, grm, qmatrix, cov_all, eff_m = _prepare_kfile_stream_context(
-                    prefix=str(genofile_stream),
-                    phenofile=str(args.pheno),
-                    pheno_cols=args.ncol,
-                    cov_inputs=args.cov,
-                    chunk_size=int(kfile_chunk_size),
-                    grm_option=str(args.grm),
-                    qcov=str(args.qcov),
-                    threads=max(1, int(args.thread)),
-                    logger=logger,
-                    use_spinner=bool(use_spinner),
-                    require_grm=bool(
-                        args.lmm
-                        or getattr(args, "lmm2", False)
-                        or args.fvlmm
-                        or (
-                            _gwas_splmm_requested(args)
-                            and kfile_sparse_grm is None
-                        )
-                    ),
-                    inverse_normal=bool(getattr(args, "intrans", False)),
-                )
-                # The BED route prepares SparseLMM through post_grm_hook.  A
-                # k-file has no BED prefix, so that hook is intentionally not
-                # involved here.  Materialize one persistent sparse GRM from
-                # the already aligned/cropped dense GRM instead.  The ID
-                # sidecar lets each trait select its finite phenotype subset
-                # without another dense->sparse conversion.
-                if _gwas_splmm_requested(args) and (
-                    kfile_sparse_grm is None or str(kfile_sparse_grm).strip() == ""
-                ):
-                    if grm is None:
-                        raise ValueError(
-                            "k-file SparseLMM requires a dense GRM when -spk is not a precomputed sparse path."
-                        )
-                    sparse_cfg = next(iter(splmm_prepared_run_cfgs.values()), None)
-                    if sparse_cfg is None:
-                        raise RuntimeError("Missing SparseLMM run configuration for k-file GWAS.")
-                    sparse_cutoff = float(sparse_cfg.get("sparse_cutoff", 0.05))
-                    sparse_cache_prefix = _kfile_sparse_cache_prefix(
-                        str(genofile_stream),
-                        np.asarray(ids, dtype=str),
-                        sparse_cutoff,
-                        int(prepared_splmm_sparse_method),
-                    )
-                    kfile_sparse_grm = _ensure_kfile_sparse_grm(
-                        dense_grm=np.asarray(grm),
-                        sample_ids=np.asarray(ids, dtype=str),
-                        out_prefix=sparse_cache_prefix,
-                        cutoff=sparse_cutoff,
-                        method=int(prepared_splmm_sparse_method),
-                        dense_grm_path=(
-                            None
-                            if str(getattr(args, "grm", "")).strip() in {"", "1", "2"}
-                            else str(getattr(args, "grm"))
-                        ),
-                        logger=logger,
-                        use_spinner=bool(use_spinner),
-                    )
-                    for run_cfg in splmm_prepared_run_cfgs.values():
-                        run_cfg["sparse_jxgrm_path"] = str(kfile_sparse_grm)
-
-                if kfile_sparse_grm is not None and str(kfile_sparse_grm).strip() != "":
-                    sparse_display = os.path.basename(str(kfile_sparse_grm))
-                    with CliStatus(
-                        f"Loading sparse GRM from {sparse_display}...",
-                        enabled=bool(use_spinner),
-                    ) as task:
-                        task.complete(f"Loading sparse GRM from {sparse_display}")
-
-                # Publish the prepared context before entering the native
-                # scan, matching the BED workflow's Data preparation -> GWAS
-                # hand-off and ensuring trait headers include these rows.
-                genofile_stream = str(_resolve_kfile_prefix(genofile_stream))
-                kfile_bim_path = _resolve_gwas_snp_bim_path(genofile_stream)
-                kfile_plot_enabled = bool(args.plot) and kfile_bim_path is not None
-                if bool(args.plot) and not kfile_plot_enabled:
-                    _emit_warning_line(
-                        logger,
-                        "kfile plotting requires a sibling .bim site header; "
-                        "plot skipped for this run.",
-                        use_spinner=bool(use_spinner),
-                    )
-                _flush_pending_gwas_overlap_line(
-                    logger,
-                    use_spinner=bool(use_spinner),
-                )
-                setattr(
-                    logger,
-                    "_janusx_gwas_task_context_rows",
-                    [
-                        ("Data Loaded", f"{int(len(ids))} Samples | {int(n_snps)} k-mers"),
-                        ("Genotype Cache", _display_path(str(genofile_stream))),
-                        ("GWAS Stats", str(gwas_row_stat_mode)),
-                        ("GRM Status", _format_gwas_grm_status(grm, args.grm)),
-                        ("Q Matrix", _format_gwas_q_status(qmatrix)),
-                        ("Covariates", _format_gwas_cov_status(cov_all)),
-                        (
-                            "Sparse GRM",
-                            _format_gwas_sparse_status_multi(
-                                list(splmm_prepared_run_cfgs.values()),
-                                sparse_source=getattr(args, "grm_sparse", "1"),
-                            ),
-                        ) if _gwas_splmm_requested(args) else ("Sparse GRM", "Not requested"),
-                        (
-                            "Output",
-                            (
-                                "chrom/pos/snp/alleles/af/miss/beta/se/chisq/pwald; "
-                                f"plot {'enabled' if kfile_plot_enabled else 'disabled'}"
-                                if kfile_bim_path is not None
-                                else "maf/beta/se/pwald; plot disabled (no BIM)"
-                            ),
-                        ),
-                    ],
-                )
-                if terminal_rich:
-                    _phase_split(terminal_logger)
-                kfile_summary_start = len(gwas_summary_rows)
-                run_chunked_gwas_kfile(
-                    model_names=list(stream_models),
-                    kfile=str(genofile_stream),
-                    kfile_ids=np.asarray(preinspect_ids, dtype=str),
-                    pheno=pheno,
-                    ids=np.asarray(ids, dtype=str),
-                    n_kmers=int(n_snps),
-                    outprefix=str(outprefix),
-                    chunk_size=int(kfile_chunk_size),
-                    grm=grm,
-                    sparse_grm=kfile_sparse_grm,
-                    qmatrix=np.asarray(qmatrix, dtype=np.float32),
-                    cov_all=(None if cov_all is None else np.asarray(cov_all, dtype=np.float32)),
-                    threads=max(1, int(args.thread)),
-                    logger=logger,
-                    genetic_model=str(args.model),
-                    summary_rows=gwas_summary_rows,
-                    saved_paths=saved_result_paths,
-                    use_spinner=bool(use_spinner),
-                    plot=bool(kfile_plot_enabled),
-                )
-                # The k-file route completes its native scan in one call, so
-                # it does not pass through the regular per-task dispatcher
-                # that emits the BED trait summary.  Publish the same summary
-                # table here, grouped by phenotype for multi-trait runs.
-                kfile_rows = gwas_summary_rows[kfile_summary_start:]
-                emitted_kfile_rows: set[int] = set()
-                for kfile_trait in list(getattr(pheno, "columns", [])):
-                    trait_indices = [
-                        idx
-                        for idx, row in enumerate(kfile_rows)
-                        if idx not in emitted_kfile_rows
-                        and str(row.get("phenotype", "")) == str(kfile_trait)
-                    ]
-                    if len(trait_indices) == 0:
-                        continue
-                    emitted_kfile_rows.update(trait_indices)
-                    trait_rows = [kfile_rows[idx] for idx in trait_indices]
-                    _emit_gwas_trait_summary(logger, trait_rows)
-                if len(emitted_kfile_rows) < len(kfile_rows):
-                    _emit_gwas_trait_summary(
-                        logger,
-                        [
-                            row
-                            for idx, row in enumerate(kfile_rows)
-                            if idx not in emitted_kfile_rows
-                        ],
-                    )
-                preloaded_packed = None
-                stream_models = []
-                has_farmcpu = False
-                farmcpu_handled_in_trait_loop = True
-            elif ibd_mode:
+            if ibd_mode:
                 if terminal_rich:
                     _section(terminal_logger, "hGWAS task")
                 if (not bool(preconfig_successes_flushed)) and len(preconfig_terminal_successes) > 0:

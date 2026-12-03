@@ -138,7 +138,6 @@ def determine_genotype_source(
     file: str | None,
     bfile: str | None,
     pfile: str | None = None,
-    kfile: str | None = None,
     ibd: str | None = None,
     prefix: str | None = None,
     snps_only: bool = False,
@@ -153,13 +152,6 @@ def determine_genotype_source(
         low_ibd = gfile.lower()
         if low_ibd.endswith(".jhibd"):
             auto_prefix = os.path.basename(gfile[: -len(".jhibd")])
-        else:
-            auto_prefix = os.path.basename(gfile.rstrip("/\\"))
-    elif kfile:
-        gfile = str(kfile)
-        low_kfile = gfile.lower()
-        if low_kfile.endswith(".meta.json"):
-            auto_prefix = os.path.basename(gfile[: -len(".meta.json")])
         else:
             auto_prefix = os.path.basename(gfile.rstrip("/\\"))
     elif vcf:
@@ -179,21 +171,20 @@ def determine_genotype_source(
         auto_prefix = os.path.basename(_normalize_plink_prefix(gfile).rstrip("/\\"))
     else:
         raise ValueError(
-            "No genotype input specified. Use -vcf, -hmp, -file, -bfile, -pfile, -kfile or -ibd."
+            "No genotype input specified. Use -vcf, -hmp, -file, -bfile, -pfile or -ibd."
         )
 
     gfile_norm = gfile.replace("\\", "/")
-    # A k-file or .jhibd archive is already an on-disk binary source.  Passing it
+    # A .jhibd archive is already an on-disk binary source.  Passing it
     # through the legacy text/PLINK cache builder would either reject the
     # source or, worse, make a large unintended copy.
-    if apply_cache and not kfile and not ibd:
+    if apply_cache and not ibd:
         force_kind = determine_genotype_source_force_kind(
             vcf=vcf,
             hmp=hmp,
             file=file,
             bfile=bfile,
             pfile=pfile,
-            kfile=kfile,
             ibd=ibd,
         )
         gfile_norm = prepare_cli_input_cache(
@@ -216,13 +207,10 @@ def determine_genotype_source_force_kind(
     file: str | None,
     bfile: str | None,
     pfile: str | None = None,
-    kfile: str | None = None,
     ibd: str | None = None,
 ) -> str | None:
     if ibd:
         return "ibd"
-    if kfile:
-        return "kfile"
     if vcf:
         return "vcf"
     if hmp:
@@ -243,7 +231,6 @@ def determine_genotype_source_force_kind_from_args(args: Any) -> str | None:
         file=getattr(args, "file", None),
         bfile=getattr(args, "bfile", None),
         pfile=getattr(args, "pfile", None),
-        kfile=getattr(args, "kfile", None),
         ibd=getattr(args, "ibd", None),
     )
 
@@ -255,7 +242,6 @@ def determine_genotype_source_from_args(args: Any) -> tuple[str, str]:
         file=getattr(args, "file", None),
         bfile=getattr(args, "bfile", None),
         pfile=getattr(args, "pfile", None),
-        kfile=getattr(args, "kfile", None),
         ibd=getattr(args, "ibd", None),
         prefix=getattr(args, "prefix", None),
         snps_only=bool(getattr(args, "snps_only", False)),
@@ -1722,124 +1708,6 @@ def write_bim_file(path: str, sites: Sequence[SiteInfo]) -> None:
             alt = str(site.alt_allele)
             fbim.write(f"{chrom}\t{sid}\t0\t{pos}\t{ref}\t{alt}\n")
 
-
-def transform_kfile_block(
-    geno: np.ndarray,
-    sites: Sequence[SiteInfo],
-    *,
-    max_missing_rate: float = 1.0,
-    maf_threshold: float = 0.0,
-) -> tuple[np.ndarray, list[SiteInfo]]:
-    """Convert a dosage block to a binary-presence kfile block.
-
-    Kfile genotype conversion deliberately treats heterozygous dosage ``1``
-    as missing.  Filtering is therefore performed after that recoding, and
-    the remaining missing calls are imputed by the per-site mode of ``{0, 2}``
-    (ties choose ``0``).  The returned rows are little-endian bit-packed with
-    dosage ``0`` encoded as bit 0 and dosage ``2`` as bit 1.
-    """
-    x = np.asarray(geno, dtype=np.float32)
-    if x.ndim != 2:
-        raise ValueError(f"kfile genotype block must be 2D, got {x.shape}")
-    n_rows, n_samples = (int(x.shape[0]), int(x.shape[1]))
-    sites_list = list(sites)
-    if n_rows != len(sites_list):
-        raise ValueError(
-            f"kfile genotype/sites mismatch: rows={n_rows}, sites={len(sites_list)}"
-        )
-    if n_samples <= 0:
-        raise ValueError("kfile conversion requires at least one sample")
-    miss_limit = float(max_missing_rate)
-    maf_limit = float(maf_threshold)
-    if not (0.0 <= miss_limit <= 1.0):
-        raise ValueError("kfile max_missing_rate must be within [0, 1]")
-    if not (0.0 <= maf_limit <= 0.5):
-        raise ValueError("kfile maf_threshold must be within [0, 0.5]")
-    if n_rows == 0:
-        return np.empty((0, (n_samples + 7) // 8), dtype=np.uint8), []
-
-    # Reader dosage is expected to be the exact 0/1/2 coding.  Do not round
-    # arbitrary floating point values here: rounding would silently turn an
-    # invalid call such as 0.6 into a homozygous reference call.
-    # Keep the two boolean work arrays reusable.  The previous expression
-    # materialized several full-size temporaries at once, which made a
-    # 50,000-row block surprisingly memory hungry for large panels.
-    is_two = np.equal(x, 2.0)
-    valid = np.isfinite(x)
-    is_zero = np.equal(x, 0.0)
-    np.logical_or(is_zero, is_two, out=is_zero)
-    np.logical_and(valid, is_zero, out=valid)
-    np.logical_and(is_two, valid, out=is_two)
-    del is_zero
-    observed = np.sum(valid, axis=1, dtype=np.int64)
-    missing_rate = 1.0 - (observed.astype(np.float64) / float(n_samples))
-    keep = missing_rate <= (miss_limit + 1e-12)
-
-    # MAF is computed from observed 0/2 calls after heterozygotes become NA.
-    # Sites with no observed calls are retained only when no MAF threshold was
-    # requested; they are deterministically imputed to dosage 0.
-    alt_count = np.sum(is_two, axis=1, dtype=np.int64)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        # Each dosage-2 individual contributes two alternate alleles.  The
-        # factor of two cancels against the diploid denominator, leaving the
-        # fraction of observed 0/2 calls carrying dosage 2.
-        alt_freq = alt_count.astype(np.float64) / observed.astype(np.float64)
-    maf = np.minimum(alt_freq, 1.0 - alt_freq)
-    if maf_limit > 0.0:
-        keep &= np.isfinite(maf) & (maf + 1e-12 >= maf_limit)
-
-    keep_idx = np.flatnonzero(keep).astype(np.int64, copy=False)
-    if keep_idx.size == 0:
-        return np.empty((0, (n_samples + 7) // 8), dtype=np.uint8), []
-
-    valid_keep = valid[keep_idx, :]
-    present = is_two[keep_idx, :]
-    del valid, is_two
-    observed_keep = observed[keep_idx]
-    c2 = np.sum(present, axis=1, dtype=np.int64)
-    c0 = observed_keep - c2
-    # Tie order intentionally matches argmax([count_0, count_2]).
-    mode_is_two = c2 > c0
-    missing = ~valid_keep
-    if np.any(missing):
-        present[missing] = np.broadcast_to(mode_is_two[:, None], present.shape)[missing]
-
-    packed = np.packbits(present, axis=1, bitorder="little")
-    return np.ascontiguousarray(packed, dtype=np.uint8), [sites_list[int(i)] for i in keep_idx]
-
-
-def resolve_kfile_chunk_size(
-    n_samples: int,
-    *,
-    target_mb: float | None = None,
-    min_rows: int = 256,
-    max_rows: int = 50_000,
-) -> int:
-    """Choose a bounded decode block for the memory-heavy kfile transform.
-
-    The converter keeps the source dosage matrix plus several boolean working
-    arrays while recoding heterozygotes and packing presence bits.  Budgeting
-    roughly 16 bytes per sample-cell keeps those temporaries bounded without
-    adding a pre-scan or changing the one-pass output order.  Set
-    ``JX_GFORMAT_KFILE_CHUNK_MB`` to tune the budget for a particular machine.
-    """
-    samples = max(1, int(n_samples))
-    lo = max(1, int(min_rows))
-    hi = max(lo, int(max_rows))
-    if target_mb is None:
-        raw_target = os.environ.get("JX_GFORMAT_KFILE_CHUNK_MB", "256")
-        try:
-            target = float(raw_target)
-        except (TypeError, ValueError):
-            target = 256.0
-    else:
-        target = float(target_mb)
-    if not np.isfinite(target) or target <= 0.0:
-        target = 256.0
-    budget_bytes = max(1, int(target * 1024.0 * 1024.0))
-    rows = budget_bytes // (samples * 16)
-    return int(max(lo, min(hi, rows)))
-
 def _require_bin01_writer():
     if _Bin01StreamWriter is None:
         raise RuntimeError(
@@ -2045,201 +1913,6 @@ def write_bin01_output(
             file=sys.stderr,
         )
 
-
-_KFILE_BSITE_MAGIC = b"JXBSIT1\0"
-_KFILE_BSITE_VERSION = 1
-_KFILE_BSITE_HEADER_SIZE = 80
-
-
-def _write_kfile_bsite_header(
-    handle,
-    *,
-    n_samples: int,
-    n_sites: int,
-    bytes_per_col: int,
-) -> None:
-    """Write the standard 80-byte kfile bitset header."""
-    handle.seek(0)
-    handle.write(
-        struct.pack(
-            "<8sIIQQQIII28s",
-            _KFILE_BSITE_MAGIC,
-            int(_KFILE_BSITE_VERSION),
-            1,  # column-major bitset layout
-            int(n_samples),
-            int(n_sites),
-            int(bytes_per_col),
-            0,  # little-bit order
-            0,  # no compression
-            0,
-            b"\0" * 28,
-        )
-    )
-
-
-def _kfile_bim_row(site: SiteInfo) -> str:
-    chrom = str(getattr(site, "chrom", "")).strip()
-    try:
-        pos = int(getattr(site, "pos", 0))
-    except Exception:
-        pos = 0
-    snp = str(getattr(site, "snp", "")).strip()
-    if snp == "" or snp == ".":
-        snp = f"{chrom}_{pos}"
-    ref = str(getattr(site, "ref_allele", "N"))
-    alt = str(getattr(site, "alt_allele", "N"))
-    return f"{chrom}\t{snp}\t0\t{pos}\t{ref}\t{alt}\n"
-
-
-def _write_kfile_idv_file(path: Path, sample_ids: Sequence[str]) -> None:
-    """Write one sample ID per line in the compact kfile sidecar."""
-    with open(path, "w", encoding="utf-8") as handle:
-        for sample_id in sample_ids:
-            handle.write(f"{sample_id}\n")
-
-
-def write_kfile_output(
-    out_path: str,
-    sample_ids: Sequence[str],
-    chunks: Iterable[tuple[np.ndarray, Sequence[SiteInfo]]],
-    *,
-    total_sites: int | None = None,
-    max_missing_rate: float = 1.0,
-    maf_threshold: float = 0.0,
-    progress_callback: Callable[[int, int, int, int], None] | None = None,
-    progress_every: int = 0,
-) -> int:
-    """Stream dosage blocks into a BIM-headed binary-presence kfile."""
-    ids = [str(x).strip() for x in sample_ids]
-    n_samples = len(ids)
-    if n_samples <= 0:
-        raise ValueError("kfile output requires at least one sample")
-    if any(not sample_id for sample_id in ids):
-        raise ValueError("kfile output sample IDs must be non-empty")
-    if any(any(char.isspace() for char in sample_id) for sample_id in ids):
-        raise ValueError("kfile output sample IDs must not contain whitespace")
-    if len(set(ids)) != n_samples:
-        raise ValueError("kfile output sample IDs must be unique")
-    miss_limit = float(max_missing_rate)
-    maf_limit = float(maf_threshold)
-    if not (0.0 <= miss_limit <= 1.0):
-        raise ValueError("kfile max_missing_rate must be within [0, 1]")
-    if not (0.0 <= maf_limit <= 0.5):
-        raise ValueError("kfile maf_threshold must be within [0, 0.5]")
-
-    prefix = Path(str(out_path))
-    if prefix.name.endswith(".meta.json"):
-        prefix = Path(str(prefix)[: -len(".meta.json")])
-    parent = prefix.parent if str(prefix.parent) else Path(".")
-    parent.mkdir(parents=True, exist_ok=True)
-    name = prefix.name
-    tmp_dir = Path(tempfile.mkdtemp(prefix=f".{name}.kfile.", dir=str(parent)))
-    tmp_prefix = tmp_dir / name
-    suffixes = (".bsite", ".bim", ".idv", ".meta.json")
-    final_paths = {suffix: Path(f"{prefix}{suffix}") for suffix in suffixes}
-    temp_paths = {suffix: Path(f"{tmp_prefix}{suffix}") for suffix in suffixes}
-    bytes_per_col = (n_samples + 7) // 8
-    written = 0
-    scanned = 0
-    last_progress_scan = 0
-    if progress_callback is None:
-        progress, task_id, pbar = _open_site_progress("Writing kfile", total_sites)
-    else:
-        progress, task_id, pbar = None, None, None
-    try:
-        _write_kfile_idv_file(temp_paths[".idv"], ids)
-        with (
-            open(temp_paths[".bsite"], "wb") as bsite,
-            open(temp_paths[".bim"], "w", encoding="utf-8") as bim,
-        ):
-            _write_kfile_bsite_header(
-                bsite,
-                n_samples=n_samples,
-                n_sites=0,
-                bytes_per_col=bytes_per_col,
-            )
-            for block, sites in chunks:
-                sites_list = list(sites)
-                scanned += len(sites_list)
-                packed, kept_sites = transform_kfile_block(
-                    np.asarray(block, dtype=np.float32),
-                    sites_list,
-                    max_missing_rate=miss_limit,
-                    maf_threshold=maf_limit,
-                )
-                if packed.shape[0] > 0 and int(packed.shape[1]) != bytes_per_col:
-                    raise ValueError(
-                        f"kfile packed width mismatch: got {packed.shape[1]}, expected {bytes_per_col}"
-                    )
-                if packed.shape[0] > 0:
-                    bsite.write(np.asarray(packed, dtype=np.uint8).tobytes(order="C"))
-                    for site in kept_sites:
-                        bim.write(_kfile_bim_row(site))
-                    written += int(packed.shape[0])
-                if progress_callback is None:
-                    _advance_site_progress(progress, task_id, pbar, len(sites_list))
-                elif (
-                    last_progress_scan == 0
-                    or progress_every <= 0
-                    or scanned - last_progress_scan >= int(progress_every)
-                ):
-                    callback_total = int(total_sites) if total_sites is not None else scanned
-                    progress_callback(
-                        int(scanned),
-                        int(max(callback_total, scanned)),
-                        int(written),
-                        int(scanned - written),
-                    )
-                    last_progress_scan = scanned
-
-            if written <= 0:
-                raise ValueError("All variants were filtered out for kfile output")
-            _write_kfile_bsite_header(
-                bsite,
-                n_samples=n_samples,
-                n_sites=written,
-                bytes_per_col=bytes_per_col,
-            )
-            bsite.flush()
-
-        meta = {
-            "format": "janusx-kmer-bitmatrix-v1",
-            "k": 0,
-            "n_samples": n_samples,
-            "n_kmers": written,
-            "bytes_per_col": bytes_per_col,
-            "encoding": "DOSAGE_0_2_BINARY_PRESENCE",
-            "canonical": False,
-            "matrix_layout": "column_major_bitset",
-            "value_type": "binary_presence",
-            "bit_order": "little_bit_order",
-            "bkmer_file": "",
-            "bsite_file": f"{name}.bsite",
-            "idv_file": f"{name}.idv",
-            "min_count": 0,
-            "min_presence_rate": float(maf_limit),
-            "max_presence_rate": 1.0,
-            "bucket_bits": 0,
-            "compression": "none",
-        }
-        with open(temp_paths[".meta.json"], "w", encoding="utf-8") as meta_file:
-            json.dump(meta, meta_file, indent=2)
-            meta_file.write("\n")
-
-        for suffix in (".idv", ".bim", ".bsite", ".meta.json"):
-            os.replace(temp_paths[suffix], final_paths[suffix])
-        if progress_callback is not None and scanned != last_progress_scan:
-            callback_total = int(total_sites) if total_sites is not None else scanned
-            progress_callback(
-                int(scanned),
-                int(max(callback_total, scanned)),
-                int(written),
-                int(scanned - written),
-            )
-        return written
-    finally:
-        _close_site_progress(progress, pbar)
-        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _open_site_progress(desc: str, total_sites: int | None):

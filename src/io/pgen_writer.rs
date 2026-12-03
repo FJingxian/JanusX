@@ -93,14 +93,6 @@ impl PgenWriter {
         Self::create_with_options(prefix, samples, false, false)
     }
 
-    pub(crate) fn create_with_pvar_compression(
-        prefix: &Path,
-        samples: &[String],
-        compress_pvar: bool,
-    ) -> Result<Self, String> {
-        Self::create_with_options(prefix, samples, compress_pvar, false)
-    }
-
     /// Create a native PGEN writer whose completed fileset replaces existing
     /// output members. This preserves the overwrite behavior of the generic
     /// `gformat` conversion path; kmerge and imputation continue to use the
@@ -397,38 +389,6 @@ impl PgenWriter {
             .flush()
             .map_err(|err| format!("flush {}: {err}", self.temp_psam.display()))?;
         Ok(())
-    }
-
-    pub(crate) fn write_presence_row(
-        &mut self,
-        chrom: &str,
-        pos: u64,
-        id: &[u8],
-        present: &[u8],
-    ) -> Result<(), String> {
-        let expected = self.n_samples.div_ceil(8);
-        if present.len() != expected {
-            return Err(format!(
-                "presence bitset length mismatch: got {}, expected {}",
-                present.len(),
-                expected
-            ));
-        }
-        if pos == 0 || pos > i32::MAX as u64 {
-            return Err(format!(
-                "PGEN position {pos} is outside the supported positive 32-bit range"
-            ));
-        }
-        if chrom.is_empty() || chrom.chars().any(char::is_whitespace) {
-            return Err("PGEN chromosome must be nonempty and contain no whitespace".to_owned());
-        }
-        if id.is_empty() || id.iter().any(u8::is_ascii_whitespace) {
-            return Err("PGEN variant ID must be nonempty and contain no whitespace".to_owned());
-        }
-        let mut encoded = Vec::new();
-        let record_type = encode_presence_bitset_record(self.n_samples, present, &mut encoded)?;
-        self.write_record_payload(record_type, &encoded)?;
-        self.write_pvar_row(chrom.as_bytes(), pos, id, b"A", b"G")
     }
 
     fn write_encoded_record(
@@ -929,88 +889,6 @@ pub(crate) fn encode_presence_samples_record(
         }
         out[1 + (idx >> 3)] |= 1u8 << (idx & 7);
     }
-    Ok(1)
-}
-
-fn encode_presence_bitset_record(
-    n_samples: usize,
-    present: &[u8],
-    out: &mut Vec<u8>,
-) -> Result<u8, String> {
-    let byte_len = n_samples.div_ceil(8);
-    let used_bits = n_samples & 7;
-    let last_mask = if used_bits == 0 {
-        u8::MAX
-    } else {
-        (1u8 << used_bits) - 1
-    };
-    let present_count: usize = present[..byte_len]
-        .iter()
-        .enumerate()
-        .map(|(idx, byte)| {
-            let value = if idx + 1 == byte_len {
-                byte & last_mask
-            } else {
-                *byte
-            };
-            value.count_ones() as usize
-        })
-        .sum();
-    if present_count == 0 {
-        out.clear();
-        return Ok(5);
-    }
-    if present_count == n_samples {
-        out.clear();
-        out.push(0);
-        return Ok(6);
-    }
-    let one_bit_len = byte_len
-        .checked_add(2)
-        .ok_or_else(|| "PGEN presence record length overflow".to_owned())?;
-    if present_count * 4 < n_samples {
-        let mut samples = Vec::with_capacity(present_count);
-        for (byte_idx, &raw_byte) in present[..byte_len].iter().enumerate() {
-            let mut bits = if byte_idx + 1 == byte_len {
-                raw_byte & last_mask
-            } else {
-                raw_byte
-            };
-            while bits != 0 {
-                let tz = bits.trailing_zeros() as usize;
-                samples.push((byte_idx * 8 + tz) as u32);
-                bits &= bits - 1;
-            }
-        }
-        if try_encode_uniform_difflist(n_samples, &samples, 2, one_bit_len, out) {
-            return Ok(4);
-        }
-    } else if (n_samples - present_count) * 4 < n_samples {
-        let mut absent = Vec::with_capacity(n_samples - present_count);
-        for (byte_idx, &raw_byte) in present[..byte_len].iter().enumerate() {
-            let mut bits = if byte_idx + 1 == byte_len {
-                (!raw_byte) & last_mask
-            } else {
-                !raw_byte
-            };
-            while bits != 0 {
-                let tz = bits.trailing_zeros() as usize;
-                absent.push((byte_idx * 8 + tz) as u32);
-                bits &= bits - 1;
-            }
-        }
-        if try_encode_uniform_difflist(n_samples, &absent, 0, one_bit_len, out) {
-            return Ok(6);
-        }
-    }
-    out.clear();
-    out.reserve(one_bit_len);
-    out.push(2);
-    if byte_len > 1 {
-        out.extend_from_slice(&present[..byte_len - 1]);
-    }
-    out.push(present[byte_len - 1] & last_mask);
-    out.push(0);
     Ok(1)
 }
 

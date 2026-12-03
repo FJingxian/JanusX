@@ -349,14 +349,6 @@ pub trait GenotypeMatrix: Send + Sync {
         Ok(())
     }
 
-    /// MAF values produced by a streaming decoder for the most recent block.
-    /// Resident BED backends return `None` because their metadata is already
-    /// available in `GlobalStats`; k-file adapters use this bounded slice for
-    /// direct TSV output without allocating one vector per marker.
-    fn block_maf(&self, _rows_here: usize) -> Option<&[f32]> {
-        None
-    }
-
     /// Decode a block of kept markers via `decode_mean_imputed_additive_packed_block_rows_f32`.
     /// Default impl uses `packed_flat()` with absolute source offsets.
     /// Streaming backends override to pre-read file windows.

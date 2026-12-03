@@ -1,11 +1,12 @@
-//! XP-CLR selection scans for PLINK SNP-major BED files.
+//! XP-CLR selection scans for PLINK BED and PLINK 2 PGEN files.
 //!
 //! The implementation follows the likelihood model used by
-//! `hardingnj/xpclr` (v1.1.2).  BED rows remain packed while allele counts are
-//! collected; only the bounded set of sites in the current window is decoded
-//! to dosages for Rogers--Huff LD weighting.  Windows are evaluated in a
+//! `hardingnj/xpclr` (v1.1.2).  Packed genotype rows remain packed while allele
+//! counts are collected; only the bounded set of sites in the current window is
+//! decoded to dosages for Rogers--Huff LD weighting.  Windows are evaluated in a
 //! Rayon pool and results are written after normalization.
 
+use crate::gload::PackedBedSourceReader;
 use crate::stats_common::{
     emit_progress_callback, get_cached_pool, map_err_string_to_py, progress_step,
 };
@@ -22,8 +23,6 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
-
-const BED_HEADER_LEN: usize = 3;
 const XPCLR_BLOCK_SITES: usize = 4096;
 const XPCLR_HEADER: &str =
     "chrom\tstart\tend\tmodelL\tnullL\tsel_coef\tnsnp\tnsnp_avail\tXPCLR\tnorm_XPCLR";
@@ -71,11 +70,12 @@ struct RawWindowResult {
 }
 
 struct BedInput {
-    bed: File,
+    reader: PackedBedSourceReader,
     n_samples: usize,
     n_sites: usize,
     bytes_per_snp: usize,
     fam: Vec<FamSample>,
+    is_pgen: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -594,11 +594,15 @@ fn transpose_bed_word(row: &[u8], sample_start: usize, n_samples: usize) -> BitP
     out
 }
 
-fn count_population_bitwise(row: &[u8], n_samples: usize, mask: &SampleMask) -> (usize, usize) {
-    // PLINK BED encodes 00/10/11 as A1/A1, A1/A2, A2/A2.  PLINK's VCF
-    // representation writes A2 as REF and A1 as ALT, which is the allele
-    // orientation used by hardingnj/xpclr.  Therefore XP-CLR's alternate
-    // allele count is the A1 dosage (2 * A1/A1 + A1/A2), not the A2 dosage.
+fn count_population_bitwise(
+    row: &[u8],
+    n_samples: usize,
+    mask: &SampleMask,
+    alt_is_11: bool,
+) -> (usize, usize) {
+    // PLINK BED encodes 00/10/11 as A1/A1, A1/A2, A2/A2 (where A1 is ALT in
+    // PLINK's VCF/hardingnj-xpclr convention).  PGEN decoded by PgenReader
+    // encodes 00/10/11 as REF/REF, REF/ALT, ALT/ALT, so ALT is 11 for PGEN.
     let mut allele1_count = 0usize;
     let mut het_count = 0usize;
     let mut allele2_count = 0usize;
@@ -609,10 +613,12 @@ fn count_population_bitwise(row: &[u8], n_samples: usize, mask: &SampleMask) -> 
         het_count += (planes.het_bits & mask_word).count_ones() as usize;
         allele2_count += (planes.alt_bits & mask_word).count_ones() as usize;
     }
-    (
-        het_count + 2 * allele1_count,
-        allele1_count + het_count + allele2_count,
-    )
+    let alt_count = if alt_is_11 {
+        het_count + 2 * allele2_count
+    } else {
+        het_count + 2 * allele1_count
+    };
+    (alt_count, allele1_count + het_count + allele2_count)
 }
 
 /// XP-CLR's conversion from recombination distance `r` and selection
@@ -875,19 +881,36 @@ fn calculate_xpclr(
 }
 
 #[inline]
-fn bed_dosage(row: &[u8], sample_idx: usize) -> i8 {
+fn bed_dosage(row: &[u8], sample_idx: usize, alt_is_11: bool) -> i8 {
     match (row[sample_idx >> 2] >> ((sample_idx & 3) * 2)) & 0b11 {
-        0b00 => 2,
+        0b00 => {
+            if alt_is_11 {
+                0
+            } else {
+                2
+            }
+        }
         0b10 => 1,
-        0b11 => 0,
+        0b11 => {
+            if alt_is_11 {
+                2
+            } else {
+                0
+            }
+        }
         _ => -1,
     }
 }
 
-fn decode_population_into(row: &[u8], sample_indices: &[usize], destination: &mut [i8]) {
+fn decode_population_into(
+    row: &[u8],
+    sample_indices: &[usize],
+    destination: &mut [i8],
+    alt_is_11: bool,
+) {
     debug_assert_eq!(sample_indices.len(), destination.len());
     for (&sample_idx, dosage) in sample_indices.iter().zip(destination.iter_mut()) {
-        *dosage = bed_dosage(row, sample_idx);
+        *dosage = bed_dosage(row, sample_idx, alt_is_11);
     }
 }
 
@@ -1070,24 +1093,202 @@ impl BimReader {
     }
 }
 
+struct PvarXpclrReader {
+    path: PathBuf,
+    reader: Box<dyn BufRead + Send>,
+    line_no: usize,
+    chrom_col: usize,
+    pos_col: usize,
+    id_col: usize,
+    alt_col: usize,
+    remaining_sites: Option<usize>,
+}
+
+impl PvarXpclrReader {
+    fn open(
+        prefix: &str,
+        skip_sites: usize,
+        remaining_sites: Option<usize>,
+    ) -> Result<Self, String> {
+        let norm = crate::pgen::normalize_pgen_prefix(prefix);
+        let path = crate::pgen::pvar_path_for_prefix(&norm);
+        let mut reader =
+            if let Some(resident) = crate::gload::open_resident_variant_meta_reader(prefix)? {
+                resident
+            } else {
+                crate::pgen::open_text_reader(&path)?
+            };
+        let mut line = String::new();
+        let mut line_no = 0usize;
+        let (chrom_col, pos_col, id_col, alt_col) = loop {
+            line.clear();
+            if reader
+                .read_line(&mut line)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                == 0
+            {
+                return Err(format!("{}: missing #CHROM PVAR header", path.display()));
+            }
+            line_no += 1;
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("##") {
+                continue;
+            }
+            if trimmed.starts_with('#') {
+                let cols = trimmed
+                    .split_whitespace()
+                    .map(|field| field.trim_start_matches('#').to_ascii_uppercase())
+                    .collect::<Vec<_>>();
+                let col_idx = |name: &str| {
+                    cols.iter()
+                        .position(|field| field == name)
+                        .ok_or_else(|| format!("{}: PVAR header is missing {name}", path.display()))
+                };
+                let chrom = col_idx("CHROM")?;
+                let pos = col_idx("POS")?;
+                let id = col_idx("ID")?;
+                let _ref_col = col_idx("REF")?;
+                let alt = col_idx("ALT")?;
+                break (chrom, pos, id, alt);
+            }
+            return Err(format!(
+                "{}: PVAR data appears before #CHROM header",
+                path.display()
+            ));
+        };
+        let mut out = Self {
+            path,
+            reader,
+            line_no,
+            chrom_col,
+            pos_col,
+            id_col,
+            alt_col,
+            remaining_sites: None,
+        };
+        for _ in 0..skip_sites {
+            if out.next_site()?.is_none() {
+                return Err(format!(
+                    "{}: PVAR ended while skipping to site {skip_sites}",
+                    out.path.display()
+                ));
+            }
+        }
+        out.remaining_sites = remaining_sites;
+        Ok(out)
+    }
+
+    fn next_site(&mut self) -> Result<Option<BimSite>, String> {
+        if self.remaining_sites == Some(0) {
+            return Ok(None);
+        }
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if self
+                .reader
+                .read_line(&mut line)
+                .map_err(|e| format!("{}: {e}", self.path.display()))?
+                == 0
+            {
+                return Ok(None);
+            }
+            self.line_no += 1;
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                break;
+            }
+        }
+        let raw = line.trim_end();
+        let columns = raw.split_whitespace().collect::<Vec<_>>();
+        let needed = self
+            .chrom_col
+            .max(self.pos_col)
+            .max(self.id_col)
+            .max(self.alt_col);
+        if columns.len() <= needed {
+            return Err(format!(
+                "malformed PVAR line {}:{}: {raw}",
+                self.path.display(),
+                self.line_no
+            ));
+        }
+        let alt = columns[self.alt_col];
+        if alt == "." || alt.contains(',') {
+            return Err(format!(
+                "{}:{}: only biallelic PGEN variants are supported; ALT={alt}",
+                self.path.display(),
+                self.line_no
+            ));
+        }
+        let pos = columns[self.pos_col].parse::<i64>().map_err(|e| {
+            format!(
+                "invalid PVAR position at {}:{}: {e}",
+                self.path.display(),
+                self.line_no
+            )
+        })?;
+        if let Some(remaining) = self.remaining_sites.as_mut() {
+            *remaining -= 1;
+        }
+        Ok(Some(BimSite {
+            chrom: columns[self.chrom_col].to_string(),
+            snp: columns[self.id_col].to_string(),
+            pos,
+        }))
+    }
+}
+
+enum XpclrVariantReader {
+    Bed(BimReader),
+    Pgen(PvarXpclrReader),
+}
+
+impl XpclrVariantReader {
+    fn open(
+        prefix: &str,
+        is_pgen: bool,
+        site_start: usize,
+        bim_offset: u64,
+        remaining_sites: Option<usize>,
+    ) -> Result<Self, String> {
+        if is_pgen {
+            Ok(Self::Pgen(PvarXpclrReader::open(
+                prefix,
+                site_start,
+                remaining_sites,
+            )?))
+        } else {
+            let bed_prefix = normalize_prefix(prefix);
+            Ok(Self::Bed(BimReader::open_at(
+                &bed_prefix,
+                bim_offset,
+                remaining_sites,
+            )?))
+        }
+    }
+
+    fn next_site(&mut self) -> Result<Option<BimSite>, String> {
+        match self {
+            Self::Bed(reader) => reader.next_site(),
+            Self::Pgen(reader) => reader.next_site(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BimScanPlan {
     site_start: usize,
     n_sites: usize,
     bim_offset: u64,
-    bed_offset: u64,
 }
 
 fn scan_bim_range(
     prefix: &str,
     chrom_filter: Option<&str>,
     total_sites: usize,
-    bytes_per_snp: usize,
+    is_pgen: bool,
 ) -> Result<BimScanPlan, String> {
-    let prefix = normalize_prefix(prefix);
-    let path = format!("{prefix}.bim");
-    let file = File::open(&path).map_err(|e| format!("{path}: {e}"))?;
-    let mut reader = BufReader::new(file);
     let Some(target) = chrom_filter
         .map(str::trim)
         .filter(|chrom| !chrom.is_empty())
@@ -1096,10 +1297,52 @@ fn scan_bim_range(
             site_start: 0,
             n_sites: total_sites,
             bim_offset: 0,
-            bed_offset: BED_HEADER_LEN as u64,
         });
     };
 
+    if is_pgen {
+        let mut reader = PvarXpclrReader::open(prefix, 0, None)?;
+        let mut site_idx = 0usize;
+        let mut site_start = None::<usize>;
+        let mut n_sites = 0usize;
+        let mut left_target = false;
+        while let Some(site) = reader.next_site()? {
+            if site_idx >= total_sites {
+                return Err(format!(
+                    "PVAR contains more variants than PGEN: PVAR>{total_sites}"
+                ));
+            }
+            if site.chrom == target {
+                if left_target {
+                    return Err(format!(
+                        "PVAR chromosome {target} reappears after a later chromosome; XP-CLR requires chromosome-sorted PVAR"
+                    ));
+                }
+                if site_start.is_none() {
+                    site_start = Some(site_idx);
+                }
+                n_sites += 1;
+            } else if site_start.is_some() {
+                left_target = true;
+            }
+            site_idx += 1;
+        }
+        if site_idx != total_sites {
+            return Err(format!(
+                "PGEN/PVAR variant count mismatch: PGEN={total_sites}, PVAR={site_idx}"
+            ));
+        }
+        return Ok(BimScanPlan {
+            site_start: site_start.unwrap_or(total_sites),
+            n_sites,
+            bim_offset: 0,
+        });
+    }
+
+    let bed_prefix = normalize_prefix(prefix);
+    let path = format!("{bed_prefix}.bim");
+    let file = File::open(&path).map_err(|e| format!("{path}: {e}"))?;
+    let mut reader = BufReader::new(file);
     let mut line = String::new();
     let mut byte_offset = 0u64;
     let mut site_idx = 0usize;
@@ -1152,13 +1395,10 @@ fn scan_bim_range(
             "BED/BIM variant count mismatch: BED={total_sites}, BIM={site_idx}"
         ));
     }
-    let site_start = site_start.unwrap_or(total_sites);
-    let bim_offset = bim_offset.unwrap_or(byte_offset);
     Ok(BimScanPlan {
-        site_start,
+        site_start: site_start.unwrap_or(total_sites),
         n_sites,
-        bim_offset,
-        bed_offset: BED_HEADER_LEN as u64 + site_start as u64 * bytes_per_snp as u64,
+        bim_offset: bim_offset.unwrap_or(byte_offset),
     })
 }
 
@@ -1173,37 +1413,27 @@ fn normalize_prefix(prefix: &str) -> String {
 }
 
 fn open_bed(prefix: &str) -> Result<BedInput, String> {
-    let prefix = normalize_prefix(prefix);
-    let fam = read_fam(&format!("{prefix}.fam"))?;
-    let bed_path = format!("{prefix}.bed");
-    let bed = File::open(&bed_path).map_err(|e| format!("{bed_path}: {e}"))?;
-    let metadata = bed.metadata().map_err(|e| format!("{bed_path}: {e}"))?;
-    if metadata.len() < BED_HEADER_LEN as u64 {
-        return Err(format!("{bed_path}: BED file is shorter than its header"));
-    }
-    let mut header = [0u8; BED_HEADER_LEN];
-    let mut header_reader = bed.try_clone().map_err(|e| format!("{bed_path}: {e}"))?;
-    header_reader
-        .read_exact(&mut header)
-        .map_err(|e| format!("{bed_path}: {e}"))?;
-    if header != [0x6c, 0x1b, 0x01] {
-        return Err(format!("{bed_path}: expected SNP-major PLINK BED header"));
-    }
+    let is_pgen = crate::pgen::path_uses_pgen(prefix);
+    let fam = if is_pgen {
+        crate::pgen::read_psam_fid_iids(prefix)?
+            .into_iter()
+            .map(|(fid, iid)| FamSample { fid, iid })
+            .collect::<Vec<_>>()
+    } else {
+        let bed_prefix = normalize_prefix(prefix);
+        read_fam(&format!("{bed_prefix}.fam"))?
+    };
     let n_samples = fam.len();
-    let bytes_per_snp = n_samples.div_ceil(4);
-    let payload = metadata.len() as usize - BED_HEADER_LEN;
-    if bytes_per_snp == 0 || payload == 0 || payload % bytes_per_snp != 0 {
-        return Err(format!(
-            "{bed_path}: payload has {payload} bytes, not divisible by {bytes_per_snp} bytes/SNP for {n_samples} samples",
-        ));
-    }
-    let n_sites = payload / bytes_per_snp;
+    let reader = PackedBedSourceReader::open(prefix, n_samples)?;
+    let n_sites = reader.n_snps();
+    let bytes_per_snp = reader.bytes_per_snp();
     Ok(BedInput {
-        bed,
+        reader,
         n_samples,
         n_sites,
         bytes_per_snp,
         fam,
+        is_pgen,
     })
 }
 
@@ -1401,9 +1631,10 @@ fn scan_site_counts(
     rrate: f64,
     omega: Option<f64>,
     decode_dosages: bool,
+    alt_is_11: bool,
 ) -> Result<Option<SiteCounts>, String> {
-    let (alt1, calls1) = count_population_bitwise(row, n_samples, pop1_mask);
-    let (alt2, calls2) = count_population_bitwise(row, n_samples, pop2_mask);
+    let (alt1, calls1) = count_population_bitwise(row, n_samples, pop1_mask, alt_is_11);
+    let (alt2, calls2) = count_population_bitwise(row, n_samples, pop2_mask, alt_is_11);
     if calls1 == 0 || calls2 == 0 {
         return Ok(None);
     }
@@ -1419,7 +1650,7 @@ fn scan_site_counts(
                 .copied()
                 .ok_or_else(|| {
                     format!(
-                        "map has no record for BIM variant {}:{} ({})",
+                        "map has no record for BIM/PVAR variant {}:{} ({})",
                         bim.chrom, bim.pos, bim.snp
                     )
                 })
@@ -1432,7 +1663,7 @@ fn scan_site_counts(
     });
     let dosages = if decode_dosages {
         let mut dosages = vec![0i8; pop2_indices.len()];
-        decode_population_into(row, pop2_indices, &mut dosages);
+        decode_population_into(row, pop2_indices, &mut dosages, alt_is_11);
         dosages
     } else {
         Vec::new()
@@ -1460,6 +1691,7 @@ fn scan_block_sites(
     rrate: f64,
     omega: Option<f64>,
     decode_dosages: bool,
+    alt_is_11: bool,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> Vec<Result<Option<SiteCounts>, String>> {
     debug_assert_eq!(block_payload.len(), block_sites.len() * bytes_per_snp);
@@ -1480,6 +1712,7 @@ fn scan_block_sites(
                     rrate,
                     omega,
                     decode_dosages,
+                    alt_is_11,
                 )
             })
             .collect::<Vec<_>>()
@@ -1547,9 +1780,9 @@ fn run_xpclr(
     if !rrate.is_finite() || rrate < 0.0 {
         return Err("rrate must be finite and non-negative".to_string());
     }
-    let input = open_bed(prefix)?;
+    let mut input = open_bed(prefix)?;
     if input.n_samples != input.fam.len() {
-        return Err("BED metadata length mismatch".to_string());
+        return Err("genotype sample metadata length mismatch".to_string());
     }
     let pop1 = read_population(pop1_path, &input.fam)?;
     let pop2 = read_population(pop2_path, &input.fam)?;
@@ -1564,14 +1797,10 @@ fn run_xpclr(
         None => None,
     };
 
-    let bed_prefix = normalize_prefix(prefix);
-    let scan_plan = scan_bim_range(
-        &bed_prefix,
-        chrom_filter,
-        input.n_sites,
-        input.bytes_per_snp,
-    )?;
+    let scan_plan = scan_bim_range(prefix, chrom_filter, input.n_sites, input.is_pgen)?;
     let scan_sites = scan_plan.n_sites;
+    let check_full_exhaustion = chrom_filter.map(str::trim).map_or(true, str::is_empty);
+    let remaining_sites = (!check_full_exhaustion).then_some(scan_sites);
     // XP-CLR uses the same exact Rayon worker budget for the site scan and
     // the window pipeline.  The Python wrapper validates positive `-t`, while
     // the direct Rust/PyO3 API historically allowed zero to mean "default";
@@ -1587,28 +1816,35 @@ fn run_xpclr(
         emit_progress_callback(progress_callback, 0, 0, scan_sites)?;
     }
 
-    // Pass 1: stream BIM/BED once to estimate the global omega.  No per-site
-    // metadata or window index is retained.
-    let mut bim_reader = BimReader::open_at(&bed_prefix, scan_plan.bim_offset, Some(scan_sites))?;
-    let mut bed = input
-        .bed
-        .try_clone()
-        .map_err(|e| format!("{prefix}.bed: {e}"))?;
-    bed.seek(SeekFrom::Start(scan_plan.bed_offset))
-        .map_err(|e| format!("{prefix}.bed: {e}"))?;
+    // Pass 1: stream BIM/PVAR + BED/PGEN once to estimate the global omega.
+    // No per-site metadata or window index is retained.
+    let mut bim_reader = XpclrVariantReader::open(
+        prefix,
+        input.is_pgen,
+        scan_plan.site_start,
+        scan_plan.bim_offset,
+        remaining_sites,
+    )?;
     let mut omega_sum = 0.0;
     let mut omega_sites = 0usize;
     let mut usable_sites = 0usize;
     let mut block_start = 0usize;
     while block_start < scan_sites {
         let block_len = (scan_sites - block_start).min(XPCLR_BLOCK_SITES);
+        let abs_start = scan_plan.site_start + block_start;
         let mut block_payload = vec![0u8; block_len * input.bytes_per_snp];
-        bed.read_exact(&mut block_payload)
-            .map_err(|e| format!("{prefix}.bed: {e}"))?;
+        let got = input
+            .reader
+            .read_source_block(abs_start, block_len, &mut block_payload)?;
+        if got != block_len {
+            return Err(format!(
+                "genotype reader returned {got} rows; expected {block_len} starting at {abs_start}"
+            ));
+        }
         let block_sites = (0..block_len)
             .map(|_| {
                 bim_reader.next_site()?.ok_or_else(|| {
-                    "BIM ended before all BED variants during XP-CLR omega scan".to_string()
+                    "BIM/PVAR ended before all variants during XP-CLR omega scan".to_string()
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -1624,6 +1860,7 @@ fn run_xpclr(
             rrate,
             None,
             false,
+            input.is_pgen,
             Some(&pool),
         );
         for result in block_results {
@@ -1645,10 +1882,10 @@ fn run_xpclr(
         }
         block_start += block_len;
     }
-    if bim_reader.next_site()?.is_some() {
+    if check_full_exhaustion && bim_reader.next_site()?.is_some() {
         return Err(format!(
-            "BED/BIM variant count mismatch during XP-CLR omega scan: BED={}",
-            scan_sites
+            "genotype/variant count mismatch during XP-CLR omega scan: genotypes={}",
+            input.n_sites
         ));
     }
     if usable_sites == 0 || omega_sites == 0 {
@@ -1681,14 +1918,13 @@ fn run_xpclr(
         let mut pipeline = XpclrWindowPipeline::new(max_in_flight);
         let mut valid = 0usize;
         let mut total_windows = 0usize;
-        let mut bim_reader =
-            BimReader::open_at(&bed_prefix, scan_plan.bim_offset, Some(scan_sites))?;
-        let mut bed = input
-            .bed
-            .try_clone()
-            .map_err(|e| format!("{prefix}.bed: {e}"))?;
-        bed.seek(SeekFrom::Start(scan_plan.bed_offset))
-            .map_err(|e| format!("{prefix}.bed: {e}"))?;
+        let mut bim_reader = XpclrVariantReader::open(
+            prefix,
+            input.is_pgen,
+            scan_plan.site_start,
+            scan_plan.bim_offset,
+            remaining_sites,
+        )?;
         let mut current_chrom = None::<String>;
         let mut current_chrom_idx = 0usize;
         let mut seen_chromosome = false;
@@ -1701,13 +1937,20 @@ fn run_xpclr(
         let mut block_start = 0usize;
         while block_start < scan_sites {
             let block_len = (scan_sites - block_start).min(XPCLR_BLOCK_SITES);
+            let abs_start = scan_plan.site_start + block_start;
             let mut block_payload = vec![0u8; block_len * input.bytes_per_snp];
-            bed.read_exact(&mut block_payload)
-                .map_err(|e| format!("{prefix}.bed: {e}"))?;
+            let got = input
+                .reader
+                .read_source_block(abs_start, block_len, &mut block_payload)?;
+            if got != block_len {
+                return Err(format!(
+                    "genotype reader returned {got} rows; expected {block_len} starting at {abs_start}"
+                ));
+            }
             let block_sites = (0..block_len)
                 .map(|_| {
                     bim_reader.next_site()?.ok_or_else(|| {
-                        "BIM ended before all BED variants during XP-CLR scan".to_string()
+                        "BIM/PVAR ended before all variants during XP-CLR scan".to_string()
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
@@ -1723,6 +1966,7 @@ fn run_xpclr(
                 rrate,
                 Some(omega),
                 true,
+                input.is_pgen,
                 Some(&pool),
             );
             for (bim, result) in block_sites.into_iter().zip(block_results) {
@@ -1819,10 +2063,10 @@ fn run_xpclr(
             }
             block_start += block_len;
         }
-        if bim_reader.next_site()?.is_some() {
+        if check_full_exhaustion && bim_reader.next_site()?.is_some() {
             return Err(format!(
-                "BED/BIM variant count mismatch during XP-CLR scan: BED={}",
-                scan_sites
+                "genotype/variant count mismatch during XP-CLR scan: genotypes={}",
+                input.n_sites
             ));
         }
         if let Some(chrom) = current_chrom.take() {
@@ -1987,5 +2231,221 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(1, 20, 1), (11, 30, 1), (21, 40, 1)],
         );
+    }
+
+    #[test]
+    fn xpclr_pgen_matches_bed_output() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("janusx_xpclr_pgen_{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = dir.join("cohort");
+        let pop1_path = dir.join("pop1.txt");
+        let pop2_path = dir.join("pop2.txt");
+        let bed_out = dir.join("bed.xpclr.tsv");
+        let pgen_out = dir.join("pgen.xpclr.tsv");
+
+        // 8 samples: S1..S4 in pop1, S5..S8 in pop2.
+        let fam = (1..=8)
+            .map(|i| format!("F1 S{i} 0 0 0 -9\n"))
+            .collect::<String>();
+        let psam = std::iter::once("#FID\tIID\tSEX\n".to_string())
+            .chain((1..=8).map(|i| format!("F1\tS{i}\t0\n")))
+            .collect::<String>();
+        std::fs::write(prefix.with_extension("fam"), fam).unwrap();
+        std::fs::write(prefix.with_extension("psam"), psam).unwrap();
+        std::fs::write(&pop1_path, "S1\nS2\nS3\nS4\n").unwrap();
+        std::fs::write(&pop2_path, "S5\nS6\nS7\nS8\n").unwrap();
+
+        // 4 sites on chr1 (A1=G is ALT in BED, ALT=G in PVAR), plus 1 site on chr2.
+        // Dosage vector (count of ALT=G) per site:
+        //   pop1: [2, 2, 1, 0], pop2: [0, 1, 1, 2]  (non-fixed, non-singleton in pop2)
+        // In BED (00=2 ALT, 10=1 ALT, 11=0 ALT, 01=missing):
+        //   byte0 (S1..S4): [00, 00, 10, 11] = 0b11_10_00_00 = 0xe0
+        //   byte1 (S5..S8): [11, 10, 10, 00] = 0b00_10_10_11 = 0x2b
+        // In PGEN categories (0=0 ALT, 1=1 ALT, 2=2 ALT, 3=missing):
+        //   byte0 (S1..S4): [2, 2, 1, 0] = 0b00_01_10_10 = 0x1a
+        //   byte1 (S5..S8): [0, 1, 1, 2] = 0b10_01_01_00 = 0x94
+        let mut bim = String::new();
+        let mut pvar = String::from("#CHROM\tPOS\tID\tREF\tALT\n");
+        let mut bed = vec![0x6c, 0x1b, 0x01];
+        let mut pgen = vec![0x6c, 0x1b, 0x02];
+        pgen.extend_from_slice(&5u32.to_le_bytes());
+        pgen.extend_from_slice(&8u32.to_le_bytes());
+        pgen.push(0);
+        for (idx, (chrom, pos)) in [("1", 100), ("1", 200), ("1", 300), ("1", 400), ("2", 100)]
+            .into_iter()
+            .enumerate()
+        {
+            bim.push_str(&format!("{chrom} rs{} 0 {pos} G A\n", idx + 1));
+            pvar.push_str(&format!("{chrom}\t{pos}\trs{}\tA\tG\n", idx + 1));
+            bed.extend_from_slice(&[0xe0, 0x2b]);
+            pgen.extend_from_slice(&[0x1a, 0x94]);
+        }
+        std::fs::write(prefix.with_extension("bim"), bim).unwrap();
+        std::fs::write(prefix.with_extension("pvar"), pvar).unwrap();
+        std::fs::write(prefix.with_extension("bed"), bed).unwrap();
+        std::fs::write(prefix.with_extension("pgen"), pgen).unwrap();
+
+        let bed_res = super::run_xpclr(
+            prefix.with_extension("bed").to_str().unwrap(),
+            pop1_path.to_str().unwrap(),
+            pop2_path.to_str().unwrap(),
+            None,
+            Some("1"),
+            bed_out.to_str().unwrap(),
+            500,
+            500,
+            600,
+            2,
+            0.95,
+            1e-8,
+            42,
+            1,
+            None,
+            0,
+        )
+        .unwrap();
+        let pgen_res = super::run_xpclr(
+            prefix.with_extension("pgen").to_str().unwrap(),
+            pop1_path.to_str().unwrap(),
+            pop2_path.to_str().unwrap(),
+            None,
+            Some("1"),
+            pgen_out.to_str().unwrap(),
+            500,
+            500,
+            600,
+            2,
+            0.95,
+            1e-8,
+            42,
+            1,
+            None,
+            0,
+        )
+        .unwrap();
+
+        assert_eq!(bed_res, pgen_res);
+        assert_eq!(
+            std::fs::read_to_string(&bed_out).unwrap(),
+            std::fs::read_to_string(&pgen_out).unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xpclr_rejects_invalid_bim_position() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("janusx_xpclr_invalid_pos_{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = dir.join("cohort");
+        let pop1_path = dir.join("pop1.txt");
+        let pop2_path = dir.join("pop2.txt");
+        let out = dir.join("out.xpclr.tsv");
+
+        let fam = (1..=8)
+            .map(|i| format!("F1 S{i} 0 0 0 -9\n"))
+            .collect::<String>();
+        std::fs::write(prefix.with_extension("fam"), fam).unwrap();
+        std::fs::write(&pop1_path, "S1\nS2\nS3\nS4\n").unwrap();
+        std::fs::write(&pop2_path, "S5\nS6\nS7\nS8\n").unwrap();
+        std::fs::write(
+            prefix.with_extension("bim"),
+            "1 rs1 0 invalid G A\n1 rs2 0 200 G A\n",
+        )
+        .unwrap();
+        std::fs::write(
+            prefix.with_extension("bed"),
+            [0x6c, 0x1b, 0x01, 0xe0, 0x2b, 0xe0, 0x2b],
+        )
+        .unwrap();
+
+        let err = super::run_xpclr(
+            prefix.with_extension("bed").to_str().unwrap(),
+            pop1_path.to_str().unwrap(),
+            pop2_path.to_str().unwrap(),
+            None,
+            None,
+            out.to_str().unwrap(),
+            500,
+            500,
+            600,
+            2,
+            0.95,
+            1e-8,
+            42,
+            1,
+            None,
+            0,
+        )
+        .unwrap_err();
+        assert!(err.contains("invalid BIM position"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xpclr_accepts_four_column_bim_and_i64_positions() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("janusx_xpclr_4col_i64_{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = dir.join("cohort");
+        let pop1_path = dir.join("pop1.txt");
+        let pop2_path = dir.join("pop2.txt");
+        let out = dir.join("out.xpclr.tsv");
+
+        let fam = (1..=8)
+            .map(|i| format!("F1 S{i} 0 0 0 -9\n"))
+            .collect::<String>();
+        std::fs::write(prefix.with_extension("fam"), fam).unwrap();
+        std::fs::write(&pop1_path, "S1\nS2\nS3\nS4\n").unwrap();
+        std::fs::write(&pop2_path, "S5\nS6\nS7\nS8\n").unwrap();
+
+        // Four-column BIM (no allele columns) with coordinates exceeding i32::MAX.
+        let base: i64 = i64::from(i32::MAX) + 1_000;
+        let mut bim = String::new();
+        let mut bed = vec![0x6c, 0x1b, 0x01];
+        for (idx, offset) in [100i64, 200, 300, 400].into_iter().enumerate() {
+            bim.push_str(&format!("1 rs{} 0 {}\n", idx + 1, base + offset));
+            bed.extend_from_slice(&[0xe0, 0x2b]);
+        }
+        std::fs::write(prefix.with_extension("bim"), bim).unwrap();
+        std::fs::write(prefix.with_extension("bed"), bed).unwrap();
+
+        let (total_windows, valid) = super::run_xpclr(
+            prefix.with_extension("bed").to_str().unwrap(),
+            pop1_path.to_str().unwrap(),
+            pop2_path.to_str().unwrap(),
+            None,
+            None,
+            out.to_str().unwrap(),
+            10_000_000,
+            10_000_000,
+            600,
+            2,
+            0.95,
+            1e-8,
+            42,
+            1,
+            None,
+            0,
+        )
+        .unwrap();
+        assert!(
+            total_windows > 0 && valid >= 1,
+            "windows={total_windows}, valid={valid}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

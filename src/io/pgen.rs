@@ -2587,6 +2587,10 @@ pub(crate) fn path_uses_pgen(path_or_prefix: &str) -> bool {
 }
 
 pub(crate) fn read_psam_iids(path_or_prefix: &str) -> Result<Vec<String>, String> {
+    read_psam_fid_iids(path_or_prefix).map(|rows| rows.into_iter().map(|(_, iid)| iid).collect())
+}
+
+pub(crate) fn read_psam_fid_iids(path_or_prefix: &str) -> Result<Vec<(String, String)>, String> {
     let prefix = normalize_pgen_prefix(path_or_prefix);
     let path = PathBuf::from(format!("{prefix}.psam"));
     let file = std::fs::File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
@@ -2618,19 +2622,29 @@ pub(crate) fn read_psam_iids(path_or_prefix: &str) -> Result<Vec<String>, String
             header = Some(cols);
             continue;
         }
-        let iid_idx = if let Some(cols) = header.as_ref() {
-            cols.iter()
+        let (fid_idx, iid_idx) = if let Some(cols) = header.as_ref() {
+            let fid = cols.iter().position(|field| field == "FID");
+            let iid = cols
+                .iter()
                 .position(|field| field == "IID")
-                .unwrap_or(usize::MAX)
+                .unwrap_or(usize::MAX);
+            (fid, iid)
         } else if fields.len() >= 6 {
-            1
+            (Some(0), 1)
         } else {
-            0
+            (None, 0)
         };
         let iid = fields
             .get(iid_idx)
             .ok_or_else(|| format!("{}:{}: malformed PSAM row", path.display(), line_idx + 1))?;
-        sample_ids.push((*iid).to_string());
+        let fid = if let Some(idx) = fid_idx {
+            *fields
+                .get(idx)
+                .ok_or_else(|| format!("{}:{}: malformed PSAM row", path.display(), line_idx + 1))?
+        } else {
+            "0"
+        };
+        sample_ids.push((fid.to_string(), (*iid).to_string()));
     }
     if sample_ids.is_empty() {
         return Err(format!("{} contains zero samples", path.display()));

@@ -8,6 +8,8 @@ import socket
 import time
 from pathlib import Path
 
+from janusx._plink import normalize_plink_prefix, pvar_path_for_prefix
+
 from ._common.cli_args import add_common_out_arg, add_common_prefix_arg, add_common_thread_arg
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.config_render import emit_cli_configuration
@@ -22,13 +24,6 @@ try:
     from janusx import janusx as jxrs
 except Exception:
     jxrs = None
-
-
-def _normalize_prefix(value: str) -> str:
-    raw = str(value).strip()
-    if raw.lower().endswith((".bed", ".bim", ".fam")):
-        return raw[:-4]
-    return raw
 
 
 def _require_backend() -> None:
@@ -46,16 +41,19 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=minimal_help_epilog(
             [
                 "jx fst -bfile cohort -p1 pop1.txt -p2 pop2.txt -window 50000 -step 50000 -o results/cohort_fst",
+                "jx fst -pfile cohort -p1 pop1.txt -p2 pop2.txt -window 50000 -step 50000 -o results/cohort_fst",
                 "jx fst -bfile cohort -within groups.tsv -matrix -window 50000 -step 50000 -o results/cohort_fst",
             ]
         ),
         description=(
-            "Windowed population differentiation from PLINK BED. "
+            "Windowed population differentiation from PLINK BED or PLINK 2 PGEN. "
             "The default estimator is Weir & Cockerham (wc)."
         ),
     )
     data = parser.add_argument_group("Input")
-    data.add_argument("-bfile", "--bfile", required=True, help="PLINK BED/BIM/FAM prefix.")
+    geno = data.add_mutually_exclusive_group(required=True)
+    geno.add_argument("-bfile", "--bfile", default=None, help="PLINK BED/BIM/FAM prefix.")
+    geno.add_argument("-pfile", "--pfile", default=None, help="PLINK 2 PGEN/PVAR(.zst)/PSAM prefix.")
     data.add_argument("-p1", "--p1", default=None, help="Population 1 sample list (IID or FID IID).")
     data.add_argument("-p2", "--p2", default=None, help="Population 2 sample list (IID or FID IID).")
     data.add_argument(
@@ -109,19 +107,28 @@ def main() -> int:
     elif not args.p1 or not args.p2:
         parser.error("-p1 and -p2 are required unless -matrix is used")
 
-    bfile = _normalize_prefix(args.bfile)
-    missing = [
-        f"{bfile}{suffix}"
-        for suffix in (".bed", ".bim", ".fam")
-        if not Path(f"{bfile}{suffix}").is_file()
-    ]
+    if args.pfile:
+        geno_prefix = normalize_plink_prefix(args.pfile)
+        required_files = [
+            f"{geno_prefix}.pgen",
+            pvar_path_for_prefix(geno_prefix),
+            f"{geno_prefix}.psam",
+        ]
+        rust_input = f"{geno_prefix}.pgen"
+        input_label = "PFILE"
+    else:
+        geno_prefix = normalize_plink_prefix(args.bfile)
+        required_files = [f"{geno_prefix}{suffix}" for suffix in (".bed", ".bim", ".fam")]
+        rust_input = f"{geno_prefix}.bed"
+        input_label = "BFILE"
+    missing = [path for path in required_files if not Path(path).is_file()]
     if missing:
         raise FileNotFoundError("incomplete PLINK input prefix; missing: " + ", ".join(missing))
     for sample_file in (args.p1, args.p2, args.within):
         if sample_file and not os.path.isfile(sample_file):
             raise FileNotFoundError(sample_file)
 
-    stem = os.path.basename(os.path.normpath(bfile))
+    stem = os.path.basename(os.path.normpath(geno_prefix))
     out_dir, output_prefix, _out_stem = apply_output_prefix_compat(
         args,
         stem,
@@ -140,7 +147,7 @@ def main() -> int:
             (
                 "Input",
                 [
-                    ("BFILE", bfile),
+                    (input_label, geno_prefix),
                     ("Population 1", args.p1 or ""),
                     ("Population 2", args.p2 or ""),
                     ("Within", args.within or ""),
@@ -173,7 +180,7 @@ def main() -> int:
         ) as task:
             try:
                 n_rows, n_pairs = jxrs.fst_bed_window_to_tsv(
-                    bfile,
+                    rust_input,
                     args.p1 or "",
                     args.p2 or "",
                     args.within or "",

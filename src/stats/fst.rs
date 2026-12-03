@@ -1,11 +1,12 @@
-//! Bitwise population differentiation statistics for PLINK SNP-major BED files.
+//! Bitwise population differentiation statistics for PLINK BED and PLINK 2 PGEN files.
 //!
-//! The implementation deliberately keeps the genotype matrix packed.  Each BED
+//! The implementation deliberately keeps the genotype matrix packed.  Each packed
 //! row is transposed into three sample-bit planes and all population counts are
 //! obtained with the SIMD-aware bitwise popcount kernels.
 
 use crate::bitwise::and_popcount;
-use crate::gfcore::SiteInfo;
+use crate::gfcore::{BimChunkReader, SiteInfo};
+use crate::gload::PackedBedSourceReader;
 use crate::stats_common::{
     emit_progress_callback, get_cached_pool, map_err_string_to_py, progress_step,
 };
@@ -17,13 +18,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 #[cfg(test)]
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 #[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
 const BED_HEADER_LEN: usize = 3;
 #[cfg(test)]
 const FST_BLOCK_SITES: usize = 4096;
@@ -114,11 +116,10 @@ struct FstInput {
     method: FstMethod,
 }
 
-/// Windowed FST input keeps only a file handle and fixed-size decode buffers.
-/// The site-level API still uses `FstInput`/mmap because it returns the full
-/// per-site matrix to Python; window scans do not need that materialization.
+/// Windowed FST input keeps only a streaming packed reader and fixed-size decode buffers.
+/// Supports both PLINK BED and PLINK 2 PGEN via `PackedBedSourceReader`.
 struct FstWindowInput {
-    bed: File,
+    reader: PackedBedSourceReader,
     n_samples: usize,
     n_sites: usize,
     bytes_per_snp: usize,
@@ -299,6 +300,45 @@ impl FstBimReader {
     }
 }
 
+enum FstVariantReader {
+    Bed(FstBimReader),
+    Pgen(BimChunkReader),
+}
+
+impl FstVariantReader {
+    fn open(prefix: &str) -> Result<Self, String> {
+        if crate::pgen::path_uses_pgen(prefix) {
+            Ok(Self::Pgen(BimChunkReader::open(prefix)?))
+        } else {
+            Ok(Self::Bed(FstBimReader::open(&normalize_plink_prefix(
+                prefix,
+            ))?))
+        }
+    }
+
+    fn next_site(&mut self) -> Result<Option<SiteInfo>, String> {
+        match self {
+            Self::Bed(reader) => reader.next_site(),
+            Self::Pgen(reader) => reader.next_site(),
+        }
+    }
+
+    fn ensure_exhausted(&mut self, expected_rows: usize) -> Result<(), String> {
+        match self {
+            Self::Bed(reader) => {
+                if reader.next_site()?.is_some() {
+                    Err(format!(
+                        "BED/BIM variant count mismatch while streaming windowed FST: BED={expected_rows}"
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            Self::Pgen(reader) => reader.ensure_exhausted(expected_rows),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FstMethod {
     Wc,
@@ -464,6 +504,27 @@ fn read_fam_keys(fam_path: &str) -> Result<Vec<(String, String)>, String> {
         return Err(format!("FAM contains no samples: {fam_path}"));
     }
     Ok(fam_ids)
+}
+
+fn read_sample_keys(prefix: &str) -> Result<Vec<(String, String)>, String> {
+    if crate::pgen::path_uses_pgen(prefix) {
+        let psam_ids = crate::pgen::read_psam_fid_iids(prefix)?;
+        let mut seen = HashSet::<(String, String)>::with_capacity(psam_ids.len());
+        for key in &psam_ids {
+            if !seen.insert(key.clone()) {
+                return Err(format!(
+                    "duplicate FID/IID in PSAM for {}: {} {}",
+                    crate::pgen::normalize_pgen_prefix(prefix),
+                    key.0,
+                    key.1
+                ));
+            }
+        }
+        Ok(psam_ids)
+    } else {
+        let bed_prefix = normalize_plink_prefix(prefix);
+        read_fam_keys(&format!("{bed_prefix}.fam"))
+    }
 }
 
 fn read_within_groups(
@@ -1098,8 +1159,7 @@ fn read_window_fst_input(
     within_path: &str,
     matrix: bool,
 ) -> Result<FstWindowInput, String> {
-    let bed_prefix = normalize_plink_prefix(prefix);
-    let fam_ids = read_fam_keys(&format!("{bed_prefix}.fam"))?;
+    let fam_ids = read_sample_keys(prefix)?;
     let n_samples = fam_ids.len();
     let groups = if matrix {
         if within_path.trim().is_empty() {
@@ -1139,32 +1199,11 @@ fn read_window_fst_input(
         ]
     };
     let masks = build_named_population_masks(&groups, n_samples)?;
-    let bed_path = format!("{bed_prefix}.bed");
-    let bed = File::open(&bed_path).map_err(|e| format!("{bed_path}: {e}"))?;
-    let metadata = bed.metadata().map_err(|e| format!("{bed_path}: {e}"))?;
-    if metadata.len() < BED_HEADER_LEN as u64 {
-        return Err(format!("{bed_path}: BED file is shorter than its header"));
-    }
-    let mut header = [0u8; BED_HEADER_LEN];
-    let mut header_reader = bed.try_clone().map_err(|e| format!("{bed_path}: {e}"))?;
-    header_reader
-        .read_exact(&mut header)
-        .map_err(|e| format!("{bed_path}: {e}"))?;
-    if header != [0x6c, 0x1b, 0x01] {
-        return Err(format!(
-            "{bed_path}: expected SNP-major PLINK BED header 0x6c 0x1b 0x01"
-        ));
-    }
-    let bytes_per_snp = n_samples.div_ceil(4);
-    let payload = metadata.len() as usize - BED_HEADER_LEN;
-    if bytes_per_snp == 0 || payload == 0 || payload % bytes_per_snp != 0 {
-        return Err(format!(
-            "{bed_path}: invalid payload length {payload} for {bytes_per_snp} bytes/SNP"
-        ));
-    }
-    let n_sites = payload / bytes_per_snp;
+    let reader = PackedBedSourceReader::open(prefix, n_samples)?;
+    let n_sites = reader.n_snps();
+    let bytes_per_snp = reader.bytes_per_snp();
     Ok(FstWindowInput {
-        bed,
+        reader,
         n_samples,
         n_sites,
         bytes_per_snp,
@@ -1362,7 +1401,7 @@ fn run_windowed_fst(
         return Err("window and step must be positive".to_string());
     }
     let method = FstMethod::parse(method_name)?;
-    let input = read_window_fst_input(prefix, pop1_path, pop2_path, within_path, matrix)?;
+    let mut input = read_window_fst_input(prefix, pop1_path, pop2_path, within_path, matrix)?;
     let pair_indices = if matrix {
         let mut pairs = Vec::new();
         for lhs in 0..input.masks.len() {
@@ -1403,10 +1442,7 @@ fn run_windowed_fst(
     if progress_callback.is_some() {
         emit_progress_callback(progress_callback, 0, 0, input.n_sites)?;
     }
-    let mut bed = input.bed;
-    bed.seek(SeekFrom::Start(BED_HEADER_LEN as u64))
-        .map_err(|e| format!("{prefix}.bed: {e}"))?;
-    let mut bim_reader = FstBimReader::open(&normalize_plink_prefix(prefix))?;
+    let mut bim_reader = FstVariantReader::open(prefix)?;
     let mut site_idx = 0usize;
     let mut total_rows = 0usize;
     let mut current_chrom = None::<String>;
@@ -1419,14 +1455,20 @@ fn run_windowed_fst(
         let block_start = site_idx;
         let block_len = (input.n_sites - block_start).min(FST_WINDOW_BLOCK_SITES);
         let mut block_payload = vec![0u8; block_len * input.bytes_per_snp];
-        bed.read_exact(&mut block_payload)
-            .map_err(|e| format!("{prefix}.bed: {e}"))?;
+        let got = input
+            .reader
+            .read_source_block(block_start, block_len, &mut block_payload)?;
+        if got != block_len {
+            return Err(format!(
+                "genotype reader returned {got} rows; expected {block_len} starting at {block_start}"
+            ));
+        }
         let mut block_sites = Vec::with_capacity(block_len);
         for _ in 0..block_len {
             block_sites.push(
                 bim_reader
                     .next_site()?
-                    .ok_or_else(|| "BIM ended while streaming windowed FST".to_string())?,
+                    .ok_or_else(|| "BIM/PVAR ended while streaming windowed FST".to_string())?,
             );
         }
         let mut block_stats = (0..block_len)
@@ -1519,12 +1561,7 @@ fn run_windowed_fst(
             }
         }
     }
-    if bim_reader.next_site()?.is_some() {
-        return Err(format!(
-            "BED/BIM variant count mismatch while streaming windowed FST: BED={}",
-            input.n_sites
-        ));
-    }
+    bim_reader.ensure_exhausted(input.n_sites)?;
     if let (Some(chrom), Some(mut previous)) = (current_chrom, accumulator) {
         for emission in previous.finish(max_pos, window, step, method, &pair_indices) {
             total_rows += write_fst_window_emission(
@@ -1961,6 +1998,158 @@ mod tests {
             prefix.with_extension("fam"),
             prefix.with_extension("within"),
             output,
+        ] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn windowed_fst_pgen_matches_bed_output() {
+        let prefix = fst_fixture_path("pgen_parity");
+        let bed_out = fst_fixture_path("pgen_parity_bed_out");
+        let pgen_out = fst_fixture_path("pgen_parity_pgen_out");
+        let pop1_path = prefix.with_extension("pop1");
+        let pop2_path = prefix.with_extension("pop2");
+
+        // 4 samples: S1, S2 in pop1; S3, S4 in pop2.
+        std::fs::write(
+            prefix.with_extension("fam"),
+            "F1 S1 0 0 0 -9\nF1 S2 0 0 0 -9\nF1 S3 0 0 0 -9\nF1 S4 0 0 0 -9\n",
+        )
+        .unwrap();
+        std::fs::write(
+            prefix.with_extension("psam"),
+            "#FID\tIID\tSEX\nF1\tS1\t0\nF1\tS2\t0\nF1\tS3\t0\nF1\tS4\t0\n",
+        )
+        .unwrap();
+        std::fs::write(&pop1_path, "F1 S1\nF1 S2\n").unwrap();
+        std::fs::write(&pop2_path, "F1 S3\nF1 S4\n").unwrap();
+
+        // 2 polymorphic sites on chr1:
+        // Site 1: pop1=(hom-ref, hom-ref), pop2=(hom-alt, hom-alt) -> PGEN categories [0,0,2,2] = 0b10_10_00_00 = 0xa0
+        //         BED codes: [00, 00, 11, 11] = 0b11_11_00_00 = 0xf0
+        // Site 2: pop1=(hom-ref, het), pop2=(het, hom-alt) -> PGEN categories [0,1,1,2] = 0b10_01_01_00 = 0x94
+        //         BED codes: [00, 10, 10, 11] = 0b11_10_10_00 = 0xe8
+        std::fs::write(
+            prefix.with_extension("bim"),
+            "1 rs1 0 100 A G\n1 rs2 0 200 C T\n",
+        )
+        .unwrap();
+        std::fs::write(
+            prefix.with_extension("pvar"),
+            "#CHROM\tPOS\tID\tREF\tALT\n1\t100\trs1\tA\tG\n1\t200\trs2\tC\tT\n",
+        )
+        .unwrap();
+        std::fs::write(prefix.with_extension("bed"), [0x6c, 0x1b, 0x01, 0xf0, 0xe8]).unwrap();
+
+        let mut pgen = vec![0x6c, 0x1b, 0x02];
+        pgen.extend_from_slice(&2u32.to_le_bytes());
+        pgen.extend_from_slice(&4u32.to_le_bytes());
+        pgen.push(0);
+        pgen.extend_from_slice(&[0xa0, 0x94]);
+        std::fs::write(prefix.with_extension("pgen"), pgen).unwrap();
+
+        let bed_res = super::run_windowed_fst(
+            prefix.with_extension("bed").to_str().unwrap(),
+            pop1_path.to_str().unwrap(),
+            pop2_path.to_str().unwrap(),
+            "",
+            bed_out.to_str().unwrap(),
+            500,
+            500,
+            "wc",
+            false,
+            None,
+            1,
+            None,
+            0,
+        )
+        .unwrap();
+        let pgen_res = super::run_windowed_fst(
+            prefix.with_extension("pgen").to_str().unwrap(),
+            pop1_path.to_str().unwrap(),
+            pop2_path.to_str().unwrap(),
+            "",
+            pgen_out.to_str().unwrap(),
+            500,
+            500,
+            "wc",
+            false,
+            None,
+            1,
+            None,
+            0,
+        )
+        .unwrap();
+
+        assert_eq!(bed_res, pgen_res);
+        assert_eq!(
+            std::fs::read_to_string(&bed_out).unwrap(),
+            std::fs::read_to_string(&pgen_out).unwrap()
+        );
+
+        for path in [
+            prefix.with_extension("bed"),
+            prefix.with_extension("bim"),
+            prefix.with_extension("fam"),
+            prefix.with_extension("pgen"),
+            prefix.with_extension("pvar"),
+            prefix.with_extension("psam"),
+            pop1_path,
+            pop2_path,
+            bed_out,
+            pgen_out,
+        ] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn windowed_fst_rejects_invalid_bim_position() {
+        let prefix = fst_fixture_path("invalid_pos");
+        let out = fst_fixture_path("invalid_pos_out");
+        let pop1_path = prefix.with_extension("pop1");
+        let pop2_path = prefix.with_extension("pop2");
+
+        std::fs::write(
+            prefix.with_extension("fam"),
+            "F1 S1 0 0 0 -9\nF1 S2 0 0 0 -9\nF1 S3 0 0 0 -9\nF1 S4 0 0 0 -9\n",
+        )
+        .unwrap();
+        std::fs::write(&pop1_path, "F1 S1\nF1 S2\n").unwrap();
+        std::fs::write(&pop2_path, "F1 S3\nF1 S4\n").unwrap();
+        std::fs::write(
+            prefix.with_extension("bim"),
+            "1 rs1 0 invalid A G\n1 rs2 0 200 C T\n",
+        )
+        .unwrap();
+        std::fs::write(prefix.with_extension("bed"), [0x6c, 0x1b, 0x01, 0xf0, 0xe8]).unwrap();
+
+        let err = super::run_windowed_fst(
+            prefix.with_extension("bed").to_str().unwrap(),
+            pop1_path.to_str().unwrap(),
+            pop2_path.to_str().unwrap(),
+            "",
+            out.to_str().unwrap(),
+            500,
+            500,
+            "wc",
+            false,
+            None,
+            1,
+            None,
+            0,
+        )
+        .unwrap_err();
+        assert!(err.contains("invalid BIM position"), "{err}");
+
+        for path in [
+            prefix.with_extension("bed"),
+            prefix.with_extension("bim"),
+            prefix.with_extension("fam"),
+            pop1_path,
+            pop2_path,
+            out,
         ] {
             let _ = std::fs::remove_file(path);
         }

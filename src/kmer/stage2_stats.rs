@@ -1,11 +1,12 @@
+use crate::kmer::format::SampleEntry;
+use crate::kmer::jxk::JxkFile;
 use crate::kmer::progress::ProgressFn;
 use crate::kmer::record::{read_rec_opt, KmerPresenceRec};
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use rayon::ThreadPoolBuilder;
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,16 @@ use std::sync::{Arc, Mutex};
 pub struct Stage2StatsConfig<'a> {
     pub tmp_dir: &'a Path,
     pub n_samples: usize,
+    pub bucket_bits: u8,
+    pub threads: usize,
+    pub collect_patterns: bool,
+    pub progress_callback: Option<ProgressFn>,
+    pub progress_total: u64,
+}
+
+pub struct Stage2StatsJxkConfig<'a> {
+    pub samples: &'a [SampleEntry],
+    pub min_count: u32,
     pub bucket_bits: u8,
     pub threads: usize,
     pub collect_patterns: bool,
@@ -75,6 +86,70 @@ pub fn run_stage2_stats(config: &Stage2StatsConfig<'_>) -> Result<Stage2StatsRes
             .collect::<Result<Vec<_>>>()
     })?;
 
+    finalize_stats_result(counts.as_ref(), pattern_counts)
+}
+
+/// Direct bucket-by-bucket parallel stats from pre-bucketed canonical `.jxk` files,
+/// bypassing Stage 1 temporary runs completely.
+pub fn run_stage2_stats_from_jxk(config: &Stage2StatsJxkConfig<'_>) -> Result<Stage2StatsResult> {
+    let n_samples = config.samples.len();
+    let files: Vec<JxkFile> = config
+        .samples
+        .iter()
+        .map(|s| {
+            JxkFile::open(Path::new(&s.jxk_path))
+                .with_context(|| format!("failed to open .jxk for sample {}", s.sample_id))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let counts = Arc::new(
+        (0..lower_tri_len(n_samples)?)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>(),
+    );
+    let pattern_counts = if config.collect_patterns {
+        Some(Arc::new(Mutex::new(HashMap::<Vec<u64>, u64>::new())))
+    } else {
+        None
+    };
+    let n_buckets = 1usize << config.bucket_bits;
+    let bucket_ids = (0..n_buckets).collect::<Vec<_>>();
+    let pool = ThreadPoolBuilder::new()
+        .num_threads(config.threads.max(1))
+        .build()
+        .context("failed to build kstats direct-.jxk thread pool")?;
+    let progress_done = Arc::new(AtomicU64::new(0));
+
+    pool.install(|| {
+        bucket_ids
+            .into_par_iter()
+            .map(|bucket_id| {
+                let local_patterns =
+                    process_bucket_from_jxk(bucket_id, &files, config, counts.as_ref())?;
+                if let (Some(global), Some(local)) = (&pattern_counts, local_patterns) {
+                    let mut guard = global
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("failed to lock venn pattern accumulator"))?;
+                    for (bit_words, count) in local {
+                        *guard.entry(bit_words).or_insert(0) += count;
+                    }
+                }
+                if let Some(cb) = &config.progress_callback {
+                    let done = progress_done.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                    cb(done.min(config.progress_total), config.progress_total)?;
+                }
+                Ok(())
+            })
+            .collect::<Result<Vec<_>>>()
+    })?;
+
+    finalize_stats_result(counts.as_ref(), pattern_counts)
+}
+
+fn finalize_stats_result(
+    counts: &[AtomicU64],
+    pattern_counts: Option<Arc<Mutex<HashMap<Vec<u64>, u64>>>>,
+) -> Result<Stage2StatsResult> {
     let pair_counts = counts
         .iter()
         .map(|x| x.load(AtomicOrdering::Relaxed))
@@ -106,6 +181,116 @@ pub fn run_stage2_stats(config: &Stage2StatsConfig<'_>) -> Result<Stage2StatsRes
         pair_counts,
         venn_patterns,
     })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct JxkHeapItem {
+    kmer: u64,
+    sample_idx: u32,
+    pos: usize,
+}
+
+impl Ord for JxkHeapItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .kmer
+            .cmp(&self.kmer)
+            .then_with(|| other.sample_idx.cmp(&self.sample_idx))
+    }
+}
+
+impl PartialOrd for JxkHeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn process_bucket_from_jxk(
+    bucket_id: usize,
+    files: &[JxkFile],
+    config: &Stage2StatsJxkConfig<'_>,
+    counts: &[AtomicU64],
+) -> Result<Option<HashMap<Vec<u64>, u64>>> {
+    let n_samples = files.len();
+    let mut sample_kmers: Vec<Vec<u64>> = Vec::with_capacity(n_samples);
+    let mut heap = BinaryHeap::<JxkHeapItem>::with_capacity(n_samples);
+    let mut tmp_kmers = Vec::new();
+    let mut tmp_counts = Vec::new();
+
+    for (sample_idx, jxk) in files.iter().enumerate() {
+        let n = jxk.read_bucket(bucket_id, &mut tmp_kmers, &mut tmp_counts)?;
+        let mut filtered = Vec::new();
+        if n > 0 {
+            if config.min_count <= 1 {
+                filtered.extend_from_slice(&tmp_kmers);
+            } else {
+                filtered.reserve(n);
+                for (&kmer, &cnt) in tmp_kmers.iter().zip(tmp_counts.iter()) {
+                    if cnt >= config.min_count {
+                        filtered.push(kmer);
+                    }
+                }
+            }
+        }
+        if let Some(&first_kmer) = filtered.first() {
+            heap.push(JxkHeapItem {
+                kmer: first_kmer,
+                sample_idx: sample_idx as u32,
+                pos: 0,
+            });
+        }
+        sample_kmers.push(filtered);
+    }
+
+    let mut pattern_counts = config.collect_patterns.then(HashMap::new);
+    let mut present_samples = Vec::<u32>::with_capacity(n_samples);
+
+    while let Some(item) = heap.pop() {
+        let current_kmer = item.kmer;
+        present_samples.clear();
+        present_samples.push(item.sample_idx);
+        let next_pos = item.pos + 1;
+        if let Some(&nk) = sample_kmers[item.sample_idx as usize].get(next_pos) {
+            heap.push(JxkHeapItem {
+                kmer: nk,
+                sample_idx: item.sample_idx,
+                pos: next_pos,
+            });
+        }
+
+        while let Some(next) = heap.peek().copied() {
+            if next.kmer != current_kmer {
+                break;
+            }
+            let next = heap.pop().unwrap();
+            present_samples.push(next.sample_idx);
+            let np = next.pos + 1;
+            if let Some(&nk) = sample_kmers[next.sample_idx as usize].get(np) {
+                heap.push(JxkHeapItem {
+                    kmer: nk,
+                    sample_idx: next.sample_idx,
+                    pos: np,
+                });
+            }
+        }
+
+        for &sample_id in &present_samples {
+            counts[tri_index(sample_id as usize, sample_id as usize)]
+                .fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        for hi_pos in 1..present_samples.len() {
+            let hi = present_samples[hi_pos] as usize;
+            for &lo_u32 in &present_samples[..hi_pos] {
+                let lo = lo_u32 as usize;
+                counts[tri_index(hi, lo)].fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        }
+        if let Some(local) = pattern_counts.as_mut() {
+            let bit_words = build_presence_words(n_samples, &present_samples);
+            *local.entry(bit_words).or_insert(0) += 1;
+        }
+    }
+    Ok(pattern_counts)
 }
 
 #[derive(Debug)]
@@ -233,7 +418,11 @@ fn list_run_files(bucket_dir: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = fs::read_dir(bucket_dir)
         .with_context(|| format!("failed to read bucket dir: {}", bucket_dir.display()))?
         .filter_map(|entry| entry.ok().map(|x| x.path()))
-        .filter(|path| path.extension().and_then(|x| x.to_str()) == Some("bin"))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("run_") && name.ends_with(".bin"))
+        })
         .collect::<Vec<_>>();
     paths.sort();
     Ok(paths)

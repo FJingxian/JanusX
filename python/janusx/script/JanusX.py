@@ -25,9 +25,9 @@ Modules:
     ct            Test cis/trans effects for nearby phased variant pairs
 
     K-mer:
-    kmer          K-mer counting workflow via KMC
-    kmerge        Merge multi-sample KMC databases into PLINK 2 pfile
-    kstats        Compute pairwise KMC k-mer statistics
+    kmer          Native Rust k-mer counting (k <= 31) into .jxk
+    kmerge        Merge multi-sample .jxk databases into PLINK 2 pfile
+    kstats        Compute pairwise .jxk k-mer statistics
 
     Population Analysis:
     adamixture    Population structure inference via ADAMIXTURE
@@ -145,9 +145,9 @@ _CLI_MODULE_SECTIONS = [
     (
         "K-mer",
         [
-            ("kmer", "K-mer counting workflow via KMC"),
-            ("kmerge", "Merge multi-sample KMC databases into PLINK 2 pfile"),
-            ("kstats", "Compute pairwise KMC k-mer statistics"),
+            ("kmer", "Native Rust k-mer counting (k <= 31) into .jxk"),
+            ("kmerge", "Merge multi-sample .jxk databases into PLINK 2 pfile"),
+            ("kstats", "Compute pairwise .jxk k-mer statistics"),
         ],
     ),
     (

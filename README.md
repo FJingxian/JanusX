@@ -174,9 +174,9 @@ The command groups below mirror the sections printed by `jx -h`.
 
 **K-mer**:
 
-- `kmer` — Run the K-mer counting workflow through KMC
-- `kmerge` — Merge multi-sample KMC databases into a compressed PLINK 2 pfile
-- `kstats` — Compute pairwise KMC K-mer statistics
+- `kmer` — Run native Rust k-mer counting (`k <= 31`) into `.jxk`
+- `kmerge` — Merge multi-sample `.jxk` databases into a compressed PLINK 2 pfile
+- `kstats` — Compute pairwise `.jxk` k-mer statistics
 
 **Population Analysis**:
 

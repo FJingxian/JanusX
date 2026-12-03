@@ -1,7 +1,10 @@
 use crate::kmer::format::SampleEntry;
-use crate::kmer::inputs::{inspect_kmc_inputs, resolve_samples};
+use crate::kmer::inputs::{inspect_jxk_inputs, resolve_samples};
 use crate::kmer::stage1_bucket::{run_stage1, Stage1Config};
-use crate::kmer::stage2_stats::{run_stage2_stats, Stage2StatsConfig, VennPatternCount};
+use crate::kmer::stage2_stats::{
+    run_stage2_stats, run_stage2_stats_from_jxk, Stage2StatsConfig, Stage2StatsJxkConfig,
+    VennPatternCount,
+};
 use anyhow::{bail, Context, Result};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -10,6 +13,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+const DIRECT_JXK_MAX_SAMPLES: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PairMode {
@@ -47,7 +52,6 @@ struct KstatsArgs {
     pub tmp_dir: Option<PathBuf>,
     pub max_run_size_mb: usize,
     pub bucket_bits: u8,
-    pub batch_size: usize,
     pub min_count: u32,
     pub keep_tmp: bool,
     pub force: bool,
@@ -109,6 +113,7 @@ pub fn kstats_run_py(
     log_path: Option<String>,
     progress_callback: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyDict>> {
+    let _ = batch_size;
     let mode = parse_mode(pair, venn).map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
     let args = KstatsArgs {
         db_inputs,
@@ -121,7 +126,6 @@ pub fn kstats_run_py(
         tmp_dir: tmp_dir.map(PathBuf::from),
         max_run_size_mb: max_run_size.max(1),
         bucket_bits,
-        batch_size: batch_size.max(1),
         min_count: min_count.max(1),
         keep_tmp,
         force,
@@ -163,6 +167,14 @@ pub fn kstats_run_py(
     Ok(out.unbind())
 }
 
+fn run_kstats(args: KstatsArgs) -> Result<KstatsSummary> {
+    if args.prefix.trim().is_empty() {
+        bail!("prefix cannot be empty");
+    }
+    let mode = args.mode;
+    run_kstats_jxk(args, mode)
+}
+
 fn parse_mode(pair: Option<&str>, venn: bool) -> Result<StatsMode> {
     match (pair, venn) {
         (Some(_), true) => bail!("`-pair` and `-venn` are mutually exclusive"),
@@ -172,27 +184,20 @@ fn parse_mode(pair: Option<&str>, venn: bool) -> Result<StatsMode> {
     }
 }
 
-fn run_kstats(args: KstatsArgs) -> Result<KstatsSummary> {
-    if args.prefix.trim().is_empty() {
-        bail!("prefix cannot be empty");
-    }
+fn run_kstats_jxk(args: KstatsArgs, mode: StatsMode) -> Result<KstatsSummary> {
     if args.db_inputs.is_empty() {
-        bail!("no input KMC database provided");
-    }
-    if args.batch_size == 0 {
-        bail!("batch_size must be > 0");
+        bail!("no input .jxk database provided");
     }
     if args.bucket_bits == 0 {
         bail!("bucket_bits must be > 0");
     }
-    let mode = args.mode;
 
     let samples = resolve_samples(&args.db_inputs, args.sample_ids.as_ref())?;
     if samples.len() < 2 {
-        bail!("kstats requires at least 2 KMC databases");
+        bail!("kstats requires at least 2 .jxk databases");
     }
 
-    let inspect = inspect_kmc_inputs(&samples)?;
+    let inspect = inspect_jxk_inputs(&samples)?;
     let out_dir = args.out_dir.clone();
     let tmp_dir = args
         .tmp_dir
@@ -204,21 +209,36 @@ fn run_kstats(args: KstatsArgs) -> Result<KstatsSummary> {
         .and_then(|x| x.checked_mul(8))
         .ok_or_else(|| anyhow::anyhow!("pairwise matrix byte size overflow"))?;
 
+    let direct_jxk_bits = if samples.len() <= DIRECT_JXK_MAX_SAMPLES && inspect.all_canonical {
+        inspect.common_bucket_bits
+    } else {
+        None
+    };
+
     let log_path = args.log_path.as_deref();
-    prepare_output_space(&out_dir, &tmp_dir, &args.prefix, mode, args.force)?;
-    let max_records_per_flush =
-        max_records_per_flush(args.memory_mb, args.threads, args.max_run_size_mb)?;
+    prepare_output_space(
+        &out_dir,
+        &tmp_dir,
+        &args.prefix,
+        mode,
+        args.force,
+        direct_jxk_bits.is_none(),
+    )?;
 
     emit_run_line(
         log_path,
         &format!(
-            "Rust kstats: samples={}, k={}, backend=bucket-parallel, threads={}, memory={}MB, bucket_bits={}, batch_size={}, matrix_bytes={}",
+            "Rust kstats: samples={}, k={}, backend={}, threads={}, memory={}MB, bucket_bits={}, matrix_bytes={}",
             samples.len(),
             inspect.k,
+            if direct_jxk_bits.is_some() {
+                "direct-jxk"
+            } else {
+                "bucket-parallel"
+            },
             args.threads,
             args.memory_mb,
-            args.bucket_bits,
-            args.batch_size,
+            direct_jxk_bits.unwrap_or(args.bucket_bits),
             matrix_bytes
         ),
     )?;
@@ -228,38 +248,63 @@ fn run_kstats(args: KstatsArgs) -> Result<KstatsSummary> {
     let stage2_progress = build_progress_callback(args.progress_callback.as_ref(), 2);
     let stage3_progress = build_progress_callback(args.progress_callback.as_ref(), 3);
 
-    emit_run_line(log_path, "Stage 1/3: KMC stream -> bucketed sorted runs")?;
-    emit_progress_callback(
-        progress_callback,
-        1,
-        0,
-        inspect.total_records.max(1) as usize,
-    )?;
-    run_stage1(&Stage1Config {
-        tmp_dir: &tmp_dir,
-        samples: &samples,
-        k: inspect.k,
-        min_count: args.min_count,
-        batch_size: args.batch_size,
-        bucket_bits: args.bucket_bits,
-        max_records_per_flush,
-        threads: args.threads,
-        progress_callback: stage1_progress.clone(),
-        progress_total: inspect.total_records.max(1),
-    })?;
+    let stage2 = if let Some(shared_bits) = direct_jxk_bits {
+        emit_run_line(
+            log_path,
+            "Stage 1/3: skipped (pre-bucketed canonical .jxk inputs)",
+        )?;
+        emit_progress_callback(progress_callback, 1, 1, 1)?;
 
-    emit_run_line(log_path, "Stage 2/3: bucket merge -> pairwise counts")?;
-    let stage2_total = 1u64 << args.bucket_bits;
-    emit_progress_callback(progress_callback, 2, 0, stage2_total.max(1) as usize)?;
-    let stage2 = run_stage2_stats(&Stage2StatsConfig {
-        tmp_dir: &tmp_dir,
-        n_samples: samples.len(),
-        bucket_bits: args.bucket_bits,
-        threads: args.threads,
-        collect_patterns: matches!(mode, StatsMode::Venn) && samples.len() > 2,
-        progress_callback: stage2_progress.clone(),
-        progress_total: stage2_total.max(1),
-    })?;
+        emit_run_line(
+            log_path,
+            "Stage 2/3: direct .jxk bucket merge -> pairwise counts",
+        )?;
+        let stage2_total = 1u64 << shared_bits;
+        emit_progress_callback(progress_callback, 2, 0, stage2_total.max(1) as usize)?;
+        run_stage2_stats_from_jxk(&Stage2StatsJxkConfig {
+            samples: &samples,
+            min_count: args.min_count,
+            bucket_bits: shared_bits,
+            threads: args.threads,
+            collect_patterns: matches!(mode, StatsMode::Venn) && samples.len() > 2,
+            progress_callback: stage2_progress.clone(),
+            progress_total: stage2_total.max(1),
+        })?
+    } else {
+        let max_records_per_flush =
+            max_records_per_flush(args.memory_mb, args.threads, args.max_run_size_mb)?;
+        emit_run_line(log_path, "Stage 1/3: .jxk stream -> bucketed sorted runs")?;
+        emit_progress_callback(
+            progress_callback,
+            1,
+            0,
+            inspect.total_records.max(1) as usize,
+        )?;
+        run_stage1(&Stage1Config {
+            tmp_dir: &tmp_dir,
+            samples: &samples,
+            k: inspect.k,
+            min_count: args.min_count,
+            bucket_bits: args.bucket_bits,
+            max_records_per_flush,
+            threads: args.threads,
+            progress_callback: stage1_progress.clone(),
+            progress_total: inspect.total_records.max(1),
+        })?;
+
+        emit_run_line(log_path, "Stage 2/3: bucket merge -> pairwise counts")?;
+        let stage2_total = 1u64 << args.bucket_bits;
+        emit_progress_callback(progress_callback, 2, 0, stage2_total.max(1) as usize)?;
+        run_stage2_stats(&Stage2StatsConfig {
+            tmp_dir: &tmp_dir,
+            n_samples: samples.len(),
+            bucket_bits: args.bucket_bits,
+            threads: args.threads,
+            collect_patterns: matches!(mode, StatsMode::Venn) && samples.len() > 2,
+            progress_callback: stage2_progress.clone(),
+            progress_total: stage2_total.max(1),
+        })?
+    };
 
     emit_run_line(log_path, "Stage 3/3: write statistics tables")?;
     let stage3_total = output_row_total(mode, samples.len(), stage2.venn_patterns.as_ref());
@@ -278,9 +323,14 @@ fn run_kstats(args: KstatsArgs) -> Result<KstatsSummary> {
         stage3_total.max(1),
         matrix_bytes,
         args.threads,
+        if direct_jxk_bits.is_some() {
+            "direct-jxk"
+        } else {
+            "bucket-parallel"
+        },
     )?;
 
-    if !args.keep_tmp {
+    if direct_jxk_bits.is_none() && !args.keep_tmp && tmp_dir.exists() {
         fs::remove_dir_all(&tmp_dir)
             .with_context(|| format!("failed to remove tmp dir: {}", tmp_dir.display()))?;
     }
@@ -293,6 +343,7 @@ fn prepare_output_space(
     prefix: &str,
     mode: StatsMode,
     force: bool,
+    need_tmp_dir: bool,
 ) -> Result<()> {
     fs::create_dir_all(out_dir)
         .with_context(|| format!("failed to create output dir: {}", out_dir.display()))?;
@@ -304,23 +355,25 @@ fn prepare_output_space(
             );
         }
     }
-    if tmp_dir.exists() {
-        if force {
-            fs::remove_dir_all(tmp_dir).with_context(|| {
-                format!(
-                    "failed to clear tmp dir before rerun: {}",
+    if need_tmp_dir {
+        if tmp_dir.exists() {
+            if force {
+                fs::remove_dir_all(tmp_dir).with_context(|| {
+                    format!(
+                        "failed to clear tmp dir before rerun: {}",
+                        tmp_dir.display()
+                    )
+                })?;
+            } else if tmp_dir.read_dir()?.next().is_some() {
+                bail!(
+                    "tmp dir already exists and is not empty: {} (use --force to overwrite)",
                     tmp_dir.display()
-                )
-            })?;
-        } else if tmp_dir.read_dir()?.next().is_some() {
-            bail!(
-                "tmp dir already exists and is not empty: {} (use --force to overwrite)",
-                tmp_dir.display()
-            );
+                );
+            }
         }
+        fs::create_dir_all(tmp_dir)
+            .with_context(|| format!("failed to create tmp dir: {}", tmp_dir.display()))?;
     }
-    fs::create_dir_all(tmp_dir)
-        .with_context(|| format!("failed to create tmp dir: {}", tmp_dir.display()))?;
     Ok(())
 }
 
@@ -362,6 +415,7 @@ fn output_row_total(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_outputs(
     out_dir: &Path,
     prefix: &str,
@@ -375,6 +429,7 @@ fn write_outputs(
     progress_total: u64,
     matrix_bytes: u64,
     using_threads: usize,
+    backend: &str,
 ) -> Result<KstatsSummary> {
     let mut pair_intersection_path = None::<PathBuf>;
     let mut pair_union_path = None::<PathBuf>;
@@ -465,7 +520,7 @@ fn write_outputs(
         k,
         matrix_bytes,
         using_threads,
-        backend: "bucket-parallel".to_string(),
+        backend: backend.to_string(),
     })
 }
 

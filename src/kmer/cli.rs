@@ -1,8 +1,10 @@
 use crate::kmer::format::SampleEntry;
-use crate::kmer::inputs::{inspect_kmc_inputs, resolve_samples};
+use crate::kmer::inputs::{inspect_jxk_inputs, resolve_samples};
 use crate::kmer::progress::ProgressFn;
 use crate::kmer::stage1_bucket::{run_stage1, Stage1Config};
-use crate::kmer::stage2_merge::{load_stage2_manifest, run_stage2, Stage2Config};
+use crate::kmer::stage2_merge::{
+    load_stage2_manifest, run_stage2, run_stage2_from_jxk, Stage2Config, Stage2JxkConfig,
+};
 use crate::kmer::stage3_concat::{run_stage3, Stage3Config, Stage3Summary};
 use crate::pgen::{count_pgen_variants, count_psam_samples};
 use anyhow::{bail, Context, Result};
@@ -13,6 +15,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+const DIRECT_JXK_MAX_SAMPLES: usize = 128;
 
 #[derive(Debug)]
 pub struct KmergeArgs {
@@ -26,7 +30,6 @@ pub struct KmergeArgs {
     pub tmp_dir: Option<PathBuf>,
     pub max_run_size_mb: usize,
     pub bucket_bits: u8,
-    pub batch_size: usize,
     pub min_count: u32,
     pub resume: bool,
     pub keep_tmp: bool,
@@ -77,6 +80,7 @@ pub fn kmerge_run_py(
     log_path: Option<String>,
     progress_callback: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyDict>> {
+    let _ = batch_size;
     let args = KmergeArgs {
         db_inputs,
         sample_ids,
@@ -88,7 +92,6 @@ pub fn kmerge_run_py(
         tmp_dir: tmp_dir.map(PathBuf::from),
         max_run_size_mb: max_run_size.max(1),
         bucket_bits,
-        batch_size: batch_size.max(1),
         min_count: min_count.max(1),
         resume,
         keep_tmp,
@@ -115,7 +118,7 @@ pub fn kmerge_run_py(
 
 pub fn run_kmerge(args: KmergeArgs) -> Result<Stage3Summary> {
     if args.db_inputs.is_empty() {
-        bail!("no input KMC database provided");
+        bail!("no input .jxk database provided");
     }
     if args.prefix.trim().is_empty() {
         bail!("prefix cannot be empty");
@@ -141,7 +144,7 @@ pub fn run_kmerge(args: KmergeArgs) -> Result<Stage3Summary> {
             "single-sample kmerge with freq > 0 filters out all present k-mers; use freq=0.0 or provide multiple samples"
         );
     }
-    let inspect = inspect_kmc_inputs(&samples)?;
+    let inspect = inspect_jxk_inputs(&samples)?;
     let k = inspect.k;
     let log_path = args.log_path.as_deref();
     let progress_callback = args.progress_callback.as_deref();
@@ -163,48 +166,28 @@ pub fn run_kmerge(args: KmergeArgs) -> Result<Stage3Summary> {
         return load_existing_summary(&out_dir, &args.prefix, k, samples.len() as u64);
     }
 
-    let max_records_per_flush =
-        max_records_per_flush(args.memory_mb, args.threads, args.max_run_size_mb)?;
+    let direct_jxk_bits = if samples.len() <= DIRECT_JXK_MAX_SAMPLES && inspect.all_canonical {
+        inspect.common_bucket_bits
+    } else {
+        None
+    };
 
     emit_run_line(
         log_path,
         &format!(
-            "Rust kmerge: samples={}, k={}, threads={}, memory={}MB, bucket_bits={}, batch_size={}",
+            "Rust kmerge: samples={}, k={}, threads={}, memory={}MB, bucket_bits={}, mode={}",
             samples.len(),
             k,
             args.threads,
             args.memory_mb,
-            args.bucket_bits,
-            args.batch_size
+            direct_jxk_bits.unwrap_or(args.bucket_bits),
+            if direct_jxk_bits.is_some() {
+                "direct-jxk"
+            } else {
+                "repartition"
+            }
         ),
     )?;
-
-    if !(args.resume && is_stage_done(&tmp_dir.join("stage1.done"))) {
-        emit_run_line(log_path, "Stage 1/3: KMC stream -> bucketed sorted runs")?;
-        emit_progress_callback(
-            progress_callback,
-            1,
-            0,
-            inspect.total_records.max(1) as usize,
-        )?;
-        run_stage1(&Stage1Config {
-            tmp_dir: &tmp_dir,
-            samples: &samples,
-            k,
-            min_count: args.min_count,
-            batch_size: args.batch_size,
-            bucket_bits: args.bucket_bits,
-            max_records_per_flush,
-            threads: args.threads,
-            progress_callback: stage1_progress.clone(),
-            progress_total: inspect.total_records.max(1),
-        })?;
-    } else {
-        emit_run_line(
-            log_path,
-            "Stage 1/3: resume hit, reusing existing sorted runs",
-        )?;
-    }
 
     let cached_parts = if args.resume && is_stage_done(&tmp_dir.join("stage2.done")) {
         match load_stage2_manifest(&tmp_dir) {
@@ -227,7 +210,7 @@ pub fn run_kmerge(args: KmergeArgs) -> Result<Stage3Summary> {
             _ => {
                 emit_run_line(
                     log_path,
-                    "Stage 2/3: cached bucket parts are incomplete; rebuilding Stage 2 from Stage 1 runs",
+                    "Stage 2/3: cached bucket parts are incomplete; rebuilding Stage 2",
                 )?;
                 None
             }
@@ -238,7 +221,57 @@ pub fn run_kmerge(args: KmergeArgs) -> Result<Stage3Summary> {
 
     let parts = if let Some(parts) = cached_parts {
         parts
+    } else if let Some(shared_bits) = direct_jxk_bits {
+        emit_run_line(
+            log_path,
+            "Stage 1/3: skipped (pre-bucketed canonical .jxk inputs)",
+        )?;
+        emit_progress_callback(progress_callback, 1, 1, 1)?;
+        emit_run_line(
+            log_path,
+            "Stage 2/3: direct .jxk bucket merge -> compressed PGEN part files",
+        )?;
+        let stage2_total = 1u64 << shared_bits;
+        emit_progress_callback(progress_callback, 2, 0, stage2_total as usize)?;
+        run_stage2_from_jxk(&Stage2JxkConfig {
+            tmp_dir: &tmp_dir,
+            samples: &samples,
+            min_count: args.min_count,
+            freq: args.freq,
+            bucket_bits: shared_bits,
+            threads: args.threads,
+            progress_callback: stage2_progress.clone(),
+            progress_total: stage2_total.max(1),
+        })?
     } else {
+        let max_records_per_flush =
+            max_records_per_flush(args.memory_mb, args.threads, args.max_run_size_mb)?;
+        if !(args.resume && is_stage_done(&tmp_dir.join("stage1.done"))) {
+            emit_run_line(log_path, "Stage 1/3: .jxk stream -> bucketed sorted runs")?;
+            emit_progress_callback(
+                progress_callback,
+                1,
+                0,
+                inspect.total_records.max(1) as usize,
+            )?;
+            run_stage1(&Stage1Config {
+                tmp_dir: &tmp_dir,
+                samples: &samples,
+                k,
+                min_count: args.min_count,
+                bucket_bits: args.bucket_bits,
+                max_records_per_flush,
+                threads: args.threads,
+                progress_callback: stage1_progress.clone(),
+                progress_total: inspect.total_records.max(1),
+            })?;
+        } else {
+            emit_run_line(
+                log_path,
+                "Stage 1/3: resume hit, reusing existing sorted runs",
+            )?;
+        }
+
         emit_run_line(
             log_path,
             "Stage 2/3: bucket merge -> compressed PGEN part files",

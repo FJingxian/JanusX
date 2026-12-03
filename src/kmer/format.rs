@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 pub struct SampleEntry {
     pub index: u32,
     pub sample_id: String,
-    pub kmc_prefix: String,
+    pub jxk_path: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

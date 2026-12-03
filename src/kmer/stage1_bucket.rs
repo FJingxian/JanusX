@@ -1,6 +1,6 @@
 use crate::kmer::encode::{bucket_id_from_code, canonical_code};
-use crate::kmer::ffi::kmc_reader::KmcReader;
 use crate::kmer::format::SampleEntry;
+use crate::kmer::jxk::JxkFile;
 use crate::kmer::progress::ProgressFn;
 use crate::kmer::record::{write_rec, KmerPresenceRec};
 use anyhow::{Context, Result};
@@ -17,7 +17,6 @@ pub struct Stage1Config<'a> {
     pub samples: &'a [SampleEntry],
     pub k: u32,
     pub min_count: u32,
-    pub batch_size: usize,
     pub bucket_bits: u8,
     pub max_records_per_flush: usize,
     pub threads: usize,
@@ -56,7 +55,7 @@ fn process_sample(
     run_counters: &Arc<Vec<AtomicUsize>>,
     progress_done: &Arc<AtomicU64>,
 ) -> Result<()> {
-    let mut reader = KmcReader::open(&sample.kmc_prefix, config.k)
+    let reader = JxkFile::open(Path::new(&sample.jxk_path))
         .with_context(|| format!("failed to open sample {}", sample.sample_id))?;
     let n_buckets = 1usize << config.bucket_bits;
     let mut bucket_buffers = (0..n_buckets)
@@ -65,14 +64,15 @@ fn process_sample(
     let mut total_buffered = 0usize;
     let per_bucket_limit = config.max_records_per_flush.max(1);
 
-    let mut kmer_buf = vec![0u64; config.batch_size.max(1)];
-    let mut count_buf = vec![0u32; config.batch_size.max(1)];
-    let db_is_canonical = reader.kmers_are_canonical();
+    let mut kmer_buf = Vec::new();
+    let mut count_buf = Vec::new();
+    let db_is_canonical = reader.header.is_canonical();
+    let src_buckets = reader.header.n_buckets();
 
-    loop {
-        let n = reader.read_batch(&mut kmer_buf, &mut count_buf)?;
+    for src_b in 0..src_buckets {
+        let n = reader.read_bucket(src_b, &mut kmer_buf, &mut count_buf)?;
         if n == 0 {
-            break;
+            continue;
         }
         if let Some(cb) = &config.progress_callback {
             let done = progress_done.fetch_add(n as u64, Ordering::Relaxed) + n as u64;

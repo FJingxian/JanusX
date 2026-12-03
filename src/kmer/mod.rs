@@ -1,9 +1,9 @@
 pub mod cli;
 pub mod count;
 pub mod encode;
-pub mod ffi;
 pub mod format;
 pub mod inputs;
+pub mod jxk;
 pub mod progress;
 pub mod record;
 pub mod stage1_bucket;

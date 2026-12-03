@@ -16,7 +16,7 @@ from ._common.config_render import emit_cli_configuration
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.log import get_log_spool_path, setup_logging
 from ._common.outprefix import apply_output_prefix_compat
-from ._common.pathcheck import format_kmc_db_pair_for_display, format_path_for_display, safe_expanduser
+from ._common.pathcheck import format_path_for_display, safe_expanduser
 from ._common.progress import ProgressAdapter, log_success
 from ._common.threads import detect_effective_threads, format_requested_thread_usage
 
@@ -130,13 +130,13 @@ def build_parser():
         formatter_class=cli_help_formatter(),
         epilog=minimal_help_epilog(
             [
-                "jx kstats -db sample_A sample_B -pair both -o out/kstats",
+                "jx kstats -db sample_A.jxk sample_B.jxk -pair both -o out/kstats",
                 "jx kstats -db sample_A -db sample_B -venn -o out/pairAB",
-                "jx kstats -db './panel/*.jx*' -venn -o out/panel_venn",
-                "jx kstats -db panel.kmc.tsv -pair intersection -sid A B C -o out/kstats -t 8 -mem 8",
+                "jx kstats -db './panel/*.jxk' -venn -o out/panel_venn",
+                "jx kstats -db panel.jxk.tsv -pair intersection -sid A B C -o out/kstats -t 8 -mem 8",
             ]
         ),
-        description="Compute k-mer pairwise and Venn statistics from KMC databases using Rust backends.",
+        description="Compute k-mer pairwise and Venn statistics from JanusX .jxk databases using Rust backends.",
     )
 
     required = parser.add_argument_group("Required arguments")
@@ -150,7 +150,7 @@ def build_parser():
         action="append",
         required=True,
         help=(
-            "Input KMC databases. Supports KMC prefix, .kmc_pre/.kmc_suf path, "
+            "Input JanusX .jxk k-mer databases. Supports .jxk file path or prefix, "
             "directory/glob auto-discovery, or a one/two-column text file."
         ),
     )
@@ -222,13 +222,13 @@ def build_parser():
         "--batch-size",
         type=int,
         default=65_536,
-        help="Per-sample KMC streaming batch size (default: 65536).",
+        help="Batch size hint for Stage 1 fallback re-bucketing (default: 65536).",
     )
     advanced.add_argument(
         "--min-count",
         type=int,
         default=1,
-        help="Minimum within-sample KMC count to keep after opening DB (default: 1).",
+        help="Minimum within-sample .jxk k-mer count to keep after opening DB (default: 1).",
     )
     advanced.add_argument(
         "--keep-tmp",
@@ -293,11 +293,11 @@ def main() -> int:
         return 1
     resolved_n_samples = int(resolved["n_samples"])
     resolved_sample_ids = [str(x) for x in resolved["sample_ids"]]
-    resolved_prefixes = [str(x) for x in resolved["prefixes"]]
+    resolved_paths = [str(x) for x in resolved["prefixes"]]
     emit_cli_configuration(
         logger,
         app_title="JanusX kstats",
-        config_title="KMC pairwise k-mer statistics",
+        config_title="Pairwise .jxk k-mer statistics",
         host=socket.gethostname(),
         sections=[
             (
@@ -338,12 +338,11 @@ def main() -> int:
         ],
         footer_rows=[("Output prefix", outprefix)],
     )
-    logger.info("Resolved KMC DB pairs:")
-    for idx, (sample_id, resolved_prefix) in enumerate(
-        zip(resolved_sample_ids, resolved_prefixes), start=1
+    logger.info("Resolved .jxk databases:")
+    for idx, (sample_id, resolved_path) in enumerate(
+        zip(resolved_sample_ids, resolved_paths), start=1
     ):
-        kmc_pre, kmc_suf = format_kmc_db_pair_for_display(resolved_prefix)
-        logger.info(f"  [{idx}] {sample_id}\t{kmc_pre} | {kmc_suf}")
+        logger.info(f"  [{idx}] {sample_id}\t{format_path_for_display(resolved_path)}")
     progress_ui = _KstatsCliProgress()
     try:
         summary = jxrs.kstats_run(

@@ -16,7 +16,7 @@ from ._common.config_render import emit_cli_configuration
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.log import get_log_spool_path, setup_logging
 from ._common.outprefix import apply_output_prefix_compat
-from ._common.pathcheck import format_kmc_db_pair_for_display, format_path_for_display, safe_expanduser
+from ._common.pathcheck import format_path_for_display, safe_expanduser
 from ._common.progress import ProgressAdapter, log_success
 from ._common.threads import detect_effective_threads, format_requested_thread_usage
 
@@ -130,14 +130,14 @@ def build_parser():
         formatter_class=cli_help_formatter(),
         epilog=minimal_help_epilog(
             [
-                "jx kmerge -db /data/kmc/S001 /data/kmc/S002 -o out/maize_k31",
-                "jx kmerge -db '/data/kmc/*' -o out/maize_k31",
-                "jx kmerge -db samples.kmc.tsv -o out/maize_k31 -t 32 -mem 128",
-                "jx kmerge -db sampleA.kmc_pre sampleB.kmc_pre -o out/panel --resume",
+                "jx kmerge -db /data/jxk/S001.jxk /data/jxk/S002.jxk -o out/maize_k31",
+                "jx kmerge -db '/data/jxk/*.jxk' -o out/maize_k31",
+                "jx kmerge -db samples.jxk.tsv -o out/maize_k31 -t 32 -mem 128",
+                "jx kmerge -db sampleA sampleB -o out/panel --resume",
             ]
         ),
         description=(
-            "Merge multi-sample KMC databases directly into a compressed PLINK 2 pfile "
+            "Merge multi-sample JanusX .jxk k-mer databases directly into a compressed PLINK 2 pfile "
             "(.pgen/.pvar.zst/.psam, IDs use reversible k{K}h<hex>; PLINK command: "
             "--pfile PREFIX vzs) and write <prefix>.kmerge.log."
         ),
@@ -154,7 +154,7 @@ def build_parser():
         action="append",
         required=True,
         help=(
-            "Input KMC databases. Supports KMC prefix, .kmc_pre/.kmc_suf path, "
+            "Input JanusX .jxk k-mer databases. Supports .jxk file path or prefix, "
             "directory/glob auto-discovery, or a one/two-column text file."
         ),
     )
@@ -215,13 +215,13 @@ def build_parser():
         "--batch-size",
         type=int,
         default=1_048_576,
-        help="KMC batch size per read call (default: 1048576).",
+        help="Batch size hint for Stage 1 fallback re-bucketing (default: 1048576).",
     )
     advanced.add_argument(
         "--min-count",
         type=int,
         default=1,
-        help="Minimum within-sample KMC count to keep (default: 1).",
+        help="Minimum within-sample .jxk k-mer count to keep (default: 1).",
     )
     advanced.add_argument(
         "--resume",
@@ -287,12 +287,12 @@ def main() -> int:
         return 1
     resolved_n_samples = int(resolved["n_samples"])
     resolved_sample_ids = [str(x) for x in resolved["sample_ids"]]
-    resolved_prefixes = [str(x) for x in resolved["prefixes"]]
+    resolved_paths = [str(x) for x in resolved["prefixes"]]
 
     if resolved_n_samples == 1 and float(args.freq) > 0.0:
         parser.error(
             "single-sample kmerge with -freq > 0 filters out all present k-mers; "
-            "use -freq 0.0 or provide multiple resolved KMC databases."
+            "use -freq 0.0 or provide multiple resolved .jxk databases."
         )
 
     if threads > detected_threads:
@@ -305,7 +305,7 @@ def main() -> int:
     emit_cli_configuration(
         logger,
         app_title="JanusX kmerge",
-        config_title="Multi-sample KMC merge",
+        config_title="Multi-sample .jxk merge",
         host=socket.gethostname(),
         sections=[
             (
@@ -346,12 +346,11 @@ def main() -> int:
         ],
         footer_rows=[("Output prefix", outprefix)],
     )
-    logger.info("Resolved KMC DB pairs:")
-    for idx, (sample_id, resolved_prefix) in enumerate(
-        zip(resolved_sample_ids, resolved_prefixes), start=1
+    logger.info("Resolved .jxk databases:")
+    for idx, (sample_id, resolved_path) in enumerate(
+        zip(resolved_sample_ids, resolved_paths), start=1
     ):
-        kmc_pre, kmc_suf = format_kmc_db_pair_for_display(resolved_prefix)
-        logger.info(f"  [{idx}] {sample_id}\t{kmc_pre} | {kmc_suf}")
+        logger.info(f"  [{idx}] {sample_id}\t{format_path_for_display(resolved_path)}")
     progress_ui = _KmergeCliProgress()
 
     try:

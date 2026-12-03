@@ -272,9 +272,7 @@ pub(crate) fn reml_loglike_opt_snp_with_workspace(
     workspace: &mut RemlWorkspace,
 ) -> f64 {
     if let Some(snp_slice) = snp {
-        return reml_loglike_with_workspace(
-            log10_lbd, s, xcov, y, snp_slice, n, p_cov, workspace,
-        );
+        return reml_loglike_with_workspace(log10_lbd, s, xcov, y, snp_slice, n, p_cov, workspace);
     }
 
     workspace.last_log10_lbd = None;

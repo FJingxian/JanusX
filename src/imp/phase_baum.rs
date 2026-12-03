@@ -137,8 +137,9 @@ fn parse_beta_cache_budget_mb(raw: &str) -> Result<Option<usize>, ()> {
 
 fn resolve_beta_cache_budget_bytes(raw: Option<&str>) -> Option<usize> {
     match raw {
-        Some(value) => parse_beta_cache_budget_mb(value)
-            .unwrap_or(Some(DEFAULT_PHASE_BETA_CACHE_BUDGET_BYTES)),
+        Some(value) => {
+            parse_beta_cache_budget_mb(value).unwrap_or(Some(DEFAULT_PHASE_BETA_CACHE_BUDGET_BYTES))
+        }
         None => Some(DEFAULT_PHASE_BETA_CACHE_BUDGET_BYTES),
     }
 }
@@ -1803,7 +1804,11 @@ fn prepare_event_sample_from_clusters_with_budget(
         let block_beta_cache_len = max_block_slots
             .checked_mul(beta_cache_values_per_slot)
             .ok_or_else(|| "event HMM block backward cache size overflow".to_owned())?;
-        let checkpoint_values_per_block = if single_track { state_count } else { track_values };
+        let checkpoint_values_per_block = if single_track {
+            state_count
+        } else {
+            track_values
+        };
         let checkpoint_len = block_count
             .checked_mul(checkpoint_values_per_block)
             .ok_or_else(|| "event HMM backward checkpoint size overflow".to_owned())?;
@@ -1822,8 +1827,8 @@ fn prepare_event_sample_from_clusters_with_budget(
         beta_checkpoints.shrink_to(0);
     }
     if count_profiling_enabled() {
-        let bytes = vec_cap_bytes(&beta_cache).saturating_add(vec_cap_bytes(&beta_checkpoints))
-            as u64;
+        let bytes =
+            vec_cap_bytes(&beta_cache).saturating_add(vec_cap_bytes(&beta_checkpoints)) as u64;
         COUNT_BETA_CACHE_BYTES.fetch_add(bytes, DetailOrdering::Relaxed);
         PEAK_BETA_CACHE_BYTES.fetch_max(bytes, DetailOrdering::Relaxed);
         if single_track {
@@ -2198,9 +2203,7 @@ fn reconstruct_backward_block(run: &mut PreparedEventSample, block: usize) {
                 }
             }
         }
-        if cluster_index + 1 < cluster_count
-            && is_unphased_event(run.clusters[cluster_index + 1])
-        {
+        if cluster_index + 1 < cluster_count && is_unphased_event(run.clusters[cluster_index + 1]) {
             copy_track(&mut run.beta_local, 0, 1, state_count);
             copy_track(&mut run.beta_local, 0, 2, state_count);
         }

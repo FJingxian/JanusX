@@ -1463,7 +1463,11 @@ fn paint_chromosome_ancestry_with_divergent_with_opts_impl(
             .iter()
             .take_while(|&&(s, _)| s < start_s)
             .count();
-        if n > 0 { n } else { n_ref_haps }
+        if n > 0 {
+            n
+        } else {
+            n_ref_haps
+        }
     } else {
         n_ref_haps
     };
@@ -3781,9 +3785,7 @@ fn build_common_genetic_grid_steps(
             let n_sub = (last_mb - first_mb + 1) as usize;
             for (sub_i, mb) in (first_mb..=last_mb).enumerate() {
                 let sub_lo = (mb * PLATEAU_SUBBIN_BP).max(bp_lo);
-                let sub_hi_excl = ((mb + 1) * PLATEAU_SUBBIN_BP)
-                    .min(bp_hi_excl)
-                    .max(sub_lo);
+                let sub_hi_excl = ((mb + 1) * PLATEAU_SUBBIN_BP).min(bp_hi_excl).max(sub_lo);
                 let sub_mid_cm =
                     grid_start_cm + step * ((sub_i as f64 + 0.5) / (n_sub as f64).max(1.0));
                 raw_bins.push((sub_lo, sub_hi_excl, grid_start_cm, grid_end_cm, sub_mid_cm));
@@ -4656,8 +4658,9 @@ pub fn paint_chromosome_ancestry_fb_cancellable(
     };
 
     // Helper computing scaled per-step emissions `(scaled_emit, step_max_comps)` for one haplotype.
-    let compute_hap_emissions =
-        |tgt_local_h: usize, use_near: bool| -> Result<(Vec<f32>, Vec<u32>), String> {
+    let compute_hap_emissions = |tgt_local_h: usize,
+                                 use_near: bool|
+     -> Result<(Vec<f32>, Vec<u32>), String> {
         const FOUNDER_MISSING_CREDIT_RATIO: f32 = 0.75;
         let tgt_col = n_ref_haps + tgt_local_h;
         let candidates = &per_target_candidates[tgt_local_h];
@@ -4716,23 +4719,24 @@ pub fn paint_chromosome_ancestry_fb_cancellable(
             });
             near_scores.clear();
             for (c_idx, &ref_col) in candidates.iter().enumerate() {
-                let (comp, info_sum, raw_score, comp_freq, mis_freq, mis_flat) = if let Some(ref weights) = ref_weights {
-                    hap_major.count_mismatches_weighted(
-                        tgt_col,
-                        ref_col,
-                        m_start,
-                        m_end,
-                        weights,
-                        match_reward,
-                        flat_mismatch_delta,
-                        hap_freq_mismatch_delta,
-                        hap_freq_info_shift,
-                    )
-                } else {
-                    let (c, m) = hap_major.count_mismatches(tgt_col, ref_col, m_start, m_end);
-                    let info = c as f32 * match_reward;
-                    (c, info, info - m as f32 * flat_mismatch_delta, 0, 0, m)
-                };
+                let (comp, info_sum, raw_score, comp_freq, mis_freq, mis_flat) =
+                    if let Some(ref weights) = ref_weights {
+                        hap_major.count_mismatches_weighted(
+                            tgt_col,
+                            ref_col,
+                            m_start,
+                            m_end,
+                            weights,
+                            match_reward,
+                            flat_mismatch_delta,
+                            hap_freq_mismatch_delta,
+                            hap_freq_info_shift,
+                        )
+                    } else {
+                        let (c, m) = hap_major.count_mismatches(tgt_col, ref_col, m_start, m_end);
+                        let info = c as f32 * match_reward;
+                        (c, info, info - m as f32 * flat_mismatch_delta, 0, 0, m)
+                    };
                 if let Some((freq, flat)) = near_shifts {
                     if comp > 0 {
                         let near = f64::from(raw_score)
@@ -4804,15 +4808,17 @@ pub fn paint_chromosome_ancestry_fb_cancellable(
         };
         let em_emissions: Vec<(usize, Vec<f32>, Vec<bool>)> = em_haps
             .par_iter()
-            .map(|&h| -> Result<Option<(usize, Vec<f32>, Vec<bool>)>, String> {
-                // Fit g under the existing model to isolate the final emission change.
-                let (e, smc) = compute_hap_emissions(h, false)?;
-                if smc.iter().all(|&c| c == 0) {
-                    return Ok(None);
-                }
-                let obs: Vec<bool> = smc.into_iter().map(|c| c > 0).collect();
-                Ok(Some((h, e, obs)))
-            })
+            .map(
+                |&h| -> Result<Option<(usize, Vec<f32>, Vec<bool>)>, String> {
+                    // Fit g under the existing model to isolate the final emission change.
+                    let (e, smc) = compute_hap_emissions(h, false)?;
+                    if smc.iter().all(|&c| c == 0) {
+                        return Ok(None);
+                    }
+                    let obs: Vec<bool> = smc.into_iter().map(|c| c > 0).collect();
+                    Ok(Some((h, e, obs)))
+                },
+            )
             .collect::<Result<Vec<_>, String>>()?
             .into_iter()
             .flatten()
@@ -4848,13 +4854,8 @@ pub fn paint_chromosome_ancestry_fb_cancellable(
                     );
                 let tot_w: f64 = tot_weights.iter().sum();
                 if tot_w > 1e-4 {
-                    g_hat = maximize_in_panel_recomb_g(
-                        &tot_jumps,
-                        &tot_weights,
-                        &d_morgan,
-                        1.0,
-                        25.0,
-                    );
+                    g_hat =
+                        maximize_in_panel_recomb_g(&tot_jumps, &tot_weights, &d_morgan, 1.0, 25.0);
                 }
             }
         }
@@ -7157,7 +7158,10 @@ mod tests {
             assert_eq!(segs_def.len(), segs_di.len());
             assert_eq!(divs_def.len(), divs_di.len());
             for (a, b) in segs_def.iter().zip(segs_di.iter()) {
-                assert_eq!((a.parent_sample, a.start_bp, a.end_bp), (b.parent_sample, b.start_bp, b.end_bp));
+                assert_eq!(
+                    (a.parent_sample, a.start_bp, a.end_bp),
+                    (b.parent_sample, b.start_bp, b.end_bp)
+                );
             }
             for (a, b) in divs_def.iter().zip(divs_di.iter()) {
                 assert_eq!((a.start_bp, a.end_bp), (b.start_bp, b.end_bp));
@@ -8572,7 +8576,11 @@ mod tests {
         );
         assert_eq!(segs[0].parent_sample, 0);
         assert_eq!(segs[1].parent_sample, 1);
-        assert_eq!(divs.len(), 1, "expected 1 out-of-panel divergent tail, got {divs:?}");
+        assert_eq!(
+            divs.len(),
+            1,
+            "expected 1 out-of-panel divergent tail, got {divs:?}"
+        );
         assert!(divs[0].start_bp >= pos[148]);
         // Verify all bins inside the long missing gap [pos[80]..pos[109]] are retained
         // with zero soft dosage entries and missing_mass == 1.0.
@@ -8581,7 +8589,8 @@ mod tests {
             let e = bins.bin_ends_bp[b];
             if s >= pos[80] && e <= pos[109] {
                 assert_eq!(
-                    bins.bin_ptr[b], bins.bin_ptr[b + 1],
+                    bins.bin_ptr[b],
+                    bins.bin_ptr[b + 1],
                     "long missing gap bin [{s}, {e}] must emit zero soft dosage entries"
                 );
                 assert!(
@@ -8636,7 +8645,10 @@ mod tests {
         let near = paint(true);
         assert!(near.verify_mass_conservation(1e-5).is_ok());
         let unknown = |bins: &super::ChromosomeAncestryBinsSparse, sample| {
-            bins.unknown_mass.chunks_exact(3).map(|m| m[sample]).sum::<f32>()
+            bins.unknown_mass
+                .chunks_exact(3)
+                .map(|m| m[sample])
+                .sum::<f32>()
                 / bins.bin_starts_bp.len() as f32
         };
         let clean = unknown(&near, 0);
@@ -8703,7 +8715,11 @@ mod tests {
             (580_000, [1.0, 1.0]),
         ] {
             let b = bridged.bin_ends_bp.partition_point(|&end| end < site);
-            assert_eq!(&default.missing_mass[2 * b..2 * b + 2], &[1.0, 1.0], "{site}");
+            assert_eq!(
+                &default.missing_mass[2 * b..2 * b + 2],
+                &[1.0, 1.0],
+                "{site}"
+            );
             assert_eq!(&bridged.missing_mass[2 * b..2 * b + 2], &expected, "{site}");
         }
     }
@@ -8793,11 +8809,7 @@ mod tests {
             true,
         );
         let tot_j: f64 = sj.iter().sum();
-        let tot_m: f64 = sw
-            .iter()
-            .zip(d_morgan.iter())
-            .map(|(&w, &dm)| w * dm)
-            .sum();
+        let tot_m: f64 = sw.iter().zip(d_morgan.iter()).map(|(&w, &dm)| w * dm).sum();
         let g_ratio = (tot_j / tot_m).clamp(1.0, 25.0);
         let g_exact = super::maximize_in_panel_recomb_g(&sj, &sw, &d_morgan, 1.0, 25.0);
         let q_ratio = super::eval_in_panel_recomb_q(&sj, &sw, &d_morgan, g_ratio);
@@ -8843,10 +8855,8 @@ mod tests {
         //   - bins 2..20 (18 empty bins spanning 0.90 cM >= 0.50 cM) must be explicitly
         //     instantiated with m_start == m_end.
         let mut map = super::GeneticMap::constant(1.0);
-        map.chrom_points.insert(
-            "chr1".to_string(),
-            vec![(10_000, 0.0), (1_060_000, 1.05)],
-        );
+        map.chrom_points
+            .insert("chr1".to_string(), vec![(10_000, 0.0), (1_060_000, 1.05)]);
         let pos = vec![10_000u64, 70_000, 1_020_000];
         let cm = vec![0.00_f64, 0.06, 1.01];
         let steps = super::build_common_genetic_grid_steps(&cm, &pos, 0.05, Some((&map, "chr1")));
@@ -8893,7 +8903,10 @@ mod tests {
         );
         let mut seen = 0usize;
         for (idx, s) in edge_steps.iter().enumerate() {
-            assert_eq!(s.m_start, seen, "bin {idx} must form a contiguous partition");
+            assert_eq!(
+                s.m_start, seen,
+                "bin {idx} must form a contiguous partition"
+            );
             seen = s.m_end;
             for m in s.m_start..s.m_end {
                 assert!(
@@ -8905,7 +8918,11 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen, edge_pos.len(), "every SNP must be assigned to exactly one bin");
+        assert_eq!(
+            seen,
+            edge_pos.len(),
+            "every SNP must be assigned to exactly one bin"
+        );
 
         // Verify zero-width half-open bins (adjacent cM boundaries inverting to the same
         // integer bp) are skipped rather than exported as overlapping 1-bp intervals.
@@ -8919,12 +8936,8 @@ mod tests {
             .iter()
             .map(|&bp| zw_map.interpolate_cm("chrZ", bp))
             .collect();
-        let zw_steps = super::build_common_genetic_grid_steps(
-            &zw_cm,
-            &zw_pos,
-            0.05,
-            Some((&zw_map, "chrZ")),
-        );
+        let zw_steps =
+            super::build_common_genetic_grid_steps(&zw_cm, &zw_pos, 0.05, Some((&zw_map, "chrZ")));
         for pair in zw_steps.windows(2) {
             assert!(
                 pair[0].end_bp < pair[1].start_bp,
@@ -8950,11 +8963,7 @@ mod tests {
             for p in 0..n_parents {
                 joint.set_allele(m, p, Some(balanced_founder_allele(m, p)));
             }
-            let tgt = if m < 2 {
-                None
-            } else {
-                joint.allele(m, 0)
-            };
+            let tgt = if m < 2 { None } else { joint.allele(m, 0) };
             joint.set_allele(m, n_parents, tgt);
         }
         let cfg = HaploidIbdConfig::default();
@@ -8979,9 +8988,11 @@ mod tests {
         for b in 0..bins.bin_starts_bp.len() {
             if bins.bin_starts_bp[b] < pos2[2] {
                 assert_eq!(
-                    bins.bin_ptr[b], bins.bin_ptr[b + 1],
+                    bins.bin_ptr[b],
+                    bins.bin_ptr[b + 1],
                     "unflanked edge bin [{}, {}] must emit zero soft dosage",
-                    bins.bin_starts_bp[b], bins.bin_ends_bp[b]
+                    bins.bin_starts_bp[b],
+                    bins.bin_ends_bp[b]
                 );
                 assert!(
                     (bins.missing_mass[b * bins.n_target_samples] - 1.0).abs() < 1e-5,
@@ -9018,11 +9029,7 @@ mod tests {
                 if m < 50 { joint.allele(m, 1) } else { None },
             );
             // Sample 1 (haps n_parents + 2, n_parents + 3)
-            joint.set_allele(
-                m,
-                n_parents + 2,
-                Some(balanced_founder_allele(m, 77)),
-            );
+            joint.set_allele(m, n_parents + 2, Some(balanced_founder_allele(m, 77)));
             joint.set_allele(
                 m,
                 n_parents + 3,
@@ -9375,7 +9382,11 @@ mod tests {
                 let mut valid = true;
                 for t in 0..n_steps {
                     let s = seq[t];
-                    let e = if s < k { dp_emits[t * k + s] as f64 } else { 0.0 };
+                    let e = if s < k {
+                        dp_emits[t * k + s] as f64
+                    } else {
+                        0.0
+                    };
                     if !e.is_finite() {
                         valid = false;
                         break;
@@ -9415,7 +9426,10 @@ mod tests {
                         (g - ex).abs()
                     );
                 }
-                assert!((row_sum - 1.0).abs() < 1e-5, "row sum must be 1, got {row_sum}");
+                assert!(
+                    (row_sum - 1.0).abs() < 1e-5,
+                    "row sum must be 1, got {row_sum}"
+                );
             }
             // Inactive states must have strictly zero marginal probability.
             assert_eq!(got[0 * n_states + 2], 0.0);
@@ -9429,9 +9443,8 @@ mod tests {
         let sw = 2.5_f64;
         let got = super::run_scoped_gibbs_fb(&dp_emits, n_steps, k, sw as f32);
         let total_paths = n_states.pow(n_steps as u32);
-        let active_count = |t: usize| -> usize {
-            (0..k).filter(|&c| dp_emits[t * k + c].is_finite()).count() + 1
-        };
+        let active_count =
+            |t: usize| -> usize { (0..k).filter(|&c| dp_emits[t * k + c].is_finite()).count() + 1 };
         let mut row_norm_exact = vec![0.0_f64; n_steps * n_states];
         let mut rn_scores = Vec::new();
         let mut rn_seqs = Vec::new();
@@ -9446,7 +9459,11 @@ mod tests {
             let mut valid = true;
             for t in 0..n_steps {
                 let s = seq[t];
-                let e = if s < k { dp_emits[t * k + s] as f64 } else { 0.0 };
+                let e = if s < k {
+                    dp_emits[t * k + s] as f64
+                } else {
+                    0.0
+                };
                 if !e.is_finite() {
                     valid = false;
                     break;
@@ -9563,10 +9580,7 @@ mod tests {
         let scope = super::OopScope {
             start_sample_idx: n_known as u32,
             start_hap_col: n_known,
-            state_active_bp_ranges: vec![
-                vec![(pos[20], pos[69])],
-                vec![(pos[70], pos[129])],
-            ],
+            state_active_bp_ranges: vec![vec![(pos[20], pos[69])], vec![(pos[70], pos[129])]],
         };
         let cfg = HaploidIbdConfig {
             ancestry_step_cm: 0.25,
@@ -9653,7 +9667,11 @@ mod tests {
                 let d1 = dosage_of(b, 0, 1);
                 let d2 = dosage_of(b, 0, 2);
                 assert!(d2 > 0.45, "S0 hap1 must carry F2 ~ 0.5, got {d2}");
-                assert!(d0 + d1 > 0.45, "S0 hap0 must carry F0+F1 ~ 0.5, got {}", d0 + d1);
+                assert!(
+                    d0 + d1 > 0.45,
+                    "S0 hap0 must carry F0+F1 ~ 0.5, got {}",
+                    d0 + d1
+                );
                 checked_tie += 1;
             }
             // S0 unflanked edge missing [80..155]: on marker-bearing bins, hap1 missing -> missing_mass == 0.5.
@@ -9781,8 +9799,8 @@ mod tests {
             start_sample_idx: n_known as u32,
             start_hap_col: n_known,
             state_active_bp_ranges: vec![
-                vec![(960_000, 999_999)],     // OOP_1 ends at 999,999 (10 kb before 1,010,000)
-                vec![(960_000, 1_004_999)],   // OOP_2 ends at 1,004,999 (5 kb before 1,010,000)
+                vec![(960_000, 999_999)],   // OOP_1 ends at 999,999 (10 kb before 1,010,000)
+                vec![(960_000, 1_004_999)], // OOP_2 ends at 1,004,999 (5 kb before 1,010,000)
             ],
         };
 
@@ -9852,7 +9870,10 @@ mod tests {
             let hi = soft_bins.bin_ptr[b + 1] as usize;
             if s_bp == 1_000_000 && e_bp == 1_009_999 {
                 saw_gap_bin = true;
-                assert_eq!(lo, hi, "cross-boundary 0-SNP gap bin must carry zero dosages");
+                assert_eq!(
+                    lo, hi,
+                    "cross-boundary 0-SNP gap bin must carry zero dosages"
+                );
                 let base = b * soft_bins.n_target_samples;
                 for s in 0..soft_bins.n_target_samples {
                     assert!((soft_bins.missing_mass[base + s] - 1.0).abs() < 1e-6);
@@ -9877,8 +9898,14 @@ mod tests {
                 }
             }
         }
-        assert!(saw_oop1, "expected non-zero OOP_1 dosage within [960k, 999,999]");
-        assert!(saw_oop2, "expected non-zero OOP_2 dosage within [960k, 999,999]");
+        assert!(
+            saw_oop1,
+            "expected non-zero OOP_1 dosage within [960k, 999,999]"
+        );
+        assert!(
+            saw_oop2,
+            "expected non-zero OOP_2 dosage within [960k, 999,999]"
+        );
         assert!(
             saw_gap_bin,
             "expected explicit no-evidence cross-boundary gap bin [1,000,000, 1,009,999]"

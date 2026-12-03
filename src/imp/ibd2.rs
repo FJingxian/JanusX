@@ -2,9 +2,9 @@
 //! composite reference panels.
 
 use super::impute::ReferenceMarkerAlignment;
-use super::types::{Ibd2Interval, PhaseWindow};
 #[cfg(test)]
 use super::types::PhasedWindow;
+use super::types::{Ibd2Interval, PhaseWindow};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_MISS_FREQ: f32 = 0.1;
@@ -478,7 +478,8 @@ fn ibs2_markers_with_reference(
                         if let Some(sampled) = sampled_haplotypes.as_ref() {
                             let swap_mask = u16::from(swap);
                             for &haplotype in &sampled.reference {
-                                let allele = (((words[haplotype >> 6] >> (haplotype & 63)) & 1) as u16)
+                                let allele = (((words[haplotype >> 6] >> (haplotype & 63)) & 1)
+                                    as u16)
                                     ^ swap_mask;
                                 let Some(count) = counts.get_mut(usize::from(allele)) else {
                                     return Err(format!(

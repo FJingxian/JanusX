@@ -657,8 +657,7 @@ pub(super) fn scan_max6_grmmax6_unit(
     } else {
         None
     };
-    let selected_margins_for_profile = screen_profile_pairs
-        .and_then(|_| selected_margins.clone());
+    let selected_margins_for_profile = screen_profile_pairs.and_then(|_| selected_margins.clone());
     let screen_input_prepare_seconds = screen_input_prepare_started.elapsed().as_secs_f64();
     let (screen, screen_kernel_seconds, precomputed_grm_int) = if let Some(precomputed) =
         precomputed_screen

@@ -218,13 +218,12 @@ use gblup::{
 };
 use gffanno::GffAnnotationIndex;
 use gfreader::{
-    bed_filter_to_plink_rust, bed_mmap_filter_to_plink_rust, count_bimrange_sites,
-    count_hmp_snps, count_vcf_snps, load_bed_2bit_packed, load_bim_columns,
-    prepare_bed_2bit_packed, prepare_bed_fused_qc_packed,
-    prepare_bed_logic_keep_mask, prepare_bed_logic_keep_mask_pure_line,
-    prepare_bed_logic_meta_selected, scan_bed_2bit_packed_stats, BedChunkReader,
-    BedChunkReaderFromMeta, HmpChunkReader, PgenChunkReader, SiteInfo, TxtChunkReader,
-    VcfChunkReader,
+    bed_filter_to_plink_rust, bed_mmap_filter_to_plink_rust, count_bimrange_sites, count_hmp_snps,
+    count_vcf_snps, load_bed_2bit_packed, load_bim_columns, prepare_bed_2bit_packed,
+    prepare_bed_fused_qc_packed, prepare_bed_logic_keep_mask,
+    prepare_bed_logic_keep_mask_pure_line, prepare_bed_logic_meta_selected,
+    scan_bed_2bit_packed_stats, BedChunkReader, BedChunkReaderFromMeta, HmpChunkReader,
+    PgenChunkReader, SiteInfo, TxtChunkReader, VcfChunkReader,
 };
 use glm::{
     lm_assoc_kfile_to_tsv_f32, lm_block_assoc_f32, lm_block_assoc_packed,
@@ -575,8 +574,9 @@ fn imp_inspect_vcf(
             )
         })
         .map_err(PyRuntimeError::new_err)?;
-    serde_json::to_string(&result)
-        .map_err(|error| PyRuntimeError::new_err(format!("cannot serialize preflight result: {error}")))
+    serde_json::to_string(&result).map_err(|error| {
+        PyRuntimeError::new_err(format!("cannot serialize preflight result: {error}"))
+    })
 }
 
 #[pyfunction]

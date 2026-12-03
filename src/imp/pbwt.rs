@@ -2045,7 +2045,11 @@ impl PbwtDivUpdater {
         let n_haplotypes = order.len();
         if n_alleles <= 1 || n_haplotypes == 0 {
             if n_alleles == 1 && n_haplotypes > 0 {
-                let init = if FORWARD { marker as i32 + 1 } else { marker as i32 - 1 };
+                let init = if FORWARD {
+                    marker as i32 + 1
+                } else {
+                    marker as i32 - 1
+                };
                 divergence[0] = if FORWARD {
                     init.max(divergence[0])
                 } else {
@@ -2063,11 +2067,7 @@ impl PbwtDivUpdater {
             self.update_regroup_scalar::<FORWARD, C>(alleles, n_alleles, marker, order, divergence);
         } else {
             self.update_regroup_monostack::<FORWARD, C>(
-                alleles,
-                n_alleles,
-                marker,
-                order,
-                divergence,
+                alleles, n_alleles, marker, order, divergence,
             );
         }
         self.commit(n_alleles, order, divergence);
@@ -2092,7 +2092,11 @@ impl PbwtDivUpdater {
         }
         self.alt_order.clear();
         self.alt_div.clear();
-        let init = if FORWARD { marker as i32 + 1 } else { marker as i32 - 1 };
+        let init = if FORWARD {
+            marker as i32 + 1
+        } else {
+            marker as i32 - 1
+        };
         let reset = if FORWARD { i32::MIN } else { i32::MAX };
         let mut p0 = init;
         let mut p1 = init;
@@ -2165,13 +2169,21 @@ impl PbwtDivUpdater {
         order: &[u32],
         divergence: &[i32],
     ) {
-        let init = if FORWARD { marker as i32 + 1 } else { marker as i32 - 1 };
+        let init = if FORWARD {
+            marker as i32 + 1
+        } else {
+            marker as i32 - 1
+        };
         self.last_seen[..n_alleles].fill(u32::MAX);
         self.mono_stack.clear();
         for (rank, &haplotype) in order.iter().enumerate() {
             let div = divergence[rank];
             while let Some(&(_, top_div)) = self.mono_stack.last() {
-                let dominated = if FORWARD { top_div <= div } else { top_div >= div };
+                let dominated = if FORWARD {
+                    top_div <= div
+                } else {
+                    top_div >= div
+                };
                 if dominated {
                     self.mono_stack.pop();
                 } else {

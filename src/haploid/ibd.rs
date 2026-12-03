@@ -464,7 +464,16 @@ fn resolve_diploid_ibd2_intervals(
         .collect();
     out.extend(diploid_resolved);
 
-    out.par_sort_unstable_by_key(|s| (s.chrom_idx, s.sample1, s.sample2, s.start_bp, s.hap1, s.hap2));
+    out.par_sort_unstable_by_key(|s| {
+        (
+            s.chrom_idx,
+            s.sample1,
+            s.sample2,
+            s.start_bp,
+            s.hap1,
+            s.hap2,
+        )
+    });
     out
 }
 
@@ -563,7 +572,8 @@ pub fn build_sparse_ibd_kinship_csr(
             (s1, s2, ibd1_cm, ibd2_cm)
         })
         .collect();
-    let mut pair_cm: HashMap<(u32, u32), (f64, f64)> = HashMap::with_capacity(chrom_pair_totals.len());
+    let mut pair_cm: HashMap<(u32, u32), (f64, f64)> =
+        HashMap::with_capacity(chrom_pair_totals.len());
     for (s1, s2, ibd1_cm, ibd2_cm) in chrom_pair_totals {
         let entry = pair_cm.entry((s1, s2)).or_insert((0.0, 0.0));
         entry.0 += ibd1_cm;
@@ -625,7 +635,11 @@ mod tests {
         for m in 0..n_markers {
             let a0 = ((m * 13 + 5) % 2) as u8;
             let a1 = if (30..230).contains(&m) {
-                if m == 130 { 1 - a0 } else { a0 }
+                if m == 130 {
+                    1 - a0
+                } else {
+                    a0
+                }
             } else {
                 1 - a0
             };
@@ -720,9 +734,21 @@ mod tests {
         ];
         let kinship = build_sparse_ibd_kinship_csr(2, 100.0, &segs);
         assert_eq!(kinship.col_idx, vec![1]);
-        assert!((kinship.ibd1_frac[0] - 0.20).abs() < 1e-5, "got {}", kinship.ibd1_frac[0]);
-        assert!((kinship.ibd2_frac[0] - 0.10).abs() < 1e-5, "got {}", kinship.ibd2_frac[0]);
-        assert!((kinship.kinship[0] - 0.10).abs() < 1e-5, "got {}", kinship.kinship[0]);
+        assert!(
+            (kinship.ibd1_frac[0] - 0.20).abs() < 1e-5,
+            "got {}",
+            kinship.ibd1_frac[0]
+        );
+        assert!(
+            (kinship.ibd2_frac[0] - 0.10).abs() < 1e-5,
+            "got {}",
+            kinship.ibd2_frac[0]
+        );
+        assert!(
+            (kinship.kinship[0] - 0.10).abs() < 1e-5,
+            "got {}",
+            kinship.kinship[0]
+        );
     }
 
     #[test]

@@ -4573,7 +4573,13 @@ fn bayesa_lockstep_core_impl<B: BayesMarkerBackend>(
         if recompute_now {
             let mut chain_views: Vec<(&[f64], &[f64], &mut [f64])> = states
                 .iter_mut()
-                .map(|s| (s.alpha.as_slice(), s.beta.as_slice(), s.residual.as_mut_slice()))
+                .map(|s| {
+                    (
+                        s.alpha.as_slice(),
+                        s.beta.as_slice(),
+                        s.residual.as_mut_slice(),
+                    )
+                })
                 .collect();
             recompute_residual_backend_multi_f64(y, x, q, backend, &mut chain_views)?;
         }
@@ -4912,7 +4918,13 @@ fn bayesb_lockstep_core_impl<B: BayesMarkerBackend>(
         if recompute_now {
             let mut chain_views: Vec<(&[f64], &[f64], &mut [f64])> = states
                 .iter_mut()
-                .map(|s| (s.alpha.as_slice(), s.beta.as_slice(), s.residual.as_mut_slice()))
+                .map(|s| {
+                    (
+                        s.alpha.as_slice(),
+                        s.beta.as_slice(),
+                        s.residual.as_mut_slice(),
+                    )
+                })
                 .collect();
             recompute_residual_backend_multi_f64(y, x, q, backend, &mut chain_views)?;
         }
@@ -5262,7 +5274,13 @@ fn bayesc_lockstep_core_impl<B: BayesMarkerBackend>(
         if recompute_now {
             let mut chain_views: Vec<(&[f64], &[f64], &mut [f64])> = states
                 .iter_mut()
-                .map(|s| (s.alpha.as_slice(), s.beta.as_slice(), s.residual.as_mut_slice()))
+                .map(|s| {
+                    (
+                        s.alpha.as_slice(),
+                        s.beta.as_slice(),
+                        s.residual.as_mut_slice(),
+                    )
+                })
                 .collect();
             recompute_residual_backend_multi_f64(y, x, q, backend, &mut chain_views)?;
         }

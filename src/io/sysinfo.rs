@@ -91,8 +91,14 @@ mod platform {
             return (0, 0);
         };
         let mut parts = text.split_whitespace();
-        let vms_pages = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let rss_pages = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let vms_pages = parts
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let rss_pages = parts
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
         let ps = page_size();
         (rss_pages.saturating_mul(ps), vms_pages.saturating_mul(ps))
     }
@@ -111,8 +117,14 @@ mod platform {
         let after = text.get(rparen + 1..).unwrap_or("");
         let fields: Vec<&str> = after.split_whitespace().collect();
         // Field 3 (state) is index 0; field 14 (utime) is index 11, field 15 (stime) is index 12.
-        let utime = fields.get(11).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let stime = fields.get(12).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let utime = fields
+            .get(11)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let stime = fields
+            .get(12)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
         let tck = clk_tck();
         ((utime as f64) / tck, (stime as f64) / tck)
     }
@@ -141,7 +153,8 @@ mod platform {
                 _ => {}
             }
         }
-        let avail = avail_kb.unwrap_or_else(|| free_kb.saturating_add(buffers_kb).saturating_add(cached_kb));
+        let avail = avail_kb
+            .unwrap_or_else(|| free_kb.saturating_add(buffers_kb).saturating_add(cached_kb));
         (total_kb.saturating_mul(1024), avail.saturating_mul(1024))
     }
 
@@ -202,7 +215,8 @@ mod platform {
         let mut best_match: Option<(String, String)> = None;
         for line in mounts.lines() {
             let mut parts = line.split_whitespace();
-            let (Some(dev), Some(mnt), Some(fstype)) = (parts.next(), parts.next(), parts.next()) else {
+            let (Some(dev), Some(mnt), Some(fstype)) = (parts.next(), parts.next(), parts.next())
+            else {
                 continue;
             };
             let mnt_unescaped = mnt.replace("\\040", " ");
@@ -241,7 +255,11 @@ mod platform {
             };
             let after = stat.get(rparen + 1..).unwrap_or("");
             // Field 4 (ppid) is index 1 after ')'.
-            if let Some(ppid) = after.split_whitespace().nth(1).and_then(|s| s.parse::<u32>().ok()) {
+            if let Some(ppid) = after
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u32>().ok())
+            {
                 children_map.entry(ppid).or_default().push(pid);
             }
         }
@@ -434,7 +452,11 @@ mod platform {
         let total = sysctl_u64(b"hw.memsize\0").unwrap_or(0);
         let page_size = unsafe {
             let ps = libc::sysconf(libc::_SC_PAGESIZE);
-            if ps > 0 { ps as u64 } else { 4096 }
+            if ps > 0 {
+                ps as u64
+            } else {
+                4096
+            }
         };
         // Match psutil on macOS: query Mach vm_statistics64 first so inactive
         // reclaimable pages are included (free_count already includes speculative).
@@ -749,12 +771,21 @@ mod platform {
             }
             _ => (unsafe { GetCurrentProcess() }, false),
         };
-        let mut creation = FileTime { dw_low_date_time: 0, dw_high_date_time: 0 };
+        let mut creation = FileTime {
+            dw_low_date_time: 0,
+            dw_high_date_time: 0,
+        };
         let mut exit_t = creation;
         let mut kernel_t = creation;
         let mut user_t = creation;
         let ok = unsafe {
-            GetProcessTimes(handle, &mut creation, &mut exit_t, &mut kernel_t, &mut user_t)
+            GetProcessTimes(
+                handle,
+                &mut creation,
+                &mut exit_t,
+                &mut kernel_t,
+                &mut user_t,
+            )
         };
         if owned {
             unsafe {
@@ -764,8 +795,10 @@ mod platform {
         if ok == 0 {
             return (0.0, 0.0);
         }
-        let user_100ns = ((user_t.dw_high_date_time as u64) << 32) | (user_t.dw_low_date_time as u64);
-        let kern_100ns = ((kernel_t.dw_high_date_time as u64) << 32) | (kernel_t.dw_low_date_time as u64);
+        let user_100ns =
+            ((user_t.dw_high_date_time as u64) << 32) | (user_t.dw_low_date_time as u64);
+        let kern_100ns =
+            ((kernel_t.dw_high_date_time as u64) << 32) | (kernel_t.dw_low_date_time as u64);
         ((user_100ns as f64) * 1e-7, (kern_100ns as f64) * 1e-7)
     }
 
@@ -817,7 +850,10 @@ mod platform {
                 CreateTimeOutcome::NotFound
             };
         }
-        let mut creation = FileTime { dw_low_date_time: 0, dw_high_date_time: 0 };
+        let mut creation = FileTime {
+            dw_low_date_time: 0,
+            dw_high_date_time: 0,
+        };
         let mut exit_t = creation;
         let mut kernel_t = creation;
         let mut user_t = creation;
@@ -841,7 +877,8 @@ mod platform {
         if times_ok == 0 {
             return CreateTimeOutcome::Unavailable;
         }
-        let ticks = ((creation.dw_high_date_time as u64) << 32) | (creation.dw_low_date_time as u64);
+        let ticks =
+            ((creation.dw_high_date_time as u64) << 32) | (creation.dw_low_date_time as u64);
         if ticks < WINDOWS_TO_UNIX_EPOCH_100NS {
             return CreateTimeOutcome::Unavailable;
         }
@@ -936,8 +973,11 @@ mod platform {
         unsafe {
             GetSystemTimePreciseAsFileTime(&mut snap_ft);
         }
-        let snap_ticks = ((snap_ft.dw_high_date_time as u64) << 32) | (snap_ft.dw_low_date_time as u64);
-        let Some(snap) = OwnedHandle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        let snap_ticks =
+            ((snap_ft.dw_high_date_time as u64) << 32) | (snap_ft.dw_low_date_time as u64);
+        let Some(snap) =
+            OwnedHandle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })
+        else {
             return 0;
         };
 

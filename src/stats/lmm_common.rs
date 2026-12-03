@@ -373,7 +373,9 @@ pub(crate) fn rotate_snp_block_with_ut_blas(
     threads: usize,
     proj_pool: Option<&Arc<rayon::ThreadPool>>,
 ) {
-    rotate_snp_block_with_ut_blas_impl(snp_block, rows, n, u_t, out_block, threads, proj_pool, false)
+    rotate_snp_block_with_ut_blas_impl(
+        snp_block, rows, n, u_t, out_block, threads, proj_pool, false,
+    )
 }
 
 #[inline]

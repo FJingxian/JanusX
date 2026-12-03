@@ -551,7 +551,10 @@ pub fn discover_chromosome_oop_panel(
 
     let full_req_bp = (win_bp as f64 * COV_FRAC_REQ).round() as u64;
     let last_win_start = ((n_windows - 1) as u64).saturating_mul(win_bp);
-    let last_eff_bp = max_bp.saturating_sub(last_win_start).saturating_add(1).min(win_bp);
+    let last_eff_bp = max_bp
+        .saturating_sub(last_win_start)
+        .saturating_add(1)
+        .min(win_bp);
     let last_req_bp = ((last_eff_bp as f64) * COV_FRAC_REQ).round().max(1.0) as u64;
     let mut oop_haps_by_win: Vec<Vec<usize>> = vec![Vec::new(); n_windows];
     for (h_idx, wmap) in hap_win_bp.into_iter().enumerate() {
@@ -967,7 +970,9 @@ mod tests {
         let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_target]);
         let mut joint =
             BitHaplotypeMatrix::new(ref_layout.total_haps + tgt_layout.total_haps, n_markers);
-        let pos: Vec<u64> = (0..n_markers).map(|m| (m as u64) * 50_000 + 10_000).collect();
+        let pos: Vec<u64> = (0..n_markers)
+            .map(|m| (m as u64) * 50_000 + 10_000)
+            .collect();
         let cm: Vec<f64> = (0..n_markers).map(|m| m as f64 * 0.05).collect();
 
         let mut hidden_alleles = vec![0u8; n_markers];
@@ -1183,7 +1188,9 @@ mod tests {
         let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_target]);
         let mut joint =
             BitHaplotypeMatrix::new(ref_layout.total_haps + tgt_layout.total_haps, n_markers);
-        let pos: Vec<u64> = (0..n_markers).map(|m| (m as u64) * 50_000 + 10_000).collect();
+        let pos: Vec<u64> = (0..n_markers)
+            .map(|m| (m as u64) * 50_000 + 10_000)
+            .collect();
         let cm: Vec<f64> = (0..n_markers).map(|m| m as f64 * 0.05).collect();
 
         for m in 0..n_markers {
@@ -1361,7 +1368,9 @@ mod tests {
         let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_target]);
         let mut joint =
             BitHaplotypeMatrix::new(ref_layout.total_haps + tgt_layout.total_haps, n_markers);
-        let pos: Vec<u64> = (0..n_markers).map(|m| (m as u64) * 25_000 + 10_000).collect();
+        let pos: Vec<u64> = (0..n_markers)
+            .map(|m| (m as u64) * 25_000 + 10_000)
+            .collect();
 
         for m in 0..n_markers {
             let f_bit = (m % 2) as u8;
@@ -1422,7 +1431,9 @@ mod tests {
         let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_target]);
         let mut joint =
             BitHaplotypeMatrix::new(ref_layout.total_haps + tgt_layout.total_haps, n_markers);
-        let pos: Vec<u64> = (0..n_markers).map(|m| (m as u64) * 25_000 + 10_000).collect();
+        let pos: Vec<u64> = (0..n_markers)
+            .map(|m| (m as u64) * 25_000 + 10_000)
+            .collect();
 
         for m in 0..n_markers {
             for f in 0..n_known {
@@ -1480,7 +1491,9 @@ mod tests {
         let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_target]);
         let mut joint =
             BitHaplotypeMatrix::new(ref_layout.total_haps + tgt_layout.total_haps, n_markers);
-        let pos: Vec<u64> = (0..n_markers).map(|m| (m as u64) * 25_000 + 10_000).collect();
+        let pos: Vec<u64> = (0..n_markers)
+            .map(|m| (m as u64) * 25_000 + 10_000)
+            .collect();
 
         for m in 0..n_markers {
             for f in 0..n_known {
@@ -1545,7 +1558,9 @@ mod tests {
         let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_target]);
         let mut joint =
             BitHaplotypeMatrix::new(ref_layout.total_haps + tgt_layout.total_haps, n_markers);
-        let pos: Vec<u64> = (0..n_markers).map(|m| (m as u64) * 14_000 + 10_000).collect();
+        let pos: Vec<u64> = (0..n_markers)
+            .map(|m| (m as u64) * 14_000 + 10_000)
+            .collect();
 
         for m in 0..n_markers {
             for f in 0..n_known {
@@ -1618,7 +1633,9 @@ mod tests {
         let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_target]);
         let mut joint =
             BitHaplotypeMatrix::new(ref_layout.total_haps + tgt_layout.total_haps, n_markers);
-        let pos: Vec<u64> = (0..n_markers).map(|m| (m as u64) * 9_000 + 10_000).collect();
+        let pos: Vec<u64> = (0..n_markers)
+            .map(|m| (m as u64) * 9_000 + 10_000)
+            .collect();
 
         for m in 0..n_markers {
             let h = hash_bit(314, m);
@@ -1741,7 +1758,10 @@ mod tests {
         assert_eq!(panel.records.len(), 1);
         assert_eq!(panel.records[0].start_bp, 1_000_000);
         assert_eq!(panel.records[0].end_bp, last_bp);
-        assert_eq!(panel.scope.state_active_bp_ranges[0], vec![(1_000_000, last_bp)]);
+        assert_eq!(
+            panel.scope.state_active_bp_ranges[0],
+            vec![(1_000_000, last_bp)]
+        );
         assert_eq!(panel.records[0].n_members, 5);
     }
 
@@ -1758,7 +1778,9 @@ mod tests {
         let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_target]);
         let mut joint =
             BitHaplotypeMatrix::new(ref_layout.total_haps + tgt_layout.total_haps, n_markers);
-        let pos: Vec<u64> = (0..n_markers).map(|m| (m as u64) * 40_000 + 10_000).collect();
+        let pos: Vec<u64> = (0..n_markers)
+            .map(|m| (m as u64) * 40_000 + 10_000)
+            .collect();
 
         for m in 0..n_markers {
             let f0 = hash_bit(101, m);
@@ -1824,7 +1846,9 @@ mod tests {
         let tgt_layout = SampleHaplotypeLayout::from_inbred_flags(vec![true; n_target]);
         let mut joint =
             BitHaplotypeMatrix::new(ref_layout.total_haps + tgt_layout.total_haps, n_markers);
-        let pos: Vec<u64> = (0..n_markers).map(|m| (m as u64) * 3_500 + 10_000).collect();
+        let pos: Vec<u64> = (0..n_markers)
+            .map(|m| (m as u64) * 3_500 + 10_000)
+            .collect();
 
         for m in 0..n_markers {
             let h = hash_bit(555, m);

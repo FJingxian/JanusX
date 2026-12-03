@@ -383,9 +383,9 @@ impl CompactReferenceWindow {
         let end = start
             .checked_add(self.words_per_marker)
             .ok_or_else(|| "compact reference marker offset overflow".to_owned())?;
-        words.get(start..end).ok_or_else(|| {
-            format!("compact reference marker index {marker} is out of bounds")
-        })
+        words
+            .get(start..end)
+            .ok_or_else(|| format!("compact reference marker index {marker} is out of bounds"))
     }
 
     /// Spill the resident 1-bit allele bitplane to a sequential temporary file
@@ -516,9 +516,18 @@ mod tests {
             CompactReferenceWindow::from_compact_rows("1".to_owned(), 0, 0, 3, rows).unwrap();
 
         let mid_words = window.resident_marker_words(1).unwrap();
-        assert_eq!(mid_words, &expected_words[window.words_per_marker..2 * window.words_per_marker]);
-        assert!(ReferenceSpillPolicy::Auto(DEFAULT_REF_SPILL_THRESHOLD_BYTES).should_spill(16 * 1024 * 1024));
-        assert!(!ReferenceSpillPolicy::Auto(DEFAULT_REF_SPILL_THRESHOLD_BYTES).should_spill(16 * 1024 * 1024 - 1));
+        assert_eq!(
+            mid_words,
+            &expected_words[window.words_per_marker..2 * window.words_per_marker]
+        );
+        assert!(
+            ReferenceSpillPolicy::Auto(DEFAULT_REF_SPILL_THRESHOLD_BYTES)
+                .should_spill(16 * 1024 * 1024)
+        );
+        assert!(
+            !ReferenceSpillPolicy::Auto(DEFAULT_REF_SPILL_THRESHOLD_BYTES)
+                .should_spill(16 * 1024 * 1024 - 1)
+        );
 
         window.spill_to_disk().unwrap();
         assert!(window.is_spilled());

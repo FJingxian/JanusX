@@ -680,8 +680,7 @@ fn scan_chunk_seeds(
                 }
             }
         } else {
-            let index =
-                LeftBoundaryIndex::build(matrix, warmup_start, &boundary_seeds, cancelled)?;
+            let index = LeftBoundaryIndex::build(matrix, warmup_start, &boundary_seeds, cancelled)?;
             seeds.reserve(boundary_seeds.len());
             for seed in boundary_seeds {
                 let start_m = index.exact_start(seed.hap_a as usize, seed.hap_b as usize);
@@ -776,8 +775,7 @@ mod tests {
                 .num_threads(threads)
                 .build()
                 .unwrap();
-            let mut seeds =
-                pool.install(|| scan_chromosome_seeds(&matrix, &cm, 15.0, 15, ref_k));
+            let mut seeds = pool.install(|| scan_chromosome_seeds(&matrix, &cm, 15.0, 15, ref_k));
             seeds.sort_unstable_by_key(|s| (s.hap_a, s.hap_b, s.start_marker, s.end_marker));
             seeds
         };
@@ -847,11 +845,25 @@ mod tests {
         let s1 = run_with_threads(1);
         let s2 = run_with_threads(2);
         let s4 = run_with_threads(4);
-        assert_eq!(s1, s2, "2-thread RMQ boundary recovery diverged from 1-thread");
-        assert_eq!(s1, s4, "4-thread RMQ boundary recovery diverged from 1-thread");
+        assert_eq!(
+            s1, s2,
+            "2-thread RMQ boundary recovery diverged from 1-thread"
+        );
+        assert_eq!(
+            s1, s4,
+            "4-thread RMQ boundary recovery diverged from 1-thread"
+        );
         // Spot-check exact starts for each group:
-        assert!(s4.iter().any(|s| s.hap_a == 0 && s.hap_b == 1 && s.start_marker == 0 && s.end_marker == 4096));
-        assert!(s4.iter().any(|s| s.hap_a == 0 && s.hap_b == 32 && s.start_marker == 501 && s.end_marker == 4096));
-        assert!(s4.iter().any(|s| s.hap_a == 48 && s.hap_b == 49 && s.start_marker == 1201 && s.end_marker == 4096));
+        assert!(s4
+            .iter()
+            .any(|s| s.hap_a == 0 && s.hap_b == 1 && s.start_marker == 0 && s.end_marker == 4096));
+        assert!(s4.iter().any(|s| s.hap_a == 0
+            && s.hap_b == 32
+            && s.start_marker == 501
+            && s.end_marker == 4096));
+        assert!(s4.iter().any(|s| s.hap_a == 48
+            && s.hap_b == 49
+            && s.start_marker == 1201
+            && s.end_marker == 4096));
     }
 }

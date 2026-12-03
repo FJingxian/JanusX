@@ -915,7 +915,8 @@ impl PgenReader {
 
     #[inline]
     fn block_records_payload(&self) -> &[u8] {
-        &self.block_records[self.block_records_lead..self.block_records_lead + self.block_records_len]
+        &self.block_records
+            [self.block_records_lead..self.block_records_lead + self.block_records_len]
     }
 
     fn load_block(&mut self, block_idx: usize) -> Result<(), String> {
@@ -948,11 +949,7 @@ impl PgenReader {
             .map_err(|e| format!("read {} variant block payload: {e}", self.path.display()))?;
             self.block_records_lead = lead;
             self.block_records_len = block_bytes;
-            crate::gload::hint_file_dontneed(
-                self.file.get_ref(),
-                aligned_start,
-                read_len as u64,
-            );
+            crate::gload::hint_file_dontneed(self.file.get_ref(), aligned_start, read_len as u64);
         } else {
             self.file
                 .seek(SeekFrom::Start(block_data_offset))
@@ -1141,37 +1138,36 @@ impl PgenReader {
             .anchor_rows
             .get(first_anchor_idx)
             .ok_or_else(|| format!("PGEN block {block_idx} has no preceding anchor"))?;
-        let read_and_decode_row =
-            |row: usize,
-             record_buf: &mut Vec<u8>,
-             current: &mut [u8],
-             base: &mut [u8]|
-             -> Result<(), String> {
-                let rec_start = self.block_meta.record_offsets[row];
-                let rec_end = self.block_meta.record_offsets[row + 1];
-                let rec_len = rec_end - rec_start;
-                record_buf.clear();
-                record_buf.resize(rec_len, 0);
-                if rec_len > 0 {
-                    let file_offset = self.variant_block_offsets[block_idx]
-                        .checked_add(rec_start as u64)
-                        .ok_or_else(|| "PGEN sparse row offset overflow".to_string())?;
-                    crate::gload::read_file_exact_at(
-                        self.file.get_ref(),
-                        &mut record_buf[..rec_len],
-                        file_offset,
-                    )?;
-                }
-                decode_packed_record(
-                    self.block_meta.record_types[row],
-                    &record_buf[..rec_len],
-                    self.n_samples,
-                    block_start + row,
-                    &self.path,
-                    current,
-                    base,
-                )
-            };
+        let read_and_decode_row = |row: usize,
+                                   record_buf: &mut Vec<u8>,
+                                   current: &mut [u8],
+                                   base: &mut [u8]|
+         -> Result<(), String> {
+            let rec_start = self.block_meta.record_offsets[row];
+            let rec_end = self.block_meta.record_offsets[row + 1];
+            let rec_len = rec_end - rec_start;
+            record_buf.clear();
+            record_buf.resize(rec_len, 0);
+            if rec_len > 0 {
+                let file_offset = self.variant_block_offsets[block_idx]
+                    .checked_add(rec_start as u64)
+                    .ok_or_else(|| "PGEN sparse row offset overflow".to_string())?;
+                crate::gload::read_file_exact_at(
+                    self.file.get_ref(),
+                    &mut record_buf[..rec_len],
+                    file_offset,
+                )?;
+            }
+            decode_packed_record(
+                self.block_meta.record_types[row],
+                &record_buf[..rec_len],
+                self.n_samples,
+                block_start + row,
+                &self.path,
+                current,
+                base,
+            )
+        };
         let mut record_bytes = Vec::<u8>::new();
         let mut current = vec![0u8; self.bytes_per_variant];
         let mut base = vec![0u8; self.bytes_per_variant];

@@ -889,14 +889,7 @@ pub(crate) fn grm_int_interaction_scores_packed(
             }
             let mut z_t = vec![0.0; total_len];
             dgemm_row_major(
-                false,
-                false,
-                n_cols,
-                n_samples,
-                n_samples,
-                &design_t,
-                matrix,
-                &mut z_t,
+                false, false, n_cols, n_samples, n_samples, &design_t, matrix, &mut z_t,
             )?;
 
             let mut endpoint_a_diag = vec![0.0; n_endpoints];

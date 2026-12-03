@@ -538,10 +538,7 @@ mod tests {
         phase_unphased_diploids_one_pass(&mut matrix, &layout, &unphased_hets, &ps_blocks);
 
         // Sample 2's PS=2 flipped atomically at marker 1 before PBWT advanced past marker 1.
-        assert_eq!(
-            (matrix.allele(1, 2), matrix.allele(1, 3)),
-            (None, Some(0))
-        );
+        assert_eq!((matrix.allele(1, 2), matrix.allele(1, 3)), (None, Some(0)));
         assert_eq!(
             (matrix.allele(2, 2), matrix.allele(2, 3)),
             (Some(0), Some(1))

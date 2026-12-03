@@ -882,15 +882,15 @@ fn bayesr_lockstep_core_impl<B: BayesMarkerBackend>(
         if super::bayes::should_recompute_residual(controller.actual_iterations()) {
             let mut chain_views: Vec<(&[f64], &[f64], &mut [f64])> = states
                 .iter_mut()
-                .map(|s| (s.alpha.as_slice(), s.beta.as_slice(), s.residual.as_mut_slice()))
+                .map(|s| {
+                    (
+                        s.alpha.as_slice(),
+                        s.beta.as_slice(),
+                        s.residual.as_mut_slice(),
+                    )
+                })
                 .collect();
-            super::bayes::recompute_residual_backend_multi_f64(
-                y,
-                x,
-                q,
-                backend,
-                &mut chain_views,
-            )?;
+            super::bayes::recompute_residual_backend_multi_f64(y, x, q, backend, &mut chain_views)?;
         } else {
             bayes_chain_for_each_mut(&mut states, chain_pool, |state| {
                 copy_f32_to_f64(&state.marker_residual, &mut state.residual);

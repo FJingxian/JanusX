@@ -613,7 +613,6 @@ impl VariantMeta {
     pub fn allele_count(&self) -> usize {
         1 + self.alt_alleles.len()
     }
-
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1227,7 +1226,9 @@ impl PackedHaplotypes {
             || self.bits_per_allele != 1
             || allele_words.len() < required_words
         {
-            return Err("state-major biallelic marker word write dimensions are invalid".to_owned());
+            return Err(
+                "state-major biallelic marker word write dimensions are invalid".to_owned(),
+            );
         }
         let n_markers = self.n_markers;
         let n_haplotypes = self.n_haplotypes;

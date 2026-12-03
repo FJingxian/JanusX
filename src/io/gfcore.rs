@@ -173,11 +173,7 @@ pub(crate) fn normalize_bimranges(
 }
 
 #[inline]
-pub(crate) fn site_matches_bimranges(
-    chrom: &str,
-    pos: i32,
-    ranges: &[NormalizedBimRange],
-) -> bool {
+pub(crate) fn site_matches_bimranges(chrom: &str, pos: i32, ranges: &[NormalizedBimRange]) -> bool {
     let trimmed = chrom.trim();
     let stripped = if trimmed
         .get(..3)
@@ -4997,10 +4993,9 @@ impl TxtSnpIter {
 #[cfg(test)]
 mod tests {
     use super::{
-        normalize_bimranges, process_snp_row_with_stats,
-        process_snp_row_with_stats_preserve_alt, read_bim, site_matches_bimranges, BedSnpIter,
-        BimChunkReader, TxtSnpIter, BIN01_MAGIC, BIN_SITE_MAGIC, LEGACY_BSITE_HEADER_LEN,
-        LEGACY_BSITE_MAGIC, LEGACY_BSITE_VERSION,
+        normalize_bimranges, process_snp_row_with_stats, process_snp_row_with_stats_preserve_alt,
+        read_bim, site_matches_bimranges, BedSnpIter, BimChunkReader, TxtSnpIter, BIN01_MAGIC,
+        BIN_SITE_MAGIC, LEGACY_BSITE_HEADER_LEN, LEGACY_BSITE_MAGIC, LEGACY_BSITE_VERSION,
     };
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};

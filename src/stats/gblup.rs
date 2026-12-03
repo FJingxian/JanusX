@@ -49,12 +49,12 @@ use crate::bedmath::{
     decode_plink_bed_hardcall, decode_row_centered_full_lut, decode_row_centered_full_lut_f64,
     decode_subset_row_from_full_scratch, is_identity_indices, packed_byte_lut, SubsetDecodePlan,
 };
+use crate::blas::OpenBlasThreadGuard;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use crate::blas::{
     cblas_dgemm_dispatch, rust_sgemm_backend_tag, CblasInt, CBLAS_NO_TRANS, CBLAS_ROW_MAJOR,
     CBLAS_TRANS,
 };
-use crate::blas::OpenBlasThreadGuard;
 use crate::brent::brent_minimize;
 use crate::decode::decode_standardized_additive_block_from_maf_f32;
 use crate::eigh::{
@@ -338,7 +338,11 @@ fn gblup_backproject_alpha_f64(
     let mut alpha = vec![0.0_f64; n];
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     if gblup_should_use_blas_rotate(s, n) {
-        let rhs: Vec<f64> = v_inv.iter().zip(r.iter()).map(|(&vi, &ri)| vi * ri).collect();
+        let rhs: Vec<f64> = v_inv
+            .iter()
+            .zip(r.iter())
+            .map(|(&vi, &ri)| vi * ri)
+            .collect();
         unsafe {
             cblas_dgemm_dispatch(
                 CBLAS_ROW_MAJOR,

@@ -27,20 +27,15 @@
 //! Row-wise allele-frequency statistics are computed once and then reused across
 //! the subsequent randomized projection kernels.
 
-use memmap2::Mmap;
-use numpy::ndarray::Array1;
-use rayon::ThreadPoolBuilder;
-use std::convert::TryFrom;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::mem::align_of;
-use std::path::{Path, PathBuf};
-use std::ptr;
-use std::time::UNIX_EPOCH;
 use crate::gfcore::{process_snp_row, read_fam, BedSnpIter, HmpSnpIter, TxtSnpIter, VcfSnpIter};
-use crate::gload::{load_file_owned_exact, mmap_readonly_file, open_plink_bed_reader_after_header, read_plink_bed_header_info};
+use crate::gload::{
+    load_file_owned_exact, mmap_readonly_file, open_plink_bed_reader_after_header,
+    read_plink_bed_header_info,
+};
 use crate::stats_common::process_memory_usage;
+use memmap2::Mmap;
 use nalgebra::{DMatrix, SymmetricEigen};
+use numpy::ndarray::Array1;
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -50,9 +45,17 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rand_distr::StandardNormal;
 use rayon::prelude::*;
+use rayon::ThreadPoolBuilder;
 use std::borrow::Cow;
+use std::convert::TryFrom;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::mem::align_of;
+use std::path::{Path, PathBuf};
+use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use std::time::UNIX_EPOCH;
 
 use crate::bedmath::{is_identity_indices, packed_byte_lut, SubsetDecodePlan};
 use crate::blas::{
@@ -1630,7 +1633,6 @@ pub fn py_rsvd_packed_subset<'py>(
     flip_slice.copy_from_slice(&row_flip);
     Ok((eval_arr, evec_arr, maf_arr, flip_arr))
 }
-
 
 // ============================================================
 // Streaming RSVD & thread pool helpers (migrated from adamixture.rs)

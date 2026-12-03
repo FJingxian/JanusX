@@ -1589,8 +1589,7 @@ mod tests {
     use super::{
         decode_bsite_chunk, decode_centered_row_full_identity_simd, decode_grm_prepared_block_into,
         decode_grm_prepared_block_into_with_plan, load_layout, maf_from_presence,
-        prepare_grm_bsite_block, KfileAssocSource, KfileBitsetDecodePlan,
-        KfileGrmSource,
+        prepare_grm_bsite_block, KfileAssocSource, KfileBitsetDecodePlan, KfileGrmSource,
     };
     use crate::kmer::format::{BsiteHeader, KmergeMeta};
     use std::fs::{self, File};

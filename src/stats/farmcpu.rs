@@ -753,14 +753,13 @@ fn resolve_assoc_chrom_pos_metadata(
         }
     }
 
-    let reader: Box<dyn BufRead + Send> = if let Some(resident_reader) =
-        crate::gload::open_resident_variant_meta_reader(prefix)?
-    {
-        resident_reader
-    } else {
-        let file = File::open(&bim_path).map_err(|e| format!("{bim_path}: {e}"))?;
-        Box::new(BufReader::with_capacity(8 * 1024 * 1024, file))
-    };
+    let reader: Box<dyn BufRead + Send> =
+        if let Some(resident_reader) = crate::gload::open_resident_variant_meta_reader(prefix)? {
+            resident_reader
+        } else {
+            let file = File::open(&bim_path).map_err(|e| format!("{bim_path}: {e}"))?;
+            Box::new(BufReader::with_capacity(8 * 1024 * 1024, file))
+        };
     let mut chrom_out = Vec::<String>::with_capacity(expected_len);
     let mut pos_out = Vec::<i64>::with_capacity(expected_len);
     let mut want_ptr = 0usize;
@@ -1217,7 +1216,9 @@ impl<'a> FarmcpuPackedSource<'a> {
     #[inline]
     fn bytes_per_snp(&self) -> usize {
         match self {
-            Self::Slice { bytes_per_snp, .. } | Self::Stream { bytes_per_snp, .. } => *bytes_per_snp,
+            Self::Slice { bytes_per_snp, .. } | Self::Stream { bytes_per_snp, .. } => {
+                *bytes_per_snp
+            }
         }
     }
 
@@ -1336,8 +1337,11 @@ impl<'a> FarmcpuPackedSource<'a> {
                 let mut out = Vec::with_capacity(local_indices.len());
                 for &idx in local_indices.iter() {
                     let src_row = packed_row_lookup.map(|v| v[idx]).unwrap_or(idx);
-                    let row = &packed_flat[src_row * *bytes_per_snp..(src_row + 1) * *bytes_per_snp];
-                    out.push(packed_row_missing_count_selected(row, n_samples, sample_idx));
+                    let row =
+                        &packed_flat[src_row * *bytes_per_snp..(src_row + 1) * *bytes_per_snp];
+                    out.push(packed_row_missing_count_selected(
+                        row, n_samples, sample_idx,
+                    ));
                 }
                 Ok(out)
             }
@@ -1360,7 +1364,9 @@ impl<'a> FarmcpuPackedSource<'a> {
                 let mut out = Vec::with_capacity(source_rows.len());
                 for i in 0..source_rows.len() {
                     let row = &buf[i * *bytes_per_snp..(i + 1) * *bytes_per_snp];
-                    out.push(packed_row_missing_count_selected(row, n_samples, sample_idx));
+                    out.push(packed_row_missing_count_selected(
+                        row, n_samples, sample_idx,
+                    ));
                 }
                 Ok(out)
             }
@@ -1399,7 +1405,8 @@ impl<'a> FarmcpuPackedSource<'a> {
                           geno_dst: &mut [f64],
                           sy_dst: &mut [f64],
                           ss_dst: &mut [f64],
-                          miss_dst: Option<&mut [usize]>| -> Result<(), String> {
+                          miss_dst: Option<&mut [usize]>|
+         -> Result<(), String> {
             let mut runner = || {
                 decode_mean_imputed_additive_packed_block_rows_f64_stats(
                     packed_buf,
@@ -1482,7 +1489,11 @@ impl<'a> FarmcpuPackedSource<'a> {
                         if packed_scratch.len() < need {
                             packed_scratch.resize(need, 0);
                         }
-                        let got = reader.read_source_block(first, n_block, &mut packed_scratch[..need])?;
+                        let got = reader.read_source_block(
+                            first,
+                            n_block,
+                            &mut packed_scratch[..need],
+                        )?;
                         if got != n_block {
                             return Err(format!(
                                 "FarmCPU stream read truncated: requested {n_block} rows at {first}, got {got}"
@@ -1503,16 +1514,25 @@ impl<'a> FarmcpuPackedSource<'a> {
                     } else {
                         let is_sorted = block_src.windows(2).all(|w| w[0] <= w[1]);
                         let span = if is_sorted {
-                            block_src[n_block - 1].saturating_sub(first).saturating_add(1)
+                            block_src[n_block - 1]
+                                .saturating_sub(first)
+                                .saturating_add(1)
                         } else {
                             usize::MAX
                         };
-                        if is_sorted && span <= n_block.saturating_mul(4).max(4096) && span <= 65_536 {
+                        if is_sorted
+                            && span <= n_block.saturating_mul(4).max(4096)
+                            && span <= 65_536
+                        {
                             let need = span.saturating_mul(bps);
                             if packed_scratch.len() < need {
                                 packed_scratch.resize(need, 0);
                             }
-                            let got = reader.read_source_block(first, span, &mut packed_scratch[..need])?;
+                            let got = reader.read_source_block(
+                                first,
+                                span,
+                                &mut packed_scratch[..need],
+                            )?;
                             if got != span {
                                 return Err(format!(
                                     "FarmCPU stream span read truncated: requested {span} rows at {first}, got {got}"
@@ -1537,7 +1557,8 @@ impl<'a> FarmcpuPackedSource<'a> {
                             if packed_scratch.len() < need {
                                 packed_scratch.resize(need, 0);
                             }
-                            reader.read_source_rows_sparse(block_src, &mut packed_scratch[..need])?;
+                            reader
+                                .read_source_rows_sparse(block_src, &mut packed_scratch[..need])?;
                             run_decode(
                                 &packed_scratch[..need],
                                 bps,
@@ -1557,7 +1578,11 @@ impl<'a> FarmcpuPackedSource<'a> {
                     if packed_scratch.len() < need {
                         packed_scratch.resize(need, 0);
                     }
-                    let got = reader.read_source_block(row_start, n_block, &mut packed_scratch[..need])?;
+                    let got = reader.read_source_block(
+                        row_start,
+                        n_block,
+                        &mut packed_scratch[..need],
+                    )?;
                     if got != n_block {
                         return Err(format!(
                             "FarmCPU stream read truncated: requested {n_block} rows at {row_start}, got {got}"
@@ -4123,9 +4148,7 @@ pub fn farmcpu_packed_to_tsv(
             Err(_) => {
                 farmcpu_emit_mem_debug(
                     "farmcpu_packed_to_tsv/packed_slice",
-                    &format!(
-                        "mode=owned_copy_start rows={m_packed} bytes_per_snp={bytes_per_snp}"
-                    ),
+                    &format!("mode=owned_copy_start rows={m_packed} bytes_per_snp={bytes_per_snp}"),
                 );
                 let owned: Vec<u8> = packed_arr.iter().copied().collect();
                 farmcpu_emit_mem_debug(
@@ -4151,8 +4174,8 @@ pub fn farmcpu_packed_to_tsv(
                     "FarmCPU streaming mode (packed=None) requires non-empty bed_prefix",
                 )
             })?;
-        let src = FarmcpuPackedSource::stream(prefix_str, n_samples)
-            .map_err(PyRuntimeError::new_err)?;
+        let src =
+            FarmcpuPackedSource::stream(prefix_str, n_samples).map_err(PyRuntimeError::new_err)?;
         let m_packed = src.m_packed();
         let bytes_per_snp = src.bytes_per_snp();
         if bytes_per_snp != expected_bps {

@@ -345,7 +345,8 @@ where
                 self.exhausted = true;
                 break;
             };
-            let same_region_interval = match (self.region_filter.as_ref(), &window_region_interval) {
+            let same_region_interval = match (self.region_filter.as_ref(), &window_region_interval)
+            {
                 (Some(filter), Some(expected)) => filter
                     .interval_for(&row.meta.chrom, row.meta.pos)
                     .is_some_and(|(idx, _, _)| {

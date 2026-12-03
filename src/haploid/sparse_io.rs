@@ -3,9 +3,7 @@
 
 use super::ancestry::ChromosomeAncestryBinsSparse;
 use super::ibd::SparseIbdKinshipCsr;
-use super::types::{
-    AncestrySegment, DivergentSegment, DosageEncoding, HaploidIbdMode, IbdSegment,
-};
+use super::types::{AncestrySegment, DivergentSegment, DosageEncoding, HaploidIbdMode, IbdSegment};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use rayon::prelude::*;
@@ -392,9 +390,24 @@ impl ChromosomeAncestryBinsSparseV5 {
             sample_idx: cb.sample_idx.clone(),
             parent_idx: cb.parent_idx.clone(),
             dosages,
-            unknown_mass_u16: cb.unknown_mass.iter().copied().map(f32_mass_to_u16).collect(),
-            pruned_mass_u16: cb.pruned_mass.iter().copied().map(f32_mass_to_u16).collect(),
-            missing_mass_u16: cb.missing_mass.iter().copied().map(f32_mass_to_u16).collect(),
+            unknown_mass_u16: cb
+                .unknown_mass
+                .iter()
+                .copied()
+                .map(f32_mass_to_u16)
+                .collect(),
+            pruned_mass_u16: cb
+                .pruned_mass
+                .iter()
+                .copied()
+                .map(f32_mass_to_u16)
+                .collect(),
+            missing_mass_u16: cb
+                .missing_mass
+                .iter()
+                .copied()
+                .map(f32_mass_to_u16)
+                .collect(),
         }
     }
 
@@ -437,9 +450,21 @@ impl ChromosomeAncestryBinsSparseV5 {
             sample_idx: self.sample_idx,
             parent_idx: self.parent_idx,
             dosage,
-            unknown_mass: self.unknown_mass_u16.into_iter().map(u16_mass_to_f32).collect(),
-            pruned_mass: self.pruned_mass_u16.into_iter().map(u16_mass_to_f32).collect(),
-            missing_mass: self.missing_mass_u16.into_iter().map(u16_mass_to_f32).collect(),
+            unknown_mass: self
+                .unknown_mass_u16
+                .into_iter()
+                .map(u16_mass_to_f32)
+                .collect(),
+            pruned_mass: self
+                .pruned_mass_u16
+                .into_iter()
+                .map(u16_mass_to_f32)
+                .collect(),
+            missing_mass: self
+                .missing_mass_u16
+                .into_iter()
+                .map(u16_mass_to_f32)
+                .collect(),
         }
     }
 }
@@ -2427,7 +2452,10 @@ mod tests {
         let loaded_v4 = read_ancestry_segments_archive(&v4_leg).unwrap();
         assert_eq!(loaded_v4.version, 4);
         assert!(!loaded_v4.fallback_chrom_bins[0].has_mass_conservation());
-        assert_eq!(loaded_v4.fallback_chrom_bins[0].dosage, vec![0.73, 0.25, 0.40]);
+        assert_eq!(
+            loaded_v4.fallback_chrom_bins[0].dosage,
+            vec![0.73, 0.25, 0.40]
+        );
         let _ = std::fs::remove_file(&v4_leg);
 
         // JHIBD01 write/read regression with legacy chrom_bins and empty segments.
@@ -2489,7 +2517,8 @@ mod tests {
         let legacy_segments = read_ancestry_segments_archive(&v1_leg).unwrap();
         assert_eq!(legacy_segments.fallback_chrom_bins[0].dosage, [0.5]);
         let legacy_full = read_sparse_archive(&v1_leg).unwrap();
-        let HaploidSparsePayload::MultiParentAncestry { chrom_bins, .. } = legacy_full.payload else {
+        let HaploidSparsePayload::MultiParentAncestry { chrom_bins, .. } = legacy_full.payload
+        else {
             panic!("expected legacy ancestry payload");
         };
         assert_eq!(chrom_bins[0].dosage, [0.5]);

@@ -4223,7 +4223,10 @@ mod tests {
 
         let sparse_b = build_union_breakpoint_sparse_matrix(0, &tgt_layout, p_total, &segs_split);
         let ce_b = build_compact_events_from_sparse_bins(&sparse_b);
-        assert_eq!(ce_b.bin_widths_bp, vec![100_000, 50_000, 100_000, 150_000, 200_000]);
+        assert_eq!(
+            ce_b.bin_widths_bp,
+            vec![100_000, 50_000, 100_000, 150_000, 200_000]
+        );
 
         let mk_archive = |ce: CompactChromEvents| CompactHgwasArchive {
             version: 2,
@@ -4237,24 +4240,12 @@ mod tests {
         let arc_b = mk_archive(ce_b);
 
         for method in [1i32, 2i32] {
-            let (grm_a, na, timing_a) = build_ancestry_grm_span_weighted_f32(
-                &arc_a,
-                None,
-                method,
-                8,
-                1,
-                |_, _| Ok(()),
-            )
-            .expect("unsplit GRM");
-            let (grm_b, nb, timing_b) = build_ancestry_grm_span_weighted_f32(
-                &arc_b,
-                None,
-                method,
-                8,
-                1,
-                |_, _| Ok(()),
-            )
-            .expect("split GRM");
+            let (grm_a, na, timing_a) =
+                build_ancestry_grm_span_weighted_f32(&arc_a, None, method, 8, 1, |_, _| Ok(()))
+                    .expect("unsplit GRM");
+            let (grm_b, nb, timing_b) =
+                build_ancestry_grm_span_weighted_f32(&arc_b, None, method, 8, 1, |_, _| Ok(()))
+                    .expect("split GRM");
             assert_eq!(na, n);
             assert_eq!(nb, n);
             assert_eq!(
@@ -4340,15 +4331,9 @@ mod tests {
 
         for method in [1i32, 2i32] {
             let ref_f64 = scalar_span_weighted_ibd_grm_f64(&bins_z, &widths, n, p_total, method);
-            let (got_f32, n_out, _) = build_ancestry_grm_span_weighted_f32(
-                &arc,
-                None,
-                method,
-                4,
-                2,
-                |_, _| Ok(()),
-            )
-            .expect("f32 SSYRK GRM");
+            let (got_f32, n_out, _) =
+                build_ancestry_grm_span_weighted_f32(&arc, None, method, 4, 2, |_, _| Ok(()))
+                    .expect("f32 SSYRK GRM");
             assert_eq!(n_out, n);
             let max_diff = got_f32
                 .iter()
@@ -4365,7 +4350,8 @@ mod tests {
                 }
             }
             if method == 1 {
-                let mean_diag: f64 = (0..n).map(|i| got_f32[i * n + i] as f64).sum::<f64>() / (n as f64);
+                let mean_diag: f64 =
+                    (0..n).map(|i| got_f32[i * n + i] as f64).sum::<f64>() / (n as f64);
                 assert!(
                     (mean_diag - 1.0).abs() < 1e-5,
                     "method=1 trace/n should be 1.0, got {mean_diag}"
@@ -4537,8 +4523,7 @@ mod tests {
         let x = vec![1.0_f64; n];
         let y: Vec<f64> = (0..n)
             .map(|i| {
-                2.0 * bins_z[199][i * p_total]
-                    - 1.5 * bins_z[199][i * p_total + 1]
+                2.0 * bins_z[199][i * p_total] - 1.5 * bins_z[199][i * p_total + 1]
                     + 0.25 * ((i as f64) * 0.73).sin()
             })
             .collect();

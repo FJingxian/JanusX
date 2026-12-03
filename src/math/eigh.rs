@@ -1919,31 +1919,32 @@ pub fn rust_eigh_from_array_f64_inplace<'py>(
             let (threads_before, threads_in_stage, run, threads_after) =
                 crate::blas::with_eigh_thread_stage(threads, || {
                     let t0 = Instant::now();
-                    let run: Result<(Vec<f64>, Option<Vec<f64>>, bool, &'static str), String> = (|| {
-                        symmetrize_square_inplace_f64(
-                            a_slice,
-                            n,
-                            "rust_eigh_from_array_f64_inplace",
-                        )?;
-                        match primary {
-                            EighDriver::Dsyevd => {
-                                let (evals, evd_backend) =
-                                    lapack_dsyevd_col_major_raw_inplace(a_slice, n, jobz_sel)?;
-                                Ok((evals, None, need_vec, evd_backend))
-                            }
-                            EighDriver::Dsyevr => {
-                                let (evals, mut z_opt, evd_backend) =
-                                    lapack_dsyevr_col_major_raw(a_slice, n, jobz_sel)?;
-                                if let Some(ref mut z) = z_opt {
-                                    transpose_square_inplace(z, n);
+                    let run: Result<(Vec<f64>, Option<Vec<f64>>, bool, &'static str), String> =
+                        (|| {
+                            symmetrize_square_inplace_f64(
+                                a_slice,
+                                n,
+                                "rust_eigh_from_array_f64_inplace",
+                            )?;
+                            match primary {
+                                EighDriver::Dsyevd => {
+                                    let (evals, evd_backend) =
+                                        lapack_dsyevd_col_major_raw_inplace(a_slice, n, jobz_sel)?;
+                                    Ok((evals, None, need_vec, evd_backend))
                                 }
-                                Ok((evals, z_opt, false, evd_backend))
+                                EighDriver::Dsyevr => {
+                                    let (evals, mut z_opt, evd_backend) =
+                                        lapack_dsyevr_col_major_raw(a_slice, n, jobz_sel)?;
+                                    if let Some(ref mut z) = z_opt {
+                                        transpose_square_inplace(z, n);
+                                    }
+                                    Ok((evals, z_opt, false, evd_backend))
+                                }
+                                EighDriver::Auto => {
+                                    Err("internal error: unresolved auto LAPACK driver".to_string())
+                                }
                             }
-                            EighDriver::Auto => Err(
-                                "internal error: unresolved auto LAPACK driver".to_string(),
-                            ),
-                        }
-                    })();
+                        })();
                     let elapsed = t0.elapsed().as_secs_f64();
                     (run, elapsed)
                 });
@@ -2093,10 +2094,7 @@ mod tests {
     fn test_symmetrize_and_dsyevd_inplace_matches_eigen_equation() {
         let n = 4usize;
         let raw = vec![
-            4.0, 1.2, -0.4, 0.2,
-            0.8, 3.0, 0.5, -0.3,
-            -0.6, 0.5, 2.5, 0.9,
-            0.4, -0.1, 0.7, 1.5,
+            4.0, 1.2, -0.4, 0.2, 0.8, 3.0, 0.5, -0.3, -0.6, 0.5, 2.5, 0.9, 0.4, -0.1, 0.7, 1.5,
         ];
         let sym_ref = symmetrize_row_major_f64(&raw, n, "ref").unwrap();
         let mut buf = raw.clone();

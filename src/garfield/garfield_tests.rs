@@ -5320,11 +5320,8 @@ fn test_parse_scan_bimrange_item_accepts_bp_interval() {
     assert_eq!(chrom_only.bp_start, 0);
     assert_eq!(chrom_only.bp_end, i32::MAX);
 
-    let multi = parse_scan_bimranges(&[
-        "10,chr11:100-200".to_string(),
-        "chrX".to_string(),
-    ])
-    .unwrap();
+    let multi =
+        parse_scan_bimranges(&["10,chr11:100-200".to_string(), "chrX".to_string()]).unwrap();
     assert_eq!(multi.len(), 3);
     assert_eq!(multi[0].chrom, "10");
     assert_eq!(multi[0].bp_start, 0);

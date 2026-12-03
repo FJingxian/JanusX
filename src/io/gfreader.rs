@@ -6785,9 +6785,9 @@ fn prepare_bed_logic_meta_and_packed_owned_for_candidate_rows(
                     continue;
                 }
                 let source_row = row_source_indices[evaluated + offset];
-                let source_bytes = iter
-                    .packed_snp_bytes_at(source_row)
-                    .ok_or_else(|| format!("BIM range BED row {source_row} left its mapped window"))?;
+                let source_bytes = iter.packed_snp_bytes_at(source_row).ok_or_else(|| {
+                    format!("BIM range BED row {source_row} left its mapped window")
+                })?;
                 packed_all_rows.extend_from_slice(&source_bytes);
                 row_source_kept.push(source_row);
                 missing_rate_kept.push(missing_rate);
@@ -9389,8 +9389,7 @@ pub fn count_bimrange_sites(
     prefix: String,
     bimranges: Vec<(String, i64, i64)>,
 ) -> PyResult<usize> {
-    let normalized =
-        core::normalize_bimranges(Some(bimranges)).map_err(PyValueError::new_err)?;
+    let normalized = core::normalize_bimranges(Some(bimranges)).map_err(PyValueError::new_err)?;
     py.detach(move || {
         let mut reader = core::BimChunkReader::open(&prefix)?;
         reader.count_matching_sites(&normalized)

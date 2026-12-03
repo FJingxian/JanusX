@@ -99,24 +99,24 @@ use self::proposal::{
     SharedMaxTAccumulator,
 };
 use crate::bedmath::packed_byte_lut;
-use crate::bincore::{discover_site_sidecar, resolve_bin01_path, BinWindow};
 #[cfg(test)]
 use crate::bincore::bin01_id_sidecar_path;
+use crate::bincore::{discover_site_sidecar, resolve_bin01_path, BinWindow};
 #[cfg(test)]
 use crate::binwriter::{Bin01SiteRecordRef, Bin01Writer};
+#[cfg(test)]
+use crate::bitwise::bitand_assign;
 use crate::bitwise::{
     and_popcount, and_popcount_bounded_blocks_with_backend, bitnot_masked, resolve_reduce_backend,
     ReduceBackend,
 };
-#[cfg(test)]
-use crate::bitwise::bitand_assign;
 use crate::blas::BlasThreadGuard;
 use crate::breader::{
     gather_rows_by_indices, gather_rows_by_range, load_bin01_packed_payload_owned,
 };
-use crate::bstats::{tail_mask, words_for_samples};
 #[cfg(test)]
 use crate::bstats::apply_tail_mask;
+use crate::bstats::{tail_mask, words_for_samples};
 use crate::eigh::load_square_matrix_f64_from_file;
 use crate::gblup::{build_grm_from_meta_stream, StreamKernelMode};
 use crate::gfcore::{read_bim, read_fam, BedSnpIter, BimChunkReader, SiteInfo};
@@ -184,14 +184,15 @@ pub use bs::{
 };
 #[cfg(test)]
 use grm_max6::candidate_rerank_exact;
+pub use grm_max6::garfield_grm_max6_rerank_candidates_py;
 use grm_max6::{
     candidate_rerank_exact_packed_no_grm_covariate_with_py_trusted_scaled,
     candidate_rerank_exact_packed_with_py_trusted_scaled,
     candidate_rerank_exact_with_py_trusted_scaled, project_phenotype_for_candidate_rerank,
     CandidateRerankResult, CandidateRerankTiming, DosageChannel, GrmIntScoreDiagnostics,
 };
-pub use grm_max6::garfield_grm_max6_rerank_candidates_py;
 pub use logic_residual_screen::garfield_logic_residual_screen_bin_py;
+pub use residual::garfield_residualize_grm_py;
 use residual::{
     build_design_matrix, build_exact_projection_from_grm_rust, build_no_grm_covariate_projector,
     NoGrmCovariateProjector,
@@ -201,7 +202,6 @@ use residual::{
     garfield_residualize_exact_with_eigenvectors_rust, garfield_residualize_lm_rust,
     GarfieldResidualResult,
 };
-pub use residual::garfield_residualize_grm_py;
 #[allow(unused_imports)]
 pub use score::{
     dual_packed_summary, dual_packed_summary_with_lookup, score_binary_mcc_packed,

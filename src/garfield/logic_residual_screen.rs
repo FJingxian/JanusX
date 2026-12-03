@@ -15,9 +15,9 @@ use pyo3::types::PyDict;
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
 #[cfg(test)]
 use std::collections::HashSet;
+use std::collections::{BinaryHeap, HashMap};
 use std::time::Instant;
 
 // Keep the historical names private to this module while making the
@@ -1317,10 +1317,7 @@ fn best_max6_gate_fused_impl(
             if let Some((score, centered_sum, denominator)) =
                 fused_logic_gate_raw($n_hit, $sum_hit, total, n_total, stats.n_valid)
             {
-                if best_logic
-                    .map(|current| score > current.1)
-                    .unwrap_or(true)
-                {
+                if best_logic.map(|current| score > current.1).unwrap_or(true) {
                     best_logic = Some(($gate, score, $n_hit, centered_sum, denominator));
                 }
             }

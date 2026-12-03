@@ -543,13 +543,12 @@ pub(crate) fn estimate_window(
     // Stage 2 low-frequency phasing per-worker workspace (2 haplotypes/worker,
     // `stage2_states = (phase_states / 2).max(1)`).
     let stage2_states = (phase_states / 2).max(1);
-    let phase_stage2_checkpoint_bytes_per_worker =
-        budgeted_imputation_checkpoint_bytes_per_worker(
-            target_markers,
-            target_markers,
-            stage2_states,
-            super::hmm::stage2_forward_budget_bytes(),
-        )?;
+    let phase_stage2_checkpoint_bytes_per_worker = budgeted_imputation_checkpoint_bytes_per_worker(
+        target_markers,
+        target_markers,
+        stage2_states,
+        super::hmm::stage2_forward_budget_bytes(),
+    )?;
     let stage2_panel_bytes = checked_mul(
         stage2_states,
         haplotype_bytes_per_state,
@@ -570,8 +569,16 @@ pub(crate) fn estimate_window(
     let phase_stage2_scratch_bytes_per_worker = checked_add(
         checked_mul(stage2_panel_bytes, 2, "stage2 paired panels")?,
         checked_add(
-            checked_mul(target_markers, 4 * std::mem::size_of::<f32>(), "stage2 marginals")?,
-            checked_mul(stage2_states, 4 * std::mem::size_of::<usize>(), "stage2 donor cursors")?,
+            checked_mul(
+                target_markers,
+                4 * std::mem::size_of::<f32>(),
+                "stage2 marginals",
+            )?,
+            checked_mul(
+                stage2_states,
+                4 * std::mem::size_of::<usize>(),
+                "stage2 donor cursors",
+            )?,
             "stage2 marginals and donor cursors",
         )?,
         "per-worker stage2 scratch",
@@ -1314,7 +1321,10 @@ mod tests {
         include_initial_phase_pbwt_workspace(&mut estimate, 5, 11).unwrap();
 
         assert!(estimate.total_bytes - before >= expected_track_bytes);
-        assert_eq!(estimate.phase_init_pbwt_stage_bytes, estimate.phase_initial_pbwt_bytes);
+        assert_eq!(
+            estimate.phase_init_pbwt_stage_bytes,
+            estimate.phase_initial_pbwt_bytes
+        );
         assert_eq!(estimate.total_bytes, estimate.phase_init_pbwt_stage_bytes);
     }
 
@@ -1327,7 +1337,10 @@ mod tests {
         let haplotypes = 8usize;
         let minimum_scan_scratch = haplotypes * 512 + 16 * 1024;
         assert!(estimate.phase_stage1_pbwt_donors_bytes >= minimum_scan_scratch);
-        assert_eq!(estimate.phase_stage1_bytes, estimate.phase_stage1_pbwt_donors_bytes);
+        assert_eq!(
+            estimate.phase_stage1_bytes,
+            estimate.phase_stage1_pbwt_donors_bytes
+        );
         assert_eq!(estimate.total_bytes, estimate.phase_stage1_bytes);
     }
 

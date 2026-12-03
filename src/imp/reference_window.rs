@@ -56,9 +56,7 @@ impl ReferenceWindowSchedule {
         let active_interval = region_filter
             .as_ref()
             .and_then(|filter| filter.interval_for(&chrom, first_target_pos));
-        let output_start = active_interval
-            .and_then(|(_, start, _)| start)
-            .unwrap_or(0);
+        let output_start = active_interval.and_then(|(_, start, _)| start).unwrap_or(0);
         let output_end = active_interval
             .and_then(|(_, _, end)| end)
             .unwrap_or(u64::MAX);
@@ -355,8 +353,13 @@ mod tests {
             })
         };
         let mut targets = window::WindowCursor::new(
-            vec![make_target(100), make_target(180), make_target(520), make_target(580)]
-                .into_iter(),
+            vec![
+                make_target(100),
+                make_target(180),
+                make_target(520),
+                make_target(580),
+            ]
+            .into_iter(),
             map,
             &config,
         );
@@ -377,7 +380,10 @@ mod tests {
         assert!(first.terminal);
         assert_eq!(target_positions, vec![100, 180]);
         assert_eq!(
-            schedule.target_pending.as_ref().map(|(row, _)| row.meta.pos),
+            schedule
+                .target_pending
+                .as_ref()
+                .map(|(row, _)| row.meta.pos),
             Some(520)
         );
     }

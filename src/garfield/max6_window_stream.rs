@@ -67,12 +67,10 @@ pub(super) fn build_stream_window_logic_site(
 pub(super) fn resolve_stream_window_logic_sites(
     rows: &[Arc<Max6StreamWindowRow>],
 ) -> Vec<GarfieldLogicSite> {
-    let use_inherited = !rows.is_empty()
-        && rows.iter().all(|row| !row.snp_name_missing)
-        && {
-            let mut seen = HashSet::<&str>::with_capacity(rows.len());
-            rows.iter().all(|row| seen.insert(row.logic_site.snp()))
-        };
+    let use_inherited = !rows.is_empty() && rows.iter().all(|row| !row.snp_name_missing) && {
+        let mut seen = HashSet::<&str>::with_capacity(rows.len());
+        rows.iter().all(|row| seen.insert(row.logic_site.snp()))
+    };
     if use_inherited {
         return rows.iter().map(|row| row.logic_site.clone()).collect();
     }

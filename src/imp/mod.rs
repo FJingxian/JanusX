@@ -1363,9 +1363,7 @@ where
             Some(
                 region_filter
                     .as_deref()
-                    .and_then(|filter| {
-                        filter.interval_for(&window.chrom, window.rows[0].meta.pos)
-                    })
+                    .and_then(|filter| filter.interval_for(&window.chrom, window.rows[0].meta.pos))
                     .and_then(|(_, _, end)| end)
                     .unwrap_or(u64::MAX),
             )
@@ -1648,14 +1646,12 @@ where
                 .as_ref()
                 .expect("imputation requires a reference window")
             {
-                ActiveReferenceWindow::Compact(compact_ref) => (
-                    compact_ref.n_markers(),
-                    compact_ref.cm_positions.as_slice(),
-                ),
-                ActiveReferenceWindow::Phased(reference_window, reference_cm, _) => (
-                    reference_window.rows.len(),
-                    reference_cm.as_slice(),
-                ),
+                ActiveReferenceWindow::Compact(compact_ref) => {
+                    (compact_ref.n_markers(), compact_ref.cm_positions.as_slice())
+                }
+                ActiveReferenceWindow::Phased(reference_window, reference_cm, _) => {
+                    (reference_window.rows.len(), reference_cm.as_slice())
+                }
             };
             memory::set_compact_target_mosaic_storage(
                 &mut active_estimate,
@@ -2124,27 +2120,29 @@ where
                 }
             }
             None => {
-            let impute_elapsed = impute_started.map_or(Duration::ZERO, |started| started.elapsed());
-            let write_started = profile_windows.then(Instant::now);
-            report_progress(
-                progress,
-                "write",
-                &output_chrom,
-                output_window_index,
-                output_markers,
-                summary.variants_written,
-                samples.len(),
-            )?;
-            writer.submit(PostPhaseJob::Write {
-                indices: (phased.emit_start..phased.emit_end).collect(),
-                rows: phased.rows,
-                region_filter: region_filter.clone(),
-                worker_pool: Arc::clone(&worker_pool),
-            })?;
-            summary.variants_written = completed_rows.load(Ordering::Relaxed);
-            let write_elapsed = write_started.map_or(Duration::ZERO, |started| started.elapsed());
-            if let Some(started) = window_started {
-                eprintln!(
+                let impute_elapsed =
+                    impute_started.map_or(Duration::ZERO, |started| started.elapsed());
+                let write_started = profile_windows.then(Instant::now);
+                report_progress(
+                    progress,
+                    "write",
+                    &output_chrom,
+                    output_window_index,
+                    output_markers,
+                    summary.variants_written,
+                    samples.len(),
+                )?;
+                writer.submit(PostPhaseJob::Write {
+                    indices: (phased.emit_start..phased.emit_end).collect(),
+                    rows: phased.rows,
+                    region_filter: region_filter.clone(),
+                    worker_pool: Arc::clone(&worker_pool),
+                })?;
+                summary.variants_written = completed_rows.load(Ordering::Relaxed);
+                let write_elapsed =
+                    write_started.map_or(Duration::ZERO, |started| started.elapsed());
+                if let Some(started) = window_started {
+                    eprintln!(
                     "JANUSX_IMP_WINDOW_PROFILE window={}:{} markers={} imp_states={} phase_s={:.6} impute_s={:.6} ibd2_s={:.6} reference_s={:.6} write_s={:.6} total_s={:.6}",
                     output_chrom,
                     output_window_index,

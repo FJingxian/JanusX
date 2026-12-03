@@ -1,8 +1,8 @@
 //! Bounded reference-state selection for phase and imputation windows.
 
-use super::pbwt::{LowFrequencyPhasePbwtIndex, PbwtIndex, PhasePbwtIndex};
 #[cfg(test)]
 use super::pbwt::SegmentPbwtIndex;
+use super::pbwt::{LowFrequencyPhasePbwtIndex, PbwtIndex, PhasePbwtIndex};
 use super::types::{
     CompositePanel, DiploidCall, Ibd2Interval, PackedHaplotypes, PhaseWindow, PhasedWindow,
 };
@@ -1548,16 +1548,11 @@ fn build_low_frequency_phase_mosaic_view_selected(
         stage2_panel_fast_path_enabled()
             && stage2_panel_packed_view_eligible(packed_view, marker_indices.len())
     });
-    let mut haplotypes =
-        if view.target_packed.is_some() || selected_packed_view.is_some() {
-            PackedHaplotypes::empty_state_major(
-                state_count,
-                marker_count,
-                allele_width(max_allele),
-            )?
-        } else {
-            PackedHaplotypes::empty(state_count, marker_count, allele_width(max_allele))?
-        };
+    let mut haplotypes = if view.target_packed.is_some() || selected_packed_view.is_some() {
+        PackedHaplotypes::empty_state_major(state_count, marker_count, allele_width(max_allele))?
+    } else {
+        PackedHaplotypes::empty(state_count, marker_count, allele_width(max_allele))?
+    };
     let profile_started = stage2_panel_profiling_enabled().then(Instant::now);
     let source_samples = fill_low_frequency_phase_mosaic_haplotypes(
         view,

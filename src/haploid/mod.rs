@@ -19,8 +19,7 @@ pub mod types;
 use crate::imp::types::{PhaseSetId, VariantRow};
 use crate::imp_reader::ImpReader;
 use ancestry::{
-    paint_chromosome_ancestry_fb_cancellable,
-    paint_chromosome_ancestry_with_divergent_cancellable,
+    paint_chromosome_ancestry_fb_cancellable, paint_chromosome_ancestry_with_divergent_cancellable,
     paint_chromosome_ancestry_with_divergent_scoped_posterior_cancellable,
     ChromosomeAncestryBinsSparse,
 };
@@ -220,9 +219,7 @@ where
                 config.oop_min_founder_dist
             ));
         }
-        if !config.oop_min_jaccard.is_finite()
-            || !(0.0..=1.0).contains(&config.oop_min_jaccard)
-        {
+        if !config.oop_min_jaccard.is_finite() || !(0.0..=1.0).contains(&config.oop_min_jaccard) {
             return Err(format!(
                 "oop_min_jaccard must be in [0, 1], got {}",
                 config.oop_min_jaccard
@@ -2854,15 +2851,29 @@ mod tests {
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir();
-        let ref_path = dir.join(format!("janusx_vit_post_ref_{}_{unique}.vcf", std::process::id()));
-        let tgt_path = dir.join(format!("janusx_vit_post_tgt_{}_{unique}.vcf", std::process::id()));
-        let out_hard = dir.join(format!("janusx_vit_post_hard_{}_{unique}", std::process::id()));
-        let out_f32 = dir.join(format!("janusx_vit_post_f32_{}_{unique}", std::process::id()));
-        let out_u8 = dir.join(format!("janusx_vit_post_u8_{}_{unique}", std::process::id()));
+        let ref_path = dir.join(format!(
+            "janusx_vit_post_ref_{}_{unique}.vcf",
+            std::process::id()
+        ));
+        let tgt_path = dir.join(format!(
+            "janusx_vit_post_tgt_{}_{unique}.vcf",
+            std::process::id()
+        ));
+        let out_hard = dir.join(format!(
+            "janusx_vit_post_hard_{}_{unique}",
+            std::process::id()
+        ));
+        let out_f32 = dir.join(format!(
+            "janusx_vit_post_f32_{}_{unique}",
+            std::process::id()
+        ));
+        let out_u8 = dir.join(format!(
+            "janusx_vit_post_u8_{}_{unique}",
+            std::process::id()
+        ));
 
         let hash_bit = |m: usize, seed: usize| -> u8 {
-            let mut x = (m as u64)
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            let mut x = (m as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
                 ^ (seed as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
             x ^= x >> 30;
             x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -2877,12 +2888,16 @@ mod tests {
         //     testing the no-OOP chromosome fallback when `--discover-oop --viterbi-emit-posterior`.
         let n_ref = 8usize;
         let n_tgt = 8usize;
-        let mut ref_vcf = String::from("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT");
+        let mut ref_vcf = String::from(
+            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT",
+        );
         for p in 0..n_ref {
             ref_vcf.push_str(&format!("\tf{p}"));
         }
         ref_vcf.push('\n');
-        let mut tgt_vcf = String::from("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT");
+        let mut tgt_vcf = String::from(
+            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT",
+        );
         for t in 0..n_tgt {
             tgt_vcf.push_str(&format!("\tt{t}"));
         }
@@ -2951,7 +2966,10 @@ mod tests {
             ..super::HaploidIbdConfig::default()
         };
         let sum_hard = super::run_haploid_ibd(base_cfg.clone()).expect("hard Viterbi-OOP run");
-        assert!(sum_hard.oop_tracks_discovered >= 1, "chr1 must discover >= 1 OOP track");
+        assert!(
+            sum_hard.oop_tracks_discovered >= 1,
+            "chr1 must discover >= 1 OOP track"
+        );
 
         let mut cfg_f32 = base_cfg.clone();
         cfg_f32.output = out_f32.clone();
@@ -3012,7 +3030,10 @@ mod tests {
                 assert_eq!(cb.n_parents, anc.reference_sample_ids.len());
                 assert!(cb.has_mass_conservation());
                 let err = cb.verify_mass_conservation(tol).unwrap_or_else(|e| {
-                    panic!("{label} chrom={} mass conservation failed: {e}", cb.chrom_idx)
+                    panic!(
+                        "{label} chrom={} mass conservation failed: {e}",
+                        cb.chrom_idx
+                    )
                 });
                 assert!(err <= tol, "{label} chrom={} err={err}", cb.chrom_idx);
             }
@@ -3039,9 +3060,13 @@ mod tests {
         ] {
             let _ = std::fs::remove_file(&p);
         }
-        for tracks in [sum_hard.oop_tracks_path, sum_f32.oop_tracks_path, sum_u8.oop_tracks_path]
-            .into_iter()
-            .flatten()
+        for tracks in [
+            sum_hard.oop_tracks_path,
+            sum_f32.oop_tracks_path,
+            sum_u8.oop_tracks_path,
+        ]
+        .into_iter()
+        .flatten()
         {
             let _ = std::fs::remove_file(&tracks);
         }

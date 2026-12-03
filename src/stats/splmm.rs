@@ -6755,31 +6755,32 @@ fn splmm_fused_approx_assoc_to_tsv(
             if !bimranges.is_empty() {
                 // Filter BIM/PVAR coordinates BEFORE reading genotype rows so
                 // out-of-range PGEN/BED records are never decoded.
-                let bim = source_bim
-                    .as_mut()
-                    .ok_or_else(|| "internal error: missing BIM reader for bimranges".to_string())?;
+                let bim = source_bim.as_mut().ok_or_else(|| {
+                    "internal error: missing BIM reader for bimranges".to_string()
+                })?;
                 let mut ranged_packed = Vec::<u8>::new();
                 let mut chunk_start = 0usize;
                 while chunk_start < n_snps {
                     let chunk_end = (chunk_start + compute_block_rows).min(n_snps);
-                    let (ranged_sites, _) = bim.read_range_filtered(
-                        chunk_start,
-                        chunk_end,
-                        |_, chrom, pos| {
+                    let (ranged_sites, _) =
+                        bim.read_range_filtered(chunk_start, chunk_end, |_, chrom, pos| {
                             let norm = splmm_raw_bim_chrom_norm(chrom);
                             let pos_i64 = i64::from(pos);
-                            Ok(if bimranges.iter().any(|r| {
-                                r.chrom == norm && pos_i64 >= r.start && pos_i64 <= r.end
-                            }) {
-                                crate::gfcore::BimRangeSelection::Keep
-                            } else {
-                                crate::gfcore::BimRangeSelection::Skip
-                            })
-                        },
-                    )?;
+                            Ok(
+                                if bimranges.iter().any(|r| {
+                                    r.chrom == norm && pos_i64 >= r.start && pos_i64 <= r.end
+                                }) {
+                                    crate::gfcore::BimRangeSelection::Keep
+                                } else {
+                                    crate::gfcore::BimRangeSelection::Skip
+                                },
+                            )
+                        })?;
                     if !ranged_sites.is_empty() {
-                        let (matched_rows, matched_sites): (Vec<usize>, Vec<crate::gfcore::SiteInfo>) =
-                            ranged_sites.into_iter().unzip();
+                        let (matched_rows, matched_sites): (
+                            Vec<usize>,
+                            Vec<crate::gfcore::SiteInfo>,
+                        ) = ranged_sites.into_iter().unzip();
                         let byte_len = matched_rows.len().saturating_mul(bytes_per_snp);
                         if ranged_packed.len() < byte_len {
                             ranged_packed.resize(byte_len, 0);
@@ -7173,31 +7174,32 @@ fn splmm_fused_exact_assoc_to_tsv(
             if !bimranges.is_empty() {
                 // Filter BIM/PVAR coordinates BEFORE reading genotype rows so
                 // out-of-range PGEN/BED records are never decoded.
-                let bim = source_bim
-                    .as_mut()
-                    .ok_or_else(|| "internal error: missing BIM reader for bimranges".to_string())?;
+                let bim = source_bim.as_mut().ok_or_else(|| {
+                    "internal error: missing BIM reader for bimranges".to_string()
+                })?;
                 let mut ranged_packed = Vec::<u8>::new();
                 let mut chunk_start = 0usize;
                 while chunk_start < n_snps {
                     let chunk_end = (chunk_start + exact_capacity).min(n_snps);
-                    let (ranged_sites, _) = bim.read_range_filtered(
-                        chunk_start,
-                        chunk_end,
-                        |_, chrom, pos| {
+                    let (ranged_sites, _) =
+                        bim.read_range_filtered(chunk_start, chunk_end, |_, chrom, pos| {
                             let norm = splmm_raw_bim_chrom_norm(chrom);
                             let pos_i64 = i64::from(pos);
-                            Ok(if bimranges.iter().any(|r| {
-                                r.chrom == norm && pos_i64 >= r.start && pos_i64 <= r.end
-                            }) {
-                                crate::gfcore::BimRangeSelection::Keep
-                            } else {
-                                crate::gfcore::BimRangeSelection::Skip
-                            })
-                        },
-                    )?;
+                            Ok(
+                                if bimranges.iter().any(|r| {
+                                    r.chrom == norm && pos_i64 >= r.start && pos_i64 <= r.end
+                                }) {
+                                    crate::gfcore::BimRangeSelection::Keep
+                                } else {
+                                    crate::gfcore::BimRangeSelection::Skip
+                                },
+                            )
+                        })?;
                     if !ranged_sites.is_empty() {
-                        let (matched_rows, matched_sites): (Vec<usize>, Vec<crate::gfcore::SiteInfo>) =
-                            ranged_sites.into_iter().unzip();
+                        let (matched_rows, matched_sites): (
+                            Vec<usize>,
+                            Vec<crate::gfcore::SiteInfo>,
+                        ) = ranged_sites.into_iter().unzip();
                         let byte_len = matched_rows.len().saturating_mul(bytes_per_snp);
                         if ranged_packed.len() < byte_len {
                             ranged_packed.resize(byte_len, 0);
@@ -7206,12 +7208,13 @@ fn splmm_fused_exact_assoc_to_tsv(
                             matched_rows.as_slice(),
                             &mut ranged_packed[..byte_len],
                         )?;
-                        let mut mapped_sink = |mut payload: SplmmRawTsvBlockPayload| -> Result<(), String> {
-                            for r in &mut payload.source_rows {
-                                *r = matched_rows[*r];
-                            }
-                            sink(payload)
-                        };
+                        let mut mapped_sink =
+                            |mut payload: SplmmRawTsvBlockPayload| -> Result<(), String> {
+                                for r in &mut payload.source_rows {
+                                    *r = matched_rows[*r];
+                                }
+                                sink(payload)
+                            };
                         splmm_raw_scan_exact_block_single_buffer(
                             &factor,
                             &mut exact_workspace,
@@ -7322,7 +7325,8 @@ fn splmm_fused_exact_assoc_to_tsv(
                                     n_snps.max(1),
                                 )?;
                                 while next_progress <= compute_end {
-                                    next_progress = next_progress.saturating_add(progress_step.max(1));
+                                    next_progress =
+                                        next_progress.saturating_add(progress_step.max(1));
                                     if next_progress == usize::MAX {
                                         break;
                                     }
@@ -8332,12 +8336,11 @@ impl GenotypeMatrix for SplmmPreparedMatrixAdapter<'_> {
                     first_src + rows_here
                 ));
             }
-        } else if let Some(sb) = span_bytes.filter(|&sb| {
-            span_rows <= rows_here.saturating_mul(4) && sb <= MAX_SPAN_SCRATCH_BYTES
-        }) {
+        } else if let Some(sb) = span_bytes
+            .filter(|&sb| span_rows <= rows_here.saturating_mul(4) && sb <= MAX_SPAN_SCRATCH_BYTES)
+        {
             span_scratch.resize(sb, 0);
-            if source.read_source_block(first_src, span_rows, &mut span_scratch[..sb])?
-                != span_rows
+            if source.read_source_block(first_src, span_rows, &mut span_scratch[..sb])? != span_rows
             {
                 return Err(format!(
                     "PGEN ended while reading SparseLMM scan span [{first_src}..{})",

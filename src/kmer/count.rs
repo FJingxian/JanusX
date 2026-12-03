@@ -4,19 +4,19 @@ use crate::kmer::jxk::{
     encode_jxk_bucket_u16, resolve_jxk_path, JxkWriter, JXK_DEFAULT_BUCKET_BITS,
 };
 use anyhow::{bail, Context, Result};
-use flate2::read::MultiGzDecoder;
+use flate2::read::{GzDecoder, MultiGzDecoder};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rayon::prelude::*;
 use rayon::ThreadPoolBuilder;
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_VARINT_REC_BYTES: usize = 15; // max 10 bytes (delta u64) + 5 bytes (count u32)
@@ -310,7 +310,6 @@ fn effective_spill_fd_cap() -> usize {
 /// metadata RPCs on NAS/SMB filesystems.
 struct SpillStore {
     dir: PathBuf,
-    n_buckets: usize,
     next_file_id: AtomicUsize,
     spilled_bytes: AtomicU64,
     index: Mutex<SpillIndex>,
@@ -320,7 +319,6 @@ impl SpillStore {
     fn new(dir: &Path, n_buckets: usize) -> Self {
         Self {
             dir: dir.to_path_buf(),
-            n_buckets,
             next_file_id: AtomicUsize::new(0),
             spilled_bytes: AtomicU64::new(0),
             index: Mutex::new(SpillIndex {
@@ -355,46 +353,6 @@ impl SpillStore {
             });
         }
         Ok(())
-    }
-
-    /// Stream buckets one-by-one into a single sequential delta-varint spill file so peak
-    /// extra RAM during spill stays proportional to the largest single bucket.
-    fn write_buckets_spill_streaming<F>(&self, mut produce_bucket: F) -> Result<()>
-    where
-        F: FnMut(usize) -> Vec<(u64, u32)>,
-    {
-        let mut writer_opt: Option<(PathBuf, BufWriter<File>)> = None;
-        let mut cursor = 0u64;
-        let mut local_slices = Vec::<(usize, u64, u64)>::new();
-
-        for b in 0..self.n_buckets {
-            let entries = produce_bucket(b);
-            if entries.is_empty() {
-                continue;
-            }
-            let (_, writer) = match writer_opt.as_mut() {
-                Some(pair) => pair,
-                None => {
-                    let file_id = self.next_file_id.fetch_add(1, AtomicOrdering::SeqCst);
-                    let spill_path = self.dir.join(format!("spill_{file_id:06}.bin"));
-                    let file = File::create(&spill_path).with_context(|| {
-                        format!("failed to create spill file: {}", spill_path.display())
-                    })?;
-                    writer_opt.insert((spill_path, BufWriter::with_capacity(4 << 20, file)))
-                }
-            };
-            let offset = cursor;
-            let byte_len = write_delta_varint_pairs(writer, &entries)?;
-            cursor = cursor
-                .checked_add(byte_len)
-                .ok_or_else(|| anyhow::anyhow!("spill file offset overflow"))?;
-            local_slices.push((b, offset, byte_len));
-        }
-
-        let Some((spill_path, writer)) = writer_opt else {
-            return Ok(());
-        };
-        self.commit_spill_file(spill_path, writer, cursor, local_slices)
     }
 
     /// Sort raw bucket codes in-place (optionally in parallel) and stream collapsed
@@ -693,6 +651,7 @@ pub struct KmerCountArgs {
     pub counter_max: u64,
     pub canonical: bool,
     pub input_type: String,
+    pub min_qual: u8,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -722,9 +681,11 @@ pub struct KmerCountStatsResult {
         cutoff_max = 1_000_000_000,
         counter_max = 65_535,
         canonical = true,
-        input_type = "auto"
+        input_type = "auto",
+        min_qual = 0
     )
 )]
+#[allow(clippy::too_many_arguments)]
 pub fn kmer_count_run_py(
     py: Python<'_>,
     input_files: Vec<String>,
@@ -738,6 +699,7 @@ pub fn kmer_count_run_py(
     counter_max: u64,
     canonical: bool,
     input_type: &str,
+    min_qual: u8,
 ) -> PyResult<Py<PyDict>> {
     let args = KmerCountArgs {
         input_files,
@@ -751,6 +713,7 @@ pub fn kmer_count_run_py(
         counter_max,
         canonical,
         input_type: input_type.to_string(),
+        min_qual,
     };
 
     let stats = py
@@ -807,6 +770,12 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
             args.counter_max
         );
     }
+    if args.min_qual > 93 {
+        bail!(
+            "min_qual must be within 0..=93 (Phred+33, got {})",
+            args.min_qual
+        );
+    }
 
     let threads = if args.threads == 0 {
         std::thread::available_parallelism()
@@ -844,13 +813,17 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
     let t1 = Instant::now();
 
     // Stage 1: parse FASTA/FASTQ files -> partition into bucketed sorted+aggregated runs.
-    let in_memory_buckets: Vec<Vec<(u64, u32)>> = if args.input_files.len() > 1 {
+    // When fewer files than threads (e.g. 1 genome or 2 paired-end/genome files on 16 cores),
+    // run a 3-stage async pipeline (concurrent readers -> all-core Rayon extract/sort -> async spill writer)
+    // so decompression, extraction/sorting, and disk I/O overlap across all cores.
+    let in_memory_buckets: Vec<Vec<(u64, u32)>> = if args.input_files.len() >= threads
+        && args.input_files.len() > 1
+    {
         let shared = Mutex::new(SharedMemBuckets {
             buckets: vec![Vec::new(); n_buckets],
             total_entries: 0,
             spilled: false,
         });
-        let parallel_bucket_sort = args.input_files.len() < threads;
         pool.install(|| {
             args.input_files
                 .par_iter()
@@ -860,9 +833,10 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
                         &args.input_type,
                         args.kmer_len,
                         args.canonical,
+                        args.min_qual,
                         bucket_bits,
                         flush_raw_codes_limit,
-                        parallel_bucket_sort,
+                        false,
                         &spill_store,
                         &n_sequences,
                     )?;
@@ -883,11 +857,10 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
                             }
                         };
                         if let Some(mut prev_buckets) = to_spill {
-                            spill_store.write_buckets_spill_streaming(|b| {
-                                let merged = collapse_sorted_pairs(&mut prev_buckets[b]);
-                                prev_buckets[b].shrink_to_fit();
-                                merged
-                            })?;
+                            for entries in &mut prev_buckets {
+                                collapse_sorted_pairs_in_place(entries);
+                            }
+                            spill_store.write_buckets_spill(&prev_buckets)?;
                         }
                         return Ok(());
                     };
@@ -932,11 +905,10 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
                     if let Some((local_to_spill, prev_to_spill)) = spill_now {
                         spill_store.write_buckets_spill(&local_to_spill)?;
                         if let Some(mut prev_buckets) = prev_to_spill {
-                            spill_store.write_buckets_spill_streaming(|b| {
-                                let merged = collapse_sorted_pairs(&mut prev_buckets[b]);
-                                prev_buckets[b].shrink_to_fit();
-                                merged
-                            })?;
+                            for entries in &mut prev_buckets {
+                                collapse_sorted_pairs_in_place(entries);
+                            }
+                            spill_store.write_buckets_spill(&prev_buckets)?;
                         }
                     }
                     Ok(())
@@ -944,15 +916,19 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
         })?;
         shared.into_inner().unwrap().buckets
     } else {
-        let single_chunk_bytes = (total_ram_bytes / 64).clamp(4 << 20, 16 << 20);
-        count_single_file_parallel(
-            Path::new(&args.input_files[0]),
+        let chunk_bytes = (total_ram_bytes / 64).clamp(4 << 20, 16 << 20);
+        // Account for up to 2 live batches (1 active + 1 writing via rendezvous channel)
+        // plus Vec capacity growth and worker scratch buffers.
+        let pipelined_mem_entries_limit = (global_mem_entries_limit / 3).max(500_000);
+        count_files_pipelined(
+            &args.input_files,
             &args.input_type,
             args.kmer_len,
             args.canonical,
+            args.min_qual,
             bucket_bits,
-            single_chunk_bytes,
-            global_mem_entries_limit,
+            chunk_bytes,
+            pipelined_mem_entries_limit,
             &spill_store,
             &n_sequences,
             &pool,
@@ -962,7 +938,7 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
     let stage1_time_s = t1.elapsed().as_secs_f64();
     let (spill_reader, tmp_size_stage1) = spill_store.into_reader()?;
 
-    // Stage 2: merge each bucket in parallel (in batches to bound peak RAM) -> write .jxk.
+    // Stage 2: barrier-free streaming merge & zstd compression across all threads -> ordered .jxk write.
     let t2 = Instant::now();
     let mut writer = JxkWriter::create(
         &output_path,
@@ -978,40 +954,103 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
     let mut total_below_min = 0u64;
     let mut total_above_max = 0u64;
 
-    let batch_buckets = (threads * 4).clamp(16, 128);
-    let mut mem_buckets = in_memory_buckets;
-    let mut start_b = 0usize;
-    while start_b < n_buckets {
-        let end_b = (start_b + batch_buckets).min(n_buckets);
-        let batch_items: Vec<(usize, Vec<(u64, u32)>)> = (start_b..end_b)
-            .map(|b| (b, std::mem::take(&mut mem_buckets[b])))
-            .collect();
+    let mem_slots: Vec<Mutex<Vec<(u64, u32)>>> =
+        in_memory_buckets.into_iter().map(Mutex::new).collect();
+    let next_bucket = AtomicUsize::new(0);
+    let cancelled = AtomicBool::new(false);
+    let max_in_flight_buckets = (threads * 2).clamp(8, 64);
+    let write_progress = (Mutex::new(0usize), Condvar::new());
+    let (tx, rx) = mpsc::sync_channel::<Result<BucketEncodeResult>>(max_in_flight_buckets);
+    let cutoff_min = args.cutoff_min;
+    let cutoff_max = args.cutoff_max;
+    let counter_max = args.counter_max;
 
-        let encoded_batch: Vec<BucketEncodeResult> = pool.install(|| {
-            batch_items
-                .into_par_iter()
-                .map(|(b, mem_entries)| {
-                    finalize_bucket(
+    std::thread::scope(|scope| -> Result<()> {
+        let pool_ref = &pool;
+        let mem_slots_ref = &mem_slots;
+        let spill_reader_ref = &spill_reader;
+        let next_bucket_ref = &next_bucket;
+        let cancelled_ref = &cancelled;
+        let write_progress_ref = &write_progress;
+        scope.spawn(move || {
+            pool_ref.broadcast(|_| {
+                let (wp_mu, wp_cv) = write_progress_ref;
+                let worker_tx = tx.clone();
+                while !cancelled_ref.load(AtomicOrdering::Relaxed) {
+                    let b = next_bucket_ref.fetch_add(1, AtomicOrdering::Relaxed);
+                    if b >= n_buckets {
+                        break;
+                    }
+                    {
+                        let mut written = wp_mu.lock().unwrap();
+                        while !cancelled_ref.load(AtomicOrdering::Relaxed)
+                            && b.saturating_sub(*written) >= max_in_flight_buckets
+                        {
+                            written = wp_cv.wait(written).unwrap();
+                        }
+                        if cancelled_ref.load(AtomicOrdering::Relaxed) {
+                            break;
+                        }
+                    }
+                    let mem_entries = std::mem::take(&mut *mem_slots_ref[b].lock().unwrap());
+                    let res = finalize_bucket(
                         b,
                         mem_entries,
-                        &spill_reader,
-                        args.cutoff_min,
-                        args.cutoff_max,
-                        args.counter_max,
-                    )
-                })
-                .collect::<Result<Vec<_>>>()
-        })?;
+                        spill_reader_ref,
+                        cutoff_min,
+                        cutoff_max,
+                        counter_max,
+                    );
+                    let is_err = res.is_err();
+                    if worker_tx.send(res).is_err() || is_err {
+                        cancelled_ref.store(true, AtomicOrdering::Relaxed);
+                        let _guard = wp_mu.lock().unwrap();
+                        wp_cv.notify_all();
+                        break;
+                    }
+                }
+            });
+            drop(tx);
+        });
 
-        for res in encoded_batch {
-            writer.write_compressed_bucket(res.bucket_id, res.n_unique, &res.payload)?;
-            total_unique = total_unique.saturating_add(res.n_unique);
-            total_kmers = total_kmers.saturating_add(res.n_total);
-            total_below_min = total_below_min.saturating_add(res.n_below_min);
-            total_above_max = total_above_max.saturating_add(res.n_above_max);
+        let mut pending = BTreeMap::<usize, BucketEncodeResult>::new();
+        let mut next_to_write = 0usize;
+        for msg in rx {
+            let res = match msg {
+                Ok(res) => res,
+                Err(err) => {
+                    cancelled.store(true, AtomicOrdering::Relaxed);
+                    let _guard = write_progress.0.lock().unwrap();
+                    write_progress.1.notify_all();
+                    return Err(err);
+                }
+            };
+            pending.insert(res.bucket_id, res);
+            let mut advanced = false;
+            while let Some(ready) = pending.remove(&next_to_write) {
+                if let Err(err) =
+                    writer.write_compressed_bucket(ready.bucket_id, ready.n_unique, &ready.payload)
+                {
+                    cancelled.store(true, AtomicOrdering::Relaxed);
+                    let _guard = write_progress.0.lock().unwrap();
+                    write_progress.1.notify_all();
+                    return Err(err);
+                }
+                total_unique = total_unique.saturating_add(ready.n_unique);
+                total_kmers = total_kmers.saturating_add(ready.n_total);
+                total_below_min = total_below_min.saturating_add(ready.n_below_min);
+                total_above_max = total_above_max.saturating_add(ready.n_above_max);
+                next_to_write += 1;
+                advanced = true;
+            }
+            if advanced {
+                let mut written = write_progress.0.lock().unwrap();
+                *written = next_to_write;
+                write_progress.1.notify_all();
+            }
         }
-        start_b = end_b;
-    }
+        Ok(())
+    })?;
 
     let final_path = writer.finish(total_unique, total_kmers)?;
     let stage2_time_s = t2.elapsed().as_secs_f64();
@@ -1049,20 +1088,213 @@ enum SeqFormat {
     Fasta,
 }
 
-fn open_sequence_reader(path: &Path) -> Result<Box<dyn BufRead>> {
+/// Parse a BGZF (SAMv1 block-gzip) header and return total compressed block size (`BSIZE + 1`).
+/// Returns `None` for standard non-BGZF gzip streams.
+fn parse_bgzf_block_size(header: &[u8]) -> Option<usize> {
+    if header.len() < 18 {
+        return None;
+    }
+    if header[0] != 0x1F || header[1] != 0x8B || header[2] != 0x08 || (header[3] & 0x04) == 0 {
+        return None;
+    }
+    let xlen = usize::from(u16::from_le_bytes([header[10], header[11]]));
+    if header.len() < 12 + xlen {
+        return None;
+    }
+    let extra = &header[12..12 + xlen];
+    let mut pos = 0usize;
+    while pos + 4 <= extra.len() {
+        let si1 = extra[pos];
+        let si2 = extra[pos + 1];
+        let slen = usize::from(u16::from_le_bytes([extra[pos + 2], extra[pos + 3]]));
+        pos += 4;
+        if pos + slen > extra.len() {
+            return None;
+        }
+        if si1 == b'B' && si2 == b'C' && slen == 2 {
+            let bsize = usize::from(u16::from_le_bytes([extra[pos], extra[pos + 1]]));
+            let total = bsize + 1;
+            if total >= 12 + xlen + 8 {
+                return Some(total);
+            }
+            return None;
+        }
+        pos += slen;
+    }
+    None
+}
+
+/// Multi-threaded block decompressor for BGZF (`.fa.gz` / `.fq.gz` compressed with `bgzip`).
+/// Automatically falls back to `MultiGzDecoder` if a subsequent concatenated gzip member
+/// is a standard non-BGZF gzip stream.
+struct BgzfParallelReader<'a> {
+    inner: Option<BufReader<File>>,
+    fallback: Option<MultiGzDecoder<std::io::Chain<std::io::Cursor<Vec<u8>>, BufReader<File>>>>,
+    pool: &'a rayon::ThreadPool,
+    batch_blocks: usize,
+    buf: Vec<u8>,
+    pos: usize,
+    eof: bool,
+}
+
+impl<'a> BgzfParallelReader<'a> {
+    fn new(file: File, pool: &'a rayon::ThreadPool) -> Self {
+        let batch_blocks = (pool.current_num_threads() * 4).clamp(16, 128);
+        Self {
+            inner: Some(BufReader::with_capacity(4 << 20, file)),
+            fallback: None,
+            pool,
+            batch_blocks,
+            buf: Vec::new(),
+            pos: 0,
+            eof: false,
+        }
+    }
+
+    fn switch_to_fallback(&mut self, consumed_prefix: Vec<u8>) {
+        if let Some(inner) = self.inner.take() {
+            let chained = std::io::Cursor::new(consumed_prefix).chain(inner);
+            self.fallback = Some(MultiGzDecoder::new(chained));
+        }
+    }
+
+    fn read_one_block(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Ok(None);
+        };
+        let mut hdr = [0u8; 12];
+        let mut got = 0usize;
+        while got < 12 {
+            let n = inner.read(&mut hdr[got..])?;
+            if n == 0 {
+                if got == 0 {
+                    return Ok(None);
+                }
+                self.switch_to_fallback(hdr[..got].to_vec());
+                return Ok(None);
+            }
+            got += n;
+        }
+        if hdr[0] != 0x1F || hdr[1] != 0x8B || hdr[2] != 0x08 || (hdr[3] & 0x04) == 0 {
+            self.switch_to_fallback(hdr.to_vec());
+            return Ok(None);
+        }
+        let xlen = usize::from(u16::from_le_bytes([hdr[10], hdr[11]]));
+        let mut prefix = vec![0u8; 12 + xlen];
+        prefix[..12].copy_from_slice(&hdr);
+        let mut extra_got = 0usize;
+        while extra_got < xlen {
+            let n = inner.read(&mut prefix[12 + extra_got..])?;
+            if n == 0 {
+                prefix.truncate(12 + extra_got);
+                self.switch_to_fallback(prefix);
+                return Ok(None);
+            }
+            extra_got += n;
+        }
+        let Some(total_size) = parse_bgzf_block_size(&prefix) else {
+            self.switch_to_fallback(prefix);
+            return Ok(None);
+        };
+        let mut block = vec![0u8; total_size];
+        block[..prefix.len()].copy_from_slice(&prefix);
+        inner.read_exact(&mut block[prefix.len()..])?;
+        Ok(Some(block))
+    }
+
+    fn fill_next_batch(&mut self) -> std::io::Result<()> {
+        let mut raw_blocks = Vec::with_capacity(self.batch_blocks);
+        for _ in 0..self.batch_blocks {
+            match self.read_one_block()? {
+                Some(blk) => raw_blocks.push(blk),
+                None => {
+                    if self.fallback.is_none() {
+                        self.eof = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if raw_blocks.is_empty() {
+            self.buf.clear();
+            self.pos = 0;
+            return Ok(());
+        }
+        const BGZF_MAX_BLOCK_SIZE: usize = 65_536;
+        let decoded_blocks: Vec<Vec<u8>> = self.pool.install(|| {
+            raw_blocks
+                .par_iter()
+                .map(|blk| -> std::io::Result<Vec<u8>> {
+                    let mut dec = GzDecoder::new(&blk[..]).take((BGZF_MAX_BLOCK_SIZE + 1) as u64);
+                    let mut out = Vec::with_capacity(BGZF_MAX_BLOCK_SIZE);
+                    dec.read_to_end(&mut out)?;
+                    if out.len() > BGZF_MAX_BLOCK_SIZE {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "BGZF block uncompressed size exceeds {BGZF_MAX_BLOCK_SIZE} bytes"
+                            ),
+                        ));
+                    }
+                    Ok(out)
+                })
+                .collect::<std::io::Result<Vec<_>>>()
+        })?;
+        let total_len: usize = decoded_blocks.iter().map(Vec::len).sum();
+        self.buf.clear();
+        self.buf.reserve(total_len);
+        for chunk in decoded_blocks {
+            self.buf.extend_from_slice(&chunk);
+        }
+        self.pos = 0;
+        Ok(())
+    }
+}
+
+impl Read for BgzfParallelReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.pos < self.buf.len() {
+                let avail = self.buf.len() - self.pos;
+                let n = avail.min(out.len());
+                out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            if let Some(fb) = self.fallback.as_mut() {
+                return fb.read(out);
+            }
+            if self.eof {
+                return Ok(0);
+            }
+            self.fill_next_batch()?;
+        }
+    }
+}
+
+fn open_sequence_reader<'a>(
+    path: &Path,
+    pool: Option<&'a rayon::ThreadPool>,
+) -> Result<Box<dyn BufRead + 'a>> {
     let mut probe = File::open(path)
         .with_context(|| format!("failed to open input sequence file: {}", path.display()))?;
-    let mut magic = [0u8; 4];
+    let mut magic = [0u8; 64];
     let n = probe.read(&mut magic)?;
     drop(probe);
 
     let file = File::open(path)
         .with_context(|| format!("failed to open input sequence file: {}", path.display()))?;
     if n >= 2 && magic[0] == 0x1F && magic[1] == 0x8B {
+        if let Some(pool) = pool {
+            if pool.current_num_threads() > 1 && parse_bgzf_block_size(&magic[..n]).is_some() {
+                let dec = BgzfParallelReader::new(file, pool);
+                return Ok(Box::new(BufReader::with_capacity(1 << 20, dec)));
+            }
+        }
         let raw_buf = BufReader::with_capacity(4 << 20, file);
         let dec = MultiGzDecoder::new(raw_buf);
         Ok(Box::new(BufReader::with_capacity(1 << 20, dec)))
-    } else if n >= 4 && magic == [0x28, 0xB5, 0x2F, 0xFD] {
+    } else if n >= 4 && magic[..4] == [0x28, 0xB5, 0x2F, 0xFD] {
         let raw_buf = BufReader::with_capacity(4 << 20, file);
         let dec = zstd::stream::read::Decoder::with_buffer(raw_buf)
             .with_context(|| format!("failed to open zstd stream: {}", path.display()))?;
@@ -1096,11 +1328,235 @@ fn detect_seq_format(input_type: &str, reader: &mut dyn BufRead, path: &Path) ->
     Ok(SeqFormat::Fasta)
 }
 
-#[inline]
-fn strip_line_end(buf: &mut Vec<u8>) {
-    while matches!(buf.last(), Some(b'\n' | b'\r')) {
-        buf.pop();
+/// Contiguous flat arena storing all sequences/segments of a chunk in a single allocation,
+/// eliminating per-read heap allocations on large FASTQ inputs.
+struct SeqChunk {
+    data: Vec<u8>,
+    offsets: Vec<usize>,
+}
+
+impl SeqChunk {
+    fn new() -> Self {
+        Self {
+            data: Vec::new(),
+            offsets: vec![0],
+        }
     }
+
+    fn clear(&mut self) {
+        self.data.clear();
+        self.offsets.clear();
+        self.offsets.push(0);
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn seq(&self, idx: usize) -> &[u8] {
+        &self.data[self.offsets[idx]..self.offsets[idx + 1]]
+    }
+
+    #[inline]
+    fn push_slice(&mut self, seq: &[u8]) {
+        self.data.extend_from_slice(seq);
+        self.offsets.push(self.data.len());
+    }
+}
+
+impl Default for SeqChunk {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Zero-copy line skipper for FASTQ `@header` and `+` lines directly over `BufRead::fill_buf()`.
+/// Returns `Ok(false)` only on clean EOF when `skip_empty == true`.
+fn skip_fastq_line_checking_first(
+    reader: &mut dyn BufRead,
+    expected_first: u8,
+    skip_empty: bool,
+    missing_msg: &str,
+    bad_label: &str,
+) -> Result<bool> {
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            if skip_empty {
+                return Ok(false);
+            }
+            bail!("{missing_msg}");
+        }
+        if skip_empty {
+            let mut skip = 0usize;
+            while skip < buf.len() && (buf[skip] == b'\n' || buf[skip] == b'\r') {
+                skip += 1;
+            }
+            if skip > 0 {
+                reader.consume(skip);
+                continue;
+            }
+        }
+        if buf[0] != expected_first {
+            let preview_end = buf
+                .iter()
+                .position(|&b| b == b'\n' || b == b'\r')
+                .unwrap_or(buf.len())
+                .min(32);
+            bail!(
+                "malformed FASTQ record: expected '{}' {bad_label}, got {:?}",
+                expected_first as char,
+                String::from_utf8_lossy(&buf[..preview_end])
+            );
+        }
+        // Consume the rest of this line without copying.
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            reader.consume(pos + 1);
+            return Ok(true);
+        }
+        let len = buf.len();
+        reader.consume(len);
+        loop {
+            let rest = reader.fill_buf()?;
+            if rest.is_empty() {
+                return Ok(true);
+            }
+            if let Some(pos) = rest.iter().position(|&b| b == b'\n') {
+                reader.consume(pos + 1);
+                return Ok(true);
+            }
+            let rlen = rest.len();
+            reader.consume(rlen);
+        }
+    }
+}
+
+/// Append one FASTQ sequence line directly into `out` from `BufRead::fill_buf()`.
+fn read_fastq_seq_line(reader: &mut dyn BufRead, out: &mut Vec<u8>) -> Result<usize> {
+    let start = out.len();
+    let mut saw_any = false;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            if !saw_any {
+                bail!("truncated FASTQ record: missing sequence line");
+            }
+            break;
+        }
+        saw_any = true;
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let end = if pos > 0 && buf[pos - 1] == b'\r' {
+                pos - 1
+            } else {
+                pos
+            };
+            out.extend_from_slice(&buf[..end]);
+            reader.consume(pos + 1);
+            break;
+        }
+        out.extend_from_slice(buf);
+        let len = buf.len();
+        reader.consume(len);
+    }
+    while out.len() > start && out.last() == Some(&b'\r') {
+        out.pop();
+    }
+    Ok(out.len() - start)
+}
+
+/// Validate one FASTQ quality line directly over `BufRead::fill_buf()` without copying,
+/// optionally masking bases in `seq_slice` whose Phred+33 quality is below `min_qual_ascii`.
+fn validate_and_filter_fastq_qual_line(
+    reader: &mut dyn BufRead,
+    seq_slice: &mut [u8],
+    min_qual_ascii: Option<u8>,
+) -> Result<()> {
+    let seq_len = seq_slice.len();
+    let mut qual_len = 0usize;
+    let mut saw_any = false;
+    let mut pending_cr = false;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            if !saw_any {
+                bail!("truncated FASTQ record: missing quality line");
+            }
+            break;
+        }
+        saw_any = true;
+        if pending_cr {
+            if buf[0] == b'\n' {
+                // '\r' at end of previous fill_buf paired with '\n' -> CRLF line end.
+                reader.consume(1);
+                break;
+            }
+            if qual_len >= seq_len {
+                bail!("malformed FASTQ record: quality length exceeds sequence length ({seq_len})");
+            }
+            if let Some(thresh) = min_qual_ascii {
+                if b'\r' < thresh {
+                    seq_slice[qual_len] = b'N';
+                }
+            }
+            qual_len += 1;
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let end = if pos > 0 && buf[pos - 1] == b'\r' {
+                pos - 1
+            } else {
+                pos
+            };
+            let next_len = qual_len.saturating_add(end);
+            if next_len > seq_len {
+                bail!(
+                    "malformed FASTQ record: quality length ({next_len}) does not match sequence length ({seq_len})"
+                );
+            }
+            if let Some(thresh) = min_qual_ascii {
+                for (dst, &q) in seq_slice[qual_len..next_len].iter_mut().zip(&buf[..end]) {
+                    if q < thresh {
+                        *dst = b'N';
+                    }
+                }
+            }
+            qual_len = next_len;
+            reader.consume(pos + 1);
+            break;
+        }
+        let len = buf.len();
+        let (chunk, had_cr) = if buf[len - 1] == b'\r' {
+            (&buf[..len - 1], true)
+        } else {
+            (buf, false)
+        };
+        let next_len = qual_len.saturating_add(chunk.len());
+        if next_len > seq_len {
+            bail!("malformed FASTQ record: quality length exceeds sequence length ({seq_len})");
+        }
+        if let Some(thresh) = min_qual_ascii {
+            for (dst, &q) in seq_slice[qual_len..next_len].iter_mut().zip(chunk) {
+                if q < thresh {
+                    *dst = b'N';
+                }
+            }
+        }
+        qual_len = next_len;
+        pending_cr = had_cr;
+        reader.consume(len);
+    }
+    if qual_len != seq_len {
+        bail!(
+            "malformed FASTQ record: quality length ({qual_len}) does not match sequence length ({seq_len})"
+        );
+    }
+    Ok(())
 }
 
 struct FastaChunkCarry {
@@ -1123,11 +1579,11 @@ impl Default for FastaChunkCarry {
     }
 }
 
-/// Read up to `max_bytes` of sequence bases into `seqs_out`.
-/// Long FASTA contigs (including single-line unwrapped chromosomes) are streamed directly from
-/// `BufRead::fill_buf()` and split into segments of at most `max_segment_bytes` with `k - 1` base
-/// overlap so peak memory is independent of line length.
+/// Read up to `max_bytes` of sequence bases into flat arena `seqs_out`.
+/// Long FASTA contigs (including single-line unwrapped chromosomes) and FASTQ reads are streamed
+/// directly from `BufRead::fill_buf()` with zero per-read heap allocations.
 /// Returns `Ok((has_data, n_new_sequences))`.
+#[allow(clippy::too_many_arguments)]
 fn read_sequence_chunk(
     reader: &mut dyn BufRead,
     fmt: SeqFormat,
@@ -1135,7 +1591,8 @@ fn read_sequence_chunk(
     max_bytes: usize,
     max_segment_bytes: usize,
     overlap_len: usize,
-    seqs_out: &mut Vec<Vec<u8>>,
+    min_qual: u8,
+    seqs_out: &mut SeqChunk,
 ) -> Result<(bool, u64)> {
     seqs_out.clear();
     let mut total_bytes = 0usize;
@@ -1143,57 +1600,32 @@ fn read_sequence_chunk(
 
     match fmt {
         SeqFormat::Fastq => {
-            let mut line = Vec::with_capacity(256);
+            let min_qual_ascii = if min_qual > 0 {
+                Some(33u8.saturating_add(min_qual))
+            } else {
+                None
+            };
             while total_bytes < max_bytes {
-                line.clear();
-                let n = reader.read_until(b'\n', &mut line)?;
-                if n == 0 {
+                if !skip_fastq_line_checking_first(reader, b'@', true, "", "header")? {
                     break;
                 }
-                strip_line_end(&mut line);
-                if line.is_empty() {
-                    continue;
-                }
-                if line[0] != b'@' {
-                    bail!(
-                        "malformed FASTQ record: expected '@' header, got {:?}",
-                        String::from_utf8_lossy(&line[..line.len().min(32)])
-                    );
-                }
-                let mut seq = Vec::with_capacity(256);
-                let n_seq = reader.read_until(b'\n', &mut seq)?;
-                if n_seq == 0 {
-                    bail!("truncated FASTQ record: missing sequence line");
-                }
-                strip_line_end(&mut seq);
-                // '+' separator line
-                line.clear();
-                if reader.read_until(b'\n', &mut line)? == 0 {
-                    bail!("truncated FASTQ record: missing '+' line");
-                }
-                strip_line_end(&mut line);
-                if line.first() != Some(&b'+') {
-                    bail!(
-                        "malformed FASTQ record: expected '+' separator line, got {:?}",
-                        String::from_utf8_lossy(&line[..line.len().min(32)])
-                    );
-                }
-                // quality line
-                line.clear();
-                if reader.read_until(b'\n', &mut line)? == 0 {
-                    bail!("truncated FASTQ record: missing quality line");
-                }
-                strip_line_end(&mut line);
-                if line.len() != seq.len() {
-                    bail!(
-                        "malformed FASTQ record: quality length ({}) does not match sequence length ({})",
-                        line.len(),
-                        seq.len()
-                    );
-                }
-                total_bytes += seq.len();
+                let seq_start = seqs_out.data.len();
+                let seq_len = read_fastq_seq_line(reader, &mut seqs_out.data)?;
+                skip_fastq_line_checking_first(
+                    reader,
+                    b'+',
+                    false,
+                    "truncated FASTQ record: missing '+' line",
+                    "separator line",
+                )?;
+                validate_and_filter_fastq_qual_line(
+                    reader,
+                    &mut seqs_out.data[seq_start..seq_start + seq_len],
+                    min_qual_ascii,
+                )?;
+                seqs_out.offsets.push(seqs_out.data.len());
+                total_bytes += seq_len;
                 n_new_sequences += 1;
-                seqs_out.push(seq);
             }
         }
         SeqFormat::Fasta => {
@@ -1212,7 +1644,7 @@ fn read_sequence_chunk(
                 let buf = reader.fill_buf()?;
                 if buf.is_empty() {
                     if in_record && (!has_emitted_for_record || current_seq.len() > overlap_len) {
-                        seqs_out.push(current_seq);
+                        seqs_out.push_slice(&current_seq);
                     }
                     break;
                 }
@@ -1239,10 +1671,9 @@ fn read_sequence_chunk(
                         if in_record && (!has_emitted_for_record || current_seq.len() > overlap_len)
                         {
                             total_bytes += current_seq.len();
-                            seqs_out.push(std::mem::take(&mut current_seq));
-                        } else {
-                            current_seq.clear();
+                            seqs_out.push_slice(&current_seq);
                         }
+                        current_seq.clear();
                         in_record = true;
                         has_emitted_for_record = false;
                         n_new_sequences += 1;
@@ -1286,7 +1717,8 @@ fn read_sequence_chunk(
                     let tail_start = current_seq.len().saturating_sub(overlap_len);
                     let next_tail = current_seq[tail_start..].to_vec();
                     total_bytes += current_seq.len();
-                    seqs_out.push(std::mem::replace(&mut current_seq, next_tail));
+                    seqs_out.push_slice(&current_seq);
+                    current_seq = next_tail;
                     has_emitted_for_record = true;
                     if total_bytes >= max_bytes {
                         carry.in_record = in_record;
@@ -1399,6 +1831,7 @@ fn count_file_into_buckets(
     input_type: &str,
     k: u32,
     canonical: bool,
+    min_qual: u8,
     bucket_bits: u8,
     flush_raw_codes_limit: usize,
     parallel_sort: bool,
@@ -1406,10 +1839,10 @@ fn count_file_into_buckets(
     n_sequences: &AtomicU64,
 ) -> Result<Option<Vec<Vec<(u64, u32)>>>> {
     let n_buckets = 1usize << bucket_bits;
-    let mut reader = open_sequence_reader(path)?;
+    let mut reader = open_sequence_reader(path, None)?;
     let fmt = detect_seq_format(input_type, reader.as_mut(), path)?;
     let mut carry = FastaChunkCarry::default();
-    let mut seqs = Vec::new();
+    let mut seqs = SeqChunk::new();
     let mut raw_buckets: Vec<Vec<u64>> = (0..n_buckets).map(|_| Vec::new()).collect();
     let mut buffered = 0usize;
     let mut did_spill = false;
@@ -1433,13 +1866,15 @@ fn count_file_into_buckets(
             chunk_bytes,
             chunk_bytes,
             overlap_len,
+            min_qual,
             &mut seqs,
         )?;
         if !has_data {
             break;
         }
         n_sequences.fetch_add(n_new_seqs, AtomicOrdering::Relaxed);
-        for seq in &seqs {
+        for seq_idx in 0..seqs.len() {
+            let seq = seqs.seq(seq_idx);
             if seq.len() < k as usize {
                 continue;
             }
@@ -1518,11 +1953,12 @@ fn count_file_into_buckets(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn count_single_file_parallel(
-    path: &Path,
+fn count_files_pipelined(
+    paths: &[String],
     input_type: &str,
     k: u32,
     canonical: bool,
+    min_qual: u8,
     bucket_bits: u8,
     chunk_bytes: usize,
     mem_entries_limit: usize,
@@ -1531,130 +1967,205 @@ fn count_single_file_parallel(
     pool: &rayon::ThreadPool,
 ) -> Result<Vec<Vec<(u64, u32)>>> {
     let n_buckets = 1usize << bucket_bits;
-    let mut reader = open_sequence_reader(path)?;
-    let fmt = detect_seq_format(input_type, reader.as_mut(), path)?;
-    let mut carry = FastaChunkCarry::default();
-    let mut seqs = Vec::new();
-    let mut mem_buckets: Vec<Vec<(u64, u32)>> = (0..n_buckets).map(|_| Vec::new()).collect();
-    let mut total_mem_entries = 0usize;
     let mem_entries_limit = mem_entries_limit.max(500_000);
     let overlap_len = (k as usize).saturating_sub(1);
     let n_threads = pool.current_num_threads().max(1);
     let max_segment_bytes = (chunk_bytes / n_threads).clamp(512 << 10, 4 << 20);
     let (bucket_shift, bucket_mask) = bucket_shift_and_mask(k, bucket_bits);
     let varying_bytes = (bucket_shift as usize).div_ceil(8);
-    let mut did_spill = false;
 
-    loop {
-        let (has_data, n_new_seqs) = read_sequence_chunk(
-            reader.as_mut(),
-            fmt,
-            &mut carry,
-            chunk_bytes,
-            max_segment_bytes,
-            overlap_len,
-            &mut seqs,
-        )?;
-        if !has_data {
-            break;
-        }
-        n_sequences.fetch_add(n_new_seqs, AtomicOrdering::Relaxed);
-        if seqs.is_empty() {
-            continue;
-        }
-        let chunk_slices: Vec<&[u8]> = seqs.iter().map(Vec::as_slice).collect();
-        let n_parts = n_threads.min(chunk_slices.len().max(1));
-        let part_size = chunk_slices.len().div_ceil(n_parts);
+    let cancelled = AtomicBool::new(false);
+    std::thread::scope(|scope| -> Result<Vec<Vec<(u64, u32)>>> {
+        let chunk_chan_cap = (paths.len() * 2).clamp(2, 4);
+        let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Result<(SeqChunk, u64)>>(chunk_chan_cap);
+        let (spill_tx, spill_rx) = mpsc::sync_channel::<Vec<Vec<(u64, u32)>>>(0);
 
-        let partial: Vec<Vec<Vec<(u64, u32)>>> = pool.install(|| {
-            chunk_slices
-                .par_chunks(part_size)
-                .map_init(Vec::<u64>::new, |scratch, sub| {
-                    let mut local_raw: Vec<Vec<u64>> = (0..n_buckets).map(|_| Vec::new()).collect();
-                    for seq in sub {
-                        let _ = extract_kmers_into_buckets_fast(
-                            seq,
-                            k,
-                            canonical,
-                            bucket_shift,
-                            bucket_mask,
-                            &mut local_raw,
-                        );
-                    }
-                    local_raw
-                        .iter_mut()
-                        .map(|codes| {
-                            aggregate_raw_codes_with_scratch(codes, scratch, varying_bytes)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect()
+        let cancelled_spill = &cancelled;
+        let spill_handle = scope.spawn(move || -> Result<()> {
+            for buckets_to_spill in spill_rx {
+                if let Err(err) = spill_store.write_buckets_spill(&buckets_to_spill) {
+                    cancelled_spill.store(true, AtomicOrdering::Relaxed);
+                    return Err(err);
+                }
+            }
+            Ok(())
         });
 
-        for worker_buckets in partial {
-            for (b, mut entries) in worker_buckets.into_iter().enumerate() {
-                if !entries.is_empty() {
-                    total_mem_entries += entries.len();
-                    if mem_buckets[b].is_empty() {
-                        mem_buckets[b] = entries;
-                    } else {
-                        mem_buckets[b].append(&mut entries);
+        for path_str in paths {
+            let tx = chunk_tx.clone();
+            let cancelled_reader = &cancelled;
+            let path_ref = Path::new(path_str.as_str());
+            scope.spawn(move || {
+                let res: Result<()> = (|| {
+                    let mut reader = open_sequence_reader(path_ref, Some(pool))?;
+                    let fmt = detect_seq_format(input_type, reader.as_mut(), path_ref)?;
+                    let mut carry = FastaChunkCarry::default();
+                    let mut seqs = SeqChunk::new();
+                    while !cancelled_reader.load(AtomicOrdering::Relaxed) {
+                        let (has_data, n_new_seqs) = read_sequence_chunk(
+                            reader.as_mut(),
+                            fmt,
+                            &mut carry,
+                            chunk_bytes,
+                            max_segment_bytes,
+                            overlap_len,
+                            min_qual,
+                            &mut seqs,
+                        )?;
+                        if !has_data {
+                            break;
+                        }
+                        let batch = std::mem::take(&mut seqs);
+                        if tx.send(Ok((batch, n_new_seqs))).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = res {
+                    cancelled_reader.store(true, AtomicOrdering::Relaxed);
+                    let _ = tx.send(Err(err));
+                }
+            });
+        }
+        drop(chunk_tx);
+
+        let mut mem_buckets: Vec<Vec<(u64, u32)>> = (0..n_buckets).map(|_| Vec::new()).collect();
+        let mut total_mem_entries = 0usize;
+        let mut did_spill = false;
+        let mut spill_tx = Some(spill_tx);
+        let mut read_err: Option<anyhow::Error> = None;
+
+        for msg in chunk_rx {
+            let (seqs, n_new_seqs) = match msg {
+                Ok(v) => v,
+                Err(err) => {
+                    cancelled.store(true, AtomicOrdering::Relaxed);
+                    read_err = Some(err);
+                    break;
+                }
+            };
+            n_sequences.fetch_add(n_new_seqs, AtomicOrdering::Relaxed);
+            if seqs.is_empty() {
+                continue;
+            }
+            let n_seqs = seqs.len();
+            let n_parts = n_threads.min(n_seqs.max(1));
+            let part_size = n_seqs.div_ceil(n_parts);
+
+            let partial: Vec<Vec<Vec<(u64, u32)>>> = pool.install(|| {
+                (0..n_parts)
+                    .into_par_iter()
+                    .map_init(
+                        || (vec![Vec::<u64>::new(); n_buckets], Vec::<u64>::new()),
+                        |(local_raw, scratch), part| {
+                            let start = part * part_size;
+                            let end = (start + part_size).min(n_seqs);
+                            for seq_idx in start..end {
+                                let _ = extract_kmers_into_buckets_fast(
+                                    seqs.seq(seq_idx),
+                                    k,
+                                    canonical,
+                                    bucket_shift,
+                                    bucket_mask,
+                                    local_raw,
+                                );
+                            }
+                            local_raw
+                                .iter_mut()
+                                .map(|codes| {
+                                    aggregate_raw_codes_with_scratch(codes, scratch, varying_bytes)
+                                })
+                                .collect::<Vec<_>>()
+                        },
+                    )
+                    .collect()
+            });
+
+            for worker_buckets in partial {
+                for (b, mut entries) in worker_buckets.into_iter().enumerate() {
+                    if !entries.is_empty() {
+                        total_mem_entries += entries.len();
+                        if mem_buckets[b].is_empty() {
+                            mem_buckets[b] = entries;
+                        } else {
+                            mem_buckets[b].append(&mut entries);
+                        }
+                    }
+                }
+            }
+
+            if total_mem_entries >= mem_entries_limit {
+                let mut to_spill = std::mem::replace(
+                    &mut mem_buckets,
+                    (0..n_buckets).map(|_| Vec::new()).collect(),
+                );
+                pool.install(|| {
+                    to_spill
+                        .par_iter_mut()
+                        .for_each(collapse_sorted_pairs_in_place);
+                });
+                total_mem_entries = 0;
+                did_spill = true;
+                if let Some(tx) = spill_tx.as_ref() {
+                    if tx.send(to_spill).is_err() {
+                        cancelled.store(true, AtomicOrdering::Relaxed);
+                        break;
                     }
                 }
             }
         }
 
-        if total_mem_entries >= mem_entries_limit {
-            spill_store.write_buckets_spill_streaming(|b| {
-                let entries = &mut mem_buckets[b];
-                if entries.is_empty() {
-                    return Vec::new();
-                }
-                let merged = collapse_sorted_pairs(entries);
-                entries.shrink_to_fit();
-                merged
-            })?;
-            total_mem_entries = 0;
-            did_spill = true;
+        if read_err.is_none() && did_spill && total_mem_entries > 0 {
+            let mut to_spill = std::mem::replace(
+                &mut mem_buckets,
+                (0..n_buckets).map(|_| Vec::new()).collect(),
+            );
+            pool.install(|| {
+                to_spill
+                    .par_iter_mut()
+                    .for_each(collapse_sorted_pairs_in_place);
+            });
+            if let Some(tx) = spill_tx.as_ref() {
+                let _ = tx.send(to_spill);
+            }
+        }
+
+        drop(spill_tx.take());
+        let spill_res = spill_handle.join().unwrap();
+        if let Some(err) = read_err {
+            return Err(err);
+        }
+        spill_res?;
+        if did_spill {
+            Ok(vec![Vec::new(); n_buckets])
+        } else {
+            Ok(mem_buckets)
+        }
+    })
+}
+
+fn collapse_sorted_pairs_in_place(entries: &mut Vec<(u64, u32)>) {
+    if entries.len() <= 1 {
+        return;
+    }
+    entries.sort_unstable_by_key(|&(k, _)| k);
+    let mut write_idx = 0usize;
+    for read_idx in 1..entries.len() {
+        let (k, c) = entries[read_idx];
+        if k == entries[write_idx].0 {
+            entries[write_idx].1 = entries[write_idx].1.saturating_add(c);
+        } else {
+            write_idx += 1;
+            entries[write_idx] = (k, c);
         }
     }
-
-    if did_spill {
-        spill_store.write_buckets_spill_streaming(|b| {
-            let entries = &mut mem_buckets[b];
-            if entries.is_empty() {
-                return Vec::new();
-            }
-            let merged = collapse_sorted_pairs(entries);
-            entries.shrink_to_fit();
-            merged
-        })?;
-        Ok(vec![Vec::new(); n_buckets])
-    } else {
-        Ok(mem_buckets)
-    }
+    entries.truncate(write_idx + 1);
 }
 
 fn collapse_sorted_pairs(entries: &mut Vec<(u64, u32)>) -> Vec<(u64, u32)> {
-    if entries.is_empty() {
-        return Vec::new();
-    }
-    entries.sort_unstable_by_key(|&(k, _)| k);
-    let mut out = Vec::with_capacity(entries.len());
-    let mut cur_k = entries[0].0;
-    let mut cur_c = entries[0].1;
-    for &(k, c) in &entries[1..] {
-        if k == cur_k {
-            cur_c = cur_c.saturating_add(c);
-        } else {
-            out.push((cur_k, cur_c));
-            cur_k = k;
-            cur_c = c;
-        }
-    }
-    out.push((cur_k, cur_c));
-    entries.clear();
-    out
+    collapse_sorted_pairs_in_place(entries);
+    std::mem::take(entries)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1837,6 +2348,7 @@ mod tests {
             counter_max: 65_535,
             canonical: true,
             input_type: "auto".to_string(),
+            min_qual: 0,
         })
         .unwrap();
 
@@ -2041,6 +2553,7 @@ mod tests {
             counter_max: 65_535,
             canonical: true,
             input_type: "auto".to_string(),
+            min_qual: 0,
         });
         assert!(err1.is_err(), "FASTQ without '+' line must fail");
 
@@ -2058,11 +2571,42 @@ mod tests {
             counter_max: 65_535,
             canonical: true,
             input_type: "auto".to_string(),
+            min_qual: 0,
         });
         assert!(
             err2.is_err(),
             "FASTQ with mismatched quality length must fail"
         );
+
+        let oversized_qual = dir.join("oversized_qual.fq");
+        let mut oversized = Vec::with_capacity(2 * 1024 * 1024 + 32);
+        oversized.extend_from_slice(b"@r1\nACGT\n+\n");
+        oversized.resize(oversized.len() + 2 * 1024 * 1024, b'I');
+        oversized.push(b'\n');
+        fs::write(&oversized_qual, &oversized).unwrap();
+        for &(threads, min_qual) in &[(1usize, 0u8), (1, 20), (4, 20)] {
+            let err = run_kmer_count_checked(KmerCountArgs {
+                input_files: vec![oversized_qual.to_string_lossy().into_owned()],
+                output_prefix: dir
+                    .join(format!("out_over_{threads}_{min_qual}"))
+                    .to_string_lossy()
+                    .into_owned(),
+                tmp_dir: dir.to_string_lossy().into_owned(),
+                kmer_len: 4,
+                threads,
+                max_ram_gb: 1,
+                cutoff_min: 1,
+                cutoff_max: 1_000_000,
+                counter_max: 65_535,
+                canonical: true,
+                input_type: "fastq".to_string(),
+                min_qual,
+            });
+            assert!(
+                err.is_err(),
+                "oversized quality line must return Err without panicking (threads={threads}, min_qual={min_qual})"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2072,7 +2616,7 @@ mod tests {
         let fasta = b">chr1\nACGTACGTNN\nTTGGCCAACC\nGATTACA\n>chr2\nACGTACGT\n";
         let mut cursor = std::io::Cursor::new(&fasta[..]);
         let mut carry = FastaChunkCarry::default();
-        let mut seqs = Vec::new();
+        let mut seqs = SeqChunk::new();
         let mut total_seqs = 0u64;
         let mut raw_buckets: Vec<Vec<u64>> = (0..16).map(|_| Vec::new()).collect();
         let k = 5u32;
@@ -2085,6 +2629,7 @@ mod tests {
                 10,
                 8,
                 overlap,
+                0,
                 &mut seqs,
             )
             .unwrap();
@@ -2092,8 +2637,8 @@ mod tests {
                 break;
             }
             total_seqs += n_new;
-            for seg in &seqs {
-                let _ = extract_kmers_into_buckets(seg, k, true, 4, &mut raw_buckets);
+            for idx in 0..seqs.len() {
+                let _ = extract_kmers_into_buckets(seqs.seq(idx), k, true, 4, &mut raw_buckets);
             }
         }
         assert_eq!(total_seqs, 2);
@@ -2122,7 +2667,7 @@ mod tests {
         for k in [1u32, 5u32, 31u32] {
             let mut cursor = std::io::Cursor::new(&single_line[..]);
             let mut carry = FastaChunkCarry::default();
-            let mut seqs = Vec::new();
+            let mut seqs = SeqChunk::new();
             let mut total_seqs = 0u64;
             let mut raw_buckets: Vec<Vec<u64>> = (0..16).map(|_| Vec::new()).collect();
             let overlap = (k - 1) as usize;
@@ -2134,6 +2679,7 @@ mod tests {
                     10,
                     8,
                     overlap,
+                    0,
                     &mut seqs,
                 )
                 .unwrap();
@@ -2141,7 +2687,8 @@ mod tests {
                     break;
                 }
                 total_seqs += n_new;
-                for seg in &seqs {
+                for idx in 0..seqs.len() {
+                    let seg = seqs.seq(idx);
                     assert!(seg.len() <= (8usize).max(overlap + 1));
                     let _ = extract_kmers_into_buckets(seg, k, true, 4, &mut raw_buckets);
                 }
@@ -2169,5 +2716,213 @@ mod tests {
             }
             assert_eq!(observed, expected, "mismatch for k={k}");
         }
+    }
+
+    #[test]
+    fn bgzf_parallel_reader_matches_standard_gzip() {
+        fn make_bgzf_block(payload: &[u8]) -> Vec<u8> {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(payload).unwrap();
+            let raw = enc.finish().unwrap();
+            assert!(raw.len() >= 18 && raw[0] == 0x1F && raw[1] == 0x8B && raw[3] == 0);
+            let total_size = raw.len() + 8;
+            let bsize = (total_size - 1) as u16;
+            let mut out = Vec::with_capacity(total_size);
+            out.extend_from_slice(&raw[..10]);
+            out[3] |= 0x04; // FEXTRA
+            out.extend_from_slice(&6u16.to_le_bytes()); // XLEN = 6
+            out.extend_from_slice(&[b'B', b'C']);
+            out.extend_from_slice(&2u16.to_le_bytes()); // SLEN = 2
+            out.extend_from_slice(&bsize.to_le_bytes());
+            out.extend_from_slice(&raw[10..]);
+            assert_eq!(parse_bgzf_block_size(&out), Some(total_size));
+            out
+        }
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("janusx_kmer_bgzf_test_{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let bgzf_path = dir.join("reads.bgzf.fq.gz");
+        let mut bgzf_bytes = Vec::new();
+        bgzf_bytes.extend_from_slice(&make_bgzf_block(b"@r1\nACGTACGTNN\n+\nIIIIIIIIII\n"));
+        bgzf_bytes.extend_from_slice(&make_bgzf_block(b"@r2\nACGTACGT\n+\nIIIIIIII\n"));
+        bgzf_bytes.extend_from_slice(&make_bgzf_block(b"")); // standard empty BGZF EOF block
+        fs::write(&bgzf_path, &bgzf_bytes).unwrap();
+
+        let stats = run_kmer_count_checked(KmerCountArgs {
+            input_files: vec![bgzf_path.to_string_lossy().into_owned()],
+            output_prefix: dir.join("bgzf_out").to_string_lossy().into_owned(),
+            tmp_dir: dir.join("tmp").to_string_lossy().into_owned(),
+            kmer_len: 5,
+            threads: 4,
+            max_ram_gb: 1,
+            cutoff_min: 1,
+            cutoff_max: 1_000_000,
+            counter_max: 65_535,
+            canonical: true,
+            input_type: "auto".to_string(),
+            min_qual: 0,
+        })
+        .unwrap();
+
+        assert_eq!(stats.n_sequences, 2);
+        assert_eq!(stats.n_total_kmers, 8);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concatenated_bgzf_and_plain_gzip_matches_across_thread_counts() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("janusx_kmer_mixed_gz_test_{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Member 1: valid BGZF block
+        let mut enc1 = GzEncoder::new(Vec::new(), Compression::default());
+        enc1.write_all(b"@r1\nACGTACGTNN\n+\nIIIIIIIIII\n").unwrap();
+        let raw1 = enc1.finish().unwrap();
+        let total_size = raw1.len() + 8;
+        let bsize = (total_size - 1) as u16;
+        let mut mixed = Vec::with_capacity(total_size + 128);
+        mixed.extend_from_slice(&raw1[..10]);
+        mixed[3] |= 0x04;
+        mixed.extend_from_slice(&6u16.to_le_bytes());
+        mixed.extend_from_slice(&[b'B', b'C']);
+        mixed.extend_from_slice(&2u16.to_le_bytes());
+        mixed.extend_from_slice(&bsize.to_le_bytes());
+        mixed.extend_from_slice(&raw1[10..]);
+
+        // Member 2: standard non-BGZF gzip stream
+        let mut enc2 = GzEncoder::new(Vec::new(), Compression::default());
+        enc2.write_all(b"@r2\nACGTACGT\n+\nIIIIIIII\n").unwrap();
+        mixed.extend_from_slice(&enc2.finish().unwrap());
+
+        let mixed_path = dir.join("mixed.fq.gz");
+        fs::write(&mixed_path, &mixed).unwrap();
+
+        let s1 = run_kmer_count_checked(KmerCountArgs {
+            input_files: vec![mixed_path.to_string_lossy().into_owned()],
+            output_prefix: dir.join("out_t1").to_string_lossy().into_owned(),
+            tmp_dir: dir.join("tmp1").to_string_lossy().into_owned(),
+            kmer_len: 5,
+            threads: 1,
+            max_ram_gb: 1,
+            cutoff_min: 1,
+            cutoff_max: 1_000_000,
+            counter_max: 65_535,
+            canonical: true,
+            input_type: "auto".to_string(),
+            min_qual: 0,
+        })
+        .unwrap();
+
+        let s4 = run_kmer_count_checked(KmerCountArgs {
+            input_files: vec![mixed_path.to_string_lossy().into_owned()],
+            output_prefix: dir.join("out_t4").to_string_lossy().into_owned(),
+            tmp_dir: dir.join("tmp4").to_string_lossy().into_owned(),
+            kmer_len: 5,
+            threads: 4,
+            max_ram_gb: 1,
+            cutoff_min: 1,
+            cutoff_max: 1_000_000,
+            counter_max: 65_535,
+            canonical: true,
+            input_type: "auto".to_string(),
+            min_qual: 0,
+        })
+        .unwrap();
+
+        assert_eq!(s1.n_sequences, 2);
+        assert_eq!(s1.n_total_kmers, 8);
+        assert_eq!(s4.n_sequences, s1.n_sequences);
+        assert_eq!(s4.n_total_kmers, s1.n_total_kmers);
+        assert_eq!(
+            fs::read(&s1.output_path).unwrap(),
+            fs::read(&s4.output_path).unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fastq_min_qual_masks_low_quality_bases_and_preserves_high_quality_windows() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("janusx_kmer_minqual_test_{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 'I' = Q40 (ASCII 73), '!' = Q0 (ASCII 33), '5' = Q20 (ASCII 53)
+        // Read 1 (CRLF): ACGTACGT with Q40,Q40,Q40,Q40,Q40,Q0,Q40,Q40 -> splits into "ACGTA" (1 5-mer) + "GT" (0)
+        // Read 2 (LF):   TTTTTCCC with Q20 everywhere -> 4 5-mers at min_qual=20, 0 at min_qual=21
+        let fq_path = dir.join("qual.fq");
+        fs::write(
+            &fq_path,
+            "@r1\r\nACGTACGT\r\n+\r\nIIIII!II\r\n@r2\nTTTTTCCC\n+\n55555555\n",
+        )
+        .unwrap();
+
+        let s0 = run_kmer_count_checked(KmerCountArgs {
+            input_files: vec![fq_path.to_string_lossy().into_owned()],
+            output_prefix: dir.join("q0").to_string_lossy().into_owned(),
+            tmp_dir: dir.join("tmp0").to_string_lossy().into_owned(),
+            kmer_len: 5,
+            threads: 2,
+            max_ram_gb: 1,
+            cutoff_min: 1,
+            cutoff_max: 1_000_000,
+            counter_max: 65_535,
+            canonical: true,
+            input_type: "fastq".to_string(),
+            min_qual: 0,
+        })
+        .unwrap();
+        assert_eq!(s0.n_sequences, 2);
+        assert_eq!(s0.n_total_kmers, 8);
+
+        let s20 = run_kmer_count_checked(KmerCountArgs {
+            input_files: vec![fq_path.to_string_lossy().into_owned()],
+            output_prefix: dir.join("q20").to_string_lossy().into_owned(),
+            tmp_dir: dir.join("tmp20").to_string_lossy().into_owned(),
+            kmer_len: 5,
+            threads: 2,
+            max_ram_gb: 1,
+            cutoff_min: 1,
+            cutoff_max: 1_000_000,
+            counter_max: 65_535,
+            canonical: true,
+            input_type: "fastq".to_string(),
+            min_qual: 20,
+        })
+        .unwrap();
+        assert_eq!(s20.n_sequences, 2);
+        assert_eq!(s20.n_total_kmers, 5); // 1 from r1 ("ACGTA") + 4 from r2
+
+        let s21 = run_kmer_count_checked(KmerCountArgs {
+            input_files: vec![fq_path.to_string_lossy().into_owned()],
+            output_prefix: dir.join("q21").to_string_lossy().into_owned(),
+            tmp_dir: dir.join("tmp21").to_string_lossy().into_owned(),
+            kmer_len: 5,
+            threads: 2,
+            max_ram_gb: 1,
+            cutoff_min: 1,
+            cutoff_max: 1_000_000,
+            counter_max: 65_535,
+            canonical: true,
+            input_type: "fastq".to_string(),
+            min_qual: 21,
+        })
+        .unwrap();
+        assert_eq!(s21.n_sequences, 2);
+        assert_eq!(s21.n_total_kmers, 1); // only "ACGTA" from r1
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

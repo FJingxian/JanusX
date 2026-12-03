@@ -131,7 +131,7 @@ def build_parser() -> argparse.ArgumentParser:
                 "jx kmer -fa sample.fastq.gz -o out/sample_k19 -k 19 -t 8",
                 "jx kmer -fa read_1.fq.gz read_2.fq.gz -o out/sample_pe -k 31 -ci 1",
                 "Common params: -fa/-t/-o/-k/-mem",
-                "Count params: -ci/-cx/--counter-max/--tmp-dir",
+                "Count params: -ci/-cx/-q/--counter-max/--tmp-dir",
             ]
         ),
         description=(
@@ -203,6 +203,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximal k-mer count cutoff (default: 1000000000).",
     )
     count_group.add_argument(
+        "-q",
+        "--min-qual",
+        type=int,
+        default=0,
+        help=(
+            "Minimum Phred+33 base quality for FASTQ inputs; bases below this threshold "
+            "break k-mer windows (0..93, 0 disables filtering, default: 0)."
+        ),
+    )
+    count_group.add_argument(
         "--counter-max",
         type=int,
         default=65_535,
@@ -244,6 +254,8 @@ def main() -> int:
         parser.error("-ci/--cutoff-min must be >= 1.")
     if int(args.cutoff_max) < int(args.cutoff_min):
         parser.error("-cx/--cutoff-max must be >= -ci/--cutoff-min.")
+    if not (0 <= int(args.min_qual) <= 93):
+        parser.error("-q/--min-qual must be within [0, 93] (Phred+33).")
     _require_rust_backend()
 
     input_files = [str(safe_expanduser(x)) for group in args.fa for x in group]
@@ -306,6 +318,7 @@ def main() -> int:
                         ("Cutoff min", int(args.cutoff_min)),
                         ("Cutoff max", int(args.cutoff_max)),
                         ("Counter max", int(args.counter_max)),
+                        ("Min qual (FASTQ)", int(args.min_qual)),
                     ],
                 ),
                 (
@@ -354,6 +367,7 @@ def main() -> int:
                             counter_max=int(args.counter_max),
                             canonical=canonical,
                             input_type="auto",
+                            min_qual=int(args.min_qual),
                         )
                     )
                 except Exception:
@@ -373,6 +387,7 @@ def main() -> int:
                     counter_max=int(args.counter_max),
                     canonical=canonical,
                     input_type="auto",
+                    min_qual=int(args.min_qual),
                 )
             )
 

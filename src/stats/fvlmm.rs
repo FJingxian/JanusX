@@ -42,7 +42,9 @@ use crate::gfcore::{BimChunkReader, BimRangeSelection};
 use crate::gfreader::{evaluate_packed_bed_row_qc, is_simple_snp_allele};
 use crate::gload::{PackedBedSourceReader, WindowedBedMatrix};
 use crate::kmer::KfileAssocSource;
-use crate::linalg::{chi2_sf_df1, cholesky_gram_inplace, cholesky_solve_into, student_t_p_two_sided};
+use crate::linalg::{
+    chi2_sf_df1, cholesky_gram_inplace, cholesky_solve_into, student_t_p_two_sided,
+};
 use crate::lmm_common::{
     assoc_rotate_prefers_rayon_rowmajor_f32_kernel, dot_loop, elapsed_nanos_to_secs,
     env_positive_usize, fill_packed_missing_block, fvlmm_rotate_kernel_prefers_tiled,
@@ -57,9 +59,6 @@ use crate::reml::{
 use crate::stats_common::{
     env_truthy, get_cached_pool, parse_index_vec_i64, parse_index_vec_i64_result, AsyncTsvWriter,
 };
-
-
-
 
 #[inline]
 fn row_major_mat_mul_prefers_snp_parallel_rhs(
@@ -184,7 +183,6 @@ fn row_major_mat_mul_f32_rhs_small(
     }
 }
 
-
 #[inline]
 #[allow(dead_code)]
 fn matmul_rowmajor_f32(a: &[f32], m: usize, k: usize, b: &[f32], n: usize, out: &mut [f32]) {
@@ -215,7 +213,6 @@ fn matmul_rowmajor_f32(a: &[f32], m: usize, k: usize, b: &[f32], n: usize, out: 
     }
 }
 
-
 #[inline]
 fn use_rotate_finalize_pipeline(default_on: bool) -> bool {
     match std::env::var("JX_GWAS_ROT_PIPELINE") {
@@ -242,12 +239,10 @@ fn use_packed_three_stage_pipeline(default_on: bool) -> usize {
     }
 }
 
-
 #[inline]
 fn elapsed_nanos_since(t0: Instant) -> u64 {
     t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
 }
-
 
 #[inline]
 fn rotate_finalize_pipeline_default_for_backend(
@@ -1014,7 +1009,6 @@ impl PackedStageBufferF32 {
     }
 }
 
-
 fn run_packed_decode_rotate_finalize_triple_buffer_f32<FD, FR, FF, E>(
     total_rows: usize,
     n: usize,
@@ -1110,7 +1104,6 @@ where
 // Helpers: dot loops
 // ------------------------------------------------------------
 
-
 struct FixedLambdaAssocCacheF32 {
     w: Vec<f32>,
     py_tilde: Vec<f32>,
@@ -1146,7 +1139,6 @@ impl FvLmmAssocCache {
         self.lbd
     }
 }
-
 
 fn build_u_t_sub_from_sample_idx(
     u_slice: &[f32],
@@ -1252,7 +1244,6 @@ fn prepare_fixed_lambda_assoc_cache_f32(
         df,
     })
 }
-
 
 #[inline]
 fn packed_rotate_block_target_bytes(n: usize) -> usize {
@@ -2464,6 +2455,8 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                 } else {
                     (chunk_start, chunk_end)
                 };
+                let mut ranged_sites = ranged_sites;
+                let mut sparse_ranged_sites: Option<Vec<gfcore::SiteInfo>> = None;
                 let chunk_packed: &[u8] = if use_pread_bed {
                     let reader = match packed_reader.as_mut() {
                         Some(reader) => reader,
@@ -2474,16 +2467,36 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                             return false;
                         }
                     };
-                    match fvlmm_read_packed_source_block(
-                        reader,
-                        source_start,
-                        source_end,
-                        &mut chunk.packed_block,
-                    ) {
-                        Ok(slice) => slice,
-                        Err(e) => {
+                    if pgen_source && ranged_sites.is_some() {
+                        let sites = ranged_sites.as_ref().expect("checked is_some");
+                        let matched_rows: Vec<usize> = sites.iter().map(|(row, _)| *row).collect();
+                        let byte_len = matched_rows.len().saturating_mul(bytes_per_snp);
+                        if chunk.packed_block.len() < byte_len {
+                            chunk.packed_block.resize(byte_len, 0);
+                        }
+                        if let Err(e) = reader.read_source_rows_sparse(
+                            matched_rows.as_slice(),
+                            &mut chunk.packed_block[..byte_len],
+                        ) {
                             let _ = producer_err_bg.set(e);
                             return false;
+                        }
+                        sparse_ranged_sites = ranged_sites
+                            .take()
+                            .map(|v| v.into_iter().map(|(_, s)| s).collect());
+                        &chunk.packed_block[..byte_len]
+                    } else {
+                        match fvlmm_read_packed_source_block(
+                            reader,
+                            source_start,
+                            source_end,
+                            &mut chunk.packed_block,
+                        ) {
+                            Ok(slice) => slice,
+                            Err(e) => {
+                                let _ = producer_err_bg.set(e);
+                                return false;
+                            }
                         }
                     }
                 } else if let Some((source_rows, _, _, _)) = prepared_batch.as_ref() {
@@ -2513,7 +2526,9 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                         }
                     }
                 };
-                let (scan_offsets, chunk_sites) = if let Some(sites) = ranged_sites {
+                let (scan_offsets, chunk_sites) = if let Some(sites) = sparse_ranged_sites {
+                    (Vec::new(), sites)
+                } else if let Some(sites) = ranged_sites {
                     sites
                         .into_iter()
                         .map(|(row, site)| (row - source_start, site))
@@ -2987,8 +3002,6 @@ pub fn fvlmm_assoc_kfile_to_tsv_f32<'py>(
         }
     }
 }
-
-
 
 #[pyfunction]
 pub fn fvlmm_assoc_packed_f32_to_tsv<'py>(

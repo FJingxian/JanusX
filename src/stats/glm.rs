@@ -52,8 +52,6 @@ use crate::kmer::KfileAssocSource;
 use crate::linalg::{chi2_sf_df1, sanitize_assoc_pvalue};
 use crate::stats_common::{check_ctrlc, get_cached_pool, parse_index_vec_i64, AsyncTsvWriter};
 
-
-
 #[inline]
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
@@ -355,7 +353,6 @@ pub(crate) fn student_t_p_two_sided(t: f64, df: i32) -> f64 {
     }
     p.clamp(f64::MIN_POSITIVE, 1.0)
 }
-
 
 #[inline]
 pub(crate) fn lm_plrt_from_t2(t2: f64, n_obs: usize, df: i32) -> f64 {
@@ -1390,23 +1387,20 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
         let ranged_sites = if bimranges.is_empty() {
             None
         } else {
-            let sites = match bim_reader.read_range_filtered(
-                chunk_start,
-                chunk_end,
-                |_, chrom, pos| {
+            let sites =
+                match bim_reader.read_range_filtered(chunk_start, chunk_end, |_, chrom, pos| {
                     Ok(if gfcore::site_matches_bimranges(chrom, pos, bimranges) {
                         gfcore::BimRangeSelection::Keep
                     } else {
                         gfcore::BimRangeSelection::Skip
                     })
-                },
-            ) {
-                Ok((sites, _)) => sites,
-                Err(e) => {
-                    let _ = producer_err_bg.set(e);
-                    return false;
-                }
-            };
+                }) {
+                    Ok((sites, _)) => sites,
+                    Err(e) => {
+                        let _ = producer_err_bg.set(e);
+                        return false;
+                    }
+                };
             if sites.is_empty() {
                 chunk.scanned_to = chunk_end;
                 chunk_start = chunk_end;
@@ -2211,7 +2205,8 @@ pub(crate) fn lm_stream_bed_additive_prepared_unified(
         let row_missing_batch = &row_missing[row_start..row_end];
         let chunk_sites = bim_reader.read_selected_rows(source_rows_batch)?;
 
-        let chunk_packed = bed_window.prepare_source_rows(source_rows_batch, &mut rel_row_indices)?;
+        let chunk_packed =
+            bed_window.prepare_source_rows(source_rows_batch, &mut rel_row_indices)?;
         let local_row_indices = rel_row_indices.as_slice();
 
         let block_slice = &mut block[..rows_here * n];
@@ -2832,7 +2827,8 @@ pub fn lm_pgen_to_tsv_f32<'py>(
                     }
                 } else {
                     let Some(pgen_reader) = reader.as_mut() else {
-                        let _ = producer_err_bg.set("internal error: missing PGEN reader".to_string());
+                        let _ =
+                            producer_err_bg.set("internal error: missing PGEN reader".to_string());
                         return false;
                     };
                     if let Err(e) = pgen_reader
@@ -2895,23 +2891,20 @@ pub fn lm_pgen_to_tsv_f32<'py>(
             let ranged_sites = if bimranges.is_empty() {
                 None
             } else {
-                let sites = match bim_reader.read_range_filtered(
-                    chunk_start,
-                    chunk_end,
-                    |_, chrom, pos| {
+                let sites =
+                    match bim_reader.read_range_filtered(chunk_start, chunk_end, |_, chrom, pos| {
                         Ok(if gfcore::site_matches_bimranges(chrom, pos, &bimranges) {
                             gfcore::BimRangeSelection::Keep
                         } else {
                             gfcore::BimRangeSelection::Skip
                         })
-                    },
-                ) {
-                    Ok((sites, _)) => sites,
-                    Err(e) => {
-                        let _ = producer_err_bg.set(e);
-                        return false;
-                    }
-                };
+                    }) {
+                        Ok((sites, _)) => sites,
+                        Err(e) => {
+                            let _ = producer_err_bg.set(e);
+                            return false;
+                        }
+                    };
                 if sites.is_empty() {
                     chunk.scanned_to = chunk_end;
                     chunk_start = chunk_end;
@@ -2920,35 +2913,60 @@ pub fn lm_pgen_to_tsv_f32<'py>(
                 matched_range_rows = true;
                 Some(sites)
             };
+            let mut ranged_sites = ranged_sites;
+            let mut sparse_ranged_sites: Option<Vec<gfcore::SiteInfo>> = None;
             let (source_start, source_end) = if let Some(sites) = ranged_sites.as_ref() {
                 (sites[0].0, sites[sites.len() - 1].0 + 1)
             } else {
                 (chunk_start, chunk_end)
             };
-            let block_rows = source_end - source_start;
-            let byte_len = block_rows.saturating_mul(bytes_per_snp);
             let chunk_packed: &[u8] = if let Some(res) = resident_bed.as_ref() {
+                let block_rows = source_end - source_start;
+                let byte_len = block_rows.saturating_mul(bytes_per_snp);
                 let byte_start = source_start.saturating_mul(bytes_per_snp);
                 &res.packed[byte_start..byte_start + byte_len]
             } else {
-                if pgen_packed.len() < byte_len {
-                    pgen_packed.resize(byte_len, 0);
-                }
                 let Some(pgen_reader) = reader.as_mut() else {
                     let _ = producer_err_bg.set("internal error: missing PGEN reader".to_string());
                     return false;
                 };
-                if let Err(e) = pgen_reader.read_source_block(
-                    source_start,
-                    block_rows,
-                    &mut pgen_packed[..byte_len],
-                ) {
-                    let _ = producer_err_bg.set(e);
-                    return false;
+                if let Some(sites) = ranged_sites.as_ref() {
+                    let matched_rows: Vec<usize> = sites.iter().map(|(row, _)| *row).collect();
+                    let byte_len = matched_rows.len().saturating_mul(bytes_per_snp);
+                    if pgen_packed.len() < byte_len {
+                        pgen_packed.resize(byte_len, 0);
+                    }
+                    if let Err(e) = pgen_reader.read_source_rows_sparse(
+                        matched_rows.as_slice(),
+                        &mut pgen_packed[..byte_len],
+                    ) {
+                        let _ = producer_err_bg.set(e);
+                        return false;
+                    }
+                    sparse_ranged_sites = ranged_sites
+                        .take()
+                        .map(|v| v.into_iter().map(|(_, s)| s).collect());
+                    &pgen_packed[..byte_len]
+                } else {
+                    let block_rows = source_end - source_start;
+                    let byte_len = block_rows.saturating_mul(bytes_per_snp);
+                    if pgen_packed.len() < byte_len {
+                        pgen_packed.resize(byte_len, 0);
+                    }
+                    if let Err(e) = pgen_reader.read_source_block(
+                        source_start,
+                        block_rows,
+                        &mut pgen_packed[..byte_len],
+                    ) {
+                        let _ = producer_err_bg.set(e);
+                        return false;
+                    }
+                    &pgen_packed[..byte_len]
                 }
-                &pgen_packed[..byte_len]
             };
-            let (scan_offsets, chunk_sites) = if let Some(sites) = ranged_sites {
+            let (scan_offsets, chunk_sites) = if let Some(sites) = sparse_ranged_sites {
+                (Vec::new(), sites)
+            } else if let Some(sites) = ranged_sites {
                 sites
                     .into_iter()
                     .map(|(row, site)| (row - source_start, site))
@@ -2967,8 +2985,8 @@ pub fn lm_pgen_to_tsv_f32<'py>(
                     .into_par_iter()
                     .map(|offset| {
                         let local_idx = scan_offsets.get(offset).copied().unwrap_or(offset);
-                        let row =
-                            &chunk_packed[local_idx * bytes_per_snp..(local_idx + 1) * bytes_per_snp];
+                        let row = &chunk_packed
+                            [local_idx * bytes_per_snp..(local_idx + 1) * bytes_per_snp];
                         let (missing, het, hom_alt) = if use_selected {
                             count_packed_row_counts_selected_with_excluded(
                                 row,
@@ -3107,8 +3125,8 @@ pub fn lm_pgen_to_tsv_f32<'py>(
                 );
                 if q_rank > 0 {
                     for row_idx in 0..rows {
-                        let qg_row =
-                            &gx_slice[row_idx * rhs_add_cols + 1..row_idx * rhs_add_cols + 1 + q_rank];
+                        let qg_row = &gx_slice
+                            [row_idx * rhs_add_cols + 1..row_idx * rhs_add_cols + 1 + q_rank];
                         for j in 0..q_rank {
                             xts_tmp[j] = qg_row[j] as f64;
                         }
@@ -3140,7 +3158,10 @@ pub fn lm_pgen_to_tsv_f32<'py>(
                 if let Some(cb) = progress_callback.as_ref() {
                     if let Err(py_err) = Python::attach(|py2| -> PyResult<()> {
                         py2.check_signals()?;
-                        cb.call1(py2, (chunk.scanned_to.min(total_scan_units), total_scan_units))?;
+                        cb.call1(
+                            py2,
+                            (chunk.scanned_to.min(total_scan_units), total_scan_units),
+                        )?;
                         Ok(())
                     }) {
                         callback_py_err = Some(py_err);

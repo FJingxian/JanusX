@@ -37,7 +37,9 @@ use crate::gfcore::BimChunkReader;
 use crate::gfreader::{evaluate_packed_bed_row_qc, is_simple_snp_allele};
 use crate::gload::WindowedBedMatrix;
 use crate::kmer::KfileAssocSource;
-use crate::linalg::{chi2_sf_df1, cholesky_gram_inplace, cholesky_solve_into, student_t_p_two_sided};
+use crate::linalg::{
+    chi2_sf_df1, cholesky_gram_inplace, cholesky_solve_into, student_t_p_two_sided,
+};
 use crate::lmm_common::{
     choose_rotate_tile_rows, dot_loop, elapsed_nanos_to_secs, fill_packed_missing_block,
     missing_count_from_rate, missing_rate_from_count, record_elapsed_nanos, resolve_snp_name,
@@ -771,7 +773,6 @@ pub fn lmm_reml_chunk_f32<'py>(
     Ok(beta_se_p)
 }
 
-
 struct UnifiedBedScanSummary {
     total_rows: usize,
     total_secs: f64,
@@ -1064,23 +1065,20 @@ where
         let ranged_sites = if bimranges.is_empty() {
             None
         } else {
-            let sites = match bim_reader.read_range_filtered(
-                chunk_start,
-                chunk_end,
-                |_, chrom, pos| {
+            let sites =
+                match bim_reader.read_range_filtered(chunk_start, chunk_end, |_, chrom, pos| {
                     Ok(if gfcore::site_matches_bimranges(chrom, pos, bimranges) {
                         gfcore::BimRangeSelection::Keep
                     } else {
                         gfcore::BimRangeSelection::Skip
                     })
-                },
-            ) {
-                Ok((sites, _)) => sites,
-                Err(e) => {
-                    let _ = producer_err_bg.set(e);
-                    return false;
-                }
-            };
+                }) {
+                    Ok((sites, _)) => sites,
+                    Err(e) => {
+                        let _ = producer_err_bg.set(e);
+                        return false;
+                    }
+                };
             if sites.is_empty() {
                 chunk.scanned_to = chunk_end;
                 chunk_start = chunk_end;
@@ -1096,6 +1094,8 @@ where
         } else {
             (chunk_start, chunk_end)
         };
+        let mut ranged_sites = ranged_sites;
+        let mut sparse_ranged_sites: Option<Vec<gfcore::SiteInfo>> = None;
         let chunk_packed = if let Some((source_rows, _, _, _)) = prepared_batch.as_ref() {
             if let Some(res) = resident_bed.as_ref() {
                 &res.packed[source_start * bytes_per_snp..source_end * bytes_per_snp]
@@ -1145,8 +1145,6 @@ where
         } else if let Some(res) = resident_bed.as_ref() {
             &res.packed[source_start * bytes_per_snp..source_end * bytes_per_snp]
         } else if pgen_source {
-            let rows = source_end - source_start;
-            pgen_packed.resize(rows * bytes_per_snp, 0);
             let reader = match pgen_reader.as_mut() {
                 Some(reader) => reader,
                 None => {
@@ -1154,12 +1152,36 @@ where
                     return false;
                 }
             };
-            if let Err(e) = reader.read_source_block(source_start, rows, pgen_packed.as_mut_slice())
-            {
-                let _ = producer_err_bg.set(e);
-                return false;
+            if let Some(sites) = ranged_sites.as_ref() {
+                let matched_rows: Vec<usize> = sites.iter().map(|(row, _)| *row).collect();
+                let byte_len = matched_rows.len().saturating_mul(bytes_per_snp);
+                if pgen_packed.len() < byte_len {
+                    pgen_packed.resize(byte_len, 0);
+                }
+                if let Err(e) = reader
+                    .read_source_rows_sparse(matched_rows.as_slice(), &mut pgen_packed[..byte_len])
+                {
+                    let _ = producer_err_bg.set(e);
+                    return false;
+                }
+                sparse_ranged_sites = ranged_sites
+                    .take()
+                    .map(|v| v.into_iter().map(|(_, s)| s).collect());
+                &pgen_packed[..byte_len]
+            } else {
+                let rows = source_end - source_start;
+                let byte_len = rows.saturating_mul(bytes_per_snp);
+                if pgen_packed.len() < byte_len {
+                    pgen_packed.resize(byte_len, 0);
+                }
+                if let Err(e) =
+                    reader.read_source_block(source_start, rows, &mut pgen_packed[..byte_len])
+                {
+                    let _ = producer_err_bg.set(e);
+                    return false;
+                }
+                &pgen_packed[..byte_len]
             }
-            pgen_packed.as_slice()
         } else {
             match bed_window.as_mut() {
                 Some(window) => match window.read_source_range(source_start, source_end) {
@@ -1183,7 +1205,9 @@ where
                 }
             }
         };
-        let (scan_offsets, chunk_sites) = if let Some(sites) = ranged_sites {
+        let (scan_offsets, chunk_sites) = if let Some(sites) = sparse_ranged_sites {
+            (Vec::new(), sites)
+        } else if let Some(sites) = ranged_sites {
             sites
                 .into_iter()
                 .map(|(row, site)| (row - source_start, site))
@@ -1632,7 +1656,6 @@ pub fn lmm_reml_lmm2_chunk_from_snp_f32<'py>(
     )
 }
 
-
 #[pyfunction]
 #[pyo3(signature = (s, xcov, y_rot, log10_lbd, g_rot_chunk, threads=0, nullml=None))]
 pub fn lmm_assoc_chunk_f32<'py>(
@@ -1804,7 +1827,8 @@ pub fn lmm_assoc_chunk_f32<'py>(
                         let sigma2 = rwr / (df as f64);
 
                         let se_g = (sigma2 / schur).sqrt();
-                        let pval = if se_g.is_finite() && se_g > 0.0 && beta_g.is_finite() && df > 0 {
+                        let pval = if se_g.is_finite() && se_g > 0.0 && beta_g.is_finite() && df > 0
+                        {
                             let t = beta_g / se_g;
                             student_t_p_two_sided(t, df as i32)
                         } else {
@@ -2029,7 +2053,8 @@ pub fn lmm_assoc_chunk_from_snp_f32<'py>(
                         let sigma2 = rwr / (df as f64);
 
                         let se_g = (sigma2 / schur).sqrt();
-                        let pval = if se_g.is_finite() && se_g > 0.0 && beta_g.is_finite() && df > 0 {
+                        let pval = if se_g.is_finite() && se_g > 0.0 && beta_g.is_finite() && df > 0
+                        {
                             let t = beta_g / se_g;
                             student_t_p_two_sided(t, df as i32)
                         } else {

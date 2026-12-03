@@ -1,8 +1,6 @@
 use crate::gload::read_file_exact_at;
 use crate::kmer::encode::bucket_shift_and_mask;
 use anyhow::{bail, Context, Result};
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -1022,30 +1020,117 @@ impl Read for JxkPoolSliceReader<'_> {
     }
 }
 
+/// Fixed-capacity K-way tournament (loser) tree for multi-way sorted stream merging.
+/// Replaces `BinaryHeap` pop+push pairs with a single leaf-to-root pass (`log2(K)` comparisons).
+/// Ties on equal keys are broken deterministically in ascending stream-index order.
+pub struct LoserTree<K: Ord + Copy> {
+    n: usize,
+    m: usize,
+    keys: Vec<Option<K>>,
+    tree: Vec<usize>,
+}
+
+#[inline]
+fn loser_tree_is_better<K: Ord + Copy>(keys: &[Option<K>], a: usize, b: usize) -> bool {
+    match (keys[a], keys[b]) {
+        (Some(ka), Some(kb)) => ka < kb || (ka == kb && a < b),
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => a < b,
+    }
+}
+
+impl<K: Ord + Copy> LoserTree<K> {
+    pub fn new(mut initial_keys: Vec<Option<K>>) -> Self {
+        let n = initial_keys.len();
+        if n == 0 {
+            return Self {
+                n: 0,
+                m: 0,
+                keys: Vec::new(),
+                tree: Vec::new(),
+            };
+        }
+        let m = n.next_power_of_two();
+        if initial_keys.capacity() < m {
+            initial_keys.reserve_exact(m - initial_keys.len());
+        }
+        initial_keys.resize(m, None);
+        if m == 1 {
+            return Self {
+                n,
+                m: 1,
+                keys: initial_keys,
+                tree: vec![0],
+            };
+        }
+        let mut tree = vec![0usize; m];
+        let mut winners = vec![0usize; m];
+        for node in (m / 2)..m {
+            let left = (node - m / 2) * 2;
+            let right = left + 1;
+            if loser_tree_is_better(&initial_keys, left, right) {
+                winners[node] = left;
+                tree[node] = right;
+            } else {
+                winners[node] = right;
+                tree[node] = left;
+            }
+        }
+        for node in (1..(m / 2)).rev() {
+            let left = winners[node * 2];
+            let right = winners[node * 2 + 1];
+            if loser_tree_is_better(&initial_keys, left, right) {
+                winners[node] = left;
+                tree[node] = right;
+            } else {
+                winners[node] = right;
+                tree[node] = left;
+            }
+        }
+        tree[0] = winners[1];
+        Self {
+            n,
+            m,
+            keys: initial_keys,
+            tree,
+        }
+    }
+
+    #[inline]
+    pub fn peek_winner(&self) -> Option<(usize, K)> {
+        if self.n == 0 {
+            return None;
+        }
+        let idx = self.tree[0];
+        self.keys[idx].map(|k| (idx, k))
+    }
+
+    #[inline]
+    pub fn replace_winner(&mut self, new_key: Option<K>) {
+        if self.n == 0 {
+            return;
+        }
+        let mut winner = self.tree[0];
+        self.keys[winner] = new_key;
+        if self.m == 1 {
+            return;
+        }
+        let mut node = (winner + self.m) >> 1;
+        while node > 0 {
+            let challenger = self.tree[node];
+            if loser_tree_is_better(&self.keys, challenger, winner) {
+                self.tree[node] = winner;
+                winner = challenger;
+            }
+            node >>= 1;
+        }
+        self.tree[0] = winner;
+    }
+}
+
 const PRESENCE_SUBRUN_REC_BYTES: usize = 12; // kmer: u64 + sample_id: u32
 const PRESENCE_SUBRUN_READ_BUDGET: usize = 4 * 1024 * 1024;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct BatchHeapItem {
-    kmer: u64,
-    local_idx: usize,
-    pos: usize,
-}
-
-impl Ord for BatchHeapItem {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .kmer
-            .cmp(&self.kmer)
-            .then_with(|| other.local_idx.cmp(&self.local_idx))
-    }
-}
-
-impl PartialOrd for BatchHeapItem {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
 
 /// Single-file temporary sub-run writer for merging an oversized bucket in sample batches
 /// without key-space skew sensitivity and using only 1 OS file descriptor.
@@ -1084,19 +1169,12 @@ impl PresenceSubrunWriter {
         sample_offset: usize,
         sample_kmers: &mut [Vec<u64>],
     ) -> Result<()> {
-        let mut heap = BinaryHeap::<BatchHeapItem>::with_capacity(sample_kmers.len());
-        for (local_idx, kmers) in sample_kmers.iter().enumerate() {
-            if let Some(&first_kmer) = kmers.first() {
-                heap.push(BatchHeapItem {
-                    kmer: first_kmer,
-                    local_idx,
-                    pos: 0,
-                });
-            }
-        }
-        if heap.is_empty() {
+        let initial: Vec<Option<u64>> = sample_kmers.iter().map(|v| v.first().copied()).collect();
+        let mut tree = LoserTree::new(initial);
+        if tree.peek_winner().is_none() {
             return Ok(());
         }
+        let mut positions = vec![0usize; sample_kmers.len()];
         let writer = self
             .writer
             .as_mut()
@@ -1105,23 +1183,19 @@ impl PresenceSubrunWriter {
         let mut rec_buf = [0u8; PRESENCE_SUBRUN_REC_BYTES];
         let mut written_bytes = 0u64;
 
-        while let Some(item) = heap.pop() {
-            let sample_id = u32::try_from(sample_offset + item.local_idx)
+        while let Some((local_idx, kmer)) = tree.peek_winner() {
+            let sample_id = u32::try_from(sample_offset + local_idx)
                 .map_err(|_| anyhow::anyhow!("sample_id exceeds u32"))?;
-            rec_buf[0..8].copy_from_slice(&item.kmer.to_le_bytes());
+            rec_buf[0..8].copy_from_slice(&kmer.to_le_bytes());
             rec_buf[8..12].copy_from_slice(&sample_id.to_le_bytes());
             writer.write_all(&rec_buf)?;
             written_bytes += PRESENCE_SUBRUN_REC_BYTES as u64;
-            let next_pos = item.pos + 1;
-            if let Some(&nk) = sample_kmers[item.local_idx].get(next_pos) {
-                heap.push(BatchHeapItem {
-                    kmer: nk,
-                    local_idx: item.local_idx,
-                    pos: next_pos,
-                });
-            } else {
-                sample_kmers[item.local_idx] = Vec::new();
+            positions[local_idx] += 1;
+            let next_key = sample_kmers[local_idx].get(positions[local_idx]).copied();
+            if next_key.is_none() {
+                sample_kmers[local_idx] = Vec::new();
             }
+            tree.replace_winner(next_key);
         }
         self.cursor = self
             .cursor
@@ -1215,37 +1289,27 @@ impl PresenceSubrunWriter {
             .ok_or_else(|| anyhow::anyhow!("subrun writer already closed"))?;
         let per_slice_buf = compute_presence_subrun_slice_buf(src_slices.len());
         let mut cursors = Vec::with_capacity(src_slices.len());
-        let mut heap = BinaryHeap::<SubrunHeapItem>::with_capacity(src_slices.len());
-        for (slice_idx, &(offset, byte_len)) in src_slices.iter().enumerate() {
+        let mut initial = Vec::with_capacity(src_slices.len().next_power_of_two());
+        for &(offset, byte_len) in src_slices {
             let mut cur =
                 PresenceSliceCursor::new(src_file, src_path, offset, byte_len, per_slice_buf)?;
-            if let Some((kmer, sample_id)) = cur.read_next()? {
-                heap.push(SubrunHeapItem {
-                    kmer,
-                    sample_id,
-                    slice_idx,
-                });
-            }
+            initial.push(cur.read_next()?);
             cursors.push(cur);
         }
-        if heap.is_empty() {
+        let mut tree = LoserTree::new(initial);
+        if tree.peek_winner().is_none() {
             return Ok(());
         }
         let start_offset = self.cursor;
         let mut rec_buf = [0u8; PRESENCE_SUBRUN_REC_BYTES];
         let mut written_bytes = 0u64;
-        while let Some(item) = heap.pop() {
-            rec_buf[0..8].copy_from_slice(&item.kmer.to_le_bytes());
-            rec_buf[8..12].copy_from_slice(&item.sample_id.to_le_bytes());
+        while let Some((slice_idx, (kmer, sample_id))) = tree.peek_winner() {
+            rec_buf[0..8].copy_from_slice(&kmer.to_le_bytes());
+            rec_buf[8..12].copy_from_slice(&sample_id.to_le_bytes());
             writer.write_all(&rec_buf)?;
             written_bytes += PRESENCE_SUBRUN_REC_BYTES as u64;
-            if let Some((nk, ns)) = cursors[item.slice_idx].read_next()? {
-                heap.push(SubrunHeapItem {
-                    kmer: nk,
-                    sample_id: ns,
-                    slice_idx: item.slice_idx,
-                });
-            }
+            let next_key = cursors[slice_idx].read_next()?;
+            tree.replace_winner(next_key);
         }
         self.cursor = self
             .cursor
@@ -1345,29 +1409,6 @@ impl<'a> PresenceSliceCursor<'a> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct SubrunHeapItem {
-    kmer: u64,
-    sample_id: u32,
-    slice_idx: usize,
-}
-
-impl Ord for SubrunHeapItem {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .kmer
-            .cmp(&self.kmer)
-            .then_with(|| other.sample_id.cmp(&self.sample_id))
-            .then_with(|| other.slice_idx.cmp(&self.slice_idx))
-    }
-}
-
-impl PartialOrd for SubrunHeapItem {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 /// Single-FD streaming reader over all sample-batch sub-runs of one bucket; removes its
 /// temporary file automatically on drop.
 pub struct PresenceSubrunReader {
@@ -1438,43 +1479,26 @@ where
 {
     let per_slice_buf = compute_presence_subrun_slice_buf(slices.len());
     let mut cursors = Vec::with_capacity(slices.len());
-    let mut heap = BinaryHeap::<SubrunHeapItem>::with_capacity(slices.len());
-    for (slice_idx, &(offset, byte_len)) in slices.iter().enumerate() {
+    let mut initial = Vec::with_capacity(slices.len().next_power_of_two());
+    for &(offset, byte_len) in slices {
         let mut cur = PresenceSliceCursor::new(file, path, offset, byte_len, per_slice_buf)?;
-        if let Some((kmer, sample_id)) = cur.read_next()? {
-            heap.push(SubrunHeapItem {
-                kmer,
-                sample_id,
-                slice_idx,
-            });
-        }
+        initial.push(cur.read_next()?);
         cursors.push(cur);
     }
+    let mut tree = LoserTree::new(initial);
     let mut present_samples = Vec::<u32>::with_capacity(n_samples);
-    while let Some(item) = heap.pop() {
-        let current_kmer = item.kmer;
+    while let Some((first_slice, (current_kmer, first_sample))) = tree.peek_winner() {
         present_samples.clear();
-        present_samples.push(item.sample_id);
-        if let Some((nk, ns)) = cursors[item.slice_idx].read_next()? {
-            heap.push(SubrunHeapItem {
-                kmer: nk,
-                sample_id: ns,
-                slice_idx: item.slice_idx,
-            });
-        }
-        while let Some(next) = heap.peek().copied() {
-            if next.kmer != current_kmer {
+        present_samples.push(first_sample);
+        let next_key = cursors[first_slice].read_next()?;
+        tree.replace_winner(next_key);
+        while let Some((slice_idx, (nk, sample_id))) = tree.peek_winner() {
+            if nk != current_kmer {
                 break;
             }
-            let next = heap.pop().unwrap();
-            present_samples.push(next.sample_id);
-            if let Some((nk, ns)) = cursors[next.slice_idx].read_next()? {
-                heap.push(SubrunHeapItem {
-                    kmer: nk,
-                    sample_id: ns,
-                    slice_idx: next.slice_idx,
-                });
-            }
+            present_samples.push(sample_id);
+            let next_key = cursors[slice_idx].read_next()?;
+            tree.replace_winner(next_key);
         }
         on_kmer(current_kmer, &present_samples)?;
     }
@@ -1487,20 +1511,41 @@ impl Drop for PresenceSubrunReader {
     }
 }
 
+fn subrun_merge_meta_bytes(n_slices: usize) -> usize {
+    if n_slices == 0 {
+        return 0;
+    }
+    let m = n_slices.next_power_of_two();
+    let cursors_bytes = n_slices.saturating_mul(std::mem::size_of::<PresenceSliceCursor<'_>>());
+    let tree_keys_bytes = m.saturating_mul(std::mem::size_of::<Option<(u64, u32)>>());
+    // Account for both `LoserTree::tree` and temporary `winners` during `LoserTree::new`.
+    let tree_idx_bytes = m.saturating_mul(2 * std::mem::size_of::<usize>());
+    cursors_bytes
+        .saturating_add(tree_keys_bytes)
+        .saturating_add(tree_idx_bytes)
+}
+
 fn max_subrun_merge_fanin() -> usize {
-    let per_slice_meta =
-        std::mem::size_of::<PresenceSliceCursor<'_>>() + std::mem::size_of::<SubrunHeapItem>();
-    let per_slice_min = per_slice_meta.saturating_add(PRESENCE_SUBRUN_MIN_SLICE_BUF);
-    (PRESENCE_SUBRUN_READ_BUDGET / per_slice_min).max(2)
+    let mut lo = 2usize;
+    let mut hi = (PRESENCE_SUBRUN_READ_BUDGET / PRESENCE_SUBRUN_MIN_SLICE_BUF).max(2);
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2;
+        let needed = subrun_merge_meta_bytes(mid)
+            .saturating_add(mid.saturating_mul(PRESENCE_SUBRUN_MIN_SLICE_BUF));
+        if needed <= PRESENCE_SUBRUN_READ_BUDGET {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
 }
 
 fn compute_presence_subrun_slice_buf(n_slices: usize) -> usize {
     if n_slices == 0 {
         return 0;
     }
-    let per_slice_meta =
-        std::mem::size_of::<PresenceSliceCursor<'_>>() + std::mem::size_of::<SubrunHeapItem>();
-    let meta_bytes = n_slices.saturating_mul(per_slice_meta);
+    let meta_bytes = subrun_merge_meta_bytes(n_slices);
     let buf_budget = PRESENCE_SUBRUN_READ_BUDGET.saturating_sub(meta_bytes);
     let raw_per_slice = (buf_budget / n_slices).min(48 * 1024);
     let aligned = (raw_per_slice / PRESENCE_SUBRUN_REC_BYTES) * PRESENCE_SUBRUN_REC_BYTES;
@@ -1668,9 +1713,10 @@ mod tests {
         let max_fanin = max_subrun_merge_fanin();
         let per_slice_buf = compute_presence_subrun_slice_buf(max_fanin);
         assert_eq!(per_slice_buf % PRESENCE_SUBRUN_REC_BYTES, 0);
-        let per_slice_meta =
-            std::mem::size_of::<PresenceSliceCursor<'_>>() + std::mem::size_of::<SubrunHeapItem>();
-        assert!(max_fanin * (per_slice_buf + per_slice_meta) <= PRESENCE_SUBRUN_READ_BUDGET);
+        assert!(
+            subrun_merge_meta_bytes(max_fanin) + max_fanin * per_slice_buf
+                <= PRESENCE_SUBRUN_READ_BUDGET
+        );
 
         // Verify multi-pass compaction when slices exceed max_fanin.
         let mp_path = dir.join("multipass.tmp");
@@ -1698,5 +1744,37 @@ mod tests {
         assert!(!mp_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loser_tree_merges_various_arities_and_duplicates() {
+        for n in [0usize, 1, 2, 3, 7, 17] {
+            let streams: Vec<Vec<u64>> = (0..n)
+                .map(|i| {
+                    if i % 4 == 3 {
+                        Vec::new()
+                    } else {
+                        vec![10, 20 + (i as u64 % 3), 100 + i as u64]
+                    }
+                })
+                .collect();
+            let initial: Vec<Option<u64>> = streams.iter().map(|s| s.first().copied()).collect();
+            let mut tree = LoserTree::new(initial);
+            let mut pos = vec![0usize; n];
+            let mut got = Vec::<(u64, usize)>::new();
+            while let Some((idx, k)) = tree.peek_winner() {
+                got.push((k, idx));
+                pos[idx] += 1;
+                tree.replace_winner(streams[idx].get(pos[idx]).copied());
+            }
+            let mut expected = Vec::<(u64, usize)>::new();
+            for (idx, s) in streams.iter().enumerate() {
+                for &k in s {
+                    expected.push((k, idx));
+                }
+            }
+            expected.sort_unstable();
+            assert_eq!(got, expected);
+        }
     }
 }

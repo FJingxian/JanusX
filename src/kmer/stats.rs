@@ -300,6 +300,7 @@ fn run_kstats_jxk(args: KstatsArgs, mode: StatsMode) -> Result<KstatsSummary> {
             n_samples: samples.len(),
             bucket_bits: args.bucket_bits,
             threads: args.threads,
+            memory_mb: args.memory_mb,
             collect_patterns: matches!(mode, StatsMode::Venn) && samples.len() > 2,
             progress_callback: stage2_progress.clone(),
             progress_total: stage2_total.max(1),

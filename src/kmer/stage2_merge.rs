@@ -1,13 +1,13 @@
 use crate::kmer::format::{BucketPartSummary, SampleEntry};
-use crate::kmer::jxk::{compute_jxk_stage2_fd_budget, JxkBucketPool, PresenceSubrunWriter};
+use crate::kmer::jxk::{
+    compute_jxk_stage2_fd_budget, JxkBucketPool, LoserTree, PresenceSubrunWriter,
+};
 use crate::kmer::progress::ProgressFn;
-use crate::kmer::record::{read_rec_opt, KmerPresenceRec};
+use crate::kmer::record::read_rec_opt;
 use crate::pgen_writer::encode_presence_samples_record;
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 use rayon::ThreadPoolBuilder;
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -201,28 +201,6 @@ pub fn load_stage2_manifest(tmp_dir: &Path) -> Result<Vec<BucketPartSummary>> {
     Ok(parts)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct JxkHeapItem {
-    kmer: u64,
-    sample_idx: u32,
-    pos: usize,
-}
-
-impl Ord for JxkHeapItem {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .kmer
-            .cmp(&self.kmer)
-            .then_with(|| other.sample_idx.cmp(&self.sample_idx))
-    }
-}
-
-impl PartialOrd for JxkHeapItem {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 struct BucketPartWriters {
     bkmer: BufWriter<File>,
     rec: BufWriter<File>,
@@ -284,19 +262,12 @@ fn heap_merge_sample_kmers(
     pgen_max_record_len: &mut u32,
     pgen_max_record_type: &mut u8,
 ) -> Result<()> {
-    let mut heap = BinaryHeap::<JxkHeapItem>::with_capacity(n_samples);
-    for (sample_idx, kmers) in sample_kmers.iter().enumerate() {
-        if let Some(&first_kmer) = kmers.first() {
-            heap.push(JxkHeapItem {
-                kmer: first_kmer,
-                sample_idx: sample_idx as u32,
-                pos: 0,
-            });
-        }
-    }
-    if heap.is_empty() {
+    let initial: Vec<Option<u64>> = sample_kmers.iter().map(|v| v.first().copied()).collect();
+    let mut tree = LoserTree::new(initial);
+    if tree.peek_winner().is_none() {
         return Ok(());
     }
+    let mut positions = vec![0usize; sample_kmers.len()];
     let writers = match writers_opt.as_mut() {
         Some(w) => w,
         None => writers_opt.insert(BucketPartWriters::create(
@@ -307,37 +278,27 @@ fn heap_merge_sample_kmers(
         )?),
     };
 
-    while let Some(item) = heap.pop() {
-        let current_kmer = item.kmer;
+    while let Some((first_idx, current_kmer)) = tree.peek_winner() {
         present_samples.clear();
-        present_samples.push(item.sample_idx);
-        let next_pos = item.pos + 1;
-        if let Some(&nk) = sample_kmers[item.sample_idx as usize].get(next_pos) {
-            heap.push(JxkHeapItem {
-                kmer: nk,
-                sample_idx: item.sample_idx,
-                pos: next_pos,
-            });
-        } else {
-            sample_kmers[item.sample_idx as usize] = Vec::new();
+        present_samples.push(first_idx as u32);
+        positions[first_idx] += 1;
+        let next_key = sample_kmers[first_idx].get(positions[first_idx]).copied();
+        if next_key.is_none() {
+            sample_kmers[first_idx] = Vec::new();
         }
+        tree.replace_winner(next_key);
 
-        while let Some(next) = heap.peek().copied() {
-            if next.kmer != current_kmer {
+        while let Some((sample_idx, nk)) = tree.peek_winner() {
+            if nk != current_kmer {
                 break;
             }
-            let next = heap.pop().unwrap();
-            present_samples.push(next.sample_idx);
-            let np = next.pos + 1;
-            if let Some(&nk) = sample_kmers[next.sample_idx as usize].get(np) {
-                heap.push(JxkHeapItem {
-                    kmer: nk,
-                    sample_idx: next.sample_idx,
-                    pos: np,
-                });
-            } else {
-                sample_kmers[next.sample_idx as usize] = Vec::new();
+            present_samples.push(sample_idx as u32);
+            positions[sample_idx] += 1;
+            let next_key = sample_kmers[sample_idx].get(positions[sample_idx]).copied();
+            if next_key.is_none() {
+                sample_kmers[sample_idx] = Vec::new();
             }
+            tree.replace_winner(next_key);
         }
 
         let presence = present_samples.len() as u32;
@@ -590,27 +551,6 @@ struct RunReader {
     reader: BufReader<File>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct HeapItem {
-    rec: KmerPresenceRec,
-    run_idx: usize,
-}
-
-impl Ord for HeapItem {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .rec
-            .cmp(&self.rec)
-            .then_with(|| other.run_idx.cmp(&self.run_idx))
-    }
-}
-
-impl PartialOrd for HeapItem {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 fn merge_bucket(
     bucket_id: usize,
     parts_dir: &Path,
@@ -637,18 +577,17 @@ fn merge_bucket(
     }
 
     let mut runs = Vec::with_capacity(run_paths.len());
-    let mut heap = BinaryHeap::new();
-    for (run_idx, path) in run_paths.iter().enumerate() {
+    let mut initial = Vec::with_capacity(run_paths.len());
+    for path in &run_paths {
         let file = File::open(path)
             .with_context(|| format!("failed to open run file: {}", path.display()))?;
         let mut run = RunReader {
             reader: BufReader::new(file),
         };
-        if let Some(rec) = read_rec_opt(&mut run.reader)? {
-            heap.push(HeapItem { rec, run_idx });
-        }
+        initial.push(read_rec_opt(&mut run.reader)?.map(|r| (r.kmer, r.sample_id)));
         runs.push(run);
     }
+    let mut tree = LoserTree::new(initial);
 
     let mut bkmer_writer = BufWriter::new(
         File::create(&bkmer_part)
@@ -677,30 +616,23 @@ fn merge_bucket(
     let mut pgen_max_record_len = 0u32;
     let mut pgen_max_record_type = 0u8;
 
-    while let Some(item) = heap.pop() {
-        let current_kmer = item.rec.kmer;
+    while let Some((first_run, (current_kmer, first_sample))) = tree.peek_winner() {
         present_samples.clear();
-        let mut last_sample = None::<u32>;
-        consume_item(
-            item,
-            &mut runs,
-            &mut heap,
-            &mut present_samples,
-            &mut last_sample,
-        )?;
+        present_samples.push(first_sample);
+        let mut last_sample = first_sample;
+        let next_key = read_rec_opt(&mut runs[first_run].reader)?.map(|r| (r.kmer, r.sample_id));
+        tree.replace_winner(next_key);
 
-        while let Some(next) = heap.peek().copied() {
-            if next.rec.kmer != current_kmer {
+        while let Some((run_idx, (nk, sample_id))) = tree.peek_winner() {
+            if nk != current_kmer {
                 break;
             }
-            let next = heap.pop().expect("heap item should exist");
-            consume_item(
-                next,
-                &mut runs,
-                &mut heap,
-                &mut present_samples,
-                &mut last_sample,
-            )?;
+            if sample_id != last_sample {
+                present_samples.push(sample_id);
+                last_sample = sample_id;
+            }
+            let next_key = read_rec_opt(&mut runs[run_idx].reader)?.map(|r| (r.kmer, r.sample_id));
+            tree.replace_winner(next_key);
         }
 
         let presence = present_samples.len() as u32;
@@ -738,26 +670,6 @@ fn merge_bucket(
         pgen_max_record_len,
         pgen_max_record_type,
     })
-}
-
-fn consume_item(
-    item: HeapItem,
-    runs: &mut [RunReader],
-    heap: &mut BinaryHeap<HeapItem>,
-    present_samples: &mut Vec<u32>,
-    last_sample: &mut Option<u32>,
-) -> Result<()> {
-    if *last_sample != Some(item.rec.sample_id) {
-        present_samples.push(item.rec.sample_id);
-        *last_sample = Some(item.rec.sample_id);
-    }
-    if let Some(next_rec) = read_rec_opt(&mut runs[item.run_idx].reader)? {
-        heap.push(HeapItem {
-            rec: next_rec,
-            run_idx: item.run_idx,
-        });
-    }
-    Ok(())
 }
 
 fn list_run_files(bucket_dir: &Path) -> Result<Vec<PathBuf>> {

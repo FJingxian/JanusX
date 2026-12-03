@@ -2,6 +2,7 @@ use crate::kmer::format::BucketPartSummary;
 use crate::kmer::progress::ProgressFn;
 use crate::kmer::record::{read_rec_opt, KmerPresenceRec};
 use crate::kmer::writer::{bitset_column, bytes_per_col};
+use crate::pgen_writer::encode_presence_samples_record;
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 use rayon::ThreadPoolBuilder;
@@ -19,6 +20,7 @@ pub struct Stage2Config<'a> {
     pub freq: f64,
     pub bucket_bits: u8,
     pub threads: usize,
+    pub emit_pgen: bool,
     pub progress_callback: Option<ProgressFn>,
     pub progress_total: u64,
 }
@@ -122,13 +124,37 @@ fn merge_bucket(
     let run_paths = list_run_files(&bucket_dir)?;
     let bkmer_part = parts_dir.join(format!("bucket_{bucket_id:04}.bkmer.part"));
     let bsite_part = parts_dir.join(format!("bucket_{bucket_id:04}.bsite.part"));
+    let pgen_records_part = parts_dir.join(format!("bucket_{bucket_id:04}.pgen.records"));
+    let pgen_types_part = parts_dir.join(format!("bucket_{bucket_id:04}.pgen.types"));
+    let pgen_lengths_part = parts_dir.join(format!("bucket_{bucket_id:04}.pgen.lengths"));
 
     if run_paths.is_empty() {
         return Ok(BucketPartSummary {
             bucket_id,
             n_kmers: 0,
             bkmer_part: bkmer_part.to_string_lossy().into_owned(),
-            bsite_part: bsite_part.to_string_lossy().into_owned(),
+            bsite_part: if config.emit_pgen {
+                String::new()
+            } else {
+                bsite_part.to_string_lossy().into_owned()
+            },
+            pgen_records_part: if config.emit_pgen {
+                pgen_records_part.to_string_lossy().into_owned()
+            } else {
+                String::new()
+            },
+            pgen_types_part: if config.emit_pgen {
+                pgen_types_part.to_string_lossy().into_owned()
+            } else {
+                String::new()
+            },
+            pgen_lengths_part: if config.emit_pgen {
+                pgen_lengths_part.to_string_lossy().into_owned()
+            } else {
+                String::new()
+            },
+            pgen_max_record_len: 0,
+            pgen_max_record_type: 0,
         });
     }
 
@@ -150,13 +176,40 @@ fn merge_bucket(
         File::create(&bkmer_part)
             .with_context(|| format!("failed to create part file: {}", bkmer_part.display()))?,
     );
-    let mut bsite_writer = BufWriter::new(
-        File::create(&bsite_part)
-            .with_context(|| format!("failed to create part file: {}", bsite_part.display()))?,
-    );
+    let mut bsite_writer = if config.emit_pgen {
+        None
+    } else {
+        Some(BufWriter::new(File::create(&bsite_part).with_context(
+            || format!("failed to create part file: {}", bsite_part.display()),
+        )?))
+    };
+    let mut pgen_writers = if config.emit_pgen {
+        Some((
+            BufWriter::new(File::create(&pgen_records_part).with_context(|| {
+                format!(
+                    "failed to create part file: {}",
+                    pgen_records_part.display()
+                )
+            })?),
+            BufWriter::new(File::create(&pgen_types_part).with_context(|| {
+                format!("failed to create part file: {}", pgen_types_part.display())
+            })?),
+            BufWriter::new(File::create(&pgen_lengths_part).with_context(|| {
+                format!(
+                    "failed to create part file: {}",
+                    pgen_lengths_part.display()
+                )
+            })?),
+        ))
+    } else {
+        None
+    };
     let col_nbytes = bytes_per_col(config.n_samples);
     let mut present_samples = Vec::<u32>::new();
+    let mut record_buf = Vec::<u8>::new();
     let mut written = 0u64;
+    let mut pgen_max_record_len = 0u32;
+    let mut pgen_max_record_type = 0u8;
 
     while let Some(item) = heap.pop() {
         let current_kmer = item.rec.kmer;
@@ -191,20 +244,61 @@ fn merge_bucket(
         }
 
         bkmer_writer.write_all(&current_kmer.to_le_bytes())?;
-        let col = bitset_column(config.n_samples, &present_samples);
-        debug_assert_eq!(col.len(), col_nbytes);
-        bsite_writer.write_all(&col)?;
+        if let Some((rec_w, type_w, len_w)) = pgen_writers.as_mut() {
+            let rtype =
+                encode_presence_samples_record(config.n_samples, &present_samples, &mut record_buf)
+                    .map_err(anyhow::Error::msg)?;
+            let rlen = u32::try_from(record_buf.len())
+                .context("PGEN presence record exceeds u32 length limit")?;
+            rec_w.write_all(&record_buf)?;
+            type_w.write_all(&[rtype])?;
+            len_w.write_all(&rlen.to_le_bytes())?;
+            pgen_max_record_len = pgen_max_record_len.max(rlen);
+            pgen_max_record_type = pgen_max_record_type.max(rtype);
+        } else if let Some(bsite_writer) = bsite_writer.as_mut() {
+            let col = bitset_column(config.n_samples, &present_samples);
+            debug_assert_eq!(col.len(), col_nbytes);
+            bsite_writer.write_all(&col)?;
+        }
         written += 1;
     }
 
     bkmer_writer.flush()?;
-    bsite_writer.flush()?;
+    if let Some(bsite_writer) = bsite_writer.as_mut() {
+        bsite_writer.flush()?;
+    }
+    if let Some((rec_w, type_w, len_w)) = pgen_writers.as_mut() {
+        rec_w.flush()?;
+        type_w.flush()?;
+        len_w.flush()?;
+    }
 
     Ok(BucketPartSummary {
         bucket_id,
         n_kmers: written,
         bkmer_part: bkmer_part.to_string_lossy().into_owned(),
-        bsite_part: bsite_part.to_string_lossy().into_owned(),
+        bsite_part: if config.emit_pgen {
+            String::new()
+        } else {
+            bsite_part.to_string_lossy().into_owned()
+        },
+        pgen_records_part: if config.emit_pgen {
+            pgen_records_part.to_string_lossy().into_owned()
+        } else {
+            String::new()
+        },
+        pgen_types_part: if config.emit_pgen {
+            pgen_types_part.to_string_lossy().into_owned()
+        } else {
+            String::new()
+        },
+        pgen_lengths_part: if config.emit_pgen {
+            pgen_lengths_part.to_string_lossy().into_owned()
+        } else {
+            String::new()
+        },
+        pgen_max_record_len,
+        pgen_max_record_type,
     })
 }
 

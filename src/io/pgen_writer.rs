@@ -46,6 +46,7 @@ pub(crate) struct PgenWriter {
     n_samples: usize,
     variant_count: usize,
     max_record_len: u32,
+    max_record_type: u8,
     block_bytes: Vec<u64>,
     overwrite_existing: bool,
     finished: bool,
@@ -215,6 +216,7 @@ impl PgenWriter {
             n_samples: samples.len(),
             variant_count: 0,
             max_record_len: 0,
+            max_record_type: 0,
             block_bytes: Vec::new(),
             overwrite_existing,
             finished: false,
@@ -423,47 +425,9 @@ impl PgenWriter {
         if id.is_empty() || id.iter().any(u8::is_ascii_whitespace) {
             return Err("PGEN variant ID must be nonempty and contain no whitespace".to_owned());
         }
-        let byte_len = self.n_samples.div_ceil(8);
-        let used_bits = self.n_samples & 7;
-        let last_mask = if used_bits == 0 {
-            u8::MAX
-        } else {
-            (1u8 << used_bits) - 1
-        };
-        let present_count: usize = present[..byte_len]
-            .iter()
-            .enumerate()
-            .map(|(idx, byte)| {
-                let value = if idx + 1 == byte_len {
-                    byte & last_mask
-                } else {
-                    *byte
-                };
-                value.count_ones() as usize
-            })
-            .sum();
-        if present_count == 0 {
-            self.write_record_payload(4, &[0])?;
-        } else if present_count == self.n_samples {
-            self.write_record_payload(6, &[0])?;
-        } else {
-            let record_len = byte_len
-                .checked_add(2)
-                .ok_or_else(|| "PGEN presence record length overflow".to_owned())?;
-            self.start_record(1, record_len)?;
-            self.data
-                .write_all(&[2])
-                .and_then(|_| {
-                    if byte_len > 1 {
-                        self.data.write_all(&present[..byte_len - 1])
-                    } else {
-                        Ok(())
-                    }
-                })
-                .and_then(|_| self.data.write_all(&[present[byte_len - 1] & last_mask]))
-                .and_then(|_| self.data.write_all(&[0]))
-                .map_err(|err| format!("write {}: {err}", self.temp_data.display()))?;
-        }
+        let mut encoded = Vec::new();
+        let record_type = encode_presence_bitset_record(self.n_samples, present, &mut encoded)?;
+        self.write_record_payload(record_type, &encoded)?;
         self.write_pvar_row(chrom.as_bytes(), pos, id, b"A", b"G")
     }
 
@@ -509,6 +473,7 @@ impl PgenWriter {
             .map_err(|err| format!("write {}: {err}", self.temp_lengths.display()))?;
         self.variant_count += 1;
         self.max_record_len = self.max_record_len.max(encoded_len);
+        self.max_record_type = self.max_record_type.max(record_type);
         if self.variant_count % PGEN_BLOCK_VARIANTS == 1 {
             self.block_bytes.push(0);
         }
@@ -556,16 +521,13 @@ impl PgenWriter {
             return Err("PGEN output variant count exceeds the format limit".to_owned());
         }
 
-        let length_bytes = if self.max_record_len <= u8::MAX as u32 {
-            1usize
-        } else if self.max_record_len <= u16::MAX as u32 {
-            2
-        } else if self.max_record_len <= 0x00ff_ffff {
-            3
+        let length_bytes = record_length_bytes(self.max_record_len);
+        let use_4bit_types = self.max_record_type < 16;
+        let format = if use_4bit_types {
+            length_bytes - 1
         } else {
-            4
+            4 + length_bytes - 1
         };
-        let format = 4 + length_bytes - 1;
         let block_count = self.variant_count.div_ceil(PGEN_BLOCK_VARIANTS);
         let offsets_end = 12usize
             .checked_add(
@@ -574,12 +536,13 @@ impl PgenWriter {
                     .ok_or_else(|| "PGEN offset table overflow".to_owned())?,
             )
             .ok_or_else(|| "PGEN header size overflow".to_owned())?;
+        let type_table_bytes = total_type_table_bytes(self.variant_count, use_4bit_types)?;
         let length_table_bytes = self
             .variant_count
             .checked_mul(length_bytes)
             .ok_or_else(|| "PGEN record-length table overflow".to_owned())?;
         let data_start = offsets_end
-            .checked_add(self.variant_count)
+            .checked_add(type_table_bytes)
             .and_then(|value| value.checked_add(length_table_bytes))
             .ok_or_else(|| "PGEN data offset overflow".to_owned())? as u64;
         let mut block_offsets = Vec::with_capacity(block_count);
@@ -613,13 +576,14 @@ impl PgenWriter {
                 .map_err(|err| format!("open {}: {err}", self.temp_types.display()))?,
         );
         let mut row_start = 0usize;
+        let mut packed_types = Vec::new();
         for _ in 0..block_count {
             let rows = (self.variant_count - row_start).min(PGEN_BLOCK_VARIANTS);
             let mut block_types = vec![0u8; rows];
             types
                 .read_exact(&mut block_types)
                 .map_err(|err| format!("read {}: {err}", self.temp_types.display()))?;
-            pgen.write_all(&block_types)
+            write_block_record_types(&mut pgen, &block_types, use_4bit_types, &mut packed_types)
                 .map_err(|err| format!("write {} record types: {err}", self.temp_pgen.display()))?;
             for _ in 0..rows {
                 let mut encoded_len = [0u8; 4];
@@ -766,6 +730,577 @@ fn create_temp_file(path: &Path) -> Result<File, std::io::Error> {
     OpenOptions::new().write(true).create_new(true).open(path)
 }
 
+#[inline]
+fn record_length_bytes(max_record_len: u32) -> usize {
+    if max_record_len <= u8::MAX as u32 {
+        1
+    } else if max_record_len <= u16::MAX as u32 {
+        2
+    } else if max_record_len <= 0x00ff_ffff {
+        3
+    } else {
+        4
+    }
+}
+
+fn total_type_table_bytes(variant_count: usize, use_4bit_types: bool) -> Result<usize, String> {
+    if !use_4bit_types {
+        return Ok(variant_count);
+    }
+    let block_count = variant_count.div_ceil(PGEN_BLOCK_VARIANTS);
+    let mut total = 0usize;
+    let mut row_start = 0usize;
+    for _ in 0..block_count {
+        let rows = (variant_count - row_start).min(PGEN_BLOCK_VARIANTS);
+        total = total
+            .checked_add(rows.div_ceil(2))
+            .ok_or_else(|| "PGEN record-type table overflow".to_owned())?;
+        row_start += rows;
+    }
+    Ok(total)
+}
+
+fn write_block_record_types<W: Write>(
+    writer: &mut W,
+    block_types: &[u8],
+    use_4bit_types: bool,
+    packed_scratch: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    if !use_4bit_types {
+        return writer.write_all(block_types);
+    }
+    packed_scratch.clear();
+    packed_scratch.reserve(block_types.len().div_ceil(2));
+    for pair in block_types.chunks(2) {
+        let low = pair[0] & 0x0f;
+        let high = pair.get(1).copied().unwrap_or(0) & 0x0f;
+        packed_scratch.push(low | (high << 4));
+    }
+    writer.write_all(packed_scratch)
+}
+
+#[inline]
+fn difflist_sample_id_width(n_samples: usize) -> usize {
+    if n_samples < (1 << 8) {
+        1
+    } else if n_samples < (1 << 16) {
+        2
+    } else if n_samples < (1 << 24) {
+        3
+    } else {
+        4
+    }
+}
+
+#[inline]
+fn push_varint(out: &mut Vec<u8>, mut value: u32) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            break;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+/// Encode a sorted list of differing sample indices (all sharing `diff_category` in `0..=3`)
+/// into a PLINK 2 PGEN difflist payload. Returns `false` if any 64-entry group's delta stream
+/// exceeds 255 bytes or the encoded size would exceed `max_len`.
+fn try_encode_uniform_difflist(
+    n_samples: usize,
+    diff_samples: &[u32],
+    diff_category: u8,
+    max_len: usize,
+    out: &mut Vec<u8>,
+) -> bool {
+    let count = diff_samples.len();
+    if count == 0 {
+        out.clear();
+        out.push(0);
+        return out.len() <= max_len;
+    }
+    let groups = count.div_ceil(64);
+    let id_width = difflist_sample_id_width(n_samples);
+    let values_len = count.div_ceil(4);
+    let min_fixed = 1 + groups * id_width + groups.saturating_sub(1) + values_len;
+    if min_fixed >= max_len {
+        return false;
+    }
+    let mut deltas = Vec::with_capacity(count.saturating_sub(groups));
+    let mut group_delta_lens = Vec::with_capacity(groups.saturating_sub(1));
+    for (group_idx, chunk) in diff_samples.chunks(64).enumerate() {
+        let delta_start = deltas.len();
+        for pair in chunk.windows(2) {
+            let delta = pair[1].saturating_sub(pair[0]);
+            push_varint(&mut deltas, delta);
+        }
+        if group_idx + 1 < groups {
+            let delta_len = deltas.len() - delta_start;
+            let Some(stored_len) = delta_len.checked_sub(63) else {
+                return false;
+            };
+            if stored_len > u8::MAX as usize {
+                return false;
+            }
+            group_delta_lens.push(stored_len as u8);
+        }
+        if min_fixed + deltas.len() >= max_len {
+            return false;
+        }
+    }
+    out.clear();
+    push_varint(out, count as u32);
+    for chunk in diff_samples.chunks(64) {
+        let first_id = chunk[0].to_le_bytes();
+        out.extend_from_slice(&first_id[..id_width]);
+    }
+    out.extend_from_slice(&group_delta_lens);
+    let fill_byte = (diff_category & 0x03) * 0x55;
+    let full_value_bytes = count / 4;
+    out.resize(out.len() + full_value_bytes, fill_byte);
+    let rem = count & 3;
+    if rem > 0 {
+        let mask = ((1u16 << (rem * 2)) - 1) as u8;
+        out.push(fill_byte & mask);
+    }
+    out.extend_from_slice(&deltas);
+    out.len() < max_len
+}
+
+/// Encode a 0/1 presence row (represented by strictly ascending present sample indices)
+/// into the most compact valid PLINK 2 PGEN Mode `0x10` hard-call record using categories
+/// `0` (absent) and `2` (present). Returns the PGEN record type (`1`, `4`, `5`, or `6`).
+pub(crate) fn encode_presence_samples_record(
+    n_samples: usize,
+    present_samples: &[u32],
+    out: &mut Vec<u8>,
+) -> Result<u8, String> {
+    if n_samples == 0 {
+        return Err("PGEN presence encoding requires n_samples > 0".to_owned());
+    }
+    let present_count = present_samples.len();
+    if present_count == 0 {
+        out.clear();
+        return Ok(5);
+    }
+    if present_count == n_samples {
+        out.clear();
+        out.push(0);
+        return Ok(6);
+    }
+    let byte_len = n_samples.div_ceil(8);
+    let one_bit_len = byte_len
+        .checked_add(2)
+        .ok_or_else(|| "PGEN presence record length overflow".to_owned())?;
+    // Sparse present -> type 4 (common=0, diffs=present with category 2).
+    if present_count * 4 < n_samples
+        && try_encode_uniform_difflist(n_samples, present_samples, 2, one_bit_len, out)
+    {
+        return Ok(4);
+    }
+    // Sparse absent -> type 6 (common=2, diffs=absent with category 0).
+    let absent_count = n_samples.saturating_sub(present_count);
+    if absent_count * 4 < n_samples {
+        let mut absent = Vec::with_capacity(absent_count);
+        let mut p_idx = 0usize;
+        for sample_idx in 0..n_samples as u32 {
+            if p_idx < present_count && present_samples[p_idx] == sample_idx {
+                p_idx += 1;
+            } else {
+                absent.push(sample_idx);
+            }
+        }
+        if try_encode_uniform_difflist(n_samples, &absent, 0, one_bit_len, out) {
+            return Ok(6);
+        }
+    }
+    // Dense binary -> type 1 (1-bit pair (0, 2) + empty difflist).
+    out.clear();
+    out.resize(one_bit_len, 0);
+    out[0] = 2;
+    for &sample_idx in present_samples {
+        let idx = sample_idx as usize;
+        if idx >= n_samples {
+            return Err(format!(
+                "present sample index {idx} out of range for {n_samples} samples"
+            ));
+        }
+        out[1 + (idx >> 3)] |= 1u8 << (idx & 7);
+    }
+    Ok(1)
+}
+
+fn encode_presence_bitset_record(
+    n_samples: usize,
+    present: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<u8, String> {
+    let byte_len = n_samples.div_ceil(8);
+    let used_bits = n_samples & 7;
+    let last_mask = if used_bits == 0 {
+        u8::MAX
+    } else {
+        (1u8 << used_bits) - 1
+    };
+    let present_count: usize = present[..byte_len]
+        .iter()
+        .enumerate()
+        .map(|(idx, byte)| {
+            let value = if idx + 1 == byte_len {
+                byte & last_mask
+            } else {
+                *byte
+            };
+            value.count_ones() as usize
+        })
+        .sum();
+    if present_count == 0 {
+        out.clear();
+        return Ok(5);
+    }
+    if present_count == n_samples {
+        out.clear();
+        out.push(0);
+        return Ok(6);
+    }
+    let one_bit_len = byte_len
+        .checked_add(2)
+        .ok_or_else(|| "PGEN presence record length overflow".to_owned())?;
+    if present_count * 4 < n_samples {
+        let mut samples = Vec::with_capacity(present_count);
+        for (byte_idx, &raw_byte) in present[..byte_len].iter().enumerate() {
+            let mut bits = if byte_idx + 1 == byte_len {
+                raw_byte & last_mask
+            } else {
+                raw_byte
+            };
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                samples.push((byte_idx * 8 + tz) as u32);
+                bits &= bits - 1;
+            }
+        }
+        if try_encode_uniform_difflist(n_samples, &samples, 2, one_bit_len, out) {
+            return Ok(4);
+        }
+    } else if (n_samples - present_count) * 4 < n_samples {
+        let mut absent = Vec::with_capacity(n_samples - present_count);
+        for (byte_idx, &raw_byte) in present[..byte_len].iter().enumerate() {
+            let mut bits = if byte_idx + 1 == byte_len {
+                (!raw_byte) & last_mask
+            } else {
+                !raw_byte
+            };
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                absent.push((byte_idx * 8 + tz) as u32);
+                bits &= bits - 1;
+            }
+        }
+        if try_encode_uniform_difflist(n_samples, &absent, 0, one_bit_len, out) {
+            return Ok(6);
+        }
+    }
+    out.clear();
+    out.reserve(one_bit_len);
+    out.push(2);
+    if byte_len > 1 {
+        out.extend_from_slice(&present[..byte_len - 1]);
+    }
+    out.push(present[byte_len - 1] & last_mask);
+    out.push(0);
+    Ok(1)
+}
+
+pub(crate) struct PgenBucketPart<'a> {
+    pub n_variants: usize,
+    pub records_path: &'a Path,
+    pub types_path: &'a Path,
+    pub lengths_path: &'a Path,
+    pub max_record_len: u32,
+    pub max_record_type: u8,
+}
+
+/// Assemble a complete `.pgen` + `.pvar.zst` + `.psam` fileset directly from
+/// pre-encoded per-bucket PGEN record/type/length files without re-encoding or
+/// copying genotype payloads through an extra temporary file.
+pub(crate) fn assemble_pgen_fileset_from_parts<F>(
+    prefix: &Path,
+    samples: &[String],
+    parts: &[PgenBucketPart<'_>],
+    overwrite_existing: bool,
+    mut write_pvar_body: F,
+) -> Result<(), String>
+where
+    F: FnMut(&mut dyn Write) -> Result<(), String>,
+{
+    if samples.is_empty() {
+        return Err("PGEN output requires at least one sample".to_owned());
+    }
+    if samples.len() > u32::MAX as usize {
+        return Err("PGEN output sample count exceeds the format limit".to_owned());
+    }
+    for sample in samples {
+        if sample.is_empty() || sample.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "PGEN sample IDs must be nonempty and contain no whitespace: {sample:?}"
+            ));
+        }
+    }
+    let variant_count = parts
+        .iter()
+        .try_fold(0usize, |acc, part| acc.checked_add(part.n_variants))
+        .ok_or_else(|| "PGEN variant count overflow".to_owned())?;
+    if variant_count == 0 {
+        return Err("PGEN output contains zero variants".to_owned());
+    }
+    if variant_count > u32::MAX as usize {
+        return Err("PGEN output variant count exceeds the format limit".to_owned());
+    }
+
+    let prefix = normalize_prefix(prefix);
+    let pgen_path = append_suffix(&prefix, ".pgen");
+    let pvar_path = append_suffix(&prefix, ".pvar.zst");
+    let psam_path = append_suffix(&prefix, ".psam");
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|err| format!("system clock cannot name temporary PGEN files: {err}"))?
+        .as_nanos();
+    let temp_stem = format!(".tmp.{}.{nonce}", std::process::id());
+    let temp_pgen = append_suffix(&prefix, &format!("{temp_stem}.pgen"));
+    let temp_pvar = append_suffix(&prefix, &format!("{temp_stem}.pvar.zst"));
+    let temp_psam = append_suffix(&prefix, &format!("{temp_stem}.psam"));
+    let mut temp_guard = TempPathGuard {
+        paths: vec![temp_pgen.clone(), temp_pvar.clone(), temp_psam.clone()],
+        armed: true,
+    };
+
+    {
+        let mut psam = BufWriter::new(
+            create_temp_file(&temp_psam)
+                .map_err(|err| format!("create {}: {err}", temp_psam.display()))?,
+        );
+        writeln!(psam, "#FID\tIID")
+            .map_err(|err| format!("write {}: {err}", temp_psam.display()))?;
+        for sample in samples {
+            writeln!(psam, "0\t{sample}")
+                .map_err(|err| format!("write {}: {err}", temp_psam.display()))?;
+        }
+        psam.flush()
+            .map_err(|err| format!("flush {}: {err}", temp_psam.display()))?;
+    }
+
+    {
+        let pvar_file = create_temp_file(&temp_pvar)
+            .map_err(|err| format!("create {}: {err}", temp_pvar.display()))?;
+        let mut pvar = BufWriter::with_capacity(
+            1 << 20,
+            zstd::stream::write::Encoder::new(BufWriter::new(pvar_file), 3)
+                .map_err(|err| format!("create zstd encoder {}: {err}", temp_pvar.display()))?,
+        );
+        writeln!(
+            pvar,
+            "##INFO=<ID=PR,Number=0,Type=Flag,Description=\"Provisional reference allele\">"
+        )
+        .and_then(|_| writeln!(pvar, "#CHROM\tPOS\tID\tREF\tALT\tINFO"))
+        .map_err(|err| format!("write {}: {err}", temp_pvar.display()))?;
+        write_pvar_body(&mut pvar)?;
+        let encoder = pvar
+            .into_inner()
+            .map_err(|err| format!("flush {}: {}", temp_pvar.display(), err.into_error()))?;
+        let mut inner = encoder
+            .finish()
+            .map_err(|err| format!("finish {}: {err}", temp_pvar.display()))?;
+        inner
+            .flush()
+            .map_err(|err| format!("flush {}: {err}", temp_pvar.display()))?;
+    }
+
+    let max_record_len = parts
+        .iter()
+        .map(|part| part.max_record_len)
+        .max()
+        .unwrap_or(0);
+    let max_record_type = parts
+        .iter()
+        .map(|part| part.max_record_type)
+        .max()
+        .unwrap_or(0);
+    let length_bytes = record_length_bytes(max_record_len);
+    let use_4bit_types = max_record_type < 16;
+    let format = if use_4bit_types {
+        length_bytes - 1
+    } else {
+        4 + length_bytes - 1
+    };
+    let block_count = variant_count.div_ceil(PGEN_BLOCK_VARIANTS);
+    let mut block_bytes = vec![0u64; block_count];
+    let mut global_row = 0usize;
+    for part in parts {
+        let mut lengths = BufReader::new(
+            File::open(part.lengths_path)
+                .map_err(|err| format!("open {}: {err}", part.lengths_path.display()))?,
+        );
+        for _ in 0..part.n_variants {
+            let mut raw = [0u8; 4];
+            lengths
+                .read_exact(&mut raw)
+                .map_err(|err| format!("read {}: {err}", part.lengths_path.display()))?;
+            let len = u32::from_le_bytes(raw) as u64;
+            let block_idx = global_row / PGEN_BLOCK_VARIANTS;
+            block_bytes[block_idx] = block_bytes[block_idx]
+                .checked_add(len)
+                .ok_or_else(|| "PGEN block size overflow".to_owned())?;
+            global_row += 1;
+        }
+    }
+
+    let offsets_end = 12usize
+        .checked_add(
+            block_count
+                .checked_mul(8)
+                .ok_or_else(|| "PGEN offset table overflow".to_owned())?,
+        )
+        .ok_or_else(|| "PGEN header size overflow".to_owned())?;
+    let type_table_bytes = total_type_table_bytes(variant_count, use_4bit_types)?;
+    let length_table_bytes = variant_count
+        .checked_mul(length_bytes)
+        .ok_or_else(|| "PGEN record-length table overflow".to_owned())?;
+    let data_start = offsets_end
+        .checked_add(type_table_bytes)
+        .and_then(|value| value.checked_add(length_table_bytes))
+        .ok_or_else(|| "PGEN data offset overflow".to_owned())? as u64;
+    let mut block_offsets = Vec::with_capacity(block_count);
+    let mut offset = data_start;
+    for bytes in &block_bytes {
+        block_offsets.push(offset);
+        offset = offset
+            .checked_add(*bytes)
+            .ok_or_else(|| "PGEN data offset overflow".to_owned())?;
+    }
+
+    {
+        let mut pgen = BufWriter::with_capacity(
+            1 << 20,
+            create_temp_file(&temp_pgen)
+                .map_err(|err| format!("create {}: {err}", temp_pgen.display()))?,
+        );
+        pgen.write_all(&[0x6c, 0x1b, 0x10])
+            .and_then(|_| pgen.write_all(&(variant_count as u32).to_le_bytes()))
+            .and_then(|_| pgen.write_all(&(samples.len() as u32).to_le_bytes()))
+            .and_then(|_| pgen.write_all(&[format as u8]))
+            .map_err(|err| format!("write {} header: {err}", temp_pgen.display()))?;
+        for block_offset in &block_offsets {
+            pgen.write_all(&block_offset.to_le_bytes())
+                .map_err(|err| format!("write {} offsets: {err}", temp_pgen.display()))?;
+        }
+
+        let mut type_part_idx = 0usize;
+        let mut type_part_rem = 0usize;
+        let mut type_reader: Option<BufReader<File>> = None;
+        let mut len_part_idx = 0usize;
+        let mut len_part_rem = 0usize;
+        let mut len_reader: Option<BufReader<File>> = None;
+        let mut block_types = Vec::with_capacity(PGEN_BLOCK_VARIANTS);
+        let mut packed_types = Vec::new();
+        let mut row_start = 0usize;
+        for _ in 0..block_count {
+            let rows = (variant_count - row_start).min(PGEN_BLOCK_VARIANTS);
+            block_types.clear();
+            block_types.resize(rows, 0);
+            let mut filled = 0usize;
+            while filled < rows {
+                if type_part_rem == 0 {
+                    let part = &parts[type_part_idx];
+                    type_reader = Some(BufReader::new(
+                        File::open(part.types_path)
+                            .map_err(|err| format!("open {}: {err}", part.types_path.display()))?,
+                    ));
+                    type_part_rem = part.n_variants;
+                    type_part_idx += 1;
+                }
+                let take = (rows - filled).min(type_part_rem);
+                type_reader
+                    .as_mut()
+                    .unwrap()
+                    .read_exact(&mut block_types[filled..filled + take])
+                    .map_err(|err| format!("read PGEN part types: {err}"))?;
+                filled += take;
+                type_part_rem -= take;
+            }
+            write_block_record_types(&mut pgen, &block_types, use_4bit_types, &mut packed_types)
+                .map_err(|err| format!("write {} record types: {err}", temp_pgen.display()))?;
+
+            let mut len_written = 0usize;
+            while len_written < rows {
+                if len_part_rem == 0 {
+                    let part = &parts[len_part_idx];
+                    len_reader =
+                        Some(BufReader::new(File::open(part.lengths_path).map_err(
+                            |err| format!("open {}: {err}", part.lengths_path.display()),
+                        )?));
+                    len_part_rem = part.n_variants;
+                    len_part_idx += 1;
+                }
+                let take = (rows - len_written).min(len_part_rem);
+                let reader = len_reader.as_mut().unwrap();
+                for _ in 0..take {
+                    let mut raw = [0u8; 4];
+                    reader
+                        .read_exact(&mut raw)
+                        .map_err(|err| format!("read PGEN part lengths: {err}"))?;
+                    pgen.write_all(&raw[..length_bytes]).map_err(|err| {
+                        format!("write {} record lengths: {err}", temp_pgen.display())
+                    })?;
+                }
+                len_written += take;
+                len_part_rem -= take;
+            }
+            row_start += rows;
+        }
+
+        for part in parts {
+            let mut records = File::open(part.records_path)
+                .map_err(|err| format!("open {}: {err}", part.records_path.display()))?;
+            std::io::copy(&mut records, &mut pgen)
+                .map_err(|err| format!("copy {}: {err}", part.records_path.display()))?;
+        }
+        pgen.flush()
+            .map_err(|err| format!("flush {}: {err}", temp_pgen.display()))?;
+    }
+
+    let publications = [
+        (&temp_pvar, &pvar_path),
+        (&temp_psam, &psam_path),
+        (&temp_pgen, &pgen_path),
+    ];
+    let mut published = Vec::with_capacity(publications.len());
+    for (source, destination) in publications {
+        let result = if overwrite_existing {
+            publish_replace(source, destination)
+        } else {
+            publish_without_overwrite(source, destination)
+        };
+        if let Err(err) = result {
+            for path in &published {
+                let _ = fs::remove_file(path);
+            }
+            return Err(format!(
+                "publish PGEN fileset member {} failed: {err}",
+                destination.display()
+            ));
+        }
+        published.push(destination);
+    }
+    temp_guard.armed = false;
+    for path in [&temp_pgen, &temp_pvar, &temp_psam] {
+        let _ = fs::remove_file(path);
+    }
+    Ok(())
+}
+
 fn encode_phase_track(calls: &DiploidCalls) -> Result<Vec<u8>, String> {
     let heterozygote_count = calls.iter().filter(|call| call.is_heterozygous()).count();
     if heterozygote_count == 0 {
@@ -887,6 +1422,119 @@ mod tests {
         assert_eq!(fs::read(&destination).unwrap(), b"VCF payload\n");
         let second = publish_without_overwrite(&source, &destination).unwrap_err();
         assert_eq!(second.kind(), std::io::ErrorKind::AlreadyExists);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn presence_encoder_uses_sparse_difflists_and_roundtrips_through_pgen_reader() {
+        use super::{
+            assemble_pgen_fileset_from_parts, encode_presence_samples_record, PgenBucketPart,
+        };
+        use crate::pgen::PgenReader;
+        use std::io::Write;
+
+        let n_samples = 1_024usize;
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "janusx-pgen-presence-roundtrip-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        // 66 present samples (>64 -> 2 difflist groups) with one 2-byte delta (175) inside
+        // group 0 so group_delta_lens[0] == (64 - 63) == 1, while total difflist bytes (88)
+        // remain strictly smaller than 1-bit (130).
+        let mut sparse_present: Vec<u32> = (0..63u32).map(|i| i * 2 + 1).collect();
+        sparse_present.extend([300, 302, 304]);
+        let dense_present: Vec<u32> = (0..n_samples as u32).filter(|i| i % 2 == 0).collect();
+        let sparse_absent_present: Vec<u32> = (0..n_samples as u32)
+            .filter(|i| !matches!(i, 3 | 100 | 1023))
+            .collect();
+        let all_present: Vec<u32> = (0..n_samples as u32).collect();
+        let rows: Vec<Vec<u32>> = vec![
+            Vec::new(),
+            sparse_present,
+            dense_present,
+            sparse_absent_present,
+            all_present,
+        ];
+
+        let records_path = root.join("part0.records");
+        let types_path = root.join("part0.types");
+        let lengths_path = root.join("part0.lengths");
+        let mut rec_f = fs::File::create(&records_path).unwrap();
+        let mut typ_f = fs::File::create(&types_path).unwrap();
+        let mut len_f = fs::File::create(&lengths_path).unwrap();
+        let mut buf = Vec::new();
+        let mut observed_types = Vec::new();
+        let mut max_len = 0u32;
+        let mut max_type = 0u8;
+        for (row_idx, present) in rows.iter().enumerate() {
+            let rtype = encode_presence_samples_record(n_samples, present, &mut buf).unwrap();
+            if row_idx == 1 {
+                // Byte 0: count (66), bytes 1..5: 2x u16 group first IDs, byte 5: delta_len - 63.
+                assert_eq!(
+                    buf[5], 1,
+                    "expected PLINK 2 group delta length offset by -63"
+                );
+            }
+            observed_types.push(rtype);
+            rec_f.write_all(&buf).unwrap();
+            typ_f.write_all(&[rtype]).unwrap();
+            len_f.write_all(&(buf.len() as u32).to_le_bytes()).unwrap();
+            max_len = max_len.max(buf.len() as u32);
+            max_type = max_type.max(rtype);
+        }
+        assert_eq!(observed_types, vec![5, 4, 1, 6, 6]);
+
+        let samples: Vec<String> = (0..n_samples).map(|i| format!("S{i}")).collect();
+        let prefix = root.join("out");
+        assemble_pgen_fileset_from_parts(
+            &prefix,
+            &samples,
+            &[PgenBucketPart {
+                n_variants: rows.len(),
+                records_path: &records_path,
+                types_path: &types_path,
+                lengths_path: &lengths_path,
+                max_record_len: max_len,
+                max_record_type: max_type,
+            }],
+            false,
+            |w| {
+                for idx in 0..rows.len() {
+                    writeln!(w, "0\t{}\tk31h{idx:016x}\tA\tG\tPR", idx + 1)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        let mut reader =
+            PgenReader::open(&prefix.with_extension("pgen"), n_samples, rows.len()).unwrap();
+        let mut decoded = vec![0.0_f32; rows.len() * n_samples];
+        assert_eq!(
+            reader
+                .read_source_block_f32(0, rows.len(), &mut decoded)
+                .unwrap(),
+            rows.len()
+        );
+        for (row_idx, present) in rows.iter().enumerate() {
+            let mut expected = vec![0.0_f32; n_samples];
+            for &s in present {
+                expected[s as usize] = 2.0;
+            }
+            assert_eq!(
+                &decoded[row_idx * n_samples..(row_idx + 1) * n_samples],
+                expected.as_slice(),
+                "row {row_idx} mismatch"
+            );
+        }
 
         fs::remove_dir_all(&root).unwrap();
     }

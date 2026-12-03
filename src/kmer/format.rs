@@ -25,6 +25,16 @@ pub struct BucketPartSummary {
     pub n_kmers: u64,
     pub bkmer_part: String,
     pub bsite_part: String,
+    #[serde(default)]
+    pub pgen_records_part: String,
+    #[serde(default)]
+    pub pgen_types_part: String,
+    #[serde(default)]
+    pub pgen_lengths_part: String,
+    #[serde(default)]
+    pub pgen_max_record_len: u32,
+    #[serde(default)]
+    pub pgen_max_record_type: u8,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -2,7 +2,7 @@ use crate::kmer::encode::ENCODING_NAME;
 use crate::kmer::format::{BkmerHeader, BsiteHeader, BucketPartSummary, KmergeMeta, SampleEntry};
 use crate::kmer::progress::ProgressFn;
 use crate::kmer::writer::{append_path_to_writer, bytes_per_col, write_idv_file, write_meta_json};
-use crate::pgen_writer::PgenWriter;
+use crate::pgen_writer::{assemble_pgen_fileset_from_parts, PgenBucketPart, PgenWriter};
 use anyhow::{bail, Context, Result};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -158,44 +158,96 @@ fn write_pfile_stage3(config: &Stage3Config<'_>, total_kmers: u64) -> Result<Sta
         .iter()
         .map(|sample| sample.sample_id.clone())
         .collect::<Vec<_>>();
-    let mut writer = PgenWriter::create_with_pvar_compression(&prefix, &sample_ids, true)
-        .map_err(anyhow::Error::msg)?;
     let bytes_per_col = bytes_per_col(config.samples.len());
     let mut progress_done = 0u64;
-    let mut row_idx = 0u64;
     let mut id_buf = Vec::with_capacity(40);
+    let use_direct_parts = config
+        .parts
+        .iter()
+        .all(|part| !part.pgen_records_part.is_empty());
 
-    for part in config.parts.iter() {
-        let mut bkmer = BufReader::new(
-            File::open(&part.bkmer_part)
-                .with_context(|| format!("failed to open {}", part.bkmer_part))?,
-        );
-        let mut bsite = BufReader::new(
-            File::open(&part.bsite_part)
-                .with_context(|| format!("failed to open {}", part.bsite_part))?,
-        );
-        let mut code_bytes = [0u8; 8];
-        let mut bitset = vec![0u8; bytes_per_col];
-        for _ in 0..part.n_kmers {
-            bkmer.read_exact(&mut code_bytes)?;
-            bsite.read_exact(&mut bitset)?;
-            let code = u64::from_le_bytes(code_bytes);
-            append_compact_kmer_id(&mut id_buf, config.k, code);
-            writer
-                .write_presence_row("0", row_idx + 1, &id_buf, &bitset)
-                .map_err(anyhow::Error::msg)?;
-            row_idx += 1;
-        }
+    if use_direct_parts {
+        let bucket_parts = config
+            .parts
+            .iter()
+            .map(|part| PgenBucketPart {
+                n_variants: part.n_kmers as usize,
+                records_path: Path::new(&part.pgen_records_part),
+                types_path: Path::new(&part.pgen_types_part),
+                lengths_path: Path::new(&part.pgen_lengths_part),
+                max_record_len: part.pgen_max_record_len,
+                max_record_type: part.pgen_max_record_type,
+            })
+            .collect::<Vec<_>>();
+        let mut row_idx = 0u64;
+        assemble_pgen_fileset_from_parts(&prefix, &sample_ids, &bucket_parts, false, |pvar| {
+            let mut code_bytes = [0u8; 8];
+            for part in config.parts.iter() {
+                let mut bkmer = BufReader::new(
+                    File::open(&part.bkmer_part)
+                        .map_err(|e| format!("failed to open {}: {e}", part.bkmer_part))?,
+                );
+                for _ in 0..part.n_kmers {
+                    bkmer
+                        .read_exact(&mut code_bytes)
+                        .map_err(|e| format!("read {}: {e}", part.bkmer_part))?;
+                    let code = u64::from_le_bytes(code_bytes);
+                    append_compact_kmer_id(&mut id_buf, config.k, code);
+                    row_idx += 1;
+                    write!(pvar, "0\t{row_idx}\t")
+                        .and_then(|_| pvar.write_all(&id_buf))
+                        .and_then(|_| pvar.write_all(b"\tA\tG\tPR\n"))
+                        .map_err(|e| format!("write pvar row: {e}"))?;
+                }
+                emit_progress_tick(config, &mut progress_done, 1).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .map_err(anyhow::Error::msg)?;
         emit_progress_tick(config, &mut progress_done, 1)?;
-    }
-    writer.finish().map_err(anyhow::Error::msg)?;
-    emit_progress_tick(config, &mut progress_done, 1)?;
-    if row_idx != total_kmers {
-        bail!(
-            "pfile row count mismatch: wrote {}, expected {}",
-            row_idx,
-            total_kmers
-        );
+        if row_idx != total_kmers {
+            bail!(
+                "pfile row count mismatch: wrote {}, expected {}",
+                row_idx,
+                total_kmers
+            );
+        }
+    } else {
+        let mut writer = PgenWriter::create_with_pvar_compression(&prefix, &sample_ids, true)
+            .map_err(anyhow::Error::msg)?;
+        let mut row_idx = 0u64;
+        for part in config.parts.iter() {
+            let mut bkmer = BufReader::new(
+                File::open(&part.bkmer_part)
+                    .with_context(|| format!("failed to open {}", part.bkmer_part))?,
+            );
+            let mut bsite = BufReader::new(
+                File::open(&part.bsite_part)
+                    .with_context(|| format!("failed to open {}", part.bsite_part))?,
+            );
+            let mut code_bytes = [0u8; 8];
+            let mut bitset = vec![0u8; bytes_per_col];
+            for _ in 0..part.n_kmers {
+                bkmer.read_exact(&mut code_bytes)?;
+                bsite.read_exact(&mut bitset)?;
+                let code = u64::from_le_bytes(code_bytes);
+                append_compact_kmer_id(&mut id_buf, config.k, code);
+                writer
+                    .write_presence_row("0", row_idx + 1, &id_buf, &bitset)
+                    .map_err(anyhow::Error::msg)?;
+                row_idx += 1;
+            }
+            emit_progress_tick(config, &mut progress_done, 1)?;
+        }
+        writer.finish().map_err(anyhow::Error::msg)?;
+        emit_progress_tick(config, &mut progress_done, 1)?;
+        if row_idx != total_kmers {
+            bail!(
+                "pfile row count mismatch: wrote {}, expected {}",
+                row_idx,
+                total_kmers
+            );
+        }
     }
     fs::write(config.tmp_dir.join("stage3.done"), b"done\n")
         .context("failed to write stage3 marker")?;

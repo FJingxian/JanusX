@@ -241,29 +241,64 @@ pub fn run_kmerge(args: KmergeArgs) -> Result<Stage3Summary> {
         )?;
     }
 
-    let parts = if args.resume && is_stage_done(&tmp_dir.join("stage2.done")) {
-        emit_run_line(
-            log_path,
-            "Stage 2/3: resume hit, reusing existing bucket parts",
-        )?;
-        load_stage2_manifest(&tmp_dir)?
+    let cached_parts = if args.resume && is_stage_done(&tmp_dir.join("stage2.done")) {
+        let loaded = load_stage2_manifest(&tmp_dir)?;
+        let compatible = if args.out_format == "kfile" {
+            loaded
+                .iter()
+                .all(|part| !part.bsite_part.is_empty() && Path::new(&part.bsite_part).is_file())
+        } else {
+            loaded.iter().all(|part| {
+                (!part.pgen_records_part.is_empty()
+                    && Path::new(&part.pgen_records_part).is_file()
+                    && !part.pgen_types_part.is_empty()
+                    && Path::new(&part.pgen_types_part).is_file()
+                    && !part.pgen_lengths_part.is_empty()
+                    && Path::new(&part.pgen_lengths_part).is_file())
+                    || (!part.bsite_part.is_empty() && Path::new(&part.bsite_part).is_file())
+            })
+        };
+        if compatible {
+            emit_run_line(
+                log_path,
+                "Stage 2/3: resume hit, reusing existing bucket parts",
+            )?;
+            Some(loaded)
+        } else {
+            emit_run_line(
+                log_path,
+                "Stage 2/3: cached bucket parts do not match target format; rebuilding Stage 2 from Stage 1 runs",
+            )?;
+            None
+        }
     } else {
+        None
+    };
+
+    let parts = if let Some(parts) = cached_parts {
+        parts
+    } else {
+        let emit_pgen = args.out_format == "pfile";
         emit_run_line(
             log_path,
-            "Stage 2/3: bucket merge -> .bkmer.part / .bsite.part",
+            if emit_pgen {
+                "Stage 2/3: bucket merge -> compressed PGEN part files"
+            } else {
+                "Stage 2/3: bucket merge -> .bkmer.part / .bsite.part"
+            },
         )?;
         let stage2_total = 1u64 << args.bucket_bits;
         emit_progress_callback(progress_callback, 2, 0, stage2_total as usize)?;
-        let parts = run_stage2(&Stage2Config {
+        run_stage2(&Stage2Config {
             tmp_dir: &tmp_dir,
             n_samples: samples.len(),
             freq: args.freq,
             bucket_bits: args.bucket_bits,
             threads: args.threads,
+            emit_pgen,
             progress_callback: stage2_progress.clone(),
             progress_total: stage2_total.max(1),
-        })?;
-        parts
+        })?
     };
 
     if parts.iter().map(|part| part.n_kmers).sum::<u64>() == 0 {
@@ -271,7 +306,11 @@ pub fn run_kmerge(args: KmergeArgs) -> Result<Stage3Summary> {
     }
 
     emit_run_line(log_path, "Stage 3/3: concat parts -> final matrix")?;
-    let stage3_total = (parts.len() as u64).saturating_mul(2).saturating_add(2);
+    let stage3_total = if args.out_format == "pfile" {
+        (parts.len() as u64).saturating_add(1)
+    } else {
+        (parts.len() as u64).saturating_mul(2).saturating_add(2)
+    };
     emit_progress_callback(progress_callback, 3, 0, stage3_total as usize)?;
     let summary = run_stage3(&Stage3Config {
         out_dir: &out_dir,

@@ -131,7 +131,7 @@ def build_parser():
         formatter_class=cli_help_formatter(),
         epilog=minimal_help_epilog(
             [
-                "jx kmerge -db /data/kmc/S001 /data/kmc/S002 -o out/maize_k31",
+                "jx kmerge -db /data/kmc/S001 /data/kmc/S002 -o out/maize_k31 -out-format pfile",
                 "jx kmerge -db '/data/kmc/*' -o out/maize_k31",
                 "jx kmerge -db samples.kmc.tsv -o out/maize_k31 -t 32 -mem 128",
                 "jx kmerge -db sampleA.kmc_pre sampleB.kmc_pre -o out/panel --resume",
@@ -239,6 +239,7 @@ def build_parser():
         help="Overwrite existing output files and tmp-dir.",
     )
     advanced.add_argument(
+        "-out-format",
         "--out-format",
         choices=("kfile", "pfile"),
         default="kfile",

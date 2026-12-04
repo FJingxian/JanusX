@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -7,6 +8,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -92,6 +94,8 @@ struct JxMetalBed2BitCtx {
     id<MTLComputePipelineState> pso_sumsq_sg8 = nil;
     id<MTLComputePipelineState> pso_sumsq_sg16 = nil;
     id<MTLComputePipelineState> pso_sumsq_sg32 = nil;
+    id<MTLComputePipelineState> pso_unpack_panel = nil;
+    id<MTLComputePipelineState> pso_unpack_panel_f16 = nil;
     std::string device_name;
     uint64_t max_working_set_bytes = 0;
 
@@ -114,6 +118,11 @@ struct JxMetalBed2BitCtx {
     size_t cap_partials = 0;
     id<MTLBuffer> buf_y = nil;
     size_t cap_y = 0;
+    // Reusable GRM MPS panel & output buffers.
+    id<MTLBuffer> buf_grm_panel = nil;
+    size_t cap_grm_panel = 0;
+    id<MTLBuffer> buf_grm_out = nil;
+    size_t cap_grm_out = 0;
 };
 
 struct JxMetalRhsMatrix {
@@ -439,11 +448,14 @@ JxMetalBed2BitCtx* jx_metal_bed2bit_create(
         ctx->pso_sumsq_sg8 = make_pso(device, lib, "bed2bit_fvlmm_row_sumsq_sg8", err_buf, err_cap);
         ctx->pso_sumsq_sg16 = make_pso(device, lib, "bed2bit_fvlmm_row_sumsq_sg16", err_buf, err_cap);
         ctx->pso_sumsq_sg32 = make_pso(device, lib, "bed2bit_fvlmm_row_sumsq_sg32", err_buf, err_cap);
+        ctx->pso_unpack_panel = make_pso(device, lib, "bed2bit_unpack_panel_f32", err_buf, err_cap);
+        ctx->pso_unpack_panel_f16 = make_pso(device, lib, "bed2bit_unpack_panel_f16", err_buf, err_cap);
 
         if (!ctx->pso_gemv_k1 || !ctx->pso_fwd_sg8 || !ctx->pso_fwd_sg16 || !ctx->pso_fwd_sg32 ||
             !ctx->pso_zt_k1 || !ctx->pso_red_k1 || !ctx->pso_zt_sg8 || !ctx->pso_zt_sg16 ||
             !ctx->pso_zt_sg32 || !ctx->pso_red_rm || !ctx->pso_sumsq_sg8 ||
-            !ctx->pso_sumsq_sg16 || !ctx->pso_sumsq_sg32) {
+            !ctx->pso_sumsq_sg16 || !ctx->pso_sumsq_sg32 || !ctx->pso_unpack_panel ||
+            !ctx->pso_unpack_panel_f16) {
             delete ctx;
             return nullptr;
         }
@@ -1482,6 +1494,538 @@ int jx_metal_bed2bit_fvlmm_async_wait(
         std::memcpy(out_proj_f32, [slot.buf_proj_out contents], need_proj * sizeof(float));
         return 0;
     }
+}
+
+struct BedUnpackParams {
+    uint32_t M;
+    uint32_t N;
+    uint32_t bytes_per_snp;
+    uint32_t row_stride;
+};
+
+static bool grm_f32_fits_mps_budget(
+    const JxMetalBed2BitCtx* ctx,
+    uint32_t n,
+    NSUInteger* out_grm_row_bytes,
+    size_t* out_grm_bytes
+) {
+    if (!ctx || n == 0u) {
+        return false;
+    }
+    const NSUInteger grm_row_bytes =
+        [MPSMatrixDescriptor rowBytesForColumns:n dataType:MPSDataTypeFloat32];
+    if (grm_row_bytes == 0u || (grm_row_bytes % sizeof(float)) != 0u) {
+        return false;
+    }
+    const uint64_t grm_bytes_u64 = static_cast<uint64_t>(grm_row_bytes) * static_cast<uint64_t>(n);
+    const uint64_t max_grm_budget = (ctx->max_working_set_bytes > 0u)
+        ? std::min<uint64_t>(ctx->max_working_set_bytes / 2u, 2048ull * 1024ull * 1024ull)
+        : (1024ull * 1024ull * 1024ull);
+    if (grm_bytes_u64 > max_grm_budget) {
+        return false;
+    }
+    if (out_grm_row_bytes) *out_grm_row_bytes = grm_row_bytes;
+    if (out_grm_bytes) *out_grm_bytes = static_cast<size_t>(grm_bytes_u64);
+    return true;
+}
+
+int jx_metal_bed2bit_grm_can_hold(const JxMetalBed2BitCtx* ctx, uint32_t n) {
+    @autoreleasepool {
+        return grm_f32_fits_mps_budget(ctx, n, nullptr, nullptr) ? 1 : 0;
+    }
+}
+
+// Accumulates G(n, n) += Z_2bit(m_rows, n)^T * Z_2bit(m_rows, n) via in-VRAM 2-bit
+// unpack + MPSMatrixMultiplication, then adds the resulting f32 Gram block into
+// caller-owned row-major f64 `out_grm_f64`.
+int jx_metal_bed2bit_grm_syrk_chunk(
+    JxMetalBed2BitCtx* ctx,
+    const uint8_t* packed_ptr,
+    size_t packed_len,
+    uint32_t bytes_per_snp,
+    const float* lut4_ptr,
+    uint32_t m_rows,
+    uint32_t n,
+    double* out_grm_f64,
+    size_t out_grm_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !packed_ptr || !lut4_ptr || !out_grm_f64) {
+        write_err(err_buf, err_cap, "Null argument to jx_metal_bed2bit_grm_syrk_chunk");
+        return -1;
+    }
+    if (m_rows == 0u || n == 0u || bytes_per_snp == 0u) {
+        return 0;
+    }
+    const size_t need_packed = static_cast<size_t>(m_rows) * static_cast<size_t>(bytes_per_snp);
+    const size_t need_out = static_cast<size_t>(n) * static_cast<size_t>(n);
+    if (packed_len < need_packed || out_grm_len < need_out) {
+        write_err(err_buf, err_cap, "Buffer length too small in jx_metal_bed2bit_grm_syrk_chunk");
+        return -2;
+    }
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lock(ctx->staging_mu);
+
+        const NSUInteger panel_row_bytes =
+            [MPSMatrixDescriptor rowBytesForColumns:n dataType:MPSDataTypeFloat32];
+        NSUInteger grm_row_bytes = 0u;
+        size_t grm_bytes = 0u;
+        if (panel_row_bytes == 0u || (panel_row_bytes % sizeof(float)) != 0u) {
+            write_err(err_buf, err_cap, "Invalid MPS panel rowBytes alignment for GRM");
+            return -3;
+        }
+        if (!grm_f32_fits_mps_budget(ctx, n, &grm_row_bytes, &grm_bytes)) {
+            write_err(err_buf, err_cap, "GRM f32 matrix exceeds Metal working-set budget");
+            return -4;
+        }
+        const uint32_t panel_row_stride = static_cast<uint32_t>(panel_row_bytes / sizeof(float));
+        const size_t grm_row_stride = static_cast<size_t>(grm_row_bytes / sizeof(float));
+
+        // Cap unpacked f32 panel to ~128 MiB by sub-slabbing over m_rows when needed.
+        constexpr size_t MAX_PANEL_BYTES = 128u * 1024u * 1024u;
+        uint32_t slab_rows_cap = static_cast<uint32_t>(
+            std::max<size_t>(64u, MAX_PANEL_BYTES / std::max<size_t>(panel_row_bytes, 4u))
+        );
+        slab_rows_cap = std::min(slab_rows_cap, m_rows);
+
+        const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
+        const size_t panel_bytes = static_cast<size_t>(slab_rows_cap) * static_cast<size_t>(panel_row_bytes);
+        if (!ensure_shared_buffer(ctx->device, ctx->buf_packed, ctx->cap_packed, need_packed, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_luts, ctx->cap_luts, luts_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_grm_panel, ctx->cap_grm_panel, panel_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_grm_out, ctx->cap_grm_out, grm_bytes, err_buf, err_cap)) {
+            return -5;
+        }
+
+        std::memcpy([ctx->buf_packed contents], packed_ptr, need_packed);
+        std::memcpy([ctx->buf_luts contents], lut4_ptr, luts_bytes);
+
+        MPSMatrixDescriptor* grm_desc =
+            [MPSMatrixDescriptor matrixDescriptorWithRows:n
+                                                 columns:n
+                                                rowBytes:grm_row_bytes
+                                                dataType:MPSDataTypeFloat32];
+        MPSMatrix* mat_grm = [[MPSMatrix alloc] initWithBuffer:ctx->buf_grm_out descriptor:grm_desc];
+        if (mat_grm == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create MPSMatrix for GRM output");
+            return -6;
+        }
+
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        if (cb == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create command buffer for GRM");
+            return -7;
+        }
+
+        for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_rows_cap) {
+            const uint32_t cur_m = std::min(slab_rows_cap, m_rows - slab_start);
+            const NSUInteger packed_off =
+                static_cast<NSUInteger>(static_cast<uint64_t>(slab_start) * static_cast<uint64_t>(bytes_per_snp));
+            const NSUInteger luts_off =
+                static_cast<NSUInteger>(static_cast<uint64_t>(slab_start) * 4u * sizeof(float));
+
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            if (enc == nil) {
+                write_err(err_buf, err_cap, "Metal failed to create compute encoder for GRM unpack");
+                return -8;
+            }
+            BedUnpackParams up{};
+            up.M = cur_m;
+            up.N = n;
+            up.bytes_per_snp = bytes_per_snp;
+            up.row_stride = panel_row_stride;
+            [enc setComputePipelineState:ctx->pso_unpack_panel];
+            [enc setBuffer:ctx->buf_packed offset:packed_off atIndex:0];
+            [enc setBuffer:ctx->buf_luts offset:luts_off atIndex:1];
+            [enc setBuffer:ctx->buf_grm_panel offset:0 atIndex:2];
+            [enc setBytes:&up length:sizeof(up) atIndex:3];
+            const NSUInteger tg_x = 64u;
+            const NSUInteger tg_y = 4u;
+            [enc dispatchThreadgroups:MTLSizeMake((bytes_per_snp + tg_x - 1u) / tg_x,
+                                                  (cur_m + tg_y - 1u) / tg_y,
+                                                  1u)
+                threadsPerThreadgroup:MTLSizeMake(tg_x, tg_y, 1u)];
+            [enc endEncoding];
+
+            MPSMatrixDescriptor* panel_desc =
+                [MPSMatrixDescriptor matrixDescriptorWithRows:cur_m
+                                                     columns:n
+                                                    rowBytes:panel_row_bytes
+                                                    dataType:MPSDataTypeFloat32];
+            MPSMatrix* mat_panel =
+                [[MPSMatrix alloc] initWithBuffer:ctx->buf_grm_panel descriptor:panel_desc];
+            MPSMatrixMultiplication* mm = [[MPSMatrixMultiplication alloc]
+                initWithDevice:ctx->device
+                 transposeLeft:YES
+                transposeRight:NO
+                    resultRows:n
+                 resultColumns:n
+               interiorColumns:cur_m
+                         alpha:1.0
+                          beta:(slab_start == 0u ? 0.0 : 1.0)];
+            if (mat_panel == nil || mm == nil) {
+                write_err(err_buf, err_cap, "Metal failed to create MPSMatrixMultiplication for GRM");
+                return -9;
+            }
+            [mm encodeToCommandBuffer:cb
+                           leftMatrix:mat_panel
+                          rightMatrix:mat_panel
+                         resultMatrix:mat_grm];
+        }
+
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] != MTLCommandBufferStatusCompleted) {
+            std::string msg = "Metal GRM MPS command buffer failed";
+            if ([cb error] != nil) {
+                msg += ": ";
+                msg += [[[cb error] localizedDescription] UTF8String];
+            }
+            write_err(err_buf, err_cap, msg);
+            return -10;
+        }
+
+        const float* grm_src = static_cast<const float*>([ctx->buf_grm_out contents]);
+        for (uint32_t i = 0u; i < n; ++i) {
+            const float* src_row = grm_src + static_cast<size_t>(i) * grm_row_stride;
+            double* dst_row = out_grm_f64 + static_cast<size_t>(i) * static_cast<size_t>(n);
+            for (uint32_t j = 0u; j < n; ++j) {
+                dst_row[j] += static_cast<double>(src_row[j]);
+            }
+        }
+        return 0;
+    }
+}
+
+// Stateful GPU GRM accumulator: caches MPSMatrixMultiplication objects, computes
+// only lower-triangle tiles (4x4 -> 10/16 tiles when N >= 512), keeps f32 GRM
+// resident on GPU across `flush_every` chunks (beta=1.0), and supports f32 or f16
+// unpacked panels into f32 output.
+struct JxMetalGrmAccum {
+    JxMetalBed2BitCtx* ctx = nullptr;
+    uint32_t n = 0;
+    uint32_t bytes_per_snp = 0;
+    uint32_t max_chunk_rows = 0;
+    uint32_t slab_rows_cap = 0;
+    uint32_t flush_every = 16;
+    uint32_t chunks_in_gpu = 0;
+    uint32_t n_tiles = 1;
+    uint32_t tile_n = 0;
+    bool use_fp16 = false;
+    NSUInteger panel_row_bytes = 0;
+    uint32_t panel_row_stride = 0;
+    NSUInteger grm_row_bytes = 0;
+    size_t grm_row_stride = 0;
+    id<MTLBuffer> buf_packed = nil;
+    id<MTLBuffer> buf_luts = nil;
+    id<MTLBuffer> buf_panel = nil;
+    id<MTLBuffer> buf_grm_out = nil;
+    MPSMatrix* mat_grm = nil;
+    std::unordered_map<uint64_t, MPSMatrixMultiplication*> mm_cache;
+};
+
+static MPSMatrixMultiplication* grm_accum_get_mm(
+    JxMetalGrmAccum* acc,
+    uint32_t ti_n,
+    uint32_t tj_n,
+    uint32_t cur_m,
+    bool beta_one
+) {
+    const uint64_t key = (static_cast<uint64_t>(ti_n) << 40)
+        | (static_cast<uint64_t>(tj_n) << 20)
+        | (static_cast<uint64_t>(cur_m) << 1)
+        | (beta_one ? 1ull : 0ull);
+    auto it = acc->mm_cache.find(key);
+    if (it != acc->mm_cache.end()) {
+        return it->second;
+    }
+    MPSMatrixMultiplication* mm = [[MPSMatrixMultiplication alloc]
+        initWithDevice:acc->ctx->device
+         transposeLeft:YES
+        transposeRight:NO
+            resultRows:ti_n
+         resultColumns:tj_n
+       interiorColumns:cur_m
+                 alpha:1.0
+                  beta:(beta_one ? 1.0 : 0.0)];
+    if (mm != nil) {
+        acc->mm_cache.emplace(key, mm);
+    }
+    return mm;
+}
+
+static void grm_accum_flush_lower_triangle(
+    const JxMetalGrmAccum* acc,
+    double* out_grm_f64
+) {
+    const float* grm_src = static_cast<const float*>([acc->buf_grm_out contents]);
+    const size_t n = static_cast<size_t>(acc->n);
+    const size_t stride = acc->grm_row_stride;
+    for (size_t i = 0; i < n; ++i) {
+        const float* src_row = grm_src + i * stride;
+        double* dst_row = out_grm_f64 + i * n;
+        for (size_t j = 0; j <= i; ++j) {
+            dst_row[j] += static_cast<double>(src_row[j]);
+        }
+    }
+}
+
+JxMetalGrmAccum* jx_metal_bed2bit_grm_accum_create(
+    JxMetalBed2BitCtx* ctx,
+    uint32_t n,
+    uint32_t max_chunk_rows,
+    uint32_t bytes_per_snp,
+    uint32_t use_fp16,
+    uint32_t flush_every,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || n == 0u || max_chunk_rows == 0u || bytes_per_snp == 0u) {
+        write_err(err_buf, err_cap, "Invalid arguments to jx_metal_bed2bit_grm_accum_create");
+        return nullptr;
+    }
+    @autoreleasepool {
+        NSUInteger grm_row_bytes = 0u;
+        size_t grm_bytes = 0u;
+        if (!grm_f32_fits_mps_budget(ctx, n, &grm_row_bytes, &grm_bytes)) {
+            write_err(err_buf, err_cap, "GRM f32 matrix exceeds Metal working-set budget");
+            return nullptr;
+        }
+        const bool fp16 = (use_fp16 != 0u);
+        const MPSDataType panel_dtype = fp16 ? MPSDataTypeFloat16 : MPSDataTypeFloat32;
+        const size_t panel_elem_bytes = fp16 ? sizeof(uint16_t) : sizeof(float);
+        const NSUInteger panel_row_bytes =
+            [MPSMatrixDescriptor rowBytesForColumns:n dataType:panel_dtype];
+        if (panel_row_bytes == 0u || (panel_row_bytes % panel_elem_bytes) != 0u) {
+            write_err(err_buf, err_cap, "Invalid MPS panel rowBytes alignment for GRM accum");
+            return nullptr;
+        }
+
+        constexpr size_t MAX_PANEL_BYTES = 128u * 1024u * 1024u;
+        uint32_t slab_rows_cap = static_cast<uint32_t>(
+            std::max<size_t>(64u, MAX_PANEL_BYTES / std::max<size_t>(panel_row_bytes, 4u))
+        );
+        slab_rows_cap = std::min(slab_rows_cap, max_chunk_rows);
+
+        const size_t packed_bytes =
+            static_cast<size_t>(max_chunk_rows) * static_cast<size_t>(bytes_per_snp);
+        const size_t luts_bytes = static_cast<size_t>(max_chunk_rows) * 4u * sizeof(float);
+        const size_t panel_bytes =
+            static_cast<size_t>(slab_rows_cap) * static_cast<size_t>(panel_row_bytes);
+
+        id<MTLBuffer> buf_packed =
+            [ctx->device newBufferWithLength:packed_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_luts =
+            [ctx->device newBufferWithLength:luts_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_panel =
+            [ctx->device newBufferWithLength:panel_bytes options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> buf_grm_out =
+            [ctx->device newBufferWithLength:grm_bytes options:MTLResourceStorageModeShared];
+        if (!buf_packed || !buf_luts || !buf_panel || !buf_grm_out) {
+            write_err(err_buf, err_cap, "Metal failed to allocate buffers for GRM accumulator");
+            return nullptr;
+        }
+        MPSMatrixDescriptor* grm_desc =
+            [MPSMatrixDescriptor matrixDescriptorWithRows:n
+                                                 columns:n
+                                                rowBytes:grm_row_bytes
+                                                dataType:MPSDataTypeFloat32];
+        MPSMatrix* mat_grm = [[MPSMatrix alloc] initWithBuffer:buf_grm_out descriptor:grm_desc];
+        if (mat_grm == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create MPSMatrix for GRM accumulator");
+            return nullptr;
+        }
+
+        auto* acc = new JxMetalGrmAccum();
+        acc->ctx = ctx;
+        acc->n = n;
+        acc->bytes_per_snp = bytes_per_snp;
+        acc->max_chunk_rows = max_chunk_rows;
+        acc->slab_rows_cap = slab_rows_cap;
+        acc->flush_every = std::max<uint32_t>(1u, flush_every);
+        acc->chunks_in_gpu = 0u;
+        acc->use_fp16 = fp16;
+        acc->panel_row_bytes = panel_row_bytes;
+        acc->panel_row_stride = static_cast<uint32_t>(panel_row_bytes / panel_elem_bytes);
+        acc->grm_row_bytes = grm_row_bytes;
+        acc->grm_row_stride = static_cast<size_t>(grm_row_bytes / sizeof(float));
+        acc->buf_packed = buf_packed;
+        acc->buf_luts = buf_luts;
+        acc->buf_panel = buf_panel;
+        acc->buf_grm_out = buf_grm_out;
+        acc->mat_grm = mat_grm;
+
+        if (n >= 512u) {
+            const uint32_t target_tiles = 4u;
+            const uint32_t tile_n = round_up_u32((n + target_tiles - 1u) / target_tiles, 16u);
+            acc->tile_n = tile_n;
+            acc->n_tiles = (n + tile_n - 1u) / tile_n;
+        } else {
+            acc->tile_n = n;
+            acc->n_tiles = 1u;
+        }
+        return acc;
+    }
+}
+
+void jx_metal_bed2bit_grm_accum_destroy(JxMetalGrmAccum* acc) {
+    if (!acc) return;
+    @autoreleasepool {
+        acc->mm_cache.clear();
+        delete acc;
+    }
+}
+
+int jx_metal_bed2bit_grm_accum_push(
+    JxMetalGrmAccum* acc,
+    const uint8_t* packed_ptr,
+    size_t packed_len,
+    const float* lut4_ptr,
+    uint32_t m_rows,
+    double* out_grm_f64,
+    size_t out_grm_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!acc || !packed_ptr || !lut4_ptr || !out_grm_f64) {
+        write_err(err_buf, err_cap, "Null argument to jx_metal_bed2bit_grm_accum_push");
+        return -1;
+    }
+    if (m_rows == 0u) {
+        return 0;
+    }
+    if (m_rows > acc->max_chunk_rows) {
+        write_err(err_buf, err_cap, "m_rows exceeds max_chunk_rows in grm_accum_push");
+        return -2;
+    }
+    const size_t need_packed =
+        static_cast<size_t>(m_rows) * static_cast<size_t>(acc->bytes_per_snp);
+    const size_t need_out = static_cast<size_t>(acc->n) * static_cast<size_t>(acc->n);
+    if (packed_len < need_packed || out_grm_len < need_out) {
+        write_err(err_buf, err_cap, "Buffer length too small in grm_accum_push");
+        return -3;
+    }
+    @autoreleasepool {
+        std::memcpy([acc->buf_packed contents], packed_ptr, need_packed);
+        std::memcpy([acc->buf_luts contents], lut4_ptr, static_cast<size_t>(m_rows) * 4u * sizeof(float));
+
+        id<MTLCommandBuffer> cb = [acc->ctx->queue commandBuffer];
+        if (cb == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create command buffer for GRM accum");
+            return -4;
+        }
+        const MPSDataType panel_dtype = acc->use_fp16 ? MPSDataTypeFloat16 : MPSDataTypeFloat32;
+        id<MTLComputePipelineState> pso_unpack =
+            acc->use_fp16 ? acc->ctx->pso_unpack_panel_f16 : acc->ctx->pso_unpack_panel;
+
+        for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += acc->slab_rows_cap) {
+            const uint32_t cur_m = std::min(acc->slab_rows_cap, m_rows - slab_start);
+            const bool beta_one = (acc->chunks_in_gpu > 0u) || (slab_start > 0u);
+            const NSUInteger packed_off =
+                static_cast<NSUInteger>(static_cast<uint64_t>(slab_start) * static_cast<uint64_t>(acc->bytes_per_snp));
+            const NSUInteger luts_off =
+                static_cast<NSUInteger>(static_cast<uint64_t>(slab_start) * 4u * sizeof(float));
+
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            if (enc == nil) {
+                write_err(err_buf, err_cap, "Metal failed to create compute encoder for GRM accum unpack");
+                return -5;
+            }
+            BedUnpackParams up{};
+            up.M = cur_m;
+            up.N = acc->n;
+            up.bytes_per_snp = acc->bytes_per_snp;
+            up.row_stride = acc->panel_row_stride;
+            [enc setComputePipelineState:pso_unpack];
+            [enc setBuffer:acc->buf_packed offset:packed_off atIndex:0];
+            [enc setBuffer:acc->buf_luts offset:luts_off atIndex:1];
+            [enc setBuffer:acc->buf_panel offset:0 atIndex:2];
+            [enc setBytes:&up length:sizeof(up) atIndex:3];
+            const NSUInteger tg_x = 64u;
+            const NSUInteger tg_y = 4u;
+            [enc dispatchThreadgroups:MTLSizeMake((acc->bytes_per_snp + tg_x - 1u) / tg_x,
+                                                  (cur_m + tg_y - 1u) / tg_y,
+                                                  1u)
+                threadsPerThreadgroup:MTLSizeMake(tg_x, tg_y, 1u)];
+            [enc endEncoding];
+
+            MPSMatrixDescriptor* panel_desc =
+                [MPSMatrixDescriptor matrixDescriptorWithRows:cur_m
+                                                     columns:acc->n
+                                                    rowBytes:acc->panel_row_bytes
+                                                    dataType:panel_dtype];
+            MPSMatrix* mat_panel =
+                [[MPSMatrix alloc] initWithBuffer:acc->buf_panel descriptor:panel_desc];
+            if (mat_panel == nil) {
+                write_err(err_buf, err_cap, "Metal failed to create panel MPSMatrix for GRM accum");
+                return -6;
+            }
+
+            for (uint32_t ti = 0u; ti < acc->n_tiles; ++ti) {
+                const uint32_t row_start = ti * acc->tile_n;
+                const uint32_t ti_n = std::min(acc->tile_n, acc->n - row_start);
+                for (uint32_t tj = 0u; tj <= ti; ++tj) {
+                    const uint32_t col_start = tj * acc->tile_n;
+                    const uint32_t tj_n = std::min(acc->tile_n, acc->n - col_start);
+                    MPSMatrixMultiplication* mm = grm_accum_get_mm(acc, ti_n, tj_n, cur_m, beta_one);
+                    if (mm == nil) {
+                        write_err(err_buf, err_cap, "Metal failed to create MPSMatrixMultiplication for GRM tile");
+                        return -7;
+                    }
+                    mm.leftMatrixOrigin = MTLOriginMake(0u, row_start, 0u);
+                    mm.rightMatrixOrigin = MTLOriginMake(0u, col_start, 0u);
+                    mm.resultMatrixOrigin = MTLOriginMake(row_start, col_start, 0u);
+                    [mm encodeToCommandBuffer:cb
+                                   leftMatrix:mat_panel
+                                  rightMatrix:mat_panel
+                                 resultMatrix:acc->mat_grm];
+                }
+            }
+        }
+
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] != MTLCommandBufferStatusCompleted) {
+            std::string msg = "Metal GRM accum command buffer failed";
+            if ([cb error] != nil) {
+                msg += ": ";
+                msg += [[[cb error] localizedDescription] UTF8String];
+            }
+            write_err(err_buf, err_cap, msg);
+            return -8;
+        }
+
+        acc->chunks_in_gpu += 1u;
+        if (acc->chunks_in_gpu >= acc->flush_every) {
+            grm_accum_flush_lower_triangle(acc, out_grm_f64);
+            acc->chunks_in_gpu = 0u;
+        }
+        return 0;
+    }
+}
+
+int jx_metal_bed2bit_grm_accum_finish(
+    JxMetalGrmAccum* acc,
+    double* out_grm_f64,
+    size_t out_grm_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!acc || !out_grm_f64) {
+        write_err(err_buf, err_cap, "Null argument to jx_metal_bed2bit_grm_accum_finish");
+        return -1;
+    }
+    const size_t need_out = static_cast<size_t>(acc->n) * static_cast<size_t>(acc->n);
+    if (out_grm_len < need_out) {
+        write_err(err_buf, err_cap, "out_grm_f64 buffer too small in grm_accum_finish");
+        return -2;
+    }
+    if (acc->chunks_in_gpu > 0u) {
+        grm_accum_flush_lower_triangle(acc, out_grm_f64);
+        acc->chunks_in_gpu = 0u;
+    }
+    return 0;
 }
 
 } // extern "C"

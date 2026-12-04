@@ -1559,7 +1559,13 @@ fn grm_progress_notify(
     force: bool,
 ) -> Result<(), String> {
     let done_clamped = done.min(total);
+    if done_clamped < *last_notified {
+        return Ok(());
+    }
     if !force && done_clamped < last_notified.saturating_add(notify_step) {
+        return Ok(());
+    }
+    if force && done_clamped == *last_notified && done_clamped < total {
         return Ok(());
     }
     *last_notified = done_clamped;
@@ -3018,6 +3024,427 @@ pub fn grm_packed_bed_f32<'py>(
     Ok((grm, eff_m, n_samples))
 }
 
+struct GrmGpuChunk {
+    packed: Vec<u8>,
+    lut4: Vec<f32>,
+    kept_rows: usize,
+    scanned_rows: usize,
+    varsum: f64,
+    eof: bool,
+}
+
+impl GrmGpuChunk {
+    fn new(chunk_rows: usize, bytes_per_snp: usize) -> Self {
+        Self {
+            packed: vec![0u8; chunk_rows.saturating_mul(bytes_per_snp)],
+            lut4: vec![0.0_f32; chunk_rows.saturating_mul(4)],
+            kept_rows: 0,
+            scanned_rows: 0,
+            varsum: 0.0,
+            eof: false,
+        }
+    }
+}
+
+enum GrmGpuError {
+    Recoverable(String),
+    Fatal(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_grm_gpu_chunk(
+    it: &mut BedSnpIter,
+    chunk: &mut GrmGpuChunk,
+    scratch_meta: &mut Vec<Option<([f32; 4], f64)>>,
+    chunk_rows: usize,
+    bytes_per_snp: usize,
+    n_total: usize,
+    n_samples: usize,
+    method: usize,
+    maf_thr: f32,
+    miss_thr: f32,
+    het_thr: f32,
+    snps_only: bool,
+    eps: f32,
+    pool: Option<&std::sync::Arc<rayon::ThreadPool>>,
+) -> Result<(), String> {
+    chunk.kept_rows = 0;
+    chunk.scanned_rows = 0;
+    chunk.varsum = 0.0;
+    chunk.eof = false;
+
+    while chunk.kept_rows < chunk_rows && it.cursor() < n_total {
+        check_ctrlc()?;
+        let start_snp = it.cursor();
+        let want = (chunk_rows - chunk.kept_rows).min(n_total - start_snp);
+        let avail = it.ensure_window_cover_rows(start_snp, want)?.min(want);
+        if avail == 0 {
+            return Err("failed to map BED window during GPU GRM scan".to_string());
+        }
+        if scratch_meta.len() < avail {
+            scratch_meta.resize(avail, None);
+        }
+        let base_row = chunk.kept_rows;
+        let packed_base = base_row.saturating_mul(bytes_per_snp);
+        let packed_end = (base_row + avail).saturating_mul(bytes_per_snp);
+        let packed_view = &mut chunk.packed[packed_base..packed_end];
+        let meta_view = &mut scratch_meta[..avail];
+
+        let mut run_batch = || -> bool {
+            if avail >= 256 && pool.is_some() {
+                packed_view
+                    .par_chunks_mut(bytes_per_snp)
+                    .zip(meta_view.par_iter_mut())
+                    .enumerate()
+                    .map(|(local_i, (dst_row, meta_dst))| {
+                        let snp_idx = start_snp + local_i;
+                        let Some(counts) = it.copy_snp_bytes_and_counts_at(snp_idx, dst_row) else {
+                            return false;
+                        };
+                        let site_ok = if snps_only {
+                            grm_stream_site_passes_snp_only(&it.sites[snp_idx])
+                        } else {
+                            true
+                        };
+                        *meta_dst = grm_stream_row_prepare_from_counts_f32(
+                            method,
+                            maf_thr,
+                            miss_thr,
+                            het_thr,
+                            snps_only,
+                            site_ok,
+                            eps,
+                            n_samples,
+                            counts.alt_sum,
+                            counts.non_missing,
+                            counts.het_count,
+                        )
+                        .map(|(prep, var)| {
+                            let (v0, v3) = if prep.flip_major {
+                                (2.0_f32, 0.0_f32)
+                            } else {
+                                (0.0_f32, 2.0_f32)
+                            };
+                            (
+                                [
+                                    (v0 - prep.mean_g) * prep.std_scale,
+                                    0.0_f32,
+                                    (1.0_f32 - prep.mean_g) * prep.std_scale,
+                                    (v3 - prep.mean_g) * prep.std_scale,
+                                ],
+                                var,
+                            )
+                        });
+                        true
+                    })
+                    .reduce(|| true, |a, b| a && b)
+            } else {
+                for local_i in 0..avail {
+                    let snp_idx = start_snp + local_i;
+                    let dst_row =
+                        &mut packed_view[local_i * bytes_per_snp..(local_i + 1) * bytes_per_snp];
+                    let Some(counts) = it.copy_snp_bytes_and_counts_at(snp_idx, dst_row) else {
+                        return false;
+                    };
+                    let site_ok = if snps_only {
+                        grm_stream_site_passes_snp_only(&it.sites[snp_idx])
+                    } else {
+                        true
+                    };
+                    meta_view[local_i] = grm_stream_row_prepare_from_counts_f32(
+                        method,
+                        maf_thr,
+                        miss_thr,
+                        het_thr,
+                        snps_only,
+                        site_ok,
+                        eps,
+                        n_samples,
+                        counts.alt_sum,
+                        counts.non_missing,
+                        counts.het_count,
+                    )
+                    .map(|(prep, var)| {
+                        let (v0, v3) = if prep.flip_major {
+                            (2.0_f32, 0.0_f32)
+                        } else {
+                            (0.0_f32, 2.0_f32)
+                        };
+                        (
+                            [
+                                (v0 - prep.mean_g) * prep.std_scale,
+                                0.0_f32,
+                                (1.0_f32 - prep.mean_g) * prep.std_scale,
+                                (v3 - prep.mean_g) * prep.std_scale,
+                            ],
+                            var,
+                        )
+                    });
+                }
+                true
+            }
+        };
+        let ok = if avail >= 256 {
+            if let Some(p) = pool {
+                p.install(run_batch)
+            } else {
+                run_batch()
+            }
+        } else {
+            run_batch()
+        };
+        if !ok {
+            return Err("failed to read raw 2-bit BED row during GPU GRM scan".to_string());
+        }
+
+        // Compact in-place inside `chunk.packed` only when rows were filtered out.
+        let mut write_local = 0usize;
+        for local_i in 0..avail {
+            if let Some((lut, var)) = meta_view[local_i] {
+                let dst_k = base_row + write_local;
+                if write_local != local_i {
+                    let src_off = (base_row + local_i) * bytes_per_snp;
+                    let dst_off = dst_k * bytes_per_snp;
+                    chunk
+                        .packed
+                        .copy_within(src_off..src_off + bytes_per_snp, dst_off);
+                }
+                chunk.lut4[dst_k * 4..dst_k * 4 + 4].copy_from_slice(&lut);
+                write_local += 1;
+                if method == 1 {
+                    chunk.varsum += var;
+                }
+            }
+        }
+        chunk.kept_rows = base_row + write_local;
+        chunk.scanned_rows += avail;
+        it.set_cursor(start_snp + avail);
+    }
+    chunk.eof = it.cursor() >= n_total;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grm_stream_bed_gpu_f32(
+    gpu_ctx: &crate::bed2bit_gpu::Bed2BitGpuContext,
+    it: &mut BedSnpIter,
+    n_total: usize,
+    n_samples: usize,
+    method: usize,
+    maf_thr: f32,
+    miss_thr: f32,
+    het_thr: f32,
+    snps_only: bool,
+    progress_callback: Option<&Py<PyAny>>,
+    notify_step: usize,
+    last_notified: &mut usize,
+    pool: Option<&std::sync::Arc<rayon::ThreadPool>>,
+    stage_timing: bool,
+) -> Result<(Vec<f32>, usize), GrmGpuError> {
+    let bytes_per_snp = it.bytes_per_snp();
+    if snps_only && it.sites.len() != n_total {
+        return Err(GrmGpuError::Fatal(
+            "snps_only filter requires BED site metadata during GRM scan".to_string(),
+        ));
+    }
+    let chunk_rows = std::env::var("JX_GRM_GPU_CHUNK_ROWS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(16_384usize)
+        .min(n_total)
+        .max(1);
+    let flush_every = std::env::var("JX_GRM_GPU_FLUSH_EVERY")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(16usize);
+    let use_fp16 = std::env::var("JX_GRM_GPU_PREC")
+        .ok()
+        .map(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "fp16" | "f16" | "half"
+            )
+        })
+        .unwrap_or(false);
+    let mut accum = gpu_ctx
+        .create_grm_accum(n_samples, chunk_rows, bytes_per_snp, use_fp16, flush_every)
+        .map_err(GrmGpuError::Recoverable)?;
+
+    let eps = 1e-12_f32;
+    let total_t0 = Instant::now();
+    let mut prep_secs = 0.0_f64;
+    let mut gpu_secs = 0.0_f64;
+    let mut gpu_ok_chunks = 0u64;
+    let mut grm = vec![0.0_f64; n_samples.saturating_mul(n_samples)];
+    let mut chunk_a = GrmGpuChunk::new(chunk_rows, bytes_per_snp);
+    let mut chunk_b = GrmGpuChunk::new(chunk_rows, bytes_per_snp);
+    let mut scratch_meta = Vec::<Option<([f32; 4], f64)>>::new();
+    let mut eff_m = 0usize;
+    let mut scanned = 0usize;
+    let mut varsum_acc = 0.0_f64;
+
+    let prep_t0 = Instant::now();
+    fill_grm_gpu_chunk(
+        it,
+        &mut chunk_a,
+        &mut scratch_meta,
+        chunk_rows,
+        bytes_per_snp,
+        n_total,
+        n_samples,
+        method,
+        maf_thr,
+        miss_thr,
+        het_thr,
+        snps_only,
+        eps,
+        pool,
+    )
+    .map_err(GrmGpuError::Fatal)?;
+    prep_secs += prep_t0.elapsed().as_secs_f64();
+
+    let mut use_a = true;
+    loop {
+        check_ctrlc().map_err(GrmGpuError::Fatal)?;
+        let (cur, next) = if use_a {
+            (&chunk_a, &mut chunk_b)
+        } else {
+            (&chunk_b, &mut chunk_a)
+        };
+        let cur_kept = cur.kept_rows;
+        let cur_scanned = cur.scanned_rows;
+        let cur_varsum = cur.varsum;
+        let cur_eof = cur.eof;
+
+        let (gpu_res, next_prep_res, gpu_dt, prep_dt) = std::thread::scope(|scope| {
+            let gpu_handle = if cur_kept > 0 {
+                Some(scope.spawn(|| -> (Result<(), String>, f64) {
+                    let gt0 = Instant::now();
+                    let r = accum.push_chunk(
+                        &cur.packed[..cur_kept * bytes_per_snp],
+                        &cur.lut4[..cur_kept * 4],
+                        cur_kept,
+                        &mut grm,
+                    );
+                    (r, gt0.elapsed().as_secs_f64())
+                }))
+            } else {
+                None
+            };
+            let (prep_r, pt) = if !cur_eof {
+                let pt0 = Instant::now();
+                let r = fill_grm_gpu_chunk(
+                    it,
+                    next,
+                    &mut scratch_meta,
+                    chunk_rows,
+                    bytes_per_snp,
+                    n_total,
+                    n_samples,
+                    method,
+                    maf_thr,
+                    miss_thr,
+                    het_thr,
+                    snps_only,
+                    eps,
+                    pool,
+                );
+                (r, pt0.elapsed().as_secs_f64())
+            } else {
+                (Ok(()), 0.0_f64)
+            };
+            let (gpu_r, gt) = match gpu_handle {
+                Some(h) => h
+                    .join()
+                    .unwrap_or_else(|_| (Err("GRM GPU worker thread panicked".to_string()), 0.0)),
+                None => (Ok(()), 0.0_f64),
+            };
+            (gpu_r, prep_r, gt, pt)
+        });
+        gpu_res.map_err(GrmGpuError::Recoverable)?;
+        next_prep_res.map_err(GrmGpuError::Fatal)?;
+        if cur_kept > 0 {
+            gpu_ok_chunks = gpu_ok_chunks.saturating_add(1);
+            gpu_secs += gpu_dt;
+        }
+        prep_secs += prep_dt;
+        eff_m = eff_m.saturating_add(cur_kept);
+        scanned = scanned.saturating_add(cur_scanned);
+        if method == 1 {
+            varsum_acc += cur_varsum;
+        }
+        grm_progress_notify(
+            progress_callback,
+            scanned.min(n_total.saturating_sub(1)),
+            n_total,
+            notify_step,
+            last_notified,
+            cur_eof,
+        )
+        .map_err(GrmGpuError::Fatal)?;
+        if cur_eof {
+            break;
+        }
+        use_a = !use_a;
+    }
+    let fin_t0 = Instant::now();
+    accum.finish(&mut grm).map_err(GrmGpuError::Recoverable)?;
+    gpu_secs += fin_t0.elapsed().as_secs_f64();
+
+    if eff_m == 0 {
+        return Err(GrmGpuError::Fatal(
+            "No SNPs remained after filtering; GRM is empty.".to_string(),
+        ));
+    }
+    let scale = if method == 1 {
+        if !(varsum_acc.is_finite() && varsum_acc > 0.0) {
+            return Err(GrmGpuError::Fatal(
+                "invalid centered GRM denominator: sum(2p(1-p)) <= 0".to_string(),
+            ));
+        }
+        varsum_acc
+    } else {
+        eff_m as f64
+    };
+    if !(scale.is_finite() && scale > 0.0) {
+        return Err(GrmGpuError::Fatal("invalid GRM scale factor".to_string()));
+    }
+    let inv_scale = 1.0_f64 / scale;
+    unsafe {
+        grm_scale_and_symmetrize_raw_f64(grm.as_mut_ptr(), n_samples, inv_scale);
+    }
+    if stage_timing || env_truthy("JX_GWAS_TIMING") {
+        let total_secs = total_t0.elapsed().as_secs_f64();
+        let gpu_tag =
+            crate::bed2bit_gpu::format_gpu_exec_tag(Some(gpu_ctx.backend_tag()), gpu_ok_chunks, 0);
+        eprintln!(
+            "[grm] bed2bit_gpu={} prec={} flush={} prep={:.3}s gpu={:.3}s total={:.3}s n_samples={} eff_m={} chunk_rows={}",
+            gpu_tag,
+            if use_fp16 { "fp16" } else { "fp32" },
+            flush_every,
+            prep_secs,
+            gpu_secs,
+            total_secs,
+            n_samples,
+            eff_m,
+            chunk_rows,
+        );
+    }
+    grm_progress_notify(
+        progress_callback,
+        n_total,
+        n_total,
+        notify_step,
+        last_notified,
+        true,
+    )
+    .map_err(GrmGpuError::Fatal)?;
+    let grm_f32: Vec<f32> = grm.into_iter().map(|v| v as f32).collect();
+    Ok((grm_f32, eff_m))
+}
+
 #[pyfunction]
 #[pyo3(signature = (
     prefix,
@@ -3220,6 +3647,63 @@ pub fn grm_stream_bed_f32<'py>(
         (stream_prestat_core_requested && !it.is_windowed()) || use_extra_filters;
     let stage_timing = env_truthy("JX_GRM_STREAM_STAGE_TIMING");
 
+    let mut last_notified = 0usize;
+    if it.bytes_per_snp() == (n_samples + 3) / 4 {
+        if let Some(gpu_ctx) =
+            crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(n_total, n_samples, n_samples)
+        {
+            if gpu_ctx.can_hold_grm_f32(n_samples) {
+                let gpu_pool = if total_threads > 1 {
+                    get_cached_pool(total_threads)?
+                } else {
+                    None
+                };
+                let gpu_res = py.detach(|| -> Result<(Vec<f32>, usize), GrmGpuError> {
+                    grm_stream_bed_gpu_f32(
+                        gpu_ctx.as_ref(),
+                        &mut it,
+                        n_total,
+                        n_samples,
+                        method,
+                        maf_thr,
+                        miss_thr,
+                        het_thr,
+                        snps_only,
+                        progress_callback.as_ref(),
+                        notify_step,
+                        &mut last_notified,
+                        gpu_pool.as_ref(),
+                        stage_timing,
+                    )
+                });
+                match gpu_res {
+                    Ok((grm_owned, eff_m)) => {
+                        let grm_arr = PyArray2::from_owned_array(
+                            py,
+                            Array2::from_shape_vec((n_samples, n_samples), grm_owned)
+                                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?,
+                        )
+                        .into_bound();
+                        return Ok((grm_arr, eff_m, n_samples));
+                    }
+                    Err(GrmGpuError::Recoverable(msg)) => {
+                        if stage_timing || env_truthy("JX_GWAS_TIMING") {
+                            eprintln!(
+                                "[grm] bed2bit_gpu=cpu({}_fallback=1) reason={}",
+                                gpu_ctx.backend_tag(),
+                                msg
+                            );
+                        }
+                        it.set_cursor(0);
+                    }
+                    Err(GrmGpuError::Fatal(msg)) => {
+                        return Err(map_err_string_to_py(msg));
+                    }
+                }
+            }
+        }
+    }
+
     let grm_vec = py
         .detach(move || -> Result<(Vec<f32>, usize), String> {
             let _blas_guard = BlasThreadGuard::enter(blas_threads.max(1));
@@ -3233,7 +3717,6 @@ pub fn grm_stream_bed_f32<'py>(
             let mut grm_tmp = vec![0.0_f32; n_samples * n_samples];
             let mut eff_m = 0usize;
             let mut scanned = 0usize;
-            let mut last_notified = 0usize;
             let mut varsum_acc = 0.0_f64;
             let progress_pre_final_cap = n_total.saturating_sub(1);
             let progress_phase1_cap = if stream_prestat_core {
@@ -3989,5 +4472,125 @@ mod tests {
 
         drop(iter);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn grm_metal_syrk_chunk_matches_cpu_reference() {
+        let Ok(ctx) = crate::bed2bit_gpu::Bed2BitGpuContext::global() else {
+            return;
+        };
+        // 5 samples (non-multiple of 4 -> bytes_per_snp = 2), 3 SNPs with missing (0b01) & flip.
+        let n = 5usize;
+        let m = 3usize;
+        let bps = (n + 3) / 4;
+        let packed: Vec<u8> = vec![
+            // SNP 0: [0, 1(miss), 2, 3] | [2]
+            0b11_10_01_00,
+            0b00_00_00_10,
+            // SNP 1: [3, 2, 0, 0] | [1(miss)]
+            0b00_00_10_11,
+            0b00_00_00_01,
+            // SNP 2: [2, 3, 2, 0] | [3]
+            0b00_10_11_10,
+            0b00_00_00_11,
+        ];
+        let lut4: Vec<f32> = vec![
+            -0.8, 0.0, 0.2, 1.2, 1.5, 0.0, 0.5, -0.5, -0.6, 0.0, 0.4, 1.4,
+        ];
+        let mut cpu_grm = vec![0.0_f64; n * n];
+        for r in 0..m {
+            let mut row = vec![0.0_f64; n];
+            for s in 0..n {
+                let byte = packed[r * bps + (s / 4)];
+                let code = ((byte >> ((s % 4) * 2)) & 0b11) as usize;
+                row[s] = lut4[r * 4 + code] as f64;
+            }
+            for i in 0..n {
+                for j in 0..n {
+                    cpu_grm[i * n + j] += row[i] * row[j];
+                }
+            }
+        }
+        let mut gpu_grm = vec![0.0_f64; n * n];
+        ctx.grm_syrk_chunk_f32_to_f64(&packed, bps, &lut4, m, n, &mut gpu_grm)
+            .expect("GPU GRM SYRK chunk should succeed");
+        for i in 0..n * n {
+            assert!(
+                (gpu_grm[i] - cpu_grm[i]).abs() < 1e-5,
+                "mismatch at {i}: gpu={} cpu={}",
+                gpu_grm[i],
+                cpu_grm[i]
+            );
+        }
+
+        // Verify stateful accumulator (multi-chunk + flush_every=2) in fp32 and fp16.
+        for &(use_fp16, tol) in &[(false, 1e-5_f64), (true, 2e-2_f64)] {
+            let mut acc_grm = vec![0.0_f64; n * n];
+            let mut acc = ctx
+                .create_grm_accum(n, 2, bps, use_fp16, 2)
+                .expect("create_grm_accum");
+            acc.push_chunk(&packed[..2 * bps], &lut4[..8], 2, &mut acc_grm)
+                .expect("push chunk 0");
+            acc.push_chunk(&packed[2 * bps..], &lut4[8..], 1, &mut acc_grm)
+                .expect("push chunk 1");
+            acc.finish(&mut acc_grm).expect("finish accum");
+            for i in 0..n {
+                for j in 0..=i {
+                    assert!(
+                        (acc_grm[i * n + j] - cpu_grm[i * n + j]).abs() < tol,
+                        "accum fp16={use_fp16} mismatch at ({i},{j}): gpu={} cpu={}",
+                        acc_grm[i * n + j],
+                        cpu_grm[i * n + j]
+                    );
+                }
+            }
+        }
+
+        // Verify tiled lower-triangle mode (N=520 >= 512 -> 4x4 grid, 10 tiles).
+        let n_big = 520usize;
+        let m_big = 4usize;
+        let bps_big = (n_big + 3) / 4;
+        let mut packed_big = vec![0u8; m_big * bps_big];
+        for (idx, b) in packed_big.iter_mut().enumerate() {
+            *b = ((idx * 37 + 13) & 0xFF) as u8;
+        }
+        let lut_big: Vec<f32> = vec![
+            -0.7, 0.0, 0.3, 1.3, 1.2, 0.0, 0.2, -0.8, -0.5, 0.0, 0.5, 1.5, 0.9, 0.0, -0.1, -1.1,
+        ];
+        let mut cpu_big = vec![0.0_f64; n_big * n_big];
+        for r in 0..m_big {
+            let mut row = vec![0.0_f64; n_big];
+            for s in 0..n_big {
+                let byte = packed_big[r * bps_big + (s / 4)];
+                let code = ((byte >> ((s % 4) * 2)) & 0b11) as usize;
+                row[s] = lut_big[r * 4 + code] as f64;
+            }
+            for i in 0..n_big {
+                for j in 0..=i {
+                    cpu_big[i * n_big + j] += row[i] * row[j];
+                }
+            }
+        }
+        let mut gpu_big = vec![0.0_f64; n_big * n_big];
+        let mut acc_big = ctx
+            .create_grm_accum(n_big, 2, bps_big, false, 2)
+            .expect("create_grm_accum tiled");
+        acc_big
+            .push_chunk(&packed_big[..2 * bps_big], &lut_big[..8], 2, &mut gpu_big)
+            .expect("push tiled chunk 0");
+        acc_big
+            .push_chunk(&packed_big[2 * bps_big..], &lut_big[8..], 2, &mut gpu_big)
+            .expect("push tiled chunk 1");
+        acc_big.finish(&mut gpu_big).expect("finish tiled accum");
+        for i in 0..n_big {
+            for j in 0..=i {
+                assert!(
+                    (gpu_big[i * n_big + j] - cpu_big[i * n_big + j]).abs() < 1e-4,
+                    "tiled mismatch at ({i},{j}): gpu={} cpu={}",
+                    gpu_big[i * n_big + j],
+                    cpu_big[i * n_big + j]
+                );
+            }
+        }
     }
 }

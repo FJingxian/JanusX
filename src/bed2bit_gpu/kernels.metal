@@ -639,3 +639,67 @@ kernel void bed2bit_fvlmm_row_sumsq_sg32(
     threadgroup float sV[32][32];
     bed2bit_fvlmm_row_sumsq_sg_impl<32u>(packed, row_luts, v_rm, d_partials, p, row_indices, sZ, sV, tg_pos, tid, simd_id);
 }
+
+// =============================================================================
+// 5. In-VRAM 2-bit PLINK BED -> dense f32 panel unpack for MPS GRM SYRK
+// =============================================================================
+struct BedUnpackParams {
+    uint M;
+    uint N;
+    uint bytes_per_snp;
+    uint row_stride; // >= N, matches MPSMatrixDescriptor rowBytes / sizeof(float)
+};
+
+kernel void bed2bit_unpack_panel_f32(
+    device const uchar*  packed   [[buffer(0)]],
+    device const float4* row_luts [[buffer(1)]],
+    device float*        panel    [[buffer(2)]], // [M, row_stride] row-major
+    constant BedUnpackParams& p   [[buffer(3)]],
+    uint2 gid                     [[thread_position_in_grid]]
+) {
+    uint b = gid.x;
+    uint row = gid.y;
+    if (b >= p.bytes_per_snp || row >= p.M) return;
+
+    uint byte_u8 = uint(packed[ulong(row) * ulong(p.bytes_per_snp) + ulong(b)]);
+    float4 lut = row_luts[row];
+    uint col = b * 4u;
+    ulong dst_base = ulong(row) * ulong(p.row_stride) + ulong(col);
+    if (col + 3u < p.N) {
+        panel[dst_base]      = decode_2bit(byte_u8 & 3u, lut);
+        panel[dst_base + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut);
+        panel[dst_base + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut);
+        panel[dst_base + 3u] = decode_2bit((byte_u8 >> 6u) & 3u, lut);
+    } else {
+        if (col < p.N)      panel[dst_base]      = decode_2bit(byte_u8 & 3u, lut);
+        if (col + 1u < p.N) panel[dst_base + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut);
+        if (col + 2u < p.N) panel[dst_base + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut);
+    }
+}
+
+kernel void bed2bit_unpack_panel_f16(
+    device const uchar*  packed   [[buffer(0)]],
+    device const float4* row_luts [[buffer(1)]],
+    device half*         panel    [[buffer(2)]], // [M, row_stride] row-major
+    constant BedUnpackParams& p   [[buffer(3)]],
+    uint2 gid                     [[thread_position_in_grid]]
+) {
+    uint b = gid.x;
+    uint row = gid.y;
+    if (b >= p.bytes_per_snp || row >= p.M) return;
+
+    uint byte_u8 = uint(packed[ulong(row) * ulong(p.bytes_per_snp) + ulong(b)]);
+    float4 lut = row_luts[row];
+    uint col = b * 4u;
+    ulong dst_base = ulong(row) * ulong(p.row_stride) + ulong(col);
+    if (col + 3u < p.N) {
+        panel[dst_base]      = half(decode_2bit(byte_u8 & 3u, lut));
+        panel[dst_base + 1u] = half(decode_2bit((byte_u8 >> 2u) & 3u, lut));
+        panel[dst_base + 2u] = half(decode_2bit((byte_u8 >> 4u) & 3u, lut));
+        panel[dst_base + 3u] = half(decode_2bit((byte_u8 >> 6u) & 3u, lut));
+    } else {
+        if (col < p.N)      panel[dst_base]      = half(decode_2bit(byte_u8 & 3u, lut));
+        if (col + 1u < p.N) panel[dst_base + 1u] = half(decode_2bit((byte_u8 >> 2u) & 3u, lut));
+        if (col + 2u < p.N) panel[dst_base + 2u] = half(decode_2bit((byte_u8 >> 4u) & 3u, lut));
+    }
+}

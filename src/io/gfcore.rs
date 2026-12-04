@@ -3934,6 +3934,26 @@ impl BedSnpIter {
         self.pgen_source.is_some()
     }
 
+    /// Copies the raw 2-bit packed bytes for `snp_idx` into `dst` (length >= `bytes_per_snp`)
+    /// and returns its non-missing / alt_sum / het_count statistics in a single pass.
+    #[inline]
+    pub(crate) fn copy_snp_bytes_and_counts_at(
+        &self,
+        snp_idx: usize,
+        dst: &mut [u8],
+    ) -> Option<DecodedSnpRowCounts> {
+        if dst.len() < self.bytes_per_snp {
+            return None;
+        }
+        let row = self.snp_bytes(snp_idx)?;
+        let raw = row.as_ref();
+        if raw.len() != self.bytes_per_snp {
+            return None;
+        }
+        dst[..self.bytes_per_snp].copy_from_slice(raw);
+        Some(self.decode_snp_bytes_counts_only(raw))
+    }
+
     /// Decode the next sequential PGEN block directly into row-major f32
     /// dosages. This bypasses the intermediate BED-compatible packed row.
     pub fn read_next_pgen_block_f32(

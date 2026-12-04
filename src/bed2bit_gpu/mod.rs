@@ -561,6 +561,10 @@ mod metal_ffi {
     pub(super) struct JxMetalFvlmmAsync {
         _private: [u8; 0],
     }
+    #[repr(C)]
+    pub(super) struct JxMetalGrmAccum {
+        _private: [u8; 0],
+    }
 
     extern "C" {
         pub(super) fn jx_metal_bed2bit_create(
@@ -717,6 +721,49 @@ mod metal_ffi {
             out_d_len: usize,
             out_proj_f32: *mut f32,
             out_proj_len: usize,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+        pub(super) fn jx_metal_bed2bit_grm_can_hold(ctx: *const JxMetalBed2BitCtx, n: u32) -> i32;
+        pub(super) fn jx_metal_bed2bit_grm_syrk_chunk(
+            ctx: *mut JxMetalBed2BitCtx,
+            packed_ptr: *const u8,
+            packed_len: usize,
+            bytes_per_snp: u32,
+            lut4_ptr: *const f32,
+            m_rows: u32,
+            n: u32,
+            out_grm_f64: *mut f64,
+            out_grm_len: usize,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+        pub(super) fn jx_metal_bed2bit_grm_accum_create(
+            ctx: *mut JxMetalBed2BitCtx,
+            n: u32,
+            max_chunk_rows: u32,
+            bytes_per_snp: u32,
+            use_fp16: u32,
+            flush_every: u32,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> *mut JxMetalGrmAccum;
+        pub(super) fn jx_metal_bed2bit_grm_accum_destroy(acc: *mut JxMetalGrmAccum);
+        pub(super) fn jx_metal_bed2bit_grm_accum_push(
+            acc: *mut JxMetalGrmAccum,
+            packed_ptr: *const u8,
+            packed_len: usize,
+            lut4_ptr: *const f32,
+            m_rows: u32,
+            out_grm_f64: *mut f64,
+            out_grm_len: usize,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+        pub(super) fn jx_metal_bed2bit_grm_accum_finish(
+            acc: *mut JxMetalGrmAccum,
+            out_grm_f64: *mut f64,
+            out_grm_len: usize,
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
@@ -1568,6 +1615,142 @@ impl Bed2BitGpuContext {
         }
     }
 
+    /// Returns true if an `n × n` f32 GRM output buffer (with exact backend alignment)
+    /// fits within the GPU's working-set budget.
+    pub(crate) fn can_hold_grm_f32(&self, n: usize) -> bool {
+        if n == 0 {
+            return false;
+        }
+        #[cfg(jx_metal_bed2bit)]
+        {
+            let Ok(n_u32) = u32::try_from(n) else {
+                return false;
+            };
+            unsafe { metal_ffi::jx_metal_bed2bit_grm_can_hold(self.raw, n_u32) != 0 }
+        }
+        #[cfg(not(jx_metal_bed2bit))]
+        {
+            let _ = n;
+            false
+        }
+    }
+
+    /// Creates a stateful GPU GRM accumulator that caches MPS kernels, computes lower-triangle
+    /// tiles, and accumulates across `flush_every` chunks before flushing to host f64.
+    pub(crate) fn create_grm_accum(
+        &self,
+        n: usize,
+        max_chunk_rows: usize,
+        bytes_per_snp: usize,
+        use_fp16: bool,
+        flush_every: usize,
+    ) -> Result<Bed2BitGrmAccum, String> {
+        #[cfg(jx_metal_bed2bit)]
+        {
+            let n_u32 = u32::try_from(n).map_err(|_| "n exceeds u32".to_string())?;
+            let chunk_u32 = u32::try_from(max_chunk_rows)
+                .map_err(|_| "max_chunk_rows exceeds u32".to_string())?;
+            let bps_u32 = u32::try_from(bytes_per_snp)
+                .map_err(|_| "bytes_per_snp exceeds u32".to_string())?;
+            let flush_u32 = u32::try_from(flush_every.max(1)).unwrap_or(16u32);
+            let mut err_buf = [0 as std::os::raw::c_char; 512];
+            let raw = unsafe {
+                metal_ffi::jx_metal_bed2bit_grm_accum_create(
+                    self.raw,
+                    n_u32,
+                    chunk_u32,
+                    bps_u32,
+                    if use_fp16 { 1u32 } else { 0u32 },
+                    flush_u32,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if raw.is_null() {
+                return Err(metal_ffi::c_err_to_string(&err_buf));
+            }
+            Ok(Bed2BitGrmAccum { raw, n })
+        }
+        #[cfg(not(jx_metal_bed2bit))]
+        {
+            let _ = (n, max_chunk_rows, bytes_per_snp, use_fp16, flush_every);
+            Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+
+    /// Accumulates `G(n, n) += Z_2bit(m_rows, n)^T * Z_2bit(m_rows, n)` in-VRAM
+    /// directly from packed 2-bit PLINK BED bytes + per-SNP 4-entry float LUTs,
+    /// adding the resulting `f32` Gram block into caller-owned row-major `f64` `grm_out_f64`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn grm_syrk_chunk_f32_to_f64(
+        &self,
+        packed_block: &[u8],
+        bytes_per_snp: usize,
+        lut4: &[f32],
+        m_rows: usize,
+        n: usize,
+        grm_out_f64: &mut [f64],
+    ) -> Result<(), String> {
+        if m_rows == 0 || n == 0 {
+            return Ok(());
+        }
+        let need_packed = m_rows
+            .checked_mul(bytes_per_snp)
+            .ok_or_else(|| "packed_block size overflow in grm_syrk_chunk".to_string())?;
+        let need_out = n
+            .checked_mul(n)
+            .ok_or_else(|| "grm_out_f64 size overflow in grm_syrk_chunk".to_string())?;
+        if packed_block.len() < need_packed {
+            return Err(format!(
+                "grm_syrk_chunk packed_block too small: {} < {}",
+                packed_block.len(),
+                need_packed
+            ));
+        }
+        if lut4.len() < m_rows.saturating_mul(4) {
+            return Err("grm_syrk_chunk lut4 too small".to_string());
+        }
+        if grm_out_f64.len() < need_out {
+            return Err(format!(
+                "grm_syrk_chunk grm_out_f64 too small: {} < {}",
+                grm_out_f64.len(),
+                need_out
+            ));
+        }
+        #[cfg(jx_metal_bed2bit)]
+        {
+            let m_u32 = u32::try_from(m_rows).map_err(|_| "m_rows exceeds u32".to_string())?;
+            let n_u32 = u32::try_from(n).map_err(|_| "n exceeds u32".to_string())?;
+            let bps_u32 = u32::try_from(bytes_per_snp)
+                .map_err(|_| "bytes_per_snp exceeds u32".to_string())?;
+            let mut err_buf = [0 as std::os::raw::c_char; 512];
+            let rc = unsafe {
+                metal_ffi::jx_metal_bed2bit_grm_syrk_chunk(
+                    self.raw,
+                    packed_block.as_ptr(),
+                    packed_block.len(),
+                    bps_u32,
+                    lut4.as_ptr(),
+                    m_u32,
+                    n_u32,
+                    grm_out_f64.as_mut_ptr(),
+                    grm_out_f64.len(),
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(metal_ffi::c_err_to_string(&err_buf));
+            }
+            Ok(())
+        }
+        #[cfg(not(jx_metal_bed2bit))]
+        {
+            let _ = (packed_block, bytes_per_snp, lut4, m_rows, n, grm_out_f64);
+            Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+
     /// Allocates a 2-slot asynchronous ping-pong handle for overlapping FvLMM GPU execution
     /// with CPU LUT building, association statistics, and TSV enqueueing.
     pub(crate) fn create_fvlmm_async(&self) -> Result<Bed2BitFvlmmAsync, String> {
@@ -1581,6 +1764,110 @@ impl Bed2BitGpuContext {
         }
         #[cfg(not(jx_metal_bed2bit))]
         {
+            Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+}
+
+/// Stateful GPU GRM accumulator that caches MPS kernels, computes only lower-triangle
+/// tiles, and accumulates across multiple SNP chunks before flushing to host f64.
+pub(crate) struct Bed2BitGrmAccum {
+    #[cfg(jx_metal_bed2bit)]
+    raw: *mut metal_ffi::JxMetalGrmAccum,
+    #[cfg(jx_metal_bed2bit)]
+    n: usize,
+}
+
+#[cfg(jx_metal_bed2bit)]
+unsafe impl Send for Bed2BitGrmAccum {}
+
+impl Drop for Bed2BitGrmAccum {
+    fn drop(&mut self) {
+        #[cfg(jx_metal_bed2bit)]
+        unsafe {
+            if !self.raw.is_null() {
+                metal_ffi::jx_metal_bed2bit_grm_accum_destroy(self.raw);
+                self.raw = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+impl Bed2BitGrmAccum {
+    pub(crate) fn push_chunk(
+        &mut self,
+        packed_block: &[u8],
+        lut4: &[f32],
+        m_rows: usize,
+        grm_out_f64: &mut [f64],
+    ) -> Result<(), String> {
+        if m_rows == 0 {
+            return Ok(());
+        }
+        #[cfg(jx_metal_bed2bit)]
+        {
+            let m_u32 = u32::try_from(m_rows).map_err(|_| "m_rows exceeds u32".to_string())?;
+            let need_out = self
+                .n
+                .checked_mul(self.n)
+                .ok_or_else(|| "grm_out_f64 size overflow".to_string())?;
+            if lut4.len() < m_rows.saturating_mul(4) || grm_out_f64.len() < need_out {
+                return Err("Bed2BitGrmAccum::push_chunk buffer too small".to_string());
+            }
+            let mut err_buf = [0 as std::os::raw::c_char; 512];
+            let rc = unsafe {
+                metal_ffi::jx_metal_bed2bit_grm_accum_push(
+                    self.raw,
+                    packed_block.as_ptr(),
+                    packed_block.len(),
+                    lut4.as_ptr(),
+                    m_u32,
+                    grm_out_f64.as_mut_ptr(),
+                    grm_out_f64.len(),
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(metal_ffi::c_err_to_string(&err_buf));
+            }
+            Ok(())
+        }
+        #[cfg(not(jx_metal_bed2bit))]
+        {
+            let _ = (packed_block, lut4, m_rows, grm_out_f64);
+            Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+
+    pub(crate) fn finish(&mut self, grm_out_f64: &mut [f64]) -> Result<(), String> {
+        #[cfg(jx_metal_bed2bit)]
+        {
+            let need_out = self
+                .n
+                .checked_mul(self.n)
+                .ok_or_else(|| "grm_out_f64 size overflow".to_string())?;
+            if grm_out_f64.len() < need_out {
+                return Err("Bed2BitGrmAccum::finish buffer too small".to_string());
+            }
+            let mut err_buf = [0 as std::os::raw::c_char; 512];
+            let rc = unsafe {
+                metal_ffi::jx_metal_bed2bit_grm_accum_finish(
+                    self.raw,
+                    grm_out_f64.as_mut_ptr(),
+                    grm_out_f64.len(),
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(metal_ffi::c_err_to_string(&err_buf));
+            }
+            Ok(())
+        }
+        #[cfg(not(jx_metal_bed2bit))]
+        {
+            let _ = grm_out_f64;
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
         }
     }

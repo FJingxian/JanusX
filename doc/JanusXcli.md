@@ -326,9 +326,9 @@ The main reporting modules are:
 
 ### 4.5 K-mer
 
-- `kmer`: KMC counting workflow entry
-- `kmerge`: merge KMC outputs into a compressed PLINK 2 pfile
-- `kstats`: compute pairwise KMC k-mer statistics
+- `kmer`: native Rust k-mer counting (`k <= 31`) into `.jxk`
+- `kmerge`: merge multi-sample `.jxk` outputs into a compressed PLINK 2 pfile
+- `kstats`: compute pairwise `.jxk` k-mer statistics
 
 ### 4.6 Simulation
 

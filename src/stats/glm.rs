@@ -655,6 +655,7 @@ struct LmUnifiedSnpCounts {
 
 struct LmUnifiedStreamingChunk {
     g_block: Vec<f32>,
+    packed_block: Vec<u8>,
     qg_block: Vec<f32>,
     gy_block: Vec<f64>,
     ss_block: Vec<f64>,
@@ -677,6 +678,7 @@ impl LmUnifiedStreamingChunk {
     fn new(capacity: usize, n: usize, q_rank: usize) -> Self {
         Self {
             g_block: vec![0.0_f32; capacity.saturating_mul(n)],
+            packed_block: Vec::new(),
             qg_block: vec![0.0_f32; capacity.saturating_mul(q_rank.saturating_add(1).max(1))],
             gy_block: vec![0.0_f64; capacity],
             ss_block: vec![0.0_f64; capacity],
@@ -1365,6 +1367,24 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
     };
     let _blas_guard = BlasThreadGuard::enter(blas_threads);
 
+    let gpu_state = crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_opt_in_workload(
+        scan_chunk_snps,
+        n_samples_full,
+        rhs_cols,
+    )
+    .and_then(|ctx| {
+        ctx.prepare_rhs_with_sample_idx_f32(
+            rhs_f32.as_slice(),
+            n_samples_full,
+            rhs_cols,
+            sample_identity,
+            sample_indices,
+        )
+        .ok()
+        .map(|rhs| (ctx, rhs))
+    });
+    let use_gpu_packed = gpu_state.is_some();
+
     let writer = AsyncLmTsvWriter::with_config(out_tsv_path, scan_chunk_snps, n)?;
 
     let mut chunk_start = 0usize;
@@ -1497,21 +1517,34 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
         }
 
         if chunk.rows > 0 {
-            decode_centered_block_packed_model_f32(
-                chunk_packed,
-                bytes_per_snp,
-                &chunk.flip,
-                &chunk.maf,
-                Some(&chunk.indices),
-                0,
-                chunk.rows,
-                if sample_identity { n_samples_full } else { n },
-                PackedDecodeGeneticModel::Add,
-                sample_identity,
-                sample_subset_plan,
-                dense_subset_pos,
-                &mut chunk.g_block[..chunk.rows * n],
-            );
+            if use_gpu_packed {
+                let need_bytes = chunk.rows.saturating_mul(bytes_per_snp);
+                if chunk.packed_block.len() < need_bytes {
+                    chunk.packed_block.resize(need_bytes, 0);
+                }
+                for (dst_r, &src_r) in chunk.indices.iter().enumerate() {
+                    let src_off = src_r * bytes_per_snp;
+                    let dst_off = dst_r * bytes_per_snp;
+                    chunk.packed_block[dst_off..dst_off + bytes_per_snp]
+                        .copy_from_slice(&chunk_packed[src_off..src_off + bytes_per_snp]);
+                }
+            } else {
+                decode_centered_block_packed_model_f32(
+                    chunk_packed,
+                    bytes_per_snp,
+                    &chunk.flip,
+                    &chunk.maf,
+                    Some(&chunk.indices),
+                    0,
+                    chunk.rows,
+                    if sample_identity { n_samples_full } else { n },
+                    PackedDecodeGeneticModel::Add,
+                    sample_identity,
+                    sample_subset_plan,
+                    dense_subset_pos,
+                    &mut chunk.g_block[..chunk.rows * n],
+                );
+            }
         }
 
         chunk.scanned_to = chunk_end;
@@ -1519,20 +1552,88 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
         chunk_start < n_snps
     };
 
+    let mut gpu_luts = Vec::<f32>::new();
+    let mut gpu_ridx_u32 = Vec::<u32>::new();
     let consumer = |chunk: &mut LmUnifiedStreamingChunk| {
         let rows = chunk.rows;
         if rows > 0 {
-            let g_slice = &chunk.g_block[..rows * n];
             let gx_slice = &mut chunk.qg_block[..rows * rhs_cols];
-            row_major_block_mul_mat_f32_lm(
-                g_slice,
-                rows,
-                n,
-                rhs_f32.as_slice(),
-                rhs_cols,
-                gx_slice,
-                pool.as_ref(),
-            );
+            let mut used_gpu = false;
+            if let Some((gpu_ctx, gpu_rhs)) = gpu_state.as_ref() {
+                let packed_slice = &chunk.packed_block[..rows * bytes_per_snp];
+                if crate::bed2bit_gpu::build_centered_additive_luts_and_sumsq_f32(
+                    packed_slice,
+                    bytes_per_snp,
+                    &chunk.flip[..rows],
+                    &chunk.maf[..rows],
+                    None,
+                    0,
+                    rows,
+                    n_samples_full,
+                    sample_identity,
+                    sample_indices,
+                    selected_excluded_sample_indices,
+                    &mut gpu_luts,
+                    &mut chunk.ss_block,
+                    &mut gpu_ridx_u32,
+                )
+                .is_ok()
+                    && gpu_ctx
+                        .gemm_fwd_f32(
+                            packed_slice,
+                            bytes_per_snp,
+                            None,
+                            &gpu_luts,
+                            rows,
+                            n_samples_full,
+                            gpu_rhs,
+                            gx_slice,
+                        )
+                        .is_ok()
+                {
+                    used_gpu = true;
+                }
+            }
+            if !used_gpu {
+                if use_gpu_packed {
+                    let need_g = rows.saturating_mul(n);
+                    if chunk.g_block.len() < need_g {
+                        chunk.g_block.resize(need_g, 0.0_f32);
+                    }
+                    decode_centered_block_packed_model_f32(
+                        &chunk.packed_block[..rows * bytes_per_snp],
+                        bytes_per_snp,
+                        &chunk.flip[..rows],
+                        &chunk.maf[..rows],
+                        None,
+                        0,
+                        rows,
+                        if sample_identity { n_samples_full } else { n },
+                        PackedDecodeGeneticModel::Add,
+                        sample_identity,
+                        sample_subset_plan,
+                        dense_subset_pos,
+                        &mut chunk.g_block[..need_g],
+                    );
+                }
+                let g_slice = &chunk.g_block[..rows * n];
+                row_major_block_mul_mat_f32_lm(
+                    g_slice,
+                    rows,
+                    n,
+                    rhs_f32.as_slice(),
+                    rhs_cols,
+                    gx_slice,
+                    pool.as_ref(),
+                );
+                row_major_block_sumsq_f64(
+                    g_slice,
+                    rows,
+                    n,
+                    &mut chunk.ss_block[..rows],
+                    pool.as_ref(),
+                );
+            }
             row_major_block_first_col_f32_to_f64(
                 gx_slice,
                 rows,
@@ -1540,7 +1641,6 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
                 &mut chunk.gy_block[..rows],
                 pool.as_ref(),
             );
-            row_major_block_sumsq_f64(g_slice, rows, n, &mut chunk.ss_block[..rows], pool.as_ref());
             if q_rank > 0 {
                 for row_idx in 0..rows {
                     let qg_row = &gx_slice[row_idx * rhs_cols + 1..row_idx * rhs_cols + 1 + q_rank];

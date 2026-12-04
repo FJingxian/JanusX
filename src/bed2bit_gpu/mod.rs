@@ -1,0 +1,1549 @@
+//! Cross-platform 2-bit PLINK BED GPU acceleration abstraction.
+//!
+//! Computes:
+//! - Forward: `Y(M, K) = Z_2bit(M, N) * V(N, K)`
+//! - Fused Gram action: `Y(N, K) = Z_2bit(M, N)^T * (Z_2bit(M, N) * V(N, K))`
+//!
+//! directly from 2-bit packed PLINK BED bytes using per-SNP 4-entry float LUTs
+//! (zero dense float genotype materialization).
+//!
+//! Backends:
+//! - macOS (`cfg(jx_metal_bed2bit)`): Native Metal backend with `simdgroup_matrix` 8x8
+//!   hardware matrix multiply + threadgroup SRAM tiling (`kernels.metal` + `metal_bridge.mm`).
+//! - Other platforms: Clean no-op fallback (ready for future CUDA / Ascend backends).
+//!
+//! Runtime control via `JX_BED2BIT_GPU`:
+//! - `auto` (default): use GPU when available and workload exceeds launch threshold.
+//! - `metal` / `on` / `1` / `force`: force GPU when a device is available (ignores size threshold).
+//! - `off` / `0` / `cpu` / `false`: disable GPU and stay on CPU.
+
+use pyo3::prelude::*;
+use rayon::prelude::*;
+use std::sync::{Arc, OnceLock};
+
+/// Runtime selection mode for the 2-bit BED GPU backend.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Bed2BitGpuMode {
+    Auto,
+    Force,
+    Off,
+}
+
+impl Bed2BitGpuMode {
+    pub(crate) fn from_env() -> Self {
+        match std::env::var("JX_BED2BIT_GPU") {
+            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "off" | "0" | "false" | "no" | "cpu" => Self::Off,
+                "metal" | "on" | "1" | "true" | "yes" | "force" => Self::Force,
+                _ => Self::Auto,
+            },
+            Err(_) => Self::Auto,
+        }
+    }
+}
+
+/// Formats an accurate execution-status tag distinguishing actual GPU execution from CPU fallback.
+pub(crate) fn format_gpu_exec_tag(
+    base: Option<&str>,
+    gpu_ok_chunks: u64,
+    gpu_fallback_chunks: u64,
+) -> String {
+    let Some(tag) = base else {
+        return "off".to_string();
+    };
+    match (gpu_ok_chunks, gpu_fallback_chunks) {
+        (0, 0) => format!("{tag}(idle)"),
+        (ok, 0) => format!("{tag}(ok={ok})"),
+        (0, fb) => format!("cpu({tag}_fallback={fb})"),
+        (ok, fb) => format!("{tag}(ok={ok},fallback={fb})"),
+    }
+}
+
+/// Formats an accurate execution-status tag for PCG where resident Metal, streaming Metal,
+/// and CPU fallback can occur independently across iterations.
+pub(crate) fn format_pcg_gpu_exec_tag(
+    backend: Option<&str>,
+    resident_planned: bool,
+    resident_ok: u64,
+    stream_ok: u64,
+    cpu_fallback: u64,
+) -> String {
+    let Some(tag) = backend else {
+        return "off".to_string();
+    };
+    match (resident_ok, stream_ok, cpu_fallback) {
+        (0, 0, 0) => {
+            if resident_planned {
+                format!("{tag}:resident(idle)")
+            } else {
+                format!("{tag}:stream(idle)")
+            }
+        }
+        (r, 0, 0) => format!("{tag}:resident(ok={r})"),
+        (0, s, 0) => format!("{tag}:stream(ok={s})"),
+        (r, s, 0) => format!("{tag}:resident(ok={r})+stream(ok={s})"),
+        (0, 0, fb) => format!("cpu({tag}_fallback={fb})"),
+        (r, 0, fb) => format!("{tag}:resident(ok={r},cpu_fallback={fb})"),
+        (0, s, fb) => format!("{tag}:stream(ok={s},cpu_fallback={fb})"),
+        (r, s, fb) => format!("{tag}:resident(ok={r})+stream(ok={s},cpu_fallback={fb})"),
+    }
+}
+
+/// Minimum FLOP-equivalent (`rows * n * k`) for `Auto` mode to offload a chunk to GPU.
+/// Below this threshold, CPU BLAS is typically faster than GPU command submission overhead.
+const AUTO_MIN_WORK_ELEMENTS: u64 = 4_000_000;
+
+/// Precomputed 256-entry lookup table counting occurrences of each 2-bit code
+/// (`00`, `01`, `10`, `11`) in a single PLINK BED byte.
+static BYTE_CODE_COUNTS: OnceLock<[[u8; 4]; 256]> = OnceLock::new();
+
+#[inline]
+fn byte_code_counts() -> &'static [[u8; 4]; 256] {
+    BYTE_CODE_COUNTS.get_or_init(|| {
+        let mut lut = [[0u8; 4]; 256];
+        for byte_val in 0..256usize {
+            let mut c = [0u8; 4];
+            for lane in 0..4usize {
+                let code = (byte_val >> (lane * 2)) & 0b11;
+                c[code] += 1;
+            }
+            lut[byte_val] = c;
+        }
+        lut
+    })
+}
+
+/// 256-entry LUT packing `(c0, c2, c3)` counts per BED byte into a single `u64`:
+/// `c0 | (c2 << 20) | (c3 << 40)`. Code `0b01` (missing) contributes 0 to all three.
+/// Safe without overflow up to `2^20 - 1 = 1,048,575` samples.
+static BYTE_PACKED_C023: OnceLock<[u64; 256]> = OnceLock::new();
+
+#[inline]
+fn byte_packed_c023() -> &'static [u64; 256] {
+    BYTE_PACKED_C023.get_or_init(|| {
+        let mut lut = [0u64; 256];
+        for byte_val in 0..256usize {
+            let mut c0 = 0u64;
+            let mut c2 = 0u64;
+            let mut c3 = 0u64;
+            for lane in 0..4usize {
+                match (byte_val >> (lane * 2)) & 0b11 {
+                    0b00 => c0 += 1,
+                    0b10 => c2 += 1,
+                    0b11 => c3 += 1,
+                    _ => {}
+                }
+            }
+            lut[byte_val] = c0 | (c2 << 20) | (c3 << 40);
+        }
+        lut
+    })
+}
+
+/// Branchless byte-level 2-bit genotype counter for any unique sample subset (`< 1M` samples).
+/// Excluded sample lanes are masked to `0b01` (missing), contributing 0 to `(c0, c2, c3)`.
+pub(crate) struct Bit2SubsetCountPlan {
+    keep_mask: Vec<u8>,
+    excl_miss: Vec<u8>,
+    all_full_except_last: bool,
+}
+
+impl Bit2SubsetCountPlan {
+    pub(crate) fn new(bytes_per_snp: usize, sample_idx: &[usize]) -> Option<Self> {
+        if bytes_per_snp == 0 || sample_idx.len() >= (1usize << 20) {
+            return None;
+        }
+        let max_sid = bytes_per_snp.saturating_mul(4);
+        let mut keep_mask = vec![0u8; bytes_per_snp];
+        let mut excl_miss = vec![0x55u8; bytes_per_snp]; // 0b01_01_01_01 (all missing)
+        for &sid in sample_idx {
+            if sid >= max_sid {
+                return None;
+            }
+            let b = sid >> 2;
+            let shift = (sid & 3) * 2;
+            let bits = 0b11u8 << shift;
+            if (keep_mask[b] & bits) != 0 {
+                // Duplicate sample index: caller falls back to exact scalar loop.
+                return None;
+            }
+            keep_mask[b] |= bits;
+            excl_miss[b] &= !bits;
+        }
+        let all_full_except_last = keep_mask[..bytes_per_snp.saturating_sub(1)]
+            .iter()
+            .all(|&m| m == 0xFF);
+        Some(Self {
+            keep_mask,
+            excl_miss,
+            all_full_except_last,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn count_c023(&self, row: &[u8]) -> (u64, u64, u64) {
+        let lut = byte_packed_c023();
+        let n = self.keep_mask.len();
+        let mut acc0 = 0u64;
+        let mut acc1 = 0u64;
+        let mut acc2 = 0u64;
+        let mut acc3 = 0u64;
+        let mut b = 0usize;
+        if self.all_full_except_last && n > 0 {
+            let body = n - 1;
+            while b + 4 <= body {
+                acc0 += lut[row[b] as usize];
+                acc1 += lut[row[b + 1] as usize];
+                acc2 += lut[row[b + 2] as usize];
+                acc3 += lut[row[b + 3] as usize];
+                b += 4;
+            }
+            while b < body {
+                acc0 += lut[row[b] as usize];
+                b += 1;
+            }
+            let last = (row[body] & self.keep_mask[body]) | self.excl_miss[body];
+            acc0 += lut[last as usize];
+        } else {
+            while b + 4 <= n {
+                let m0 = (row[b] & self.keep_mask[b]) | self.excl_miss[b];
+                let m1 = (row[b + 1] & self.keep_mask[b + 1]) | self.excl_miss[b + 1];
+                let m2 = (row[b + 2] & self.keep_mask[b + 2]) | self.excl_miss[b + 2];
+                let m3 = (row[b + 3] & self.keep_mask[b + 3]) | self.excl_miss[b + 3];
+                acc0 += lut[m0 as usize];
+                acc1 += lut[m1 as usize];
+                acc2 += lut[m2 as usize];
+                acc3 += lut[m3 as usize];
+                b += 4;
+            }
+            while b < n {
+                let m = (row[b] & self.keep_mask[b]) | self.excl_miss[b];
+                acc0 += lut[m as usize];
+                b += 1;
+            }
+        }
+        let acc = (acc0 + acc1) + (acc2 + acc3);
+        const MASK20: u64 = (1u64 << 20) - 1;
+        (acc & MASK20, (acc >> 20) & MASK20, (acc >> 40) & MASK20)
+    }
+}
+
+/// Computes exact 2-bit code counts `[c0, c1, c2, c3]` over all `n_samples_full` samples.
+#[inline]
+fn count_2bit_codes_full(packed_row: &[u8], n_samples_full: usize) -> [u64; 4] {
+    let full_bytes = n_samples_full >> 2;
+    let rem = n_samples_full & 3;
+    let table = byte_code_counts();
+    let mut c = [0u64; 4];
+    for &b in &packed_row[..full_bytes] {
+        let cnt = table[b as usize];
+        c[0] += cnt[0] as u64;
+        c[1] += cnt[1] as u64;
+        c[2] += cnt[2] as u64;
+        c[3] += cnt[3] as u64;
+    }
+    if rem > 0 {
+        let last = packed_row[full_bytes];
+        for lane in 0..rem {
+            c[((last >> (lane * 2)) & 0b11) as usize] += 1;
+        }
+    }
+    c
+}
+
+/// Computes exact 2-bit code counts `[c0, c1, c2, c3]` over the active sample subset.
+#[inline]
+fn count_2bit_codes_subset(
+    packed_row: &[u8],
+    n_samples_full: usize,
+    sample_identity: bool,
+    sample_idx: &[usize],
+    excluded_sample_idx: Option<&[usize]>,
+) -> [u64; 4] {
+    if sample_identity {
+        count_2bit_codes_full(packed_row, n_samples_full)
+    } else if let Some(excluded) = excluded_sample_idx {
+        let mut counts = count_2bit_codes_full(packed_row, n_samples_full);
+        for &sid in excluded {
+            let code = ((packed_row[sid >> 2] >> ((sid & 3) * 2)) & 0b11) as usize;
+            counts[code] = counts[code].saturating_sub(1);
+        }
+        counts
+    } else {
+        let mut counts = [0u64; 4];
+        for &sid in sample_idx {
+            let code = ((packed_row[sid >> 2] >> ((sid & 3) * 2)) & 0b11) as usize;
+            counts[code] += 1;
+        }
+        counts
+    }
+}
+
+/// Computes the exact centered additive 4-entry LUT `[v00, v01, v10, v11]` and its exact
+/// `f64` sum-of-squares `sum_j (g_j)^2` for a single 2-bit packed PLINK BED row.
+#[inline]
+pub(crate) fn compute_centered_additive_lut_and_sumsq_f32(
+    packed_row: &[u8],
+    n_samples_full: usize,
+    sample_identity: bool,
+    sample_idx: &[usize],
+    excluded_sample_idx: Option<&[usize]>,
+    flip: bool,
+    row_maf: f32,
+) -> ([f32; 4], f64) {
+    let n = if sample_identity {
+        n_samples_full
+    } else {
+        sample_idx.len()
+    };
+    if n == 0 {
+        return ([0.0; 4], 0.0);
+    }
+    let mean_g = ((2.0_f64 * (row_maf as f64)).max(0.0)) as f32;
+    let raw = if flip {
+        [2.0_f32, mean_g, 1.0_f32, 0.0_f32]
+    } else {
+        [0.0_f32, mean_g, 1.0_f32, 2.0_f32]
+    };
+
+    let c = count_2bit_codes_subset(
+        packed_row,
+        n_samples_full,
+        sample_identity,
+        sample_idx,
+        excluded_sample_idx,
+    );
+
+    let sum_g = (c[0] as f64) * (raw[0] as f64)
+        + (c[1] as f64) * (raw[1] as f64)
+        + (c[2] as f64) * (raw[2] as f64)
+        + (c[3] as f64) * (raw[3] as f64);
+    let g_bar = (sum_g / (n as f64)) as f32;
+
+    let lut = [
+        raw[0] - g_bar,
+        raw[1] - g_bar,
+        raw[2] - g_bar,
+        raw[3] - g_bar,
+    ];
+    let sumsq = (c[0] as f64) * (lut[0] as f64) * (lut[0] as f64)
+        + (c[1] as f64) * (lut[1] as f64) * (lut[1] as f64)
+        + (c[2] as f64) * (lut[2] as f64) * (lut[2] as f64)
+        + (c[3] as f64) * (lut[3] as f64) * (lut[3] as f64);
+    (lut, sumsq)
+}
+
+/// Computes the exact centered additive 4-entry LUT `[v00, v01, v10, v11]` for a single
+/// 2-bit packed PLINK BED row over either all samples (`sample_identity == true`) or
+/// an arbitrary sample subset (`sample_idx`, optionally accelerated via `excluded_sample_idx`).
+#[inline]
+pub(crate) fn compute_centered_additive_lut_f32(
+    packed_row: &[u8],
+    n_samples_full: usize,
+    sample_identity: bool,
+    sample_idx: &[usize],
+    excluded_sample_idx: Option<&[usize]>,
+    flip: bool,
+    row_maf: f32,
+) -> [f32; 4] {
+    compute_centered_additive_lut_and_sumsq_f32(
+        packed_row,
+        n_samples_full,
+        sample_identity,
+        sample_idx,
+        excluded_sample_idx,
+        flip,
+        row_maf,
+    )
+    .0
+}
+
+/// Builds per-row centered additive LUTs (`rows * 4` floats) for a chunk of packed BED rows.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_centered_additive_luts_f32(
+    packed_flat: &[u8],
+    bytes_per_snp: usize,
+    row_flip: &[bool],
+    row_maf: &[f32],
+    row_indices: Option<&[usize]>,
+    row_start: usize,
+    rows: usize,
+    n_samples_full: usize,
+    sample_identity: bool,
+    sample_idx: &[usize],
+    excluded_sample_idx: Option<&[usize]>,
+    out_luts: &mut Vec<f32>,
+    out_row_indices_u32: &mut Vec<u32>,
+) -> Result<(), String> {
+    out_luts.resize(rows.saturating_mul(4), 0.0_f32);
+    if let Some(indices) = row_indices {
+        out_row_indices_u32.resize(rows, 0u32);
+        for off in 0..rows {
+            let src = indices[row_start + off];
+            let src_u32 = u32::try_from(src)
+                .map_err(|_| format!("row index {src} exceeds u32::MAX for GPU kernel"))?;
+            out_row_indices_u32[off] = src_u32;
+        }
+    } else {
+        out_row_indices_u32.clear();
+    }
+
+    if rows >= 256 {
+        out_luts
+            .par_chunks_mut(4)
+            .enumerate()
+            .for_each(|(off, dst)| {
+                let idx = row_start + off;
+                let src_row = row_indices.map(|v| v[idx]).unwrap_or(idx);
+                let row = &packed_flat[src_row * bytes_per_snp..(src_row + 1) * bytes_per_snp];
+                let lut = compute_centered_additive_lut_f32(
+                    row,
+                    n_samples_full,
+                    sample_identity,
+                    sample_idx,
+                    excluded_sample_idx,
+                    row_flip[idx],
+                    row_maf[idx],
+                );
+                dst.copy_from_slice(&lut);
+            });
+    } else {
+        for (off, dst) in out_luts.chunks_mut(4).enumerate() {
+            let idx = row_start + off;
+            let src_row = row_indices.map(|v| v[idx]).unwrap_or(idx);
+            let row = &packed_flat[src_row * bytes_per_snp..(src_row + 1) * bytes_per_snp];
+            let lut = compute_centered_additive_lut_f32(
+                row,
+                n_samples_full,
+                sample_identity,
+                sample_idx,
+                excluded_sample_idx,
+                row_flip[idx],
+                row_maf[idx],
+            );
+            dst.copy_from_slice(&lut);
+        }
+    }
+    Ok(())
+}
+
+/// Builds per-row centered additive LUTs (`rows * 4` floats) AND exact per-row `sumsq` (`rows` f64s)
+/// in a single 2-bit pass (used by GLM to eliminate float genotype materialization completely).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_centered_additive_luts_and_sumsq_f32(
+    packed_flat: &[u8],
+    bytes_per_snp: usize,
+    row_flip: &[bool],
+    row_maf: &[f32],
+    row_indices: Option<&[usize]>,
+    row_start: usize,
+    rows: usize,
+    n_samples_full: usize,
+    sample_identity: bool,
+    sample_idx: &[usize],
+    excluded_sample_idx: Option<&[usize]>,
+    out_luts: &mut Vec<f32>,
+    out_sumsq: &mut Vec<f64>,
+    out_row_indices_u32: &mut Vec<u32>,
+) -> Result<(), String> {
+    out_luts.resize(rows.saturating_mul(4), 0.0_f32);
+    out_sumsq.resize(rows, 0.0_f64);
+    if let Some(indices) = row_indices {
+        out_row_indices_u32.resize(rows, 0u32);
+        for off in 0..rows {
+            let src = indices[row_start + off];
+            let src_u32 = u32::try_from(src)
+                .map_err(|_| format!("row index {src} exceeds u32::MAX for GPU kernel"))?;
+            out_row_indices_u32[off] = src_u32;
+        }
+    } else {
+        out_row_indices_u32.clear();
+    }
+
+    if rows >= 256 {
+        out_luts
+            .par_chunks_mut(4)
+            .zip(out_sumsq.par_iter_mut())
+            .enumerate()
+            .for_each(|(off, (dst_lut, dst_ss))| {
+                let idx = row_start + off;
+                let src_row = row_indices.map(|v| v[idx]).unwrap_or(idx);
+                let row = &packed_flat[src_row * bytes_per_snp..(src_row + 1) * bytes_per_snp];
+                let (lut, ss) = compute_centered_additive_lut_and_sumsq_f32(
+                    row,
+                    n_samples_full,
+                    sample_identity,
+                    sample_idx,
+                    excluded_sample_idx,
+                    row_flip[idx],
+                    row_maf[idx],
+                );
+                dst_lut.copy_from_slice(&lut);
+                *dst_ss = ss;
+            });
+    } else {
+        for (off, (dst_lut, dst_ss)) in out_luts.chunks_mut(4).zip(out_sumsq.iter_mut()).enumerate()
+        {
+            let idx = row_start + off;
+            let src_row = row_indices.map(|v| v[idx]).unwrap_or(idx);
+            let row = &packed_flat[src_row * bytes_per_snp..(src_row + 1) * bytes_per_snp];
+            let (lut, ss) = compute_centered_additive_lut_and_sumsq_f32(
+                row,
+                n_samples_full,
+                sample_identity,
+                sample_idx,
+                excluded_sample_idx,
+                row_flip[idx],
+                row_maf[idx],
+            );
+            dst_lut.copy_from_slice(&lut);
+            *dst_ss = ss;
+        }
+    }
+    Ok(())
+}
+
+/// Builds per-SNP standardized LUTs (`rows * 4` floats) matching `he.rs` and `rrblup.rs`:
+/// - `inv_sd == 0.0` (or non-finite) -> `[0.0; 4]`
+/// - `flip == false`: `[(0 - mean)*inv_sd, 0.0, (1 - mean)*inv_sd, (2 - mean)*inv_sd]`
+/// - `flip == true`:  `[(2 - mean)*inv_sd, 0.0, (1 - mean)*inv_sd, (0 - mean)*inv_sd]`
+pub(crate) fn build_standardized_luts_f32(
+    row_flip: &[bool],
+    row_mean: &[f32],
+    row_inv_sd: &[f32],
+    out_luts: &mut Vec<f32>,
+) {
+    let rows = row_flip.len();
+    debug_assert_eq!(row_mean.len(), rows);
+    debug_assert_eq!(row_inv_sd.len(), rows);
+    out_luts.resize(rows.saturating_mul(4), 0.0_f32);
+    for (r, dst) in out_luts.chunks_mut(4).enumerate() {
+        let inv_sd = row_inv_sd[r];
+        if inv_sd == 0.0 || !inv_sd.is_finite() {
+            dst.copy_from_slice(&[0.0; 4]);
+            continue;
+        }
+        let mean_g = row_mean[r];
+        let v0 = -mean_g * inv_sd;
+        let v1 = (1.0_f32 - mean_g) * inv_sd;
+        let v2 = (2.0_f32 - mean_g) * inv_sd;
+        if row_flip[r] {
+            dst.copy_from_slice(&[v2, 0.0, v1, v0]);
+        } else {
+            dst.copy_from_slice(&[v0, 0.0, v1, v2]);
+        }
+    }
+}
+
+// =============================================================================
+// macOS Metal FFI backend
+// =============================================================================
+#[cfg(jx_metal_bed2bit)]
+mod metal_ffi {
+    use std::ffi::{c_char, CStr, CString};
+
+    #[repr(C)]
+    pub(super) struct JxMetalBed2BitCtx {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    pub(super) struct JxMetalRhsMatrix {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    pub(super) struct JxMetalPackedMatrix {
+        _private: [u8; 0],
+    }
+
+    extern "C" {
+        pub(super) fn jx_metal_bed2bit_create(
+            msl_source: *const c_char,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> *mut JxMetalBed2BitCtx;
+        pub(super) fn jx_metal_bed2bit_destroy(ctx: *mut JxMetalBed2BitCtx);
+        pub(super) fn jx_metal_bed2bit_device_name(
+            ctx: *const JxMetalBed2BitCtx,
+            out_buf: *mut c_char,
+            out_cap: usize,
+        ) -> i32;
+        pub(super) fn jx_metal_bed2bit_max_working_set_bytes(ctx: *const JxMetalBed2BitCtx) -> u64;
+        pub(super) fn jx_metal_bed2bit_prepare_rhs(
+            ctx: *mut JxMetalBed2BitCtx,
+            rhs_data: *const f32,
+            n: u32,
+            k: u32,
+            rhs_is_transposed: u32,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> *mut JxMetalRhsMatrix;
+        pub(super) fn jx_metal_bed2bit_destroy_rhs(rhs: *mut JxMetalRhsMatrix);
+        pub(super) fn jx_metal_bed2bit_create_packed_matrix(
+            ctx: *mut JxMetalBed2BitCtx,
+            packed: *const u8,
+            packed_bytes: usize,
+            bytes_per_snp: u32,
+            row_indices: *const u32,
+            lut4: *const f32,
+            m_rows: u32,
+            n: u32,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> *mut JxMetalPackedMatrix;
+        pub(super) fn jx_metal_bed2bit_create_packed_matrix_uninit(
+            ctx: *mut JxMetalBed2BitCtx,
+            bytes_per_snp: u32,
+            lut4: *const f32,
+            m_rows: u32,
+            n: u32,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> *mut JxMetalPackedMatrix;
+        pub(super) fn jx_metal_bed2bit_packed_matrix_write_rows(
+            mat: *mut JxMetalPackedMatrix,
+            row_start: u32,
+            row_count: u32,
+            src_packed: *const u8,
+            src_bytes: usize,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+        pub(super) fn jx_metal_bed2bit_destroy_packed_matrix(mat: *mut JxMetalPackedMatrix);
+        pub(super) fn jx_metal_bed2bit_ztz_resident(
+            ctx: *mut JxMetalBed2BitCtx,
+            mat: *const JxMetalPackedMatrix,
+            v_rm: *const f32,
+            k: u32,
+            out_y_f64: *mut f64,
+            accumulate_into_out: u32,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+        pub(super) fn jx_metal_bed2bit_ztz_chunk(
+            ctx: *mut JxMetalBed2BitCtx,
+            packed: *const u8,
+            packed_bytes: usize,
+            bytes_per_snp: u32,
+            row_indices: *const u32,
+            lut4: *const f32,
+            m_rows: u32,
+            n: u32,
+            v_rm: *const f32,
+            k: u32,
+            out_y_f64: *mut f64,
+            accumulate_into_out: u32,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+        pub(super) fn jx_metal_bed2bit_gemm_fwd(
+            ctx: *mut JxMetalBed2BitCtx,
+            packed: *const u8,
+            packed_bytes: usize,
+            bytes_per_snp: u32,
+            row_indices: *const u32,
+            lut4: *const f32,
+            m_rows: u32,
+            n: u32,
+            rhs: *const JxMetalRhsMatrix,
+            out_y: *mut f32,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+    }
+
+    pub(super) const METAL_KERNELS_SRC: &str = include_str!("kernels.metal");
+
+    pub(super) fn c_err_to_string(buf: &[c_char]) -> String {
+        unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    pub(super) fn make_c_string(s: &str) -> Result<CString, String> {
+        CString::new(s).map_err(|_| "MSL source contains interior NUL byte".to_string())
+    }
+}
+
+/// Process-wide GPU context for 2-bit PLINK BED linear algebra.
+pub(crate) struct Bed2BitGpuContext {
+    #[cfg(jx_metal_bed2bit)]
+    raw: *mut metal_ffi::JxMetalBed2BitCtx,
+    backend_tag: String,
+    device_name: String,
+    max_working_set_bytes: u64,
+}
+
+#[cfg(jx_metal_bed2bit)]
+unsafe impl Send for Bed2BitGpuContext {}
+#[cfg(jx_metal_bed2bit)]
+unsafe impl Sync for Bed2BitGpuContext {}
+
+impl Drop for Bed2BitGpuContext {
+    fn drop(&mut self) {
+        #[cfg(jx_metal_bed2bit)]
+        unsafe {
+            if !self.raw.is_null() {
+                metal_ffi::jx_metal_bed2bit_destroy(self.raw);
+                self.raw = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+/// Pre-uploaded, padded RHS matrix `V(N, K)` residing in GPU shared memory.
+pub(crate) struct Bed2BitRhsMatrix {
+    #[cfg(jx_metal_bed2bit)]
+    raw: *mut metal_ffi::JxMetalRhsMatrix,
+    n: usize,
+    k: usize,
+}
+
+#[cfg(jx_metal_bed2bit)]
+unsafe impl Send for Bed2BitRhsMatrix {}
+#[cfg(jx_metal_bed2bit)]
+unsafe impl Sync for Bed2BitRhsMatrix {}
+
+impl Drop for Bed2BitRhsMatrix {
+    fn drop(&mut self) {
+        #[cfg(jx_metal_bed2bit)]
+        unsafe {
+            if !self.raw.is_null() {
+                metal_ffi::jx_metal_bed2bit_destroy_rhs(self.raw);
+                self.raw = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+/// Persistent 2-bit packed PLINK BED matrix + per-SNP LUTs residing in GPU memory.
+/// Amortizes upload cost across repeated `Z^T(Z V)` calls (e.g. 20–100+ PCG iterations).
+pub(crate) struct Bed2BitPackedMatrix {
+    #[cfg(jx_metal_bed2bit)]
+    raw: *mut metal_ffi::JxMetalPackedMatrix,
+    m_rows: usize,
+    n: usize,
+}
+
+#[cfg(jx_metal_bed2bit)]
+unsafe impl Send for Bed2BitPackedMatrix {}
+#[cfg(jx_metal_bed2bit)]
+unsafe impl Sync for Bed2BitPackedMatrix {}
+
+impl Bed2BitPackedMatrix {
+    /// Writes a contiguous block of `row_count` packed 2-bit SNP rows starting at `row_start`
+    /// into a matrix allocated by `Bed2BitGpuContext::create_packed_matrix_streaming`.
+    pub(crate) fn write_rows(
+        &mut self,
+        row_start: usize,
+        row_count: usize,
+        src_packed: &[u8],
+    ) -> Result<(), String> {
+        if row_count == 0 {
+            return Ok(());
+        }
+        #[cfg(jx_metal_bed2bit)]
+        {
+            let st_u32 = u32::try_from(row_start).map_err(|_| "row_start exceeds u32::MAX")?;
+            let cnt_u32 = u32::try_from(row_count).map_err(|_| "row_count exceeds u32::MAX")?;
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let rc = unsafe {
+                metal_ffi::jx_metal_bed2bit_packed_matrix_write_rows(
+                    self.raw,
+                    st_u32,
+                    cnt_u32,
+                    src_packed.as_ptr(),
+                    src_packed.len(),
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(metal_ffi::c_err_to_string(&err_buf));
+            }
+            Ok(())
+        }
+        #[cfg(not(jx_metal_bed2bit))]
+        {
+            let _ = (row_start, src_packed);
+            Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+}
+
+impl Drop for Bed2BitPackedMatrix {
+    fn drop(&mut self) {
+        #[cfg(jx_metal_bed2bit)]
+        unsafe {
+            if !self.raw.is_null() {
+                metal_ffi::jx_metal_bed2bit_destroy_packed_matrix(self.raw);
+                self.raw = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+static GLOBAL_GPU_CTX: OnceLock<Result<Arc<Bed2BitGpuContext>, String>> = OnceLock::new();
+
+impl Bed2BitGpuContext {
+    /// Returns the process-wide cached GPU context, or an error if unavailable.
+    pub(crate) fn global() -> Result<Arc<Self>, String> {
+        GLOBAL_GPU_CTX
+            .get_or_init(Self::try_init)
+            .as_ref()
+            .map(Arc::clone)
+            .map_err(Clone::clone)
+    }
+
+    /// Returns a GPU context if enabled by `JX_BED2BIT_GPU` (`auto` or forced) and available
+    /// for the given workload. Used for verified high-speedup paths (rrBLUP-PCG, HE).
+    pub(crate) fn maybe_for_workload(rows: usize, n: usize, k: usize) -> Option<Arc<Self>> {
+        let mode = Bed2BitGpuMode::from_env();
+        if mode == Bed2BitGpuMode::Off {
+            return None;
+        }
+        if mode == Bed2BitGpuMode::Auto {
+            let work = (rows as u64)
+                .saturating_mul(n as u64)
+                .saturating_mul(k as u64);
+            if work < AUTO_MIN_WORK_ELEMENTS {
+                return None;
+            }
+        }
+        Self::global().ok()
+    }
+
+    /// Returns a GPU context ONLY when explicitly requested (`JX_BED2BIT_GPU=metal|on|1|force`).
+    /// Used for opt-in paths (FvLMM, GLM/LM) whose default auto-enablement is not yet warranted.
+    pub(crate) fn maybe_for_opt_in_workload(
+        _rows: usize,
+        _n: usize,
+        _k: usize,
+    ) -> Option<Arc<Self>> {
+        if Bed2BitGpuMode::from_env() != Bed2BitGpuMode::Force {
+            return None;
+        }
+        Self::global().ok()
+    }
+
+    #[cfg(jx_metal_bed2bit)]
+    fn try_init() -> Result<Arc<Self>, String> {
+        let c_src = metal_ffi::make_c_string(metal_ffi::METAL_KERNELS_SRC)?;
+        let mut err_buf = [0 as std::ffi::c_char; 1024];
+        let raw = unsafe {
+            metal_ffi::jx_metal_bed2bit_create(c_src.as_ptr(), err_buf.as_mut_ptr(), err_buf.len())
+        };
+        if raw.is_null() {
+            return Err(metal_ffi::c_err_to_string(&err_buf));
+        }
+        let mut name_buf = [0 as std::ffi::c_char; 256];
+        let name_len = unsafe {
+            metal_ffi::jx_metal_bed2bit_device_name(raw, name_buf.as_mut_ptr(), name_buf.len())
+        };
+        let device_name = if name_len > 0 {
+            metal_ffi::c_err_to_string(&name_buf)
+        } else {
+            "Apple Metal GPU".to_string()
+        };
+        let max_working_set_bytes =
+            unsafe { metal_ffi::jx_metal_bed2bit_max_working_set_bytes(raw) };
+        Ok(Arc::new(Self {
+            raw,
+            backend_tag: "metal".to_string(),
+            device_name,
+            max_working_set_bytes,
+        }))
+    }
+
+    #[cfg(not(jx_metal_bed2bit))]
+    fn try_init() -> Result<Arc<Self>, String> {
+        Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+    }
+
+    pub(crate) fn backend_tag(&self) -> &str {
+        &self.backend_tag
+    }
+
+    pub(crate) fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    /// Returns whether a resident packed matrix of `(packed_bytes + lut_bytes)` fits safely
+    /// within the GPU's recommended working set (capped at 75% to leave headroom for scratch).
+    pub(crate) fn can_hold_resident(&self, packed_bytes: usize, m_rows: usize) -> bool {
+        let max_ws = self.max_working_set_bytes;
+        if max_ws == 0 {
+            return false;
+        }
+        let need = (packed_bytes as u64)
+            .saturating_add((m_rows as u64).saturating_mul(16))
+            .saturating_add(256 * 1024 * 1024);
+        need <= (max_ws.saturating_mul(3) / 4)
+    }
+
+    /// Uploads `U_sub(n, n)` (passed as row-major `u_t_sub = U_sub^T`) expanded to
+    /// `U_full(n_samples_full, n)` where excluded BED sample rows are zero-filled.
+    /// This enables zero-decode 2-bit GPU rotation for arbitrary unique sample subsets/orders.
+    pub(crate) fn prepare_ut_with_sample_idx_f32(
+        &self,
+        u_t_sub: &[f32],
+        n_samples_full: usize,
+        sample_identity: bool,
+        sample_idx: &[usize],
+    ) -> Result<Bed2BitRhsMatrix, String> {
+        let n = sample_idx.len();
+        if n == 0 || n_samples_full == 0 {
+            return Err("prepare_ut_with_sample_idx_f32: empty dimensions".to_string());
+        }
+        if u_t_sub.len() < n.saturating_mul(n) {
+            return Err("prepare_ut_with_sample_idx_f32: u_t_sub too small".to_string());
+        }
+        if sample_identity {
+            return self.prepare_rhs_f32(u_t_sub, n, n, true);
+        }
+        let mut seen = vec![false; n_samples_full];
+        for &sid in sample_idx {
+            if sid >= n_samples_full || seen[sid] {
+                return Err(
+                    "prepare_ut_with_sample_idx_f32: invalid or duplicate sample index".to_string(),
+                );
+            }
+            seen[sid] = true;
+        }
+        let mut u_full = vec![0.0_f32; n_samples_full.saturating_mul(n)];
+        for (out_j, &sid) in sample_idx.iter().enumerate() {
+            let dst_row = &mut u_full[sid * n..(sid + 1) * n];
+            for col in 0..n {
+                dst_row[col] = u_t_sub[col * n + out_j];
+            }
+        }
+        self.prepare_rhs_f32(&u_full, n_samples_full, n, false)
+    }
+
+    /// Uploads a row-major `rhs_sub(n, k)` expanded to `rhs_full(n_samples_full, k)` where
+    /// excluded BED sample rows are zero-filled (used by GLM for `[y, Q]`).
+    pub(crate) fn prepare_rhs_with_sample_idx_f32(
+        &self,
+        rhs_sub: &[f32],
+        n_samples_full: usize,
+        k: usize,
+        sample_identity: bool,
+        sample_idx: &[usize],
+    ) -> Result<Bed2BitRhsMatrix, String> {
+        let n = sample_idx.len();
+        if n == 0 || k == 0 || n_samples_full == 0 {
+            return Err("prepare_rhs_with_sample_idx_f32: empty dimensions".to_string());
+        }
+        if rhs_sub.len() < n.saturating_mul(k) {
+            return Err("prepare_rhs_with_sample_idx_f32: rhs_sub too small".to_string());
+        }
+        if sample_identity {
+            return self.prepare_rhs_f32(rhs_sub, n, k, false);
+        }
+        let mut seen = vec![false; n_samples_full];
+        for &sid in sample_idx {
+            if sid >= n_samples_full || seen[sid] {
+                return Err(
+                    "prepare_rhs_with_sample_idx_f32: invalid or duplicate sample index"
+                        .to_string(),
+                );
+            }
+            seen[sid] = true;
+        }
+        let mut rhs_full = vec![0.0_f32; n_samples_full.saturating_mul(k)];
+        for (out_j, &sid) in sample_idx.iter().enumerate() {
+            let src_row = &rhs_sub[out_j * k..(out_j + 1) * k];
+            let dst_row = &mut rhs_full[sid * k..(sid + 1) * k];
+            dst_row.copy_from_slice(src_row);
+        }
+        self.prepare_rhs_f32(&rhs_full, n_samples_full, k, false)
+    }
+
+    /// Uploads a row-major RHS matrix `V(n, k)` (or `V^T(k, n)` when `rhs_is_transposed = true`)
+    /// into GPU shared memory, padded for `simdgroup_matrix` tiling.
+    pub(crate) fn prepare_rhs_f32(
+        &self,
+        rhs_data: &[f32],
+        n: usize,
+        k: usize,
+        rhs_is_transposed: bool,
+    ) -> Result<Bed2BitRhsMatrix, String> {
+        if n == 0 || k == 0 {
+            return Err("prepare_rhs_f32: n and k must be > 0".to_string());
+        }
+        if rhs_data.len() < n.saturating_mul(k) {
+            return Err(format!(
+                "prepare_rhs_f32: rhs_data too small (got {}, need {})",
+                rhs_data.len(),
+                n.saturating_mul(k)
+            ));
+        }
+        #[cfg(jx_metal_bed2bit)]
+        {
+            let n_u32 = u32::try_from(n).map_err(|_| "n exceeds u32::MAX".to_string())?;
+            let k_u32 = u32::try_from(k).map_err(|_| "k exceeds u32::MAX".to_string())?;
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let raw = unsafe {
+                metal_ffi::jx_metal_bed2bit_prepare_rhs(
+                    self.raw,
+                    rhs_data.as_ptr(),
+                    n_u32,
+                    k_u32,
+                    if rhs_is_transposed { 1 } else { 0 },
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if raw.is_null() {
+                return Err(metal_ffi::c_err_to_string(&err_buf));
+            }
+            Ok(Bed2BitRhsMatrix { raw, n, k })
+        }
+        #[cfg(not(jx_metal_bed2bit))]
+        {
+            let _ = rhs_is_transposed;
+            Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+
+    /// Uploads a persistent 2-bit packed BED matrix + LUTs into GPU shared memory
+    /// for repeated `ztz_resident_f64` calls (e.g. rrBLUP-PCG iterations or HE probe batches).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_packed_matrix(
+        &self,
+        packed_flat: &[u8],
+        bytes_per_snp: usize,
+        row_indices_u32: Option<&[u32]>,
+        lut4: &[f32],
+        m_rows: usize,
+        n: usize,
+    ) -> Result<Bed2BitPackedMatrix, String> {
+        if m_rows == 0 || n == 0 {
+            return Err("create_packed_matrix: m_rows and n must be > 0".to_string());
+        }
+        if lut4.len() < m_rows.saturating_mul(4) {
+            return Err("create_packed_matrix: lut4 too small".to_string());
+        }
+        if let Some(ridx) = row_indices_u32 {
+            if ridx.len() < m_rows {
+                return Err("create_packed_matrix: row_indices_u32 too small".to_string());
+            }
+        }
+        #[cfg(jx_metal_bed2bit)]
+        {
+            let bps_u32 =
+                u32::try_from(bytes_per_snp).map_err(|_| "bytes_per_snp exceeds u32::MAX")?;
+            let m_u32 = u32::try_from(m_rows).map_err(|_| "m_rows exceeds u32::MAX")?;
+            let n_u32 = u32::try_from(n).map_err(|_| "n exceeds u32::MAX")?;
+            let ridx_ptr = row_indices_u32
+                .map(|s| s.as_ptr())
+                .unwrap_or(std::ptr::null());
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let raw = unsafe {
+                metal_ffi::jx_metal_bed2bit_create_packed_matrix(
+                    self.raw,
+                    packed_flat.as_ptr(),
+                    packed_flat.len(),
+                    bps_u32,
+                    ridx_ptr,
+                    lut4.as_ptr(),
+                    m_u32,
+                    n_u32,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if raw.is_null() {
+                return Err(metal_ffi::c_err_to_string(&err_buf));
+            }
+            Ok(Bed2BitPackedMatrix { raw, m_rows, n })
+        }
+        #[cfg(not(jx_metal_bed2bit))]
+        {
+            let _ = (packed_flat, bytes_per_snp, row_indices_u32);
+            Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+
+    /// Allocates a contiguous resident 2-bit GPU matrix (`m_rows * bytes_per_snp`) whose packed
+    /// rows will be streamed in chunks via `Bed2BitPackedMatrix::write_rows`.
+    /// Avoids allocating an extra multi-GB host copy when preloading a `WindowedBedMatrix`.
+    pub(crate) fn create_packed_matrix_streaming(
+        &self,
+        bytes_per_snp: usize,
+        lut4: &[f32],
+        m_rows: usize,
+        n: usize,
+    ) -> Result<Bed2BitPackedMatrix, String> {
+        if m_rows == 0 || n == 0 {
+            return Err("create_packed_matrix_streaming: m_rows and n must be > 0".to_string());
+        }
+        if lut4.len() < m_rows.saturating_mul(4) {
+            return Err("create_packed_matrix_streaming: lut4 too small".to_string());
+        }
+        #[cfg(jx_metal_bed2bit)]
+        {
+            let bps_u32 =
+                u32::try_from(bytes_per_snp).map_err(|_| "bytes_per_snp exceeds u32::MAX")?;
+            let m_u32 = u32::try_from(m_rows).map_err(|_| "m_rows exceeds u32::MAX")?;
+            let n_u32 = u32::try_from(n).map_err(|_| "n exceeds u32::MAX")?;
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let raw = unsafe {
+                metal_ffi::jx_metal_bed2bit_create_packed_matrix_uninit(
+                    self.raw,
+                    bps_u32,
+                    lut4.as_ptr(),
+                    m_u32,
+                    n_u32,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if raw.is_null() {
+                return Err(metal_ffi::c_err_to_string(&err_buf));
+            }
+            Ok(Bed2BitPackedMatrix { raw, m_rows, n })
+        }
+        #[cfg(not(jx_metal_bed2bit))]
+        {
+            let _ = bytes_per_snp;
+            Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+
+    /// Computes `out_y_f64(n, k) [+]= Z_2bit^T * (Z_2bit * v_rm(n, k))` against a resident GPU matrix.
+    pub(crate) fn ztz_resident_f64(
+        &self,
+        mat: &Bed2BitPackedMatrix,
+        v_rm: &[f32],
+        k: usize,
+        out_y_f64: &mut [f64],
+        accumulate: bool,
+    ) -> Result<(), String> {
+        if mat.m_rows == 0 || mat.n == 0 || k == 0 {
+            return Ok(());
+        }
+        let need = mat.n.saturating_mul(k);
+        if v_rm.len() < need || out_y_f64.len() < need {
+            return Err("ztz_resident_f64: v_rm or out_y_f64 buffer too small".to_string());
+        }
+        #[cfg(jx_metal_bed2bit)]
+        {
+            let k_u32 = u32::try_from(k).map_err(|_| "k exceeds u32::MAX".to_string())?;
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let rc = unsafe {
+                metal_ffi::jx_metal_bed2bit_ztz_resident(
+                    self.raw,
+                    mat.raw,
+                    v_rm.as_ptr(),
+                    k_u32,
+                    out_y_f64.as_mut_ptr(),
+                    if accumulate { 1 } else { 0 },
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(metal_ffi::c_err_to_string(&err_buf));
+            }
+            Ok(())
+        }
+        #[cfg(not(jx_metal_bed2bit))]
+        {
+            let _ = (mat, v_rm, out_y_f64, accumulate);
+            Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+
+    /// Computes `out_y_f64(n, k) [+]= Z_chunk^T * (Z_chunk * v_rm(n, k))` for a streamed 2-bit chunk.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ztz_chunk_f64(
+        &self,
+        packed_flat: &[u8],
+        bytes_per_snp: usize,
+        row_indices_u32: Option<&[u32]>,
+        lut4: &[f32],
+        m_rows: usize,
+        n: usize,
+        v_rm: &[f32],
+        k: usize,
+        out_y_f64: &mut [f64],
+        accumulate: bool,
+    ) -> Result<(), String> {
+        if m_rows == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        let need = n.saturating_mul(k);
+        if lut4.len() < m_rows.saturating_mul(4) || v_rm.len() < need || out_y_f64.len() < need {
+            return Err("ztz_chunk_f64: buffer too small".to_string());
+        }
+        if let Some(ridx) = row_indices_u32 {
+            if ridx.len() < m_rows {
+                return Err("ztz_chunk_f64: row_indices_u32 too small".to_string());
+            }
+        }
+        #[cfg(jx_metal_bed2bit)]
+        {
+            let bps_u32 =
+                u32::try_from(bytes_per_snp).map_err(|_| "bytes_per_snp exceeds u32::MAX")?;
+            let m_u32 = u32::try_from(m_rows).map_err(|_| "m_rows exceeds u32::MAX")?;
+            let n_u32 = u32::try_from(n).map_err(|_| "n exceeds u32::MAX")?;
+            let k_u32 = u32::try_from(k).map_err(|_| "k exceeds u32::MAX")?;
+            let ridx_ptr = row_indices_u32
+                .map(|s| s.as_ptr())
+                .unwrap_or(std::ptr::null());
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let rc = unsafe {
+                metal_ffi::jx_metal_bed2bit_ztz_chunk(
+                    self.raw,
+                    packed_flat.as_ptr(),
+                    packed_flat.len(),
+                    bps_u32,
+                    ridx_ptr,
+                    lut4.as_ptr(),
+                    m_u32,
+                    n_u32,
+                    v_rm.as_ptr(),
+                    k_u32,
+                    out_y_f64.as_mut_ptr(),
+                    if accumulate { 1 } else { 0 },
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(metal_ffi::c_err_to_string(&err_buf));
+            }
+            Ok(())
+        }
+        #[cfg(not(jx_metal_bed2bit))]
+        {
+            let _ = (
+                packed_flat,
+                bytes_per_snp,
+                row_indices_u32,
+                lut4,
+                v_rm,
+                out_y_f64,
+                accumulate,
+            );
+            Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+
+    /// Computes `out_y(m_rows, rhs.k) = Z_2bit(m_rows, n) * V(n, rhs.k)` directly from
+    /// 2-bit packed PLINK BED bytes and per-row 4-entry float LUTs.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gemm_fwd_f32(
+        &self,
+        packed_flat: &[u8],
+        bytes_per_snp: usize,
+        row_indices_u32: Option<&[u32]>,
+        lut4: &[f32],
+        m_rows: usize,
+        n: usize,
+        rhs: &Bed2BitRhsMatrix,
+        out_y: &mut [f32],
+    ) -> Result<(), String> {
+        if m_rows == 0 || n == 0 {
+            return Ok(());
+        }
+        if rhs.n != n {
+            return Err(format!(
+                "gemm_fwd_f32: RHS sample mismatch (rhs.n={}, n={})",
+                rhs.n, n
+            ));
+        }
+        if lut4.len() < m_rows.saturating_mul(4) {
+            return Err("gemm_fwd_f32: lut4 buffer too small".to_string());
+        }
+        if out_y.len() < m_rows.saturating_mul(rhs.k) {
+            return Err("gemm_fwd_f32: out_y buffer too small".to_string());
+        }
+        if let Some(ridx) = row_indices_u32 {
+            if ridx.len() < m_rows {
+                return Err("gemm_fwd_f32: row_indices_u32 too small".to_string());
+            }
+        }
+
+        #[cfg(jx_metal_bed2bit)]
+        {
+            let bps_u32 =
+                u32::try_from(bytes_per_snp).map_err(|_| "bytes_per_snp exceeds u32::MAX")?;
+            let m_u32 = u32::try_from(m_rows).map_err(|_| "m_rows exceeds u32::MAX")?;
+            let n_u32 = u32::try_from(n).map_err(|_| "n exceeds u32::MAX")?;
+            let ridx_ptr = row_indices_u32
+                .map(|s| s.as_ptr())
+                .unwrap_or(std::ptr::null());
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let rc = unsafe {
+                metal_ffi::jx_metal_bed2bit_gemm_fwd(
+                    self.raw,
+                    packed_flat.as_ptr(),
+                    packed_flat.len(),
+                    bps_u32,
+                    ridx_ptr,
+                    lut4.as_ptr(),
+                    m_u32,
+                    n_u32,
+                    rhs.raw,
+                    out_y.as_mut_ptr(),
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(metal_ffi::c_err_to_string(&err_buf));
+            }
+            Ok(())
+        }
+        #[cfg(not(jx_metal_bed2bit))]
+        {
+            let _ = (packed_flat, bytes_per_snp, row_indices_u32);
+            Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+}
+
+/// Returns a human-readable descriptor of the active `bed2bit_gpu` backend,
+/// e.g. `"metal:Apple M1 Pro"` or `"cpu (disabled)"` / `"cpu (unavailable)"`.
+#[pyfunction]
+pub fn bed2bit_gpu_backend_info() -> String {
+    if Bed2BitGpuMode::from_env() == Bed2BitGpuMode::Off {
+        return "cpu (disabled by JX_BED2BIT_GPU)".to_string();
+    }
+    match Bed2BitGpuContext::global() {
+        Ok(ctx) => format!("{}:{}", ctx.backend_tag(), ctx.device_name()),
+        Err(reason) => format!("cpu ({reason})"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        build_centered_additive_luts_f32, compute_centered_additive_lut_f32, Bed2BitGpuContext,
+    };
+    use crate::decode::decode_centered_block_packed_f32;
+    use crate::lmm_common::rotate_snp_block_with_ut;
+
+    #[test]
+    fn centered_additive_lut_matches_cpu_decode_exactly() {
+        let n = 13usize;
+        let bps = (n + 3) / 4;
+        let packed: Vec<u8> = vec![
+            0b11_10_01_00,
+            0b00_11_10_01,
+            0b10_01_00_11,
+            0b11_01_10_11,
+            0b00_00_00_00,
+            0b10_10_10_10,
+            0b11_11_11_11,
+            0b00_00_00_01,
+            0b01_01_01_01,
+            0b11_00_10_01,
+            0b00_10_11_00,
+            0b10_10_10_10,
+            0b10_11_00_01,
+            0b01_10_11_00,
+            0b11_00_01_10,
+            0b01_00_11_00,
+            0b11_11_10_10,
+            0b00_00_01_01,
+            0b10_10_11_11,
+            0b11_11_11_00,
+        ];
+        let flip = [false, true, false, true, false];
+        let maf = [0.25_f32, 0.42_f32, 0.15_f32, 0.50_f32, 0.08_f32];
+
+        let mut cpu_decoded = vec![0.0_f32; 5 * n];
+        decode_centered_block_packed_f32(
+            &packed,
+            bps,
+            &flip,
+            &maf,
+            None,
+            0,
+            5,
+            n,
+            true,
+            None,
+            None,
+            &mut cpu_decoded,
+        );
+
+        let identity_idx: Vec<usize> = (0..n).collect();
+        for r in 0..5 {
+            let row = &packed[r * bps..(r + 1) * bps];
+            let lut = compute_centered_additive_lut_f32(
+                row,
+                n,
+                true,
+                &identity_idx,
+                None,
+                flip[r],
+                maf[r],
+            );
+            for j in 0..n {
+                let code = ((row[j >> 2] >> ((j & 3) * 2)) & 0b11) as usize;
+                let got = lut[code];
+                let expected = cpu_decoded[r * n + j];
+                assert!(
+                    (got - expected).abs() <= 1e-6,
+                    "row={r} j={j}: got={got}, expected={expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_gemm_fwd_matches_cpu_rotate_when_metal_available() {
+        let Ok(ctx) = Bed2BitGpuContext::global() else {
+            return;
+        };
+
+        let n = 67usize;
+        let m_total = 80usize;
+        let bps = (n + 3) / 4;
+        let mut packed = vec![0u8; m_total * bps];
+        for (i, b) in packed.iter_mut().enumerate() {
+            *b = ((i * 73 + 19) % 251) as u8;
+        }
+        let row_indices: Vec<usize> = (0..m_total).step_by(2).collect();
+        let rows = row_indices.len();
+        let flip: Vec<bool> = (0..rows).map(|i| i % 3 == 0).collect();
+        let maf: Vec<f32> = (0..rows).map(|i| 0.05 + 0.01 * (i as f32 % 40.0)).collect();
+
+        let mut u_t = vec![0.0_f32; n * n];
+        for r in 0..n {
+            for c in 0..n {
+                u_t[r * n + c] = (((r * 31 + c * 17) % 97) as f32 - 48.0) * 0.01;
+            }
+        }
+
+        let mut g_cpu = vec![0.0_f32; rows * n];
+        decode_centered_block_packed_f32(
+            &packed,
+            bps,
+            &flip,
+            &maf,
+            Some(&row_indices),
+            0,
+            rows,
+            n,
+            true,
+            None,
+            None,
+            &mut g_cpu,
+        );
+        let mut rot_cpu = vec![0.0_f32; rows * n];
+        rotate_snp_block_with_ut(&g_cpu, rows, n, &u_t, &mut rot_cpu);
+
+        let rhs = ctx
+            .prepare_rhs_f32(&u_t, n, n, true)
+            .expect("prepare transposed U on Metal");
+        let mut luts = Vec::new();
+        let mut ridx_u32 = Vec::new();
+        let identity_idx: Vec<usize> = (0..n).collect();
+        build_centered_additive_luts_f32(
+            &packed,
+            bps,
+            &flip,
+            &maf,
+            Some(&row_indices),
+            0,
+            rows,
+            n,
+            true,
+            &identity_idx,
+            None,
+            &mut luts,
+            &mut ridx_u32,
+        )
+        .expect("build LUTs");
+
+        let mut rot_gpu = vec![0.0_f32; rows * n];
+        ctx.gemm_fwd_f32(
+            &packed,
+            bps,
+            Some(&ridx_u32),
+            &luts,
+            rows,
+            n,
+            &rhs,
+            &mut rot_gpu,
+        )
+        .expect("Metal gemm_fwd_f32");
+
+        let mut max_abs = 0.0_f32;
+        let mut diff_sq = 0.0_f64;
+        let mut ref_sq = 0.0_f64;
+        for (&a, &b) in rot_gpu.iter().zip(rot_cpu.iter()) {
+            let d = (a - b).abs();
+            if d > max_abs {
+                max_abs = d;
+            }
+            diff_sq += (d as f64) * (d as f64);
+            ref_sq += (b as f64) * (b as f64);
+        }
+        let rel_l2 = (diff_sq / ref_sq.max(1e-30)).sqrt();
+        assert!(
+            rel_l2 < 1e-5 && max_abs < 1e-4,
+            "Metal vs CPU mismatch: rel_l2={rel_l2:.3e}, max_abs={max_abs:.3e}"
+        );
+    }
+
+    #[test]
+    fn bit2_subset_count_plan_matches_scalar_and_rejects_dups() {
+        let n_samples = 29usize;
+        let bps = (n_samples + 3) / 4;
+        let row: Vec<u8> = (0..bps).map(|i| ((i * 67 + 13) % 256) as u8).collect();
+        let scalar_c023 = |indices: &[usize]| -> (u64, u64, u64) {
+            let (mut c0, mut c2, mut c3) = (0u64, 0u64, 0u64);
+            for &sid in indices {
+                match (row[sid >> 2] >> ((sid & 3) * 2)) & 0b11 {
+                    0b00 => c0 += 1,
+                    0b10 => c2 += 1,
+                    0b11 => c3 += 1,
+                    _ => {}
+                }
+            }
+            (c0, c2, c3)
+        };
+
+        // Full samples (hits all_full_except_last fast path)
+        let full: Vec<usize> = (0..n_samples).collect();
+        let plan_full = super::Bit2SubsetCountPlan::new(bps, &full).expect("full plan");
+        assert!(plan_full.all_full_except_last);
+        assert_eq!(plan_full.count_c023(&row), scalar_c023(&full));
+
+        // Arbitrary shuffled subset (missing 1 sample + CV-like gaps)
+        let subset: Vec<usize> = vec![28, 0, 3, 4, 5, 7, 11, 14, 15, 19, 20, 22, 25];
+        let plan_sub = super::Bit2SubsetCountPlan::new(bps, &subset).expect("subset plan");
+        assert_eq!(plan_sub.count_c023(&row), scalar_c023(&subset));
+
+        // Duplicate index must return None so callers fall back to scalar loop
+        assert!(super::Bit2SubsetCountPlan::new(bps, &[0, 3, 3, 5]).is_none());
+    }
+
+    #[test]
+    fn format_pcg_gpu_exec_tag_distinguishes_resident_stream_and_cpu_fallback() {
+        assert_eq!(super::format_pcg_gpu_exec_tag(None, false, 0, 0, 0), "off");
+        assert_eq!(
+            super::format_pcg_gpu_exec_tag(Some("metal"), true, 40, 0, 0),
+            "metal:resident(ok=40)"
+        );
+        assert_eq!(
+            super::format_pcg_gpu_exec_tag(Some("metal"), true, 0, 12, 0),
+            "metal:stream(ok=12)"
+        );
+        assert_eq!(
+            super::format_pcg_gpu_exec_tag(Some("metal"), true, 5, 10, 0),
+            "metal:resident(ok=5)+stream(ok=10)"
+        );
+        assert_eq!(
+            super::format_pcg_gpu_exec_tag(Some("metal"), true, 0, 0, 8),
+            "cpu(metal_fallback=8)"
+        );
+    }
+}

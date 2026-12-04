@@ -107,12 +107,31 @@ pub(crate) struct HeApplyTiming {
     decode_secs: f64,
     xmul_secs: f64,
     xtmul_secs: f64,
+    gpu_attempted: bool,
+    gpu_ok_chunks: u64,
+    gpu_fallback_chunks: u64,
 }
 
 impl HeApplyTiming {
     #[inline]
     fn gemm_secs(&self) -> f64 {
         self.xmul_secs + self.xtmul_secs
+    }
+
+    fn combined_gpu_tag(&self, other: &Self) -> String {
+        let attempted = self.gpu_attempted || other.gpu_attempted;
+        let ok = self.gpu_ok_chunks.saturating_add(other.gpu_ok_chunks);
+        let fb = self
+            .gpu_fallback_chunks
+            .saturating_add(other.gpu_fallback_chunks);
+        let base = if attempted {
+            crate::bed2bit_gpu::Bed2BitGpuContext::global()
+                .ok()
+                .map(|c| c.backend_tag().to_string())
+        } else {
+            None
+        };
+        crate::bed2bit_gpu::format_gpu_exec_tag(base.as_deref(), ok, fb)
     }
 }
 
@@ -179,13 +198,14 @@ fn emit_he_stage_timing(
     xtmul_secs: f64,
     trace_secs: f64,
     total_secs: f64,
+    gpu_tag: &str,
 ) {
     let total = total_secs.max(1e-12_f64);
     let other_secs =
         (total_secs - train_maf_secs - decode_secs - xmul_secs - xtmul_secs - trace_secs).max(0.0);
     let pct = |x: f64| -> f64 { (x * 100.0) / total };
     eprintln!(
-        "HE stage timing {} batch={}/{} train_maf={:.3}s ({:.1}%) decode={:.3}s ({:.1}%) xmul={:.3}s ({:.1}%) xtmul={:.3}s ({:.1}%) trace={:.3}s ({:.1}%) other={:.3}s ({:.1}%) total={:.3}s",
+        "HE stage timing {} batch={}/{} train_maf={:.3}s ({:.1}%) decode={:.3}s ({:.1}%) xmul={:.3}s ({:.1}%) xtmul={:.3}s ({:.1}%) trace={:.3}s ({:.1}%) other={:.3}s ({:.1}%) total={:.3}s bed2bit_gpu={}",
         label,
         batch_done,
         batch_total,
@@ -202,6 +222,7 @@ fn emit_he_stage_timing(
         other_secs,
         pct(other_secs),
         total_secs,
+        gpu_tag,
     );
 }
 
@@ -496,6 +517,11 @@ where
     } else {
         None
     };
+    let subset_count_plan = if use_train_maf {
+        crate::bed2bit_gpu::Bit2SubsetCountPlan::new(bytes_per_snp, sample_idx)
+    } else {
+        None
+    };
     let compute_row = |j: usize,
                        mean_slot: &mut f32,
                        inv_sd_slot: &mut f32,
@@ -506,25 +532,31 @@ where
         let src_row = packed_row_indices.map(|idx| idx[j]).unwrap_or(j);
         let row = &packed_flat[src_row * bytes_per_snp..(src_row + 1) * bytes_per_snp];
         if use_train_maf {
-            let mut non_missing = 0usize;
-            let mut alt_sum = 0usize;
-            for &sid in sample_idx {
-                let code = (row[sid >> 2] >> ((sid & 3) * 2)) & 0b11;
-                match code {
-                    0b00 => {
-                        non_missing += 1;
+            let (non_missing, alt_sum) = if let Some(ref plan) = subset_count_plan {
+                let (c0, c2, c3) = plan.count_c023(row);
+                ((c0 + c2 + c3) as usize, (c2 + 2 * c3) as usize)
+            } else {
+                let mut nm = 0usize;
+                let mut alt = 0usize;
+                for &sid in sample_idx {
+                    let code = (row[sid >> 2] >> ((sid & 3) * 2)) & 0b11;
+                    match code {
+                        0b00 => {
+                            nm += 1;
+                        }
+                        0b10 => {
+                            nm += 1;
+                            alt += 1;
+                        }
+                        0b11 => {
+                            nm += 1;
+                            alt += 2;
+                        }
+                        _ => {}
                     }
-                    0b10 => {
-                        non_missing += 1;
-                        alt_sum += 1;
-                    }
-                    0b11 => {
-                        non_missing += 1;
-                        alt_sum += 2;
-                    }
-                    _ => {}
                 }
-            }
+                (nm, alt)
+            };
             if non_missing > 0 {
                 let dosage_sum = if flip {
                     2usize.saturating_mul(non_missing).saturating_sub(alt_sum)
@@ -1827,6 +1859,296 @@ fn apply_grm_to_mat_f32_fused_2bit_from_source(
     let n_threads = pool
         .map(|tp| tp.current_num_threads().max(1))
         .unwrap_or(1usize);
+    let use_double_buffer = matches!(source, HeGrmSource::Windowed { .. }) && m > row_step;
+
+    // Metal 2-bit GPU fused Z^T(Z R) fast path (resident or double-buffered windowed).
+    let mut gpu_replay_on_cpu = false;
+    if let Some(gpu_ctx) =
+        crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(m, padded_n, n_rhs)
+    {
+        let mut gpu_luts = Vec::new();
+        crate::bed2bit_gpu::build_standardized_luts_f32(
+            row_flip,
+            row_mean,
+            row_inv_sd,
+            &mut gpu_luts,
+        );
+        let gpu_ss_plan = if want_ss {
+            crate::bed2bit_gpu::Bit2SubsetCountPlan::new(bps, sample_idx)
+        } else {
+            None
+        };
+        let mut out_full_f64 = vec![0.0_f64; padded_n.saturating_mul(n_rhs)];
+        let mut gpu_rel_u32 = Vec::<u32>::new();
+        let mut gpu_decode_acc = 0.0_f64;
+        let mut gpu_exec_acc = 0.0_f64;
+        let mut gpu_ss_total = 0.0_f64;
+        let mut gpu_ok = true;
+        let mut gpu_ok_chunks_local: u64 = 0;
+
+        let mut run_gpu_chunk = |st: usize,
+                                 cur_rows: usize,
+                                 packed_slice: &[u8],
+                                 rel_map: Option<&[usize]>,
+                                 base_offset: usize|
+         -> bool {
+            if !gpu_ok {
+                return false;
+            }
+            let t_gpu = Instant::now();
+            let (packed_for_gpu, ridx_ok): (&[u8], Option<bool>) = match rel_map {
+                Some(mp) => {
+                    gpu_rel_u32.clear();
+                    gpu_rel_u32.reserve(cur_rows);
+                    let mut all_fit = true;
+                    for &src in &mp[..cur_rows] {
+                        if let Ok(v) = u32::try_from(src) {
+                            gpu_rel_u32.push(v);
+                        } else {
+                            all_fit = false;
+                            break;
+                        }
+                    }
+                    (packed_slice, Some(all_fit))
+                }
+                None => (
+                    &packed_slice[base_offset * bps..(base_offset + cur_rows) * bps],
+                    None,
+                ),
+            };
+            let res = match ridx_ok {
+                Some(false) => Err("row index exceeds u32::MAX".to_string()),
+                Some(true) => gpu_ctx.ztz_chunk_f64(
+                    packed_for_gpu,
+                    bps,
+                    Some(gpu_rel_u32.as_slice()),
+                    &gpu_luts[st * 4..(st + cur_rows) * 4],
+                    cur_rows,
+                    padded_n,
+                    &rhs_full,
+                    n_rhs,
+                    &mut out_full_f64,
+                    true,
+                ),
+                None => gpu_ctx.ztz_chunk_f64(
+                    packed_for_gpu,
+                    bps,
+                    None,
+                    &gpu_luts[st * 4..(st + cur_rows) * 4],
+                    cur_rows,
+                    padded_n,
+                    &rhs_full,
+                    n_rhs,
+                    &mut out_full_f64,
+                    true,
+                ),
+            };
+            if res.is_err() {
+                gpu_ok = false;
+                return false;
+            }
+            gpu_ok_chunks_local = gpu_ok_chunks_local.saturating_add(1);
+            if want_ss {
+                let lut_chunk = &gpu_luts[st * 4..(st + cur_rows) * 4];
+                let compute_ss = || -> f64 {
+                    (0..cur_rows)
+                        .into_par_iter()
+                        .map(|local_r| {
+                            let l = &lut_chunk[local_r * 4..(local_r + 1) * 4];
+                            if l[0] == 0.0 && l[2] == 0.0 && l[3] == 0.0 {
+                                return 0.0_f64;
+                            }
+                            let src_r = rel_map
+                                .map(|mp| mp[local_r])
+                                .unwrap_or(base_offset + local_r);
+                            let row = &packed_slice[src_r * bps..(src_r + 1) * bps];
+                            let lsq = [
+                                (l[0] as f64) * (l[0] as f64),
+                                (l[1] as f64) * (l[1] as f64),
+                                (l[2] as f64) * (l[2] as f64),
+                                (l[3] as f64) * (l[3] as f64),
+                            ];
+                            if let Some(ref plan) = gpu_ss_plan {
+                                let (c0, c2, c3) = plan.count_c023(row);
+                                (c0 as f64) * lsq[0] + (c2 as f64) * lsq[2] + (c3 as f64) * lsq[3]
+                            } else {
+                                let mut acc = 0.0_f64;
+                                for &sid in sample_idx {
+                                    let code = ((row[sid >> 2] >> ((sid & 3) * 2)) & 0b11) as usize;
+                                    acc += lsq[code];
+                                }
+                                acc
+                            }
+                        })
+                        .sum()
+                };
+                gpu_ss_total += if let Some(tp) = pool {
+                    tp.install(compute_ss)
+                } else {
+                    compute_ss()
+                };
+            }
+            gpu_exec_acc += t_gpu.elapsed().as_secs_f64();
+            true
+        };
+
+        if use_double_buffer {
+            let mut next_row = 0usize;
+            let producer_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let producer_err_bg = Arc::clone(&producer_err);
+            let init_cap = row_step.saturating_mul(bps);
+            run_double_buffer(
+                2usize,
+                || HePackedChunkBuffer {
+                    row_start: 0,
+                    row_end: 0,
+                    io_secs: 0.0,
+                    packed: Vec::with_capacity(init_cap),
+                    rel_indices: Vec::with_capacity(row_step),
+                    has_rel_indices: false,
+                },
+                |buf| {
+                    if next_row >= m {
+                        return false;
+                    }
+                    let st = next_row;
+                    let ed =
+                        he_fused_2bit_bounded_chunk_end(st, m, row_step, bps, row_source_indices);
+                    buf.row_start = st;
+                    buf.row_end = ed;
+                    let t_io = Instant::now();
+                    let res = match source {
+                        HeGrmSource::Windowed { matrix, .. } => {
+                            if let Some(indices) = row_source_indices {
+                                buf.rel_indices.clear();
+                                buf.has_rel_indices = true;
+                                matrix.prepare_source_rows(&indices[st..ed], &mut buf.rel_indices)
+                            } else {
+                                buf.has_rel_indices = false;
+                                matrix.read_source_range(st, ed)
+                            }
+                        }
+                        HeGrmSource::Resident { .. } => unreachable!(),
+                    };
+                    match res {
+                        Ok(slice) => {
+                            let cur_rows = ed - st;
+                            let need_bytes = cur_rows.saturating_mul(bps);
+                            buf.packed.clear();
+                            if buf.has_rel_indices && slice.len() > need_bytes {
+                                buf.packed.reserve(need_bytes);
+                                for &rel_r in &buf.rel_indices {
+                                    let off = rel_r * bps;
+                                    buf.packed.extend_from_slice(&slice[off..off + bps]);
+                                }
+                                buf.has_rel_indices = false;
+                            } else {
+                                buf.packed.extend_from_slice(slice);
+                            }
+                        }
+                        Err(err) => {
+                            if let Ok(mut slot) = producer_err_bg.lock() {
+                                *slot = Some(err);
+                            }
+                            buf.row_end = buf.row_start;
+                            next_row = m;
+                            return false;
+                        }
+                    }
+                    buf.io_secs = t_io.elapsed().as_secs_f64();
+                    next_row = ed;
+                    next_row < m
+                },
+                |buf| {
+                    if let Ok(slot) = producer_err.lock() {
+                        if let Some(err) = slot.as_ref() {
+                            return Err(err.clone());
+                        }
+                    }
+                    let cur_rows = buf.row_end.saturating_sub(buf.row_start);
+                    if cur_rows == 0 {
+                        return Ok(());
+                    }
+                    gpu_decode_acc += buf.io_secs;
+                    let rel_map = if buf.has_rel_indices {
+                        Some(buf.rel_indices.as_slice())
+                    } else {
+                        None
+                    };
+                    run_gpu_chunk(buf.row_start, cur_rows, buf.packed.as_slice(), rel_map, 0);
+                    Ok::<(), String>(())
+                },
+            )?;
+            let final_err = producer_err.lock().ok().and_then(|slot| slot.clone());
+            if let Some(err) = final_err {
+                return Err(err);
+            }
+        } else {
+            let gpu_row_step = ((64 * 1024 * 1024) / bps.max(1)).clamp(row_step, m.max(1));
+            let mut rel_indices = Vec::<usize>::with_capacity(gpu_row_step);
+            let mut source_rows_tmp = Vec::<usize>::with_capacity(gpu_row_step);
+            for st in (0..m).step_by(gpu_row_step) {
+                let ed = (st + gpu_row_step).min(m);
+                let cur_rows = ed - st;
+                let t_io = Instant::now();
+                let (packed_slice, rel_map, base_offset): (&[u8], Option<&[usize]>, usize) =
+                    match source {
+                        HeGrmSource::Resident { packed_flat, .. } => {
+                            if let Some(indices) = row_source_indices {
+                                (*packed_flat, Some(&indices[st..ed]), 0usize)
+                            } else {
+                                (*packed_flat, None, st)
+                            }
+                        }
+                        HeGrmSource::Windowed { matrix, .. } => {
+                            if let Some(indices) = row_source_indices {
+                                rel_indices.clear();
+                                let slice = matrix
+                                    .prepare_source_rows(&indices[st..ed], &mut rel_indices)?;
+                                (slice, Some(rel_indices.as_slice()), 0usize)
+                            } else {
+                                source_rows_tmp.clear();
+                                source_rows_tmp.extend(st..ed);
+                                rel_indices.clear();
+                                let slice = matrix.prepare_source_rows(
+                                    source_rows_tmp.as_slice(),
+                                    &mut rel_indices,
+                                )?;
+                                (slice, Some(rel_indices.as_slice()), 0usize)
+                            }
+                        }
+                    };
+                gpu_decode_acc += t_io.elapsed().as_secs_f64();
+                if !run_gpu_chunk(st, cur_rows, packed_slice, rel_map, base_offset) {
+                    break;
+                }
+            }
+        }
+
+        if gpu_ok {
+            let inv_m = 1.0_f32 / m_scale.max(1.0_f32);
+            for (i, &sid) in sample_idx.iter().enumerate() {
+                let src = &out_full_f64[sid * n_rhs..(sid + 1) * n_rhs];
+                let dst = &mut out[i * n_rhs..(i + 1) * n_rhs];
+                for col in 0..n_rhs {
+                    dst[col] = (src[col] as f32) * inv_m;
+                }
+            }
+            if let Some(trace_sum) = trace_sum_squares.as_mut() {
+                **trace_sum += gpu_ss_total;
+            }
+            if let Some(t) = timing {
+                t.decode_secs += gpu_decode_acc;
+                t.xmul_secs += gpu_exec_acc;
+                t.gpu_attempted = true;
+                t.gpu_ok_chunks = t.gpu_ok_chunks.saturating_add(gpu_ok_chunks_local);
+            }
+            return Ok(());
+        }
+        // A failed GPU apply discards every partial result and replays all rows.
+        gpu_replay_on_cpu = true;
+    }
+
     let mut tmp = vec![0.0_f32; row_step.saturating_mul(n_rhs)];
     let mut out_full = vec![0.0_f32; padded_n.saturating_mul(n_rhs)];
     let mut global_shift = vec![0.0_f64; n_rhs];
@@ -1834,13 +2156,14 @@ fn apply_grm_to_mat_f32_fused_2bit_from_source(
     let mut decode_acc = 0.0_f64;
     let mut xmul_acc = 0.0_f64;
     let mut xtmul_acc = 0.0_f64;
-    let use_double_buffer = matches!(source, HeGrmSource::Windowed { .. }) && m > row_step;
+    let mut cpu_chunks = 0_u64;
 
     let mut process_chunk = |st: usize,
                              cur_rows: usize,
                              packed_slice: &[u8],
                              rel_map: Option<&[usize]>,
                              base_offset: usize| {
+        cpu_chunks += 1;
         // Phase 1: parallel over SNPs in this block -> compute tmp (cur_rows x n_rhs).
         let t_p1 = Instant::now();
         let tmp_slice = &mut tmp[..cur_rows * n_rhs];
@@ -2181,6 +2504,10 @@ fn apply_grm_to_mat_f32_fused_2bit_from_source(
         t.decode_secs += decode_acc;
         t.xmul_secs += xmul_acc;
         t.xtmul_secs += xtmul_acc;
+        if gpu_replay_on_cpu {
+            t.gpu_attempted = true;
+            t.gpu_fallback_chunks = t.gpu_fallback_chunks.saturating_add(cpu_chunks);
+        }
     }
     Ok(())
 }
@@ -2708,6 +3035,7 @@ fn he_variance_components_with_source_mode(
             0.0,
             0.0,
             total_t0.elapsed().as_secs_f64(),
+            "idle",
         );
     }
     let m_effective = row_stats.m_effective;
@@ -2882,6 +3210,7 @@ fn he_variance_components_with_source_mode(
                     - trace_apply_t.decode_secs
                     - trace_apply_t.gemm_secs())
                 .max(0.0_f64);
+                let gpu_tag = ky_apply_t.combined_gpu_tag(&trace_apply_t);
                 emit_he_stage_timing(
                     "stage=trace",
                     trace_batches_done,
@@ -2892,6 +3221,7 @@ fn he_variance_components_with_source_mode(
                     ky_apply_t.xtmul_secs + trace_apply_t.xtmul_secs,
                     trace_secs,
                     total_t0.elapsed().as_secs_f64(),
+                    &gpu_tag,
                 );
             }
         }
@@ -3009,6 +3339,7 @@ fn he_variance_components_with_source_mode(
                     - trace_apply_t.decode_secs
                     - trace_apply_t.gemm_secs())
                 .max(0.0_f64);
+                let gpu_tag = ky_apply_t.combined_gpu_tag(&trace_apply_t);
                 emit_he_stage_timing(
                     "stage=trace",
                     trace_batches_done,
@@ -3019,11 +3350,13 @@ fn he_variance_components_with_source_mode(
                     ky_apply_t.xtmul_secs + trace_apply_t.xtmul_secs,
                     trace_secs,
                     total_t0.elapsed().as_secs_f64(),
+                    &gpu_tag,
                 );
             }
         }
     }
     if stage_timing && total_trace_batches == 0 {
+        let gpu_tag = ky_apply_t.combined_gpu_tag(&trace_apply_t);
         emit_he_stage_timing(
             "stage=trace",
             0,
@@ -3034,6 +3367,7 @@ fn he_variance_components_with_source_mode(
             ky_apply_t.xtmul_secs,
             0.0,
             total_t0.elapsed().as_secs_f64(),
+            &gpu_tag,
         );
     }
     let tr_k = if exact_trace_used {
@@ -3118,6 +3452,7 @@ fn he_variance_components_with_source_mode(
             - trace_apply_t.decode_secs
             - trace_apply_t.gemm_secs())
         .max(0.0_f64);
+        let gpu_tag = ky_apply_t.combined_gpu_tag(&trace_apply_t);
         emit_he_stage_timing(
             "final",
             trace_batches_done,
@@ -3128,6 +3463,7 @@ fn he_variance_components_with_source_mode(
             ky_apply_t.xtmul_secs + trace_apply_t.xtmul_secs,
             trace_secs,
             total_t0.elapsed().as_secs_f64(),
+            &gpu_tag,
         );
     }
 

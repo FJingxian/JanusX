@@ -41,7 +41,7 @@ use crate::bedmath::{
     decode_standardized_packed_block_rows_f32, is_identity_indices, packed_byte_lut,
 };
 use crate::blas::{
-    cblas_dgemm_dispatch, cblas_dsyrk_dispatch, cblas_sgemm_dispatch,
+    cblas_dgemm_dispatch, cblas_dsyrk_dispatch, cblas_sgemm_dispatch, cblas_ssyrk_dispatch,
     rust_sgemm_prefers_rayon_rowmajor_f32_kernel, BlasThreadGuard, CblasInt, OpenBlasThreadGuard,
     CBLAS_COL_MAJOR, CBLAS_NO_TRANS, CBLAS_ROW_MAJOR, CBLAS_TRANS, CBLAS_UPPER,
 };
@@ -468,6 +468,9 @@ struct PcgStageTimingAccum {
     xmul_secs: f64,
     xtmul_secs: f64,
     callback_secs: f64,
+    gpu_resident_ok_chunks: u64,
+    gpu_stream_ok_chunks: u64,
+    gpu_fallback_chunks: u64,
 }
 
 enum RrblupPcgSource<'a> {
@@ -1736,6 +1739,11 @@ struct RrblupDualFusedPcgOperator<'a> {
     u_locals: Vec<Vec<f32>>,
     ss_locals: Vec<f64>,
     rel_indices: Vec<usize>,
+    gpu_ctx: Option<Arc<crate::bed2bit_gpu::Bed2BitGpuContext>>,
+    gpu_resident: Option<crate::bed2bit_gpu::Bed2BitPackedMatrix>,
+    gpu_luts: Vec<f32>,
+    gpu_u_full_f64: Vec<f64>,
+    gpu_rel_u32: Vec<u32>,
     sum_ss_global: &'a mut f64,
     sum_ss_captured: &'a mut bool,
 }
@@ -1743,7 +1751,7 @@ struct RrblupDualFusedPcgOperator<'a> {
 impl<'a> RrblupDualFusedPcgOperator<'a> {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        source: RrblupPcgSource<'a>,
+        mut source: RrblupPcgSource<'a>,
         bytes_per_snp: usize,
         n_train: usize,
         m: usize,
@@ -1765,6 +1773,191 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
             .map(|tp| tp.current_num_threads().max(1))
             .unwrap_or(1usize);
         let train_mult = build_train_sample_multiplicity(sample_idx, padded_n);
+        let gpu_ctx = crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(m, padded_n, 1);
+        let mut gpu_luts = Vec::new();
+        let mut gpu_resident = None;
+        if let Some(ctx) = gpu_ctx.as_ref() {
+            crate::bed2bit_gpu::build_standardized_luts_f32(
+                row_flip,
+                row_mean,
+                row_inv_sd,
+                &mut gpu_luts,
+            );
+            let allow_resident = !matches!(
+                std::env::var("JX_BED2BIT_GPU_RESIDENT")
+                    .unwrap_or_else(|_| "1".to_string())
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "0" | "false" | "off" | "no"
+            );
+            if allow_resident {
+                match &mut source {
+                    RrblupPcgSource::Resident { packed_flat, .. } => {
+                        if ctx.can_hold_resident(packed_flat.len(), m) {
+                            let ridx_u32_opt: Option<Result<Vec<u32>, _>> =
+                                packed_row_indices.map(|idx| {
+                                    idx.iter()
+                                        .map(|&v| u32::try_from(v))
+                                        .collect::<Result<Vec<u32>, _>>()
+                                });
+                            match ridx_u32_opt {
+                                Some(Ok(ridx_u32)) => {
+                                    gpu_resident = ctx
+                                        .create_packed_matrix(
+                                            packed_flat,
+                                            bytes_per_snp,
+                                            Some(ridx_u32.as_slice()),
+                                            &gpu_luts,
+                                            m,
+                                            padded_n,
+                                        )
+                                        .ok();
+                                }
+                                None => {
+                                    gpu_resident = ctx
+                                        .create_packed_matrix(
+                                            packed_flat,
+                                            bytes_per_snp,
+                                            None,
+                                            &gpu_luts,
+                                            m,
+                                            padded_n,
+                                        )
+                                        .ok();
+                                }
+                                Some(Err(_)) => {}
+                            }
+                        }
+                    }
+                    RrblupPcgSource::Windowed { matrix, .. } => {
+                        let packed_bytes = m.saturating_mul(bytes_per_snp);
+                        if m > 0 && ctx.can_hold_resident(packed_bytes, m) {
+                            let t_load = Instant::now();
+                            if let Ok(mut mat) = ctx.create_packed_matrix_streaming(
+                                bytes_per_snp,
+                                &gpu_luts,
+                                m,
+                                padded_n,
+                            ) {
+                                let row_step =
+                                    fused_2bit_packed_row_step(block_rows, bytes_per_snp, m);
+                                let mut rel_buf: Vec<usize> = Vec::with_capacity(row_step);
+                                let mut compact_buf: Vec<u8> = Vec::new();
+                                let ss_plan = crate::bed2bit_gpu::Bit2SubsetCountPlan::new(
+                                    bytes_per_snp,
+                                    sample_idx,
+                                );
+                                let mut st = 0usize;
+                                let mut ss_acc = 0.0_f64;
+                                let n_f64 = n_train as f64;
+                                let mut load_ok = true;
+                                while st < m {
+                                    let ed = fused_2bit_bounded_chunk_end(
+                                        st,
+                                        m,
+                                        row_step,
+                                        bytes_per_snp,
+                                        packed_row_indices,
+                                    );
+                                    let cur_rows = ed - st;
+                                    let need_bytes = cur_rows.saturating_mul(bytes_per_snp);
+                                    let chunk_res: Result<&[u8], String> = if let Some(indices) =
+                                        packed_row_indices
+                                    {
+                                        rel_buf.clear();
+                                        matrix
+                                            .prepare_source_rows(&indices[st..ed], &mut rel_buf)
+                                            .map(|slice| {
+                                                let is_contig = rel_buf.len() == cur_rows
+                                                    && rel_buf
+                                                        .iter()
+                                                        .enumerate()
+                                                        .all(|(i, &r)| i == r);
+                                                if is_contig && slice.len() >= need_bytes {
+                                                    &slice[..need_bytes]
+                                                } else {
+                                                    compact_buf.clear();
+                                                    compact_buf.reserve(need_bytes);
+                                                    for &rel_r in &rel_buf {
+                                                        let off = rel_r * bytes_per_snp;
+                                                        compact_buf.extend_from_slice(
+                                                            &slice[off..off + bytes_per_snp],
+                                                        );
+                                                    }
+                                                    compact_buf.as_slice()
+                                                }
+                                            })
+                                    } else {
+                                        matrix.read_source_range(st, ed).map(|s| &s[..need_bytes])
+                                    };
+                                    match chunk_res {
+                                        Ok(chunk_bytes) => {
+                                            if mat.write_rows(st, cur_rows, chunk_bytes).is_err() {
+                                                load_ok = false;
+                                                break;
+                                            }
+                                            let compute_ss = || -> f64 {
+                                                (0..cur_rows)
+                                                    .into_par_iter()
+                                                    .map(|local_r| {
+                                                        let global_r = st + local_r;
+                                                        let inv_sd = row_inv_sd[global_r];
+                                                        if inv_sd == 0.0_f32 {
+                                                            return 0.0_f64;
+                                                        }
+                                                        let row = &chunk_bytes[local_r
+                                                            * bytes_per_snp
+                                                            ..(local_r + 1) * bytes_per_snp];
+                                                        let v_lut = row_2bit_value_lut(
+                                                            row_flip[global_r],
+                                                            row_mean[global_r],
+                                                            inv_sd,
+                                                        );
+                                                        let cnt = if let Some(ref plan) = ss_plan {
+                                                            let (c0, c2, c3) = plan.count_c023(row);
+                                                            [c0, 0, c2, c3]
+                                                        } else {
+                                                            row_2bit_train_counts(row, &train_mult)
+                                                        };
+                                                        row_2bit_centered_ss(&cnt, &v_lut, n_f64).1
+                                                    })
+                                                    .sum()
+                                            };
+                                            ss_acc += if let Some(tp) = pool {
+                                                tp.install(compute_ss)
+                                            } else {
+                                                compute_ss()
+                                            };
+                                        }
+                                        Err(_) => {
+                                            load_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    st = ed;
+                                }
+                                if load_ok {
+                                    *sum_ss_global = ss_acc;
+                                    *sum_ss_captured = true;
+                                    if stage_timing {
+                                        if let Ok(mut acc) = stage_accum.lock() {
+                                            acc.decode_secs += t_load.elapsed().as_secs_f64();
+                                        }
+                                    }
+                                    gpu_resident = Some(mat);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let gpu_u_full_f64 = if gpu_ctx.is_some() {
+            vec![0.0_f64; padded_n]
+        } else {
+            Vec::new()
+        };
         Self {
             source,
             bytes_per_snp,
@@ -1785,9 +1978,21 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
             u_locals: (0..n_threads).map(|_| vec![0.0_f32; padded_n]).collect(),
             ss_locals: vec![0.0_f64; n_threads],
             rel_indices: Vec::new(),
+            gpu_ctx,
+            gpu_resident,
+            gpu_luts,
+            gpu_u_full_f64,
+            gpu_rel_u32: Vec::new(),
             sum_ss_global,
             sum_ss_captured,
         }
+    }
+
+    fn gpu_backend_info(&self) -> (Option<String>, bool) {
+        (
+            self.gpu_ctx.as_ref().map(|c| c.backend_tag().to_string()),
+            self.gpu_resident.is_some(),
+        )
     }
 }
 
@@ -1811,17 +2016,93 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
         for (i, &sid) in self.sample_idx.iter().enumerate() {
             self.q_full[sid] += input[i] - mean_p;
         }
+
+        let capture_ss = !*self.sum_ss_captured;
+        let bps = self.bytes_per_snp;
+        let padded_n = bps.saturating_mul(4);
+
+        // Fast path A: resident 2-bit BED on Metal GPU (zero per-iteration upload).
+        if let (Some(ctx), Some(resident)) = (self.gpu_ctx.as_ref(), self.gpu_resident.as_ref()) {
+            let t_gpu = if self.stage_timing {
+                Some(Instant::now())
+            } else {
+                None
+            };
+            if ctx
+                .ztz_resident_f64(resident, &self.q_full, 1, &mut self.gpu_u_full_f64, false)
+                .is_ok()
+            {
+                if capture_ss {
+                    if let RrblupPcgSource::Resident { packed_flat, .. } = &self.source {
+                        let row_flip = self.row_flip;
+                        let row_mean = self.row_mean;
+                        let row_inv_sd = self.row_inv_sd;
+                        let train_mult = self.train_mult.as_slice();
+                        let packed_row_indices = self.packed_row_indices;
+                        let compute_ss = || -> f64 {
+                            (0..self.m)
+                                .into_par_iter()
+                                .map(|global_r| {
+                                    let inv_sd = row_inv_sd[global_r];
+                                    if inv_sd == 0.0_f32 {
+                                        return 0.0_f64;
+                                    }
+                                    let src_r = packed_row_indices
+                                        .map(|mp| mp[global_r])
+                                        .unwrap_or(global_r);
+                                    let row = &packed_flat[src_r * bps..(src_r + 1) * bps];
+                                    let v_lut = row_2bit_value_lut(
+                                        row_flip[global_r],
+                                        row_mean[global_r],
+                                        inv_sd,
+                                    );
+                                    let cnt = row_2bit_train_counts(row, train_mult);
+                                    row_2bit_centered_ss(&cnt, &v_lut, n_f64).1
+                                })
+                                .sum()
+                        };
+                        *self.sum_ss_global = if let Some(tp) = self.pool {
+                            tp.install(compute_ss)
+                        } else {
+                            compute_ss()
+                        };
+                        *self.sum_ss_captured = true;
+                    }
+                }
+                let mut sum_u = 0.0_f64;
+                for (i, &sid) in self.sample_idx.iter().enumerate() {
+                    let v = self.gpu_u_full_f64[sid] as f32;
+                    output[i] = v;
+                    sum_u += v as f64;
+                }
+                let mean_u = (sum_u / n_f64) as f32;
+                for i in 0..n {
+                    output[i] = (output[i] - mean_u) + self.lambda_use * input[i];
+                }
+                if let Some(ts) = t_gpu {
+                    if let Ok(mut acc) = self.stage_accum.lock() {
+                        acc.xmul_secs += ts.elapsed().as_secs_f64();
+                        acc.gpu_resident_ok_chunks = acc.gpu_resident_ok_chunks.saturating_add(1);
+                    }
+                }
+                return Ok(());
+            }
+            // Resident execution failed: fall through to streaming Metal (or CPU) without
+            // inflating cpu_fallback unless streaming GPU also falls back to CPU.
+        }
+
         for u_loc in &mut self.u_locals {
             u_loc.fill(0.0_f32);
         }
         self.ss_locals.fill(0.0_f64);
+        if self.gpu_ctx.is_some() {
+            self.gpu_u_full_f64.fill(0.0_f64);
+        }
 
-        let capture_ss = !*self.sum_ss_captured;
         let mut io_acc = 0.0_f64;
         let mut fused_acc = 0.0_f64;
         let m = self.m;
         let row_step = self.block_rows.max(1).min(m.max(1));
-        let bps = self.bytes_per_snp;
         let n_threads = self.u_locals.len().max(1);
         let q_full = self.q_full.as_slice();
         let train_mult = self.train_mult.as_slice();
@@ -1833,6 +2114,13 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
         let stage_timing = self.stage_timing;
         let u_locals = &mut self.u_locals;
         let ss_locals = &mut self.ss_locals;
+        let gpu_ctx_opt = self.gpu_ctx.as_deref();
+        let gpu_luts = self.gpu_luts.as_slice();
+        let gpu_u_full_f64 = &mut self.gpu_u_full_f64;
+        let gpu_rel_u32 = &mut self.gpu_rel_u32;
+        let mut gpu_failed = gpu_ctx_opt.is_none();
+        let mut gpu_ok_chunks_iter: u64 = 0;
+        let mut gpu_fallback_chunks_iter: u64 = 0;
         let use_double_buffer =
             matches!(self.source, RrblupPcgSource::Windowed { .. }) && m > row_step;
 
@@ -1846,6 +2134,103 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
             } else {
                 None
             };
+            if !gpu_failed {
+                if let Some(ctx) = gpu_ctx_opt {
+                    let (packed_for_gpu, ridx_ok): (&[u8], Option<bool>) = match rel_map {
+                        Some(mp) => {
+                            gpu_rel_u32.clear();
+                            gpu_rel_u32.reserve(cur_rows);
+                            let mut all_fit = true;
+                            for &src in &mp[..cur_rows] {
+                                if let Ok(v) = u32::try_from(src) {
+                                    gpu_rel_u32.push(v);
+                                } else {
+                                    all_fit = false;
+                                    break;
+                                }
+                            }
+                            (packed_slice, Some(all_fit))
+                        }
+                        None => (
+                            &packed_slice[base_offset * bps..(base_offset + cur_rows) * bps],
+                            None,
+                        ),
+                    };
+                    let gpu_res = match ridx_ok {
+                        Some(false) => Err("row index exceeds u32::MAX".to_string()),
+                        Some(true) => ctx.ztz_chunk_f64(
+                            packed_for_gpu,
+                            bps,
+                            Some(gpu_rel_u32.as_slice()),
+                            &gpu_luts[row_start * 4..(row_start + cur_rows) * 4],
+                            cur_rows,
+                            padded_n,
+                            q_full,
+                            1,
+                            gpu_u_full_f64.as_mut_slice(),
+                            true,
+                        ),
+                        None => ctx.ztz_chunk_f64(
+                            packed_for_gpu,
+                            bps,
+                            None,
+                            &gpu_luts[row_start * 4..(row_start + cur_rows) * 4],
+                            cur_rows,
+                            padded_n,
+                            q_full,
+                            1,
+                            gpu_u_full_f64.as_mut_slice(),
+                            true,
+                        ),
+                    };
+                    if gpu_res.is_ok() {
+                        if capture_ss {
+                            let compute_ss = || -> f64 {
+                                (0..cur_rows)
+                                    .into_par_iter()
+                                    .map(|local_r| {
+                                        let global_r = row_start + local_r;
+                                        let inv_sd = row_inv_sd[global_r];
+                                        if inv_sd == 0.0_f32 {
+                                            return 0.0_f64;
+                                        }
+                                        let src_r = rel_map
+                                            .map(|mp| mp[local_r])
+                                            .unwrap_or(base_offset + local_r);
+                                        let row = &packed_slice[src_r * bps..(src_r + 1) * bps];
+                                        let v_lut = row_2bit_value_lut(
+                                            row_flip[global_r],
+                                            row_mean[global_r],
+                                            inv_sd,
+                                        );
+                                        let cnt = row_2bit_train_counts(row, train_mult);
+                                        row_2bit_centered_ss(&cnt, &v_lut, n_f64).1
+                                    })
+                                    .sum()
+                            };
+                            ss_locals[0] += if let Some(tp) = pool {
+                                tp.install(compute_ss)
+                            } else {
+                                compute_ss()
+                            };
+                        }
+                        gpu_ok_chunks_iter = gpu_ok_chunks_iter.saturating_add(1);
+                        if let Some(ts) = t1 {
+                            fused_acc += ts.elapsed().as_secs_f64();
+                        }
+                        return;
+                    } else {
+                        gpu_failed = true;
+                        gpu_fallback_chunks_iter = gpu_fallback_chunks_iter.saturating_add(1);
+                        for (dst, &src) in u_locals[0].iter_mut().zip(gpu_u_full_f64.iter()) {
+                            *dst += src as f32;
+                        }
+                        gpu_u_full_f64.fill(0.0_f64);
+                    }
+                }
+            } else if gpu_ctx_opt.is_some() {
+                gpu_fallback_chunks_iter = gpu_fallback_chunks_iter.saturating_add(1);
+            }
             let run_chunk = |tid: usize, u_local: &mut [f32], ss_local: &mut f64| {
                 let base = cur_rows / n_threads;
                 let rem = cur_rows % n_threads;
@@ -2027,17 +2412,25 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
             *self.sum_ss_global = self.ss_locals.iter().sum::<f64>();
             *self.sum_ss_captured = true;
         }
-        let (first, rest) = self.u_locals.split_first_mut().expect("u_locals non-empty");
-        for other in rest.iter() {
-            for (dst, &src) in first.iter_mut().zip(other.iter()) {
-                *dst += src;
-            }
-        }
         let mut sum_u = 0.0_f64;
-        for (i, &sid) in self.sample_idx.iter().enumerate() {
-            let v = first[sid];
-            output[i] = v;
-            sum_u += v as f64;
+        if !gpu_failed {
+            for (i, &sid) in self.sample_idx.iter().enumerate() {
+                let v = self.gpu_u_full_f64[sid] as f32;
+                output[i] = v;
+                sum_u += v as f64;
+            }
+        } else {
+            let (first, rest) = self.u_locals.split_first_mut().expect("u_locals non-empty");
+            for other in rest.iter() {
+                for (dst, &src) in first.iter_mut().zip(other.iter()) {
+                    *dst += src;
+                }
+            }
+            for (i, &sid) in self.sample_idx.iter().enumerate() {
+                let v = first[sid];
+                output[i] = v;
+                sum_u += v as f64;
+            }
         }
         let mean_u = (sum_u / n_f64) as f32;
         for i in 0..n {
@@ -2047,6 +2440,11 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
             if let Ok(mut acc) = self.stage_accum.lock() {
                 acc.decode_secs += io_acc;
                 acc.xmul_secs += fused_acc;
+                acc.gpu_stream_ok_chunks =
+                    acc.gpu_stream_ok_chunks.saturating_add(gpu_ok_chunks_iter);
+                acc.gpu_fallback_chunks = acc
+                    .gpu_fallback_chunks
+                    .saturating_add(gpu_fallback_chunks_iter);
             }
         }
         Ok(())
@@ -5733,6 +6131,10 @@ fn rrblup_pcg_bed_impl<'py>(
                             sum_ss_captured: &mut sum_ss_captured,
                         })
                     };
+                    let (dual_gpu_backend, dual_gpu_resident_planned) = match &dual_op {
+                        RrblupDualAnyPcgOperator::Fused(op) => op.gpu_backend_info(),
+                        RrblupDualAnyPcgOperator::Block(_) => (None, false),
+                    };
                     let pcg_res = pcg_solve(
                         &y_center_f32,
                         None,
@@ -5784,8 +6186,15 @@ fn rrblup_pcg_bed_impl<'py>(
                                         let known = decode_s + xmul_s + xtmul_s + cb_s;
                                         let update_s = (elapsed - known).max(0.0_f64);
                                         let pct = |x: f64| -> f64 { (x * 100.0) / elapsed };
+                                        let gpu_tag = crate::bed2bit_gpu::format_pcg_gpu_exec_tag(
+                                            dual_gpu_backend.as_deref(),
+                                            dual_gpu_resident_planned,
+                                            acc.gpu_resident_ok_chunks,
+                                            acc.gpu_stream_ok_chunks,
+                                            acc.gpu_fallback_chunks,
+                                        );
                                         eprintln!(
-                                            "rrBLUP-PCG(dual) stage timing iter={}/{} decode={:.3}s ({:.1}%) xmul={:.3}s ({:.1}%) xtmul={:.3}s ({:.1}%) update={:.3}s ({:.1}%) callback={:.3}s ({:.1}%) total={:.3}s",
+                                            "rrBLUP-PCG(dual) stage timing iter={}/{} decode={:.3}s ({:.1}%) xmul={:.3}s ({:.1}%) xtmul={:.3}s ({:.1}%) update={:.3}s ({:.1}%) callback={:.3}s ({:.1}%) total={:.3}s bed2bit_gpu={}",
                                             iters_now,
                                             iters_max,
                                             decode_s,
@@ -5798,7 +6207,8 @@ fn rrblup_pcg_bed_impl<'py>(
                                             pct(update_s),
                                             cb_s,
                                             pct(cb_s),
-                                            elapsed
+                                            elapsed,
+                                            gpu_tag
                                         );
                                     }
                                 }
@@ -5824,8 +6234,15 @@ fn rrblup_pcg_bed_impl<'py>(
                             let known = decode_s + xmul_s + xtmul_s + cb_s;
                             let update_s = (elapsed - known).max(0.0_f64);
                             let pct = |x: f64| -> f64 { (x * 100.0) / elapsed };
+                            let gpu_tag = crate::bed2bit_gpu::format_pcg_gpu_exec_tag(
+                                dual_gpu_backend.as_deref(),
+                                dual_gpu_resident_planned,
+                                acc.gpu_resident_ok_chunks,
+                                acc.gpu_stream_ok_chunks,
+                                acc.gpu_fallback_chunks,
+                            );
                             eprintln!(
-                                "rrBLUP-PCG(dual) stage timing final iter={}/{} decode={:.3}s ({:.1}%) xmul={:.3}s ({:.1}%) xtmul={:.3}s ({:.1}%) update={:.3}s ({:.1}%) callback={:.3}s ({:.1}%) total={:.3}s",
+                                "rrBLUP-PCG(dual) stage timing final iter={}/{} decode={:.3}s ({:.1}%) xmul={:.3}s ({:.1}%) xtmul={:.3}s ({:.1}%) update={:.3}s ({:.1}%) callback={:.3}s ({:.1}%) total={:.3}s bed2bit_gpu={}",
                                 iters_done,
                                 max_iter,
                                 decode_s,
@@ -5838,7 +6255,8 @@ fn rrblup_pcg_bed_impl<'py>(
                                 pct(update_s),
                                 cb_s,
                                 pct(cb_s),
-                                elapsed
+                                elapsed,
+                                gpu_tag
                             );
                         }
                     }
@@ -6644,10 +7062,11 @@ pub fn rrblup_standardized_grm_from_source<'py>(
             .unwrap_or(1)
     };
 
+    let force_f64_grm = env_truthy("JX_RRBLUP_GRM_F64");
     let grm_vec = py
         .detach(move || -> Result<Vec<f64>, String> {
             let mut matrix = if resident_packed.is_none() {
-                let window_mb = rrblup_stream_window_mb(n_samples, row_step);
+                let window_mb = rrblup_stream_window_mb(n_samples, row_step).max(64);
                 let matrix = WindowedBedMatrix::open(&source_prefix, window_mb)?;
                 if matrix.n_samples_full() != n_samples {
                     return Err(format!(
@@ -6673,45 +7092,201 @@ pub fn rrblup_standardized_grm_from_source<'py>(
                 .checked_mul(n)
                 .ok_or_else(|| "rrBLUP GRM block dimensions overflow address space.".to_string())?;
             let mut grm = vec![0.0_f64; grm_len];
-            let mut block = vec![0.0_f64; block_len];
-            let mut source_rows = Vec::with_capacity(row_step);
-            let mut relative_rows = Vec::with_capacity(row_step);
-            for start in (0..m_effective).step_by(row_step) {
-                let end = (start + row_step).min(m_effective);
-                let cur_rows = end - start;
-                source_rows.clear();
-                source_rows.extend(
-                    effective_rows[start..end]
-                        .iter()
-                        .map(|&meta_idx| row_indices_vec[meta_idx]),
-                );
-                relative_rows.clear();
-                let packed_slice = if let Some(resident) = resident_packed.as_ref() {
-                    relative_rows.extend_from_slice(source_rows.as_slice());
-                    resident.as_ref()
+            let full_sample_fast = is_identity_indices(sample_idx.as_slice(), n_samples);
+
+            if force_f64_grm {
+                let mut block = vec![0.0_f64; block_len];
+                let mut source_rows = Vec::with_capacity(row_step);
+                let mut relative_rows = Vec::with_capacity(row_step);
+                for start in (0..m_effective).step_by(row_step) {
+                    let end = (start + row_step).min(m_effective);
+                    let cur_rows = end - start;
+                    source_rows.clear();
+                    source_rows.extend(
+                        effective_rows[start..end]
+                            .iter()
+                            .map(|&meta_idx| row_indices_vec[meta_idx]),
+                    );
+                    relative_rows.clear();
+                    let packed_slice = if let Some(resident) = resident_packed.as_ref() {
+                        relative_rows.extend_from_slice(source_rows.as_slice());
+                        resident.as_ref()
+                    } else {
+                        matrix
+                            .as_mut()
+                            .expect("streamed BED matrix was initialized")
+                            .prepare_source_rows(source_rows.as_slice(), &mut relative_rows)?
+                    };
+                    let block_slice = &mut block[..cur_rows * n];
+                    decode_rrblup_grm_block_f64(
+                        packed_slice,
+                        packed_bytes_per_row,
+                        n_samples,
+                        relative_rows.as_slice(),
+                        &effective_rows[start..end],
+                        row_flip_vec.as_slice(),
+                        row_maf_vec.as_slice(),
+                        row_mean_vec.as_slice(),
+                        row_inv_sd_vec.as_slice(),
+                        sample_idx.as_slice(),
+                        block_slice,
+                        pool,
+                    )?;
+                    accumulate_rrblup_grm_syrk(block_slice, cur_rows, n, grm.as_mut_slice());
+                    check_ctrlc().map_err(|e| e.to_string())?;
+                }
+            } else {
+                // Fast mixed-precision path: decode into f32 + cblas_ssyrk (AMX/SIMD)
+                // per block, then accumulate upper triangle into f64. Overlap I/O+decode
+                // with BLAS SSYRK via double-buffering when multiple blocks exist.
+                let mut tmp_f32 = vec![0.0_f32; grm_len];
+                let use_double_buffer = m_effective > row_step;
+                if use_double_buffer {
+                    struct GrmF32BlockBuf {
+                        cur_rows: usize,
+                        block: Vec<f32>,
+                    }
+                    let pool_bg = pool.cloned();
+                    let mut next_start = 0usize;
+                    let mut source_rows = Vec::with_capacity(row_step);
+                    let mut relative_rows = Vec::with_capacity(row_step);
+                    let producer_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+                    let producer_err_bg = Arc::clone(&producer_err);
+                    run_double_buffer(
+                        2usize,
+                        || GrmF32BlockBuf {
+                            cur_rows: 0,
+                            block: vec![0.0_f32; block_len],
+                        },
+                        |buf| {
+                            if next_start >= m_effective {
+                                return false;
+                            }
+                            let start = next_start;
+                            let end = (start + row_step).min(m_effective);
+                            let cur_rows = end - start;
+                            source_rows.clear();
+                            source_rows.extend(
+                                effective_rows[start..end]
+                                    .iter()
+                                    .map(|&meta_idx| row_indices_vec[meta_idx]),
+                            );
+                            relative_rows.clear();
+                            let packed_res: Result<&[u8], String> = if let Some(resident) =
+                                resident_packed.as_ref()
+                            {
+                                relative_rows.extend_from_slice(source_rows.as_slice());
+                                Ok(resident.as_ref())
+                            } else {
+                                matrix
+                                    .as_mut()
+                                    .expect("streamed BED matrix was initialized")
+                                    .prepare_source_rows(source_rows.as_slice(), &mut relative_rows)
+                            };
+                            match packed_res.and_then(|packed_slice| {
+                                decode_rrblup_grm_block_f32(
+                                    packed_slice,
+                                    packed_bytes_per_row,
+                                    n_samples,
+                                    relative_rows.as_slice(),
+                                    &effective_rows[start..end],
+                                    row_flip_vec.as_slice(),
+                                    row_maf_vec.as_slice(),
+                                    row_mean_vec.as_slice(),
+                                    row_inv_sd_vec.as_slice(),
+                                    sample_idx.as_slice(),
+                                    full_sample_fast,
+                                    &mut buf.block[..cur_rows * n],
+                                    pool_bg.as_ref(),
+                                )
+                            }) {
+                                Ok(()) => {
+                                    buf.cur_rows = cur_rows;
+                                    next_start = end;
+                                    next_start < m_effective
+                                }
+                                Err(err) => {
+                                    if let Ok(mut slot) = producer_err_bg.lock() {
+                                        *slot = Some(err);
+                                    }
+                                    buf.cur_rows = 0;
+                                    next_start = m_effective;
+                                    false
+                                }
+                            }
+                        },
+                        |buf| {
+                            if let Ok(slot) = producer_err.lock() {
+                                if let Some(err) = slot.as_ref() {
+                                    return Err(err.clone());
+                                }
+                            }
+                            if buf.cur_rows == 0 {
+                                return Ok(());
+                            }
+                            accumulate_rrblup_grm_ssyrk_f32_to_f64(
+                                &buf.block[..buf.cur_rows * n],
+                                buf.cur_rows,
+                                n,
+                                tmp_f32.as_mut_slice(),
+                                grm.as_mut_slice(),
+                            );
+                            check_ctrlc().map_err(|e| e.to_string())?;
+                            Ok::<(), String>(())
+                        },
+                    )?;
+                    if let Some(err) = producer_err.lock().ok().and_then(|slot| slot.clone()) {
+                        return Err(err);
+                    }
                 } else {
-                    matrix
-                        .as_mut()
-                        .expect("streamed BED matrix was initialized")
-                        .prepare_source_rows(source_rows.as_slice(), &mut relative_rows)?
-                };
-                let block_slice = &mut block[..cur_rows * n];
-                decode_rrblup_grm_block_f64(
-                    packed_slice,
-                    packed_bytes_per_row,
-                    n_samples,
-                    relative_rows.as_slice(),
-                    &effective_rows[start..end],
-                    row_flip_vec.as_slice(),
-                    row_maf_vec.as_slice(),
-                    row_mean_vec.as_slice(),
-                    row_inv_sd_vec.as_slice(),
-                    sample_idx.as_slice(),
-                    block_slice,
-                    pool,
-                )?;
-                accumulate_rrblup_grm_syrk(block_slice, cur_rows, n, grm.as_mut_slice());
-                check_ctrlc().map_err(|e| e.to_string())?;
+                    let mut block = vec![0.0_f32; block_len];
+                    let mut source_rows = Vec::with_capacity(row_step);
+                    let mut relative_rows = Vec::with_capacity(row_step);
+                    for start in (0..m_effective).step_by(row_step) {
+                        let end = (start + row_step).min(m_effective);
+                        let cur_rows = end - start;
+                        source_rows.clear();
+                        source_rows.extend(
+                            effective_rows[start..end]
+                                .iter()
+                                .map(|&meta_idx| row_indices_vec[meta_idx]),
+                        );
+                        relative_rows.clear();
+                        let packed_slice = if let Some(resident) = resident_packed.as_ref() {
+                            relative_rows.extend_from_slice(source_rows.as_slice());
+                            resident.as_ref()
+                        } else {
+                            matrix
+                                .as_mut()
+                                .expect("streamed BED matrix was initialized")
+                                .prepare_source_rows(source_rows.as_slice(), &mut relative_rows)?
+                        };
+                        let block_slice = &mut block[..cur_rows * n];
+                        decode_rrblup_grm_block_f32(
+                            packed_slice,
+                            packed_bytes_per_row,
+                            n_samples,
+                            relative_rows.as_slice(),
+                            &effective_rows[start..end],
+                            row_flip_vec.as_slice(),
+                            row_maf_vec.as_slice(),
+                            row_mean_vec.as_slice(),
+                            row_inv_sd_vec.as_slice(),
+                            sample_idx.as_slice(),
+                            full_sample_fast,
+                            block_slice,
+                            pool,
+                        )?;
+                        accumulate_rrblup_grm_ssyrk_f32_to_f64(
+                            block_slice,
+                            cur_rows,
+                            n,
+                            tmp_f32.as_mut_slice(),
+                            grm.as_mut_slice(),
+                        );
+                        check_ctrlc().map_err(|e| e.to_string())?;
+                    }
+                }
             }
 
             scale_and_mirror_rrblup_grm(&mut grm, n, 1.0_f64 / m_effective as f64);
@@ -6799,6 +7374,133 @@ fn decode_rrblup_grm_block_f64(
         decode();
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_rrblup_grm_block_f32(
+    packed: &[u8],
+    bytes_per_snp: usize,
+    n_samples: usize,
+    relative_rows: &[usize],
+    metadata_rows: &[usize],
+    row_flip: &[bool],
+    row_maf: &[f32],
+    row_mean: &[f32],
+    row_inv_sd: &[f32],
+    sample_idx: &[usize],
+    full_sample_fast: bool,
+    out: &mut [f32],
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) -> Result<(), String> {
+    let n_out = sample_idx.len();
+    let n_rows = relative_rows.len();
+    if n_out == 0 || n_rows == 0 {
+        return Ok(());
+    }
+    if metadata_rows.len() != n_rows || out.len() != n_rows.saturating_mul(n_out) {
+        return Err("rrBLUP GRM decoded block dimensions are inconsistent.".to_string());
+    }
+    if bytes_per_snp < n_samples.div_ceil(4)
+        || relative_rows
+            .iter()
+            .any(|&row| row >= packed.len().saturating_div(bytes_per_snp.max(1)))
+    {
+        return Err("rrBLUP GRM BED row storage is truncated.".to_string());
+    }
+
+    let mut decode = || {
+        out.par_chunks_mut(n_out)
+            .enumerate()
+            .for_each(|(local_row, output)| {
+                let meta = metadata_rows[local_row];
+                let packed_row = relative_rows[local_row];
+                let row = &packed[packed_row * bytes_per_snp..(packed_row + 1) * bytes_per_snp];
+                let mean = row_mean[meta];
+                let inv_sd = row_inv_sd[meta];
+                let missing_mean = (2.0_f32 * row_maf[meta]).max(0.0_f32);
+                let flip = row_flip[meta];
+                let value_lut = if flip {
+                    [
+                        (2.0_f32 - mean) * inv_sd,
+                        (missing_mean - mean) * inv_sd,
+                        (1.0_f32 - mean) * inv_sd,
+                        (0.0_f32 - mean) * inv_sd,
+                    ]
+                } else {
+                    [
+                        (0.0_f32 - mean) * inv_sd,
+                        (missing_mean - mean) * inv_sd,
+                        (1.0_f32 - mean) * inv_sd,
+                        (2.0_f32 - mean) * inv_sd,
+                    ]
+                };
+                if full_sample_fast {
+                    let full_bytes = n_out >> 2;
+                    let rem = n_out & 3;
+                    for b in 0..full_bytes {
+                        let byte = row[b] as usize;
+                        let base = b << 2;
+                        output[base] = value_lut[byte & 3];
+                        output[base + 1] = value_lut[(byte >> 2) & 3];
+                        output[base + 2] = value_lut[(byte >> 4) & 3];
+                        output[base + 3] = value_lut[byte >> 6];
+                    }
+                    if rem > 0 {
+                        let byte = row[full_bytes] as usize;
+                        let base = full_bytes << 2;
+                        for k in 0..rem {
+                            output[base + k] = value_lut[(byte >> (k * 2)) & 3];
+                        }
+                    }
+                } else {
+                    for (dst, &sample) in output.iter_mut().zip(sample_idx.iter()) {
+                        let byte = row[sample >> 2];
+                        let code = ((byte >> ((sample & 3) * 2)) & 0b11) as usize;
+                        *dst = value_lut[code];
+                    }
+                }
+            });
+    };
+    if let Some(tp) = pool {
+        tp.install(decode);
+    } else {
+        decode();
+    }
+    Ok(())
+}
+
+#[inline]
+fn accumulate_rrblup_grm_ssyrk_f32_to_f64(
+    block: &[f32],
+    block_rows: usize,
+    n_samples: usize,
+    tmp_f32: &mut [f32],
+    grm: &mut [f64],
+) {
+    debug_assert_eq!(tmp_f32.len(), n_samples.saturating_mul(n_samples));
+    debug_assert_eq!(grm.len(), n_samples.saturating_mul(n_samples));
+    unsafe {
+        cblas_ssyrk_dispatch(
+            CBLAS_COL_MAJOR,
+            CBLAS_UPPER,
+            CBLAS_NO_TRANS,
+            n_samples as CblasInt,
+            block_rows as CblasInt,
+            1.0_f32,
+            block.as_ptr(),
+            n_samples as CblasInt,
+            0.0_f32,
+            tmp_f32.as_mut_ptr(),
+            n_samples as CblasInt,
+        );
+    }
+    for col in 0..n_samples {
+        let col_off = col * n_samples;
+        for row in 0..=col {
+            let idx = col_off + row;
+            grm[idx] += tmp_f32[idx] as f64;
+        }
+    }
 }
 
 #[inline]

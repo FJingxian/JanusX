@@ -4831,14 +4831,57 @@ def _build_rrblup_standardized_grm_once(
         raise ValueError("rrBLUP standardized GRM build found zero effective markers.")
 
     m = int(_packed_ctx_active_rows(packed_ctx))
+    std_mode_norm = str(std_mode).strip().lower()
+    raw_cache = packed_ctx.get("__rrblup_std_grm_cache__", None)
+    grm_cache_entries: list[dict[str, typing.Any]] = (
+        [e for e in raw_cache if isinstance(e, dict)]
+        if isinstance(raw_cache, list)
+        else ([raw_cache] if isinstance(raw_cache, dict) else [])
+    )
+    # 1) Prefer exact match across recent entries; 2) otherwise slice from a compatible superset.
+    superset_hit: tuple[int, np.ndarray] | None = None
+    for idx_entry, entry in enumerate(grm_cache_entries):
+        same_meta = (
+            str(entry.get("std_mode", "")) == std_mode_norm
+            and int(entry.get("m", -1)) == m
+            and int(entry.get("m_effective", -1)) == m_effective
+        )
+        if same_meta and std_mode_norm == "strict_train":
+            cached_stats_idx = entry.get("stats_sample_indices", None)
+            same_meta = (
+                cached_stats_idx is not None
+                and np.array_equal(np.asarray(cached_stats_idx, dtype=np.int64), stats_idx)
+            )
+        if not same_meta:
+            continue
+        cached_sidx = np.asarray(entry["sample_indices"], dtype=np.int64)
+        cached_grm = np.asarray(entry["grm"], dtype=np.float64)
+        if np.array_equal(cached_sidx, sample_idx):
+            # Promote to MRU.
+            if idx_entry > 0:
+                grm_cache_entries.insert(0, grm_cache_entries.pop(idx_entry))
+                packed_ctx["__rrblup_std_grm_cache__"] = grm_cache_entries
+            return np.ascontiguousarray(cached_grm, dtype=np.float64)
+        if superset_hit is None:
+            pos_map = entry.get("sample_pos_map", None)
+            if isinstance(pos_map, dict) and len(pos_map) >= n:
+                pos = [pos_map.get(int(sid), -1) for sid in sample_idx.tolist()]
+                if all(p >= 0 for p in pos):
+                    pos_arr = np.asarray(pos, dtype=np.int64)
+                    superset_hit = (
+                        idx_entry,
+                        np.ascontiguousarray(cached_grm[np.ix_(pos_arr, pos_arr)], dtype=np.float64),
+                    )
+    if superset_hit is not None:
+        return superset_hit[1]
+
     block_rows_cfg = int(max(1, int(packed_ctx.get("__gblup_grm_block_rows__", 4096))))
     block_mb = float(os.getenv("JX_RRBLUP_STD_GRM_BLOCK_MB", "128").strip() or "128")
     if (not np.isfinite(block_mb)) or (block_mb <= 0.0):
         block_mb = 128.0
-    # The native DSYRK accumulator keeps one float64 decode block, so size the
-    # marker batch against that actual allocation rather than the old f32
-    # decode plus a separate NumPy f64 copy.
-    row_bytes = max(1, n) * np.dtype(np.float64).itemsize
+    # The native double-buffered mixed-precision SSYRK accumulator keeps two
+    # float32 decode blocks in flight (same byte footprint as a single f64 block).
+    row_bytes = max(1, n) * np.dtype(np.float32).itemsize * 2
     block_rows_budget = int(max(1, (block_mb * 1024.0 * 1024.0) // float(row_bytes)))
     block_rows = int(max(1, min(m, block_rows_cfg, block_rows_budget)))
     if _jxrs is None or not hasattr(_jxrs, "rrblup_standardized_grm_from_source"):
@@ -4885,7 +4928,24 @@ def _build_rrblup_standardized_grm_once(
         raise ValueError(
             f"rrBLUP standardized GRM backend returned shape={grm.shape}; expected {(n, n)}."
         )
-    return np.ascontiguousarray(grm, dtype=np.float64)
+    grm = np.ascontiguousarray(grm, dtype=np.float64)
+    new_entry: dict[str, typing.Any] = {
+        "std_mode": std_mode_norm,
+        "m": m,
+        "m_effective": m_effective,
+        "stats_sample_indices": stats_idx.copy() if std_mode_norm == "strict_train" else None,
+        "sample_indices": sample_idx.copy(),
+        "sample_pos_map": {int(sid): i for i, sid in enumerate(sample_idx.tolist())},
+        "grm": grm,
+    }
+    # Keep a bounded MRU list (max 4 entries) so different-sample traits and
+    # strict_train folds replace stale entries while preserving larger supersets.
+    grm_cache_entries.insert(0, new_entry)
+    max_cache_entries = 4
+    if len(grm_cache_entries) > max_cache_entries:
+        grm_cache_entries = grm_cache_entries[:max_cache_entries]
+    packed_ctx["__rrblup_std_grm_cache__"] = grm_cache_entries
+    return grm
 
 
 def _build_gblup_kinship_blocks_once(

@@ -1,0 +1,476 @@
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+// -----------------------------------------------------------------------------
+// Register-fused 2-bit PLINK BED Metal kernels (zero float-matrix allocation)
+//
+//   - K = 1     : SIMD-group scalar dot / coalesced strip AXPY
+//   - K >= 2    : Hardware 8x8 `simdgroup_float8x8` + threadgroup SRAM tiling
+//                 (unpacks 32x32 tiles in SRAM, zero HBM float materialization)
+//   - Supports arbitrary 4-entry per-SNP float4 LUTs (code 00/01/10/11) and
+//     optional `row_indices` indirection for post-QC kept SNP subsets.
+// -----------------------------------------------------------------------------
+
+struct BedGemmParams {
+    uint M;               // number of output SNP rows
+    uint N;               // number of samples (original)
+    uint bytes_per_snp;   // ceil(N / 4)
+    uint padded_n;        // bytes_per_snp * 4
+    uint K;               // number of RHS columns (original)
+    uint K_pad;           // K rounded up to multiple of K_TILE (8, 16, or 32)
+    uint K_out_stride;    // output row stride (K for dense output, K_pad for staged T)
+    uint use_row_indices; // 0 = contiguous [0..M), 1 = indirect via row_indices[m]
+    uint n_strips;        // row strips for Z^T @ T reduction
+    uint strip_rows;      // ceil(M / n_strips)
+};
+
+inline float decode_2bit(uint code, float4 lut) {
+    float v = (code == 0u) ? lut.x : lut.y;
+    v = (code == 2u) ? lut.z : v;
+    v = (code == 3u) ? lut.w : v;
+    return v;
+}
+
+// =============================================================================
+// 1. K = 1 Forward: t = Z @ v
+// =============================================================================
+kernel void bed2bit_gemv_k1(
+    device const uchar*  packed      [[buffer(0)]],
+    device const float4* row_luts    [[buffer(1)]],
+    device const float4* v_padded    [[buffer(2)]], // [bytes_per_snp] float4
+    device float*        t_out       [[buffer(3)]], // [M]
+    constant BedGemmParams& p        [[buffer(4)]],
+    device const uint*   row_indices [[buffer(5)]],
+    uint tg_id                       [[threadgroup_position_in_grid]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint simds_per_tg                [[simdgroups_per_threadgroup]]
+) {
+    uint row = tg_id * simds_per_tg + simd_id;
+    if (row >= p.M) return;
+
+    uint src_row = (p.use_row_indices != 0u) ? row_indices[row] : row;
+    float4 lut = row_luts[row];
+    device const uchar* row_ptr = packed + ulong(src_row) * ulong(p.bytes_per_snp);
+    float acc = 0.0f;
+
+    for (uint b = lane; b < p.bytes_per_snp; b += 32u) {
+        uint byte_u8 = uint(row_ptr[b]);
+        float4 q4 = v_padded[b];
+        acc += decode_2bit(byte_u8 & 3u, lut)         * q4.x;
+        acc += decode_2bit((byte_u8 >> 2u) & 3u, lut) * q4.y;
+        acc += decode_2bit((byte_u8 >> 4u) & 3u, lut) * q4.z;
+        acc += decode_2bit((byte_u8 >> 6u) & 3u, lut) * q4.w;
+    }
+
+    float total = simd_sum(acc);
+    if (lane == 0u) {
+        t_out[row] = total;
+    }
+}
+
+// =============================================================================
+// 2. K = 1 Backward: Y_partials[strip, b] = sum_r Z[r, 4b..4b+3]^T * t[r]
+// =============================================================================
+kernel void bed2bit_zt_k1_strip(
+    device const uchar*  packed      [[buffer(0)]],
+    device const float4* row_luts    [[buffer(1)]],
+    device const float*  t_in        [[buffer(2)]], // [M]
+    device float4*       partials    [[buffer(3)]], // [n_strips, bytes_per_snp] float4
+    constant BedGemmParams& p        [[buffer(4)]],
+    device const uint*   row_indices [[buffer(5)]],
+    uint2 gid                        [[thread_position_in_grid]]
+) {
+    uint b = gid.x;
+    uint strip = gid.y;
+    if (b >= p.bytes_per_snp || strip >= p.n_strips) return;
+
+    uint r_start = strip * p.strip_rows;
+    uint r_end = min(p.M, r_start + p.strip_rows);
+    uint bps = p.bytes_per_snp;
+
+    float4 acc = float4(0.0f);
+    for (uint r = r_start; r < r_end; ++r) {
+        float tr = t_in[r];
+        if (tr == 0.0f) continue;
+        uint src_r = (p.use_row_indices != 0u) ? row_indices[r] : r;
+        float4 lut = row_luts[r] * tr;
+        uint byte_u8 = uint(packed[ulong(src_r) * ulong(bps) + ulong(b)]);
+        acc.x += decode_2bit(byte_u8 & 3u, lut);
+        acc.y += decode_2bit((byte_u8 >> 2u) & 3u, lut);
+        acc.z += decode_2bit((byte_u8 >> 4u) & 3u, lut);
+        acc.w += decode_2bit((byte_u8 >> 6u) & 3u, lut);
+    }
+
+    partials[ulong(strip) * ulong(bps) + ulong(b)] = acc;
+}
+
+kernel void bed2bit_reduce_k1(
+    device const float4* partials    [[buffer(0)]], // [n_strips, bytes_per_snp]
+    device float4*       y_out       [[buffer(1)]], // [bytes_per_snp]
+    constant BedGemmParams& p        [[buffer(2)]],
+    uint b                           [[thread_position_in_grid]]
+) {
+    if (b >= p.bytes_per_snp) return;
+    float4 sum = float4(0.0f);
+    for (uint s = 0u; s < p.n_strips; ++s) {
+        sum += partials[ulong(s) * ulong(p.bytes_per_snp) + ulong(b)];
+    }
+    y_out[b] = sum;
+}
+
+// =============================================================================
+// 3. Hardware simdgroup_matrix Forward: T = Z @ V
+//    V layout: [padded_n, K_pad] row-major (padded sample rows & K_pad cols = 0)
+//    T layout: [M, K_out_stride] row-major
+//    Threadgroup: 128 threads (4 simdgroups), computes 32 rows x K_TILE cols.
+// =============================================================================
+template <uint K_TILE>
+inline void bed2bit_gemm_fwd_sg_impl(
+    device const uchar*  packed,
+    device const float4* row_luts,
+    device const float*  v_rm,
+    device float*        t_out,
+    constant BedGemmParams& p,
+    device const uint*   row_indices,
+    threadgroup float    (*sZ)[32],
+    threadgroup float    (*sV)[K_TILE],
+    uint2 tg_pos,
+    uint tid,
+    uint simd_id
+) {
+    constexpr uint KT_GROUPS = K_TILE / 8u;
+    uint m_base = tg_pos.y * 32u;
+    uint k_base = tg_pos.x * K_TILE;
+    if (m_base >= p.M || k_base >= p.K_pad) return;
+
+    simdgroup_float8x8 acc[KT_GROUPS];
+    for (uint kt = 0u; kt < KT_GROUPS; ++kt) {
+        acc[kt] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    uint r0 = tid >> 3u;           // 0..15
+    uint r1 = r0 + 16u;            // 16..31
+    uint b_loc = tid & 7u;         // 0..7 (8 bytes = 32 samples)
+    uint g_r0 = m_base + r0;
+    uint g_r1 = m_base + r1;
+    uint src_r0 = (g_r0 < p.M) ? ((p.use_row_indices != 0u) ? row_indices[g_r0] : g_r0) : 0u;
+    uint src_r1 = (g_r1 < p.M) ? ((p.use_row_indices != 0u) ? row_indices[g_r1] : g_r1) : 0u;
+    float4 lut0 = (g_r0 < p.M) ? row_luts[g_r0] : float4(0.0f);
+    float4 lut1 = (g_r1 < p.M) ? row_luts[g_r1] : float4(0.0f);
+
+    uint bps = p.bytes_per_snp;
+
+    for (uint b0 = 0u; b0 < bps; b0 += 8u) {
+        uint gb = b0 + b_loc;
+
+        // 1) Unpack 32 rows x 8 bytes (= 32 samples) directly into threadgroup sZ
+        if (g_r0 < p.M && gb < bps) {
+            uint byte_u8 = uint(packed[ulong(src_r0) * ulong(bps) + ulong(gb)]);
+            sZ[r0][b_loc * 4u + 0u] = decode_2bit(byte_u8 & 3u, lut0);
+            sZ[r0][b_loc * 4u + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut0);
+            sZ[r0][b_loc * 4u + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut0);
+            sZ[r0][b_loc * 4u + 3u] = decode_2bit((byte_u8 >> 6u) & 3u, lut0);
+        } else {
+            sZ[r0][b_loc * 4u + 0u] = 0.0f;
+            sZ[r0][b_loc * 4u + 1u] = 0.0f;
+            sZ[r0][b_loc * 4u + 2u] = 0.0f;
+            sZ[r0][b_loc * 4u + 3u] = 0.0f;
+        }
+        if (g_r1 < p.M && gb < bps) {
+            uint byte_u8 = uint(packed[ulong(src_r1) * ulong(bps) + ulong(gb)]);
+            sZ[r1][b_loc * 4u + 0u] = decode_2bit(byte_u8 & 3u, lut1);
+            sZ[r1][b_loc * 4u + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut1);
+            sZ[r1][b_loc * 4u + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut1);
+            sZ[r1][b_loc * 4u + 3u] = decode_2bit((byte_u8 >> 6u) & 3u, lut1);
+        } else {
+            sZ[r1][b_loc * 4u + 0u] = 0.0f;
+            sZ[r1][b_loc * 4u + 1u] = 0.0f;
+            sZ[r1][b_loc * 4u + 2u] = 0.0f;
+            sZ[r1][b_loc * 4u + 3u] = 0.0f;
+        }
+
+        // 2) Coalesced load of V[s0..s0+32, k_base..k_base+K_TILE] into sV
+        //    Note: V rows >= p.N are pre-zeroed so tail bits in last BED byte
+        //    multiply by 0.0f automatically.
+        uint s0 = b0 * 4u;
+        constexpr uint TOTAL_V = 32u * K_TILE;
+        for (uint idx = tid; idx < TOTAL_V; idx += 128u) {
+            uint vr = idx / K_TILE;
+            uint vc = idx % K_TILE;
+            uint gs = s0 + vr;
+            sV[vr][vc] = (gs < p.padded_n)
+                ? v_rm[ulong(gs) * ulong(p.K_pad) + ulong(k_base + vc)]
+                : 0.0f;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3) Hardware 8x8 matrix multiply-accumulate
+        uint sg_row = simd_id * 8u;
+        for (uint ks = 0u; ks < 32u; ks += 8u) {
+            simdgroup_float8x8 a;
+            simdgroup_load(a, &sZ[sg_row][ks], 32u, ulong2(0, 0), false);
+            for (uint kt = 0u; kt < KT_GROUPS; ++kt) {
+                simdgroup_float8x8 b;
+                simdgroup_load(b, &sV[ks][kt * 8u], K_TILE, ulong2(0, 0), false);
+                simdgroup_multiply_accumulate(acc[kt], a, b, acc[kt]);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Store through sV (reused as staging buffer) for exact M & K boundary clamping
+    uint sg_row = simd_id * 8u;
+    for (uint kt = 0u; kt < KT_GROUPS; ++kt) {
+        simdgroup_store(acc[kt], &sV[sg_row][kt * 8u], K_TILE, ulong2(0, 0), false);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr uint TOTAL_OUT = 32u * K_TILE;
+    for (uint idx = tid; idx < TOTAL_OUT; idx += 128u) {
+        uint tr = idx / K_TILE;
+        uint tc = idx % K_TILE;
+        uint gr = m_base + tr;
+        uint gc = k_base + tc;
+        if (gr < p.M && gc < p.K_out_stride) {
+            t_out[ulong(gr) * ulong(p.K_out_stride) + ulong(gc)] =
+                (gc < p.K) ? sV[tr][tc] : 0.0f;
+        }
+    }
+}
+
+kernel void bed2bit_gemm_fwd_sg8(
+    device const uchar*  packed      [[buffer(0)]],
+    device const float4* row_luts    [[buffer(1)]],
+    device const float*  v_rm        [[buffer(2)]],
+    device float*        t_out       [[buffer(3)]],
+    constant BedGemmParams& p        [[buffer(4)]],
+    device const uint*   row_indices [[buffer(5)]],
+    uint2 tg_pos                     [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sZ[32][32];
+    threadgroup float sV[32][8];
+    bed2bit_gemm_fwd_sg_impl<8u>(packed, row_luts, v_rm, t_out, p, row_indices, sZ, sV, tg_pos, tid, simd_id);
+}
+
+kernel void bed2bit_gemm_fwd_sg16(
+    device const uchar*  packed      [[buffer(0)]],
+    device const float4* row_luts    [[buffer(1)]],
+    device const float*  v_rm        [[buffer(2)]],
+    device float*        t_out       [[buffer(3)]],
+    constant BedGemmParams& p        [[buffer(4)]],
+    device const uint*   row_indices [[buffer(5)]],
+    uint2 tg_pos                     [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sZ[32][32];
+    threadgroup float sV[32][16];
+    bed2bit_gemm_fwd_sg_impl<16u>(packed, row_luts, v_rm, t_out, p, row_indices, sZ, sV, tg_pos, tid, simd_id);
+}
+
+kernel void bed2bit_gemm_fwd_sg32(
+    device const uchar*  packed      [[buffer(0)]],
+    device const float4* row_luts    [[buffer(1)]],
+    device const float*  v_rm        [[buffer(2)]],
+    device float*        t_out       [[buffer(3)]],
+    constant BedGemmParams& p        [[buffer(4)]],
+    device const uint*   row_indices [[buffer(5)]],
+    uint2 tg_pos                     [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sZ[32][32];
+    threadgroup float sV[32][32];
+    bed2bit_gemm_fwd_sg_impl<32u>(packed, row_luts, v_rm, t_out, p, row_indices, sZ, sV, tg_pos, tid, simd_id);
+}
+
+// =============================================================================
+// 4. Hardware simdgroup_matrix Backward: Y_partials[strip, N, K_pad] = Z^T @ T
+// =============================================================================
+template <uint K_TILE>
+inline void bed2bit_zt_sg_strip_impl(
+    device const uchar*  packed,
+    device const float4* row_luts,
+    device const float*  t_in,
+    device float*        partials,
+    constant BedGemmParams& p,
+    device const uint*   row_indices,
+    threadgroup float    (*sZ)[32],
+    threadgroup float    (*sT)[K_TILE],
+    uint3 tg_pos,
+    uint tid,
+    uint simd_id
+) {
+    constexpr uint KT_GROUPS = K_TILE / 8u;
+    uint b0 = tg_pos.x * 8u;
+    uint strip = tg_pos.y;
+    uint k_base = tg_pos.z * K_TILE;
+    if (b0 >= p.bytes_per_snp || strip >= p.n_strips || k_base >= p.K_pad) return;
+
+    uint r_start = strip * p.strip_rows;
+    uint r_end = min(p.M, r_start + p.strip_rows);
+    uint bps = p.bytes_per_snp;
+
+    simdgroup_float8x8 acc[KT_GROUPS];
+    for (uint kt = 0u; kt < KT_GROUPS; ++kt) {
+        acc[kt] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    uint r0 = tid >> 3u;
+    uint r1 = r0 + 16u;
+    uint b_loc = tid & 7u;
+    uint gb = b0 + b_loc;
+
+    for (uint rm = r_start; rm < r_end; rm += 32u) {
+        uint g_r0 = rm + r0;
+        uint g_r1 = rm + r1;
+
+        if (g_r0 < r_end && gb < bps) {
+            uint src_r0 = (p.use_row_indices != 0u) ? row_indices[g_r0] : g_r0;
+            float4 lut0 = row_luts[g_r0];
+            uint byte_u8 = uint(packed[ulong(src_r0) * ulong(bps) + ulong(gb)]);
+            sZ[r0][b_loc * 4u + 0u] = decode_2bit(byte_u8 & 3u, lut0);
+            sZ[r0][b_loc * 4u + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut0);
+            sZ[r0][b_loc * 4u + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut0);
+            sZ[r0][b_loc * 4u + 3u] = decode_2bit((byte_u8 >> 6u) & 3u, lut0);
+        } else {
+            sZ[r0][b_loc * 4u + 0u] = 0.0f;
+            sZ[r0][b_loc * 4u + 1u] = 0.0f;
+            sZ[r0][b_loc * 4u + 2u] = 0.0f;
+            sZ[r0][b_loc * 4u + 3u] = 0.0f;
+        }
+        if (g_r1 < r_end && gb < bps) {
+            uint src_r1 = (p.use_row_indices != 0u) ? row_indices[g_r1] : g_r1;
+            float4 lut1 = row_luts[g_r1];
+            uint byte_u8 = uint(packed[ulong(src_r1) * ulong(bps) + ulong(gb)]);
+            sZ[r1][b_loc * 4u + 0u] = decode_2bit(byte_u8 & 3u, lut1);
+            sZ[r1][b_loc * 4u + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut1);
+            sZ[r1][b_loc * 4u + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut1);
+            sZ[r1][b_loc * 4u + 3u] = decode_2bit((byte_u8 >> 6u) & 3u, lut1);
+        } else {
+            sZ[r1][b_loc * 4u + 0u] = 0.0f;
+            sZ[r1][b_loc * 4u + 1u] = 0.0f;
+            sZ[r1][b_loc * 4u + 2u] = 0.0f;
+            sZ[r1][b_loc * 4u + 3u] = 0.0f;
+        }
+
+        constexpr uint TOTAL_T = 32u * K_TILE;
+        for (uint idx = tid; idx < TOTAL_T; idx += 128u) {
+            uint tr = idx / K_TILE;
+            uint tc = idx % K_TILE;
+            uint gr = rm + tr;
+            sT[tr][tc] = (gr < r_end)
+                ? t_in[ulong(gr) * ulong(p.K_pad) + ulong(k_base + tc)]
+                : 0.0f;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint sg_sample = simd_id * 8u;
+        for (uint rs = 0u; rs < 32u; rs += 8u) {
+            simdgroup_float8x8 a_t;
+            simdgroup_load(a_t, &sZ[rs][sg_sample], 32u, ulong2(0, 0), true);
+            for (uint kt = 0u; kt < KT_GROUPS; ++kt) {
+                simdgroup_float8x8 b;
+                simdgroup_load(b, &sT[rs][kt * 8u], K_TILE, ulong2(0, 0), false);
+                simdgroup_multiply_accumulate(acc[kt], a_t, b, acc[kt]);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint sg_sample = simd_id * 8u;
+    for (uint kt = 0u; kt < KT_GROUPS; ++kt) {
+        simdgroup_store(acc[kt], &sT[sg_sample][kt * 8u], K_TILE, ulong2(0, 0), false);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint s_base = b0 * 4u;
+    ulong strip_off = ulong(strip) * ulong(p.padded_n) * ulong(p.K_pad);
+    constexpr uint TOTAL_OUT = 32u * K_TILE;
+    for (uint idx = tid; idx < TOTAL_OUT; idx += 128u) {
+        uint sr = idx / K_TILE;
+        uint sc = idx % K_TILE;
+        uint gs = s_base + sr;
+        if (gs < p.padded_n) {
+            partials[strip_off + ulong(gs) * ulong(p.K_pad) + ulong(k_base + sc)] = sT[sr][sc];
+        }
+    }
+}
+
+kernel void bed2bit_zt_sg8_strip(
+    device const uchar*  packed      [[buffer(0)]],
+    device const float4* row_luts    [[buffer(1)]],
+    device const float*  t_in        [[buffer(2)]],
+    device float*        partials    [[buffer(3)]],
+    constant BedGemmParams& p        [[buffer(4)]],
+    device const uint*   row_indices [[buffer(5)]],
+    uint3 tg_pos                     [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sZ[32][32];
+    threadgroup float sT[32][8];
+    bed2bit_zt_sg_strip_impl<8u>(packed, row_luts, t_in, partials, p, row_indices, sZ, sT, tg_pos, tid, simd_id);
+}
+
+kernel void bed2bit_zt_sg16_strip(
+    device const uchar*  packed      [[buffer(0)]],
+    device const float4* row_luts    [[buffer(1)]],
+    device const float*  t_in        [[buffer(2)]],
+    device float*        partials    [[buffer(3)]],
+    constant BedGemmParams& p        [[buffer(4)]],
+    device const uint*   row_indices [[buffer(5)]],
+    uint3 tg_pos                     [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sZ[32][32];
+    threadgroup float sT[32][16];
+    bed2bit_zt_sg_strip_impl<16u>(packed, row_luts, t_in, partials, p, row_indices, sZ, sT, tg_pos, tid, simd_id);
+}
+
+kernel void bed2bit_zt_sg32_strip(
+    device const uchar*  packed      [[buffer(0)]],
+    device const float4* row_luts    [[buffer(1)]],
+    device const float*  t_in        [[buffer(2)]],
+    device float*        partials    [[buffer(3)]],
+    constant BedGemmParams& p        [[buffer(4)]],
+    device const uint*   row_indices [[buffer(5)]],
+    uint3 tg_pos                     [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sZ[32][32];
+    threadgroup float sT[32][32];
+    bed2bit_zt_sg_strip_impl<32u>(packed, row_luts, t_in, partials, p, row_indices, sZ, sT, tg_pos, tid, simd_id);
+}
+
+// =============================================================================
+// 5. Row-major strip reduction: partials[n_strips, padded_n, K_pad] -> y_out[padded_n, K_pad]
+// =============================================================================
+kernel void bed2bit_reduce_rm(
+    device const float* partials     [[buffer(0)]],
+    device float*       y_out        [[buffer(1)]],
+    constant BedGemmParams& p        [[buffer(2)]],
+    uint2 gid                        [[thread_position_in_grid]]
+) {
+    uint k = gid.x;
+    uint s = gid.y;
+    if (k >= p.K_pad || s >= p.padded_n) return;
+
+    float sum = 0.0f;
+    ulong stride = ulong(p.padded_n) * ulong(p.K_pad);
+    ulong offset = ulong(s) * ulong(p.K_pad) + ulong(k);
+    for (uint st = 0u; st < p.n_strips; ++st) {
+        sum += partials[ulong(st) * stride + offset];
+    }
+    y_out[offset] = sum;
+}

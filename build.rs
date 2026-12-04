@@ -433,6 +433,35 @@ fn emit_rpath(lib_dir_s: &str) {
     }
 }
 
+fn configure_metal_bed2bit_backend() {
+    println!("cargo:rustc-check-cfg=cfg(jx_metal_bed2bit)");
+    println!("cargo:rerun-if-env-changed=JANUSX_DISABLE_METAL_BED2BIT");
+    println!("cargo:rerun-if-changed=src/bed2bit_gpu/metal_bridge.mm");
+    println!("cargo:rerun-if-changed=src/bed2bit_gpu/kernels.metal");
+
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return;
+    }
+    if env_flag("JANUSX_DISABLE_METAL_BED2BIT") {
+        emit_verbose_note("Metal bed2bit_gpu backend disabled by JANUSX_DISABLE_METAL_BED2BIT.");
+        return;
+    }
+
+    cc::Build::new()
+        .cpp(true)
+        .file("src/bed2bit_gpu/metal_bridge.mm")
+        .flag("-ObjC++")
+        .flag("-std=c++17")
+        .flag("-O3")
+        .flag("-fobjc-arc")
+        .compile("jx_metal_bed2bit");
+
+    println!("cargo:rustc-link-lib=framework=Metal");
+    println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-cfg=jx_metal_bed2bit");
+    emit_verbose_note("Metal bed2bit_gpu backend compiled and linked.");
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=PYO3_BUILD_EXTENSION_MODULE");
     println!("cargo:rerun-if-env-changed=JANUSX_BUILD_VERBOSE");
@@ -452,6 +481,7 @@ fn main() {
     }
 
     emit_bed_decode_simd_defaults();
+    configure_metal_bed2bit_backend();
 
     // Allow conditional compilation checks for our custom cfg.
     println!("cargo:rustc-check-cfg=cfg(jx_openblas_available)");

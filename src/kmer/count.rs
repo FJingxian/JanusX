@@ -841,39 +841,17 @@ impl SpillStore {
         self.commit_spill_file(spill_path, writer, cursor, local_slices)
     }
 
+    #[cfg(test)]
     fn write_preencoded_buckets_spill(&self, encoded_buckets: &[Vec<u8>]) -> Result<()> {
-        let mut writer_opt: Option<(PathBuf, BufWriter<File>)> = None;
-        let mut cursor = 0u64;
-        let mut local_slices = Vec::<(usize, u64, u64)>::new();
-
+        let mut stream = SpillStreamWriter::new(self);
         for (b, bytes) in encoded_buckets.iter().enumerate() {
-            if bytes.is_empty() {
-                continue;
-            }
-            let (_, writer) = match writer_opt.as_mut() {
-                Some(pair) => pair,
-                None => {
-                    let file_id = self.next_file_id.fetch_add(1, AtomicOrdering::SeqCst);
-                    let spill_path = self.dir.join(format!("spill_{file_id:06}.bin"));
-                    let file = File::create(&spill_path).with_context(|| {
-                        format!("failed to create spill file: {}", spill_path.display())
-                    })?;
-                    writer_opt.insert((spill_path, BufWriter::with_capacity(4 << 20, file)))
-                }
-            };
-            let offset = cursor;
-            let byte_len = bytes.len() as u64;
-            writer.write_all(bytes)?;
-            cursor = cursor
-                .checked_add(byte_len)
-                .ok_or_else(|| anyhow::anyhow!("spill file offset overflow"))?;
-            local_slices.push((b, offset, byte_len));
+            stream.write_bucket(b, bytes)?;
         }
+        stream.finish()
+    }
 
-        let Some((spill_path, writer)) = writer_opt else {
-            return Ok(());
-        };
-        self.commit_spill_file(spill_path, writer, cursor, local_slices)
+    fn begin_streaming_spill(&self) -> SpillStreamWriter<'_> {
+        SpillStreamWriter::new(self)
     }
 
     fn into_reader_with_fd_cap(self, max_open_files: usize) -> Result<(SpillReader, u64)> {
@@ -906,6 +884,59 @@ impl SpillStore {
 
     fn into_reader(self) -> Result<(SpillReader, u64)> {
         self.into_reader_with_fd_cap(effective_spill_fd_cap())
+    }
+}
+
+struct SpillStreamWriter<'a> {
+    store: &'a SpillStore,
+    writer_opt: Option<(PathBuf, BufWriter<File>)>,
+    cursor: u64,
+    local_slices: Vec<(usize, u64, u64)>,
+}
+
+impl<'a> SpillStreamWriter<'a> {
+    fn new(store: &'a SpillStore) -> Self {
+        Self {
+            store,
+            writer_opt: None,
+            cursor: 0,
+            local_slices: Vec::new(),
+        }
+    }
+
+    fn write_bucket(&mut self, bucket_id: usize, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let (_, writer) = match self.writer_opt.as_mut() {
+            Some(pair) => pair,
+            None => {
+                let file_id = self.store.next_file_id.fetch_add(1, AtomicOrdering::SeqCst);
+                let spill_path = self.store.dir.join(format!("spill_{file_id:06}.bin"));
+                let file = File::create(&spill_path).with_context(|| {
+                    format!("failed to create spill file: {}", spill_path.display())
+                })?;
+                self.writer_opt
+                    .insert((spill_path, BufWriter::with_capacity(4 << 20, file)))
+            }
+        };
+        let offset = self.cursor;
+        let byte_len = bytes.len() as u64;
+        writer.write_all(bytes)?;
+        self.cursor = self
+            .cursor
+            .checked_add(byte_len)
+            .ok_or_else(|| anyhow::anyhow!("spill file offset overflow"))?;
+        self.local_slices.push((bucket_id, offset, byte_len));
+        Ok(())
+    }
+
+    fn finish(self) -> Result<()> {
+        let Some((spill_path, writer)) = self.writer_opt else {
+            return Ok(());
+        };
+        self.store
+            .commit_spill_file(spill_path, writer, self.cursor, self.local_slices)
     }
 }
 
@@ -2436,14 +2467,42 @@ fn count_files_pipelined(
     std::thread::scope(|scope| -> Result<Vec<MemBucket>> {
         let chunk_chan_cap = (paths.len() * 2).clamp(2, 4);
         let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Result<(SeqChunk, u64)>>(chunk_chan_cap);
-        // Pre-encoded delta-varint batches are ~4x smaller than raw hash tables,
-        // so a depth-1 channel overlaps disk writes without stalling all compute cores.
-        let (spill_tx, spill_rx) = mpsc::sync_channel::<Vec<Vec<u8>>>(1);
+        enum SpillMsg {
+            Chunk(Vec<(usize, Vec<u8>)>),
+            FinishFile,
+        }
+        // Stream 64-bucket delta-varint chunks (~50 MiB each) instead of buffering all 1,024
+        // buckets (~800 MiB) in RAM before writing, overlapping encoding and disk I/O.
+        const SPILL_CHUNK_BUCKETS: usize = 64;
+        let (spill_tx, spill_rx) = mpsc::sync_channel::<SpillMsg>(2);
 
         let cancelled_spill = &cancelled;
         let spill_handle = scope.spawn(move || -> Result<()> {
-            for encoded_buckets in spill_rx {
-                if let Err(err) = spill_store.write_preencoded_buckets_spill(&encoded_buckets) {
+            let mut active: Option<SpillStreamWriter<'_>> = None;
+            for msg in spill_rx {
+                match msg {
+                    SpillMsg::Chunk(chunk) => {
+                        let stream =
+                            active.get_or_insert_with(|| spill_store.begin_streaming_spill());
+                        for (b, bytes) in chunk {
+                            if let Err(err) = stream.write_bucket(b, &bytes) {
+                                cancelled_spill.store(true, AtomicOrdering::Relaxed);
+                                return Err(err);
+                            }
+                        }
+                    }
+                    SpillMsg::FinishFile => {
+                        if let Some(stream) = active.take() {
+                            if let Err(err) = stream.finish() {
+                                cancelled_spill.store(true, AtomicOrdering::Relaxed);
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(stream) = active.take() {
+                if let Err(err) = stream.finish() {
                     cancelled_spill.store(true, AtomicOrdering::Relaxed);
                     return Err(err);
                 }
@@ -2578,17 +2637,38 @@ fn count_files_pipelined(
                     || (total_table_bytes >= table_ram_budget
                         && total_entries.saturating_mul(100) >= total_slots.saturating_mul(62));
                 if should_spill {
-                    let encoded_buckets: Vec<Vec<u8>> = pool.install(|| {
-                        bucket_tables
-                            .par_iter_mut()
-                            .enumerate()
-                            .map_init(Vec::<u64>::new, |scratch, (b, table)| {
-                                table.drain_into_delta_varint((b as u64) << bucket_shift, scratch)
-                            })
-                            .collect()
-                    });
+                    let mut send_failed = false;
+                    for (chunk_idx, tables_chunk) in
+                        bucket_tables.chunks_mut(SPILL_CHUNK_BUCKETS).enumerate()
+                    {
+                        let base_b = chunk_idx * SPILL_CHUNK_BUCKETS;
+                        let encoded_chunk: Vec<(usize, Vec<u8>)> = pool.install(|| {
+                            tables_chunk
+                                .par_iter_mut()
+                                .enumerate()
+                                .map_init(Vec::<u64>::new, |scratch, (offset, table)| {
+                                    let b = base_b + offset;
+                                    let bytes = table.drain_into_delta_varint(
+                                        (b as u64) << bucket_shift,
+                                        scratch,
+                                    );
+                                    (b, bytes)
+                                })
+                                .collect()
+                        });
+                        if let Some(tx) = spill_tx.as_ref() {
+                            if tx.send(SpillMsg::Chunk(encoded_chunk)).is_err() {
+                                cancelled.store(true, AtomicOrdering::Relaxed);
+                                send_failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if send_failed {
+                        break;
+                    }
                     if let Some(tx) = spill_tx.as_ref() {
-                        if tx.send(encoded_buckets).is_err() {
+                        if tx.send(SpillMsg::FinishFile).is_err() {
                             cancelled.store(true, AtomicOrdering::Relaxed);
                             break;
                         }

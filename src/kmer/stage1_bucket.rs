@@ -25,6 +25,7 @@ pub struct Stage1Config<'a> {
 }
 
 pub fn run_stage1(config: &Stage1Config<'_>) -> Result<()> {
+    clear_stale_bucket_dirs(config.tmp_dir)?;
     let n_buckets = 1usize << config.bucket_bits;
     let run_counters = Arc::new(
         (0..n_buckets)
@@ -46,6 +47,29 @@ pub fn run_stage1(config: &Stage1Config<'_>) -> Result<()> {
     })?;
 
     write_marker(&config.tmp_dir.join("stage1.done"))?;
+    Ok(())
+}
+
+fn clear_stale_bucket_dirs(tmp_dir: &Path) -> Result<()> {
+    if !tmp_dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(tmp_dir)
+        .with_context(|| format!("failed to read tmp dir: {}", tmp_dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        let is_bucket_dir = path.is_dir()
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("bucket_"));
+        if is_bucket_dir {
+            fs::remove_dir_all(&path).with_context(|| {
+                format!("failed to remove stale bucket dir: {}", path.display())
+            })?;
+        }
+    }
     Ok(())
 }
 

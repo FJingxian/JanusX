@@ -36,6 +36,23 @@ def _memory_gb_to_mb(memory_gb: float | int | None) -> int:
     return max(1, int(round(_normalize_memory_gb(memory_gb) * 1024.0)))
 
 
+def _parse_part_spec(raw: str | None) -> tuple[int, int] | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if text.count("/") != 1:
+        raise ValueError(f"-part/--part must have format I/N (e.g. 1/16), got {raw!r}")
+    left, right = text.split("/", 1)
+    try:
+        part_idx = int(left.strip())
+        part_total = int(right.strip())
+    except ValueError as exc:
+        raise ValueError(f"-part/--part must contain integers I/N, got {raw!r}") from exc
+    if part_total <= 0 or part_idx <= 0 or part_idx > part_total:
+        raise ValueError(f"-part/--part requires 1 <= I <= N (N >= 1), got {raw!r}")
+    return part_idx, part_total
+
+
 class _KmergeCliProgress:
     _STAGE_LABELS = {
         1: "kmerge Stage 1/3",
@@ -133,6 +150,7 @@ def build_parser():
                 "jx kmerge -db /data/jxk/S001.jxk /data/jxk/S002.jxk -o out/maize_k31",
                 "jx kmerge -db '/data/jxk/*.jxk' -o out/maize_k31",
                 "jx kmerge -db samples.jxk.tsv -o out/maize_k31 -t 32 -mem 128",
+                "jx kmerge -db samples.jxk.tsv -o out/maize_k31 -part 1/16 -t 16 -mem 64",
                 "jx kmerge -db sampleA sampleB -o out/panel --resume",
             ]
         ),
@@ -192,6 +210,17 @@ def build_parser():
         default=0.02,
         help="Keep k-mers with presence rate between freq and 1-freq (default: 0.02).",
     )
+    basic.add_argument(
+        "-part",
+        "--part",
+        type=str,
+        default=None,
+        metavar="I/N",
+        help=(
+            "Process only shard I/N of the k-mer bucket space (1-based, e.g. 1/16) for "
+            "multi-node parallel pfile generation; outputs are auto-suffixed with .part{I}of{N}."
+        ),
+    )
 
     advanced.add_argument(
         "--tmp-dir",
@@ -246,6 +275,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         args.memory = _normalize_memory_gb(args.memory)
+        part_spec = _parse_part_spec(args.part)
     except ValueError as exc:
         parser.error(str(exc))
     memory_mb = _memory_gb_to_mb(args.memory)
@@ -272,6 +302,14 @@ def main() -> int:
         "kmerge",
         fallback_prefix="kmerge",
     )
+    part_arg: str | None = None
+    if part_spec is not None:
+        part_idx, part_total = part_spec
+        part_arg = f"{part_idx}/{part_total}"
+        width = len(str(part_total))
+        part_suffix = f".part{part_idx:0{width}d}of{part_total}"
+        output_prefix = f"{output_prefix}{part_suffix}"
+        outprefix = f"{outprefix}{part_suffix}"
     out_dir = str(safe_expanduser(out_dir_str).resolve())
     Path(out_dir).mkdir(parents=True, exist_ok=True)
     log_path = f"{outprefix}.kmerge.log"
@@ -335,6 +373,7 @@ def main() -> int:
                     ),
                     ("Memory budget GB", float(args.memory)),
                     ("Bucket bits", int(args.bucket_bits)),
+                    ("Part", "all" if part_arg is None else part_arg),
                     ("Batch size", int(args.batch_size)),
                     ("Keep tmp", bool(args.keep_tmp)),
                     ("Resume", bool(args.resume)),
@@ -367,6 +406,7 @@ def main() -> int:
             bucket_bits=int(args.bucket_bits),
             batch_size=int(args.batch_size),
             min_count=int(args.min_count),
+            part=part_arg,
             resume=bool(args.resume),
             keep_tmp=bool(args.keep_tmp),
             force=bool(args.force),

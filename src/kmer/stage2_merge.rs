@@ -8,17 +8,20 @@ use crate::pgen_writer::{encode_presence_samples_record_with_scratch, PresenceEn
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 use rayon::ThreadPoolBuilder;
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 
 pub struct Stage2Config<'a> {
     pub tmp_dir: &'a Path,
     pub n_samples: usize,
     pub freq: f64,
     pub bucket_bits: u8,
+    pub bucket_start: usize,
+    pub bucket_end: usize,
     pub threads: usize,
     pub progress_callback: Option<ProgressFn>,
     pub progress_total: u64,
@@ -30,10 +33,31 @@ pub struct Stage2JxkConfig<'a> {
     pub min_count: u32,
     pub freq: f64,
     pub bucket_bits: u8,
+    pub bucket_start: usize,
+    pub bucket_end: usize,
     pub threads: usize,
     pub memory_mb: usize,
     pub progress_callback: Option<ProgressFn>,
     pub progress_total: u64,
+}
+
+fn resolve_bucket_range(
+    bucket_bits: u8,
+    bucket_start: usize,
+    bucket_end: usize,
+) -> Result<(usize, usize)> {
+    let n_buckets = 1usize << bucket_bits;
+    let end = if bucket_end == 0 {
+        n_buckets
+    } else {
+        bucket_end
+    };
+    if bucket_start >= end || end > n_buckets {
+        bail!(
+            "invalid bucket range {bucket_start}..{end} for bucket_bits={bucket_bits} (n_buckets={n_buckets})"
+        );
+    }
+    Ok((bucket_start, end))
 }
 
 pub fn run_stage2(config: &Stage2Config<'_>) -> Result<Vec<BucketPartSummary>> {
@@ -45,8 +69,9 @@ pub fn run_stage2(config: &Stage2Config<'_>) -> Result<Vec<BucketPartSummary>> {
     fs::create_dir_all(&parts_dir)
         .with_context(|| format!("failed to create parts dir: {}", parts_dir.display()))?;
 
-    let n_buckets = 1usize << config.bucket_bits;
-    let bucket_ids = (0..n_buckets).collect::<Vec<_>>();
+    let (bucket_start, bucket_end) =
+        resolve_bucket_range(config.bucket_bits, config.bucket_start, config.bucket_end)?;
+    let bucket_ids = (bucket_start..bucket_end).collect::<Vec<_>>();
     let pool = ThreadPoolBuilder::new()
         .num_threads(config.threads.max(1))
         .build()
@@ -66,7 +91,13 @@ pub fn run_stage2(config: &Stage2Config<'_>) -> Result<Vec<BucketPartSummary>> {
             })
             .collect::<Result<Vec<_>>>()
     })?;
-    finalize_stage2_parts(config.tmp_dir, &mut parts)?;
+    finalize_stage2_parts(
+        config.tmp_dir,
+        config.bucket_bits,
+        bucket_start,
+        bucket_end,
+        &mut parts,
+    )?;
     Ok(parts)
 }
 
@@ -99,7 +130,9 @@ fn run_stage2_from_jxk_pool(
     max_concurrent_buckets: usize,
     config: &Stage2JxkConfig<'_>,
 ) -> Result<Vec<BucketPartSummary>> {
-    let n_buckets = 1usize << config.bucket_bits;
+    let (bucket_start, bucket_end) =
+        resolve_bucket_range(config.bucket_bits, config.bucket_start, config.bucket_end)?;
+    let n_range = bucket_end - bucket_start;
     let threads = config.threads.max(1);
     let bucket_threads = threads.min(max_concurrent_buckets.max(1));
     let progress_done = Arc::new(AtomicU64::new(0));
@@ -108,7 +141,7 @@ fn run_stage2_from_jxk_pool(
     let ram_budget_bytes = (config.memory_mb.max(1) as u64)
         .saturating_mul(1024 * 1024 / 2)
         .max(64 * 1024);
-    let max_bucket_bytes = (0..n_buckets)
+    let max_bucket_bytes = (bucket_start..bucket_end)
         .map(|b| jxk_pool.bucket_decode_bytes(b))
         .max()
         .unwrap_or(0);
@@ -121,7 +154,7 @@ fn run_stage2_from_jxk_pool(
             .num_threads(bucket_threads)
             .build()
             .context("failed to build stage2 direct-.jxk bucket pool")?;
-        let bucket_ids = (0..n_buckets).collect::<Vec<_>>();
+        let bucket_ids = (bucket_start..bucket_end).collect::<Vec<_>>();
         pool.install(|| {
             bucket_ids
                 .into_par_iter()
@@ -137,37 +170,279 @@ fn run_stage2_from_jxk_pool(
                 .collect::<Result<Vec<_>>>()
         })?
     } else {
-        // Large cohort path (e.g. 1,000 maize genomes): process 1 bucket at a time (only 4
-        // output FDs open) with all threads decoding samples in parallel. If a single bucket
-        // still exceeds ram_budget_bytes, stream sample batches through 1 single temporary
-        // sub-run file (1 FD, 1 read per .jxk, immune to key-space skew).
+        // Large cohort path (e.g. 1,000 maize genomes): overlap multi-threaded decoding of
+        // bucket b+1 with LoserTree merge + PGEN encoding of bucket b via a depth-1 channel
+        // whenever 2 buckets fit in ram_budget_bytes, falling back to synchronized bounded
+        // subrun streaming for any oversized bucket while keeping at most 4 output FDs open.
         let pool = ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
             .context("failed to build stage2 direct-.jxk thread pool")?;
-        let mut out = Vec::with_capacity(n_buckets);
-        for bucket_id in 0..n_buckets {
-            let part = merge_bucket_from_jxk_bounded(
-                bucket_id,
-                parts_dir,
-                jxk_pool,
-                ram_budget_bytes,
-                config,
-                &pool,
-            )?;
-            out.push(part);
-            if let Some(cb) = &config.progress_callback {
-                let done = progress_done.fetch_add(1, AtomicOrdering::Relaxed) + 1;
-                cb(done.min(config.progress_total), config.progress_total)?;
-            }
+        let n_samples = jxk_pool.n_samples();
+        let half_budget = ram_budget_bytes / 2;
+        enum BucketTask {
+            Decoded {
+                bucket_id: usize,
+                sample_kmers: Vec<Vec<u64>>,
+            },
+            Ready(BucketPartSummary),
         }
-        out
+        let (tx, rx) = mpsc::sync_channel::<Result<BucketTask>>(1);
+        let in_flight = (Mutex::new(0usize), Condvar::new());
+        let cancelled = AtomicBool::new(false);
+
+        std::thread::scope(|scope| -> Result<Vec<BucketPartSummary>> {
+            let in_flight_ref = &in_flight;
+            let cancelled_ref = &cancelled;
+            let pool_ref = &pool;
+            scope.spawn(move || {
+                for bucket_id in bucket_start..bucket_end {
+                    if cancelled_ref.load(AtomicOrdering::Acquire) {
+                        break;
+                    }
+                    let total_kmers = jxk_pool.bucket_total_kmers(bucket_id);
+                    if total_kmers == 0 {
+                        let empty = empty_bucket_summary(bucket_id, parts_dir);
+                        if tx.send(Ok(BucketTask::Ready(empty))).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    let est_bytes = jxk_pool.bucket_decode_bytes(bucket_id);
+                    if est_bytes <= half_budget {
+                        // Reserve one of at most 2 in-flight decoded bucket slots BEFORE
+                        // decoding so total live decoded buffers stay within 2 * half_budget.
+                        {
+                            let mut guard = in_flight_ref.0.lock().unwrap();
+                            while *guard >= 2 && !cancelled_ref.load(AtomicOrdering::Acquire) {
+                                guard = in_flight_ref.1.wait(guard).unwrap();
+                            }
+                            if cancelled_ref.load(AtomicOrdering::Acquire) {
+                                break;
+                            }
+                            *guard += 1;
+                        }
+                        let decoded: Result<Vec<Vec<u64>>> = pool_ref.install(|| {
+                            (0..n_samples)
+                                .into_par_iter()
+                                .map(|sample_idx| -> Result<Vec<u64>> {
+                                    let mut kmers = Vec::new();
+                                    jxk_pool.read_bucket_filtered(
+                                        sample_idx,
+                                        bucket_id,
+                                        config.min_count,
+                                        None,
+                                        &mut kmers,
+                                    )?;
+                                    Ok(kmers)
+                                })
+                                .collect::<Result<Vec<_>>>()
+                        });
+                        match decoded {
+                            Ok(sample_kmers) => {
+                                if tx
+                                    .send(Ok(BucketTask::Decoded {
+                                        bucket_id,
+                                        sample_kmers,
+                                    }))
+                                    .is_err()
+                                {
+                                    let mut guard = in_flight_ref.0.lock().unwrap();
+                                    *guard = guard.saturating_sub(1);
+                                    in_flight_ref.1.notify_all();
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                {
+                                    let mut guard = in_flight_ref.0.lock().unwrap();
+                                    *guard = guard.saturating_sub(1);
+                                    cancelled_ref.store(true, AtomicOrdering::Release);
+                                    in_flight_ref.1.notify_all();
+                                }
+                                let _ = tx.send(Err(err));
+                                break;
+                            }
+                        }
+                    } else {
+                        // Wait for any in-flight decoded bucket to finish so oversized buckets
+                        // get the full ram_budget_bytes without overlapping.
+                        {
+                            let mut guard = in_flight_ref.0.lock().unwrap();
+                            while *guard > 0 && !cancelled_ref.load(AtomicOrdering::Acquire) {
+                                guard = in_flight_ref.1.wait(guard).unwrap();
+                            }
+                        }
+                        if cancelled_ref.load(AtomicOrdering::Acquire) {
+                            break;
+                        }
+                        let res = merge_bucket_from_jxk_bounded(
+                            bucket_id,
+                            parts_dir,
+                            jxk_pool,
+                            ram_budget_bytes,
+                            config,
+                            pool_ref,
+                        );
+                        match res {
+                            Ok(part) => {
+                                if tx.send(Ok(BucketTask::Ready(part))).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                cancelled_ref.store(true, AtomicOrdering::Release);
+                                let _ = tx.send(Err(err));
+                                break;
+                            }
+                        }
+                    }
+                }
+                drop(tx);
+            });
+
+            let signal_cancel = || {
+                let _guard = in_flight.0.lock().unwrap();
+                cancelled.store(true, AtomicOrdering::Release);
+                in_flight.1.notify_all();
+            };
+            let mut out = Vec::with_capacity(n_range);
+            let mut present_samples = Vec::<u32>::with_capacity(n_samples);
+            let mut record_buf = Vec::<u8>::new();
+            let mut encode_scratch = PresenceEncodeScratch::default();
+            for msg in rx {
+                let task = match msg {
+                    Ok(t) => t,
+                    Err(err) => {
+                        signal_cancel();
+                        return Err(err);
+                    }
+                };
+                let part = match task {
+                    BucketTask::Ready(part) => part,
+                    BucketTask::Decoded {
+                        bucket_id,
+                        mut sample_kmers,
+                    } => {
+                        let bkmer_part =
+                            parts_dir.join(format!("bucket_{bucket_id:04}.bkmer.part"));
+                        let pgen_records_part =
+                            parts_dir.join(format!("bucket_{bucket_id:04}.pgen.records"));
+                        let pgen_types_part =
+                            parts_dir.join(format!("bucket_{bucket_id:04}.pgen.types"));
+                        let pgen_lengths_part =
+                            parts_dir.join(format!("bucket_{bucket_id:04}.pgen.lengths"));
+                        let mut writers_opt = None;
+                        let mut written = 0u64;
+                        let mut pgen_max_record_len = 0u32;
+                        let mut pgen_max_record_type = 0u8;
+                        let merge_res = heap_merge_sample_kmers(
+                            &mut sample_kmers,
+                            n_samples,
+                            config.freq,
+                            &mut writers_opt,
+                            &bkmer_part,
+                            &pgen_records_part,
+                            &pgen_types_part,
+                            &pgen_lengths_part,
+                            &mut present_samples,
+                            &mut record_buf,
+                            &mut encode_scratch,
+                            &mut written,
+                            &mut pgen_max_record_len,
+                            &mut pgen_max_record_type,
+                        )
+                        .and_then(|()| {
+                            if let Some(mut writers) = writers_opt {
+                                writers.flush()?;
+                            }
+                            Ok(())
+                        });
+                        drop(sample_kmers);
+                        {
+                            let mut guard = in_flight.0.lock().unwrap();
+                            *guard = guard.saturating_sub(1);
+                            if merge_res.is_err() {
+                                cancelled.store(true, AtomicOrdering::Release);
+                            }
+                            in_flight.1.notify_all();
+                        }
+                        if let Err(err) = merge_res {
+                            return Err(err);
+                        }
+                        BucketPartSummary {
+                            bucket_id,
+                            n_kmers: written,
+                            bkmer_part: bkmer_part.to_string_lossy().into_owned(),
+                            pgen_records_part: pgen_records_part.to_string_lossy().into_owned(),
+                            pgen_types_part: pgen_types_part.to_string_lossy().into_owned(),
+                            pgen_lengths_part: pgen_lengths_part.to_string_lossy().into_owned(),
+                            pgen_max_record_len,
+                            pgen_max_record_type,
+                        }
+                    }
+                };
+                out.push(part);
+                if let Some(cb) = &config.progress_callback {
+                    let done = progress_done.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                    if let Err(err) = cb(done.min(config.progress_total), config.progress_total) {
+                        signal_cancel();
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(out)
+        })?
     };
-    finalize_stage2_parts(config.tmp_dir, &mut parts)?;
+    finalize_stage2_parts(
+        config.tmp_dir,
+        config.bucket_bits,
+        bucket_start,
+        bucket_end,
+        &mut parts,
+    )?;
     Ok(parts)
 }
 
-fn finalize_stage2_parts(tmp_dir: &Path, parts: &mut Vec<BucketPartSummary>) -> Result<()> {
+fn empty_bucket_summary(bucket_id: usize, parts_dir: &Path) -> BucketPartSummary {
+    BucketPartSummary {
+        bucket_id,
+        n_kmers: 0,
+        bkmer_part: parts_dir
+            .join(format!("bucket_{bucket_id:04}.bkmer.part"))
+            .to_string_lossy()
+            .into_owned(),
+        pgen_records_part: parts_dir
+            .join(format!("bucket_{bucket_id:04}.pgen.records"))
+            .to_string_lossy()
+            .into_owned(),
+        pgen_types_part: parts_dir
+            .join(format!("bucket_{bucket_id:04}.pgen.types"))
+            .to_string_lossy()
+            .into_owned(),
+        pgen_lengths_part: parts_dir
+            .join(format!("bucket_{bucket_id:04}.pgen.lengths"))
+            .to_string_lossy()
+            .into_owned(),
+        pgen_max_record_len: 0,
+        pgen_max_record_type: 0,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stage2ManifestMeta {
+    pub bucket_bits: u8,
+    pub bucket_start: usize,
+    pub bucket_end: usize,
+}
+
+fn finalize_stage2_parts(
+    tmp_dir: &Path,
+    bucket_bits: u8,
+    bucket_start: usize,
+    bucket_end: usize,
+    parts: &mut Vec<BucketPartSummary>,
+) -> Result<()> {
     parts.retain(|part| part.n_kmers > 0);
     parts.sort_by_key(|part| part.bucket_id);
 
@@ -180,8 +455,29 @@ fn finalize_stage2_parts(tmp_dir: &Path, parts: &mut Vec<BucketPartSummary>) -> 
     })?;
     serde_json::to_writer_pretty(manifest_file, parts)
         .with_context(|| format!("failed to write manifest file: {}", manifest_path.display()))?;
+
+    let meta_path = tmp_dir.join("stage2.meta.json");
+    let meta_file = File::create(&meta_path)
+        .with_context(|| format!("failed to create stage2 meta file: {}", meta_path.display()))?;
+    let meta = Stage2ManifestMeta {
+        bucket_bits,
+        bucket_start,
+        bucket_end,
+    };
+    serde_json::to_writer_pretty(meta_file, &meta)
+        .with_context(|| format!("failed to write stage2 meta file: {}", meta_path.display()))?;
+
     fs::write(tmp_dir.join("stage2.done"), b"done\n").context("failed to write stage2 marker")?;
     Ok(())
+}
+
+pub fn load_stage2_manifest_meta(tmp_dir: &Path) -> Result<Stage2ManifestMeta> {
+    let meta_path = tmp_dir.join("stage2.meta.json");
+    let file = File::open(&meta_path)
+        .with_context(|| format!("failed to open stage2 meta file: {}", meta_path.display()))?;
+    let meta = serde_json::from_reader(file)
+        .with_context(|| format!("failed to parse stage2 meta file: {}", meta_path.display()))?;
+    Ok(meta)
 }
 
 pub fn load_stage2_manifest(tmp_dir: &Path) -> Result<Vec<BucketPartSummary>> {
@@ -767,6 +1063,8 @@ mod tests {
             min_count: 1,
             freq: 0.2,
             bucket_bits: 2,
+            bucket_start: 0,
+            bucket_end: 4,
             threads: 4,
             memory_mb: 1,
             progress_callback: None,

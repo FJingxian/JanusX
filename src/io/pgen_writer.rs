@@ -566,31 +566,15 @@ impl PgenWriter {
         drop(pgen);
 
         // Publish each completed temporary file. The no-overwrite mode uses
-        // hard links or create-new copies; the generic gformat mode preserves
-        // its historical replacement behavior.
+        // hard links or create-new copies; overwrite mode backs up replaced
+        // members and restores them if publishing a later member fails.
         let publications = [
-            (&self.temp_pvar, &self.pvar_path),
-            (&self.temp_psam, &self.psam_path),
-            (&self.temp_pgen, &self.pgen_path),
+            (self.temp_pvar.as_path(), self.pvar_path.as_path()),
+            (self.temp_psam.as_path(), self.psam_path.as_path()),
+            (self.temp_pgen.as_path(), self.pgen_path.as_path()),
         ];
-        let mut published = Vec::with_capacity(publications.len());
-        for (source, destination) in publications {
-            let result = if self.overwrite_existing {
-                publish_replace(source, destination)
-            } else {
-                publish_without_overwrite(source, destination)
-            };
-            if let Err(err) = result {
-                for path in &published {
-                    let _ = fs::remove_file(path);
-                }
-                return Err(format!(
-                    "publish PGEN fileset member {} failed: {err}",
-                    destination.display()
-                ));
-            }
-            published.push(destination);
-        }
+        let backup_suffix = format!(".bak.{}", std::process::id());
+        publish_fileset(&publications, self.overwrite_existing, &backup_suffix)?;
         self.finished = true;
         for path in [
             &self.temp_pgen,
@@ -627,14 +611,123 @@ pub(crate) fn publish_without_overwrite(source: &Path, destination: &Path) -> st
     }
 }
 
-fn publish_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
-    match fs::rename(source, destination) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            fs::remove_file(destination)?;
-            fs::rename(source, destination)
+fn publish_fileset(
+    publications: &[(&Path, &Path)],
+    overwrite_existing: bool,
+    backup_suffix: &str,
+) -> Result<(), String> {
+    if !overwrite_existing {
+        let mut published: Vec<&Path> = Vec::with_capacity(publications.len());
+        for &(source, destination) in publications {
+            if let Err(err) = publish_without_overwrite(source, destination) {
+                let mut rollback_errs = Vec::new();
+                for path in published.iter().rev() {
+                    if let Err(rb_err) = fs::remove_file(path) {
+                        rollback_errs.push(format!("cleanup {} failed: {rb_err}", path.display()));
+                    }
+                }
+                return Err(format_publish_error(destination, &err, &rollback_errs));
+            }
+            published.push(destination);
         }
-        Err(error) => Err(error),
+        return Ok(());
+    }
+
+    for &(_, destination) in publications {
+        if destination.is_dir() {
+            return Err(format!(
+                "publish PGEN fileset member {} failed: destination is a directory",
+                destination.display()
+            ));
+        }
+    }
+
+    struct PublishedMember<'a> {
+        destination: &'a Path,
+        backup: Option<PathBuf>,
+    }
+    let rollback = |published: &[PublishedMember<'_>]| -> Vec<String> {
+        let mut rollback_errs = Vec::new();
+        for member in published.iter().rev() {
+            if let Some(backup) = &member.backup {
+                if let Err(rb_err) = fs::rename(backup, member.destination) {
+                    rollback_errs.push(format!(
+                        "restore {} from backup {} failed: {rb_err}",
+                        member.destination.display(),
+                        backup.display()
+                    ));
+                }
+            } else if let Err(rb_err) = fs::remove_file(member.destination) {
+                rollback_errs.push(format!(
+                    "cleanup {} failed: {rb_err}",
+                    member.destination.display()
+                ));
+            }
+        }
+        rollback_errs
+    };
+
+    let mut published: Vec<PublishedMember<'_>> = Vec::with_capacity(publications.len());
+    for &(source, destination) in publications {
+        let backup = if fs::symlink_metadata(destination).is_ok() {
+            let bak_path = append_suffix(destination, backup_suffix);
+            if let Err(err) = fs::rename(destination, &bak_path) {
+                let rollback_errs = rollback(&published);
+                return Err(format_publish_error(
+                    destination,
+                    &format!("backup existing failed: {err}"),
+                    &rollback_errs,
+                ));
+            }
+            Some(bak_path)
+        } else {
+            None
+        };
+
+        if let Err(err) = fs::rename(source, destination) {
+            let mut rollback_errs = Vec::new();
+            if let Some(bak_path) = &backup {
+                if let Err(rb_err) = fs::rename(bak_path, destination) {
+                    rollback_errs.push(format!(
+                        "restore {} from backup {} failed: {rb_err}",
+                        destination.display(),
+                        bak_path.display()
+                    ));
+                }
+            }
+            rollback_errs.extend(rollback(&published));
+            return Err(format_publish_error(destination, &err, &rollback_errs));
+        }
+        published.push(PublishedMember {
+            destination,
+            backup,
+        });
+    }
+
+    for member in published {
+        if let Some(bak_path) = member.backup {
+            let _ = fs::remove_file(bak_path);
+        }
+    }
+    Ok(())
+}
+
+fn format_publish_error(
+    destination: &Path,
+    cause: &dyn std::fmt::Display,
+    rollback_errs: &[String],
+) -> String {
+    if rollback_errs.is_empty() {
+        format!(
+            "publish PGEN fileset member {} failed: {cause}",
+            destination.display()
+        )
+    } else {
+        format!(
+            "publish PGEN fileset member {} failed: {cause}; rollback failures: {}",
+            destination.display(),
+            rollback_errs.join("; ")
+        )
     }
 }
 
@@ -684,6 +777,71 @@ fn append_suffix(prefix: &Path, suffix: &str) -> PathBuf {
     let mut output = prefix.as_os_str().to_os_string();
     output.push(suffix);
     PathBuf::from(output)
+}
+
+fn lock_path_for_prefix(prefix: &Path) -> PathBuf {
+    let file_name = prefix
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "pfile".to_owned());
+    prefix.with_file_name(format!(".{file_name}.pfile.lock"))
+}
+
+struct PublishPrefixLock {
+    path: PathBuf,
+    _file: File,
+}
+
+impl PublishPrefixLock {
+    #[cfg(unix)]
+    fn acquire(path: PathBuf) -> Result<Self, String> {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::AsRawFd;
+        loop {
+            let file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .map_err(|err| format!("open publish lock {}: {err}", path.display()))?;
+            loop {
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+                if rc == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("acquire publish lock {}: {err}", path.display()));
+            }
+            let fd_meta = file
+                .metadata()
+                .map_err(|err| format!("stat publish lock fd {}: {err}", path.display()))?;
+            if let Ok(path_meta) = fs::metadata(&path) {
+                if fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino() {
+                    return Ok(Self { path, _file: file });
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn acquire(path: PathBuf) -> Result<Self, String> {
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|err| format!("open publish lock {}: {err}", path.display()))?;
+        Ok(Self { path, _file: file })
+    }
+}
+
+impl Drop for PublishPrefixLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 fn create_temp_file(path: &Path) -> Result<File, std::io::Error> {
@@ -941,15 +1099,73 @@ pub(crate) struct PgenBucketPart<'a> {
 /// Assemble a complete `.pgen` + `.pvar.zst` + `.psam` fileset directly from
 /// pre-encoded per-bucket PGEN record/type/length files without re-encoding or
 /// copying genotype payloads through an extra temporary file.
+#[cfg(test)]
 pub(crate) fn assemble_pgen_fileset_from_parts<F>(
     prefix: &Path,
     samples: &[String],
     parts: &[PgenBucketPart<'_>],
     overwrite_existing: bool,
-    mut write_pvar_body: F,
+    write_pvar_body: F,
 ) -> Result<(), String>
 where
     F: FnMut(&mut dyn Write) -> Result<(), String>,
+{
+    assemble_pgen_fileset_from_parts_impl(
+        prefix,
+        samples,
+        parts,
+        overwrite_existing,
+        false,
+        write_pvar_body,
+        |_, _, _| Ok(()),
+        |_, _, _| Ok(()),
+    )
+}
+
+/// Same as `assemble_pgen_fileset_from_parts`, except `write_pvar_frames` writes
+/// pre-compressed concatenated Zstandard frames directly to `.pvar.zst` so callers
+/// can compress per-bucket PVAR blocks in parallel across all cores.
+pub(crate) fn assemble_pgen_fileset_from_parts_zstd_frames<F, B, A>(
+    prefix: &Path,
+    samples: &[String],
+    parts: &[PgenBucketPart<'_>],
+    overwrite_existing: bool,
+    write_pvar_frames: F,
+    before_publish: B,
+    after_publish: A,
+) -> Result<(), String>
+where
+    F: FnMut(&mut dyn Write) -> Result<(), String>,
+    B: FnMut(&Path, &Path, &Path) -> Result<(), String>,
+    A: FnMut(&Path, &Path, &Path) -> Result<(), String>,
+{
+    assemble_pgen_fileset_from_parts_impl(
+        prefix,
+        samples,
+        parts,
+        overwrite_existing,
+        true,
+        write_pvar_frames,
+        before_publish,
+        after_publish,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_pgen_fileset_from_parts_impl<F, B, A>(
+    prefix: &Path,
+    samples: &[String],
+    parts: &[PgenBucketPart<'_>],
+    overwrite_existing: bool,
+    raw_zstd_frames: bool,
+    mut write_pvar_body: F,
+    mut before_publish: B,
+    mut after_publish: A,
+) -> Result<(), String>
+where
+    F: FnMut(&mut dyn Write) -> Result<(), String>,
+    B: FnMut(&Path, &Path, &Path) -> Result<(), String>,
+    A: FnMut(&Path, &Path, &Path) -> Result<(), String>,
 {
     if samples.is_empty() {
         return Err("PGEN output requires at least one sample".to_owned());
@@ -1013,6 +1229,13 @@ where
         let pvar_res = (|| -> Result<(), String> {
             let pvar_file = create_temp_file(&temp_pvar)
                 .map_err(|err| format!("create {}: {err}", temp_pvar.display()))?;
+            if raw_zstd_frames {
+                let mut raw_pvar = BufWriter::with_capacity(1 << 20, pvar_file);
+                write_pvar_body(&mut raw_pvar)?;
+                return raw_pvar
+                    .flush()
+                    .map_err(|err| format!("flush {}: {err}", temp_pvar.display()));
+            }
             let mut pvar = BufWriter::with_capacity(
                 1 << 20,
                 zstd::stream::write::Encoder::new(BufWriter::new(pvar_file), 3)
@@ -1043,34 +1266,21 @@ where
     });
     pvar_res?;
     pgen_res?;
+    let _publish_lock = PublishPrefixLock::acquire(lock_path_for_prefix(&prefix))?;
+    before_publish(&temp_pgen, &temp_pvar, &temp_psam)?;
 
     let publications = [
-        (&temp_pvar, &pvar_path),
-        (&temp_psam, &psam_path),
-        (&temp_pgen, &pgen_path),
+        (temp_pvar.as_path(), pvar_path.as_path()),
+        (temp_psam.as_path(), psam_path.as_path()),
+        (temp_pgen.as_path(), pgen_path.as_path()),
     ];
-    let mut published = Vec::with_capacity(publications.len());
-    for (source, destination) in publications {
-        let result = if overwrite_existing {
-            publish_replace(source, destination)
-        } else {
-            publish_without_overwrite(source, destination)
-        };
-        if let Err(err) = result {
-            for path in &published {
-                let _ = fs::remove_file(path);
-            }
-            return Err(format!(
-                "publish PGEN fileset member {} failed: {err}",
-                destination.display()
-            ));
-        }
-        published.push(destination);
-    }
+    let backup_suffix = format!("{temp_stem}.bak");
+    publish_fileset(&publications, overwrite_existing, &backup_suffix)?;
     temp_guard.armed = false;
     for path in [&temp_pgen, &temp_pvar, &temp_psam] {
         let _ = fs::remove_file(path);
     }
+    after_publish(&pgen_path, &pvar_path, &psam_path)?;
     Ok(())
 }
 
@@ -1381,6 +1591,68 @@ mod tests {
         assert_eq!(fs::read(&destination).unwrap(), b"VCF payload\n");
         let second = publish_without_overwrite(&source, &destination).unwrap_err();
         assert_eq!(second.kind(), std::io::ErrorKind::AlreadyExists);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn publish_fileset_overwrite_restores_replaced_members_on_failure() {
+        use super::publish_fileset;
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "janusx-publish-rollback-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let dst_pvar = root.join("out.pvar.zst");
+        let dst_psam_dir = root.join("out.psam");
+        let dst_pgen = root.join("out.pgen");
+        fs::write(&dst_pvar, b"old-pvar").unwrap();
+        fs::create_dir_all(&dst_psam_dir).unwrap();
+        fs::write(&dst_pgen, b"old-pgen").unwrap();
+
+        let src_pvar = root.join("tmp.pvar.zst");
+        let src_psam = root.join("tmp.psam");
+        let src_pgen = root.join("tmp.pgen");
+        fs::write(&src_pvar, b"new-pvar").unwrap();
+        fs::write(&src_psam, b"new-psam").unwrap();
+        fs::write(&src_pgen, b"new-pgen").unwrap();
+
+        // Case 1: destination is a directory -> fails before corrupting any member.
+        let err = publish_fileset(
+            &[
+                (src_pvar.as_path(), dst_pvar.as_path()),
+                (src_psam.as_path(), dst_psam_dir.as_path()),
+                (src_pgen.as_path(), dst_pgen.as_path()),
+            ],
+            true,
+            ".test.bak",
+        )
+        .unwrap_err();
+        assert!(err.contains("destination is a directory"));
+        assert_eq!(fs::read(&dst_pvar).unwrap(), b"old-pvar");
+        assert_eq!(fs::read(&dst_pgen).unwrap(), b"old-pgen");
+
+        // Case 2: mid-transaction failure after member 0 was already replaced -> member 0 restored.
+        let missing_parent_dst = root.join("nonexistent_dir").join("out.psam");
+        let err2 = publish_fileset(
+            &[
+                (src_pvar.as_path(), dst_pvar.as_path()),
+                (src_psam.as_path(), missing_parent_dst.as_path()),
+                (src_pgen.as_path(), dst_pgen.as_path()),
+            ],
+            true,
+            ".test.bak",
+        )
+        .unwrap_err();
+        assert!(err2.contains("publish PGEN fileset member"));
+        assert_eq!(fs::read(&dst_pvar).unwrap(), b"old-pvar");
+        assert_eq!(fs::read(&dst_pgen).unwrap(), b"old-pgen");
+        assert!(!root.join("out.pvar.zst.test.bak").exists());
 
         fs::remove_dir_all(&root).unwrap();
     }

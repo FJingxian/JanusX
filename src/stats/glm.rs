@@ -1384,6 +1384,14 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
         .map(|rhs| (ctx, rhs))
     });
     let use_gpu_packed = gpu_state.is_some();
+    let gpu_backend_tag = gpu_state
+        .as_ref()
+        .map(|(ctx, _)| ctx.backend_tag().to_string());
+    let lm_timing_enabled = crate::stats_common::env_truthy("JX_GWAS_TIMING")
+        || crate::stats_common::env_truthy("JX_LM_TIMING");
+    let lm_scan_t0 = std::time::Instant::now();
+    let mut gpu_ok_chunks = 0u64;
+    let mut gpu_fallback_chunks = 0u64;
 
     let writer = AsyncLmTsvWriter::with_config(out_tsv_path, scan_chunk_snps, n)?;
 
@@ -1592,6 +1600,9 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
                         .is_ok()
                 {
                     used_gpu = true;
+                    gpu_ok_chunks = gpu_ok_chunks.saturating_add(1);
+                } else {
+                    gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
                 }
             }
             if !used_gpu {
@@ -1716,6 +1727,20 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
         });
     }
     writer.finish()?;
+    if lm_timing_enabled {
+        let gpu_tag = crate::bed2bit_gpu::format_gpu_exec_tag(
+            gpu_backend_tag.as_deref(),
+            gpu_ok_chunks,
+            gpu_fallback_chunks,
+        );
+        eprintln!(
+            "[lm] bed2bit_gpu={} kept={} total={} scan={:.3}s",
+            gpu_tag,
+            kept_total,
+            n_snps,
+            lm_scan_t0.elapsed().as_secs_f64(),
+        );
+    }
     Ok((kept_total, n_snps))
 }
 

@@ -615,6 +615,15 @@ mod metal_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
+        pub(super) fn jx_metal_bed2bit_packed_matrix_write_luts(
+            mat: *mut JxMetalPackedMatrix,
+            row_start: u32,
+            row_count: u32,
+            src_lut4: *const f32,
+            src_floats: usize,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
         pub(super) fn jx_metal_bed2bit_destroy_packed_matrix(mat: *mut JxMetalPackedMatrix);
         pub(super) fn jx_metal_bed2bit_ztz_resident(
             ctx: *mut JxMetalBed2BitCtx,
@@ -653,6 +662,17 @@ mod metal_ffi {
             n: u32,
             rhs: *const JxMetalRhsMatrix,
             out_y: *mut f32,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+        pub(super) fn jx_metal_bed2bit_gemm_fwd_resident_slice(
+            ctx: *mut JxMetalBed2BitCtx,
+            mat: *const JxMetalPackedMatrix,
+            row_start: u32,
+            row_count: u32,
+            rhs: *const JxMetalRhsMatrix,
+            out_y: *mut f32,
+            out_y_len: usize,
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
@@ -816,6 +836,44 @@ impl Bed2BitPackedMatrix {
         #[cfg(not(jx_metal_bed2bit))]
         {
             let _ = (row_start, src_packed);
+            Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+
+    /// Writes a contiguous block of `row_count * 4` LUT floats starting at `row_start`.
+    pub(crate) fn write_luts(
+        &mut self,
+        row_start: usize,
+        row_count: usize,
+        src_lut4: &[f32],
+    ) -> Result<(), String> {
+        if row_count == 0 {
+            return Ok(());
+        }
+        #[cfg(jx_metal_bed2bit)]
+        {
+            let st_u32 = u32::try_from(row_start).map_err(|_| "row_start exceeds u32::MAX")?;
+            let cnt_u32 = u32::try_from(row_count).map_err(|_| "row_count exceeds u32::MAX")?;
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let rc = unsafe {
+                metal_ffi::jx_metal_bed2bit_packed_matrix_write_luts(
+                    self.raw,
+                    st_u32,
+                    cnt_u32,
+                    src_lut4.as_ptr(),
+                    src_lut4.len(),
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(metal_ffi::c_err_to_string(&err_buf));
+            }
+            Ok(())
+        }
+        #[cfg(not(jx_metal_bed2bit))]
+        {
+            let _ = (row_start, src_lut4);
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
         }
     }
@@ -1128,7 +1186,7 @@ impl Bed2BitGpuContext {
         if m_rows == 0 || n == 0 {
             return Err("create_packed_matrix_streaming: m_rows and n must be > 0".to_string());
         }
-        if lut4.len() < m_rows.saturating_mul(4) {
+        if !lut4.is_empty() && lut4.len() < m_rows.saturating_mul(4) {
             return Err("create_packed_matrix_streaming: lut4 too small".to_string());
         }
         #[cfg(jx_metal_bed2bit)]
@@ -1137,12 +1195,17 @@ impl Bed2BitGpuContext {
                 u32::try_from(bytes_per_snp).map_err(|_| "bytes_per_snp exceeds u32::MAX")?;
             let m_u32 = u32::try_from(m_rows).map_err(|_| "m_rows exceeds u32::MAX")?;
             let n_u32 = u32::try_from(n).map_err(|_| "n exceeds u32::MAX")?;
+            let lut_ptr = if lut4.is_empty() {
+                std::ptr::null()
+            } else {
+                lut4.as_ptr()
+            };
             let mut err_buf = [0 as std::ffi::c_char; 512];
             let raw = unsafe {
                 metal_ffi::jx_metal_bed2bit_create_packed_matrix_uninit(
                     self.raw,
                     bps_u32,
-                    lut4.as_ptr(),
+                    lut_ptr,
                     m_u32,
                     n_u32,
                     err_buf.as_mut_ptr(),
@@ -1350,6 +1413,71 @@ impl Bed2BitGpuContext {
         #[cfg(not(jx_metal_bed2bit))]
         {
             let _ = (packed_flat, bytes_per_snp, row_indices_u32);
+            Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+
+    /// Computes `out_y(row_count, rhs.k) = Z_resident[row_start..row_start+row_count, :] * V(n, rhs.k)`
+    /// directly from a resident GPU 2-bit packed matrix with zero host-to-GPU genotype copy.
+    pub(crate) fn gemm_fwd_resident_slice_f32(
+        &self,
+        mat: &Bed2BitPackedMatrix,
+        row_start: usize,
+        row_count: usize,
+        rhs: &Bed2BitRhsMatrix,
+        out_y: &mut [f32],
+    ) -> Result<(), String> {
+        if row_count == 0 {
+            return Ok(());
+        }
+        if rhs.n != mat.n {
+            return Err(format!(
+                "gemm_fwd_resident_slice_f32: RHS sample mismatch (rhs.n={}, mat.n={})",
+                rhs.n, mat.n
+            ));
+        }
+        if row_start.saturating_add(row_count) > mat.m_rows {
+            return Err(format!(
+                "gemm_fwd_resident_slice_f32: row range {}..{} out of bounds (m_rows={})",
+                row_start,
+                row_start.saturating_add(row_count),
+                mat.m_rows
+            ));
+        }
+        let need_elems = row_count.saturating_mul(rhs.k);
+        if out_y.len() < need_elems {
+            return Err(format!(
+                "gemm_fwd_resident_slice_f32: out_y too small (got {}, need {})",
+                out_y.len(),
+                need_elems
+            ));
+        }
+        #[cfg(jx_metal_bed2bit)]
+        {
+            let st_u32 = u32::try_from(row_start).map_err(|_| "row_start exceeds u32::MAX")?;
+            let cnt_u32 = u32::try_from(row_count).map_err(|_| "row_count exceeds u32::MAX")?;
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let rc = unsafe {
+                metal_ffi::jx_metal_bed2bit_gemm_fwd_resident_slice(
+                    self.raw,
+                    mat.raw,
+                    st_u32,
+                    cnt_u32,
+                    rhs.raw,
+                    out_y.as_mut_ptr(),
+                    out_y.len(),
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(metal_ffi::c_err_to_string(&err_buf));
+            }
+            Ok(())
+        }
+        #[cfg(not(jx_metal_bed2bit))]
+        {
+            let _ = (mat, row_start, rhs, out_y);
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
         }
     }

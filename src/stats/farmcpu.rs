@@ -1606,6 +1606,415 @@ impl<'a> FarmcpuPackedSource<'a> {
     }
 }
 
+const FARMCPU_GPU_SLAB_ROWS: usize = 65_536;
+const FARMCPU_GPU_PRELOAD_ROWS: usize = 16_384;
+
+#[inline]
+fn farmcpu_gpu_resident_enabled() -> bool {
+    match std::env::var("JX_BED2BIT_GPU_RESIDENT") {
+        Ok(raw) => !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct FarmcpuGpuTelemetry {
+    backend: Option<String>,
+    preload_secs: f64,
+    resident_ok: u64,
+    cpu_fallback: u64,
+    gpu_secs: f64,
+    stats_secs: f64,
+    boundary_rows: u64,
+}
+
+struct FarmcpuGpuResidentCache {
+    ctx: std::sync::Arc<crate::bed2bit_gpu::Bed2BitGpuContext>,
+    mat: crate::bed2bit_gpu::Bed2BitPackedMatrix,
+    ss_centered_f64: Vec<f64>,
+    miss_count: Vec<u32>,
+    n_samples: usize,
+    sample_identity: bool,
+}
+
+struct FarmcpuGpuOrthoRhs {
+    rhs_sub_f32: Vec<f32>,
+    rhs_cols: usize,
+    r_rest: usize,
+    y_scale: f64,
+    bg_rss: f64,
+    y_resid: Vec<f64>,
+    m_qtn: Vec<f64>, // row-major (r_rest, k_qtn), empty when k_qtn == 0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_farmcpu_gpu_ortho_rhs(
+    y: &[f64],
+    x_flat: &[f64],
+    ixx_flat: &[f64],
+    bg_beta: &[f64],
+    n: usize,
+    q0: usize,
+    q_base: usize,
+    rank_x: usize,
+) -> Result<FarmcpuGpuOrthoRhs, String> {
+    if n == 0 || q0 == 0 || rank_x == 0 || q_base > q0 {
+        return Err("invalid FarmCPU GPU ortho RHS dimensions".to_string());
+    }
+    if rank_x != q0 {
+        return Err(format!(
+            "FarmCPU GPU ortho RHS requires full-rank background X: rank={rank_x}, q0={q0}"
+        ));
+    }
+    if y.len() != n || x_flat.len() != n * q0 || ixx_flat.len() != q0 * q0 || bg_beta.len() != q0 {
+        return Err("FarmCPU GPU ortho RHS slice length mismatch".to_string());
+    }
+    let has_unit_intercept = (0..n).all(|i| (x_flat[i * q0] - 1.0_f64).abs() <= 1e-12);
+    if !has_unit_intercept {
+        return Err("FarmCPU GPU ortho RHS requires unit intercept in column 0".to_string());
+    }
+
+    let inv_sqrt_n = 1.0_f64 / (n as f64).sqrt();
+    let mut q_rest: Vec<Vec<f64>> = Vec::with_capacity(rank_x.saturating_sub(1));
+    for j in 1..q0 {
+        let mut v = vec![0.0_f64; n];
+        let mut norm0_sq = 0.0_f64;
+        for i in 0..n {
+            let xv = x_flat[i * q0 + j];
+            if !xv.is_finite() {
+                return Err("FarmCPU GPU RHS contains non-finite X".to_string());
+            }
+            v[i] = xv;
+            norm0_sq += xv * xv;
+        }
+        let norm0 = norm0_sq.sqrt();
+        if !norm0.is_finite() || norm0 <= 1e-12 {
+            continue;
+        }
+        for _pass in 0..2 {
+            let proj0 = v.iter().sum::<f64>() * inv_sqrt_n;
+            let shift0 = proj0 * inv_sqrt_n;
+            for x in &mut v {
+                *x -= shift0;
+            }
+            for q_col in &q_rest {
+                let proj = dot(&v, q_col);
+                for (x, &qv) in v.iter_mut().zip(q_col.iter()) {
+                    *x -= proj * qv;
+                }
+            }
+        }
+        let norm = dot(&v, &v).sqrt();
+        if norm.is_finite() && norm > 1e-10 * norm0.max(1.0) {
+            let inv_norm = 1.0_f64 / norm;
+            for x in &mut v {
+                *x *= inv_norm;
+            }
+            q_rest.push(v);
+        }
+    }
+    let r_rest = q_rest.len();
+    if r_rest + 1 != rank_x {
+        return Err(format!(
+            "FarmCPU GPU ortho basis rank mismatch: basis={}, rank_x={}",
+            r_rest + 1,
+            rank_x
+        ));
+    }
+
+    let mut y_resid = vec![0.0_f64; n];
+    let mut bg_rss = 0.0_f64;
+    for i in 0..n {
+        let yi = y[i];
+        if !yi.is_finite() {
+            return Err("FarmCPU GPU RHS contains non-finite y".to_string());
+        }
+        let xrow = &x_flat[i * q0..(i + 1) * q0];
+        let r = yi - dot(xrow, bg_beta);
+        if !r.is_finite() {
+            return Err("FarmCPU GPU RHS contains non-finite residual".to_string());
+        }
+        y_resid[i] = r;
+        bg_rss += r * r;
+    }
+    if !bg_rss.is_finite() {
+        return Err("FarmCPU GPU RHS produced non-finite bg_rss".to_string());
+    }
+    let y_scale = if bg_rss > 0.0 { bg_rss.sqrt() } else { 0.0_f64 };
+    let inv_y_scale = if y_scale > 0.0 {
+        1.0_f64 / y_scale
+    } else {
+        0.0_f64
+    };
+
+    let rhs_cols = 1usize.saturating_add(r_rest);
+    let mut rhs_sub_f32 = vec![0.0_f32; n.saturating_mul(rhs_cols)];
+    for i in 0..n {
+        let dst = &mut rhs_sub_f32[i * rhs_cols..(i + 1) * rhs_cols];
+        dst[0] = (y_resid[i] * inv_y_scale) as f32;
+        for c in 0..r_rest {
+            dst[1 + c] = q_rest[c][i] as f32;
+        }
+    }
+
+    let k_qtn = q0.saturating_sub(q_base);
+    let mut m_qtn = Vec::new();
+    if k_qtn > 0 {
+        if r_rest > 0 {
+            let mut qt_x = vec![0.0_f64; r_rest.saturating_mul(q0)];
+            for c in 0..r_rest {
+                let q_col = &q_rest[c];
+                let dst = &mut qt_x[c * q0..(c + 1) * q0];
+                for i in 0..n {
+                    let qv = q_col[i];
+                    let xrow = &x_flat[i * q0..(i + 1) * q0];
+                    for j in 0..q0 {
+                        dst[j] += qv * xrow[j];
+                    }
+                }
+            }
+            m_qtn.resize(r_rest.saturating_mul(k_qtn), 0.0_f64);
+            for c in 0..r_rest {
+                let qx_row = &qt_x[c * q0..(c + 1) * q0];
+                let dst = &mut m_qtn[c * k_qtn..(c + 1) * k_qtn];
+                for slot in 0..k_qtn {
+                    let col = q_base + slot;
+                    let mut acc = 0.0_f64;
+                    for j in 0..q0 {
+                        acc += qx_row[j] * ixx_flat[j * q0 + col];
+                    }
+                    dst[slot] = acc;
+                }
+            }
+        }
+    }
+
+    Ok(FarmcpuGpuOrthoRhs {
+        rhs_sub_f32,
+        rhs_cols,
+        r_rest,
+        y_scale,
+        bg_rss,
+        y_resid,
+        m_qtn,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_farmcpu_gpu_resident_cache(
+    packed_source: &FarmcpuPackedSource<'_>,
+    n_samples: usize,
+    row_flip: &[bool],
+    row_maf: &[f32],
+    row_indices: Option<&[usize]>,
+    sample_idx: &[usize],
+    pool: Option<&std::sync::Arc<rayon::ThreadPool>>,
+    telemetry: &mut FarmcpuGpuTelemetry,
+) -> Option<FarmcpuGpuResidentCache> {
+    if !farmcpu_gpu_resident_enabled() {
+        return None;
+    }
+    let m = row_flip.len();
+    let n = sample_idx.len();
+    if m == 0 || n == 0 || n_samples == 0 {
+        return None;
+    }
+    let bytes_per_snp = (n_samples + 3) / 4;
+    if bytes_per_snp == 0 || packed_source.bytes_per_snp() != bytes_per_snp {
+        return None;
+    }
+    let ctx = crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(m, n_samples, 8)?;
+    let packed_bytes = m.checked_mul(bytes_per_snp)?;
+    if !ctx.can_hold_resident(packed_bytes, m) {
+        return None;
+    }
+    let count_plan = crate::bed2bit_gpu::Bit2SubsetCountPlan::new(bytes_per_snp, sample_idx)?;
+    let sample_identity =
+        sample_idx.len() == n_samples && sample_idx.iter().enumerate().all(|(i, &s)| i == s);
+    let impute_major = farmcpu_raw_major_impute_enabled();
+    let preload_t0 = Instant::now();
+
+    let mut mat = ctx
+        .create_packed_matrix_streaming(bytes_per_snp, &[], m, n_samples)
+        .ok()?;
+    let mut ss_centered_f64 = vec![0.0_f64; m];
+    let mut miss_count = vec![0u32; m];
+    let mut lut_block = vec![0.0_f32; FARMCPU_GPU_PRELOAD_ROWS.saturating_mul(4)];
+    let mut scan_reader = packed_source.open_scan_reader().ok()?;
+    let mut read_scratch = Vec::<u8>::new();
+    let mut compact_scratch = Vec::<u8>::new();
+    let n_u64 = n as u64;
+    let inv_n = 1.0_f64 / (n as f64);
+
+    let mut row_start = 0usize;
+    while row_start < m {
+        let row_end = (row_start + FARMCPU_GPU_PRELOAD_ROWS).min(m);
+        let n_block = row_end - row_start;
+        let need_compact = n_block.saturating_mul(bytes_per_snp);
+
+        let block_packed: &[u8] = match packed_source {
+            FarmcpuPackedSource::Slice { packed_flat, .. } => {
+                if let Some(ridx) = row_indices {
+                    let block_src = &ridx[row_start..row_end];
+                    let first = block_src[0];
+                    let is_contig = block_src.iter().enumerate().all(|(i, &r)| r == first + i);
+                    if is_contig {
+                        let off = first.saturating_mul(bytes_per_snp);
+                        &packed_flat[off..off + need_compact]
+                    } else {
+                        if compact_scratch.len() < need_compact {
+                            compact_scratch.resize(need_compact, 0);
+                        }
+                        for (local_i, &src_row) in block_src.iter().enumerate() {
+                            let src_off = src_row.saturating_mul(bytes_per_snp);
+                            let dst_off = local_i.saturating_mul(bytes_per_snp);
+                            compact_scratch[dst_off..dst_off + bytes_per_snp]
+                                .copy_from_slice(&packed_flat[src_off..src_off + bytes_per_snp]);
+                        }
+                        &compact_scratch[..need_compact]
+                    }
+                } else {
+                    let off = row_start.saturating_mul(bytes_per_snp);
+                    &packed_flat[off..off + need_compact]
+                }
+            }
+            FarmcpuPackedSource::Stream { .. } => {
+                let reader = scan_reader.as_mut()?;
+                if compact_scratch.len() < need_compact {
+                    compact_scratch.resize(need_compact, 0);
+                }
+                if let Some(ridx) = row_indices {
+                    let block_src = &ridx[row_start..row_end];
+                    let first = block_src[0];
+                    let is_contig = block_src.iter().enumerate().all(|(i, &r)| r == first + i);
+                    if is_contig {
+                        let got = reader
+                            .read_source_block(first, n_block, &mut compact_scratch[..need_compact])
+                            .ok()?;
+                        if got != n_block {
+                            return None;
+                        }
+                    } else {
+                        let is_sorted = block_src.windows(2).all(|w| w[0] <= w[1]);
+                        let span = if is_sorted {
+                            block_src[n_block - 1]
+                                .saturating_sub(first)
+                                .saturating_add(1)
+                        } else {
+                            usize::MAX
+                        };
+                        if is_sorted
+                            && span <= n_block.saturating_mul(4).max(4096)
+                            && span <= 65_536
+                        {
+                            let need_span = span.saturating_mul(bytes_per_snp);
+                            if read_scratch.len() < need_span {
+                                read_scratch.resize(need_span, 0);
+                            }
+                            let got = reader
+                                .read_source_block(first, span, &mut read_scratch[..need_span])
+                                .ok()?;
+                            if got != span {
+                                return None;
+                            }
+                            for (local_i, &src_row) in block_src.iter().enumerate() {
+                                let rel = src_row - first;
+                                let src_off = rel.saturating_mul(bytes_per_snp);
+                                let dst_off = local_i.saturating_mul(bytes_per_snp);
+                                compact_scratch[dst_off..dst_off + bytes_per_snp].copy_from_slice(
+                                    &read_scratch[src_off..src_off + bytes_per_snp],
+                                );
+                            }
+                        } else {
+                            reader
+                                .read_source_rows_sparse(
+                                    block_src,
+                                    &mut compact_scratch[..need_compact],
+                                )
+                                .ok()?;
+                        }
+                    }
+                } else {
+                    let got = reader
+                        .read_source_block(row_start, n_block, &mut compact_scratch[..need_compact])
+                        .ok()?;
+                    if got != n_block {
+                        return None;
+                    }
+                }
+                &compact_scratch[..need_compact]
+            }
+        };
+
+        mat.write_rows(row_start, n_block, block_packed).ok()?;
+
+        let ss_slice = &mut ss_centered_f64[row_start..row_end];
+        let miss_slice = &mut miss_count[row_start..row_end];
+        let lut_slice = &mut lut_block[..n_block.saturating_mul(4)];
+        let flip_slice = &row_flip[row_start..row_end];
+        let maf_slice = &row_maf[row_start..row_end];
+        let mut fill_stats = || {
+            ss_slice
+                .par_iter_mut()
+                .zip(miss_slice.par_iter_mut())
+                .zip(lut_slice.par_chunks_mut(4))
+                .enumerate()
+                .for_each(|(local_i, ((ss_dst, miss_dst), lut_dst))| {
+                    let row = &block_packed[local_i * bytes_per_snp..(local_i + 1) * bytes_per_snp];
+                    let (c0, c2, c3) = count_plan.count_c023(row);
+                    let c1 = n_u64.saturating_sub(c0 + c2 + c3);
+                    let mean_g = (2.0_f64 * maf_slice[local_i] as f64).clamp(0.0_f64, 2.0_f64);
+                    let missing_g = additive_missing_impute_value(mean_g, impute_major);
+                    let (v0, v3) = if flip_slice[local_i] {
+                        (2.0_f64, 0.0_f64)
+                    } else {
+                        (0.0_f64, 2.0_f64)
+                    };
+                    let v1 = missing_g;
+                    let v2 = 1.0_f64;
+                    let g_bar =
+                        ((c0 as f64) * v0 + (c1 as f64) * v1 + (c2 as f64) * v2 + (c3 as f64) * v3)
+                            * inv_n;
+                    let d0 = v0 - g_bar;
+                    let d1 = v1 - g_bar;
+                    let d2 = v2 - g_bar;
+                    let d3 = v3 - g_bar;
+                    lut_dst[0] = d0 as f32;
+                    lut_dst[1] = d1 as f32;
+                    lut_dst[2] = d2 as f32;
+                    lut_dst[3] = d3 as f32;
+                    *ss_dst = (c0 as f64) * (d0 * d0)
+                        + (c1 as f64) * (d1 * d1)
+                        + (c2 as f64) * (d2 * d2)
+                        + (c3 as f64) * (d3 * d3);
+                    *miss_dst = c1.min(u32::MAX as u64) as u32;
+                });
+        };
+        if let Some(p) = pool {
+            p.install(fill_stats);
+        } else {
+            fill_stats();
+        }
+        mat.write_luts(row_start, n_block, lut_slice).ok()?;
+
+        row_start = row_end;
+    }
+
+    telemetry.backend = Some(format!("{}:resident", ctx.backend_tag()));
+    telemetry.preload_secs = preload_t0.elapsed().as_secs_f64();
+    Some(FarmcpuGpuResidentCache {
+        ctx,
+        mat,
+        ss_centered_f64,
+        miss_count,
+        n_samples,
+        sample_identity,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn farmcpu_raw_prior_from_model(
     y: &[f64],
@@ -1622,6 +2031,8 @@ fn farmcpu_raw_prior_from_model(
     q_base: usize,
     qtn_idx: &[usize],
     threads: usize,
+    gpu_cache: Option<&FarmcpuGpuResidentCache>,
+    gpu_telemetry: Option<&mut FarmcpuGpuTelemetry>,
 ) -> Result<Vec<f64>, String> {
     if qtn_estimable.len() != qtn_idx.len() {
         return Err("FarmCPU QTN estimability length mismatch".to_string());
@@ -1639,6 +2050,8 @@ fn farmcpu_raw_prior_from_model(
         q_base,
         rank_x,
         threads,
+        gpu_cache,
+        gpu_telemetry,
     )?;
     for (j, &idx) in qtn_idx.iter().enumerate() {
         if qtn_estimable[j]
@@ -2866,16 +3279,21 @@ fn farmcpu_best_rem_lead_set(
         // not the requested number of leads. Share it across nbin candidates
         // only within this REM search; never reuse scores across iterations.
         let max_leads = nbin_vals.iter().copied().max().unwrap_or(0);
-        let mut ranked_by_size: HashMap<i64, Vec<usize>> = HashMap::new();
-        if max_leads > 0 {
-            for &sz in szbin_i64 {
-                ranked_by_size.entry(sz).or_insert_with(|| {
+        let ranked_by_size: HashMap<i64, Vec<usize>> = if max_leads > 0 {
+            let mut unique_sizes: Vec<i64> = szbin_i64.to_vec();
+            unique_sizes.sort_unstable();
+            unique_sizes.dedup();
+            unique_sizes
+                .into_par_iter()
+                .map(|sz| {
                     let mut ranked = rank_bin_leads(sz, femp, global_pos);
                     ranked.truncate(max_leads);
-                    ranked
-                });
-            }
-        }
+                    (sz, ranked)
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
         combine
             .par_iter()
             .map(|&(sz, nn)| {
@@ -3161,6 +3579,8 @@ fn scan_packed_full_matrix_reduced(
     q_base: usize,
     rank_x: usize,
     threads: usize,
+    gpu_cache: Option<&FarmcpuGpuResidentCache>,
+    mut gpu_telemetry: Option<&mut FarmcpuGpuTelemetry>,
 ) -> Result<(Vec<f64>, Vec<f64>), String> {
     let n = y.len();
     if n == 0 {
@@ -3217,7 +3637,6 @@ fn scan_packed_full_matrix_reduced(
             xy[j] += row[j] * yi;
         }
     }
-    let yy: f64 = y.iter().map(|v| v * v).sum();
     let bg_df = (n as i32) - (rank_x as i32);
     if bg_df <= 0 {
         return Err(format!(
@@ -3227,7 +3646,14 @@ fn scan_packed_full_matrix_reduced(
     let t_evaluator = PreparedStudentT::new(bg_df - 1);
     let mut bg_beta = vec![0.0_f64; q0];
     matvec_into(ixx_flat, q0, &xy, &mut bg_beta);
-    let bg_beta_rhs = dot(&bg_beta, &xy);
+    let mut y_resid = vec![0.0_f64; n];
+    let mut bg_rss = 0.0_f64;
+    for i in 0..n {
+        let row = &x_flat[i * q0..(i + 1) * q0];
+        let r = y[i] - dot(row, &bg_beta);
+        y_resid[i] = r;
+        bg_rss += r * r;
+    }
     let qtn_bg_beta = bg_beta[q_base..].to_vec();
     let qtn_diag_ixx = (q_base..q0)
         .map(|idx| ixx_flat[idx * q0 + idx])
@@ -3240,7 +3666,428 @@ fn scan_packed_full_matrix_reduced(
     let mut marker_p = vec![1.0_f64; m];
     let pool = get_cached_pool(threads).map_err(|e| e.to_string())?;
     let row_block = farmcpu_scan_row_block_size(n, m);
-    let mut qtn_min_p = vec![1.0_f64; k_qtn];
+    let mut qtn_max_t2 = vec![-1.0_f64; k_qtn];
+    let finalize_qtn_min_p = |max_t2: &[f64]| -> Vec<f64> {
+        max_t2
+            .iter()
+            .map(|&t2| {
+                if t2 >= 0.0 {
+                    if t2.is_infinite() {
+                        0.0_f64
+                    } else {
+                        let p_q = t_evaluator.p_two_sided(t2.sqrt());
+                        if p_q.is_finite() {
+                            p_q
+                        } else {
+                            1.0_f64
+                        }
+                    }
+                } else {
+                    1.0_f64
+                }
+            })
+            .collect()
+    };
+
+    if let Some(cache) = gpu_cache {
+        let gpu_rhs_opt =
+            build_farmcpu_gpu_ortho_rhs(y, x_flat, ixx_flat, &bg_beta, n, q0, q_base, rank_x)
+                .ok()
+                .and_then(|ortho| {
+                    cache
+                        .ctx
+                        .prepare_rhs_with_sample_idx_f32(
+                            &ortho.rhs_sub_f32,
+                            cache.n_samples,
+                            ortho.rhs_cols,
+                            cache.sample_identity,
+                            sample_idx,
+                        )
+                        .ok()
+                        .map(|rhs| (ortho, rhs))
+                });
+        if let Some((ortho, gpu_rhs)) = gpu_rhs_opt {
+            let rhs_cols = ortho.rhs_cols;
+            let r_rest = ortho.r_rest;
+            let y_scale = ortho.y_scale;
+            let ortho_bg_rss = ortho.bg_rss;
+            let gpu_slab_rows = FARMCPU_GPU_SLAB_ROWS.min(m).max(1);
+            let mut gx_f32 = vec![0.0_f32; gpu_slab_rows.saturating_mul(rhs_cols)];
+            let mut qg_f64 = if k_qtn > 0 && r_rest > 0 {
+                vec![0.0_f64; gpu_slab_rows.saturating_mul(r_rest)]
+            } else {
+                Vec::new()
+            };
+            let mut b21_qtn_f64 = if k_qtn > 0 && r_rest > 0 {
+                vec![0.0_f64; gpu_slab_rows.saturating_mul(k_qtn)]
+            } else {
+                Vec::new()
+            };
+            let mut fb_reader: Option<PackedBedSourceReader> = None;
+            let mut fb_packed_scratch = Vec::<u8>::new();
+            let mut fb_rel_scratch = Vec::<usize>::new();
+            let mut fb_block: Option<FarmcpuScanBlock> = None;
+
+            let mut row_start = 0usize;
+            while row_start < m {
+                check_ctrlc()?;
+                let row_end = (row_start + gpu_slab_rows).min(m);
+                let n_block = row_end - row_start;
+                let gx_slice = &mut gx_f32[..n_block.saturating_mul(rhs_cols)];
+                let gpu_t0 = Instant::now();
+                let gpu_ok = cache
+                    .ctx
+                    .gemm_fwd_resident_slice_f32(&cache.mat, row_start, n_block, &gpu_rhs, gx_slice)
+                    .is_ok();
+                let gpu_elapsed = gpu_t0.elapsed().as_secs_f64();
+                if gpu_ok {
+                    if let Some(tel) = gpu_telemetry.as_deref_mut() {
+                        tel.resident_ok = tel.resident_ok.saturating_add(1);
+                        tel.gpu_secs += gpu_elapsed;
+                    }
+                    let stats_t0 = Instant::now();
+                    if k_qtn > 0 && r_rest > 0 {
+                        let qg_slice = &mut qg_f64[..n_block.saturating_mul(r_rest)];
+                        let mut copy_qg = || {
+                            qg_slice.par_chunks_mut(r_rest).enumerate().for_each(
+                                |(local_idx, dst)| {
+                                    let src = &gx_slice
+                                        [local_idx * rhs_cols + 1..local_idx * rhs_cols + rhs_cols];
+                                    for c in 0..r_rest {
+                                        dst[c] = src[c] as f64;
+                                    }
+                                },
+                            );
+                        };
+                        if let Some(p) = &pool {
+                            p.install(copy_qg);
+                        } else {
+                            copy_qg();
+                        }
+                        let b21_slice = &mut b21_qtn_f64[..n_block.saturating_mul(k_qtn)];
+                        let _blas_guard = OpenBlasThreadGuard::enter(blas_threads);
+                        unsafe {
+                            cblas_dgemm_dispatch(
+                                CBLAS_ROW_MAJOR,
+                                CBLAS_NO_TRANS,
+                                CBLAS_NO_TRANS,
+                                n_block as CblasInt,
+                                k_qtn as CblasInt,
+                                r_rest as CblasInt,
+                                1.0_f64,
+                                qg_slice.as_ptr(),
+                                r_rest as CblasInt,
+                                ortho.m_qtn.as_ptr(),
+                                k_qtn as CblasInt,
+                                0.0_f64,
+                                b21_slice.as_mut_ptr(),
+                                k_qtn as CblasInt,
+                            );
+                        }
+                    }
+                    let p_slice = &mut marker_p[row_start..row_end];
+                    let ss_slice = &cache.ss_centered_f64[row_start..row_end];
+                    let b21_qtn_view: &[f64] = if k_qtn > 0 && r_rest > 0 {
+                        &b21_qtn_f64[..n_block.saturating_mul(k_qtn)]
+                    } else {
+                        &[]
+                    };
+                    let mut run_stats = || -> (Vec<f64>, Vec<usize>) {
+                        p_slice
+                            .par_iter_mut()
+                            .enumerate()
+                            .fold(
+                                || (vec![-1.0_f64; k_qtn], Vec::<usize>::new()),
+                                |(mut local_qtn_max_t2, mut local_boundary), (local_idx, p_out)| {
+                                    let gx_row =
+                                        &gx_slice[local_idx * rhs_cols..(local_idx + 1) * rhs_cols];
+                                    let mut proj_sq = 0.0_f64;
+                                    for c in 0..r_rest {
+                                        let v = gx_row[1 + c] as f64;
+                                        proj_sq += v * v;
+                                    }
+                                    let ss = ss_slice[local_idx];
+                                    let b22 = ss - proj_sq;
+                                    let df = bg_df - 1;
+                                    if df <= 0
+                                        || !b22.is_finite()
+                                        || b22 <= 1e-8
+                                        || (ss > 0.0 && b22 <= 1e-4 * ss)
+                                    {
+                                        local_boundary.push(row_start + local_idx);
+                                        *p_out = 1.0;
+                                        return (local_qtn_max_t2, local_boundary);
+                                    }
+                                    let sy_adj = (gx_row[0] as f64) * y_scale;
+                                    let beta_marker = sy_adj / b22;
+                                    let ve = (ortho_bg_rss - sy_adj * beta_marker).max(0.0)
+                                        / (df as f64);
+                                    if !beta_marker.is_finite() || !ve.is_finite() || ve < 0.0 {
+                                        *p_out = 1.0;
+                                        return (local_qtn_max_t2, local_boundary);
+                                    }
+                                    let se_marker = (ve / b22).sqrt();
+                                    let marker_p_raw = if se_marker.is_finite() && se_marker > 0.0 {
+                                        t_evaluator.p_two_sided(beta_marker / se_marker)
+                                    } else {
+                                        1.0_f64
+                                    };
+                                    *p_out =
+                                        sanitize_assoc_pvalue(beta_marker, se_marker, marker_p_raw);
+                                    if k_qtn > 0 {
+                                        let inv_b22 = 1.0_f64 / b22;
+                                        if r_rest > 0 {
+                                            let b21_row = &b21_qtn_view
+                                                [local_idx * k_qtn..(local_idx + 1) * k_qtn];
+                                            for slot in 0..k_qtn {
+                                                let b21_q = b21_row[slot];
+                                                let beta_q =
+                                                    qtn_bg_beta[slot] - b21_q * beta_marker;
+                                                let diag_q =
+                                                    qtn_diag_ixx[slot] + (b21_q * b21_q) * inv_b22;
+                                                let denom = diag_q * ve;
+                                                if beta_q.is_finite()
+                                                    && denom.is_finite()
+                                                    && denom > 0.0
+                                                {
+                                                    let t2 = (beta_q * beta_q) / denom;
+                                                    if !t2.is_nan() && t2 > local_qtn_max_t2[slot] {
+                                                        local_qtn_max_t2[slot] = t2;
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            for slot in 0..k_qtn {
+                                                let beta_q = qtn_bg_beta[slot];
+                                                let denom = qtn_diag_ixx[slot] * ve;
+                                                if beta_q.is_finite()
+                                                    && denom.is_finite()
+                                                    && denom > 0.0
+                                                {
+                                                    let t2 = (beta_q * beta_q) / denom;
+                                                    if !t2.is_nan() && t2 > local_qtn_max_t2[slot] {
+                                                        local_qtn_max_t2[slot] = t2;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    (local_qtn_max_t2, local_boundary)
+                                },
+                            )
+                            .reduce(
+                                || (vec![-1.0_f64; k_qtn], Vec::<usize>::new()),
+                                |(mut acc_q, mut acc_b), (loc_q, loc_b)| {
+                                    for (dst, &src) in acc_q.iter_mut().zip(loc_q.iter()) {
+                                        if !src.is_nan() && src > *dst {
+                                            *dst = src;
+                                        }
+                                    }
+                                    acc_b.extend(loc_b);
+                                    (acc_q, acc_b)
+                                },
+                            )
+                    };
+                    let (block_qtn_max_t2, boundary_rows) = if let Some(p) = &pool {
+                        p.install(run_stats)
+                    } else {
+                        run_stats()
+                    };
+                    for (dst, &src) in qtn_max_t2.iter_mut().zip(block_qtn_max_t2.iter()) {
+                        if !src.is_nan() && src > *dst {
+                            *dst = src;
+                        }
+                    }
+                    if !boundary_rows.is_empty() {
+                        if let Some(tel) = gpu_telemetry.as_deref_mut() {
+                            tel.boundary_rows =
+                                tel.boundary_rows.saturating_add(boundary_rows.len() as u64);
+                        }
+                        let decoded = packed_source.decode_rows_to_sample_major(
+                            &boundary_rows,
+                            row_indices,
+                            sample_idx,
+                            row_flip,
+                            row_maf,
+                        )?;
+                        let k_b = boundary_rows.len();
+                        let mut xs_buf = vec![0.0_f64; q0];
+                        let mut b21_buf = vec![0.0_f64; q0];
+                        for (col_pos, &global_idx) in boundary_rows.iter().enumerate() {
+                            xs_buf.fill(0.0);
+                            let mut sy_adj = 0.0_f64;
+                            let mut ss = 0.0_f64;
+                            for i in 0..n {
+                                let gv = decoded[i * k_b + col_pos];
+                                sy_adj += gv * ortho.y_resid[i];
+                                ss += gv * gv;
+                                let xrow = &x_flat[i * q0..(i + 1) * q0];
+                                for j in 0..q0 {
+                                    xs_buf[j] += xrow[j] * gv;
+                                }
+                            }
+                            xs_t_ixx_into(&xs_buf, ixx_flat, q0, &mut b21_buf);
+                            let b22 = ss - dot(&b21_buf, &xs_buf);
+                            let df = bg_df - 1;
+                            if df <= 0 || b22 <= 1e-8 || !b22.is_finite() {
+                                marker_p[global_idx] = 1.0;
+                                continue;
+                            }
+                            let beta_marker = sy_adj / b22;
+                            let ve = (ortho_bg_rss - sy_adj * beta_marker).max(0.0) / (df as f64);
+                            if !beta_marker.is_finite() || !ve.is_finite() || ve < 0.0 {
+                                marker_p[global_idx] = 1.0;
+                                continue;
+                            }
+                            let se_marker = (ve / b22).sqrt();
+                            let marker_p_raw = if se_marker.is_finite() && se_marker > 0.0 {
+                                t_evaluator.p_two_sided(beta_marker / se_marker)
+                            } else {
+                                1.0_f64
+                            };
+                            marker_p[global_idx] =
+                                sanitize_assoc_pvalue(beta_marker, se_marker, marker_p_raw);
+                            for slot in 0..k_qtn {
+                                let b21_q = b21_buf[q_base + slot];
+                                let beta_q = qtn_bg_beta[slot] - b21_q * beta_marker;
+                                let diag_q = qtn_diag_ixx[slot] + b21_q * b21_q / b22;
+                                let denom = diag_q * ve;
+                                if beta_q.is_finite() && denom.is_finite() && denom > 0.0 {
+                                    let t2 = (beta_q * beta_q) / denom;
+                                    if !t2.is_nan() && t2 > qtn_max_t2[slot] {
+                                        qtn_max_t2[slot] = t2;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(tel) = gpu_telemetry.as_deref_mut() {
+                        tel.stats_secs += stats_t0.elapsed().as_secs_f64();
+                    }
+                } else {
+                    if let Some(tel) = gpu_telemetry.as_deref_mut() {
+                        tel.cpu_fallback = tel.cpu_fallback.saturating_add(1);
+                    }
+                    if fb_reader.is_none() {
+                        fb_reader = packed_source.open_scan_reader()?;
+                    }
+                    let fb_chunk = fb_block.get_or_insert_with(|| {
+                        FarmcpuScanBlock::new(row_block.max(1), n, q0, 1usize)
+                    });
+                    let mut sub_start = row_start;
+                    while sub_start < row_end {
+                        let sub_end = (sub_start + row_block).min(row_end);
+                        let sub_n = sub_end - sub_start;
+                        let geno_slice = &mut fb_chunk.geno_block[..sub_n * n];
+                        let sy_slice = &mut fb_chunk.sy_block[..sub_n];
+                        let ss_slice = &mut fb_chunk.ss_block[..sub_n];
+                        packed_source.decode_scan_block(
+                            &mut fb_reader,
+                            &mut fb_packed_scratch,
+                            &mut fb_rel_scratch,
+                            n_samples,
+                            row_flip,
+                            row_maf,
+                            impute_major,
+                            sample_idx,
+                            full_sample_fast,
+                            row_indices,
+                            sub_start,
+                            sub_n,
+                            &ortho.y_resid,
+                            geno_slice,
+                            sy_slice,
+                            ss_slice,
+                            None,
+                            code4_lut,
+                            pool.as_ref(),
+                        )?;
+                        let xs_slice = &mut fb_chunk.xs_block[..sub_n * q0];
+                        let b21_slice = &mut fb_chunk.b21_block[..sub_n * q0];
+                        {
+                            let _blas_guard = OpenBlasThreadGuard::enter(blas_threads);
+                            unsafe {
+                                cblas_dgemm_dispatch(
+                                    CBLAS_ROW_MAJOR,
+                                    CBLAS_NO_TRANS,
+                                    CBLAS_NO_TRANS,
+                                    sub_n as CblasInt,
+                                    q0 as CblasInt,
+                                    n as CblasInt,
+                                    1.0_f64,
+                                    geno_slice.as_ptr(),
+                                    n as CblasInt,
+                                    x_flat.as_ptr(),
+                                    q0 as CblasInt,
+                                    0.0_f64,
+                                    xs_slice.as_mut_ptr(),
+                                    q0 as CblasInt,
+                                );
+                                cblas_dgemm_dispatch(
+                                    CBLAS_ROW_MAJOR,
+                                    CBLAS_NO_TRANS,
+                                    CBLAS_NO_TRANS,
+                                    sub_n as CblasInt,
+                                    q0 as CblasInt,
+                                    q0 as CblasInt,
+                                    1.0_f64,
+                                    xs_slice.as_ptr(),
+                                    q0 as CblasInt,
+                                    ixx_flat.as_ptr(),
+                                    q0 as CblasInt,
+                                    0.0_f64,
+                                    b21_slice.as_mut_ptr(),
+                                    q0 as CblasInt,
+                                );
+                            }
+                        }
+                        for local_idx in 0..sub_n {
+                            let xs = &xs_slice[local_idx * q0..(local_idx + 1) * q0];
+                            let b21 = &b21_slice[local_idx * q0..(local_idx + 1) * q0];
+                            let b22 = ss_slice[local_idx] - dot(b21, xs);
+                            let df = bg_df - 1;
+                            if df <= 0 || b22 <= 1e-8 || !b22.is_finite() {
+                                marker_p[sub_start + local_idx] = 1.0;
+                                continue;
+                            }
+                            let sy_adj = sy_slice[local_idx];
+                            let beta_marker = sy_adj / b22;
+                            let ve = (ortho_bg_rss - sy_adj * beta_marker).max(0.0) / (df as f64);
+                            if !beta_marker.is_finite() || !ve.is_finite() || ve < 0.0 {
+                                marker_p[sub_start + local_idx] = 1.0;
+                                continue;
+                            }
+                            let se_marker = (ve / b22).sqrt();
+                            let marker_p_raw = if se_marker.is_finite() && se_marker > 0.0 {
+                                t_evaluator.p_two_sided(beta_marker / se_marker)
+                            } else {
+                                1.0_f64
+                            };
+                            marker_p[sub_start + local_idx] =
+                                sanitize_assoc_pvalue(beta_marker, se_marker, marker_p_raw);
+                            for slot in 0..k_qtn {
+                                let b21_q = b21[q_base + slot];
+                                let beta_q = qtn_bg_beta[slot] - b21_q * beta_marker;
+                                let diag_q = qtn_diag_ixx[slot] + b21_q * b21_q / b22;
+                                let denom = diag_q * ve;
+                                if beta_q.is_finite() && denom.is_finite() && denom > 0.0 {
+                                    let t2 = (beta_q * beta_q) / denom;
+                                    if !t2.is_nan() && t2 > qtn_max_t2[slot] {
+                                        qtn_max_t2[slot] = t2;
+                                    }
+                                }
+                            }
+                        }
+                        sub_start = sub_end;
+                    }
+                }
+                row_start = row_end;
+            }
+            return Ok((marker_p, finalize_qtn_min_p(&qtn_max_t2)));
+        } else if let Some(tel) = gpu_telemetry.as_deref_mut() {
+            tel.cpu_fallback = tel.cpu_fallback.saturating_add(1);
+        }
+    }
     let mut scan_reader = packed_source.open_scan_reader()?;
     let mut packed_scratch = Vec::<u8>::new();
     let mut rel_indices_scratch = Vec::<usize>::new();
@@ -3277,7 +4124,7 @@ fn scan_packed_full_matrix_reduced(
             row_indices,
             row_start,
             n_block,
-            y,
+            &y_resid,
             geno_slice,
             sy_slice,
             ss_slice,
@@ -3342,30 +4189,29 @@ fn scan_packed_full_matrix_reduced(
         }
 
         let p_slice = &mut marker_p[row_start..row_end];
-        let block_qtn_min = if k_qtn > 0 {
+        let block_qtn_max_t2 = if k_qtn > 0 {
             let mut stat_runner = || {
                 p_slice
                     .par_iter_mut()
                     .enumerate()
                     .fold(
-                        || vec![1.0_f64; k_qtn],
-                        |mut local_qtn_min, (local_idx, p_out)| -> Vec<f64> {
+                        || vec![-1.0_f64; k_qtn],
+                        |mut local_qtn_max_t2, (local_idx, p_out)| -> Vec<f64> {
                             let xs = &xs_slice[local_idx * q0..(local_idx + 1) * q0];
                             let b21 = &b21_slice[local_idx * q0..(local_idx + 1) * q0];
                             let b22 = ss_slice[local_idx] - dot(b21, xs);
                             let df = bg_df - 1;
                             if df <= 0 || b22 <= 1e-8 || !b22.is_finite() {
                                 *p_out = 1.0;
-                                return local_qtn_min;
+                                return local_qtn_max_t2;
                             }
 
-                            let sy_adj = sy_slice[local_idx] - dot(xs, &bg_beta);
+                            let sy_adj = sy_slice[local_idx];
                             let beta_marker = sy_adj / b22;
-                            let beta_rhs = bg_beta_rhs + sy_adj * beta_marker;
-                            let ve = (yy - beta_rhs) / (df as f64);
+                            let ve = (bg_rss - sy_adj * beta_marker).max(0.0) / (df as f64);
                             if !beta_marker.is_finite() || !ve.is_finite() || ve < 0.0 {
                                 *p_out = 1.0;
-                                return local_qtn_min;
+                                return local_qtn_max_t2;
                             }
 
                             let se_marker = (ve / b22).sqrt();
@@ -3377,27 +4223,26 @@ fn scan_packed_full_matrix_reduced(
                             *p_out = sanitize_assoc_pvalue(beta_marker, se_marker, marker_p_raw);
 
                             for slot in 0..k_qtn {
-                                let beta_q = qtn_bg_beta[slot] - b21[q_base + slot] * beta_marker;
-                                let diag_q = qtn_diag_ixx[slot]
-                                    + b21[q_base + slot] * b21[q_base + slot] / b22;
-                                let se_q = (diag_q * ve).sqrt();
-                                if !beta_q.is_finite() || !se_q.is_finite() || se_q <= 0.0 {
-                                    continue;
-                                }
-                                let p_q = t_evaluator.p_two_sided(beta_q / se_q);
-                                if p_q.is_finite() && p_q.total_cmp(&local_qtn_min[slot]).is_lt() {
-                                    local_qtn_min[slot] = p_q;
+                                let b21_q = b21[q_base + slot];
+                                let beta_q = qtn_bg_beta[slot] - b21_q * beta_marker;
+                                let diag_q = qtn_diag_ixx[slot] + b21_q * b21_q / b22;
+                                let denom = diag_q * ve;
+                                if beta_q.is_finite() && denom.is_finite() && denom > 0.0 {
+                                    let t2 = (beta_q * beta_q) / denom;
+                                    if !t2.is_nan() && t2 > local_qtn_max_t2[slot] {
+                                        local_qtn_max_t2[slot] = t2;
+                                    }
                                 }
                             }
-                            local_qtn_min
+                            local_qtn_max_t2
                         },
                     )
                     .reduce(
-                        || vec![1.0_f64; k_qtn],
+                        || vec![-1.0_f64; k_qtn],
                         |mut acc, local| {
-                            for (dst, src) in acc.iter_mut().zip(local.iter()) {
-                                if src.is_finite() && src.total_cmp(dst).is_lt() {
-                                    *dst = *src;
+                            for (dst, &src) in acc.iter_mut().zip(local.iter()) {
+                                if !src.is_nan() && src > *dst {
+                                    *dst = src;
                                 }
                             }
                             acc
@@ -3405,7 +4250,7 @@ fn scan_packed_full_matrix_reduced(
                     )
             };
             if let Some(p) = &pool {
-                p.install(&mut stat_runner)
+                p.install(stat_runner)
             } else {
                 stat_runner()
             }
@@ -3424,10 +4269,9 @@ fn scan_packed_full_matrix_reduced(
                             return;
                         }
 
-                        let sy_adj = sy_slice[local_idx] - dot(xs, &bg_beta);
+                        let sy_adj = sy_slice[local_idx];
                         let beta_marker = sy_adj / b22;
-                        let beta_rhs = bg_beta_rhs + sy_adj * beta_marker;
-                        let ve = (yy - beta_rhs) / (df as f64);
+                        let ve = (bg_rss - sy_adj * beta_marker).max(0.0) / (df as f64);
                         if !beta_marker.is_finite() || !ve.is_finite() || ve < 0.0 {
                             *p_out = 1.0;
                             return;
@@ -3443,16 +4287,16 @@ fn scan_packed_full_matrix_reduced(
                     });
             };
             if let Some(p) = &pool {
-                p.install(&mut stat_runner);
+                p.install(stat_runner);
             } else {
                 stat_runner();
             }
             Vec::new()
         };
 
-        for (dst, src) in qtn_min_p.iter_mut().zip(block_qtn_min.iter()) {
-            if src.is_finite() && src.total_cmp(dst).is_lt() {
-                *dst = *src;
+        for (dst, &src) in qtn_max_t2.iter_mut().zip(block_qtn_max_t2.iter()) {
+            if !src.is_nan() && src > *dst {
+                *dst = src;
             }
         }
         Ok(())
@@ -3467,7 +4311,7 @@ fn scan_packed_full_matrix_reduced(
         return Err(err.clone());
     }
 
-    Ok((marker_p, qtn_min_p))
+    Ok((marker_p, finalize_qtn_min_p(&qtn_max_t2)))
 }
 
 #[inline]
@@ -3511,6 +4355,8 @@ fn write_farmcpu_packed_main_scan(
     qtn_lookup: &HashMap<usize, usize>,
     qtn_estimable: &[bool],
     bim_stream: &mut BimSelectedFieldStream,
+    gpu_cache: Option<&FarmcpuGpuResidentCache>,
+    mut gpu_telemetry: Option<&mut FarmcpuGpuTelemetry>,
 ) -> Result<(usize, usize), String> {
     let n = y.len();
     if n == 0 {
@@ -3570,7 +4416,6 @@ fn write_farmcpu_packed_main_scan(
             xy[j] += row[j] * yi;
         }
     }
-    let yy: f64 = y.iter().map(|v| v * v).sum();
     let bg_df = (n as i32) - (rank_x as i32);
     if bg_df <= 0 {
         return Err(format!(
@@ -3579,7 +4424,14 @@ fn write_farmcpu_packed_main_scan(
     }
     let mut bg_beta = vec![0.0_f64; q0];
     matvec_into(ixx_flat, q0, &xy, &mut bg_beta);
-    let bg_rss = (yy - dot(&bg_beta, &xy)).max(0.0);
+    let mut y_resid = vec![0.0_f64; n];
+    let mut bg_rss = 0.0_f64;
+    for i in 0..n {
+        let row = &x_qtn[i * q0..(i + 1) * q0];
+        let r = y[i] - dot(row, &bg_beta);
+        y_resid[i] = r;
+        bg_rss += r * r;
+    }
     let bg_ve = bg_rss / (bg_df as f64);
     let mut bg_se = vec![f64::NAN; q0];
     let mut bg_pwald = vec![f64::NAN; q0];
@@ -3590,11 +4442,6 @@ fn write_farmcpu_packed_main_scan(
             bg_pwald[j] = student_t_p_two_sided(bg_beta[j] / se, bg_df);
         }
     }
-    let mut y_resid = vec![0.0_f64; n];
-    for i in 0..n {
-        let row = &x_qtn[i * q0..(i + 1) * q0];
-        y_resid[i] = y[i] - dot(row, &bg_beta);
-    }
 
     let pool = get_cached_pool(threads).map_err(|e| e.to_string())?;
     let code4_lut = &packed_byte_lut().code4;
@@ -3603,6 +4450,519 @@ fn write_farmcpu_packed_main_scan(
     let blas_threads = farmcpu_scan_blas_threads(threads);
     let row_block = farmcpu_scan_row_block_size(n, m);
     let row_stride = 3usize;
+    let t_evaluator = PreparedStudentT::new(bg_df - 1);
+
+    let gpu_rhs_opt = gpu_cache.and_then(|cache| {
+        match build_farmcpu_gpu_ortho_rhs(y, x_qtn, ixx_flat, &bg_beta, n, q0, q0, rank_x)
+            .ok()
+            .and_then(|ortho| {
+                cache
+                    .ctx
+                    .prepare_rhs_with_sample_idx_f32(
+                        &ortho.rhs_sub_f32,
+                        cache.n_samples,
+                        ortho.rhs_cols,
+                        cache.sample_identity,
+                        sample_idx,
+                    )
+                    .ok()
+                    .map(|rhs| (ortho, rhs))
+            }) {
+            Some((ortho, rhs)) => Some((cache, ortho, rhs)),
+            None => {
+                if let Some(tel) = gpu_telemetry.as_deref_mut() {
+                    tel.cpu_fallback = tel.cpu_fallback.saturating_add(1);
+                }
+                None
+            }
+        }
+    });
+    if let Some((cache, ortho, gpu_rhs)) = gpu_rhs_opt {
+        let rhs_cols = ortho.rhs_cols;
+        let r_rest = ortho.r_rest;
+        let y_scale = ortho.y_scale;
+        let ortho_bg_rss = ortho.bg_rss;
+        let gpu_slab_rows = FARMCPU_GPU_SLAB_ROWS.min(m).max(1);
+        type BimSlab = (usize, usize, Vec<String>, Vec<String>, Vec<String>);
+        let (bim_tx, bim_rx) = std::sync::mpsc::sync_channel::<BimSlab>(2);
+        let (output_tx, output_rx) = std::sync::mpsc::sync_channel::<FarmcpuOutputBlock>(2);
+        let qtn_path_for_err_owned = qtn_path_for_err.to_owned();
+        let pool_for_out = pool.clone();
+        let (bim_result, scan_result, output_result) = std::thread::scope(|scope| {
+            let bim_worker = scope.spawn(move || -> Result<(), String> {
+                let mut row_start = 0usize;
+                while row_start < m {
+                    check_ctrlc()?;
+                    let row_end = (row_start + gpu_slab_rows).min(m);
+                    let n_block = row_end - row_start;
+                    let source_rows_owned;
+                    let source_rows_block: &[usize] = if let Some(rows) =
+                        farmcpu_bim_rows_for_chunk(
+                            row_start,
+                            row_end,
+                            bim_row_indices,
+                            row_indices,
+                        )? {
+                        rows
+                    } else {
+                        source_rows_owned = (row_start..row_end).collect::<Vec<usize>>();
+                        source_rows_owned.as_slice()
+                    };
+                    let (snp_block, allele0_block, allele1_block) =
+                        bim_stream.read_block(source_rows_block)?;
+                    if bim_tx
+                        .send((row_start, n_block, snp_block, allele0_block, allele1_block))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    row_start = row_end;
+                }
+                Ok(())
+            });
+
+            let output_worker = scope.spawn(move || -> Result<usize, String> {
+                let mut qtn_rows_written = 0usize;
+                let mut text_buf = String::with_capacity(gpu_slab_rows.saturating_mul(128));
+                let mut qtn_text_buf_opt = if qtn_writer.is_some() {
+                    Some(String::with_capacity(
+                        gpu_slab_rows
+                            .min(qtn_lookup.len().max(1))
+                            .saturating_mul(128),
+                    ))
+                } else {
+                    None
+                };
+                let mut qtn_dummy_main = String::new();
+                let fmt_chunk_rows = 2048usize;
+                for block in output_rx {
+                    text_buf.clear();
+                    let n_chunks = (block.rows + fmt_chunk_rows - 1) / fmt_chunk_rows;
+                    let format_parts = || -> Vec<String> {
+                        (0..n_chunks)
+                            .into_par_iter()
+                            .map(|c| {
+                                let chunk_start = c * fmt_chunk_rows;
+                                let chunk_end = (chunk_start + fmt_chunk_rows).min(block.rows);
+                                let mut part = String::with_capacity(
+                                    (chunk_end - chunk_start).saturating_mul(112),
+                                );
+                                for local_idx in chunk_start..chunk_end {
+                                    let i = block.row_start + local_idx;
+                                    let stat_base = local_idx * row_stride;
+                                    append_farmcpu_output_row(
+                                        &mut part,
+                                        None,
+                                        &chrom[i],
+                                        pos[i],
+                                        &block.snp[local_idx],
+                                        &block.allele0[local_idx],
+                                        &block.allele1[local_idx],
+                                        row_maf[i],
+                                        block.miss_counts[local_idx],
+                                        n,
+                                        block.stats[stat_base],
+                                        block.stats[stat_base + 1],
+                                        block.stats[stat_base + 2],
+                                        None,
+                                    );
+                                }
+                                part
+                            })
+                            .collect()
+                    };
+                    let parts = if let Some(p) = &pool_for_out {
+                        p.install(format_parts)
+                    } else {
+                        format_parts()
+                    };
+                    for part in &parts {
+                        text_buf.push_str(part);
+                    }
+                    if !text_buf.is_empty() {
+                        out_writer.send_text(&mut text_buf)?;
+                    }
+                    if let (Some(q_writer), Some(qtn_text_buf)) =
+                        (qtn_writer.as_ref(), qtn_text_buf_opt.as_mut())
+                    {
+                        qtn_text_buf.clear();
+                        let block_end = block.row_start + block.rows;
+                        let mut block_qtns: Vec<usize> = qtn_lookup
+                            .keys()
+                            .copied()
+                            .filter(|&i| i >= block.row_start && i < block_end)
+                            .collect();
+                        block_qtns.sort_unstable();
+                        for i in block_qtns {
+                            let local_idx = i - block.row_start;
+                            let stat_base = local_idx * row_stride;
+                            qtn_rows_written = qtn_rows_written.saturating_add(1);
+                            let qtn_source =
+                                farmcpu_qtn_source_row(i, row_indices, bim_row_indices);
+                            qtn_dummy_main.clear();
+                            append_farmcpu_output_row(
+                                &mut qtn_dummy_main,
+                                Some(qtn_text_buf),
+                                &chrom[i],
+                                pos[i],
+                                &block.snp[local_idx],
+                                &block.allele0[local_idx],
+                                &block.allele1[local_idx],
+                                row_maf[i],
+                                block.miss_counts[local_idx],
+                                n,
+                                block.stats[stat_base],
+                                block.stats[stat_base + 1],
+                                block.stats[stat_base + 2],
+                                qtn_source,
+                            );
+                        }
+                        if !qtn_text_buf.is_empty() {
+                            q_writer
+                                .send_text(qtn_text_buf)
+                                .map_err(|e| format!("{qtn_path_for_err_owned}: {e}"))?;
+                        }
+                    }
+                }
+                out_writer.finish()?;
+                if let Some(q_writer) = qtn_writer {
+                    q_writer
+                        .finish()
+                        .map_err(|e| format!("{qtn_path_for_err_owned}: {e}"))?;
+                }
+                Ok(qtn_rows_written)
+            });
+
+            let scan_res: Result<(), String> = (|| {
+                let mut gx_f32 = vec![0.0_f32; gpu_slab_rows.saturating_mul(rhs_cols)];
+                let mut stats_buf = vec![f64::NAN; gpu_slab_rows.saturating_mul(row_stride)];
+                let mut fb_reader: Option<PackedBedSourceReader> = None;
+                let mut fb_packed_scratch = Vec::<u8>::new();
+                let mut fb_rel_scratch = Vec::<usize>::new();
+                let mut fb_block: Option<FarmcpuScanBlock> = None;
+
+                for (row_start, n_block, snp_block, allele0_block, allele1_block) in bim_rx {
+                    check_ctrlc()?;
+                    let row_end = row_start + n_block;
+                    let gx_slice = &mut gx_f32[..n_block.saturating_mul(rhs_cols)];
+                    let stats_slice = &mut stats_buf[..n_block.saturating_mul(row_stride)];
+                    let gpu_t0 = Instant::now();
+                    let gpu_ok = cache
+                        .ctx
+                        .gemm_fwd_resident_slice_f32(
+                            &cache.mat, row_start, n_block, &gpu_rhs, gx_slice,
+                        )
+                        .is_ok();
+                    let gpu_elapsed = gpu_t0.elapsed().as_secs_f64();
+                    if gpu_ok {
+                        if let Some(tel) = gpu_telemetry.as_deref_mut() {
+                            tel.resident_ok = tel.resident_ok.saturating_add(1);
+                            tel.gpu_secs += gpu_elapsed;
+                        }
+                        let stats_t0 = Instant::now();
+                        let ss_slice = &cache.ss_centered_f64[row_start..row_end];
+                        let mut run_stats = || -> Vec<usize> {
+                            stats_slice
+                                .par_chunks_mut(row_stride)
+                                .enumerate()
+                                .fold(
+                                    Vec::<usize>::new,
+                                    |mut local_boundary, (local_idx, stat_out)| {
+                                        let gx_row = &gx_slice
+                                            [local_idx * rhs_cols..(local_idx + 1) * rhs_cols];
+                                        let mut proj_sq = 0.0_f64;
+                                        for c in 0..r_rest {
+                                            let v = gx_row[1 + c] as f64;
+                                            proj_sq += v * v;
+                                        }
+                                        let ss = ss_slice[local_idx];
+                                        let b22 = ss - proj_sq;
+                                        let df_row = bg_df - 1;
+                                        if df_row <= 0
+                                            || !b22.is_finite()
+                                            || b22 <= 1e-8
+                                            || (ss > 0.0 && b22 <= 1e-4 * ss)
+                                        {
+                                            local_boundary.push(local_idx);
+                                            stat_out[0] = f64::NAN;
+                                            stat_out[1] = f64::NAN;
+                                            stat_out[2] = f64::NAN;
+                                            return local_boundary;
+                                        }
+                                        let sy_resid = (gx_row[0] as f64) * y_scale;
+                                        let beta = sy_resid / b22;
+                                        let rss_full = (ortho_bg_rss - sy_resid * beta).max(0.0);
+                                        let ve = rss_full / (df_row as f64);
+                                        let se = (ve / b22).sqrt();
+                                        if !beta.is_finite() || !se.is_finite() || se <= 0.0 {
+                                            stat_out[0] = f64::NAN;
+                                            stat_out[1] = f64::NAN;
+                                            stat_out[2] = f64::NAN;
+                                            return local_boundary;
+                                        }
+                                        stat_out[0] = beta;
+                                        stat_out[1] = se;
+                                        stat_out[2] = t_evaluator.p_two_sided(beta / se);
+                                        local_boundary
+                                    },
+                                )
+                                .reduce(Vec::new, |mut acc, loc| {
+                                    acc.extend(loc);
+                                    acc
+                                })
+                        };
+                        let mut boundary_local = if let Some(p) = &pool {
+                            p.install(run_stats)
+                        } else {
+                            run_stats()
+                        };
+                        if !qtn_lookup.is_empty() {
+                            boundary_local.retain(|&l| !qtn_lookup.contains_key(&(row_start + l)));
+                        }
+                        if !boundary_local.is_empty() {
+                            if let Some(tel) = gpu_telemetry.as_deref_mut() {
+                                tel.boundary_rows = tel
+                                    .boundary_rows
+                                    .saturating_add(boundary_local.len() as u64);
+                            }
+                            let boundary_global: Vec<usize> =
+                                boundary_local.iter().map(|&l| row_start + l).collect();
+                            let decoded = packed_source.decode_rows_to_sample_major(
+                                &boundary_global,
+                                row_indices,
+                                sample_idx,
+                                row_flip,
+                                row_maf,
+                            )?;
+                            let k_b = boundary_local.len();
+                            let mut xs_buf = vec![0.0_f64; q0];
+                            let mut b21_buf = vec![0.0_f64; q0];
+                            for (col_pos, &local_idx) in boundary_local.iter().enumerate() {
+                                xs_buf.fill(0.0);
+                                let mut sy_resid = 0.0_f64;
+                                let mut ss = 0.0_f64;
+                                for i in 0..n {
+                                    let gv = decoded[i * k_b + col_pos];
+                                    sy_resid += gv * ortho.y_resid[i];
+                                    ss += gv * gv;
+                                    let xrow = &x_qtn[i * q0..(i + 1) * q0];
+                                    for j in 0..q0 {
+                                        xs_buf[j] += xrow[j] * gv;
+                                    }
+                                }
+                                xs_t_ixx_into(&xs_buf, ixx_flat, q0, &mut b21_buf);
+                                let b22 = ss - dot(&b21_buf, &xs_buf);
+                                let df_row = bg_df - 1;
+                                let stat_base = local_idx * row_stride;
+                                if df_row <= 0 || b22 <= 1e-8 || !b22.is_finite() {
+                                    stats_slice[stat_base] = f64::NAN;
+                                    stats_slice[stat_base + 1] = f64::NAN;
+                                    stats_slice[stat_base + 2] = f64::NAN;
+                                    continue;
+                                }
+                                let beta = sy_resid / b22;
+                                let rss_full = (ortho_bg_rss - sy_resid * beta).max(0.0);
+                                let ve = rss_full / (df_row as f64);
+                                let se = (ve / b22).sqrt();
+                                if !beta.is_finite() || !se.is_finite() || se <= 0.0 {
+                                    stats_slice[stat_base] = f64::NAN;
+                                    stats_slice[stat_base + 1] = f64::NAN;
+                                    stats_slice[stat_base + 2] = f64::NAN;
+                                    continue;
+                                }
+                                stats_slice[stat_base] = beta;
+                                stats_slice[stat_base + 1] = se;
+                                stats_slice[stat_base + 2] = t_evaluator.p_two_sided(beta / se);
+                            }
+                        }
+                        if let Some(tel) = gpu_telemetry.as_deref_mut() {
+                            tel.stats_secs += stats_t0.elapsed().as_secs_f64();
+                        }
+                    } else {
+                        if let Some(tel) = gpu_telemetry.as_deref_mut() {
+                            tel.cpu_fallback = tel.cpu_fallback.saturating_add(1);
+                        }
+                        if fb_reader.is_none() {
+                            fb_reader = packed_source.open_scan_reader()?;
+                        }
+                        let fb_chunk = fb_block.get_or_insert_with(|| {
+                            FarmcpuScanBlock::new(row_block.max(1), n, q0, row_stride)
+                        });
+                        let mut sub_start = row_start;
+                        while sub_start < row_end {
+                            let sub_end = (sub_start + row_block).min(row_end);
+                            let sub_n = sub_end - sub_start;
+                            let geno_slice = &mut fb_chunk.geno_block[..sub_n * n];
+                            let sy_slice = &mut fb_chunk.sy_block[..sub_n];
+                            let ss_slice = &mut fb_chunk.ss_block[..sub_n];
+                            packed_source.decode_scan_block(
+                                &mut fb_reader,
+                                &mut fb_packed_scratch,
+                                &mut fb_rel_scratch,
+                                n_samples,
+                                row_flip,
+                                row_maf,
+                                impute_major,
+                                sample_idx,
+                                full_sample_fast,
+                                row_indices,
+                                sub_start,
+                                sub_n,
+                                &y_resid,
+                                geno_slice,
+                                sy_slice,
+                                ss_slice,
+                                None,
+                                code4_lut,
+                                pool.as_ref(),
+                            )?;
+                            let xs_slice = &mut fb_chunk.xs_block[..sub_n * q0];
+                            let b21_slice = &mut fb_chunk.b21_block[..sub_n * q0];
+                            {
+                                let _blas_guard = OpenBlasThreadGuard::enter(blas_threads);
+                                unsafe {
+                                    cblas_dgemm_dispatch(
+                                        CBLAS_ROW_MAJOR,
+                                        CBLAS_NO_TRANS,
+                                        CBLAS_NO_TRANS,
+                                        sub_n as CblasInt,
+                                        q0 as CblasInt,
+                                        n as CblasInt,
+                                        1.0_f64,
+                                        geno_slice.as_ptr(),
+                                        n as CblasInt,
+                                        x_qtn.as_ptr(),
+                                        q0 as CblasInt,
+                                        0.0_f64,
+                                        xs_slice.as_mut_ptr(),
+                                        q0 as CblasInt,
+                                    );
+                                    cblas_dgemm_dispatch(
+                                        CBLAS_ROW_MAJOR,
+                                        CBLAS_NO_TRANS,
+                                        CBLAS_NO_TRANS,
+                                        sub_n as CblasInt,
+                                        q0 as CblasInt,
+                                        q0 as CblasInt,
+                                        1.0_f64,
+                                        xs_slice.as_ptr(),
+                                        q0 as CblasInt,
+                                        ixx_flat.as_ptr(),
+                                        q0 as CblasInt,
+                                        0.0_f64,
+                                        b21_slice.as_mut_ptr(),
+                                        q0 as CblasInt,
+                                    );
+                                }
+                            }
+                            for local_sub in 0..sub_n {
+                                let local_idx = (sub_start - row_start) + local_sub;
+                                let idx = sub_start + local_sub;
+                                let stat_base = local_idx * row_stride;
+                                if qtn_lookup.contains_key(&idx) {
+                                    stats_slice[stat_base] = f64::NAN;
+                                    stats_slice[stat_base + 1] = f64::NAN;
+                                    stats_slice[stat_base + 2] = f64::NAN;
+                                    continue;
+                                }
+                                let xs = &xs_slice[local_sub * q0..(local_sub + 1) * q0];
+                                let b21 = &b21_slice[local_sub * q0..(local_sub + 1) * q0];
+                                let b22 = ss_slice[local_sub] - dot(b21, xs);
+                                let df_row = bg_df - 1;
+                                if df_row <= 0 || b22 <= 1e-8 || !b22.is_finite() {
+                                    stats_slice[stat_base] = f64::NAN;
+                                    stats_slice[stat_base + 1] = f64::NAN;
+                                    stats_slice[stat_base + 2] = f64::NAN;
+                                    continue;
+                                }
+                                let sy_resid = sy_slice[local_sub];
+                                let beta = sy_resid / b22;
+                                let rss_full = (bg_rss - (sy_resid * sy_resid / b22)).max(0.0);
+                                let ve = rss_full / (df_row as f64);
+                                let se = (ve / b22).sqrt();
+                                if !beta.is_finite() || !se.is_finite() || se <= 0.0 {
+                                    stats_slice[stat_base] = f64::NAN;
+                                    stats_slice[stat_base + 1] = f64::NAN;
+                                    stats_slice[stat_base + 2] = f64::NAN;
+                                    continue;
+                                }
+                                stats_slice[stat_base] = beta;
+                                stats_slice[stat_base + 1] = se;
+                                stats_slice[stat_base + 2] = t_evaluator.p_two_sided(beta / se);
+                            }
+                            sub_start = sub_end;
+                        }
+                    }
+
+                    for local_idx in 0..n_block {
+                        let stat_base = local_idx * row_stride;
+                        if !stats_slice[stat_base + 2].is_finite() {
+                            stats_slice[stat_base + 2] = 1.0;
+                        }
+                    }
+                    for (&i, &j) in qtn_lookup.iter() {
+                        if i >= row_start && i < row_end {
+                            let stat_base = (i - row_start) * row_stride;
+                            let coef_idx = q_base + j;
+                            if coef_idx < q0 && qtn_estimable[j] {
+                                let beta = bg_beta[coef_idx];
+                                let se = bg_se[coef_idx];
+                                stats_slice[stat_base] = beta;
+                                stats_slice[stat_base + 1] = se;
+                                stats_slice[stat_base + 2] =
+                                    sanitize_assoc_pvalue(beta, se, bg_pwald[coef_idx]);
+                            } else {
+                                stats_slice[stat_base] = f64::NAN;
+                                stats_slice[stat_base + 1] = f64::NAN;
+                                stats_slice[stat_base + 2] = 1.0;
+                            }
+                        }
+                    }
+
+                    let miss_counts: Vec<usize> = cache.miss_count[row_start..row_end]
+                        .iter()
+                        .map(|&v| v as usize)
+                        .collect();
+                    let block = FarmcpuOutputBlock {
+                        row_start,
+                        rows: n_block,
+                        snp: snp_block,
+                        allele0: allele0_block,
+                        allele1: allele1_block,
+                        miss_counts,
+                        stats: stats_slice.to_vec(),
+                    };
+                    output_tx
+                        .send(block)
+                        .map_err(|e| format!("queue FarmCPU output block: {e}"))?;
+                    if let Some(cb) = scan_progress_callback {
+                        Python::attach(|py2| -> PyResult<()> {
+                            py2.check_signals()?;
+                            cb.call1(py2, (row_end, m))?;
+                            Ok(())
+                        })
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+                drop(output_tx);
+                Ok(())
+            })();
+
+            let bim_res = bim_worker
+                .join()
+                .map_err(|_| "FarmCPU BIM worker panicked".to_string())
+                .and_then(|r| r);
+            let output_res = output_worker
+                .join()
+                .map_err(|_| "FarmCPU output worker panicked".to_string())
+                .and_then(|r| r);
+            (bim_res, scan_res, output_res)
+        });
+        let qtn_rows_written = output_result?;
+        scan_result?;
+        bim_result?;
+        return Ok((m, qtn_rows_written));
+    }
     let mut scan_reader = packed_source.open_scan_reader()?;
     let mut packed_scratch = Vec::<u8>::new();
     let mut rel_indices_scratch = Vec::<usize>::new();
@@ -4303,9 +5663,21 @@ pub fn farmcpu_packed_to_tsv(
         py.detach(|| -> PyResult<(usize, usize, usize, f64, f64)> {
         let meta_row_idx = source_row_idx.as_deref().or(row_idx.as_deref());
         let stage1_wall_t0 = Instant::now();
+        let mut gpu_telemetry = FarmcpuGpuTelemetry::default();
+        let gpu_cache = build_farmcpu_gpu_resident_cache(
+            &packed_source,
+            n_samples,
+            row_flip,
+            row_maf,
+            row_idx.as_deref(),
+            &sample_idx,
+            pool.as_ref(),
+            &mut gpu_telemetry,
+        );
         let mut final_model_cache: Option<(Vec<f64>, usize, Vec<f64>, usize, Vec<bool>)> = None;
         let mut qtn_cache = FarmcpuQtnColumnCache::new(n);
         let stage1_timing = farmcpu_stage1_timing_enabled();
+        let gwas_timing = env_truthy("JX_GWAS_TIMING");
         let mut stage1_timing_acc = FarmcpuStage1TimingAccum::default();
         let mut stage1_debug =
             FarmcpuStage1DebugSink::from_env().map_err(PyRuntimeError::new_err)?;
@@ -4423,6 +5795,8 @@ pub fn farmcpu_packed_to_tsv(
                         q_base,
                         &qtn_idx,
                         threads,
+                        gpu_cache.as_ref(),
+                        Some(&mut gpu_telemetry),
                     )
                     .map_err(PyRuntimeError::new_err)?;
                     if let Some(t0) = t_fem {
@@ -4781,6 +6155,8 @@ pub fn farmcpu_packed_to_tsv(
                         q_base,
                         &qtn_next,
                         threads,
+                        gpu_cache.as_ref(),
+                        Some(&mut gpu_telemetry),
                     )
                     .map_err(PyRuntimeError::new_err)?;
                     if let Some(t0) = t_fem {
@@ -5022,9 +6398,28 @@ pub fn farmcpu_packed_to_tsv(
                 &qtn_lookup,
                 &estimable_cols[q_base..],
                 &mut bim_stream,
+                gpu_cache.as_ref(),
+                Some(&mut gpu_telemetry),
             )
             .map_err(PyRuntimeError::new_err)?;
             let stage2_scan_secs = stage2_scan_t0.elapsed().as_secs_f64();
+            if stage1_timing || gwas_timing {
+                let gpu_tag = crate::bed2bit_gpu::format_gpu_exec_tag(
+                    gpu_telemetry.backend.as_deref(),
+                    gpu_telemetry.resident_ok,
+                    gpu_telemetry.cpu_fallback,
+                );
+                eprintln!(
+                    "[farmcpu] bed2bit_gpu={} preload={:.3}s stage1={:.3}s stage2={:.3}s gpu={:.3}s stats={:.3}s boundary={}",
+                    gpu_tag,
+                    gpu_telemetry.preload_secs,
+                    stage1_search_secs,
+                    stage2_scan_secs,
+                    gpu_telemetry.gpu_secs,
+                    gpu_telemetry.stats_secs,
+                    gpu_telemetry.boundary_rows,
+                );
+            }
             return Ok((
                 written_rows,
                 qtn_idx.len(),
@@ -5033,6 +6428,22 @@ pub fn farmcpu_packed_to_tsv(
                 stage2_scan_secs,
             ));
         };
+        if stage1_timing || gwas_timing {
+            let gpu_tag = crate::bed2bit_gpu::format_gpu_exec_tag(
+                gpu_telemetry.backend.as_deref(),
+                gpu_telemetry.resident_ok,
+                gpu_telemetry.cpu_fallback,
+            );
+            eprintln!(
+                "[farmcpu] bed2bit_gpu={} preload={:.3}s stage1={:.3}s stage2=0.000s gpu={:.3}s stats={:.3}s boundary={}",
+                gpu_tag,
+                gpu_telemetry.preload_secs,
+                stage1_search_secs,
+                gpu_telemetry.gpu_secs,
+                gpu_telemetry.stats_secs,
+                gpu_telemetry.boundary_rows,
+            );
+        }
         Ok((
             0usize,
             qtn_idx.len(),
@@ -5283,6 +6694,8 @@ mod tests {
             q_base,
             q0,
             1,
+            None,
+            None,
         )
         .expect("reduced packed scan should succeed");
 
@@ -5303,6 +6716,307 @@ mod tests {
             assert_close_or_nan(*lhs, *rhs, 1e-10);
         }
         for (lhs, rhs) in qtn_min_p.iter().zip(qtn_ref.iter()) {
+            assert_close_or_nan(*lhs, *rhs, 1e-10);
+        }
+    }
+
+    #[test]
+    fn farmcpu_gpu_resident_matches_cpu_with_collinear_and_subset() {
+        let Ok(ctx) = crate::bed2bit_gpu::Bed2BitGpuContext::global() else {
+            return;
+        };
+        let packed_rows = vec![
+            vec![
+                Some(0),
+                Some(1),
+                None,
+                Some(2),
+                Some(1),
+                Some(0),
+                Some(2),
+                Some(1),
+            ],
+            vec![
+                Some(0),
+                Some(2),
+                Some(1),
+                Some(0),
+                Some(2),
+                Some(1),
+                Some(0),
+                Some(2),
+            ],
+            vec![
+                Some(2),
+                Some(0),
+                Some(1),
+                None,
+                Some(2),
+                Some(0),
+                Some(1),
+                Some(2),
+            ],
+            vec![
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+            ],
+        ];
+        let n_samples = 8usize;
+        let packed_flat = pack_bed_rows(&packed_rows);
+        let sample_idx = vec![7usize, 5, 4, 2, 1, 0];
+        let n = sample_idx.len();
+        let row_indices = vec![2usize, 1, 0, 3];
+        let row_flip = vec![true, false, false, false];
+        let row_maf = vec![0.35_f32, 0.50_f32, 0.25_f32, 0.50_f32];
+        let y = vec![1.5, -0.8, 0.4, 2.2, -1.1, 0.9];
+        let q_base = 2usize;
+        let q0 = 3usize;
+        let packed_source = FarmcpuPackedSource::slice(&packed_flat, (n_samples + 3) / 4)
+            .expect("valid packed source");
+        let qtn_col = packed_source
+            .decode_rows_to_sample_major(
+                &[1usize],
+                Some(&row_indices),
+                &sample_idx,
+                &row_flip,
+                &row_maf,
+            )
+            .expect("decode qtn col");
+        let cov = [-0.5, 1.2, -0.3, 0.8, 0.4, -1.1];
+        let mut x_flat = vec![0.0_f64; n * q0];
+        for i in 0..n {
+            x_flat[i * q0] = 1.0;
+            x_flat[i * q0 + 1] = cov[i];
+            x_flat[i * q0 + 2] = qtn_col[i];
+        }
+        let mut xtx = vec![0.0_f64; q0 * q0];
+        for i in 0..n {
+            let row = &x_flat[i * q0..(i + 1) * q0];
+            for a in 0..q0 {
+                for b in 0..q0 {
+                    xtx[a * q0 + b] += row[a] * row[b];
+                }
+            }
+        }
+        let (ixx, rank) = pinv_xtx_with_rank(&xtx, q0).expect("pinv_xtx");
+
+        let (cpu_p, cpu_qtn_p) = scan_packed_full_matrix_reduced(
+            &y,
+            &x_flat,
+            &ixx,
+            &packed_source,
+            n_samples,
+            &row_flip,
+            &row_maf,
+            Some(&row_indices),
+            &sample_idx,
+            q_base,
+            rank,
+            1,
+            None,
+            None,
+        )
+        .expect("CPU reduced scan");
+
+        let bps = (n_samples + 3) / 4;
+        let impute_major = farmcpu_raw_major_impute_enabled();
+        let mut lut4 = vec![0.0_f32; row_indices.len() * 4];
+        let mut ss_centered_f64 = vec![0.0_f64; row_indices.len()];
+        let mut miss_count = vec![0u32; row_indices.len()];
+        let mut compact = vec![0u8; row_indices.len() * bps];
+        let count_plan =
+            crate::bed2bit_gpu::Bit2SubsetCountPlan::new(bps, &sample_idx).expect("count plan");
+        for (i, &src_r) in row_indices.iter().enumerate() {
+            let row = &packed_flat[src_r * bps..(src_r + 1) * bps];
+            compact[i * bps..(i + 1) * bps].copy_from_slice(row);
+            let mean_g = (2.0_f64 * row_maf[i] as f64).clamp(0.0, 2.0);
+            let missing_g = additive_missing_impute_value(mean_g, impute_major);
+            let (v0, v3) = if row_flip[i] { (2.0, 0.0) } else { (0.0, 2.0) };
+            let (c0, c2, c3) = count_plan.count_c023(row);
+            let c1 = (n as u64).saturating_sub(c0 + c2 + c3);
+            let g_bar =
+                ((c0 as f64) * v0 + (c1 as f64) * missing_g + (c2 as f64) * 1.0 + (c3 as f64) * v3)
+                    / (n as f64);
+            let d0 = v0 - g_bar;
+            let d1 = missing_g - g_bar;
+            let d2 = 1.0 - g_bar;
+            let d3 = v3 - g_bar;
+            lut4[i * 4] = d0 as f32;
+            lut4[i * 4 + 1] = d1 as f32;
+            lut4[i * 4 + 2] = d2 as f32;
+            lut4[i * 4 + 3] = d3 as f32;
+            ss_centered_f64[i] = (c0 as f64) * (d0 * d0)
+                + (c1 as f64) * (d1 * d1)
+                + (c2 as f64) * (d2 * d2)
+                + (c3 as f64) * (d3 * d3);
+            miss_count[i] = c1 as u32;
+        }
+        let mut mat = ctx
+            .create_packed_matrix_streaming(bps, &[], row_indices.len(), n_samples)
+            .expect("create resident matrix");
+        mat.write_rows(0, row_indices.len(), &compact)
+            .expect("write resident rows");
+        mat.write_luts(0, row_indices.len(), &lut4)
+            .expect("write resident luts");
+        let cache = FarmcpuGpuResidentCache {
+            ctx,
+            mat,
+            ss_centered_f64,
+            miss_count,
+            n_samples,
+            sample_identity: false,
+        };
+        let mut tel = FarmcpuGpuTelemetry {
+            backend: Some("metal:resident".to_string()),
+            ..Default::default()
+        };
+        let (gpu_p, gpu_qtn_p) = scan_packed_full_matrix_reduced(
+            &y,
+            &x_flat,
+            &ixx,
+            &packed_source,
+            n_samples,
+            &row_flip,
+            &row_maf,
+            Some(&row_indices),
+            &sample_idx,
+            q_base,
+            rank,
+            1,
+            Some(&cache),
+            Some(&mut tel),
+        )
+        .expect("GPU reduced scan");
+
+        assert_eq!(tel.resident_ok, 1);
+        assert_eq!(tel.cpu_fallback, 0);
+        assert_eq!(gpu_p[1], 1.0);
+        assert_eq!(gpu_p[3], 1.0);
+        for (lhs, rhs) in gpu_p.iter().zip(cpu_p.iter()) {
+            assert_close_or_nan(*lhs, *rhs, 1e-5);
+        }
+        for (lhs, rhs) in gpu_qtn_p.iter().zip(cpu_qtn_p.iter()) {
+            assert_close_or_nan(*lhs, *rhs, 1e-5);
+        }
+
+        // Verify large phenotype shift (+16,384) does not introduce cancellation on CPU or GPU.
+        let y_shifted: Vec<f64> = y.iter().map(|&v| v + 16_384.0).collect();
+        let (cpu_shift_p, cpu_shift_qtn_p) = scan_packed_full_matrix_reduced(
+            &y_shifted,
+            &x_flat,
+            &ixx,
+            &packed_source,
+            n_samples,
+            &row_flip,
+            &row_maf,
+            Some(&row_indices),
+            &sample_idx,
+            q_base,
+            rank,
+            1,
+            None,
+            None,
+        )
+        .expect("CPU reduced scan shifted y");
+        for (lhs, rhs) in cpu_shift_p.iter().zip(cpu_p.iter()) {
+            assert_close_or_nan(*lhs, *rhs, 1e-8);
+        }
+        for (lhs, rhs) in cpu_shift_qtn_p.iter().zip(cpu_qtn_p.iter()) {
+            assert_close_or_nan(*lhs, *rhs, 1e-8);
+        }
+        let (gpu_shift_p, gpu_shift_qtn_p) = scan_packed_full_matrix_reduced(
+            &y_shifted,
+            &x_flat,
+            &ixx,
+            &packed_source,
+            n_samples,
+            &row_flip,
+            &row_maf,
+            Some(&row_indices),
+            &sample_idx,
+            q_base,
+            rank,
+            1,
+            Some(&cache),
+            Some(&mut tel),
+        )
+        .expect("GPU reduced scan shifted y");
+        assert_eq!(gpu_shift_p[1], 1.0);
+        assert_eq!(gpu_shift_p[3], 1.0);
+        for (lhs, rhs) in gpu_shift_p.iter().zip(cpu_p.iter()) {
+            assert_close_or_nan(*lhs, *rhs, 1e-5);
+        }
+        for (lhs, rhs) in gpu_shift_qtn_p.iter().zip(cpu_qtn_p.iter()) {
+            assert_close_or_nan(*lhs, *rhs, 1e-5);
+        }
+
+        // Verify rank-deficient background X falls back cleanly to CPU rather than building a mismatched subspace.
+        let q0_def = q0 + 1;
+        let mut x_def = vec![0.0_f64; n * q0_def];
+        for i in 0..n {
+            for j in 0..q0 {
+                x_def[i * q0_def + j] = x_flat[i * q0 + j];
+            }
+            x_def[i * q0_def + q0] = x_flat[i * q0 + 1];
+        }
+        let mut xtx_def = vec![0.0_f64; q0_def * q0_def];
+        for i in 0..n {
+            let row = &x_def[i * q0_def..(i + 1) * q0_def];
+            for a in 0..q0_def {
+                for b in 0..q0_def {
+                    xtx_def[a * q0_def + b] += row[a] * row[b];
+                }
+            }
+        }
+        let (ixx_def, rank_def) = pinv_xtx_with_rank(&xtx_def, q0_def).expect("pinv_xtx_def");
+        assert!(rank_def < q0_def);
+        let (cpu_def_p, _) = scan_packed_full_matrix_reduced(
+            &y,
+            &x_def,
+            &ixx_def,
+            &packed_source,
+            n_samples,
+            &row_flip,
+            &row_maf,
+            Some(&row_indices),
+            &sample_idx,
+            q_base,
+            rank_def,
+            1,
+            None,
+            None,
+        )
+        .expect("CPU rank-deficient scan");
+        let mut tel_def = FarmcpuGpuTelemetry {
+            backend: Some("metal:resident".to_string()),
+            ..Default::default()
+        };
+        let (gpu_def_p, _) = scan_packed_full_matrix_reduced(
+            &y,
+            &x_def,
+            &ixx_def,
+            &packed_source,
+            n_samples,
+            &row_flip,
+            &row_maf,
+            Some(&row_indices),
+            &sample_idx,
+            q_base,
+            rank_def,
+            1,
+            Some(&cache),
+            Some(&mut tel_def),
+        )
+        .expect("GPU rank-deficient fallback scan");
+        assert_eq!(tel_def.resident_ok, 0);
+        assert_eq!(tel_def.cpu_fallback, 1);
+        for (lhs, rhs) in gpu_def_p.iter().zip(cpu_def_p.iter()) {
             assert_close_or_nan(*lhs, *rhs, 1e-10);
         }
     }

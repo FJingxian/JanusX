@@ -618,7 +618,7 @@ JxMetalPackedMatrix* jx_metal_bed2bit_create_packed_matrix_uninit(
     size_t err_cap
 ) {
     @autoreleasepool {
-        if (!ctx || !lut4 || m_rows == 0 || n == 0) {
+        if (!ctx || m_rows == 0 || n == 0) {
             write_err(err_buf, err_cap, "invalid arguments to create_packed_matrix_uninit");
             return nullptr;
         }
@@ -650,7 +650,9 @@ JxMetalPackedMatrix* jx_metal_bed2bit_create_packed_matrix_uninit(
             return nullptr;
         }
 
-        std::memcpy([buf_luts contents], lut4, luts_bytes);
+        if (lut4 != nullptr) {
+            std::memcpy([buf_luts contents], lut4, luts_bytes);
+        }
 
         auto* mat = new JxMetalPackedMatrix();
         mat->buf_packed = buf_packed;
@@ -691,6 +693,35 @@ int jx_metal_bed2bit_packed_matrix_write_rows(
     uint8_t* dst = static_cast<uint8_t*>([mat->buf_packed contents]);
     size_t dst_off = static_cast<size_t>(row_start) * static_cast<size_t>(mat->bytes_per_snp);
     std::memcpy(dst + dst_off, src_packed, copy_bytes);
+    return 0;
+}
+
+int jx_metal_bed2bit_packed_matrix_write_luts(
+    JxMetalPackedMatrix* mat,
+    uint32_t row_start,
+    uint32_t row_count,
+    const float* src_lut4,
+    size_t src_floats,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!mat || !src_lut4) {
+        write_err(err_buf, err_cap, "invalid arguments to packed_matrix_write_luts");
+        return -1;
+    }
+    if (row_count == 0u) return 0;
+    if (static_cast<uint64_t>(row_start) + static_cast<uint64_t>(row_count) > static_cast<uint64_t>(mat->m_rows)) {
+        write_err(err_buf, err_cap, "row range out of bounds in packed_matrix_write_luts");
+        return -2;
+    }
+    size_t need_floats = static_cast<size_t>(row_count) * 4u;
+    if (src_floats < need_floats) {
+        write_err(err_buf, err_cap, "src_lut4 smaller than row_count * 4");
+        return -3;
+    }
+    float* dst = static_cast<float*>([mat->buf_luts contents]);
+    size_t dst_off = static_cast<size_t>(row_start) * 4u;
+    std::memcpy(dst + dst_off, src_lut4, need_floats * sizeof(float));
     return 0;
 }
 
@@ -905,6 +936,126 @@ int jx_metal_bed2bit_gemm_fwd(
         if ([cb status] != MTLCommandBufferStatusCompleted) {
             NSError* err = [cb error];
             std::string msg = "Metal command buffer failed";
+            if (err != nil) {
+                msg += ": ";
+                msg += [[err localizedDescription] UTF8String];
+            }
+            write_err(err_buf, err_cap, msg);
+            return -7;
+        }
+
+        std::memcpy(out_y, [ctx->buf_out contents], out_bytes);
+        return 0;
+    }
+}
+
+int jx_metal_bed2bit_gemm_fwd_resident_slice(
+    JxMetalBed2BitCtx* ctx,
+    const JxMetalPackedMatrix* mat,
+    uint32_t row_start,
+    uint32_t row_count,
+    const JxMetalRhsMatrix* rhs,
+    float* out_y,
+    size_t out_y_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        if (!ctx || !mat || !rhs || !out_y) {
+            write_err(err_buf, err_cap, "invalid arguments to gemm_fwd_resident_slice");
+            return -1;
+        }
+        if (row_count == 0u) {
+            return 0;
+        }
+        if (rhs->n != mat->n) {
+            write_err(err_buf, err_cap, "RHS sample dimension mismatch in gemm_fwd_resident_slice");
+            return -2;
+        }
+        if (static_cast<uint64_t>(row_start) + static_cast<uint64_t>(row_count) > static_cast<uint64_t>(mat->m_rows)) {
+            write_err(err_buf, err_cap, "row range out of bounds in gemm_fwd_resident_slice");
+            return -2;
+        }
+        const size_t need_elems = static_cast<size_t>(row_count) * static_cast<size_t>(rhs->k);
+        if (out_y_len < need_elems) {
+            write_err(err_buf, err_cap, "out_y buffer smaller than row_count * rhs->k");
+            return -3;
+        }
+
+        std::lock_guard<std::mutex> lock(ctx->staging_mu);
+
+        const size_t out_bytes = need_elems * sizeof(float);
+        if (!ensure_shared_buffer(ctx->device, ctx->buf_out, ctx->cap_out, out_bytes, err_buf, err_cap)) {
+            return -4;
+        }
+
+        const NSUInteger packed_off = (mat->use_row_indices == 0u)
+            ? static_cast<NSUInteger>(static_cast<uint64_t>(row_start) * static_cast<uint64_t>(mat->bytes_per_snp))
+            : 0u;
+        const NSUInteger luts_off =
+            static_cast<NSUInteger>(static_cast<uint64_t>(row_start) * 4u * sizeof(float));
+        const NSUInteger ridx_off = (mat->use_row_indices != 0u)
+            ? static_cast<NSUInteger>(static_cast<uint64_t>(row_start) * sizeof(uint32_t))
+            : 0u;
+
+        BedGemmParams params{};
+        params.M = row_count;
+        params.N = mat->n;
+        params.bytes_per_snp = mat->bytes_per_snp;
+        params.padded_n = rhs->padded_n;
+        params.K = rhs->k;
+        params.K_pad = rhs->k_pad;
+        params.K_out_stride = rhs->k;
+        params.use_row_indices = mat->use_row_indices;
+        params.n_strips = 1u;
+        params.strip_rows = row_count;
+
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        if (cb == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create command buffer for gemm_fwd_resident_slice");
+            return -5;
+        }
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create compute encoder for gemm_fwd_resident_slice");
+            return -6;
+        }
+
+        if (rhs->k_tile == 1u) {
+            [enc setComputePipelineState:ctx->pso_gemv_k1];
+            [enc setBuffer:mat->buf_packed offset:packed_off atIndex:0];
+            [enc setBuffer:mat->buf_luts offset:luts_off atIndex:1];
+            [enc setBuffer:rhs->buf offset:0 atIndex:2];
+            [enc setBuffer:ctx->buf_out offset:0 atIndex:3];
+            [enc setBytes:&params length:sizeof(params) atIndex:4];
+            [enc setBuffer:mat->buf_row_idx offset:ridx_off atIndex:5];
+            constexpr NSUInteger simds_per_tg = 4;
+            NSUInteger n_tgs = (row_count + simds_per_tg - 1u) / simds_per_tg;
+            [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(32 * simds_per_tg, 1, 1)];
+        } else {
+            id<MTLComputePipelineState> pso =
+                (rhs->k_tile == 8u) ? ctx->pso_fwd_sg8
+                : (rhs->k_tile == 16u) ? ctx->pso_fwd_sg16
+                : ctx->pso_fwd_sg32;
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:mat->buf_packed offset:packed_off atIndex:0];
+            [enc setBuffer:mat->buf_luts offset:luts_off atIndex:1];
+            [enc setBuffer:rhs->buf offset:0 atIndex:2];
+            [enc setBuffer:ctx->buf_out offset:0 atIndex:3];
+            [enc setBytes:&params length:sizeof(params) atIndex:4];
+            [enc setBuffer:mat->buf_row_idx offset:ridx_off atIndex:5];
+            MTLSize grid = MTLSizeMake(rhs->k_pad / rhs->k_tile, (row_count + 31u) / 32u, 1);
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        if ([cb status] != MTLCommandBufferStatusCompleted) {
+            NSError* err = [cb error];
+            std::string msg = "Metal gemm_fwd_resident_slice command buffer failed";
             if (err != nil) {
                 msg += ": ";
                 msg += [[err localizedDescription] UTF8String];

@@ -89,6 +89,9 @@ struct JxMetalBed2BitCtx {
     id<MTLComputePipelineState> pso_zt_sg16 = nil;
     id<MTLComputePipelineState> pso_zt_sg32 = nil;
     id<MTLComputePipelineState> pso_red_rm = nil;
+    id<MTLComputePipelineState> pso_sumsq_sg8 = nil;
+    id<MTLComputePipelineState> pso_sumsq_sg16 = nil;
+    id<MTLComputePipelineState> pso_sumsq_sg32 = nil;
     std::string device_name;
     uint64_t max_working_set_bytes = 0;
 
@@ -433,10 +436,14 @@ JxMetalBed2BitCtx* jx_metal_bed2bit_create(
         ctx->pso_zt_sg16 = make_pso(device, lib, "bed2bit_zt_sg16_strip", err_buf, err_cap);
         ctx->pso_zt_sg32 = make_pso(device, lib, "bed2bit_zt_sg32_strip", err_buf, err_cap);
         ctx->pso_red_rm = make_pso(device, lib, "bed2bit_reduce_rm", err_buf, err_cap);
+        ctx->pso_sumsq_sg8 = make_pso(device, lib, "bed2bit_fvlmm_row_sumsq_sg8", err_buf, err_cap);
+        ctx->pso_sumsq_sg16 = make_pso(device, lib, "bed2bit_fvlmm_row_sumsq_sg16", err_buf, err_cap);
+        ctx->pso_sumsq_sg32 = make_pso(device, lib, "bed2bit_fvlmm_row_sumsq_sg32", err_buf, err_cap);
 
         if (!ctx->pso_gemv_k1 || !ctx->pso_fwd_sg8 || !ctx->pso_fwd_sg16 || !ctx->pso_fwd_sg32 ||
             !ctx->pso_zt_k1 || !ctx->pso_red_k1 || !ctx->pso_zt_sg8 || !ctx->pso_zt_sg16 ||
-            !ctx->pso_zt_sg32 || !ctx->pso_red_rm) {
+            !ctx->pso_zt_sg32 || !ctx->pso_red_rm || !ctx->pso_sumsq_sg8 ||
+            !ctx->pso_sumsq_sg16 || !ctx->pso_sumsq_sg32) {
             delete ctx;
             return nullptr;
         }
@@ -907,6 +914,421 @@ int jx_metal_bed2bit_gemm_fwd(
         }
 
         std::memcpy(out_y, [ctx->buf_out contents], out_bytes);
+        return 0;
+    }
+}
+
+int jx_metal_bed2bit_fvlmm_fused_stats(
+    JxMetalBed2BitCtx* ctx,
+    const uint8_t* packed,
+    size_t packed_bytes,
+    uint32_t bytes_per_snp,
+    const uint32_t* row_indices,
+    const float* lut4,
+    uint32_t m_rows,
+    uint32_t n,
+    const JxMetalRhsMatrix* rhs_u_sqrtw,
+    const JxMetalRhsMatrix* rhs_proj,
+    double* out_d_f64,
+    float* out_proj_f32,
+    char* err_buf,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        if (!ctx || !packed || !lut4 || !rhs_u_sqrtw || !rhs_proj || !out_d_f64 || !out_proj_f32 ||
+            m_rows == 0 || n == 0) {
+            write_err(err_buf, err_cap, "invalid arguments to fvlmm_fused_stats");
+            return -1;
+        }
+        if (rhs_u_sqrtw->n != n || rhs_proj->n != n) {
+            write_err(err_buf, err_cap, "RHS sample dimension mismatch in fvlmm_fused_stats");
+            return -2;
+        }
+        if (rhs_u_sqrtw->k_tile == 1u) {
+            write_err(err_buf, err_cap, "fvlmm_fused_stats requires rhs_u_sqrtw->k >= 2");
+            return -2;
+        }
+        uint32_t expected_bps = (n + 3u) / 4u;
+        if (bytes_per_snp != expected_bps) {
+            write_err(err_buf, err_cap, "bytes_per_snp mismatch in fvlmm_fused_stats");
+            return -3;
+        }
+
+        std::lock_guard<std::mutex> lock(ctx->staging_mu);
+
+        uint32_t n_k_tiles = rhs_u_sqrtw->k_pad / rhs_u_sqrtw->k_tile;
+        size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
+        size_t row_idx_bytes = row_indices ? static_cast<size_t>(m_rows) * sizeof(uint32_t) : 64u;
+        size_t d_partials_bytes =
+            static_cast<size_t>(m_rows) * static_cast<size_t>(n_k_tiles) * sizeof(float);
+        size_t proj_out_bytes =
+            static_cast<size_t>(m_rows) * static_cast<size_t>(rhs_proj->k) * sizeof(float);
+
+        if (!ensure_shared_buffer(ctx->device, ctx->buf_packed, ctx->cap_packed, packed_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_luts, ctx->cap_luts, luts_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_row_idx, ctx->cap_row_idx, row_idx_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_out, ctx->cap_out, d_partials_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_t, ctx->cap_t, proj_out_bytes, err_buf, err_cap)) {
+            return -4;
+        }
+
+        std::memcpy([ctx->buf_packed contents], packed, packed_bytes);
+        std::memcpy([ctx->buf_luts contents], lut4, luts_bytes);
+        if (row_indices) {
+            std::memcpy([ctx->buf_row_idx contents], row_indices, static_cast<size_t>(m_rows) * sizeof(uint32_t));
+        }
+
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        if (cb == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create command buffer for fvlmm_fused_stats");
+            return -5;
+        }
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create compute encoder for fvlmm_fused_stats");
+            return -6;
+        }
+
+        // Dispatch 1: d_partials[m, n_k_tiles] = row sum-of-squares of Z @ (U * sqrt(w))
+        BedGemmParams p_sumsq{};
+        p_sumsq.M = m_rows;
+        p_sumsq.N = n;
+        p_sumsq.bytes_per_snp = bytes_per_snp;
+        p_sumsq.padded_n = rhs_u_sqrtw->padded_n;
+        p_sumsq.K = rhs_u_sqrtw->k;
+        p_sumsq.K_pad = rhs_u_sqrtw->k_pad;
+        p_sumsq.K_out_stride = n_k_tiles;
+        p_sumsq.use_row_indices = row_indices ? 1u : 0u;
+        p_sumsq.n_strips = 1u;
+        p_sumsq.strip_rows = m_rows;
+
+        id<MTLComputePipelineState> pso_sumsq =
+            (rhs_u_sqrtw->k_tile == 8u) ? ctx->pso_sumsq_sg8
+            : (rhs_u_sqrtw->k_tile == 16u) ? ctx->pso_sumsq_sg16
+            : ctx->pso_sumsq_sg32;
+        [enc setComputePipelineState:pso_sumsq];
+        [enc setBuffer:ctx->buf_packed offset:0 atIndex:0];
+        [enc setBuffer:ctx->buf_luts offset:0 atIndex:1];
+        [enc setBuffer:rhs_u_sqrtw->buf offset:0 atIndex:2];
+        [enc setBuffer:ctx->buf_out offset:0 atIndex:3];
+        [enc setBytes:&p_sumsq length:sizeof(p_sumsq) atIndex:4];
+        [enc setBuffer:ctx->buf_row_idx offset:0 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(n_k_tiles, (m_rows + 31u) / 32u, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        // Dispatch 2: proj_out[m, 1 + p] = Z @ [U * py_tilde, U * wx_tilde]
+        BedGemmParams p_proj{};
+        p_proj.M = m_rows;
+        p_proj.N = n;
+        p_proj.bytes_per_snp = bytes_per_snp;
+        p_proj.padded_n = rhs_proj->padded_n;
+        p_proj.K = rhs_proj->k;
+        p_proj.K_pad = rhs_proj->k_pad;
+        p_proj.K_out_stride = rhs_proj->k;
+        p_proj.use_row_indices = row_indices ? 1u : 0u;
+        p_proj.n_strips = 1u;
+        p_proj.strip_rows = m_rows;
+
+        if (rhs_proj->k_tile == 1u) {
+            [enc setComputePipelineState:ctx->pso_gemv_k1];
+            [enc setBuffer:ctx->buf_packed offset:0 atIndex:0];
+            [enc setBuffer:ctx->buf_luts offset:0 atIndex:1];
+            [enc setBuffer:rhs_proj->buf offset:0 atIndex:2];
+            [enc setBuffer:ctx->buf_t offset:0 atIndex:3];
+            [enc setBytes:&p_proj length:sizeof(p_proj) atIndex:4];
+            [enc setBuffer:ctx->buf_row_idx offset:0 atIndex:5];
+            constexpr NSUInteger simds_per_tg = 4;
+            NSUInteger n_tgs = (m_rows + simds_per_tg - 1u) / simds_per_tg;
+            [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(32 * simds_per_tg, 1, 1)];
+        } else {
+            id<MTLComputePipelineState> pso_proj =
+                (rhs_proj->k_tile == 8u) ? ctx->pso_fwd_sg8
+                : (rhs_proj->k_tile == 16u) ? ctx->pso_fwd_sg16
+                : ctx->pso_fwd_sg32;
+            [enc setComputePipelineState:pso_proj];
+            [enc setBuffer:ctx->buf_packed offset:0 atIndex:0];
+            [enc setBuffer:ctx->buf_luts offset:0 atIndex:1];
+            [enc setBuffer:rhs_proj->buf offset:0 atIndex:2];
+            [enc setBuffer:ctx->buf_t offset:0 atIndex:3];
+            [enc setBytes:&p_proj length:sizeof(p_proj) atIndex:4];
+            [enc setBuffer:ctx->buf_row_idx offset:0 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(rhs_proj->k_pad / rhs_proj->k_tile, (m_rows + 31u) / 32u, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        if ([cb status] != MTLCommandBufferStatusCompleted) {
+            NSError* err = [cb error];
+            std::string msg = "Metal fvlmm_fused_stats command buffer failed";
+            if (err != nil) {
+                msg += ": ";
+                msg += [[err localizedDescription] UTF8String];
+            }
+            write_err(err_buf, err_cap, msg);
+            return -7;
+        }
+
+        // Exact f64 reduction of the tiny n_k_tiles partial sums directly from shared memory.
+        const float* p_src = static_cast<const float*>([ctx->buf_out contents]);
+        for (uint32_t r = 0u; r < m_rows; ++r) {
+            const float* row = p_src + static_cast<size_t>(r) * static_cast<size_t>(n_k_tiles);
+            double acc = 0.0;
+            for (uint32_t t = 0u; t < n_k_tiles; ++t) {
+                acc += static_cast<double>(row[t]);
+            }
+            out_d_f64[r] = acc;
+        }
+        std::memcpy(out_proj_f32, [ctx->buf_t contents], proj_out_bytes);
+        return 0;
+    }
+}
+
+struct JxMetalFvlmmAsyncSlot {
+    id<MTLBuffer> buf_packed = nil;
+    size_t cap_packed = 0;
+    id<MTLBuffer> buf_luts = nil;
+    size_t cap_luts = 0;
+    id<MTLBuffer> buf_row_idx = nil;
+    size_t cap_row_idx = 0;
+    id<MTLBuffer> buf_d_partials = nil;
+    size_t cap_d_partials = 0;
+    id<MTLBuffer> buf_proj_out = nil;
+    size_t cap_proj_out = 0;
+    id<MTLCommandBuffer> cb = nil;
+    uint32_t m_rows = 0;
+    uint32_t n_k_tiles = 0;
+    uint32_t proj_k = 0;
+};
+
+struct JxMetalFvlmmAsync {
+    JxMetalFvlmmAsyncSlot slots[2];
+};
+
+JxMetalFvlmmAsync* jx_metal_bed2bit_fvlmm_async_create(void) {
+    @autoreleasepool {
+        return new JxMetalFvlmmAsync();
+    }
+}
+
+void jx_metal_bed2bit_fvlmm_async_destroy(JxMetalFvlmmAsync* st) {
+    if (!st) return;
+    @autoreleasepool {
+        for (int i = 0; i < 2; ++i) {
+            if (st->slots[i].cb != nil) {
+                [st->slots[i].cb waitUntilCompleted];
+                st->slots[i].cb = nil;
+            }
+        }
+        delete st;
+    }
+}
+
+int jx_metal_bed2bit_fvlmm_async_submit(
+    JxMetalBed2BitCtx* ctx,
+    JxMetalFvlmmAsync* st,
+    uint32_t slot_idx,
+    const uint8_t* packed,
+    size_t packed_bytes,
+    uint32_t bytes_per_snp,
+    const uint32_t* row_indices,
+    const float* lut4,
+    uint32_t m_rows,
+    uint32_t n,
+    const JxMetalRhsMatrix* rhs_u_sqrtw,
+    const JxMetalRhsMatrix* rhs_proj,
+    char* err_buf,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        if (!ctx || !st || !packed || !lut4 || !rhs_u_sqrtw || !rhs_proj || m_rows == 0 || n == 0) {
+            write_err(err_buf, err_cap, "invalid arguments to fvlmm_async_submit");
+            return -1;
+        }
+        if (rhs_u_sqrtw->n != n || rhs_proj->n != n || rhs_u_sqrtw->k_tile == 1u) {
+            write_err(err_buf, err_cap, "RHS dimension mismatch in fvlmm_async_submit");
+            return -2;
+        }
+        uint32_t expected_bps = (n + 3u) / 4u;
+        if (bytes_per_snp != expected_bps) {
+            write_err(err_buf, err_cap, "bytes_per_snp mismatch in fvlmm_async_submit");
+            return -3;
+        }
+
+        JxMetalFvlmmAsyncSlot& slot = st->slots[slot_idx & 1u];
+        if (slot.cb != nil) {
+            [slot.cb waitUntilCompleted];
+            slot.cb = nil;
+        }
+
+        uint32_t n_k_tiles = rhs_u_sqrtw->k_pad / rhs_u_sqrtw->k_tile;
+        size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
+        size_t row_idx_bytes = row_indices ? static_cast<size_t>(m_rows) * sizeof(uint32_t) : 64u;
+        size_t d_partials_bytes =
+            static_cast<size_t>(m_rows) * static_cast<size_t>(n_k_tiles) * sizeof(float);
+        size_t proj_out_bytes =
+            static_cast<size_t>(m_rows) * static_cast<size_t>(rhs_proj->k) * sizeof(float);
+
+        if (!ensure_shared_buffer(ctx->device, slot.buf_packed, slot.cap_packed, packed_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, slot.buf_luts, slot.cap_luts, luts_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, slot.buf_row_idx, slot.cap_row_idx, row_idx_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, slot.buf_d_partials, slot.cap_d_partials, d_partials_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, slot.buf_proj_out, slot.cap_proj_out, proj_out_bytes, err_buf, err_cap)) {
+            return -4;
+        }
+
+        std::memcpy([slot.buf_packed contents], packed, packed_bytes);
+        std::memcpy([slot.buf_luts contents], lut4, luts_bytes);
+        if (row_indices) {
+            std::memcpy([slot.buf_row_idx contents], row_indices, static_cast<size_t>(m_rows) * sizeof(uint32_t));
+        }
+
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        if (cb == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create command buffer for fvlmm_async_submit");
+            return -5;
+        }
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create compute encoder for fvlmm_async_submit");
+            return -6;
+        }
+
+        // Dispatch 1: d_partials[m, n_k_tiles]
+        BedGemmParams p_sumsq{};
+        p_sumsq.M = m_rows;
+        p_sumsq.N = n;
+        p_sumsq.bytes_per_snp = bytes_per_snp;
+        p_sumsq.padded_n = rhs_u_sqrtw->padded_n;
+        p_sumsq.K = rhs_u_sqrtw->k;
+        p_sumsq.K_pad = rhs_u_sqrtw->k_pad;
+        p_sumsq.K_out_stride = n_k_tiles;
+        p_sumsq.use_row_indices = row_indices ? 1u : 0u;
+        p_sumsq.n_strips = 1u;
+        p_sumsq.strip_rows = m_rows;
+
+        id<MTLComputePipelineState> pso_sumsq =
+            (rhs_u_sqrtw->k_tile == 8u) ? ctx->pso_sumsq_sg8
+            : (rhs_u_sqrtw->k_tile == 16u) ? ctx->pso_sumsq_sg16
+            : ctx->pso_sumsq_sg32;
+        [enc setComputePipelineState:pso_sumsq];
+        [enc setBuffer:slot.buf_packed offset:0 atIndex:0];
+        [enc setBuffer:slot.buf_luts offset:0 atIndex:1];
+        [enc setBuffer:rhs_u_sqrtw->buf offset:0 atIndex:2];
+        [enc setBuffer:slot.buf_d_partials offset:0 atIndex:3];
+        [enc setBytes:&p_sumsq length:sizeof(p_sumsq) atIndex:4];
+        [enc setBuffer:slot.buf_row_idx offset:0 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(n_k_tiles, (m_rows + 31u) / 32u, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        // Dispatch 2: proj_out[m, 1 + p]
+        BedGemmParams p_proj{};
+        p_proj.M = m_rows;
+        p_proj.N = n;
+        p_proj.bytes_per_snp = bytes_per_snp;
+        p_proj.padded_n = rhs_proj->padded_n;
+        p_proj.K = rhs_proj->k;
+        p_proj.K_pad = rhs_proj->k_pad;
+        p_proj.K_out_stride = rhs_proj->k;
+        p_proj.use_row_indices = row_indices ? 1u : 0u;
+        p_proj.n_strips = 1u;
+        p_proj.strip_rows = m_rows;
+
+        if (rhs_proj->k_tile == 1u) {
+            [enc setComputePipelineState:ctx->pso_gemv_k1];
+            [enc setBuffer:slot.buf_packed offset:0 atIndex:0];
+            [enc setBuffer:slot.buf_luts offset:0 atIndex:1];
+            [enc setBuffer:rhs_proj->buf offset:0 atIndex:2];
+            [enc setBuffer:slot.buf_proj_out offset:0 atIndex:3];
+            [enc setBytes:&p_proj length:sizeof(p_proj) atIndex:4];
+            [enc setBuffer:slot.buf_row_idx offset:0 atIndex:5];
+            constexpr NSUInteger simds_per_tg = 4;
+            NSUInteger n_tgs = (m_rows + simds_per_tg - 1u) / simds_per_tg;
+            [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(32 * simds_per_tg, 1, 1)];
+        } else {
+            id<MTLComputePipelineState> pso_proj =
+                (rhs_proj->k_tile == 8u) ? ctx->pso_fwd_sg8
+                : (rhs_proj->k_tile == 16u) ? ctx->pso_fwd_sg16
+                : ctx->pso_fwd_sg32;
+            [enc setComputePipelineState:pso_proj];
+            [enc setBuffer:slot.buf_packed offset:0 atIndex:0];
+            [enc setBuffer:slot.buf_luts offset:0 atIndex:1];
+            [enc setBuffer:rhs_proj->buf offset:0 atIndex:2];
+            [enc setBuffer:slot.buf_proj_out offset:0 atIndex:3];
+            [enc setBytes:&p_proj length:sizeof(p_proj) atIndex:4];
+            [enc setBuffer:slot.buf_row_idx offset:0 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(rhs_proj->k_pad / rhs_proj->k_tile, (m_rows + 31u) / 32u, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+
+        [enc endEncoding];
+        [cb commit];
+
+        slot.cb = cb;
+        slot.m_rows = m_rows;
+        slot.n_k_tiles = n_k_tiles;
+        slot.proj_k = rhs_proj->k;
+        return 0;
+    }
+}
+
+int jx_metal_bed2bit_fvlmm_async_wait(
+    JxMetalFvlmmAsync* st,
+    uint32_t slot_idx,
+    double* out_d_f64,
+    size_t out_d_len,
+    float* out_proj_f32,
+    size_t out_proj_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        if (!st || !out_d_f64 || !out_proj_f32) {
+            write_err(err_buf, err_cap, "invalid arguments to fvlmm_async_wait");
+            return -1;
+        }
+        JxMetalFvlmmAsyncSlot& slot = st->slots[slot_idx & 1u];
+        id<MTLCommandBuffer> cb = slot.cb;
+        slot.cb = nil;
+        if (cb == nil) {
+            write_err(err_buf, err_cap, "no in-flight command buffer in slot");
+            return -2;
+        }
+        [cb waitUntilCompleted];
+        if ([cb status] != MTLCommandBufferStatusCompleted) {
+            NSError* err = [cb error];
+            std::string msg = "Metal fvlmm_async command buffer failed";
+            if (err != nil) {
+                msg += ": ";
+                msg += [[err localizedDescription] UTF8String];
+            }
+            write_err(err_buf, err_cap, msg);
+            return -7;
+        }
+
+        const uint32_t m_rows = slot.m_rows;
+        const uint32_t n_k_tiles = slot.n_k_tiles;
+        const size_t need_d = static_cast<size_t>(m_rows);
+        const size_t need_proj = static_cast<size_t>(m_rows) * static_cast<size_t>(slot.proj_k);
+        if (out_d_len < need_d || out_proj_len < need_proj) {
+            write_err(err_buf, err_cap, "fvlmm_async_wait output buffer smaller than slot dimensions");
+            return -3;
+        }
+
+        const float* p_src = static_cast<const float*>([slot.buf_d_partials contents]);
+        for (uint32_t r = 0u; r < m_rows; ++r) {
+            const float* row = p_src + static_cast<size_t>(r) * static_cast<size_t>(n_k_tiles);
+            double acc = 0.0;
+            for (uint32_t t = 0u; t < n_k_tiles; ++t) {
+                acc += static_cast<double>(row[t]);
+            }
+            out_d_f64[r] = acc;
+        }
+        std::memcpy(out_proj_f32, [slot.buf_proj_out contents], need_proj * sizeof(float));
         return 0;
     }
 }

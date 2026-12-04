@@ -474,3 +474,168 @@ kernel void bed2bit_reduce_rm(
     }
     y_out[offset] = sum;
 }
+
+// =============================================================================
+// 6. FvLMM Fused Row Sum-of-Squares:
+//    Computes d_partials[m, tile_k] = sum_{c in tile_k} (Z[m, :] @ M[:, c])^2
+//    directly in threadgroup SRAM without materializing the (M, N) rotated matrix.
+//    `p.K_out_stride` carries `n_k_tiles = K_pad / K_TILE`.
+// =============================================================================
+template <uint K_TILE>
+inline void bed2bit_fvlmm_row_sumsq_sg_impl(
+    device const uchar*  packed,
+    device const float4* row_luts,
+    device const float*  v_rm,
+    device float*        d_partials,
+    constant BedGemmParams& p,
+    device const uint*   row_indices,
+    threadgroup float    (*sZ)[32],
+    threadgroup float    (*sV)[K_TILE],
+    uint2 tg_pos,
+    uint tid,
+    uint simd_id
+) {
+    constexpr uint KT_GROUPS = K_TILE / 8u;
+    uint m_base = tg_pos.y * 32u;
+    uint k_base = tg_pos.x * K_TILE;
+    if (m_base >= p.M || k_base >= p.K_pad) return;
+
+    simdgroup_float8x8 acc[KT_GROUPS];
+    for (uint kt = 0u; kt < KT_GROUPS; ++kt) {
+        acc[kt] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    uint r0 = tid >> 3u;
+    uint r1 = r0 + 16u;
+    uint b_loc = tid & 7u;
+    uint g_r0 = m_base + r0;
+    uint g_r1 = m_base + r1;
+    uint src_r0 = (g_r0 < p.M) ? ((p.use_row_indices != 0u) ? row_indices[g_r0] : g_r0) : 0u;
+    uint src_r1 = (g_r1 < p.M) ? ((p.use_row_indices != 0u) ? row_indices[g_r1] : g_r1) : 0u;
+    float4 lut0 = (g_r0 < p.M) ? row_luts[g_r0] : float4(0.0f);
+    float4 lut1 = (g_r1 < p.M) ? row_luts[g_r1] : float4(0.0f);
+
+    uint bps = p.bytes_per_snp;
+
+    for (uint b0 = 0u; b0 < bps; b0 += 8u) {
+        uint gb = b0 + b_loc;
+        if (g_r0 < p.M && gb < bps) {
+            uint byte_u8 = uint(packed[ulong(src_r0) * ulong(bps) + ulong(gb)]);
+            sZ[r0][b_loc * 4u + 0u] = decode_2bit(byte_u8 & 3u, lut0);
+            sZ[r0][b_loc * 4u + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut0);
+            sZ[r0][b_loc * 4u + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut0);
+            sZ[r0][b_loc * 4u + 3u] = decode_2bit((byte_u8 >> 6u) & 3u, lut0);
+        } else {
+            sZ[r0][b_loc * 4u + 0u] = 0.0f;
+            sZ[r0][b_loc * 4u + 1u] = 0.0f;
+            sZ[r0][b_loc * 4u + 2u] = 0.0f;
+            sZ[r0][b_loc * 4u + 3u] = 0.0f;
+        }
+        if (g_r1 < p.M && gb < bps) {
+            uint byte_u8 = uint(packed[ulong(src_r1) * ulong(bps) + ulong(gb)]);
+            sZ[r1][b_loc * 4u + 0u] = decode_2bit(byte_u8 & 3u, lut1);
+            sZ[r1][b_loc * 4u + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut1);
+            sZ[r1][b_loc * 4u + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut1);
+            sZ[r1][b_loc * 4u + 3u] = decode_2bit((byte_u8 >> 6u) & 3u, lut1);
+        } else {
+            sZ[r1][b_loc * 4u + 0u] = 0.0f;
+            sZ[r1][b_loc * 4u + 1u] = 0.0f;
+            sZ[r1][b_loc * 4u + 2u] = 0.0f;
+            sZ[r1][b_loc * 4u + 3u] = 0.0f;
+        }
+
+        uint s0 = b0 * 4u;
+        constexpr uint TOTAL_V = 32u * K_TILE;
+        for (uint idx = tid; idx < TOTAL_V; idx += 128u) {
+            uint vr = idx / K_TILE;
+            uint vc = idx % K_TILE;
+            uint gs = s0 + vr;
+            sV[vr][vc] = (gs < p.padded_n)
+                ? v_rm[ulong(gs) * ulong(p.K_pad) + ulong(k_base + vc)]
+                : 0.0f;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint sg_row = simd_id * 8u;
+        for (uint ks = 0u; ks < 32u; ks += 8u) {
+            simdgroup_float8x8 a;
+            simdgroup_load(a, &sZ[sg_row][ks], 32u, ulong2(0, 0), false);
+            for (uint kt = 0u; kt < KT_GROUPS; ++kt) {
+                simdgroup_float8x8 b;
+                simdgroup_load(b, &sV[ks][kt * 8u], K_TILE, ulong2(0, 0), false);
+                simdgroup_multiply_accumulate(acc[kt], a, b, acc[kt]);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint sg_row = simd_id * 8u;
+    for (uint kt = 0u; kt < KT_GROUPS; ++kt) {
+        simdgroup_store(acc[kt], &sV[sg_row][kt * 8u], K_TILE, ulong2(0, 0), false);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // One thread per row reduces the K_TILE columns in SRAM and writes a single partial float.
+    if (tid < 32u) {
+        uint gr = m_base + tid;
+        if (gr < p.M) {
+            float sum_sq = 0.0f;
+            uint k_lim = (k_base < p.K) ? min(K_TILE, p.K - k_base) : 0u;
+            for (uint tc = 0u; tc < k_lim; ++tc) {
+                float v = sV[tid][tc];
+                sum_sq = fma(v, v, sum_sq);
+            }
+            d_partials[ulong(gr) * ulong(p.K_out_stride) + ulong(tg_pos.x)] = sum_sq;
+        }
+    }
+}
+
+kernel void bed2bit_fvlmm_row_sumsq_sg8(
+    device const uchar*  packed      [[buffer(0)]],
+    device const float4* row_luts    [[buffer(1)]],
+    device const float*  v_rm        [[buffer(2)]],
+    device float*        d_partials  [[buffer(3)]],
+    constant BedGemmParams& p        [[buffer(4)]],
+    device const uint*   row_indices [[buffer(5)]],
+    uint2 tg_pos                     [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sZ[32][32];
+    threadgroup float sV[32][8];
+    bed2bit_fvlmm_row_sumsq_sg_impl<8u>(packed, row_luts, v_rm, d_partials, p, row_indices, sZ, sV, tg_pos, tid, simd_id);
+}
+
+kernel void bed2bit_fvlmm_row_sumsq_sg16(
+    device const uchar*  packed      [[buffer(0)]],
+    device const float4* row_luts    [[buffer(1)]],
+    device const float*  v_rm        [[buffer(2)]],
+    device float*        d_partials  [[buffer(3)]],
+    constant BedGemmParams& p        [[buffer(4)]],
+    device const uint*   row_indices [[buffer(5)]],
+    uint2 tg_pos                     [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sZ[32][32];
+    threadgroup float sV[32][16];
+    bed2bit_fvlmm_row_sumsq_sg_impl<16u>(packed, row_luts, v_rm, d_partials, p, row_indices, sZ, sV, tg_pos, tid, simd_id);
+}
+
+kernel void bed2bit_fvlmm_row_sumsq_sg32(
+    device const uchar*  packed      [[buffer(0)]],
+    device const float4* row_luts    [[buffer(1)]],
+    device const float*  v_rm        [[buffer(2)]],
+    device float*        d_partials  [[buffer(3)]],
+    constant BedGemmParams& p        [[buffer(4)]],
+    device const uint*   row_indices [[buffer(5)]],
+    uint2 tg_pos                     [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sZ[32][32];
+    threadgroup float sV[32][32];
+    bed2bit_fvlmm_row_sumsq_sg_impl<32u>(packed, row_luts, v_rm, d_partials, p, row_indices, sZ, sV, tg_pos, tid, simd_id);
+}

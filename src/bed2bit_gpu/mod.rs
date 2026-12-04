@@ -557,6 +557,11 @@ mod metal_ffi {
         _private: [u8; 0],
     }
 
+    #[repr(C)]
+    pub(super) struct JxMetalFvlmmAsync {
+        _private: [u8; 0],
+    }
+
     extern "C" {
         pub(super) fn jx_metal_bed2bit_create(
             msl_source: *const c_char,
@@ -648,6 +653,50 @@ mod metal_ffi {
             n: u32,
             rhs: *const JxMetalRhsMatrix,
             out_y: *mut f32,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+        pub(super) fn jx_metal_bed2bit_fvlmm_fused_stats(
+            ctx: *mut JxMetalBed2BitCtx,
+            packed: *const u8,
+            packed_bytes: usize,
+            bytes_per_snp: u32,
+            row_indices: *const u32,
+            lut4: *const f32,
+            m_rows: u32,
+            n: u32,
+            rhs_u_sqrtw: *const JxMetalRhsMatrix,
+            rhs_proj: *const JxMetalRhsMatrix,
+            out_d_f64: *mut f64,
+            out_proj_f32: *mut f32,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+        pub(super) fn jx_metal_bed2bit_fvlmm_async_create() -> *mut JxMetalFvlmmAsync;
+        pub(super) fn jx_metal_bed2bit_fvlmm_async_destroy(st: *mut JxMetalFvlmmAsync);
+        pub(super) fn jx_metal_bed2bit_fvlmm_async_submit(
+            ctx: *mut JxMetalBed2BitCtx,
+            st: *mut JxMetalFvlmmAsync,
+            slot_idx: u32,
+            packed: *const u8,
+            packed_bytes: usize,
+            bytes_per_snp: u32,
+            row_indices: *const u32,
+            lut4: *const f32,
+            m_rows: u32,
+            n: u32,
+            rhs_u_sqrtw: *const JxMetalRhsMatrix,
+            rhs_proj: *const JxMetalRhsMatrix,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+        pub(super) fn jx_metal_bed2bit_fvlmm_async_wait(
+            st: *mut JxMetalFvlmmAsync,
+            slot_idx: u32,
+            out_d_f64: *mut f64,
+            out_d_len: usize,
+            out_proj_f32: *mut f32,
+            out_proj_len: usize,
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
@@ -1301,6 +1350,249 @@ impl Bed2BitGpuContext {
         #[cfg(not(jx_metal_bed2bit))]
         {
             let _ = (packed_flat, bytes_per_snp, row_indices_u32);
+            Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+
+    /// Fused FvLMM GPU kernel: in a single command buffer, computes:
+    /// - `out_d_f64[r] = sum_c (Z[r, :] @ rhs_u_sqrtw[:, c])^2` (without materializing `(M, N)`)
+    /// - `out_proj_f32[r, :] = Z[r, :] @ rhs_proj` (`1 + p` columns: `[num, c_0..c_{p-1}]`)
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fvlmm_fused_stats_f32(
+        &self,
+        packed_flat: &[u8],
+        bytes_per_snp: usize,
+        row_indices_u32: Option<&[u32]>,
+        lut4: &[f32],
+        m_rows: usize,
+        n: usize,
+        rhs_u_sqrtw: &Bed2BitRhsMatrix,
+        rhs_proj: &Bed2BitRhsMatrix,
+        out_d_f64: &mut [f64],
+        out_proj_f32: &mut [f32],
+    ) -> Result<(), String> {
+        if m_rows == 0 || n == 0 {
+            return Ok(());
+        }
+        if rhs_u_sqrtw.n != n || rhs_proj.n != n {
+            return Err("fvlmm_fused_stats_f32: RHS sample dimension mismatch".to_string());
+        }
+        if lut4.len() < m_rows.saturating_mul(4) {
+            return Err("fvlmm_fused_stats_f32: lut4 buffer too small".to_string());
+        }
+        if out_d_f64.len() < m_rows {
+            return Err("fvlmm_fused_stats_f32: out_d_f64 buffer too small".to_string());
+        }
+        if out_proj_f32.len() < m_rows.saturating_mul(rhs_proj.k) {
+            return Err("fvlmm_fused_stats_f32: out_proj_f32 buffer too small".to_string());
+        }
+        if let Some(ridx) = row_indices_u32 {
+            if ridx.len() < m_rows {
+                return Err("fvlmm_fused_stats_f32: row_indices_u32 too small".to_string());
+            }
+        }
+
+        #[cfg(jx_metal_bed2bit)]
+        {
+            let bps_u32 =
+                u32::try_from(bytes_per_snp).map_err(|_| "bytes_per_snp exceeds u32::MAX")?;
+            let m_u32 = u32::try_from(m_rows).map_err(|_| "m_rows exceeds u32::MAX")?;
+            let n_u32 = u32::try_from(n).map_err(|_| "n exceeds u32::MAX")?;
+            let ridx_ptr = row_indices_u32
+                .map(|s| s.as_ptr())
+                .unwrap_or(std::ptr::null());
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let rc = unsafe {
+                metal_ffi::jx_metal_bed2bit_fvlmm_fused_stats(
+                    self.raw,
+                    packed_flat.as_ptr(),
+                    packed_flat.len(),
+                    bps_u32,
+                    ridx_ptr,
+                    lut4.as_ptr(),
+                    m_u32,
+                    n_u32,
+                    rhs_u_sqrtw.raw,
+                    rhs_proj.raw,
+                    out_d_f64.as_mut_ptr(),
+                    out_proj_f32.as_mut_ptr(),
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(metal_ffi::c_err_to_string(&err_buf));
+            }
+            Ok(())
+        }
+        #[cfg(not(jx_metal_bed2bit))]
+        {
+            let _ = (
+                packed_flat,
+                bytes_per_snp,
+                row_indices_u32,
+                rhs_u_sqrtw,
+                rhs_proj,
+                out_d_f64,
+                out_proj_f32,
+            );
+            Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+
+    /// Allocates a 2-slot asynchronous ping-pong handle for overlapping FvLMM GPU execution
+    /// with CPU LUT building, association statistics, and TSV enqueueing.
+    pub(crate) fn create_fvlmm_async(&self) -> Result<Bed2BitFvlmmAsync, String> {
+        #[cfg(jx_metal_bed2bit)]
+        {
+            let raw = unsafe { metal_ffi::jx_metal_bed2bit_fvlmm_async_create() };
+            if raw.is_null() {
+                return Err("failed to allocate Metal FvLMM async handle".to_string());
+            }
+            Ok(Bed2BitFvlmmAsync { raw })
+        }
+        #[cfg(not(jx_metal_bed2bit))]
+        {
+            Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+}
+
+/// Two-slot asynchronous Metal command-buffer handle for FvLMM fused stats.
+pub(crate) struct Bed2BitFvlmmAsync {
+    #[cfg(jx_metal_bed2bit)]
+    raw: *mut metal_ffi::JxMetalFvlmmAsync,
+}
+
+#[cfg(jx_metal_bed2bit)]
+unsafe impl Send for Bed2BitFvlmmAsync {}
+
+impl Drop for Bed2BitFvlmmAsync {
+    fn drop(&mut self) {
+        #[cfg(jx_metal_bed2bit)]
+        unsafe {
+            if !self.raw.is_null() {
+                metal_ffi::jx_metal_bed2bit_fvlmm_async_destroy(self.raw);
+                self.raw = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+impl Bed2BitFvlmmAsync {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit(
+        &mut self,
+        ctx: &Bed2BitGpuContext,
+        slot: usize,
+        packed_flat: &[u8],
+        bytes_per_snp: usize,
+        row_indices_u32: Option<&[u32]>,
+        lut4: &[f32],
+        m_rows: usize,
+        n: usize,
+        rhs_u_sqrtw: &Bed2BitRhsMatrix,
+        rhs_proj: &Bed2BitRhsMatrix,
+    ) -> Result<(), String> {
+        if m_rows == 0 || n == 0 {
+            return Ok(());
+        }
+        if rhs_u_sqrtw.n != n || rhs_proj.n != n {
+            return Err("fvlmm_async::submit: RHS sample dimension mismatch".to_string());
+        }
+        if lut4.len() < m_rows.saturating_mul(4) {
+            return Err("fvlmm_async::submit: lut4 buffer too small".to_string());
+        }
+        if let Some(ridx) = row_indices_u32 {
+            if ridx.len() < m_rows {
+                return Err("fvlmm_async::submit: row_indices_u32 too small".to_string());
+            }
+        }
+        #[cfg(jx_metal_bed2bit)]
+        {
+            let bps_u32 =
+                u32::try_from(bytes_per_snp).map_err(|_| "bytes_per_snp exceeds u32::MAX")?;
+            let m_u32 = u32::try_from(m_rows).map_err(|_| "m_rows exceeds u32::MAX")?;
+            let n_u32 = u32::try_from(n).map_err(|_| "n exceeds u32::MAX")?;
+            let ridx_ptr = row_indices_u32
+                .map(|s| s.as_ptr())
+                .unwrap_or(std::ptr::null());
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let rc = unsafe {
+                metal_ffi::jx_metal_bed2bit_fvlmm_async_submit(
+                    ctx.raw,
+                    self.raw,
+                    (slot & 1) as u32,
+                    packed_flat.as_ptr(),
+                    packed_flat.len(),
+                    bps_u32,
+                    ridx_ptr,
+                    lut4.as_ptr(),
+                    m_u32,
+                    n_u32,
+                    rhs_u_sqrtw.raw,
+                    rhs_proj.raw,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(metal_ffi::c_err_to_string(&err_buf));
+            }
+            Ok(())
+        }
+        #[cfg(not(jx_metal_bed2bit))]
+        {
+            let _ = (
+                ctx,
+                slot,
+                packed_flat,
+                bytes_per_snp,
+                row_indices_u32,
+                rhs_u_sqrtw,
+                rhs_proj,
+            );
+            Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+
+    pub(crate) fn wait(
+        &mut self,
+        slot: usize,
+        m_rows: usize,
+        proj_cols: usize,
+        out_d_f64: &mut [f64],
+        out_proj_f32: &mut [f32],
+    ) -> Result<(), String> {
+        if m_rows == 0 {
+            return Ok(());
+        }
+        if out_d_f64.len() < m_rows || out_proj_f32.len() < m_rows.saturating_mul(proj_cols) {
+            return Err("fvlmm_async::wait: output buffer too small".to_string());
+        }
+        #[cfg(jx_metal_bed2bit)]
+        {
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let rc = unsafe {
+                metal_ffi::jx_metal_bed2bit_fvlmm_async_wait(
+                    self.raw,
+                    (slot & 1) as u32,
+                    out_d_f64.as_mut_ptr(),
+                    out_d_f64.len(),
+                    out_proj_f32.as_mut_ptr(),
+                    out_proj_f32.len(),
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(metal_ffi::c_err_to_string(&err_buf));
+            }
+            Ok(())
+        }
+        #[cfg(not(jx_metal_bed2bit))]
+        {
+            let _ = (slot, out_d_f64, out_proj_f32);
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
         }
     }

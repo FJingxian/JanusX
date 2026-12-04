@@ -28,6 +28,7 @@ use crate::assoc2tsv::{
     AssocMissBlock, AssocResultCols, AssocResultLayout,
 };
 use crate::bed2bit_gpu::{build_centered_additive_luts_f32, Bed2BitGpuContext, Bed2BitRhsMatrix};
+use crate::bedmath::SubsetDecodePlan;
 use crate::blas::{
     cblas_sgemm_dispatch, rust_sgemm_backend_tag, BlasThreadGuard, CblasInt, CBLAS_NO_TRANS,
     CBLAS_ROW_MAJOR,
@@ -1419,6 +1420,247 @@ fn assoc_fixed_lambda_rot_block_blas_f32(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+fn prepare_fvlmm_gpu_fused_state(
+    ctx: Arc<Bed2BitGpuContext>,
+    ut_flat: &[f32],
+    n_samples_full: usize,
+    sample_identity: bool,
+    sample_idx: &[usize],
+    p: usize,
+    cache: &FixedLambdaAssocCacheF32,
+) -> Option<(Arc<Bed2BitGpuContext>, Bed2BitRhsMatrix, Bed2BitRhsMatrix)> {
+    let n = sample_idx.len();
+    if n < 2 || ut_flat.len() < n.saturating_mul(n) || cache.w.len() < n || cache.py_tilde.len() < n
+    {
+        return None;
+    }
+    // 1) Scale row c of U^T (= column c of U) by sqrt(w[c]).
+    let mut u_sqrtw_t = vec![0.0_f32; n.saturating_mul(n)];
+    u_sqrtw_t
+        .par_chunks_mut(n)
+        .enumerate()
+        .for_each(|(c, dst_row)| {
+            let sw = cache.w[c].max(0.0_f32).sqrt();
+            let src_row = &ut_flat[c * n..(c + 1) * n];
+            for j in 0..n {
+                dst_row[j] = src_row[j] * sw;
+            }
+        });
+    let rhs_u_sqrtw = ctx
+        .prepare_ut_with_sample_idx_f32(&u_sqrtw_t, n_samples_full, sample_identity, sample_idx)
+        .ok()?;
+
+    // 2) Build R = [U * py_tilde, U * wx_tilde] of shape (n, 1 + p) row-major.
+    let proj_cols = 1usize.saturating_add(p);
+    let mut r_proj = vec![0.0_f32; n.saturating_mul(proj_cols)];
+    r_proj
+        .par_chunks_mut(proj_cols)
+        .enumerate()
+        .for_each(|(j, dst)| {
+            let mut acc_y = 0.0_f64;
+            for c in 0..n {
+                let u_jc = ut_flat[c * n + j] as f64;
+                acc_y += u_jc * (cache.py_tilde[c] as f64);
+            }
+            dst[0] = acc_y as f32;
+            for q in 0..p {
+                let mut acc_x = 0.0_f64;
+                for c in 0..n {
+                    let u_jc = ut_flat[c * n + j] as f64;
+                    acc_x += u_jc * (cache.wx_tilde[c * p + q] as f64);
+                }
+                dst[1 + q] = acc_x as f32;
+            }
+        });
+    let rhs_proj = ctx
+        .prepare_rhs_with_sample_idx_f32(
+            &r_proj,
+            n_samples_full,
+            proj_cols,
+            sample_identity,
+            sample_idx,
+        )
+        .ok()?;
+    Some((ctx, rhs_u_sqrtw, rhs_proj))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assoc_fixed_lambda_from_fused_stats(
+    d_f64: &[f64],
+    proj_f32: &[f32],
+    rows: usize,
+    n: usize,
+    p: usize,
+    cache: &FixedLambdaAssocCacheF32,
+    out: &mut [f64],
+    out_cols: usize,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+    nullml: Option<f64>,
+) -> Vec<usize> {
+    if rows == 0 {
+        return Vec::new();
+    }
+    let proj_cols = 1usize.saturating_add(p);
+    let with_plrt = nullml.is_some();
+    let nullml_val = nullml.unwrap_or(0.0);
+    let n_f = n as f64;
+    let c_ml = n_f * (n_f.ln() - 1.0 - (2.0 * PI).ln()) / 2.0;
+    let boundary_rows: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+    let run_one = |idx: usize, out_row: &mut [f64], scr: &mut AssocScratch| {
+        scr.reset();
+        let prow = &proj_f32[idx * proj_cols..(idx + 1) * proj_cols];
+        for r in 0..p {
+            scr.c[r] = prow[1 + r] as f64;
+        }
+        cholesky_solve_into(&cache.a_chol, p, &scr.c, &mut scr.a_inv_c);
+        let ct_aic = dot_loop(&scr.c, &scr.a_inv_c);
+        let d = d_f64[idx];
+        let schur = d - ct_aic;
+        let scale = d.abs().max(ct_aic.abs());
+        // Detect collinear or near-collinear SNPs where separate f32 rounding of `d`
+        // and `c^T A^{-1} c` could leave a small positive residual; recompute these
+        // rare boundary rows on the exact CPU path.
+        if !schur.is_finite() || schur <= 1e-12 || (scale > 0.0 && schur <= 1e-4 * scale) {
+            out_row[0] = f64::NAN;
+            out_row[1] = f64::NAN;
+            out_row[2] = f64::NAN;
+            if with_plrt {
+                out_row[3] = 1.0;
+            }
+            if let Ok(mut guard) = boundary_rows.lock() {
+                guard.push(idx);
+            }
+            return;
+        }
+        let num = prow[0] as f64;
+        let beta_g = num / schur;
+        let rwr = (cache.ypy - (num * num) / schur).max(0.0);
+        let sigma2 = rwr / (cache.df as f64);
+        let se_g = (sigma2 / schur).sqrt();
+        let pval = if se_g.is_finite() && se_g > 0.0 && beta_g.is_finite() && cache.df > 0 {
+            let t = beta_g / se_g;
+            student_t_p_two_sided(t, cache.df as i32)
+        } else {
+            1.0
+        };
+        out_row[0] = beta_g;
+        out_row[1] = se_g;
+        out_row[2] = pval;
+        if with_plrt {
+            let ml = if rwr > 0.0 && rwr.is_finite() {
+                let total_log = n_f * rwr.ln() + cache.log_det_v;
+                c_ml - 0.5 * total_log
+            } else {
+                f64::NAN
+            };
+            let mut stat = if ml.is_finite() {
+                2.0 * (ml - nullml_val)
+            } else {
+                0.0
+            };
+            if !stat.is_finite() || stat < 0.0 {
+                stat = 0.0;
+            }
+            out_row[3] = chi2_sf_df1(stat);
+        }
+    };
+
+    let mut exec = || {
+        out[..rows * out_cols]
+            .par_chunks_mut(out_cols)
+            .enumerate()
+            .for_each_init(
+                || AssocScratch::new(p),
+                |scr, (idx, out_row)| {
+                    run_one(idx, out_row, scr);
+                },
+            );
+    };
+    if let Some(tp) = pool {
+        tp.install(exec);
+    } else if rows >= 256 {
+        exec();
+    } else {
+        let mut scr = AssocScratch::new(p);
+        for (idx, out_row) in out[..rows * out_cols].chunks_mut(out_cols).enumerate() {
+            run_one(idx, out_row, &mut scr);
+        }
+    }
+    boundary_rows.into_inner().unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recompute_fvlmm_boundary_rows_cpu(
+    chunk: &mut StreamingChunk,
+    boundary_rows: &[usize],
+    bytes_per_snp: usize,
+    n_samples_full: usize,
+    n: usize,
+    p: usize,
+    gm: PackedGeneticModel,
+    sample_identity: bool,
+    sample_subset_plan: Option<&SubsetDecodePlan>,
+    dense_subset_pos: Option<&[isize]>,
+    ut_flat: &[f32],
+    cache: &FixedLambdaAssocCacheF32,
+    out_cols: usize,
+    proj_threads: usize,
+    proj_pool: Option<&Arc<rayon::ThreadPool>>,
+    assoc_threads: usize,
+    assoc_pool: Option<&Arc<rayon::ThreadPool>>,
+    nullml: Option<f64>,
+) {
+    let k = boundary_rows.len();
+    if k == 0 {
+        return;
+    }
+    let mut sub_indices = Vec::with_capacity(k);
+    let mut sub_flip = Vec::with_capacity(k);
+    let mut sub_maf = Vec::with_capacity(k);
+    for &r in boundary_rows {
+        sub_indices.push(chunk.indices[r]);
+        sub_flip.push(chunk.flip[r]);
+        sub_maf.push(chunk.maf[r]);
+    }
+    let mut g_tmp = vec![0.0_f32; k.saturating_mul(n)];
+    decode_centered_block_packed_model_f32(
+        &chunk.packed_block,
+        bytes_per_snp,
+        &sub_flip,
+        &sub_maf,
+        Some(&sub_indices),
+        0,
+        k,
+        if sample_identity { n_samples_full } else { n },
+        gm,
+        sample_identity,
+        sample_subset_plan,
+        dense_subset_pos,
+        &mut g_tmp,
+    );
+    let mut rot_tmp = vec![0.0_f32; k.saturating_mul(n)];
+    rotate_snp_block_with_ut_blas(&g_tmp, k, n, ut_flat, &mut rot_tmp, proj_threads, proj_pool);
+    let mut out_tmp = vec![0.0_f64; k.saturating_mul(out_cols)];
+    assoc_fixed_lambda_rot_block_blas_f32(
+        &rot_tmp,
+        k,
+        n,
+        p,
+        cache,
+        &mut out_tmp,
+        out_cols,
+        assoc_threads,
+        assoc_pool,
+        nullml,
+    );
+    for (i, &r) in boundary_rows.iter().enumerate() {
+        chunk.out_block[r * out_cols..(r + 1) * out_cols]
+            .copy_from_slice(&out_tmp[i * out_cols..(i + 1) * out_cols]);
+    }
+}
+
 #[pyfunction]
 #[pyo3(signature = (s, xcov, y_rot, log10_lbd))]
 pub fn fvlmm_assoc_prepare_cache_f32<'py>(
@@ -2334,22 +2576,23 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
             };
 
             let scan_chunk_snps = rotate_block_rows.max(1).min(total_scan_units.max(1));
-            let gpu_rot: Option<(Arc<Bed2BitGpuContext>, Bed2BitRhsMatrix)> =
+            let gpu_fused: Option<(Arc<Bed2BitGpuContext>, Bed2BitRhsMatrix, Bed2BitRhsMatrix)> =
                 Bed2BitGpuContext::maybe_for_opt_in_workload(scan_chunk_snps, n_samples_full, n)
                     .and_then(|ctx| {
-                        ctx.prepare_ut_with_sample_idx_f32(
+                        prepare_fvlmm_gpu_fused_state(
+                            ctx,
                             &ut_flat,
                             n_samples_full,
                             sample_identity,
                             &sample_idx,
+                            p,
+                            &cache,
                         )
-                        .ok()
-                        .map(|rhs| (ctx, rhs))
                     });
-            let use_gpu_rot = gpu_rot.is_some();
-            let gpu_backend_base = gpu_rot
+            let use_gpu_rot = gpu_fused.is_some();
+            let gpu_backend_base = gpu_fused
                 .as_ref()
-                .map(|(ctx, _)| ctx.backend_tag().to_string());
+                .map(|(ctx, _, _)| format!("{}:fused", ctx.backend_tag()));
             let mut gpu_ok_chunks: u64 = 0;
             let mut gpu_fallback_chunks: u64 = 0;
 
@@ -2719,44 +2962,253 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
             // --- Consumer: Rotate + assoc + enqueue TSV block ---
             let mut gpu_luts: Vec<f32> = Vec::new();
             let mut gpu_row_indices: Vec<u32> = Vec::new();
-            let consumer = |chunk: &mut StreamingChunk| {
-                let rows = chunk.rows;
-                if rows > 0 {
-                    let projection_t0 = stage_timing.then(Instant::now);
-                    let mut rotated_on_gpu = false;
-                    if let Some((ref gpu_ctx, ref gpu_rhs)) = gpu_rot {
-                        let gpu_res = build_centered_additive_luts_f32(
-                            &chunk.packed_block,
+            let mut gpu_d_f64: Vec<f64> = Vec::new();
+            let mut gpu_proj_f32: Vec<f32> = Vec::new();
+            let proj_cols = 1usize.saturating_add(p);
+            let mut gpu_async = gpu_fused
+                .as_ref()
+                .and_then(|(ctx, _, _)| ctx.create_fvlmm_async().ok());
+            let mut pending_gpu: Option<(usize, StreamingChunk)> = None;
+            let mut next_gpu_slot: usize = 0;
+
+            let mut drain_pending_gpu = |pending: (usize, StreamingChunk),
+                                         async_st: &mut crate::bed2bit_gpu::Bed2BitFvlmmAsync,
+                                         gpu_d_f64: &mut Vec<f64>,
+                                         gpu_proj_f32: &mut Vec<f32>,
+                                         gpu_ok_chunks: &mut u64,
+                                         gpu_fallback_chunks: &mut u64,
+                                         written_total: &mut usize,
+                                         total_rows: &mut usize,
+                                         next_progress_emit: &mut usize|
+             -> Result<StreamingChunk, String> {
+                let (prev_slot, mut prev_chunk) = pending;
+                let prev_rows = prev_chunk.rows;
+                if gpu_d_f64.len() < prev_rows {
+                    gpu_d_f64.resize(prev_rows, 0.0_f64);
+                }
+                let need_proj = prev_rows.saturating_mul(proj_cols);
+                if gpu_proj_f32.len() < need_proj {
+                    gpu_proj_f32.resize(need_proj, 0.0_f32);
+                }
+                let wait_t0 = stage_timing.then(Instant::now);
+                let wait_ok = async_st
+                    .wait(
+                        prev_slot,
+                        prev_rows,
+                        proj_cols,
+                        &mut gpu_d_f64[..prev_rows],
+                        &mut gpu_proj_f32[..need_proj],
+                    )
+                    .is_ok();
+                if wait_ok {
+                    *gpu_ok_chunks = gpu_ok_chunks.saturating_add(1);
+                    if let Some(t0) = wait_t0 {
+                        record_elapsed_nanos(&stage_projection_nanos, t0);
+                    }
+                    let association_t0 = stage_timing.then(Instant::now);
+                    let boundary_rows = assoc_fixed_lambda_from_fused_stats(
+                        &gpu_d_f64[..prev_rows],
+                        &gpu_proj_f32[..need_proj],
+                        prev_rows,
+                        n,
+                        p,
+                        &cache,
+                        &mut prev_chunk.out_block[..prev_rows * out_cols],
+                        out_cols,
+                        assoc_pool.as_ref(),
+                        nullml,
+                    );
+                    if !boundary_rows.is_empty() {
+                        recompute_fvlmm_boundary_rows_cpu(
+                            &mut prev_chunk,
+                            &boundary_rows,
                             bytes_per_snp,
-                            &chunk.flip,
-                            &chunk.maf,
-                            Some(&chunk.indices),
-                            0,
-                            rows,
                             n_samples_full,
+                            n,
+                            p,
+                            gm,
                             sample_identity,
-                            &sample_idx,
-                            selected_excluded_sample_indices,
-                            &mut gpu_luts,
-                            &mut gpu_row_indices,
-                        )
-                        .and_then(|()| {
-                            gpu_ctx.gemm_fwd_f32(
+                            sample_subset_plan,
+                            dense_subset_pos,
+                            &ut_flat,
+                            &cache,
+                            out_cols,
+                            proj_threads,
+                            proj_pool.as_ref(),
+                            assoc_threads,
+                            assoc_pool.as_ref(),
+                            nullml,
+                        );
+                    }
+                    if let Some(t0) = association_t0 {
+                        record_elapsed_nanos(&stage_association_nanos, t0);
+                    }
+                } else {
+                    *gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
+                    decode_centered_block_packed_model_f32(
+                        &prev_chunk.packed_block,
+                        bytes_per_snp,
+                        &prev_chunk.flip,
+                        &prev_chunk.maf,
+                        Some(&prev_chunk.indices),
+                        0,
+                        prev_rows,
+                        if sample_identity { n_samples_full } else { n },
+                        gm,
+                        sample_identity,
+                        sample_subset_plan,
+                        dense_subset_pos,
+                        &mut prev_chunk.g_block[..prev_rows * n],
+                    );
+                    rotate_snp_block_with_ut_blas(
+                        &prev_chunk.g_block[..prev_rows * n],
+                        prev_rows,
+                        n,
+                        &ut_flat,
+                        &mut prev_chunk.rot_block[..prev_rows * n],
+                        proj_threads,
+                        proj_pool.as_ref(),
+                    );
+                    if let Some(t0) = wait_t0 {
+                        record_elapsed_nanos(&stage_projection_nanos, t0);
+                    }
+                    let association_t0 = stage_timing.then(Instant::now);
+                    assoc_fixed_lambda_rot_block_blas_f32(
+                        &prev_chunk.rot_block[..prev_rows * n],
+                        prev_rows,
+                        n,
+                        p,
+                        &cache,
+                        &mut prev_chunk.out_block[..prev_rows * out_cols],
+                        out_cols,
+                        assoc_threads,
+                        assoc_pool.as_ref(),
+                        nullml,
+                    );
+                    if let Some(t0) = association_t0 {
+                        record_elapsed_nanos(&stage_association_nanos, t0);
+                    }
+                }
+
+                let tsv_t0 = stage_timing.then(Instant::now);
+                let write_rows = output_row_limit
+                    .map(|limit| limit.saturating_sub(*written_total).min(prev_rows))
+                    .unwrap_or(prev_rows);
+                if write_rows > 0 {
+                    writer.send_chunk(&mut prev_chunk, write_rows)?;
+                    *written_total = written_total.saturating_add(write_rows);
+                }
+                if let Some(t0) = tsv_t0 {
+                    record_elapsed_nanos(&stage_tsv_nanos, t0);
+                }
+                *total_rows += prev_rows;
+                if progress_block > 0 && prev_chunk.scanned_to >= *next_progress_emit {
+                    if let Some(ref cb) = progress_callback {
+                        let _ = Python::attach(|py2| -> PyResult<()> {
+                            py2.check_signals()?;
+                            cb.call1(
+                                py2,
+                                (
+                                    prev_chunk.scanned_to.min(total_scan_units),
+                                    total_scan_units,
+                                ),
+                            )?;
+                            Ok(())
+                        });
+                    }
+                    *next_progress_emit = (prev_chunk.scanned_to / progress_block + 1)
+                        .saturating_mul(progress_block)
+                        .min(total_scan_units);
+                }
+                Ok(prev_chunk)
+            };
+
+            {
+                let consumer = |chunk: &mut StreamingChunk| {
+                    let rows = chunk.rows;
+                    if rows > 0 {
+                        if let (
+                            Some((ref gpu_ctx, ref rhs_u_sqrtw, ref rhs_proj)),
+                            Some(ref mut async_st),
+                        ) = (gpu_fused.as_ref(), gpu_async.as_mut())
+                        {
+                            let submit_t0 = stage_timing.then(Instant::now);
+                            let cur_slot = next_gpu_slot;
+                            let submit_res = build_centered_additive_luts_f32(
                                 &chunk.packed_block,
                                 bytes_per_snp,
-                                Some(&gpu_row_indices[..rows]),
-                                &gpu_luts[..rows * 4],
+                                &chunk.flip,
+                                &chunk.maf,
+                                Some(&chunk.indices),
+                                0,
                                 rows,
                                 n_samples_full,
-                                gpu_rhs,
-                                &mut chunk.rot_block[..rows * n],
+                                sample_identity,
+                                &sample_idx,
+                                selected_excluded_sample_indices,
+                                &mut gpu_luts,
+                                &mut gpu_row_indices,
                             )
-                        });
-                        if gpu_res.is_ok() {
-                            rotated_on_gpu = true;
-                            gpu_ok_chunks = gpu_ok_chunks.saturating_add(1);
-                        } else {
+                            .and_then(|()| {
+                                async_st.submit(
+                                    gpu_ctx,
+                                    cur_slot,
+                                    &chunk.packed_block,
+                                    bytes_per_snp,
+                                    Some(&gpu_row_indices[..rows]),
+                                    &gpu_luts[..rows * 4],
+                                    rows,
+                                    n_samples_full,
+                                    rhs_u_sqrtw,
+                                    rhs_proj,
+                                )
+                            });
+                            if let Some(t0) = submit_t0 {
+                                record_elapsed_nanos(&stage_projection_nanos, t0);
+                            }
+                            if submit_res.is_ok() {
+                                next_gpu_slot ^= 1;
+                                let mut recycled = if let Some(prev) = pending_gpu.take() {
+                                    drain_pending_gpu(
+                                        prev,
+                                        async_st,
+                                        &mut gpu_d_f64,
+                                        &mut gpu_proj_f32,
+                                        &mut gpu_ok_chunks,
+                                        &mut gpu_fallback_chunks,
+                                        &mut written_total,
+                                        &mut total_rows,
+                                        &mut next_progress_emit,
+                                    )?
+                                } else {
+                                    StreamingChunk::new(
+                                        scan_chunk_snps,
+                                        n,
+                                        out_cols,
+                                        bytes_per_snp,
+                                        use_pread_bed || use_gpu_rot,
+                                    )
+                                };
+                                std::mem::swap(chunk, &mut recycled);
+                                pending_gpu = Some((cur_slot, recycled));
+                                return Ok::<(), String>(());
+                            }
+                            // Submit failed: drain any in-flight chunk first to preserve TSV order.
+                            if let Some(prev) = pending_gpu.take() {
+                                let _ = drain_pending_gpu(
+                                    prev,
+                                    async_st,
+                                    &mut gpu_d_f64,
+                                    &mut gpu_proj_f32,
+                                    &mut gpu_ok_chunks,
+                                    &mut gpu_fallback_chunks,
+                                    &mut written_total,
+                                    &mut total_rows,
+                                    &mut next_progress_emit,
+                                )?;
+                            }
                             gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
+                            let projection_t0 = stage_timing.then(Instant::now);
                             decode_centered_block_packed_model_f32(
                                 &chunk.packed_block,
                                 bytes_per_snp,
@@ -2772,90 +3224,233 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                                 dense_subset_pos,
                                 &mut chunk.g_block[..rows * n],
                             );
+                            rotate_snp_block_with_ut_blas(
+                                &chunk.g_block[..rows * n],
+                                rows,
+                                n,
+                                &ut_flat,
+                                &mut chunk.rot_block[..rows * n],
+                                proj_threads,
+                                proj_pool.as_ref(),
+                            );
+                            if let Some(t0) = projection_t0 {
+                                record_elapsed_nanos(&stage_projection_nanos, t0);
+                            }
+                            let association_t0 = stage_timing.then(Instant::now);
+                            assoc_fixed_lambda_rot_block_blas_f32(
+                                &chunk.rot_block[..rows * n],
+                                rows,
+                                n,
+                                p,
+                                &cache,
+                                &mut chunk.out_block[..rows * out_cols],
+                                out_cols,
+                                assoc_threads,
+                                assoc_pool.as_ref(),
+                                nullml,
+                            );
+                            if let Some(t0) = association_t0 {
+                                record_elapsed_nanos(&stage_association_nanos, t0);
+                            }
+                        } else {
+                            let projection_t0 = stage_timing.then(Instant::now);
+                            let mut fused_on_gpu = false;
+                            if let Some((ref gpu_ctx, ref rhs_u_sqrtw, ref rhs_proj)) = gpu_fused {
+                                if gpu_d_f64.len() < rows {
+                                    gpu_d_f64.resize(rows, 0.0_f64);
+                                }
+                                let need_proj = rows.saturating_mul(proj_cols);
+                                if gpu_proj_f32.len() < need_proj {
+                                    gpu_proj_f32.resize(need_proj, 0.0_f32);
+                                }
+                                let gpu_res = build_centered_additive_luts_f32(
+                                    &chunk.packed_block,
+                                    bytes_per_snp,
+                                    &chunk.flip,
+                                    &chunk.maf,
+                                    Some(&chunk.indices),
+                                    0,
+                                    rows,
+                                    n_samples_full,
+                                    sample_identity,
+                                    &sample_idx,
+                                    selected_excluded_sample_indices,
+                                    &mut gpu_luts,
+                                    &mut gpu_row_indices,
+                                )
+                                .and_then(|()| {
+                                    gpu_ctx.fvlmm_fused_stats_f32(
+                                        &chunk.packed_block,
+                                        bytes_per_snp,
+                                        Some(&gpu_row_indices[..rows]),
+                                        &gpu_luts[..rows * 4],
+                                        rows,
+                                        n_samples_full,
+                                        rhs_u_sqrtw,
+                                        rhs_proj,
+                                        &mut gpu_d_f64[..rows],
+                                        &mut gpu_proj_f32[..need_proj],
+                                    )
+                                });
+                                if gpu_res.is_ok() {
+                                    fused_on_gpu = true;
+                                    gpu_ok_chunks = gpu_ok_chunks.saturating_add(1);
+                                } else {
+                                    gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
+                                    decode_centered_block_packed_model_f32(
+                                        &chunk.packed_block,
+                                        bytes_per_snp,
+                                        &chunk.flip,
+                                        &chunk.maf,
+                                        Some(&chunk.indices),
+                                        0,
+                                        rows,
+                                        if sample_identity { n_samples_full } else { n },
+                                        gm,
+                                        sample_identity,
+                                        sample_subset_plan,
+                                        dense_subset_pos,
+                                        &mut chunk.g_block[..rows * n],
+                                    );
+                                }
+                            }
+                            if !fused_on_gpu {
+                                rotate_snp_block_with_ut_blas(
+                                    &chunk.g_block[..rows * n],
+                                    rows,
+                                    n,
+                                    &ut_flat,
+                                    &mut chunk.rot_block[..rows * n],
+                                    proj_threads,
+                                    proj_pool.as_ref(),
+                                );
+                            }
+                            if let Some(t0) = projection_t0 {
+                                record_elapsed_nanos(&stage_projection_nanos, t0);
+                            }
+
+                            let association_t0 = stage_timing.then(Instant::now);
+                            if fused_on_gpu {
+                                let boundary_rows = assoc_fixed_lambda_from_fused_stats(
+                                    &gpu_d_f64[..rows],
+                                    &gpu_proj_f32[..rows * proj_cols],
+                                    rows,
+                                    n,
+                                    p,
+                                    &cache,
+                                    &mut chunk.out_block[..rows * out_cols],
+                                    out_cols,
+                                    assoc_pool.as_ref(),
+                                    nullml,
+                                );
+                                if !boundary_rows.is_empty() {
+                                    recompute_fvlmm_boundary_rows_cpu(
+                                        chunk,
+                                        &boundary_rows,
+                                        bytes_per_snp,
+                                        n_samples_full,
+                                        n,
+                                        p,
+                                        gm,
+                                        sample_identity,
+                                        sample_subset_plan,
+                                        dense_subset_pos,
+                                        &ut_flat,
+                                        &cache,
+                                        out_cols,
+                                        proj_threads,
+                                        proj_pool.as_ref(),
+                                        assoc_threads,
+                                        assoc_pool.as_ref(),
+                                        nullml,
+                                    );
+                                }
+                            } else {
+                                assoc_fixed_lambda_rot_block_blas_f32(
+                                    &chunk.rot_block[..rows * n],
+                                    rows,
+                                    n,
+                                    p,
+                                    &cache,
+                                    &mut chunk.out_block[..rows * out_cols],
+                                    out_cols,
+                                    assoc_threads,
+                                    assoc_pool.as_ref(),
+                                    nullml,
+                                );
+                            }
+                            if let Some(t0) = association_t0 {
+                                record_elapsed_nanos(&stage_association_nanos, t0);
+                            }
+                        }
+
+                        // Hand the result buffers to the bounded formatter/writer queue.
+                        let tsv_t0 = stage_timing.then(Instant::now);
+                        let write_rows = output_row_limit
+                            .map(|limit| limit.saturating_sub(written_total).min(rows))
+                            .unwrap_or(rows);
+                        if write_rows > 0 {
+                            writer.send_chunk(chunk, write_rows)?;
+                            written_total = written_total.saturating_add(write_rows);
+                        }
+                        if let Some(t0) = tsv_t0 {
+                            record_elapsed_nanos(&stage_tsv_nanos, t0);
                         }
                     }
-                    if !rotated_on_gpu {
-                        rotate_snp_block_with_ut_blas(
-                            &chunk.g_block[..rows * n],
-                            rows,
+
+                    total_rows += rows;
+
+                    // Progress callback
+                    if pending_gpu.is_none()
+                        && progress_block > 0
+                        && chunk.scanned_to >= next_progress_emit
+                    {
+                        if let Some(ref cb) = progress_callback {
+                            let _ = Python::attach(|py2| -> PyResult<()> {
+                                py2.check_signals()?;
+                                cb.call1(
+                                    py2,
+                                    (chunk.scanned_to.min(total_scan_units), total_scan_units),
+                                )?;
+                                Ok(())
+                            });
+                        }
+                        next_progress_emit = (chunk.scanned_to / progress_block + 1)
+                            .saturating_mul(progress_block)
+                            .min(total_scan_units);
+                    }
+
+                    Ok::<(), String>(())
+                };
+
+                crate::pipeline::run_double_buffer(
+                    2,
+                    || {
+                        StreamingChunk::new(
+                            scan_chunk_snps,
                             n,
-                            &ut_flat,
-                            &mut chunk.rot_block[..rows * n],
-                            proj_threads,
-                            proj_pool.as_ref(),
-                        );
-                    }
-                    if let Some(t0) = projection_t0 {
-                        record_elapsed_nanos(&stage_projection_nanos, t0);
-                    }
-
-                    let association_t0 = stage_timing.then(Instant::now);
-                    assoc_fixed_lambda_rot_block_blas_f32(
-                        &chunk.rot_block[..rows * n],
-                        rows,
-                        n,
-                        p,
-                        &cache,
-                        &mut chunk.out_block[..rows * out_cols],
-                        out_cols,
-                        assoc_threads,
-                        assoc_pool.as_ref(),
-                        nullml,
-                    );
-                    if let Some(t0) = association_t0 {
-                        record_elapsed_nanos(&stage_association_nanos, t0);
-                    }
-
-                    // Hand the result buffers to the bounded formatter/writer queue.
-                    let tsv_t0 = stage_timing.then(Instant::now);
-                    let write_rows = output_row_limit
-                        .map(|limit| limit.saturating_sub(written_total).min(rows))
-                        .unwrap_or(rows);
-                    if write_rows > 0 {
-                        writer.send_chunk(chunk, write_rows)?;
-                        written_total = written_total.saturating_add(write_rows);
-                    }
-                    if let Some(t0) = tsv_t0 {
-                        record_elapsed_nanos(&stage_tsv_nanos, t0);
-                    }
-                }
-
-                total_rows += rows;
-
-                // Progress callback
-                if progress_block > 0 && chunk.scanned_to >= next_progress_emit {
-                    if let Some(ref cb) = progress_callback {
-                        let _ = Python::attach(|py2| -> PyResult<()> {
-                            py2.check_signals()?;
-                            cb.call1(
-                                py2,
-                                (chunk.scanned_to.min(total_scan_units), total_scan_units),
-                            )?;
-                            Ok(())
-                        });
-                    }
-                    next_progress_emit = (chunk.scanned_to / progress_block + 1)
-                        .saturating_mul(progress_block)
-                        .min(total_scan_units);
-                }
-
-                Ok::<(), String>(())
-            };
-
-            crate::pipeline::run_double_buffer(
-                2,
-                || {
-                    StreamingChunk::new(
-                        scan_chunk_snps,
-                        n,
-                        out_cols,
-                        bytes_per_snp,
-                        use_pread_bed || use_gpu_rot,
-                    )
-                },
-                producer,
-                consumer,
-            )?;
+                            out_cols,
+                            bytes_per_snp,
+                            use_pread_bed || use_gpu_rot,
+                        )
+                    },
+                    producer,
+                    consumer,
+                )?;
+            }
+            if let (Some(prev), Some(ref mut async_st)) = (pending_gpu.take(), gpu_async.as_mut()) {
+                let _ = drain_pending_gpu(
+                    prev,
+                    async_st,
+                    &mut gpu_d_f64,
+                    &mut gpu_proj_f32,
+                    &mut gpu_ok_chunks,
+                    &mut gpu_fallback_chunks,
+                    &mut written_total,
+                    &mut total_rows,
+                    &mut next_progress_emit,
+                )?;
+            }
             if let Some(err) = producer_err.get() {
                 return Err(err.clone());
             }

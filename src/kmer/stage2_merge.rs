@@ -1,6 +1,7 @@
 use crate::kmer::format::{BucketPartSummary, SampleEntry};
 use crate::kmer::jxk::{
-    compute_jxk_stage2_fd_budget, JxkBucketPool, LoserTree, PresenceSubrunWriter,
+    compute_jxk_stage2_fd_budget, compute_jxk_stage2_ram_budget, JxkBucketPool, LoserTree,
+    PresenceSubrunWriter,
 };
 use crate::kmer::progress::ProgressFn;
 use crate::kmer::record::read_rec_opt;
@@ -120,14 +121,24 @@ pub fn run_stage2_from_jxk(config: &Stage2JxkConfig<'_>) -> Result<Vec<BucketPar
     // Allocate a unified FD budget across concurrent bucket output writers (4 FDs/bucket)
     // and the input .jxk handle cache so low ulimit -n never triggers EMFILE.
     let (max_concurrent_buckets, input_pool_cap) = compute_jxk_stage2_fd_budget(config.threads, 4);
-    let jxk_pool = JxkBucketPool::open_with_fd_cap(&paths, input_pool_cap)?;
-    run_stage2_from_jxk_pool(&parts_dir, &jxk_pool, max_concurrent_buckets, config)
+    let mut jxk_pool = JxkBucketPool::open_with_fd_cap(&paths, input_pool_cap)?;
+    let (ram_budget_bytes, tls_retain_limit) =
+        compute_jxk_stage2_ram_budget(config.memory_mb, config.threads);
+    jxk_pool.set_tls_retain_limit(tls_retain_limit);
+    run_stage2_from_jxk_pool(
+        &parts_dir,
+        &jxk_pool,
+        max_concurrent_buckets,
+        ram_budget_bytes,
+        config,
+    )
 }
 
 fn run_stage2_from_jxk_pool(
     parts_dir: &Path,
     jxk_pool: &JxkBucketPool,
     max_concurrent_buckets: usize,
+    ram_budget_bytes: u64,
     config: &Stage2JxkConfig<'_>,
 ) -> Result<Vec<BucketPartSummary>> {
     let (bucket_start, bucket_end) =
@@ -137,10 +148,6 @@ fn run_stage2_from_jxk_pool(
     let bucket_threads = threads.min(max_concurrent_buckets.max(1));
     let progress_done = Arc::new(AtomicU64::new(0));
 
-    // Use half of memory_mb for decoded bucket k-mer buffers; leave headroom for Zstd/writers.
-    let ram_budget_bytes = (config.memory_mb.max(1) as u64)
-        .saturating_mul(1024 * 1024 / 2)
-        .max(64 * 1024);
     let max_bucket_bytes = (bucket_start..bucket_end)
         .map(|b| jxk_pool.bucket_decode_bytes(b))
         .max()

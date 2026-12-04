@@ -1,6 +1,7 @@
 use crate::gload::read_file_exact_at;
 use crate::kmer::encode::bucket_shift_and_mask;
 use anyhow::{bail, Context, Result};
+use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -137,8 +138,219 @@ fn write_varint_u64(mut v: u64, out: &mut Vec<u8>) {
     out.push(v as u8);
 }
 
+const TLS_SCRATCH_MAX_RETAIN_BYTES: usize = 4 * 1024 * 1024;
+/// Worst-case retained thread-local decode scratch (`payload_buf` + `raw_buf`) per worker thread.
+pub const JXK_TLS_SCRATCH_MAX_BYTES_PER_THREAD: u64 = (TLS_SCRATCH_MAX_RETAIN_BYTES as u64) * 2;
+
+/// Shared Stage 2 direct-`.jxk` RAM budget calculation for both `kmerge` and `kstats`.
+/// Returns `(working_budget_bytes, per_buf_tls_retain_limit_bytes)` so each caller binds its
+/// per-buffer TLS scratch retain cap to its own `JxkBucketPool` without global mutable state.
+pub fn compute_jxk_stage2_ram_budget(memory_mb: usize, threads: usize) -> (u64, usize) {
+    let threads_u64 = threads.max(1) as u64;
+    let raw_budget_bytes = (memory_mb.max(1) as u64)
+        .saturating_mul(1024 * 1024 / 2)
+        .max(64 * 1024);
+    let max_tls_total = threads_u64.saturating_mul(JXK_TLS_SCRATCH_MAX_BYTES_PER_THREAD);
+    let tls_total_cap = max_tls_total.min(raw_budget_bytes / 4);
+    let per_buf_retain =
+        (tls_total_cap / (threads_u64 * 2)).min(TLS_SCRATCH_MAX_RETAIN_BYTES as u64) as usize;
+    let actual_tls_reserve = (per_buf_retain as u64)
+        .saturating_mul(2)
+        .saturating_mul(threads_u64);
+    let working_budget = raw_budget_bytes
+        .saturating_sub(actual_tls_reserve)
+        .max(64 * 1024);
+    (working_budget, per_buf_retain)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecompressPath {
+    BulkInitial,
+    BulkRetry,
+    StreamingFallback,
+}
+
+#[derive(Default)]
+struct JxkDecodeScratch {
+    decompressor: Option<zstd::bulk::Decompressor<'static>>,
+    payload_buf: Vec<u8>,
+    raw_buf: Vec<u8>,
+}
+
 #[inline]
+fn reserve_exact_cleared(buf: &mut Vec<u8>, target_cap: usize) {
+    buf.clear();
+    if buf.capacity() < target_cap {
+        buf.reserve_exact(target_cap);
+    }
+}
+
+fn decompress_zstd_into(
+    decompressor_slot: &mut Option<zstd::bulk::Decompressor<'static>>,
+    payload: &[u8],
+    n_kmers: usize,
+    counter_bytes: u8,
+    raw_buf: &mut Vec<u8>,
+) -> Result<DecompressPath> {
+    let format_max_bytes = n_kmers
+        .checked_mul(10usize.saturating_add(usize::from(counter_bytes)))
+        .ok_or_else(|| anyhow::anyhow!(".jxk bucket max uncompressed size overflow"))?;
+    if decompressor_slot.is_none() {
+        *decompressor_slot = Some(
+            zstd::bulk::Decompressor::new()
+                .context("failed to initialize zstd decompressor for .jxk bucket")?,
+        );
+    }
+    let decompressor = decompressor_slot.as_mut().unwrap();
+    let est_cap = n_kmers
+        .saturating_mul(6)
+        .max(4096)
+        .min(format_max_bytes.max(1));
+    reserve_exact_cleared(raw_buf, est_cap);
+    if decompressor.decompress_to_buffer(payload, raw_buf).is_ok() {
+        if raw_buf.len() > format_max_bytes {
+            raw_buf.clear();
+            bail!(
+                "corrupted .jxk bucket: decompressed payload exceeds format limit ({format_max_bytes} bytes for {n_kmers} k-mers)"
+            );
+        }
+        return Ok(DecompressPath::BulkInitial);
+    }
+
+    // Retry once with the strict upper-bound uncompressed size (10-byte max varint + counter),
+    // using exact capacity growth so the buffer never doubles past the working-set estimate.
+    let max_cap = format_max_bytes.max(1);
+    if max_cap > raw_buf.capacity() {
+        reserve_exact_cleared(raw_buf, max_cap);
+        if decompressor.decompress_to_buffer(payload, raw_buf).is_ok() {
+            return Ok(DecompressPath::BulkRetry);
+        }
+    }
+
+    // Fallback for multi-frame or streaming-encoded zstd payloads: read into a fixed-length
+    // buffer of exactly `format_max_bytes` and probe 1 extra byte on the stack so `raw_buf`
+    // capacity can never double past `format_max_bytes`.
+    let mut decoder = zstd::stream::read::Decoder::new(payload)
+        .context("failed to open zstd decoder for .jxk bucket")?;
+    reserve_exact_cleared(raw_buf, format_max_bytes);
+    raw_buf.resize(format_max_bytes, 0);
+    let mut filled = 0usize;
+    while filled < format_max_bytes {
+        let n = decoder
+            .read(&mut raw_buf[filled..format_max_bytes])
+            .context("failed to decompress .jxk bucket")?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    if filled == format_max_bytes {
+        let mut extra = [0u8; 1];
+        let n = decoder
+            .read(&mut extra)
+            .context("failed to decompress .jxk bucket")?;
+        if n > 0 {
+            raw_buf.clear();
+            bail!(
+                "corrupted .jxk bucket: decompressed payload exceeds format limit ({format_max_bytes} bytes for {n_kmers} k-mers)"
+            );
+        }
+    }
+    raw_buf.truncate(filled);
+    Ok(DecompressPath::StreamingFallback)
+}
+
+impl JxkDecodeScratch {
+    fn decompress_payload(
+        &mut self,
+        payload: &[u8],
+        n_kmers: usize,
+        counter_bytes: u8,
+    ) -> Result<()> {
+        let _ = decompress_zstd_into(
+            &mut self.decompressor,
+            payload,
+            n_kmers,
+            counter_bytes,
+            &mut self.raw_buf,
+        )?;
+        Ok(())
+    }
+
+    fn decompress_self_payload(
+        &mut self,
+        comp_len: usize,
+        n_kmers: usize,
+        counter_bytes: u8,
+    ) -> Result<()> {
+        let _ = decompress_zstd_into(
+            &mut self.decompressor,
+            &self.payload_buf[..comp_len],
+            n_kmers,
+            counter_bytes,
+            &mut self.raw_buf,
+        )?;
+        Ok(())
+    }
+
+    fn trim_oversized(&mut self, retain_limit: usize) {
+        if self.payload_buf.capacity() > retain_limit {
+            self.payload_buf = Vec::new();
+        } else {
+            self.payload_buf.clear();
+        }
+        if self.raw_buf.capacity() > retain_limit {
+            self.raw_buf = Vec::new();
+        } else {
+            self.raw_buf.clear();
+        }
+    }
+}
+
+#[derive(Default)]
+struct JxkEncodeScratch {
+    compressor: Option<zstd::bulk::Compressor<'static>>,
+    raw_buf: Vec<u8>,
+}
+
+impl JxkEncodeScratch {
+    fn trim_oversized(&mut self, retain_limit: usize) {
+        if self.raw_buf.capacity() > retain_limit {
+            self.raw_buf = Vec::new();
+        } else {
+            self.raw_buf.clear();
+        }
+    }
+}
+
+thread_local! {
+    static JXK_DECODE_SCRATCH: RefCell<JxkDecodeScratch> = RefCell::new(JxkDecodeScratch::default());
+    static JXK_ENCODE_SCRATCH: RefCell<JxkEncodeScratch> = RefCell::new(JxkEncodeScratch::default());
+}
+
+#[inline(always)]
 fn read_varint_u64(data: &[u8], pos: &mut usize) -> Result<u64> {
+    let p = *pos;
+    if p >= data.len() {
+        bail!("unexpected EOF while decoding varint in .jxk bucket");
+    }
+    let b0 = data[p];
+    if b0 < 0x80 {
+        *pos = p + 1;
+        return Ok(u64::from(b0));
+    }
+    if p + 1 < data.len() {
+        let b1 = data[p + 1];
+        if b1 < 0x80 {
+            *pos = p + 2;
+            return Ok(u64::from(b0 & 0x7F) | (u64::from(b1) << 7));
+        }
+    }
+    read_varint_u64_multi(data, pos)
+}
+
+#[inline]
+fn read_varint_u64_multi(data: &[u8], pos: &mut usize) -> Result<u64> {
     let mut val = 0u64;
     let mut shift = 0u32;
     loop {
@@ -197,56 +409,57 @@ pub fn encode_jxk_bucket_u16(kmers: &[u64], counts: &[u16]) -> Result<Vec<u8>> {
     if kmers.is_empty() {
         return Ok(Vec::new());
     }
-    let mut raw = Vec::with_capacity(kmers.len().saturating_mul(6));
-    let mut prev = 0u64;
-    for (idx, &code) in kmers.iter().enumerate() {
-        let delta = if idx == 0 {
-            code
-        } else {
-            if code <= prev {
-                bail!("jxk bucket k-mers must be strictly ascending");
+    JXK_ENCODE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let res = (|| -> Result<Vec<u8>> {
+            let scratch = &mut *scratch;
+            let est = kmers.len().saturating_mul(6);
+            if scratch.raw_buf.capacity() < est {
+                scratch.raw_buf.reserve(est - scratch.raw_buf.len());
             }
-            code - prev
-        };
-        write_varint_u64(delta, &mut raw);
-        prev = code;
-    }
-    for &c in counts {
-        raw.extend_from_slice(&c.to_le_bytes());
-    }
-    let compressed = zstd::bulk::compress(&raw, JXK_ZSTD_LEVEL)
-        .context("failed to zstd-compress .jxk bucket")?;
-    Ok(compressed)
+            scratch.raw_buf.clear();
+            let mut prev = 0u64;
+            for (idx, &code) in kmers.iter().enumerate() {
+                let delta = if idx == 0 {
+                    code
+                } else {
+                    if code <= prev {
+                        bail!("jxk bucket k-mers must be strictly ascending");
+                    }
+                    code - prev
+                };
+                write_varint_u64(delta, &mut scratch.raw_buf);
+                prev = code;
+            }
+            for &c in counts {
+                scratch.raw_buf.extend_from_slice(&c.to_le_bytes());
+            }
+            if scratch.compressor.is_none() {
+                scratch.compressor = Some(
+                    zstd::bulk::Compressor::new(JXK_ZSTD_LEVEL)
+                        .context("failed to initialize zstd compressor for .jxk bucket")?,
+                );
+            }
+            let compressed = scratch
+                .compressor
+                .as_mut()
+                .unwrap()
+                .compress(&scratch.raw_buf)
+                .context("failed to zstd-compress .jxk bucket")?;
+            Ok(compressed)
+        })();
+        scratch.trim_oversized(TLS_SCRATCH_MAX_RETAIN_BYTES);
+        res
+    })
 }
 
-/// Decode a `.jxk` bucket payload into `kmers_out` and `counts_out` (cleared first).
-pub fn decode_jxk_bucket(
-    payload: &[u8],
+fn decode_jxk_bucket_raw(
+    raw: &[u8],
     n_kmers: usize,
     counter_bytes: u8,
-    zstd_compressed: bool,
     kmers_out: &mut Vec<u64>,
     counts_out: &mut Vec<u32>,
 ) -> Result<()> {
-    kmers_out.clear();
-    counts_out.clear();
-    if n_kmers == 0 {
-        return Ok(());
-    }
-    let owned_raw;
-    let raw: &[u8] = if zstd_compressed {
-        let mut decoder = zstd::stream::read::Decoder::new(payload)
-            .context("failed to open zstd decoder for .jxk bucket")?;
-        let mut buf = Vec::with_capacity(n_kmers.saturating_mul(6));
-        decoder
-            .read_to_end(&mut buf)
-            .context("failed to decompress .jxk bucket")?;
-        owned_raw = buf;
-        &owned_raw
-    } else {
-        payload
-    };
-
     kmers_out.reserve(n_kmers);
     counts_out.reserve(n_kmers);
     let mut pos = 0usize;
@@ -294,36 +507,49 @@ pub fn decode_jxk_bucket(
     Ok(())
 }
 
-/// Decode only surviving k-mers from a `.jxk` bucket payload, applying optional `min_count`
-/// and half-open `key_range = [lo, hi)` filtering.
-/// When `min_count <= 1`, skips decoding the count array and stops early once `code >= hi`.
-pub fn decode_jxk_bucket_filtered(
+/// Decode a `.jxk` bucket payload into `kmers_out` and `counts_out` (cleared first).
+pub fn decode_jxk_bucket(
     payload: &[u8],
     n_kmers: usize,
     counter_bytes: u8,
     zstd_compressed: bool,
+    kmers_out: &mut Vec<u64>,
+    counts_out: &mut Vec<u32>,
+) -> Result<()> {
+    kmers_out.clear();
+    counts_out.clear();
+    if n_kmers == 0 {
+        return Ok(());
+    }
+    if !zstd_compressed {
+        return decode_jxk_bucket_raw(payload, n_kmers, counter_bytes, kmers_out, counts_out);
+    }
+    JXK_DECODE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let res = scratch
+            .decompress_payload(payload, n_kmers, counter_bytes)
+            .and_then(|()| {
+                decode_jxk_bucket_raw(
+                    &scratch.raw_buf,
+                    n_kmers,
+                    counter_bytes,
+                    kmers_out,
+                    counts_out,
+                )
+            });
+        scratch.trim_oversized(TLS_SCRATCH_MAX_RETAIN_BYTES);
+        res
+    })
+}
+
+fn decode_jxk_bucket_filtered_raw(
+    raw: &[u8],
+    n_kmers: usize,
+    counter_bytes: u8,
     min_count: u32,
     key_range: Option<(u64, u64)>,
     kmers_out: &mut Vec<u64>,
 ) -> Result<usize> {
-    kmers_out.clear();
-    if n_kmers == 0 {
-        return Ok(0);
-    }
-    let owned_raw;
-    let raw: &[u8] = if zstd_compressed {
-        let mut decoder = zstd::stream::read::Decoder::new(payload)
-            .context("failed to open zstd decoder for .jxk bucket")?;
-        let mut buf = Vec::with_capacity(n_kmers.saturating_mul(6));
-        decoder
-            .read_to_end(&mut buf)
-            .context("failed to decompress .jxk bucket")?;
-        owned_raw = buf;
-        &owned_raw
-    } else {
-        payload
-    };
-
     let cbytes = usize::from(counter_bytes);
     let expected_count_bytes = n_kmers
         .checked_mul(cbytes)
@@ -433,6 +659,51 @@ pub fn decode_jxk_bucket_filtered(
     }
     kmers_out.truncate(write_idx);
     Ok(write_idx)
+}
+
+/// Decode only surviving k-mers from a `.jxk` bucket payload, applying optional `min_count`
+/// and half-open `key_range = [lo, hi)` filtering.
+/// When `min_count <= 1`, skips decoding the count array and stops early once `code >= hi`.
+pub fn decode_jxk_bucket_filtered(
+    payload: &[u8],
+    n_kmers: usize,
+    counter_bytes: u8,
+    zstd_compressed: bool,
+    min_count: u32,
+    key_range: Option<(u64, u64)>,
+    kmers_out: &mut Vec<u64>,
+) -> Result<usize> {
+    kmers_out.clear();
+    if n_kmers == 0 {
+        return Ok(0);
+    }
+    if !zstd_compressed {
+        return decode_jxk_bucket_filtered_raw(
+            payload,
+            n_kmers,
+            counter_bytes,
+            min_count,
+            key_range,
+            kmers_out,
+        );
+    }
+    JXK_DECODE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let res = scratch
+            .decompress_payload(payload, n_kmers, counter_bytes)
+            .and_then(|()| {
+                decode_jxk_bucket_filtered_raw(
+                    &scratch.raw_buf,
+                    n_kmers,
+                    counter_bytes,
+                    min_count,
+                    key_range,
+                    kmers_out,
+                )
+            });
+        scratch.trim_oversized(TLS_SCRATCH_MAX_RETAIN_BYTES);
+        res
+    })
 }
 
 /// Atomic writer for `.jxk` files. Writes to `<final_path>.tmp` and renames on `finish()`.
@@ -641,22 +912,51 @@ impl JxkFile {
         }
         let comp_len = usize::try_from(entry.compressed_len)
             .map_err(|_| anyhow::anyhow!("bucket compressed_len overflow"))?;
-        let mut payload = vec![0u8; comp_len];
-        read_file_exact_at(&self.file, &mut payload, entry.offset).map_err(|err| {
-            anyhow::anyhow!(
-                "failed to read bucket {bucket_id} from {}: {err}",
-                self.path.display()
-            )
-        })?;
-        decode_jxk_bucket(
-            &payload,
-            n_kmers,
-            self.header.counter_bytes,
-            self.header.is_zstd_buckets(),
-            kmers_out,
-            counts_out,
-        )?;
-        Ok(n_kmers)
+        kmers_out.clear();
+        counts_out.clear();
+        JXK_DECODE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let res = (|| -> Result<usize> {
+                reserve_exact_cleared(&mut scratch.payload_buf, comp_len);
+                scratch.payload_buf.resize(comp_len, 0);
+                read_file_exact_at(
+                    &self.file,
+                    &mut scratch.payload_buf[..comp_len],
+                    entry.offset,
+                )
+                .map_err(|err| {
+                    anyhow::anyhow!(
+                        "failed to read bucket {bucket_id} from {}: {err}",
+                        self.path.display()
+                    )
+                })?;
+                if self.header.is_zstd_buckets() {
+                    scratch.decompress_self_payload(
+                        comp_len,
+                        n_kmers,
+                        self.header.counter_bytes,
+                    )?;
+                    decode_jxk_bucket_raw(
+                        &scratch.raw_buf,
+                        n_kmers,
+                        self.header.counter_bytes,
+                        kmers_out,
+                        counts_out,
+                    )?;
+                } else {
+                    decode_jxk_bucket_raw(
+                        &scratch.payload_buf[..comp_len],
+                        n_kmers,
+                        self.header.counter_bytes,
+                        kmers_out,
+                        counts_out,
+                    )?;
+                }
+                Ok(n_kmers)
+            })();
+            scratch.trim_oversized(TLS_SCRATCH_MAX_RETAIN_BYTES);
+            res
+        })
     }
 }
 
@@ -719,6 +1019,7 @@ pub struct JxkBucketPool {
     fd_cache: Mutex<Vec<(usize, Arc<File>)>>,
     fd_cv: Condvar,
     max_open_files: usize,
+    tls_retain_limit_bytes: usize,
 }
 
 impl JxkBucketPool {
@@ -776,7 +1077,12 @@ impl JxkBucketPool {
             fd_cache: Mutex::new(Vec::with_capacity(cap)),
             fd_cv: Condvar::new(),
             max_open_files: cap,
+            tls_retain_limit_bytes: TLS_SCRATCH_MAX_RETAIN_BYTES,
         })
+    }
+
+    pub fn set_tls_retain_limit(&mut self, limit_bytes: usize) {
+        self.tls_retain_limit_bytes = limit_bytes.min(TLS_SCRATCH_MAX_RETAIN_BYTES);
     }
 
     pub fn n_samples(&self) -> usize {
@@ -931,18 +1237,42 @@ impl JxkBucketPool {
         }
         let comp_len = usize::try_from(entry.compressed_len)
             .map_err(|_| anyhow::anyhow!("bucket compressed_len overflow"))?;
-        let mut payload = vec![0u8; comp_len];
-        self.read_exact_at(sample_idx, entry.offset, &mut payload)?;
         let header = &self.headers[sample_idx];
-        decode_jxk_bucket_filtered(
-            &payload,
-            n_kmers,
-            header.counter_bytes,
-            header.is_zstd_buckets(),
-            min_count,
-            key_range,
-            kmers_out,
-        )
+        kmers_out.clear();
+        JXK_DECODE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let res = (|| -> Result<usize> {
+                reserve_exact_cleared(&mut scratch.payload_buf, comp_len);
+                scratch.payload_buf.resize(comp_len, 0);
+                self.read_exact_at(
+                    sample_idx,
+                    entry.offset,
+                    &mut scratch.payload_buf[..comp_len],
+                )?;
+                if header.is_zstd_buckets() {
+                    scratch.decompress_self_payload(comp_len, n_kmers, header.counter_bytes)?;
+                    decode_jxk_bucket_filtered_raw(
+                        &scratch.raw_buf,
+                        n_kmers,
+                        header.counter_bytes,
+                        min_count,
+                        key_range,
+                        kmers_out,
+                    )
+                } else {
+                    decode_jxk_bucket_filtered_raw(
+                        &scratch.payload_buf[..comp_len],
+                        n_kmers,
+                        header.counter_bytes,
+                        min_count,
+                        key_range,
+                        kmers_out,
+                    )
+                }
+            })();
+            scratch.trim_oversized(self.tls_retain_limit_bytes);
+            res
+        })
     }
 
     /// Stream a single oversized sample bucket directly into a `PresenceSubrunWriter` in O(1)
@@ -1776,5 +2106,85 @@ mod tests {
             expected.sort_unstable();
             assert_eq!(got, expected);
         }
+    }
+
+    #[test]
+    fn jxk_decode_scratch_handles_sparse_varints_and_multiframe_zstd() {
+        let mut decompressor = None;
+        let mut raw_buf = Vec::new();
+
+        // 1. Dense bucket fits in the initial 6 * n_kmers capacity hint (BulkInitial).
+        let dense_kmers: Vec<u64> = (0..1_000u64).map(|i| i * 3).collect();
+        let dense_counts = vec![2u16; dense_kmers.len()];
+        let dense_payload = encode_jxk_bucket_u16(&dense_kmers, &dense_counts).unwrap();
+        let path_initial = decompress_zstd_into(
+            &mut decompressor,
+            &dense_payload,
+            dense_kmers.len(),
+            2,
+            &mut raw_buf,
+        )
+        .unwrap();
+        assert_eq!(path_initial, DecompressPath::BulkInitial);
+
+        // 2. Sparse 8-byte varint deltas (10 bytes/kmer > 6 bytes/kmer initial hint) must trigger
+        // BulkRetry and stay within the exact upper-bound budget without doubling overshoot.
+        raw_buf = Vec::new();
+        let sparse_n = 1_000usize;
+        let sparse_kmers: Vec<u64> = (0..sparse_n as u64).map(|i| i * (1u64 << 50)).collect();
+        let sparse_counts: Vec<u16> = (0..sparse_n).map(|i| (i % 5 + 1) as u16).collect();
+        let sparse_payload = encode_jxk_bucket_u16(&sparse_kmers, &sparse_counts).unwrap();
+        let path_retry = decompress_zstd_into(
+            &mut decompressor,
+            &sparse_payload,
+            sparse_n,
+            2,
+            &mut raw_buf,
+        )
+        .unwrap();
+        assert_eq!(path_retry, DecompressPath::BulkRetry);
+        assert!(
+            raw_buf.capacity() <= sparse_n * (10 + 2),
+            "expected exact capacity <= {}, got {}",
+            sparse_n * 12,
+            raw_buf.capacity()
+        );
+
+        let mut out_k = Vec::new();
+        let mut out_c = Vec::new();
+        decode_jxk_bucket(&sparse_payload, sparse_n, 2, true, &mut out_k, &mut out_c).unwrap();
+        assert_eq!(out_k, sparse_kmers);
+        assert_eq!(out_c.len(), sparse_n);
+
+        decode_jxk_bucket_filtered(&sparse_payload, sparse_n, 2, true, 4, None, &mut out_k)
+            .unwrap();
+        assert_eq!(out_k.len(), sparse_n * 2 / 5);
+
+        // 3. Corrupt payload 1 byte past n_kmers * (10 + counter_bytes) must be rejected without
+        // doubling raw_buf capacity past format_max_bytes.
+        raw_buf = Vec::new();
+        let limit_kmers = 65_536usize;
+        let format_max = limit_kmers * (10 + 2);
+        let over_raw = vec![0x5Au8; format_max + 1];
+        let over_payload = zstd::bulk::compress(&over_raw, 3).unwrap();
+        let err = decompress_zstd_into(
+            &mut decompressor,
+            &over_payload,
+            limit_kmers,
+            2,
+            &mut raw_buf,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds format limit"));
+        assert_eq!(raw_buf.capacity(), format_max);
+
+        // 4. Pure per-task Stage 2 RAM budget scales per-buffer TLS retain limit without global
+        // mutable state, so concurrent low- and high-budget jobs cannot overwrite each other.
+        let (low_budget, low_retain) = compute_jxk_stage2_ram_budget(8, 8);
+        let (high_budget, high_retain) = compute_jxk_stage2_ram_budget(2048, 8);
+        assert_eq!(low_retain, 64 * 1024);
+        assert_eq!(low_budget, 3 * 1024 * 1024);
+        assert_eq!(high_retain, TLS_SCRATCH_MAX_RETAIN_BYTES);
+        assert!(high_budget > low_budget);
     }
 }

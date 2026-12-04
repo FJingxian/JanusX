@@ -1,6 +1,7 @@
 use crate::kmer::format::SampleEntry;
 use crate::kmer::jxk::{
-    compute_jxk_stage2_fd_budget, JxkBucketPool, LoserTree, PresenceSubrunWriter,
+    compute_jxk_stage2_fd_budget, compute_jxk_stage2_ram_budget, JxkBucketPool, LoserTree,
+    PresenceSubrunWriter,
 };
 use crate::kmer::progress::ProgressFn;
 use crate::kmer::record::read_rec_opt;
@@ -404,7 +405,11 @@ pub fn run_stage2_stats_from_jxk(config: &Stage2StatsJxkConfig<'_>) -> Result<St
         .map(|s| PathBuf::from(&s.jxk_path))
         .collect();
     let (_max_buckets, input_pool_cap) = compute_jxk_stage2_fd_budget(config.threads, 0);
-    let jxk_pool = JxkBucketPool::open_with_fd_cap(&paths, input_pool_cap)?;
+    let mut jxk_pool = JxkBucketPool::open_with_fd_cap(&paths, input_pool_cap)?;
+    let threads = config.threads.max(1);
+    let (ram_budget_bytes, tls_retain_limit) =
+        compute_jxk_stage2_ram_budget(config.memory_mb, threads);
+    jxk_pool.set_tls_retain_limit(tls_retain_limit);
 
     let pattern_counts = if config.collect_patterns {
         Some(Arc::new(Mutex::new(HashMap::<Vec<u64>, u64>::new())))
@@ -412,16 +417,12 @@ pub fn run_stage2_stats_from_jxk(config: &Stage2StatsJxkConfig<'_>) -> Result<St
         None
     };
     let n_buckets = 1usize << config.bucket_bits;
-    let threads = config.threads.max(1);
     let pool = ThreadPoolBuilder::new()
         .num_threads(threads)
         .build()
         .context("failed to build kstats direct-.jxk thread pool")?;
     let progress_done = Arc::new(AtomicU64::new(0));
 
-    let ram_budget_bytes = (config.memory_mb.max(1) as u64)
-        .saturating_mul(1024 * 1024 / 2)
-        .max(64 * 1024);
     let max_bucket_bytes = (0..n_buckets)
         .map(|b| jxk_pool.bucket_decode_bytes(b))
         .max()

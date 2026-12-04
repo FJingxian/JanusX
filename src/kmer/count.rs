@@ -5,7 +5,7 @@ use crate::kmer::jxk::{
 };
 use anyhow::{bail, Context, Result};
 use flate2::read::{GzDecoder, MultiGzDecoder};
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyKeyboardInterrupt, PyRuntimeError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rayon::prelude::*;
@@ -16,7 +16,7 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_VARINT_REC_BYTES: usize = 20; // max 10 bytes (delta u64) + 10 bytes (count u64)
 const RADIX_SORT_THRESHOLD: usize = 2048;
@@ -1097,7 +1097,13 @@ impl<'a> SpillSliceReader<'a> {
     }
 }
 
-#[derive(Clone, Debug)]
+/// Progress callback `(stage, item_idx, done, total)`:
+/// - `stage == 1`: `item_idx` is the 0-based input file index; `done`/`total` are raw disk bytes.
+/// - `stage == 2`: `item_idx == 0`; `done`/`total` are completed/total `.jxk` buckets.
+pub type KmerCountProgressFn =
+    Arc<dyn Fn(usize, usize, u64, u64) -> Result<()> + Send + Sync + 'static>;
+
+#[derive(Clone)]
 pub struct KmerCountArgs {
     pub input_files: Vec<String>,
     pub output_prefix: String,
@@ -1111,6 +1117,8 @@ pub struct KmerCountArgs {
     pub canonical: bool,
     pub input_type: String,
     pub min_qual: u8,
+    pub progress_callback: Option<KmerCountProgressFn>,
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1141,7 +1149,8 @@ pub struct KmerCountStatsResult {
         counter_max = 65_535,
         canonical = true,
         input_type = "auto",
-        min_qual = 0
+        min_qual = 0,
+        progress_callback = None
     )
 )]
 #[allow(clippy::too_many_arguments)]
@@ -1159,7 +1168,31 @@ pub fn kmer_count_run_py(
     canonical: bool,
     input_type: &str,
     min_qual: u8,
+    progress_callback: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyDict>> {
+    enum WorkerMsg {
+        Progress(usize, usize, u64, u64),
+        Finished(Result<KmerCountStatsResult>),
+    }
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (tx, mut rx) = mpsc::channel::<WorkerMsg>();
+    let progress_cb: Option<KmerCountProgressFn> = if progress_callback.is_some() {
+        let cb_tx = tx.clone();
+        let cb_cancelled = Arc::clone(&cancelled);
+        Some(Arc::new(
+            move |stage: usize, item_idx: usize, done: u64, total: u64| -> Result<()> {
+                if cb_cancelled.load(AtomicOrdering::Relaxed) {
+                    bail!("interrupted");
+                }
+                let _ = cb_tx.send(WorkerMsg::Progress(stage, item_idx, done, total));
+                Ok(())
+            },
+        ) as KmerCountProgressFn)
+    } else {
+        None
+    };
+
     let args = KmerCountArgs {
         input_files,
         output_prefix: output_prefix.to_string(),
@@ -1173,24 +1206,113 @@ pub fn kmer_count_run_py(
         canonical,
         input_type: input_type.to_string(),
         min_qual,
+        progress_callback: progress_cb,
+        cancel: Some(Arc::clone(&cancelled)),
     };
 
-    let stats = py
-        .detach(|| run_kmer_count_checked(args))
-        .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
+    // Run Rust counting on a worker thread so the Python main thread stays free to call
+    // `py.check_signals()` every 25 ms (CPython delivers SIGINT only on the main thread).
+    let worker = std::thread::spawn(move || {
+        let res = run_kmer_count_checked(args);
+        let _ = tx.send(WorkerMsg::Finished(res));
+    });
 
-    let out = PyDict::new(py);
-    out.set_item("jxk", stats.output_path.to_string_lossy().as_ref())?;
-    out.set_item("stage1_time_s", stats.stage1_time_s)?;
-    out.set_item("stage2_time_s", stats.stage2_time_s)?;
-    out.set_item("n_sequences", stats.n_sequences)?;
-    out.set_item("tmp_size_stage1", stats.tmp_size_stage1)?;
-    out.set_item("n_total_kmers", stats.n_total_kmers)?;
-    out.set_item("n_unique_kmers", stats.n_unique_kmers)?;
-    out.set_item("n_below_cutoff_min", stats.n_below_cutoff_min)?;
-    out.set_item("n_above_cutoff_max", stats.n_above_cutoff_max)?;
-    out.set_item("max_disk_usage", stats.max_disk_usage)?;
-    Ok(out.unbind())
+    let dispatch_progress =
+        |py: Python<'_>, stage: usize, item_idx: usize, done: u64, total: u64| -> PyResult<()> {
+            if let Some(cb) = progress_callback.as_ref() {
+                cb.call1(py, (stage, item_idx, done, total))?;
+            }
+            Ok(())
+        };
+
+    let finish_with_error =
+        |py: Python<'_>, err: PyErr, worker: std::thread::JoinHandle<()>| -> PyResult<Py<PyDict>> {
+            cancelled.store(true, AtomicOrdering::Relaxed);
+            py.detach(|| {
+                let _ = worker.join();
+            });
+            Err(err)
+        };
+
+    let build_result_dict = |py: Python<'_>, stats: KmerCountStatsResult| -> PyResult<Py<PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("jxk", stats.output_path.to_string_lossy().as_ref())?;
+        out.set_item("stage1_time_s", stats.stage1_time_s)?;
+        out.set_item("stage2_time_s", stats.stage2_time_s)?;
+        out.set_item("n_sequences", stats.n_sequences)?;
+        out.set_item("tmp_size_stage1", stats.tmp_size_stage1)?;
+        out.set_item("n_total_kmers", stats.n_total_kmers)?;
+        out.set_item("n_unique_kmers", stats.n_unique_kmers)?;
+        out.set_item("n_below_cutoff_min", stats.n_below_cutoff_min)?;
+        out.set_item("n_above_cutoff_max", stats.n_above_cutoff_max)?;
+        out.set_item("max_disk_usage", stats.max_disk_usage)?;
+        Ok(out.unbind())
+    };
+
+    loop {
+        let rx_ref = &mut rx;
+        let msg = py.detach(move || rx_ref.recv_timeout(Duration::from_millis(25)));
+
+        if let Err(sig_err) = py.check_signals() {
+            return finish_with_error(py, sig_err, worker);
+        }
+
+        match msg {
+            Ok(WorkerMsg::Progress(stage, item_idx, done, total)) => {
+                if let Err(cb_err) = dispatch_progress(py, stage, item_idx, done, total) {
+                    return finish_with_error(py, cb_err, worker);
+                }
+                loop {
+                    match rx.try_recv() {
+                        Ok(WorkerMsg::Progress(s, i, d, t)) => {
+                            if let Err(sig_err) = py.check_signals() {
+                                return finish_with_error(py, sig_err, worker);
+                            }
+                            if let Err(cb_err) = dispatch_progress(py, s, i, d, t) {
+                                return finish_with_error(py, cb_err, worker);
+                            }
+                        }
+                        Ok(WorkerMsg::Finished(run_res)) => {
+                            py.detach(|| {
+                                let _ = worker.join();
+                            });
+                            if let Err(sig_err) = py.check_signals() {
+                                return Err(sig_err);
+                            }
+                            if cancelled.load(AtomicOrdering::Relaxed) {
+                                return Err(PyKeyboardInterrupt::new_err("interrupted by user"));
+                            }
+                            let stats =
+                                run_res.map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
+                            return build_result_dict(py, stats);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            Ok(WorkerMsg::Finished(run_res)) => {
+                py.detach(|| {
+                    let _ = worker.join();
+                });
+                if let Err(sig_err) = py.check_signals() {
+                    return Err(sig_err);
+                }
+                if cancelled.load(AtomicOrdering::Relaxed) {
+                    return Err(PyKeyboardInterrupt::new_err("interrupted by user"));
+                }
+                let stats = run_res.map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
+                return build_result_dict(py, stats);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return finish_with_error(
+                    py,
+                    PyRuntimeError::new_err("kmer count worker thread terminated unexpectedly"),
+                    worker,
+                );
+            }
+        }
+    }
 }
 
 pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResult> {
@@ -1269,13 +1391,31 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
 
     let spill_store = SpillStore::new(run_tmp_dir, n_buckets);
     let n_sequences = AtomicU64::new(0);
+    let file_totals: Vec<u64> = args
+        .input_files
+        .iter()
+        .map(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+        .collect();
+    let file_bytes: Vec<Arc<AtomicU64>> = (0..args.input_files.len())
+        .map(|_| Arc::new(AtomicU64::new(0)))
+        .collect();
+    let stage1_cancel = args
+        .cancel
+        .clone()
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let mut stage1_reporter = Stage1ProgressReporter::start(
+        args.progress_callback.as_ref(),
+        &file_bytes,
+        &file_totals,
+        Arc::clone(&stage1_cancel),
+    )?;
     let t1 = Instant::now();
 
     // Stage 1: parse FASTA/FASTQ files -> partition into bucketed sorted+aggregated runs.
     // When fewer files than threads (e.g. 1 genome or 2 paired-end/genome files on 16 cores),
     // run a 3-stage async pipeline (concurrent readers -> all-core Rayon extract/sort -> async spill writer)
     // so decompression, extraction/sorting, and disk I/O overlap across all cores.
-    let in_memory_buckets: Vec<MemBucket> = if args.input_files.len() >= threads
+    let stage1_res: Result<Vec<MemBucket>> = if args.input_files.len() >= threads
         && args.input_files.len() > 1
     {
         let shared = Mutex::new(SharedMemBuckets {
@@ -1286,7 +1426,11 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
         pool.install(|| {
             args.input_files
                 .par_iter()
-                .try_for_each(|path| -> Result<()> {
+                .enumerate()
+                .try_for_each(|(file_idx, path)| -> Result<()> {
+                    if stage1_cancel.load(AtomicOrdering::Relaxed) {
+                        return Ok(());
+                    }
                     let maybe_mem = count_file_into_buckets(
                         Path::new(path),
                         &args.input_type,
@@ -1298,7 +1442,12 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
                         false,
                         &spill_store,
                         &n_sequences,
+                        Some(Arc::clone(&file_bytes[file_idx])),
+                        &stage1_cancel,
                     )?;
+                    if !stage1_cancel.load(AtomicOrdering::Relaxed) {
+                        file_bytes[file_idx].store(file_totals[file_idx], AtomicOrdering::Relaxed);
+                    }
                     let Some(local_buckets) = maybe_mem else {
                         // Worker already spilled this file to disk; mark global state as spilled
                         // and flush any buffered in-memory entries to keep peak RAM bounded.
@@ -1372,14 +1521,16 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
                     }
                     Ok(())
                 })
-        })?;
-        shared
-            .into_inner()
-            .unwrap()
-            .buckets
-            .into_iter()
-            .map(MemBucket::Pairs)
-            .collect()
+        })
+        .map(|()| {
+            shared
+                .into_inner()
+                .unwrap()
+                .buckets
+                .into_iter()
+                .map(MemBucket::Pairs)
+                .collect()
+        })
     } else {
         let chunk_bytes = (total_ram_bytes / 64).clamp(4 << 20, 8 << 20);
         let raw_flush_limit =
@@ -1398,14 +1549,27 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
             &spill_store,
             &n_sequences,
             &pool,
-        )?
+            &file_bytes,
+            &file_totals,
+            &stage1_cancel,
+        )
     };
+    let reporter_res =
+        stage1_reporter.finish(stage1_res.is_ok() && !stage1_cancel.load(AtomicOrdering::Relaxed));
+    reporter_res?;
+    let in_memory_buckets = stage1_res?;
+    if stage1_cancel.load(AtomicOrdering::Relaxed) {
+        bail!("interrupted");
+    }
 
     let stage1_time_s = t1.elapsed().as_secs_f64();
     let (spill_reader, tmp_size_stage1) = spill_store.into_reader()?;
 
     // Stage 2: barrier-free streaming merge & zstd compression across all threads -> ordered .jxk write.
     let t2 = Instant::now();
+    if let Some(cb) = &args.progress_callback {
+        cb(2, 0, 0, n_buckets as u64)?;
+    }
     let mut writer = JxkWriter::create(
         &output_path,
         args.kmer_len,
@@ -1423,12 +1587,14 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
     let mem_slots: Vec<Mutex<MemBucket>> = in_memory_buckets.into_iter().map(Mutex::new).collect();
     let next_bucket = AtomicUsize::new(0);
     let cancelled = AtomicBool::new(false);
+    let external_cancel = stage1_cancel.as_ref();
     let max_in_flight_buckets = (threads * 2).clamp(8, 64);
     let write_progress = (Mutex::new(0usize), Condvar::new());
     let (tx, rx) = mpsc::sync_channel::<Result<BucketEncodeResult>>(max_in_flight_buckets);
     let cutoff_min = args.cutoff_min;
     let cutoff_max = args.cutoff_max;
     let counter_max = args.counter_max;
+    let stage2_cb = args.progress_callback.as_ref();
 
     std::thread::scope(|scope| -> Result<()> {
         let pool_ref = &pool;
@@ -1441,7 +1607,9 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
             pool_ref.broadcast(|_| {
                 let (wp_mu, wp_cv) = write_progress_ref;
                 let worker_tx = tx.clone();
-                while !cancelled_ref.load(AtomicOrdering::Relaxed) {
+                while !cancelled_ref.load(AtomicOrdering::Relaxed)
+                    && !external_cancel.load(AtomicOrdering::Relaxed)
+                {
                     let b = next_bucket_ref.fetch_add(1, AtomicOrdering::Relaxed);
                     if b >= n_buckets {
                         break;
@@ -1449,11 +1617,17 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
                     {
                         let mut written = wp_mu.lock().unwrap();
                         while !cancelled_ref.load(AtomicOrdering::Relaxed)
+                            && !external_cancel.load(AtomicOrdering::Relaxed)
                             && b.saturating_sub(*written) >= max_in_flight_buckets
                         {
-                            written = wp_cv.wait(written).unwrap();
+                            let (guard, _) = wp_cv
+                                .wait_timeout(written, Duration::from_millis(25))
+                                .unwrap();
+                            written = guard;
                         }
-                        if cancelled_ref.load(AtomicOrdering::Relaxed) {
+                        if cancelled_ref.load(AtomicOrdering::Relaxed)
+                            || external_cancel.load(AtomicOrdering::Relaxed)
+                        {
                             break;
                         }
                     }
@@ -1480,7 +1654,15 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
 
         let mut pending = BTreeMap::<usize, BucketEncodeResult>::new();
         let mut next_to_write = 0usize;
+        let mut buckets_done = 0u64;
+        let mut last_stage2_emit = Instant::now();
         for msg in rx {
+            if external_cancel.load(AtomicOrdering::Relaxed) {
+                cancelled.store(true, AtomicOrdering::Relaxed);
+                let _guard = write_progress.0.lock().unwrap();
+                write_progress.1.notify_all();
+                return Err(anyhow::anyhow!("interrupted"));
+            }
             let res = match msg {
                 Ok(res) => res,
                 Err(err) => {
@@ -1491,6 +1673,7 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
                 }
             };
             pending.insert(res.bucket_id, res);
+            buckets_done += 1;
             let mut advanced = false;
             while let Some(ready) = pending.remove(&next_to_write) {
                 if let Err(err) =
@@ -1513,10 +1696,26 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
                 *written = next_to_write;
                 write_progress.1.notify_all();
             }
+            if let Some(cb) = stage2_cb {
+                if buckets_done == n_buckets as u64
+                    || last_stage2_emit.elapsed() >= Duration::from_millis(80)
+                {
+                    if let Err(err) = cb(2, 0, buckets_done, n_buckets as u64) {
+                        cancelled.store(true, AtomicOrdering::Relaxed);
+                        let _guard = write_progress.0.lock().unwrap();
+                        write_progress.1.notify_all();
+                        return Err(err);
+                    }
+                    last_stage2_emit = Instant::now();
+                }
+            }
         }
         Ok(())
     })?;
 
+    if external_cancel.load(AtomicOrdering::Relaxed) {
+        bail!("interrupted");
+    }
     let final_path = writer.finish(total_unique, total_kmers)?;
     let stage2_time_s = t2.elapsed().as_secs_f64();
 
@@ -1589,12 +1788,111 @@ fn parse_bgzf_block_size(header: &[u8]) -> Option<usize> {
     None
 }
 
+struct Stage1ProgressReporter {
+    stop: Arc<(Mutex<Option<bool>>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<Result<()>>>,
+}
+
+impl Stage1ProgressReporter {
+    fn start(
+        cb: Option<&KmerCountProgressFn>,
+        file_bytes: &[Arc<AtomicU64>],
+        file_totals: &[u64],
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        let stop = Arc::new((Mutex::new(None), Condvar::new()));
+        let Some(cb) = cb else {
+            return Ok(Self { stop, handle: None });
+        };
+        for (idx, &total) in file_totals.iter().enumerate() {
+            cb(1, idx, 0, total)?;
+        }
+        let cb = Arc::clone(cb);
+        let counters: Vec<Arc<AtomicU64>> = file_bytes.to_vec();
+        let totals = file_totals.to_vec();
+        let stop_clone = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || -> Result<()> {
+            let mut last_sent = vec![0u64; totals.len()];
+            let (mu, cv) = &*stop_clone;
+            loop {
+                let mut state = mu.lock().unwrap();
+                if state.is_none() {
+                    let (guard, _) = cv.wait_timeout(state, Duration::from_millis(100)).unwrap();
+                    state = guard;
+                }
+                let finished_ok = *state;
+                drop(state);
+                let emit_now = finished_ok != Some(false);
+                if emit_now {
+                    for (idx, counter) in counters.iter().enumerate() {
+                        let total = totals[idx];
+                        let cur = counter.load(AtomicOrdering::Relaxed).min(total);
+                        if cur != last_sent[idx] {
+                            if let Err(err) = cb(1, idx, cur, total) {
+                                cancel.store(true, AtomicOrdering::Relaxed);
+                                return Err(err);
+                            }
+                            last_sent[idx] = cur;
+                        }
+                    }
+                }
+                if finished_ok.is_some() {
+                    return Ok(());
+                }
+            }
+        });
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn finish(&mut self, stage1_ok: bool) -> Result<()> {
+        let (mu, cv) = &*self.stop;
+        *mu.lock().unwrap() = Some(stage1_ok);
+        cv.notify_all();
+        if let Some(handle) = self.handle.take() {
+            return handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("kmer progress reporter thread panicked"))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Stage1ProgressReporter {
+    fn drop(&mut self) {
+        let _ = self.finish(false);
+    }
+}
+
+/// Thin wrapper around a raw `File` that atomically accumulates compressed/raw bytes read
+/// for real-time Stage 1 progress reporting with negligible overhead.
+struct CountingReader<R> {
+    inner: R,
+    bytes_read: Option<Arc<AtomicU64>>,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            if let Some(counter) = &self.bytes_read {
+                counter.fetch_add(n as u64, AtomicOrdering::Relaxed);
+            }
+        }
+        Ok(n)
+    }
+}
+
 /// Multi-threaded block decompressor for BGZF (`.fa.gz` / `.fq.gz` compressed with `bgzip`).
 /// Automatically falls back to `MultiGzDecoder` if a subsequent concatenated gzip member
 /// is a standard non-BGZF gzip stream.
 struct BgzfParallelReader<'a> {
-    inner: Option<BufReader<File>>,
-    fallback: Option<MultiGzDecoder<std::io::Chain<std::io::Cursor<Vec<u8>>, BufReader<File>>>>,
+    inner: Option<BufReader<CountingReader<File>>>,
+    fallback: Option<
+        MultiGzDecoder<std::io::Chain<std::io::Cursor<Vec<u8>>, BufReader<CountingReader<File>>>>,
+    >,
     pool: &'a rayon::ThreadPool,
     batch_blocks: usize,
     buf: Vec<u8>,
@@ -1603,7 +1901,7 @@ struct BgzfParallelReader<'a> {
 }
 
 impl<'a> BgzfParallelReader<'a> {
-    fn new(file: File, pool: &'a rayon::ThreadPool) -> Self {
+    fn new(file: CountingReader<File>, pool: &'a rayon::ThreadPool) -> Self {
         let batch_blocks = (pool.current_num_threads() * 4).clamp(16, 128);
         Self {
             inner: Some(BufReader::with_capacity(4 << 20, file)),
@@ -1740,6 +2038,7 @@ impl Read for BgzfParallelReader<'_> {
 fn open_sequence_reader<'a>(
     path: &Path,
     pool: Option<&'a rayon::ThreadPool>,
+    bytes_read: Option<Arc<AtomicU64>>,
 ) -> Result<Box<dyn BufRead + 'a>> {
     let mut probe = File::open(path)
         .with_context(|| format!("failed to open input sequence file: {}", path.display()))?;
@@ -1749,23 +2048,27 @@ fn open_sequence_reader<'a>(
 
     let file = File::open(path)
         .with_context(|| format!("failed to open input sequence file: {}", path.display()))?;
+    let counting = CountingReader {
+        inner: file,
+        bytes_read,
+    };
     if n >= 2 && magic[0] == 0x1F && magic[1] == 0x8B {
         if let Some(pool) = pool {
             if pool.current_num_threads() > 1 && parse_bgzf_block_size(&magic[..n]).is_some() {
-                let dec = BgzfParallelReader::new(file, pool);
+                let dec = BgzfParallelReader::new(counting, pool);
                 return Ok(Box::new(BufReader::with_capacity(1 << 20, dec)));
             }
         }
-        let raw_buf = BufReader::with_capacity(4 << 20, file);
+        let raw_buf = BufReader::with_capacity(4 << 20, counting);
         let dec = MultiGzDecoder::new(raw_buf);
         Ok(Box::new(BufReader::with_capacity(1 << 20, dec)))
     } else if n >= 4 && magic[..4] == [0x28, 0xB5, 0x2F, 0xFD] {
-        let raw_buf = BufReader::with_capacity(4 << 20, file);
+        let raw_buf = BufReader::with_capacity(4 << 20, counting);
         let dec = zstd::stream::read::Decoder::with_buffer(raw_buf)
             .with_context(|| format!("failed to open zstd stream: {}", path.display()))?;
         Ok(Box::new(BufReader::with_capacity(1 << 20, dec)))
     } else {
-        Ok(Box::new(BufReader::with_capacity(4 << 20, file)))
+        Ok(Box::new(BufReader::with_capacity(4 << 20, counting)))
     }
 }
 
@@ -2302,9 +2605,11 @@ fn count_file_into_buckets(
     parallel_sort: bool,
     spill_store: &SpillStore,
     n_sequences: &AtomicU64,
+    bytes_read: Option<Arc<AtomicU64>>,
+    cancel: &AtomicBool,
 ) -> Result<Option<Vec<Vec<(u64, u64)>>>> {
     let n_buckets = 1usize << bucket_bits;
-    let mut reader = open_sequence_reader(path, None)?;
+    let mut reader = open_sequence_reader(path, None, bytes_read)?;
     let fmt = detect_seq_format(input_type, reader.as_mut(), path)?;
     let mut carry = FastaChunkCarry::default();
     let mut seqs = SeqChunk::new();
@@ -2324,6 +2629,9 @@ fn count_file_into_buckets(
     let rev_shift = 2 * (k - 1);
 
     loop {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return Ok(None);
+        }
         let (has_data, n_new_seqs) = read_sequence_chunk(
             reader.as_mut(),
             fmt,
@@ -2448,6 +2756,9 @@ fn count_files_pipelined(
     spill_store: &SpillStore,
     n_sequences: &AtomicU64,
     pool: &rayon::ThreadPool,
+    file_bytes: &[Arc<AtomicU64>],
+    file_totals: &[u64],
+    external_cancel: &AtomicBool,
 ) -> Result<Vec<MemBucket>> {
     let n_buckets = 1usize << bucket_bits;
     let table_ram_budget = table_ram_budget.max(64 << 20);
@@ -2510,17 +2821,25 @@ fn count_files_pipelined(
             Ok(())
         });
 
-        for path_str in paths {
+        for (file_idx, path_str) in paths.iter().enumerate() {
             let tx = chunk_tx.clone();
             let cancelled_reader = &cancelled;
             let path_ref = Path::new(path_str.as_str());
+            let bytes_counter = Arc::clone(&file_bytes[file_idx]);
+            let file_total = file_totals[file_idx];
             scope.spawn(move || {
                 let res: Result<()> = (|| {
-                    let mut reader = open_sequence_reader(path_ref, Some(pool))?;
+                    let mut reader = open_sequence_reader(
+                        path_ref,
+                        Some(pool),
+                        Some(Arc::clone(&bytes_counter)),
+                    )?;
                     let fmt = detect_seq_format(input_type, reader.as_mut(), path_ref)?;
                     let mut carry = FastaChunkCarry::default();
                     let mut seqs = SeqChunk::new();
-                    while !cancelled_reader.load(AtomicOrdering::Relaxed) {
+                    while !cancelled_reader.load(AtomicOrdering::Relaxed)
+                        && !external_cancel.load(AtomicOrdering::Relaxed)
+                    {
                         let (has_data, n_new_seqs) = read_sequence_chunk(
                             reader.as_mut(),
                             fmt,
@@ -2532,6 +2851,7 @@ fn count_files_pipelined(
                             &mut seqs,
                         )?;
                         if !has_data {
+                            bytes_counter.store(file_total, AtomicOrdering::Relaxed);
                             break;
                         }
                         let batch = std::mem::take(&mut seqs);
@@ -2561,6 +2881,10 @@ fn count_files_pipelined(
         let mut read_err: Option<anyhow::Error> = None;
 
         for msg in chunk_rx {
+            if external_cancel.load(AtomicOrdering::Relaxed) {
+                cancelled.store(true, AtomicOrdering::Relaxed);
+                break;
+            }
             let (seqs, n_new_seqs) = match msg {
                 Ok(v) => v,
                 Err(err) => {
@@ -2641,6 +2965,11 @@ fn count_files_pipelined(
                     for (chunk_idx, tables_chunk) in
                         bucket_tables.chunks_mut(SPILL_CHUNK_BUCKETS).enumerate()
                     {
+                        if external_cancel.load(AtomicOrdering::Relaxed) {
+                            cancelled.store(true, AtomicOrdering::Relaxed);
+                            send_failed = true;
+                            break;
+                        }
                         let base_b = chunk_idx * SPILL_CHUNK_BUCKETS;
                         let encoded_chunk: Vec<(usize, Vec<u8>)> = pool.install(|| {
                             tables_chunk
@@ -2677,7 +3006,8 @@ fn count_files_pipelined(
             }
         }
 
-        if read_err.is_none() && raw_buffered > 0 {
+        if read_err.is_none() && !external_cancel.load(AtomicOrdering::Relaxed) && raw_buffered > 0
+        {
             pool.install(|| {
                 bucket_tables.par_iter_mut().enumerate().for_each_init(
                     || {
@@ -2924,6 +3254,8 @@ mod tests {
             canonical: true,
             input_type: "auto".to_string(),
             min_qual: 0,
+            progress_callback: None,
+            cancel: None,
         })
         .unwrap();
 
@@ -3137,6 +3469,8 @@ mod tests {
             canonical: true,
             input_type: "auto".to_string(),
             min_qual: 0,
+            progress_callback: None,
+            cancel: None,
         });
         assert!(err1.is_err(), "FASTQ without '+' line must fail");
 
@@ -3155,6 +3489,8 @@ mod tests {
             canonical: true,
             input_type: "auto".to_string(),
             min_qual: 0,
+            progress_callback: None,
+            cancel: None,
         });
         assert!(
             err2.is_err(),
@@ -3184,6 +3520,8 @@ mod tests {
                 canonical: true,
                 input_type: "fastq".to_string(),
                 min_qual,
+                progress_callback: None,
+                cancel: None,
             });
             assert!(
                 err.is_err(),
@@ -3349,6 +3687,8 @@ mod tests {
             canonical: true,
             input_type: "auto".to_string(),
             min_qual: 0,
+            progress_callback: None,
+            cancel: None,
         })
         .unwrap();
 
@@ -3402,6 +3742,8 @@ mod tests {
             canonical: true,
             input_type: "auto".to_string(),
             min_qual: 0,
+            progress_callback: None,
+            cancel: None,
         })
         .unwrap();
 
@@ -3418,6 +3760,8 @@ mod tests {
             canonical: true,
             input_type: "auto".to_string(),
             min_qual: 0,
+            progress_callback: None,
+            cancel: None,
         })
         .unwrap();
 
@@ -3465,6 +3809,8 @@ mod tests {
             canonical: true,
             input_type: "fastq".to_string(),
             min_qual: 0,
+            progress_callback: None,
+            cancel: None,
         })
         .unwrap();
         assert_eq!(s0.n_sequences, 2);
@@ -3483,6 +3829,8 @@ mod tests {
             canonical: true,
             input_type: "fastq".to_string(),
             min_qual: 20,
+            progress_callback: None,
+            cancel: None,
         })
         .unwrap();
         assert_eq!(s20.n_sequences, 2);
@@ -3501,6 +3849,8 @@ mod tests {
             canonical: true,
             input_type: "fastq".to_string(),
             min_qual: 21,
+            progress_callback: None,
+            cancel: None,
         })
         .unwrap();
         assert_eq!(s21.n_sequences, 2);
@@ -3590,6 +3940,111 @@ mod tests {
         assert_eq!(res.n_total, expected_total);
 
         drop(spill_reader);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kmer_count_reports_per_file_stage1_bytes_and_stage2_buckets() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("janusx_kmer_progress_test_{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let fa_path = dir.join("genome.fa");
+        fs::write(&fa_path, ">c1\nACGTACGTACGT\n").unwrap();
+        let fq_path = dir.join("reads_R1.fq.gz");
+        {
+            let mut enc = GzEncoder::new(File::create(&fq_path).unwrap(), Compression::default());
+            enc.write_all(b"@r1\nACGTACGTACGT\n+\nIIIIIIIIIIII\n")
+                .unwrap();
+            enc.finish().unwrap();
+        }
+        let fa_size = fs::metadata(&fa_path).unwrap().len();
+        let fq_size = fs::metadata(&fq_path).unwrap().len();
+
+        let events = Arc::new(Mutex::new(Vec::<(usize, usize, u64, u64)>::new()));
+        let events_cb = Arc::clone(&events);
+        let cb: KmerCountProgressFn = Arc::new(move |stage, item_idx, done, total| {
+            events_cb
+                .lock()
+                .unwrap()
+                .push((stage, item_idx, done, total));
+            Ok(())
+        });
+
+        let stats = run_kmer_count_checked(KmerCountArgs {
+            input_files: vec![
+                fa_path.to_string_lossy().into_owned(),
+                fq_path.to_string_lossy().into_owned(),
+            ],
+            output_prefix: dir.join("out").to_string_lossy().into_owned(),
+            tmp_dir: dir.join("tmp").to_string_lossy().into_owned(),
+            kmer_len: 5,
+            threads: 4,
+            max_ram_gb: 1,
+            cutoff_min: 1,
+            cutoff_max: 1_000_000,
+            counter_max: 65_535,
+            canonical: true,
+            input_type: "auto".to_string(),
+            min_qual: 0,
+            progress_callback: Some(cb),
+            cancel: None,
+        })
+        .unwrap();
+        assert_eq!(stats.n_sequences, 2);
+
+        let log = events.lock().unwrap();
+        let s1_f0: Vec<(u64, u64)> = log
+            .iter()
+            .filter(|e| e.0 == 1 && e.1 == 0)
+            .map(|e| (e.2, e.3))
+            .collect();
+        let s1_f1: Vec<(u64, u64)> = log
+            .iter()
+            .filter(|e| e.0 == 1 && e.1 == 1)
+            .map(|e| (e.2, e.3))
+            .collect();
+        let s2: Vec<(u64, u64)> = log
+            .iter()
+            .filter(|e| e.0 == 2 && e.1 == 0)
+            .map(|e| (e.2, e.3))
+            .collect();
+        assert_eq!(s1_f0.first().copied(), Some((0, fa_size)));
+        assert_eq!(s1_f0.last().copied(), Some((fa_size, fa_size)));
+        assert_eq!(s1_f1.first().copied(), Some((0, fq_size)));
+        assert_eq!(s1_f1.last().copied(), Some((fq_size, fq_size)));
+        let n_buckets = 1u64 << JXK_DEFAULT_BUCKET_BITS;
+        assert_eq!(s2.first().copied(), Some((0, n_buckets)));
+        assert_eq!(s2.last().copied(), Some((n_buckets, n_buckets)));
+
+        // Pre-set cooperative cancel flag must abort before writing output and clean up temp dir.
+        let cancel_tmp = dir.join("cancel_tmp");
+        let cancel_out = dir.join("cancel_out");
+        let cancel_flag = Arc::new(AtomicBool::new(true));
+        let err = run_kmer_count_checked(KmerCountArgs {
+            input_files: vec![fa_path.to_string_lossy().into_owned()],
+            output_prefix: cancel_out.to_string_lossy().into_owned(),
+            tmp_dir: cancel_tmp.to_string_lossy().into_owned(),
+            kmer_len: 5,
+            threads: 2,
+            max_ram_gb: 1,
+            cutoff_min: 1,
+            cutoff_max: 1_000_000,
+            counter_max: 65_535,
+            canonical: true,
+            input_type: "auto".to_string(),
+            min_qual: 0,
+            progress_callback: None,
+            cancel: Some(cancel_flag),
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("interrupted"));
+        assert!(!resolve_jxk_path(cancel_out.to_string_lossy().as_ref()).exists());
+        assert!(fs::read_dir(&cancel_tmp).unwrap().next().is_none());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

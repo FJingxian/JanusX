@@ -145,6 +145,7 @@ from janusx.script._common.cli_args import (
     add_common_trait_selector_args,
     add_common_variant_filter_args,
     apply_device_env,
+    format_gpu_device_tag,
     parse_trait_selector_specs,
     resolve_trait_selectors,
 )
@@ -19860,7 +19861,10 @@ def _run_gs_pipeline_impl_body(
                 detail = "compact tuning=on"
             elif str(m) in {"BayesA", "BayesB", "BayesC", "BayesR"}:
                 detail = "bayesian marker model"
-            model_rows.append((f"{i}. {_method_display_name(str(m))}", detail))
+            model_disp = _method_display_name(str(m))
+            if (not ibd_mode) and (_is_blup_method(str(m)) or _is_gblup_method(str(m)) or str(m) == "rrBLUP"):
+                model_disp = format_gpu_device_tag(model_disp, opt_in=False)
+            model_rows.append((f"{i}. {model_disp}", detail))
         memory_cfg = _format_gs_memory_cfg(
             args.memory,
             auto_requested=bool(gs_memory_auto_requested),

@@ -52,6 +52,7 @@ from ._common.cli_args import (
     add_common_thread_arg,
     add_common_variant_filter_args,
     apply_device_env,
+    format_gpu_device_tag,
 )
 from ._common.config_render import emit_cli_configuration
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
@@ -364,9 +365,11 @@ def _emit_grm_configuration(
             ("Save as text", args.txt),
         ]
     else:
+        grm_method_label = "Centered" if args.method == 1 else "Standardized/weighted"
+        grm_gpu_enabled = bool(args.sparse is None and args.part is None and args.part_group is None)
         general_rows = [
             ("Genotype file", gfile),
-            ("GRM method", "Centered" if args.method == 1 else "Standardized/weighted"),
+            ("GRM method", format_gpu_device_tag(grm_method_label, opt_in=False, enabled=grm_gpu_enabled)),
             ("Sparse GRM cutoff", "disabled" if args.sparse is None else args.sparse),
             ("MAF threshold", args.maf),
             ("Missing rate", args.geno),

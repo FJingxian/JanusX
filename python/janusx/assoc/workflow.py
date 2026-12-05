@@ -121,6 +121,7 @@ from janusx.script._common.cli_args import (
     add_common_trait_selector_args,
     add_common_variant_filter_args,
     apply_device_env,
+    format_gpu_device_tag,
     parse_trait_selector_specs,
     resolve_trait_selectors,
     trait_selector_help_text,
@@ -885,22 +886,23 @@ def _gwas_splmm_requested(args) -> bool:
     return len(_gwas_splmm_run_configs(args)) > 0
 
 
-def _format_gwas_models_executed(args) -> str:
+def _format_gwas_models_executed(args, *, show_device_candidate: bool = False) -> str:
+    gpu_eligible = show_device_candidate and not bool(getattr(args, "ibd", None))
     models: list[str] = []
     if bool(args.lm):
-        models.append("LM")
+        models.append(format_gpu_device_tag("LM", opt_in=False, enabled=gpu_eligible))
     if bool(args.lmm):
         models.append("LMM")
     if bool(getattr(args, "lmm2", False)):
         models.append("LMM2")
     if bool(args.fvlmm):
-        models.append("FvLMM")
+        models.append(format_gpu_device_tag("FvLMM", opt_in=False, enabled=gpu_eligible))
     for splmm_cfg in _gwas_splmm_run_configs(args):
         label = str(splmm_cfg.get("model_label", "")).strip()
         if label != "":
             models.append(label)
     if bool(args.farmcpu):
-        models.append("FarmCPU")
+        models.append(format_gpu_device_tag("FarmCPU", opt_in=False, enabled=gpu_eligible))
     if bool(args.algwas):
         models.append("ALGWAS")
     return ", ".join(models) if len(models) > 0 else "None"
@@ -8419,7 +8421,7 @@ def _run_gwas_pipeline_impl(
             ("Phenotype cols", args.ncol if args.ncol is not None else "All"),
             ("BED backend", bed_backend_policy),
             ("Packed route", packed_route_status_preflight),
-            ("Models", _format_gwas_models_executed(args)),
+            ("Models", _format_gwas_models_executed(args, show_device_candidate=True)),
             ("GRM option", args.grm),
             ("Q option", args.qcov),
             ("MAF threshold", args.maf),

@@ -55,7 +55,9 @@ __all__ = [
     "add_common_trait_selector_args",
     "add_common_variant_filter_args",
     "apply_device_env",
+    "format_gpu_device_tag",
     "normalize_device_spec",
+    "resolve_active_gpu_device_tag",
     "covariate_file_help_text",
     "covariate_file_or_site_help_text",
     "grm_option_help_text",
@@ -774,6 +776,71 @@ def apply_device_env(device: str | None, *, validate: bool = True) -> str:
                 "Run 'jx -device' to inspect available devices."
             )
     return spec
+
+
+def resolve_active_gpu_device_tag(*, opt_in: bool = False) -> str | None:
+    """Return the GPU candidate selected by device policy, if available."""
+    import os
+
+    raw = ""
+    for var in ("JX_BED2BIT_GPU", "JX_DEVICE"):
+        val = str(os.environ.get(var, "")).strip().lower()
+        if val:
+            raw = val
+            break
+    if raw in {"off", "0", "false", "no", "cpu"}:
+        return None
+    if raw in {"", "auto"}:
+        if opt_in:
+            return None
+        mode = "auto"
+    else:
+        mode = "force"
+
+    try:
+        from janusx import janusx as core
+
+        if not hasattr(core, "bed2bit_gpu_list_devices"):
+            return None
+        devices = core.bed2bit_gpu_list_devices()
+    except Exception:
+        return None
+    if not devices:
+        return None
+
+    if mode == "auto" or raw in {"gpu", "on", "1", "true", "yes", "force"}:
+        return str(devices[0][0])
+
+    m = _DEVICE_INDEXED_RE.match(raw)
+    if m is not None:
+        prefix, idx = m.group(1), int(m.group(2))
+        if prefix == "gpu":
+            target = f"gpu{idx}"
+            for dev_id, *_ in devices:
+                if str(dev_id).lower() == target:
+                    return str(dev_id)
+            return None
+        backend_target = "ascend" if prefix == "npu" else prefix
+        for dev_id, backend, local_idx, *_ in devices:
+            if str(backend).lower() == backend_target and int(local_idx) == idx:
+                return str(dev_id)
+        return None
+
+    backend_target = "ascend" if raw in {"npu", "cann"} else raw
+    for dev_id, backend, *_ in devices:
+        if str(backend).lower() == backend_target:
+            return str(dev_id)
+    return None
+
+
+def format_gpu_device_tag(label: str, *, opt_in: bool = False, enabled: bool = True) -> str:
+    """Append the candidate GPU to a configuration label."""
+    if not enabled:
+        return str(label)
+    dev = resolve_active_gpu_device_tag(opt_in=opt_in)
+    if dev:
+        return f"{label} [{dev} candidate]"
+    return str(label)
 
 
 def add_common_device_arg(

@@ -3224,6 +3224,125 @@ fn fill_grm_gpu_chunk(
     Ok(())
 }
 
+/// Exact per-candidate-chunk peak GPU memory footprint for 2-slot GRM streaming.
+/// Computes panel allocations from the candidate `rows` rather than `n_total`, so
+/// tight budgets shrink `rows` instead of prematurely falling back to CPU.
+fn grm_gpu_peak_bytes_for_rows(
+    backend_tag: &str,
+    retained_staging_bytes: u64,
+    n_samples: usize,
+    bytes_per_snp: usize,
+    use_fp16: bool,
+    rows: usize,
+) -> u64 {
+    const MAX_PANEL_BYTES: u64 = 128 * 1024 * 1024;
+    let n_aligned = ((n_samples as u64).saturating_add(31) & !31u64).max(32);
+    let grm_out_bytes = n_aligned.saturating_mul(n_aligned).saturating_mul(4);
+    let rows_u64 = rows as u64;
+    let panel_bytes = if backend_tag == "ascend" {
+        let f32_panel = rows_u64
+            .saturating_mul(n_aligned)
+            .saturating_mul(4)
+            .min(MAX_PANEL_BYTES);
+        let f16_panel = if use_fp16 {
+            rows_u64
+                .saturating_mul(n_aligned)
+                .saturating_mul(2)
+                .min(MAX_PANEL_BYTES / 2)
+        } else {
+            0
+        };
+        f32_panel.saturating_add(f16_panel)
+    } else {
+        let elem_bytes = if use_fp16 { 2u64 } else { 4u64 };
+        rows_u64
+            .saturating_mul(n_aligned)
+            .saturating_mul(elem_bytes)
+            .min(MAX_PANEL_BYTES)
+    };
+    let two_slot_packed_bytes = rows_u64
+        .saturating_mul((bytes_per_snp as u64).saturating_add(16))
+        .saturating_mul(2);
+    let workspace_bytes = 64u64 * 1024 * 1024;
+    retained_staging_bytes
+        .saturating_add(grm_out_bytes)
+        .saturating_add(panel_bytes)
+        .saturating_add(two_slot_packed_bytes)
+        .saturating_add(workspace_bytes)
+}
+
+/// Plans the largest GRM streaming chunk row count (up to the 128 MiB / 32,768-row
+/// default target, aligned down to 32 rows) whose exact peak fits within `budget_bytes`.
+/// Automatically shrinks the chunk when a large block does not fit, and returns `None`
+/// only when even `min_rows` exceeds `budget_bytes`.
+#[allow(clippy::too_many_arguments)]
+fn plan_grm_gpu_chunk_rows_from_budget(
+    backend_tag: &str,
+    budget_bytes: u64,
+    retained_staging_bytes: u64,
+    n_samples: usize,
+    bytes_per_snp: usize,
+    use_fp16: bool,
+    min_rows: usize,
+    max_rows: usize,
+    total_rows: usize,
+) -> Option<usize> {
+    if total_rows == 0 || budget_bytes == 0 || n_samples == 0 || bytes_per_snp == 0 {
+        return None;
+    }
+    let cap_max = max_rows.max(1).min(total_rows);
+    let cap_min = min_rows.max(1).min(cap_max);
+    if grm_gpu_peak_bytes_for_rows(
+        backend_tag,
+        retained_staging_bytes,
+        n_samples,
+        bytes_per_snp,
+        use_fp16,
+        cap_min,
+    ) > budget_bytes
+    {
+        return None;
+    }
+    const DEFAULT_SLOT_CAP: u64 = 128 * 1024 * 1024;
+    let n_aligned = ((n_samples as u64).saturating_add(31) & !31u64).max(32);
+    let elem_bytes = if use_fp16 { 2u64 } else { 4u64 };
+    let row_weight = (bytes_per_snp as u64)
+        .saturating_add(16)
+        .saturating_add(n_aligned.saturating_mul(elem_bytes))
+        .max(1);
+    let target_hi =
+        ((DEFAULT_SLOT_CAP / row_weight).min(usize::MAX as u64) as usize).clamp(cap_min, cap_max);
+
+    let mut lo = cap_min;
+    let mut hi = target_hi;
+    let mut best = cap_min;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let peak = grm_gpu_peak_bytes_for_rows(
+            backend_tag,
+            retained_staging_bytes,
+            n_samples,
+            bytes_per_snp,
+            use_fp16,
+            mid,
+        );
+        if peak <= budget_bytes {
+            best = mid;
+            lo = mid.saturating_add(1);
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let aligned = if best >= 32 {
+        (best & !31usize).max(cap_min)
+    } else {
+        best.max(1)
+    };
+    Some(aligned)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn grm_stream_bed_gpu_f32(
     gpu_ctx: &crate::bed2bit_gpu::Bed2BitGpuContext,
@@ -3247,18 +3366,6 @@ fn grm_stream_bed_gpu_f32(
             "snps_only filter requires BED site metadata during GRM scan".to_string(),
         ));
     }
-    let chunk_rows = std::env::var("JX_GRM_GPU_CHUNK_ROWS")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(16_384usize)
-        .min(n_total)
-        .max(1);
-    let flush_every = std::env::var("JX_GRM_GPU_FLUSH_EVERY")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(16usize);
     let use_fp16 = std::env::var("JX_GRM_GPU_PREC")
         .ok()
         .map(|s| {
@@ -3268,6 +3375,35 @@ fn grm_stream_bed_gpu_f32(
             )
         })
         .unwrap_or(false);
+    let planned_rows = plan_grm_gpu_chunk_rows_from_budget(
+        gpu_ctx.backend_tag(),
+        gpu_ctx.gpu_budget_bytes(),
+        gpu_ctx.current_staging_bytes(),
+        n_samples,
+        bytes_per_snp,
+        use_fp16,
+        256,
+        32_768,
+        n_total,
+    )
+    .ok_or_else(|| {
+        GrmGpuError::Recoverable(
+            "GPU memory budget (80%) insufficient for 2-slot GRM streaming".to_string(),
+        )
+    })?;
+    let chunk_rows = std::env::var("JX_GRM_GPU_CHUNK_ROWS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .map(|v| v.min(planned_rows))
+        .unwrap_or(planned_rows)
+        .min(n_total)
+        .max(1);
+    let flush_every = std::env::var("JX_GRM_GPU_FLUSH_EVERY")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(16usize);
     let mut accum = gpu_ctx
         .create_grm_accum(n_samples, chunk_rows, bytes_per_snp, use_fp16, flush_every)
         .map_err(GrmGpuError::Recoverable)?;
@@ -4593,5 +4729,142 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn grm_gpu_chunk_planner_shrinks_instead_of_premature_cpu_fallback() {
+        const MIB: u64 = 1024 * 1024;
+        // Ascend FP16 GRM: 2,048 samples, 224 MiB free + 384 MiB retained staging -> 80% = 486.4 MiB.
+        // Full 16,384-row block exceeds 486.4 MiB, but shrinking to a smaller chunk fits cleanly.
+        let budget = (608u64 * MIB).saturating_mul(4) / 5;
+        let retained_staging = 384u64 * MIB;
+        let shrunk = super::plan_grm_gpu_chunk_rows_from_budget(
+            "ascend",
+            budget,
+            retained_staging,
+            2048,
+            512,
+            true,
+            256,
+            32_768,
+            100_000,
+        );
+        let rows = shrunk.expect("should shrink chunk rather than prematurely falling back to CPU");
+        assert!(
+            rows >= 256 && rows < 16_384,
+            "unexpected shrunk rows={rows}"
+        );
+        assert_eq!(rows % 32, 0);
+        let peak =
+            super::grm_gpu_peak_bytes_for_rows("ascend", retained_staging, 2048, 512, true, rows);
+        assert!(peak <= budget, "peak {peak} exceeded budget {budget}");
+
+        // Truly insufficient budget (only 64 MiB free + 384 MiB staging -> 80% = 358.4 MiB < 384 MiB)
+        let tiny_budget = (448u64 * MIB).saturating_mul(4) / 5;
+        let none_fit = super::plan_grm_gpu_chunk_rows_from_budget(
+            "ascend",
+            tiny_budget,
+            retained_staging,
+            2048,
+            512,
+            true,
+            256,
+            32_768,
+            100_000,
+        );
+        assert_eq!(none_fit, None);
+    }
+
+    #[test]
+    fn grm_planner_and_bridge_guard_share_exact_80pct_device_budget() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        // Exact bridge formula (shared by cuda_bridge.cu and ascend_bridge.cpp):
+        // reserve_20pct = total_mem / 5; headroom = free_mem.saturating_sub(reserve_20pct);
+        // usable_budget = retained_staging + headroom (fail-closed: 0 when total_mem == 0).
+        let bridge_budget = |free_mem: u64, total_mem: u64, retained: u64| -> u64 {
+            if total_mem == 0 {
+                return 0;
+            }
+            let reserve_20pct = total_mem / 5;
+            let headroom = free_mem.saturating_sub(reserve_20pct);
+            retained.saturating_add(headroom).min(total_mem)
+        };
+        let bridge_allows_delta = |free_mem: u64, total_mem: u64, delta: u64| -> bool {
+            if delta == 0 {
+                return true;
+            }
+            if total_mem == 0 {
+                return false;
+            }
+            let reserve_20pct = total_mem / 5;
+            free_mem > reserve_20pct && delta <= (free_mem - reserve_20pct)
+        };
+
+        // Case 1: 64 GiB card with 224 MiB free + 384 MiB retained staging ->
+        // bridge allows 0 bytes; Rust planner must also return None (no mismatch).
+        let b64 = bridge_budget(224 * MIB, 64 * GIB, 384 * MIB);
+        assert_eq!(b64, 384 * MIB);
+        assert!(!bridge_allows_delta(224 * MIB, 64 * GIB, 1));
+        assert_eq!(
+            super::plan_grm_gpu_chunk_rows_from_budget(
+                "ascend",
+                b64,
+                384 * MIB,
+                2048,
+                512,
+                true,
+                256,
+                32_768,
+                100_000,
+            ),
+            None
+        );
+
+        // Case 2: 2 GiB card with 560 MiB free + 384 MiB retained staging ->
+        // reserve_20pct = 409.6 MiB, headroom = 150.4 MiB -> Rust shrinks chunk,
+        // and the bridge's actual grm_accum_create allocation MUST pass the guard.
+        let free2 = 560 * MIB;
+        let total2 = 2 * GIB;
+        let b2 = bridge_budget(free2, total2, 384 * MIB);
+        let rows = super::plan_grm_gpu_chunk_rows_from_budget(
+            "ascend",
+            b2,
+            384 * MIB,
+            2048,
+            512,
+            true,
+            256,
+            32_768,
+            100_000,
+        )
+        .expect("should shrink chunk to fit 150.4 MiB headroom");
+        let n_aligned = 2048u64;
+        let grm_out = n_aligned * n_aligned * 4;
+        let f32_panel = (rows as u64 * n_aligned * 4).min(128 * MIB);
+        let f16_panel = (rows as u64 * n_aligned * 2).min(64 * MIB);
+        let actual_bridge_alloc = grm_out + f32_panel + f16_panel;
+        assert!(
+            bridge_allows_delta(free2, total2, actual_bridge_alloc),
+            "planned rows={rows} produced bridge alloc {actual_bridge_alloc} rejected by guard"
+        );
+
+        // Case 3: Query failure (total_mem == 0) is strictly fail-closed on both sides.
+        assert_eq!(bridge_budget(0, 0, 384 * MIB), 0);
+        assert!(!bridge_allows_delta(0, 0, 64));
+        assert_eq!(
+            super::plan_grm_gpu_chunk_rows_from_budget(
+                "ascend",
+                0,
+                384 * MIB,
+                2048,
+                512,
+                true,
+                256,
+                32_768,
+                100_000,
+            ),
+            None
+        );
     }
 }

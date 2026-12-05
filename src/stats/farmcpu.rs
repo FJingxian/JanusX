@@ -1625,6 +1625,7 @@ struct FarmcpuGpuTelemetry {
     backend: Option<String>,
     preload_secs: f64,
     resident_ok: u64,
+    stream_ok: u64,
     cpu_fallback: u64,
     gpu_secs: f64,
     stats_secs: f64,
@@ -1633,11 +1634,251 @@ struct FarmcpuGpuTelemetry {
 
 struct FarmcpuGpuResidentCache {
     ctx: std::sync::Arc<crate::bed2bit_gpu::Bed2BitGpuContext>,
-    mat: crate::bed2bit_gpu::Bed2BitPackedMatrix,
+    mat: Option<crate::bed2bit_gpu::Bed2BitPackedMatrix>,
     ss_centered_f64: Vec<f64>,
     miss_count: Vec<u32>,
     n_samples: usize,
     sample_identity: bool,
+    bytes_per_snp: usize,
+    n_active: usize,
+    impute_major: bool,
+    count_plan: Option<crate::bed2bit_gpu::Bit2SubsetCountPlan>,
+}
+
+struct FarmcpuGpuStreamSlot {
+    row_start: usize,
+    n_block: usize,
+    packed: Vec<u8>,
+    lut4: Vec<f32>,
+    ss_centered_f64: Vec<f64>,
+    miss_count: Vec<u32>,
+}
+
+impl FarmcpuGpuStreamSlot {
+    fn new(max_rows: usize, bytes_per_snp: usize) -> Self {
+        Self {
+            row_start: 0,
+            n_block: 0,
+            packed: vec![0u8; max_rows.saturating_mul(bytes_per_snp)],
+            lut4: vec![0.0_f32; max_rows.saturating_mul(4)],
+            ss_centered_f64: vec![0.0_f64; max_rows],
+            miss_count: vec![0u32; max_rows],
+        }
+    }
+}
+
+fn plan_farmcpu_gpu_stream_rows(
+    ctx: &crate::bed2bit_gpu::Bed2BitGpuContext,
+    bytes_per_snp: usize,
+    n_samples: usize,
+    rhs_cols: usize,
+    m: usize,
+) -> Option<usize> {
+    let rhs_bytes = (n_samples as u64)
+        .saturating_mul(rhs_cols.max(1) as u64)
+        .saturating_mul(4);
+    // Ascend gemm_fwd additionally allocates an unpacked FP32 device panel (~128 MiB)
+    // plus aclnn/Cube operator workspace inside ascend_bridge.cpp.
+    let fixed_scratch: u64 = if ctx.backend_tag() == "ascend" {
+        256 * 1024 * 1024
+    } else {
+        64 * 1024 * 1024
+    };
+    let reserved_bytes = rhs_bytes.saturating_add(fixed_scratch);
+    let bytes_per_row = (bytes_per_snp as u64)
+        .saturating_add(16)
+        .saturating_add((rhs_cols.max(1) as u64).saturating_mul(4));
+    ctx.plan_double_buffer_chunk_rows(
+        reserved_bytes,
+        bytes_per_row,
+        256 * 1024 * 1024,
+        1024,
+        FARMCPU_GPU_SLAB_ROWS,
+        m,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_farmcpu_gpu_stream_slot(
+    slot: &mut FarmcpuGpuStreamSlot,
+    packed_source: &FarmcpuPackedSource<'_>,
+    scan_reader: &mut Option<PackedBedSourceReader>,
+    read_scratch: &mut Vec<u8>,
+    bytes_per_snp: usize,
+    row_flip: &[bool],
+    row_maf: &[f32],
+    row_indices: Option<&[usize]>,
+    row_start: usize,
+    n_block: usize,
+    n_active: usize,
+    count_plan: &crate::bed2bit_gpu::Bit2SubsetCountPlan,
+    impute_major: bool,
+    pool: Option<&std::sync::Arc<rayon::ThreadPool>>,
+) -> Result<(), String> {
+    slot.row_start = row_start;
+    slot.n_block = n_block;
+    if n_block == 0 {
+        return Ok(());
+    }
+    let row_end = row_start + n_block;
+    let need_compact = n_block.saturating_mul(bytes_per_snp);
+    if slot.packed.len() < need_compact {
+        slot.packed.resize(need_compact, 0);
+    }
+    if slot.lut4.len() < n_block.saturating_mul(4) {
+        slot.lut4.resize(n_block.saturating_mul(4), 0.0);
+    }
+    if slot.ss_centered_f64.len() < n_block {
+        slot.ss_centered_f64.resize(n_block, 0.0);
+    }
+    if slot.miss_count.len() < n_block {
+        slot.miss_count.resize(n_block, 0);
+    }
+
+    match packed_source {
+        FarmcpuPackedSource::Slice { packed_flat, .. } => {
+            if let Some(ridx) = row_indices {
+                let block_src = &ridx[row_start..row_end];
+                let first = block_src[0];
+                let is_contig = block_src.iter().enumerate().all(|(i, &r)| r == first + i);
+                if is_contig {
+                    let off = first.saturating_mul(bytes_per_snp);
+                    slot.packed[..need_compact]
+                        .copy_from_slice(&packed_flat[off..off + need_compact]);
+                } else {
+                    for (local_i, &src_row) in block_src.iter().enumerate() {
+                        let src_off = src_row.saturating_mul(bytes_per_snp);
+                        let dst_off = local_i.saturating_mul(bytes_per_snp);
+                        slot.packed[dst_off..dst_off + bytes_per_snp]
+                            .copy_from_slice(&packed_flat[src_off..src_off + bytes_per_snp]);
+                    }
+                }
+            } else {
+                let off = row_start.saturating_mul(bytes_per_snp);
+                slot.packed[..need_compact].copy_from_slice(&packed_flat[off..off + need_compact]);
+            }
+        }
+        FarmcpuPackedSource::Stream { .. } => {
+            let reader = scan_reader
+                .as_mut()
+                .ok_or_else(|| "missing FarmCPU stream reader".to_string())?;
+            if let Some(ridx) = row_indices {
+                let block_src = &ridx[row_start..row_end];
+                let first = block_src[0];
+                let is_contig = block_src.iter().enumerate().all(|(i, &r)| r == first + i);
+                if is_contig {
+                    let got = reader.read_source_block(
+                        first,
+                        n_block,
+                        &mut slot.packed[..need_compact],
+                    )?;
+                    if got != n_block {
+                        return Err(format!(
+                            "FarmCPU GPU stream short read: expected {n_block}, got {got}"
+                        ));
+                    }
+                } else {
+                    let is_sorted = block_src.windows(2).all(|w| w[0] <= w[1]);
+                    let span = if is_sorted {
+                        block_src[n_block - 1]
+                            .saturating_sub(first)
+                            .saturating_add(1)
+                    } else {
+                        usize::MAX
+                    };
+                    if is_sorted && span <= n_block.saturating_mul(4).max(4096) && span <= 65_536 {
+                        let need_span = span.saturating_mul(bytes_per_snp);
+                        if read_scratch.len() < need_span {
+                            read_scratch.resize(need_span, 0);
+                        }
+                        let got = reader.read_source_block(
+                            first,
+                            span,
+                            &mut read_scratch[..need_span],
+                        )?;
+                        if got != span {
+                            return Err(format!(
+                                "FarmCPU GPU stream short span read: expected {span}, got {got}"
+                            ));
+                        }
+                        for (local_i, &src_row) in block_src.iter().enumerate() {
+                            let rel = src_row - first;
+                            let src_off = rel.saturating_mul(bytes_per_snp);
+                            let dst_off = local_i.saturating_mul(bytes_per_snp);
+                            slot.packed[dst_off..dst_off + bytes_per_snp]
+                                .copy_from_slice(&read_scratch[src_off..src_off + bytes_per_snp]);
+                        }
+                    } else {
+                        reader
+                            .read_source_rows_sparse(block_src, &mut slot.packed[..need_compact])?;
+                    }
+                }
+            } else {
+                let got = reader.read_source_block(
+                    row_start,
+                    n_block,
+                    &mut slot.packed[..need_compact],
+                )?;
+                if got != n_block {
+                    return Err(format!(
+                        "FarmCPU GPU stream short read: expected {n_block}, got {got}"
+                    ));
+                }
+            }
+        }
+    }
+
+    let n_u64 = n_active as u64;
+    let inv_n = 1.0_f64 / (n_active as f64);
+    let block_packed = &slot.packed[..need_compact];
+    let ss_slice = &mut slot.ss_centered_f64[..n_block];
+    let miss_slice = &mut slot.miss_count[..n_block];
+    let lut_slice = &mut slot.lut4[..n_block.saturating_mul(4)];
+    let flip_slice = &row_flip[row_start..row_end];
+    let maf_slice = &row_maf[row_start..row_end];
+    let mut fill_stats = || {
+        ss_slice
+            .par_iter_mut()
+            .zip(miss_slice.par_iter_mut())
+            .zip(lut_slice.par_chunks_mut(4))
+            .enumerate()
+            .for_each(|(local_i, ((ss_dst, miss_dst), lut_dst))| {
+                let row = &block_packed[local_i * bytes_per_snp..(local_i + 1) * bytes_per_snp];
+                let (c0, c2, c3) = count_plan.count_c023(row);
+                let c1 = n_u64.saturating_sub(c0 + c2 + c3);
+                let mean_g = (2.0_f64 * maf_slice[local_i] as f64).clamp(0.0_f64, 2.0_f64);
+                let missing_g = additive_missing_impute_value(mean_g, impute_major);
+                let (v0, v3) = if flip_slice[local_i] {
+                    (2.0_f64, 0.0_f64)
+                } else {
+                    (0.0_f64, 2.0_f64)
+                };
+                let v1 = missing_g;
+                let v2 = 1.0_f64;
+                let g_bar =
+                    ((c0 as f64) * v0 + (c1 as f64) * v1 + (c2 as f64) * v2 + (c3 as f64) * v3)
+                        * inv_n;
+                let d0 = v0 - g_bar;
+                let d1 = v1 - g_bar;
+                let d2 = v2 - g_bar;
+                let d3 = v3 - g_bar;
+                lut_dst[0] = d0 as f32;
+                lut_dst[1] = d1 as f32;
+                lut_dst[2] = d2 as f32;
+                lut_dst[3] = d3 as f32;
+                *ss_dst = (c0 as f64) * (d0 * d0)
+                    + (c1 as f64) * (d1 * d1)
+                    + (c2 as f64) * (d2 * d2)
+                    + (c3 as f64) * (d3 * d3);
+                *miss_dst = c1.min(u32::MAX as u64) as u32;
+            });
+    };
+    if let Some(p) = pool {
+        p.install(fill_stats);
+    } else {
+        fill_stats();
+    }
+    Ok(())
 }
 
 struct FarmcpuGpuOrthoRhs {
@@ -1824,191 +2065,104 @@ fn build_farmcpu_gpu_resident_cache(
     if bytes_per_snp == 0 || packed_source.bytes_per_snp() != bytes_per_snp {
         return None;
     }
-    let packed_bytes = m.checked_mul(bytes_per_snp)?;
-    if !ctx.can_hold_resident(packed_bytes, m) {
-        return None;
-    }
     let count_plan = crate::bed2bit_gpu::Bit2SubsetCountPlan::new(bytes_per_snp, sample_idx)?;
     let sample_identity =
         sample_idx.len() == n_samples && sample_idx.iter().enumerate().all(|(i, &s)| i == s);
     let impute_major = farmcpu_raw_major_impute_enabled();
-    let preload_t0 = Instant::now();
+    let force_stream = env_truthy("JX_FARMCPU_GPU_STREAM");
+    let packed_bytes = m.checked_mul(bytes_per_snp);
+    let try_resident = farmcpu_gpu_resident_enabled()
+        && !force_stream
+        && packed_bytes
+            .map(|pb| ctx.can_hold_resident(pb, m))
+            .unwrap_or(false);
 
-    let mut mat = ctx
-        .create_packed_matrix_streaming(bytes_per_snp, &[], m, n_samples)
-        .ok()?;
-    let mut ss_centered_f64 = vec![0.0_f64; m];
-    let mut miss_count = vec![0u32; m];
-    let mut lut_block = vec![0.0_f32; FARMCPU_GPU_PRELOAD_ROWS.saturating_mul(4)];
-    let mut scan_reader = packed_source.open_scan_reader().ok()?;
-    let mut read_scratch = Vec::<u8>::new();
-    let mut compact_scratch = Vec::<u8>::new();
-    let n_u64 = n as u64;
-    let inv_n = 1.0_f64 / (n as f64);
+    if try_resident {
+        let preload_t0 = Instant::now();
+        if let Ok(mut mat) = ctx.create_packed_matrix_streaming(bytes_per_snp, &[], m, n_samples) {
+            let mut ss_centered_f64 = vec![0.0_f64; m];
+            let mut miss_count = vec![0u32; m];
+            let mut slot =
+                FarmcpuGpuStreamSlot::new(FARMCPU_GPU_PRELOAD_ROWS.min(m), bytes_per_snp);
+            let mut scan_reader = packed_source.open_scan_reader().ok().flatten();
+            let mut read_scratch = Vec::<u8>::new();
+            let mut preload_ok = true;
 
-    let mut row_start = 0usize;
-    while row_start < m {
-        let row_end = (row_start + FARMCPU_GPU_PRELOAD_ROWS).min(m);
-        let n_block = row_end - row_start;
-        let need_compact = n_block.saturating_mul(bytes_per_snp);
-
-        let block_packed: &[u8] = match packed_source {
-            FarmcpuPackedSource::Slice { packed_flat, .. } => {
-                if let Some(ridx) = row_indices {
-                    let block_src = &ridx[row_start..row_end];
-                    let first = block_src[0];
-                    let is_contig = block_src.iter().enumerate().all(|(i, &r)| r == first + i);
-                    if is_contig {
-                        let off = first.saturating_mul(bytes_per_snp);
-                        &packed_flat[off..off + need_compact]
-                    } else {
-                        if compact_scratch.len() < need_compact {
-                            compact_scratch.resize(need_compact, 0);
-                        }
-                        for (local_i, &src_row) in block_src.iter().enumerate() {
-                            let src_off = src_row.saturating_mul(bytes_per_snp);
-                            let dst_off = local_i.saturating_mul(bytes_per_snp);
-                            compact_scratch[dst_off..dst_off + bytes_per_snp]
-                                .copy_from_slice(&packed_flat[src_off..src_off + bytes_per_snp]);
-                        }
-                        &compact_scratch[..need_compact]
-                    }
-                } else {
-                    let off = row_start.saturating_mul(bytes_per_snp);
-                    &packed_flat[off..off + need_compact]
+            let mut row_start = 0usize;
+            while row_start < m {
+                let row_end = (row_start + FARMCPU_GPU_PRELOAD_ROWS).min(m);
+                let n_block = row_end - row_start;
+                if fill_farmcpu_gpu_stream_slot(
+                    &mut slot,
+                    packed_source,
+                    &mut scan_reader,
+                    &mut read_scratch,
+                    bytes_per_snp,
+                    row_flip,
+                    row_maf,
+                    row_indices,
+                    row_start,
+                    n_block,
+                    n,
+                    &count_plan,
+                    impute_major,
+                    pool,
+                )
+                .is_err()
+                {
+                    preload_ok = false;
+                    break;
                 }
+                let need_compact = n_block.saturating_mul(bytes_per_snp);
+                if mat
+                    .write_rows(row_start, n_block, &slot.packed[..need_compact])
+                    .is_err()
+                    || mat
+                        .write_luts(row_start, n_block, &slot.lut4[..n_block.saturating_mul(4)])
+                        .is_err()
+                {
+                    preload_ok = false;
+                    break;
+                }
+                ss_centered_f64[row_start..row_end]
+                    .copy_from_slice(&slot.ss_centered_f64[..n_block]);
+                miss_count[row_start..row_end].copy_from_slice(&slot.miss_count[..n_block]);
+                row_start = row_end;
             }
-            FarmcpuPackedSource::Stream { .. } => {
-                let reader = scan_reader.as_mut()?;
-                if compact_scratch.len() < need_compact {
-                    compact_scratch.resize(need_compact, 0);
-                }
-                if let Some(ridx) = row_indices {
-                    let block_src = &ridx[row_start..row_end];
-                    let first = block_src[0];
-                    let is_contig = block_src.iter().enumerate().all(|(i, &r)| r == first + i);
-                    if is_contig {
-                        let got = reader
-                            .read_source_block(first, n_block, &mut compact_scratch[..need_compact])
-                            .ok()?;
-                        if got != n_block {
-                            return None;
-                        }
-                    } else {
-                        let is_sorted = block_src.windows(2).all(|w| w[0] <= w[1]);
-                        let span = if is_sorted {
-                            block_src[n_block - 1]
-                                .saturating_sub(first)
-                                .saturating_add(1)
-                        } else {
-                            usize::MAX
-                        };
-                        if is_sorted
-                            && span <= n_block.saturating_mul(4).max(4096)
-                            && span <= 65_536
-                        {
-                            let need_span = span.saturating_mul(bytes_per_snp);
-                            if read_scratch.len() < need_span {
-                                read_scratch.resize(need_span, 0);
-                            }
-                            let got = reader
-                                .read_source_block(first, span, &mut read_scratch[..need_span])
-                                .ok()?;
-                            if got != span {
-                                return None;
-                            }
-                            for (local_i, &src_row) in block_src.iter().enumerate() {
-                                let rel = src_row - first;
-                                let src_off = rel.saturating_mul(bytes_per_snp);
-                                let dst_off = local_i.saturating_mul(bytes_per_snp);
-                                compact_scratch[dst_off..dst_off + bytes_per_snp].copy_from_slice(
-                                    &read_scratch[src_off..src_off + bytes_per_snp],
-                                );
-                            }
-                        } else {
-                            reader
-                                .read_source_rows_sparse(
-                                    block_src,
-                                    &mut compact_scratch[..need_compact],
-                                )
-                                .ok()?;
-                        }
-                    }
-                } else {
-                    let got = reader
-                        .read_source_block(row_start, n_block, &mut compact_scratch[..need_compact])
-                        .ok()?;
-                    if got != n_block {
-                        return None;
-                    }
-                }
-                &compact_scratch[..need_compact]
-            }
-        };
-
-        mat.write_rows(row_start, n_block, block_packed).ok()?;
-
-        let ss_slice = &mut ss_centered_f64[row_start..row_end];
-        let miss_slice = &mut miss_count[row_start..row_end];
-        let lut_slice = &mut lut_block[..n_block.saturating_mul(4)];
-        let flip_slice = &row_flip[row_start..row_end];
-        let maf_slice = &row_maf[row_start..row_end];
-        let mut fill_stats = || {
-            ss_slice
-                .par_iter_mut()
-                .zip(miss_slice.par_iter_mut())
-                .zip(lut_slice.par_chunks_mut(4))
-                .enumerate()
-                .for_each(|(local_i, ((ss_dst, miss_dst), lut_dst))| {
-                    let row = &block_packed[local_i * bytes_per_snp..(local_i + 1) * bytes_per_snp];
-                    let (c0, c2, c3) = count_plan.count_c023(row);
-                    let c1 = n_u64.saturating_sub(c0 + c2 + c3);
-                    let mean_g = (2.0_f64 * maf_slice[local_i] as f64).clamp(0.0_f64, 2.0_f64);
-                    let missing_g = additive_missing_impute_value(mean_g, impute_major);
-                    let (v0, v3) = if flip_slice[local_i] {
-                        (2.0_f64, 0.0_f64)
-                    } else {
-                        (0.0_f64, 2.0_f64)
-                    };
-                    let v1 = missing_g;
-                    let v2 = 1.0_f64;
-                    let g_bar =
-                        ((c0 as f64) * v0 + (c1 as f64) * v1 + (c2 as f64) * v2 + (c3 as f64) * v3)
-                            * inv_n;
-                    let d0 = v0 - g_bar;
-                    let d1 = v1 - g_bar;
-                    let d2 = v2 - g_bar;
-                    let d3 = v3 - g_bar;
-                    lut_dst[0] = d0 as f32;
-                    lut_dst[1] = d1 as f32;
-                    lut_dst[2] = d2 as f32;
-                    lut_dst[3] = d3 as f32;
-                    *ss_dst = (c0 as f64) * (d0 * d0)
-                        + (c1 as f64) * (d1 * d1)
-                        + (c2 as f64) * (d2 * d2)
-                        + (c3 as f64) * (d3 * d3);
-                    *miss_dst = c1.min(u32::MAX as u64) as u32;
+            if preload_ok {
+                telemetry.backend = Some(format!("{}:resident", ctx.backend_tag()));
+                telemetry.preload_secs = preload_t0.elapsed().as_secs_f64();
+                return Some(FarmcpuGpuResidentCache {
+                    ctx,
+                    mat: Some(mat),
+                    ss_centered_f64,
+                    miss_count,
+                    n_samples,
+                    sample_identity,
+                    bytes_per_snp,
+                    n_active: n,
+                    impute_major,
+                    count_plan: Some(count_plan),
                 });
-        };
-        if let Some(p) = pool {
-            p.install(fill_stats);
-        } else {
-            fill_stats();
+            }
         }
-        mat.write_luts(row_start, n_block, lut_slice).ok()?;
-
-        row_start = row_end;
     }
 
-    telemetry.backend = Some(format!("{}:resident", ctx.backend_tag()));
-    telemetry.preload_secs = preload_t0.elapsed().as_secs_f64();
+    // Verify 80% GPU budget can accommodate at least the minimum 2-slot streaming chunk.
+    plan_farmcpu_gpu_stream_rows(&ctx, bytes_per_snp, n_samples, 8, m)?;
+    telemetry.backend = Some(format!("{}:stream", ctx.backend_tag()));
+    telemetry.preload_secs = 0.0;
     Some(FarmcpuGpuResidentCache {
         ctx,
-        mat,
-        ss_centered_f64,
-        miss_count,
+        mat: None,
+        ss_centered_f64: Vec::new(),
+        miss_count: Vec::new(),
         n_samples,
         sample_identity,
+        bytes_per_snp,
+        n_active: n,
+        impute_major,
+        count_plan: Some(count_plan),
     })
 }
 
@@ -3691,6 +3845,17 @@ fn scan_packed_full_matrix_reduced(
             build_farmcpu_gpu_ortho_rhs(y, x_flat, ixx_flat, &bg_beta, n, q0, q_base, rank_x)
                 .ok()
                 .and_then(|ortho| {
+                    let slab_rows = if cache.mat.is_some() {
+                        Some(FARMCPU_GPU_SLAB_ROWS.min(m).max(1))
+                    } else {
+                        plan_farmcpu_gpu_stream_rows(
+                            &cache.ctx,
+                            cache.bytes_per_snp,
+                            cache.n_samples,
+                            ortho.rhs_cols,
+                            m,
+                        )
+                    }?;
                     cache
                         .ctx
                         .prepare_rhs_with_sample_idx_f32(
@@ -3701,14 +3866,14 @@ fn scan_packed_full_matrix_reduced(
                             sample_idx,
                         )
                         .ok()
-                        .map(|rhs| (ortho, rhs))
+                        .map(|rhs| (ortho, rhs, slab_rows))
                 });
-        if let Some((ortho, gpu_rhs)) = gpu_rhs_opt {
+        if let Some((ortho, gpu_rhs, gpu_slab_rows)) = gpu_rhs_opt {
             let rhs_cols = ortho.rhs_cols;
             let r_rest = ortho.r_rest;
             let y_scale = ortho.y_scale;
             let ortho_bg_rss = ortho.bg_rss;
-            let gpu_slab_rows = FARMCPU_GPU_SLAB_ROWS.min(m).max(1);
+            let is_resident = cache.mat.is_some();
             let mut gx_f32 = vec![0.0_f32; gpu_slab_rows.saturating_mul(rhs_cols)];
             let mut qg_f64 = if k_qtn > 0 && r_rest > 0 {
                 vec![0.0_f64; gpu_slab_rows.saturating_mul(r_rest)]
@@ -3724,6 +3889,46 @@ fn scan_packed_full_matrix_reduced(
             let mut fb_packed_scratch = Vec::<u8>::new();
             let mut fb_rel_scratch = Vec::<usize>::new();
             let mut fb_block: Option<FarmcpuScanBlock> = None;
+            let mut stream_reader = if is_resident {
+                None
+            } else {
+                packed_source.open_scan_reader()?
+            };
+            let mut stream_read_scratch = Vec::<u8>::new();
+            let mut slot_a = if is_resident {
+                FarmcpuGpuStreamSlot::new(0, 0)
+            } else {
+                FarmcpuGpuStreamSlot::new(gpu_slab_rows, cache.bytes_per_snp)
+            };
+            let mut slot_b = if is_resident {
+                FarmcpuGpuStreamSlot::new(0, 0)
+            } else {
+                FarmcpuGpuStreamSlot::new(gpu_slab_rows, cache.bytes_per_snp)
+            };
+            let mut use_a = true;
+            if !is_resident && m > 0 {
+                let count_plan = cache
+                    .count_plan
+                    .as_ref()
+                    .ok_or_else(|| "FarmCPU GPU streaming missing count_plan".to_string())?;
+                let first_block = gpu_slab_rows.min(m);
+                fill_farmcpu_gpu_stream_slot(
+                    &mut slot_a,
+                    packed_source,
+                    &mut stream_reader,
+                    &mut stream_read_scratch,
+                    cache.bytes_per_snp,
+                    row_flip,
+                    row_maf,
+                    row_indices,
+                    0,
+                    first_block,
+                    cache.n_active,
+                    count_plan,
+                    cache.impute_major,
+                    pool.as_ref(),
+                )?;
+            }
 
             let mut row_start = 0usize;
             while row_start < m {
@@ -3731,15 +3936,82 @@ fn scan_packed_full_matrix_reduced(
                 let row_end = (row_start + gpu_slab_rows).min(m);
                 let n_block = row_end - row_start;
                 let gx_slice = &mut gx_f32[..n_block.saturating_mul(rhs_cols)];
-                let gpu_t0 = Instant::now();
-                let gpu_ok = cache
-                    .ctx
-                    .gemm_fwd_resident_slice_f32(&cache.mat, row_start, n_block, &gpu_rhs, gx_slice)
-                    .is_ok();
-                let gpu_elapsed = gpu_t0.elapsed().as_secs_f64();
+                let (gpu_ok, gpu_elapsed) = if let Some(ref mat) = cache.mat {
+                    let gpu_t0 = Instant::now();
+                    let ok = cache
+                        .ctx
+                        .gemm_fwd_resident_slice_f32(mat, row_start, n_block, &gpu_rhs, gx_slice)
+                        .is_ok();
+                    (ok, gpu_t0.elapsed().as_secs_f64())
+                } else {
+                    let count_plan = cache
+                        .count_plan
+                        .as_ref()
+                        .ok_or_else(|| "FarmCPU GPU streaming missing count_plan".to_string())?;
+                    let bps = cache.bytes_per_snp;
+                    let n_samples_gpu = cache.n_samples;
+                    let n_active_gpu = cache.n_active;
+                    let impute_major_gpu = cache.impute_major;
+                    let next_start = row_end;
+                    let next_block = (next_start + gpu_slab_rows)
+                        .min(m)
+                        .saturating_sub(next_start);
+                    let (cur, next) = if use_a {
+                        (&slot_a, &mut slot_b)
+                    } else {
+                        (&slot_b, &mut slot_a)
+                    };
+                    let (gpu_res, next_res, gt) = std::thread::scope(|scope| {
+                        let gpu_handle = scope.spawn(|| -> (bool, f64) {
+                            let gt0 = Instant::now();
+                            let ok = cache
+                                .ctx
+                                .gemm_fwd_f32(
+                                    &cur.packed[..n_block.saturating_mul(bps)],
+                                    bps,
+                                    None,
+                                    &cur.lut4[..n_block.saturating_mul(4)],
+                                    n_block,
+                                    n_samples_gpu,
+                                    &gpu_rhs,
+                                    gx_slice,
+                                )
+                                .is_ok();
+                            (ok, gt0.elapsed().as_secs_f64())
+                        });
+                        let prep_r = if next_block > 0 {
+                            fill_farmcpu_gpu_stream_slot(
+                                next,
+                                packed_source,
+                                &mut stream_reader,
+                                &mut stream_read_scratch,
+                                bps,
+                                row_flip,
+                                row_maf,
+                                row_indices,
+                                next_start,
+                                next_block,
+                                n_active_gpu,
+                                count_plan,
+                                impute_major_gpu,
+                                pool.as_ref(),
+                            )
+                        } else {
+                            Ok(())
+                        };
+                        let (ok, dt) = gpu_handle.join().unwrap_or((false, 0.0));
+                        (ok, prep_r, dt)
+                    });
+                    next_res?;
+                    (gpu_res, gt)
+                };
                 if gpu_ok {
                     if let Some(tel) = gpu_telemetry.as_deref_mut() {
-                        tel.resident_ok = tel.resident_ok.saturating_add(1);
+                        if is_resident {
+                            tel.resident_ok = tel.resident_ok.saturating_add(1);
+                        } else {
+                            tel.stream_ok = tel.stream_ok.saturating_add(1);
+                        }
                         tel.gpu_secs += gpu_elapsed;
                     }
                     let stats_t0 = Instant::now();
@@ -3783,7 +4055,13 @@ fn scan_packed_full_matrix_reduced(
                         }
                     }
                     let p_slice = &mut marker_p[row_start..row_end];
-                    let ss_slice = &cache.ss_centered_f64[row_start..row_end];
+                    let ss_slice: &[f64] = if is_resident {
+                        &cache.ss_centered_f64[row_start..row_end]
+                    } else if use_a {
+                        &slot_a.ss_centered_f64[..n_block]
+                    } else {
+                        &slot_b.ss_centered_f64[..n_block]
+                    };
                     let b21_qtn_view: &[f64] = if k_qtn > 0 && r_rest > 0 {
                         &b21_qtn_f64[..n_block.saturating_mul(k_qtn)]
                     } else {
@@ -4077,6 +4355,9 @@ fn scan_packed_full_matrix_reduced(
                         }
                         sub_start = sub_end;
                     }
+                }
+                if !is_resident {
+                    use_a = !use_a;
                 }
                 row_start = row_end;
             }
@@ -4453,6 +4734,17 @@ fn write_farmcpu_packed_main_scan(
         match build_farmcpu_gpu_ortho_rhs(y, x_qtn, ixx_flat, &bg_beta, n, q0, q0, rank_x)
             .ok()
             .and_then(|ortho| {
+                let slab_rows = if cache.mat.is_some() {
+                    Some(FARMCPU_GPU_SLAB_ROWS.min(m).max(1))
+                } else {
+                    plan_farmcpu_gpu_stream_rows(
+                        &cache.ctx,
+                        cache.bytes_per_snp,
+                        cache.n_samples,
+                        ortho.rhs_cols,
+                        m,
+                    )
+                }?;
                 cache
                     .ctx
                     .prepare_rhs_with_sample_idx_f32(
@@ -4463,9 +4755,9 @@ fn write_farmcpu_packed_main_scan(
                         sample_idx,
                     )
                     .ok()
-                    .map(|rhs| (ortho, rhs))
+                    .map(|rhs| (ortho, rhs, slab_rows))
             }) {
-            Some((ortho, rhs)) => Some((cache, ortho, rhs)),
+            Some((ortho, rhs, slab_rows)) => Some((cache, ortho, rhs, slab_rows)),
             None => {
                 if let Some(tel) = gpu_telemetry.as_deref_mut() {
                     tel.cpu_fallback = tel.cpu_fallback.saturating_add(1);
@@ -4474,18 +4766,75 @@ fn write_farmcpu_packed_main_scan(
             }
         }
     });
-    if let Some((cache, ortho, gpu_rhs)) = gpu_rhs_opt {
+    if let Some((cache, ortho, gpu_rhs, gpu_slab_rows)) = gpu_rhs_opt {
         let rhs_cols = ortho.rhs_cols;
         let r_rest = ortho.r_rest;
         let y_scale = ortho.y_scale;
         let ortho_bg_rss = ortho.bg_rss;
-        let gpu_slab_rows = FARMCPU_GPU_SLAB_ROWS.min(m).max(1);
+        let is_resident = cache.mat.is_some();
         type BimSlab = (usize, usize, Vec<String>, Vec<String>, Vec<String>);
         let (bim_tx, bim_rx) = std::sync::mpsc::sync_channel::<BimSlab>(2);
         let (output_tx, output_rx) = std::sync::mpsc::sync_channel::<FarmcpuOutputBlock>(2);
+        // Strict 2-slot recycling pool: exactly 2 host streaming buffers exist at any time.
+        let (prep_pair_opt, scan_pair_opt) = if is_resident {
+            (None, None)
+        } else {
+            let (empty_tx, empty_rx) = std::sync::mpsc::sync_channel::<FarmcpuGpuStreamSlot>(2);
+            let (full_tx, full_rx) = std::sync::mpsc::sync_channel::<FarmcpuGpuStreamSlot>(2);
+            let _ = empty_tx.send(FarmcpuGpuStreamSlot::new(
+                gpu_slab_rows,
+                cache.bytes_per_snp,
+            ));
+            let _ = empty_tx.send(FarmcpuGpuStreamSlot::new(
+                gpu_slab_rows,
+                cache.bytes_per_snp,
+            ));
+            (Some((empty_rx, full_tx)), Some((empty_tx, full_rx)))
+        };
         let qtn_path_for_err_owned = qtn_path_for_err.to_owned();
         let pool_for_out = pool.clone();
-        let (bim_result, scan_result, output_result) = std::thread::scope(|scope| {
+        let pool_for_prep = pool.clone();
+        let (bim_result, prep_result, scan_result, output_result) = std::thread::scope(|scope| {
+            let prep_worker = prep_pair_opt.map(|(empty_rx, full_tx)| {
+                scope.spawn(move || -> Result<(), String> {
+                    let count_plan = cache
+                        .count_plan
+                        .as_ref()
+                        .ok_or_else(|| "FarmCPU GPU streaming missing count_plan".to_string())?;
+                    let mut stream_reader = packed_source.open_scan_reader()?;
+                    let mut read_scratch = Vec::<u8>::new();
+                    let mut row_start = 0usize;
+                    while row_start < m {
+                        check_ctrlc()?;
+                        let Ok(mut slot) = empty_rx.recv() else {
+                            break;
+                        };
+                        let row_end = (row_start + gpu_slab_rows).min(m);
+                        let n_block = row_end - row_start;
+                        fill_farmcpu_gpu_stream_slot(
+                            &mut slot,
+                            packed_source,
+                            &mut stream_reader,
+                            &mut read_scratch,
+                            cache.bytes_per_snp,
+                            row_flip,
+                            row_maf,
+                            row_indices,
+                            row_start,
+                            n_block,
+                            cache.n_active,
+                            count_plan,
+                            cache.impute_major,
+                            pool_for_prep.as_ref(),
+                        )?;
+                        if full_tx.send(slot).is_err() {
+                            break;
+                        }
+                        row_start = row_end;
+                    }
+                    Ok(())
+                })
+            });
             let bim_worker = scope.spawn(move || -> Result<(), String> {
                 let mut row_start = 0usize;
                 while row_start < m {
@@ -4638,26 +4987,73 @@ fn write_farmcpu_packed_main_scan(
                 let mut fb_rel_scratch = Vec::<usize>::new();
                 let mut fb_block: Option<FarmcpuScanBlock> = None;
 
+                let (empty_tx_opt, full_rx_opt) = match scan_pair_opt {
+                    Some((tx, rx)) => (Some(tx), Some(rx)),
+                    None => (None, None),
+                };
                 for (row_start, n_block, snp_block, allele0_block, allele1_block) in bim_rx {
                     check_ctrlc()?;
                     let row_end = row_start + n_block;
                     let gx_slice = &mut gx_f32[..n_block.saturating_mul(rhs_cols)];
                     let stats_slice = &mut stats_buf[..n_block.saturating_mul(row_stride)];
+                    let stream_slot_opt = if let Some(ref rx) = full_rx_opt {
+                        let slot = rx.recv().map_err(|_| {
+                            "FarmCPU GPU stream prep worker terminated early".to_string()
+                        })?;
+                        if slot.row_start != row_start || slot.n_block != n_block {
+                            return Err(format!(
+                                "FarmCPU GPU stream slot mismatch: got {}..{}, expected {}..{}",
+                                slot.row_start,
+                                slot.row_start + slot.n_block,
+                                row_start,
+                                row_end
+                            ));
+                        }
+                        Some(slot)
+                    } else {
+                        None
+                    };
                     let gpu_t0 = Instant::now();
-                    let gpu_ok = cache
-                        .ctx
-                        .gemm_fwd_resident_slice_f32(
-                            &cache.mat, row_start, n_block, &gpu_rhs, gx_slice,
-                        )
-                        .is_ok();
+                    let gpu_ok = if let Some(ref mat) = cache.mat {
+                        cache
+                            .ctx
+                            .gemm_fwd_resident_slice_f32(
+                                mat, row_start, n_block, &gpu_rhs, gx_slice,
+                            )
+                            .is_ok()
+                    } else if let Some(ref slot) = stream_slot_opt {
+                        cache
+                            .ctx
+                            .gemm_fwd_f32(
+                                &slot.packed[..n_block.saturating_mul(cache.bytes_per_snp)],
+                                cache.bytes_per_snp,
+                                None,
+                                &slot.lut4[..n_block.saturating_mul(4)],
+                                n_block,
+                                cache.n_samples,
+                                &gpu_rhs,
+                                gx_slice,
+                            )
+                            .is_ok()
+                    } else {
+                        false
+                    };
                     let gpu_elapsed = gpu_t0.elapsed().as_secs_f64();
                     if gpu_ok {
                         if let Some(tel) = gpu_telemetry.as_deref_mut() {
-                            tel.resident_ok = tel.resident_ok.saturating_add(1);
+                            if is_resident {
+                                tel.resident_ok = tel.resident_ok.saturating_add(1);
+                            } else {
+                                tel.stream_ok = tel.stream_ok.saturating_add(1);
+                            }
                             tel.gpu_secs += gpu_elapsed;
                         }
                         let stats_t0 = Instant::now();
-                        let ss_slice = &cache.ss_centered_f64[row_start..row_end];
+                        let ss_slice: &[f64] = if let Some(ref slot) = stream_slot_opt {
+                            &slot.ss_centered_f64[..n_block]
+                        } else {
+                            &cache.ss_centered_f64[row_start..row_end]
+                        };
                         let mut run_stats = || -> Vec<usize> {
                             stats_slice
                                 .par_chunks_mut(row_stride)
@@ -4916,10 +5312,21 @@ fn write_farmcpu_packed_main_scan(
                         }
                     }
 
-                    let miss_counts: Vec<usize> = cache.miss_count[row_start..row_end]
-                        .iter()
-                        .map(|&v| v as usize)
-                        .collect();
+                    let miss_counts: Vec<usize> = if let Some(slot) = stream_slot_opt {
+                        let out: Vec<usize> = slot.miss_count[..n_block]
+                            .iter()
+                            .map(|&v| v as usize)
+                            .collect();
+                        if let Some(ref tx) = empty_tx_opt {
+                            let _ = tx.send(slot);
+                        }
+                        out
+                    } else {
+                        cache.miss_count[row_start..row_end]
+                            .iter()
+                            .map(|&v| v as usize)
+                            .collect()
+                    };
                     let block = FarmcpuOutputBlock {
                         row_start,
                         rows: n_block,
@@ -4941,6 +5348,8 @@ fn write_farmcpu_packed_main_scan(
                         .map_err(|e| e.to_string())?;
                     }
                 }
+                drop(empty_tx_opt);
+                drop(full_rx_opt);
                 drop(output_tx);
                 Ok(())
             })();
@@ -4949,14 +5358,22 @@ fn write_farmcpu_packed_main_scan(
                 .join()
                 .map_err(|_| "FarmCPU BIM worker panicked".to_string())
                 .and_then(|r| r);
+            let prep_res = match prep_worker {
+                Some(h) => h
+                    .join()
+                    .map_err(|_| "FarmCPU GPU stream prep worker panicked".to_string())
+                    .and_then(|r| r),
+                None => Ok(()),
+            };
             let output_res = output_worker
                 .join()
                 .map_err(|_| "FarmCPU output worker panicked".to_string())
                 .and_then(|r| r);
-            (bim_res, scan_res, output_res)
+            (bim_res, prep_res, scan_res, output_res)
         });
         let qtn_rows_written = output_result?;
         scan_result?;
+        prep_result?;
         bim_result?;
         return Ok((m, qtn_rows_written));
     }
@@ -5661,12 +6078,9 @@ pub fn farmcpu_packed_to_tsv(
         let meta_row_idx = source_row_idx.as_deref().or(row_idx.as_deref());
         let stage1_wall_t0 = Instant::now();
         let mut gpu_telemetry = FarmcpuGpuTelemetry::default();
-        let gpu_ctx = if farmcpu_gpu_resident_enabled() {
+        let gpu_ctx =
             crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(row_flip.len(), n_samples, 8)
-                .map_err(PyRuntimeError::new_err)?
-        } else {
-            None
-        };
+                .map_err(PyRuntimeError::new_err)?;
         let gpu_cache = gpu_ctx.and_then(|ctx| build_farmcpu_gpu_resident_cache(
             ctx,
             &packed_source,
@@ -6410,7 +6824,7 @@ pub fn farmcpu_packed_to_tsv(
             if stage1_timing || gwas_timing {
                 let gpu_tag = crate::bed2bit_gpu::format_gpu_exec_tag(
                     gpu_telemetry.backend.as_deref(),
-                    gpu_telemetry.resident_ok,
+                    gpu_telemetry.resident_ok.saturating_add(gpu_telemetry.stream_ok),
                     gpu_telemetry.cpu_fallback,
                 );
                 eprintln!(
@@ -6435,7 +6849,7 @@ pub fn farmcpu_packed_to_tsv(
         if stage1_timing || gwas_timing {
             let gpu_tag = crate::bed2bit_gpu::format_gpu_exec_tag(
                 gpu_telemetry.backend.as_deref(),
-                gpu_telemetry.resident_ok,
+                gpu_telemetry.resident_ok.saturating_add(gpu_telemetry.stream_ok),
                 gpu_telemetry.cpu_fallback,
             );
             eprintln!(
@@ -6870,11 +7284,15 @@ mod tests {
             .expect("write resident luts");
         let cache = FarmcpuGpuResidentCache {
             ctx,
-            mat,
+            mat: Some(mat),
             ss_centered_f64,
             miss_count,
             n_samples,
             sample_identity: false,
+            bytes_per_snp: bps,
+            n_active: sample_idx.len(),
+            impute_major: false,
+            count_plan: None,
         };
         let mut tel = FarmcpuGpuTelemetry {
             backend: Some("metal:resident".to_string()),

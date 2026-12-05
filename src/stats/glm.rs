@@ -1367,18 +1367,22 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
     };
     let _blas_guard = BlasThreadGuard::enter(blas_threads);
 
-    let gpu_state =
-        crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_opt_in_workload()?.and_then(|ctx| {
-            ctx.prepare_rhs_with_sample_idx_f32(
-                rhs_f32.as_slice(),
-                n_samples_full,
-                rhs_cols,
-                sample_identity,
-                sample_indices,
-            )
-            .ok()
-            .map(|rhs| (ctx, rhs))
-        });
+    let gpu_state = crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(
+        n_snps,
+        n_samples_full,
+        rhs_cols,
+    )?
+    .and_then(|ctx| {
+        ctx.prepare_rhs_with_sample_idx_f32(
+            rhs_f32.as_slice(),
+            n_samples_full,
+            rhs_cols,
+            sample_identity,
+            sample_indices,
+        )
+        .ok()
+        .map(|rhs| (ctx, rhs))
+    });
     let use_gpu_packed = gpu_state.is_some();
     let gpu_backend_tag = gpu_state
         .as_ref()

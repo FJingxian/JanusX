@@ -2773,7 +2773,12 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
 
             let scan_chunk_snps = rotate_block_rows.max(1).min(total_scan_units.max(1));
             let gpu_fused: Option<(Arc<Bed2BitGpuContext>, Bed2BitRhsMatrix, Bed2BitRhsMatrix)> =
-                Bed2BitGpuContext::maybe_for_opt_in_workload()?.and_then(|ctx| {
+                Bed2BitGpuContext::maybe_for_workload(
+                    total_scan_units,
+                    n_samples_full,
+                    sample_idx.len().max(1),
+                )?
+                .and_then(|ctx| {
                     prepare_fvlmm_gpu_fused_state(
                         ctx,
                         &ut_flat,
@@ -4078,7 +4083,9 @@ pub fn fvlmm_assoc_packed_f32_to_tsv<'py>(
             assoc_pool.as_ref()
         };
         let gpu_rot: Option<(Arc<Bed2BitGpuContext>, Bed2BitRhsMatrix)> =
-            Bed2BitGpuContext::maybe_for_opt_in_workload().map_err(PyRuntimeError::new_err)?.and_then(
+            Bed2BitGpuContext::maybe_for_workload(m, n_samples, n.max(1))
+                .map_err(PyRuntimeError::new_err)?
+                .and_then(
                 |ctx| {
                     ctx.prepare_ut_with_sample_idx_f32(
                         &u_t_sub,

@@ -3880,6 +3880,11 @@ def build_pcs_from_genotype_rsvd(
             use_process=True,
         ) as task:
             try:
+                rsvd_memory_mb = (
+                    max(1, int(round(float(memory_mb))))
+                    if (memory_mb is not None and float(memory_mb) > 0.0)
+                    else 0
+                )
                 with _bed_block_target_env(float(memory_mb)):
                     _eval_raw, evec_raw, _total_variance = jxrs.admx_rsvd_stream_sample(
                         str(rsvd_input),
@@ -3892,6 +3897,7 @@ def build_pcs_from_genotype_rsvd(
                         float(max_missing_rate),
                         None,
                         int(mmap_window_mb),
+                        int(rsvd_memory_mb),
                     )
             except Exception:
                 task.fail("Calculating PCs via RSVD stream ...Failed")

@@ -487,6 +487,7 @@ def _rsvd_worker(
     maf: float,
     missing_rate: float,
     mmap_window_mb: int,
+    memory_mb: int,
     force_packed_bed: bool,
     threads: int,
     eval_path: str,
@@ -509,6 +510,7 @@ def _rsvd_worker(
             float(missing_rate),
             None,
             int(mmap_window_mb),
+            int(memory_mb),
         )
         eval_np = np.asarray(eval_raw, dtype=np.float32)
         evec_np = np.asarray(evec_raw, dtype=np.float32)
@@ -554,6 +556,7 @@ def _run_rsvd_subprocess(
     maf: float,
     missing_rate: float,
     mmap_window_mb: int,
+    memory_mb: int = 0,
     force_packed_bed: bool,
     threads: int,
     progress_callback=None,
@@ -577,6 +580,7 @@ def _run_rsvd_subprocess(
             float(maf),
             float(missing_rate),
             int(mmap_window_mb),
+            int(memory_mb),
             bool(force_packed_bed),
             int(threads),
             str(eval_path),
@@ -647,6 +651,7 @@ def _run_rsvd_direct(
     maf: float,
     missing_rate: float,
     mmap_window_mb: int,
+    memory_mb: int = 0,
     force_packed_bed: bool,
     threads: int,
 ) -> tuple[np.ndarray, np.ndarray, float]:
@@ -667,6 +672,7 @@ def _run_rsvd_direct(
             float(missing_rate),
             None,
             int(mmap_window_mb),
+            int(memory_mb),
         )
     finally:
         if prev_pack is None:
@@ -1624,6 +1630,12 @@ def main(log: bool = True):
                     buffers=_PCA_WORKING_BUFFERS_STREAM,
                 )
 
+                rsvd_memory_mb = (
+                    max(1, int(round(float(memory_mb))))
+                    if (memory_mb is not None and float(memory_mb) > 0.0)
+                    else 0
+                )
+
                 def _run_rsvd_only():
                     with _bed_block_target_env(memory_mb):
                         run_fn = _run_rsvd_subprocess if _use_rsvd_subprocess() else _run_rsvd_direct
@@ -1637,6 +1649,7 @@ def main(log: bool = True):
                             maf=float(args.maf),
                             missing_rate=float(args.geno),
                             mmap_window_mb=int(mmap_window_mb) if mmap_window_mb is not None else 0,
+                            memory_mb=int(rsvd_memory_mb),
                             force_packed_bed=bool(_is_plink_prefix_path(rsvd_input)),
                             threads=int(args.thread),
                         )

@@ -3463,9 +3463,16 @@ pub fn admx_rsvd_stream_sample<'py>(
     let packed_backend = try_build_packed_bed_backend(&cfg).map_err(PyRuntimeError::new_err)?;
     let packed_backend_s = t_stage.elapsed().as_secs_f64();
     if let Some(backend) = packed_backend.as_ref() {
-        let (eigvals, eigvecs_sample, total_variance) =
-            rsvd_stream_sample_packed_impl(backend, k, seed, power, tol, packed_backend_s)
-                .map_err(PyRuntimeError::new_err)?;
+        let (eigvals, eigvecs_sample, total_variance) = rsvd_stream_sample_packed_impl(
+            backend,
+            k,
+            seed,
+            power,
+            tol,
+            packed_backend_s,
+            memory_mb,
+        )
+        .map_err(map_err_string_to_py)?;
         let k_eff = eigvals.len();
         let eval_arr = row_freq_to_pyarray(py, &eigvals);
         let evec_arr = vec_to_pyarray2_f32(py, backend.n_samples, k_eff, &eigvecs_sample)?;
@@ -3794,6 +3801,535 @@ fn vec_to_pyarray2_f32<'py>(
     Ok(out)
 }
 
+const RSVD_GPU_DEFAULT_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+const RSVD_GPU_MAX_CHUNK_ROWS: usize = 65_536;
+const RSVD_GPU_MIN_CHUNK_ROWS: usize = 256;
+
+#[inline]
+fn rsvd_gpu_chunk_rows(
+    m: usize,
+    bps: usize,
+    kp: usize,
+    block_target_mb: Option<usize>,
+    memory_mb: usize,
+) -> usize {
+    let mut target_bytes = RSVD_GPU_DEFAULT_CHUNK_BYTES;
+    if let Some(mb) = block_target_mb.filter(|&v| v > 0) {
+        target_bytes = target_bytes.min(mb.saturating_mul(1024 * 1024));
+    }
+    if memory_mb > 0 {
+        let mem_cap = (memory_mb.saturating_mul(1024 * 1024) / 4).max(4 * 1024 * 1024);
+        target_bytes = target_bytes.min(mem_cap);
+    }
+    // Account for packed row copy (bps) + Omega/T slab (kp * 4) + LUT (16).
+    let bytes_per_row = bps
+        .saturating_add(kp.saturating_mul(std::mem::size_of::<f32>()))
+        .saturating_add(16)
+        .max(1);
+    let rows =
+        (target_bytes / bytes_per_row).clamp(RSVD_GPU_MIN_CHUNK_ROWS, RSVD_GPU_MAX_CHUNK_ROWS);
+    rows.min(m.max(1)).max(1)
+}
+
+#[inline]
+fn rsvd_gpu_resident_enabled() -> bool {
+    match std::env::var("JX_BED2BIT_GPU_RESIDENT") {
+        Ok(raw) => !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+enum RsvdGpuMode {
+    Resident(crate::bed2bit_gpu::Bed2BitPackedMatrix),
+    Streaming { lut4: Vec<f32> },
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default)]
+struct RsvdGpuRunStats {
+    resident_ok: u64,
+    stream_ok: u64,
+    cpu_fallback: u64,
+}
+
+struct RsvdGpuState {
+    ctx: Arc<crate::bed2bit_gpu::Bed2BitGpuContext>,
+    mode: RsvdGpuMode,
+    chunk_rows: usize,
+    preload_s: f64,
+    resident_ok: u64,
+    stream_ok: u64,
+    cpu_fallback: u64,
+    disabled: bool,
+}
+
+impl RsvdGpuState {
+    fn try_build(
+        backend: &PackedBedRsvd,
+        kp: usize,
+        memory_mb: usize,
+        force_gpu: bool,
+        force_streaming: bool,
+        chunk_rows_override: Option<usize>,
+    ) -> Result<Option<Self>, String> {
+        check_ctrlc()?;
+        let m = backend.n_snps;
+        let n = backend.n_samples;
+        let bps = backend.bytes_per_snp;
+        if m == 0 || n == 0 || kp == 0 || bps != (n + 3) / 4 {
+            return Ok(None);
+        }
+        let ctx = if force_gpu {
+            match crate::bed2bit_gpu::Bed2BitGpuContext::global() {
+                Ok(c) => c,
+                Err(_) => return Ok(None),
+            }
+        } else {
+            match crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(m, n, kp) {
+                Some(c) => c,
+                None => return Ok(None),
+            }
+        };
+        let packed_flat = &backend.storage.as_slice()[backend.payload_offset..];
+        let row_indices = packed_backend_row_indices(backend);
+        let Some(packed_bytes) = m.checked_mul(bps) else {
+            return Ok(None);
+        };
+        let lut_bytes = (m as u64).saturating_mul(16);
+        let mem_budget_bytes = if memory_mb > 0 {
+            Some((memory_mb as u64).saturating_mul(1024 * 1024))
+        } else {
+            None
+        };
+
+        let host_f64_one = (n as u64).saturating_mul(kp as u64).saturating_mul(8);
+        let streaming_peak_for_rows = |rows: usize| -> u64 {
+            let (init_gpu_peak, ztz_gpu_peak) = ctx.rsvd_gpu_scratch_peaks(rows, rows, n, kp, true);
+            let host_compact = if row_indices.is_some() {
+                (rows as u64).saturating_mul(bps as u64)
+            } else {
+                0
+            };
+            let host_omega = (rows as u64).saturating_mul(kp as u64).saturating_mul(4);
+            // Both streaming stages hold caller y_f64_scratch + Rust acc + C++ chunk_acc (3x).
+            let host_f64_stream = host_f64_one.saturating_mul(3);
+            let init_stage_peak = lut_bytes
+                .saturating_add(init_gpu_peak)
+                .saturating_add(host_f64_stream)
+                .saturating_add(host_compact)
+                .saturating_add(host_omega);
+            let ztz_stage_peak = lut_bytes
+                .saturating_add(ztz_gpu_peak)
+                .saturating_add(host_f64_stream)
+                .saturating_add(host_compact);
+            init_stage_peak.max(ztz_stage_peak)
+        };
+        let streaming_fits = |rows: usize| -> bool {
+            let peak = streaming_peak_for_rows(rows);
+            let fits_mem = mem_budget_bytes.map_or(true, |budget| peak <= budget);
+            fits_mem && ctx.can_hold_peak_bytes(peak)
+        };
+
+        let mut chunk_rows = chunk_rows_override
+            .map(|r| r.clamp(1, m.max(1)))
+            .unwrap_or_else(|| rsvd_gpu_chunk_rows(m, bps, kp, backend.block_target_mb, memory_mb));
+
+        if !force_gpu && !streaming_fits(chunk_rows) {
+            if chunk_rows_override.is_some() {
+                return Ok(None);
+            }
+            let min_rows = RSVD_GPU_MIN_CHUNK_ROWS.min(m).max(1);
+            let mut candidates = Vec::new();
+            for &boundary in &[8_191usize, 2_047, 511, min_rows] {
+                let c = boundary.min(m).max(min_rows);
+                if c < chunk_rows {
+                    candidates.push(c);
+                }
+            }
+            let mut half = chunk_rows / 2;
+            while half >= min_rows {
+                candidates.push(half);
+                if half == min_rows {
+                    break;
+                }
+                half = (half / 2).max(min_rows);
+            }
+            candidates.sort_unstable_by(|a, b| b.cmp(a));
+            candidates.dedup();
+            if let Some(fitted) = candidates.into_iter().find(|&rows| streaming_fits(rows)) {
+                chunk_rows = fitted;
+            } else {
+                return Ok(None);
+            }
+        }
+
+        let preload_t0 = Instant::now();
+
+        // Build LUTs in chunks so Ctrl-C is responsive on multi-million SNP panels.
+        let mut lut4 = vec![0.0_f32; m.saturating_mul(4)];
+        let lut_chunk = chunk_rows.max(4096);
+        let mut lut_start = 0usize;
+        while lut_start < m {
+            check_ctrlc()?;
+            let cur_rows = (m - lut_start).min(lut_chunk);
+            let dst_slice = &mut lut4[lut_start * 4..(lut_start + cur_rows) * 4];
+            dst_slice
+                .par_chunks_mut(4)
+                .enumerate()
+                .for_each(|(off, dst)| {
+                    let idx = lut_start + off;
+                    let mean_g = 2.0_f32 * backend.row_freq[idx];
+                    if backend.row_flip[idx] {
+                        dst[0] = 2.0_f32 - mean_g;
+                        dst[1] = 0.0_f32;
+                        dst[2] = 1.0_f32 - mean_g;
+                        dst[3] = -mean_g;
+                    } else {
+                        dst[0] = -mean_g;
+                        dst[1] = 0.0_f32;
+                        dst[2] = 1.0_f32 - mean_g;
+                        dst[3] = 2.0_f32 - mean_g;
+                    }
+                });
+            lut_start += cur_rows;
+        }
+
+        // Preload peak: Rust lut4 + Metal mat (packed + lut4) + optional compact staging + retained Metal buffers.
+        let preload_compact_bytes = if row_indices.is_some() {
+            (chunk_rows as u64).saturating_mul(bps as u64)
+        } else {
+            0
+        };
+        let resident_preload_peak = (packed_bytes as u64)
+            .saturating_add(lut_bytes.saturating_mul(2))
+            .saturating_add(preload_compact_bytes)
+            .saturating_add(ctx.current_staging_bytes());
+        // Sequential compute peaks after Rust lut4 is dropped:
+        //   Stage 1 (init_proj): gemm_adj(chunk_rows) + omega_buf + 3x host f64 accumulators
+        //   Stage 2 (ztz_resident): ztz(m) expanding Stage 1 buffers + 2x host f64 accumulators
+        let (res_init_gpu_peak, res_ztz_gpu_peak) =
+            ctx.rsvd_gpu_scratch_peaks(chunk_rows, m, n, kp, false);
+        let resident_mat_bytes = (packed_bytes as u64).saturating_add(lut_bytes);
+        let resident_init_peak = resident_mat_bytes
+            .saturating_add(res_init_gpu_peak)
+            .saturating_add(host_f64_one.saturating_mul(3))
+            .saturating_add(
+                (chunk_rows as u64)
+                    .saturating_mul(kp as u64)
+                    .saturating_mul(4),
+            );
+        let resident_ztz_peak = resident_mat_bytes
+            .saturating_add(res_ztz_gpu_peak)
+            .saturating_add(host_f64_one.saturating_mul(2));
+        let resident_peak = resident_preload_peak
+            .max(resident_init_peak)
+            .max(resident_ztz_peak);
+        let resident_fits_mem = mem_budget_bytes.map_or(true, |budget| resident_peak <= budget);
+        let want_resident = !force_streaming
+            && rsvd_gpu_resident_enabled()
+            && resident_fits_mem
+            && ctx.can_hold_peak_bytes(resident_peak);
+        if want_resident {
+            let mat_opt = if let Some(ridx) = row_indices {
+                match ctx.create_packed_matrix_streaming(bps, &lut4, m, n) {
+                    Ok(mut mat) => {
+                        let mut compact = vec![0u8; chunk_rows.saturating_mul(bps)];
+                        let mut row_start = 0usize;
+                        let mut ok = true;
+                        while row_start < m {
+                            check_ctrlc()?;
+                            let cur_rows = (m - row_start).min(chunk_rows);
+                            let need = cur_rows.saturating_mul(bps);
+                            for (local_i, &src_row) in
+                                ridx[row_start..row_start + cur_rows].iter().enumerate()
+                            {
+                                let Some(src_off) = src_row.checked_mul(bps) else {
+                                    ok = false;
+                                    break;
+                                };
+                                let Some(src_end) = src_off.checked_add(bps) else {
+                                    ok = false;
+                                    break;
+                                };
+                                let Some(src_slice) = packed_flat.get(src_off..src_end) else {
+                                    ok = false;
+                                    break;
+                                };
+                                let dst_off = local_i * bps;
+                                compact[dst_off..dst_off + bps].copy_from_slice(src_slice);
+                            }
+                            if !ok {
+                                break;
+                            }
+                            if mat
+                                .write_rows(row_start, cur_rows, &compact[..need])
+                                .is_err()
+                            {
+                                ok = false;
+                                break;
+                            }
+                            row_start += cur_rows;
+                        }
+                        ok.then_some(mat)
+                    }
+                    Err(_) => None,
+                }
+            } else if packed_flat.len() >= packed_bytes {
+                ctx.create_packed_matrix(&packed_flat[..packed_bytes], bps, None, &lut4, m, n)
+                    .ok()
+            } else {
+                None
+            };
+            if let Some(mat) = mat_opt {
+                return Ok(Some(Self {
+                    ctx,
+                    mode: RsvdGpuMode::Resident(mat),
+                    chunk_rows,
+                    preload_s: preload_t0.elapsed().as_secs_f64(),
+                    resident_ok: 0,
+                    stream_ok: 0,
+                    cpu_fallback: 0,
+                    disabled: false,
+                }));
+            }
+        }
+
+        Ok(Some(Self {
+            ctx,
+            mode: RsvdGpuMode::Streaming { lut4 },
+            chunk_rows,
+            preload_s: preload_t0.elapsed().as_secs_f64(),
+            resident_ok: 0,
+            stream_ok: 0,
+            cpu_fallback: 0,
+            disabled: false,
+        }))
+    }
+
+    /// Computes `out_f64(n, kp) = Z^T * Omega_m(m, kp)` using the exact same `StdRng(seed)`
+    /// Gaussian draw sequence as CPU `rsvd_packed_compute_at_random_omega`.
+    fn gemm_adj_random_omega_f64(
+        &mut self,
+        backend: &PackedBedRsvd,
+        seed: u64,
+        kp: usize,
+        out_f64: &mut [f64],
+    ) -> Result<(), String> {
+        let n = backend.n_samples;
+        let m = backend.n_snps;
+        let bps = backend.bytes_per_snp;
+        let chunk_cap = self.chunk_rows.min(m).max(1);
+        let mut acc = vec![0.0_f64; n.saturating_mul(kp)];
+        let mut omega_buf = vec![0.0_f32; chunk_cap.saturating_mul(kp)];
+        let mut rng = StdRng::seed_from_u64(seed);
+
+        match &self.mode {
+            RsvdGpuMode::Resident(mat) => {
+                let mut row_start = 0usize;
+                while row_start < m {
+                    check_ctrlc()?;
+                    let cur_rows = (m - row_start).min(chunk_cap);
+                    let cur_omega = &mut omega_buf[..cur_rows.saturating_mul(kp)];
+                    fill_random_omega_block(&mut rng, cur_omega);
+                    self.ctx.gemm_adj_resident_slice_f64(
+                        mat,
+                        row_start,
+                        cur_rows,
+                        cur_omega,
+                        kp,
+                        &mut acc,
+                        row_start > 0,
+                    )?;
+                    row_start += cur_rows;
+                }
+                out_f64[..acc.len()].copy_from_slice(&acc);
+                self.resident_ok = self.resident_ok.saturating_add(1);
+                Ok(())
+            }
+            RsvdGpuMode::Streaming { lut4 } => {
+                let packed_flat = &backend.storage.as_slice()[backend.payload_offset..];
+                let row_indices = packed_backend_row_indices(backend);
+                let mut compact_buf = if row_indices.is_some() {
+                    vec![0u8; chunk_cap.saturating_mul(bps)]
+                } else {
+                    Vec::new()
+                };
+                let mut row_start = 0usize;
+                while row_start < m {
+                    check_ctrlc()?;
+                    let cur_rows = (m - row_start).min(chunk_cap);
+                    let need = cur_rows.saturating_mul(bps);
+                    let chunk_slice: &[u8] = if let Some(ridx) = row_indices {
+                        for (local_i, &src_row) in
+                            ridx[row_start..row_start + cur_rows].iter().enumerate()
+                        {
+                            let src_off = src_row
+                                .checked_mul(bps)
+                                .ok_or_else(|| "RSVD GPU row offset overflow".to_string())?;
+                            let src_end = src_off
+                                .checked_add(bps)
+                                .ok_or_else(|| "RSVD GPU row end overflow".to_string())?;
+                            let src_row_bytes = packed_flat
+                                .get(src_off..src_end)
+                                .ok_or_else(|| "RSVD GPU packed slice out of bounds".to_string())?;
+                            let dst_off = local_i * bps;
+                            compact_buf[dst_off..dst_off + bps].copy_from_slice(src_row_bytes);
+                        }
+                        &compact_buf[..need]
+                    } else {
+                        let off = row_start.saturating_mul(bps);
+                        packed_flat
+                            .get(off..off + need)
+                            .ok_or_else(|| "RSVD GPU packed slice out of bounds".to_string())?
+                    };
+                    let lut_slice = &lut4[row_start * 4..(row_start + cur_rows) * 4];
+                    let cur_omega = &mut omega_buf[..cur_rows.saturating_mul(kp)];
+                    fill_random_omega_block(&mut rng, cur_omega);
+                    self.ctx.gemm_adj_chunk_f64(
+                        chunk_slice,
+                        bps,
+                        None,
+                        lut_slice,
+                        cur_rows,
+                        n,
+                        cur_omega,
+                        kp,
+                        &mut acc,
+                        row_start > 0,
+                    )?;
+                    row_start += cur_rows;
+                }
+                out_f64[..acc.len()].copy_from_slice(&acc);
+                self.stream_ok = self.stream_ok.saturating_add(1);
+                Ok(())
+            }
+        }
+    }
+
+    fn ztz_f64(
+        &mut self,
+        backend: &PackedBedRsvd,
+        v_rm: &[f32],
+        kp: usize,
+        out_f64: &mut [f64],
+    ) -> Result<(), String> {
+        check_ctrlc()?;
+        let n = backend.n_samples;
+        let m = backend.n_snps;
+        let bps = backend.bytes_per_snp;
+        match &self.mode {
+            RsvdGpuMode::Resident(mat) => {
+                self.ctx.ztz_resident_f64(mat, v_rm, kp, out_f64, false)?;
+                self.resident_ok = self.resident_ok.saturating_add(1);
+                Ok(())
+            }
+            RsvdGpuMode::Streaming { lut4 } => {
+                let packed_flat = &backend.storage.as_slice()[backend.payload_offset..];
+                let row_indices = packed_backend_row_indices(backend);
+                let chunk_cap = self.chunk_rows.min(m).max(1);
+                let mut acc = vec![0.0_f64; n.saturating_mul(kp)];
+                let mut compact_buf = if row_indices.is_some() {
+                    vec![0u8; chunk_cap.saturating_mul(bps)]
+                } else {
+                    Vec::new()
+                };
+                let mut row_start = 0usize;
+                while row_start < m {
+                    check_ctrlc()?;
+                    let cur_rows = (m - row_start).min(chunk_cap);
+                    let need = cur_rows.saturating_mul(bps);
+                    let chunk_slice: &[u8] = if let Some(ridx) = row_indices {
+                        for (local_i, &src_row) in
+                            ridx[row_start..row_start + cur_rows].iter().enumerate()
+                        {
+                            let src_off = src_row
+                                .checked_mul(bps)
+                                .ok_or_else(|| "RSVD GPU row offset overflow".to_string())?;
+                            let src_end = src_off
+                                .checked_add(bps)
+                                .ok_or_else(|| "RSVD GPU row end overflow".to_string())?;
+                            let src_row_bytes = packed_flat
+                                .get(src_off..src_end)
+                                .ok_or_else(|| "RSVD GPU packed slice out of bounds".to_string())?;
+                            let dst_off = local_i * bps;
+                            compact_buf[dst_off..dst_off + bps].copy_from_slice(src_row_bytes);
+                        }
+                        &compact_buf[..need]
+                    } else {
+                        let off = row_start.saturating_mul(bps);
+                        packed_flat
+                            .get(off..off + need)
+                            .ok_or_else(|| "RSVD GPU packed slice out of bounds".to_string())?
+                    };
+                    let lut_slice = &lut4[row_start * 4..(row_start + cur_rows) * 4];
+                    self.ctx.ztz_chunk_f64(
+                        chunk_slice,
+                        bps,
+                        None,
+                        lut_slice,
+                        cur_rows,
+                        n,
+                        v_rm,
+                        kp,
+                        &mut acc,
+                        row_start > 0,
+                    )?;
+                    row_start += cur_rows;
+                }
+                out_f64[..acc.len()].copy_from_slice(&acc);
+                self.stream_ok = self.stream_ok.saturating_add(1);
+                Ok(())
+            }
+        }
+    }
+
+    fn stats(&self) -> RsvdGpuRunStats {
+        RsvdGpuRunStats {
+            resident_ok: self.resident_ok,
+            stream_ok: self.stream_ok,
+            cpu_fallback: self.cpu_fallback,
+        }
+    }
+
+    fn exec_tag(&self) -> String {
+        let resident_planned = matches!(self.mode, RsvdGpuMode::Resident(_));
+        crate::bed2bit_gpu::format_pcg_gpu_exec_tag(
+            Some(self.ctx.backend_tag()),
+            resident_planned,
+            self.resident_ok,
+            self.stream_ok,
+            self.cpu_fallback,
+        )
+    }
+}
+
+#[inline]
+fn gram_from_q_and_ztzq(q: &[f32], ztz_q: &[f64], n: usize, kp: usize) -> Vec<f64> {
+    let mut gram = vec![0.0_f64; kp.saturating_mul(kp)];
+    for i in 0..n {
+        let q_row = &q[i * kp..(i + 1) * kp];
+        let z_row = &ztz_q[i * kp..(i + 1) * kp];
+        for a in 0..kp {
+            let qa = q_row[a] as f64;
+            let dst = &mut gram[a * kp..(a + 1) * kp];
+            for b in 0..kp {
+                dst[b] += qa * z_row[b];
+            }
+        }
+    }
+    for a in 0..kp {
+        for b in (a + 1)..kp {
+            let avg = 0.5_f64 * (gram[a * kp + b] + gram[b * kp + a]);
+            gram[a * kp + b] = avg;
+            gram[b * kp + a] = avg;
+        }
+    }
+    gram
+}
+
 fn rsvd_stream_sample_packed_impl(
     backend: &PackedBedRsvd,
     k: usize,
@@ -3801,7 +4337,38 @@ fn rsvd_stream_sample_packed_impl(
     power: usize,
     tol: f32,
     backend_elapsed_s: f64,
+    memory_mb: usize,
 ) -> Result<(Vec<f32>, Vec<f32>, f64), String> {
+    let (eigvals, eigvecs, tv, _stats) = rsvd_stream_sample_packed_impl_with_gpu(
+        backend,
+        k,
+        seed,
+        power,
+        tol,
+        backend_elapsed_s,
+        memory_mb,
+        true,
+        false,
+        false,
+        None,
+    )?;
+    Ok((eigvals, eigvecs, tv))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rsvd_stream_sample_packed_impl_with_gpu(
+    backend: &PackedBedRsvd,
+    k: usize,
+    seed: u64,
+    power: usize,
+    tol: f32,
+    backend_elapsed_s: f64,
+    memory_mb: usize,
+    allow_gpu: bool,
+    force_gpu: bool,
+    force_streaming: bool,
+    chunk_rows_override: Option<usize>,
+) -> Result<(Vec<f32>, Vec<f32>, f64, RsvdGpuRunStats), String> {
     if k == 0 {
         return Err("k must be > 0".to_string());
     }
@@ -3833,6 +4400,24 @@ fn rsvd_stream_sample_packed_impl(
     let k_eff = k.min(n);
     let kp = admx_rsvd_kp(k_eff, m.max(1).min(n.max(1)));
     let block_rows = packed_backend_block_rows(backend, m);
+    let mut gpu_state = if allow_gpu {
+        RsvdGpuState::try_build(
+            backend,
+            kp,
+            memory_mb,
+            force_gpu,
+            force_streaming,
+            chunk_rows_override,
+        )?
+    } else {
+        None
+    };
+    let mut y_f64_scratch = if gpu_state.is_some() {
+        vec![0.0_f64; n.saturating_mul(kp)]
+    } else {
+        Vec::new()
+    };
+
     emit_rsvd_rss_debug(
         "stream_sample/backend_ready",
         &format!(
@@ -3864,7 +4449,22 @@ fn rsvd_stream_sample_packed_impl(
     );
 
     let t_stage = Instant::now();
-    let mut y = compute_at_random_omega_packed(backend, kp, seed)?;
+    let mut y = if let Some(gpu) = gpu_state.as_mut().filter(|g| !g.disabled) {
+        match gpu.gemm_adj_random_omega_f64(backend, seed, kp, &mut y_f64_scratch) {
+            Ok(()) => y_f64_scratch.iter().map(|&v| v as f32).collect(),
+            Err(e) => {
+                if e.contains(crate::stats_common::INTERRUPTED_MSG) {
+                    return Err(e);
+                }
+                check_ctrlc()?;
+                gpu.disabled = true;
+                gpu.cpu_fallback = gpu.cpu_fallback.saturating_add(1);
+                compute_at_random_omega_packed(backend, kp, seed)?
+            }
+        }
+    } else {
+        compute_at_random_omega_packed(backend, kp, seed)?
+    };
     check_admx_memory_limit("rsvd_stream_sample/init_proj")?;
     let init_proj_s = t_stage.elapsed().as_secs_f64();
     emit_rsvd_rss_debug(
@@ -3908,19 +4508,44 @@ fn rsvd_stream_sample_packed_impl(
     let mut power_iters_done = 0usize;
     let measure_kernel_timing = rsvd_time_debug_enabled();
     for it in 0..power {
+        check_ctrlc()?;
         check_admx_memory_limit("rsvd_stream_sample/power_start")?;
         let t_power_mul = Instant::now();
         let mut kernel_timing = RsvdKernelTiming::default();
-        y = compute_ata_omega_packed(
-            backend,
-            &q,
-            kp,
-            if measure_kernel_timing {
-                Some(&mut kernel_timing)
-            } else {
-                None
-            },
-        )?;
+        y = if let Some(gpu) = gpu_state.as_mut().filter(|g| !g.disabled) {
+            match gpu.ztz_f64(backend, &q, kp, &mut y_f64_scratch) {
+                Ok(()) => y_f64_scratch.iter().map(|&v| v as f32).collect(),
+                Err(e) => {
+                    if e.contains(crate::stats_common::INTERRUPTED_MSG) {
+                        return Err(e);
+                    }
+                    check_ctrlc()?;
+                    gpu.disabled = true;
+                    gpu.cpu_fallback = gpu.cpu_fallback.saturating_add(1);
+                    compute_ata_omega_packed(
+                        backend,
+                        &q,
+                        kp,
+                        if measure_kernel_timing {
+                            Some(&mut kernel_timing)
+                        } else {
+                            None
+                        },
+                    )?
+                }
+            }
+        } else {
+            compute_ata_omega_packed(
+                backend,
+                &q,
+                kp,
+                if measure_kernel_timing {
+                    Some(&mut kernel_timing)
+                } else {
+                    None
+                },
+            )?
+        };
         power_mul_s += t_power_mul.elapsed().as_secs_f64();
         power_mul_decode_s += kernel_timing.decode_s;
         power_mul_gemm_s += kernel_timing.gemm_s;
@@ -3959,7 +4584,22 @@ fn rsvd_stream_sample_packed_impl(
     }
 
     let t_stage = Instant::now();
-    let gram = compute_gram_aq_packed(backend, &q, kp)?;
+    let gram = if let Some(gpu) = gpu_state.as_mut().filter(|g| !g.disabled) {
+        match gpu.ztz_f64(backend, &q, kp, &mut y_f64_scratch) {
+            Ok(()) => gram_from_q_and_ztzq(&q, &y_f64_scratch, n, kp),
+            Err(e) => {
+                if e.contains(crate::stats_common::INTERRUPTED_MSG) {
+                    return Err(e);
+                }
+                check_ctrlc()?;
+                gpu.disabled = true;
+                gpu.cpu_fallback = gpu.cpu_fallback.saturating_add(1);
+                compute_gram_aq_packed(backend, &q, kp)?
+            }
+        }
+    } else {
+        compute_gram_aq_packed(backend, &q, kp)?
+    };
     check_admx_memory_limit("rsvd_stream_sample/gram")?;
     let gram_s = t_stage.elapsed().as_secs_f64();
     emit_rsvd_rss_debug(
@@ -4001,6 +4641,34 @@ fn rsvd_stream_sample_packed_impl(
         ),
     );
     let total_s = backend_elapsed_s + t_total.elapsed().as_secs_f64();
+    let gpu_stats = gpu_state
+        .as_ref()
+        .map(RsvdGpuState::stats)
+        .unwrap_or_default();
+    if measure_kernel_timing
+        || env_truthy_local("JX_GWAS_TIMING")
+        || env_truthy_local("JX_PCA_TIMING")
+    {
+        let (gpu_tag, preload_s, gpu_chunk_rows) = match gpu_state.as_ref() {
+            Some(gpu) => (gpu.exec_tag(), gpu.preload_s, gpu.chunk_rows),
+            None => ("off".to_string(), 0.0_f64, 0usize),
+        };
+        eprintln!(
+            "[rsvd] bed2bit_gpu={} gpu_chunk_rows={} backend={:.3}s preload={:.3}s init_proj={:.3}s power_mul={:.3}s gram={:.3}s total={:.3}s n={} m={} kp={} power_iters={}",
+            gpu_tag,
+            gpu_chunk_rows,
+            backend_elapsed_s,
+            preload_s,
+            init_proj_s,
+            power_mul_s,
+            gram_s,
+            total_s,
+            n,
+            m,
+            kp,
+            power_iters_done,
+        );
+    }
     emit_rsvd_time_debug(
         "stream_sample/summary",
         &format!(
@@ -4020,7 +4688,7 @@ fn rsvd_stream_sample_packed_impl(
             block_rows,
         ),
     );
-    Ok((eigvals, eigvecs_sample, total_variance))
+    Ok((eigvals, eigvecs_sample, total_variance, gpu_stats))
 }
 
 #[pyfunction]
@@ -4033,5 +4701,155 @@ pub fn admx_set_threads(threads: usize) -> PyResult<()> {
     match ThreadPoolBuilder::new().num_threads(threads).build_global() {
         Ok(()) => Ok(()),
         Err(_) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod rsvd_gpu_tests {
+    use super::*;
+
+    #[test]
+    fn rsvd_gpu_resident_and_streaming_match_cpu() {
+        pyo3::Python::initialize();
+        if crate::bed2bit_gpu::Bed2BitGpuContext::global().is_err() {
+            return;
+        }
+        // Verify byte-capped chunk sizing bounds memory for large sample counts.
+        assert!(rsvd_gpu_chunk_rows(1_000_000, 25_000, 16, None, 64) < 2048);
+
+        let n = 25usize; // non-multiple of 4
+                         // 750 sites -> 600 kept logical rows (> 256) to exercise multi-chunk accumulation.
+        let n_total_sites = 750usize;
+        let bps = (n + 3) / 4;
+        let mut packed = vec![0u8; n_total_sites * bps];
+        // Generate structured low-rank-ish 2-bit genotypes with missing (0b01) entries.
+        for r in 0..n_total_sites {
+            for s in 0..n {
+                let group = s / 8;
+                let code: u8 = if (r + s) % 19 == 0 {
+                    0b01 // missing
+                } else if (r % 3) == group % 3 {
+                    0b11
+                } else if (r + s) % 2 == 0 {
+                    0b10
+                } else {
+                    0b00
+                };
+                packed[r * bps + (s / 4)] |= code << ((s % 4) * 2);
+            }
+        }
+        // Keep a non-contiguous subset of rows (600 logical rows).
+        let active_row_idx: Vec<usize> = (0..n_total_sites).filter(|r| r % 5 != 0).collect();
+        let m = active_row_idx.len();
+        assert!(m > RSVD_GPU_MIN_CHUNK_ROWS);
+        let mut row_freq = Vec::with_capacity(m);
+        let mut row_flip = Vec::with_capacity(m);
+        let mut total_ss = 0.0_f64;
+        let mut varsum = 0.0_f64;
+        for &src_r in &active_row_idx {
+            let row = &packed[src_r * bps..(src_r + 1) * bps];
+            let (non_miss, mut alt_sum, sq_sum) = packed_row_nonmissing_alt_sumsq_full(row, n);
+            let mut freq = (alt_sum / (2.0 * non_miss as f64)) as f32;
+            let flip = freq > 0.5;
+            if flip {
+                alt_sum = 2.0 * non_miss as f64 - alt_sum;
+                freq = (alt_sum / (2.0 * non_miss as f64)) as f32;
+            }
+            let mean = alt_sum / non_miss as f64;
+            // For flipped rows, sum((2-g - mean)^2) == sum((g - (2-mean))^2)
+            let orig_mean = if flip { 2.0 - mean } else { mean };
+            total_ss += (sq_sum - (non_miss as f64) * orig_mean * orig_mean).max(0.0);
+            varsum += 2.0 * (freq as f64) * (1.0 - freq as f64);
+            row_freq.push(freq);
+            row_flip.push(flip);
+        }
+        let backend = PackedBedRsvd {
+            storage: PackedBedStorage::Owned(packed),
+            payload_offset: 0,
+            compact_rows: false,
+            bytes_per_snp: bps,
+            n_samples: n,
+            n_snps: m,
+            n_total_sites,
+            active_row_idx,
+            row_freq,
+            row_flip,
+            total_variance: total_ss / varsum,
+            block_target_mb: None,
+        };
+
+        let k = 4usize;
+        for power in [0usize, 4usize] {
+            let (cpu_eval, cpu_evec, cpu_tv, cpu_stats) = rsvd_stream_sample_packed_impl_with_gpu(
+                &backend, k, 42, power, 1e-4, 0.0, 0, false, false, false, None,
+            )
+            .expect("CPU RSVD");
+            assert_eq!(cpu_stats.resident_ok, 0);
+            assert_eq!(cpu_stats.stream_ok, 0);
+
+            let (res_eval, res_evec, res_tv, res_stats) = rsvd_stream_sample_packed_impl_with_gpu(
+                &backend,
+                k,
+                42,
+                power,
+                1e-4,
+                0.0,
+                0,
+                true,
+                true,
+                false,
+                Some(RSVD_GPU_MIN_CHUNK_ROWS),
+            )
+            .expect("GPU resident RSVD");
+            assert!(
+                res_stats.resident_ok >= 2 && res_stats.cpu_fallback == 0,
+                "power={power} expected resident GPU execution, got {res_stats:?}"
+            );
+
+            let (str_eval, str_evec, str_tv, str_stats) = rsvd_stream_sample_packed_impl_with_gpu(
+                &backend,
+                k,
+                42,
+                power,
+                1e-4,
+                0.0,
+                0,
+                true,
+                true,
+                true,
+                Some(RSVD_GPU_MIN_CHUNK_ROWS),
+            )
+            .expect("GPU streaming RSVD");
+            assert!(
+                str_stats.stream_ok >= 2 && str_stats.cpu_fallback == 0,
+                "power={power} expected streaming GPU execution, got {str_stats:?}"
+            );
+
+            assert!((res_tv - cpu_tv).abs() < 1e-12);
+            assert!((str_tv - cpu_tv).abs() < 1e-12);
+            for (label, gpu_eval, gpu_evec) in [
+                ("resident", &res_eval, &res_evec),
+                ("streaming", &str_eval, &str_evec),
+            ] {
+                for i in 0..k {
+                    let rel = (gpu_eval[i] - cpu_eval[i]).abs() / cpu_eval[i].abs().max(1e-6);
+                    assert!(
+                        rel < 1e-3,
+                        "power={power} {label} eval[{i}] mismatch: gpu={} cpu={} rel={rel}",
+                        gpu_eval[i],
+                        cpu_eval[i]
+                    );
+                    let mut dot_col = 0.0_f64;
+                    for s in 0..n {
+                        dot_col += (gpu_evec[s * k + i] as f64) * (cpu_evec[s * k + i] as f64);
+                    }
+                    assert!(
+                        dot_col.abs() > 0.999,
+                        "power={power} {label} evec[{i}] alignment too low: |cos|={}",
+                        dot_col.abs()
+                    );
+                }
+            }
+        }
     }
 }

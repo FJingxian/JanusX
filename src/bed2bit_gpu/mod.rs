@@ -579,6 +579,17 @@ mod metal_ffi {
             out_cap: usize,
         ) -> i32;
         pub(super) fn jx_metal_bed2bit_max_working_set_bytes(ctx: *const JxMetalBed2BitCtx) -> u64;
+        pub(super) fn jx_metal_bed2bit_current_staging_bytes(ctx: *mut JxMetalBed2BitCtx) -> u64;
+        pub(super) fn jx_metal_bed2bit_rsvd_scratch_peaks(
+            ctx: *mut JxMetalBed2BitCtx,
+            init_rows: u32,
+            ztz_rows: u32,
+            n: u32,
+            k: u32,
+            include_streaming_staging: u32,
+            out_init_peak: *mut u64,
+            out_ztz_peak: *mut u64,
+        );
         pub(super) fn jx_metal_bed2bit_prepare_rhs(
             ctx: *mut JxMetalBed2BitCtx,
             rhs_data: *const f32,
@@ -725,6 +736,7 @@ mod metal_ffi {
             err_cap: usize,
         ) -> i32;
         pub(super) fn jx_metal_bed2bit_grm_can_hold(ctx: *const JxMetalBed2BitCtx, n: u32) -> i32;
+        #[cfg(test)]
         pub(super) fn jx_metal_bed2bit_grm_syrk_chunk(
             ctx: *mut JxMetalBed2BitCtx,
             packed_ptr: *const u8,
@@ -764,6 +776,38 @@ mod metal_ffi {
             acc: *mut JxMetalGrmAccum,
             out_grm_f64: *mut f64,
             out_grm_len: usize,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+        pub(super) fn jx_metal_bed2bit_gemm_adj_resident_slice(
+            ctx: *mut JxMetalBed2BitCtx,
+            mat: *const JxMetalPackedMatrix,
+            row_start: u32,
+            row_count: u32,
+            t_rm: *const f32,
+            t_len: usize,
+            k: u32,
+            out_y_f64: *mut f64,
+            out_y_len: usize,
+            accumulate_into_out: u32,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+        pub(super) fn jx_metal_bed2bit_gemm_adj_chunk(
+            ctx: *mut JxMetalBed2BitCtx,
+            packed_ptr: *const u8,
+            packed_len: usize,
+            bytes_per_snp: u32,
+            row_indices_u32: *const u32,
+            lut4_ptr: *const f32,
+            m_rows: u32,
+            n: u32,
+            t_rm: *const f32,
+            t_len: usize,
+            k: u32,
+            out_y_f64: *mut f64,
+            out_y_len: usize,
+            accumulate_into_out: u32,
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
@@ -1023,17 +1067,161 @@ impl Bed2BitGpuContext {
         &self.device_name
     }
 
-    /// Returns whether a resident packed matrix of `(packed_bytes + lut_bytes)` fits safely
-    /// within the GPU's recommended working set (capped at 75% to leave headroom for scratch).
-    pub(crate) fn can_hold_resident(&self, packed_bytes: usize, m_rows: usize) -> bool {
+    /// Upper-bound estimate of Metal + host scratch memory (bytes) required for
+    /// `Z^T(Z V)` / `Z^T T` with slab row count `m_rows`, sample count `n`, and block width `k`.
+    /// Matches `metal_bridge.mm`'s `choose_k_tile`, `choose_n_strips` (up to 64 strips),
+    /// `MAX_T_BYTES = 128 MiB` intermediate `T` buffer, and up to 3 live host `f64` accumulators.
+    #[cfg(not(jx_metal_bed2bit))]
+    pub(crate) fn estimate_ztz_scratch_bytes(m_rows: usize, n: usize, k: usize) -> u64 {
+        if m_rows == 0 || n == 0 || k == 0 {
+            return 0;
+        }
+        let bps = (n as u64).saturating_add(3) / 4;
+        let padded_n = bps.saturating_mul(4);
+        let k_u64 = k as u64;
+        let k_tile = if k_u64 <= 1 {
+            1u64
+        } else if k_u64 <= 8 {
+            8u64
+        } else if k_u64 <= 16 {
+            16u64
+        } else {
+            32u64
+        };
+        let k_pad = if k_tile == 1 {
+            1u64
+        } else {
+            ((k_u64.saturating_add(k_tile - 1)) / k_tile).saturating_mul(k_tile)
+        };
+        const MAX_T_BYTES: u64 = 128 * 1024 * 1024;
+        let row_t_bytes = k_pad.saturating_mul(4).max(4);
+        let max_slab_rows = ((MAX_T_BYTES / row_t_bytes) & !31u64).max(32);
+        let slab_rows_cap = (m_rows as u64).min(max_slab_rows);
+        let n_strips = if slab_rows_cap >= 8192 {
+            64u64
+        } else if slab_rows_cap >= 2048 {
+            32u64
+        } else if slab_rows_cap >= 512 {
+            16u64
+        } else if slab_rows_cap >= 128 {
+            8u64
+        } else {
+            1u64
+        };
+        let v_bytes = padded_n.saturating_mul(k_pad).saturating_mul(4);
+        let y_bytes = v_bytes;
+        let t_bytes = slab_rows_cap.saturating_mul(k_pad).saturating_mul(4);
+        let partials_bytes = n_strips
+            .saturating_mul(padded_n)
+            .saturating_mul(k_pad)
+            .saturating_mul(4);
+        // Up to 3 simultaneous host f64 accumulators (caller scratch + Rust streaming acc + C++ chunk_acc).
+        let host_f64 = 3u64
+            .saturating_mul(n as u64)
+            .saturating_mul(k_u64)
+            .saturating_mul(8);
+        v_bytes
+            .saturating_add(y_bytes)
+            .saturating_add(t_bytes)
+            .saturating_add(partials_bytes)
+            .saturating_add(host_f64)
+    }
+
+    /// Returns the total bytes currently retained across reusable Metal staging buffers.
+    pub(crate) fn current_staging_bytes(&self) -> u64 {
+        #[cfg(jx_metal_bed2bit)]
+        {
+            unsafe { metal_ffi::jx_metal_bed2bit_current_staging_bytes(self.raw) }
+        }
+        #[cfg(not(jx_metal_bed2bit))]
+        {
+            0
+        }
+    }
+
+    /// Simulates the two-stage RSVD Metal execution sequence (`init_proj` with `init_rows`
+    /// followed by `ztz` with `ztz_rows`) on the actual retained Metal staging capacities.
+    /// Returns `(init_gpu_peak_bytes, ztz_gpu_peak_bytes)` including 25% growth headroom
+    /// and transient old+new buffer overlap when Stage 2 expands Stage 1 buffers.
+    pub(crate) fn rsvd_gpu_scratch_peaks(
+        &self,
+        init_rows: usize,
+        ztz_rows: usize,
+        n: usize,
+        k: usize,
+        include_streaming_staging: bool,
+    ) -> (u64, u64) {
+        if n == 0 || k == 0 {
+            return (0, 0);
+        }
+        #[cfg(jx_metal_bed2bit)]
+        {
+            let init_u32 = u32::try_from(init_rows).unwrap_or(u32::MAX);
+            let ztz_u32 = u32::try_from(ztz_rows).unwrap_or(u32::MAX);
+            let n_u32 = u32::try_from(n).unwrap_or(u32::MAX);
+            let k_u32 = u32::try_from(k).unwrap_or(u32::MAX);
+            let mut init_peak = 0u64;
+            let mut ztz_peak = 0u64;
+            unsafe {
+                metal_ffi::jx_metal_bed2bit_rsvd_scratch_peaks(
+                    self.raw,
+                    init_u32,
+                    ztz_u32,
+                    n_u32,
+                    k_u32,
+                    if include_streaming_staging { 1 } else { 0 },
+                    &mut init_peak,
+                    &mut ztz_peak,
+                );
+            }
+            (init_peak, ztz_peak)
+        }
+        #[cfg(not(jx_metal_bed2bit))]
+        {
+            let extra = |rows: usize| -> u64 {
+                if include_streaming_staging {
+                    let bps = (n as u64).saturating_add(3) / 4;
+                    (rows as u64).saturating_mul(bps.saturating_add(16))
+                } else {
+                    0
+                }
+            };
+            let init_peak =
+                Self::estimate_ztz_scratch_bytes(init_rows, n, k).saturating_add(extra(init_rows));
+            let ztz_peak =
+                Self::estimate_ztz_scratch_bytes(ztz_rows, n, k).saturating_add(extra(ztz_rows));
+            (init_peak, ztz_peak)
+        }
+    }
+
+    /// Returns whether a total peak GPU memory footprint fits within 75% of the GPU's
+    /// recommended working set (leaving 64 MiB headroom).
+    pub(crate) fn can_hold_peak_bytes(&self, peak_bytes: u64) -> bool {
         let max_ws = self.max_working_set_bytes;
         if max_ws == 0 {
             return false;
         }
+        peak_bytes.saturating_add(64 * 1024 * 1024) <= (max_ws.saturating_mul(3) / 4)
+    }
+
+    /// Returns whether a resident packed matrix of `(packed_bytes + lut_bytes)` fits safely
+    /// within the GPU's recommended working set (capped at 75% to leave headroom for scratch).
+    pub(crate) fn can_hold_resident(&self, packed_bytes: usize, m_rows: usize) -> bool {
+        self.can_hold_resident_with_scratch(packed_bytes, m_rows, 256 * 1024 * 1024)
+    }
+
+    /// Returns whether a resident packed matrix plus explicit `extra_scratch_bytes` fits
+    /// within 75% of the GPU's recommended working set.
+    pub(crate) fn can_hold_resident_with_scratch(
+        &self,
+        packed_bytes: usize,
+        m_rows: usize,
+        extra_scratch_bytes: u64,
+    ) -> bool {
         let need = (packed_bytes as u64)
             .saturating_add((m_rows as u64).saturating_mul(16))
-            .saturating_add(256 * 1024 * 1024);
-        need <= (max_ws.saturating_mul(3) / 4)
+            .saturating_add(extra_scratch_bytes);
+        self.can_hold_peak_bytes(need)
     }
 
     /// Uploads `U_sub(n, n)` (passed as row-major `u_t_sub = U_sub^T`) expanded to
@@ -1615,6 +1803,165 @@ impl Bed2BitGpuContext {
         }
     }
 
+    /// Computes `out_y_f64(n, k) [+]= Z_resident[row_start..row_start+row_count, :]^T * t_rm(row_count, k)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gemm_adj_resident_slice_f64(
+        &self,
+        mat: &Bed2BitPackedMatrix,
+        row_start: usize,
+        row_count: usize,
+        t_rm: &[f32],
+        k: usize,
+        out_y_f64: &mut [f64],
+        accumulate: bool,
+    ) -> Result<(), String> {
+        if row_count == 0 || mat.n == 0 || k == 0 {
+            return Ok(());
+        }
+        if row_start.saturating_add(row_count) > mat.m_rows {
+            return Err(format!(
+                "gemm_adj_resident_slice_f64: row range {}..{} out of bounds (m_rows={})",
+                row_start,
+                row_start.saturating_add(row_count),
+                mat.m_rows
+            ));
+        }
+        let need_t = row_count.saturating_mul(k);
+        let need_y = mat.n.saturating_mul(k);
+        if t_rm.len() < need_t || out_y_f64.len() < need_y {
+            return Err("gemm_adj_resident_slice_f64: buffer too small".to_string());
+        }
+        #[cfg(jx_metal_bed2bit)]
+        {
+            let st_u32 = u32::try_from(row_start).map_err(|_| "row_start exceeds u32::MAX")?;
+            let cnt_u32 = u32::try_from(row_count).map_err(|_| "row_count exceeds u32::MAX")?;
+            let k_u32 = u32::try_from(k).map_err(|_| "k exceeds u32::MAX")?;
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let rc = unsafe {
+                metal_ffi::jx_metal_bed2bit_gemm_adj_resident_slice(
+                    self.raw,
+                    mat.raw,
+                    st_u32,
+                    cnt_u32,
+                    t_rm.as_ptr(),
+                    t_rm.len(),
+                    k_u32,
+                    out_y_f64.as_mut_ptr(),
+                    out_y_f64.len(),
+                    if accumulate { 1 } else { 0 },
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(metal_ffi::c_err_to_string(&err_buf));
+            }
+            Ok(())
+        }
+        #[cfg(not(jx_metal_bed2bit))]
+        {
+            let _ = (mat, row_start, t_rm, out_y_f64, accumulate);
+            Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+
+    /// Computes `out_y_f64(n, k) [+]= Z_chunk(m_rows, n)^T * t_rm(m_rows, k)` for a streamed 2-bit chunk.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gemm_adj_chunk_f64(
+        &self,
+        packed_flat: &[u8],
+        bytes_per_snp: usize,
+        row_indices_u32: Option<&[u32]>,
+        lut4: &[f32],
+        m_rows: usize,
+        n: usize,
+        t_rm: &[f32],
+        k: usize,
+        out_y_f64: &mut [f64],
+        accumulate: bool,
+    ) -> Result<(), String> {
+        if m_rows == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        let expected_bps = (n + 3) / 4;
+        if bytes_per_snp != expected_bps {
+            return Err(format!(
+                "gemm_adj_chunk_f64: bytes_per_snp mismatch (got {bytes_per_snp}, expected {expected_bps})"
+            ));
+        }
+        let need_t = m_rows.saturating_mul(k);
+        let need_y = n.saturating_mul(k);
+        if lut4.len() < m_rows.saturating_mul(4) || t_rm.len() < need_t || out_y_f64.len() < need_y
+        {
+            return Err("gemm_adj_chunk_f64: buffer too small".to_string());
+        }
+        if let Some(ridx) = row_indices_u32 {
+            if ridx.len() < m_rows {
+                return Err("gemm_adj_chunk_f64: row_indices_u32 too small".to_string());
+            }
+            let total_rows = packed_flat.len() / bytes_per_snp;
+            if ridx[..m_rows].iter().any(|&r| (r as usize) >= total_rows) {
+                return Err("gemm_adj_chunk_f64: row_indices_u32 out of bounds".to_string());
+            }
+        } else {
+            let need_packed = m_rows
+                .checked_mul(bytes_per_snp)
+                .ok_or_else(|| "gemm_adj_chunk_f64: packed size overflow".to_string())?;
+            if packed_flat.len() < need_packed {
+                return Err("gemm_adj_chunk_f64: packed_flat too small".to_string());
+            }
+        }
+        #[cfg(jx_metal_bed2bit)]
+        {
+            let bps_u32 =
+                u32::try_from(bytes_per_snp).map_err(|_| "bytes_per_snp exceeds u32::MAX")?;
+            let m_u32 = u32::try_from(m_rows).map_err(|_| "m_rows exceeds u32::MAX")?;
+            let n_u32 = u32::try_from(n).map_err(|_| "n exceeds u32::MAX")?;
+            let k_u32 = u32::try_from(k).map_err(|_| "k exceeds u32::MAX")?;
+            let ridx_ptr = row_indices_u32
+                .map(|s| s.as_ptr())
+                .unwrap_or(std::ptr::null());
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let rc = unsafe {
+                metal_ffi::jx_metal_bed2bit_gemm_adj_chunk(
+                    self.raw,
+                    packed_flat.as_ptr(),
+                    packed_flat.len(),
+                    bps_u32,
+                    ridx_ptr,
+                    lut4.as_ptr(),
+                    m_u32,
+                    n_u32,
+                    t_rm.as_ptr(),
+                    t_rm.len(),
+                    k_u32,
+                    out_y_f64.as_mut_ptr(),
+                    out_y_f64.len(),
+                    if accumulate { 1 } else { 0 },
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(metal_ffi::c_err_to_string(&err_buf));
+            }
+            Ok(())
+        }
+        #[cfg(not(jx_metal_bed2bit))]
+        {
+            let _ = (
+                packed_flat,
+                bytes_per_snp,
+                row_indices_u32,
+                lut4,
+                t_rm,
+                out_y_f64,
+                accumulate,
+            );
+            Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+
     /// Returns true if an `n × n` f32 GRM output buffer (with exact backend alignment)
     /// fits within the GPU's working-set budget.
     pub(crate) fn can_hold_grm_f32(&self, n: usize) -> bool {
@@ -1681,6 +2028,7 @@ impl Bed2BitGpuContext {
     /// Accumulates `G(n, n) += Z_2bit(m_rows, n)^T * Z_2bit(m_rows, n)` in-VRAM
     /// directly from packed 2-bit PLINK BED bytes + per-SNP 4-entry float LUTs,
     /// adding the resulting `f32` Gram block into caller-owned row-major `f64` `grm_out_f64`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn grm_syrk_chunk_f32_to_f64(
         &self,

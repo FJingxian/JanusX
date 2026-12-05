@@ -486,6 +486,141 @@ uint64_t jx_metal_bed2bit_max_working_set_bytes(const JxMetalBed2BitCtx* ctx) {
     return ctx ? ctx->max_working_set_bytes : 0;
 }
 
+static void sim_shared_buffer_step(
+    size_t& cur_cap,
+    size_t need_bytes,
+    uint64_t& max_transient
+) {
+    const size_t alloc_bytes = std::max<size_t>(need_bytes, 64u);
+    if (cur_cap < alloc_bytes) {
+        const size_t grown = std::max(alloc_bytes, cur_cap + (cur_cap >> 2));
+        if (cur_cap > 0u) {
+            max_transient = std::max<uint64_t>(max_transient, static_cast<uint64_t>(cur_cap));
+        }
+        cur_cap = grown;
+    }
+}
+
+uint64_t jx_metal_bed2bit_current_staging_bytes(JxMetalBed2BitCtx* ctx) {
+    if (!ctx) return 0u;
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    return static_cast<uint64_t>(ctx->cap_packed)
+        + static_cast<uint64_t>(ctx->cap_luts)
+        + static_cast<uint64_t>(ctx->cap_row_idx)
+        + static_cast<uint64_t>(ctx->cap_out)
+        + static_cast<uint64_t>(ctx->cap_v)
+        + static_cast<uint64_t>(ctx->cap_t)
+        + static_cast<uint64_t>(ctx->cap_partials)
+        + static_cast<uint64_t>(ctx->cap_y)
+        + static_cast<uint64_t>(ctx->cap_grm_panel)
+        + static_cast<uint64_t>(ctx->cap_grm_out);
+}
+
+// Simulates the exact two-stage RSVD Metal execution sequence on a snapshot of
+// `ctx`'s retained staging buffer capacities:
+//   Stage 1: `gemm_adj` with `init_rows` (init_proj = Z^T * Omega_m)
+//   Stage 2: `ztz` with `ztz_rows` (power iterations / Gram = Z^T * (Z * Q))
+// Captures historical retained capacities, 25% growth headroom, and transient
+// old+new buffer overlap when Stage 2 grows buffers allocated in Stage 1.
+void jx_metal_bed2bit_rsvd_scratch_peaks(
+    JxMetalBed2BitCtx* ctx,
+    uint32_t init_rows,
+    uint32_t ztz_rows,
+    uint32_t n,
+    uint32_t k,
+    uint32_t include_streaming_staging,
+    uint64_t* out_init_peak,
+    uint64_t* out_ztz_peak
+) {
+    if (out_init_peak) *out_init_peak = 0u;
+    if (out_ztz_peak) *out_ztz_peak = 0u;
+    if (!ctx || n == 0u || k == 0u) {
+        return;
+    }
+    const uint32_t bps = (n + 3u) / 4u;
+    const uint32_t padded_n = bps * 4u;
+    const uint32_t k_tile = choose_k_tile(k);
+    const uint32_t k_pad = (k_tile == 1u) ? 1u : round_up_u32(k, k_tile);
+
+    constexpr size_t MAX_T_BYTES = 128u * 1024u * 1024u;
+    const size_t row_t_bytes = static_cast<size_t>(k_pad) * sizeof(float);
+    const uint32_t max_slab_rows = static_cast<uint32_t>(
+        std::max<size_t>(32u, (MAX_T_BYTES / std::max<size_t>(row_t_bytes, 4u)) & ~static_cast<size_t>(31u))
+    );
+    const size_t v_bytes = static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
+    const size_t y_bytes = v_bytes;
+
+    auto slab_t_and_partials = [&](uint32_t rows, size_t& t_bytes, size_t& partials_bytes) {
+        const uint32_t slab_cap = std::min(rows, max_slab_rows);
+        t_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(k_pad) * sizeof(float);
+        const uint32_t max_strips = choose_n_strips(slab_cap);
+        partials_bytes = (k_tile == 1u)
+            ? static_cast<size_t>(max_strips) * static_cast<size_t>(bps) * 4u * sizeof(float)
+            : static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
+    };
+
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    const uint64_t fixed_other = static_cast<uint64_t>(ctx->cap_out)
+        + static_cast<uint64_t>(ctx->cap_grm_panel)
+        + static_cast<uint64_t>(ctx->cap_grm_out);
+    size_t cap_packed = ctx->cap_packed;
+    size_t cap_luts = ctx->cap_luts;
+    size_t cap_row_idx = ctx->cap_row_idx;
+    size_t cap_v = ctx->cap_v;
+    size_t cap_t = ctx->cap_t;
+    size_t cap_partials = ctx->cap_partials;
+    size_t cap_y = ctx->cap_y;
+
+    auto sum_caps = [&]() -> uint64_t {
+        return fixed_other
+            + static_cast<uint64_t>(cap_packed)
+            + static_cast<uint64_t>(cap_luts)
+            + static_cast<uint64_t>(cap_row_idx)
+            + static_cast<uint64_t>(cap_v)
+            + static_cast<uint64_t>(cap_t)
+            + static_cast<uint64_t>(cap_partials)
+            + static_cast<uint64_t>(cap_y);
+    };
+
+    // Stage 1: gemm_adj(init_rows) — touches packed/luts/row_idx (if streaming), t, partials, y.
+    uint64_t init_peak = sum_caps();
+    if (init_rows > 0u) {
+        uint64_t transient1 = 0u;
+        if (include_streaming_staging != 0u) {
+            sim_shared_buffer_step(cap_packed, static_cast<size_t>(init_rows) * static_cast<size_t>(bps), transient1);
+            sim_shared_buffer_step(cap_luts, static_cast<size_t>(init_rows) * 4u * sizeof(float), transient1);
+            sim_shared_buffer_step(cap_row_idx, 64u, transient1);
+        }
+        size_t t1 = 0u, p1 = 0u;
+        slab_t_and_partials(init_rows, t1, p1);
+        sim_shared_buffer_step(cap_t, t1, transient1);
+        sim_shared_buffer_step(cap_partials, p1, transient1);
+        sim_shared_buffer_step(cap_y, y_bytes, transient1);
+        init_peak = sum_caps() + transient1;
+    }
+
+    // Stage 2: ztz(ztz_rows) — starts from post-Stage-1 capacities; touches packed/luts/row_idx (if streaming), v, t, partials, y.
+    uint64_t ztz_peak = sum_caps();
+    if (ztz_rows > 0u) {
+        uint64_t transient2 = 0u;
+        if (include_streaming_staging != 0u) {
+            sim_shared_buffer_step(cap_packed, static_cast<size_t>(ztz_rows) * static_cast<size_t>(bps), transient2);
+            sim_shared_buffer_step(cap_luts, static_cast<size_t>(ztz_rows) * 4u * sizeof(float), transient2);
+            sim_shared_buffer_step(cap_row_idx, 64u, transient2);
+        }
+        size_t t2 = 0u, p2 = 0u;
+        slab_t_and_partials(ztz_rows, t2, p2);
+        sim_shared_buffer_step(cap_v, v_bytes, transient2);
+        sim_shared_buffer_step(cap_t, t2, transient2);
+        sim_shared_buffer_step(cap_partials, p2, transient2);
+        sim_shared_buffer_step(cap_y, y_bytes, transient2);
+        ztz_peak = sum_caps() + transient2;
+    }
+
+    if (out_init_peak) *out_init_peak = init_peak;
+    if (out_ztz_peak) *out_ztz_peak = ztz_peak;
+}
+
 JxMetalRhsMatrix* jx_metal_bed2bit_prepare_rhs(
     JxMetalBed2BitCtx* ctx,
     const float* rhs_data,
@@ -2026,6 +2161,318 @@ int jx_metal_bed2bit_grm_accum_finish(
         acc->chunks_in_gpu = 0u;
     }
     return 0;
+}
+
+// Executes Y(n, k) [+]= Z_2bit(m_rows, n)^T * T(m_rows, k) using existing Z^T + reduce
+// kernels (Stage 2 & Stage 3 of run_ztz_on_buffers). Caller must hold `ctx->staging_mu`.
+static int run_gemm_adj_on_buffers(
+    JxMetalBed2BitCtx* ctx,
+    id<MTLBuffer> buf_packed,
+    id<MTLBuffer> buf_luts,
+    id<MTLBuffer> buf_row_idx,
+    uint32_t use_row_indices,
+    uint32_t base_row_start,
+    uint32_t bytes_per_snp,
+    uint32_t m_rows,
+    uint32_t n,
+    const float* t_rm,
+    uint32_t k,
+    double* out_y_f64,
+    uint32_t accumulate_into_out,
+    char* err_buf,
+    size_t err_cap
+) {
+    const uint32_t padded_n = bytes_per_snp * 4u;
+    const uint32_t k_tile = choose_k_tile(k);
+    const uint32_t k_pad = (k_tile == 1u) ? 1u : round_up_u32(k, k_tile);
+
+    constexpr size_t MAX_T_BYTES = 128u * 1024u * 1024u;
+    const size_t row_t_bytes = static_cast<size_t>(k_pad) * sizeof(float);
+    const uint32_t max_slab_rows = static_cast<uint32_t>(
+        std::max<size_t>(32u, (MAX_T_BYTES / std::max<size_t>(row_t_bytes, 4u)) & ~static_cast<size_t>(31u))
+    );
+    const uint32_t slab_rows_cap = std::min(m_rows, max_slab_rows);
+
+    const size_t t_bytes = static_cast<size_t>(slab_rows_cap) * static_cast<size_t>(k_pad) * sizeof(float);
+    const uint32_t max_strips = choose_n_strips(slab_rows_cap);
+    const size_t partials_bytes = (k_tile == 1u)
+        ? static_cast<size_t>(max_strips) * static_cast<size_t>(bytes_per_snp) * 4u * sizeof(float)
+        : static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
+    const size_t y_bytes = static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
+
+    if (!ensure_shared_buffer(ctx->device, ctx->buf_t, ctx->cap_t, t_bytes, err_buf, err_cap) ||
+        !ensure_shared_buffer(ctx->device, ctx->buf_partials, ctx->cap_partials, partials_bytes, err_buf, err_cap) ||
+        !ensure_shared_buffer(ctx->device, ctx->buf_y, ctx->cap_y, y_bytes, err_buf, err_cap)) {
+        return -4;
+    }
+
+    const size_t out_elems = static_cast<size_t>(n) * static_cast<size_t>(k);
+    std::vector<double> chunk_acc(out_elems, 0.0);
+
+    for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_rows_cap) {
+        const uint32_t cur_m = std::min(slab_rows_cap, m_rows - slab_start);
+        const uint32_t n_strips = choose_n_strips(cur_m);
+        const uint32_t strip_rows = (cur_m + n_strips - 1u) / n_strips;
+
+        float* t_dst = static_cast<float*>([ctx->buf_t contents]);
+        const float* t_src = t_rm + static_cast<size_t>(slab_start) * static_cast<size_t>(k);
+        if (k == k_pad) {
+            std::memcpy(t_dst, t_src, static_cast<size_t>(cur_m) * static_cast<size_t>(k) * sizeof(float));
+        } else {
+            for (uint32_t r = 0u; r < cur_m; ++r) {
+                float* dst_row = t_dst + static_cast<size_t>(r) * static_cast<size_t>(k_pad);
+                std::memcpy(dst_row, t_src + static_cast<size_t>(r) * static_cast<size_t>(k), static_cast<size_t>(k) * sizeof(float));
+                std::memset(dst_row + k, 0, static_cast<size_t>(k_pad - k) * sizeof(float));
+            }
+        }
+
+        const uint32_t abs_row_start = base_row_start + slab_start;
+        const NSUInteger packed_off = (use_row_indices == 0u)
+            ? static_cast<NSUInteger>(static_cast<uint64_t>(abs_row_start) * static_cast<uint64_t>(bytes_per_snp))
+            : 0u;
+        const NSUInteger luts_off = static_cast<NSUInteger>(static_cast<uint64_t>(abs_row_start) * 4u * sizeof(float));
+        const NSUInteger ridx_off = (use_row_indices != 0u)
+            ? static_cast<NSUInteger>(static_cast<uint64_t>(abs_row_start) * sizeof(uint32_t))
+            : 0u;
+
+        BedGemmParams params{};
+        params.M = cur_m;
+        params.N = n;
+        params.bytes_per_snp = bytes_per_snp;
+        params.padded_n = padded_n;
+        params.K = k;
+        params.K_pad = k_pad;
+        params.K_out_stride = k_pad;
+        params.use_row_indices = use_row_indices;
+        params.n_strips = n_strips;
+        params.strip_rows = strip_rows;
+
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        if (cb == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create command buffer for gemm_adj");
+            return -5;
+        }
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create compute encoder for gemm_adj");
+            return -6;
+        }
+
+        if (k_tile == 1u) {
+            [enc setComputePipelineState:ctx->pso_zt_k1];
+            [enc setBuffer:buf_packed offset:packed_off atIndex:0];
+            [enc setBuffer:buf_luts offset:luts_off atIndex:1];
+            [enc setBuffer:ctx->buf_t offset:0 atIndex:2];
+            [enc setBuffer:ctx->buf_partials offset:0 atIndex:3];
+            [enc setBytes:&params length:sizeof(params) atIndex:4];
+            [enc setBuffer:buf_row_idx offset:ridx_off atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((bytes_per_snp + 63u) / 64u, n_strips, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+            [enc setComputePipelineState:ctx->pso_red_k1];
+            [enc setBuffer:ctx->buf_partials offset:0 atIndex:0];
+            [enc setBuffer:ctx->buf_y offset:0 atIndex:1];
+            [enc setBytes:&params length:sizeof(params) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((bytes_per_snp + 63u) / 64u, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else {
+            id<MTLComputePipelineState> pso_zt =
+                (k_tile == 8u) ? ctx->pso_zt_sg8
+                : (k_tile == 16u) ? ctx->pso_zt_sg16
+                : ctx->pso_zt_sg32;
+
+            [enc setComputePipelineState:pso_zt];
+            [enc setBuffer:buf_packed offset:packed_off atIndex:0];
+            [enc setBuffer:buf_luts offset:luts_off atIndex:1];
+            [enc setBuffer:ctx->buf_t offset:0 atIndex:2];
+            [enc setBuffer:ctx->buf_partials offset:0 atIndex:3];
+            [enc setBytes:&params length:sizeof(params) atIndex:4];
+            [enc setBuffer:buf_row_idx offset:ridx_off atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((bytes_per_snp + 7u) / 8u, n_strips, k_pad / k_tile)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:ctx->pso_red_rm];
+            [enc setBuffer:ctx->buf_partials offset:0 atIndex:0];
+            [enc setBuffer:ctx->buf_y offset:0 atIndex:1];
+            [enc setBytes:&params length:sizeof(params) atIndex:2];
+            const NSUInteger tg_x = std::min<NSUInteger>(k_pad, 32u);
+            const NSUInteger tg_y = 8u;
+            [enc dispatchThreadgroups:MTLSizeMake((k_pad + tg_x - 1u) / tg_x, (padded_n + tg_y - 1u) / tg_y, 1)
+                threadsPerThreadgroup:MTLSizeMake(tg_x, tg_y, 1)];
+        }
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] != MTLCommandBufferStatusCompleted) {
+            std::string msg = "Metal gemm_adj command buffer failed";
+            if ([cb error] != nil) {
+                msg += ": ";
+                msg += [[[cb error] localizedDescription] UTF8String];
+            }
+            write_err(err_buf, err_cap, msg);
+            return -7;
+        }
+
+        const float* y_src = static_cast<const float*>([ctx->buf_y contents]);
+        for (uint32_t row = 0u; row < n; ++row) {
+            const float* src_row = y_src + static_cast<size_t>(row) * static_cast<size_t>(k_pad);
+            double* dst_row = chunk_acc.data() + static_cast<size_t>(row) * static_cast<size_t>(k);
+            for (uint32_t col = 0u; col < k; ++col) {
+                dst_row[col] += static_cast<double>(src_row[col]);
+            }
+        }
+    }
+
+    if (accumulate_into_out == 0u) {
+        std::memcpy(out_y_f64, chunk_acc.data(), out_elems * sizeof(double));
+    } else {
+        for (size_t i = 0; i < out_elems; ++i) {
+            out_y_f64[i] += chunk_acc[i];
+        }
+    }
+    return 0;
+}
+
+int jx_metal_bed2bit_gemm_adj_resident_slice(
+    JxMetalBed2BitCtx* ctx,
+    const JxMetalPackedMatrix* mat,
+    uint32_t row_start,
+    uint32_t row_count,
+    const float* t_rm,
+    size_t t_len,
+    uint32_t k,
+    double* out_y_f64,
+    size_t out_y_len,
+    uint32_t accumulate_into_out,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !mat || !t_rm || !out_y_f64) {
+        write_err(err_buf, err_cap, "Null argument to jx_metal_bed2bit_gemm_adj_resident_slice");
+        return -1;
+    }
+    if (row_count == 0u || k == 0u) {
+        return 0;
+    }
+    if (static_cast<uint64_t>(row_start) + static_cast<uint64_t>(row_count) > static_cast<uint64_t>(mat->m_rows)) {
+        write_err(err_buf, err_cap, "row range out of bounds in gemm_adj_resident_slice");
+        return -2;
+    }
+    const size_t need_t = static_cast<size_t>(row_count) * static_cast<size_t>(k);
+    const size_t need_y = static_cast<size_t>(mat->n) * static_cast<size_t>(k);
+    if (t_len < need_t || out_y_len < need_y) {
+        write_err(err_buf, err_cap, "Buffer too small in gemm_adj_resident_slice");
+        return -3;
+    }
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lock(ctx->staging_mu);
+        return run_gemm_adj_on_buffers(
+            ctx,
+            mat->buf_packed,
+            mat->buf_luts,
+            mat->buf_row_idx,
+            mat->use_row_indices,
+            row_start,
+            mat->bytes_per_snp,
+            row_count,
+            mat->n,
+            t_rm,
+            k,
+            out_y_f64,
+            accumulate_into_out,
+            err_buf,
+            err_cap
+        );
+    }
+}
+
+int jx_metal_bed2bit_gemm_adj_chunk(
+    JxMetalBed2BitCtx* ctx,
+    const uint8_t* packed_ptr,
+    size_t packed_len,
+    uint32_t bytes_per_snp,
+    const uint32_t* row_indices_u32,
+    const float* lut4_ptr,
+    uint32_t m_rows,
+    uint32_t n,
+    const float* t_rm,
+    size_t t_len,
+    uint32_t k,
+    double* out_y_f64,
+    size_t out_y_len,
+    uint32_t accumulate_into_out,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !packed_ptr || !lut4_ptr || !t_rm || !out_y_f64) {
+        write_err(err_buf, err_cap, "Null argument to jx_metal_bed2bit_gemm_adj_chunk");
+        return -1;
+    }
+    if (m_rows == 0u || n == 0u || k == 0u || bytes_per_snp == 0u) {
+        return 0;
+    }
+    const uint32_t expected_bps = (n + 3u) / 4u;
+    if (bytes_per_snp != expected_bps) {
+        write_err(err_buf, err_cap, "bytes_per_snp mismatch in gemm_adj_chunk");
+        return -3;
+    }
+    if (!row_indices_u32) {
+        const uint64_t need_packed_u64 =
+            static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(bytes_per_snp);
+        if (static_cast<uint64_t>(packed_len) < need_packed_u64) {
+            write_err(err_buf, err_cap, "packed_len too small in gemm_adj_chunk");
+            return -2;
+        }
+    } else {
+        const size_t total_rows = packed_len / static_cast<size_t>(bytes_per_snp);
+        for (uint32_t i = 0u; i < m_rows; ++i) {
+            if (static_cast<size_t>(row_indices_u32[i]) >= total_rows) {
+                write_err(err_buf, err_cap, "row_indices_u32 out of bounds in gemm_adj_chunk");
+                return -2;
+            }
+        }
+    }
+    const size_t need_t = static_cast<size_t>(m_rows) * static_cast<size_t>(k);
+    const size_t need_y = static_cast<size_t>(n) * static_cast<size_t>(k);
+    if (t_len < need_t || out_y_len < need_y) {
+        write_err(err_buf, err_cap, "Buffer too small in gemm_adj_chunk");
+        return -2;
+    }
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lock(ctx->staging_mu);
+        const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
+        const size_t ridx_bytes = row_indices_u32
+            ? static_cast<size_t>(m_rows) * sizeof(uint32_t)
+            : sizeof(uint32_t);
+        if (!ensure_shared_buffer(ctx->device, ctx->buf_packed, ctx->cap_packed, packed_len, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_luts, ctx->cap_luts, luts_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_row_idx, ctx->cap_row_idx, ridx_bytes, err_buf, err_cap)) {
+            return -4;
+        }
+        std::memcpy([ctx->buf_packed contents], packed_ptr, packed_len);
+        std::memcpy([ctx->buf_luts contents], lut4_ptr, luts_bytes);
+        if (row_indices_u32) {
+            std::memcpy([ctx->buf_row_idx contents], row_indices_u32, ridx_bytes);
+        }
+        return run_gemm_adj_on_buffers(
+            ctx,
+            ctx->buf_packed,
+            ctx->buf_luts,
+            ctx->buf_row_idx,
+            row_indices_u32 ? 1u : 0u,
+            0u,
+            bytes_per_snp,
+            m_rows,
+            n,
+            t_rm,
+            k,
+            out_y_f64,
+            accumulate_into_out,
+            err_buf,
+            err_cap
+        );
+    }
 }
 
 } // extern "C"

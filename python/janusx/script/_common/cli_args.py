@@ -727,7 +727,7 @@ def normalize_device_spec(raw: str | None) -> str:
         return f"{prefix}{idx}"
     raise ValueError(
         f"Invalid -device value '{raw}'. Expected 'auto', 'cpu', 'gpu0', 'gpu1', ... "
-        "(run `jx device -show` to inspect available devices)."
+        "(run `jx -device` to inspect available devices)."
     )
 
 
@@ -744,7 +744,7 @@ def apply_device_env(device: str | None, *, validate: bool = True) -> str:
 
             devices = core.bed2bit_gpu_list_devices()
         except Exception as exc:
-            raise ValueError(f"Could not verify device '{device}': {exc}. Run 'jx device -show'.") from exc
+            raise ValueError(f"Could not verify device '{device}': {exc}. Run 'jx -device'.") from exc
         valid = set()
         for device_id, backend, local_index, *_ in devices:
             valid.update((device_id, backend, f"{backend}{local_index}"))
@@ -756,7 +756,7 @@ def apply_device_env(device: str | None, *, validate: bool = True) -> str:
             available = ", ".join(["cpu", *(d[0] for d in devices)])
             raise ValueError(
                 f"Requested device '{device}' is not available (available: {available}). "
-                "Run 'jx device -show' to inspect available devices."
+                "Run 'jx -device' to inspect available devices."
             )
     if spec == "auto":
         for key in ("JX_DEVICE", "JX_GPU_DEVICE_ID", "JX_METAL_DEVICE_ID",
@@ -771,7 +771,7 @@ def apply_device_env(device: str | None, *, validate: bool = True) -> str:
         if info.startswith("cpu"):
             raise ValueError(
                 f"Could not initialize requested device '{device}': {info}. "
-                "Run 'jx device -show' to inspect available devices."
+                "Run 'jx -device' to inspect available devices."
             )
     return spec
 
@@ -795,7 +795,7 @@ def add_common_device_arg(
             if help_text is not None
             else (
                 "Compute device selector: auto, cpu, gpu0, gpu1, ... "
-                "(run `jx device -show` to list available devices; default: auto unless set in the environment)."
+                "(run `jx -device` to list available devices; default: auto unless set in the environment)."
             )
         ),
     )

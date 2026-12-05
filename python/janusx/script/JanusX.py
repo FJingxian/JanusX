@@ -9,6 +9,7 @@ Usage:
 Options:
     -h, --help             Show this help message
     -v, --version          Show version/build information
+    -device, --device      Inspect available CPU / GPU / NPU compute devices
 
 Modules:
     Genome-wide Association Studies (GWAS):
@@ -35,7 +36,6 @@ Modules:
     xpclr         Compute windowed XP-CLR selection scan
 
     Utility:
-    device        Inspect available CPU / GPU / NPU compute devices
     grm           Build genomic relationship matrix
     pca           Principal component analysis for population structure
     gstats        Genotype basic statistics and LD score
@@ -72,7 +72,7 @@ except PackageNotFoundError:
 
 _CONSOLE = Console()
 _CLI_HELP_MAX_WIDTH = 100
-_CLI_HELP_KEY_WIDTH = 14
+_CLI_HELP_KEY_WIDTH = 18
 _CLI_HELP_GAP = 2
 
 __BUILD_DATE_FALLBACK__ = "2026-07-28"
@@ -119,6 +119,7 @@ __version__ = (
 _CLI_FLAGS = [
     ("-h, --help", "Show this help message"),
     ("-v, --version", "Show version/build information"),
+    ("-device, --device", "Inspect available CPU / GPU / NPU compute devices"),
 ]
 _CLI_MODULE_SECTIONS = [
     (
@@ -162,7 +163,6 @@ _CLI_MODULE_SECTIONS = [
     (
         "Utility",
         [
-            ("device", "Inspect available CPU / GPU / NPU compute devices"),
             ("grm", "Build genomic relationship matrix"),
             ("pca", "Principal component analysis for population structure"),
             ("gstats", "Genotype basic statistics and LD score"),
@@ -186,7 +186,7 @@ _MODULE_NAMES = [
     "gwas", "ct", "postgwas", "postgarfield", "postbsa", "postibd",
     "garfield", "grm", "pca", "gstats", "gs", "reml", "postgs",
     "sim", "simulation", "adamixture", "fst", "xpclr", "gformat", "gmerge", "imp", "ibd", "hybrid",
-    "kmer", "kmerge", "kstats", "view", "refcheck", "device",
+    "kmer", "kmerge", "kstats", "view", "refcheck",
 ]
 _SCRIPT_MODULE_ALIASES = {
     # Keep CLI surface stable (`jx gwas` / `jx gs`) while routing heavy
@@ -542,6 +542,10 @@ def main():
         elif sys.argv[1] == '-v' or sys.argv[1] == '--version':
             _CONSOLE.print(_render_logo())
             _CONSOLE.print(__version__.rstrip())
+        elif sys.argv[1] in ('-device', '--device', 'device'):
+            from . import device as _device_mod
+
+            raise SystemExit(_device_mod.main(sys.argv[2:]))
         elif sys.argv[1] in _LAUNCHER_ONLY_FLAGS:
             _CONSOLE.print(_render_logo())
             launcher_cmd = "jx " + " ".join(sys.argv[1:])

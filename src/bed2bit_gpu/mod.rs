@@ -1434,7 +1434,7 @@ impl Bed2BitGpuContext {
             return Ok(None);
         }
         Self::global().map(Some).map_err(|reason| {
-            format!("Could not initialize the requested accelerator: {reason}. Run 'jx device -show' to inspect available devices.")
+            format!("Could not initialize the requested accelerator: {reason}. Run 'jx -device' to inspect available devices.")
         })
     }
 

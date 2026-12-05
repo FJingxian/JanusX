@@ -72,6 +72,14 @@ def _host_total_memory_bytes() -> int:
 
 def _host_available_memory_bytes() -> int | None:
     try:
+        from ._common import sysinfo as _sysinfo
+
+        vm = _sysinfo.virtual_memory()
+        if vm.total > 0 and vm.available > 0 and vm.available < vm.total:
+            return int(vm.available)
+    except Exception:
+        pass
+    try:
         if sys.platform.startswith("linux") and os.path.exists("/proc/meminfo"):
             with open("/proc/meminfo", "r", encoding="utf-8") as fh:
                 for line in fh:
@@ -79,6 +87,30 @@ def _host_available_memory_bytes() -> int | None:
                         parts = line.split()
                         if len(parts) >= 2:
                             return int(parts[1]) * 1024
+        elif sys.platform == "darwin":
+            import re
+            import subprocess
+
+            page_out = subprocess.check_output(
+                ["sysctl", "-n", "hw.pagesize"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            vm_out = subprocess.check_output(
+                ["vm_stat"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            )
+            page_size = int(page_out) if page_out.isdigit() else 16384
+            pages = {}
+            for line in vm_out.splitlines():
+                m = re.match(r"^([^:]+):\s+(\d+)\.", line.strip())
+                if m:
+                    pages[m.group(1).strip()] = int(m.group(2))
+            # Mach's free-page count already includes speculative pages.
+            avail_pages = pages.get("Pages free", 0) + pages.get("Pages inactive", 0)
+            if avail_pages > 0:
+                return int(avail_pages * page_size)
         elif os.name == "nt":
             class _MemStatusEx(ctypes.Structure):
                 _fields_ = [
@@ -290,7 +322,7 @@ def _format_nvidia_smi_table(payload: dict[str, Any]) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="jx device",
+        prog="jx -device",
         description="Inspect available CPU/GPU/NPU compute devices (nvidia-smi-style summary).",
     )
     parser.add_argument(
@@ -298,7 +330,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--show",
         action="store_true",
         default=False,
-        help="Show available CPU/GPU/NPU devices and memory status.",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "-json",

@@ -3651,6 +3651,7 @@ pub fn grm_stream_bed_f32<'py>(
     if it.bytes_per_snp() == (n_samples + 3) / 4 {
         if let Some(gpu_ctx) =
             crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(n_total, n_samples, n_samples)
+                .map_err(crate::bed2bit_gpu::Bed2BitGpuInitError::new_err)?
         {
             if gpu_ctx.can_hold_grm_f32(n_samples) {
                 let gpu_pool = if total_threads > 1 {

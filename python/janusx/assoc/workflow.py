@@ -112,6 +112,7 @@ from janusx.script._common.log import (
 from janusx.script._common.config_render import emit_cli_configuration
 from janusx.script._common.cli_args import (
     add_common_covariate_file_or_site_arg,
+    add_common_device_arg,
     add_common_genotype_source_args,
     add_common_grm_option_arg,
     add_common_memory_arg,
@@ -119,6 +120,7 @@ from janusx.script._common.cli_args import (
     add_common_thread_arg,
     add_common_trait_selector_args,
     add_common_variant_filter_args,
+    apply_device_env,
     parse_trait_selector_specs,
     resolve_trait_selectors,
     trait_selector_help_text,
@@ -7538,6 +7540,7 @@ def parse_args(argv: Optional[list[str]] = None):
         help=argparse.SUPPRESS,
     )
     add_common_thread_arg(optional_group, default_threads=detect_effective_threads())
+    add_common_device_arg(optional_group)
     optional_group.add_argument(
         "-o", "--out",
         type=str,
@@ -7668,6 +7671,10 @@ def parse_args(argv: Optional[list[str]] = None):
     args.mmap_limit = False
     args.chunksize = 10_000
     args.model = "add"
+    try:
+        apply_device_env(getattr(args, "device", None))
+    except ValueError as ex:
+        parser.error(str(ex))
     return args
 
 

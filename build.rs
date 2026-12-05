@@ -923,6 +923,39 @@ Set JANUSX_CUDA_HOST_COMPILER to a CUDA-supported compiler (e.g. VS 2022 cl.exe)
     ));
 }
 
+fn configure_ascend_bed2bit_backend() {
+    println!("cargo:rustc-check-cfg=cfg(jx_ascend_bed2bit)");
+    println!("cargo:rerun-if-env-changed=JANUSX_DISABLE_ASCEND_BED2BIT");
+    println!("cargo:rerun-if-changed=src/bed2bit_gpu/ascend_bridge.cpp");
+
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+        return;
+    }
+    if env_flag("JANUSX_DISABLE_ASCEND_BED2BIT") {
+        emit_verbose_note(
+            "Ascend NPU bed2bit_gpu backend disabled by JANUSX_DISABLE_ASCEND_BED2BIT.",
+        );
+        return;
+    }
+
+    // Zero compile-time CANN dependency: ascend_bridge.cpp dynamically loads
+    // libascendcl.so + libnnopbase.so + libopapi.so via dlopen at runtime.
+    cc::Build::new()
+        .cpp(true)
+        .file("src/bed2bit_gpu/ascend_bridge.cpp")
+        .flag("-std=c++17")
+        .flag("-O3")
+        .flag("-fPIC")
+        .compile("jx_ascend_bed2bit");
+
+    println!("cargo:rustc-link-lib=dylib=dl");
+    println!("cargo:rustc-link-lib=dylib=stdc++");
+    println!("cargo:rustc-cfg=jx_ascend_bed2bit");
+    emit_verbose_note(
+        "Ascend NPU bed2bit_gpu backend compiled (runtime dlopen for CANN/AscendCL/aclnn).",
+    );
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=PYO3_BUILD_EXTENSION_MODULE");
     println!("cargo:rerun-if-env-changed=JANUSX_BUILD_VERBOSE");
@@ -944,6 +977,7 @@ fn main() {
     emit_bed_decode_simd_defaults();
     configure_metal_bed2bit_backend();
     configure_cuda_bed2bit_backend();
+    configure_ascend_bed2bit_backend();
 
     // Allow conditional compilation checks for our custom cfg.
     println!("cargo:rustc-check-cfg=cfg(jx_openblas_available)");

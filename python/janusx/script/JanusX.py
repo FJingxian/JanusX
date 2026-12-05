@@ -35,6 +35,7 @@ Modules:
     xpclr         Compute windowed XP-CLR selection scan
 
     Utility:
+    device        Inspect available CPU / GPU / NPU compute devices
     grm           Build genomic relationship matrix
     pca           Principal component analysis for population structure
     gstats        Genotype basic statistics and LD score
@@ -161,6 +162,7 @@ _CLI_MODULE_SECTIONS = [
     (
         "Utility",
         [
+            ("device", "Inspect available CPU / GPU / NPU compute devices"),
             ("grm", "Build genomic relationship matrix"),
             ("pca", "Principal component analysis for population structure"),
             ("gstats", "Genotype basic statistics and LD score"),
@@ -184,7 +186,7 @@ _MODULE_NAMES = [
     "gwas", "ct", "postgwas", "postgarfield", "postbsa", "postibd",
     "garfield", "grm", "pca", "gstats", "gs", "reml", "postgs",
     "sim", "simulation", "adamixture", "fst", "xpclr", "gformat", "gmerge", "imp", "ibd", "hybrid",
-    "kmer", "kmerge", "kstats", "view", "refcheck",
+    "kmer", "kmerge", "kstats", "view", "refcheck", "device",
 ]
 _SCRIPT_MODULE_ALIASES = {
     # Keep CLI surface stable (`jx gwas` / `jx gs`) while routing heavy
@@ -202,6 +204,49 @@ _LAUNCHER_ONLY_FLAGS = {
 _LAUNCHER_ONLY_MODULES = set()
 
 _THREAD_FLAG_ALIASES = ("-t", "--thread", "--threads", "-threads")
+_DEVICE_FLAG_ALIASES = ("-device", "--device")
+
+
+def _parse_cli_device_value(argv_tail: list[str]) -> str | None:
+    """
+    Best-effort parse for `-device` / `--device` before heavy module imports.
+    """
+    if len(argv_tail) == 0:
+        return None
+
+    value = None
+    for i, tok in enumerate(argv_tail):
+        t = str(tok).strip()
+        if t == "--":
+            break
+        for alias in _DEVICE_FLAG_ALIASES:
+            prefix = f"{alias}="
+            if t.startswith(prefix):
+                raw = t[len(prefix):].strip()
+                value = raw
+        if t in _DEVICE_FLAG_ALIASES:
+            if i + 1 >= len(argv_tail):
+                return None
+            raw = str(argv_tail[i + 1]).strip()
+            value = raw
+    return value
+
+
+def _apply_early_device_env_from_cli(argv_tail: list[str]) -> None:
+    """
+    Pre-apply device env vars before importing Rust/NumPy modules so
+    OnceLock GPU initialization sees the requested device.
+    """
+    raw = _parse_cli_device_value(argv_tail)
+    if raw is None:
+        return
+    from ._common.cli_args import apply_device_env
+
+    try:
+        apply_device_env(raw, validate=False)
+    except ValueError:
+        # Let target module's argparse/validation surface the user-facing error.
+        pass
 
 
 def _parse_cli_thread_value(argv_tail: list[str]) -> int | None:
@@ -516,6 +561,7 @@ def main():
                 _CONSOLE.print(f"[yellow]Please use launcher command:[/yellow] `{launcher_cmd}`")
                 raise SystemExit(2)
             if module_name in _MODULE_NAMES:
+                _apply_early_device_env_from_cli(sys.argv[2:])
                 _apply_early_thread_env_from_cli(module_name, sys.argv[2:])
                 # Keep argparse usage as "jx <module> ..."
                 sys.argv[0] = f"jx {module_name}"

@@ -49,10 +49,13 @@ __all__ = [
     "add_common_out_arg",
     "add_common_pheno_arg",
     "add_common_prefix_arg",
+    "add_common_device_arg",
     "add_common_snps_only_arg",
     "add_common_thread_arg",
     "add_common_trait_selector_args",
     "add_common_variant_filter_args",
+    "apply_device_env",
+    "normalize_device_spec",
     "covariate_file_help_text",
     "covariate_file_or_site_help_text",
     "grm_option_help_text",
@@ -704,6 +707,100 @@ def add_common_trait_selector_args(
 # ---------------------------------------------------------------------------
 # Common execution / output controls
 # ---------------------------------------------------------------------------
+_DEVICE_INDEXED_RE = re.compile(r"^(gpu|npu|cuda|metal|ascend):?(\d+)$")
+
+
+def normalize_device_spec(raw: str | None) -> str:
+    """Validate and normalize a ``-device`` value (e.g. ``auto``, ``cpu``, ``gpu0``, ``gpu1``)."""
+    if raw is None:
+        return "auto"
+    val = str(raw).strip().lower()
+    if val == "" or val == "auto":
+        return "auto"
+    if val in {"cpu", "off", "none"}:
+        return "cpu"
+    if val in {"gpu", "metal", "cuda", "ascend", "npu", "cann"}:
+        return val
+    m = _DEVICE_INDEXED_RE.match(val)
+    if m is not None:
+        prefix, idx = m.group(1), int(m.group(2))
+        return f"{prefix}{idx}"
+    raise ValueError(
+        f"Invalid -device value '{raw}'. Expected 'auto', 'cpu', 'gpu0', 'gpu1', ... "
+        "(run `jx device -show` to inspect available devices)."
+    )
+
+
+def apply_device_env(device: str | None, *, validate: bool = True) -> str:
+    """Apply a validated ``-device`` setting to ``JX_BED2BIT_GPU``."""
+    import os
+
+    spec = normalize_device_spec(device)
+    if device is None:
+        return spec
+    if validate and spec not in {"auto", "cpu"}:
+        try:
+            from janusx import janusx as core
+
+            devices = core.bed2bit_gpu_list_devices()
+        except Exception as exc:
+            raise ValueError(f"Could not verify device '{device}': {exc}. Run 'jx device -show'.") from exc
+        valid = set()
+        for device_id, backend, local_index, *_ in devices:
+            valid.update((device_id, backend, f"{backend}{local_index}"))
+            if backend == "ascend":
+                valid.update(("npu", "cann", f"npu{local_index}"))
+        if devices:
+            valid.add("gpu")
+        if spec not in valid:
+            available = ", ".join(["cpu", *(d[0] for d in devices)])
+            raise ValueError(
+                f"Requested device '{device}' is not available (available: {available}). "
+                "Run 'jx device -show' to inspect available devices."
+            )
+    if spec == "auto":
+        for key in ("JX_DEVICE", "JX_GPU_DEVICE_ID", "JX_METAL_DEVICE_ID",
+                    "JX_CUDA_DEVICE_ID", "JX_ASCEND_DEVICE_ID"):
+            os.environ.pop(key, None)
+    if spec == "cpu":
+        os.environ["JX_BED2BIT_GPU"] = "off"
+    else:
+        os.environ["JX_BED2BIT_GPU"] = spec
+    if validate and spec not in {"auto", "cpu"}:
+        info = core.bed2bit_gpu_backend_info()
+        if info.startswith("cpu"):
+            raise ValueError(
+                f"Could not initialize requested device '{device}': {info}. "
+                "Run 'jx device -show' to inspect available devices."
+            )
+    return spec
+
+
+def add_common_device_arg(
+    group: argparse._ArgumentGroup,
+    *,
+    default: str | None = None,
+    dest: str = "device",
+    help_text: str | None = None,
+) -> None:
+    group.add_argument(
+        "-device",
+        "--device",
+        type=str,
+        default=default,
+        dest=str(dest),
+        metavar="{auto,cpu,gpu0,gpu1,...}",
+        help=(
+            str(help_text)
+            if help_text is not None
+            else (
+                "Compute device selector: auto, cpu, gpu0, gpu1, ... "
+                "(run `jx device -show` to list available devices; default: auto unless set in the environment)."
+            )
+        ),
+    )
+
+
 def add_common_thread_arg(
     group: argparse._ArgumentGroup,
     *,

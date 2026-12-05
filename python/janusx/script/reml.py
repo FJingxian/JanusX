@@ -43,9 +43,11 @@ from janusx.assoc.workflow_model_packed import (
 )
 from janusx.pyBLUP.blup import BLUP
 from ._common.cli_args import (
+    add_common_device_arg,
     add_common_out_arg,
     add_common_prefix_arg,
     add_common_thread_arg,
+    apply_device_env,
 )
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.log import setup_logging
@@ -3199,6 +3201,7 @@ def build_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
         default_threads=detect_effective_threads(),
         help_profile="default",
     )
+    add_common_device_arg(opt)
     opt.add_argument(
         "-maxiter",
         "--maxiter",
@@ -3211,7 +3214,12 @@ def build_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> None:
     t0 = time.time()
-    args = build_parser(argv).parse_args(argv)
+    parser = build_parser(argv)
+    args = parser.parse_args(argv)
+    try:
+        apply_device_env(getattr(args, "device", None))
+    except ValueError as ex:
+        parser.error(str(ex))
     if int(args.thread) <= 0:
         raise ValueError("-t/--thread must be a positive integer.")
     args.thread = int(apply_outer_thread_cap(int(args.thread)))

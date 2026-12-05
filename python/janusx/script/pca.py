@@ -65,12 +65,14 @@ from janusx.gfreader import (
 )
 from ._common.log import setup_logging
 from ._common.cli_args import (
+    add_common_device_arg,
     add_common_genotype_source_args,
     add_common_memory_arg,
     add_common_out_arg,
     add_common_prefix_arg,
     add_common_thread_arg,
     add_common_variant_filter_args,
+    apply_device_env,
 )
 from ._common.config_render import emit_cli_configuration
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
@@ -1204,6 +1206,7 @@ def main(log: bool = True):
         help="Show advanced backend and thread diagnostics.",
     )
     add_common_thread_arg(optional_group, default_threads=detect_effective_threads())
+    add_common_device_arg(optional_group)
     optional_group.add_argument(
         "-plot", "--plot", action="store_true", default=False,
         help="Generate 2D scatter plots for PC1 vs PC2 and PC1 vs PC3 "
@@ -1243,6 +1246,10 @@ def main(log: bool = True):
     )
 
     args = parser.parse_args()
+    try:
+        apply_device_env(getattr(args, "device", None))
+    except ValueError as ex:
+        parser.error(str(ex))
     detected_threads = detect_effective_threads()
     requested_threads = int(args.thread)
     thread_capped = False

@@ -44,12 +44,14 @@ from janusx.gfreader import (
 )
 from ._common.log import setup_logging
 from ._common.cli_args import (
+    add_common_device_arg,
     add_common_genotype_source_args,
     add_common_memory_arg,
     add_common_out_arg,
     add_common_prefix_arg,
     add_common_thread_arg,
     add_common_variant_filter_args,
+    apply_device_env,
 )
 from ._common.config_render import emit_cli_configuration
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
@@ -137,6 +139,13 @@ except Exception:
     _grm_jhibd_f32 = None
     _grm_jhibd_f32_to_npy = None
     _hgwas_inspect_jhibd = None
+
+
+try:
+    from janusx.janusx import Bed2BitGpuInitError as _Bed2BitGpuInitError
+except ImportError:
+    class _Bed2BitGpuInitError(RuntimeError):
+        pass
 
 
 DEFAULT_BED_MEMORY_GB = 1.0
@@ -2418,6 +2427,7 @@ def main(log: bool = True):
     # ------------------------------------------------------------------
     optional_group = parser.add_argument_group("Optional Arguments")
     add_common_thread_arg(optional_group, default_threads=detect_effective_threads())
+    add_common_device_arg(optional_group)
     add_common_out_arg(optional_group, default=".", help_profile="current_dir")
     add_common_prefix_arg(optional_group, default=None, help_profile="inferred_input_filename")
     optional_group.add_argument(
@@ -2489,6 +2499,10 @@ def main(log: bool = True):
     )
 
     args = parser.parse_args()
+    try:
+        apply_device_env(getattr(args, "device", None))
+    except ValueError as ex:
+        parser.error(str(ex))
     if getattr(args, "ibd", None):
         bad_filter_flags = _find_explicit_cli_flags(
             sys.argv[1:],
@@ -3260,6 +3274,8 @@ def main(log: bool = True):
                         stage_timing=bool(args.stage_timing),
                         logger=logger,
                     )
+            except _Bed2BitGpuInitError as ex:
+                parser.error(str(ex))
             except Exception as ex:
                 logger.warning(
                     "Memmap GRM kernel failed; fallback to Packed backend. "

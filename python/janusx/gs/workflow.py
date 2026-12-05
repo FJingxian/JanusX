@@ -136,6 +136,7 @@ from janusx.pyBLUP.ml import (
 from janusx.script._common.log import setup_logging
 from janusx.script._common.config_render import emit_cli_configuration
 from janusx.script._common.cli_args import (
+    add_common_device_arg,
     add_common_genotype_source_args,
     add_common_memory_arg,
     add_common_out_arg,
@@ -143,6 +144,7 @@ from janusx.script._common.cli_args import (
     add_common_thread_arg,
     add_common_trait_selector_args,
     add_common_variant_filter_args,
+    apply_device_env,
     parse_trait_selector_specs,
     resolve_trait_selectors,
 )
@@ -18914,6 +18916,7 @@ def parse_args(argv: typing.Optional[list[str]] = None):
         het_default=1.0,
     )
     add_common_thread_arg(optional_group, default_threads=detect_effective_threads())
+    add_common_device_arg(optional_group)
     optional_group.add_argument(
         "-chains", "--chains",
         type=int,
@@ -19183,6 +19186,10 @@ def parse_args(argv: typing.Optional[list[str]] = None):
         parser.error("--top-seed must be >= 0.")
     if int(args.seed) < 0:
         parser.error("--seed must be >= 0.")
+    try:
+        apply_device_env(getattr(args, "device", None))
+    except ValueError as ex:
+        parser.error(str(ex))
     return args
 
 

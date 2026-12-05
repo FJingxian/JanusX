@@ -1767,13 +1767,13 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
         stage_accum: &'a Mutex<PcgStageTimingAccum>,
         sum_ss_global: &'a mut f64,
         sum_ss_captured: &'a mut bool,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let padded_n = bytes_per_snp.saturating_mul(4);
         let n_threads = pool
             .map(|tp| tp.current_num_threads().max(1))
             .unwrap_or(1usize);
         let train_mult = build_train_sample_multiplicity(sample_idx, padded_n);
-        let gpu_ctx = crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(m, padded_n, 1);
+        let gpu_ctx = crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(m, padded_n, 1)?;
         let mut gpu_luts = Vec::new();
         let mut gpu_resident = None;
         if let Some(ctx) = gpu_ctx.as_ref() {
@@ -1958,7 +1958,7 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
         } else {
             Vec::new()
         };
-        Self {
+        Ok(Self {
             source,
             bytes_per_snp,
             n_train,
@@ -1985,7 +1985,7 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
             gpu_rel_u32: Vec::new(),
             sum_ss_global,
             sum_ss_captured,
-        }
+        })
     }
 
     fn gpu_backend_info(&self) -> (Option<String>, bool) {
@@ -6105,7 +6105,7 @@ fn rrblup_pcg_bed_impl<'py>(
                             stage_accum.as_ref(),
                             &mut sum_ss_global,
                             &mut sum_ss_captured,
-                        ))
+                        )?)
                     } else {
                         RrblupDualAnyPcgOperator::Block(RrblupDualPcgOperator {
                             source: dual_source,
@@ -8994,7 +8994,8 @@ mod tests {
                 &stage_accum,
                 &mut ss_f,
                 &mut cap_f,
-            );
+            )
+            .expect("build fused operator");
             let fused_sol = pcg_solve(
                 &y_center,
                 None,
@@ -9079,7 +9080,8 @@ mod tests {
             &stage_accum,
             &mut ss_err,
             &mut cap_err,
-        );
+        )
+        .expect("build fused operator");
         let mut out_err = vec![0.0_f32; n_train];
         let err_msg = err_op
             .apply(&y_center, &mut out_err)
@@ -9230,7 +9232,8 @@ mod tests {
             &stage_accum,
             &mut ss_fused,
             &mut cap_fused,
-        );
+        )
+        .expect("build fused operator");
         let fused_sol = pcg_solve(
             &y_center,
             None,

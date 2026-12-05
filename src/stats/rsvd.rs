@@ -3888,7 +3888,7 @@ impl RsvdGpuState {
                 Err(_) => return Ok(None),
             }
         } else {
-            match crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(m, n, kp) {
+            match crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(m, n, kp)? {
                 Some(c) => c,
                 None => return Ok(None),
             }

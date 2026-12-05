@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -1392,6 +1393,55 @@ static bool grm_accum_flush_lower_triangle(
 
 extern "C" {
 
+uint32_t jx_cuda_bed2bit_device_count(void) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
+        return 0u;
+    }
+    return static_cast<uint32_t>(count);
+}
+
+int jx_cuda_bed2bit_device_info(
+    uint32_t idx,
+    char* name_buf,
+    size_t name_cap,
+    uint64_t* out_free_bytes,
+    uint64_t* out_total_bytes
+) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0 || idx >= static_cast<uint32_t>(count)) {
+        return -1;
+    }
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, static_cast<int>(idx)) != cudaSuccess) {
+        return -2;
+    }
+    if (name_buf && name_cap > 0) {
+        std::string name(prop.name);
+        size_t n = std::min(name_cap - 1, name.size());
+        std::memcpy(name_buf, name.data(), n);
+        name_buf[n] = '\0';
+    }
+    uint64_t total_b = static_cast<uint64_t>(prop.totalGlobalMem);
+    uint64_t free_b = total_b;
+    int prev_dev = -1;
+    const bool had_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    if (cudaSetDevice(static_cast<int>(idx)) == cudaSuccess) {
+        size_t f_mem = 0u;
+        size_t t_mem = 0u;
+        if (cudaMemGetInfo(&f_mem, &t_mem) == cudaSuccess && t_mem > 0u) {
+            free_b = static_cast<uint64_t>(f_mem);
+            total_b = static_cast<uint64_t>(t_mem);
+        }
+        if (had_prev && prev_dev >= 0 && prev_dev != static_cast<int>(idx)) {
+            (void)cudaSetDevice(prev_dev);
+        }
+    }
+    if (out_free_bytes) *out_free_bytes = free_b;
+    if (out_total_bytes) *out_total_bytes = total_b;
+    return 0;
+}
+
 JxCudaBed2BitCtx* jx_cuda_bed2bit_create(char* err_buf, size_t err_cap) {
     int count = 0;
     cudaError_t err = cudaGetDeviceCount(&count);
@@ -1400,6 +1450,23 @@ JxCudaBed2BitCtx* jx_cuda_bed2bit_create(char* err_buf, size_t err_cap) {
         return nullptr;
     }
     int dev = 0;
+    const char* raw_id = std::getenv("JX_CUDA_DEVICE_ID");
+    if (!raw_id || raw_id[0] == '\0') {
+        raw_id = std::getenv("JX_GPU_DEVICE_ID");
+    }
+    if (raw_id && raw_id[0] != '\0') {
+        char* endp = nullptr;
+        long req = std::strtol(raw_id, &endp, 10);
+        if (endp == raw_id || req < 0 || req >= count) {
+            write_err(
+                err_buf, err_cap,
+                std::string("Requested CUDA device index ") + raw_id + " out of range (available="
+                    + std::to_string(count) + ")"
+            );
+            return nullptr;
+        }
+        dev = static_cast<int>(req);
+    }
     if (!check_cuda(cudaSetDevice(dev), "cudaSetDevice", err_buf, err_cap)) {
         return nullptr;
     }

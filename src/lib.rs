@@ -185,7 +185,7 @@ use bayes::{
     bayesc_packed, bayesc_stream_bed,
 };
 use bayesr::{bayesr as bayesr_fn, bayesr_packed, bayesr_stream_bed};
-use bed2bit_gpu::bed2bit_gpu_backend_info;
+use bed2bit_gpu::{bed2bit_gpu_backend_info, bed2bit_gpu_list_devices, Bed2BitGpuInitError};
 use binwriter::Bin01StreamWriter;
 use blas::{
     rust_blas_get_num_threads, rust_blas_set_num_threads, rust_eigh_lapack_backend,
@@ -854,6 +854,11 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
         m
     )?)?;
     m.add_function(wrap_pyfunction!(bed2bit_gpu_backend_info, m)?)?;
+    m.add_function(wrap_pyfunction!(bed2bit_gpu_list_devices, m)?)?;
+    m.add(
+        "Bed2BitGpuInitError",
+        m.py().get_type::<Bed2BitGpuInitError>(),
+    )?;
     m.add_function(wrap_pyfunction!(rust_sgemm_backend, m)?)?;
     m.add_function(wrap_pyfunction!(rust_eigh_lapack_backend, m)?)?;
     m.add_function(wrap_pyfunction!(rust_blas_set_num_threads, m)?)?;

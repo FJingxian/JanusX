@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -388,7 +389,53 @@ static int run_ztz_on_buffers(
     return 0;
 }
 
+static NSArray<id<MTLDevice>>* list_metal_devices() {
+    NSArray<id<MTLDevice>>* all = MTLCopyAllDevices();
+    if (all != nil && [all count] > 0) {
+        return all;
+    }
+    id<MTLDevice> def = MTLCreateSystemDefaultDevice();
+    if (def != nil) {
+        return @[def];
+    }
+    return @[];
+}
+
 extern "C" {
+
+uint32_t jx_metal_bed2bit_device_count(void) {
+    @autoreleasepool {
+        return static_cast<uint32_t>([list_metal_devices() count]);
+    }
+}
+
+int jx_metal_bed2bit_device_info(
+    uint32_t idx,
+    char* name_buf,
+    size_t name_cap,
+    uint64_t* out_free_bytes,
+    uint64_t* out_total_bytes
+) {
+    @autoreleasepool {
+        NSArray<id<MTLDevice>>* devs = list_metal_devices();
+        if (idx >= [devs count]) {
+            return -1;
+        }
+        id<MTLDevice> dev = devs[idx];
+        std::string name = [[dev name] UTF8String];
+        if (name_buf && name_cap > 0) {
+            size_t n = std::min(name_cap - 1, name.size());
+            std::memcpy(name_buf, name.data(), n);
+            name_buf[n] = '\0';
+        }
+        uint64_t total = static_cast<uint64_t>([dev recommendedMaxWorkingSetSize]);
+        uint64_t alloc = static_cast<uint64_t>([dev currentAllocatedSize]);
+        uint64_t free_b = (total > alloc) ? (total - alloc) : 0u;
+        if (out_total_bytes) *out_total_bytes = total;
+        if (out_free_bytes) *out_free_bytes = free_b;
+        return 0;
+    }
+}
 
 JxMetalBed2BitCtx* jx_metal_bed2bit_create(
     const char* msl_source,
@@ -400,7 +447,27 @@ JxMetalBed2BitCtx* jx_metal_bed2bit_create(
             write_err(err_buf, err_cap, "null MSL source");
             return nullptr;
         }
-        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        id<MTLDevice> device = nil;
+        const char* raw_id = std::getenv("JX_METAL_DEVICE_ID");
+        if (!raw_id || raw_id[0] == '\0') {
+            raw_id = std::getenv("JX_GPU_DEVICE_ID");
+        }
+        if (raw_id && raw_id[0] != '\0') {
+            char* endp = nullptr;
+            long req = std::strtol(raw_id, &endp, 10);
+            NSArray<id<MTLDevice>>* devs = list_metal_devices();
+            if (endp == raw_id || req < 0 || static_cast<NSUInteger>(req) >= [devs count]) {
+                write_err(
+                    err_buf, err_cap,
+                    std::string("Requested Metal device index ") + raw_id + " out of range (available="
+                        + std::to_string([devs count]) + ")"
+                );
+                return nullptr;
+            }
+            device = devs[static_cast<NSUInteger>(req)];
+        } else {
+            device = MTLCreateSystemDefaultDevice();
+        }
         if (device == nil) {
             write_err(err_buf, err_cap, "No Metal GPU device available");
             return nullptr;

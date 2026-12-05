@@ -73,7 +73,7 @@ use std::f64::consts::LN_10;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1805,6 +1805,7 @@ fn build_farmcpu_gpu_ortho_rhs(
 
 #[allow(clippy::too_many_arguments)]
 fn build_farmcpu_gpu_resident_cache(
+    ctx: Arc<crate::bed2bit_gpu::Bed2BitGpuContext>,
     packed_source: &FarmcpuPackedSource<'_>,
     n_samples: usize,
     row_flip: &[bool],
@@ -1814,9 +1815,6 @@ fn build_farmcpu_gpu_resident_cache(
     pool: Option<&std::sync::Arc<rayon::ThreadPool>>,
     telemetry: &mut FarmcpuGpuTelemetry,
 ) -> Option<FarmcpuGpuResidentCache> {
-    if !farmcpu_gpu_resident_enabled() {
-        return None;
-    }
     let m = row_flip.len();
     let n = sample_idx.len();
     if m == 0 || n == 0 || n_samples == 0 {
@@ -1826,7 +1824,6 @@ fn build_farmcpu_gpu_resident_cache(
     if bytes_per_snp == 0 || packed_source.bytes_per_snp() != bytes_per_snp {
         return None;
     }
-    let ctx = crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(m, n_samples, 8)?;
     let packed_bytes = m.checked_mul(bytes_per_snp)?;
     if !ctx.can_hold_resident(packed_bytes, m) {
         return None;
@@ -5664,7 +5661,14 @@ pub fn farmcpu_packed_to_tsv(
         let meta_row_idx = source_row_idx.as_deref().or(row_idx.as_deref());
         let stage1_wall_t0 = Instant::now();
         let mut gpu_telemetry = FarmcpuGpuTelemetry::default();
-        let gpu_cache = build_farmcpu_gpu_resident_cache(
+        let gpu_ctx = if farmcpu_gpu_resident_enabled() {
+            crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(row_flip.len(), n_samples, 8)
+                .map_err(PyRuntimeError::new_err)?
+        } else {
+            None
+        };
+        let gpu_cache = gpu_ctx.and_then(|ctx| build_farmcpu_gpu_resident_cache(
+            ctx,
             &packed_source,
             n_samples,
             row_flip,
@@ -5673,7 +5677,7 @@ pub fn farmcpu_packed_to_tsv(
             &sample_idx,
             pool.as_ref(),
             &mut gpu_telemetry,
-        );
+        ));
         let mut final_model_cache: Option<(Vec<f64>, usize, Vec<f64>, usize, Vec<bool>)> = None;
         let mut qtn_cache = FarmcpuQtnColumnCache::new(n);
         let stage1_timing = farmcpu_stage1_timing_enabled();

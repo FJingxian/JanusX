@@ -1864,7 +1864,7 @@ fn apply_grm_to_mat_f32_fused_2bit_from_source(
     // Metal 2-bit GPU fused Z^T(Z R) fast path (resident or double-buffered windowed).
     let mut gpu_replay_on_cpu = false;
     if let Some(gpu_ctx) =
-        crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(m, padded_n, n_rhs)
+        crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(m, padded_n, n_rhs)?
     {
         let mut gpu_luts = Vec::new();
         crate::bed2bit_gpu::build_standardized_luts_f32(

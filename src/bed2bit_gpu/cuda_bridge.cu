@@ -1,0 +1,2988 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
+#include <cublas_v2.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#ifndef CUBLASWINAPI
+#define CUBLASWINAPI
+#endif
+
+namespace {
+
+struct BedGemmParams {
+    uint32_t M;
+    uint32_t N;
+    uint32_t bytes_per_snp;
+    uint32_t padded_n;
+    uint32_t K;
+    uint32_t K_pad;
+    uint32_t K_out_stride;
+    uint32_t use_row_indices;
+    uint32_t n_strips;
+    uint32_t strip_rows;
+};
+
+struct BedUnpackParams {
+    uint32_t M;
+    uint32_t N;
+    uint32_t bytes_per_snp;
+    uint32_t row_stride;
+};
+
+void write_err(char* buf, size_t cap, const std::string& msg) {
+    if (!buf || cap == 0) return;
+    size_t n = std::min(cap - 1, msg.size());
+    std::memcpy(buf, msg.data(), n);
+    buf[n] = '\0';
+}
+
+bool check_cuda(cudaError_t err, const char* context, char* err_buf, size_t err_cap) {
+    if (err == cudaSuccess) return true;
+    std::string msg = std::string("CUDA ") + context + ": " + cudaGetErrorString(err);
+    write_err(err_buf, err_cap, msg);
+    return false;
+}
+
+const char* cublas_status_str(cublasStatus_t st) {
+    switch (st) {
+        case CUBLAS_STATUS_SUCCESS: return "SUCCESS";
+        case CUBLAS_STATUS_NOT_INITIALIZED: return "NOT_INITIALIZED";
+        case CUBLAS_STATUS_ALLOC_FAILED: return "ALLOC_FAILED";
+        case CUBLAS_STATUS_INVALID_VALUE: return "INVALID_VALUE";
+        case CUBLAS_STATUS_ARCH_MISMATCH: return "ARCH_MISMATCH";
+        case CUBLAS_STATUS_MAPPING_ERROR: return "MAPPING_ERROR";
+        case CUBLAS_STATUS_EXECUTION_FAILED: return "EXECUTION_FAILED";
+        case CUBLAS_STATUS_INTERNAL_ERROR: return "INTERNAL_ERROR";
+        case CUBLAS_STATUS_NOT_SUPPORTED: return "NOT_SUPPORTED";
+        default: return "UNKNOWN";
+    }
+}
+
+bool check_cublas(cublasStatus_t st, const char* context, char* err_buf, size_t err_cap) {
+    if (st == CUBLAS_STATUS_SUCCESS) return true;
+    std::string msg = std::string("cuBLAS ") + context + ": " + cublas_status_str(st);
+    write_err(err_buf, err_cap, msg);
+    return false;
+}
+
+uint32_t choose_k_tile(uint32_t k) {
+    if (k <= 1u) return 1u;
+    if (k <= 8u) return 8u;
+    if (k <= 16u) return 16u;
+    return 32u;
+}
+
+uint32_t choose_n_strips(uint32_t m_rows) {
+    if (m_rows >= 8192u) return 64u;
+    if (m_rows >= 2048u) return 32u;
+    if (m_rows >= 512u) return 16u;
+    if (m_rows >= 128u) return 8u;
+    return 1u;
+}
+
+uint32_t round_up_u32(uint32_t x, uint32_t align) {
+    return ((x + align - 1u) / align) * align;
+}
+
+uint32_t choose_ztz_max_slab_rows(uint32_t k_pad, uint32_t max_grid_y) {
+    constexpr size_t MAX_T_BYTES = 128u * 1024u * 1024u;
+    const size_t row_t_bytes = static_cast<size_t>(std::max<uint32_t>(1u, k_pad)) * sizeof(float);
+    const size_t mem_rows = (MAX_T_BYTES / std::max<size_t>(row_t_bytes, 4u)) & ~static_cast<size_t>(31u);
+    const size_t grid_rows = static_cast<size_t>(std::max<uint32_t>(1u, max_grid_y)) * 32u;
+    return static_cast<uint32_t>(std::max<size_t>(32u, std::min(mem_rows, grid_rows)));
+}
+
+uint32_t choose_grm_max_slab_rows(size_t panel_row_bytes, uint32_t max_grid_y) {
+    constexpr size_t MAX_PANEL_BYTES = 128u * 1024u * 1024u;
+    const size_t mem_rows = std::max<size_t>(64u, MAX_PANEL_BYTES / std::max<size_t>(panel_row_bytes, 4u));
+    const size_t grid_rows = static_cast<size_t>(std::max<uint32_t>(1u, max_grid_y)) * 4u;
+    return static_cast<uint32_t>(std::max<size_t>(4u, std::min(mem_rows, grid_rows)));
+}
+
+struct CublasApi {
+    using FnCreate = cublasStatus_t(CUBLASWINAPI*)(cublasHandle_t*);
+    using FnDestroy = cublasStatus_t(CUBLASWINAPI*)(cublasHandle_t);
+    using FnSetStream = cublasStatus_t(CUBLASWINAPI*)(cublasHandle_t, cudaStream_t);
+    using FnSgemm = cublasStatus_t(CUBLASWINAPI*)(
+        cublasHandle_t, cublasOperation_t, cublasOperation_t,
+        int, int, int, const float*,
+        const float*, int, const float*, int,
+        const float*, float*, int
+    );
+    using FnSsyrk = cublasStatus_t(CUBLASWINAPI*)(
+        cublasHandle_t, cublasFillMode_t, cublasOperation_t,
+        int, int, const float*,
+        const float*, int,
+        const float*, float*, int
+    );
+    using FnGemmEx = cublasStatus_t(CUBLASWINAPI*)(
+        cublasHandle_t, cublasOperation_t, cublasOperation_t,
+        int, int, int, const void*,
+        const void*, cudaDataType_t, int,
+        const void*, cudaDataType_t, int,
+        const void*, void*, cudaDataType_t, int,
+        cublasComputeType_t, cublasGemmAlgo_t
+    );
+
+    bool available = false;
+    FnCreate create = nullptr;
+    FnDestroy destroy = nullptr;
+    FnSetStream set_stream = nullptr;
+    FnSgemm sgemm = nullptr;
+    FnSsyrk ssyrk = nullptr;
+    FnGemmEx gemm_ex = nullptr;
+};
+
+const CublasApi& load_cublas_api() {
+    static CublasApi api;
+    static std::once_flag once;
+    std::call_once(once, []() {
+#ifdef _WIN32
+        const char* candidates[] = {
+#ifdef JX_CUDA_CUBLAS_DLL
+            JX_CUDA_CUBLAS_DLL,
+#endif
+            "cublas64_12.dll",
+            "cublas64_13.dll",
+            "cublas64_11.dll",
+        };
+        HMODULE mod = nullptr;
+        for (const char* name : candidates) {
+            mod = LoadLibraryExA(name, nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+            if (!mod) {
+                mod = LoadLibraryA(name);
+            }
+            if (mod) break;
+        }
+        if (!mod) return;
+        auto sym = [&](const char* fn) -> void* {
+            return reinterpret_cast<void*>(GetProcAddress(mod, fn));
+        };
+#else
+        const char* candidates[] = {
+            "libcublas.so.12",
+            "libcublas.so.13",
+            "libcublas.so.11",
+            "libcublas.so",
+        };
+        void* mod = nullptr;
+        for (const char* name : candidates) {
+            mod = dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+            if (mod) break;
+        }
+        if (!mod) return;
+        auto sym = [&](const char* fn) -> void* {
+            return dlsym(mod, fn);
+        };
+#endif
+        api.create = reinterpret_cast<CublasApi::FnCreate>(sym("cublasCreate_v2"));
+        api.destroy = reinterpret_cast<CublasApi::FnDestroy>(sym("cublasDestroy_v2"));
+        api.set_stream = reinterpret_cast<CublasApi::FnSetStream>(sym("cublasSetStream_v2"));
+        api.sgemm = reinterpret_cast<CublasApi::FnSgemm>(sym("cublasSgemm_v2"));
+        api.ssyrk = reinterpret_cast<CublasApi::FnSsyrk>(sym("cublasSsyrk_v2"));
+        api.gemm_ex = reinterpret_cast<CublasApi::FnGemmEx>(sym("cublasGemmEx"));
+        api.available = (api.create && api.destroy && api.set_stream && api.sgemm && api.ssyrk && api.gemm_ex);
+    });
+    return api;
+}
+
+bool ensure_device_buffer(
+    void*& ptr,
+    size_t& cap_bytes,
+    size_t need_bytes,
+    char* err_buf,
+    size_t err_cap
+) {
+    size_t alloc_bytes = std::max<size_t>(need_bytes, 64u);
+    if (ptr != nullptr && cap_bytes >= alloc_bytes) {
+        return true;
+    }
+    size_t grown = std::max(alloc_bytes, cap_bytes + (cap_bytes >> 2));
+    if (ptr != nullptr) {
+        cudaFree(ptr);
+        ptr = nullptr;
+        cap_bytes = 0;
+    }
+    void* next = nullptr;
+    cudaError_t err = cudaMalloc(&next, grown);
+    if (err != cudaSuccess || next == nullptr) {
+        check_cuda(err, "cudaMalloc staging buffer", err_buf, err_cap);
+        return false;
+    }
+    ptr = next;
+    cap_bytes = grown;
+    return true;
+}
+
+bool ensure_pinned_host_buffer(
+    void*& ptr,
+    size_t& cap_bytes,
+    size_t need_bytes,
+    char* err_buf,
+    size_t err_cap
+) {
+    size_t alloc_bytes = std::max<size_t>(need_bytes, 64u);
+    if (ptr != nullptr && cap_bytes >= alloc_bytes) {
+        return true;
+    }
+    size_t grown = std::max(alloc_bytes, cap_bytes + (cap_bytes >> 2));
+    if (ptr != nullptr) {
+        cudaFreeHost(ptr);
+        ptr = nullptr;
+        cap_bytes = 0;
+    }
+    void* next = nullptr;
+    cudaError_t err = cudaHostAlloc(&next, grown, cudaHostAllocDefault);
+    if (err != cudaSuccess || next == nullptr) {
+        check_cuda(err, "cudaHostAlloc pinned buffer", err_buf, err_cap);
+        return false;
+    }
+    ptr = next;
+    cap_bytes = grown;
+    return true;
+}
+
+// =============================================================================
+// Device Kernels (Register-fused 2-bit PLINK BED linear algebra)
+// =============================================================================
+
+__device__ __forceinline__ float decode_2bit(uint32_t code, float4 lut) {
+    float v = (code == 0u) ? lut.x : lut.y;
+    v = (code == 2u) ? lut.z : v;
+    v = (code == 3u) ? lut.w : v;
+    return v;
+}
+
+// 1. K = 1 Forward: t = Z @ v (128 threads = 4 warps, 1 warp per SNP row)
+__global__ void bed2bit_gemv_k1(
+    const uint8_t* __restrict__ packed,
+    const float4* __restrict__ row_luts,
+    const float4* __restrict__ v_padded,
+    float* __restrict__ t_out,
+    BedGemmParams p,
+    const uint32_t* __restrict__ row_indices
+) {
+    const uint32_t warp_id = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * 4u + warp_id;
+    if (row >= p.M) return;
+
+    const uint32_t src_row = (p.use_row_indices != 0u) ? row_indices[row] : row;
+    const float4 lut = row_luts[row];
+    const uint8_t* row_ptr = packed + static_cast<uint64_t>(src_row) * static_cast<uint64_t>(p.bytes_per_snp);
+    float acc = 0.0f;
+
+    for (uint32_t b = lane; b < p.bytes_per_snp; b += 32u) {
+        const uint32_t byte_u8 = static_cast<uint32_t>(row_ptr[b]);
+        const float4 q4 = v_padded[b];
+        acc = fmaf(decode_2bit(byte_u8 & 3u, lut), q4.x, acc);
+        acc = fmaf(decode_2bit((byte_u8 >> 2u) & 3u, lut), q4.y, acc);
+        acc = fmaf(decode_2bit((byte_u8 >> 4u) & 3u, lut), q4.z, acc);
+        acc = fmaf(decode_2bit((byte_u8 >> 6u) & 3u, lut), q4.w, acc);
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, offset);
+    }
+    if (lane == 0u) {
+        t_out[row] = acc;
+    }
+}
+
+// 2. K = 1 Backward: Y_partials[strip, b] = sum_r Z[r, 4b..4b+3]^T * t[r]
+__global__ void bed2bit_zt_k1_strip(
+    const uint8_t* __restrict__ packed,
+    const float4* __restrict__ row_luts,
+    const float* __restrict__ t_in,
+    float4* __restrict__ partials,
+    BedGemmParams p,
+    const uint32_t* __restrict__ row_indices
+) {
+    const uint32_t b = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t strip = blockIdx.y;
+    if (b >= p.bytes_per_snp || strip >= p.n_strips) return;
+
+    const uint32_t r_start = strip * p.strip_rows;
+    const uint32_t r_end = (r_start + p.strip_rows < p.M) ? (r_start + p.strip_rows) : p.M;
+    const uint32_t bps = p.bytes_per_snp;
+
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint32_t r = r_start; r < r_end; ++r) {
+        const float tr = t_in[r];
+        if (tr == 0.0f) continue;
+        const uint32_t src_r = (p.use_row_indices != 0u) ? row_indices[r] : r;
+        const float4 base_lut = row_luts[r];
+        const float4 lut = make_float4(base_lut.x * tr, base_lut.y * tr, base_lut.z * tr, base_lut.w * tr);
+        const uint32_t byte_u8 = static_cast<uint32_t>(
+            packed[static_cast<uint64_t>(src_r) * static_cast<uint64_t>(bps) + static_cast<uint64_t>(b)]
+        );
+        acc.x += decode_2bit(byte_u8 & 3u, lut);
+        acc.y += decode_2bit((byte_u8 >> 2u) & 3u, lut);
+        acc.z += decode_2bit((byte_u8 >> 4u) & 3u, lut);
+        acc.w += decode_2bit((byte_u8 >> 6u) & 3u, lut);
+    }
+
+    partials[static_cast<uint64_t>(strip) * static_cast<uint64_t>(bps) + static_cast<uint64_t>(b)] = acc;
+}
+
+__global__ void bed2bit_reduce_k1(
+    const float4* __restrict__ partials,
+    float4* __restrict__ y_out,
+    BedGemmParams p
+) {
+    const uint32_t b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= p.bytes_per_snp) return;
+    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint32_t s = 0u; s < p.n_strips; ++s) {
+        const float4 v = partials[static_cast<uint64_t>(s) * static_cast<uint64_t>(p.bytes_per_snp) + static_cast<uint64_t>(b)];
+        sum.x += v.x;
+        sum.y += v.y;
+        sum.z += v.z;
+        sum.w += v.w;
+    }
+    y_out[b] = sum;
+}
+
+// 3. Shared-memory register-tiled Forward: T = Z @ V
+//    Block: 128 threads, computes 32 rows x K_TILE cols (K_TILE = 8, 16, 32).
+template <uint32_t K_TILE>
+__global__ void bed2bit_gemm_fwd_tile(
+    const uint8_t* __restrict__ packed,
+    const float4* __restrict__ row_luts,
+    const float* __restrict__ v_rm,
+    float* __restrict__ t_out,
+    BedGemmParams p,
+    const uint32_t* __restrict__ row_indices
+) {
+    constexpr uint32_t COLS_PER_THREAD = K_TILE / 8u;
+    const uint32_t m_base = blockIdx.y * 32u;
+    const uint32_t k_base = blockIdx.x * K_TILE;
+    if (m_base >= p.M || k_base >= p.K_pad) return;
+
+    __shared__ float sZ[32][33];
+    __shared__ float sV[32][K_TILE + 1];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t r0 = tid >> 3u;   // 0..15
+    const uint32_t r1 = r0 + 16u;    // 16..31
+    const uint32_t c_lane = tid & 7u; // 0..7
+
+    const uint32_t g_r0 = m_base + r0;
+    const uint32_t g_r1 = m_base + r1;
+    const uint32_t src_r0 = (g_r0 < p.M) ? ((p.use_row_indices != 0u) ? row_indices[g_r0] : g_r0) : 0u;
+    const uint32_t src_r1 = (g_r1 < p.M) ? ((p.use_row_indices != 0u) ? row_indices[g_r1] : g_r1) : 0u;
+    const float4 lut0 = (g_r0 < p.M) ? row_luts[g_r0] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float4 lut1 = (g_r1 < p.M) ? row_luts[g_r1] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    float acc0[COLS_PER_THREAD];
+    float acc1[COLS_PER_THREAD];
+    #pragma unroll
+    for (uint32_t j = 0u; j < COLS_PER_THREAD; ++j) {
+        acc0[j] = 0.0f;
+        acc1[j] = 0.0f;
+    }
+
+    const uint32_t bps = p.bytes_per_snp;
+    for (uint32_t b0 = 0u; b0 < bps; b0 += 8u) {
+        const uint32_t gb = b0 + c_lane;
+
+        if (g_r0 < p.M && gb < bps) {
+            const uint32_t byte_u8 = static_cast<uint32_t>(
+                packed[static_cast<uint64_t>(src_r0) * static_cast<uint64_t>(bps) + static_cast<uint64_t>(gb)]
+            );
+            sZ[r0][c_lane * 4u + 0u] = decode_2bit(byte_u8 & 3u, lut0);
+            sZ[r0][c_lane * 4u + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut0);
+            sZ[r0][c_lane * 4u + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut0);
+            sZ[r0][c_lane * 4u + 3u] = decode_2bit((byte_u8 >> 6u) & 3u, lut0);
+        } else {
+            sZ[r0][c_lane * 4u + 0u] = 0.0f;
+            sZ[r0][c_lane * 4u + 1u] = 0.0f;
+            sZ[r0][c_lane * 4u + 2u] = 0.0f;
+            sZ[r0][c_lane * 4u + 3u] = 0.0f;
+        }
+        if (g_r1 < p.M && gb < bps) {
+            const uint32_t byte_u8 = static_cast<uint32_t>(
+                packed[static_cast<uint64_t>(src_r1) * static_cast<uint64_t>(bps) + static_cast<uint64_t>(gb)]
+            );
+            sZ[r1][c_lane * 4u + 0u] = decode_2bit(byte_u8 & 3u, lut1);
+            sZ[r1][c_lane * 4u + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut1);
+            sZ[r1][c_lane * 4u + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut1);
+            sZ[r1][c_lane * 4u + 3u] = decode_2bit((byte_u8 >> 6u) & 3u, lut1);
+        } else {
+            sZ[r1][c_lane * 4u + 0u] = 0.0f;
+            sZ[r1][c_lane * 4u + 1u] = 0.0f;
+            sZ[r1][c_lane * 4u + 2u] = 0.0f;
+            sZ[r1][c_lane * 4u + 3u] = 0.0f;
+        }
+
+        const uint32_t s0 = b0 * 4u;
+        constexpr uint32_t TOTAL_V = 32u * K_TILE;
+        for (uint32_t idx = tid; idx < TOTAL_V; idx += 128u) {
+            const uint32_t vr = idx / K_TILE;
+            const uint32_t vc = idx % K_TILE;
+            const uint32_t gs = s0 + vr;
+            sV[vr][vc] = (gs < p.padded_n)
+                ? v_rm[static_cast<uint64_t>(gs) * static_cast<uint64_t>(p.K_pad) + static_cast<uint64_t>(k_base + vc)]
+                : 0.0f;
+        }
+
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t ks = 0u; ks < 32u; ++ks) {
+            const float a0 = sZ[r0][ks];
+            const float a1 = sZ[r1][ks];
+            #pragma unroll
+            for (uint32_t j = 0u; j < COLS_PER_THREAD; ++j) {
+                const float bv = sV[ks][c_lane + j * 8u];
+                acc0[j] = fmaf(a0, bv, acc0[j]);
+                acc1[j] = fmaf(a1, bv, acc1[j]);
+            }
+        }
+
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (uint32_t j = 0u; j < COLS_PER_THREAD; ++j) {
+        const uint32_t gc = k_base + c_lane + j * 8u;
+        if (gc < p.K_out_stride) {
+            if (g_r0 < p.M) {
+                t_out[static_cast<uint64_t>(g_r0) * static_cast<uint64_t>(p.K_out_stride) + static_cast<uint64_t>(gc)] =
+                    (gc < p.K) ? acc0[j] : 0.0f;
+            }
+            if (g_r1 < p.M) {
+                t_out[static_cast<uint64_t>(g_r1) * static_cast<uint64_t>(p.K_out_stride) + static_cast<uint64_t>(gc)] =
+                    (gc < p.K) ? acc1[j] : 0.0f;
+            }
+        }
+    }
+}
+
+// 4. Shared-memory register-tiled Backward: Y_partials[strip, padded_n, K_pad] = Z^T @ T
+template <uint32_t K_TILE>
+__global__ void bed2bit_zt_tile_strip(
+    const uint8_t* __restrict__ packed,
+    const float4* __restrict__ row_luts,
+    const float* __restrict__ t_in,
+    float* __restrict__ partials,
+    BedGemmParams p,
+    const uint32_t* __restrict__ row_indices
+) {
+    constexpr uint32_t COLS_PER_THREAD = K_TILE / 8u;
+    const uint32_t b0 = blockIdx.x * 8u;
+    const uint32_t strip = blockIdx.y;
+    const uint32_t k_base = blockIdx.z * K_TILE;
+    if (b0 >= p.bytes_per_snp || strip >= p.n_strips || k_base >= p.K_pad) return;
+
+    __shared__ float sZ[32][33];
+    __shared__ float sT[32][K_TILE + 1];
+
+    const uint32_t r_start = strip * p.strip_rows;
+    const uint32_t r_end = (r_start + p.strip_rows < p.M) ? (r_start + p.strip_rows) : p.M;
+    const uint32_t bps = p.bytes_per_snp;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t r0 = tid >> 3u;
+    const uint32_t r1 = r0 + 16u;
+    const uint32_t c_lane = tid & 7u;
+    const uint32_t gb = b0 + c_lane;
+
+    float acc0[COLS_PER_THREAD];
+    float acc1[COLS_PER_THREAD];
+    #pragma unroll
+    for (uint32_t j = 0u; j < COLS_PER_THREAD; ++j) {
+        acc0[j] = 0.0f;
+        acc1[j] = 0.0f;
+    }
+
+    for (uint32_t rm = r_start; rm < r_end; rm += 32u) {
+        const uint32_t g_r0 = rm + r0;
+        const uint32_t g_r1 = rm + r1;
+
+        if (g_r0 < r_end && gb < bps) {
+            const uint32_t src_r0 = (p.use_row_indices != 0u) ? row_indices[g_r0] : g_r0;
+            const float4 lut0 = row_luts[g_r0];
+            const uint32_t byte_u8 = static_cast<uint32_t>(
+                packed[static_cast<uint64_t>(src_r0) * static_cast<uint64_t>(bps) + static_cast<uint64_t>(gb)]
+            );
+            sZ[r0][c_lane * 4u + 0u] = decode_2bit(byte_u8 & 3u, lut0);
+            sZ[r0][c_lane * 4u + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut0);
+            sZ[r0][c_lane * 4u + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut0);
+            sZ[r0][c_lane * 4u + 3u] = decode_2bit((byte_u8 >> 6u) & 3u, lut0);
+        } else {
+            sZ[r0][c_lane * 4u + 0u] = 0.0f;
+            sZ[r0][c_lane * 4u + 1u] = 0.0f;
+            sZ[r0][c_lane * 4u + 2u] = 0.0f;
+            sZ[r0][c_lane * 4u + 3u] = 0.0f;
+        }
+        if (g_r1 < r_end && gb < bps) {
+            const uint32_t src_r1 = (p.use_row_indices != 0u) ? row_indices[g_r1] : g_r1;
+            const float4 lut1 = row_luts[g_r1];
+            const uint32_t byte_u8 = static_cast<uint32_t>(
+                packed[static_cast<uint64_t>(src_r1) * static_cast<uint64_t>(bps) + static_cast<uint64_t>(gb)]
+            );
+            sZ[r1][c_lane * 4u + 0u] = decode_2bit(byte_u8 & 3u, lut1);
+            sZ[r1][c_lane * 4u + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut1);
+            sZ[r1][c_lane * 4u + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut1);
+            sZ[r1][c_lane * 4u + 3u] = decode_2bit((byte_u8 >> 6u) & 3u, lut1);
+        } else {
+            sZ[r1][c_lane * 4u + 0u] = 0.0f;
+            sZ[r1][c_lane * 4u + 1u] = 0.0f;
+            sZ[r1][c_lane * 4u + 2u] = 0.0f;
+            sZ[r1][c_lane * 4u + 3u] = 0.0f;
+        }
+
+        constexpr uint32_t TOTAL_T = 32u * K_TILE;
+        for (uint32_t idx = tid; idx < TOTAL_T; idx += 128u) {
+            const uint32_t tr = idx / K_TILE;
+            const uint32_t tc = idx % K_TILE;
+            const uint32_t gr = rm + tr;
+            sT[tr][tc] = (gr < r_end)
+                ? t_in[static_cast<uint64_t>(gr) * static_cast<uint64_t>(p.K_pad) + static_cast<uint64_t>(k_base + tc)]
+                : 0.0f;
+        }
+
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t rs = 0u; rs < 32u; ++rs) {
+            const float a0 = sZ[rs][r0];
+            const float a1 = sZ[rs][r1];
+            #pragma unroll
+            for (uint32_t j = 0u; j < COLS_PER_THREAD; ++j) {
+                const float bt = sT[rs][c_lane + j * 8u];
+                acc0[j] = fmaf(a0, bt, acc0[j]);
+                acc1[j] = fmaf(a1, bt, acc1[j]);
+            }
+        }
+
+        __syncthreads();
+    }
+
+    const uint32_t s_base = b0 * 4u;
+    const uint64_t strip_off = static_cast<uint64_t>(strip) * static_cast<uint64_t>(p.padded_n) * static_cast<uint64_t>(p.K_pad);
+    const uint32_t gs0 = s_base + r0;
+    const uint32_t gs1 = s_base + r1;
+    #pragma unroll
+    for (uint32_t j = 0u; j < COLS_PER_THREAD; ++j) {
+        const uint32_t gc = k_base + c_lane + j * 8u;
+        if (gs0 < p.padded_n) {
+            partials[strip_off + static_cast<uint64_t>(gs0) * static_cast<uint64_t>(p.K_pad) + static_cast<uint64_t>(gc)] = acc0[j];
+        }
+        if (gs1 < p.padded_n) {
+            partials[strip_off + static_cast<uint64_t>(gs1) * static_cast<uint64_t>(p.K_pad) + static_cast<uint64_t>(gc)] = acc1[j];
+        }
+    }
+}
+
+// 5. Row-major strip reduction: partials[n_strips, padded_n, K_pad] -> y_out[padded_n, K_pad]
+__global__ void bed2bit_reduce_rm(
+    const float* __restrict__ partials,
+    float* __restrict__ y_out,
+    BedGemmParams p
+) {
+    const uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= p.K_pad) return;
+
+    const uint64_t stride = static_cast<uint64_t>(p.padded_n) * static_cast<uint64_t>(p.K_pad);
+    const uint32_t s_step = gridDim.y * blockDim.y;
+    for (uint32_t s = blockIdx.y * blockDim.y + threadIdx.y; s < p.padded_n; s += s_step) {
+        float sum = 0.0f;
+        const uint64_t offset = static_cast<uint64_t>(s) * static_cast<uint64_t>(p.K_pad) + static_cast<uint64_t>(k);
+        for (uint32_t st = 0u; st < p.n_strips; ++st) {
+            sum += partials[static_cast<uint64_t>(st) * stride + offset];
+        }
+        y_out[offset] = sum;
+    }
+}
+
+// 6. FvLMM Fused Row Sum-of-Squares:
+//    d_partials[m, tile_k] = sum_{c in tile_k} (Z[m, :] @ V[:, c])^2
+template <uint32_t K_TILE>
+__global__ void bed2bit_fvlmm_row_sumsq_tile(
+    const uint8_t* __restrict__ packed,
+    const float4* __restrict__ row_luts,
+    const float* __restrict__ v_rm,
+    float* __restrict__ d_partials,
+    BedGemmParams p,
+    const uint32_t* __restrict__ row_indices
+) {
+    constexpr uint32_t COLS_PER_THREAD = K_TILE / 8u;
+    const uint32_t m_base = blockIdx.y * 32u;
+    const uint32_t k_base = blockIdx.x * K_TILE;
+    if (m_base >= p.M || k_base >= p.K_pad) return;
+
+    __shared__ float sZ[32][33];
+    __shared__ float sV[32][K_TILE + 1];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t r0 = tid >> 3u;
+    const uint32_t r1 = r0 + 16u;
+    const uint32_t c_lane = tid & 7u;
+
+    const uint32_t g_r0 = m_base + r0;
+    const uint32_t g_r1 = m_base + r1;
+    const uint32_t src_r0 = (g_r0 < p.M) ? ((p.use_row_indices != 0u) ? row_indices[g_r0] : g_r0) : 0u;
+    const uint32_t src_r1 = (g_r1 < p.M) ? ((p.use_row_indices != 0u) ? row_indices[g_r1] : g_r1) : 0u;
+    const float4 lut0 = (g_r0 < p.M) ? row_luts[g_r0] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float4 lut1 = (g_r1 < p.M) ? row_luts[g_r1] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    float acc0[COLS_PER_THREAD];
+    float acc1[COLS_PER_THREAD];
+    #pragma unroll
+    for (uint32_t j = 0u; j < COLS_PER_THREAD; ++j) {
+        acc0[j] = 0.0f;
+        acc1[j] = 0.0f;
+    }
+
+    const uint32_t bps = p.bytes_per_snp;
+    for (uint32_t b0 = 0u; b0 < bps; b0 += 8u) {
+        const uint32_t gb = b0 + c_lane;
+
+        if (g_r0 < p.M && gb < bps) {
+            const uint32_t byte_u8 = static_cast<uint32_t>(
+                packed[static_cast<uint64_t>(src_r0) * static_cast<uint64_t>(bps) + static_cast<uint64_t>(gb)]
+            );
+            sZ[r0][c_lane * 4u + 0u] = decode_2bit(byte_u8 & 3u, lut0);
+            sZ[r0][c_lane * 4u + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut0);
+            sZ[r0][c_lane * 4u + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut0);
+            sZ[r0][c_lane * 4u + 3u] = decode_2bit((byte_u8 >> 6u) & 3u, lut0);
+        } else {
+            sZ[r0][c_lane * 4u + 0u] = 0.0f;
+            sZ[r0][c_lane * 4u + 1u] = 0.0f;
+            sZ[r0][c_lane * 4u + 2u] = 0.0f;
+            sZ[r0][c_lane * 4u + 3u] = 0.0f;
+        }
+        if (g_r1 < p.M && gb < bps) {
+            const uint32_t byte_u8 = static_cast<uint32_t>(
+                packed[static_cast<uint64_t>(src_r1) * static_cast<uint64_t>(bps) + static_cast<uint64_t>(gb)]
+            );
+            sZ[r1][c_lane * 4u + 0u] = decode_2bit(byte_u8 & 3u, lut1);
+            sZ[r1][c_lane * 4u + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut1);
+            sZ[r1][c_lane * 4u + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut1);
+            sZ[r1][c_lane * 4u + 3u] = decode_2bit((byte_u8 >> 6u) & 3u, lut1);
+        } else {
+            sZ[r1][c_lane * 4u + 0u] = 0.0f;
+            sZ[r1][c_lane * 4u + 1u] = 0.0f;
+            sZ[r1][c_lane * 4u + 2u] = 0.0f;
+            sZ[r1][c_lane * 4u + 3u] = 0.0f;
+        }
+
+        const uint32_t s0 = b0 * 4u;
+        constexpr uint32_t TOTAL_V = 32u * K_TILE;
+        for (uint32_t idx = tid; idx < TOTAL_V; idx += 128u) {
+            const uint32_t vr = idx / K_TILE;
+            const uint32_t vc = idx % K_TILE;
+            const uint32_t gs = s0 + vr;
+            sV[vr][vc] = (gs < p.padded_n)
+                ? v_rm[static_cast<uint64_t>(gs) * static_cast<uint64_t>(p.K_pad) + static_cast<uint64_t>(k_base + vc)]
+                : 0.0f;
+        }
+
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t ks = 0u; ks < 32u; ++ks) {
+            const float a0 = sZ[r0][ks];
+            const float a1 = sZ[r1][ks];
+            #pragma unroll
+            for (uint32_t j = 0u; j < COLS_PER_THREAD; ++j) {
+                const float bv = sV[ks][c_lane + j * 8u];
+                acc0[j] = fmaf(a0, bv, acc0[j]);
+                acc1[j] = fmaf(a1, bv, acc1[j]);
+            }
+        }
+
+        __syncthreads();
+    }
+
+    // Reuse sV to stage the 32 x K_TILE output tile for per-row sum-of-squares reduction.
+    #pragma unroll
+    for (uint32_t j = 0u; j < COLS_PER_THREAD; ++j) {
+        const uint32_t tc = c_lane + j * 8u;
+        sV[r0][tc] = acc0[j];
+        sV[r1][tc] = acc1[j];
+    }
+    __syncthreads();
+
+    if (tid < 32u) {
+        const uint32_t gr = m_base + tid;
+        if (gr < p.M) {
+            float sum_sq = 0.0f;
+            const uint32_t k_lim = (k_base < p.K)
+                ? ((p.K - k_base < K_TILE) ? (p.K - k_base) : K_TILE)
+                : 0u;
+            for (uint32_t tc = 0u; tc < k_lim; ++tc) {
+                const float v = sV[tid][tc];
+                sum_sq = fmaf(v, v, sum_sq);
+            }
+            d_partials[static_cast<uint64_t>(gr) * static_cast<uint64_t>(p.K_out_stride) + static_cast<uint64_t>(blockIdx.x)] = sum_sq;
+        }
+    }
+}
+
+// 7. In-VRAM 2-bit PLINK BED -> dense f32 / f16 panel unpack for cuBLAS GRM SYRK
+__global__ void bed2bit_unpack_panel_f32(
+    const uint8_t* __restrict__ packed,
+    const float4* __restrict__ row_luts,
+    float* __restrict__ panel,
+    BedUnpackParams p
+) {
+    const uint32_t b = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t row = blockIdx.y * blockDim.y + threadIdx.y;
+    if (b >= p.bytes_per_snp || row >= p.M) return;
+
+    const uint32_t byte_u8 = static_cast<uint32_t>(
+        packed[static_cast<uint64_t>(row) * static_cast<uint64_t>(p.bytes_per_snp) + static_cast<uint64_t>(b)]
+    );
+    const float4 lut = row_luts[row];
+    const uint32_t col = b * 4u;
+    const uint64_t dst_base = static_cast<uint64_t>(row) * static_cast<uint64_t>(p.row_stride) + static_cast<uint64_t>(col);
+    if (col + 3u < p.N) {
+        panel[dst_base]      = decode_2bit(byte_u8 & 3u, lut);
+        panel[dst_base + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut);
+        panel[dst_base + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut);
+        panel[dst_base + 3u] = decode_2bit((byte_u8 >> 6u) & 3u, lut);
+    } else {
+        if (col < p.N)      panel[dst_base]      = decode_2bit(byte_u8 & 3u, lut);
+        if (col + 1u < p.N) panel[dst_base + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut);
+        if (col + 2u < p.N) panel[dst_base + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut);
+    }
+}
+
+__global__ void bed2bit_unpack_panel_f16(
+    const uint8_t* __restrict__ packed,
+    const float4* __restrict__ row_luts,
+    __half* __restrict__ panel,
+    BedUnpackParams p
+) {
+    const uint32_t b = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t row = blockIdx.y * blockDim.y + threadIdx.y;
+    if (b >= p.bytes_per_snp || row >= p.M) return;
+
+    const uint32_t byte_u8 = static_cast<uint32_t>(
+        packed[static_cast<uint64_t>(row) * static_cast<uint64_t>(p.bytes_per_snp) + static_cast<uint64_t>(b)]
+    );
+    const float4 lut = row_luts[row];
+    const uint32_t col = b * 4u;
+    const uint64_t dst_base = static_cast<uint64_t>(row) * static_cast<uint64_t>(p.row_stride) + static_cast<uint64_t>(col);
+    if (col + 3u < p.N) {
+        panel[dst_base]      = __float2half(decode_2bit(byte_u8 & 3u, lut));
+        panel[dst_base + 1u] = __float2half(decode_2bit((byte_u8 >> 2u) & 3u, lut));
+        panel[dst_base + 2u] = __float2half(decode_2bit((byte_u8 >> 4u) & 3u, lut));
+        panel[dst_base + 3u] = __float2half(decode_2bit((byte_u8 >> 6u) & 3u, lut));
+    } else {
+        if (col < p.N)      panel[dst_base]      = __float2half(decode_2bit(byte_u8 & 3u, lut));
+        if (col + 1u < p.N) panel[dst_base + 1u] = __float2half(decode_2bit((byte_u8 >> 2u) & 3u, lut));
+        if (col + 2u < p.N) panel[dst_base + 2u] = __float2half(decode_2bit((byte_u8 >> 4u) & 3u, lut));
+    }
+}
+
+void launch_fwd_tile(
+    uint32_t k_tile,
+    dim3 grid,
+    cudaStream_t stream,
+    const uint8_t* packed,
+    const float4* row_luts,
+    const float* v_rm,
+    float* t_out,
+    const BedGemmParams& params,
+    const uint32_t* row_indices
+) {
+    if (k_tile == 8u) {
+        bed2bit_gemm_fwd_tile<8u><<<grid, 128, 0, stream>>>(packed, row_luts, v_rm, t_out, params, row_indices);
+    } else if (k_tile == 16u) {
+        bed2bit_gemm_fwd_tile<16u><<<grid, 128, 0, stream>>>(packed, row_luts, v_rm, t_out, params, row_indices);
+    } else {
+        bed2bit_gemm_fwd_tile<32u><<<grid, 128, 0, stream>>>(packed, row_luts, v_rm, t_out, params, row_indices);
+    }
+}
+
+void launch_zt_tile(
+    uint32_t k_tile,
+    dim3 grid,
+    cudaStream_t stream,
+    const uint8_t* packed,
+    const float4* row_luts,
+    const float* t_in,
+    float* partials,
+    const BedGemmParams& params,
+    const uint32_t* row_indices
+) {
+    if (k_tile == 8u) {
+        bed2bit_zt_tile_strip<8u><<<grid, 128, 0, stream>>>(packed, row_luts, t_in, partials, params, row_indices);
+    } else if (k_tile == 16u) {
+        bed2bit_zt_tile_strip<16u><<<grid, 128, 0, stream>>>(packed, row_luts, t_in, partials, params, row_indices);
+    } else {
+        bed2bit_zt_tile_strip<32u><<<grid, 128, 0, stream>>>(packed, row_luts, t_in, partials, params, row_indices);
+    }
+}
+
+void launch_sumsq_tile(
+    uint32_t k_tile,
+    dim3 grid,
+    cudaStream_t stream,
+    const uint8_t* packed,
+    const float4* row_luts,
+    const float* v_rm,
+    float* d_partials,
+    const BedGemmParams& params,
+    const uint32_t* row_indices
+) {
+    if (k_tile == 8u) {
+        bed2bit_fvlmm_row_sumsq_tile<8u><<<grid, 128, 0, stream>>>(packed, row_luts, v_rm, d_partials, params, row_indices);
+    } else if (k_tile == 16u) {
+        bed2bit_fvlmm_row_sumsq_tile<16u><<<grid, 128, 0, stream>>>(packed, row_luts, v_rm, d_partials, params, row_indices);
+    } else {
+        bed2bit_fvlmm_row_sumsq_tile<32u><<<grid, 128, 0, stream>>>(packed, row_luts, v_rm, d_partials, params, row_indices);
+    }
+}
+
+static void sim_shared_buffer_step(
+    size_t& cur_cap,
+    size_t need_bytes,
+    uint64_t& max_transient
+) {
+    const size_t alloc_bytes = std::max<size_t>(need_bytes, 64u);
+    if (cur_cap < alloc_bytes) {
+        const size_t grown = std::max(alloc_bytes, cur_cap + (cur_cap >> 2));
+        if (cur_cap > 0u) {
+            max_transient = std::max<uint64_t>(max_transient, static_cast<uint64_t>(cur_cap));
+        }
+        cur_cap = grown;
+    }
+}
+
+} // namespace
+
+// =============================================================================
+// Context & Handle Structs
+// =============================================================================
+
+struct JxCudaBed2BitCtx {
+    int device_id = 0;
+    cudaStream_t stream = nullptr;
+    cublasHandle_t cublas = nullptr;
+    std::string device_name;
+    uint64_t max_working_set_bytes = 0;
+    uint32_t max_grid_y = 65535u;
+
+    mutable std::mutex staging_mu;
+    void* buf_packed = nullptr;
+    size_t cap_packed = 0;
+    void* buf_luts = nullptr;
+    size_t cap_luts = 0;
+    void* buf_row_idx = nullptr;
+    size_t cap_row_idx = 0;
+    void* buf_out = nullptr;
+    size_t cap_out = 0;
+    void* buf_v = nullptr;
+    size_t cap_v = 0;
+    void* buf_t = nullptr;
+    size_t cap_t = 0;
+    void* buf_partials = nullptr;
+    size_t cap_partials = 0;
+    void* buf_y = nullptr;
+    size_t cap_y = 0;
+    void* buf_grm_panel = nullptr;
+    size_t cap_grm_panel = 0;
+    void* buf_grm_out = nullptr;
+    size_t cap_grm_out = 0;
+
+    // Reusable host staging vectors to avoid per-call allocations.
+    std::vector<float> host_v;
+    std::vector<float> host_t;
+    std::vector<float> host_y;
+    std::vector<float> host_d_partials;
+    std::vector<float> host_grm;
+
+    uint64_t retained_staging_bytes_locked() const {
+        return static_cast<uint64_t>(cap_packed)
+            + static_cast<uint64_t>(cap_luts)
+            + static_cast<uint64_t>(cap_row_idx)
+            + static_cast<uint64_t>(cap_out)
+            + static_cast<uint64_t>(cap_v)
+            + static_cast<uint64_t>(cap_t)
+            + static_cast<uint64_t>(cap_partials)
+            + static_cast<uint64_t>(cap_y)
+            + static_cast<uint64_t>(cap_grm_panel)
+            + static_cast<uint64_t>(cap_grm_out);
+    }
+};
+
+struct JxCudaRhsMatrix {
+    void* buf = nullptr;
+    uint32_t n = 0;
+    uint32_t padded_n = 0;
+    uint32_t k = 0;
+    uint32_t k_tile = 1;
+    uint32_t k_pad = 1;
+};
+
+struct JxCudaPackedMatrix {
+    void* buf_packed = nullptr;
+    void* buf_luts = nullptr;
+    void* buf_row_idx = nullptr;
+    uint32_t m_rows = 0;
+    uint32_t n = 0;
+    uint32_t bytes_per_snp = 0;
+    uint32_t padded_n = 0;
+    uint32_t use_row_indices = 0;
+};
+
+struct JxCudaFvlmmAsyncSlot {
+    cudaStream_t stream = nullptr;
+    void* buf_packed = nullptr;
+    size_t cap_packed = 0;
+    void* buf_luts = nullptr;
+    size_t cap_luts = 0;
+    void* buf_row_idx = nullptr;
+    size_t cap_row_idx = 0;
+    void* buf_d_partials = nullptr;
+    size_t cap_d_partials = 0;
+    void* buf_proj_out = nullptr;
+    size_t cap_proj_out = 0;
+    // Page-locked (pinned) host buffers so H2D/D2H cudaMemcpyAsync is genuinely non-blocking.
+    void* host_packed = nullptr;
+    size_t cap_host_packed = 0;
+    void* host_luts = nullptr;
+    size_t cap_host_luts = 0;
+    void* host_row_idx = nullptr;
+    size_t cap_host_row_idx = 0;
+    void* host_d_partials = nullptr;
+    size_t cap_host_d_partials = 0;
+    void* host_proj_out = nullptr;
+    size_t cap_host_proj_out = 0;
+    bool in_flight = false;
+    uint32_t m_rows = 0;
+    uint32_t n_k_tiles = 0;
+    uint32_t proj_k = 0;
+};
+
+struct JxCudaFvlmmAsync {
+    JxCudaFvlmmAsyncSlot slots[2];
+};
+
+struct JxCudaGrmAccum {
+    JxCudaBed2BitCtx* ctx = nullptr;
+    uint32_t n = 0;
+    uint32_t bytes_per_snp = 0;
+    uint32_t max_chunk_rows = 0;
+    uint32_t slab_rows_cap = 0;
+    uint32_t flush_every = 16;
+    uint32_t chunks_in_gpu = 0;
+    uint32_t n_tiles = 1;
+    uint32_t tile_n = 0;
+    bool use_fp16 = false;
+    uint32_t panel_row_stride = 0;
+    size_t grm_row_stride = 0;
+    size_t grm_bytes = 0;
+    void* buf_packed = nullptr;
+    void* buf_luts = nullptr;
+    void* buf_panel = nullptr;
+    void* buf_grm_out = nullptr;
+    std::vector<float> host_grm;
+};
+
+static bool query_live_vram(
+    const JxCudaBed2BitCtx* ctx,
+    uint64_t& out_free,
+    uint64_t& out_total
+) {
+    if (!ctx) return false;
+    int cur_dev = -1;
+    if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != ctx->device_id) {
+        (void)cudaSetDevice(ctx->device_id);
+    }
+    size_t free_mem = 0u;
+    size_t total_mem = 0u;
+    if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess && total_mem > 0u) {
+        out_free = static_cast<uint64_t>(free_mem);
+        out_total = static_cast<uint64_t>(total_mem);
+        return true;
+    }
+    return false;
+}
+
+static bool grm_f32_fits_cuda_budget(
+    const JxCudaBed2BitCtx* ctx,
+    uint32_t n,
+    size_t* out_grm_row_stride,
+    size_t* out_grm_bytes
+) {
+    if (!ctx || !ctx->cublas || n == 0u) return false;
+    const size_t grm_row_stride = static_cast<size_t>(round_up_u32(n, 16u));
+    const uint64_t grm_bytes_u64 =
+        static_cast<uint64_t>(grm_row_stride) * static_cast<uint64_t>(n) * sizeof(float);
+    uint64_t free_mem = 0u;
+    uint64_t total_mem = 0u;
+    const uint64_t avail_bytes = query_live_vram(ctx, free_mem, total_mem)
+        ? free_mem
+        : ctx->max_working_set_bytes;
+    const uint64_t max_grm_budget = (avail_bytes > 0u)
+        ? std::min<uint64_t>(avail_bytes / 2u, 2048ull * 1024ull * 1024ull)
+        : 0u;
+    if (grm_bytes_u64 > max_grm_budget) {
+        return false;
+    }
+    if (out_grm_row_stride) *out_grm_row_stride = grm_row_stride;
+    if (out_grm_bytes) *out_grm_bytes = static_cast<size_t>(grm_bytes_u64);
+    return true;
+}
+
+static int run_ztz_on_buffers(
+    JxCudaBed2BitCtx* ctx,
+    const uint8_t* buf_packed,
+    const float4* buf_luts,
+    const uint32_t* buf_row_idx,
+    uint32_t use_row_indices,
+    uint32_t bytes_per_snp,
+    uint32_t m_rows,
+    uint32_t n,
+    const float* v_rm,
+    uint32_t k,
+    double* out_y_f64,
+    uint32_t accumulate_into_out,
+    char* err_buf,
+    size_t err_cap
+) {
+    const uint32_t padded_n = bytes_per_snp * 4u;
+    const uint32_t k_tile = choose_k_tile(k);
+    const uint32_t k_pad = (k_tile == 1u) ? 1u : round_up_u32(k, k_tile);
+
+    const uint32_t max_slab_rows = choose_ztz_max_slab_rows(k_pad, ctx->max_grid_y);
+    const uint32_t slab_rows_cap = std::min(m_rows, max_slab_rows);
+
+    const size_t v_elems = static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad);
+    const size_t v_bytes = v_elems * sizeof(float);
+    const size_t t_bytes = static_cast<size_t>(slab_rows_cap) * static_cast<size_t>(k_pad) * sizeof(float);
+    const uint32_t max_strips = choose_n_strips(slab_rows_cap);
+    const size_t partials_bytes = (k_tile == 1u)
+        ? static_cast<size_t>(max_strips) * static_cast<size_t>(bytes_per_snp) * 4u * sizeof(float)
+        : static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
+    const size_t y_bytes = v_bytes;
+
+    if (!ensure_device_buffer(ctx->buf_v, ctx->cap_v, v_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_t, ctx->cap_t, t_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_partials, ctx->cap_partials, partials_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_y, ctx->cap_y, y_bytes, err_buf, err_cap)) {
+        return -4;
+    }
+
+    ctx->host_v.assign(v_elems, 0.0f);
+    if (k == k_pad) {
+        std::memcpy(ctx->host_v.data(), v_rm, static_cast<size_t>(n) * static_cast<size_t>(k) * sizeof(float));
+    } else {
+        for (uint32_t row = 0u; row < n; ++row) {
+            std::memcpy(
+                ctx->host_v.data() + static_cast<size_t>(row) * static_cast<size_t>(k_pad),
+                v_rm + static_cast<size_t>(row) * static_cast<size_t>(k),
+                static_cast<size_t>(k) * sizeof(float)
+            );
+        }
+    }
+    if (!check_cuda(
+            cudaMemcpyAsync(ctx->buf_v, ctx->host_v.data(), v_bytes, cudaMemcpyHostToDevice, ctx->stream),
+            "H2D V in ztz", err_buf, err_cap)) {
+        return -5;
+    }
+
+    ctx->host_y.resize(v_elems);
+    const size_t out_elems = static_cast<size_t>(n) * static_cast<size_t>(k);
+    std::vector<double> chunk_acc(out_elems, 0.0);
+
+    for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_rows_cap) {
+        const uint32_t cur_m = std::min(slab_rows_cap, m_rows - slab_start);
+        const uint32_t n_strips = choose_n_strips(cur_m);
+        const uint32_t strip_rows = (cur_m + n_strips - 1u) / n_strips;
+
+        const uint8_t* slab_packed = (use_row_indices == 0u)
+            ? (buf_packed + static_cast<uint64_t>(slab_start) * static_cast<uint64_t>(bytes_per_snp))
+            : buf_packed;
+        const float4* slab_luts = buf_luts + static_cast<uint64_t>(slab_start);
+        const uint32_t* slab_ridx = (use_row_indices != 0u)
+            ? (buf_row_idx + static_cast<uint64_t>(slab_start))
+            : buf_row_idx;
+
+        BedGemmParams params{};
+        params.M = cur_m;
+        params.N = n;
+        params.bytes_per_snp = bytes_per_snp;
+        params.padded_n = padded_n;
+        params.K = k;
+        params.K_pad = k_pad;
+        params.K_out_stride = k_pad;
+        params.use_row_indices = use_row_indices;
+        params.n_strips = n_strips;
+        params.strip_rows = strip_rows;
+
+        if (k_tile == 1u) {
+            const uint32_t n_blocks_fwd = (cur_m + 3u) / 4u;
+            bed2bit_gemv_k1<<<n_blocks_fwd, 128, 0, ctx->stream>>>(
+                slab_packed, slab_luts, static_cast<const float4*>(ctx->buf_v),
+                static_cast<float*>(ctx->buf_t), params, slab_ridx
+            );
+            dim3 grid_zt((bytes_per_snp + 63u) / 64u, n_strips, 1u);
+            bed2bit_zt_k1_strip<<<grid_zt, 64, 0, ctx->stream>>>(
+                slab_packed, slab_luts, static_cast<const float*>(ctx->buf_t),
+                static_cast<float4*>(ctx->buf_partials), params, slab_ridx
+            );
+            bed2bit_reduce_k1<<<(bytes_per_snp + 63u) / 64u, 64, 0, ctx->stream>>>(
+                static_cast<const float4*>(ctx->buf_partials),
+                static_cast<float4*>(ctx->buf_y), params
+            );
+        } else {
+            dim3 grid_fwd(k_pad / k_tile, (cur_m + 31u) / 32u, 1u);
+            launch_fwd_tile(
+                k_tile, grid_fwd, ctx->stream,
+                slab_packed, slab_luts, static_cast<const float*>(ctx->buf_v),
+                static_cast<float*>(ctx->buf_t), params, slab_ridx
+            );
+            dim3 grid_zt((bytes_per_snp + 7u) / 8u, n_strips, k_pad / k_tile);
+            launch_zt_tile(
+                k_tile, grid_zt, ctx->stream,
+                slab_packed, slab_luts, static_cast<const float*>(ctx->buf_t),
+                static_cast<float*>(ctx->buf_partials), params, slab_ridx
+            );
+            const uint32_t tg_x = std::min<uint32_t>(k_pad, 32u);
+            const uint32_t tg_y = 8u;
+            const uint32_t red_grid_y = std::max<uint32_t>(
+                1u, std::min<uint32_t>((padded_n + tg_y - 1u) / tg_y, ctx->max_grid_y)
+            );
+            dim3 grid_red((k_pad + tg_x - 1u) / tg_x, red_grid_y, 1u);
+            dim3 block_red(tg_x, tg_y, 1u);
+            bed2bit_reduce_rm<<<grid_red, block_red, 0, ctx->stream>>>(
+                static_cast<const float*>(ctx->buf_partials),
+                static_cast<float*>(ctx->buf_y), params
+            );
+        }
+
+        if (!check_cuda(cudaGetLastError(), "ztz kernel launch", err_buf, err_cap) ||
+            !check_cuda(
+                cudaMemcpyAsync(ctx->host_y.data(), ctx->buf_y, y_bytes, cudaMemcpyDeviceToHost, ctx->stream),
+                "D2H Y in ztz", err_buf, err_cap) ||
+            !check_cuda(cudaStreamSynchronize(ctx->stream), "sync ztz", err_buf, err_cap)) {
+            return -7;
+        }
+
+        const float* y_src = ctx->host_y.data();
+        for (uint32_t row = 0u; row < n; ++row) {
+            const float* src_row = y_src + static_cast<size_t>(row) * static_cast<size_t>(k_pad);
+            double* dst_row = chunk_acc.data() + static_cast<size_t>(row) * static_cast<size_t>(k);
+            for (uint32_t col = 0u; col < k; ++col) {
+                dst_row[col] += static_cast<double>(src_row[col]);
+            }
+        }
+    }
+
+    if (accumulate_into_out == 0u) {
+        std::memcpy(out_y_f64, chunk_acc.data(), out_elems * sizeof(double));
+    } else {
+        for (size_t i = 0; i < out_elems; ++i) {
+            out_y_f64[i] += chunk_acc[i];
+        }
+    }
+    return 0;
+}
+
+static int run_gemm_adj_on_buffers(
+    JxCudaBed2BitCtx* ctx,
+    const uint8_t* buf_packed,
+    const float4* buf_luts,
+    const uint32_t* buf_row_idx,
+    uint32_t use_row_indices,
+    uint32_t base_row_start,
+    uint32_t bytes_per_snp,
+    uint32_t m_rows,
+    uint32_t n,
+    const float* t_rm,
+    uint32_t k,
+    double* out_y_f64,
+    uint32_t accumulate_into_out,
+    char* err_buf,
+    size_t err_cap
+) {
+    const uint32_t padded_n = bytes_per_snp * 4u;
+    const uint32_t k_tile = choose_k_tile(k);
+    const uint32_t k_pad = (k_tile == 1u) ? 1u : round_up_u32(k, k_tile);
+
+    const uint32_t max_slab_rows = choose_ztz_max_slab_rows(k_pad, ctx->max_grid_y);
+    const uint32_t slab_rows_cap = std::min(m_rows, max_slab_rows);
+
+    const size_t t_bytes = static_cast<size_t>(slab_rows_cap) * static_cast<size_t>(k_pad) * sizeof(float);
+    const uint32_t max_strips = choose_n_strips(slab_rows_cap);
+    const size_t partials_bytes = (k_tile == 1u)
+        ? static_cast<size_t>(max_strips) * static_cast<size_t>(bytes_per_snp) * 4u * sizeof(float)
+        : static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
+    const size_t y_elems = static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad);
+    const size_t y_bytes = y_elems * sizeof(float);
+
+    if (!ensure_device_buffer(ctx->buf_t, ctx->cap_t, t_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_partials, ctx->cap_partials, partials_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_y, ctx->cap_y, y_bytes, err_buf, err_cap)) {
+        return -4;
+    }
+
+    ctx->host_y.resize(y_elems);
+    const size_t out_elems = static_cast<size_t>(n) * static_cast<size_t>(k);
+    std::vector<double> chunk_acc(out_elems, 0.0);
+
+    for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_rows_cap) {
+        const uint32_t cur_m = std::min(slab_rows_cap, m_rows - slab_start);
+        const uint32_t n_strips = choose_n_strips(cur_m);
+        const uint32_t strip_rows = (cur_m + n_strips - 1u) / n_strips;
+
+        const size_t cur_t_elems = static_cast<size_t>(cur_m) * static_cast<size_t>(k_pad);
+        const size_t cur_t_bytes = cur_t_elems * sizeof(float);
+        const float* t_src = t_rm + static_cast<size_t>(slab_start) * static_cast<size_t>(k);
+        if (k == k_pad) {
+            if (!check_cuda(
+                    cudaMemcpyAsync(ctx->buf_t, t_src, cur_t_bytes, cudaMemcpyHostToDevice, ctx->stream),
+                    "H2D T in gemm_adj", err_buf, err_cap)) {
+                return -5;
+            }
+        } else {
+            ctx->host_t.assign(cur_t_elems, 0.0f);
+            for (uint32_t r = 0u; r < cur_m; ++r) {
+                std::memcpy(
+                    ctx->host_t.data() + static_cast<size_t>(r) * static_cast<size_t>(k_pad),
+                    t_src + static_cast<size_t>(r) * static_cast<size_t>(k),
+                    static_cast<size_t>(k) * sizeof(float)
+                );
+            }
+            if (!check_cuda(
+                    cudaMemcpyAsync(ctx->buf_t, ctx->host_t.data(), cur_t_bytes, cudaMemcpyHostToDevice, ctx->stream),
+                    "H2D padded T in gemm_adj", err_buf, err_cap)) {
+                return -5;
+            }
+        }
+
+        const uint32_t abs_row_start = base_row_start + slab_start;
+        const uint8_t* slab_packed = (use_row_indices == 0u)
+            ? (buf_packed + static_cast<uint64_t>(abs_row_start) * static_cast<uint64_t>(bytes_per_snp))
+            : buf_packed;
+        const float4* slab_luts = buf_luts + static_cast<uint64_t>(abs_row_start);
+        const uint32_t* slab_ridx = (use_row_indices != 0u)
+            ? (buf_row_idx + static_cast<uint64_t>(abs_row_start))
+            : buf_row_idx;
+
+        BedGemmParams params{};
+        params.M = cur_m;
+        params.N = n;
+        params.bytes_per_snp = bytes_per_snp;
+        params.padded_n = padded_n;
+        params.K = k;
+        params.K_pad = k_pad;
+        params.K_out_stride = k_pad;
+        params.use_row_indices = use_row_indices;
+        params.n_strips = n_strips;
+        params.strip_rows = strip_rows;
+
+        if (k_tile == 1u) {
+            dim3 grid_zt((bytes_per_snp + 63u) / 64u, n_strips, 1u);
+            bed2bit_zt_k1_strip<<<grid_zt, 64, 0, ctx->stream>>>(
+                slab_packed, slab_luts, static_cast<const float*>(ctx->buf_t),
+                static_cast<float4*>(ctx->buf_partials), params, slab_ridx
+            );
+            bed2bit_reduce_k1<<<(bytes_per_snp + 63u) / 64u, 64, 0, ctx->stream>>>(
+                static_cast<const float4*>(ctx->buf_partials),
+                static_cast<float4*>(ctx->buf_y), params
+            );
+        } else {
+            dim3 grid_zt((bytes_per_snp + 7u) / 8u, n_strips, k_pad / k_tile);
+            launch_zt_tile(
+                k_tile, grid_zt, ctx->stream,
+                slab_packed, slab_luts, static_cast<const float*>(ctx->buf_t),
+                static_cast<float*>(ctx->buf_partials), params, slab_ridx
+            );
+            const uint32_t tg_x = std::min<uint32_t>(k_pad, 32u);
+            const uint32_t tg_y = 8u;
+            const uint32_t red_grid_y = std::max<uint32_t>(
+                1u, std::min<uint32_t>((padded_n + tg_y - 1u) / tg_y, ctx->max_grid_y)
+            );
+            dim3 grid_red((k_pad + tg_x - 1u) / tg_x, red_grid_y, 1u);
+            dim3 block_red(tg_x, tg_y, 1u);
+            bed2bit_reduce_rm<<<grid_red, block_red, 0, ctx->stream>>>(
+                static_cast<const float*>(ctx->buf_partials),
+                static_cast<float*>(ctx->buf_y), params
+            );
+        }
+
+        if (!check_cuda(cudaGetLastError(), "gemm_adj kernel launch", err_buf, err_cap) ||
+            !check_cuda(
+                cudaMemcpyAsync(ctx->host_y.data(), ctx->buf_y, y_bytes, cudaMemcpyDeviceToHost, ctx->stream),
+                "D2H Y in gemm_adj", err_buf, err_cap) ||
+            !check_cuda(cudaStreamSynchronize(ctx->stream), "sync gemm_adj", err_buf, err_cap)) {
+            return -7;
+        }
+
+        const float* y_src = ctx->host_y.data();
+        for (uint32_t row = 0u; row < n; ++row) {
+            const float* src_row = y_src + static_cast<size_t>(row) * static_cast<size_t>(k_pad);
+            double* dst_row = chunk_acc.data() + static_cast<size_t>(row) * static_cast<size_t>(k);
+            for (uint32_t col = 0u; col < k; ++col) {
+                dst_row[col] += static_cast<double>(src_row[col]);
+            }
+        }
+    }
+
+    if (accumulate_into_out == 0u) {
+        std::memcpy(out_y_f64, chunk_acc.data(), out_elems * sizeof(double));
+    } else {
+        for (size_t i = 0; i < out_elems; ++i) {
+            out_y_f64[i] += chunk_acc[i];
+        }
+    }
+    return 0;
+}
+
+static bool grm_accum_flush_lower_triangle(
+    JxCudaGrmAccum* acc,
+    double* out_grm_f64,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!check_cuda(
+            cudaMemcpyAsync(
+                acc->host_grm.data(), acc->buf_grm_out, acc->grm_bytes,
+                cudaMemcpyDeviceToHost, acc->ctx->stream
+            ),
+            "D2H GRM flush", err_buf, err_cap) ||
+        !check_cuda(cudaStreamSynchronize(acc->ctx->stream), "sync GRM flush", err_buf, err_cap)) {
+        return false;
+    }
+    const float* grm_src = acc->host_grm.data();
+    const size_t n = static_cast<size_t>(acc->n);
+    const size_t stride = acc->grm_row_stride;
+    for (size_t i = 0; i < n; ++i) {
+        const float* src_row = grm_src + i * stride;
+        double* dst_row = out_grm_f64 + i * n;
+        for (size_t j = 0; j <= i; ++j) {
+            dst_row[j] += static_cast<double>(src_row[j]);
+        }
+    }
+    return true;
+}
+
+// =============================================================================
+// C ABI Exports
+// =============================================================================
+
+extern "C" {
+
+JxCudaBed2BitCtx* jx_cuda_bed2bit_create(char* err_buf, size_t err_cap) {
+    int count = 0;
+    cudaError_t err = cudaGetDeviceCount(&count);
+    if (err != cudaSuccess || count <= 0) {
+        write_err(err_buf, err_cap, "No CUDA GPU device available");
+        return nullptr;
+    }
+    int dev = 0;
+    if (!check_cuda(cudaSetDevice(dev), "cudaSetDevice", err_buf, err_cap)) {
+        return nullptr;
+    }
+    cudaDeviceProp prop{};
+    if (!check_cuda(cudaGetDeviceProperties(&prop, dev), "cudaGetDeviceProperties", err_buf, err_cap)) {
+        return nullptr;
+    }
+
+    auto* ctx = new JxCudaBed2BitCtx();
+    ctx->device_id = dev;
+    ctx->device_name = prop.name;
+    ctx->max_grid_y = (prop.maxGridSize[1] > 0) ? static_cast<uint32_t>(prop.maxGridSize[1]) : 65535u;
+
+    size_t free_mem = 0;
+    size_t total_mem = 0;
+    if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess && free_mem > 0) {
+        ctx->max_working_set_bytes = static_cast<uint64_t>(free_mem);
+    } else {
+        ctx->max_working_set_bytes = static_cast<uint64_t>(prop.totalGlobalMem);
+    }
+
+    if (!check_cuda(cudaStreamCreate(&ctx->stream), "cudaStreamCreate", err_buf, err_cap)) {
+        delete ctx;
+        return nullptr;
+    }
+    const CublasApi& cublas = load_cublas_api();
+    if (cublas.available) {
+        cublasHandle_t handle = nullptr;
+        if (cublas.create(&handle) == CUBLAS_STATUS_SUCCESS &&
+            cublas.set_stream(handle, ctx->stream) == CUBLAS_STATUS_SUCCESS) {
+            ctx->cublas = handle;
+        } else if (handle) {
+            cublas.destroy(handle);
+        }
+    }
+    return ctx;
+}
+
+void jx_cuda_bed2bit_destroy(JxCudaBed2BitCtx* ctx) {
+    if (!ctx) return;
+    if (ctx->stream) cudaStreamSynchronize(ctx->stream);
+    if (ctx->buf_packed) cudaFree(ctx->buf_packed);
+    if (ctx->buf_luts) cudaFree(ctx->buf_luts);
+    if (ctx->buf_row_idx) cudaFree(ctx->buf_row_idx);
+    if (ctx->buf_out) cudaFree(ctx->buf_out);
+    if (ctx->buf_v) cudaFree(ctx->buf_v);
+    if (ctx->buf_t) cudaFree(ctx->buf_t);
+    if (ctx->buf_partials) cudaFree(ctx->buf_partials);
+    if (ctx->buf_y) cudaFree(ctx->buf_y);
+    if (ctx->buf_grm_panel) cudaFree(ctx->buf_grm_panel);
+    if (ctx->buf_grm_out) cudaFree(ctx->buf_grm_out);
+    if (ctx->cublas) {
+        const CublasApi& cublas = load_cublas_api();
+        if (cublas.destroy) cublas.destroy(ctx->cublas);
+    }
+    if (ctx->stream) cudaStreamDestroy(ctx->stream);
+    delete ctx;
+}
+
+int jx_cuda_bed2bit_device_name(const JxCudaBed2BitCtx* ctx, char* out_buf, size_t out_cap) {
+    if (!ctx || !out_buf || out_cap == 0) return -1;
+    size_t n = std::min(out_cap - 1, ctx->device_name.size());
+    std::memcpy(out_buf, ctx->device_name.data(), n);
+    out_buf[n] = '\0';
+    return static_cast<int>(n);
+}
+
+uint64_t jx_cuda_bed2bit_max_working_set_bytes(const JxCudaBed2BitCtx* ctx) {
+    if (!ctx) return 0u;
+    uint64_t retained = 0u;
+    {
+        std::lock_guard<std::mutex> lock(ctx->staging_mu);
+        retained = ctx->retained_staging_bytes_locked();
+    }
+    uint64_t free_mem = 0u;
+    uint64_t total_mem = 0u;
+    if (query_live_vram(ctx, free_mem, total_mem)) {
+        // Caller peak_bytes includes retained staging + new allocations.
+        // Since cudaMemGetInfo's free_mem already excludes retained staging,
+        // add retained back (clamped to total_mem) so external VRAM drops
+        // reduce the budget immediately without double-counting our own staging.
+        const uint64_t combined = (free_mem > UINT64_MAX - retained)
+            ? UINT64_MAX
+            : (free_mem + retained);
+        return std::min<uint64_t>(combined, total_mem);
+    }
+    return ctx->max_working_set_bytes;
+}
+
+uint64_t jx_cuda_bed2bit_current_staging_bytes(JxCudaBed2BitCtx* ctx) {
+    if (!ctx) return 0u;
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    return ctx->retained_staging_bytes_locked();
+}
+
+void jx_cuda_bed2bit_rsvd_scratch_peaks(
+    JxCudaBed2BitCtx* ctx,
+    uint32_t init_rows,
+    uint32_t ztz_rows,
+    uint32_t n,
+    uint32_t k,
+    uint32_t include_streaming_staging,
+    uint64_t* out_init_peak,
+    uint64_t* out_ztz_peak
+) {
+    if (out_init_peak) *out_init_peak = 0u;
+    if (out_ztz_peak) *out_ztz_peak = 0u;
+    if (!ctx || n == 0u || k == 0u) return;
+
+    const uint32_t bps = (n + 3u) / 4u;
+    const uint32_t padded_n = bps * 4u;
+    const uint32_t k_tile = choose_k_tile(k);
+    const uint32_t k_pad = (k_tile == 1u) ? 1u : round_up_u32(k, k_tile);
+
+    const uint32_t max_slab_rows = choose_ztz_max_slab_rows(k_pad, ctx->max_grid_y);
+    const size_t v_bytes = static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
+    const size_t y_bytes = v_bytes;
+
+    auto slab_t_and_partials = [&](uint32_t rows, size_t& t_bytes, size_t& partials_bytes) {
+        const uint32_t slab_cap = std::min(rows, max_slab_rows);
+        t_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(k_pad) * sizeof(float);
+        const uint32_t max_strips = choose_n_strips(slab_cap);
+        partials_bytes = (k_tile == 1u)
+            ? static_cast<size_t>(max_strips) * static_cast<size_t>(bps) * 4u * sizeof(float)
+            : static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
+    };
+
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    const uint64_t fixed_other = static_cast<uint64_t>(ctx->cap_out)
+        + static_cast<uint64_t>(ctx->cap_grm_panel)
+        + static_cast<uint64_t>(ctx->cap_grm_out);
+    size_t cap_packed = ctx->cap_packed;
+    size_t cap_luts = ctx->cap_luts;
+    size_t cap_row_idx = ctx->cap_row_idx;
+    size_t cap_v = ctx->cap_v;
+    size_t cap_t = ctx->cap_t;
+    size_t cap_partials = ctx->cap_partials;
+    size_t cap_y = ctx->cap_y;
+
+    auto sum_caps = [&]() -> uint64_t {
+        return fixed_other
+            + static_cast<uint64_t>(cap_packed)
+            + static_cast<uint64_t>(cap_luts)
+            + static_cast<uint64_t>(cap_row_idx)
+            + static_cast<uint64_t>(cap_v)
+            + static_cast<uint64_t>(cap_t)
+            + static_cast<uint64_t>(cap_partials)
+            + static_cast<uint64_t>(cap_y);
+    };
+
+    uint64_t init_peak = sum_caps();
+    if (init_rows > 0u) {
+        uint64_t transient1 = 0u;
+        if (include_streaming_staging != 0u) {
+            sim_shared_buffer_step(cap_packed, static_cast<size_t>(init_rows) * static_cast<size_t>(bps), transient1);
+            sim_shared_buffer_step(cap_luts, static_cast<size_t>(init_rows) * 4u * sizeof(float), transient1);
+            sim_shared_buffer_step(cap_row_idx, 64u, transient1);
+        }
+        size_t t1 = 0u, p1 = 0u;
+        slab_t_and_partials(init_rows, t1, p1);
+        sim_shared_buffer_step(cap_t, t1, transient1);
+        sim_shared_buffer_step(cap_partials, p1, transient1);
+        sim_shared_buffer_step(cap_y, y_bytes, transient1);
+        init_peak = sum_caps() + transient1;
+    }
+
+    uint64_t ztz_peak = sum_caps();
+    if (ztz_rows > 0u) {
+        uint64_t transient2 = 0u;
+        if (include_streaming_staging != 0u) {
+            sim_shared_buffer_step(cap_packed, static_cast<size_t>(ztz_rows) * static_cast<size_t>(bps), transient2);
+            sim_shared_buffer_step(cap_luts, static_cast<size_t>(ztz_rows) * 4u * sizeof(float), transient2);
+            sim_shared_buffer_step(cap_row_idx, 64u, transient2);
+        }
+        size_t t2 = 0u, p2 = 0u;
+        slab_t_and_partials(ztz_rows, t2, p2);
+        sim_shared_buffer_step(cap_v, v_bytes, transient2);
+        sim_shared_buffer_step(cap_t, t2, transient2);
+        sim_shared_buffer_step(cap_partials, p2, transient2);
+        sim_shared_buffer_step(cap_y, y_bytes, transient2);
+        ztz_peak = sum_caps() + transient2;
+    }
+
+    if (out_init_peak) *out_init_peak = init_peak;
+    if (out_ztz_peak) *out_ztz_peak = ztz_peak;
+}
+
+JxCudaRhsMatrix* jx_cuda_bed2bit_prepare_rhs(
+    JxCudaBed2BitCtx* ctx,
+    const float* rhs_data,
+    uint32_t n,
+    uint32_t k,
+    uint32_t rhs_is_transposed,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !rhs_data || n == 0u || k == 0u) {
+        write_err(err_buf, err_cap, "invalid arguments to prepare_rhs");
+        return nullptr;
+    }
+    const uint32_t bps = (n + 3u) / 4u;
+    const uint32_t padded_n = bps * 4u;
+    const uint32_t k_tile = choose_k_tile(k);
+    const uint32_t k_pad = (k_tile == 1u) ? 1u : round_up_u32(k, k_tile);
+
+    const size_t total_elems = static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad);
+    const size_t total_bytes = total_elems * sizeof(float);
+    std::vector<float> host_buf(total_elems, 0.0f);
+
+    if (rhs_is_transposed != 0u) {
+        for (uint32_t col = 0u; col < k; ++col) {
+            const float* src_row = rhs_data + static_cast<size_t>(col) * static_cast<size_t>(n);
+            for (uint32_t row = 0u; row < n; ++row) {
+                host_buf[static_cast<size_t>(row) * static_cast<size_t>(k_pad) + col] = src_row[row];
+            }
+        }
+    } else {
+        for (uint32_t row = 0u; row < n; ++row) {
+            std::memcpy(
+                host_buf.data() + static_cast<size_t>(row) * static_cast<size_t>(k_pad),
+                rhs_data + static_cast<size_t>(row) * static_cast<size_t>(k),
+                static_cast<size_t>(k) * sizeof(float)
+            );
+        }
+    }
+
+    void* d_buf = nullptr;
+    if (!check_cuda(cudaMalloc(&d_buf, std::max<size_t>(total_bytes, 64u)), "cudaMalloc RHS", err_buf, err_cap)) {
+        return nullptr;
+    }
+    if (!check_cuda(cudaMemcpy(d_buf, host_buf.data(), total_bytes, cudaMemcpyHostToDevice), "H2D RHS", err_buf, err_cap)) {
+        cudaFree(d_buf);
+        return nullptr;
+    }
+
+    auto* mat = new JxCudaRhsMatrix();
+    mat->buf = d_buf;
+    mat->n = n;
+    mat->padded_n = padded_n;
+    mat->k = k;
+    mat->k_tile = k_tile;
+    mat->k_pad = k_pad;
+    return mat;
+}
+
+void jx_cuda_bed2bit_destroy_rhs(JxCudaRhsMatrix* rhs) {
+    if (!rhs) return;
+    if (rhs->buf) cudaFree(rhs->buf);
+    delete rhs;
+}
+
+JxCudaPackedMatrix* jx_cuda_bed2bit_create_packed_matrix(
+    JxCudaBed2BitCtx* ctx,
+    const uint8_t* packed,
+    size_t packed_bytes,
+    uint32_t bytes_per_snp,
+    const uint32_t* row_indices,
+    const float* lut4,
+    uint32_t m_rows,
+    uint32_t n,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !packed || !lut4 || m_rows == 0u || n == 0u) {
+        write_err(err_buf, err_cap, "invalid arguments to create_packed_matrix");
+        return nullptr;
+    }
+    const uint32_t expected_bps = (n + 3u) / 4u;
+    if (bytes_per_snp != expected_bps) {
+        write_err(err_buf, err_cap, "bytes_per_snp mismatch in create_packed_matrix");
+        return nullptr;
+    }
+
+    const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
+    const size_t ridx_bytes = row_indices
+        ? static_cast<size_t>(m_rows) * sizeof(uint32_t)
+        : 64u;
+
+    void* d_packed = nullptr;
+    void* d_luts = nullptr;
+    void* d_ridx = nullptr;
+    if (!check_cuda(cudaMalloc(&d_packed, std::max<size_t>(packed_bytes, 64u)), "cudaMalloc packed", err_buf, err_cap) ||
+        !check_cuda(cudaMalloc(&d_luts, std::max<size_t>(luts_bytes, 64u)), "cudaMalloc luts", err_buf, err_cap) ||
+        !check_cuda(cudaMalloc(&d_ridx, std::max<size_t>(ridx_bytes, 64u)), "cudaMalloc row_idx", err_buf, err_cap)) {
+        if (d_packed) cudaFree(d_packed);
+        if (d_luts) cudaFree(d_luts);
+        if (d_ridx) cudaFree(d_ridx);
+        return nullptr;
+    }
+
+    if (!check_cuda(cudaMemcpy(d_packed, packed, packed_bytes, cudaMemcpyHostToDevice), "H2D packed", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpy(d_luts, lut4, luts_bytes, cudaMemcpyHostToDevice), "H2D luts", err_buf, err_cap) ||
+        (row_indices && !check_cuda(
+            cudaMemcpy(d_ridx, row_indices, static_cast<size_t>(m_rows) * sizeof(uint32_t), cudaMemcpyHostToDevice),
+            "H2D row_idx", err_buf, err_cap))) {
+        cudaFree(d_packed);
+        cudaFree(d_luts);
+        cudaFree(d_ridx);
+        return nullptr;
+    }
+
+    auto* mat = new JxCudaPackedMatrix();
+    mat->buf_packed = d_packed;
+    mat->buf_luts = d_luts;
+    mat->buf_row_idx = d_ridx;
+    mat->m_rows = m_rows;
+    mat->n = n;
+    mat->bytes_per_snp = bytes_per_snp;
+    mat->padded_n = bytes_per_snp * 4u;
+    mat->use_row_indices = row_indices ? 1u : 0u;
+    return mat;
+}
+
+JxCudaPackedMatrix* jx_cuda_bed2bit_create_packed_matrix_uninit(
+    JxCudaBed2BitCtx* ctx,
+    uint32_t bytes_per_snp,
+    const float* lut4,
+    uint32_t m_rows,
+    uint32_t n,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || m_rows == 0u || n == 0u) {
+        write_err(err_buf, err_cap, "invalid arguments to create_packed_matrix_uninit");
+        return nullptr;
+    }
+    const uint32_t expected_bps = (n + 3u) / 4u;
+    if (bytes_per_snp != expected_bps) {
+        write_err(err_buf, err_cap, "bytes_per_snp mismatch in create_packed_matrix_uninit");
+        return nullptr;
+    }
+
+    const size_t packed_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(bytes_per_snp);
+    const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
+
+    void* d_packed = nullptr;
+    void* d_luts = nullptr;
+    void* d_ridx = nullptr;
+    if (!check_cuda(cudaMalloc(&d_packed, std::max<size_t>(packed_bytes, 64u)), "cudaMalloc packed uninit", err_buf, err_cap) ||
+        !check_cuda(cudaMalloc(&d_luts, std::max<size_t>(luts_bytes, 64u)), "cudaMalloc luts uninit", err_buf, err_cap) ||
+        !check_cuda(cudaMalloc(&d_ridx, 64u), "cudaMalloc dummy row_idx", err_buf, err_cap)) {
+        if (d_packed) cudaFree(d_packed);
+        if (d_luts) cudaFree(d_luts);
+        if (d_ridx) cudaFree(d_ridx);
+        return nullptr;
+    }
+
+    if (lut4 != nullptr) {
+        if (!check_cuda(cudaMemcpy(d_luts, lut4, luts_bytes, cudaMemcpyHostToDevice), "H2D luts uninit", err_buf, err_cap)) {
+            cudaFree(d_packed);
+            cudaFree(d_luts);
+            cudaFree(d_ridx);
+            return nullptr;
+        }
+    }
+
+    auto* mat = new JxCudaPackedMatrix();
+    mat->buf_packed = d_packed;
+    mat->buf_luts = d_luts;
+    mat->buf_row_idx = d_ridx;
+    mat->m_rows = m_rows;
+    mat->n = n;
+    mat->bytes_per_snp = bytes_per_snp;
+    mat->padded_n = bytes_per_snp * 4u;
+    mat->use_row_indices = 0u;
+    return mat;
+}
+
+int jx_cuda_bed2bit_packed_matrix_write_rows(
+    JxCudaPackedMatrix* mat,
+    uint32_t row_start,
+    uint32_t row_count,
+    const uint8_t* src_packed,
+    size_t src_bytes,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!mat || !src_packed) {
+        write_err(err_buf, err_cap, "invalid arguments to packed_matrix_write_rows");
+        return -1;
+    }
+    if (row_count == 0u) return 0;
+    if (static_cast<uint64_t>(row_start) + static_cast<uint64_t>(row_count) > static_cast<uint64_t>(mat->m_rows)) {
+        write_err(err_buf, err_cap, "row range out of bounds in packed_matrix_write_rows");
+        return -2;
+    }
+    const size_t copy_bytes = static_cast<size_t>(row_count) * static_cast<size_t>(mat->bytes_per_snp);
+    if (src_bytes < copy_bytes) {
+        write_err(err_buf, err_cap, "src_packed smaller than row_count * bytes_per_snp");
+        return -3;
+    }
+    uint8_t* dst = static_cast<uint8_t*>(mat->buf_packed) + static_cast<size_t>(row_start) * static_cast<size_t>(mat->bytes_per_snp);
+    if (!check_cuda(cudaMemcpy(dst, src_packed, copy_bytes, cudaMemcpyHostToDevice), "H2D write_rows", err_buf, err_cap)) {
+        return -4;
+    }
+    return 0;
+}
+
+int jx_cuda_bed2bit_packed_matrix_write_luts(
+    JxCudaPackedMatrix* mat,
+    uint32_t row_start,
+    uint32_t row_count,
+    const float* src_lut4,
+    size_t src_floats,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!mat || !src_lut4) {
+        write_err(err_buf, err_cap, "invalid arguments to packed_matrix_write_luts");
+        return -1;
+    }
+    if (row_count == 0u) return 0;
+    if (static_cast<uint64_t>(row_start) + static_cast<uint64_t>(row_count) > static_cast<uint64_t>(mat->m_rows)) {
+        write_err(err_buf, err_cap, "row range out of bounds in packed_matrix_write_luts");
+        return -2;
+    }
+    const size_t need_floats = static_cast<size_t>(row_count) * 4u;
+    if (src_floats < need_floats) {
+        write_err(err_buf, err_cap, "src_lut4 smaller than row_count * 4");
+        return -3;
+    }
+    float* dst = static_cast<float*>(mat->buf_luts) + static_cast<size_t>(row_start) * 4u;
+    if (!check_cuda(cudaMemcpy(dst, src_lut4, need_floats * sizeof(float), cudaMemcpyHostToDevice), "H2D write_luts", err_buf, err_cap)) {
+        return -4;
+    }
+    return 0;
+}
+
+void jx_cuda_bed2bit_destroy_packed_matrix(JxCudaPackedMatrix* mat) {
+    if (!mat) return;
+    if (mat->buf_packed) cudaFree(mat->buf_packed);
+    if (mat->buf_luts) cudaFree(mat->buf_luts);
+    if (mat->buf_row_idx) cudaFree(mat->buf_row_idx);
+    delete mat;
+}
+
+int jx_cuda_bed2bit_ztz_resident(
+    JxCudaBed2BitCtx* ctx,
+    const JxCudaPackedMatrix* mat,
+    const float* v_rm,
+    uint32_t k,
+    double* out_y_f64,
+    uint32_t accumulate_into_out,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !mat || !v_rm || !out_y_f64 || k == 0u) {
+        write_err(err_buf, err_cap, "invalid arguments to ztz_resident");
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    return run_ztz_on_buffers(
+        ctx,
+        static_cast<const uint8_t*>(mat->buf_packed),
+        static_cast<const float4*>(mat->buf_luts),
+        static_cast<const uint32_t*>(mat->buf_row_idx),
+        mat->use_row_indices,
+        mat->bytes_per_snp,
+        mat->m_rows,
+        mat->n,
+        v_rm,
+        k,
+        out_y_f64,
+        accumulate_into_out,
+        err_buf,
+        err_cap
+    );
+}
+
+int jx_cuda_bed2bit_ztz_chunk(
+    JxCudaBed2BitCtx* ctx,
+    const uint8_t* packed,
+    size_t packed_bytes,
+    uint32_t bytes_per_snp,
+    const uint32_t* row_indices,
+    const float* lut4,
+    uint32_t m_rows,
+    uint32_t n,
+    const float* v_rm,
+    uint32_t k,
+    double* out_y_f64,
+    uint32_t accumulate_into_out,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !packed || !lut4 || !v_rm || !out_y_f64 || m_rows == 0u || n == 0u || k == 0u) {
+        write_err(err_buf, err_cap, "invalid arguments to ztz_chunk");
+        return -1;
+    }
+    const uint32_t expected_bps = (n + 3u) / 4u;
+    if (bytes_per_snp != expected_bps) {
+        write_err(err_buf, err_cap, "bytes_per_snp mismatch in ztz_chunk");
+        return -3;
+    }
+
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+
+    const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
+    const size_t row_idx_bytes = row_indices ? static_cast<size_t>(m_rows) * sizeof(uint32_t) : 64u;
+    if (!ensure_device_buffer(ctx->buf_packed, ctx->cap_packed, packed_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_luts, ctx->cap_luts, luts_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_row_idx, ctx->cap_row_idx, row_idx_bytes, err_buf, err_cap)) {
+        return -4;
+    }
+
+    if (!check_cuda(cudaMemcpyAsync(ctx->buf_packed, packed, packed_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D packed ztz", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(ctx->buf_luts, lut4, luts_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D luts ztz", err_buf, err_cap) ||
+        (row_indices && !check_cuda(
+            cudaMemcpyAsync(ctx->buf_row_idx, row_indices, static_cast<size_t>(m_rows) * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream),
+            "H2D row_idx ztz", err_buf, err_cap))) {
+        return -5;
+    }
+
+    return run_ztz_on_buffers(
+        ctx,
+        static_cast<const uint8_t*>(ctx->buf_packed),
+        static_cast<const float4*>(ctx->buf_luts),
+        static_cast<const uint32_t*>(ctx->buf_row_idx),
+        row_indices ? 1u : 0u,
+        bytes_per_snp,
+        m_rows,
+        n,
+        v_rm,
+        k,
+        out_y_f64,
+        accumulate_into_out,
+        err_buf,
+        err_cap
+    );
+}
+
+int jx_cuda_bed2bit_gemm_fwd(
+    JxCudaBed2BitCtx* ctx,
+    const uint8_t* packed,
+    size_t packed_bytes,
+    uint32_t bytes_per_snp,
+    const uint32_t* row_indices,
+    const float* lut4,
+    uint32_t m_rows,
+    uint32_t n,
+    const JxCudaRhsMatrix* rhs,
+    float* out_y,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !packed || !lut4 || !rhs || !out_y || m_rows == 0u || n == 0u) {
+        write_err(err_buf, err_cap, "invalid arguments to gemm_fwd");
+        return -1;
+    }
+    if (rhs->n != n) {
+        write_err(err_buf, err_cap, "RHS sample dimension mismatch");
+        return -2;
+    }
+    const uint32_t expected_bps = (n + 3u) / 4u;
+    if (bytes_per_snp != expected_bps) {
+        write_err(err_buf, err_cap, "bytes_per_snp mismatch");
+        return -3;
+    }
+
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+
+    const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
+    const size_t row_idx_bytes = row_indices ? static_cast<size_t>(m_rows) * sizeof(uint32_t) : 64u;
+    const size_t out_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(rhs->k) * sizeof(float);
+
+    if (!ensure_device_buffer(ctx->buf_packed, ctx->cap_packed, packed_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_luts, ctx->cap_luts, luts_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_row_idx, ctx->cap_row_idx, row_idx_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_out, ctx->cap_out, out_bytes, err_buf, err_cap)) {
+        return -4;
+    }
+
+    if (!check_cuda(cudaMemcpyAsync(ctx->buf_packed, packed, packed_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D packed fwd", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(ctx->buf_luts, lut4, luts_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D luts fwd", err_buf, err_cap) ||
+        (row_indices && !check_cuda(
+            cudaMemcpyAsync(ctx->buf_row_idx, row_indices, static_cast<size_t>(m_rows) * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream),
+            "H2D row_idx fwd", err_buf, err_cap))) {
+        return -5;
+    }
+
+    BedGemmParams params{};
+    params.M = m_rows;
+    params.N = n;
+    params.bytes_per_snp = bytes_per_snp;
+    params.padded_n = rhs->padded_n;
+    params.K = rhs->k;
+    params.K_pad = rhs->k_pad;
+    params.K_out_stride = rhs->k;
+    params.use_row_indices = row_indices ? 1u : 0u;
+    params.n_strips = 1u;
+    params.strip_rows = m_rows;
+
+    if (rhs->k_tile == 1u) {
+        bed2bit_gemv_k1<<<(m_rows + 3u) / 4u, 128, 0, ctx->stream>>>(
+            static_cast<const uint8_t*>(ctx->buf_packed),
+            static_cast<const float4*>(ctx->buf_luts),
+            static_cast<const float4*>(rhs->buf),
+            static_cast<float*>(ctx->buf_out),
+            params,
+            static_cast<const uint32_t*>(ctx->buf_row_idx)
+        );
+    } else {
+        dim3 grid(rhs->k_pad / rhs->k_tile, (m_rows + 31u) / 32u, 1u);
+        launch_fwd_tile(
+            rhs->k_tile, grid, ctx->stream,
+            static_cast<const uint8_t*>(ctx->buf_packed),
+            static_cast<const float4*>(ctx->buf_luts),
+            static_cast<const float*>(rhs->buf),
+            static_cast<float*>(ctx->buf_out),
+            params,
+            static_cast<const uint32_t*>(ctx->buf_row_idx)
+        );
+    }
+
+    if (!check_cuda(cudaGetLastError(), "gemm_fwd kernel launch", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(out_y, ctx->buf_out, out_bytes, cudaMemcpyDeviceToHost, ctx->stream), "D2H out fwd", err_buf, err_cap) ||
+        !check_cuda(cudaStreamSynchronize(ctx->stream), "sync gemm_fwd", err_buf, err_cap)) {
+        return -7;
+    }
+    return 0;
+}
+
+int jx_cuda_bed2bit_gemm_fwd_resident_slice(
+    JxCudaBed2BitCtx* ctx,
+    const JxCudaPackedMatrix* mat,
+    uint32_t row_start,
+    uint32_t row_count,
+    const JxCudaRhsMatrix* rhs,
+    float* out_y,
+    size_t out_y_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !mat || !rhs || !out_y) {
+        write_err(err_buf, err_cap, "invalid arguments to gemm_fwd_resident_slice");
+        return -1;
+    }
+    if (row_count == 0u) return 0;
+    if (rhs->n != mat->n) {
+        write_err(err_buf, err_cap, "RHS sample dimension mismatch in gemm_fwd_resident_slice");
+        return -2;
+    }
+    if (static_cast<uint64_t>(row_start) + static_cast<uint64_t>(row_count) > static_cast<uint64_t>(mat->m_rows)) {
+        write_err(err_buf, err_cap, "row range out of bounds in gemm_fwd_resident_slice");
+        return -2;
+    }
+    const size_t need_elems = static_cast<size_t>(row_count) * static_cast<size_t>(rhs->k);
+    if (out_y_len < need_elems) {
+        write_err(err_buf, err_cap, "out_y buffer smaller than row_count * rhs->k");
+        return -3;
+    }
+
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+
+    const size_t out_bytes = need_elems * sizeof(float);
+    if (!ensure_device_buffer(ctx->buf_out, ctx->cap_out, out_bytes, err_buf, err_cap)) {
+        return -4;
+    }
+
+    const uint8_t* slab_packed = (mat->use_row_indices == 0u)
+        ? (static_cast<const uint8_t*>(mat->buf_packed) + static_cast<uint64_t>(row_start) * static_cast<uint64_t>(mat->bytes_per_snp))
+        : static_cast<const uint8_t*>(mat->buf_packed);
+    const float4* slab_luts = static_cast<const float4*>(mat->buf_luts) + static_cast<uint64_t>(row_start);
+    const uint32_t* slab_ridx = (mat->use_row_indices != 0u)
+        ? (static_cast<const uint32_t*>(mat->buf_row_idx) + static_cast<uint64_t>(row_start))
+        : static_cast<const uint32_t*>(mat->buf_row_idx);
+
+    BedGemmParams params{};
+    params.M = row_count;
+    params.N = mat->n;
+    params.bytes_per_snp = mat->bytes_per_snp;
+    params.padded_n = rhs->padded_n;
+    params.K = rhs->k;
+    params.K_pad = rhs->k_pad;
+    params.K_out_stride = rhs->k;
+    params.use_row_indices = mat->use_row_indices;
+    params.n_strips = 1u;
+    params.strip_rows = row_count;
+
+    if (rhs->k_tile == 1u) {
+        bed2bit_gemv_k1<<<(row_count + 3u) / 4u, 128, 0, ctx->stream>>>(
+            slab_packed, slab_luts, static_cast<const float4*>(rhs->buf),
+            static_cast<float*>(ctx->buf_out), params, slab_ridx
+        );
+    } else {
+        dim3 grid(rhs->k_pad / rhs->k_tile, (row_count + 31u) / 32u, 1u);
+        launch_fwd_tile(
+            rhs->k_tile, grid, ctx->stream,
+            slab_packed, slab_luts, static_cast<const float*>(rhs->buf),
+            static_cast<float*>(ctx->buf_out), params, slab_ridx
+        );
+    }
+
+    if (!check_cuda(cudaGetLastError(), "gemm_fwd_resident_slice launch", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(out_y, ctx->buf_out, out_bytes, cudaMemcpyDeviceToHost, ctx->stream), "D2H out fwd_res", err_buf, err_cap) ||
+        !check_cuda(cudaStreamSynchronize(ctx->stream), "sync gemm_fwd_resident_slice", err_buf, err_cap)) {
+        return -7;
+    }
+    return 0;
+}
+
+int jx_cuda_bed2bit_fvlmm_fused_stats(
+    JxCudaBed2BitCtx* ctx,
+    const uint8_t* packed,
+    size_t packed_bytes,
+    uint32_t bytes_per_snp,
+    const uint32_t* row_indices,
+    const float* lut4,
+    uint32_t m_rows,
+    uint32_t n,
+    const JxCudaRhsMatrix* rhs_u_sqrtw,
+    const JxCudaRhsMatrix* rhs_proj,
+    double* out_d_f64,
+    float* out_proj_f32,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !packed || !lut4 || !rhs_u_sqrtw || !rhs_proj || !out_d_f64 || !out_proj_f32 ||
+        m_rows == 0u || n == 0u) {
+        write_err(err_buf, err_cap, "invalid arguments to fvlmm_fused_stats");
+        return -1;
+    }
+    if (rhs_u_sqrtw->n != n || rhs_proj->n != n || rhs_u_sqrtw->k_tile == 1u) {
+        write_err(err_buf, err_cap, "RHS dimension mismatch in fvlmm_fused_stats");
+        return -2;
+    }
+    const uint32_t expected_bps = (n + 3u) / 4u;
+    if (bytes_per_snp != expected_bps) {
+        write_err(err_buf, err_cap, "bytes_per_snp mismatch in fvlmm_fused_stats");
+        return -3;
+    }
+
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+
+    const uint32_t n_k_tiles = rhs_u_sqrtw->k_pad / rhs_u_sqrtw->k_tile;
+    const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
+    const size_t row_idx_bytes = row_indices ? static_cast<size_t>(m_rows) * sizeof(uint32_t) : 64u;
+    const size_t d_partials_elems = static_cast<size_t>(m_rows) * static_cast<size_t>(n_k_tiles);
+    const size_t d_partials_bytes = d_partials_elems * sizeof(float);
+    const size_t proj_out_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(rhs_proj->k) * sizeof(float);
+
+    if (!ensure_device_buffer(ctx->buf_packed, ctx->cap_packed, packed_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_luts, ctx->cap_luts, luts_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_row_idx, ctx->cap_row_idx, row_idx_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_out, ctx->cap_out, d_partials_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_t, ctx->cap_t, proj_out_bytes, err_buf, err_cap)) {
+        return -4;
+    }
+
+    if (!check_cuda(cudaMemcpyAsync(ctx->buf_packed, packed, packed_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D packed fvlmm", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(ctx->buf_luts, lut4, luts_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D luts fvlmm", err_buf, err_cap) ||
+        (row_indices && !check_cuda(
+            cudaMemcpyAsync(ctx->buf_row_idx, row_indices, static_cast<size_t>(m_rows) * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream),
+            "H2D row_idx fvlmm", err_buf, err_cap))) {
+        return -5;
+    }
+
+    BedGemmParams p_sumsq{};
+    p_sumsq.M = m_rows;
+    p_sumsq.N = n;
+    p_sumsq.bytes_per_snp = bytes_per_snp;
+    p_sumsq.padded_n = rhs_u_sqrtw->padded_n;
+    p_sumsq.K = rhs_u_sqrtw->k;
+    p_sumsq.K_pad = rhs_u_sqrtw->k_pad;
+    p_sumsq.K_out_stride = n_k_tiles;
+    p_sumsq.use_row_indices = row_indices ? 1u : 0u;
+    p_sumsq.n_strips = 1u;
+    p_sumsq.strip_rows = m_rows;
+
+    dim3 grid_sumsq(n_k_tiles, (m_rows + 31u) / 32u, 1u);
+    launch_sumsq_tile(
+        rhs_u_sqrtw->k_tile, grid_sumsq, ctx->stream,
+        static_cast<const uint8_t*>(ctx->buf_packed),
+        static_cast<const float4*>(ctx->buf_luts),
+        static_cast<const float*>(rhs_u_sqrtw->buf),
+        static_cast<float*>(ctx->buf_out),
+        p_sumsq,
+        static_cast<const uint32_t*>(ctx->buf_row_idx)
+    );
+
+    BedGemmParams p_proj{};
+    p_proj.M = m_rows;
+    p_proj.N = n;
+    p_proj.bytes_per_snp = bytes_per_snp;
+    p_proj.padded_n = rhs_proj->padded_n;
+    p_proj.K = rhs_proj->k;
+    p_proj.K_pad = rhs_proj->k_pad;
+    p_proj.K_out_stride = rhs_proj->k;
+    p_proj.use_row_indices = row_indices ? 1u : 0u;
+    p_proj.n_strips = 1u;
+    p_proj.strip_rows = m_rows;
+
+    if (rhs_proj->k_tile == 1u) {
+        bed2bit_gemv_k1<<<(m_rows + 3u) / 4u, 128, 0, ctx->stream>>>(
+            static_cast<const uint8_t*>(ctx->buf_packed),
+            static_cast<const float4*>(ctx->buf_luts),
+            static_cast<const float4*>(rhs_proj->buf),
+            static_cast<float*>(ctx->buf_t),
+            p_proj,
+            static_cast<const uint32_t*>(ctx->buf_row_idx)
+        );
+    } else {
+        dim3 grid_proj(rhs_proj->k_pad / rhs_proj->k_tile, (m_rows + 31u) / 32u, 1u);
+        launch_fwd_tile(
+            rhs_proj->k_tile, grid_proj, ctx->stream,
+            static_cast<const uint8_t*>(ctx->buf_packed),
+            static_cast<const float4*>(ctx->buf_luts),
+            static_cast<const float*>(rhs_proj->buf),
+            static_cast<float*>(ctx->buf_t),
+            p_proj,
+            static_cast<const uint32_t*>(ctx->buf_row_idx)
+        );
+    }
+
+    ctx->host_d_partials.resize(d_partials_elems);
+    if (!check_cuda(cudaGetLastError(), "fvlmm_fused_stats launch", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(ctx->host_d_partials.data(), ctx->buf_out, d_partials_bytes, cudaMemcpyDeviceToHost, ctx->stream), "D2H d_partials", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(out_proj_f32, ctx->buf_t, proj_out_bytes, cudaMemcpyDeviceToHost, ctx->stream), "D2H proj_out", err_buf, err_cap) ||
+        !check_cuda(cudaStreamSynchronize(ctx->stream), "sync fvlmm_fused_stats", err_buf, err_cap)) {
+        return -7;
+    }
+
+    const float* p_src = ctx->host_d_partials.data();
+    for (uint32_t r = 0u; r < m_rows; ++r) {
+        const float* row = p_src + static_cast<size_t>(r) * static_cast<size_t>(n_k_tiles);
+        double acc = 0.0;
+        for (uint32_t t = 0u; t < n_k_tiles; ++t) {
+            acc += static_cast<double>(row[t]);
+        }
+        out_d_f64[r] = acc;
+    }
+    return 0;
+}
+
+JxCudaFvlmmAsync* jx_cuda_bed2bit_fvlmm_async_create(void) {
+    auto* st = new JxCudaFvlmmAsync();
+    for (int i = 0; i < 2; ++i) {
+        if (cudaStreamCreate(&st->slots[i].stream) != cudaSuccess) {
+            for (int j = 0; j < i; ++j) {
+                if (st->slots[j].stream) cudaStreamDestroy(st->slots[j].stream);
+            }
+            delete st;
+            return nullptr;
+        }
+    }
+    return st;
+}
+
+void jx_cuda_bed2bit_fvlmm_async_destroy(JxCudaFvlmmAsync* st) {
+    if (!st) return;
+    for (int i = 0; i < 2; ++i) {
+        JxCudaFvlmmAsyncSlot& slot = st->slots[i];
+        if (slot.stream) {
+            cudaStreamSynchronize(slot.stream);
+            cudaStreamDestroy(slot.stream);
+        }
+        if (slot.buf_packed) cudaFree(slot.buf_packed);
+        if (slot.buf_luts) cudaFree(slot.buf_luts);
+        if (slot.buf_row_idx) cudaFree(slot.buf_row_idx);
+        if (slot.buf_d_partials) cudaFree(slot.buf_d_partials);
+        if (slot.buf_proj_out) cudaFree(slot.buf_proj_out);
+        if (slot.host_packed) cudaFreeHost(slot.host_packed);
+        if (slot.host_luts) cudaFreeHost(slot.host_luts);
+        if (slot.host_row_idx) cudaFreeHost(slot.host_row_idx);
+        if (slot.host_d_partials) cudaFreeHost(slot.host_d_partials);
+        if (slot.host_proj_out) cudaFreeHost(slot.host_proj_out);
+    }
+    delete st;
+}
+
+int jx_cuda_bed2bit_fvlmm_async_submit(
+    JxCudaBed2BitCtx* ctx,
+    JxCudaFvlmmAsync* st,
+    uint32_t slot_idx,
+    const uint8_t* packed,
+    size_t packed_bytes,
+    uint32_t bytes_per_snp,
+    const uint32_t* row_indices,
+    const float* lut4,
+    uint32_t m_rows,
+    uint32_t n,
+    const JxCudaRhsMatrix* rhs_u_sqrtw,
+    const JxCudaRhsMatrix* rhs_proj,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !st || !packed || !lut4 || !rhs_u_sqrtw || !rhs_proj || m_rows == 0u || n == 0u) {
+        write_err(err_buf, err_cap, "invalid arguments to fvlmm_async_submit");
+        return -1;
+    }
+    if (rhs_u_sqrtw->n != n || rhs_proj->n != n || rhs_u_sqrtw->k_tile == 1u) {
+        write_err(err_buf, err_cap, "RHS dimension mismatch in fvlmm_async_submit");
+        return -2;
+    }
+    const uint32_t expected_bps = (n + 3u) / 4u;
+    if (bytes_per_snp != expected_bps) {
+        write_err(err_buf, err_cap, "bytes_per_snp mismatch in fvlmm_async_submit");
+        return -3;
+    }
+
+    JxCudaFvlmmAsyncSlot& slot = st->slots[slot_idx & 1u];
+    if (slot.in_flight) {
+        cudaStreamSynchronize(slot.stream);
+        slot.in_flight = false;
+    }
+
+    const uint32_t n_k_tiles = rhs_u_sqrtw->k_pad / rhs_u_sqrtw->k_tile;
+    const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
+    const size_t row_idx_bytes = row_indices ? static_cast<size_t>(m_rows) * sizeof(uint32_t) : 64u;
+    const size_t d_partials_elems = static_cast<size_t>(m_rows) * static_cast<size_t>(n_k_tiles);
+    const size_t d_partials_bytes = d_partials_elems * sizeof(float);
+    const size_t proj_out_elems = static_cast<size_t>(m_rows) * static_cast<size_t>(rhs_proj->k);
+    const size_t proj_out_bytes = proj_out_elems * sizeof(float);
+
+    if (!ensure_device_buffer(slot.buf_packed, slot.cap_packed, packed_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(slot.buf_luts, slot.cap_luts, luts_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(slot.buf_row_idx, slot.cap_row_idx, row_idx_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(slot.buf_d_partials, slot.cap_d_partials, d_partials_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(slot.buf_proj_out, slot.cap_proj_out, proj_out_bytes, err_buf, err_cap) ||
+        !ensure_pinned_host_buffer(slot.host_luts, slot.cap_host_luts, luts_bytes, err_buf, err_cap) ||
+        !ensure_pinned_host_buffer(slot.host_d_partials, slot.cap_host_d_partials, d_partials_bytes, err_buf, err_cap) ||
+        !ensure_pinned_host_buffer(slot.host_proj_out, slot.cap_host_proj_out, proj_out_bytes, err_buf, err_cap)) {
+        return -4;
+    }
+
+    constexpr size_t MAX_PINNED_PACKED_BYTES = 64u * 1024u * 1024u;
+    const void* packed_h2d_src = packed;
+    if (packed_bytes <= MAX_PINNED_PACKED_BYTES &&
+        ensure_pinned_host_buffer(slot.host_packed, slot.cap_host_packed, packed_bytes, err_buf, err_cap)) {
+        std::memcpy(slot.host_packed, packed, packed_bytes);
+        packed_h2d_src = slot.host_packed;
+    }
+    std::memcpy(slot.host_luts, lut4, luts_bytes);
+    const void* ridx_h2d_src = nullptr;
+    if (row_indices) {
+        const size_t copy_ridx = static_cast<size_t>(m_rows) * sizeof(uint32_t);
+        if (!ensure_pinned_host_buffer(slot.host_row_idx, slot.cap_host_row_idx, copy_ridx, err_buf, err_cap)) {
+            return -4;
+        }
+        std::memcpy(slot.host_row_idx, row_indices, copy_ridx);
+        ridx_h2d_src = slot.host_row_idx;
+    }
+
+    if (!check_cuda(cudaMemcpyAsync(slot.buf_packed, packed_h2d_src, packed_bytes, cudaMemcpyHostToDevice, slot.stream), "H2D packed async", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(slot.buf_luts, slot.host_luts, luts_bytes, cudaMemcpyHostToDevice, slot.stream), "H2D luts async", err_buf, err_cap) ||
+        (ridx_h2d_src && !check_cuda(
+            cudaMemcpyAsync(slot.buf_row_idx, ridx_h2d_src, static_cast<size_t>(m_rows) * sizeof(uint32_t), cudaMemcpyHostToDevice, slot.stream),
+            "H2D row_idx async", err_buf, err_cap))) {
+        return -5;
+    }
+
+    BedGemmParams p_sumsq{};
+    p_sumsq.M = m_rows;
+    p_sumsq.N = n;
+    p_sumsq.bytes_per_snp = bytes_per_snp;
+    p_sumsq.padded_n = rhs_u_sqrtw->padded_n;
+    p_sumsq.K = rhs_u_sqrtw->k;
+    p_sumsq.K_pad = rhs_u_sqrtw->k_pad;
+    p_sumsq.K_out_stride = n_k_tiles;
+    p_sumsq.use_row_indices = row_indices ? 1u : 0u;
+    p_sumsq.n_strips = 1u;
+    p_sumsq.strip_rows = m_rows;
+
+    dim3 grid_sumsq(n_k_tiles, (m_rows + 31u) / 32u, 1u);
+    launch_sumsq_tile(
+        rhs_u_sqrtw->k_tile, grid_sumsq, slot.stream,
+        static_cast<const uint8_t*>(slot.buf_packed),
+        static_cast<const float4*>(slot.buf_luts),
+        static_cast<const float*>(rhs_u_sqrtw->buf),
+        static_cast<float*>(slot.buf_d_partials),
+        p_sumsq,
+        static_cast<const uint32_t*>(slot.buf_row_idx)
+    );
+
+    BedGemmParams p_proj{};
+    p_proj.M = m_rows;
+    p_proj.N = n;
+    p_proj.bytes_per_snp = bytes_per_snp;
+    p_proj.padded_n = rhs_proj->padded_n;
+    p_proj.K = rhs_proj->k;
+    p_proj.K_pad = rhs_proj->k_pad;
+    p_proj.K_out_stride = rhs_proj->k;
+    p_proj.use_row_indices = row_indices ? 1u : 0u;
+    p_proj.n_strips = 1u;
+    p_proj.strip_rows = m_rows;
+
+    if (rhs_proj->k_tile == 1u) {
+        bed2bit_gemv_k1<<<(m_rows + 3u) / 4u, 128, 0, slot.stream>>>(
+            static_cast<const uint8_t*>(slot.buf_packed),
+            static_cast<const float4*>(slot.buf_luts),
+            static_cast<const float4*>(rhs_proj->buf),
+            static_cast<float*>(slot.buf_proj_out),
+            p_proj,
+            static_cast<const uint32_t*>(slot.buf_row_idx)
+        );
+    } else {
+        dim3 grid_proj(rhs_proj->k_pad / rhs_proj->k_tile, (m_rows + 31u) / 32u, 1u);
+        launch_fwd_tile(
+            rhs_proj->k_tile, grid_proj, slot.stream,
+            static_cast<const uint8_t*>(slot.buf_packed),
+            static_cast<const float4*>(slot.buf_luts),
+            static_cast<const float*>(rhs_proj->buf),
+            static_cast<float*>(slot.buf_proj_out),
+            p_proj,
+            static_cast<const uint32_t*>(slot.buf_row_idx)
+        );
+    }
+
+    if (!check_cuda(cudaGetLastError(), "fvlmm_async_submit launch", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(slot.host_d_partials, slot.buf_d_partials, d_partials_bytes, cudaMemcpyDeviceToHost, slot.stream), "D2H d_partials async", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(slot.host_proj_out, slot.buf_proj_out, proj_out_bytes, cudaMemcpyDeviceToHost, slot.stream), "D2H proj_out async", err_buf, err_cap)) {
+        return -7;
+    }
+
+    slot.in_flight = true;
+    slot.m_rows = m_rows;
+    slot.n_k_tiles = n_k_tiles;
+    slot.proj_k = rhs_proj->k;
+    return 0;
+}
+
+int jx_cuda_bed2bit_fvlmm_async_wait(
+    JxCudaFvlmmAsync* st,
+    uint32_t slot_idx,
+    double* out_d_f64,
+    size_t out_d_len,
+    float* out_proj_f32,
+    size_t out_proj_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!st || !out_d_f64 || !out_proj_f32) {
+        write_err(err_buf, err_cap, "invalid arguments to fvlmm_async_wait");
+        return -1;
+    }
+    JxCudaFvlmmAsyncSlot& slot = st->slots[slot_idx & 1u];
+    if (!slot.in_flight) {
+        write_err(err_buf, err_cap, "no in-flight stream work in slot");
+        return -2;
+    }
+    slot.in_flight = false;
+    if (!check_cuda(cudaStreamSynchronize(slot.stream), "sync fvlmm_async_wait", err_buf, err_cap)) {
+        return -7;
+    }
+
+    const uint32_t m_rows = slot.m_rows;
+    const uint32_t n_k_tiles = slot.n_k_tiles;
+    const size_t need_d = static_cast<size_t>(m_rows);
+    const size_t need_proj = static_cast<size_t>(m_rows) * static_cast<size_t>(slot.proj_k);
+    if (out_d_len < need_d || out_proj_len < need_proj) {
+        write_err(err_buf, err_cap, "fvlmm_async_wait output buffer smaller than slot dimensions");
+        return -3;
+    }
+
+    const float* p_src = static_cast<const float*>(slot.host_d_partials);
+    for (uint32_t r = 0u; r < m_rows; ++r) {
+        const float* row = p_src + static_cast<size_t>(r) * static_cast<size_t>(n_k_tiles);
+        double acc = 0.0;
+        for (uint32_t t = 0u; t < n_k_tiles; ++t) {
+            acc += static_cast<double>(row[t]);
+        }
+        out_d_f64[r] = acc;
+    }
+    std::memcpy(out_proj_f32, slot.host_proj_out, need_proj * sizeof(float));
+    return 0;
+}
+
+int jx_cuda_bed2bit_grm_can_hold(const JxCudaBed2BitCtx* ctx, uint32_t n) {
+    return grm_f32_fits_cuda_budget(ctx, n, nullptr, nullptr) ? 1 : 0;
+}
+
+int jx_cuda_bed2bit_grm_syrk_chunk(
+    JxCudaBed2BitCtx* ctx,
+    const uint8_t* packed_ptr,
+    size_t packed_len,
+    uint32_t bytes_per_snp,
+    const float* lut4_ptr,
+    uint32_t m_rows,
+    uint32_t n,
+    double* out_grm_f64,
+    size_t out_grm_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !packed_ptr || !lut4_ptr || !out_grm_f64) {
+        write_err(err_buf, err_cap, "Null argument to jx_cuda_bed2bit_grm_syrk_chunk");
+        return -1;
+    }
+    if (m_rows == 0u || n == 0u || bytes_per_snp == 0u) return 0;
+
+    const size_t need_packed = static_cast<size_t>(m_rows) * static_cast<size_t>(bytes_per_snp);
+    const size_t need_out = static_cast<size_t>(n) * static_cast<size_t>(n);
+    if (packed_len < need_packed || out_grm_len < need_out) {
+        write_err(err_buf, err_cap, "Buffer length too small in jx_cuda_bed2bit_grm_syrk_chunk");
+        return -2;
+    }
+
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+
+    size_t grm_row_stride = 0u;
+    size_t grm_bytes = 0u;
+    if (!grm_f32_fits_cuda_budget(ctx, n, &grm_row_stride, &grm_bytes)) {
+        write_err(err_buf, err_cap, "GRM f32 matrix exceeds CUDA working-set budget");
+        return -4;
+    }
+    const uint32_t panel_row_stride = round_up_u32(n, 16u);
+    const size_t panel_row_bytes = static_cast<size_t>(panel_row_stride) * sizeof(float);
+
+    const uint32_t max_slab_rows = choose_grm_max_slab_rows(panel_row_bytes, ctx->max_grid_y);
+    const uint32_t slab_rows_cap = std::min(max_slab_rows, m_rows);
+
+    const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
+    const size_t panel_bytes = static_cast<size_t>(slab_rows_cap) * panel_row_bytes;
+    if (!ensure_device_buffer(ctx->buf_packed, ctx->cap_packed, need_packed, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_luts, ctx->cap_luts, luts_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_grm_panel, ctx->cap_grm_panel, panel_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_grm_out, ctx->cap_grm_out, grm_bytes, err_buf, err_cap)) {
+        return -5;
+    }
+
+    if (!check_cuda(cudaMemcpyAsync(ctx->buf_packed, packed_ptr, need_packed, cudaMemcpyHostToDevice, ctx->stream), "H2D packed grm", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(ctx->buf_luts, lut4_ptr, luts_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D luts grm", err_buf, err_cap)) {
+        return -6;
+    }
+
+    const float alpha = 1.0f;
+    for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_rows_cap) {
+        const uint32_t cur_m = std::min(slab_rows_cap, m_rows - slab_start);
+        const float beta = (slab_start == 0u) ? 0.0f : 1.0f;
+        const uint8_t* slab_packed =
+            static_cast<const uint8_t*>(ctx->buf_packed) + static_cast<uint64_t>(slab_start) * static_cast<uint64_t>(bytes_per_snp);
+        const float4* slab_luts = static_cast<const float4*>(ctx->buf_luts) + static_cast<uint64_t>(slab_start);
+
+        BedUnpackParams up{};
+        up.M = cur_m;
+        up.N = n;
+        up.bytes_per_snp = bytes_per_snp;
+        up.row_stride = panel_row_stride;
+        dim3 block_up(64u, 4u, 1u);
+        dim3 grid_up((bytes_per_snp + 63u) / 64u, (cur_m + 3u) / 4u, 1u);
+        bed2bit_unpack_panel_f32<<<grid_up, block_up, 0, ctx->stream>>>(
+            slab_packed, slab_luts, static_cast<float*>(ctx->buf_grm_panel), up
+        );
+        if (!check_cuda(cudaGetLastError(), "grm unpack_f32 launch", err_buf, err_cap)) {
+            return -8;
+        }
+
+        // Row-major Z(cur_m, n) viewed as col-major Z_cm(n, cur_m): G = Z_cm * Z_cm^T.
+        const CublasApi& cublas = load_cublas_api();
+        if (!cublas.available || !ctx->cublas || !check_cublas(
+                cublas.sgemm(
+                    ctx->cublas,
+                    CUBLAS_OP_N,
+                    CUBLAS_OP_T,
+                    static_cast<int>(n),
+                    static_cast<int>(n),
+                    static_cast<int>(cur_m),
+                    &alpha,
+                    static_cast<const float*>(ctx->buf_grm_panel),
+                    static_cast<int>(panel_row_stride),
+                    static_cast<const float*>(ctx->buf_grm_panel),
+                    static_cast<int>(panel_row_stride),
+                    &beta,
+                    static_cast<float*>(ctx->buf_grm_out),
+                    static_cast<int>(grm_row_stride)
+                ),
+                "cublasSgemm GRM", err_buf, err_cap)) {
+            return -9;
+        }
+    }
+
+    ctx->host_grm.resize(grm_bytes / sizeof(float));
+    if (!check_cuda(cudaMemcpyAsync(ctx->host_grm.data(), ctx->buf_grm_out, grm_bytes, cudaMemcpyDeviceToHost, ctx->stream), "D2H grm", err_buf, err_cap) ||
+        !check_cuda(cudaStreamSynchronize(ctx->stream), "sync grm", err_buf, err_cap)) {
+        return -10;
+    }
+
+    const float* grm_src = ctx->host_grm.data();
+    for (uint32_t i = 0u; i < n; ++i) {
+        const float* src_row = grm_src + static_cast<size_t>(i) * grm_row_stride;
+        double* dst_row = out_grm_f64 + static_cast<size_t>(i) * static_cast<size_t>(n);
+        for (uint32_t j = 0u; j < n; ++j) {
+            dst_row[j] += static_cast<double>(src_row[j]);
+        }
+    }
+    return 0;
+}
+
+JxCudaGrmAccum* jx_cuda_bed2bit_grm_accum_create(
+    JxCudaBed2BitCtx* ctx,
+    uint32_t n,
+    uint32_t max_chunk_rows,
+    uint32_t bytes_per_snp,
+    uint32_t use_fp16,
+    uint32_t flush_every,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || n == 0u || max_chunk_rows == 0u || bytes_per_snp == 0u) {
+        write_err(err_buf, err_cap, "Invalid arguments to jx_cuda_bed2bit_grm_accum_create");
+        return nullptr;
+    }
+    size_t grm_row_stride = 0u;
+    size_t grm_bytes = 0u;
+    if (!grm_f32_fits_cuda_budget(ctx, n, &grm_row_stride, &grm_bytes)) {
+        write_err(err_buf, err_cap, "GRM f32 matrix exceeds CUDA working-set budget");
+        return nullptr;
+    }
+
+    const bool fp16 = (use_fp16 != 0u);
+    const size_t panel_elem_bytes = fp16 ? sizeof(__half) : sizeof(float);
+    const uint32_t panel_row_stride = round_up_u32(n, 16u);
+    const size_t panel_row_bytes = static_cast<size_t>(panel_row_stride) * panel_elem_bytes;
+
+    const uint32_t max_slab_rows = choose_grm_max_slab_rows(panel_row_bytes, ctx->max_grid_y);
+    const uint32_t slab_rows_cap = std::min(max_slab_rows, max_chunk_rows);
+
+    const size_t packed_bytes = static_cast<size_t>(max_chunk_rows) * static_cast<size_t>(bytes_per_snp);
+    const size_t luts_bytes = static_cast<size_t>(max_chunk_rows) * 4u * sizeof(float);
+    const size_t panel_bytes = static_cast<size_t>(slab_rows_cap) * panel_row_bytes;
+
+    void* d_packed = nullptr;
+    void* d_luts = nullptr;
+    void* d_panel = nullptr;
+    void* d_grm_out = nullptr;
+    if (!check_cuda(cudaMalloc(&d_packed, std::max<size_t>(packed_bytes, 64u)), "cudaMalloc grm_accum packed", err_buf, err_cap) ||
+        !check_cuda(cudaMalloc(&d_luts, std::max<size_t>(luts_bytes, 64u)), "cudaMalloc grm_accum luts", err_buf, err_cap) ||
+        !check_cuda(cudaMalloc(&d_panel, std::max<size_t>(panel_bytes, 64u)), "cudaMalloc grm_accum panel", err_buf, err_cap) ||
+        !check_cuda(cudaMalloc(&d_grm_out, std::max<size_t>(grm_bytes, 64u)), "cudaMalloc grm_accum out", err_buf, err_cap)) {
+        if (d_packed) cudaFree(d_packed);
+        if (d_luts) cudaFree(d_luts);
+        if (d_panel) cudaFree(d_panel);
+        if (d_grm_out) cudaFree(d_grm_out);
+        return nullptr;
+    }
+
+    auto* acc = new JxCudaGrmAccum();
+    acc->ctx = ctx;
+    acc->n = n;
+    acc->bytes_per_snp = bytes_per_snp;
+    acc->max_chunk_rows = max_chunk_rows;
+    acc->slab_rows_cap = slab_rows_cap;
+    acc->flush_every = std::max<uint32_t>(1u, flush_every);
+    acc->chunks_in_gpu = 0u;
+    acc->use_fp16 = fp16;
+    acc->panel_row_stride = panel_row_stride;
+    acc->grm_row_stride = grm_row_stride;
+    acc->grm_bytes = grm_bytes;
+    acc->buf_packed = d_packed;
+    acc->buf_luts = d_luts;
+    acc->buf_panel = d_panel;
+    acc->buf_grm_out = d_grm_out;
+    acc->host_grm.resize(grm_bytes / sizeof(float));
+
+    if (n >= 512u) {
+        const uint32_t target_tiles = 4u;
+        const uint32_t tile_n = round_up_u32((n + target_tiles - 1u) / target_tiles, 16u);
+        acc->tile_n = tile_n;
+        acc->n_tiles = (n + tile_n - 1u) / tile_n;
+    } else {
+        acc->tile_n = n;
+        acc->n_tiles = 1u;
+    }
+    return acc;
+}
+
+void jx_cuda_bed2bit_grm_accum_destroy(JxCudaGrmAccum* acc) {
+    if (!acc) return;
+    if (acc->buf_packed) cudaFree(acc->buf_packed);
+    if (acc->buf_luts) cudaFree(acc->buf_luts);
+    if (acc->buf_panel) cudaFree(acc->buf_panel);
+    if (acc->buf_grm_out) cudaFree(acc->buf_grm_out);
+    delete acc;
+}
+
+int jx_cuda_bed2bit_grm_accum_push(
+    JxCudaGrmAccum* acc,
+    const uint8_t* packed_ptr,
+    size_t packed_len,
+    const float* lut4_ptr,
+    uint32_t m_rows,
+    double* out_grm_f64,
+    size_t out_grm_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!acc || !packed_ptr || !lut4_ptr || !out_grm_f64) {
+        write_err(err_buf, err_cap, "Null argument to jx_cuda_bed2bit_grm_accum_push");
+        return -1;
+    }
+    if (m_rows == 0u) return 0;
+    if (m_rows > acc->max_chunk_rows) {
+        write_err(err_buf, err_cap, "m_rows exceeds max_chunk_rows in grm_accum_push");
+        return -2;
+    }
+    const size_t need_packed = static_cast<size_t>(m_rows) * static_cast<size_t>(acc->bytes_per_snp);
+    const size_t need_out = static_cast<size_t>(acc->n) * static_cast<size_t>(acc->n);
+    if (packed_len < need_packed || out_grm_len < need_out) {
+        write_err(err_buf, err_cap, "Buffer length too small in grm_accum_push");
+        return -3;
+    }
+
+    std::lock_guard<std::mutex> lock(acc->ctx->staging_mu);
+
+    const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
+    if (!check_cuda(cudaMemcpyAsync(acc->buf_packed, packed_ptr, need_packed, cudaMemcpyHostToDevice, acc->ctx->stream), "H2D packed grm_accum", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(acc->buf_luts, lut4_ptr, luts_bytes, cudaMemcpyHostToDevice, acc->ctx->stream), "H2D luts grm_accum", err_buf, err_cap)) {
+        return -4;
+    }
+
+    const float alpha = 1.0f;
+    for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += acc->slab_rows_cap) {
+        const uint32_t cur_m = std::min(acc->slab_rows_cap, m_rows - slab_start);
+        const float beta = ((acc->chunks_in_gpu > 0u) || (slab_start > 0u)) ? 1.0f : 0.0f;
+        const uint8_t* slab_packed =
+            static_cast<const uint8_t*>(acc->buf_packed) + static_cast<uint64_t>(slab_start) * static_cast<uint64_t>(acc->bytes_per_snp);
+        const float4* slab_luts = static_cast<const float4*>(acc->buf_luts) + static_cast<uint64_t>(slab_start);
+
+        BedUnpackParams up{};
+        up.M = cur_m;
+        up.N = acc->n;
+        up.bytes_per_snp = acc->bytes_per_snp;
+        up.row_stride = acc->panel_row_stride;
+        dim3 block_up(64u, 4u, 1u);
+        dim3 grid_up((acc->bytes_per_snp + 63u) / 64u, (cur_m + 3u) / 4u, 1u);
+        if (acc->use_fp16) {
+            bed2bit_unpack_panel_f16<<<grid_up, block_up, 0, acc->ctx->stream>>>(
+                slab_packed, slab_luts, static_cast<__half*>(acc->buf_panel), up
+            );
+        } else {
+            bed2bit_unpack_panel_f32<<<grid_up, block_up, 0, acc->ctx->stream>>>(
+                slab_packed, slab_luts, static_cast<float*>(acc->buf_panel), up
+            );
+        }
+        if (!check_cuda(cudaGetLastError(), "grm_accum unpack launch", err_buf, err_cap)) {
+            return -5;
+        }
+
+        const CublasApi& cublas = load_cublas_api();
+        if (!cublas.available || !acc->ctx->cublas) {
+            write_err(err_buf, err_cap, "cuBLAS runtime library is unavailable");
+            return -7;
+        }
+        if (!acc->use_fp16) {
+            // Native SYRK: CUBLAS_FILL_MODE_UPPER in col-major fills lower triangle in row-major.
+            if (!check_cublas(
+                    cublas.ssyrk(
+                        acc->ctx->cublas,
+                        CUBLAS_FILL_MODE_UPPER,
+                        CUBLAS_OP_N,
+                        static_cast<int>(acc->n),
+                        static_cast<int>(cur_m),
+                        &alpha,
+                        static_cast<const float*>(acc->buf_panel),
+                        static_cast<int>(acc->panel_row_stride),
+                        &beta,
+                        static_cast<float*>(acc->buf_grm_out),
+                        static_cast<int>(acc->grm_row_stride)
+                    ),
+                    "cublasSsyrk GRM accum", err_buf, err_cap)) {
+                return -7;
+            }
+        } else {
+            // FP16 panel -> FP32 Tensor Core accumulation over lower-triangle tiles.
+            const __half* panel_h = static_cast<const __half*>(acc->buf_panel);
+            float* grm_f = static_cast<float*>(acc->buf_grm_out);
+            for (uint32_t ti = 0u; ti < acc->n_tiles; ++ti) {
+                const uint32_t row_start = ti * acc->tile_n;
+                const uint32_t ti_n = std::min(acc->tile_n, acc->n - row_start);
+                for (uint32_t tj = 0u; tj <= ti; ++tj) {
+                    const uint32_t col_start = tj * acc->tile_n;
+                    const uint32_t tj_n = std::min(acc->tile_n, acc->n - col_start);
+                    // In col-major: C_tile(tj_n, ti_n) = Z_cm[col_start.., :] * Z_cm[row_start.., :]^T
+                    const __half* a_ptr = panel_h + static_cast<size_t>(col_start);
+                    const __half* b_ptr = panel_h + static_cast<size_t>(row_start);
+                    float* c_ptr = grm_f + static_cast<size_t>(row_start) * acc->grm_row_stride + static_cast<size_t>(col_start);
+                    if (!check_cublas(
+                            cublas.gemm_ex(
+                                acc->ctx->cublas,
+                                CUBLAS_OP_N,
+                                CUBLAS_OP_T,
+                                static_cast<int>(tj_n),
+                                static_cast<int>(ti_n),
+                                static_cast<int>(cur_m),
+                                &alpha,
+                                a_ptr,
+                                CUDA_R_16F,
+                                static_cast<int>(acc->panel_row_stride),
+                                b_ptr,
+                                CUDA_R_16F,
+                                static_cast<int>(acc->panel_row_stride),
+                                &beta,
+                                c_ptr,
+                                CUDA_R_32F,
+                                static_cast<int>(acc->grm_row_stride),
+                                CUBLAS_COMPUTE_32F,
+                                CUBLAS_GEMM_DEFAULT_TENSOR_OP
+                            ),
+                            "cublasGemmEx FP16 GRM tile", err_buf, err_cap)) {
+                        return -7;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!check_cuda(cudaStreamSynchronize(acc->ctx->stream), "sync grm_accum_push", err_buf, err_cap)) {
+        return -8;
+    }
+
+    acc->chunks_in_gpu += 1u;
+    if (acc->chunks_in_gpu >= acc->flush_every) {
+        if (!grm_accum_flush_lower_triangle(acc, out_grm_f64, err_buf, err_cap)) {
+            return -9;
+        }
+        acc->chunks_in_gpu = 0u;
+    }
+    return 0;
+}
+
+int jx_cuda_bed2bit_grm_accum_finish(
+    JxCudaGrmAccum* acc,
+    double* out_grm_f64,
+    size_t out_grm_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!acc || !out_grm_f64) {
+        write_err(err_buf, err_cap, "Null argument to jx_cuda_bed2bit_grm_accum_finish");
+        return -1;
+    }
+    const size_t need_out = static_cast<size_t>(acc->n) * static_cast<size_t>(acc->n);
+    if (out_grm_len < need_out) {
+        write_err(err_buf, err_cap, "out_grm_f64 buffer too small in grm_accum_finish");
+        return -2;
+    }
+    if (acc->chunks_in_gpu > 0u) {
+        std::lock_guard<std::mutex> lock(acc->ctx->staging_mu);
+        if (!grm_accum_flush_lower_triangle(acc, out_grm_f64, err_buf, err_cap)) {
+            return -3;
+        }
+        acc->chunks_in_gpu = 0u;
+    }
+    return 0;
+}
+
+int jx_cuda_bed2bit_gemm_adj_resident_slice(
+    JxCudaBed2BitCtx* ctx,
+    const JxCudaPackedMatrix* mat,
+    uint32_t row_start,
+    uint32_t row_count,
+    const float* t_rm,
+    size_t t_len,
+    uint32_t k,
+    double* out_y_f64,
+    size_t out_y_len,
+    uint32_t accumulate_into_out,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !mat || !t_rm || !out_y_f64) {
+        write_err(err_buf, err_cap, "Null argument to jx_cuda_bed2bit_gemm_adj_resident_slice");
+        return -1;
+    }
+    if (row_count == 0u || k == 0u) return 0;
+    if (static_cast<uint64_t>(row_start) + static_cast<uint64_t>(row_count) > static_cast<uint64_t>(mat->m_rows)) {
+        write_err(err_buf, err_cap, "row range out of bounds in gemm_adj_resident_slice");
+        return -2;
+    }
+    const size_t need_t = static_cast<size_t>(row_count) * static_cast<size_t>(k);
+    const size_t need_y = static_cast<size_t>(mat->n) * static_cast<size_t>(k);
+    if (t_len < need_t || out_y_len < need_y) {
+        write_err(err_buf, err_cap, "Buffer too small in gemm_adj_resident_slice");
+        return -3;
+    }
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    return run_gemm_adj_on_buffers(
+        ctx,
+        static_cast<const uint8_t*>(mat->buf_packed),
+        static_cast<const float4*>(mat->buf_luts),
+        static_cast<const uint32_t*>(mat->buf_row_idx),
+        mat->use_row_indices,
+        row_start,
+        mat->bytes_per_snp,
+        row_count,
+        mat->n,
+        t_rm,
+        k,
+        out_y_f64,
+        accumulate_into_out,
+        err_buf,
+        err_cap
+    );
+}
+
+int jx_cuda_bed2bit_gemm_adj_chunk(
+    JxCudaBed2BitCtx* ctx,
+    const uint8_t* packed_ptr,
+    size_t packed_len,
+    uint32_t bytes_per_snp,
+    const uint32_t* row_indices_u32,
+    const float* lut4_ptr,
+    uint32_t m_rows,
+    uint32_t n,
+    const float* t_rm,
+    size_t t_len,
+    uint32_t k,
+    double* out_y_f64,
+    size_t out_y_len,
+    uint32_t accumulate_into_out,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !packed_ptr || !lut4_ptr || !t_rm || !out_y_f64) {
+        write_err(err_buf, err_cap, "Null argument to jx_cuda_bed2bit_gemm_adj_chunk");
+        return -1;
+    }
+    if (m_rows == 0u || n == 0u || k == 0u || bytes_per_snp == 0u) return 0;
+
+    const uint32_t expected_bps = (n + 3u) / 4u;
+    if (bytes_per_snp != expected_bps) {
+        write_err(err_buf, err_cap, "bytes_per_snp mismatch in gemm_adj_chunk");
+        return -3;
+    }
+    if (!row_indices_u32) {
+        const uint64_t need_packed_u64 =
+            static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(bytes_per_snp);
+        if (static_cast<uint64_t>(packed_len) < need_packed_u64) {
+            write_err(err_buf, err_cap, "packed_len too small in gemm_adj_chunk");
+            return -2;
+        }
+    } else {
+        const size_t total_rows = packed_len / static_cast<size_t>(bytes_per_snp);
+        for (uint32_t i = 0u; i < m_rows; ++i) {
+            if (static_cast<size_t>(row_indices_u32[i]) >= total_rows) {
+                write_err(err_buf, err_cap, "row_indices_u32 out of bounds in gemm_adj_chunk");
+                return -2;
+            }
+        }
+    }
+    const size_t need_t = static_cast<size_t>(m_rows) * static_cast<size_t>(k);
+    const size_t need_y = static_cast<size_t>(n) * static_cast<size_t>(k);
+    if (t_len < need_t || out_y_len < need_y) {
+        write_err(err_buf, err_cap, "Buffer too small in gemm_adj_chunk");
+        return -2;
+    }
+
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+
+    const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
+    const size_t ridx_bytes = row_indices_u32
+        ? static_cast<size_t>(m_rows) * sizeof(uint32_t)
+        : 64u;
+    if (!ensure_device_buffer(ctx->buf_packed, ctx->cap_packed, packed_len, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_luts, ctx->cap_luts, luts_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_row_idx, ctx->cap_row_idx, ridx_bytes, err_buf, err_cap)) {
+        return -4;
+    }
+    if (!check_cuda(cudaMemcpyAsync(ctx->buf_packed, packed_ptr, packed_len, cudaMemcpyHostToDevice, ctx->stream), "H2D packed gemm_adj", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(ctx->buf_luts, lut4_ptr, luts_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D luts gemm_adj", err_buf, err_cap) ||
+        (row_indices_u32 && !check_cuda(
+            cudaMemcpyAsync(ctx->buf_row_idx, row_indices_u32, static_cast<size_t>(m_rows) * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream),
+            "H2D row_idx gemm_adj", err_buf, err_cap))) {
+        return -5;
+    }
+
+    return run_gemm_adj_on_buffers(
+        ctx,
+        static_cast<const uint8_t*>(ctx->buf_packed),
+        static_cast<const float4*>(ctx->buf_luts),
+        static_cast<const uint32_t*>(ctx->buf_row_idx),
+        row_indices_u32 ? 1u : 0u,
+        0u,
+        bytes_per_snp,
+        m_rows,
+        n,
+        t_rm,
+        k,
+        out_y_f64,
+        accumulate_into_out,
+        err_buf,
+        err_cap
+    );
+}
+
+} // extern "C"

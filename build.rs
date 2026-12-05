@@ -463,6 +463,466 @@ fn configure_metal_bed2bit_backend() {
     emit_verbose_note("Metal bed2bit_gpu backend compiled and linked.");
 }
 
+fn find_cuda_root(target_os: &str) -> Option<PathBuf> {
+    for var in ["CUDA_PATH", "CUDA_HOME", "CUDAToolkit_ROOT"] {
+        if let Some(raw) = env_value(var) {
+            let p = PathBuf::from(raw);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    if target_os == "windows" {
+        let base = Path::new(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA");
+        if let Ok(entries) = fs::read_dir(base) {
+            let mut versions: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            versions.sort();
+            if let Some(latest) = versions.pop() {
+                return Some(latest);
+            }
+        }
+    } else if target_os == "linux" {
+        let p = PathBuf::from("/usr/local/cuda");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn find_nvcc(cuda_root: Option<&Path>, target_os: &str) -> Option<PathBuf> {
+    if let Some(raw) = env_value("NVCC") {
+        let p = PathBuf::from(raw);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let exe = if target_os == "windows" {
+        "nvcc.exe"
+    } else {
+        "nvcc"
+    };
+    if let Some(root) = cuda_root {
+        let cand = root.join("bin").join(exe);
+        if cand.exists() {
+            return Some(cand);
+        }
+    }
+    if std::process::Command::new(exe)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return Some(PathBuf::from(exe));
+    }
+    None
+}
+
+fn parse_nvcc_version(nvcc: &Path) -> Option<(u32, u32)> {
+    let out = std::process::Command::new(nvcc)
+        .arg("--version")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let idx = text.find("release ")?;
+    let rest = &text[idx + "release ".len()..];
+    let ver = rest
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .next()?;
+    let mut parts = ver.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+fn find_windows_cuda_dll(cuda_root: Option<&Path>, prefix: &str) -> Option<String> {
+    let root = cuda_root?;
+    let pfx = prefix.to_ascii_lowercase();
+    for dir in [root.join("bin"), root.join("bin").join("x64")] {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut matches: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| {
+                let lower = name.to_ascii_lowercase();
+                lower.starts_with(&pfx) && lower.ends_with(".dll")
+            })
+            .collect();
+        matches.sort();
+        if let Some(found) = matches.pop() {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn capture_vcvars64_env(vcvars: &Path) -> Option<(PathBuf, Vec<(String, String)>)> {
+    use std::os::windows::process::CommandExt;
+
+    if !vcvars.exists() {
+        return None;
+    }
+    // `cmd.exe /C` strips the outer quotes when the command string contains
+    // spaces or shell metacharacters, preserving the inner quotes around
+    // `vcvars64.bat`. `raw_arg` prevents Rust from backslash-escaping quotes.
+    let raw_cmd = format!("\"call \"{}\" >NUL 2>&1 && set\"", vcvars.display());
+    let out = std::process::Command::new("cmd.exe")
+        .args(["/D", "/E:ON", "/V:OFF", "/C"])
+        .raw_arg(&raw_cmd)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut env_pairs: Vec<(String, String)> = Vec::new();
+    let mut vc_tools_dir: Option<PathBuf> = None;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        if k.eq_ignore_ascii_case("PATH")
+            || k.eq_ignore_ascii_case("INCLUDE")
+            || k.eq_ignore_ascii_case("LIB")
+            || k.eq_ignore_ascii_case("LIBPATH")
+            || k.eq_ignore_ascii_case("VCToolsInstallDir")
+            || k.eq_ignore_ascii_case("WindowsSdkDir")
+        {
+            if k.eq_ignore_ascii_case("VCToolsInstallDir") {
+                vc_tools_dir = Some(PathBuf::from(v.trim()));
+            }
+            env_pairs.push((k.to_string(), v.to_string()));
+        }
+    }
+    let cl_exe = vc_tools_dir?
+        .join("bin")
+        .join("Hostx64")
+        .join("x64")
+        .join("cl.exe");
+    if cl_exe.exists() {
+        Some((cl_exe, env_pairs))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn capture_vcvars64_env(_vcvars: &Path) -> Option<(PathBuf, Vec<(String, String)>)> {
+    None
+}
+
+fn find_windows_vs_cuda_host(version_range: &str) -> Option<(PathBuf, Vec<(String, String)>)> {
+    let vswhere =
+        Path::new(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
+    if !vswhere.exists() {
+        return None;
+    }
+    let out = std::process::Command::new(vswhere)
+        .args([
+            "-version",
+            version_range,
+            "-latest",
+            "-products",
+            "*",
+            "-requires",
+            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            "-property",
+            "installationPath",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let install_path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if install_path.is_empty() {
+        return None;
+    }
+    let vcvars = PathBuf::from(&install_path)
+        .join("VC")
+        .join("Auxiliary")
+        .join("Build")
+        .join("vcvars64.bat");
+    capture_vcvars64_env(&vcvars)
+}
+
+fn find_vcvars_for_explicit_msvc(ccbin: &Path) -> Option<Vec<(String, String)>> {
+    for ancestor in ccbin.ancestors() {
+        if ancestor
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("VC"))
+        {
+            let vcvars = ancestor
+                .join("Auxiliary")
+                .join("Build")
+                .join("vcvars64.bat");
+            if let Some((_, env_pairs)) = capture_vcvars64_env(&vcvars) {
+                return Some(env_pairs);
+            }
+        }
+    }
+    None
+}
+
+fn configure_cuda_bed2bit_backend() {
+    println!("cargo:rustc-check-cfg=cfg(jx_cuda_bed2bit)");
+    println!("cargo:rerun-if-env-changed=JANUSX_DISABLE_CUDA_BED2BIT");
+    println!("cargo:rerun-if-env-changed=JANUSX_REQUIRE_CUDA_BED2BIT");
+    println!("cargo:rerun-if-env-changed=CUDA_PATH");
+    println!("cargo:rerun-if-env-changed=CUDA_HOME");
+    println!("cargo:rerun-if-env-changed=CUDAToolkit_ROOT");
+    println!("cargo:rerun-if-env-changed=NVCC");
+    println!("cargo:rerun-if-env-changed=JANUSX_CUDA_ARCHS");
+    println!("cargo:rerun-if-env-changed=JANUSX_CUDA_HOST_COMPILER");
+    println!("cargo:rerun-if-env-changed=CUDAHOSTCXX");
+    println!("cargo:rerun-if-env-changed=NVCC_CCBIN");
+    println!("cargo:rerun-if-changed=src/bed2bit_gpu/cuda_bridge.cu");
+
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os != "windows" && target_os != "linux" {
+        return;
+    }
+    if env_flag("JANUSX_DISABLE_CUDA_BED2BIT") {
+        emit_verbose_note("CUDA bed2bit_gpu backend disabled by JANUSX_DISABLE_CUDA_BED2BIT.");
+        return;
+    }
+
+    let require_cuda = env_flag("JANUSX_REQUIRE_CUDA_BED2BIT");
+    let cuda_root = find_cuda_root(&target_os);
+    let Some(nvcc) = find_nvcc(cuda_root.as_deref(), &target_os) else {
+        if require_cuda {
+            panic!(
+                "JANUSX_REQUIRE_CUDA_BED2BIT=1 but `nvcc` was not found. \
+Install CUDA Toolkit or set CUDA_PATH / NVCC."
+            );
+        }
+        emit_verbose_note("nvcc not found; skipping CUDA bed2bit_gpu backend.");
+        return;
+    };
+
+    let cuda_root = cuda_root.or_else(|| {
+        nvcc.parent()
+            .and_then(|bin| bin.parent())
+            .map(Path::to_path_buf)
+    });
+    let cuda_lib_dir = cuda_root.as_ref().and_then(|root| {
+        let cands: Vec<PathBuf> = if target_os == "windows" {
+            vec![root.join("lib").join("x64"), root.join("lib")]
+        } else {
+            vec![root.join("lib64"), root.join("lib")]
+        };
+        cands.into_iter().find(|p| p.exists())
+    });
+    let Some(cuda_lib_dir) = cuda_lib_dir else {
+        if require_cuda {
+            panic!("JANUSX_REQUIRE_CUDA_BED2BIT=1 but CUDA library directory was not found.");
+        }
+        emit_verbose_note("CUDA library directory not found; skipping CUDA bed2bit_gpu backend.");
+        return;
+    };
+
+    let has_cudart_static = if target_os == "windows" {
+        cuda_lib_dir.join("cudart_static.lib").exists()
+    } else {
+        cuda_lib_dir.join("libcudart_static.a").exists()
+    };
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+    let obj_path = out_dir.join(if target_os == "windows" {
+        "jx_cuda_bed2bit.obj"
+    } else {
+        "jx_cuda_bed2bit.o"
+    });
+
+    let mut cmd = std::process::Command::new(&nvcc);
+    cmd.arg("-c")
+        .arg("src/bed2bit_gpu/cuda_bridge.cu")
+        .arg("-o")
+        .arg(&obj_path)
+        .arg("-std=c++17")
+        .arg("-O3")
+        .arg("--use_fast_math");
+
+    if has_cudart_static {
+        cmd.arg("--cudart=static");
+    }
+
+    if let Some(root) = cuda_root.as_ref() {
+        let inc = root.join("include");
+        if inc.exists() {
+            cmd.arg(format!("-I{}", inc.display()));
+        }
+    }
+
+    if target_os == "windows" {
+        if let Some(cublas_dll) = find_windows_cuda_dll(cuda_root.as_deref(), "cublas64_") {
+            cmd.arg(format!("-DJX_CUDA_CUBLAS_DLL=\"{cublas_dll}\""));
+        }
+    }
+
+    if let Some(raw_archs) = env_value("JANUSX_CUDA_ARCHS") {
+        if raw_archs.eq_ignore_ascii_case("native") {
+            cmd.arg("-arch=native");
+        } else {
+            let mut last_arch: Option<String> = None;
+            for tok in raw_archs.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+                let a = tok
+                    .trim()
+                    .trim_start_matches("sm_")
+                    .trim_start_matches("compute_");
+                if !a.is_empty() && a.chars().all(|c| c.is_ascii_digit()) {
+                    cmd.arg(format!("-gencode=arch=compute_{a},code=sm_{a}"));
+                    last_arch = Some(a.to_string());
+                }
+            }
+            if let Some(a) = last_arch {
+                cmd.arg(format!("-gencode=arch=compute_{a},code=compute_{a}"));
+            }
+        }
+    } else {
+        let ver = parse_nvcc_version(&nvcc).unwrap_or((12, 0));
+        if ver >= (12, 8) {
+            for a in ["75", "80", "86", "89", "120"] {
+                cmd.arg(format!("-gencode=arch=compute_{a},code=sm_{a}"));
+            }
+            cmd.arg("-gencode=arch=compute_120,code=compute_120");
+        } else if ver >= (11, 8) {
+            for a in ["75", "80", "86", "89"] {
+                cmd.arg(format!("-gencode=arch=compute_{a},code=sm_{a}"));
+            }
+            cmd.arg("-gencode=arch=compute_89,code=compute_89");
+        } else if ver >= (11, 1) {
+            for a in ["75", "80", "86"] {
+                cmd.arg(format!("-gencode=arch=compute_{a},code=sm_{a}"));
+            }
+            cmd.arg("-gencode=arch=compute_86,code=compute_86");
+        } else {
+            cmd.arg("-gencode=arch=compute_70,code=sm_70");
+            cmd.arg("-gencode=arch=compute_70,code=compute_70");
+        }
+    }
+
+    let explicit_host_compiler = env_value("JANUSX_CUDA_HOST_COMPILER")
+        .or_else(|| env_value("CUDAHOSTCXX"))
+        .or_else(|| env_value("NVCC_CCBIN"));
+    let mut selected_host_compiler: Option<String> = None;
+
+    if target_os == "windows" {
+        cmd.arg("-allow-unsupported-compiler");
+        cmd.arg("-Xcompiler").arg("/MD,/O2,/EHsc");
+        if let Some(explicit) = explicit_host_compiler {
+            let explicit_path = PathBuf::from(&explicit);
+            selected_host_compiler = Some(explicit.clone());
+            cmd.arg("-ccbin").arg(&explicit);
+            if env::var_os("INCLUDE").is_none() {
+                if let Some(env_pairs) = find_vcvars_for_explicit_msvc(&explicit_path) {
+                    for (k, v) in env_pairs {
+                        cmd.env(k, v);
+                    }
+                }
+            }
+        } else if let Some((cl_path, env_pairs)) = find_windows_vs_cuda_host("[17.0,18.0)")
+            .or_else(|| find_windows_vs_cuda_host("[16.0,17.0)"))
+        {
+            selected_host_compiler = Some(cl_path.display().to_string());
+            cmd.arg("-ccbin").arg(&cl_path);
+            for (k, v) in env_pairs {
+                cmd.env(k, v);
+            }
+        } else {
+            let target =
+                env::var("TARGET").unwrap_or_else(|_| "x86_64-pc-windows-msvc".to_string());
+            if let Some(tool) = cc::windows_registry::find_tool(&target, "cl.exe") {
+                selected_host_compiler = Some(tool.path().display().to_string());
+                cmd.arg("-ccbin").arg(tool.path());
+                for (k, v) in tool.env() {
+                    cmd.env(k, v);
+                }
+            }
+        }
+    } else {
+        cmd.arg("-Xcompiler").arg("-fPIC,-O3");
+        if let Some(explicit) = explicit_host_compiler {
+            selected_host_compiler = Some(explicit.clone());
+            cmd.arg("-ccbin").arg(&explicit);
+        }
+    }
+
+    let host_compiler_desc = selected_host_compiler
+        .as_deref()
+        .unwrap_or("<nvcc default>");
+    let output = cmd.output().unwrap_or_else(|e| {
+        panic!(
+            "Failed to execute nvcc ({}, host compiler {}): {e}",
+            nvcc.display(),
+            host_compiler_desc
+        );
+    });
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if require_cuda {
+            panic!(
+                "nvcc failed to compile src/bed2bit_gpu/cuda_bridge.cu (status {:?}, nvcc={}, host_compiler={}). \
+Set JANUSX_CUDA_HOST_COMPILER to a CUDA-supported compiler (e.g. VS 2022 cl.exe).\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status.code(),
+                nvcc.display(),
+                host_compiler_desc
+            );
+        }
+        println!(
+            "cargo:warning=nvcc failed to compile CUDA bed2bit_gpu backend (nvcc={}, host_compiler={}, falling back to CPU; set JANUSX_CUDA_HOST_COMPILER to override): {}",
+            nvcc.display(),
+            host_compiler_desc,
+            stderr.lines().next().unwrap_or("unknown nvcc error")
+        );
+        return;
+    }
+
+    cc::Build::new()
+        .object(&obj_path)
+        .compile("jx_cuda_bed2bit");
+
+    let lib_dir_s = cuda_lib_dir.to_string_lossy().to_string();
+    println!("cargo:rustc-link-search=native={lib_dir_s}");
+    if target_os == "linux" {
+        emit_rpath(&lib_dir_s);
+        println!("cargo:rustc-link-lib=dylib=stdc++");
+    }
+    if has_cudart_static {
+        println!("cargo:rustc-link-lib=static=cudart_static");
+        if target_os == "linux" {
+            println!("cargo:rustc-link-lib=dylib=dl");
+            println!("cargo:rustc-link-lib=dylib=rt");
+            println!("cargo:rustc-link-lib=dylib=pthread");
+        }
+    } else {
+        println!("cargo:rustc-link-lib=dylib=cudart");
+    }
+    // cuBLAS is loaded dynamically at runtime inside cuda_bridge.cu so wheels
+    // remain importable and fall back to CPU cleanly when CUDA Toolkit DLLs/.so
+    // are absent from the runtime environment.
+    println!("cargo:rustc-cfg=jx_cuda_bed2bit");
+    emit_verbose_note(format!(
+        "CUDA bed2bit_gpu backend compiled with {} (host_compiler={}, cudart_static={}) and linked from {}.",
+        nvcc.display(),
+        host_compiler_desc,
+        has_cudart_static,
+        lib_dir_s
+    ));
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=PYO3_BUILD_EXTENSION_MODULE");
     println!("cargo:rerun-if-env-changed=JANUSX_BUILD_VERBOSE");
@@ -483,6 +943,7 @@ fn main() {
 
     emit_bed_decode_simd_defaults();
     configure_metal_bed2bit_backend();
+    configure_cuda_bed2bit_backend();
 
     // Allow conditional compilation checks for our custom cfg.
     println!("cargo:rustc-check-cfg=cfg(jx_openblas_available)");

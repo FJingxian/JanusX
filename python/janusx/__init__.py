@@ -746,6 +746,21 @@ def _windows_dll_search_dirs() -> list[Path]:
         if raw:
             candidates.append(Path(raw))
 
+    # Add CUDA Toolkit runtime DLL directories when CUDA is installed so
+    # cudart64_*.dll and cublas64_*.dll resolve on Windows Python 3.8+.
+    for variable in ("CUDA_PATH", "CUDA_HOME", "CUDAToolkit_ROOT"):
+        raw = str(os.environ.get(variable, "")).strip()
+        if raw:
+            candidates.append(Path(raw) / "bin")
+    cuda_default_root = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
+    try:
+        if cuda_default_root.is_dir():
+            for ver_dir in sorted(cuda_default_root.iterdir(), reverse=True):
+                if ver_dir.is_dir():
+                    candidates.append(ver_dir / "bin")
+    except OSError:
+        pass
+
     prefixes: list[Path] = []
     for prefix in (Path(sys.prefix), Path(sys.base_prefix), _matching_conda_prefix()):
         if prefix is None:

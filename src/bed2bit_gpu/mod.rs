@@ -10,11 +10,13 @@
 //! Backends:
 //! - macOS (`cfg(jx_metal_bed2bit)`): Native Metal backend with `simdgroup_matrix` 8x8
 //!   hardware matrix multiply + threadgroup SRAM tiling (`kernels.metal` + `metal_bridge.mm`).
-//! - Other platforms: Clean no-op fallback (ready for future CUDA / Ascend backends).
+//! - Windows/Linux (`cfg(jx_cuda_bed2bit)`): Native CUDA + cuBLAS backend with shared-memory
+//!   register-tiled 2-bit kernels and Tensor Core GRM (`cuda_bridge.cu`).
+//! - Other platforms: Clean no-op fallback.
 //!
 //! Runtime control via `JX_BED2BIT_GPU`:
 //! - `auto` (default): use GPU when available and workload exceeds launch threshold.
-//! - `metal` / `on` / `1` / `force`: force GPU when a device is available (ignores size threshold).
+//! - `metal` / `cuda` / `gpu` / `on` / `1` / `force`: force GPU when a device is available (ignores size threshold).
 //! - `off` / `0` / `cpu` / `false`: disable GPU and stay on CPU.
 
 use pyo3::prelude::*;
@@ -34,7 +36,7 @@ impl Bed2BitGpuMode {
         match std::env::var("JX_BED2BIT_GPU") {
             Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
                 "off" | "0" | "false" | "no" | "cpu" => Self::Off,
-                "metal" | "on" | "1" | "true" | "yes" | "force" => Self::Force,
+                "metal" | "cuda" | "gpu" | "on" | "1" | "true" | "yes" | "force" => Self::Force,
                 _ => Self::Auto,
             },
             Err(_) => Self::Auto,
@@ -536,11 +538,13 @@ pub(crate) fn build_standardized_luts_f32(
 }
 
 // =============================================================================
-// macOS Metal FFI backend
+// Native GPU FFI backend (macOS Metal / Windows & Linux CUDA)
 // =============================================================================
-#[cfg(jx_metal_bed2bit)]
+#[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
 mod metal_ffi {
-    use std::ffi::{c_char, CStr, CString};
+    #[cfg(jx_metal_bed2bit)]
+    use std::ffi::CString;
+    use std::ffi::{c_char, CStr};
 
     #[repr(C)]
     pub(super) struct JxMetalBed2BitCtx {
@@ -567,19 +571,45 @@ mod metal_ffi {
     }
 
     extern "C" {
+        #[cfg(jx_metal_bed2bit)]
         pub(super) fn jx_metal_bed2bit_create(
             msl_source: *const c_char,
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> *mut JxMetalBed2BitCtx;
+        #[cfg(all(jx_cuda_bed2bit, not(jx_metal_bed2bit)))]
+        pub(super) fn jx_cuda_bed2bit_create(
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> *mut JxMetalBed2BitCtx;
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_destroy"
+        )]
         pub(super) fn jx_metal_bed2bit_destroy(ctx: *mut JxMetalBed2BitCtx);
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_device_name"
+        )]
         pub(super) fn jx_metal_bed2bit_device_name(
             ctx: *const JxMetalBed2BitCtx,
             out_buf: *mut c_char,
             out_cap: usize,
         ) -> i32;
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_max_working_set_bytes"
+        )]
         pub(super) fn jx_metal_bed2bit_max_working_set_bytes(ctx: *const JxMetalBed2BitCtx) -> u64;
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_current_staging_bytes"
+        )]
         pub(super) fn jx_metal_bed2bit_current_staging_bytes(ctx: *mut JxMetalBed2BitCtx) -> u64;
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_rsvd_scratch_peaks"
+        )]
         pub(super) fn jx_metal_bed2bit_rsvd_scratch_peaks(
             ctx: *mut JxMetalBed2BitCtx,
             init_rows: u32,
@@ -590,6 +620,10 @@ mod metal_ffi {
             out_init_peak: *mut u64,
             out_ztz_peak: *mut u64,
         );
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_prepare_rhs"
+        )]
         pub(super) fn jx_metal_bed2bit_prepare_rhs(
             ctx: *mut JxMetalBed2BitCtx,
             rhs_data: *const f32,
@@ -599,7 +633,15 @@ mod metal_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> *mut JxMetalRhsMatrix;
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_destroy_rhs"
+        )]
         pub(super) fn jx_metal_bed2bit_destroy_rhs(rhs: *mut JxMetalRhsMatrix);
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_create_packed_matrix"
+        )]
         pub(super) fn jx_metal_bed2bit_create_packed_matrix(
             ctx: *mut JxMetalBed2BitCtx,
             packed: *const u8,
@@ -612,6 +654,10 @@ mod metal_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> *mut JxMetalPackedMatrix;
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_create_packed_matrix_uninit"
+        )]
         pub(super) fn jx_metal_bed2bit_create_packed_matrix_uninit(
             ctx: *mut JxMetalBed2BitCtx,
             bytes_per_snp: u32,
@@ -621,6 +667,10 @@ mod metal_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> *mut JxMetalPackedMatrix;
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_packed_matrix_write_rows"
+        )]
         pub(super) fn jx_metal_bed2bit_packed_matrix_write_rows(
             mat: *mut JxMetalPackedMatrix,
             row_start: u32,
@@ -630,6 +680,10 @@ mod metal_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_packed_matrix_write_luts"
+        )]
         pub(super) fn jx_metal_bed2bit_packed_matrix_write_luts(
             mat: *mut JxMetalPackedMatrix,
             row_start: u32,
@@ -639,7 +693,15 @@ mod metal_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_destroy_packed_matrix"
+        )]
         pub(super) fn jx_metal_bed2bit_destroy_packed_matrix(mat: *mut JxMetalPackedMatrix);
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_ztz_resident"
+        )]
         pub(super) fn jx_metal_bed2bit_ztz_resident(
             ctx: *mut JxMetalBed2BitCtx,
             mat: *const JxMetalPackedMatrix,
@@ -650,6 +712,10 @@ mod metal_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_ztz_chunk"
+        )]
         pub(super) fn jx_metal_bed2bit_ztz_chunk(
             ctx: *mut JxMetalBed2BitCtx,
             packed: *const u8,
@@ -666,6 +732,10 @@ mod metal_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_gemm_fwd"
+        )]
         pub(super) fn jx_metal_bed2bit_gemm_fwd(
             ctx: *mut JxMetalBed2BitCtx,
             packed: *const u8,
@@ -680,6 +750,10 @@ mod metal_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_gemm_fwd_resident_slice"
+        )]
         pub(super) fn jx_metal_bed2bit_gemm_fwd_resident_slice(
             ctx: *mut JxMetalBed2BitCtx,
             mat: *const JxMetalPackedMatrix,
@@ -691,6 +765,10 @@ mod metal_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_fvlmm_fused_stats"
+        )]
         pub(super) fn jx_metal_bed2bit_fvlmm_fused_stats(
             ctx: *mut JxMetalBed2BitCtx,
             packed: *const u8,
@@ -707,8 +785,20 @@ mod metal_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_fvlmm_async_create"
+        )]
         pub(super) fn jx_metal_bed2bit_fvlmm_async_create() -> *mut JxMetalFvlmmAsync;
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_fvlmm_async_destroy"
+        )]
         pub(super) fn jx_metal_bed2bit_fvlmm_async_destroy(st: *mut JxMetalFvlmmAsync);
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_fvlmm_async_submit"
+        )]
         pub(super) fn jx_metal_bed2bit_fvlmm_async_submit(
             ctx: *mut JxMetalBed2BitCtx,
             st: *mut JxMetalFvlmmAsync,
@@ -725,6 +815,10 @@ mod metal_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_fvlmm_async_wait"
+        )]
         pub(super) fn jx_metal_bed2bit_fvlmm_async_wait(
             st: *mut JxMetalFvlmmAsync,
             slot_idx: u32,
@@ -735,8 +829,16 @@ mod metal_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_grm_can_hold"
+        )]
         pub(super) fn jx_metal_bed2bit_grm_can_hold(ctx: *const JxMetalBed2BitCtx, n: u32) -> i32;
         #[cfg(test)]
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_grm_syrk_chunk"
+        )]
         pub(super) fn jx_metal_bed2bit_grm_syrk_chunk(
             ctx: *mut JxMetalBed2BitCtx,
             packed_ptr: *const u8,
@@ -750,6 +852,10 @@ mod metal_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_grm_accum_create"
+        )]
         pub(super) fn jx_metal_bed2bit_grm_accum_create(
             ctx: *mut JxMetalBed2BitCtx,
             n: u32,
@@ -760,7 +866,15 @@ mod metal_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> *mut JxMetalGrmAccum;
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_grm_accum_destroy"
+        )]
         pub(super) fn jx_metal_bed2bit_grm_accum_destroy(acc: *mut JxMetalGrmAccum);
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_grm_accum_push"
+        )]
         pub(super) fn jx_metal_bed2bit_grm_accum_push(
             acc: *mut JxMetalGrmAccum,
             packed_ptr: *const u8,
@@ -772,6 +886,10 @@ mod metal_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_grm_accum_finish"
+        )]
         pub(super) fn jx_metal_bed2bit_grm_accum_finish(
             acc: *mut JxMetalGrmAccum,
             out_grm_f64: *mut f64,
@@ -779,6 +897,10 @@ mod metal_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_gemm_adj_resident_slice"
+        )]
         pub(super) fn jx_metal_bed2bit_gemm_adj_resident_slice(
             ctx: *mut JxMetalBed2BitCtx,
             mat: *const JxMetalPackedMatrix,
@@ -793,6 +915,10 @@ mod metal_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
+        #[cfg_attr(
+            all(jx_cuda_bed2bit, not(jx_metal_bed2bit)),
+            link_name = "jx_cuda_bed2bit_gemm_adj_chunk"
+        )]
         pub(super) fn jx_metal_bed2bit_gemm_adj_chunk(
             ctx: *mut JxMetalBed2BitCtx,
             packed_ptr: *const u8,
@@ -813,6 +939,7 @@ mod metal_ffi {
         ) -> i32;
     }
 
+    #[cfg(jx_metal_bed2bit)]
     pub(super) const METAL_KERNELS_SRC: &str = include_str!("kernels.metal");
 
     pub(super) fn c_err_to_string(buf: &[c_char]) -> String {
@@ -821,6 +948,7 @@ mod metal_ffi {
             .into_owned()
     }
 
+    #[cfg(jx_metal_bed2bit)]
     pub(super) fn make_c_string(s: &str) -> Result<CString, String> {
         CString::new(s).map_err(|_| "MSL source contains interior NUL byte".to_string())
     }
@@ -828,21 +956,20 @@ mod metal_ffi {
 
 /// Process-wide GPU context for 2-bit PLINK BED linear algebra.
 pub(crate) struct Bed2BitGpuContext {
-    #[cfg(jx_metal_bed2bit)]
+    #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
     raw: *mut metal_ffi::JxMetalBed2BitCtx,
     backend_tag: String,
     device_name: String,
-    max_working_set_bytes: u64,
 }
 
-#[cfg(jx_metal_bed2bit)]
+#[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
 unsafe impl Send for Bed2BitGpuContext {}
-#[cfg(jx_metal_bed2bit)]
+#[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
 unsafe impl Sync for Bed2BitGpuContext {}
 
 impl Drop for Bed2BitGpuContext {
     fn drop(&mut self) {
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         unsafe {
             if !self.raw.is_null() {
                 metal_ffi::jx_metal_bed2bit_destroy(self.raw);
@@ -854,20 +981,20 @@ impl Drop for Bed2BitGpuContext {
 
 /// Pre-uploaded, padded RHS matrix `V(N, K)` residing in GPU shared memory.
 pub(crate) struct Bed2BitRhsMatrix {
-    #[cfg(jx_metal_bed2bit)]
+    #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
     raw: *mut metal_ffi::JxMetalRhsMatrix,
     n: usize,
     k: usize,
 }
 
-#[cfg(jx_metal_bed2bit)]
+#[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
 unsafe impl Send for Bed2BitRhsMatrix {}
-#[cfg(jx_metal_bed2bit)]
+#[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
 unsafe impl Sync for Bed2BitRhsMatrix {}
 
 impl Drop for Bed2BitRhsMatrix {
     fn drop(&mut self) {
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         unsafe {
             if !self.raw.is_null() {
                 metal_ffi::jx_metal_bed2bit_destroy_rhs(self.raw);
@@ -880,15 +1007,15 @@ impl Drop for Bed2BitRhsMatrix {
 /// Persistent 2-bit packed PLINK BED matrix + per-SNP LUTs residing in GPU memory.
 /// Amortizes upload cost across repeated `Z^T(Z V)` calls (e.g. 20–100+ PCG iterations).
 pub(crate) struct Bed2BitPackedMatrix {
-    #[cfg(jx_metal_bed2bit)]
+    #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
     raw: *mut metal_ffi::JxMetalPackedMatrix,
     m_rows: usize,
     n: usize,
 }
 
-#[cfg(jx_metal_bed2bit)]
+#[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
 unsafe impl Send for Bed2BitPackedMatrix {}
-#[cfg(jx_metal_bed2bit)]
+#[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
 unsafe impl Sync for Bed2BitPackedMatrix {}
 
 impl Bed2BitPackedMatrix {
@@ -903,7 +1030,7 @@ impl Bed2BitPackedMatrix {
         if row_count == 0 {
             return Ok(());
         }
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         {
             let st_u32 = u32::try_from(row_start).map_err(|_| "row_start exceeds u32::MAX")?;
             let cnt_u32 = u32::try_from(row_count).map_err(|_| "row_count exceeds u32::MAX")?;
@@ -924,7 +1051,7 @@ impl Bed2BitPackedMatrix {
             }
             Ok(())
         }
-        #[cfg(not(jx_metal_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
         {
             let _ = (row_start, src_packed);
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
@@ -941,7 +1068,7 @@ impl Bed2BitPackedMatrix {
         if row_count == 0 {
             return Ok(());
         }
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         {
             let st_u32 = u32::try_from(row_start).map_err(|_| "row_start exceeds u32::MAX")?;
             let cnt_u32 = u32::try_from(row_count).map_err(|_| "row_count exceeds u32::MAX")?;
@@ -962,7 +1089,7 @@ impl Bed2BitPackedMatrix {
             }
             Ok(())
         }
-        #[cfg(not(jx_metal_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
         {
             let _ = (row_start, src_lut4);
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
@@ -972,7 +1099,7 @@ impl Bed2BitPackedMatrix {
 
 impl Drop for Bed2BitPackedMatrix {
     fn drop(&mut self) {
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         unsafe {
             if !self.raw.is_null() {
                 metal_ffi::jx_metal_bed2bit_destroy_packed_matrix(self.raw);
@@ -1044,17 +1171,37 @@ impl Bed2BitGpuContext {
         } else {
             "Apple Metal GPU".to_string()
         };
-        let max_working_set_bytes =
-            unsafe { metal_ffi::jx_metal_bed2bit_max_working_set_bytes(raw) };
         Ok(Arc::new(Self {
             raw,
             backend_tag: "metal".to_string(),
             device_name,
-            max_working_set_bytes,
         }))
     }
 
-    #[cfg(not(jx_metal_bed2bit))]
+    #[cfg(all(jx_cuda_bed2bit, not(jx_metal_bed2bit)))]
+    fn try_init() -> Result<Arc<Self>, String> {
+        let mut err_buf = [0 as std::ffi::c_char; 1024];
+        let raw = unsafe { metal_ffi::jx_cuda_bed2bit_create(err_buf.as_mut_ptr(), err_buf.len()) };
+        if raw.is_null() {
+            return Err(metal_ffi::c_err_to_string(&err_buf));
+        }
+        let mut name_buf = [0 as std::ffi::c_char; 256];
+        let name_len = unsafe {
+            metal_ffi::jx_metal_bed2bit_device_name(raw, name_buf.as_mut_ptr(), name_buf.len())
+        };
+        let device_name = if name_len > 0 {
+            metal_ffi::c_err_to_string(&name_buf)
+        } else {
+            "NVIDIA CUDA GPU".to_string()
+        };
+        Ok(Arc::new(Self {
+            raw,
+            backend_tag: "cuda".to_string(),
+            device_name,
+        }))
+    }
+
+    #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
     fn try_init() -> Result<Arc<Self>, String> {
         Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
     }
@@ -1071,7 +1218,7 @@ impl Bed2BitGpuContext {
     /// `Z^T(Z V)` / `Z^T T` with slab row count `m_rows`, sample count `n`, and block width `k`.
     /// Matches `metal_bridge.mm`'s `choose_k_tile`, `choose_n_strips` (up to 64 strips),
     /// `MAX_T_BYTES = 128 MiB` intermediate `T` buffer, and up to 3 live host `f64` accumulators.
-    #[cfg(not(jx_metal_bed2bit))]
+    #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
     pub(crate) fn estimate_ztz_scratch_bytes(m_rows: usize, n: usize, k: usize) -> u64 {
         if m_rows == 0 || n == 0 || k == 0 {
             return 0;
@@ -1129,11 +1276,11 @@ impl Bed2BitGpuContext {
 
     /// Returns the total bytes currently retained across reusable Metal staging buffers.
     pub(crate) fn current_staging_bytes(&self) -> u64 {
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         {
             unsafe { metal_ffi::jx_metal_bed2bit_current_staging_bytes(self.raw) }
         }
-        #[cfg(not(jx_metal_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
         {
             0
         }
@@ -1154,7 +1301,7 @@ impl Bed2BitGpuContext {
         if n == 0 || k == 0 {
             return (0, 0);
         }
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         {
             let init_u32 = u32::try_from(init_rows).unwrap_or(u32::MAX);
             let ztz_u32 = u32::try_from(ztz_rows).unwrap_or(u32::MAX);
@@ -1176,7 +1323,7 @@ impl Bed2BitGpuContext {
             }
             (init_peak, ztz_peak)
         }
-        #[cfg(not(jx_metal_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
         {
             let extra = |rows: usize| -> u64 {
                 if include_streaming_staging {
@@ -1195,9 +1342,12 @@ impl Bed2BitGpuContext {
     }
 
     /// Returns whether a total peak GPU memory footprint fits within 75% of the GPU's
-    /// recommended working set (leaving 64 MiB headroom).
+    /// current working set (queried live on CUDA, leaving 64 MiB headroom).
     pub(crate) fn can_hold_peak_bytes(&self, peak_bytes: u64) -> bool {
-        let max_ws = self.max_working_set_bytes;
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
+        let max_ws = unsafe { metal_ffi::jx_metal_bed2bit_max_working_set_bytes(self.raw) };
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
+        let max_ws = 0u64;
         if max_ws == 0 {
             return false;
         }
@@ -1207,7 +1357,8 @@ impl Bed2BitGpuContext {
     /// Returns whether a resident packed matrix of `(packed_bytes + lut_bytes)` fits safely
     /// within the GPU's recommended working set (capped at 75% to leave headroom for scratch).
     pub(crate) fn can_hold_resident(&self, packed_bytes: usize, m_rows: usize) -> bool {
-        self.can_hold_resident_with_scratch(packed_bytes, m_rows, 256 * 1024 * 1024)
+        let scratch = self.current_staging_bytes().max(256 * 1024 * 1024);
+        self.can_hold_resident_with_scratch(packed_bytes, m_rows, scratch)
     }
 
     /// Returns whether a resident packed matrix plus explicit `extra_scratch_bytes` fits
@@ -1321,7 +1472,7 @@ impl Bed2BitGpuContext {
                 n.saturating_mul(k)
             ));
         }
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         {
             let n_u32 = u32::try_from(n).map_err(|_| "n exceeds u32::MAX".to_string())?;
             let k_u32 = u32::try_from(k).map_err(|_| "k exceeds u32::MAX".to_string())?;
@@ -1342,7 +1493,7 @@ impl Bed2BitGpuContext {
             }
             Ok(Bed2BitRhsMatrix { raw, n, k })
         }
-        #[cfg(not(jx_metal_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
         {
             let _ = rhs_is_transposed;
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
@@ -1372,7 +1523,7 @@ impl Bed2BitGpuContext {
                 return Err("create_packed_matrix: row_indices_u32 too small".to_string());
             }
         }
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         {
             let bps_u32 =
                 u32::try_from(bytes_per_snp).map_err(|_| "bytes_per_snp exceeds u32::MAX")?;
@@ -1401,7 +1552,7 @@ impl Bed2BitGpuContext {
             }
             Ok(Bed2BitPackedMatrix { raw, m_rows, n })
         }
-        #[cfg(not(jx_metal_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
         {
             let _ = (packed_flat, bytes_per_snp, row_indices_u32);
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
@@ -1424,7 +1575,7 @@ impl Bed2BitGpuContext {
         if !lut4.is_empty() && lut4.len() < m_rows.saturating_mul(4) {
             return Err("create_packed_matrix_streaming: lut4 too small".to_string());
         }
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         {
             let bps_u32 =
                 u32::try_from(bytes_per_snp).map_err(|_| "bytes_per_snp exceeds u32::MAX")?;
@@ -1452,7 +1603,7 @@ impl Bed2BitGpuContext {
             }
             Ok(Bed2BitPackedMatrix { raw, m_rows, n })
         }
-        #[cfg(not(jx_metal_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
         {
             let _ = bytes_per_snp;
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
@@ -1475,7 +1626,7 @@ impl Bed2BitGpuContext {
         if v_rm.len() < need || out_y_f64.len() < need {
             return Err("ztz_resident_f64: v_rm or out_y_f64 buffer too small".to_string());
         }
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         {
             let k_u32 = u32::try_from(k).map_err(|_| "k exceeds u32::MAX".to_string())?;
             let mut err_buf = [0 as std::ffi::c_char; 512];
@@ -1496,7 +1647,7 @@ impl Bed2BitGpuContext {
             }
             Ok(())
         }
-        #[cfg(not(jx_metal_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
         {
             let _ = (mat, v_rm, out_y_f64, accumulate);
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
@@ -1530,7 +1681,7 @@ impl Bed2BitGpuContext {
                 return Err("ztz_chunk_f64: row_indices_u32 too small".to_string());
             }
         }
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         {
             let bps_u32 =
                 u32::try_from(bytes_per_snp).map_err(|_| "bytes_per_snp exceeds u32::MAX")?;
@@ -1564,7 +1715,7 @@ impl Bed2BitGpuContext {
             }
             Ok(())
         }
-        #[cfg(not(jx_metal_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
         {
             let _ = (
                 packed_flat,
@@ -1614,7 +1765,7 @@ impl Bed2BitGpuContext {
             }
         }
 
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         {
             let bps_u32 =
                 u32::try_from(bytes_per_snp).map_err(|_| "bytes_per_snp exceeds u32::MAX")?;
@@ -1645,7 +1796,7 @@ impl Bed2BitGpuContext {
             }
             Ok(())
         }
-        #[cfg(not(jx_metal_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
         {
             let _ = (packed_flat, bytes_per_snp, row_indices_u32);
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
@@ -1687,7 +1838,7 @@ impl Bed2BitGpuContext {
                 need_elems
             ));
         }
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         {
             let st_u32 = u32::try_from(row_start).map_err(|_| "row_start exceeds u32::MAX")?;
             let cnt_u32 = u32::try_from(row_count).map_err(|_| "row_count exceeds u32::MAX")?;
@@ -1710,7 +1861,7 @@ impl Bed2BitGpuContext {
             }
             Ok(())
         }
-        #[cfg(not(jx_metal_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
         {
             let _ = (mat, row_start, rhs, out_y);
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
@@ -1755,7 +1906,7 @@ impl Bed2BitGpuContext {
             }
         }
 
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         {
             let bps_u32 =
                 u32::try_from(bytes_per_snp).map_err(|_| "bytes_per_snp exceeds u32::MAX")?;
@@ -1788,7 +1939,7 @@ impl Bed2BitGpuContext {
             }
             Ok(())
         }
-        #[cfg(not(jx_metal_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
         {
             let _ = (
                 packed_flat,
@@ -1831,7 +1982,7 @@ impl Bed2BitGpuContext {
         if t_rm.len() < need_t || out_y_f64.len() < need_y {
             return Err("gemm_adj_resident_slice_f64: buffer too small".to_string());
         }
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         {
             let st_u32 = u32::try_from(row_start).map_err(|_| "row_start exceeds u32::MAX")?;
             let cnt_u32 = u32::try_from(row_count).map_err(|_| "row_count exceeds u32::MAX")?;
@@ -1858,7 +2009,7 @@ impl Bed2BitGpuContext {
             }
             Ok(())
         }
-        #[cfg(not(jx_metal_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
         {
             let _ = (mat, row_start, t_rm, out_y_f64, accumulate);
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
@@ -1911,7 +2062,7 @@ impl Bed2BitGpuContext {
                 return Err("gemm_adj_chunk_f64: packed_flat too small".to_string());
             }
         }
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         {
             let bps_u32 =
                 u32::try_from(bytes_per_snp).map_err(|_| "bytes_per_snp exceeds u32::MAX")?;
@@ -1947,7 +2098,7 @@ impl Bed2BitGpuContext {
             }
             Ok(())
         }
-        #[cfg(not(jx_metal_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
         {
             let _ = (
                 packed_flat,
@@ -1968,14 +2119,14 @@ impl Bed2BitGpuContext {
         if n == 0 {
             return false;
         }
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         {
             let Ok(n_u32) = u32::try_from(n) else {
                 return false;
             };
             unsafe { metal_ffi::jx_metal_bed2bit_grm_can_hold(self.raw, n_u32) != 0 }
         }
-        #[cfg(not(jx_metal_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
         {
             let _ = n;
             false
@@ -1992,7 +2143,7 @@ impl Bed2BitGpuContext {
         use_fp16: bool,
         flush_every: usize,
     ) -> Result<Bed2BitGrmAccum, String> {
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         {
             let n_u32 = u32::try_from(n).map_err(|_| "n exceeds u32".to_string())?;
             let chunk_u32 = u32::try_from(max_chunk_rows)
@@ -2018,7 +2169,7 @@ impl Bed2BitGpuContext {
             }
             Ok(Bed2BitGrmAccum { raw, n })
         }
-        #[cfg(not(jx_metal_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
         {
             let _ = (n, max_chunk_rows, bytes_per_snp, use_fp16, flush_every);
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
@@ -2065,7 +2216,7 @@ impl Bed2BitGpuContext {
                 need_out
             ));
         }
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         {
             let m_u32 = u32::try_from(m_rows).map_err(|_| "m_rows exceeds u32".to_string())?;
             let n_u32 = u32::try_from(n).map_err(|_| "n exceeds u32".to_string())?;
@@ -2092,7 +2243,7 @@ impl Bed2BitGpuContext {
             }
             Ok(())
         }
-        #[cfg(not(jx_metal_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
         {
             let _ = (packed_block, bytes_per_snp, lut4, m_rows, n, grm_out_f64);
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
@@ -2102,7 +2253,7 @@ impl Bed2BitGpuContext {
     /// Allocates a 2-slot asynchronous ping-pong handle for overlapping FvLMM GPU execution
     /// with CPU LUT building, association statistics, and TSV enqueueing.
     pub(crate) fn create_fvlmm_async(&self) -> Result<Bed2BitFvlmmAsync, String> {
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         {
             let raw = unsafe { metal_ffi::jx_metal_bed2bit_fvlmm_async_create() };
             if raw.is_null() {
@@ -2110,7 +2261,7 @@ impl Bed2BitGpuContext {
             }
             Ok(Bed2BitFvlmmAsync { raw })
         }
-        #[cfg(not(jx_metal_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
         {
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
         }
@@ -2120,18 +2271,18 @@ impl Bed2BitGpuContext {
 /// Stateful GPU GRM accumulator that caches MPS kernels, computes only lower-triangle
 /// tiles, and accumulates across multiple SNP chunks before flushing to host f64.
 pub(crate) struct Bed2BitGrmAccum {
-    #[cfg(jx_metal_bed2bit)]
+    #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
     raw: *mut metal_ffi::JxMetalGrmAccum,
-    #[cfg(jx_metal_bed2bit)]
+    #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
     n: usize,
 }
 
-#[cfg(jx_metal_bed2bit)]
+#[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
 unsafe impl Send for Bed2BitGrmAccum {}
 
 impl Drop for Bed2BitGrmAccum {
     fn drop(&mut self) {
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         unsafe {
             if !self.raw.is_null() {
                 metal_ffi::jx_metal_bed2bit_grm_accum_destroy(self.raw);
@@ -2152,7 +2303,7 @@ impl Bed2BitGrmAccum {
         if m_rows == 0 {
             return Ok(());
         }
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         {
             let m_u32 = u32::try_from(m_rows).map_err(|_| "m_rows exceeds u32".to_string())?;
             let need_out = self
@@ -2181,7 +2332,7 @@ impl Bed2BitGrmAccum {
             }
             Ok(())
         }
-        #[cfg(not(jx_metal_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
         {
             let _ = (packed_block, lut4, m_rows, grm_out_f64);
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
@@ -2189,7 +2340,7 @@ impl Bed2BitGrmAccum {
     }
 
     pub(crate) fn finish(&mut self, grm_out_f64: &mut [f64]) -> Result<(), String> {
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         {
             let need_out = self
                 .n
@@ -2213,7 +2364,7 @@ impl Bed2BitGrmAccum {
             }
             Ok(())
         }
-        #[cfg(not(jx_metal_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
         {
             let _ = grm_out_f64;
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
@@ -2223,16 +2374,16 @@ impl Bed2BitGrmAccum {
 
 /// Two-slot asynchronous Metal command-buffer handle for FvLMM fused stats.
 pub(crate) struct Bed2BitFvlmmAsync {
-    #[cfg(jx_metal_bed2bit)]
+    #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
     raw: *mut metal_ffi::JxMetalFvlmmAsync,
 }
 
-#[cfg(jx_metal_bed2bit)]
+#[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
 unsafe impl Send for Bed2BitFvlmmAsync {}
 
 impl Drop for Bed2BitFvlmmAsync {
     fn drop(&mut self) {
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         unsafe {
             if !self.raw.is_null() {
                 metal_ffi::jx_metal_bed2bit_fvlmm_async_destroy(self.raw);
@@ -2271,7 +2422,7 @@ impl Bed2BitFvlmmAsync {
                 return Err("fvlmm_async::submit: row_indices_u32 too small".to_string());
             }
         }
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         {
             let bps_u32 =
                 u32::try_from(bytes_per_snp).map_err(|_| "bytes_per_snp exceeds u32::MAX")?;
@@ -2304,7 +2455,7 @@ impl Bed2BitFvlmmAsync {
             }
             Ok(())
         }
-        #[cfg(not(jx_metal_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
         {
             let _ = (
                 ctx,
@@ -2333,7 +2484,7 @@ impl Bed2BitFvlmmAsync {
         if out_d_f64.len() < m_rows || out_proj_f32.len() < m_rows.saturating_mul(proj_cols) {
             return Err("fvlmm_async::wait: output buffer too small".to_string());
         }
-        #[cfg(jx_metal_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit))]
         {
             let mut err_buf = [0 as std::ffi::c_char; 512];
             let rc = unsafe {
@@ -2353,7 +2504,7 @@ impl Bed2BitFvlmmAsync {
             }
             Ok(())
         }
-        #[cfg(not(jx_metal_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit)))]
         {
             let _ = (slot, out_d_f64, out_proj_f32);
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())

@@ -253,7 +253,7 @@ def _render_rich_panel(
             )
             for key, val in rows:
                 key_txt = str(key)
-                table.add_row(key_txt, str(val))
+                table.add_row(Text(key_txt), Text(str(val)))
             return table
 
         # Rich handles wrapping of these text elements itself.  Do not inject
@@ -275,10 +275,10 @@ def _render_rich_panel(
             parts.append(Text("Output", style=styles["section"]))
             parts.append(_kv_table(footer_rows))
 
-        console = Console()
+        console = Console(markup=False)
         panel = Panel(
             Group(*parts),
-            title=panel_title_txt,
+            title=Text(panel_title_txt),
             border_style=styles["border"],
             expand=False,
         )

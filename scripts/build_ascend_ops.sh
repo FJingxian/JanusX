@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# Build libjx_ascend_bed2bit_ops.so (Ascend C on-device 2-bit BED unpack kernel)
+# on a Linux Huawei Ascend 910B host with CANN 7.0/8.0+ installed.
+#
+# Usage:
+#   source /usr/local/Ascend/ascend-toolkit/set_env.sh
+#   SOC_VERSION=Ascend910B3 bash scripts/build_ascend_ops.sh [output_dir]
+#
+# The resulting libjx_ascend_bed2bit_ops.so is loaded automatically via dlopen
+# by src/bed2bit_gpu/ascend_bridge.cpp (or explicitly via JX_ASCEND_OPS_LIB).
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+KERNEL_SRC="${REPO_ROOT}/src/bed2bit_gpu/ascend_bed2bit_unpack.cpp"
+OUT_DIR="${1:-${REPO_ROOT}/python/janusx}"
+SOC_VERSION="${SOC_VERSION:-Ascend910B3}"
+
+ASCEND_HOME="${ASCEND_TOOLKIT_HOME:-${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}}"
+if [[ ! -d "${ASCEND_HOME}" ]]; then
+    echo "ERROR: Ascend CANN toolkit not found at ${ASCEND_HOME}. Source set_env.sh or set ASCEND_TOOLKIT_HOME." >&2
+    exit 1
+fi
+
+mkdir -p "${OUT_DIR}"
+BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/jx_ascend_ops.XXXXXX")"
+trap 'rm -rf "${BUILD_DIR}"' EXIT
+
+# Map SOC_VERSION -> CANN davinci vector core arch when compiling directly with bisheng/ccec.
+case "${SOC_VERSION}" in
+    Ascend910B*|ascend910b*|Ascend910_93*)
+        CCE_ARCH="dav-c220-vec"
+        ;;
+    Ascend310P*|ascend310p*)
+        CCE_ARCH="dav-m200-vec"
+        ;;
+    *)
+        CCE_ARCH="dav-c220-vec"
+        ;;
+esac
+
+# Prefer CANN's official ascendc_library CMake module when available (CANN 8.0+);
+# fall back to direct bisheng / ccec compilation.
+ASCENDC_CMAKE_DIR=""
+for cand in \
+    "${ASCEND_HOME}/compiler/tikcpp/ascendc_kernel_cmake" \
+    "${ASCEND_HOME}/tools/tikcpp/ascendc_kernel_cmake" \
+    "${ASCEND_HOME}/atc/tikcpp/ascendc_kernel_cmake"; do
+    if [[ -f "${cand}/ascendc.cmake" ]]; then
+        ASCENDC_CMAKE_DIR="${cand}"
+        break
+    fi
+done
+
+if [[ -n "${ASCENDC_CMAKE_DIR}" ]] && command -v cmake >/dev/null 2>&1; then
+    echo "[build_ascend_ops] Building with CANN ascendc_library CMake (${SOC_VERSION})..."
+    cat > "${BUILD_DIR}/CMakeLists.txt" <<EOF
+cmake_minimum_required(VERSION 3.16)
+project(jx_ascend_bed2bit_ops LANGUAGES CXX)
+set(SOC_VERSION "${SOC_VERSION}" CACHE STRING "" FORCE)
+set(ASCEND_CANN_PACKAGE_PATH "${ASCEND_HOME}" CACHE PATH "" FORCE)
+include("${ASCENDC_CMAKE_DIR}/ascendc.cmake")
+ascendc_library(jx_ascend_bed2bit_ops SHARED
+    "${KERNEL_SRC}"
+)
+target_link_directories(jx_ascend_bed2bit_ops PRIVATE
+    "${ASCEND_HOME}/lib64"
+    "${ASCEND_HOME}/runtime/lib64"
+)
+target_link_libraries(jx_ascend_bed2bit_ops PRIVATE
+    ascendcl
+    runtime
+)
+EOF
+    cmake -S "${BUILD_DIR}" -B "${BUILD_DIR}/build" -DCMAKE_BUILD_TYPE=Release
+    cmake --build "${BUILD_DIR}/build" -j
+    BUILT_SO="$(find "${BUILD_DIR}/build" -name 'libjx_ascend_bed2bit_ops.so' | head -n 1)"
+    if [[ -z "${BUILT_SO}" ]]; then
+        echo "ERROR: CMake build succeeded but libjx_ascend_bed2bit_ops.so was not produced." >&2
+        exit 1
+    fi
+    cp -f "${BUILT_SO}" "${OUT_DIR}/libjx_ascend_bed2bit_ops.so"
+else
+    COMPILER="$(command -v bisheng || command -v ccec || true)"
+    if [[ -z "${COMPILER}" ]]; then
+        echo "ERROR: Neither ascendc.cmake nor bisheng/ccec found in PATH. Source CANN set_env.sh." >&2
+        exit 1
+    fi
+    echo "[build_ascend_ops] Building with ${COMPILER} (${CCE_ARCH})..."
+    TIKCPP_INC="${ASCEND_HOME}/compiler/tikcpp/tikcfw"
+    [[ -d "${TIKCPP_INC}" ]] || TIKCPP_INC="${ASCEND_HOME}/tools/tikcpp/tikcfw"
+    "${COMPILER}" \
+        -xcce \
+        -O3 \
+        -fPIC \
+        -shared \
+        "--cce-aicore-arch=${CCE_ARCH}" \
+        -I"${ASCEND_HOME}/include" \
+        -I"${TIKCPP_INC}" \
+        -I"${TIKCPP_INC}/impl" \
+        -I"${TIKCPP_INC}/interface" \
+        -L"${ASCEND_HOME}/lib64" \
+        -L"${ASCEND_HOME}/runtime/lib64" \
+        -lascendcl \
+        -lruntime \
+        "${KERNEL_SRC}" \
+        -o "${OUT_DIR}/libjx_ascend_bed2bit_ops.so"
+fi
+
+echo "[build_ascend_ops] Built: ${OUT_DIR}/libjx_ascend_bed2bit_ops.so"
+echo "[build_ascend_ops] Verify symbols:"
+nm -D "${OUT_DIR}/libjx_ascend_bed2bit_ops.so" | grep jx_ascendc_unpack_bed2bit_f32 || true

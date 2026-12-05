@@ -1212,6 +1212,111 @@ mod gpu_ffi {
         #[cfg(jx_ascend_bed2bit)]
         pub(super) fn jx_ascend_bed2bit_create(err_buf: *mut c_char, err_cap: usize)
             -> *mut c_void;
+        #[cfg(jx_ascend_bed2bit)]
+        pub(super) fn jx_ascend_bed2bit_rsvd_host_scratch_peaks(
+            ctx: *mut c_void,
+            init_rows: u32,
+            ztz_rows: u32,
+            n: u32,
+            k: u32,
+            include_streaming_staging: u32,
+            out_init_peak: *mut u64,
+            out_ztz_peak: *mut u64,
+        );
+        #[cfg(jx_ascend_bed2bit)]
+        pub(super) fn jx_ascend_bed2bit_can_materialize_dense_f32(
+            ctx: *const c_void,
+            m_rows: u32,
+            n: u32,
+        ) -> i32;
+        #[cfg(jx_ascend_bed2bit)]
+        pub(super) fn jx_ascend_bed2bit_rsvd_resident_peaks(
+            ctx: *mut c_void,
+            init_rows: u32,
+            ztz_rows: u32,
+            n: u32,
+            k: u32,
+            allow_dense_materialize: u32,
+            out_init_dev: *mut u64,
+            out_ztz_dev: *mut u64,
+            out_init_host: *mut u64,
+            out_ztz_host: *mut u64,
+        );
+        #[cfg(jx_ascend_bed2bit)]
+        pub(super) fn jx_ascend_bed2bit_packed_matrix_needs_stream_staging(
+            mat: *const c_void,
+        ) -> i32;
+        #[cfg(jx_ascend_bed2bit)]
+        pub(super) fn jx_ascend_bed2bit_packed_matrix_set_dense_materialize(
+            mat: *mut c_void,
+            allow: u32,
+        );
+        #[cfg(jx_ascend_bed2bit)]
+        pub(super) fn jx_ascend_bed2bit_ztz_resident_capped(
+            ctx: *mut c_void,
+            mat: *const c_void,
+            v_rm: *const f32,
+            k: u32,
+            out_y_f64: *mut f64,
+            accumulate_into_out: u32,
+            staging_budget_cap_bytes: u64,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+        #[cfg(jx_ascend_bed2bit)]
+        pub(super) fn jx_ascend_bed2bit_ztz_chunk_capped(
+            ctx: *mut c_void,
+            packed: *const u8,
+            packed_bytes: usize,
+            bytes_per_snp: u32,
+            row_indices: *const u32,
+            lut4: *const f32,
+            m_rows: u32,
+            n: u32,
+            v_rm: *const f32,
+            k: u32,
+            out_y_f64: *mut f64,
+            accumulate_into_out: u32,
+            staging_budget_cap_bytes: u64,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+        #[cfg(jx_ascend_bed2bit)]
+        pub(super) fn jx_ascend_bed2bit_gemm_adj_resident_slice_capped(
+            ctx: *mut c_void,
+            mat: *const c_void,
+            row_start: u32,
+            row_count: u32,
+            t_rm: *const f32,
+            t_len: usize,
+            k: u32,
+            out_y_f64: *mut f64,
+            out_y_len: usize,
+            accumulate_into_out: u32,
+            staging_budget_cap_bytes: u64,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+        #[cfg(jx_ascend_bed2bit)]
+        pub(super) fn jx_ascend_bed2bit_gemm_adj_chunk_capped(
+            ctx: *mut c_void,
+            packed_ptr: *const u8,
+            packed_len: usize,
+            bytes_per_snp: u32,
+            row_indices_u32: *const u32,
+            lut4_ptr: *const f32,
+            m_rows: u32,
+            n: u32,
+            t_rm: *const f32,
+            t_len: usize,
+            k: u32,
+            out_y_f64: *mut f64,
+            out_y_len: usize,
+            accumulate_into_out: u32,
+            staging_budget_cap_bytes: u64,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
     }
 
     #[cfg(jx_metal_bed2bit)]
@@ -1752,28 +1857,217 @@ impl Bed2BitGpuContext {
         }
     }
 
-    /// Returns whether a total peak GPU memory footprint fits within 75% of the GPU's
-    /// current working set (queried live on CUDA, leaving 64 MiB headroom).
-    pub(crate) fn can_hold_peak_bytes(&self, peak_bytes: u64) -> bool {
+    /// Simulates retained + grown pinned host staging buffers used during RSVD
+    /// (`init_proj` followed by `ztz`) according to the bridge's active unpack path.
+    /// Returns `(init_host_pinned_bytes, ztz_host_pinned_bytes)` (`(0, 0)` on backends
+    /// that do not allocate separate pinned host panel staging).
+    pub(crate) fn rsvd_host_scratch_peaks(
+        &self,
+        init_rows: usize,
+        ztz_rows: usize,
+        n: usize,
+        k: usize,
+        include_streaming_staging: bool,
+    ) -> (u64, u64) {
+        if n == 0 || k == 0 {
+            return (0, 0);
+        }
+        #[cfg(jx_ascend_bed2bit)]
+        {
+            if self.backend_tag == "ascend" {
+                let init_u32 = u32::try_from(init_rows).unwrap_or(u32::MAX);
+                let ztz_u32 = u32::try_from(ztz_rows).unwrap_or(u32::MAX);
+                let n_u32 = u32::try_from(n).unwrap_or(u32::MAX);
+                let k_u32 = u32::try_from(k).unwrap_or(u32::MAX);
+                let mut init_peak = 0u64;
+                let mut ztz_peak = 0u64;
+                unsafe {
+                    gpu_ffi::jx_ascend_bed2bit_rsvd_host_scratch_peaks(
+                        self.raw,
+                        init_u32,
+                        ztz_u32,
+                        n_u32,
+                        k_u32,
+                        if include_streaming_staging { 1 } else { 0 },
+                        &mut init_peak,
+                        &mut ztz_peak,
+                    );
+                }
+                return (init_peak, ztz_peak);
+            }
+        }
+        let _ = (init_rows, ztz_rows, include_streaming_staging);
+        (0, 0)
+    }
+
+    /// Returns `true` if a created `Bed2BitPackedMatrix` fell back to host RAM while
+    /// the on-device unpack kernel is active (meaning resident operations will allocate
+    /// compact streaming staging buffers on both device and pinned host memory).
+    /// Returns `true` if the Ascend bridge would currently materialize a full dense FP32
+    /// copy for a resident matrix of shape `(m_rows, n)` (only possible when the on-device
+    /// unpack kernel is disabled).
+    pub(crate) fn can_materialize_dense_f32(&self, m_rows: usize, n: usize) -> bool {
+        #[cfg(jx_ascend_bed2bit)]
+        {
+            if self.backend_tag == "ascend" {
+                let m_u32 = u32::try_from(m_rows).unwrap_or(u32::MAX);
+                let n_u32 = u32::try_from(n).unwrap_or(u32::MAX);
+                return unsafe {
+                    gpu_ffi::jx_ascend_bed2bit_can_materialize_dense_f32(self.raw, m_u32, n_u32)
+                        != 0
+                };
+            }
+        }
+        let _ = (m_rows, n);
+        false
+    }
+
+    /// Simulates resident `(init_dev, ztz_dev, init_host, ztz_host)` peaks under an explicit
+    /// `allow_dense_materialize` policy so device & host accounting share one atomic decision.
+    pub(crate) fn rsvd_resident_peaks(
+        &self,
+        init_rows: usize,
+        ztz_rows: usize,
+        n: usize,
+        k: usize,
+        allow_dense_materialize: bool,
+    ) -> (u64, u64, u64, u64) {
+        if n == 0 || k == 0 {
+            return (0, 0, 0, 0);
+        }
+        #[cfg(jx_ascend_bed2bit)]
+        {
+            if self.backend_tag == "ascend" {
+                let init_u32 = u32::try_from(init_rows).unwrap_or(u32::MAX);
+                let ztz_u32 = u32::try_from(ztz_rows).unwrap_or(u32::MAX);
+                let n_u32 = u32::try_from(n).unwrap_or(u32::MAX);
+                let k_u32 = u32::try_from(k).unwrap_or(u32::MAX);
+                let mut init_dev = 0u64;
+                let mut ztz_dev = 0u64;
+                let mut init_host = 0u64;
+                let mut ztz_host = 0u64;
+                unsafe {
+                    gpu_ffi::jx_ascend_bed2bit_rsvd_resident_peaks(
+                        self.raw,
+                        init_u32,
+                        ztz_u32,
+                        n_u32,
+                        k_u32,
+                        if allow_dense_materialize { 1 } else { 0 },
+                        &mut init_dev,
+                        &mut ztz_dev,
+                        &mut init_host,
+                        &mut ztz_host,
+                    );
+                }
+                return (init_dev, ztz_dev, init_host, ztz_host);
+            }
+        }
+        let _ = allow_dense_materialize;
+        let (init_dev, ztz_dev) = self.rsvd_gpu_scratch_peaks(init_rows, ztz_rows, n, k, false);
+        (init_dev, ztz_dev, 0, 0)
+    }
+
+    pub(crate) fn packed_matrix_needs_stream_staging(&self, mat: &Bed2BitPackedMatrix) -> bool {
+        #[cfg(jx_ascend_bed2bit)]
+        {
+            if self.backend_tag == "ascend" {
+                return unsafe {
+                    gpu_ffi::jx_ascend_bed2bit_packed_matrix_needs_stream_staging(mat.raw) != 0
+                };
+            }
+        }
+        let _ = mat;
+        false
+    }
+
+    /// Locks the approved dense FP32 materialization policy onto a resident matrix so
+    /// execution can downgrade to single-slab on tighter HBM but never silently upgrade
+    /// past the budget approved by the caller.
+    pub(crate) fn set_packed_matrix_dense_materialize(
+        &self,
+        mat: &Bed2BitPackedMatrix,
+        allow: bool,
+    ) {
+        #[cfg(jx_ascend_bed2bit)]
+        {
+            if self.backend_tag == "ascend" {
+                unsafe {
+                    gpu_ffi::jx_ascend_bed2bit_packed_matrix_set_dense_materialize(
+                        mat.raw,
+                        if allow { 1 } else { 0 },
+                    );
+                }
+            }
+        }
+        let _ = (mat, allow);
+    }
+
+    /// Returns the usable GPU memory budget in bytes under the 80% device ceiling
+    /// (leaving 20% headroom for OS/driver/runtime overhead).
+    ///
+    /// On CUDA and Ascend, `max_working_set_bytes` already returns the exact live
+    /// budget shared with the bridge allocation guard:
+    /// `retained_staging + free_mem.saturating_sub(total_mem / 5)` (or 0 on query failure).
+    /// On Metal, `max_working_set_bytes` returns `recommendedMaxWorkingSetSize`, so
+    /// 80% (`* 4 / 5`) is applied here.
+    pub(crate) fn gpu_budget_bytes(&self) -> u64 {
         #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
         let max_ws = unsafe { (self.vtable.max_working_set_bytes)(self.raw) };
         #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit)))]
         let max_ws = 0u64;
-        if max_ws == 0 {
-            return false;
+        if self.backend_tag == "metal" {
+            max_ws.saturating_mul(4) / 5
+        } else {
+            max_ws
         }
-        peak_bytes.saturating_add(64 * 1024 * 1024) <= (max_ws.saturating_mul(3) / 4)
+    }
+
+    /// Plans a chunk row count for 2-slot double-buffered GPU streaming within the 80%
+    /// working-set budget.
+    ///
+    /// Automatically accounts for `self.current_staging_bytes()` (which CUDA/Ascend
+    /// include in `max_working_set_bytes()`), subtracts `reserved_bytes`, divides the
+    /// remainder across 2 live ping-pong slots capped to `slot_cap_bytes`, and aligns
+    /// down to 32 rows when >= 32. Returns `None` if the remaining budget cannot
+    /// accommodate even `min_rows` per slot.
+    pub(crate) fn plan_double_buffer_chunk_rows(
+        &self,
+        reserved_bytes: u64,
+        bytes_per_row: u64,
+        slot_cap_bytes: u64,
+        min_rows: usize,
+        max_rows: usize,
+        total_rows: usize,
+    ) -> Option<usize> {
+        plan_double_buffer_chunk_rows_from_budget(
+            self.gpu_budget_bytes(),
+            self.current_staging_bytes(),
+            reserved_bytes,
+            bytes_per_row,
+            slot_cap_bytes,
+            min_rows,
+            max_rows,
+            total_rows,
+        )
+    }
+
+    /// Returns whether a total peak GPU memory footprint fits within 80% of the GPU's
+    /// current working set (leaving 20% headroom).
+    pub(crate) fn can_hold_peak_bytes(&self, peak_bytes: u64) -> bool {
+        let budget = self.gpu_budget_bytes();
+        budget > 0 && peak_bytes <= budget
     }
 
     /// Returns whether a resident packed matrix of `(packed_bytes + lut_bytes)` fits safely
-    /// within the GPU's recommended working set (capped at 75% to leave headroom for scratch).
+    /// within the GPU's 80% memory budget (leaving 20% headroom plus scratch space).
     pub(crate) fn can_hold_resident(&self, packed_bytes: usize, m_rows: usize) -> bool {
         let scratch = self.current_staging_bytes().max(256 * 1024 * 1024);
         self.can_hold_resident_with_scratch(packed_bytes, m_rows, scratch)
     }
 
     /// Returns whether a resident packed matrix plus explicit `extra_scratch_bytes` fits
-    /// within 75% of the GPU's recommended working set.
+    /// within 80% of the GPU's working set.
     pub(crate) fn can_hold_resident_with_scratch(
         &self,
         packed_bytes: usize,
@@ -2045,6 +2339,18 @@ impl Bed2BitGpuContext {
         out_y_f64: &mut [f64],
         accumulate: bool,
     ) -> Result<(), String> {
+        self.ztz_resident_f64_capped(mat, v_rm, k, out_y_f64, accumulate, 0)
+    }
+
+    pub(crate) fn ztz_resident_f64_capped(
+        &self,
+        mat: &Bed2BitPackedMatrix,
+        v_rm: &[f32],
+        k: usize,
+        out_y_f64: &mut [f64],
+        accumulate: bool,
+        staging_budget_cap_bytes: u64,
+    ) -> Result<(), String> {
         if mat.m_rows == 0 || mat.n == 0 || k == 0 {
             return Ok(());
         }
@@ -2056,6 +2362,27 @@ impl Bed2BitGpuContext {
         {
             let k_u32 = u32::try_from(k).map_err(|_| "k exceeds u32::MAX".to_string())?;
             let mut err_buf = [0 as std::ffi::c_char; 512];
+            #[cfg(jx_ascend_bed2bit)]
+            if self.backend_tag == "ascend" && staging_budget_cap_bytes > 0 {
+                let rc = unsafe {
+                    gpu_ffi::jx_ascend_bed2bit_ztz_resident_capped(
+                        self.raw,
+                        mat.raw,
+                        v_rm.as_ptr(),
+                        k_u32,
+                        out_y_f64.as_mut_ptr(),
+                        if accumulate { 1 } else { 0 },
+                        staging_budget_cap_bytes,
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                };
+                if rc != 0 {
+                    return Err(gpu_ffi::c_err_to_string(&err_buf));
+                }
+                return Ok(());
+            }
+            let _ = staging_budget_cap_bytes;
             let rc = unsafe {
                 (self.vtable.ztz_resident)(
                     self.raw,
@@ -2075,7 +2402,7 @@ impl Bed2BitGpuContext {
         }
         #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit)))]
         {
-            let _ = (mat, v_rm, out_y_f64, accumulate);
+            let _ = (mat, v_rm, out_y_f64, accumulate, staging_budget_cap_bytes);
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
         }
     }
@@ -2094,6 +2421,36 @@ impl Bed2BitGpuContext {
         k: usize,
         out_y_f64: &mut [f64],
         accumulate: bool,
+    ) -> Result<(), String> {
+        self.ztz_chunk_f64_capped(
+            packed_flat,
+            bytes_per_snp,
+            row_indices_u32,
+            lut4,
+            m_rows,
+            n,
+            v_rm,
+            k,
+            out_y_f64,
+            accumulate,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ztz_chunk_f64_capped(
+        &self,
+        packed_flat: &[u8],
+        bytes_per_snp: usize,
+        row_indices_u32: Option<&[u32]>,
+        lut4: &[f32],
+        m_rows: usize,
+        n: usize,
+        v_rm: &[f32],
+        k: usize,
+        out_y_f64: &mut [f64],
+        accumulate: bool,
+        staging_budget_cap_bytes: u64,
     ) -> Result<(), String> {
         if m_rows == 0 || n == 0 || k == 0 {
             return Ok(());
@@ -2118,6 +2475,33 @@ impl Bed2BitGpuContext {
                 .map(|s| s.as_ptr())
                 .unwrap_or(std::ptr::null());
             let mut err_buf = [0 as std::ffi::c_char; 512];
+            #[cfg(jx_ascend_bed2bit)]
+            if self.backend_tag == "ascend" && staging_budget_cap_bytes > 0 {
+                let rc = unsafe {
+                    gpu_ffi::jx_ascend_bed2bit_ztz_chunk_capped(
+                        self.raw,
+                        packed_flat.as_ptr(),
+                        packed_flat.len(),
+                        bps_u32,
+                        ridx_ptr,
+                        lut4.as_ptr(),
+                        m_u32,
+                        n_u32,
+                        v_rm.as_ptr(),
+                        k_u32,
+                        out_y_f64.as_mut_ptr(),
+                        if accumulate { 1 } else { 0 },
+                        staging_budget_cap_bytes,
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                };
+                if rc != 0 {
+                    return Err(gpu_ffi::c_err_to_string(&err_buf));
+                }
+                return Ok(());
+            }
+            let _ = staging_budget_cap_bytes;
             let rc = unsafe {
                 (self.vtable.ztz_chunk)(
                     self.raw,
@@ -2382,6 +2766,7 @@ impl Bed2BitGpuContext {
 
     /// Computes `out_y_f64(n, k) [+]= Z_resident[row_start..row_start+row_count, :]^T * t_rm(row_count, k)`.
     #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn gemm_adj_resident_slice_f64(
         &self,
         mat: &Bed2BitPackedMatrix,
@@ -2391,6 +2776,23 @@ impl Bed2BitGpuContext {
         k: usize,
         out_y_f64: &mut [f64],
         accumulate: bool,
+    ) -> Result<(), String> {
+        self.gemm_adj_resident_slice_f64_capped(
+            mat, row_start, row_count, t_rm, k, out_y_f64, accumulate, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gemm_adj_resident_slice_f64_capped(
+        &self,
+        mat: &Bed2BitPackedMatrix,
+        row_start: usize,
+        row_count: usize,
+        t_rm: &[f32],
+        k: usize,
+        out_y_f64: &mut [f64],
+        accumulate: bool,
+        staging_budget_cap_bytes: u64,
     ) -> Result<(), String> {
         if row_count == 0 || mat.n == 0 || k == 0 {
             return Ok(());
@@ -2414,6 +2816,31 @@ impl Bed2BitGpuContext {
             let cnt_u32 = u32::try_from(row_count).map_err(|_| "row_count exceeds u32::MAX")?;
             let k_u32 = u32::try_from(k).map_err(|_| "k exceeds u32::MAX")?;
             let mut err_buf = [0 as std::ffi::c_char; 512];
+            #[cfg(jx_ascend_bed2bit)]
+            if self.backend_tag == "ascend" && staging_budget_cap_bytes > 0 {
+                let rc = unsafe {
+                    gpu_ffi::jx_ascend_bed2bit_gemm_adj_resident_slice_capped(
+                        self.raw,
+                        mat.raw,
+                        st_u32,
+                        cnt_u32,
+                        t_rm.as_ptr(),
+                        t_rm.len(),
+                        k_u32,
+                        out_y_f64.as_mut_ptr(),
+                        out_y_f64.len(),
+                        if accumulate { 1 } else { 0 },
+                        staging_budget_cap_bytes,
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                };
+                if rc != 0 {
+                    return Err(gpu_ffi::c_err_to_string(&err_buf));
+                }
+                return Ok(());
+            }
+            let _ = staging_budget_cap_bytes;
             let rc = unsafe {
                 (self.vtable.gemm_adj_resident_slice)(
                     self.raw,
@@ -2437,13 +2864,20 @@ impl Bed2BitGpuContext {
         }
         #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit)))]
         {
-            let _ = (mat, row_start, t_rm, out_y_f64, accumulate);
+            let _ = (
+                mat,
+                row_start,
+                t_rm,
+                out_y_f64,
+                accumulate,
+                staging_budget_cap_bytes,
+            );
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
         }
     }
 
     /// Computes `out_y_f64(n, k) [+]= Z_chunk(m_rows, n)^T * t_rm(m_rows, k)` for a streamed 2-bit chunk.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn gemm_adj_chunk_f64(
         &self,
         packed_flat: &[u8],
@@ -2456,6 +2890,36 @@ impl Bed2BitGpuContext {
         k: usize,
         out_y_f64: &mut [f64],
         accumulate: bool,
+    ) -> Result<(), String> {
+        self.gemm_adj_chunk_f64_capped(
+            packed_flat,
+            bytes_per_snp,
+            row_indices_u32,
+            lut4,
+            m_rows,
+            n,
+            t_rm,
+            k,
+            out_y_f64,
+            accumulate,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gemm_adj_chunk_f64_capped(
+        &self,
+        packed_flat: &[u8],
+        bytes_per_snp: usize,
+        row_indices_u32: Option<&[u32]>,
+        lut4: &[f32],
+        m_rows: usize,
+        n: usize,
+        t_rm: &[f32],
+        k: usize,
+        out_y_f64: &mut [f64],
+        accumulate: bool,
+        staging_budget_cap_bytes: u64,
     ) -> Result<(), String> {
         if m_rows == 0 || n == 0 || k == 0 {
             return Ok(());
@@ -2499,6 +2963,35 @@ impl Bed2BitGpuContext {
                 .map(|s| s.as_ptr())
                 .unwrap_or(std::ptr::null());
             let mut err_buf = [0 as std::ffi::c_char; 512];
+            #[cfg(jx_ascend_bed2bit)]
+            if self.backend_tag == "ascend" && staging_budget_cap_bytes > 0 {
+                let rc = unsafe {
+                    gpu_ffi::jx_ascend_bed2bit_gemm_adj_chunk_capped(
+                        self.raw,
+                        packed_flat.as_ptr(),
+                        packed_flat.len(),
+                        bps_u32,
+                        ridx_ptr,
+                        lut4.as_ptr(),
+                        m_u32,
+                        n_u32,
+                        t_rm.as_ptr(),
+                        t_rm.len(),
+                        k_u32,
+                        out_y_f64.as_mut_ptr(),
+                        out_y_f64.len(),
+                        if accumulate { 1 } else { 0 },
+                        staging_budget_cap_bytes,
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                };
+                if rc != 0 {
+                    return Err(gpu_ffi::c_err_to_string(&err_buf));
+                }
+                return Ok(());
+            }
+            let _ = staging_budget_cap_bytes;
             let rc = unsafe {
                 (self.vtable.gemm_adj_chunk)(
                     self.raw,
@@ -3091,6 +3584,42 @@ pub fn bed2bit_gpu_backend_info() -> String {
     }
 }
 
+/// Pure helper for `Bed2BitGpuContext::plan_double_buffer_chunk_rows`.
+/// Accounts for `retained_staging_bytes + reserved_bytes` before splitting the
+/// remaining budget across 2 live ping-pong slots. Returns `None` when the
+/// remaining budget cannot hold even `min_rows` per slot.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_double_buffer_chunk_rows_from_budget(
+    budget_bytes: u64,
+    retained_staging_bytes: u64,
+    reserved_bytes: u64,
+    bytes_per_row: u64,
+    slot_cap_bytes: u64,
+    min_rows: usize,
+    max_rows: usize,
+    total_rows: usize,
+) -> Option<usize> {
+    if total_rows == 0 || budget_bytes == 0 || bytes_per_row == 0 {
+        return None;
+    }
+    let cap_max = max_rows.max(1).min(total_rows);
+    let cap_min = min_rows.max(1).min(cap_max);
+    let total_reserved = retained_staging_bytes.saturating_add(reserved_bytes);
+    let avail = budget_bytes.checked_sub(total_reserved)?;
+    let per_slot = (avail / 2).min(slot_cap_bytes);
+    let raw_rows = (per_slot / bytes_per_row).min(usize::MAX as u64) as usize;
+    if raw_rows < cap_min {
+        return None;
+    }
+    let clamped = raw_rows.min(cap_max);
+    let aligned = if clamped >= 32 {
+        (clamped & !31usize).max(cap_min)
+    } else {
+        clamped.max(1)
+    };
+    Some(aligned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3317,5 +3846,75 @@ mod tests {
             super::format_pcg_gpu_exec_tag(Some("metal"), true, 0, 0, 8),
             "cpu(metal_fallback=8)"
         );
+    }
+
+    #[test]
+    fn double_buffer_chunk_planner_respects_budget_slot_cap_and_alignment() {
+        const MIB: u64 = 1024 * 1024;
+        let budget = 12u64 * 1024 * MIB;
+        let reserved = 512u64 * MIB;
+        let slot_cap = 256u64 * MIB;
+        // 256 MiB / 8192 B = 32,768 rows (multiple of 32)
+        let rows = super::plan_double_buffer_chunk_rows_from_budget(
+            budget, 0, reserved, 8192, slot_cap, 256, 65_536, 1_000_000,
+        );
+        assert_eq!(rows, Some(32_768));
+        assert_eq!(rows.unwrap() % 32, 0);
+
+        // Tight budget: (1 GiB - 128 MiB staging - 640 MiB reserved) / 2 = 128 MiB -> 16,384 rows
+        let tight = super::plan_double_buffer_chunk_rows_from_budget(
+            1024u64 * MIB,
+            128u64 * MIB,
+            640u64 * MIB,
+            8192,
+            slot_cap,
+            256,
+            65_536,
+            1_000_000,
+        );
+        assert_eq!(tight, Some(16_384));
+        assert_eq!(tight.unwrap() % 32, 0);
+
+        // Exhausted budget returns None instead of exceeding the 80% cap
+        let exhausted = super::plan_double_buffer_chunk_rows_from_budget(
+            512u64 * MIB,
+            0,
+            1024u64 * MIB,
+            8192,
+            slot_cap,
+            256,
+            65_536,
+            10_000,
+        );
+        assert_eq!(exhausted, None);
+
+        // Ascend FP16 GRM counterexample: 224 MiB free + 384 MiB retained staging -> 80% = 486.4 MiB;
+        // staging(384) + grm_out(16) + fp32_panel(128) + fp16_panel(64) + workspace(64) = 656 MiB -> None
+        let ascend_budget = (608u64 * MIB).saturating_mul(4) / 5;
+        let ascend_reserved = (16 + 128 + 64 + 64) * MIB;
+        let ascend_fp16 = super::plan_double_buffer_chunk_rows_from_budget(
+            ascend_budget,
+            384u64 * MIB,
+            ascend_reserved,
+            512 + 16,
+            128u64 * MIB,
+            256,
+            32_768,
+            100_000,
+        );
+        assert_eq!(ascend_fp16, None);
+
+        // Positive remainder smaller than 2 * min_rows * bytes_per_row also returns None
+        let under_min = super::plan_double_buffer_chunk_rows_from_budget(
+            1024u64 * MIB,
+            0,
+            1024u64 * MIB - MIB,
+            8192,
+            slot_cap,
+            256,
+            65_536,
+            10_000,
+        );
+        assert_eq!(under_min, None);
     }
 }

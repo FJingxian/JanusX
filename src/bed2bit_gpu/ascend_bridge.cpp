@@ -8,10 +8,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -132,10 +134,15 @@ struct AscendApi {
         uint64_t*, aclOpExecutor**
     );
     using FnReduceSumRun = aclnnStatus (*)(void*, uint64_t, aclOpExecutor*, aclrtStream);
+    using FnUnpackBed2BitF32 = int (*)(
+        aclrtStream, const uint8_t*, const float*, const uint32_t*, float*,
+        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t
+    );
 
     bool available = false;
     bool has_cast = false;
     bool has_fvlmm_ops = false;
+    bool has_unpack_kernel = false;
     std::string load_error;
 
     FnAclInit aclInit = nullptr;
@@ -175,6 +182,7 @@ struct AscendApi {
     FnMulRun mulRun = nullptr;
     FnReduceSumGetWs reduceSumGetWs = nullptr;
     FnReduceSumRun reduceSumRun = nullptr;
+    FnUnpackBed2BitF32 unpackBed2BitF32 = nullptr;
 };
 
 void* dlopen_cann_lib(const char* lib_name, int flags) {
@@ -291,11 +299,52 @@ const AscendApi& load_ascend_api() {
             api.reduceSumGetWs && api.reduceSumRun &&
             api.createIntArray && api.destroyIntArray
         );
+        // Optionally load the Ascend C on-device 2-bit unpack kernel library.
+        const char* disable_unpack = std::getenv("JX_ASCEND_DISABLE_UNPACK_KERNEL");
+        const bool unpack_disabled = (disable_unpack && (disable_unpack[0] == '1' || disable_unpack[0] == 't' || disable_unpack[0] == 'T'));
+        if (api.available && !unpack_disabled) {
+            void* h_ops = nullptr;
+            if (const char* explicit_ops = std::getenv("JX_ASCEND_OPS_LIB"); explicit_ops && explicit_ops[0] != '\0') {
+                h_ops = dlopen(explicit_ops, RTLD_LAZY | RTLD_LOCAL);
+            }
+            if (!h_ops) {
+                Dl_info dli;
+                if (dladdr(reinterpret_cast<const void*>(&load_ascend_api), &dli) != 0 && dli.dli_fname) {
+                    std::string self_path(dli.dli_fname);
+                    const size_t slash = self_path.find_last_of('/');
+                    if (slash != std::string::npos) {
+                        std::string sibling = self_path.substr(0, slash + 1) + "libjx_ascend_bed2bit_ops.so";
+                        h_ops = dlopen(sibling.c_str(), RTLD_LAZY | RTLD_LOCAL);
+                    }
+                }
+            }
+            if (!h_ops) {
+                h_ops = dlopen("libjx_ascend_bed2bit_ops.so", RTLD_LAZY | RTLD_LOCAL);
+            }
+            if (h_ops) {
+                api.unpackBed2BitF32 = reinterpret_cast<AscendApi::FnUnpackBed2BitF32>(
+                    dlsym(h_ops, "jx_ascendc_unpack_bed2bit_f32")
+                );
+                api.has_unpack_kernel = (api.unpackBed2BitF32 != nullptr);
+            }
+        }
         if (!api.available) {
             api.load_error = "Required AscendCL/aclnn symbols missing from CANN runtime libraries";
         }
     });
     return api;
+}
+
+uint32_t parse_ascend_unpack_blocks_env() {
+    const char* raw = std::getenv("JX_ASCEND_UNPACK_BLOCKS");
+    if (!raw || raw[0] == '\0') {
+        return 40u;
+    }
+    long v = std::strtol(raw, nullptr, 10);
+    if (v > 0 && v <= 256) {
+        return static_cast<uint32_t>(v);
+    }
+    return 40u;
 }
 
 void write_err(char* buf, size_t cap, const std::string& msg) {
@@ -354,32 +403,114 @@ bool parse_ascend_device_id_env(uint32_t count, int32_t& out_id, char* err_buf, 
     return true;
 }
 
+static std::mutex& ascend_device_alloc_mutex(int32_t device_id) {
+    static std::mutex map_mu;
+    static std::unordered_map<int32_t, std::unique_ptr<std::mutex>> by_dev;
+    std::lock_guard<std::mutex> guard(map_mu);
+    auto& mu_ptr = by_dev[device_id];
+    if (!mu_ptr) {
+        mu_ptr = std::make_unique<std::mutex>();
+    }
+    return *mu_ptr;
+}
+
+static bool ascend_query_device_mem(
+    const AscendApi& api,
+    uint64_t& out_free,
+    uint64_t& out_total
+) {
+    if (!api.rtGetMemInfo) {
+        return false;
+    }
+    size_t free_mem = 0u;
+    size_t total_mem = 0u;
+    if (api.rtGetMemInfo(ACL_HBM_MEM, &free_mem, &total_mem) == ACL_SUCCESS && total_mem > 0u) {
+        out_free = static_cast<uint64_t>(free_mem);
+        out_total = static_cast<uint64_t>(total_mem);
+        return true;
+    }
+    if (api.rtGetMemInfo(ACL_DDR_MEM, &free_mem, &total_mem) == ACL_SUCCESS && total_mem > 0u) {
+        out_free = static_cast<uint64_t>(free_mem);
+        out_total = static_cast<uint64_t>(total_mem);
+        return true;
+    }
+    return false;
+}
+
+bool ascend_check_hbm_budget_delta(
+    const AscendApi& api,
+    size_t delta_bytes,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (delta_bytes == 0u) {
+        return true;
+    }
+    uint64_t free_mem = 0u;
+    uint64_t total_mem = 0u;
+    if (!ascend_query_device_mem(api, free_mem, total_mem)) {
+        write_err(err_buf, err_cap, "Failed to query Ascend device memory for 80% ceiling guard");
+        return false;
+    }
+    const uint64_t reserve_20pct = total_mem / 5u;
+    if (free_mem <= reserve_20pct || static_cast<uint64_t>(delta_bytes) > (free_mem - reserve_20pct)) {
+        write_err(err_buf, err_cap, "Ascend device allocation exceeds 80% memory ceiling");
+        return false;
+    }
+    return true;
+}
+
 bool ensure_device_buffer(
     const AscendApi& api,
+    int32_t device_id,
     void*& ptr,
     size_t& cap_bytes,
     size_t need_bytes,
     char* err_buf,
-    size_t err_cap
+    size_t err_cap,
+    size_t max_cap_bytes = 0u
 ) {
     const size_t alloc_bytes = std::max<size_t>(need_bytes, 64u);
     if (ptr != nullptr && cap_bytes >= alloc_bytes) {
         return true;
     }
-    const size_t grown = std::max(alloc_bytes, cap_bytes + (cap_bytes >> 2));
+    if (max_cap_bytes > 0u && alloc_bytes > max_cap_bytes) {
+        write_err(err_buf, err_cap, "Ascend device allocation exceeds approved memory budget");
+        return false;
+    }
+    std::lock_guard<std::mutex> alloc_lock(ascend_device_alloc_mutex(device_id));
+    size_t target = std::max(alloc_bytes, cap_bytes + (cap_bytes >> 2));
+    if (max_cap_bytes > 0u && target > max_cap_bytes) {
+        target = max_cap_bytes;
+    }
+    size_t delta = target > cap_bytes ? (target - cap_bytes) : 0u;
+    if (!ascend_check_hbm_budget_delta(api, delta, err_buf, err_cap)) {
+        if (target > alloc_bytes) {
+            target = alloc_bytes;
+            delta = target > cap_bytes ? (target - cap_bytes) : 0u;
+            if (!ascend_check_hbm_budget_delta(api, delta, err_buf, err_cap)) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
     if (ptr != nullptr) {
-        (void)api.rtFree(ptr);
+        aclError free_err = api.rtFree(ptr);
+        if (!check_acl(free_err, "aclrtFree staging buffer", err_buf, err_cap)) {
+            return false;
+        }
         ptr = nullptr;
         cap_bytes = 0;
     }
     void* next = nullptr;
-    aclError err = api.rtMalloc(&next, grown, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclError err = api.rtMalloc(&next, target, ACL_MEM_MALLOC_HUGE_FIRST);
     if (err != ACL_SUCCESS || next == nullptr) {
         check_acl(err, "aclrtMalloc", err_buf, err_cap);
         return false;
     }
     ptr = next;
-    cap_bytes = grown;
+    cap_bytes = target;
     return true;
 }
 
@@ -572,9 +703,69 @@ aclTensor* make_1d_tensor(
     return api.createTensor(dims, 1u, dtype, stride, 0, ACL_FORMAT_ND, dims, 1u, data);
 }
 
-bool run_mm_op(
+static bool sync_stream_checked(
     const AscendApi& api,
     aclrtStream stream,
+    bool& stream_poisoned,
+    const char* context,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!check_acl(api.rtSynchronizeStream(stream), context, err_buf, err_cap)) {
+        stream_poisoned = true;
+        return false;
+    }
+    return true;
+}
+
+static bool ensure_stream_workspace(
+    const AscendApi& api,
+    int32_t device_id,
+    aclrtStream stream,
+    bool& stream_poisoned,
+    void*& ptr,
+    size_t& cap,
+    size_t bytes,
+    char* err_buf,
+    size_t err_cap,
+    size_t max_allowed_bytes = 0u
+) {
+    const size_t alloc_bytes = (bytes > 0u) ? std::max<size_t>(bytes, 64u) : 0u;
+    if (max_allowed_bytes > 0u && alloc_bytes > max_allowed_bytes) {
+        write_err(err_buf, err_cap, "Ascend operator workspace exceeds approved memory budget");
+        return false;
+    }
+    // If an already-retained workspace exceeds the current call's budget cap, sync and
+    // shrink/free it safely before reusing so retained device memory stays within cap.
+    if (max_allowed_bytes > 0u && ptr != nullptr && cap > max_allowed_bytes) {
+        if (!sync_stream_checked(api, stream, stream_poisoned, "sync before workspace shrink", err_buf, err_cap)) {
+            return false;
+        }
+        std::lock_guard<std::mutex> alloc_lock(ascend_device_alloc_mutex(device_id));
+        if (!check_acl(api.rtFree(ptr), "aclrtFree oversized workspace", err_buf, err_cap)) {
+            return false;
+        }
+        ptr = nullptr;
+        cap = 0u;
+    }
+    if (bytes == 0u) return true;
+    if (ptr != nullptr && cap >= alloc_bytes) {
+        return true;
+    }
+    // Operators on this stream can reuse the same workspace in order. Growing
+    // it frees the previous allocation, so wait for its last user first.
+    if (ptr && cap < alloc_bytes &&
+        !sync_stream_checked(api, stream, stream_poisoned, "sync before workspace growth", err_buf, err_cap)) {
+        return false;
+    }
+    return ensure_device_buffer(api, device_id, ptr, cap, bytes, err_buf, err_cap, max_allowed_bytes);
+}
+
+bool run_mm_op(
+    const AscendApi& api,
+    int32_t device_id,
+    aclrtStream stream,
+    bool& stream_poisoned,
     void*& ws_ptr,
     size_t& ws_cap,
     const aclTensor* mat_a,
@@ -583,7 +774,8 @@ bool run_mm_op(
     bool accumulate,
     int8_t cube_math_type,
     char* err_buf,
-    size_t err_cap
+    size_t err_cap,
+    size_t max_ws_bytes = 0u
 ) {
     uint64_t ws_size = 0u;
     aclOpExecutor* executor = nullptr;
@@ -597,7 +789,8 @@ bool run_mm_op(
         if (!check_acl(st, "aclnnMmGetWorkspaceSize", err_buf, err_cap)) {
             return false;
         }
-        if (ws_size > 0u && !ensure_device_buffer(api, ws_ptr, ws_cap, static_cast<size_t>(ws_size), err_buf, err_cap)) {
+        if (!ensure_stream_workspace(api, device_id, stream, stream_poisoned, ws_ptr, ws_cap,
+                                     static_cast<size_t>(ws_size), err_buf, err_cap, max_ws_bytes)) {
             return false;
         }
         st = api.mmRun(ws_size > 0u ? ws_ptr : nullptr, ws_size, executor, stream);
@@ -624,8 +817,9 @@ bool run_mm_op(
         );
     }
     bool ok = check_acl(st, "aclnnInplaceAddmmGetWorkspaceSize", err_buf, err_cap);
-    if (ok && ws_size > 0u) {
-        ok = ensure_device_buffer(api, ws_ptr, ws_cap, static_cast<size_t>(ws_size), err_buf, err_cap);
+    if (ok && (ws_size > 0u || (max_ws_bytes > 0u && ws_ptr != nullptr && ws_cap > max_ws_bytes))) {
+        ok = ensure_stream_workspace(api, device_id, stream, stream_poisoned, ws_ptr, ws_cap,
+                                     static_cast<size_t>(ws_size), err_buf, err_cap, max_ws_bytes);
     }
     if (ok) {
         st = api.inplaceAddmmRun(ws_size > 0u ? ws_ptr : nullptr, ws_size, executor, stream);
@@ -651,6 +845,16 @@ static void sim_shared_buffer_step(
     }
 }
 
+static void sim_pinned_host_step(
+    size_t& cur_cap,
+    size_t need_bytes
+) {
+    const size_t alloc_bytes = std::max<size_t>(need_bytes, 64u);
+    if (cur_cap < alloc_bytes) {
+        cur_cap = std::max(alloc_bytes, cur_cap + (cur_cap >> 2));
+    }
+}
+
 } // namespace
 
 // =============================================================================
@@ -666,6 +870,8 @@ struct JxAscendBed2BitCtx {
     int8_t cube_math_type = CUBE_MATH_KEEP_DTYPE;
 
     mutable std::mutex staging_mu;
+    bool stream_poisoned = false;
+    bool async_cleanup_failed = false;
     void* buf_panel = nullptr;
     size_t cap_panel = 0;
     void* buf_panel_fp16 = nullptr;
@@ -684,10 +890,18 @@ struct JxAscendBed2BitCtx {
     size_t cap_grm_out = 0;
     void* buf_workspace = nullptr;
     size_t cap_workspace = 0;
+    void* buf_packed = nullptr;
+    size_t cap_packed = 0;
+    void* buf_luts = nullptr;
+    size_t cap_luts = 0;
 
     // Pinned host staging buffers for fast DMA H2D / D2H.
     void* host_panel = nullptr;
     size_t cap_host_panel = 0;
+    void* host_packed = nullptr;
+    size_t cap_host_packed = 0;
+    void* host_luts = nullptr;
+    size_t cap_host_luts = 0;
     void* host_t = nullptr;
     size_t cap_host_t = 0;
     void* host_y = nullptr;
@@ -706,7 +920,9 @@ struct JxAscendBed2BitCtx {
             + static_cast<uint64_t>(cap_out)
             + static_cast<uint64_t>(cap_d_vec)
             + static_cast<uint64_t>(cap_grm_out)
-            + static_cast<uint64_t>(cap_workspace);
+            + static_cast<uint64_t>(cap_workspace)
+            + static_cast<uint64_t>(cap_packed)
+            + static_cast<uint64_t>(cap_luts);
     }
 };
 
@@ -726,7 +942,15 @@ struct JxAscendPackedMatrix {
     uint32_t n = 0;
     uint32_t bytes_per_snp = 0;
     bool use_row_indices = false;
+    // Optional NPU-resident compact 2-bit buffers used by the Ascend C unpack kernel.
+    void* d_packed = nullptr;
+    void* d_luts = nullptr;
+    void* d_row_idx = nullptr;
+    size_t d_packed_bytes = 0;
+    size_t d_luts_bytes = 0;
+    size_t d_row_idx_bytes = 0;
     // Optional NPU-resident unpacked f32 matrix when it fits cleanly in HBM.
+    bool allow_dense_f32_materialize = true;
     mutable void* buf_dense_f32 = nullptr;
     mutable bool dense_attempted = false;
 };
@@ -745,15 +969,24 @@ struct JxAscendFvlmmAsyncSlot {
     size_t cap_proj = 0;
     void* buf_ws = nullptr;
     size_t cap_ws = 0;
+    void* buf_packed = nullptr;
+    size_t cap_packed = 0;
+    void* buf_luts = nullptr;
+    size_t cap_luts = 0;
 
     void* host_panel = nullptr;
     size_t cap_host_panel = 0;
+    void* host_packed = nullptr;
+    size_t cap_host_packed = 0;
+    void* host_luts = nullptr;
+    size_t cap_host_luts = 0;
     void* host_d = nullptr;
     size_t cap_host_d = 0;
     void* host_proj = nullptr;
     size_t cap_host_proj = 0;
 
     bool in_flight = false;
+    bool poisoned = false;
     uint32_t m_rows = 0;
     uint32_t proj_k = 0;
 };
@@ -772,11 +1005,16 @@ struct JxAscendGrmAccum {
     uint32_t flush_every = 16;
     uint32_t chunks_in_gpu = 0;
     bool use_fp16 = false;
+    bool use_unpack_kernel = false;
     size_t grm_bytes = 0;
     void* buf_panel = nullptr;
     void* buf_panel_fp16 = nullptr;
+    void* buf_packed = nullptr;
+    void* buf_luts = nullptr;
     void* buf_grm_out = nullptr;
     void* host_panel = nullptr;
+    void* host_packed = nullptr;
+    void* host_luts = nullptr;
     void* host_grm = nullptr;
 };
 
@@ -788,6 +1026,108 @@ static bool bind_ctx(const AscendApi& api, const JxAscendBed2BitCtx* ctx, char* 
     return check_acl(api.rtSetCurrentContext(ctx->acl_ctx), "aclrtSetCurrentContext", err_buf, err_cap);
 }
 
+static bool check_stream_usable(
+    bool stream_poisoned,
+    const char* context,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!stream_poisoned) return true;
+    write_err(
+        err_buf, err_cap,
+        std::string("Ascend ") + context + " aborted: previous stream drain failed; staging buffers cannot be reused"
+    );
+    return false;
+}
+
+static void drain_enqueued_on_error(
+    const AscendApi& api,
+    aclrtStream stream,
+    bool& stream_poisoned
+) {
+    if (!stream || stream_poisoned) return;
+    if (api.rtSynchronizeStream(stream) != ACL_SUCCESS) {
+        stream_poisoned = true;
+    }
+}
+
+// Stages a compact 2-bit slab + LUTs into pinned host memory, uploads via async H2D
+// (~16x smaller than FP32), and launches the Ascend C on-device unpack kernel into buf_panel.
+static bool enqueue_stream_packed_unpack_slab(
+    const AscendApi& api,
+    aclrtStream stream,
+    void* buf_packed,
+    void* buf_luts,
+    void* host_packed,
+    void* host_luts,
+    void* buf_panel,
+    const uint8_t* packed,
+    const uint32_t* row_indices,
+    const float* lut4,
+    uint32_t row_start,
+    uint32_t cur_m,
+    uint32_t n,
+    uint32_t bytes_per_snp,
+    uint32_t unpack_blocks,
+    bool& stream_has_pending,
+    const char* context,
+    char* err_buf,
+    size_t err_cap
+) {
+    const size_t cur_packed_bytes = static_cast<size_t>(cur_m) * static_cast<size_t>(bytes_per_snp);
+    const size_t cur_luts_bytes = static_cast<size_t>(cur_m) * 4u * sizeof(float);
+    if (!row_indices) {
+        std::memcpy(
+            host_packed,
+            packed + static_cast<size_t>(row_start) * static_cast<size_t>(bytes_per_snp),
+            cur_packed_bytes
+        );
+    } else {
+        uint8_t* dst = static_cast<uint8_t*>(host_packed);
+        for (uint32_t r = 0u; r < cur_m; ++r) {
+            const uint32_t src_r = row_indices[row_start + r];
+            std::memcpy(
+                dst + static_cast<size_t>(r) * static_cast<size_t>(bytes_per_snp),
+                packed + static_cast<size_t>(src_r) * static_cast<size_t>(bytes_per_snp),
+                bytes_per_snp
+            );
+        }
+    }
+    std::memcpy(
+        host_luts,
+        lut4 + static_cast<size_t>(row_start) * 4u,
+        cur_luts_bytes
+    );
+    if (!check_acl(
+            api.rtMemcpyAsync(buf_packed, cur_packed_bytes, host_packed, cur_packed_bytes, ACL_MEMCPY_HOST_TO_DEVICE, stream),
+            context, err_buf, err_cap)) {
+        return false;
+    }
+    stream_has_pending = true;
+    if (!check_acl(
+            api.rtMemcpyAsync(buf_luts, cur_luts_bytes, host_luts, cur_luts_bytes, ACL_MEMCPY_HOST_TO_DEVICE, stream),
+            context, err_buf, err_cap)) {
+        return false;
+    }
+    const int urc = api.unpackBed2BitF32(
+        stream,
+        static_cast<const uint8_t*>(buf_packed),
+        static_cast<const float*>(buf_luts),
+        nullptr,
+        static_cast<float*>(buf_panel),
+        0u,
+        cur_m,
+        n,
+        bytes_per_snp,
+        unpack_blocks
+    );
+    if (urc != 0) {
+        write_err(err_buf, err_cap, std::string("Ascend C unpack kernel failed in ") + context + " (rc=" + std::to_string(urc) + ")");
+        return false;
+    }
+    return true;
+}
+
 static bool query_live_hbm(
     const AscendApi& api,
     const JxAscendBed2BitCtx* ctx,
@@ -795,20 +1135,8 @@ static bool query_live_hbm(
     uint64_t& out_total
 ) {
     if (!ctx || !ctx->acl_ctx) return false;
-    (void)api.rtSetCurrentContext(ctx->acl_ctx);
-    size_t free_mem = 0u;
-    size_t total_mem = 0u;
-    if (api.rtGetMemInfo(ACL_HBM_MEM, &free_mem, &total_mem) == ACL_SUCCESS && total_mem > 0u) {
-        out_free = static_cast<uint64_t>(free_mem);
-        out_total = static_cast<uint64_t>(total_mem);
-        return true;
-    }
-    if (api.rtGetMemInfo(ACL_DDR_MEM, &free_mem, &total_mem) == ACL_SUCCESS && total_mem > 0u) {
-        out_free = static_cast<uint64_t>(free_mem);
-        out_total = static_cast<uint64_t>(total_mem);
-        return true;
-    }
-    return false;
+    if (api.rtSetCurrentContext(ctx->acl_ctx) != ACL_SUCCESS) return false;
+    return ascend_query_device_mem(api, out_free, out_total);
 }
 
 static bool grm_f32_fits_ascend_budget(
@@ -837,12 +1165,57 @@ static bool grm_f32_fits_ascend_budget(
 
 // Lazily materializes a compact resident matrix into NPU HBM if it fits within
 // min(free_hbm / 3, 4 GiB), so repeated PCG/RSVD iterations avoid host unpack & PCIe H2D.
+static bool ascend_can_materialize_dense_f32(
+    const AscendApi& api,
+    const JxAscendBed2BitCtx* ctx,
+    uint32_t m_rows,
+    uint32_t n,
+    uint64_t* out_dense_bytes
+) {
+    const uint64_t dense_bytes_u64 =
+        static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(n) * sizeof(float);
+    if (out_dense_bytes) *out_dense_bytes = dense_bytes_u64;
+    constexpr uint64_t MAX_RESIDENT_DENSE_BYTES = 4ull * 1024ull * 1024ull * 1024ull;
+    if (dense_bytes_u64 == 0u || dense_bytes_u64 > MAX_RESIDENT_DENSE_BYTES) {
+        return false;
+    }
+    uint64_t free_mem = 0u;
+    uint64_t total_mem = 0u;
+    if (!query_live_hbm(api, ctx, free_mem, total_mem) || dense_bytes_u64 > (free_mem / 3u)) {
+        return false;
+    }
+    const uint64_t reserve_20pct = total_mem / 5u;
+    return free_mem > reserve_20pct && dense_bytes_u64 <= (free_mem - reserve_20pct);
+}
+
+static bool free_workspace_locked(
+    const AscendApi& api,
+    JxAscendBed2BitCtx* ctx,
+    const char* sync_context,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx->buf_workspace) return true;
+    if (!sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, sync_context, err_buf, err_cap)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> alloc_lock(ascend_device_alloc_mutex(ctx->device_id));
+    if (!check_acl(api.rtFree(ctx->buf_workspace), "aclrtFree oversized workspace", err_buf, err_cap)) {
+        return false;
+    }
+    ctx->buf_workspace = nullptr;
+    ctx->cap_workspace = 0u;
+    return true;
+}
+
 static void maybe_materialize_dense_f32_locked(
     const AscendApi& api,
     JxAscendBed2BitCtx* ctx,
-    const JxAscendPackedMatrix* mat
+    const JxAscendPackedMatrix* mat,
+    uint64_t staging_budget_cap_bytes = 0u,
+    uint64_t min_extra_staging_bytes = 0u
 ) {
-    if (mat->dense_attempted || mat->buf_dense_f32 != nullptr) return;
+    if (ctx->stream_poisoned || !mat->allow_dense_f32_materialize || mat->d_packed != nullptr || api.has_unpack_kernel || mat->dense_attempted || mat->buf_dense_f32 != nullptr) return;
     mat->dense_attempted = true;
 
     const uint64_t dense_bytes_u64 =
@@ -851,16 +1224,38 @@ static void maybe_materialize_dense_f32_locked(
     if (dense_bytes_u64 == 0u || dense_bytes_u64 > MAX_RESIDENT_DENSE_BYTES) {
         return;
     }
+    if (staging_budget_cap_bytes > 0u) {
+        const uint64_t non_ws_retained = ctx->retained_staging_bytes_locked()
+            - static_cast<uint64_t>(ctx->cap_workspace);
+        if (dense_bytes_u64 > staging_budget_cap_bytes ||
+            non_ws_retained > staging_budget_cap_bytes - dense_bytes_u64 ||
+            min_extra_staging_bytes > staging_budget_cap_bytes - dense_bytes_u64 - non_ws_retained) {
+            return;
+        }
+        if (ctx->buf_workspace != nullptr &&
+            static_cast<uint64_t>(ctx->cap_workspace) > staging_budget_cap_bytes - dense_bytes_u64 - non_ws_retained) {
+            char tmp_ws_err[256] = {0};
+            if (!free_workspace_locked(api, ctx, "sync before dense materialize workspace shrink", tmp_ws_err, sizeof(tmp_ws_err))) {
+                return;
+            }
+        }
+    }
     uint64_t free_mem = 0u;
     uint64_t total_mem = 0u;
     if (!query_live_hbm(api, ctx, free_mem, total_mem) || dense_bytes_u64 > (free_mem / 3u)) {
         return;
     }
-
     void* d_dense = nullptr;
-    if (api.rtMalloc(&d_dense, static_cast<size_t>(dense_bytes_u64), ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS ||
-        !d_dense) {
-        return;
+    {
+        std::lock_guard<std::mutex> alloc_lock(ascend_device_alloc_mutex(ctx->device_id));
+        char guard_err[128] = {0};
+        if (!ascend_check_hbm_budget_delta(api, static_cast<size_t>(dense_bytes_u64), guard_err, sizeof(guard_err))) {
+            return;
+        }
+        if (api.rtMalloc(&d_dense, static_cast<size_t>(dense_bytes_u64), ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS ||
+            !d_dense) {
+            return;
+        }
     }
 
     const uint32_t slab_cap = std::min(mat->m_rows, choose_panel_slab_rows(mat->n, sizeof(float)));
@@ -903,24 +1298,107 @@ static int run_ztz_stream_slabs_locked(
     double* out_y_f64,
     uint32_t accumulate_into_out,
     const void* resident_dense_f32,
+    const JxAscendPackedMatrix* resident_hbm_packed,
+    uint64_t staging_budget_cap_bytes,
     char* err_buf,
     size_t err_cap
 ) {
+    if (!check_stream_usable(ctx->stream_poisoned, "ztz", err_buf, err_cap)) {
+        return -2;
+    }
+    const bool use_hbm_unpack = (
+        resident_dense_f32 == nullptr &&
+        resident_hbm_packed != nullptr &&
+        resident_hbm_packed->d_packed != nullptr &&
+        resident_hbm_packed->d_luts != nullptr &&
+        api.has_unpack_kernel
+    );
+    const bool use_stream_unpack = (
+        resident_dense_f32 == nullptr &&
+        !use_hbm_unpack &&
+        api.has_unpack_kernel
+    );
+    const uint32_t unpack_blocks = (use_hbm_unpack || use_stream_unpack) ? parse_ascend_unpack_blocks_env() : 0u;
     const uint32_t slab_cap = std::min(m_rows, choose_panel_slab_rows(n, sizeof(float)));
     const size_t panel_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(n) * sizeof(float);
+    const size_t packed_slab_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(bytes_per_snp);
+    const size_t luts_slab_bytes = static_cast<size_t>(slab_cap) * 4u * sizeof(float);
     const size_t v_bytes = static_cast<size_t>(n) * static_cast<size_t>(k) * sizeof(float);
     const size_t t_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(k) * sizeof(float);
     const size_t y_bytes = v_bytes;
 
-    if (!ensure_device_buffer(api, ctx->buf_v, ctx->cap_v, v_bytes, err_buf, err_cap) ||
-        !ensure_device_buffer(api, ctx->buf_t, ctx->cap_t, t_bytes, err_buf, err_cap) ||
-        !ensure_device_buffer(api, ctx->buf_y, ctx->cap_y, y_bytes, err_buf, err_cap) ||
+    const uint64_t dense_bytes = resident_dense_f32
+        ? static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(n) * sizeof(float)
+        : 0u;
+    auto non_ws_min_cap = [](size_t cur_cap, size_t need_bytes) -> uint64_t {
+        return static_cast<uint64_t>(std::max(cur_cap, std::max<size_t>(need_bytes, 64u)));
+    };
+    auto min_non_ws_locked = [&]() -> uint64_t {
+        const uint64_t fixed_non_ws = static_cast<uint64_t>(ctx->cap_panel_fp16)
+            + static_cast<uint64_t>(ctx->cap_out)
+            + static_cast<uint64_t>(ctx->cap_d_vec)
+            + static_cast<uint64_t>(ctx->cap_grm_out)
+            + dense_bytes;
+        const uint64_t min_panel = !resident_dense_f32
+            ? non_ws_min_cap(ctx->cap_panel, panel_bytes)
+            : static_cast<uint64_t>(ctx->cap_panel);
+        const uint64_t min_packed = (!resident_dense_f32 && use_stream_unpack)
+            ? non_ws_min_cap(ctx->cap_packed, packed_slab_bytes)
+            : static_cast<uint64_t>(ctx->cap_packed);
+        const uint64_t min_luts = (!resident_dense_f32 && use_stream_unpack)
+            ? non_ws_min_cap(ctx->cap_luts, luts_slab_bytes)
+            : static_cast<uint64_t>(ctx->cap_luts);
+        return fixed_non_ws
+            + min_panel + min_packed + min_luts
+            + non_ws_min_cap(ctx->cap_v, v_bytes)
+            + non_ws_min_cap(ctx->cap_t, t_bytes)
+            + non_ws_min_cap(ctx->cap_y, y_bytes);
+    };
+    if (staging_budget_cap_bytes > 0u) {
+        const uint64_t min_non_ws = min_non_ws_locked();
+        if (min_non_ws > staging_budget_cap_bytes) {
+            write_err(err_buf, err_cap, "Ascend device staging exceeds approved memory budget");
+            return -4;
+        }
+        if (ctx->buf_workspace != nullptr &&
+            static_cast<uint64_t>(ctx->cap_workspace) > staging_budget_cap_bytes - min_non_ws) {
+            if (!free_workspace_locked(api, ctx, "sync before ztz staging alloc workspace shrink", err_buf, err_cap)) {
+                return -4;
+            }
+        }
+    }
+    auto ensure_non_ws_buf = [&](void*& ptr, size_t& cap, size_t need) -> bool {
+        size_t max_cap = 0u;
+        if (staging_budget_cap_bytes > 0u) {
+            const uint64_t other_min = min_non_ws_locked() - non_ws_min_cap(cap, need)
+                + static_cast<uint64_t>(ctx->cap_workspace);
+            if (other_min >= staging_budget_cap_bytes) {
+                write_err(err_buf, err_cap, "Ascend device staging exceeds approved memory budget");
+                return false;
+            }
+            max_cap = static_cast<size_t>(std::min<uint64_t>(staging_budget_cap_bytes - other_min, SIZE_MAX));
+        }
+        return ensure_device_buffer(api, ctx->device_id, ptr, cap, need, err_buf, err_cap, max_cap);
+    };
+
+    if (!ensure_non_ws_buf(ctx->buf_v, ctx->cap_v, v_bytes) ||
+        !ensure_non_ws_buf(ctx->buf_t, ctx->cap_t, t_bytes) ||
+        !ensure_non_ws_buf(ctx->buf_y, ctx->cap_y, y_bytes) ||
         !ensure_pinned_host_buffer(api, ctx->host_y, ctx->cap_host_y, y_bytes, err_buf, err_cap)) {
         return -4;
     }
     if (!resident_dense_f32) {
-        if (!ensure_device_buffer(api, ctx->buf_panel, ctx->cap_panel, panel_bytes, err_buf, err_cap) ||
-            !ensure_pinned_host_buffer(api, ctx->host_panel, ctx->cap_host_panel, panel_bytes, err_buf, err_cap)) {
+        if (!ensure_non_ws_buf(ctx->buf_panel, ctx->cap_panel, panel_bytes)) {
+            return -4;
+        }
+        if (use_stream_unpack) {
+            if (!ensure_non_ws_buf(ctx->buf_packed, ctx->cap_packed, packed_slab_bytes) ||
+                !ensure_non_ws_buf(ctx->buf_luts, ctx->cap_luts, luts_slab_bytes) ||
+                !ensure_pinned_host_buffer(api, ctx->host_packed, ctx->cap_host_packed, packed_slab_bytes, err_buf, err_cap) ||
+                !ensure_pinned_host_buffer(api, ctx->host_luts, ctx->cap_host_luts, luts_slab_bytes, err_buf, err_cap)) {
+                return -4;
+            }
+        } else if (!use_hbm_unpack && !ensure_pinned_host_buffer(api, ctx->host_panel, ctx->cap_host_panel, panel_bytes, err_buf, err_cap)) {
             return -4;
         }
     }
@@ -939,6 +1417,7 @@ static int run_ztz_stream_slabs_locked(
     }
 
     int rc = 0;
+    bool stream_has_pending = false;
     for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_cap) {
         const uint32_t cur_m = std::min(slab_cap, m_rows - slab_start);
         const size_t cur_panel_bytes = static_cast<size_t>(cur_m) * static_cast<size_t>(n) * sizeof(float);
@@ -950,6 +1429,38 @@ static int run_ztz_stream_slabs_locked(
             void* base_ptr = const_cast<void*>(resident_dense_f32);
             ten_z = make_2d_tensor(api, base_ptr, cur_m, n, ACL_FLOAT, false, m_rows, n, offset);
             ten_zt = make_2d_tensor(api, base_ptr, cur_m, n, ACL_FLOAT, true, m_rows, n, offset);
+        } else if (use_hbm_unpack) {
+            const int urc = api.unpackBed2BitF32(
+                ctx->stream,
+                static_cast<const uint8_t*>(resident_hbm_packed->d_packed),
+                static_cast<const float*>(resident_hbm_packed->d_luts),
+                static_cast<const uint32_t*>(resident_hbm_packed->d_row_idx),
+                static_cast<float*>(ctx->buf_panel),
+                slab_start,
+                cur_m,
+                n,
+                bytes_per_snp,
+                unpack_blocks
+            );
+            if (urc != 0) {
+                write_err(err_buf, err_cap, "Ascend C unpack kernel failed in ztz (rc=" + std::to_string(urc) + ")");
+                rc = -7;
+                break;
+            }
+            stream_has_pending = true;
+            ten_z = make_2d_tensor(api, ctx->buf_panel, cur_m, n, ACL_FLOAT, false, cur_m, n, 0);
+            ten_zt = make_2d_tensor(api, ctx->buf_panel, cur_m, n, ACL_FLOAT, true, cur_m, n, 0);
+        } else if (use_stream_unpack) {
+            if (!enqueue_stream_packed_unpack_slab(
+                    api, ctx->stream,
+                    ctx->buf_packed, ctx->buf_luts, ctx->host_packed, ctx->host_luts, ctx->buf_panel,
+                    packed, row_indices, lut4, slab_start, cur_m, n, bytes_per_snp, unpack_blocks,
+                    stream_has_pending, "ztz", err_buf, err_cap)) {
+                rc = -5;
+                break;
+            }
+            ten_z = make_2d_tensor(api, ctx->buf_panel, cur_m, n, ACL_FLOAT, false, cur_m, n, 0);
+            ten_zt = make_2d_tensor(api, ctx->buf_panel, cur_m, n, ACL_FLOAT, true, cur_m, n, 0);
         } else {
             unpack_bed2bit_to_f32(
                 packed, bytes_per_snp, row_indices, slab_start, cur_m, n,
@@ -961,6 +1472,7 @@ static int run_ztz_stream_slabs_locked(
                 rc = -5;
                 break;
             }
+            stream_has_pending = true;
             ten_z = make_2d_tensor(api, ctx->buf_panel, cur_m, n, ACL_FLOAT, false, cur_m, n, 0);
             ten_zt = make_2d_tensor(api, ctx->buf_panel, cur_m, n, ACL_FLOAT, true, cur_m, n, 0);
         }
@@ -974,18 +1486,44 @@ static int run_ztz_stream_slabs_locked(
             break;
         }
 
-        const bool ok1 = run_mm_op(
-            api, ctx->stream, ctx->buf_workspace, ctx->cap_workspace,
-            ten_z, ten_v, ten_t, false, ctx->cube_math_type, err_buf, err_cap
+        auto compute_ws_limit_locked = [&](size_t& out_ws_limit) -> bool {
+            out_ws_limit = 0u;
+            if (staging_budget_cap_bytes == 0u) return true;
+            const uint64_t other = ctx->retained_staging_bytes_locked()
+                - static_cast<uint64_t>(ctx->cap_workspace)
+                + dense_bytes;
+            if (other > staging_budget_cap_bytes) {
+                write_err(err_buf, err_cap, "Ascend device staging exceeds approved memory budget");
+                return false;
+            }
+            // Exact budget (other == cap): allow 0-byte workspace (and shrink/free any
+            // retained workspace via max_ws_bytes = 1u) while rejecting any ws_size > 0.
+            out_ws_limit = (staging_budget_cap_bytes == other)
+                ? 1u
+                : static_cast<size_t>(std::min<uint64_t>(staging_budget_cap_bytes - other, SIZE_MAX));
+            return true;
+        };
+        size_t ws_limit = 0u;
+        const bool ok1 = compute_ws_limit_locked(ws_limit) && run_mm_op(
+            api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace,
+            ten_z, ten_v, ten_t, false, ctx->cube_math_type, err_buf, err_cap, ws_limit
         );
-        const bool ok2 = ok1 && run_mm_op(
-            api, ctx->stream, ctx->buf_workspace, ctx->cap_workspace,
-            ten_zt, ten_t, ten_y, slab_start > 0u, ctx->cube_math_type, err_buf, err_cap
+        if (ok1) {
+            stream_has_pending = true;
+        }
+        const bool ok2 = ok1 && compute_ws_limit_locked(ws_limit) && run_mm_op(
+            api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace,
+            ten_zt, ten_t, ten_y, slab_start > 0u, ctx->cube_math_type, err_buf, err_cap, ws_limit
         );
 
-        // Sync before next slab overwrites ctx->host_panel.
-        const bool ok3 = ok2 && (resident_dense_f32 != nullptr ||
-            check_acl(api.rtSynchronizeStream(ctx->stream), "sync slab in ztz", err_buf, err_cap));
+        // Sync before next slab overwrites ctx->host_panel (not needed when Z is HBM-resident).
+        bool ok3 = ok2;
+        if (ok2 && resident_dense_f32 == nullptr && !use_hbm_unpack) {
+            ok3 = sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync slab in ztz", err_buf, err_cap);
+            if (ok3) {
+                stream_has_pending = false;
+            }
+        }
 
         api.destroyTensor(ten_z);
         api.destroyTensor(ten_zt);
@@ -998,12 +1536,22 @@ static int run_ztz_stream_slabs_locked(
 
     api.destroyTensor(ten_v);
     api.destroyTensor(ten_y);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        if (stream_has_pending && !ctx->stream_poisoned) {
+            drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+        }
+        return rc;
+    }
 
     if (!check_acl(
             api.rtMemcpyAsync(ctx->host_y, y_bytes, ctx->buf_y, y_bytes, ACL_MEMCPY_DEVICE_TO_HOST, ctx->stream),
-            "D2H Y in ztz", err_buf, err_cap) ||
-        !check_acl(api.rtSynchronizeStream(ctx->stream), "sync D2H Y in ztz", err_buf, err_cap)) {
+            "D2H Y in ztz", err_buf, err_cap)) {
+        if (stream_has_pending) {
+            drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+        }
+        return -8;
+    }
+    if (!sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync D2H Y in ztz", err_buf, err_cap)) {
         return -8;
     }
 
@@ -1036,24 +1584,107 @@ static int run_gemm_adj_slabs_locked(
     double* out_y_f64,
     uint32_t accumulate_into_out,
     const void* resident_dense_f32,
+    const JxAscendPackedMatrix* resident_hbm_packed,
     uint32_t resident_total_rows,
+    uint64_t staging_budget_cap_bytes,
     char* err_buf,
     size_t err_cap
 ) {
+    if (!check_stream_usable(ctx->stream_poisoned, "gemm_adj", err_buf, err_cap)) {
+        return -2;
+    }
+    const bool use_hbm_unpack = (
+        resident_dense_f32 == nullptr &&
+        resident_hbm_packed != nullptr &&
+        resident_hbm_packed->d_packed != nullptr &&
+        resident_hbm_packed->d_luts != nullptr &&
+        api.has_unpack_kernel
+    );
+    const bool use_stream_unpack = (
+        resident_dense_f32 == nullptr &&
+        !use_hbm_unpack &&
+        api.has_unpack_kernel
+    );
+    const uint32_t unpack_blocks = (use_hbm_unpack || use_stream_unpack) ? parse_ascend_unpack_blocks_env() : 0u;
     const uint32_t slab_cap = std::min(m_rows, choose_panel_slab_rows(n, sizeof(float)));
     const size_t panel_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(n) * sizeof(float);
+    const size_t packed_slab_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(bytes_per_snp);
+    const size_t luts_slab_bytes = static_cast<size_t>(slab_cap) * 4u * sizeof(float);
     const size_t t_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(k) * sizeof(float);
     const size_t y_bytes = static_cast<size_t>(n) * static_cast<size_t>(k) * sizeof(float);
 
-    if (!ensure_device_buffer(api, ctx->buf_t, ctx->cap_t, t_bytes, err_buf, err_cap) ||
-        !ensure_device_buffer(api, ctx->buf_y, ctx->cap_y, y_bytes, err_buf, err_cap) ||
+    const uint64_t dense_bytes = resident_dense_f32
+        ? static_cast<uint64_t>(resident_total_rows) * static_cast<uint64_t>(n) * sizeof(float)
+        : 0u;
+    auto non_ws_min_cap = [](size_t cur_cap, size_t need_bytes) -> uint64_t {
+        return static_cast<uint64_t>(std::max(cur_cap, std::max<size_t>(need_bytes, 64u)));
+    };
+    auto min_non_ws_locked = [&]() -> uint64_t {
+        const uint64_t fixed_non_ws = static_cast<uint64_t>(ctx->cap_panel_fp16)
+            + static_cast<uint64_t>(ctx->cap_v)
+            + static_cast<uint64_t>(ctx->cap_out)
+            + static_cast<uint64_t>(ctx->cap_d_vec)
+            + static_cast<uint64_t>(ctx->cap_grm_out)
+            + dense_bytes;
+        const uint64_t min_panel = !resident_dense_f32
+            ? non_ws_min_cap(ctx->cap_panel, panel_bytes)
+            : static_cast<uint64_t>(ctx->cap_panel);
+        const uint64_t min_packed = (!resident_dense_f32 && use_stream_unpack)
+            ? non_ws_min_cap(ctx->cap_packed, packed_slab_bytes)
+            : static_cast<uint64_t>(ctx->cap_packed);
+        const uint64_t min_luts = (!resident_dense_f32 && use_stream_unpack)
+            ? non_ws_min_cap(ctx->cap_luts, luts_slab_bytes)
+            : static_cast<uint64_t>(ctx->cap_luts);
+        return fixed_non_ws
+            + min_panel + min_packed + min_luts
+            + non_ws_min_cap(ctx->cap_t, t_bytes)
+            + non_ws_min_cap(ctx->cap_y, y_bytes);
+    };
+    if (staging_budget_cap_bytes > 0u) {
+        const uint64_t min_non_ws = min_non_ws_locked();
+        if (min_non_ws > staging_budget_cap_bytes) {
+            write_err(err_buf, err_cap, "Ascend device staging exceeds approved memory budget");
+            return -4;
+        }
+        if (ctx->buf_workspace != nullptr &&
+            static_cast<uint64_t>(ctx->cap_workspace) > staging_budget_cap_bytes - min_non_ws) {
+            if (!free_workspace_locked(api, ctx, "sync before gemm_adj staging alloc workspace shrink", err_buf, err_cap)) {
+                return -4;
+            }
+        }
+    }
+    auto ensure_non_ws_buf = [&](void*& ptr, size_t& cap, size_t need) -> bool {
+        size_t max_cap = 0u;
+        if (staging_budget_cap_bytes > 0u) {
+            const uint64_t other_min = min_non_ws_locked() - non_ws_min_cap(cap, need)
+                + static_cast<uint64_t>(ctx->cap_workspace);
+            if (other_min >= staging_budget_cap_bytes) {
+                write_err(err_buf, err_cap, "Ascend device staging exceeds approved memory budget");
+                return false;
+            }
+            max_cap = static_cast<size_t>(std::min<uint64_t>(staging_budget_cap_bytes - other_min, SIZE_MAX));
+        }
+        return ensure_device_buffer(api, ctx->device_id, ptr, cap, need, err_buf, err_cap, max_cap);
+    };
+
+    if (!ensure_non_ws_buf(ctx->buf_t, ctx->cap_t, t_bytes) ||
+        !ensure_non_ws_buf(ctx->buf_y, ctx->cap_y, y_bytes) ||
         !ensure_pinned_host_buffer(api, ctx->host_t, ctx->cap_host_t, t_bytes, err_buf, err_cap) ||
         !ensure_pinned_host_buffer(api, ctx->host_y, ctx->cap_host_y, y_bytes, err_buf, err_cap)) {
         return -4;
     }
     if (!resident_dense_f32) {
-        if (!ensure_device_buffer(api, ctx->buf_panel, ctx->cap_panel, panel_bytes, err_buf, err_cap) ||
-            !ensure_pinned_host_buffer(api, ctx->host_panel, ctx->cap_host_panel, panel_bytes, err_buf, err_cap)) {
+        if (!ensure_non_ws_buf(ctx->buf_panel, ctx->cap_panel, panel_bytes)) {
+            return -4;
+        }
+        if (use_stream_unpack) {
+            if (!ensure_non_ws_buf(ctx->buf_packed, ctx->cap_packed, packed_slab_bytes) ||
+                !ensure_non_ws_buf(ctx->buf_luts, ctx->cap_luts, luts_slab_bytes) ||
+                !ensure_pinned_host_buffer(api, ctx->host_packed, ctx->cap_host_packed, packed_slab_bytes, err_buf, err_cap) ||
+                !ensure_pinned_host_buffer(api, ctx->host_luts, ctx->cap_host_luts, luts_slab_bytes, err_buf, err_cap)) {
+                return -4;
+            }
+        } else if (!use_hbm_unpack && !ensure_pinned_host_buffer(api, ctx->host_panel, ctx->cap_host_panel, panel_bytes, err_buf, err_cap)) {
             return -4;
         }
     }
@@ -1065,6 +1696,7 @@ static int run_gemm_adj_slabs_locked(
     }
 
     int rc = 0;
+    bool stream_has_pending = false;
     for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_cap) {
         const uint32_t cur_m = std::min(slab_cap, m_rows - slab_start);
         const size_t cur_panel_bytes = static_cast<size_t>(cur_m) * static_cast<size_t>(n) * sizeof(float);
@@ -1077,6 +1709,7 @@ static int run_gemm_adj_slabs_locked(
             rc = -5;
             break;
         }
+        stream_has_pending = true;
 
         aclTensor* ten_zt = nullptr;
         if (resident_dense_f32) {
@@ -1085,6 +1718,35 @@ static int run_gemm_adj_slabs_locked(
                 api, const_cast<void*>(resident_dense_f32), cur_m, n, ACL_FLOAT, true,
                 resident_total_rows, n, offset
             );
+        } else if (use_hbm_unpack) {
+            const int urc = api.unpackBed2BitF32(
+                ctx->stream,
+                static_cast<const uint8_t*>(resident_hbm_packed->d_packed),
+                static_cast<const float*>(resident_hbm_packed->d_luts),
+                static_cast<const uint32_t*>(resident_hbm_packed->d_row_idx),
+                static_cast<float*>(ctx->buf_panel),
+                base_row_start + slab_start,
+                cur_m,
+                n,
+                bytes_per_snp,
+                unpack_blocks
+            );
+            if (urc != 0) {
+                write_err(err_buf, err_cap, "Ascend C unpack kernel failed in gemm_adj (rc=" + std::to_string(urc) + ")");
+                rc = -7;
+                break;
+            }
+            ten_zt = make_2d_tensor(api, ctx->buf_panel, cur_m, n, ACL_FLOAT, true, cur_m, n, 0);
+        } else if (use_stream_unpack) {
+            if (!enqueue_stream_packed_unpack_slab(
+                    api, ctx->stream,
+                    ctx->buf_packed, ctx->buf_luts, ctx->host_packed, ctx->host_luts, ctx->buf_panel,
+                    packed, row_indices, lut4, base_row_start + slab_start, cur_m, n, bytes_per_snp, unpack_blocks,
+                    stream_has_pending, "gemm_adj", err_buf, err_cap)) {
+                rc = -5;
+                break;
+            }
+            ten_zt = make_2d_tensor(api, ctx->buf_panel, cur_m, n, ACL_FLOAT, true, cur_m, n, 0);
         } else {
             unpack_bed2bit_to_f32(
                 packed, bytes_per_snp, row_indices, base_row_start + slab_start, cur_m, n,
@@ -1107,11 +1769,31 @@ static int run_gemm_adj_slabs_locked(
             break;
         }
 
-        const bool ok1 = run_mm_op(
-            api, ctx->stream, ctx->buf_workspace, ctx->cap_workspace,
-            ten_zt, ten_t, ten_y, slab_start > 0u, ctx->cube_math_type, err_buf, err_cap
+        size_t ws_limit = 0u;
+        bool budget_ok = true;
+        if (staging_budget_cap_bytes > 0u) {
+            const uint64_t other = ctx->retained_staging_bytes_locked()
+                - static_cast<uint64_t>(ctx->cap_workspace)
+                + dense_bytes;
+            if (other > staging_budget_cap_bytes) {
+                write_err(err_buf, err_cap, "Ascend device staging exceeds approved memory budget");
+                budget_ok = false;
+            } else {
+                // Exact budget (other == cap): allow 0-byte workspace (and shrink/free any
+                // retained workspace via max_ws_bytes = 1u) while rejecting any ws_size > 0.
+                ws_limit = (staging_budget_cap_bytes == other)
+                    ? 1u
+                    : static_cast<size_t>(std::min<uint64_t>(staging_budget_cap_bytes - other, SIZE_MAX));
+            }
+        }
+        const bool ok1 = budget_ok && run_mm_op(
+            api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace,
+            ten_zt, ten_t, ten_y, slab_start > 0u, ctx->cube_math_type, err_buf, err_cap, ws_limit
         );
-        const bool ok2 = ok1 && check_acl(api.rtSynchronizeStream(ctx->stream), "sync slab in gemm_adj", err_buf, err_cap);
+        const bool ok2 = ok1 && sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync slab in gemm_adj", err_buf, err_cap);
+        if (ok2) {
+            stream_has_pending = false;
+        }
         api.destroyTensor(ten_zt);
         api.destroyTensor(ten_t);
         if (!ok2) {
@@ -1121,12 +1803,17 @@ static int run_gemm_adj_slabs_locked(
     }
 
     api.destroyTensor(ten_y);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        if (stream_has_pending && !ctx->stream_poisoned) {
+            drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+        }
+        return rc;
+    }
 
     if (!check_acl(
             api.rtMemcpyAsync(ctx->host_y, y_bytes, ctx->buf_y, y_bytes, ACL_MEMCPY_DEVICE_TO_HOST, ctx->stream),
             "D2H Y in gemm_adj", err_buf, err_cap) ||
-        !check_acl(api.rtSynchronizeStream(ctx->stream), "sync D2H Y in gemm_adj", err_buf, err_cap)) {
+        !sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync D2H Y in gemm_adj", err_buf, err_cap)) {
         return -8;
     }
 
@@ -1146,7 +1833,9 @@ static int run_gemm_adj_slabs_locked(
 
 static bool run_fvlmm_slab_on_stream(
     const AscendApi& api,
+    int32_t device_id,
     aclrtStream stream,
+    bool& stream_poisoned,
     int8_t cube_math_type,
     void*& buf_ws,
     size_t& cap_ws,
@@ -1179,7 +1868,8 @@ static bool run_fvlmm_slab_on_stream(
 
     // 1. T = Z @ U_sqrtw
     if (ok) {
-        ok = run_mm_op(api, stream, buf_ws, cap_ws, ten_z, ten_u, ten_t, false, cube_math_type, err_buf, err_cap);
+        ok = run_mm_op(api, device_id, stream, stream_poisoned, buf_ws, cap_ws,
+                       ten_z, ten_u, ten_t, false, cube_math_type, err_buf, err_cap);
     }
     // 2. T_sq = T * T
     if (ok) {
@@ -1188,7 +1878,8 @@ static bool run_fvlmm_slab_on_stream(
         aclnnStatus st = api.mulGetWs(ten_t, ten_t, ten_tsq, &ws_size, &exec);
         ok = check_acl(st, "aclnnMulGetWorkspaceSize", err_buf, err_cap);
         if (ok && ws_size > 0u) {
-            ok = ensure_device_buffer(api, buf_ws, cap_ws, static_cast<size_t>(ws_size), err_buf, err_cap);
+            ok = ensure_stream_workspace(api, device_id, stream, stream_poisoned, buf_ws, cap_ws,
+                                         static_cast<size_t>(ws_size), err_buf, err_cap);
         }
         if (ok) {
             st = api.mulRun(ws_size > 0u ? buf_ws : nullptr, ws_size, exec, stream);
@@ -1202,7 +1893,8 @@ static bool run_fvlmm_slab_on_stream(
         aclnnStatus st = api.reduceSumGetWs(ten_tsq, dims, false, ACL_FLOAT, ten_d, &ws_size, &exec);
         ok = check_acl(st, "aclnnReduceSumGetWorkspaceSize", err_buf, err_cap);
         if (ok && ws_size > 0u) {
-            ok = ensure_device_buffer(api, buf_ws, cap_ws, static_cast<size_t>(ws_size), err_buf, err_cap);
+            ok = ensure_stream_workspace(api, device_id, stream, stream_poisoned, buf_ws, cap_ws,
+                                         static_cast<size_t>(ws_size), err_buf, err_cap);
         }
         if (ok) {
             st = api.reduceSumRun(ws_size > 0u ? buf_ws : nullptr, ws_size, exec, stream);
@@ -1211,7 +1903,8 @@ static bool run_fvlmm_slab_on_stream(
     }
     // 4. P = Z @ rhs_proj
     if (ok) {
-        ok = run_mm_op(api, stream, buf_ws, cap_ws, ten_z, ten_rp, ten_p, false, cube_math_type, err_buf, err_cap);
+        ok = run_mm_op(api, device_id, stream, stream_poisoned, buf_ws, cap_ws,
+                       ten_z, ten_rp, ten_p, false, cube_math_type, err_buf, err_cap);
     }
 
     if (dims) api.destroyIntArray(dims);
@@ -1235,7 +1928,7 @@ static bool grm_accum_flush_lower_triangle(
     if (!check_acl(
             api.rtMemcpyAsync(acc->host_grm, acc->grm_bytes, acc->buf_grm_out, acc->grm_bytes, ACL_MEMCPY_DEVICE_TO_HOST, acc->ctx->stream),
             "D2H GRM flush", err_buf, err_cap) ||
-        !check_acl(api.rtSynchronizeStream(acc->ctx->stream), "sync GRM flush", err_buf, err_cap)) {
+        !sync_stream_checked(api, acc->ctx->stream, acc->ctx->stream_poisoned, "sync GRM flush", err_buf, err_cap)) {
         return false;
     }
     const float* grm_src = static_cast<const float*>(acc->host_grm);
@@ -1403,9 +2096,12 @@ JxAscendBed2BitCtx* jx_ascend_bed2bit_create(char* err_buf, size_t err_cap) {
 void jx_ascend_bed2bit_destroy(JxAscendBed2BitCtx* ctx) {
     if (!ctx) return;
     const AscendApi& api = load_ascend_api();
-    if (api.available && ctx->acl_ctx) {
-        (void)api.rtSetCurrentContext(ctx->acl_ctx);
-        if (ctx->stream) (void)api.rtSynchronizeStream(ctx->stream);
+    // A failed drain can leave DMA using both device and pinned host buffers.
+    // Release them only after the runtime confirms completion.
+    if (api.available && ctx->acl_ctx && !ctx->async_cleanup_failed &&
+        api.rtSetCurrentContext(ctx->acl_ctx) == ACL_SUCCESS &&
+        (!ctx->stream || (api.rtSynchronizeStream(ctx->stream) == ACL_SUCCESS &&
+                          api.rtDestroyStream(ctx->stream) == ACL_SUCCESS))) {
         if (ctx->buf_panel) (void)api.rtFree(ctx->buf_panel);
         if (ctx->buf_panel_fp16) (void)api.rtFree(ctx->buf_panel_fp16);
         if (ctx->buf_v) (void)api.rtFree(ctx->buf_v);
@@ -1415,12 +2111,15 @@ void jx_ascend_bed2bit_destroy(JxAscendBed2BitCtx* ctx) {
         if (ctx->buf_d_vec) (void)api.rtFree(ctx->buf_d_vec);
         if (ctx->buf_grm_out) (void)api.rtFree(ctx->buf_grm_out);
         if (ctx->buf_workspace) (void)api.rtFree(ctx->buf_workspace);
+        if (ctx->buf_packed) (void)api.rtFree(ctx->buf_packed);
+        if (ctx->buf_luts) (void)api.rtFree(ctx->buf_luts);
         if (ctx->host_panel) (void)api.rtFreeHost(ctx->host_panel);
+        if (ctx->host_packed) (void)api.rtFreeHost(ctx->host_packed);
+        if (ctx->host_luts) (void)api.rtFreeHost(ctx->host_luts);
         if (ctx->host_t) (void)api.rtFreeHost(ctx->host_t);
         if (ctx->host_y) (void)api.rtFreeHost(ctx->host_y);
         if (ctx->host_d) (void)api.rtFreeHost(ctx->host_d);
         if (ctx->host_grm) (void)api.rtFreeHost(ctx->host_grm);
-        if (ctx->stream) (void)api.rtDestroyStream(ctx->stream);
         (void)api.rtDestroyContext(ctx->acl_ctx);
         (void)api.rtResetDevice(ctx->device_id);
     }
@@ -1445,13 +2144,17 @@ uint64_t jx_ascend_bed2bit_max_working_set_bytes(const JxAscendBed2BitCtx* ctx) 
     }
     uint64_t free_mem = 0u;
     uint64_t total_mem = 0u;
-    if (query_live_hbm(api, ctx, free_mem, total_mem)) {
-        const uint64_t combined = (free_mem > UINT64_MAX - retained)
-            ? UINT64_MAX
-            : (free_mem + retained);
-        return std::min<uint64_t>(combined, total_mem);
+    if (!query_live_hbm(api, ctx, free_mem, total_mem) || total_mem == 0u) {
+        return 0u;
     }
-    return ctx->max_working_set_bytes;
+    // Exact 80% device ceiling shared with ascend_check_hbm_budget_delta:
+    // new allocations may use at most (free_mem - 20% * total_mem).
+    const uint64_t reserve_20pct = total_mem / 5u;
+    const uint64_t new_headroom = (free_mem > reserve_20pct) ? (free_mem - reserve_20pct) : 0u;
+    const uint64_t usable = (retained > UINT64_MAX - new_headroom)
+        ? UINT64_MAX
+        : (retained + new_headroom);
+    return std::min<uint64_t>(usable, total_mem);
 }
 
 uint64_t jx_ascend_bed2bit_current_staging_bytes(JxAscendBed2BitCtx* ctx) {
@@ -1460,67 +2163,270 @@ uint64_t jx_ascend_bed2bit_current_staging_bytes(JxAscendBed2BitCtx* ctx) {
     return ctx->retained_staging_bytes_locked();
 }
 
+static void ascend_rsvd_peaks_impl(
+    JxAscendBed2BitCtx* ctx,
+    uint32_t init_rows,
+    uint32_t ztz_rows,
+    uint32_t n,
+    uint32_t k,
+    bool include_streaming_staging,
+    bool will_materialize_dense,
+    uint64_t* out_init_dev,
+    uint64_t* out_ztz_dev,
+    uint64_t* out_init_host,
+    uint64_t* out_ztz_host
+) {
+    if (out_init_dev) *out_init_dev = 0u;
+    if (out_ztz_dev) *out_ztz_dev = 0u;
+    if (out_init_host) *out_init_host = 0u;
+    if (out_ztz_host) *out_ztz_host = 0u;
+    if (!ctx || n == 0u || k == 0u) return;
+
+    const AscendApi& api = load_ascend_api();
+    const bool sim_stream_unpack = include_streaming_staging && api.has_unpack_kernel;
+    const bool use_host_panel = !api.has_unpack_kernel;
+    const uint32_t total_res_rows = std::max(init_rows, ztz_rows);
+    const uint32_t bps = (n + 3u) / 4u;
+    const uint32_t max_slab_rows = choose_panel_slab_rows(n, sizeof(float));
+    const size_t v_bytes = static_cast<size_t>(n) * static_cast<size_t>(k) * sizeof(float);
+    const size_t y_bytes = v_bytes;
+
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+
+    auto sim_branch = [&](bool materialize_dense,
+                          uint64_t& init_dev,
+                          uint64_t& ztz_dev,
+                          uint64_t& init_host,
+                          uint64_t& ztz_host) {
+        const uint64_t dense_bytes = materialize_dense
+            ? static_cast<uint64_t>(total_res_rows) * static_cast<uint64_t>(n) * sizeof(float)
+            : 0u;
+        init_dev = 0u;
+        ztz_dev = 0u;
+        init_host = 0u;
+        ztz_host = 0u;
+
+        if (out_init_dev || out_ztz_dev) {
+            const uint64_t fixed_other = static_cast<uint64_t>(ctx->cap_panel_fp16)
+                + static_cast<uint64_t>(ctx->cap_out)
+                + static_cast<uint64_t>(ctx->cap_d_vec)
+                + static_cast<uint64_t>(ctx->cap_grm_out)
+                + static_cast<uint64_t>(ctx->cap_workspace)
+                + dense_bytes;
+            size_t cap_panel = ctx->cap_panel;
+            size_t cap_v = ctx->cap_v;
+            size_t cap_t = ctx->cap_t;
+            size_t cap_y = ctx->cap_y;
+            size_t cap_packed = ctx->cap_packed;
+            size_t cap_luts = ctx->cap_luts;
+
+            auto sum_dev = [&]() -> uint64_t {
+                return fixed_other
+                    + static_cast<uint64_t>(cap_panel)
+                    + static_cast<uint64_t>(cap_v)
+                    + static_cast<uint64_t>(cap_t)
+                    + static_cast<uint64_t>(cap_y)
+                    + static_cast<uint64_t>(cap_packed)
+                    + static_cast<uint64_t>(cap_luts);
+            };
+
+            init_dev = sum_dev();
+            if (init_rows > 0u) {
+                uint64_t tr1 = 0u;
+                const uint32_t slab1 = std::min(init_rows, max_slab_rows);
+                if (!materialize_dense) {
+                    sim_shared_buffer_step(cap_panel, static_cast<size_t>(slab1) * static_cast<size_t>(n) * sizeof(float), tr1);
+                    if (sim_stream_unpack) {
+                        sim_shared_buffer_step(cap_packed, static_cast<size_t>(slab1) * static_cast<size_t>(bps), tr1);
+                        sim_shared_buffer_step(cap_luts, static_cast<size_t>(slab1) * 4u * sizeof(float), tr1);
+                    }
+                }
+                sim_shared_buffer_step(cap_t, static_cast<size_t>(slab1) * static_cast<size_t>(k) * sizeof(float), tr1);
+                sim_shared_buffer_step(cap_y, y_bytes, tr1);
+                init_dev = sum_dev() + tr1;
+            }
+
+            ztz_dev = sum_dev();
+            if (ztz_rows > 0u) {
+                uint64_t tr2 = 0u;
+                const uint32_t slab2 = std::min(ztz_rows, max_slab_rows);
+                if (!materialize_dense) {
+                    sim_shared_buffer_step(cap_panel, static_cast<size_t>(slab2) * static_cast<size_t>(n) * sizeof(float), tr2);
+                    if (sim_stream_unpack) {
+                        sim_shared_buffer_step(cap_packed, static_cast<size_t>(slab2) * static_cast<size_t>(bps), tr2);
+                        sim_shared_buffer_step(cap_luts, static_cast<size_t>(slab2) * 4u * sizeof(float), tr2);
+                    }
+                }
+                sim_shared_buffer_step(cap_v, v_bytes, tr2);
+                sim_shared_buffer_step(cap_t, static_cast<size_t>(slab2) * static_cast<size_t>(k) * sizeof(float), tr2);
+                sim_shared_buffer_step(cap_y, y_bytes, tr2);
+                ztz_dev = sum_dev() + tr2;
+            }
+        }
+
+        if (out_init_host || out_ztz_host) {
+            const uint64_t fixed_host = static_cast<uint64_t>(ctx->cap_host_d)
+                + static_cast<uint64_t>(ctx->cap_host_grm);
+            size_t cap_host_panel = ctx->cap_host_panel;
+            size_t cap_host_packed = ctx->cap_host_packed;
+            size_t cap_host_luts = ctx->cap_host_luts;
+            size_t cap_host_t = ctx->cap_host_t;
+            size_t cap_host_y = ctx->cap_host_y;
+
+            auto sum_host = [&]() -> uint64_t {
+                return fixed_host
+                    + static_cast<uint64_t>(cap_host_panel)
+                    + static_cast<uint64_t>(cap_host_packed)
+                    + static_cast<uint64_t>(cap_host_luts)
+                    + static_cast<uint64_t>(cap_host_t)
+                    + static_cast<uint64_t>(cap_host_y);
+            };
+
+            init_host = sum_host();
+            if (init_rows > 0u) {
+                const uint32_t slab1 = std::min(init_rows, max_slab_rows);
+                sim_pinned_host_step(cap_host_t, static_cast<size_t>(slab1) * static_cast<size_t>(k) * sizeof(float));
+                sim_pinned_host_step(cap_host_y, y_bytes);
+                if (sim_stream_unpack) {
+                    sim_pinned_host_step(cap_host_packed, static_cast<size_t>(slab1) * static_cast<size_t>(bps));
+                    sim_pinned_host_step(cap_host_luts, static_cast<size_t>(slab1) * 4u * sizeof(float));
+                } else if (materialize_dense) {
+                    const uint32_t mat_slab = std::min(total_res_rows, max_slab_rows);
+                    sim_pinned_host_step(cap_host_panel, static_cast<size_t>(mat_slab) * static_cast<size_t>(n) * sizeof(float));
+                } else if (use_host_panel) {
+                    sim_pinned_host_step(cap_host_panel, static_cast<size_t>(slab1) * static_cast<size_t>(n) * sizeof(float));
+                }
+                init_host = sum_host();
+            }
+
+            ztz_host = sum_host();
+            if (ztz_rows > 0u) {
+                const uint32_t slab2 = std::min(ztz_rows, max_slab_rows);
+                sim_pinned_host_step(cap_host_y, y_bytes);
+                if (sim_stream_unpack) {
+                    sim_pinned_host_step(cap_host_packed, static_cast<size_t>(slab2) * static_cast<size_t>(bps));
+                    sim_pinned_host_step(cap_host_luts, static_cast<size_t>(slab2) * 4u * sizeof(float));
+                } else if (materialize_dense) {
+                    const uint32_t mat_slab = std::min(total_res_rows, max_slab_rows);
+                    sim_pinned_host_step(cap_host_panel, static_cast<size_t>(mat_slab) * static_cast<size_t>(n) * sizeof(float));
+                } else if (use_host_panel) {
+                    sim_pinned_host_step(cap_host_panel, static_cast<size_t>(slab2) * static_cast<size_t>(n) * sizeof(float));
+                }
+                ztz_host = sum_host();
+            }
+        }
+    };
+
+    uint64_t init_dev = 0u, ztz_dev = 0u, init_host = 0u, ztz_host = 0u;
+    sim_branch(will_materialize_dense, init_dev, ztz_dev, init_host, ztz_host);
+    // When full FP32 materialization is approved, execution may still downgrade to
+    // two-stage single-slab if HBM tightens (which can grow buf_panel/host_panel by 25%
+    // between init_rows and ztz_rows). Envelope both paths from the same initial snapshot.
+    if (will_materialize_dense) {
+        uint64_t fb_init_dev = 0u, fb_ztz_dev = 0u, fb_init_host = 0u, fb_ztz_host = 0u;
+        sim_branch(false, fb_init_dev, fb_ztz_dev, fb_init_host, fb_ztz_host);
+        init_dev = std::max(init_dev, fb_init_dev);
+        ztz_dev = std::max(ztz_dev, fb_ztz_dev);
+        init_host = std::max(init_host, fb_init_host);
+        ztz_host = std::max(ztz_host, fb_ztz_host);
+    }
+
+    if (out_init_dev) *out_init_dev = init_dev;
+    if (out_ztz_dev) *out_ztz_dev = ztz_dev;
+    if (out_init_host) *out_init_host = init_host;
+    if (out_ztz_host) *out_ztz_host = ztz_host;
+}
+
 void jx_ascend_bed2bit_rsvd_scratch_peaks(
     JxAscendBed2BitCtx* ctx,
     uint32_t init_rows,
     uint32_t ztz_rows,
     uint32_t n,
     uint32_t k,
-    uint32_t /*include_streaming_staging*/,
+    uint32_t include_streaming_staging,
     uint64_t* out_init_peak,
     uint64_t* out_ztz_peak
 ) {
-    if (out_init_peak) *out_init_peak = 0u;
-    if (out_ztz_peak) *out_ztz_peak = 0u;
-    if (!ctx || n == 0u || k == 0u) return;
-
-    const uint32_t max_slab_rows = choose_panel_slab_rows(n, sizeof(float));
-    const size_t v_bytes = static_cast<size_t>(n) * static_cast<size_t>(k) * sizeof(float);
-    const size_t y_bytes = v_bytes;
-
-    std::lock_guard<std::mutex> lock(ctx->staging_mu);
-    const uint64_t fixed_other = static_cast<uint64_t>(ctx->cap_panel_fp16)
-        + static_cast<uint64_t>(ctx->cap_out)
-        + static_cast<uint64_t>(ctx->cap_d_vec)
-        + static_cast<uint64_t>(ctx->cap_grm_out)
-        + static_cast<uint64_t>(ctx->cap_workspace);
-    size_t cap_panel = ctx->cap_panel;
-    size_t cap_v = ctx->cap_v;
-    size_t cap_t = ctx->cap_t;
-    size_t cap_y = ctx->cap_y;
-
-    auto sum_caps = [&]() -> uint64_t {
-        return fixed_other
-            + static_cast<uint64_t>(cap_panel)
-            + static_cast<uint64_t>(cap_v)
-            + static_cast<uint64_t>(cap_t)
-            + static_cast<uint64_t>(cap_y);
-    };
-
-    uint64_t init_peak = sum_caps();
-    if (init_rows > 0u) {
-        uint64_t tr1 = 0u;
-        const uint32_t slab1 = std::min(init_rows, max_slab_rows);
-        sim_shared_buffer_step(cap_panel, static_cast<size_t>(slab1) * static_cast<size_t>(n) * sizeof(float), tr1);
-        sim_shared_buffer_step(cap_t, static_cast<size_t>(slab1) * static_cast<size_t>(k) * sizeof(float), tr1);
-        sim_shared_buffer_step(cap_y, y_bytes, tr1);
-        init_peak = sum_caps() + tr1;
-    }
-
-    uint64_t ztz_peak = sum_caps();
-    if (ztz_rows > 0u) {
-        uint64_t tr2 = 0u;
-        const uint32_t slab2 = std::min(ztz_rows, max_slab_rows);
-        sim_shared_buffer_step(cap_panel, static_cast<size_t>(slab2) * static_cast<size_t>(n) * sizeof(float), tr2);
-        sim_shared_buffer_step(cap_v, v_bytes, tr2);
-        sim_shared_buffer_step(cap_t, static_cast<size_t>(slab2) * static_cast<size_t>(k) * sizeof(float), tr2);
-        sim_shared_buffer_step(cap_y, y_bytes, tr2);
-        ztz_peak = sum_caps() + tr2;
-    }
-
-    if (out_init_peak) *out_init_peak = init_peak;
-    if (out_ztz_peak) *out_ztz_peak = ztz_peak;
+    const AscendApi& api = load_ascend_api();
+    const bool will_dense = (include_streaming_staging == 0u)
+        && !api.has_unpack_kernel
+        && ascend_can_materialize_dense_f32(api, ctx, std::max(init_rows, ztz_rows), n, nullptr);
+    ascend_rsvd_peaks_impl(
+        ctx, init_rows, ztz_rows, n, k, include_streaming_staging != 0u, will_dense,
+        out_init_peak, out_ztz_peak, nullptr, nullptr
+    );
 }
+
+void jx_ascend_bed2bit_rsvd_host_scratch_peaks(
+    JxAscendBed2BitCtx* ctx,
+    uint32_t init_rows,
+    uint32_t ztz_rows,
+    uint32_t n,
+    uint32_t k,
+    uint32_t include_streaming_staging,
+    uint64_t* out_init_peak,
+    uint64_t* out_ztz_peak
+) {
+    const AscendApi& api = load_ascend_api();
+    const bool will_dense = (include_streaming_staging == 0u)
+        && !api.has_unpack_kernel
+        && ascend_can_materialize_dense_f32(api, ctx, std::max(init_rows, ztz_rows), n, nullptr);
+    ascend_rsvd_peaks_impl(
+        ctx, init_rows, ztz_rows, n, k, include_streaming_staging != 0u, will_dense,
+        nullptr, nullptr, out_init_peak, out_ztz_peak
+    );
+}
+
+int jx_ascend_bed2bit_can_materialize_dense_f32(
+    const JxAscendBed2BitCtx* ctx,
+    uint32_t m_rows,
+    uint32_t n
+) {
+    if (!ctx || m_rows == 0u || n == 0u) return 0;
+    const AscendApi& api = load_ascend_api();
+    if (api.has_unpack_kernel) return 0;
+    return ascend_can_materialize_dense_f32(api, ctx, m_rows, n, nullptr) ? 1 : 0;
+}
+
+void jx_ascend_bed2bit_rsvd_resident_peaks(
+    JxAscendBed2BitCtx* ctx,
+    uint32_t init_rows,
+    uint32_t ztz_rows,
+    uint32_t n,
+    uint32_t k,
+    uint32_t allow_dense_materialize,
+    uint64_t* out_init_dev,
+    uint64_t* out_ztz_dev,
+    uint64_t* out_init_host,
+    uint64_t* out_ztz_host
+) {
+    const AscendApi& api = load_ascend_api();
+    const bool will_dense = (allow_dense_materialize != 0u) && !api.has_unpack_kernel;
+    ascend_rsvd_peaks_impl(
+        ctx, init_rows, ztz_rows, n, k, false, will_dense,
+        out_init_dev, out_ztz_dev, out_init_host, out_ztz_host
+    );
+}
+
+int jx_ascend_bed2bit_packed_matrix_needs_stream_staging(const JxAscendPackedMatrix* mat) {
+    const AscendApi& api = load_ascend_api();
+    return (mat && mat->d_packed == nullptr && api.has_unpack_kernel) ? 1 : 0;
+}
+
+void jx_ascend_bed2bit_packed_matrix_set_dense_materialize(
+    JxAscendPackedMatrix* mat,
+    uint32_t allow
+) {
+    if (!mat) return;
+    if (mat->ctx) {
+        std::lock_guard<std::mutex> lock(mat->ctx->staging_mu);
+        mat->allow_dense_f32_materialize = (allow != 0u);
+    } else {
+        mat->allow_dense_f32_materialize = (allow != 0u);
+    }
+}
+
+
 
 JxAscendRhsMatrix* jx_ascend_bed2bit_prepare_rhs(
     JxAscendBed2BitCtx* ctx,
@@ -1553,9 +2459,16 @@ JxAscendRhsMatrix* jx_ascend_bed2bit_prepare_rhs(
         src_ptr = host_buf.data();
     }
 
+    const size_t rhs_alloc_bytes = std::max<size_t>(total_bytes, 64u);
     void* d_buf = nullptr;
-    if (!check_acl(api.rtMalloc(&d_buf, std::max<size_t>(total_bytes, 64u), ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc RHS", err_buf, err_cap)) {
-        return nullptr;
+    {
+        std::lock_guard<std::mutex> alloc_lock(ascend_device_alloc_mutex(ctx->device_id));
+        if (!ascend_check_hbm_budget_delta(api, rhs_alloc_bytes, err_buf, err_cap)) {
+            return nullptr;
+        }
+        if (!check_acl(api.rtMalloc(&d_buf, rhs_alloc_bytes, ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc RHS", err_buf, err_cap)) {
+            return nullptr;
+        }
     }
     if (!check_acl(api.rtMemcpy(d_buf, total_bytes, src_ptr, total_bytes, ACL_MEMCPY_HOST_TO_DEVICE), "H2D RHS", err_buf, err_cap)) {
         (void)api.rtFree(d_buf);
@@ -1573,11 +2486,91 @@ JxAscendRhsMatrix* jx_ascend_bed2bit_prepare_rhs(
 void jx_ascend_bed2bit_destroy_rhs(JxAscendRhsMatrix* rhs) {
     if (!rhs) return;
     const AscendApi& api = load_ascend_api();
-    if (api.available && rhs->buf) {
-        if (rhs->ctx && rhs->ctx->acl_ctx) (void)api.rtSetCurrentContext(rhs->ctx->acl_ctx);
-        (void)api.rtFree(rhs->buf);
+    if (api.available && rhs->buf && rhs->ctx && rhs->ctx->acl_ctx) {
+        std::lock_guard<std::mutex> lock(rhs->ctx->staging_mu);
+        if (!rhs->ctx->stream_poisoned && !rhs->ctx->async_cleanup_failed &&
+            api.rtSetCurrentContext(rhs->ctx->acl_ctx) == ACL_SUCCESS) {
+            (void)api.rtFree(rhs->buf);
+        }
     }
     delete rhs;
+}
+
+static bool try_alloc_and_upload_packed_hbm(
+    const AscendApi& api,
+    JxAscendBed2BitCtx* ctx,
+    JxAscendPackedMatrix* mat,
+    const uint8_t* packed,
+    size_t packed_bytes,
+    const float* lut4,
+    const uint32_t* row_indices
+) {
+    if (!api.has_unpack_kernel || !ctx || !ctx->acl_ctx) return false;
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    if (ctx->stream_poisoned || ctx->async_cleanup_failed) return false;
+    char tmp_err[256] = {0};
+    if (!bind_ctx(api, ctx, tmp_err, sizeof(tmp_err))) return false;
+
+    const size_t luts_bytes = static_cast<size_t>(mat->m_rows) * 4u * sizeof(float);
+    const size_t ridx_bytes = row_indices ? static_cast<size_t>(mat->m_rows) * sizeof(uint32_t) : 0u;
+    const size_t packed_alloc = std::max<size_t>(packed_bytes, 64u);
+    const size_t luts_alloc = std::max<size_t>(luts_bytes, 64u);
+    const size_t ridx_alloc = ridx_bytes > 0u ? std::max<size_t>(ridx_bytes, 64u) : 0u;
+    const size_t total_dev_alloc = packed_alloc + luts_alloc + ridx_alloc;
+
+    void* d_packed = nullptr;
+    void* d_luts = nullptr;
+    void* d_ridx = nullptr;
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> alloc_lock(ascend_device_alloc_mutex(ctx->device_id));
+        if (ascend_check_hbm_budget_delta(api, total_dev_alloc, tmp_err, sizeof(tmp_err))) {
+            ok = (api.rtMalloc(&d_packed, packed_alloc, ACL_MEM_MALLOC_HUGE_FIRST) == ACL_SUCCESS && d_packed != nullptr)
+                && (api.rtMalloc(&d_luts, luts_alloc, ACL_MEM_MALLOC_HUGE_FIRST) == ACL_SUCCESS && d_luts != nullptr);
+            if (ok && ridx_alloc > 0u) {
+                ok = (api.rtMalloc(&d_ridx, ridx_alloc, ACL_MEM_MALLOC_HUGE_FIRST) == ACL_SUCCESS && d_ridx != nullptr);
+            }
+        }
+    }
+    if (ok && packed != nullptr && packed_bytes > 0u) {
+        ok = (api.rtMemcpy(d_packed, packed_bytes, packed, packed_bytes, ACL_MEMCPY_HOST_TO_DEVICE) == ACL_SUCCESS);
+    }
+    if (ok && lut4 != nullptr && luts_bytes > 0u) {
+        ok = (api.rtMemcpy(d_luts, luts_bytes, lut4, luts_bytes, ACL_MEMCPY_HOST_TO_DEVICE) == ACL_SUCCESS);
+    }
+    if (ok && row_indices != nullptr && ridx_bytes > 0u) {
+        ok = (api.rtMemcpy(d_ridx, ridx_bytes, row_indices, ridx_bytes, ACL_MEMCPY_HOST_TO_DEVICE) == ACL_SUCCESS);
+    }
+    if (!ok) {
+        if (d_packed) (void)api.rtFree(d_packed);
+        if (d_luts) (void)api.rtFree(d_luts);
+        if (d_ridx) (void)api.rtFree(d_ridx);
+        return false;
+    }
+    mat->d_packed = d_packed;
+    mat->d_luts = d_luts;
+    mat->d_row_idx = d_ridx;
+    mat->d_packed_bytes = packed_alloc;
+    mat->d_luts_bytes = luts_alloc;
+    mat->d_row_idx_bytes = ridx_alloc;
+    return true;
+}
+
+static void free_packed_hbm_locked(const AscendApi& api, JxAscendPackedMatrix* mat) {
+    if (!mat || !mat->ctx || !mat->ctx->acl_ctx) return;
+    if (!mat->d_packed && !mat->d_luts && !mat->d_row_idx) return;
+    if (!mat->ctx->stream_poisoned && !mat->ctx->async_cleanup_failed &&
+        api.rtSetCurrentContext(mat->ctx->acl_ctx) == ACL_SUCCESS) {
+        if (mat->d_packed) (void)api.rtFree(mat->d_packed);
+        if (mat->d_luts) (void)api.rtFree(mat->d_luts);
+        if (mat->d_row_idx) (void)api.rtFree(mat->d_row_idx);
+    }
+    mat->d_packed = nullptr;
+    mat->d_luts = nullptr;
+    mat->d_row_idx = nullptr;
+    mat->d_packed_bytes = 0;
+    mat->d_luts_bytes = 0;
+    mat->d_row_idx_bytes = 0;
 }
 
 JxAscendPackedMatrix* jx_ascend_bed2bit_create_packed_matrix(
@@ -1608,10 +2601,13 @@ JxAscendPackedMatrix* jx_ascend_bed2bit_create_packed_matrix(
     mat->n = n;
     mat->bytes_per_snp = bytes_per_snp;
     mat->use_row_indices = (row_indices != nullptr);
-    mat->packed.assign(packed, packed + packed_bytes);
-    mat->luts.assign(lut4, lut4 + static_cast<size_t>(m_rows) * 4u);
-    if (row_indices) {
-        mat->row_idx.assign(row_indices, row_indices + m_rows);
+    const AscendApi& api = load_ascend_api();
+    if (!try_alloc_and_upload_packed_hbm(api, ctx, mat, packed, packed_bytes, lut4, row_indices)) {
+        mat->packed.assign(packed, packed + packed_bytes);
+        mat->luts.assign(lut4, lut4 + static_cast<size_t>(m_rows) * 4u);
+        if (row_indices) {
+            mat->row_idx.assign(row_indices, row_indices + m_rows);
+        }
     }
     return mat;
 }
@@ -1641,12 +2637,32 @@ JxAscendPackedMatrix* jx_ascend_bed2bit_create_packed_matrix_uninit(
     mat->n = n;
     mat->bytes_per_snp = bytes_per_snp;
     mat->use_row_indices = false;
-    mat->packed.resize(static_cast<size_t>(m_rows) * static_cast<size_t>(bytes_per_snp), 0u);
-    mat->luts.resize(static_cast<size_t>(m_rows) * 4u, 0.0f);
-    if (lut4) {
-        std::memcpy(mat->luts.data(), lut4, mat->luts.size() * sizeof(float));
+    const size_t packed_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(bytes_per_snp);
+    const AscendApi& api = load_ascend_api();
+    if (!try_alloc_and_upload_packed_hbm(api, ctx, mat, nullptr, packed_bytes, lut4, nullptr)) {
+        mat->packed.resize(packed_bytes, 0u);
+        mat->luts.resize(static_cast<size_t>(m_rows) * 4u, 0.0f);
+        if (lut4) {
+            std::memcpy(mat->luts.data(), lut4, mat->luts.size() * sizeof(float));
+        }
     }
     return mat;
+}
+
+static bool invalidate_packed_dense(
+    JxAscendPackedMatrix* mat, char* err_buf, size_t err_cap
+) {
+    if (mat->buf_dense_f32) {
+        const AscendApi& api = load_ascend_api();
+        if (!check_stream_usable(mat->ctx->stream_poisoned, "packed matrix update", err_buf, err_cap) ||
+            !bind_ctx(api, mat->ctx, err_buf, err_cap) ||
+            !check_acl(api.rtFree(mat->buf_dense_f32), "aclrtFree dense matrix", err_buf, err_cap)) {
+            return false;
+        }
+        mat->buf_dense_f32 = nullptr;
+    }
+    mat->dense_attempted = false;
+    return true;
 }
 
 int jx_ascend_bed2bit_packed_matrix_write_rows(
@@ -1672,18 +2688,26 @@ int jx_ascend_bed2bit_packed_matrix_write_rows(
         write_err(err_buf, err_cap, "src_packed too small in ascend write_rows");
         return -3;
     }
+    std::lock_guard<std::mutex> lock(mat->ctx->staging_mu);
+    if (mat->d_packed != nullptr) {
+        const AscendApi& api = load_ascend_api();
+        if (!check_stream_usable(mat->ctx->stream_poisoned, "write_rows", err_buf, err_cap) ||
+            !bind_ctx(api, mat->ctx, err_buf, err_cap)) {
+            return -4;
+        }
+        uint8_t* dst = static_cast<uint8_t*>(mat->d_packed)
+            + static_cast<size_t>(row_start) * static_cast<size_t>(mat->bytes_per_snp);
+        if (!check_acl(api.rtMemcpy(dst, copy_bytes, src_packed, copy_bytes, ACL_MEMCPY_HOST_TO_DEVICE), "H2D write_rows", err_buf, err_cap)) {
+            return -5;
+        }
+        return 0;
+    }
+    if (!invalidate_packed_dense(mat, err_buf, err_cap)) return -4;
     std::memcpy(
         mat->packed.data() + static_cast<size_t>(row_start) * static_cast<size_t>(mat->bytes_per_snp),
         src_packed,
         copy_bytes
     );
-    if (mat->buf_dense_f32) {
-        const AscendApi& api = load_ascend_api();
-        if (mat->ctx && mat->ctx->acl_ctx) (void)api.rtSetCurrentContext(mat->ctx->acl_ctx);
-        (void)api.rtFree(mat->buf_dense_f32);
-        mat->buf_dense_f32 = nullptr;
-    }
-    mat->dense_attempted = false;
     return 0;
 }
 
@@ -1710,32 +2734,95 @@ int jx_ascend_bed2bit_packed_matrix_write_luts(
         write_err(err_buf, err_cap, "src_lut4 too small in ascend write_luts");
         return -3;
     }
+    std::lock_guard<std::mutex> lock(mat->ctx->staging_mu);
+    if (mat->d_luts != nullptr) {
+        const AscendApi& api = load_ascend_api();
+        if (!check_stream_usable(mat->ctx->stream_poisoned, "write_luts", err_buf, err_cap) ||
+            !bind_ctx(api, mat->ctx, err_buf, err_cap)) {
+            return -4;
+        }
+        const size_t copy_bytes = need_floats * sizeof(float);
+        float* dst = static_cast<float*>(mat->d_luts) + static_cast<size_t>(row_start) * 4u;
+        if (!check_acl(api.rtMemcpy(dst, copy_bytes, src_lut4, copy_bytes, ACL_MEMCPY_HOST_TO_DEVICE), "H2D write_luts", err_buf, err_cap)) {
+            return -5;
+        }
+        return 0;
+    }
+    if (!invalidate_packed_dense(mat, err_buf, err_cap)) return -4;
     std::memcpy(
         mat->luts.data() + static_cast<size_t>(row_start) * 4u,
         src_lut4,
         need_floats * sizeof(float)
     );
-    if (mat->buf_dense_f32) {
-        const AscendApi& api = load_ascend_api();
-        if (mat->ctx && mat->ctx->acl_ctx) (void)api.rtSetCurrentContext(mat->ctx->acl_ctx);
-        (void)api.rtFree(mat->buf_dense_f32);
-        mat->buf_dense_f32 = nullptr;
-    }
-    mat->dense_attempted = false;
     return 0;
 }
 
 void jx_ascend_bed2bit_destroy_packed_matrix(JxAscendPackedMatrix* mat) {
     if (!mat) return;
-    if (mat->buf_dense_f32) {
+    if (mat->ctx) {
         const AscendApi& api = load_ascend_api();
-        if (api.available) {
-            if (mat->ctx && mat->ctx->acl_ctx) (void)api.rtSetCurrentContext(mat->ctx->acl_ctx);
-            (void)api.rtFree(mat->buf_dense_f32);
+        std::lock_guard<std::mutex> lock(mat->ctx->staging_mu);
+        free_packed_hbm_locked(api, mat);
+        if (mat->buf_dense_f32) {
+            (void)invalidate_packed_dense(mat, nullptr, 0);
         }
-        mat->buf_dense_f32 = nullptr;
     }
     delete mat;
+}
+
+int jx_ascend_bed2bit_ztz_resident_capped(
+    JxAscendBed2BitCtx* ctx,
+    const JxAscendPackedMatrix* mat,
+    const float* v_rm,
+    uint32_t k,
+    double* out_y_f64,
+    uint32_t accumulate_into_out,
+    uint64_t staging_budget_cap_bytes,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !mat || !v_rm || !out_y_f64 || k == 0u) {
+        write_err(err_buf, err_cap, "invalid arguments to ascend ztz_resident");
+        return -1;
+    }
+    const AscendApi& api = load_ascend_api();
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    if (!bind_ctx(api, ctx, err_buf, err_cap)) return -2;
+    if (!check_stream_usable(ctx->stream_poisoned, "ztz_resident", err_buf, err_cap)) return -2;
+
+    uint64_t min_extra = 0u;
+    if (staging_budget_cap_bytes > 0u) {
+        const uint32_t slab_cap = std::min(mat->m_rows, choose_panel_slab_rows(mat->n, sizeof(float)));
+        const size_t v_bytes = static_cast<size_t>(mat->n) * static_cast<size_t>(k) * sizeof(float);
+        const size_t t_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(k) * sizeof(float);
+        const size_t y_bytes = v_bytes;
+        auto extra_for = [](size_t cur_cap, size_t need) -> uint64_t {
+            const size_t req = std::max<size_t>(need, 64u);
+            return req > cur_cap ? static_cast<uint64_t>(req - cur_cap) : 0u;
+        };
+        min_extra = extra_for(ctx->cap_v, v_bytes)
+            + extra_for(ctx->cap_t, t_bytes)
+            + extra_for(ctx->cap_y, y_bytes);
+    }
+    maybe_materialize_dense_f32_locked(api, ctx, mat, staging_budget_cap_bytes, min_extra);
+    return run_ztz_stream_slabs_locked(
+        api, ctx,
+        mat->packed.empty() ? nullptr : mat->packed.data(),
+        mat->use_row_indices && !mat->row_idx.empty() ? mat->row_idx.data() : nullptr,
+        mat->luts.empty() ? nullptr : mat->luts.data(),
+        mat->bytes_per_snp,
+        mat->m_rows,
+        mat->n,
+        v_rm,
+        k,
+        out_y_f64,
+        accumulate_into_out,
+        mat->buf_dense_f32,
+        mat->d_packed ? mat : nullptr,
+        staging_budget_cap_bytes,
+        err_buf,
+        err_cap
+    );
 }
 
 int jx_ascend_bed2bit_ztz_resident(
@@ -1748,34 +2835,12 @@ int jx_ascend_bed2bit_ztz_resident(
     char* err_buf,
     size_t err_cap
 ) {
-    if (!ctx || !mat || !v_rm || !out_y_f64 || k == 0u) {
-        write_err(err_buf, err_cap, "invalid arguments to ascend ztz_resident");
-        return -1;
-    }
-    const AscendApi& api = load_ascend_api();
-    std::lock_guard<std::mutex> lock(ctx->staging_mu);
-    if (!bind_ctx(api, ctx, err_buf, err_cap)) return -2;
-
-    maybe_materialize_dense_f32_locked(api, ctx, mat);
-    return run_ztz_stream_slabs_locked(
-        api, ctx,
-        mat->packed.data(),
-        mat->use_row_indices ? mat->row_idx.data() : nullptr,
-        mat->luts.data(),
-        mat->bytes_per_snp,
-        mat->m_rows,
-        mat->n,
-        v_rm,
-        k,
-        out_y_f64,
-        accumulate_into_out,
-        mat->buf_dense_f32,
-        err_buf,
-        err_cap
+    return jx_ascend_bed2bit_ztz_resident_capped(
+        ctx, mat, v_rm, k, out_y_f64, accumulate_into_out, 0u, err_buf, err_cap
     );
 }
 
-int jx_ascend_bed2bit_ztz_chunk(
+int jx_ascend_bed2bit_ztz_chunk_capped(
     JxAscendBed2BitCtx* ctx,
     const uint8_t* packed,
     size_t /*packed_bytes*/,
@@ -1788,6 +2853,7 @@ int jx_ascend_bed2bit_ztz_chunk(
     uint32_t k,
     double* out_y_f64,
     uint32_t accumulate_into_out,
+    uint64_t staging_budget_cap_bytes,
     char* err_buf,
     size_t err_cap
 ) {
@@ -1806,7 +2872,30 @@ int jx_ascend_bed2bit_ztz_chunk(
 
     return run_ztz_stream_slabs_locked(
         api, ctx, packed, row_indices, lut4, bytes_per_snp, m_rows, n,
-        v_rm, k, out_y_f64, accumulate_into_out, nullptr, err_buf, err_cap
+        v_rm, k, out_y_f64, accumulate_into_out, nullptr, nullptr,
+        staging_budget_cap_bytes, err_buf, err_cap
+    );
+}
+
+int jx_ascend_bed2bit_ztz_chunk(
+    JxAscendBed2BitCtx* ctx,
+    const uint8_t* packed,
+    size_t packed_bytes,
+    uint32_t bytes_per_snp,
+    const uint32_t* row_indices,
+    const float* lut4,
+    uint32_t m_rows,
+    uint32_t n,
+    const float* v_rm,
+    uint32_t k,
+    double* out_y_f64,
+    uint32_t accumulate_into_out,
+    char* err_buf,
+    size_t err_cap
+) {
+    return jx_ascend_bed2bit_ztz_chunk_capped(
+        ctx, packed, packed_bytes, bytes_per_snp, row_indices, lut4,
+        m_rows, n, v_rm, k, out_y_f64, accumulate_into_out, 0u, err_buf, err_cap
     );
 }
 
@@ -1840,14 +2929,28 @@ int jx_ascend_bed2bit_gemm_fwd(
     const AscendApi& api = load_ascend_api();
     std::lock_guard<std::mutex> lock(ctx->staging_mu);
     if (!bind_ctx(api, ctx, err_buf, err_cap)) return -2;
+    if (!check_stream_usable(ctx->stream_poisoned, "gemm_fwd", err_buf, err_cap)) return -2;
 
+    const bool use_stream_unpack = api.has_unpack_kernel;
+    const uint32_t unpack_blocks = use_stream_unpack ? parse_ascend_unpack_blocks_env() : 0u;
     const uint32_t slab_cap = std::min(m_rows, choose_panel_slab_rows(n, sizeof(float)));
     const size_t panel_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(n) * sizeof(float);
+    const size_t packed_slab_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(bytes_per_snp);
+    const size_t luts_slab_bytes = static_cast<size_t>(slab_cap) * 4u * sizeof(float);
     const size_t out_slab_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(rhs->k) * sizeof(float);
-    if (!ensure_device_buffer(api, ctx->buf_panel, ctx->cap_panel, panel_bytes, err_buf, err_cap) ||
-        !ensure_device_buffer(api, ctx->buf_out, ctx->cap_out, out_slab_bytes, err_buf, err_cap) ||
-        !ensure_pinned_host_buffer(api, ctx->host_panel, ctx->cap_host_panel, panel_bytes, err_buf, err_cap) ||
+    if (!ensure_device_buffer(api, ctx->device_id, ctx->buf_panel, ctx->cap_panel, panel_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(api, ctx->device_id, ctx->buf_out, ctx->cap_out, out_slab_bytes, err_buf, err_cap) ||
         !ensure_pinned_host_buffer(api, ctx->host_y, ctx->cap_host_y, out_slab_bytes, err_buf, err_cap)) {
+        return -4;
+    }
+    if (use_stream_unpack) {
+        if (!ensure_device_buffer(api, ctx->device_id, ctx->buf_packed, ctx->cap_packed, packed_slab_bytes, err_buf, err_cap) ||
+            !ensure_device_buffer(api, ctx->device_id, ctx->buf_luts, ctx->cap_luts, luts_slab_bytes, err_buf, err_cap) ||
+            !ensure_pinned_host_buffer(api, ctx->host_packed, ctx->cap_host_packed, packed_slab_bytes, err_buf, err_cap) ||
+            !ensure_pinned_host_buffer(api, ctx->host_luts, ctx->cap_host_luts, luts_slab_bytes, err_buf, err_cap)) {
+            return -4;
+        }
+    } else if (!ensure_pinned_host_buffer(api, ctx->host_panel, ctx->cap_host_panel, panel_bytes, err_buf, err_cap)) {
         return -4;
     }
 
@@ -1858,20 +2961,33 @@ int jx_ascend_bed2bit_gemm_fwd(
     }
 
     int rc = 0;
+    bool stream_has_pending = false;
     for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_cap) {
         const uint32_t cur_m = std::min(slab_cap, m_rows - slab_start);
         const size_t cur_panel_bytes = static_cast<size_t>(cur_m) * static_cast<size_t>(n) * sizeof(float);
         const size_t cur_out_bytes = static_cast<size_t>(cur_m) * static_cast<size_t>(rhs->k) * sizeof(float);
 
-        unpack_bed2bit_to_f32(
-            packed, bytes_per_snp, row_indices, slab_start, cur_m, n,
-            lut4, static_cast<float*>(ctx->host_panel)
-        );
-        if (!check_acl(
-                api.rtMemcpyAsync(ctx->buf_panel, cur_panel_bytes, ctx->host_panel, cur_panel_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream),
-                "H2D panel in gemm_fwd", err_buf, err_cap)) {
-            rc = -5;
-            break;
+        if (use_stream_unpack) {
+            if (!enqueue_stream_packed_unpack_slab(
+                    api, ctx->stream,
+                    ctx->buf_packed, ctx->buf_luts, ctx->host_packed, ctx->host_luts, ctx->buf_panel,
+                    packed, row_indices, lut4, slab_start, cur_m, n, bytes_per_snp, unpack_blocks,
+                    stream_has_pending, "gemm_fwd", err_buf, err_cap)) {
+                rc = -5;
+                break;
+            }
+        } else {
+            unpack_bed2bit_to_f32(
+                packed, bytes_per_snp, row_indices, slab_start, cur_m, n,
+                lut4, static_cast<float*>(ctx->host_panel)
+            );
+            if (!check_acl(
+                    api.rtMemcpyAsync(ctx->buf_panel, cur_panel_bytes, ctx->host_panel, cur_panel_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream),
+                    "H2D panel in gemm_fwd", err_buf, err_cap)) {
+                rc = -5;
+                break;
+            }
+            stream_has_pending = true;
         }
         aclTensor* ten_z = make_2d_tensor(api, ctx->buf_panel, cur_m, n, ACL_FLOAT, false, cur_m, n, 0);
         aclTensor* ten_o = make_2d_tensor(api, ctx->buf_out, cur_m, rhs->k, ACL_FLOAT, false, cur_m, rhs->k, 0);
@@ -1883,12 +2999,15 @@ int jx_ascend_bed2bit_gemm_fwd(
             break;
         }
         const bool ok = run_mm_op(
-                api, ctx->stream, ctx->buf_workspace, ctx->cap_workspace,
+                api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace,
                 ten_z, ten_rhs, ten_o, false, ctx->cube_math_type, err_buf, err_cap)
             && check_acl(
                 api.rtMemcpyAsync(ctx->host_y, cur_out_bytes, ctx->buf_out, cur_out_bytes, ACL_MEMCPY_DEVICE_TO_HOST, ctx->stream),
                 "D2H out in gemm_fwd", err_buf, err_cap)
-            && check_acl(api.rtSynchronizeStream(ctx->stream), "sync gemm_fwd", err_buf, err_cap);
+            && sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync gemm_fwd", err_buf, err_cap);
+        if (ok) {
+            stream_has_pending = false;
+        }
         api.destroyTensor(ten_z);
         api.destroyTensor(ten_o);
         if (!ok) {
@@ -1902,6 +3021,9 @@ int jx_ascend_bed2bit_gemm_fwd(
         );
     }
     api.destroyTensor(ten_rhs);
+    if (rc != 0 && stream_has_pending && !ctx->stream_poisoned) {
+        drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+    }
     return rc;
 }
 
@@ -1938,19 +3060,29 @@ int jx_ascend_bed2bit_gemm_fwd_resident_slice(
     const AscendApi& api = load_ascend_api();
     std::lock_guard<std::mutex> lock(ctx->staging_mu);
     if (!bind_ctx(api, ctx, err_buf, err_cap)) return -2;
+    if (!check_stream_usable(ctx->stream_poisoned, "gemm_fwd_resident_slice", err_buf, err_cap)) return -2;
 
     maybe_materialize_dense_f32_locked(api, ctx, mat);
 
+    const bool use_hbm_unpack = (
+        mat->buf_dense_f32 == nullptr &&
+        mat->d_packed != nullptr &&
+        mat->d_luts != nullptr &&
+        api.has_unpack_kernel
+    );
+    const uint32_t unpack_blocks = use_hbm_unpack ? parse_ascend_unpack_blocks_env() : 0u;
     const uint32_t slab_cap = std::min(row_count, choose_panel_slab_rows(mat->n, sizeof(float)));
     const size_t panel_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(mat->n) * sizeof(float);
     const size_t out_slab_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(rhs->k) * sizeof(float);
-    if (!ensure_device_buffer(api, ctx->buf_out, ctx->cap_out, out_slab_bytes, err_buf, err_cap) ||
+    if (!ensure_device_buffer(api, ctx->device_id, ctx->buf_out, ctx->cap_out, out_slab_bytes, err_buf, err_cap) ||
         !ensure_pinned_host_buffer(api, ctx->host_y, ctx->cap_host_y, out_slab_bytes, err_buf, err_cap)) {
         return -4;
     }
     if (!mat->buf_dense_f32) {
-        if (!ensure_device_buffer(api, ctx->buf_panel, ctx->cap_panel, panel_bytes, err_buf, err_cap) ||
-            !ensure_pinned_host_buffer(api, ctx->host_panel, ctx->cap_host_panel, panel_bytes, err_buf, err_cap)) {
+        if (!ensure_device_buffer(api, ctx->device_id, ctx->buf_panel, ctx->cap_panel, panel_bytes, err_buf, err_cap)) {
+            return -4;
+        }
+        if (!use_hbm_unpack && !ensure_pinned_host_buffer(api, ctx->host_panel, ctx->cap_host_panel, panel_bytes, err_buf, err_cap)) {
             return -4;
         }
     }
@@ -1962,7 +3094,8 @@ int jx_ascend_bed2bit_gemm_fwd_resident_slice(
     }
 
     int rc = 0;
-    const uint32_t* ridx = mat->use_row_indices ? mat->row_idx.data() : nullptr;
+    bool stream_has_pending = false;
+    const uint32_t* ridx = mat->use_row_indices && !mat->row_idx.empty() ? mat->row_idx.data() : nullptr;
     for (uint32_t s = 0u; s < row_count; s += slab_cap) {
         const uint32_t cur_m = std::min(slab_cap, row_count - s);
         const size_t cur_panel_bytes = static_cast<size_t>(cur_m) * static_cast<size_t>(mat->n) * sizeof(float);
@@ -1972,6 +3105,26 @@ int jx_ascend_bed2bit_gemm_fwd_resident_slice(
         if (mat->buf_dense_f32) {
             const int64_t offset = static_cast<int64_t>(row_start + s) * static_cast<int64_t>(mat->n);
             ten_z = make_2d_tensor(api, mat->buf_dense_f32, cur_m, mat->n, ACL_FLOAT, false, mat->m_rows, mat->n, offset);
+        } else if (use_hbm_unpack) {
+            const int urc = api.unpackBed2BitF32(
+                ctx->stream,
+                static_cast<const uint8_t*>(mat->d_packed),
+                static_cast<const float*>(mat->d_luts),
+                static_cast<const uint32_t*>(mat->d_row_idx),
+                static_cast<float*>(ctx->buf_panel),
+                row_start + s,
+                cur_m,
+                mat->n,
+                mat->bytes_per_snp,
+                unpack_blocks
+            );
+            if (urc != 0) {
+                write_err(err_buf, err_cap, "Ascend C unpack kernel failed in gemm_fwd_resident_slice (rc=" + std::to_string(urc) + ")");
+                rc = -7;
+                break;
+            }
+            stream_has_pending = true;
+            ten_z = make_2d_tensor(api, ctx->buf_panel, cur_m, mat->n, ACL_FLOAT, false, cur_m, mat->n, 0);
         } else {
             unpack_bed2bit_to_f32(
                 mat->packed.data(), mat->bytes_per_snp, ridx, row_start + s, cur_m, mat->n,
@@ -1983,6 +3136,7 @@ int jx_ascend_bed2bit_gemm_fwd_resident_slice(
                 rc = -5;
                 break;
             }
+            stream_has_pending = true;
             ten_z = make_2d_tensor(api, ctx->buf_panel, cur_m, mat->n, ACL_FLOAT, false, cur_m, mat->n, 0);
         }
         aclTensor* ten_o = make_2d_tensor(api, ctx->buf_out, cur_m, rhs->k, ACL_FLOAT, false, cur_m, rhs->k, 0);
@@ -1993,13 +3147,20 @@ int jx_ascend_bed2bit_gemm_fwd_resident_slice(
             rc = -6;
             break;
         }
-        const bool ok = run_mm_op(
-                api, ctx->stream, ctx->buf_workspace, ctx->cap_workspace,
-                ten_z, ten_rhs, ten_o, false, ctx->cube_math_type, err_buf, err_cap)
+        const bool ok_mm = run_mm_op(
+                api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace,
+                ten_z, ten_rhs, ten_o, false, ctx->cube_math_type, err_buf, err_cap);
+        if (ok_mm) {
+            stream_has_pending = true;
+        }
+        const bool ok = ok_mm
             && check_acl(
                 api.rtMemcpyAsync(ctx->host_y, cur_out_bytes, ctx->buf_out, cur_out_bytes, ACL_MEMCPY_DEVICE_TO_HOST, ctx->stream),
                 "D2H out in gemm_fwd_resident_slice", err_buf, err_cap)
-            && check_acl(api.rtSynchronizeStream(ctx->stream), "sync gemm_fwd_resident_slice", err_buf, err_cap);
+            && sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync gemm_fwd_resident_slice", err_buf, err_cap);
+        if (ok) {
+            stream_has_pending = false;
+        }
         api.destroyTensor(ten_z);
         api.destroyTensor(ten_o);
         if (!ok) {
@@ -2013,6 +3174,9 @@ int jx_ascend_bed2bit_gemm_fwd_resident_slice(
         );
     }
     api.destroyTensor(ten_rhs);
+    if (rc != 0 && stream_has_pending && !ctx->stream_poisoned) {
+        drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+    }
     return rc;
 }
 
@@ -2054,24 +3218,38 @@ int jx_ascend_bed2bit_fvlmm_fused_stats(
 
     std::lock_guard<std::mutex> lock(ctx->staging_mu);
     if (!bind_ctx(api, ctx, err_buf, err_cap)) return -2;
+    if (!check_stream_usable(ctx->stream_poisoned, "fvlmm_fused_stats", err_buf, err_cap)) return -2;
 
+    const bool use_stream_unpack = api.has_unpack_kernel;
+    const uint32_t unpack_blocks = use_stream_unpack ? parse_ascend_unpack_blocks_env() : 0u;
     const uint32_t slab_cap = std::min(
         m_rows,
         choose_panel_slab_rows(std::max(n, rhs_u_sqrtw->k), sizeof(float))
     );
     const size_t panel_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(n) * sizeof(float);
+    const size_t packed_slab_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(bytes_per_snp);
+    const size_t luts_slab_bytes = static_cast<size_t>(slab_cap) * 4u * sizeof(float);
     const size_t t_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(rhs_u_sqrtw->k) * sizeof(float);
     const size_t d_bytes = static_cast<size_t>(slab_cap) * sizeof(float);
     const size_t proj_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(rhs_proj->k) * sizeof(float);
 
-    if (!ensure_device_buffer(api, ctx->buf_panel, ctx->cap_panel, panel_bytes, err_buf, err_cap) ||
-        !ensure_device_buffer(api, ctx->buf_t, ctx->cap_t, t_bytes, err_buf, err_cap) ||
-        !ensure_device_buffer(api, ctx->buf_out, ctx->cap_out, t_bytes, err_buf, err_cap) ||
-        !ensure_device_buffer(api, ctx->buf_d_vec, ctx->cap_d_vec, d_bytes, err_buf, err_cap) ||
-        !ensure_device_buffer(api, ctx->buf_y, ctx->cap_y, proj_bytes, err_buf, err_cap) ||
-        !ensure_pinned_host_buffer(api, ctx->host_panel, ctx->cap_host_panel, panel_bytes, err_buf, err_cap) ||
+    if (!ensure_device_buffer(api, ctx->device_id, ctx->buf_panel, ctx->cap_panel, panel_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(api, ctx->device_id, ctx->buf_t, ctx->cap_t, t_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(api, ctx->device_id, ctx->buf_out, ctx->cap_out, t_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(api, ctx->device_id, ctx->buf_d_vec, ctx->cap_d_vec, d_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(api, ctx->device_id, ctx->buf_y, ctx->cap_y, proj_bytes, err_buf, err_cap) ||
         !ensure_pinned_host_buffer(api, ctx->host_d, ctx->cap_host_d, d_bytes, err_buf, err_cap) ||
         !ensure_pinned_host_buffer(api, ctx->host_y, ctx->cap_host_y, proj_bytes, err_buf, err_cap)) {
+        return -4;
+    }
+    if (use_stream_unpack) {
+        if (!ensure_device_buffer(api, ctx->device_id, ctx->buf_packed, ctx->cap_packed, packed_slab_bytes, err_buf, err_cap) ||
+            !ensure_device_buffer(api, ctx->device_id, ctx->buf_luts, ctx->cap_luts, luts_slab_bytes, err_buf, err_cap) ||
+            !ensure_pinned_host_buffer(api, ctx->host_packed, ctx->cap_host_packed, packed_slab_bytes, err_buf, err_cap) ||
+            !ensure_pinned_host_buffer(api, ctx->host_luts, ctx->cap_host_luts, luts_slab_bytes, err_buf, err_cap)) {
+            return -4;
+        }
+    } else if (!ensure_pinned_host_buffer(api, ctx->host_panel, ctx->cap_host_panel, panel_bytes, err_buf, err_cap)) {
         return -4;
     }
 
@@ -2081,19 +3259,35 @@ int jx_ascend_bed2bit_fvlmm_fused_stats(
         const size_t cur_d_bytes = static_cast<size_t>(cur_m) * sizeof(float);
         const size_t cur_proj_bytes = static_cast<size_t>(cur_m) * static_cast<size_t>(rhs_proj->k) * sizeof(float);
 
-        unpack_bed2bit_to_f32(
-            packed, bytes_per_snp, row_indices, slab_start, cur_m, n,
-            lut4, static_cast<float*>(ctx->host_panel)
-        );
-        if (!check_acl(
-                api.rtMemcpyAsync(ctx->buf_panel, cur_panel_bytes, ctx->host_panel, cur_panel_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream),
-                "H2D panel in fvlmm", err_buf, err_cap)) {
-            return -5;
+        if (use_stream_unpack) {
+            bool stream_has_pending = false;
+            if (!enqueue_stream_packed_unpack_slab(
+                    api, ctx->stream,
+                    ctx->buf_packed, ctx->buf_luts, ctx->host_packed, ctx->host_luts, ctx->buf_panel,
+                    packed, row_indices, lut4, slab_start, cur_m, n, bytes_per_snp, unpack_blocks,
+                    stream_has_pending, "fvlmm", err_buf, err_cap)) {
+                if (stream_has_pending) {
+                    drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+                }
+                return -5;
+            }
+        } else {
+            unpack_bed2bit_to_f32(
+                packed, bytes_per_snp, row_indices, slab_start, cur_m, n,
+                lut4, static_cast<float*>(ctx->host_panel)
+            );
+            if (!check_acl(
+                    api.rtMemcpyAsync(ctx->buf_panel, cur_panel_bytes, ctx->host_panel, cur_panel_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream),
+                    "H2D panel in fvlmm", err_buf, err_cap)) {
+                return -5;
+            }
         }
         if (!run_fvlmm_slab_on_stream(
-                api, ctx->stream, ctx->cube_math_type, ctx->buf_workspace, ctx->cap_workspace,
+                api, ctx->device_id, ctx->stream, ctx->stream_poisoned,
+                ctx->cube_math_type, ctx->buf_workspace, ctx->cap_workspace,
                 ctx->buf_panel, ctx->buf_t, ctx->buf_out, ctx->buf_d_vec, ctx->buf_y,
                 cur_m, n, rhs_u_sqrtw, rhs_proj, err_buf, err_cap)) {
+            drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
             return -7;
         }
         if (!check_acl(
@@ -2101,8 +3295,11 @@ int jx_ascend_bed2bit_fvlmm_fused_stats(
                 "D2H d in fvlmm", err_buf, err_cap) ||
             !check_acl(
                 api.rtMemcpyAsync(ctx->host_y, cur_proj_bytes, ctx->buf_y, cur_proj_bytes, ACL_MEMCPY_DEVICE_TO_HOST, ctx->stream),
-                "D2H proj in fvlmm", err_buf, err_cap) ||
-            !check_acl(api.rtSynchronizeStream(ctx->stream), "sync fvlmm", err_buf, err_cap)) {
+                "D2H proj in fvlmm", err_buf, err_cap)) {
+            drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+            return -8;
+        }
+        if (!sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync fvlmm", err_buf, err_cap)) {
             return -8;
         }
 
@@ -2131,12 +3328,16 @@ void jx_ascend_bed2bit_fvlmm_async_destroy(JxAscendFvlmmAsync* st) {
     if (!st) return;
     const AscendApi& api = load_ascend_api();
     if (api.available && st->ctx && st->ctx->acl_ctx) {
-        (void)api.rtSetCurrentContext(st->ctx->acl_ctx);
+        std::lock_guard<std::mutex> lock(st->ctx->staging_mu);
+        const bool bound = api.rtSetCurrentContext(st->ctx->acl_ctx) == ACL_SUCCESS;
         for (int i = 0; i < 2; ++i) {
             JxAscendFvlmmAsyncSlot& slot = st->slots[i];
-            if (slot.stream) {
-                (void)api.rtSynchronizeStream(slot.stream);
-                (void)api.rtDestroyStream(slot.stream);
+            if (!slot.stream) continue;
+            if (!bound || api.rtSynchronizeStream(slot.stream) != ACL_SUCCESS ||
+                api.rtDestroyStream(slot.stream) != ACL_SUCCESS) {
+                // The stream can still hold references to RHS buffers owned by the caller.
+                st->ctx->async_cleanup_failed = true;
+                continue;
             }
             if (slot.buf_panel) (void)api.rtFree(slot.buf_panel);
             if (slot.buf_t) (void)api.rtFree(slot.buf_t);
@@ -2144,7 +3345,11 @@ void jx_ascend_bed2bit_fvlmm_async_destroy(JxAscendFvlmmAsync* st) {
             if (slot.buf_d) (void)api.rtFree(slot.buf_d);
             if (slot.buf_proj) (void)api.rtFree(slot.buf_proj);
             if (slot.buf_ws) (void)api.rtFree(slot.buf_ws);
+            if (slot.buf_packed) (void)api.rtFree(slot.buf_packed);
+            if (slot.buf_luts) (void)api.rtFree(slot.buf_luts);
             if (slot.host_panel) (void)api.rtFreeHost(slot.host_panel);
+            if (slot.host_packed) (void)api.rtFreeHost(slot.host_packed);
+            if (slot.host_luts) (void)api.rtFreeHost(slot.host_luts);
             if (slot.host_d) (void)api.rtFreeHost(slot.host_d);
             if (slot.host_proj) (void)api.rtFreeHost(slot.host_proj);
         }
@@ -2190,45 +3395,79 @@ int jx_ascend_bed2bit_fvlmm_async_submit(
 
     st->ctx = ctx;
     JxAscendFvlmmAsyncSlot& slot = st->slots[slot_idx & 1u];
+    if (!check_stream_usable(slot.poisoned, "fvlmm_async_submit", err_buf, err_cap)) {
+        return -2;
+    }
     if (!slot.stream) {
         if (!check_acl(api.rtCreateStream(&slot.stream), "aclrtCreateStream async slot", err_buf, err_cap)) {
             return -4;
         }
     }
     if (slot.in_flight) {
-        (void)api.rtSynchronizeStream(slot.stream);
+        if (!sync_stream_checked(api, slot.stream, slot.poisoned, "sync fvlmm_async_submit", err_buf, err_cap)) {
+            return -7;
+        }
         slot.in_flight = false;
     }
 
+    const bool use_stream_unpack = api.has_unpack_kernel;
+    const uint32_t unpack_blocks = use_stream_unpack ? parse_ascend_unpack_blocks_env() : 0u;
     const size_t panel_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(n) * sizeof(float);
+    const size_t packed_slab_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(bytes_per_snp);
+    const size_t luts_slab_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
     const size_t t_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(rhs_u_sqrtw->k) * sizeof(float);
     const size_t d_bytes = static_cast<size_t>(m_rows) * sizeof(float);
     const size_t proj_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(rhs_proj->k) * sizeof(float);
 
-    if (!ensure_device_buffer(api, slot.buf_panel, slot.cap_panel, panel_bytes, err_buf, err_cap) ||
-        !ensure_device_buffer(api, slot.buf_t, slot.cap_t, t_bytes, err_buf, err_cap) ||
-        !ensure_device_buffer(api, slot.buf_t_sq, slot.cap_t_sq, t_bytes, err_buf, err_cap) ||
-        !ensure_device_buffer(api, slot.buf_d, slot.cap_d, d_bytes, err_buf, err_cap) ||
-        !ensure_device_buffer(api, slot.buf_proj, slot.cap_proj, proj_bytes, err_buf, err_cap) ||
-        !ensure_pinned_host_buffer(api, slot.host_panel, slot.cap_host_panel, panel_bytes, err_buf, err_cap) ||
+    if (!ensure_device_buffer(api, ctx->device_id, slot.buf_panel, slot.cap_panel, panel_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(api, ctx->device_id, slot.buf_t, slot.cap_t, t_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(api, ctx->device_id, slot.buf_t_sq, slot.cap_t_sq, t_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(api, ctx->device_id, slot.buf_d, slot.cap_d, d_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(api, ctx->device_id, slot.buf_proj, slot.cap_proj, proj_bytes, err_buf, err_cap) ||
         !ensure_pinned_host_buffer(api, slot.host_d, slot.cap_host_d, d_bytes, err_buf, err_cap) ||
         !ensure_pinned_host_buffer(api, slot.host_proj, slot.cap_host_proj, proj_bytes, err_buf, err_cap)) {
         return -4;
     }
+    if (use_stream_unpack) {
+        if (!ensure_device_buffer(api, ctx->device_id, slot.buf_packed, slot.cap_packed, packed_slab_bytes, err_buf, err_cap) ||
+            !ensure_device_buffer(api, ctx->device_id, slot.buf_luts, slot.cap_luts, luts_slab_bytes, err_buf, err_cap) ||
+            !ensure_pinned_host_buffer(api, slot.host_packed, slot.cap_host_packed, packed_slab_bytes, err_buf, err_cap) ||
+            !ensure_pinned_host_buffer(api, slot.host_luts, slot.cap_host_luts, luts_slab_bytes, err_buf, err_cap)) {
+            return -4;
+        }
+    } else if (!ensure_pinned_host_buffer(api, slot.host_panel, slot.cap_host_panel, panel_bytes, err_buf, err_cap)) {
+        return -4;
+    }
 
-    unpack_bed2bit_to_f32(
-        packed, bytes_per_snp, row_indices, 0u, m_rows, n,
-        lut4, static_cast<float*>(slot.host_panel)
-    );
-    if (!check_acl(
-            api.rtMemcpyAsync(slot.buf_panel, panel_bytes, slot.host_panel, panel_bytes, ACL_MEMCPY_HOST_TO_DEVICE, slot.stream),
-            "H2D panel async", err_buf, err_cap)) {
-        return -5;
+    if (use_stream_unpack) {
+        bool stream_has_pending = false;
+        if (!enqueue_stream_packed_unpack_slab(
+                api, slot.stream,
+                slot.buf_packed, slot.buf_luts, slot.host_packed, slot.host_luts, slot.buf_panel,
+                packed, row_indices, lut4, 0u, m_rows, n, bytes_per_snp, unpack_blocks,
+                stream_has_pending, "fvlmm_async_submit", err_buf, err_cap)) {
+            if (stream_has_pending) {
+                drain_enqueued_on_error(api, slot.stream, slot.poisoned);
+            }
+            return -5;
+        }
+    } else {
+        unpack_bed2bit_to_f32(
+            packed, bytes_per_snp, row_indices, 0u, m_rows, n,
+            lut4, static_cast<float*>(slot.host_panel)
+        );
+        if (!check_acl(
+                api.rtMemcpyAsync(slot.buf_panel, panel_bytes, slot.host_panel, panel_bytes, ACL_MEMCPY_HOST_TO_DEVICE, slot.stream),
+                "H2D panel async", err_buf, err_cap)) {
+            return -5;
+        }
     }
     if (!run_fvlmm_slab_on_stream(
-            api, slot.stream, ctx->cube_math_type, slot.buf_ws, slot.cap_ws,
+            api, ctx->device_id, slot.stream, slot.poisoned,
+            ctx->cube_math_type, slot.buf_ws, slot.cap_ws,
             slot.buf_panel, slot.buf_t, slot.buf_t_sq, slot.buf_d, slot.buf_proj,
             m_rows, n, rhs_u_sqrtw, rhs_proj, err_buf, err_cap)) {
+        drain_enqueued_on_error(api, slot.stream, slot.poisoned);
         return -7;
     }
     if (!check_acl(
@@ -2237,6 +3476,7 @@ int jx_ascend_bed2bit_fvlmm_async_submit(
         !check_acl(
             api.rtMemcpyAsync(slot.host_proj, proj_bytes, slot.buf_proj, proj_bytes, ACL_MEMCPY_DEVICE_TO_HOST, slot.stream),
             "D2H proj async", err_buf, err_cap)) {
+        drain_enqueued_on_error(api, slot.stream, slot.poisoned);
         return -8;
     }
 
@@ -2261,17 +3501,20 @@ int jx_ascend_bed2bit_fvlmm_async_wait(
         return -1;
     }
     JxAscendFvlmmAsyncSlot& slot = st->slots[slot_idx & 1u];
+    if (!check_stream_usable(slot.poisoned, "fvlmm_async_wait", err_buf, err_cap)) {
+        return -2;
+    }
     if (!slot.in_flight || !slot.stream) {
         write_err(err_buf, err_cap, "no in-flight Ascend stream work in slot");
         return -2;
     }
-    slot.in_flight = false;
 
     const AscendApi& api = load_ascend_api();
     if (st->ctx && !bind_ctx(api, st->ctx, err_buf, err_cap)) return -2;
-    if (!check_acl(api.rtSynchronizeStream(slot.stream), "sync fvlmm_async_wait", err_buf, err_cap)) {
+    if (!sync_stream_checked(api, slot.stream, slot.poisoned, "sync fvlmm_async_wait", err_buf, err_cap)) {
         return -7;
     }
+    slot.in_flight = false;
 
     const uint32_t m_rows = slot.m_rows;
     const size_t need_proj = static_cast<size_t>(m_rows) * static_cast<size_t>(slot.proj_k);
@@ -2322,6 +3565,7 @@ int jx_ascend_bed2bit_grm_syrk_chunk(
     const AscendApi& api = load_ascend_api();
     std::lock_guard<std::mutex> lock(ctx->staging_mu);
     if (!bind_ctx(api, ctx, err_buf, err_cap)) return -2;
+    if (!check_stream_usable(ctx->stream_poisoned, "grm_syrk_chunk", err_buf, err_cap)) return -2;
 
     size_t grm_bytes = 0u;
     if (!grm_f32_fits_ascend_budget(api, ctx, n, &grm_bytes)) {
@@ -2329,12 +3573,25 @@ int jx_ascend_bed2bit_grm_syrk_chunk(
         return -4;
     }
 
+    const bool use_stream_unpack = api.has_unpack_kernel;
+    const uint32_t unpack_blocks = use_stream_unpack ? parse_ascend_unpack_blocks_env() : 0u;
     const uint32_t slab_cap = std::min(m_rows, choose_panel_slab_rows(n, sizeof(float)));
     const size_t panel_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(n) * sizeof(float);
-    if (!ensure_device_buffer(api, ctx->buf_panel, ctx->cap_panel, panel_bytes, err_buf, err_cap) ||
-        !ensure_device_buffer(api, ctx->buf_grm_out, ctx->cap_grm_out, grm_bytes, err_buf, err_cap) ||
-        !ensure_pinned_host_buffer(api, ctx->host_panel, ctx->cap_host_panel, panel_bytes, err_buf, err_cap) ||
+    const size_t packed_slab_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(bytes_per_snp);
+    const size_t luts_slab_bytes = static_cast<size_t>(slab_cap) * 4u * sizeof(float);
+    if (!ensure_device_buffer(api, ctx->device_id, ctx->buf_panel, ctx->cap_panel, panel_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(api, ctx->device_id, ctx->buf_grm_out, ctx->cap_grm_out, grm_bytes, err_buf, err_cap) ||
         !ensure_pinned_host_buffer(api, ctx->host_grm, ctx->cap_host_grm, grm_bytes, err_buf, err_cap)) {
+        return -5;
+    }
+    if (use_stream_unpack) {
+        if (!ensure_device_buffer(api, ctx->device_id, ctx->buf_packed, ctx->cap_packed, packed_slab_bytes, err_buf, err_cap) ||
+            !ensure_device_buffer(api, ctx->device_id, ctx->buf_luts, ctx->cap_luts, luts_slab_bytes, err_buf, err_cap) ||
+            !ensure_pinned_host_buffer(api, ctx->host_packed, ctx->cap_host_packed, packed_slab_bytes, err_buf, err_cap) ||
+            !ensure_pinned_host_buffer(api, ctx->host_luts, ctx->cap_host_luts, luts_slab_bytes, err_buf, err_cap)) {
+            return -5;
+        }
+    } else if (!ensure_pinned_host_buffer(api, ctx->host_panel, ctx->cap_host_panel, panel_bytes, err_buf, err_cap)) {
         return -5;
     }
 
@@ -2345,19 +3602,32 @@ int jx_ascend_bed2bit_grm_syrk_chunk(
     }
 
     int rc = 0;
+    bool stream_has_pending = false;
     for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_cap) {
         const uint32_t cur_m = std::min(slab_cap, m_rows - slab_start);
         const size_t cur_panel_bytes = static_cast<size_t>(cur_m) * static_cast<size_t>(n) * sizeof(float);
 
-        unpack_bed2bit_to_f32(
-            packed_ptr, bytes_per_snp, nullptr, slab_start, cur_m, n,
-            lut4_ptr, static_cast<float*>(ctx->host_panel)
-        );
-        if (!check_acl(
-                api.rtMemcpyAsync(ctx->buf_panel, cur_panel_bytes, ctx->host_panel, cur_panel_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream),
-                "H2D panel in grm_syrk_chunk", err_buf, err_cap)) {
-            rc = -6;
-            break;
+        if (use_stream_unpack) {
+            if (!enqueue_stream_packed_unpack_slab(
+                    api, ctx->stream,
+                    ctx->buf_packed, ctx->buf_luts, ctx->host_packed, ctx->host_luts, ctx->buf_panel,
+                    packed_ptr, nullptr, lut4_ptr, slab_start, cur_m, n, bytes_per_snp, unpack_blocks,
+                    stream_has_pending, "grm_syrk_chunk", err_buf, err_cap)) {
+                rc = -6;
+                break;
+            }
+        } else {
+            unpack_bed2bit_to_f32(
+                packed_ptr, bytes_per_snp, nullptr, slab_start, cur_m, n,
+                lut4_ptr, static_cast<float*>(ctx->host_panel)
+            );
+            if (!check_acl(
+                    api.rtMemcpyAsync(ctx->buf_panel, cur_panel_bytes, ctx->host_panel, cur_panel_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream),
+                    "H2D panel in grm_syrk_chunk", err_buf, err_cap)) {
+                rc = -6;
+                break;
+            }
+            stream_has_pending = true;
         }
         aclTensor* ten_z = make_2d_tensor(api, ctx->buf_panel, cur_m, n, ACL_FLOAT, false, cur_m, n, 0);
         aclTensor* ten_zt = make_2d_tensor(api, ctx->buf_panel, cur_m, n, ACL_FLOAT, true, cur_m, n, 0);
@@ -2369,9 +3639,12 @@ int jx_ascend_bed2bit_grm_syrk_chunk(
             break;
         }
         const bool ok = run_mm_op(
-                api, ctx->stream, ctx->buf_workspace, ctx->cap_workspace,
+                api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace,
                 ten_zt, ten_z, ten_g, slab_start > 0u, ctx->cube_math_type, err_buf, err_cap)
-            && check_acl(api.rtSynchronizeStream(ctx->stream), "sync slab in grm_syrk_chunk", err_buf, err_cap);
+            && sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync slab in grm_syrk_chunk", err_buf, err_cap);
+        if (ok) {
+            stream_has_pending = false;
+        }
         api.destroyTensor(ten_z);
         api.destroyTensor(ten_zt);
         if (!ok) {
@@ -2380,12 +3653,17 @@ int jx_ascend_bed2bit_grm_syrk_chunk(
         }
     }
     api.destroyTensor(ten_g);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        if (stream_has_pending && !ctx->stream_poisoned) {
+            drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+        }
+        return rc;
+    }
 
     if (!check_acl(
             api.rtMemcpyAsync(ctx->host_grm, grm_bytes, ctx->buf_grm_out, grm_bytes, ACL_MEMCPY_DEVICE_TO_HOST, ctx->stream),
             "D2H grm", err_buf, err_cap) ||
-        !check_acl(api.rtSynchronizeStream(ctx->stream), "sync grm", err_buf, err_cap)) {
+        !sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync grm", err_buf, err_cap)) {
         return -10;
     }
 
@@ -2425,31 +3703,63 @@ JxAscendGrmAccum* jx_ascend_bed2bit_grm_accum_create(
         return nullptr;
     }
 
-    const bool fp16 = (use_fp16 != 0u) && api.has_cast;
+    const bool use_unpack = api.has_unpack_kernel;
+    const bool fp16 = (use_fp16 != 0u) && (use_unpack || api.has_cast);
     const uint32_t slab_rows_cap = std::min(max_chunk_rows, choose_panel_slab_rows(n, sizeof(float)));
     const size_t panel_f32_bytes = static_cast<size_t>(slab_rows_cap) * static_cast<size_t>(n) * sizeof(float);
     const size_t panel_f16_bytes = static_cast<size_t>(slab_rows_cap) * static_cast<size_t>(n) * sizeof(uint16_t);
+    const size_t packed_slab_bytes = static_cast<size_t>(slab_rows_cap) * static_cast<size_t>(bytes_per_snp);
+    const size_t luts_slab_bytes = static_cast<size_t>(slab_rows_cap) * 4u * sizeof(float);
     // Allocate host_panel large enough for f32 fallback when a slab has LUT values outside FP16 range.
     const size_t host_panel_bytes = panel_f32_bytes;
-
+    const size_t total_dev_alloc = std::max<size_t>(panel_f32_bytes, 64u)
+        + std::max<size_t>(grm_bytes, 64u)
+        + (use_unpack
+            ? (std::max<size_t>(packed_slab_bytes, 64u) + std::max<size_t>(luts_slab_bytes, 64u))
+            : (fp16 ? std::max<size_t>(panel_f16_bytes, 64u) : 0u));
     void* d_panel = nullptr;
     void* d_panel_fp16 = nullptr;
+    void* d_packed = nullptr;
+    void* d_luts = nullptr;
     void* d_grm_out = nullptr;
     void* h_panel = nullptr;
+    void* h_packed = nullptr;
+    void* h_luts = nullptr;
     void* h_grm = nullptr;
 
-    bool ok = check_acl(api.rtMalloc(&d_panel, std::max<size_t>(panel_f32_bytes, 64u), ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc grm panel", err_buf, err_cap)
-        && check_acl(api.rtMalloc(&d_grm_out, std::max<size_t>(grm_bytes, 64u), ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc grm out", err_buf, err_cap)
-        && check_acl(api.rtMallocHost(&h_panel, std::max<size_t>(host_panel_bytes, 64u)), "aclrtMallocHost grm panel", err_buf, err_cap)
-        && check_acl(api.rtMallocHost(&h_grm, std::max<size_t>(grm_bytes, 64u)), "aclrtMallocHost grm out", err_buf, err_cap);
-    if (ok && fp16) {
-        ok = check_acl(api.rtMalloc(&d_panel_fp16, std::max<size_t>(panel_f16_bytes, 64u), ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc grm panel_fp16", err_buf, err_cap);
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> alloc_lock(ascend_device_alloc_mutex(ctx->device_id));
+        if (!ascend_check_hbm_budget_delta(api, total_dev_alloc, err_buf, err_cap)) {
+            return nullptr;
+        }
+        ok = check_acl(api.rtMalloc(&d_panel, std::max<size_t>(panel_f32_bytes, 64u), ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc grm panel", err_buf, err_cap)
+            && check_acl(api.rtMalloc(&d_grm_out, std::max<size_t>(grm_bytes, 64u), ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc grm out", err_buf, err_cap);
+        if (ok && use_unpack) {
+            ok = check_acl(api.rtMalloc(&d_packed, std::max<size_t>(packed_slab_bytes, 64u), ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc grm packed", err_buf, err_cap)
+                && check_acl(api.rtMalloc(&d_luts, std::max<size_t>(luts_slab_bytes, 64u), ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc grm luts", err_buf, err_cap);
+        } else if (ok && fp16) {
+            ok = check_acl(api.rtMalloc(&d_panel_fp16, std::max<size_t>(panel_f16_bytes, 64u), ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc grm panel_fp16", err_buf, err_cap);
+        }
+    }
+    if (ok) {
+        ok = check_acl(api.rtMallocHost(&h_grm, std::max<size_t>(grm_bytes, 64u)), "aclrtMallocHost grm out", err_buf, err_cap);
+        if (ok && use_unpack) {
+            ok = check_acl(api.rtMallocHost(&h_packed, std::max<size_t>(packed_slab_bytes, 64u)), "aclrtMallocHost grm packed", err_buf, err_cap)
+                && check_acl(api.rtMallocHost(&h_luts, std::max<size_t>(luts_slab_bytes, 64u)), "aclrtMallocHost grm luts", err_buf, err_cap);
+        } else if (ok) {
+            ok = check_acl(api.rtMallocHost(&h_panel, std::max<size_t>(host_panel_bytes, 64u)), "aclrtMallocHost grm panel", err_buf, err_cap);
+        }
     }
     if (!ok) {
         if (d_panel) (void)api.rtFree(d_panel);
         if (d_panel_fp16) (void)api.rtFree(d_panel_fp16);
+        if (d_packed) (void)api.rtFree(d_packed);
+        if (d_luts) (void)api.rtFree(d_luts);
         if (d_grm_out) (void)api.rtFree(d_grm_out);
         if (h_panel) (void)api.rtFreeHost(h_panel);
+        if (h_packed) (void)api.rtFreeHost(h_packed);
+        if (h_luts) (void)api.rtFreeHost(h_luts);
         if (h_grm) (void)api.rtFreeHost(h_grm);
         return nullptr;
     }
@@ -2463,11 +3773,16 @@ JxAscendGrmAccum* jx_ascend_bed2bit_grm_accum_create(
     acc->flush_every = std::max<uint32_t>(1u, flush_every);
     acc->chunks_in_gpu = 0u;
     acc->use_fp16 = fp16;
+    acc->use_unpack_kernel = use_unpack;
     acc->grm_bytes = grm_bytes;
     acc->buf_panel = d_panel;
     acc->buf_panel_fp16 = d_panel_fp16;
+    acc->buf_packed = d_packed;
+    acc->buf_luts = d_luts;
     acc->buf_grm_out = d_grm_out;
     acc->host_panel = h_panel;
+    acc->host_packed = h_packed;
+    acc->host_luts = h_luts;
     acc->host_grm = h_grm;
     return acc;
 }
@@ -2475,13 +3790,22 @@ JxAscendGrmAccum* jx_ascend_bed2bit_grm_accum_create(
 void jx_ascend_bed2bit_grm_accum_destroy(JxAscendGrmAccum* acc) {
     if (!acc) return;
     const AscendApi& api = load_ascend_api();
-    if (api.available) {
-        if (acc->ctx && acc->ctx->acl_ctx) (void)api.rtSetCurrentContext(acc->ctx->acl_ctx);
-        if (acc->buf_panel) (void)api.rtFree(acc->buf_panel);
-        if (acc->buf_panel_fp16) (void)api.rtFree(acc->buf_panel_fp16);
-        if (acc->buf_grm_out) (void)api.rtFree(acc->buf_grm_out);
-        if (acc->host_panel) (void)api.rtFreeHost(acc->host_panel);
-        if (acc->host_grm) (void)api.rtFreeHost(acc->host_grm);
+    if (api.available && acc->ctx && acc->ctx->acl_ctx) {
+        std::lock_guard<std::mutex> lock(acc->ctx->staging_mu);
+        if (api.rtSetCurrentContext(acc->ctx->acl_ctx) != ACL_SUCCESS ||
+            (acc->ctx->stream && api.rtSynchronizeStream(acc->ctx->stream) != ACL_SUCCESS)) {
+            acc->ctx->stream_poisoned = true;
+        } else {
+            if (acc->buf_panel) (void)api.rtFree(acc->buf_panel);
+            if (acc->buf_panel_fp16) (void)api.rtFree(acc->buf_panel_fp16);
+            if (acc->buf_packed) (void)api.rtFree(acc->buf_packed);
+            if (acc->buf_luts) (void)api.rtFree(acc->buf_luts);
+            if (acc->buf_grm_out) (void)api.rtFree(acc->buf_grm_out);
+            if (acc->host_panel) (void)api.rtFreeHost(acc->host_panel);
+            if (acc->host_packed) (void)api.rtFreeHost(acc->host_packed);
+            if (acc->host_luts) (void)api.rtFreeHost(acc->host_luts);
+            if (acc->host_grm) (void)api.rtFreeHost(acc->host_grm);
+        }
     }
     delete acc;
 }
@@ -2516,6 +3840,7 @@ int jx_ascend_bed2bit_grm_accum_push(
     const AscendApi& api = load_ascend_api();
     std::lock_guard<std::mutex> lock(acc->ctx->staging_mu);
     if (!bind_ctx(api, acc->ctx, err_buf, err_cap)) return -2;
+    if (!check_stream_usable(acc->ctx->stream_poisoned, "grm_accum_push", err_buf, err_cap)) return -2;
 
     aclTensor* ten_g = make_2d_tensor(api, acc->buf_grm_out, acc->n, acc->n, ACL_FLOAT, false, acc->n, acc->n, 0);
     if (!ten_g) {
@@ -2526,71 +3851,91 @@ int jx_ascend_bed2bit_grm_accum_push(
     // Use HF32 (FP32 exponent range ~3.4e38, 10-bit mantissa) instead of USE_FP16 (which
     // overflows to Inf above 65,504 on Ascend 910B when accumulating GRM diagonals).
     const int8_t math_type = acc->use_fp16 ? CUBE_MATH_USE_HF32 : acc->ctx->cube_math_type;
+    const uint32_t unpack_blocks = acc->use_unpack_kernel ? parse_ascend_unpack_blocks_env() : 0u;
     int rc = 0;
+    bool stream_has_pending = false;
     for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += acc->slab_rows_cap) {
         const uint32_t cur_m = std::min(acc->slab_rows_cap, m_rows - slab_start);
         const bool accumulate = (acc->chunks_in_gpu > 0u) || (slab_start > 0u);
-        bool slab_fp16_xfer = acc->use_fp16;
-        if (slab_fp16_xfer) {
-            const float* slab_luts = lut4_ptr + static_cast<size_t>(slab_start) * 4u;
-            const size_t lut_count = static_cast<size_t>(cur_m) * 4u;
-            for (size_t i = 0; i < lut_count; ++i) {
-                if (!std::isfinite(slab_luts[i]) || std::fabs(slab_luts[i]) > 60000.0f) {
-                    slab_fp16_xfer = false;
-                    break;
-                }
-            }
-        }
 
-        if (slab_fp16_xfer) {
-            const size_t cur_f16_bytes = static_cast<size_t>(cur_m) * static_cast<size_t>(acc->n) * sizeof(uint16_t);
-            unpack_bed2bit_to_f16(
-                packed_ptr, acc->bytes_per_snp, nullptr, slab_start, cur_m, acc->n,
-                lut4_ptr, static_cast<uint16_t*>(acc->host_panel)
-            );
-            if (!check_acl(
-                    api.rtMemcpyAsync(acc->buf_panel_fp16, cur_f16_bytes, acc->host_panel, cur_f16_bytes, ACL_MEMCPY_HOST_TO_DEVICE, acc->ctx->stream),
-                    "H2D panel_fp16 in grm_accum", err_buf, err_cap)) {
+        if (acc->use_unpack_kernel && api.has_unpack_kernel) {
+            if (!enqueue_stream_packed_unpack_slab(
+                    api, acc->ctx->stream,
+                    acc->buf_packed, acc->buf_luts, acc->host_packed, acc->host_luts, acc->buf_panel,
+                    packed_ptr, nullptr, lut4_ptr, slab_start, cur_m, acc->n, acc->bytes_per_snp, unpack_blocks,
+                    stream_has_pending, "grm_accum", err_buf, err_cap)) {
                 rc = -5;
-                break;
-            }
-            aclTensor* ten_h = make_2d_tensor(api, acc->buf_panel_fp16, cur_m, acc->n, ACL_FLOAT16, false, cur_m, acc->n, 0);
-            aclTensor* ten_f = make_2d_tensor(api, acc->buf_panel, cur_m, acc->n, ACL_FLOAT, false, cur_m, acc->n, 0);
-            if (!ten_h || !ten_f) {
-                if (ten_h) api.destroyTensor(ten_h);
-                if (ten_f) api.destroyTensor(ten_f);
-                write_err(err_buf, err_cap, "Ascend aclCreateTensor failed for FP16 cast in grm_accum");
-                rc = -6;
-                break;
-            }
-            uint64_t ws_size = 0u;
-            aclOpExecutor* exec = nullptr;
-            aclnnStatus st = api.castGetWs(ten_h, ACL_FLOAT, ten_f, &ws_size, &exec);
-            bool ok_cast = check_acl(st, "aclnnCastGetWorkspaceSize", err_buf, err_cap);
-            if (ok_cast && ws_size > 0u) {
-                ok_cast = ensure_device_buffer(api, acc->ctx->buf_workspace, acc->ctx->cap_workspace, static_cast<size_t>(ws_size), err_buf, err_cap);
-            }
-            if (ok_cast) {
-                st = api.castRun(ws_size > 0u ? acc->ctx->buf_workspace : nullptr, ws_size, exec, acc->ctx->stream);
-                ok_cast = check_acl(st, "aclnnCast", err_buf, err_cap);
-            }
-            api.destroyTensor(ten_h);
-            api.destroyTensor(ten_f);
-            if (!ok_cast) {
-                rc = -6;
                 break;
             }
         } else {
-            const size_t cur_f32_bytes = static_cast<size_t>(cur_m) * static_cast<size_t>(acc->n) * sizeof(float);
-            unpack_bed2bit_to_f32(
-                packed_ptr, acc->bytes_per_snp, nullptr, slab_start, cur_m, acc->n,
-                lut4_ptr, static_cast<float*>(acc->host_panel)
-            );
-            if (!check_acl(
-                    api.rtMemcpyAsync(acc->buf_panel, cur_f32_bytes, acc->host_panel, cur_f32_bytes, ACL_MEMCPY_HOST_TO_DEVICE, acc->ctx->stream),
-                    "H2D panel_f32 in grm_accum", err_buf, err_cap)) {
-                rc = -5;
-                break;
+            bool slab_fp16_xfer = acc->use_fp16;
+            if (slab_fp16_xfer) {
+                const float* slab_luts = lut4_ptr + static_cast<size_t>(slab_start) * 4u;
+                const size_t lut_count = static_cast<size_t>(cur_m) * 4u;
+                for (size_t i = 0; i < lut_count; ++i) {
+                    if (!std::isfinite(slab_luts[i]) || std::fabs(slab_luts[i]) > 60000.0f) {
+                        slab_fp16_xfer = false;
+                        break;
+                    }
+                }
+            }
+
+            if (slab_fp16_xfer) {
+                const size_t cur_f16_bytes = static_cast<size_t>(cur_m) * static_cast<size_t>(acc->n) * sizeof(uint16_t);
+                unpack_bed2bit_to_f16(
+                    packed_ptr, acc->bytes_per_snp, nullptr, slab_start, cur_m, acc->n,
+                    lut4_ptr, static_cast<uint16_t*>(acc->host_panel)
+                );
+                if (!check_acl(
+                        api.rtMemcpyAsync(acc->buf_panel_fp16, cur_f16_bytes, acc->host_panel, cur_f16_bytes, ACL_MEMCPY_HOST_TO_DEVICE, acc->ctx->stream),
+                        "H2D panel_fp16 in grm_accum", err_buf, err_cap)) {
+                    rc = -5;
+                    break;
+                }
+                stream_has_pending = true;
+                aclTensor* ten_h = make_2d_tensor(api, acc->buf_panel_fp16, cur_m, acc->n, ACL_FLOAT16, false, cur_m, acc->n, 0);
+                aclTensor* ten_f = make_2d_tensor(api, acc->buf_panel, cur_m, acc->n, ACL_FLOAT, false, cur_m, acc->n, 0);
+                if (!ten_h || !ten_f) {
+                    if (ten_h) api.destroyTensor(ten_h);
+                    if (ten_f) api.destroyTensor(ten_f);
+                    write_err(err_buf, err_cap, "Ascend aclCreateTensor failed for FP16 cast in grm_accum");
+                    rc = -6;
+                    break;
+                }
+                uint64_t ws_size = 0u;
+                aclOpExecutor* exec = nullptr;
+                aclnnStatus st = api.castGetWs(ten_h, ACL_FLOAT, ten_f, &ws_size, &exec);
+                bool ok_cast = check_acl(st, "aclnnCastGetWorkspaceSize", err_buf, err_cap);
+                if (ok_cast && ws_size > 0u) {
+                    ok_cast = ensure_stream_workspace(
+                        api, acc->ctx->device_id, acc->ctx->stream, acc->ctx->stream_poisoned,
+                        acc->ctx->buf_workspace, acc->ctx->cap_workspace,
+                        static_cast<size_t>(ws_size), err_buf, err_cap
+                    );
+                }
+                if (ok_cast) {
+                    st = api.castRun(ws_size > 0u ? acc->ctx->buf_workspace : nullptr, ws_size, exec, acc->ctx->stream);
+                    ok_cast = check_acl(st, "aclnnCast", err_buf, err_cap);
+                }
+                api.destroyTensor(ten_h);
+                api.destroyTensor(ten_f);
+                if (!ok_cast) {
+                    rc = -6;
+                    break;
+                }
+            } else {
+                const size_t cur_f32_bytes = static_cast<size_t>(cur_m) * static_cast<size_t>(acc->n) * sizeof(float);
+                unpack_bed2bit_to_f32(
+                    packed_ptr, acc->bytes_per_snp, nullptr, slab_start, cur_m, acc->n,
+                    lut4_ptr, static_cast<float*>(acc->host_panel)
+                );
+                if (!check_acl(
+                        api.rtMemcpyAsync(acc->buf_panel, cur_f32_bytes, acc->host_panel, cur_f32_bytes, ACL_MEMCPY_HOST_TO_DEVICE, acc->ctx->stream),
+                        "H2D panel_f32 in grm_accum", err_buf, err_cap)) {
+                    rc = -5;
+                    break;
+                }
+                stream_has_pending = true;
             }
         }
 
@@ -2604,9 +3949,13 @@ int jx_ascend_bed2bit_grm_accum_push(
             break;
         }
         const bool ok = run_mm_op(
-                api, acc->ctx->stream, acc->ctx->buf_workspace, acc->ctx->cap_workspace,
+                api, acc->ctx->device_id, acc->ctx->stream, acc->ctx->stream_poisoned,
+                acc->ctx->buf_workspace, acc->ctx->cap_workspace,
                 ten_zt, ten_z, ten_g, accumulate, math_type, err_buf, err_cap)
-            && check_acl(api.rtSynchronizeStream(acc->ctx->stream), "sync slab in grm_accum", err_buf, err_cap);
+            && sync_stream_checked(api, acc->ctx->stream, acc->ctx->stream_poisoned, "sync slab in grm_accum", err_buf, err_cap);
+        if (ok) {
+            stream_has_pending = false;
+        }
         api.destroyTensor(ten_z);
         api.destroyTensor(ten_zt);
         if (!ok) {
@@ -2616,7 +3965,12 @@ int jx_ascend_bed2bit_grm_accum_push(
     }
 
     api.destroyTensor(ten_g);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        if (stream_has_pending && !acc->ctx->stream_poisoned) {
+            drain_enqueued_on_error(api, acc->ctx->stream, acc->ctx->stream_poisoned);
+        }
+        return rc;
+    }
 
     acc->chunks_in_gpu += 1u;
     if (acc->chunks_in_gpu >= acc->flush_every) {
@@ -2648,6 +4002,7 @@ int jx_ascend_bed2bit_grm_accum_finish(
         const AscendApi& api = load_ascend_api();
         std::lock_guard<std::mutex> lock(acc->ctx->staging_mu);
         if (!bind_ctx(api, acc->ctx, err_buf, err_cap)) return -2;
+        if (!check_stream_usable(acc->ctx->stream_poisoned, "grm_accum_finish", err_buf, err_cap)) return -2;
         if (!grm_accum_flush_lower_triangle(api, acc, out_grm_f64, err_buf, err_cap)) {
             return -3;
         }
@@ -2656,7 +4011,7 @@ int jx_ascend_bed2bit_grm_accum_finish(
     return 0;
 }
 
-int jx_ascend_bed2bit_gemm_adj_resident_slice(
+int jx_ascend_bed2bit_gemm_adj_resident_slice_capped(
     JxAscendBed2BitCtx* ctx,
     const JxAscendPackedMatrix* mat,
     uint32_t row_start,
@@ -2667,6 +4022,7 @@ int jx_ascend_bed2bit_gemm_adj_resident_slice(
     double* out_y_f64,
     size_t out_y_len,
     uint32_t accumulate_into_out,
+    uint64_t staging_budget_cap_bytes,
     char* err_buf,
     size_t err_cap
 ) {
@@ -2689,13 +4045,26 @@ int jx_ascend_bed2bit_gemm_adj_resident_slice(
     const AscendApi& api = load_ascend_api();
     std::lock_guard<std::mutex> lock(ctx->staging_mu);
     if (!bind_ctx(api, ctx, err_buf, err_cap)) return -2;
+    if (!check_stream_usable(ctx->stream_poisoned, "gemm_adj_resident_slice", err_buf, err_cap)) return -2;
 
-    maybe_materialize_dense_f32_locked(api, ctx, mat);
+    uint64_t min_extra = 0u;
+    if (staging_budget_cap_bytes > 0u) {
+        const uint32_t slab_cap = std::min(row_count, choose_panel_slab_rows(mat->n, sizeof(float)));
+        const size_t t_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(k) * sizeof(float);
+        const size_t y_bytes = static_cast<size_t>(mat->n) * static_cast<size_t>(k) * sizeof(float);
+        auto extra_for = [](size_t cur_cap, size_t need) -> uint64_t {
+            const size_t req = std::max<size_t>(need, 64u);
+            return req > cur_cap ? static_cast<uint64_t>(req - cur_cap) : 0u;
+        };
+        min_extra = extra_for(ctx->cap_t, t_bytes)
+            + extra_for(ctx->cap_y, y_bytes);
+    }
+    maybe_materialize_dense_f32_locked(api, ctx, mat, staging_budget_cap_bytes, min_extra);
     return run_gemm_adj_slabs_locked(
         api, ctx,
-        mat->packed.data(),
-        mat->use_row_indices ? mat->row_idx.data() : nullptr,
-        mat->luts.data(),
+        mat->packed.empty() ? nullptr : mat->packed.data(),
+        mat->use_row_indices && !mat->row_idx.empty() ? mat->row_idx.data() : nullptr,
+        mat->luts.empty() ? nullptr : mat->luts.data(),
         row_start,
         mat->bytes_per_snp,
         row_count,
@@ -2705,13 +4074,35 @@ int jx_ascend_bed2bit_gemm_adj_resident_slice(
         out_y_f64,
         accumulate_into_out,
         mat->buf_dense_f32,
+        mat->d_packed ? mat : nullptr,
         mat->m_rows,
+        staging_budget_cap_bytes,
         err_buf,
         err_cap
     );
 }
 
-int jx_ascend_bed2bit_gemm_adj_chunk(
+int jx_ascend_bed2bit_gemm_adj_resident_slice(
+    JxAscendBed2BitCtx* ctx,
+    const JxAscendPackedMatrix* mat,
+    uint32_t row_start,
+    uint32_t row_count,
+    const float* t_rm,
+    size_t t_len,
+    uint32_t k,
+    double* out_y_f64,
+    size_t out_y_len,
+    uint32_t accumulate_into_out,
+    char* err_buf,
+    size_t err_cap
+) {
+    return jx_ascend_bed2bit_gemm_adj_resident_slice_capped(
+        ctx, mat, row_start, row_count, t_rm, t_len, k,
+        out_y_f64, out_y_len, accumulate_into_out, 0u, err_buf, err_cap
+    );
+}
+
+int jx_ascend_bed2bit_gemm_adj_chunk_capped(
     JxAscendBed2BitCtx* ctx,
     const uint8_t* packed_ptr,
     size_t packed_len,
@@ -2726,6 +4117,7 @@ int jx_ascend_bed2bit_gemm_adj_chunk(
     double* out_y_f64,
     size_t out_y_len,
     uint32_t accumulate_into_out,
+    uint64_t staging_budget_cap_bytes,
     char* err_buf,
     size_t err_cap
 ) {
@@ -2770,7 +4162,32 @@ int jx_ascend_bed2bit_gemm_adj_chunk(
     return run_gemm_adj_slabs_locked(
         api, ctx, packed_ptr, row_indices_u32, lut4_ptr, 0u,
         bytes_per_snp, m_rows, n, t_rm, k, out_y_f64, accumulate_into_out,
-        nullptr, 0u, err_buf, err_cap
+        nullptr, nullptr, 0u, staging_budget_cap_bytes, err_buf, err_cap
+    );
+}
+
+int jx_ascend_bed2bit_gemm_adj_chunk(
+    JxAscendBed2BitCtx* ctx,
+    const uint8_t* packed_ptr,
+    size_t packed_len,
+    uint32_t bytes_per_snp,
+    const uint32_t* row_indices_u32,
+    const float* lut4_ptr,
+    uint32_t m_rows,
+    uint32_t n,
+    const float* t_rm,
+    size_t t_len,
+    uint32_t k,
+    double* out_y_f64,
+    size_t out_y_len,
+    uint32_t accumulate_into_out,
+    char* err_buf,
+    size_t err_cap
+) {
+    return jx_ascend_bed2bit_gemm_adj_chunk_capped(
+        ctx, packed_ptr, packed_len, bytes_per_snp, row_indices_u32, lut4_ptr,
+        m_rows, n, t_rm, t_len, k, out_y_f64, out_y_len, accumulate_into_out,
+        0u, err_buf, err_cap
     );
 }
 

@@ -20,8 +20,10 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifndef CUBLASWINAPI
@@ -207,6 +209,47 @@ const CublasApi& load_cublas_api() {
     return api;
 }
 
+static std::mutex& cuda_device_alloc_mutex(int device_id) {
+    static std::mutex map_mu;
+    static std::unordered_map<int, std::unique_ptr<std::mutex>> by_dev;
+    std::lock_guard<std::mutex> guard(map_mu);
+    auto& mu_ptr = by_dev[device_id];
+    if (!mu_ptr) {
+        mu_ptr = std::make_unique<std::mutex>();
+    }
+    return *mu_ptr;
+}
+
+static bool bind_cuda_device(int device_id, char* err_buf, size_t err_cap) {
+    if (device_id < 0) {
+        write_err(err_buf, err_cap, "Invalid CUDA device_id");
+        return false;
+    }
+    return check_cuda(cudaSetDevice(device_id), "cudaSetDevice", err_buf, err_cap);
+}
+
+bool cuda_check_vram_budget_delta(
+    size_t delta_bytes,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (delta_bytes == 0u) {
+        return true;
+    }
+    size_t free_mem = 0u;
+    size_t total_mem = 0u;
+    if (cudaMemGetInfo(&free_mem, &total_mem) != cudaSuccess || total_mem == 0u) {
+        write_err(err_buf, err_cap, "Failed to query CUDA VRAM for 80% memory ceiling guard");
+        return false;
+    }
+    const size_t reserve_20pct = total_mem / 5u;
+    if (free_mem <= reserve_20pct || delta_bytes > (free_mem - reserve_20pct)) {
+        write_err(err_buf, err_cap, "CUDA VRAM allocation exceeds 80% memory ceiling");
+        return false;
+    }
+    return true;
+}
+
 bool ensure_device_buffer(
     void*& ptr,
     size_t& cap_bytes,
@@ -218,20 +261,38 @@ bool ensure_device_buffer(
     if (ptr != nullptr && cap_bytes >= alloc_bytes) {
         return true;
     }
-    size_t grown = std::max(alloc_bytes, cap_bytes + (cap_bytes >> 2));
+    int dev_id = -1;
+    (void)cudaGetDevice(&dev_id);
+    std::lock_guard<std::mutex> alloc_lock(cuda_device_alloc_mutex(dev_id));
+    size_t target = std::max(alloc_bytes, cap_bytes + (cap_bytes >> 2));
+    size_t delta = target > cap_bytes ? (target - cap_bytes) : 0u;
+    if (!cuda_check_vram_budget_delta(delta, err_buf, err_cap)) {
+        if (target > alloc_bytes) {
+            target = alloc_bytes;
+            delta = target > cap_bytes ? (target - cap_bytes) : 0u;
+            if (!cuda_check_vram_budget_delta(delta, err_buf, err_cap)) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
     if (ptr != nullptr) {
-        cudaFree(ptr);
+        cudaError_t free_err = cudaFree(ptr);
+        if (!check_cuda(free_err, "cudaFree staging buffer", err_buf, err_cap)) {
+            return false;
+        }
         ptr = nullptr;
         cap_bytes = 0;
     }
     void* next = nullptr;
-    cudaError_t err = cudaMalloc(&next, grown);
+    cudaError_t err = cudaMalloc(&next, target);
     if (err != cudaSuccess || next == nullptr) {
         check_cuda(err, "cudaMalloc staging buffer", err_buf, err_cap);
         return false;
     }
     ptr = next;
-    cap_bytes = grown;
+    cap_bytes = target;
     return true;
 }
 
@@ -954,6 +1015,7 @@ struct JxCudaPackedMatrix {
 };
 
 struct JxCudaFvlmmAsyncSlot {
+    int device_id = -1;
     cudaStream_t stream = nullptr;
     void* buf_packed = nullptr;
     size_t cap_packed = 0;
@@ -1012,10 +1074,12 @@ static bool query_live_vram(
     uint64_t& out_free,
     uint64_t& out_total
 ) {
-    if (!ctx) return false;
+    if (!ctx || ctx->device_id < 0) return false;
     int cur_dev = -1;
     if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != ctx->device_id) {
-        (void)cudaSetDevice(ctx->device_id);
+        if (cudaSetDevice(ctx->device_id) != cudaSuccess) {
+            return false;
+        }
     }
     size_t free_mem = 0u;
     size_t total_mem = 0u;
@@ -1543,17 +1607,17 @@ uint64_t jx_cuda_bed2bit_max_working_set_bytes(const JxCudaBed2BitCtx* ctx) {
     }
     uint64_t free_mem = 0u;
     uint64_t total_mem = 0u;
-    if (query_live_vram(ctx, free_mem, total_mem)) {
-        // Caller peak_bytes includes retained staging + new allocations.
-        // Since cudaMemGetInfo's free_mem already excludes retained staging,
-        // add retained back (clamped to total_mem) so external VRAM drops
-        // reduce the budget immediately without double-counting our own staging.
-        const uint64_t combined = (free_mem > UINT64_MAX - retained)
-            ? UINT64_MAX
-            : (free_mem + retained);
-        return std::min<uint64_t>(combined, total_mem);
+    if (!query_live_vram(ctx, free_mem, total_mem) || total_mem == 0u) {
+        return 0u;
     }
-    return ctx->max_working_set_bytes;
+    // Exact 80% device ceiling shared with cuda_check_vram_budget_delta:
+    // new allocations may use at most (free_mem - 20% * total_mem).
+    const uint64_t reserve_20pct = total_mem / 5u;
+    const uint64_t new_headroom = (free_mem > reserve_20pct) ? (free_mem - reserve_20pct) : 0u;
+    const uint64_t usable = (retained > UINT64_MAX - new_headroom)
+        ? UINT64_MAX
+        : (retained + new_headroom);
+    return std::min<uint64_t>(usable, total_mem);
 }
 
 uint64_t jx_cuda_bed2bit_current_staging_bytes(JxCudaBed2BitCtx* ctx) {
@@ -1667,6 +1731,9 @@ JxCudaRhsMatrix* jx_cuda_bed2bit_prepare_rhs(
         write_err(err_buf, err_cap, "invalid arguments to prepare_rhs");
         return nullptr;
     }
+    if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) {
+        return nullptr;
+    }
     const uint32_t bps = (n + 3u) / 4u;
     const uint32_t padded_n = bps * 4u;
     const uint32_t k_tile = choose_k_tile(k);
@@ -1693,9 +1760,16 @@ JxCudaRhsMatrix* jx_cuda_bed2bit_prepare_rhs(
         }
     }
 
+    const size_t rhs_alloc_bytes = std::max<size_t>(total_bytes, 64u);
     void* d_buf = nullptr;
-    if (!check_cuda(cudaMalloc(&d_buf, std::max<size_t>(total_bytes, 64u)), "cudaMalloc RHS", err_buf, err_cap)) {
-        return nullptr;
+    {
+        std::lock_guard<std::mutex> alloc_lock(cuda_device_alloc_mutex(ctx->device_id));
+        if (!cuda_check_vram_budget_delta(rhs_alloc_bytes, err_buf, err_cap)) {
+            return nullptr;
+        }
+        if (!check_cuda(cudaMalloc(&d_buf, rhs_alloc_bytes), "cudaMalloc RHS", err_buf, err_cap)) {
+            return nullptr;
+        }
     }
     if (!check_cuda(cudaMemcpy(d_buf, host_buf.data(), total_bytes, cudaMemcpyHostToDevice), "H2D RHS", err_buf, err_cap)) {
         cudaFree(d_buf);
@@ -1734,6 +1808,9 @@ JxCudaPackedMatrix* jx_cuda_bed2bit_create_packed_matrix(
         write_err(err_buf, err_cap, "invalid arguments to create_packed_matrix");
         return nullptr;
     }
+    if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) {
+        return nullptr;
+    }
     const uint32_t expected_bps = (n + 3u) / 4u;
     if (bytes_per_snp != expected_bps) {
         write_err(err_buf, err_cap, "bytes_per_snp mismatch in create_packed_matrix");
@@ -1745,16 +1822,25 @@ JxCudaPackedMatrix* jx_cuda_bed2bit_create_packed_matrix(
         ? static_cast<size_t>(m_rows) * sizeof(uint32_t)
         : 64u;
 
+    const size_t total_dev_alloc = std::max<size_t>(packed_bytes, 64u)
+        + std::max<size_t>(luts_bytes, 64u)
+        + std::max<size_t>(ridx_bytes, 64u);
     void* d_packed = nullptr;
     void* d_luts = nullptr;
     void* d_ridx = nullptr;
-    if (!check_cuda(cudaMalloc(&d_packed, std::max<size_t>(packed_bytes, 64u)), "cudaMalloc packed", err_buf, err_cap) ||
-        !check_cuda(cudaMalloc(&d_luts, std::max<size_t>(luts_bytes, 64u)), "cudaMalloc luts", err_buf, err_cap) ||
-        !check_cuda(cudaMalloc(&d_ridx, std::max<size_t>(ridx_bytes, 64u)), "cudaMalloc row_idx", err_buf, err_cap)) {
-        if (d_packed) cudaFree(d_packed);
-        if (d_luts) cudaFree(d_luts);
-        if (d_ridx) cudaFree(d_ridx);
-        return nullptr;
+    {
+        std::lock_guard<std::mutex> alloc_lock(cuda_device_alloc_mutex(ctx->device_id));
+        if (!cuda_check_vram_budget_delta(total_dev_alloc, err_buf, err_cap)) {
+            return nullptr;
+        }
+        if (!check_cuda(cudaMalloc(&d_packed, std::max<size_t>(packed_bytes, 64u)), "cudaMalloc packed", err_buf, err_cap) ||
+            !check_cuda(cudaMalloc(&d_luts, std::max<size_t>(luts_bytes, 64u)), "cudaMalloc luts", err_buf, err_cap) ||
+            !check_cuda(cudaMalloc(&d_ridx, std::max<size_t>(ridx_bytes, 64u)), "cudaMalloc row_idx", err_buf, err_cap)) {
+            if (d_packed) cudaFree(d_packed);
+            if (d_luts) cudaFree(d_luts);
+            if (d_ridx) cudaFree(d_ridx);
+            return nullptr;
+        }
     }
 
     if (!check_cuda(cudaMemcpy(d_packed, packed, packed_bytes, cudaMemcpyHostToDevice), "H2D packed", err_buf, err_cap) ||
@@ -1793,6 +1879,9 @@ JxCudaPackedMatrix* jx_cuda_bed2bit_create_packed_matrix_uninit(
         write_err(err_buf, err_cap, "invalid arguments to create_packed_matrix_uninit");
         return nullptr;
     }
+    if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) {
+        return nullptr;
+    }
     const uint32_t expected_bps = (n + 3u) / 4u;
     if (bytes_per_snp != expected_bps) {
         write_err(err_buf, err_cap, "bytes_per_snp mismatch in create_packed_matrix_uninit");
@@ -1802,16 +1891,25 @@ JxCudaPackedMatrix* jx_cuda_bed2bit_create_packed_matrix_uninit(
     const size_t packed_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(bytes_per_snp);
     const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
 
+    const size_t total_dev_alloc = std::max<size_t>(packed_bytes, 64u)
+        + std::max<size_t>(luts_bytes, 64u)
+        + 64u;
     void* d_packed = nullptr;
     void* d_luts = nullptr;
     void* d_ridx = nullptr;
-    if (!check_cuda(cudaMalloc(&d_packed, std::max<size_t>(packed_bytes, 64u)), "cudaMalloc packed uninit", err_buf, err_cap) ||
-        !check_cuda(cudaMalloc(&d_luts, std::max<size_t>(luts_bytes, 64u)), "cudaMalloc luts uninit", err_buf, err_cap) ||
-        !check_cuda(cudaMalloc(&d_ridx, 64u), "cudaMalloc dummy row_idx", err_buf, err_cap)) {
-        if (d_packed) cudaFree(d_packed);
-        if (d_luts) cudaFree(d_luts);
-        if (d_ridx) cudaFree(d_ridx);
-        return nullptr;
+    {
+        std::lock_guard<std::mutex> alloc_lock(cuda_device_alloc_mutex(ctx->device_id));
+        if (!cuda_check_vram_budget_delta(total_dev_alloc, err_buf, err_cap)) {
+            return nullptr;
+        }
+        if (!check_cuda(cudaMalloc(&d_packed, std::max<size_t>(packed_bytes, 64u)), "cudaMalloc packed uninit", err_buf, err_cap) ||
+            !check_cuda(cudaMalloc(&d_luts, std::max<size_t>(luts_bytes, 64u)), "cudaMalloc luts uninit", err_buf, err_cap) ||
+            !check_cuda(cudaMalloc(&d_ridx, 64u), "cudaMalloc dummy row_idx", err_buf, err_cap)) {
+            if (d_packed) cudaFree(d_packed);
+            if (d_luts) cudaFree(d_luts);
+            if (d_ridx) cudaFree(d_ridx);
+            return nullptr;
+        }
     }
 
     if (lut4 != nullptr) {
@@ -1917,6 +2015,7 @@ int jx_cuda_bed2bit_ztz_resident(
         write_err(err_buf, err_cap, "invalid arguments to ztz_resident");
         return -1;
     }
+    if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) return -2;
     std::lock_guard<std::mutex> lock(ctx->staging_mu);
     return run_ztz_on_buffers(
         ctx,
@@ -1956,6 +2055,7 @@ int jx_cuda_bed2bit_ztz_chunk(
         write_err(err_buf, err_cap, "invalid arguments to ztz_chunk");
         return -1;
     }
+    if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) return -2;
     const uint32_t expected_bps = (n + 3u) / 4u;
     if (bytes_per_snp != expected_bps) {
         write_err(err_buf, err_cap, "bytes_per_snp mismatch in ztz_chunk");
@@ -2016,6 +2116,7 @@ int jx_cuda_bed2bit_gemm_fwd(
         write_err(err_buf, err_cap, "invalid arguments to gemm_fwd");
         return -1;
     }
+    if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) return -2;
     if (rhs->n != n) {
         write_err(err_buf, err_cap, "RHS sample dimension mismatch");
         return -2;
@@ -2105,6 +2206,7 @@ int jx_cuda_bed2bit_gemm_fwd_resident_slice(
         return -1;
     }
     if (row_count == 0u) return 0;
+    if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) return -2;
     if (rhs->n != mat->n) {
         write_err(err_buf, err_cap, "RHS sample dimension mismatch in gemm_fwd_resident_slice");
         return -2;
@@ -2189,6 +2291,7 @@ int jx_cuda_bed2bit_fvlmm_fused_stats(
         write_err(err_buf, err_cap, "invalid arguments to fvlmm_fused_stats");
         return -1;
     }
+    if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) return -2;
     if (rhs_u_sqrtw->n != n || rhs_proj->n != n || rhs_u_sqrtw->k_tile == 1u) {
         write_err(err_buf, err_cap, "RHS dimension mismatch in fvlmm_fused_stats");
         return -2;
@@ -2302,23 +2405,18 @@ int jx_cuda_bed2bit_fvlmm_fused_stats(
 }
 
 JxCudaFvlmmAsync* jx_cuda_bed2bit_fvlmm_async_create(void) {
-    auto* st = new JxCudaFvlmmAsync();
-    for (int i = 0; i < 2; ++i) {
-        if (cudaStreamCreate(&st->slots[i].stream) != cudaSuccess) {
-            for (int j = 0; j < i; ++j) {
-                if (st->slots[j].stream) cudaStreamDestroy(st->slots[j].stream);
-            }
-            delete st;
-            return nullptr;
-        }
-    }
-    return st;
+    // Defer cudaStreamCreate until submit binds ctx->device_id so streams are
+    // always created on the target GPU.
+    return new JxCudaFvlmmAsync();
 }
 
 void jx_cuda_bed2bit_fvlmm_async_destroy(JxCudaFvlmmAsync* st) {
     if (!st) return;
     for (int i = 0; i < 2; ++i) {
         JxCudaFvlmmAsyncSlot& slot = st->slots[i];
+        if (slot.device_id >= 0) {
+            (void)cudaSetDevice(slot.device_id);
+        }
         if (slot.stream) {
             cudaStreamSynchronize(slot.stream);
             cudaStreamDestroy(slot.stream);
@@ -2357,6 +2455,7 @@ int jx_cuda_bed2bit_fvlmm_async_submit(
         write_err(err_buf, err_cap, "invalid arguments to fvlmm_async_submit");
         return -1;
     }
+    if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) return -2;
     if (rhs_u_sqrtw->n != n || rhs_proj->n != n || rhs_u_sqrtw->k_tile == 1u) {
         write_err(err_buf, err_cap, "RHS dimension mismatch in fvlmm_async_submit");
         return -2;
@@ -2368,8 +2467,19 @@ int jx_cuda_bed2bit_fvlmm_async_submit(
     }
 
     JxCudaFvlmmAsyncSlot& slot = st->slots[slot_idx & 1u];
+    if (slot.stream == nullptr) {
+        if (!check_cuda(cudaStreamCreate(&slot.stream), "cudaStreamCreate fvlmm async", err_buf, err_cap)) {
+            return -4;
+        }
+        slot.device_id = ctx->device_id;
+    } else if (slot.device_id != ctx->device_id) {
+        write_err(err_buf, err_cap, "FvLMM async slot bound to a different CUDA device");
+        return -2;
+    }
     if (slot.in_flight) {
-        cudaStreamSynchronize(slot.stream);
+        if (!check_cuda(cudaStreamSynchronize(slot.stream), "sync fvlmm_async_submit", err_buf, err_cap)) {
+            return -7;
+        }
         slot.in_flight = false;
     }
 
@@ -2507,10 +2617,13 @@ int jx_cuda_bed2bit_fvlmm_async_wait(
         write_err(err_buf, err_cap, "no in-flight stream work in slot");
         return -2;
     }
-    slot.in_flight = false;
+    if (slot.device_id >= 0 && !bind_cuda_device(slot.device_id, err_buf, err_cap)) {
+        return -2;
+    }
     if (!check_cuda(cudaStreamSynchronize(slot.stream), "sync fvlmm_async_wait", err_buf, err_cap)) {
         return -7;
     }
+    slot.in_flight = false;
 
     const uint32_t m_rows = slot.m_rows;
     const uint32_t n_k_tiles = slot.n_k_tiles;
@@ -2556,6 +2669,7 @@ int jx_cuda_bed2bit_grm_syrk_chunk(
         return -1;
     }
     if (m_rows == 0u || n == 0u || bytes_per_snp == 0u) return 0;
+    if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) return -2;
 
     const size_t need_packed = static_cast<size_t>(m_rows) * static_cast<size_t>(bytes_per_snp);
     const size_t need_out = static_cast<size_t>(n) * static_cast<size_t>(n);
@@ -2669,6 +2783,9 @@ JxCudaGrmAccum* jx_cuda_bed2bit_grm_accum_create(
         write_err(err_buf, err_cap, "Invalid arguments to jx_cuda_bed2bit_grm_accum_create");
         return nullptr;
     }
+    if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) {
+        return nullptr;
+    }
     size_t grm_row_stride = 0u;
     size_t grm_bytes = 0u;
     if (!grm_f32_fits_cuda_budget(ctx, n, &grm_row_stride, &grm_bytes)) {
@@ -2687,20 +2804,29 @@ JxCudaGrmAccum* jx_cuda_bed2bit_grm_accum_create(
     const size_t packed_bytes = static_cast<size_t>(max_chunk_rows) * static_cast<size_t>(bytes_per_snp);
     const size_t luts_bytes = static_cast<size_t>(max_chunk_rows) * 4u * sizeof(float);
     const size_t panel_bytes = static_cast<size_t>(slab_rows_cap) * panel_row_bytes;
-
+    const size_t total_dev_alloc = std::max<size_t>(packed_bytes, 64u)
+        + std::max<size_t>(luts_bytes, 64u)
+        + std::max<size_t>(panel_bytes, 64u)
+        + std::max<size_t>(grm_bytes, 64u);
     void* d_packed = nullptr;
     void* d_luts = nullptr;
     void* d_panel = nullptr;
     void* d_grm_out = nullptr;
-    if (!check_cuda(cudaMalloc(&d_packed, std::max<size_t>(packed_bytes, 64u)), "cudaMalloc grm_accum packed", err_buf, err_cap) ||
-        !check_cuda(cudaMalloc(&d_luts, std::max<size_t>(luts_bytes, 64u)), "cudaMalloc grm_accum luts", err_buf, err_cap) ||
-        !check_cuda(cudaMalloc(&d_panel, std::max<size_t>(panel_bytes, 64u)), "cudaMalloc grm_accum panel", err_buf, err_cap) ||
-        !check_cuda(cudaMalloc(&d_grm_out, std::max<size_t>(grm_bytes, 64u)), "cudaMalloc grm_accum out", err_buf, err_cap)) {
-        if (d_packed) cudaFree(d_packed);
-        if (d_luts) cudaFree(d_luts);
-        if (d_panel) cudaFree(d_panel);
-        if (d_grm_out) cudaFree(d_grm_out);
-        return nullptr;
+    {
+        std::lock_guard<std::mutex> alloc_lock(cuda_device_alloc_mutex(ctx->device_id));
+        if (!cuda_check_vram_budget_delta(total_dev_alloc, err_buf, err_cap)) {
+            return nullptr;
+        }
+        if (!check_cuda(cudaMalloc(&d_packed, std::max<size_t>(packed_bytes, 64u)), "cudaMalloc grm_accum packed", err_buf, err_cap) ||
+            !check_cuda(cudaMalloc(&d_luts, std::max<size_t>(luts_bytes, 64u)), "cudaMalloc grm_accum luts", err_buf, err_cap) ||
+            !check_cuda(cudaMalloc(&d_panel, std::max<size_t>(panel_bytes, 64u)), "cudaMalloc grm_accum panel", err_buf, err_cap) ||
+            !check_cuda(cudaMalloc(&d_grm_out, std::max<size_t>(grm_bytes, 64u)), "cudaMalloc grm_accum out", err_buf, err_cap)) {
+            if (d_packed) cudaFree(d_packed);
+            if (d_luts) cudaFree(d_luts);
+            if (d_panel) cudaFree(d_panel);
+            if (d_grm_out) cudaFree(d_grm_out);
+            return nullptr;
+        }
     }
 
     auto* acc = new JxCudaGrmAccum();
@@ -2758,6 +2884,7 @@ int jx_cuda_bed2bit_grm_accum_push(
         return -1;
     }
     if (m_rows == 0u) return 0;
+    if (!bind_cuda_device(acc->ctx->device_id, err_buf, err_cap)) return -2;
     if (m_rows > acc->max_chunk_rows) {
         write_err(err_buf, err_cap, "m_rows exceeds max_chunk_rows in grm_accum_push");
         return -2;
@@ -2898,6 +3025,7 @@ int jx_cuda_bed2bit_grm_accum_finish(
         write_err(err_buf, err_cap, "Null argument to jx_cuda_bed2bit_grm_accum_finish");
         return -1;
     }
+    if (!bind_cuda_device(acc->ctx->device_id, err_buf, err_cap)) return -2;
     const size_t need_out = static_cast<size_t>(acc->n) * static_cast<size_t>(acc->n);
     if (out_grm_len < need_out) {
         write_err(err_buf, err_cap, "out_grm_f64 buffer too small in grm_accum_finish");
@@ -2932,6 +3060,7 @@ int jx_cuda_bed2bit_gemm_adj_resident_slice(
         return -1;
     }
     if (row_count == 0u || k == 0u) return 0;
+    if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) return -2;
     if (static_cast<uint64_t>(row_start) + static_cast<uint64_t>(row_count) > static_cast<uint64_t>(mat->m_rows)) {
         write_err(err_buf, err_cap, "row range out of bounds in gemm_adj_resident_slice");
         return -2;
@@ -2985,6 +3114,7 @@ int jx_cuda_bed2bit_gemm_adj_chunk(
         return -1;
     }
     if (m_rows == 0u || n == 0u || k == 0u || bytes_per_snp == 0u) return 0;
+    if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) return -2;
 
     const uint32_t expected_bps = (n + 3u) / 4u;
     if (bytes_per_snp != expected_bps) {

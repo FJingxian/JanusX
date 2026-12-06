@@ -8116,6 +8116,7 @@ def GSapi(
     bayes_burnin: int | None = None,
     bayes_posterior: int = 1000,
     model_state: dict[str, typing.Any] | None = None,
+    _rrblup_pcg_precomputed_out: tuple | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """
     Core genomic selection API.
@@ -9250,64 +9251,67 @@ def GSapi(
                         flush=True,
                     )
                 try:
-                    with runtime_thread_stage(
-                        blas_threads=int(pcg_thread_spec["blas_threads"]),
-                        rayon_threads=int(pcg_thread_spec["rayon_threads"]),
-                    ):
-                        pcg_call_kwargs = dict(
-                            progress_callback=pcg_progress_cb,
-                            progress_every=int(pcg_progress_every),
-                            compute_trainvar=bool(pcg_compute_trainvar),
-                            packed=packed_arg,
-                            packed_n_samples=int(packed_n_samples),
-                            maf=maf_arg,
-                            row_flip=row_flip_arg,
-                            row_source_indices=row_source_indices_arg,
+                    if _rrblup_pcg_precomputed_out is not None:
+                        rr_out = _rrblup_pcg_precomputed_out
+                    else:
+                        with runtime_thread_stage(
                             blas_threads=int(pcg_thread_spec["blas_threads"]),
-                        )
-                        if rr_operator_mode != "centered":
-                            row_mean_arg, row_inv_arg = _ensure_packed_rrblup_operator_stats_cached(
-                                packed_train,
-                                rr_operator_mode,
-                                std_eps=float(pcg_std_eps),
-                                sample_indices=train_abs,
-                                std_mode=rr_std_mode,
+                            rayon_threads=int(pcg_thread_spec["rayon_threads"]),
+                        ):
+                            pcg_call_kwargs = dict(
+                                progress_callback=pcg_progress_cb,
+                                progress_every=int(pcg_progress_every),
+                                compute_trainvar=bool(pcg_compute_trainvar),
+                                packed=packed_arg,
+                                packed_n_samples=int(packed_n_samples),
+                                maf=maf_arg,
+                                row_flip=row_flip_arg,
+                                row_source_indices=row_source_indices_arg,
+                                blas_threads=int(pcg_thread_spec["blas_threads"]),
                             )
-                            pcg_call_kwargs["row_mean"] = row_mean_arg
-                            pcg_call_kwargs["row_inv_sd"] = row_inv_arg
-                        try:
-                            rr_out = rrblup_pcg_fn(
-                                source_prefix,
-                                train_abs,
-                                y_train_vec,
-                                test_abs,
-                                train_pred_local_arg,
-                                site_keep_arg,
-                                float(lambda_equation),
-                                float(pcg_tol),
-                                int(pcg_max_iter),
-                                int(pcg_block_rows),
-                                float(pcg_std_eps),
-                                int(pcg_thread_spec["pcg_threads"]),
-                                **pcg_call_kwargs,
-                            )
-                        except TypeError:
-                            pcg_call_kwargs.pop("blas_threads", None)
-                            rr_out = rrblup_pcg_fn(
-                                source_prefix,
-                                train_abs,
-                                y_train_vec,
-                                test_abs,
-                                train_pred_local_arg,
-                                site_keep_arg,
-                                float(lambda_equation),
-                                float(pcg_tol),
-                                int(pcg_max_iter),
-                                int(pcg_block_rows),
-                                float(pcg_std_eps),
-                                int(pcg_thread_spec["pcg_threads"]),
-                                **pcg_call_kwargs,
-                            )
+                            if rr_operator_mode != "centered":
+                                row_mean_arg, row_inv_arg = _ensure_packed_rrblup_operator_stats_cached(
+                                    packed_train,
+                                    rr_operator_mode,
+                                    std_eps=float(pcg_std_eps),
+                                    sample_indices=train_abs,
+                                    std_mode=rr_std_mode,
+                                )
+                                pcg_call_kwargs["row_mean"] = row_mean_arg
+                                pcg_call_kwargs["row_inv_sd"] = row_inv_arg
+                            try:
+                                rr_out = rrblup_pcg_fn(
+                                    source_prefix,
+                                    train_abs,
+                                    y_train_vec,
+                                    test_abs,
+                                    train_pred_local_arg,
+                                    site_keep_arg,
+                                    float(lambda_equation),
+                                    float(pcg_tol),
+                                    int(pcg_max_iter),
+                                    int(pcg_block_rows),
+                                    float(pcg_std_eps),
+                                    int(pcg_thread_spec["pcg_threads"]),
+                                    **pcg_call_kwargs,
+                                )
+                            except TypeError:
+                                pcg_call_kwargs.pop("blas_threads", None)
+                                rr_out = rrblup_pcg_fn(
+                                    source_prefix,
+                                    train_abs,
+                                    y_train_vec,
+                                    test_abs,
+                                    train_pred_local_arg,
+                                    site_keep_arg,
+                                    float(lambda_equation),
+                                    float(pcg_tol),
+                                    int(pcg_max_iter),
+                                    int(pcg_block_rows),
+                                    float(pcg_std_eps),
+                                    int(pcg_thread_spec["pcg_threads"]),
+                                    **pcg_call_kwargs,
+                                )
                 except TypeError as ex:
                     raise RuntimeError(
                         "The installed JanusX extension lacks the metadata row-map "
@@ -11576,7 +11580,246 @@ def _run_method_task(
                 np.asarray(train_sample_indices, dtype=np.int64).reshape(-1),
                 dtype=np.int64,
             )
+    rrblup_batch_precomputed: dict[tuple[str, int], tuple] = {}
+
+    def _try_precompute_rrblup_pcg_batch(start_fold_idx: int, selected_lambda_raw: float) -> None:
+        if os.getenv("JX_RRBLUP_PCG_BATCH", "1").strip().lower() in {"0", "false", "off", "no"}:
+            return
+        if rrblup_batch_precomputed:
+            return
+        if (
+            method != "rrBLUP"
+            or cv_splits is None
+            or packed_method_ctx is None
+            or train_sample_indices is None
+            or _jxrs is None
+        ):
+            return
+        if os.getenv("JX_RRBLUP_PCG_SPACE", "dual").strip().lower() != "dual":
+            return
+        if os.getenv("JX_RRBLUP_PCG_DUAL_FUSED", "1").strip().lower() in {
+            "0",
+            "false",
+            "off",
+            "no",
+        }:
+            return
+        if _resolve_rrblup_standardized_mode() == "strict_train":
+            return
+        rr_op_mode_b = _resolve_rrblup_operator_mode(rrblup_cfg_base)
+        batch_fn = getattr(
+            _jxrs,
+            "rrblupc_pcg_bed_batch" if rr_op_mode_b == "centered" else "rrblup_pcg_bed_batch",
+            None,
+        )
+        if batch_fn is None:
+            return
+        try:
+            packed_ctx_b = typing.cast(dict[str, typing.Any], packed_method_ctx)
+            pcg_block_rows_b = int(
+                max(1, int(rrblup_cfg_base.get("pcg_block_rows", rrblup_cfg_base.get("snp_block_size", 4096))))
+            )
+            (
+                src_prefix_b,
+                _sk_b,
+                row_src_idx_b,
+                row_flip_b,
+                maf_b,
+                _win_b,
+            ) = _packed_gblup_stream_metadata(
+                packed_ctx_b,
+                mode="a",
+                block_rows=pcg_block_rows_b,
+            )
+            if str(src_prefix_b).strip() == "":
+                return
+            packed_n_b = int(packed_ctx_b["n_samples"])
+            if packed_n_b <= 0:
+                return
+            lam_scale_b = str(rrblup_cfg_base.get("lambda_scale", "equation")).strip().lower()
+            pcg_tol_b = float(rrblup_cfg_base.get("pcg_tol", 1e-4))
+            pcg_max_iter_b = int(max(1, int(rrblup_cfg_base.get("pcg_max_iter", 100))))
+            pcg_std_eps_b = float(
+                max(
+                    float(np.finfo(np.float32).eps),
+                    float(rrblup_cfg_base.get("pcg_std_eps", 1e-12)),
+                )
+            )
+            pve_mode_b = str(rrblup_cfg_base.get("pve_mode", "lambda")).strip().lower()
+            pcg_compute_trainvar_b = bool(pve_mode_b == "trainvar")
+            pcg_thread_spec_b = _resolve_pcg_thread_policy_spec(
+                rrblup_cfg_base.get(
+                    "pcg_thread_policy",
+                    os.getenv(
+                        "JX_GS_PCG_THREAD_POLICY",
+                        os.getenv("JX_RRBLUP_PCG_THREAD_POLICY", _RRBLUP_PCG_THREAD_POLICY_DEFAULT),
+                    ),
+                ),
+                int(max(1, int(n_jobs))),
+            )
+            train_abs_all_b = np.ascontiguousarray(
+                np.asarray(train_sample_indices, dtype=np.int64).reshape(-1),
+                dtype=np.int64,
+            )
+            y_all_b = np.ascontiguousarray(
+                np.asarray(train_pheno, dtype=np.float64).reshape(-1),
+                dtype=np.float64,
+            )
+            task_keys: list[tuple[str, int]] = []
+            tr_list: list[np.ndarray] = []
+            y_list: list[np.ndarray] = []
+            te_list: list[np.ndarray | None] = []
+            tp_list: list[np.ndarray | None] = []
+            lam_list: list[float] = []
+            ret_beta_list: list[bool] = []
+            for fid_b, (te_idx_f, tr_idx_f) in enumerate(cv_splits[start_fold_idx:], start=start_fold_idx + 1):
+                f_tr = np.asarray(tr_idx_f, dtype=np.int64).reshape(-1)
+                f_te = np.asarray(te_idx_f, dtype=np.int64).reshape(-1)
+                tp_local = _resolve_train_pred_local_indices(
+                    n_train_fold=int(f_tr.shape[0]),
+                    limit_predtrain=limit_predtrain,
+                    fold_id=int(fid_b),
+                )
+                need_tp = bool((tp_local is None) or (int(tp_local.size) > 0))
+                tp_arg = (
+                    (None if tp_local is None else np.ascontiguousarray(tp_local, dtype=np.int64))
+                    if need_tp
+                    else np.zeros((0,), dtype=np.int64)
+                )
+                lam_eq = float(
+                    max(
+                        1e-8,
+                        _rrblup_lambda_raw_to_equation(
+                            lambda_raw=float(selected_lambda_raw),
+                            lambda_scale=lam_scale_b,
+                            n_train=int(f_tr.shape[0]),
+                        ),
+                    )
+                )
+                task_keys.append(("fold", int(fid_b)))
+                tr_list.append(np.ascontiguousarray(train_abs_all_b[f_tr], dtype=np.int64))
+                y_list.append(np.ascontiguousarray(y_all_b[f_tr], dtype=np.float64))
+                te_list.append(np.ascontiguousarray(train_abs_all_b[f_te], dtype=np.int64))
+                tp_list.append(tp_arg)
+                lam_list.append(lam_eq)
+                ret_beta_list.append(False)
+            want_export_b = bool(
+                bool(save_model_artifact) and _is_binary_jxmodel_artifact_supported(method)
+            )
+            has_ext_test_b = bool(
+                test_sample_indices is not None and int(np.asarray(test_sample_indices).size) > 0
+            )
+            if has_ext_test_b or want_export_b:
+                fin_te_abs_b = (
+                    None
+                    if not has_ext_test_b
+                    else np.ascontiguousarray(
+                        np.asarray(test_sample_indices, dtype=np.int64).reshape(-1),
+                        dtype=np.int64,
+                    )
+                )
+                fin_lam_eq = float(
+                    max(
+                        1e-8,
+                        _rrblup_lambda_raw_to_equation(
+                            lambda_raw=float(selected_lambda_raw),
+                            lambda_scale=lam_scale_b,
+                            n_train=int(train_abs_all_b.shape[0]),
+                        ),
+                    )
+                )
+                task_keys.append(("final", 0))
+                tr_list.append(train_abs_all_b)
+                y_list.append(y_all_b)
+                te_list.append(fin_te_abs_b)
+                tp_list.append(np.zeros((0,), dtype=np.int64))
+                lam_list.append(fin_lam_eq)
+                ret_beta_list.append(bool(want_export_b))
+            if len(task_keys) < 2:
+                return
+            batch_progress_cb = None
+            batch_progress_every = 0
+            if rrblup_progress_hook is not None:
+                batch_label = f"batch({len(task_keys)})"
+                def _on_batch_pcg_progress(
+                    done: int,
+                    total_from_backend: int,
+                    rel_res_now: float = float("nan"),
+                    *,
+                    _label: str = batch_label,
+                ) -> None:
+                    try:
+                        rrblup_progress_hook(
+                            "pcg_iter",
+                            {
+                                "stage": "pcg",
+                                "phase_label": _label,
+                                "iter": int(max(0, int(done))),
+                                "total": int(max(1, int(total_from_backend))),
+                                "rel_res": float(rel_res_now),
+                            },
+                        )
+                    except Exception:
+                        return
+                batch_progress_cb = _on_batch_pcg_progress
+                batch_progress_every = int(max(1, int(rrblup_cfg_base.get("pcg_progress_every", 1))))
+            batch_kwargs: dict[str, typing.Any] = dict(
+                tol=float(pcg_tol_b),
+                max_iter=int(pcg_max_iter_b),
+                block_rows=int(pcg_block_rows_b),
+                std_eps=float(pcg_std_eps_b),
+                threads=int(pcg_thread_spec_b["pcg_threads"]),
+                progress_callback=batch_progress_cb,
+                progress_every=int(batch_progress_every),
+                compute_trainvar=bool(pcg_compute_trainvar_b),
+                packed_n_samples=int(packed_n_b),
+                maf=maf_b,
+                row_flip=row_flip_b,
+                row_source_indices=row_src_idx_b,
+                blas_threads=int(pcg_thread_spec_b["blas_threads"]),
+                return_beta_flags=ret_beta_list,
+            )
+            if rr_op_mode_b != "centered":
+                rm_b, ri_b = _ensure_packed_rrblup_operator_stats_cached(
+                    packed_ctx_b,
+                    rr_op_mode_b,
+                    std_eps=float(pcg_std_eps_b),
+                    sample_indices=train_abs_all_b,
+                    std_mode=_resolve_rrblup_standardized_mode(),
+                )
+                batch_kwargs["row_mean"] = rm_b
+                batch_kwargs["row_inv_sd"] = ri_b
+            with runtime_thread_stage(
+                blas_threads=int(pcg_thread_spec_b["blas_threads"]),
+                rayon_threads=int(pcg_thread_spec_b["rayon_threads"]),
+            ):
+                batch_outs = batch_fn(
+                    str(src_prefix_b),
+                    tr_list,
+                    y_list,
+                    te_list,
+                    tp_list,
+                    lam_list,
+                    **batch_kwargs,
+                )
+            if len(batch_outs) == len(task_keys):
+                for key_b, item_b in zip(task_keys, batch_outs):
+                    rrblup_batch_precomputed[key_b] = tuple(item_b)
+        except Exception as ex:
+            rrblup_batch_precomputed.clear()
+            if _GS_DEBUG_STAGE:
+                print(
+                    f"[GS-DEBUG] rrBLUP PCG batch precompute fallback: {ex}",
+                    flush=True,
+                )
+
     if cv_splits is not None:
+        if (
+            method == "rrBLUP"
+            and str(rrblup_solver).strip().lower() == "pcg"
+            and (not _cfg_truthy(rrblup_cfg_base.get("lambda_auto", "on"), default=True))
+        ):
+            _try_precompute_rrblup_pcg_batch(0, float(rrblup_cfg_base.get("lambda_value", 1.0)))
         cv_total = int(max(1, len(cv_splits)))
         oof_pred = np.full((int(train_pheno.shape[0]),), np.nan, dtype=np.float64)
         oof_truth = np.asarray(train_pheno, dtype=np.float64).reshape(-1)
@@ -11823,6 +12066,7 @@ def _run_method_task(
                     bayes_chains=bayes_chains,
                     bayes_burnin=bayes_burnin,
                     bayes_posterior=bayes_posterior,
+                    _rrblup_pcg_precomputed_out=rrblup_batch_precomputed.get(("fold", int(fold_id))),
                 )
                 if _is_gblup_method(str(method)) and gblup_state_call is not None:
                     _append_gblup_vc_row(int(fold_id), dict(gblup_state_call))
@@ -11896,6 +12140,17 @@ def _run_method_task(
                                 f"lambda={sel_lam:.6g}",
                                 flush=True,
                             )
+                        if (
+                            str(rr_state_call.get("solver_effective", rr_state_call.get("solver", "")))
+                            .strip()
+                            .lower()
+                            == "pcg"
+                            and _cfg_truthy(
+                                rrblup_cfg_base.get("lambda_auto", "on"),
+                                default=True,
+                            )
+                        ):
+                            _try_precompute_rrblup_pcg_batch(int(fold_id), float(sel_lam))
                 if method == "rrBLUP" and rr_state_call is not None:
                     rr_cfg_mode = str(
                         rr_state_call.get(
@@ -12475,6 +12730,7 @@ def _run_method_task(
             bayes_burnin=bayes_burnin,
             bayes_posterior=bayes_posterior,
             model_state=model_state_call,
+            _rrblup_pcg_precomputed_out=rrblup_batch_precomputed.get(("final", 0)),
         )
         _emit_stage("fit_end", method=str(method), elapsed=float(max(0.0, time.time() - _t_fit_stage)))
         _emit_stage("predict_start", method=str(method))

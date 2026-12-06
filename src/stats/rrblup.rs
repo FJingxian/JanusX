@@ -7518,6 +7518,1336 @@ pub fn rrblupc_pcg_bed<'py>(
     )
 }
 
+struct BatchPcgTask {
+    train_idx: Vec<usize>,
+    y_vec_f64: Vec<f64>,
+    y_mean: f64,
+    y_center_f32: Vec<f32>,
+    test_idx: Vec<usize>,
+    train_pred_pick: Option<Vec<usize>>,
+    lambda_use: f32,
+    compute_trainvar: bool,
+    return_beta: bool,
+}
+
+struct BatchPcgSolveOut {
+    pred_train: Vec<f64>,
+    pred_test: Vec<f64>,
+    pve_trainvar: f64,
+    converged: bool,
+    iters: usize,
+    rel_res: f64,
+    pve_lambda_vc: f64,
+    k_trace_mean: f64,
+    beta: Vec<f32>,
+}
+
+#[inline]
+fn vec_dot_f32_f64(a: &[f32], b: &[f32]) -> f64 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| (x as f64) * (y as f64))
+        .sum()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_single_batch_task_fallback(
+    prefix: &str,
+    n_samples: usize,
+    bytes_per_snp: usize,
+    m: usize,
+    m_effective: usize,
+    row_flip: &[bool],
+    row_mean: &[f32],
+    row_inv_sd: &[f32],
+    packed_row_indices: Option<&[usize]>,
+    row_step: usize,
+    tol_use: f64,
+    max_iter: usize,
+    code4_lut: &[[u8; 4]; 256],
+    pool_ref: Option<&Arc<rayon::ThreadPool>>,
+    stage_timing: bool,
+    task: &BatchPcgTask,
+) -> Result<BatchPcgSolveOut, String> {
+    let n_train = task.train_idx.len();
+    let dual_row_step = fused_2bit_packed_row_step(row_step, bytes_per_snp, m);
+    let dual_source = build_rrblup_source(None, bytes_per_snp, prefix, n_samples, dual_row_step)?;
+    let stage_accum = Arc::new(Mutex::new(PcgStageTimingAccum::default()));
+    let mut sum_ss_global = 0.0_f64;
+    let mut sum_ss_captured = false;
+    let mut op = RrblupDualFusedPcgOperator::new(
+        dual_source,
+        bytes_per_snp,
+        n_train,
+        m,
+        row_flip,
+        row_mean,
+        row_inv_sd,
+        &task.train_idx,
+        packed_row_indices,
+        dual_row_step,
+        pool_ref,
+        task.lambda_use,
+        stage_timing,
+        stage_accum.as_ref(),
+        &mut sum_ss_global,
+        &mut sum_ss_captured,
+    )?;
+    let pcg_res = pcg_solve(
+        &task.y_center_f32,
+        None,
+        max_iter,
+        tol_use,
+        1e-20_f64,
+        &mut op,
+        IdentityPreconditioner,
+        |iters_now, _iters_max, _rel_res_now| {
+            if (iters_now & 7) == 0 {
+                check_ctrlc()?;
+            }
+            Ok(())
+        },
+    )?;
+    let alpha_raw = pcg_res.x;
+    let alpha_mean = if n_train > 0 {
+        (alpha_raw.iter().map(|&v| v as f64).sum::<f64>() / (n_train as f64)) as f32
+    } else {
+        0.0_f32
+    };
+    let alpha_c: Vec<f32> = alpha_raw.iter().map(|&v| v - alpha_mean).collect();
+    let gpu_recovered = op.try_gpu_recover_beta_and_test(&task.test_idx, &alpha_c, task.y_mean);
+    drop(op);
+    let (beta, alpha_use, pred_test, sum_ss_rec) = if let Some((b, a, pt)) = gpu_recovered {
+        (b, a, pt, sum_ss_global)
+    } else {
+        let mut rec_src =
+            build_rrblup_source(None, bytes_per_snp, prefix, n_samples, dual_row_step)?;
+        rrblup_dual_recover_beta_and_test_fused(
+            &mut rec_src,
+            bytes_per_snp,
+            row_flip,
+            row_mean,
+            row_inv_sd,
+            &task.train_idx,
+            &task.test_idx,
+            packed_row_indices,
+            dual_row_step,
+            &alpha_c,
+            task.y_mean,
+            !sum_ss_captured,
+            pool_ref,
+        )?
+    };
+    if !sum_ss_captured {
+        sum_ss_global = sum_ss_rec;
+    }
+    let full_train_fast = is_identity_indices(&task.train_idx, n_samples);
+    let (pred_train, pve_trainvar) = rrblup_dual_finalize_train_predictions(
+        None,
+        bytes_per_snp,
+        prefix,
+        n_samples,
+        row_flip,
+        row_mean,
+        row_inv_sd,
+        &task.train_idx,
+        full_train_fast,
+        task.train_pred_pick.as_deref(),
+        packed_row_indices,
+        row_step,
+        &task.y_vec_f64,
+        &alpha_c,
+        task.lambda_use,
+        &beta,
+        alpha_use,
+        pcg_res.converged,
+        task.compute_trainvar,
+        code4_lut,
+        pool_ref,
+    )?;
+    let mean_k_trace = if n_train > 0 && m_effective > 0 {
+        sum_ss_global / ((m_effective as f64) * (n_train as f64))
+    } else {
+        f64::NAN
+    };
+    let pve_lambda_vc = if mean_k_trace.is_finite() && mean_k_trace > 0.0 && m_effective > 0 {
+        let lambda_k = (task.lambda_use as f64) / (m_effective as f64);
+        let denom_vc = mean_k_trace + lambda_k;
+        if denom_vc.is_finite() && denom_vc > 0.0 {
+            mean_k_trace / denom_vc
+        } else {
+            f64::NAN
+        }
+    } else {
+        f64::NAN
+    };
+    Ok(BatchPcgSolveOut {
+        pred_train,
+        pred_test,
+        pve_trainvar,
+        converged: pcg_res.converged,
+        iters: pcg_res.iters,
+        rel_res: pcg_res.rel_res,
+        pve_lambda_vc,
+        k_trace_mean: mean_k_trace,
+        beta: if task.return_beta { beta } else { Vec::new() },
+    })
+}
+
+/// Solves a batch of independent Dual rrBLUP-PCG systems sharing the same 2-bit genotype matrix
+/// and marker standardization stats in a single batched GPU sweep per PCG iteration (with
+/// active-column shrinking as individual folds/traits converge) and a single batched GPU
+/// recovery pass for marker effects and test predictions.
+#[allow(clippy::too_many_arguments)]
+fn rrblup_dual_fused_pcg_batch_solve(
+    prefix: &str,
+    n_samples: usize,
+    bytes_per_snp: usize,
+    m: usize,
+    m_effective: usize,
+    row_flip: &[bool],
+    row_mean: &[f32],
+    row_inv_sd: &[f32],
+    packed_row_indices: Option<&[usize]>,
+    row_step: usize,
+    tol_use: f64,
+    max_iter: usize,
+    code4_lut: &[[u8; 4]; 256],
+    pool_ref: Option<&Arc<rayon::ThreadPool>>,
+    stage_timing: bool,
+    progress_callback: Option<&Py<PyAny>>,
+    progress_every: usize,
+    tasks: &[BatchPcgTask],
+) -> Result<Vec<BatchPcgSolveOut>, String> {
+    if tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let t_api = stage_timing.then(Instant::now);
+    let padded_n = bytes_per_snp.saturating_mul(4);
+    let dual_row_step = fused_2bit_packed_row_step(row_step, bytes_per_snp, m);
+    let pcg_space_raw = std::env::var("JX_RRBLUP_PCG_SPACE").unwrap_or_else(|_| "dual".to_string());
+    let pcg_space = RrblupPcgSpace::parse(&pcg_space_raw)?;
+    let dual_fused = !matches!(
+        std::env::var("JX_RRBLUP_PCG_DUAL_FUSED")
+            .unwrap_or_else(|_| "1".to_string())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "off" | "no"
+    );
+    if pcg_space != RrblupPcgSpace::Dual || !dual_fused {
+        return Err(
+            "rrblup_pcg_bed_batch requires JX_RRBLUP_PCG_SPACE=dual and \
+             JX_RRBLUP_PCG_DUAL_FUSED=1; use the single-column API for A/B baselines."
+                .to_string(),
+        );
+    }
+    let allow_resident = !matches!(
+        std::env::var("JX_BED2BIT_GPU_RESIDENT")
+            .unwrap_or_else(|_| "1".to_string())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "off" | "no"
+    );
+
+    let gpu_ctx_opt = if pcg_space == RrblupPcgSpace::Dual && dual_fused && allow_resident && m > 0
+    {
+        crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(m, padded_n, tasks.len().min(32))?
+    } else {
+        None
+    };
+
+    let Some(ctx) = gpu_ctx_opt else {
+        return tasks
+            .iter()
+            .map(|t| {
+                solve_single_batch_task_fallback(
+                    prefix,
+                    n_samples,
+                    bytes_per_snp,
+                    m,
+                    m_effective,
+                    row_flip,
+                    row_mean,
+                    row_inv_sd,
+                    packed_row_indices,
+                    row_step,
+                    tol_use,
+                    max_iter,
+                    code4_lut,
+                    pool_ref,
+                    stage_timing,
+                    t,
+                )
+            })
+            .collect();
+    };
+
+    // Choose the largest safe batch width `k_chunk <= 32` that keeps the full resident 2-bit
+    // matrix plus `k_chunk`-column GPU scratch strictly within the 80% memory ceiling.
+    let full_packed_bytes = m.saturating_mul(bytes_per_snp);
+    let full_res_bytes = (full_packed_bytes as u64).saturating_add((m as u64).saturating_mul(16));
+    let max_res_override = crate::bed2bit_gpu::resident_max_rows_override();
+    let allow_full = max_res_override.map_or(true, |cap| cap >= m);
+    let mut planned_k = 0usize;
+    let mut approve_dense = false;
+    if allow_full {
+        let mut cand_k = tasks.len().min(32);
+        while cand_k >= 1 {
+            let (_, dense_ztz_gpu, _, _) = ctx.rsvd_resident_peaks(0, m, padded_n, cand_k, true);
+            let (_, compact_ztz_gpu, _, _) = ctx.rsvd_resident_peaks(0, m, padded_n, cand_k, false);
+            if ctx.can_materialize_dense_f32(m, padded_n)
+                && ctx.can_hold_peak_bytes(full_res_bytes.saturating_add(dense_ztz_gpu))
+            {
+                planned_k = cand_k;
+                approve_dense = true;
+                break;
+            } else if ctx.can_hold_peak_bytes(full_res_bytes.saturating_add(compact_ztz_gpu))
+                && ctx.can_hold_resident(full_packed_bytes, m)
+            {
+                planned_k = cand_k;
+                approve_dense = false;
+                break;
+            }
+            if cand_k == 1 {
+                break;
+            }
+            cand_k = (cand_k / 2).max(1);
+        }
+    }
+    if planned_k == 0 {
+        return tasks
+            .iter()
+            .map(|t| {
+                solve_single_batch_task_fallback(
+                    prefix,
+                    n_samples,
+                    bytes_per_snp,
+                    m,
+                    m_effective,
+                    row_flip,
+                    row_mean,
+                    row_inv_sd,
+                    packed_row_indices,
+                    row_step,
+                    tol_use,
+                    max_iter,
+                    code4_lut,
+                    pool_ref,
+                    stage_timing,
+                    t,
+                )
+            })
+            .collect();
+    }
+
+    let mut gpu_luts = Vec::new();
+    crate::bed2bit_gpu::build_standardized_luts_f32(row_flip, row_mean, row_inv_sd, &mut gpu_luts);
+
+    let window_mb = rrblup_stream_window_mb(n_samples, dual_row_step);
+    let mut matrix = WindowedBedMatrix::open_pread(prefix, window_mb)?;
+    let cache_enabled = crate::bed2bit_gpu::resident_cache_enabled()
+        && crate::bed2bit_gpu::has_active_shared_gpu_resident_cache_scope();
+    let cache_key = if cache_enabled {
+        matrix
+            .source_fingerprint()
+            .map(|fp| crate::bed2bit_gpu::SharedGpuResidentCacheKey {
+                backend_tag: ctx.backend_tag().to_string(),
+                source_fingerprint: fp.to_string(),
+                bytes_per_snp,
+                padded_n,
+                m_total: m,
+                resident_rows: m,
+                row_indices_digest: crate::bed2bit_gpu::digest_u64_pair_opt_usize(
+                    packed_row_indices,
+                ),
+                luts_digest: crate::bed2bit_gpu::digest_u64_pair_f32(&gpu_luts),
+            })
+    } else {
+        None
+    };
+    if !cache_enabled || cache_key.is_none() {
+        clear_rrblup_gpu_resident_cache();
+    }
+
+    let t_upload = stage_timing.then(Instant::now);
+    let mut resident_arc = cache_key
+        .as_ref()
+        .and_then(crate::bed2bit_gpu::lookup_or_evict_shared_gpu_resident);
+    let mut upload_secs = 0.0_f64;
+    if let Some(ref mat_arc) = resident_arc {
+        ctx.set_packed_matrix_dense_materialize(mat_arc, approve_dense);
+    } else {
+        if let Ok(mut mat) =
+            ctx.create_packed_matrix_streaming(bytes_per_snp, &gpu_luts, m, padded_n)
+        {
+            let mut rel_buf: Vec<usize> = Vec::with_capacity(dual_row_step);
+            let mut compact_buf: Vec<u8> = Vec::new();
+            let mut st = 0usize;
+            let mut load_ok = true;
+            while st < m {
+                let ed = fused_2bit_bounded_chunk_end(
+                    st,
+                    m,
+                    dual_row_step,
+                    bytes_per_snp,
+                    packed_row_indices,
+                );
+                let cur_rows = ed - st;
+                let need_bytes = cur_rows.saturating_mul(bytes_per_snp);
+                let chunk_res: Result<&[u8], String> = if let Some(indices) = packed_row_indices {
+                    rel_buf.clear();
+                    matrix
+                        .prepare_source_rows(&indices[st..ed], &mut rel_buf)
+                        .map(|slice| {
+                            let is_contig = rel_buf.len() == cur_rows
+                                && rel_buf.iter().enumerate().all(|(i, &r)| i == r);
+                            if is_contig && slice.len() >= need_bytes {
+                                &slice[..need_bytes]
+                            } else {
+                                compact_buf.clear();
+                                compact_buf.reserve(need_bytes);
+                                for &rel_r in &rel_buf {
+                                    let off = rel_r * bytes_per_snp;
+                                    compact_buf.extend_from_slice(&slice[off..off + bytes_per_snp]);
+                                }
+                                compact_buf.as_slice()
+                            }
+                        })
+                } else {
+                    matrix.read_source_range(st, ed).map(|s| &s[..need_bytes])
+                };
+                match chunk_res {
+                    Ok(chunk_bytes) => {
+                        if mat.write_rows(st, cur_rows, chunk_bytes).is_err() {
+                            load_ok = false;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        load_ok = false;
+                        break;
+                    }
+                }
+                st = ed;
+            }
+            if load_ok {
+                ctx.set_packed_matrix_dense_materialize(&mat, approve_dense);
+                let arc = Arc::new(mat);
+                if let Some(key) = cache_key {
+                    crate::bed2bit_gpu::store_shared_gpu_resident(key, Arc::clone(&arc));
+                }
+                resident_arc = Some(arc);
+                upload_secs = t_upload.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+            }
+        }
+    }
+    drop(matrix);
+
+    let Some(resident) = resident_arc else {
+        return tasks
+            .iter()
+            .map(|t| {
+                solve_single_batch_task_fallback(
+                    prefix,
+                    n_samples,
+                    bytes_per_snp,
+                    m,
+                    m_effective,
+                    row_flip,
+                    row_mean,
+                    row_inv_sd,
+                    packed_row_indices,
+                    row_step,
+                    tol_use,
+                    max_iter,
+                    code4_lut,
+                    pool_ref,
+                    stage_timing,
+                    t,
+                )
+            })
+            .collect();
+    };
+
+    let mut all_results = Vec::with_capacity(tasks.len());
+    let mut q_full = vec![0.0_f32; padded_n.saturating_mul(planned_k)];
+    let mut u_full_f64 = vec![0.0_f64; padded_n.saturating_mul(planned_k)];
+    let mut iter0_ss_secs = 0.0_f64;
+    let mut pcg_solve_secs = 0.0_f64;
+    let mut recover_secs = 0.0_f64;
+    let tiny_use = 1e-20_f64;
+
+    for chunk_tasks in tasks.chunks(planned_k) {
+        let k = chunk_tasks.len();
+        let t_ss = stage_timing.then(Instant::now);
+        let mut train_mults: Vec<Vec<u32>> = Vec::with_capacity(k);
+        let mut sum_ss_list: Vec<f64> = Vec::with_capacity(k);
+        let mut ss_ok = true;
+        for task in chunk_tasks {
+            let mult = build_train_sample_multiplicity(&task.train_idx, padded_n);
+            match ctx.resident_ss_f64(&resident, &mult, true) {
+                Ok(ss_val) => {
+                    sum_ss_list.push(ss_val);
+                    train_mults.push(mult);
+                }
+                Err(_) => {
+                    ss_ok = false;
+                    break;
+                }
+            }
+        }
+        if let Some(ts) = t_ss {
+            iter0_ss_secs += ts.elapsed().as_secs_f64();
+        }
+        if !ss_ok {
+            clear_rrblup_gpu_resident_cache();
+            for task in chunk_tasks {
+                all_results.push(solve_single_batch_task_fallback(
+                    prefix,
+                    n_samples,
+                    bytes_per_snp,
+                    m,
+                    m_effective,
+                    row_flip,
+                    row_mean,
+                    row_inv_sd,
+                    packed_row_indices,
+                    row_step,
+                    tol_use,
+                    max_iter,
+                    code4_lut,
+                    pool_ref,
+                    stage_timing,
+                    task,
+                )?);
+            }
+            continue;
+        }
+
+        // Independent per-column CG state matching `pcg_solve_into` step-for-step.
+        let t_cg = stage_timing.then(Instant::now);
+        let mut x_list: Vec<Vec<f32>> = Vec::with_capacity(k);
+        let mut r_list: Vec<Vec<f32>> = Vec::with_capacity(k);
+        let mut p_list: Vec<Vec<f32>> = Vec::with_capacity(k);
+        let mut ap_list: Vec<Vec<f32>> = Vec::with_capacity(k);
+        let mut denom_b_list: Vec<f64> = Vec::with_capacity(k);
+        let mut rz_old_list: Vec<f64> = Vec::with_capacity(k);
+        let mut rel_res_list: Vec<f64> = vec![0.0_f64; k];
+        let mut iters_list: Vec<usize> = vec![0usize; k];
+        let mut converged_list: Vec<bool> = vec![false; k];
+        let mut active: Vec<usize> = Vec::with_capacity(k);
+
+        for (c, task) in chunk_tasks.iter().enumerate() {
+            let n_c = task.train_idx.len();
+            let b = &task.y_center_f32;
+            let bnorm = vec_dot_f32_f64(b, b).sqrt();
+            if !bnorm.is_finite() {
+                return Err("PCG invalid RHS norm.".to_string());
+            }
+            let denom_b = bnorm.max(1e-12_f64);
+            let rz_old = vec_dot_f32_f64(b, b);
+            let rel_res = (rz_old.sqrt() / denom_b).max(0.0_f64);
+            x_list.push(vec![0.0_f32; n_c]);
+            r_list.push(b.clone());
+            p_list.push(b.clone());
+            ap_list.push(vec![0.0_f32; n_c]);
+            denom_b_list.push(denom_b);
+            rz_old_list.push(rz_old);
+            rel_res_list[c] = rel_res;
+            if n_c == 0 || max_iter == 0 {
+                converged_list[c] = n_c == 0;
+            } else if rel_res.is_finite() && rel_res <= tol_use {
+                converged_list[c] = true;
+            } else {
+                active.push(c);
+            }
+        }
+
+        let notify_step = progress_every.max(1);
+        let mut last_notified = 0usize;
+        let mut notify_batch_progress = |iters_now: usize, rel_res_now: f64, force: bool| -> Result<(), String> {
+            if let Some(cb) = progress_callback {
+                if force
+                    || (iters_now == 0 && last_notified == 0)
+                    || iters_now >= last_notified.saturating_add(notify_step)
+                    || iters_now == max_iter
+                {
+                    last_notified = iters_now;
+                    Python::attach(|py2| -> PyResult<()> {
+                        py2.check_signals()?;
+                        match cb.call1(py2, (iters_now, max_iter, rel_res_now)) {
+                            Ok(_) => {}
+                            Err(err) => {
+                                if err.is_instance_of::<PyTypeError>(py2) {
+                                    cb.call1(py2, (iters_now, max_iter))?;
+                                } else {
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(())
+        };
+        let init_max_res = rel_res_list.iter().copied().fold(0.0_f64, f64::max);
+        notify_batch_progress(0usize, init_max_res, false)?;
+
+        let mut gpu_cg_ok = true;
+        for it in 0..max_iter {
+            if active.is_empty() {
+                break;
+            }
+            let k_act = active.len();
+            let q_slice = &mut q_full[..padded_n * k_act];
+            q_slice.fill(0.0_f32);
+            for (col, &c) in active.iter().enumerate() {
+                let p = &p_list[c];
+                let n_c = p.len();
+                let mean_p = (p.iter().map(|&v| v as f64).sum::<f64>() / (n_c as f64)) as f32;
+                for (i, &sid) in chunk_tasks[c].train_idx.iter().enumerate() {
+                    q_slice[sid * k_act + col] += p[i] - mean_p;
+                }
+            }
+            let u_slice = &mut u_full_f64[..padded_n * k_act];
+            if ctx
+                .ztz_resident_f64(&resident, q_slice, k_act, u_slice, false)
+                .is_err()
+            {
+                gpu_cg_ok = false;
+                break;
+            }
+            let mut next_active = Vec::with_capacity(k_act);
+            for (col, &c) in active.iter().enumerate() {
+                let task = &chunk_tasks[c];
+                let n_c = task.train_idx.len();
+                let n_f64 = n_c as f64;
+                let ap = &mut ap_list[c];
+                let mut sum_u = 0.0_f64;
+                for (i, &sid) in task.train_idx.iter().enumerate() {
+                    let v = u_slice[sid * k_act + col] as f32;
+                    ap[i] = v;
+                    sum_u += v as f64;
+                }
+                let mean_u = (sum_u / n_f64) as f32;
+                let p = &p_list[c];
+                let lam = task.lambda_use;
+                for i in 0..n_c {
+                    ap[i] = (ap[i] - mean_u) + lam * p[i];
+                }
+                let denom = vec_dot_f32_f64(p, ap);
+                if !denom.is_finite() || denom <= tiny_use {
+                    continue;
+                }
+                let alpha = (rz_old_list[c] / denom) as f32;
+                let x = &mut x_list[c];
+                let r = &mut r_list[c];
+                for i in 0..n_c {
+                    x[i] += alpha * p[i];
+                    r[i] -= alpha * ap[i];
+                }
+                let rz_new = vec_dot_f32_f64(r, r);
+                let rel_res = (rz_new.sqrt() / denom_b_list[c]).max(0.0_f64);
+                rel_res_list[c] = rel_res;
+                iters_list[c] = it + 1;
+                if rel_res.is_finite() && rel_res <= tol_use {
+                    converged_list[c] = true;
+                    continue;
+                }
+                if !rz_new.is_finite() || rz_new <= tiny_use {
+                    continue;
+                }
+                let beta = (rz_new / rz_old_list[c].max(tiny_use)) as f32;
+                let p_mut = &mut p_list[c];
+                for i in 0..n_c {
+                    p_mut[i] = r[i] + beta * p_mut[i];
+                }
+                rz_old_list[c] = rz_new;
+                next_active.push(c);
+            }
+            active = next_active;
+            let iters_now = it + 1;
+            let cur_max_res = if active.is_empty() {
+                rel_res_list.iter().copied().fold(0.0_f64, f64::max)
+            } else {
+                active
+                    .iter()
+                    .map(|&c| rel_res_list[c])
+                    .fold(0.0_f64, f64::max)
+            };
+            notify_batch_progress(iters_now, cur_max_res, active.is_empty())?;
+            if (it & 7) == 0 {
+                check_ctrlc()?;
+            }
+        }
+        if let Some(ts) = t_cg {
+            pcg_solve_secs += ts.elapsed().as_secs_f64();
+        }
+
+        if !gpu_cg_ok {
+            clear_rrblup_gpu_resident_cache();
+            for task in chunk_tasks {
+                all_results.push(solve_single_batch_task_fallback(
+                    prefix,
+                    n_samples,
+                    bytes_per_snp,
+                    m,
+                    m_effective,
+                    row_flip,
+                    row_mean,
+                    row_inv_sd,
+                    packed_row_indices,
+                    row_step,
+                    tol_use,
+                    max_iter,
+                    code4_lut,
+                    pool_ref,
+                    stage_timing,
+                    task,
+                )?);
+            }
+            continue;
+        }
+
+        // Batched GPU recovery of beta[0..k) and test predictions in 1 single matrix pass.
+        let t_rec = stage_timing.then(Instant::now);
+        let mut alpha_c_list: Vec<Vec<f32>> = Vec::with_capacity(k);
+        let alpha_full = &mut q_full[..padded_n * k];
+        alpha_full.fill(0.0_f32);
+        for (c, task) in chunk_tasks.iter().enumerate() {
+            let x = &x_list[c];
+            let n_c = x.len();
+            let x_mean = if n_c > 0 {
+                (x.iter().map(|&v| v as f64).sum::<f64>() / (n_c as f64)) as f32
+            } else {
+                0.0_f32
+            };
+            let alpha_c: Vec<f32> = x.iter().map(|&v| v - x_mean).collect();
+            for (i, &sid) in task.train_idx.iter().enumerate() {
+                alpha_full[sid * k + c] += alpha_c[i];
+            }
+            alpha_c_list.push(alpha_c);
+        }
+
+        let mut betas_list: Vec<Vec<f32>> = (0..k)
+            .map(|c| {
+                if chunk_tasks[c].return_beta || !converged_list[c] {
+                    vec![0.0_f32; m]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        let keep_beta_cols: Vec<usize> = (0..k).filter(|&c| !betas_list[c].is_empty()).collect();
+        let u_all = &mut u_full_f64[..padded_n * k];
+        u_all.fill(0.0_f64);
+        let mut gpu_rec_ok = false;
+        if let Ok(rhs_alpha) = ctx.prepare_rhs_f32(alpha_full, padded_n, k, false) {
+            let slice_step = dual_row_step.max(65_536).min(m.max(1));
+            let mut beta_slab = vec![0.0_f32; slice_step.saturating_mul(k)];
+            let mut st = 0usize;
+            gpu_rec_ok = true;
+            while st < m {
+                let cur = (m - st).min(slice_step);
+                let slab_slice = &mut beta_slab[..cur * k];
+                if ctx
+                    .gemm_fwd_resident_slice_f32(&resident, st, cur, &rhs_alpha, slab_slice)
+                    .is_err()
+                    || ctx
+                        .gemm_adj_resident_slice_f64(
+                            &resident,
+                            st,
+                            cur,
+                            slab_slice,
+                            k,
+                            u_all,
+                            st > 0,
+                        )
+                        .is_err()
+                {
+                    gpu_rec_ok = false;
+                    break;
+                }
+                if !keep_beta_cols.is_empty() {
+                    for local_r in 0..cur {
+                        let row_off = local_r * k;
+                        let global_r = st + local_r;
+                        for &c in &keep_beta_cols {
+                            betas_list[c][global_r] = slab_slice[row_off + c];
+                        }
+                    }
+                }
+                st += cur;
+            }
+        }
+        if let Some(ts) = t_rec {
+            recover_secs += ts.elapsed().as_secs_f64();
+        }
+
+        for (c, task) in chunk_tasks.iter().enumerate() {
+            let n_train = task.train_idx.len();
+            let (beta, alpha_use, pred_test) = if gpu_rec_ok {
+                let dot_mean_beta = if n_train > 0 {
+                    train_mults[c]
+                        .iter()
+                        .enumerate()
+                        .map(|(sid, &cnt)| (cnt as f64) * u_all[sid * k + c])
+                        .sum::<f64>()
+                        / (n_train as f64)
+                } else {
+                    0.0_f64
+                };
+                let alpha_use = (task.y_mean - dot_mean_beta) as f32;
+                let pred_test: Vec<f64> = task
+                    .test_idx
+                    .iter()
+                    .map(|&sid| u_all[sid * k + c] + (alpha_use as f64))
+                    .collect();
+                (std::mem::take(&mut betas_list[c]), alpha_use, pred_test)
+            } else {
+                let mut rec_src =
+                    build_rrblup_source(None, bytes_per_snp, prefix, n_samples, dual_row_step)?;
+                let (b, a, pt, _) = rrblup_dual_recover_beta_and_test_fused(
+                    &mut rec_src,
+                    bytes_per_snp,
+                    row_flip,
+                    row_mean,
+                    row_inv_sd,
+                    &task.train_idx,
+                    &task.test_idx,
+                    packed_row_indices,
+                    dual_row_step,
+                    &alpha_c_list[c],
+                    task.y_mean,
+                    false,
+                    pool_ref,
+                )?;
+                (b, a, pt)
+            };
+            let full_train_fast = is_identity_indices(&task.train_idx, n_samples);
+            let (pred_train, pve_trainvar) = rrblup_dual_finalize_train_predictions(
+                None,
+                bytes_per_snp,
+                prefix,
+                n_samples,
+                row_flip,
+                row_mean,
+                row_inv_sd,
+                &task.train_idx,
+                full_train_fast,
+                task.train_pred_pick.as_deref(),
+                packed_row_indices,
+                row_step,
+                &task.y_vec_f64,
+                &alpha_c_list[c],
+                task.lambda_use,
+                &beta,
+                alpha_use,
+                converged_list[c],
+                task.compute_trainvar,
+                code4_lut,
+                pool_ref,
+            )?;
+            let mean_k_trace = if n_train > 0 && m_effective > 0 {
+                sum_ss_list[c] / ((m_effective as f64) * (n_train as f64))
+            } else {
+                f64::NAN
+            };
+            let pve_lambda_vc = if mean_k_trace.is_finite() && mean_k_trace > 0.0 && m_effective > 0
+            {
+                let lambda_k = (task.lambda_use as f64) / (m_effective as f64);
+                let denom_vc = mean_k_trace + lambda_k;
+                if denom_vc.is_finite() && denom_vc > 0.0 {
+                    mean_k_trace / denom_vc
+                } else {
+                    f64::NAN
+                }
+            } else {
+                f64::NAN
+            };
+            all_results.push(BatchPcgSolveOut {
+                pred_train,
+                pred_test,
+                pve_trainvar,
+                converged: converged_list[c],
+                iters: iters_list[c],
+                rel_res: rel_res_list[c],
+                pve_lambda_vc,
+                k_trace_mean: mean_k_trace,
+                beta: if task.return_beta { beta } else { Vec::new() },
+            });
+        }
+    }
+
+    if stage_timing {
+        let api_total = t_api.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+        eprintln!(
+            "rrBLUP-PCG(dual-batch) api breakdown k={} chunk_k={} gpu_upload={:.3}s iter0_ss={:.3}s pcg_solve={:.3}s recover_beta={:.3}s api_total={:.3}s bed2bit_gpu={}_resident",
+            tasks.len(),
+            planned_k,
+            upload_secs,
+            iter0_ss_secs,
+            pcg_solve_secs,
+            recover_secs,
+            api_total,
+            ctx.backend_tag(),
+        );
+    }
+    Ok(all_results)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rrblup_pcg_bed_batch_impl<'py>(
+    py: Python<'py>,
+    prefix: String,
+    train_sample_indices_list: Vec<PyReadonlyArray1<'py, i64>>,
+    y_train_list: Vec<PyReadonlyArray1<'py, f64>>,
+    test_sample_indices_list: Vec<Option<PyReadonlyArray1<'py, i64>>>,
+    train_pred_local_indices_list: Vec<Option<PyReadonlyArray1<'py, i64>>>,
+    lambda_values: Vec<f64>,
+    tol: f64,
+    max_iter: usize,
+    block_rows: usize,
+    std_eps: f64,
+    threads: usize,
+    progress_callback: Option<Py<PyAny>>,
+    progress_every: usize,
+    compute_trainvar: bool,
+    packed_n_samples: usize,
+    maf: PyReadonlyArray1<'py, f32>,
+    row_flip: PyReadonlyArray1<'py, bool>,
+    row_source_indices: Option<PyReadonlyArray1<'py, i64>>,
+    row_mean: Option<PyReadonlyArray1<'py, f32>>,
+    row_inv_sd: Option<PyReadonlyArray1<'py, f32>>,
+    blas_threads: usize,
+    return_beta_flags: Option<Vec<bool>>,
+    scale_mode: RrblupScaleMode,
+) -> PyResult<
+    Vec<(
+        Bound<'py, PyArray2<f64>>,
+        Bound<'py, PyArray2<f64>>,
+        f64,
+        bool,
+        usize,
+        f64,
+        usize,
+        f64,
+        f64,
+        Bound<'py, PyArray1<f32>>,
+    )>,
+> {
+    let n_tasks = train_sample_indices_list.len();
+    if n_tasks == 0 {
+        return Ok(Vec::new());
+    }
+    if y_train_list.len() != n_tasks
+        || test_sample_indices_list.len() != n_tasks
+        || train_pred_local_indices_list.len() != n_tasks
+        || lambda_values.len() != n_tasks
+        || return_beta_flags
+            .as_ref()
+            .is_some_and(|flags| flags.len() != n_tasks)
+    {
+        return Err(PyRuntimeError::new_err(
+            "rrblup_pcg_bed_batch: task list lengths must match.",
+        ));
+    }
+    if max_iter == 0 {
+        return Err(PyRuntimeError::new_err("max_iter must be > 0"));
+    }
+    if !(tol.is_finite() && tol > 0.0) {
+        return Err(PyRuntimeError::new_err("tol must be finite and > 0"));
+    }
+    if !(std_eps.is_finite() && std_eps > 0.0) {
+        return Err(PyRuntimeError::new_err("std_eps must be finite and > 0"));
+    }
+    if packed_n_samples == 0 || prefix.trim().is_empty() {
+        return Err(PyRuntimeError::new_err(
+            "rrblup_pcg_bed_batch requires non-empty prefix and packed_n_samples > 0.",
+        ));
+    }
+
+    let n_samples = packed_n_samples;
+    let bytes_per_snp = n_samples.div_ceil(4);
+    let maf_vec: Vec<f32> = match crate::stats_common::array_standard_slice(&maf) {
+        Ok(s) => s.to_vec(),
+        Err(_) => crate::stats_common::copy_array_standard_layout(&maf.as_array()),
+    };
+    let m = maf_vec.len();
+    if m == 0 {
+        return Err(PyRuntimeError::new_err(
+            "rrblup_pcg_bed_batch received zero marker stats.",
+        ));
+    }
+    let row_flip_vec: Vec<bool> = match crate::stats_common::array_standard_slice(&row_flip) {
+        Ok(s) => s.to_vec(),
+        Err(_) => crate::stats_common::copy_array_standard_layout(&row_flip.as_array()),
+    };
+    if row_flip_vec.len() != m {
+        return Err(PyRuntimeError::new_err(format!(
+            "row_flip length mismatch: got {}, expected {m}",
+            row_flip_vec.len()
+        )));
+    }
+    let packed_row_indices = if let Some(rs_ro) = row_source_indices {
+        let vec = parse_nonnegative_index_vec_i64(rs_ro.as_slice()?, "row_source_indices")
+            .map_err(PyRuntimeError::new_err)?;
+        if vec.len() != m {
+            return Err(PyRuntimeError::new_err(format!(
+                "row_source_indices length mismatch: got {}, expected {m}",
+                vec.len()
+            )));
+        }
+        Some(vec)
+    } else {
+        None
+    };
+    let row_mean_ext = row_mean.map(|ro| match crate::stats_common::array_standard_slice(&ro) {
+        Ok(s) => s.to_vec(),
+        Err(_) => crate::stats_common::copy_array_standard_layout(&ro.as_array()),
+    });
+    let row_inv_ext = row_inv_sd.map(|ro| match crate::stats_common::array_standard_slice(&ro) {
+        Ok(s) => s.to_vec(),
+        Err(_) => crate::stats_common::copy_array_standard_layout(&ro.as_array()),
+    });
+
+    let mut tasks = Vec::with_capacity(n_tasks);
+    for i in 0..n_tasks {
+        let lam = lambda_values[i];
+        if !lam.is_finite() || lam < 0.0 {
+            return Err(PyRuntimeError::new_err(format!(
+                "lambda_values[{i}] must be finite and >= 0"
+            )));
+        }
+        let train_idx = parse_index_vec_i64(
+            train_sample_indices_list[i].as_slice()?,
+            n_samples,
+            "train_sample_indices",
+        )?;
+        if train_idx.is_empty() {
+            return Err(PyRuntimeError::new_err(
+                "train_sample_indices must not be empty.",
+            ));
+        }
+        let y_vec_f64: Vec<f64> = match crate::stats_common::array_standard_slice(&y_train_list[i])
+        {
+            Ok(s) => s.to_vec(),
+            Err(_) => crate::stats_common::copy_array_standard_layout(&y_train_list[i].as_array()),
+        };
+        if y_vec_f64.len() != train_idx.len() {
+            return Err(PyRuntimeError::new_err(format!(
+                "y_train[{i}] length mismatch: got {}, expected {}",
+                y_vec_f64.len(),
+                train_idx.len()
+            )));
+        }
+        if y_vec_f64.iter().any(|v| !v.is_finite()) {
+            return Err(PyRuntimeError::new_err(
+                "y_train contains non-finite values.",
+            ));
+        }
+        let test_idx = if let Some(ref sidx) = test_sample_indices_list[i] {
+            parse_index_vec_i64(sidx.as_slice()?, n_samples, "test_sample_indices")?
+        } else {
+            Vec::new()
+        };
+        let train_pred_pick = if let Some(ref lidx) = train_pred_local_indices_list[i] {
+            Some(parse_index_vec_i64(
+                lidx.as_slice()?,
+                train_idx.len(),
+                "train_pred_local_indices",
+            )?)
+        } else {
+            None
+        };
+        let y_mean = y_vec_f64.iter().sum::<f64>() / (train_idx.len() as f64);
+        let y_center_f32: Vec<f32> = y_vec_f64.iter().map(|v| (*v - y_mean) as f32).collect();
+        let return_beta = return_beta_flags
+            .as_ref()
+            .map(|flags| flags[i])
+            .unwrap_or(true);
+        tasks.push(BatchPcgTask {
+            train_idx,
+            y_vec_f64,
+            y_mean,
+            y_center_f32,
+            test_idx,
+            train_pred_pick,
+            lambda_use: lam.max(1e-8) as f32,
+            compute_trainvar,
+            return_beta,
+        });
+    }
+
+    let pool_owned = get_cached_pool(threads)?;
+    let pool_ref = pool_owned.as_ref();
+    let std_eps32 = std_eps.max(1e-12) as f32;
+    let (row_mean_vec, row_inv_sd_vec, m_effective) = rrblup_subset_or_validate_stats(
+        row_mean_ext,
+        row_inv_ext,
+        packed_row_indices.as_deref(),
+        m,
+        m,
+        std_eps32,
+        &maf_vec,
+        pool_ref,
+        scale_mode,
+    )
+    .map_err(PyRuntimeError::new_err)?;
+    let row_step = block_rows.max(1).min(m.max(1));
+    let tol_use = tol.max(1e-12);
+    let stage_timing = env_truthy("JX_GS_PCG_STAGE_TIMING");
+    let code4_lut = packed_byte_lut().code4;
+
+    let solved = py
+        .detach(move || {
+            let blas_threads_effective = if blas_threads > 0 {
+                blas_threads.max(1)
+            } else {
+                1usize
+            };
+            let _pcg_blas_guard = OpenBlasThreadGuard::enter(blas_threads_effective);
+            rrblup_dual_fused_pcg_batch_solve(
+                prefix.as_str(),
+                n_samples,
+                bytes_per_snp,
+                m,
+                m_effective,
+                &row_flip_vec,
+                &row_mean_vec,
+                &row_inv_sd_vec,
+                packed_row_indices.as_deref(),
+                row_step,
+                tol_use,
+                max_iter,
+                &code4_lut,
+                pool_ref,
+                stage_timing,
+                progress_callback.as_ref(),
+                progress_every,
+                &tasks,
+            )
+        })
+        .map_err(map_err_string_to_py)?;
+
+    let mut out_py = Vec::with_capacity(solved.len());
+    for res in solved {
+        let n_pt = res.pred_train.len();
+        let n_te = res.pred_test.len();
+        let train_arr = Array2::from_shape_vec((n_pt, 1), res.pred_train)
+            .map_err(|e| PyRuntimeError::new_err(format!("Failed to shape pred_train: {e}")))?;
+        let test_arr = Array2::from_shape_vec((n_te, 1), res.pred_test)
+            .map_err(|e| PyRuntimeError::new_err(format!("Failed to shape pred_test: {e}")))?;
+        out_py.push((
+            PyArray2::from_owned_array(py, train_arr),
+            PyArray2::from_owned_array(py, test_arr),
+            res.pve_trainvar,
+            res.converged,
+            res.iters,
+            res.rel_res,
+            m_effective,
+            res.pve_lambda_vc,
+            res.k_trace_mean,
+            PyArray1::from_vec(py, res.beta),
+        ));
+    }
+    Ok(out_py)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    prefix,
+    train_sample_indices_list,
+    y_train_list,
+    test_sample_indices_list,
+    train_pred_local_indices_list,
+    lambda_values,
+    tol=1e-4_f64,
+    max_iter=100,
+    block_rows=4096,
+    std_eps=1e-12_f64,
+    threads=0,
+    progress_callback=None,
+    progress_every=0,
+    compute_trainvar=false,
+    packed_n_samples=0,
+    maf=None,
+    row_flip=None,
+    row_source_indices=None,
+    row_mean=None,
+    row_inv_sd=None,
+    blas_threads=0,
+    return_beta_flags=None
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn rrblup_pcg_bed_batch<'py>(
+    py: Python<'py>,
+    prefix: String,
+    train_sample_indices_list: Vec<PyReadonlyArray1<'py, i64>>,
+    y_train_list: Vec<PyReadonlyArray1<'py, f64>>,
+    test_sample_indices_list: Vec<Option<PyReadonlyArray1<'py, i64>>>,
+    train_pred_local_indices_list: Vec<Option<PyReadonlyArray1<'py, i64>>>,
+    lambda_values: Vec<f64>,
+    tol: f64,
+    max_iter: usize,
+    block_rows: usize,
+    std_eps: f64,
+    threads: usize,
+    progress_callback: Option<Py<PyAny>>,
+    progress_every: usize,
+    compute_trainvar: bool,
+    packed_n_samples: usize,
+    maf: Option<PyReadonlyArray1<'py, f32>>,
+    row_flip: Option<PyReadonlyArray1<'py, bool>>,
+    row_source_indices: Option<PyReadonlyArray1<'py, i64>>,
+    row_mean: Option<PyReadonlyArray1<'py, f32>>,
+    row_inv_sd: Option<PyReadonlyArray1<'py, f32>>,
+    blas_threads: usize,
+    return_beta_flags: Option<Vec<bool>>,
+) -> PyResult<
+    Vec<(
+        Bound<'py, PyArray2<f64>>,
+        Bound<'py, PyArray2<f64>>,
+        f64,
+        bool,
+        usize,
+        f64,
+        usize,
+        f64,
+        f64,
+        Bound<'py, PyArray1<f32>>,
+    )>,
+> {
+    let maf = maf
+        .ok_or_else(|| PyRuntimeError::new_err("rrblup_pcg_bed_batch requires `maf` argument."))?;
+    let row_flip = row_flip.ok_or_else(|| {
+        PyRuntimeError::new_err("rrblup_pcg_bed_batch requires `row_flip` argument.")
+    })?;
+    rrblup_pcg_bed_batch_impl(
+        py,
+        prefix,
+        train_sample_indices_list,
+        y_train_list,
+        test_sample_indices_list,
+        train_pred_local_indices_list,
+        lambda_values,
+        tol,
+        max_iter,
+        block_rows,
+        std_eps,
+        threads,
+        progress_callback,
+        progress_every,
+        compute_trainvar,
+        packed_n_samples,
+        maf,
+        row_flip,
+        row_source_indices,
+        row_mean,
+        row_inv_sd,
+        blas_threads,
+        return_beta_flags,
+        RrblupScaleMode::Standardized,
+    )
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    prefix,
+    train_sample_indices_list,
+    y_train_list,
+    test_sample_indices_list,
+    train_pred_local_indices_list,
+    lambda_values,
+    tol=1e-4_f64,
+    max_iter=100,
+    block_rows=4096,
+    std_eps=1e-12_f64,
+    threads=0,
+    progress_callback=None,
+    progress_every=0,
+    compute_trainvar=false,
+    packed_n_samples=0,
+    maf=None,
+    row_flip=None,
+    row_source_indices=None,
+    blas_threads=0,
+    return_beta_flags=None
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn rrblupc_pcg_bed_batch<'py>(
+    py: Python<'py>,
+    prefix: String,
+    train_sample_indices_list: Vec<PyReadonlyArray1<'py, i64>>,
+    y_train_list: Vec<PyReadonlyArray1<'py, f64>>,
+    test_sample_indices_list: Vec<Option<PyReadonlyArray1<'py, i64>>>,
+    train_pred_local_indices_list: Vec<Option<PyReadonlyArray1<'py, i64>>>,
+    lambda_values: Vec<f64>,
+    tol: f64,
+    max_iter: usize,
+    block_rows: usize,
+    std_eps: f64,
+    threads: usize,
+    progress_callback: Option<Py<PyAny>>,
+    progress_every: usize,
+    compute_trainvar: bool,
+    packed_n_samples: usize,
+    maf: Option<PyReadonlyArray1<'py, f32>>,
+    row_flip: Option<PyReadonlyArray1<'py, bool>>,
+    row_source_indices: Option<PyReadonlyArray1<'py, i64>>,
+    blas_threads: usize,
+    return_beta_flags: Option<Vec<bool>>,
+) -> PyResult<
+    Vec<(
+        Bound<'py, PyArray2<f64>>,
+        Bound<'py, PyArray2<f64>>,
+        f64,
+        bool,
+        usize,
+        f64,
+        usize,
+        f64,
+        f64,
+        Bound<'py, PyArray1<f32>>,
+    )>,
+> {
+    let maf = maf
+        .ok_or_else(|| PyRuntimeError::new_err("rrblupc_pcg_bed_batch requires `maf` argument."))?;
+    let row_flip = row_flip.ok_or_else(|| {
+        PyRuntimeError::new_err("rrblupc_pcg_bed_batch requires `row_flip` argument.")
+    })?;
+    rrblup_pcg_bed_batch_impl(
+        py,
+        prefix,
+        train_sample_indices_list,
+        y_train_list,
+        test_sample_indices_list,
+        train_pred_local_indices_list,
+        lambda_values,
+        tol,
+        max_iter,
+        block_rows,
+        std_eps,
+        threads,
+        progress_callback,
+        progress_every,
+        compute_trainvar,
+        packed_n_samples,
+        maf,
+        row_flip,
+        row_source_indices,
+        None,
+        None,
+        blas_threads,
+        return_beta_flags,
+        RrblupScaleMode::Centered,
+    )
+}
+
 /// Build the rrBLUP standardized sample GRM from packed BED data using the
 /// same per-marker means/scales as the marker-space operator. The dense
 /// accumulation is performed through JanusX's selected Rust BLAS backend
@@ -10152,6 +11482,181 @@ mod tests {
 
         clear_rrblup_gpu_resident_cache();
         assert!(!crate::bed2bit_gpu::shared_gpu_resident_cache_is_populated());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rrblup_dual_fused_pcg_batch_matches_single_column_with_active_shrinking() {
+        let _cache_scope = crate::bed2bit_gpu::SharedGpuResidentCacheScope::enter();
+        clear_rrblup_gpu_resident_cache();
+
+        let n_samples = 512usize;
+        let m = 256usize;
+        let bps = n_samples.div_ceil(4);
+        let mut packed = vec![0u8; m * bps];
+        for r in 0..m {
+            for b in 0..bps {
+                let mut byte = 0u8;
+                for k in 0..4 {
+                    let s = b * 4 + k;
+                    let code = if s < n_samples {
+                        match (r * 31 + s * 17 + (r ^ s)) % 10 {
+                            0..=5 => 0b00,
+                            6 | 7 => 0b10,
+                            8 => 0b11,
+                            _ => 0b01,
+                        }
+                    } else {
+                        0b00
+                    };
+                    byte |= code << (2 * k);
+                }
+                packed[r * bps + b] = byte;
+            }
+        }
+        let row_flip: Vec<bool> = (0..m).map(|i| (i % 3) == 0).collect();
+        let row_mean: Vec<f32> = (0..m)
+            .map(|i| 0.25 + 0.5 * (((i * 19) % 100) as f32 / 100.0))
+            .collect();
+        let mut row_inv_sd: Vec<f32> = (0..m)
+            .map(|i| 1.0 + 0.5 * (((i * 13) % 100) as f32 / 100.0))
+            .collect();
+        row_inv_sd[0] = 0.0_f32;
+        let m_effective = m - 1;
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("janusx_rrblup_batch_pcg_{stamp}"));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let prefix = dir.join("batch");
+        let mut bed_bytes = Vec::with_capacity(3 + packed.len());
+        bed_bytes.extend_from_slice(&[0x6c, 0x1b, 0x01]);
+        bed_bytes.extend_from_slice(&packed);
+        std::fs::write(prefix.with_extension("bed"), &bed_bytes).expect("write bed");
+        let fam_text: String = (0..n_samples)
+            .map(|i| format!("F{i} I{i} 0 0 1 -9\n"))
+            .collect();
+        std::fs::write(prefix.with_extension("fam"), fam_text).expect("write fam");
+        let prefix_str = prefix.to_string_lossy().into_owned();
+
+        // 4 tasks with different folds, lambdas (so they converge at different iters), and test sets.
+        let lambdas = [5000.0_f32, 200.0_f32, 50.0_f32, 1000.0_f32];
+        let mut tasks = Vec::new();
+        for (fold, &lam) in lambdas.iter().enumerate() {
+            let train_idx: Vec<usize> = if fold < 3 {
+                (0..n_samples).filter(|&i| (i % 4) != fold).collect()
+            } else {
+                (0..n_samples).collect()
+            };
+            let test_idx: Vec<usize> = if fold < 3 {
+                (0..n_samples).filter(|&i| (i % 4) == fold).collect()
+            } else {
+                (0..32).collect()
+            };
+            let y_vec_f64: Vec<f64> = train_idx
+                .iter()
+                .map(|&s| {
+                    ((s as f64) * 0.13 + (fold as f64)).sin() + 0.3 * ((s as f64) * 0.05).cos()
+                })
+                .collect();
+            let y_mean = y_vec_f64.iter().sum::<f64>() / (y_vec_f64.len() as f64);
+            let y_center_f32: Vec<f32> = y_vec_f64.iter().map(|v| (*v - y_mean) as f32).collect();
+            tasks.push(BatchPcgTask {
+                train_idx,
+                y_vec_f64,
+                y_mean,
+                y_center_f32,
+                test_idx,
+                train_pred_pick: Some(Vec::new()),
+                lambda_use: lam,
+                compute_trainvar: false,
+                return_beta: fold != 1,
+            });
+        }
+
+        let code4_lut = packed_byte_lut().code4;
+        let batch_out = rrblup_dual_fused_pcg_batch_solve(
+            &prefix_str,
+            n_samples,
+            bps,
+            m,
+            m_effective,
+            &row_flip,
+            &row_mean,
+            &row_inv_sd,
+            None,
+            128,
+            1e-5_f64,
+            80,
+            &code4_lut,
+            None,
+            false,
+            None,
+            0,
+            &tasks,
+        )
+        .expect("batch solve");
+        assert!(batch_out[1].beta.is_empty());
+        assert_eq!(batch_out.len(), tasks.len());
+
+        for (c, task) in tasks.iter().enumerate() {
+            let single_out = solve_single_batch_task_fallback(
+                &prefix_str,
+                n_samples,
+                bps,
+                m,
+                m_effective,
+                &row_flip,
+                &row_mean,
+                &row_inv_sd,
+                None,
+                128,
+                1e-5_f64,
+                80,
+                &code4_lut,
+                None,
+                false,
+                task,
+            )
+            .expect("single fallback");
+            assert_eq!(batch_out[c].converged, single_out.converged);
+            assert!(
+                batch_out[c].iters.abs_diff(single_out.iters) <= 1,
+                "task {c}: batch iters={} vs single iters={}",
+                batch_out[c].iters,
+                single_out.iters
+            );
+            let tr_rel = (batch_out[c].k_trace_mean - single_out.k_trace_mean).abs()
+                / single_out.k_trace_mean.abs().max(1.0);
+            assert!(
+                tr_rel < 1e-5,
+                "task {c}: k_trace_mean rel diff={tr_rel:.3e}"
+            );
+            let max_beta_diff = batch_out[c]
+                .beta
+                .iter()
+                .zip(single_out.beta.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_beta_diff < 1e-4,
+                "task {c}: max_beta_diff={max_beta_diff}"
+            );
+            let max_pred_diff = batch_out[c]
+                .pred_test
+                .iter()
+                .zip(single_out.pred_test.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_pred_diff < 1e-4,
+                "task {c}: max_pred_diff={max_pred_diff}"
+            );
+        }
+
+        clear_rrblup_gpu_resident_cache();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -783,6 +783,17 @@ mod gpu_ffi {
             *mut c_char,
             usize,
         ) -> i32,
+        pub(super) resident_ss_batch: unsafe extern "C" fn(
+            *mut c_void,
+            *const c_void,
+            *const u32,
+            u32,
+            u32,
+            u32,
+            *mut f64,
+            *mut c_char,
+            usize,
+        ) -> i32,
         pub(super) ztz_resident: unsafe extern "C" fn(
             *mut c_void,
             *const c_void,
@@ -1046,6 +1057,18 @@ mod gpu_ffi {
                         err_buf: *mut c_char,
                         err_cap: usize,
                     ) -> i32;
+                    #[link_name = concat!($prefix, "_resident_ss_batch")]
+                    fn resident_ss_batch(
+                        ctx: *mut c_void,
+                        mat: *const c_void,
+                        sample_mults_rm: *const u32,
+                        padded_n: u32,
+                        k: u32,
+                        centered: u32,
+                        out_sum_ss_f64: *mut f64,
+                        err_buf: *mut c_char,
+                        err_cap: usize,
+                    ) -> i32;
                     #[link_name = concat!($prefix, "_ztz_resident")]
                     fn ztz_resident(
                         ctx: *mut c_void,
@@ -1250,6 +1273,7 @@ mod gpu_ffi {
                     packed_matrix_write_luts,
                     destroy_packed_matrix,
                     resident_ss,
+                    resident_ss_batch,
                     ztz_resident,
                     ztz_chunk,
                     gemm_fwd,
@@ -2513,6 +2537,70 @@ impl Bed2BitGpuContext {
         #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit)))]
         {
             let _ = (mat, sample_mult, centered);
+            Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+
+    /// Batched single-pass sum-of-squares for `k` sample-multiplicity vectors packed
+    /// contiguously as `[k, padded_n]` in `sample_mults_rm`.
+    pub(crate) fn resident_ss_batch_f64(
+        &self,
+        mat: &Bed2BitPackedMatrix,
+        sample_mults_rm: &[u32],
+        k: usize,
+        centered: bool,
+    ) -> Result<Vec<f64>, String> {
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        if mat.m_rows == 0 || mat.n == 0 {
+            return Ok(vec![0.0_f64; k]);
+        }
+        let padded_n = ((mat.n + 3) / 4) * 4;
+        let need_len = k.saturating_mul(padded_n);
+        if sample_mults_rm.len() < need_len {
+            return Err(format!(
+                "resident_ss_batch_f64: sample_mults_rm too small (got {}, need {})",
+                sample_mults_rm.len(),
+                need_len
+            ));
+        }
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
+        {
+            let padded_n_u32 =
+                u32::try_from(padded_n).map_err(|_| "padded_n exceeds u32::MAX".to_string())?;
+            let k_u32 = u32::try_from(k).map_err(|_| "k exceeds u32::MAX".to_string())?;
+            let mut out_ss = vec![0.0_f64; k];
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let rc = unsafe {
+                (self.vtable.resident_ss_batch)(
+                    self.raw,
+                    mat.raw,
+                    sample_mults_rm.as_ptr(),
+                    padded_n_u32,
+                    k_u32,
+                    if centered { 1 } else { 0 },
+                    out_ss.as_mut_ptr(),
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(gpu_ffi::c_err_to_string(&err_buf));
+            }
+            for (c, &v) in out_ss.iter().enumerate() {
+                if !v.is_finite() || v < 0.0 {
+                    return Err(format!(
+                        "resident_ss_batch_f64: backend {} returned non-finite or negative sum-of-squares at col {c} ({v})",
+                        self.backend_tag
+                    ));
+                }
+            }
+            Ok(out_ss)
+        }
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit)))]
+        {
+            let _ = (mat, sample_mults_rm, k, centered);
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
         }
     }
@@ -4423,5 +4511,121 @@ mod tests {
             rel_r < 1e-5,
             "resident_ss raw mismatch: gpu={gpu_raw}, cpu={cpu_raw}, rel={rel_r:.3e}"
         );
+    }
+
+    #[test]
+    fn gpu_resident_ss_batch_matches_cpu_binary_and_dups_across_k_tiles() {
+        let Ok(ctx) = Bed2BitGpuContext::global() else {
+            return;
+        };
+
+        // Test both bps % 4 != 0 (n=67, bps=17) and bps % 4 == 0 (n=144, bps=36),
+        // and both k=6 (<= 8 tile) and k=10 (> 8 tile boundary), for binary masks and duplicates.
+        for &(n, k, with_dups) in &[
+            (67usize, 6usize, false),
+            (144usize, 10usize, false),
+            (67usize, 10usize, true),
+        ] {
+            let bps = (n + 3) / 4;
+            let padded_n = bps * 4;
+            let m_total = 64usize;
+            let mut packed = vec![0u8; m_total * bps];
+            for (i, b) in packed.iter_mut().enumerate() {
+                *b = ((i * 71 + 17) % 251) as u8;
+            }
+            let row_indices_u32: Vec<u32> = (0..m_total as u32).step_by(2).collect();
+            let rows = row_indices_u32.len();
+            let mut luts = Vec::with_capacity(rows * 4);
+            for r in 0..rows {
+                let base = (r as f32) * 0.13 - 1.5;
+                luts.extend_from_slice(&[base, 0.25, base + 0.65, base + 1.35]);
+            }
+
+            let mut sample_mults_rm = vec![0u32; k * padded_n];
+            let mut n_trains = vec![0usize; k];
+            for c in 0..k {
+                let col = &mut sample_mults_rm[c * padded_n..(c + 1) * padded_n];
+                for s in 0..n {
+                    // Leave column k-1 as all-zero in one case to verify empty-column guard.
+                    let m = if c + 1 == k && with_dups {
+                        0u32
+                    } else if (s + c) % 5 == 0 {
+                        0u32
+                    } else if with_dups && (s + c) % 7 == 0 {
+                        2u32
+                    } else {
+                        1u32
+                    };
+                    col[s] = m;
+                    n_trains[c] += m as usize;
+                }
+                // Non-zero garbage in padding tail [n..padded_n) must be ignored.
+                for slot in &mut col[n..padded_n] {
+                    *slot = 5;
+                }
+            }
+
+            let mut cpu_centered = vec![0.0_f64; k];
+            let mut cpu_raw = vec![0.0_f64; k];
+            for (r, &src_u32) in row_indices_u32.iter().enumerate() {
+                let row = &packed[(src_u32 as usize) * bps..(src_u32 as usize + 1) * bps];
+                let lut = &luts[r * 4..(r + 1) * 4];
+                for c in 0..k {
+                    let col = &sample_mults_rm[c * padded_n..(c + 1) * padded_n];
+                    let mut sum = 0.0_f64;
+                    let mut sumsq = 0.0_f64;
+                    for s in 0..n {
+                        let mult = col[s] as f64;
+                        if mult == 0.0 {
+                            continue;
+                        }
+                        let code = ((row[s >> 2] >> ((s & 3) * 2)) & 0b11) as usize;
+                        let v = lut[code] as f64;
+                        sum += mult * v;
+                        sumsq += mult * v * v;
+                    }
+                    cpu_raw[c] += sumsq;
+                    if n_trains[c] > 0 {
+                        cpu_centered[c] += (sumsq - (sum * sum) / (n_trains[c] as f64)).max(0.0);
+                    }
+                }
+            }
+
+            let mat = ctx
+                .create_packed_matrix(
+                    &packed,
+                    bps,
+                    Some(row_indices_u32.as_slice()),
+                    &luts,
+                    rows,
+                    n,
+                )
+                .expect("create_packed_matrix");
+
+            let gpu_centered = ctx
+                .resident_ss_batch_f64(&mat, &sample_mults_rm, k, true)
+                .expect("resident_ss_batch_f64 centered");
+            let gpu_raw = ctx
+                .resident_ss_batch_f64(&mat, &sample_mults_rm, k, false)
+                .expect("resident_ss_batch_f64 raw");
+
+            for c in 0..k {
+                let rel_c =
+                    (gpu_centered[c] - cpu_centered[c]).abs() / cpu_centered[c].abs().max(1e-12);
+                let rel_r = (gpu_raw[c] - cpu_raw[c]).abs() / cpu_raw[c].abs().max(1e-12);
+                assert!(
+                    rel_c < 1e-5,
+                    "resident_ss_batch centered mismatch (n={n}, k={k}, dups={with_dups}, c={c}): gpu={}, cpu={}, rel={rel_c:.3e}",
+                    gpu_centered[c],
+                    cpu_centered[c]
+                );
+                assert!(
+                    rel_r < 1e-5,
+                    "resident_ss_batch raw mismatch (n={n}, k={k}, dups={with_dups}, c={c}): gpu={}, cpu={}, rel={rel_r:.3e}",
+                    gpu_raw[c],
+                    cpu_raw[c]
+                );
+            }
+        }
     }
 }

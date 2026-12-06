@@ -3,6 +3,7 @@
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -32,6 +33,15 @@ void write_err(char* buf, size_t cap, const std::string& msg) {
     size_t n = std::min(cap - 1, msg.size());
     std::memcpy(buf, msg.data(), n);
     buf[n] = '\0';
+}
+
+bool ztz_stage_timing_enabled() {
+    static const bool enabled = []() {
+        const char* raw = std::getenv("JX_METAL_ZTZ_TIMING");
+        if (!raw || raw[0] == '\0') return false;
+        return raw[0] == '1' || raw[0] == 't' || raw[0] == 'T' || raw[0] == 'y' || raw[0] == 'Y';
+    }();
+    return enabled;
 }
 
 uint32_t choose_k_tile(uint32_t k) {
@@ -98,6 +108,8 @@ struct JxMetalBed2BitCtx {
     id<MTLComputePipelineState> pso_unpack_panel = nil;
     id<MTLComputePipelineState> pso_unpack_panel_f16 = nil;
     id<MTLComputePipelineState> pso_resident_ss = nil;
+    id<MTLComputePipelineState> pso_resident_ss_batch = nil;
+    id<MTLComputePipelineState> pso_resident_ss_batch_bin = nil;
     std::string device_name;
     uint64_t max_working_set_bytes = 0;
 
@@ -235,13 +247,100 @@ static int run_ztz_on_buffers(
         }
     }
 
+    const bool stage_timing = ztz_stage_timing_enabled();
+    const auto wall_t0 = stage_timing
+        ? std::chrono::steady_clock::now()
+        : std::chrono::steady_clock::time_point{};
+    double fwd_gpu_ms = 0.0;
+    double zt_gpu_ms = 0.0;
+    double red_gpu_ms = 0.0;
+    double y_read_ms = 0.0;
+    uint32_t n_slabs = 0u;
+
     // Accumulate all slabs into a local staging vector first so `out_y_f64` is
     // only mutated atomically after every slab succeeds (prevents double-counting
     // on partial-slab failure followed by CPU fallback).
     const size_t out_elems = static_cast<size_t>(n) * static_cast<size_t>(k);
     std::vector<double> chunk_acc(out_elems, 0.0);
 
+    auto encode_stage1_for = [&](id<MTLComputeCommandEncoder> enc, const BedGemmParams& params, NSUInteger packed_off, NSUInteger luts_off, NSUInteger ridx_off) {
+        if (k_tile == 1u) {
+            [enc setComputePipelineState:ctx->pso_gemv_k1];
+            [enc setBuffer:buf_packed offset:packed_off atIndex:0];
+            [enc setBuffer:buf_luts offset:luts_off atIndex:1];
+            [enc setBuffer:ctx->buf_v offset:0 atIndex:2];
+            [enc setBuffer:ctx->buf_t offset:0 atIndex:3];
+            [enc setBytes:&params length:sizeof(params) atIndex:4];
+            [enc setBuffer:buf_row_idx offset:ridx_off atIndex:5];
+            constexpr NSUInteger simds_per_tg = 4;
+            NSUInteger n_tgs = (params.M + simds_per_tg - 1u) / simds_per_tg;
+            [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(32 * simds_per_tg, 1, 1)];
+        } else {
+            id<MTLComputePipelineState> pso_fwd =
+                (k_tile == 8u) ? ctx->pso_fwd_sg8
+                : (k_tile == 16u) ? ctx->pso_fwd_sg16
+                : ctx->pso_fwd_sg32;
+            [enc setComputePipelineState:pso_fwd];
+            [enc setBuffer:buf_packed offset:packed_off atIndex:0];
+            [enc setBuffer:buf_luts offset:luts_off atIndex:1];
+            [enc setBuffer:ctx->buf_v offset:0 atIndex:2];
+            [enc setBuffer:ctx->buf_t offset:0 atIndex:3];
+            [enc setBytes:&params length:sizeof(params) atIndex:4];
+            [enc setBuffer:buf_row_idx offset:ridx_off atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(k_pad / k_tile, (params.M + 31u) / 32u, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+    };
+    auto encode_stage2_for = [&](id<MTLComputeCommandEncoder> enc, const BedGemmParams& params, NSUInteger packed_off, NSUInteger luts_off, NSUInteger ridx_off) {
+        if (k_tile == 1u) {
+            [enc setComputePipelineState:ctx->pso_zt_k1];
+            [enc setBuffer:buf_packed offset:packed_off atIndex:0];
+            [enc setBuffer:buf_luts offset:luts_off atIndex:1];
+            [enc setBuffer:ctx->buf_t offset:0 atIndex:2];
+            [enc setBuffer:ctx->buf_partials offset:0 atIndex:3];
+            [enc setBytes:&params length:sizeof(params) atIndex:4];
+            [enc setBuffer:buf_row_idx offset:ridx_off atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((bytes_per_snp + 63u) / 64u, params.n_strips, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else {
+            id<MTLComputePipelineState> pso_zt =
+                (k_tile == 8u) ? ctx->pso_zt_sg8
+                : (k_tile == 16u) ? ctx->pso_zt_sg16
+                : ctx->pso_zt_sg32;
+            [enc setComputePipelineState:pso_zt];
+            [enc setBuffer:buf_packed offset:packed_off atIndex:0];
+            [enc setBuffer:buf_luts offset:luts_off atIndex:1];
+            [enc setBuffer:ctx->buf_t offset:0 atIndex:2];
+            [enc setBuffer:ctx->buf_partials offset:0 atIndex:3];
+            [enc setBytes:&params length:sizeof(params) atIndex:4];
+            [enc setBuffer:buf_row_idx offset:ridx_off atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((bytes_per_snp + 7u) / 8u, params.n_strips, k_pad / k_tile)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+    };
+    auto encode_stage3_for = [&](id<MTLComputeCommandEncoder> enc, const BedGemmParams& params) {
+        if (k_tile == 1u) {
+            [enc setComputePipelineState:ctx->pso_red_k1];
+            [enc setBuffer:ctx->buf_partials offset:0 atIndex:0];
+            [enc setBuffer:ctx->buf_y offset:0 atIndex:1];
+            [enc setBytes:&params length:sizeof(params) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((bytes_per_snp + 63u) / 64u, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else {
+            [enc setComputePipelineState:ctx->pso_red_rm];
+            [enc setBuffer:ctx->buf_partials offset:0 atIndex:0];
+            [enc setBuffer:ctx->buf_y offset:0 atIndex:1];
+            [enc setBytes:&params length:sizeof(params) atIndex:2];
+            NSUInteger tg_x = std::min<NSUInteger>(k_pad, 32u);
+            NSUInteger tg_y = 8u;
+            [enc dispatchThreadgroups:MTLSizeMake((k_pad + tg_x - 1u) / tg_x, (padded_n + tg_y - 1u) / tg_y, 1)
+                threadsPerThreadgroup:MTLSizeMake(tg_x, tg_y, 1)];
+        }
+    };
+
     for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_rows_cap) {
+        ++n_slabs;
         uint32_t cur_m = std::min(slab_rows_cap, m_rows - slab_start);
         uint32_t n_strips = choose_n_strips(cur_m);
         uint32_t strip_rows = (cur_m + n_strips - 1u) / n_strips;
@@ -268,107 +367,77 @@ static int run_ztz_on_buffers(
         params.n_strips = n_strips;
         params.strip_rows = strip_rows;
 
-        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
-        if (cb == nil) {
-            write_err(err_buf, err_cap, "Metal failed to create command buffer for ztz");
-            return -5;
-        }
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        if (enc == nil) {
-            write_err(err_buf, err_cap, "Metal failed to create compute encoder for ztz");
-            return -6;
-        }
-
-        if (k_tile == 1u) {
-            // Stage 1: t = Z @ v
-            [enc setComputePipelineState:ctx->pso_gemv_k1];
-            [enc setBuffer:buf_packed offset:packed_off atIndex:0];
-            [enc setBuffer:buf_luts offset:luts_off atIndex:1];
-            [enc setBuffer:ctx->buf_v offset:0 atIndex:2];
-            [enc setBuffer:ctx->buf_t offset:0 atIndex:3];
-            [enc setBytes:&params length:sizeof(params) atIndex:4];
-            [enc setBuffer:buf_row_idx offset:ridx_off atIndex:5];
-            constexpr NSUInteger simds_per_tg = 4;
-            NSUInteger n_tgs = (cur_m + simds_per_tg - 1u) / simds_per_tg;
-            [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(32 * simds_per_tg, 1, 1)];
-
-            // Stage 2: partials[strip, b] = Z_strip^T @ t_strip
-            [enc setComputePipelineState:ctx->pso_zt_k1];
-            [enc setBuffer:buf_packed offset:packed_off atIndex:0];
-            [enc setBuffer:buf_luts offset:luts_off atIndex:1];
-            [enc setBuffer:ctx->buf_t offset:0 atIndex:2];
-            [enc setBuffer:ctx->buf_partials offset:0 atIndex:3];
-            [enc setBytes:&params length:sizeof(params) atIndex:4];
-            [enc setBuffer:buf_row_idx offset:ridx_off atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake((bytes_per_snp + 63u) / 64u, n_strips, 1)
-                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-
-            // Stage 3: y_out[b] = sum_strip partials[strip, b]
-            [enc setComputePipelineState:ctx->pso_red_k1];
-            [enc setBuffer:ctx->buf_partials offset:0 atIndex:0];
-            [enc setBuffer:ctx->buf_y offset:0 atIndex:1];
-            [enc setBytes:&params length:sizeof(params) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake((bytes_per_snp + 63u) / 64u, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        } else {
-            id<MTLComputePipelineState> pso_fwd =
-                (k_tile == 8u) ? ctx->pso_fwd_sg8
-                : (k_tile == 16u) ? ctx->pso_fwd_sg16
-                : ctx->pso_fwd_sg32;
-            id<MTLComputePipelineState> pso_zt =
-                (k_tile == 8u) ? ctx->pso_zt_sg8
-                : (k_tile == 16u) ? ctx->pso_zt_sg16
-                : ctx->pso_zt_sg32;
-
-            // Stage 1: T[cur_m, K_pad] = Z @ V
-            [enc setComputePipelineState:pso_fwd];
-            [enc setBuffer:buf_packed offset:packed_off atIndex:0];
-            [enc setBuffer:buf_luts offset:luts_off atIndex:1];
-            [enc setBuffer:ctx->buf_v offset:0 atIndex:2];
-            [enc setBuffer:ctx->buf_t offset:0 atIndex:3];
-            [enc setBytes:&params length:sizeof(params) atIndex:4];
-            [enc setBuffer:buf_row_idx offset:ridx_off atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(k_pad / k_tile, (cur_m + 31u) / 32u, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-            // Stage 2: partials[strip, padded_n, K_pad] = Z_strip^T @ T_strip
-            [enc setComputePipelineState:pso_zt];
-            [enc setBuffer:buf_packed offset:packed_off atIndex:0];
-            [enc setBuffer:buf_luts offset:luts_off atIndex:1];
-            [enc setBuffer:ctx->buf_t offset:0 atIndex:2];
-            [enc setBuffer:ctx->buf_partials offset:0 atIndex:3];
-            [enc setBytes:&params length:sizeof(params) atIndex:4];
-            [enc setBuffer:buf_row_idx offset:ridx_off atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake((bytes_per_snp + 7u) / 8u, n_strips, k_pad / k_tile)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-            // Stage 3: y_out[padded_n, K_pad] = sum_strip partials
-            [enc setComputePipelineState:ctx->pso_red_rm];
-            [enc setBuffer:ctx->buf_partials offset:0 atIndex:0];
-            [enc setBuffer:ctx->buf_y offset:0 atIndex:1];
-            [enc setBytes:&params length:sizeof(params) atIndex:2];
-            NSUInteger tg_x = std::min<NSUInteger>(k_pad, 32u);
-            NSUInteger tg_y = 8u;
-            [enc dispatchThreadgroups:MTLSizeMake((k_pad + tg_x - 1u) / tg_x, (padded_n + tg_y - 1u) / tg_y, 1)
-                threadsPerThreadgroup:MTLSizeMake(tg_x, tg_y, 1)];
-        }
-
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-
-        if ([cb status] != MTLCommandBufferStatusCompleted) {
-            NSError* err = [cb error];
-            std::string msg = "Metal ztz command buffer failed";
-            if (err != nil) {
-                msg += ": ";
-                msg += [[err localizedDescription] UTF8String];
+        if (!stage_timing) {
+            id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+            if (cb == nil) {
+                write_err(err_buf, err_cap, "Metal failed to create command buffer for ztz");
+                return -5;
             }
-            write_err(err_buf, err_cap, msg);
-            return -7;
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            if (enc == nil) {
+                write_err(err_buf, err_cap, "Metal failed to create compute encoder for ztz");
+                return -6;
+            }
+            encode_stage1_for(enc, params, packed_off, luts_off, ridx_off);
+            encode_stage2_for(enc, params, packed_off, luts_off, ridx_off);
+            encode_stage3_for(enc, params);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if ([cb status] != MTLCommandBufferStatusCompleted) {
+                NSError* err = [cb error];
+                std::string msg = "Metal ztz command buffer failed";
+                if (err != nil) {
+                    msg += ": ";
+                    msg += [[err localizedDescription] UTF8String];
+                }
+                write_err(err_buf, err_cap, msg);
+                return -7;
+            }
+        } else {
+            auto run_one_stage = [&](auto&& encode_fn, double& gpu_ms_acc) -> int {
+                id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+                if (cb == nil) {
+                    write_err(err_buf, err_cap, "Metal failed to create command buffer for ztz");
+                    return -5;
+                }
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                if (enc == nil) {
+                    write_err(err_buf, err_cap, "Metal failed to create compute encoder for ztz");
+                    return -6;
+                }
+                encode_fn(enc);
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if ([cb status] != MTLCommandBufferStatusCompleted) {
+                    NSError* err = [cb error];
+                    std::string msg = "Metal ztz command buffer failed";
+                    if (err != nil) {
+                        msg += ": ";
+                        msg += [[err localizedDescription] UTF8String];
+                    }
+                    write_err(err_buf, err_cap, msg);
+                    return -7;
+                }
+                double gs = [cb GPUStartTime];
+                double ge = [cb GPUEndTime];
+                if (ge >= gs) {
+                    gpu_ms_acc += (ge - gs) * 1e3;
+                }
+                return 0;
+            };
+            int rc = run_one_stage([&](id<MTLComputeCommandEncoder> enc) { encode_stage1_for(enc, params, packed_off, luts_off, ridx_off); }, fwd_gpu_ms);
+            if (rc != 0) return rc;
+            rc = run_one_stage([&](id<MTLComputeCommandEncoder> enc) { encode_stage2_for(enc, params, packed_off, luts_off, ridx_off); }, zt_gpu_ms);
+            if (rc != 0) return rc;
+            rc = run_one_stage([&](id<MTLComputeCommandEncoder> enc) { encode_stage3_for(enc, params); }, red_gpu_ms);
+            if (rc != 0) return rc;
         }
 
+        const auto y_t0 = stage_timing
+            ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
         const float* y_src = static_cast<const float*>([ctx->buf_y contents]);
         for (uint32_t row = 0; row < n; ++row) {
             const float* src_row = y_src + static_cast<size_t>(row) * static_cast<size_t>(k_pad);
@@ -376,6 +445,11 @@ static int run_ztz_on_buffers(
             for (uint32_t col = 0; col < k; ++col) {
                 dst_row[col] += static_cast<double>(src_row[col]);
             }
+        }
+        if (stage_timing) {
+            y_read_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - y_t0
+            ).count();
         }
     }
 
@@ -385,6 +459,30 @@ static int run_ztz_on_buffers(
         for (size_t i = 0; i < out_elems; ++i) {
             out_y_f64[i] += chunk_acc[i];
         }
+    }
+
+    if (stage_timing) {
+        const double wall_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - wall_t0
+        ).count();
+        const double packed_gb = static_cast<double>(m_rows) * static_cast<double>(bytes_per_snp) / 1e9;
+        std::fprintf(
+            stderr,
+            "[metal_ztz] M=%u N=%u bps=%u k=%u(pad=%u) slabs=%u fwd_gpu=%.2fms (%.1f GB/s) zt_gpu=%.2fms (%.1f GB/s) red_gpu=%.2fms y_read=%.2fms wall=%.2fms\n",
+            m_rows,
+            n,
+            bytes_per_snp,
+            k,
+            k_pad,
+            n_slabs,
+            fwd_gpu_ms,
+            fwd_gpu_ms > 0.0 ? (packed_gb / (fwd_gpu_ms * 1e-3)) : 0.0,
+            zt_gpu_ms,
+            zt_gpu_ms > 0.0 ? (packed_gb / (zt_gpu_ms * 1e-3)) : 0.0,
+            red_gpu_ms,
+            y_read_ms,
+            wall_ms
+        );
     }
 
     return 0;
@@ -519,12 +617,15 @@ JxMetalBed2BitCtx* jx_metal_bed2bit_create(
         ctx->pso_unpack_panel = make_pso(device, lib, "bed2bit_unpack_panel_f32", err_buf, err_cap);
         ctx->pso_unpack_panel_f16 = make_pso(device, lib, "bed2bit_unpack_panel_f16", err_buf, err_cap);
         ctx->pso_resident_ss = make_pso(device, lib, "bed2bit_resident_ss", err_buf, err_cap);
+        ctx->pso_resident_ss_batch = make_pso(device, lib, "bed2bit_resident_ss_batch", err_buf, err_cap);
+        ctx->pso_resident_ss_batch_bin = make_pso(device, lib, "bed2bit_resident_ss_batch_bin", err_buf, err_cap);
 
         if (!ctx->pso_gemv_k1 || !ctx->pso_fwd_sg8 || !ctx->pso_fwd_sg16 || !ctx->pso_fwd_sg32 ||
             !ctx->pso_zt_k1 || !ctx->pso_red_k1 || !ctx->pso_zt_sg8 || !ctx->pso_zt_sg16 ||
             !ctx->pso_zt_sg32 || !ctx->pso_red_rm || !ctx->pso_sumsq_sg8 ||
             !ctx->pso_sumsq_sg16 || !ctx->pso_sumsq_sg32 || !ctx->pso_unpack_panel ||
-            !ctx->pso_unpack_panel_f16 || !ctx->pso_resident_ss) {
+            !ctx->pso_unpack_panel_f16 || !ctx->pso_resident_ss ||
+            !ctx->pso_resident_ss_batch || !ctx->pso_resident_ss_batch_bin) {
             delete ctx;
             return nullptr;
         }
@@ -948,72 +1049,117 @@ void jx_metal_bed2bit_destroy_packed_matrix(JxMetalPackedMatrix* mat) {
     }
 }
 
-struct BedResidentSsParams {
+struct BedResidentSsBatchParams {
     uint32_t M;
     uint32_t bytes_per_snp;
     uint32_t use_row_indices;
     uint32_t centered;
     uint32_t total_simds;
+    uint32_t K;
+    uint32_t n_words;
 };
 
-int jx_metal_bed2bit_resident_ss(
+int jx_metal_bed2bit_resident_ss_batch(
     JxMetalBed2BitCtx* ctx,
     const JxMetalPackedMatrix* mat,
-    const uint32_t* sample_mult,
+    const uint32_t* sample_mults_rm,
     uint32_t padded_n,
+    uint32_t k,
     uint32_t centered,
     double* out_sum_ss_f64,
     char* err_buf,
     size_t err_cap
 ) {
     @autoreleasepool {
-        if (!ctx || !mat || !sample_mult || !out_sum_ss_f64) {
-            write_err(err_buf, err_cap, "invalid arguments to resident_ss");
+        if (!ctx || !mat || !sample_mults_rm || !out_sum_ss_f64 || k == 0u) {
+            write_err(err_buf, err_cap, "invalid arguments to resident_ss_batch");
             return -1;
         }
         if (mat->m_rows == 0u || mat->n == 0u) {
-            *out_sum_ss_f64 = 0.0;
+            for (uint32_t c = 0u; c < k; ++c) out_sum_ss_f64[c] = 0.0;
             return 0;
         }
         if (padded_n != mat->padded_n) {
-            write_err(err_buf, err_cap, "padded_n mismatch in resident_ss");
+            write_err(err_buf, err_cap, "padded_n mismatch in resident_ss_batch");
             return -2;
         }
         std::lock_guard<std::mutex> lock(ctx->staging_mu);
 
+        bool all_binary = true;
+        for (uint32_t c = 0u; c < k && all_binary; ++c) {
+            const uint32_t* src_col = sample_mults_rm + static_cast<size_t>(c) * static_cast<size_t>(padded_n);
+            for (uint32_t s = 0u; s < mat->n; ++s) {
+                if (src_col[s] > 1u) {
+                    all_binary = false;
+                    break;
+                }
+            }
+        }
+
         const uint32_t n_tgs = std::min<uint32_t>((mat->m_rows + 3u) / 4u, 2048u);
         const uint32_t total_simds = n_tgs * 4u;
-        const size_t mult_bytes = static_cast<size_t>(padded_n) * sizeof(uint32_t);
-        const size_t partials_bytes = static_cast<size_t>(total_simds) * sizeof(float);
-        if (!ensure_shared_buffer(ctx->device, ctx->buf_v, ctx->cap_v, mult_bytes, err_buf, err_cap) ||
-            !ensure_shared_buffer(ctx->device, ctx->buf_out, ctx->cap_out, partials_bytes, err_buf, err_cap)) {
-            return -4;
+        const uint32_t n_words = (mat->bytes_per_snp + 3u) / 4u;
+        const size_t partials_bytes = static_cast<size_t>(total_simds) * static_cast<size_t>(k) * sizeof(float);
+
+        if (all_binary) {
+            const size_t mask_elems = static_cast<size_t>(k) * static_cast<size_t>(n_words) + static_cast<size_t>(k);
+            const size_t mask_bytes = mask_elems * sizeof(uint32_t);
+            if (!ensure_shared_buffer(ctx->device, ctx->buf_v, ctx->cap_v, mask_bytes, err_buf, err_cap) ||
+                !ensure_shared_buffer(ctx->device, ctx->buf_out, ctx->cap_out, partials_bytes, err_buf, err_cap)) {
+                return -4;
+            }
+            uint32_t* dst = static_cast<uint32_t*>([ctx->buf_v contents]);
+            std::memset(dst, 0, mask_bytes);
+            uint32_t* n_tot_dst = dst + static_cast<size_t>(k) * static_cast<size_t>(n_words);
+            for (uint32_t c = 0u; c < k; ++c) {
+                const uint32_t* src_col = sample_mults_rm + static_cast<size_t>(c) * static_cast<size_t>(padded_n);
+                uint32_t* col_mask = dst + static_cast<size_t>(c) * static_cast<size_t>(n_words);
+                uint32_t n_col = 0u;
+                for (uint32_t s = 0u; s < mat->n; ++s) {
+                    if (src_col[s] != 0u) {
+                        col_mask[s >> 4] |= (1u << ((s & 15u) * 2u));
+                        ++n_col;
+                    }
+                }
+                n_tot_dst[c] = n_col;
+            }
+        } else {
+            const size_t mult_bytes = static_cast<size_t>(k) * static_cast<size_t>(padded_n) * sizeof(uint32_t);
+            if (!ensure_shared_buffer(ctx->device, ctx->buf_v, ctx->cap_v, mult_bytes, err_buf, err_cap) ||
+                !ensure_shared_buffer(ctx->device, ctx->buf_out, ctx->cap_out, partials_bytes, err_buf, err_cap)) {
+                return -4;
+            }
+            uint32_t* mult_dst = static_cast<uint32_t*>([ctx->buf_v contents]);
+            for (uint32_t c = 0u; c < k; ++c) {
+                uint32_t* dst_col = mult_dst + static_cast<size_t>(c) * static_cast<size_t>(padded_n);
+                const uint32_t* src_col = sample_mults_rm + static_cast<size_t>(c) * static_cast<size_t>(padded_n);
+                std::memcpy(dst_col, src_col, static_cast<size_t>(mat->n) * sizeof(uint32_t));
+                if (padded_n > mat->n) {
+                    std::memset(dst_col + mat->n, 0, static_cast<size_t>(padded_n - mat->n) * sizeof(uint32_t));
+                }
+            }
         }
 
-        uint32_t* mult_dst = static_cast<uint32_t*>([ctx->buf_v contents]);
-        std::memcpy(mult_dst, sample_mult, static_cast<size_t>(mat->n) * sizeof(uint32_t));
-        if (padded_n > mat->n) {
-            std::memset(mult_dst + mat->n, 0, static_cast<size_t>(padded_n - mat->n) * sizeof(uint32_t));
-        }
-
-        BedResidentSsParams params{};
+        BedResidentSsBatchParams params{};
         params.M = mat->m_rows;
         params.bytes_per_snp = mat->bytes_per_snp;
         params.use_row_indices = mat->use_row_indices;
         params.centered = centered ? 1u : 0u;
         params.total_simds = total_simds;
+        params.K = k;
+        params.n_words = n_words;
 
         id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
         if (cb == nil) {
-            write_err(err_buf, err_cap, "Metal failed to create command buffer for resident_ss");
+            write_err(err_buf, err_cap, "Metal failed to create command buffer for resident_ss_batch");
             return -5;
         }
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) {
-            write_err(err_buf, err_cap, "Metal failed to create compute encoder for resident_ss");
+            write_err(err_buf, err_cap, "Metal failed to create compute encoder for resident_ss_batch");
             return -6;
         }
-        [enc setComputePipelineState:ctx->pso_resident_ss];
+        [enc setComputePipelineState:(all_binary ? ctx->pso_resident_ss_batch_bin : ctx->pso_resident_ss_batch)];
         [enc setBuffer:mat->buf_packed offset:0 atIndex:0];
         [enc setBuffer:mat->buf_luts offset:0 atIndex:1];
         [enc setBuffer:ctx->buf_v offset:0 atIndex:2];
@@ -1028,7 +1174,7 @@ int jx_metal_bed2bit_resident_ss(
 
         if ([cb status] != MTLCommandBufferStatusCompleted) {
             NSError* err = [cb error];
-            std::string msg = "Metal resident_ss command buffer failed";
+            std::string msg = "Metal resident_ss_batch command buffer failed";
             if (err != nil) {
                 msg += ": ";
                 msg += [[err localizedDescription] UTF8String];
@@ -1038,13 +1184,32 @@ int jx_metal_bed2bit_resident_ss(
         }
 
         const float* p_src = static_cast<const float*>([ctx->buf_out contents]);
-        double total = 0.0;
-        for (uint32_t i = 0u; i < total_simds; ++i) {
-            total += static_cast<double>(p_src[i]);
+        for (uint32_t c = 0u; c < k; ++c) {
+            out_sum_ss_f64[c] = 0.0;
         }
-        *out_sum_ss_f64 = total;
+        for (uint32_t i = 0u; i < total_simds; ++i) {
+            const float* row = p_src + static_cast<size_t>(i) * static_cast<size_t>(k);
+            for (uint32_t c = 0u; c < k; ++c) {
+                out_sum_ss_f64[c] += static_cast<double>(row[c]);
+            }
+        }
         return 0;
     }
+}
+
+int jx_metal_bed2bit_resident_ss(
+    JxMetalBed2BitCtx* ctx,
+    const JxMetalPackedMatrix* mat,
+    const uint32_t* sample_mult,
+    uint32_t padded_n,
+    uint32_t centered,
+    double* out_sum_ss_f64,
+    char* err_buf,
+    size_t err_cap
+) {
+    return jx_metal_bed2bit_resident_ss_batch(
+        ctx, mat, sample_mult, padded_n, 1u, centered, out_sum_ss_f64, err_buf, err_cap
+    );
 }
 
 int jx_metal_bed2bit_ztz_resident(

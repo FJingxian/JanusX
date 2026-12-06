@@ -799,3 +799,238 @@ kernel void bed2bit_resident_ss(
         partials[sg_global] = acc;
     }
 }
+
+struct BedResidentSsBatchParams {
+    uint M;
+    uint bytes_per_snp;
+    uint use_row_indices;
+    uint centered;
+    uint total_simds;
+    uint K;
+    uint n_words; // ceil(bytes_per_snp / 4)
+};
+
+// Fast single-pass batched sum-of-squares for 0/1 sample masks (CV folds, refit, HE).
+// `mask_and_ntot` layout:
+//   [0 .. K * n_words)           : 2-bit-spaced 0/1 sample masks (bit 2*i = mask for sample 16*w + i)
+//   [K * n_words .. K*n_words+K) : precomputed total active sample count N_c per column
+kernel void bed2bit_resident_ss_batch_bin(
+    device const uchar*           packed        [[buffer(0)]],
+    device const float4*          row_luts      [[buffer(1)]],
+    device const uint*            mask_and_ntot [[buffer(2)]],
+    device float*                 partials      [[buffer(3)]], // [total_simds, K]
+    constant BedResidentSsBatchParams& p        [[buffer(4)]],
+    device const uint*            row_indices   [[buffer(5)]],
+    uint tg_id                                  [[threadgroup_position_in_grid]],
+    uint simd_id                                [[simdgroup_index_in_threadgroup]],
+    uint lane                                   [[thread_index_in_simdgroup]],
+    uint simds_per_tg                           [[simdgroups_per_threadgroup]]
+) {
+    uint sg_global = tg_id * simds_per_tg + simd_id;
+    device const uint* col_n_tot = mask_and_ntot + ulong(p.K) * ulong(p.n_words);
+    const bool aligned4 = ((p.bytes_per_snp & 3u) == 0u);
+
+    for (uint k_base = 0u; k_base < p.K; k_base += 8u) {
+        uint cur_k = min(8u, p.K - k_base);
+        float acc[8];
+        for (uint t = 0u; t < 8u; ++t) acc[t] = 0.0f;
+
+        for (uint row = sg_global; row < p.M; row += p.total_simds) {
+            uint src_row = (p.use_row_indices != 0u) ? row_indices[row] : row;
+            device const uchar* row_ptr = packed + ulong(src_row) * ulong(p.bytes_per_snp);
+            uint c0[8];
+            uint c2[8];
+            uint c3[8];
+            for (uint t = 0u; t < 8u; ++t) {
+                c0[t] = 0u;
+                c2[t] = 0u;
+                c3[t] = 0u;
+            }
+
+            for (uint w = lane; w < p.n_words; w += 32u) {
+                uint word;
+                if (aligned4) {
+                    word = ((device const uint*)row_ptr)[w];
+                } else {
+                    uint b0 = w * 4u;
+                    word = uint(row_ptr[b0]);
+                    if (b0 + 1u < p.bytes_per_snp) word |= uint(row_ptr[b0 + 1u]) << 8u;
+                    if (b0 + 2u < p.bytes_per_snp) word |= uint(row_ptr[b0 + 2u]) << 16u;
+                    if (b0 + 3u < p.bytes_per_snp) word |= uint(row_ptr[b0 + 3u]) << 24u;
+                }
+                uint even = word & 0x55555555u;
+                uint odd  = (word >> 1u) & 0x55555555u;
+                uint is0  = (~even) & (~odd) & 0x55555555u;
+                uint is2  = (~even) & odd;
+                uint is3  = even & odd;
+
+                for (uint t = 0u; t < cur_k; ++t) {
+                    uint m = mask_and_ntot[ulong(k_base + t) * ulong(p.n_words) + ulong(w)];
+                    c0[t] += popcount(is0 & m);
+                    c2[t] += popcount(is2 & m);
+                    c3[t] += popcount(is3 & m);
+                }
+            }
+
+            for (uint t = 0u; t < cur_k; ++t) {
+                c0[t] = simd_sum(c0[t]);
+                c2[t] = simd_sum(c2[t]);
+                c3[t] = simd_sum(c3[t]);
+            }
+
+            if (lane == 0u) {
+                float4 lut = row_luts[row];
+                if (p.centered != 0u) {
+                    float d01 = lut.x - lut.y; float d01_sq = d01 * d01;
+                    float d02 = lut.x - lut.z; float d02_sq = d02 * d02;
+                    float d03 = lut.x - lut.w; float d03_sq = d03 * d03;
+                    float d12 = lut.y - lut.z; float d12_sq = d12 * d12;
+                    float d13 = lut.y - lut.w; float d13_sq = d13 * d13;
+                    float d23 = lut.z - lut.w; float d23_sq = d23 * d23;
+                    for (uint t = 0u; t < cur_k; ++t) {
+                        uint n_col = col_n_tot[k_base + t];
+                        if (n_col > 0u) {
+                            uint c1_val = n_col - (c0[t] + c2[t] + c3[t]);
+                            float f0 = float(c0[t]);
+                            float f1 = float(c1_val);
+                            float f2 = float(c2[t]);
+                            float f3 = float(c3[t]);
+                            float inv_n = 1.0f / float(n_col);
+                            float row_ss = (f0 * inv_n) * (f1 * d01_sq + f2 * d02_sq + f3 * d03_sq)
+                                         + (f1 * inv_n) * (f2 * d12_sq + f3 * d13_sq)
+                                         + (f2 * inv_n) * (f3 * d23_sq);
+                            acc[t] += row_ss;
+                        }
+                    }
+                } else {
+                    float v0_sq = lut.x * lut.x;
+                    float v1_sq = lut.y * lut.y;
+                    float v2_sq = lut.z * lut.z;
+                    float v3_sq = lut.w * lut.w;
+                    for (uint t = 0u; t < cur_k; ++t) {
+                        uint n_col = col_n_tot[k_base + t];
+                        if (n_col > 0u) {
+                            uint c1_val = n_col - (c0[t] + c2[t] + c3[t]);
+                            acc[t] += float(c0[t]) * v0_sq
+                                    + float(c1_val) * v1_sq
+                                    + float(c2[t]) * v2_sq
+                                    + float(c3[t]) * v3_sq;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (lane == 0u && sg_global < p.total_simds) {
+            for (uint t = 0u; t < cur_k; ++t) {
+                partials[ulong(sg_global) * ulong(p.K) + ulong(k_base + t)] = acc[t];
+            }
+        }
+    }
+}
+
+// General single-pass batched sum-of-squares supporting arbitrary u32 sample multiplicities.
+kernel void bed2bit_resident_ss_batch(
+    device const uchar*           packed       [[buffer(0)]],
+    device const float4*          row_luts     [[buffer(1)]],
+    device const uint4*           sample_mults [[buffer(2)]], // [K, bytes_per_snp] uint4, tail lanes = 0
+    device float*                 partials     [[buffer(3)]], // [total_simds, K]
+    constant BedResidentSsBatchParams& p       [[buffer(4)]],
+    device const uint*            row_indices  [[buffer(5)]],
+    uint tg_id                                 [[threadgroup_position_in_grid]],
+    uint simd_id                               [[simdgroup_index_in_threadgroup]],
+    uint lane                                  [[thread_index_in_simdgroup]],
+    uint simds_per_tg                          [[simdgroups_per_threadgroup]]
+) {
+    uint sg_global = tg_id * simds_per_tg + simd_id;
+
+    for (uint k_base = 0u; k_base < p.K; k_base += 8u) {
+        uint cur_k = min(8u, p.K - k_base);
+        float acc[8];
+        for (uint t = 0u; t < 8u; ++t) acc[t] = 0.0f;
+
+        for (uint row = sg_global; row < p.M; row += p.total_simds) {
+            uint src_row = (p.use_row_indices != 0u) ? row_indices[row] : row;
+            device const uchar* row_ptr = packed + ulong(src_row) * ulong(p.bytes_per_snp);
+            uint c0[8];
+            uint c1[8];
+            uint c2[8];
+            uint c3[8];
+            for (uint t = 0u; t < 8u; ++t) {
+                c0[t] = 0u;
+                c1[t] = 0u;
+                c2[t] = 0u;
+                c3[t] = 0u;
+            }
+
+            for (uint b = lane; b < p.bytes_per_snp; b += 32u) {
+                uint byte_u8 = uint(row_ptr[b]);
+                uint k0 = byte_u8 & 3u;
+                uint k1 = (byte_u8 >> 2u) & 3u;
+                uint k2 = (byte_u8 >> 4u) & 3u;
+                uint k3 = (byte_u8 >> 6u) & 3u;
+                for (uint t = 0u; t < cur_k; ++t) {
+                    uint4 m4 = sample_mults[ulong(k_base + t) * ulong(p.bytes_per_snp) + ulong(b)];
+                    c0[t] += (k0 == 0u ? m4.x : 0u) + (k1 == 0u ? m4.y : 0u)
+                           + (k2 == 0u ? m4.z : 0u) + (k3 == 0u ? m4.w : 0u);
+                    c1[t] += (k0 == 1u ? m4.x : 0u) + (k1 == 1u ? m4.y : 0u)
+                           + (k2 == 1u ? m4.z : 0u) + (k3 == 1u ? m4.w : 0u);
+                    c2[t] += (k0 == 2u ? m4.x : 0u) + (k1 == 2u ? m4.y : 0u)
+                           + (k2 == 2u ? m4.z : 0u) + (k3 == 2u ? m4.w : 0u);
+                    c3[t] += (k0 == 3u ? m4.x : 0u) + (k1 == 3u ? m4.y : 0u)
+                           + (k2 == 3u ? m4.z : 0u) + (k3 == 3u ? m4.w : 0u);
+                }
+            }
+
+            for (uint t = 0u; t < cur_k; ++t) {
+                c0[t] = simd_sum(c0[t]);
+                c1[t] = simd_sum(c1[t]);
+                c2[t] = simd_sum(c2[t]);
+                c3[t] = simd_sum(c3[t]);
+            }
+
+            if (lane == 0u) {
+                float4 lut = row_luts[row];
+                if (p.centered != 0u) {
+                    float d01 = lut.x - lut.y; float d01_sq = d01 * d01;
+                    float d02 = lut.x - lut.z; float d02_sq = d02 * d02;
+                    float d03 = lut.x - lut.w; float d03_sq = d03 * d03;
+                    float d12 = lut.y - lut.z; float d12_sq = d12 * d12;
+                    float d13 = lut.y - lut.w; float d13_sq = d13 * d13;
+                    float d23 = lut.z - lut.w; float d23_sq = d23 * d23;
+                    for (uint t = 0u; t < cur_k; ++t) {
+                        float f0 = float(c0[t]);
+                        float f1 = float(c1[t]);
+                        float f2 = float(c2[t]);
+                        float f3 = float(c3[t]);
+                        float n_tot = f0 + f1 + f2 + f3;
+                        if (n_tot > 0.0f) {
+                            float inv_n = 1.0f / n_tot;
+                            float row_ss = (f0 * inv_n) * (f1 * d01_sq + f2 * d02_sq + f3 * d03_sq)
+                                         + (f1 * inv_n) * (f2 * d12_sq + f3 * d13_sq)
+                                         + (f2 * inv_n) * (f3 * d23_sq);
+                            acc[t] += row_ss;
+                        }
+                    }
+                } else {
+                    float v0_sq = lut.x * lut.x;
+                    float v1_sq = lut.y * lut.y;
+                    float v2_sq = lut.z * lut.z;
+                    float v3_sq = lut.w * lut.w;
+                    for (uint t = 0u; t < cur_k; ++t) {
+                        acc[t] += float(c0[t]) * v0_sq
+                                + float(c1[t]) * v1_sq
+                                + float(c2[t]) * v2_sq
+                                + float(c3[t]) * v3_sq;
+                    }
+                }
+            }
+        }
+
+        if (lane == 0u && sg_global < p.total_simds) {
+            for (uint t = 0u; t < cur_k; ++t) {
+                partials[ulong(sg_global) * ulong(p.K) + ulong(k_base + t)] = acc[t];
+            }
+        }
+    }
+}

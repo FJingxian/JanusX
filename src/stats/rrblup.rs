@@ -8327,9 +8327,7 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
         let mut ss_plans: Vec<Option<crate::bed2bit_gpu::Bit2SubsetCountPlan>> =
             Vec::with_capacity(k);
         let mut n_train_f64s: Vec<f64> = Vec::with_capacity(k);
-        let mut sum_ss_list: Vec<f64> = vec![0.0_f64; k];
-        let mut ss_ok = true;
-        for (c, task) in chunk_tasks.iter().enumerate() {
+        for task in chunk_tasks {
             let mult = build_train_sample_multiplicity(&task.train_idx, padded_n);
             if need_stream_tail {
                 ss_plans.push(crate::bed2bit_gpu::Bit2SubsetCountPlan::new(
@@ -8338,18 +8336,23 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
                 ));
             }
             n_train_f64s.push(task.train_idx.len() as f64);
-            if let Some(ref resident) = resident_arc {
-                match ctx.resident_ss_f64(resident, &mult, true) {
-                    Ok(ss_val) => {
-                        sum_ss_list[c] = ss_val;
-                    }
-                    Err(_) => {
-                        ss_ok = false;
-                        break;
-                    }
+            train_mults.push(mult);
+        }
+        let mut sum_ss_list: Vec<f64> = vec![0.0_f64; k];
+        let mut ss_ok = true;
+        if let Some(ref resident) = resident_arc {
+            let mut flat_mults = Vec::with_capacity(k.saturating_mul(padded_n));
+            for mult in &train_mults {
+                flat_mults.extend_from_slice(mult);
+            }
+            match ctx.resident_ss_batch_f64(resident, &flat_mults, k, true) {
+                Ok(ss_vals) => {
+                    sum_ss_list = ss_vals;
+                }
+                Err(_) => {
+                    ss_ok = false;
                 }
             }
-            train_mults.push(mult);
         }
         if let Some(ts) = t_ss {
             iter0_ss_secs += ts.elapsed().as_secs_f64();
@@ -9579,6 +9582,491 @@ pub fn rrblupc_pcg_bed_batch<'py>(
 /// Build the rrBLUP standardized sample GRM from packed BED data using the
 /// same per-marker means/scales as the marker-space operator. The dense
 /// accumulation is performed through JanusX's selected Rust BLAS backend
+struct PlannedGrmResidentCache {
+    mat: crate::bed2bit_gpu::Bed2BitPackedMatrix,
+    key: crate::bed2bit_gpu::SharedGpuResidentCacheKey,
+    target_rows: usize,
+    written_rows: usize,
+    write_secs: f64,
+}
+
+impl PlannedGrmResidentCache {
+    #[inline]
+    fn write_chunk(
+        &mut self,
+        row_start: usize,
+        cur_rows: usize,
+        packed_slice: &[u8],
+        bytes_per_snp: usize,
+        rel_map: Option<&[usize]>,
+        compact_buf: &mut Vec<u8>,
+        stage_timing: bool,
+    ) -> bool {
+        if row_start >= self.target_rows {
+            return true;
+        }
+        let write_rows = (self.target_rows - row_start).min(cur_rows);
+        if write_rows == 0 {
+            return true;
+        }
+        let t0 = stage_timing.then(Instant::now);
+        let rel_sub = rel_map.map(|mp| &mp[..write_rows]);
+        let Some(bytes) = compact_packed_chunk_for_gpu(
+            packed_slice,
+            bytes_per_snp,
+            write_rows,
+            rel_sub,
+            0,
+            compact_buf,
+        ) else {
+            return false;
+        };
+        let ok = self.mat.write_rows(row_start, write_rows, bytes).is_ok();
+        if ok {
+            self.written_rows = row_start + write_rows;
+        }
+        if let Some(ts) = t0 {
+            self.write_secs += ts.elapsed().as_secs_f64();
+        }
+        ok
+    }
+
+    /// Publishes the completed resident matrix into the thread-local cache.
+    /// MUST be called on the thread that entered `SharedGpuResidentCacheScope`.
+    fn publish(self) -> usize {
+        if self.written_rows == self.target_rows && self.target_rows > 0 {
+            let rows = self.target_rows;
+            crate::bed2bit_gpu::store_shared_gpu_resident(self.key, Arc::new(self.mat));
+            rows
+        } else {
+            0
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_rrblup_grm_shared_resident_cache(
+    ctx: &crate::bed2bit_gpu::Bed2BitGpuContext,
+    source_fp: &str,
+    row_indices: &[usize],
+    row_flip: &[bool],
+    row_mean: &[f32],
+    row_inv_sd: &[f32],
+    bytes_per_snp: usize,
+    chunk_rows: usize,
+    extra_gpu_peak: u64,
+) -> Option<PlannedGrmResidentCache> {
+    let m = row_indices.len();
+    if m == 0 || bytes_per_snp == 0 {
+        return None;
+    }
+    let allow_resident = !matches!(
+        std::env::var("JX_BED2BIT_GPU_RESIDENT")
+            .unwrap_or_else(|_| "1".to_string())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "off" | "no"
+    );
+    if !allow_resident
+        || !crate::bed2bit_gpu::resident_cache_enabled()
+        || !crate::bed2bit_gpu::has_active_shared_gpu_resident_cache_scope()
+    {
+        return None;
+    }
+    let padded_n = bytes_per_snp.saturating_mul(4);
+    let backend_tag = ctx.backend_tag();
+    // Evict stale cached GPU buffer before checking live free VRAM/HBM.
+    clear_rrblup_gpu_resident_cache();
+    let max_res_override = crate::bed2bit_gpu::resident_max_rows_override();
+    let allow_partial =
+        crate::bed2bit_gpu::partial_resident_enabled() && m > 1 && max_res_override != Some(0);
+    let allow_full = max_res_override.map_or(true, |cap| cap >= m);
+    let is_metal = backend_tag == "metal";
+    let full_packed_bytes = m.saturating_mul(bytes_per_snp);
+    let full_res_bytes = (full_packed_bytes as u64).saturating_add((m as u64).saturating_mul(16));
+
+    let mut target_rows = 0usize;
+    if allow_full
+        && ctx.can_hold_peak_bytes(full_res_bytes.saturating_add(extra_gpu_peak))
+        && (!is_metal || ctx.can_hold_resident(full_packed_bytes, m))
+    {
+        target_rows = m;
+    } else if allow_partial {
+        let min_hybrid_rows = (m / 10)
+            .max(chunk_rows.min(m.saturating_sub(1)))
+            .min(max_res_override.unwrap_or(m))
+            .max(1);
+        let align_rows = if max_res_override.is_some() { 1 } else { 1024 };
+        target_rows = crate::bed2bit_gpu::plan_partial_resident_rows(
+            m,
+            min_hybrid_rows,
+            align_rows,
+            max_res_override,
+            |r| {
+                let res_bytes =
+                    (r as u64).saturating_mul((bytes_per_snp as u64).saturating_add(16));
+                ctx.can_hold_peak_bytes(res_bytes.saturating_add(extra_gpu_peak))
+            },
+        )
+        .unwrap_or(0);
+    }
+    if target_rows == 0 {
+        return None;
+    }
+
+    let mut pcg_luts = Vec::new();
+    crate::bed2bit_gpu::build_standardized_luts_f32(
+        &row_flip[..target_rows],
+        &row_mean[..target_rows],
+        &row_inv_sd[..target_rows],
+        &mut pcg_luts,
+    );
+    let mat = ctx
+        .create_packed_matrix_streaming(bytes_per_snp, &pcg_luts, target_rows, padded_n)
+        .ok()?;
+    if target_rows < m && !ctx.packed_matrix_is_device_resident(&mat) {
+        return None;
+    }
+    let key = crate::bed2bit_gpu::SharedGpuResidentCacheKey {
+        backend_tag: backend_tag.to_string(),
+        source_fingerprint: source_fp.to_string(),
+        bytes_per_snp,
+        padded_n,
+        m_total: m,
+        resident_rows: target_rows,
+        row_indices_digest: crate::bed2bit_gpu::digest_u64_pair_opt_usize(Some(
+            &row_indices[..target_rows],
+        )),
+        luts_digest: crate::bed2bit_gpu::digest_u64_pair_f32(&pcg_luts),
+    };
+    Some(PlannedGrmResidentCache {
+        mat,
+        key,
+        target_rows,
+        written_rows: 0,
+        write_secs: 0.0,
+    })
+}
+
+/// Builds the standardized rrBLUP GRM on GPU via `Bed2BitGrmAccum` (full-sample
+/// lower-triangle SYRK followed by `sample_idx` slicing), while optionally
+/// populating the thread-local `SharedGpuResidentCache` in the same BED read
+/// pass using PCG's LUT semantics (`missing -> 0.0`) so subsequent rrBLUP-PCG
+/// skips re-reading and uploading the packed BED.
+#[allow(clippy::too_many_arguments)]
+fn try_rrblup_standardized_grm_gpu(
+    mut matrix: Option<&mut WindowedBedMatrix>,
+    resident_packed: Option<&[u8]>,
+    row_indices: &[usize],
+    row_flip: &[bool],
+    row_maf: &[f32],
+    row_mean: &[f32],
+    row_inv_sd: &[f32],
+    sample_idx: &[usize],
+    n_samples: usize,
+    bytes_per_snp: usize,
+    m_effective: usize,
+    stage_timing: bool,
+    force_enable: bool,
+) -> Option<Vec<f64>> {
+    let env_override = std::env::var("JX_RRBLUP_GRM_GPU").ok().and_then(|raw| {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" => Some(true),
+            "0" | "false" | "off" | "no" => Some(false),
+            _ => None,
+        }
+    });
+    if !force_enable && env_override == Some(false) {
+        return None;
+    }
+    let m = row_indices.len();
+    let n_out = sample_idx.len();
+    if m == 0 || n_out == 0 || m_effective == 0 || n_samples == 0 || bytes_per_snp == 0 {
+        return None;
+    }
+    // Full-sample GPU GRM + subset slice is only cost-effective when n_out >= 50% of n_samples.
+    if (n_samples as u64) > (n_out as u64).saturating_mul(2) {
+        return None;
+    }
+    let ctx = crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(m, n_samples, 1).ok()??;
+    // On Apple Silicon Metal, CPU AMX SSYRK on the fold subset (~8.8s on CUBIC) beats
+    // full-sample Metal MPS GRM (~15-16.7s), so Metal defaults to CPU GRM + cache fill
+    // unless JX_RRBLUP_GRM_GPU=1 is explicitly requested. CUDA/Ascend default to GPU GRM.
+    if !force_enable && env_override.is_none() && ctx.backend_tag() == "metal" {
+        return None;
+    }
+    if !ctx.can_hold_grm_f32(n_samples) {
+        return None;
+    }
+
+    let use_fp16 = std::env::var("JX_GRM_GPU_PREC")
+        .ok()
+        .map(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "fp16" | "f16" | "half"
+            )
+        })
+        .unwrap_or(false);
+    let flush_every = std::env::var("JX_GRM_GPU_FLUSH_EVERY")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(16usize);
+
+    const MAX_PANEL_BYTES: u64 = 128 * 1024 * 1024;
+    let n_aligned = ((n_samples as u64).saturating_add(31) & !31u64).max(32);
+    let grm_out_bytes = n_aligned.saturating_mul(n_aligned).saturating_mul(4);
+    let backend_tag = ctx.backend_tag();
+    let grm_extra_peak_for_rows = |rows: usize| -> u64 {
+        let rows_u64 = rows as u64;
+        let panel_bytes = if backend_tag == "ascend" {
+            let f32_p = rows_u64
+                .saturating_mul(n_aligned)
+                .saturating_mul(4)
+                .min(MAX_PANEL_BYTES);
+            let f16_p = if use_fp16 {
+                rows_u64
+                    .saturating_mul(n_aligned)
+                    .saturating_mul(2)
+                    .min(MAX_PANEL_BYTES / 2)
+            } else {
+                0
+            };
+            f32_p.saturating_add(f16_p)
+        } else {
+            let elem = if use_fp16 { 2u64 } else { 4u64 };
+            rows_u64
+                .saturating_mul(n_aligned)
+                .saturating_mul(elem)
+                .min(MAX_PANEL_BYTES)
+        };
+        let chunk_buf_bytes = rows_u64.saturating_mul((bytes_per_snp as u64).saturating_add(16));
+        let workspace_bytes = 64u64 * 1024 * 1024;
+        grm_out_bytes
+            .saturating_add(panel_bytes)
+            .saturating_add(chunk_buf_bytes)
+            .saturating_add(workspace_bytes)
+    };
+
+    let budget_bytes = ctx.gpu_budget_bytes();
+    let retained = ctx.current_staging_bytes();
+    let min_chunk = 256usize.min(m).max(1);
+    let max_chunk = std::env::var("JX_GRM_GPU_CHUNK_ROWS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(16_384usize)
+        .min(32_768usize)
+        .min(m)
+        .max(min_chunk);
+    if retained.saturating_add(grm_extra_peak_for_rows(min_chunk)) > budget_bytes {
+        return None;
+    }
+    let mut chunk_rows = min_chunk;
+    let mut lo = min_chunk;
+    let mut hi = max_chunk;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let aligned = if mid > min_chunk { mid & !31usize } else { mid }.max(min_chunk);
+        if retained.saturating_add(grm_extra_peak_for_rows(aligned)) <= budget_bytes {
+            chunk_rows = aligned;
+            if mid == hi {
+                break;
+            }
+            lo = mid + 1;
+        } else {
+            if mid <= min_chunk {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+    let grm_extra_peak = grm_extra_peak_for_rows(chunk_rows);
+
+    let mut planned_cache = matrix
+        .as_deref()
+        .and_then(|mat| mat.source_fingerprint().map(str::to_string))
+        .and_then(|fp| {
+            plan_rrblup_grm_shared_resident_cache(
+                &ctx,
+                &fp,
+                row_indices,
+                row_flip,
+                row_mean,
+                row_inv_sd,
+                bytes_per_snp,
+                chunk_rows,
+                grm_extra_peak,
+            )
+        });
+
+    let t_total = stage_timing.then(Instant::now);
+    let mut accum =
+        match ctx.create_grm_accum(n_samples, chunk_rows, bytes_per_snp, use_fp16, flush_every) {
+            Ok(acc) => acc,
+            Err(_) => return None,
+        };
+
+    let grm_full_len = n_samples.checked_mul(n_samples)?;
+    let mut grm_full = vec![0.0_f64; grm_full_len];
+    let mut rel_buf: Vec<usize> = Vec::with_capacity(chunk_rows);
+    let mut compact_buf: Vec<u8> = Vec::new();
+    let mut grm_chunk_luts: Vec<f32> = Vec::with_capacity(chunk_rows.saturating_mul(4));
+    let mut read_secs = 0.0_f64;
+    let mut push_secs = 0.0_f64;
+
+    let mut st = 0usize;
+    while st < m {
+        let ed = fused_2bit_bounded_chunk_end(st, m, chunk_rows, bytes_per_snp, Some(row_indices));
+        let cur_rows = ed - st;
+        let t_read = stage_timing.then(Instant::now);
+        let packed_for_gpu: &[u8] = if let Some(packed_flat) = resident_packed {
+            compact_packed_chunk_for_gpu(
+                packed_flat,
+                bytes_per_snp,
+                cur_rows,
+                Some(&row_indices[st..ed]),
+                0,
+                &mut compact_buf,
+            )?
+        } else {
+            let mat_ref = matrix.as_deref_mut()?;
+            rel_buf.clear();
+            let slice = mat_ref
+                .prepare_source_rows(&row_indices[st..ed], &mut rel_buf)
+                .ok()?;
+            compact_packed_chunk_for_gpu(
+                slice,
+                bytes_per_snp,
+                cur_rows,
+                Some(rel_buf.as_slice()),
+                0,
+                &mut compact_buf,
+            )?
+        };
+        if let Some(ts) = t_read {
+            read_secs += ts.elapsed().as_secs_f64();
+        }
+
+        // Build GRM LUTs for this chunk preserving missing-code 01 = (max(2*maf, 0) - mean) * inv_sd.
+        grm_chunk_luts.clear();
+        for r in st..ed {
+            let inv_sd = row_inv_sd[r];
+            if inv_sd.is_finite() && inv_sd > 0.0_f32 {
+                let mean = row_mean[r];
+                let missing_mean = (2.0_f32 * row_maf[r]).max(0.0_f32);
+                let v_miss = (missing_mean - mean) * inv_sd;
+                if row_flip[r] {
+                    grm_chunk_luts.extend_from_slice(&[
+                        (2.0_f32 - mean) * inv_sd,
+                        v_miss,
+                        (1.0_f32 - mean) * inv_sd,
+                        (0.0_f32 - mean) * inv_sd,
+                    ]);
+                } else {
+                    grm_chunk_luts.extend_from_slice(&[
+                        (0.0_f32 - mean) * inv_sd,
+                        v_miss,
+                        (1.0_f32 - mean) * inv_sd,
+                        (2.0_f32 - mean) * inv_sd,
+                    ]);
+                }
+            } else {
+                grm_chunk_luts.extend_from_slice(&[0.0_f32; 4]);
+            }
+        }
+
+        let t_push = stage_timing.then(Instant::now);
+        if accum
+            .push_chunk(packed_for_gpu, &grm_chunk_luts, cur_rows, &mut grm_full)
+            .is_err()
+        {
+            return None;
+        }
+        if let Some(ts) = t_push {
+            push_secs += ts.elapsed().as_secs_f64();
+        }
+
+        if let Some(ref mut pc) = planned_cache {
+            if st < pc.target_rows {
+                let t_rw = stage_timing.then(Instant::now);
+                let write_rows = (pc.target_rows - st).min(cur_rows);
+                let write_bytes = write_rows.saturating_mul(bytes_per_snp);
+                if pc
+                    .mat
+                    .write_rows(st, write_rows, &packed_for_gpu[..write_bytes])
+                    .is_ok()
+                {
+                    pc.written_rows = st + write_rows;
+                    if let Some(ts) = t_rw {
+                        pc.write_secs += ts.elapsed().as_secs_f64();
+                    }
+                } else {
+                    planned_cache = None;
+                }
+            }
+        }
+
+        if check_ctrlc().is_err() {
+            return None;
+        }
+        st = ed;
+    }
+
+    let t_fin = stage_timing.then(Instant::now);
+    if accum.finish(&mut grm_full).is_err() {
+        return None;
+    }
+    if let Some(ts) = t_fin {
+        push_secs += ts.elapsed().as_secs_f64();
+    }
+    drop(accum);
+
+    let res_write_secs = planned_cache
+        .as_ref()
+        .map(|pc| pc.write_secs)
+        .unwrap_or(0.0);
+    let res_written = planned_cache.map(|pc| pc.publish()).unwrap_or(0);
+
+    // Slice & scale lower-triangle full-sample GRM into symmetric (n_out, n_out) output.
+    let scale = 1.0_f64 / (m_effective as f64);
+    let grm_out_len = n_out.checked_mul(n_out)?;
+    let mut grm_out = vec![0.0_f64; grm_out_len];
+    for i in 0..n_out {
+        let si = sample_idx[i];
+        for j in 0..=i {
+            let sj = sample_idx[j];
+            let hi = si.max(sj);
+            let lo = si.min(sj);
+            let v = grm_full[hi * n_samples + lo] * scale;
+            grm_out[i * n_out + j] = v;
+            grm_out[j * n_out + i] = v;
+        }
+    }
+
+    if let Some(t0) = t_total {
+        eprintln!(
+            "rrBLUP-GRM(gpu) backend={} n_full={} n_out={} m={} m_eff={} prec={} chunk={} read={:.3}s grm_push={:.3}s res_write={:.3}s (rows={}/{}) total={:.3}s",
+            backend_tag,
+            n_samples,
+            n_out,
+            m,
+            m_effective,
+            if use_fp16 { "fp16" } else { "fp32" },
+            chunk_rows,
+            read_secs,
+            push_secs,
+            res_write_secs,
+            res_written,
+            m,
+            t0.elapsed().as_secs_f64()
+        );
+    }
+    Some(grm_out)
+}
+
 /// (Accelerate on macOS, OpenBLAS where available elsewhere).
 #[pyfunction]
 #[pyo3(signature = (
@@ -9736,6 +10224,61 @@ pub fn rrblup_standardized_grm_from_source<'py>(
             } else {
                 None
             };
+            let stage_timing =
+                env_truthy("JX_GS_PCG_STAGE_TIMING") || env_truthy("JX_GS_DEBUG_STAGE");
+            if !force_f64_grm {
+                if let Some(gpu_grm) = try_rrblup_standardized_grm_gpu(
+                    matrix.as_mut(),
+                    resident_packed.as_deref(),
+                    row_indices_vec.as_slice(),
+                    row_flip_vec.as_slice(),
+                    row_maf_vec.as_slice(),
+                    row_mean_vec.as_slice(),
+                    row_inv_sd_vec.as_slice(),
+                    sample_idx.as_slice(),
+                    n_samples,
+                    packed_bytes_per_row,
+                    m_effective,
+                    stage_timing,
+                    false,
+                ) {
+                    return Ok(gpu_grm);
+                }
+            }
+
+            // Piggyback SharedGpuResidentCache population onto the CPU GRM read pass when all
+            // `m` metadata rows are active in order (`m_effective == m`) and a cache scope is
+            // active, so subsequent rrBLUP-PCG skips re-reading and uploading the packed BED.
+            let cpu_t0 = stage_timing.then(Instant::now);
+            let mut cpu_planned_cache = if m_effective == m {
+                matrix
+                    .as_ref()
+                    .and_then(|mat| mat.source_fingerprint().map(str::to_string))
+                    .and_then(|fp| {
+                        let padded_n = packed_bytes_per_row.saturating_mul(4);
+                        let ctx = crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(
+                            m, padded_n, 1,
+                        )
+                        .ok()??;
+                        let (_, ztz_scratch) =
+                            ctx.rsvd_gpu_scratch_peaks(0, row_step.min(m), padded_n, 1, true);
+                        plan_rrblup_grm_shared_resident_cache(
+                            &ctx,
+                            &fp,
+                            row_indices_vec.as_slice(),
+                            row_flip_vec.as_slice(),
+                            row_mean_vec.as_slice(),
+                            row_inv_sd_vec.as_slice(),
+                            packed_bytes_per_row,
+                            row_step,
+                            ztz_scratch,
+                        )
+                    })
+            } else {
+                None
+            };
+            let mut cpu_res_compact_buf: Vec<u8> = Vec::new();
+
             let pool_owned = get_cached_pool(threads).map_err(|e| e.to_string())?;
             let pool = pool_owned.as_ref();
             let _blas_guard = BlasThreadGuard::enter(blas_threads_use);
@@ -9772,6 +10315,19 @@ pub fn rrblup_standardized_grm_from_source<'py>(
                             .expect("streamed BED matrix was initialized")
                             .prepare_source_rows(source_rows.as_slice(), &mut relative_rows)?
                     };
+                    if let Some(ref mut pc) = cpu_planned_cache {
+                        if !pc.write_chunk(
+                            start,
+                            cur_rows,
+                            packed_slice,
+                            packed_bytes_per_row,
+                            Some(relative_rows.as_slice()),
+                            &mut cpu_res_compact_buf,
+                            stage_timing,
+                        ) {
+                            cpu_planned_cache = None;
+                        }
+                    }
                     let block_slice = &mut block[..cur_rows * n];
                     decode_rrblup_grm_block_f64(
                         packed_slice,
@@ -9793,7 +10349,7 @@ pub fn rrblup_standardized_grm_from_source<'py>(
             } else {
                 // Fast mixed-precision path: decode into f32 + cblas_ssyrk (AMX/SIMD)
                 // per block, then accumulate upper triangle into f64. Overlap I/O+decode
-                // with BLAS SSYRK via double-buffering when multiple blocks exist.
+                // (and optional GPU resident cache copy) with BLAS SSYRK via double-buffering.
                 let mut tmp_f32 = vec![0.0_f32; grm_len];
                 let use_double_buffer = m_effective > row_step;
                 if use_double_buffer {
@@ -9839,6 +10395,19 @@ pub fn rrblup_standardized_grm_from_source<'py>(
                                     .prepare_source_rows(source_rows.as_slice(), &mut relative_rows)
                             };
                             match packed_res.and_then(|packed_slice| {
+                                if let Some(ref mut pc) = cpu_planned_cache {
+                                    if !pc.write_chunk(
+                                        start,
+                                        cur_rows,
+                                        packed_slice,
+                                        packed_bytes_per_row,
+                                        Some(relative_rows.as_slice()),
+                                        &mut cpu_res_compact_buf,
+                                        stage_timing,
+                                    ) {
+                                        cpu_planned_cache = None;
+                                    }
+                                }
                                 decode_rrblup_grm_block_f32(
                                     packed_slice,
                                     packed_bytes_per_row,
@@ -9916,6 +10485,19 @@ pub fn rrblup_standardized_grm_from_source<'py>(
                                 .expect("streamed BED matrix was initialized")
                                 .prepare_source_rows(source_rows.as_slice(), &mut relative_rows)?
                         };
+                        if let Some(ref mut pc) = cpu_planned_cache {
+                            if !pc.write_chunk(
+                                start,
+                                cur_rows,
+                                packed_slice,
+                                packed_bytes_per_row,
+                                Some(relative_rows.as_slice()),
+                                &mut cpu_res_compact_buf,
+                                stage_timing,
+                            ) {
+                                cpu_planned_cache = None;
+                            }
+                        }
                         let block_slice = &mut block[..cur_rows * n];
                         decode_rrblup_grm_block_f32(
                             packed_slice,
@@ -9944,7 +10526,27 @@ pub fn rrblup_standardized_grm_from_source<'py>(
                 }
             }
 
+            // Publish the shared GPU-resident matrix on the calling thread (owner of scope).
+            let res_write_secs = cpu_planned_cache
+                .as_ref()
+                .map(|pc| pc.write_secs)
+                .unwrap_or(0.0);
+            let res_written = cpu_planned_cache.map(|pc| pc.publish()).unwrap_or(0);
+
             scale_and_mirror_rrblup_grm(&mut grm, n, 1.0_f64 / m_effective as f64);
+            if let Some(t0) = cpu_t0 {
+                eprintln!(
+                    "rrBLUP-GRM(cpu) n_full={} n_out={} m={} m_eff={} res_write={:.3}s (rows={}/{}) total={:.3}s",
+                    n_samples,
+                    n_out,
+                    m,
+                    m_effective,
+                    res_write_secs,
+                    res_written,
+                    m,
+                    t0.elapsed().as_secs_f64()
+                );
+            }
             Ok(grm)
         })
         .map_err(map_err_string_to_py)?;
@@ -12555,6 +13157,161 @@ mod tests {
                 );
             }
         }
+
+        clear_rrblup_gpu_resident_cache();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rrblup_standardized_grm_gpu_matches_cpu_with_missing_and_populates_pcg_cache() {
+        Python::initialize();
+        let Ok(ctx) = crate::bed2bit_gpu::Bed2BitGpuContext::global() else {
+            return;
+        };
+
+        let n_samples = 67usize;
+        let bps = n_samples.div_ceil(4);
+        let padded_n = bps * 4;
+        let m_source = 160usize;
+        // Include missing codes (01), het (10), hom (00/11) across all rows.
+        let mut raw_bed = vec![0x6cu8, 0x1b, 0x01];
+        raw_bed.reserve(m_source * bps);
+        for i in 0..(m_source * bps) {
+            raw_bed.push(((i * 37 + 13) % 251) as u8);
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "jx_rrblup_grm_gpu_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let prefix = dir.join("grm_test");
+        std::fs::write(prefix.with_extension("bed"), &raw_bed).expect("write bed");
+        let fam_text: String = (0..n_samples)
+            .map(|i| format!("F{i} I{i} 0 0 0 -9\n"))
+            .collect();
+        std::fs::write(prefix.with_extension("fam"), fam_text).expect("write fam");
+        let bim_text: String = (0..m_source)
+            .map(|r| format!("1 rs{r} 0 {} A G\n", r + 1))
+            .collect();
+        std::fs::write(prefix.with_extension("bim"), bim_text).expect("write bim");
+
+        let row_indices: Vec<usize> = (0..m_source).step_by(2).collect();
+        let m = row_indices.len();
+        let row_flip: Vec<bool> = (0..m).map(|r| r % 3 == 0).collect();
+        let row_maf: Vec<f32> = (0..m).map(|r| 0.1 + 0.004 * (r as f32)).collect();
+        // Deliberately shift row_mean away from 2*maf so GRM missing code (01) != 0.0
+        // while PCG LUT maps code (01) -> 0.0.
+        let row_mean: Vec<f32> = row_maf.iter().map(|&p| 2.0 * p + 0.07).collect();
+        let row_inv_sd: Vec<f32> = (0..m)
+            .map(|r| if r % 11 == 0 { 0.0_f32 } else { 1.35_f32 })
+            .collect();
+        let effective_rows: Vec<usize> = row_inv_sd
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| if v > 0.0 { Some(i) } else { None })
+            .collect();
+        let m_effective = effective_rows.len();
+        let sample_idx: Vec<usize> = (0..n_samples).filter(|s| s % 5 != 0).collect();
+        let n_out = sample_idx.len();
+
+        // CPU reference using the exact GRM decoder.
+        let packed_flat = &raw_bed[3..];
+        let mut cpu_block = vec![0.0_f64; m_effective * n_out];
+        let eff_src_rows: Vec<usize> = effective_rows.iter().map(|&i| row_indices[i]).collect();
+        decode_rrblup_grm_block_f64(
+            packed_flat,
+            bps,
+            n_samples,
+            &eff_src_rows,
+            &effective_rows,
+            &row_flip,
+            &row_maf,
+            &row_mean,
+            &row_inv_sd,
+            &sample_idx,
+            &mut cpu_block,
+            None,
+        )
+        .expect("decode cpu ref");
+        let mut cpu_grm = vec![0.0_f64; n_out * n_out];
+        for r in 0..m_effective {
+            let row = &cpu_block[r * n_out..(r + 1) * n_out];
+            for i in 0..n_out {
+                for j in 0..=i {
+                    cpu_grm[i * n_out + j] += row[i] * row[j];
+                }
+            }
+        }
+        scale_and_mirror_rrblup_grm(&mut cpu_grm, n_out, 1.0_f64 / m_effective as f64);
+
+        let _cache_scope = crate::bed2bit_gpu::SharedGpuResidentCacheScope::enter();
+        let mut matrix =
+            WindowedBedMatrix::open_pread(prefix.to_str().unwrap(), 8).expect("open_pread");
+        let source_fp = matrix
+            .source_fingerprint()
+            .expect("source_fingerprint")
+            .to_string();
+
+        let gpu_grm = try_rrblup_standardized_grm_gpu(
+            Some(&mut matrix),
+            None,
+            &row_indices,
+            &row_flip,
+            &row_maf,
+            &row_mean,
+            &row_inv_sd,
+            &sample_idx,
+            n_samples,
+            bps,
+            m_effective,
+            false,
+            true,
+        )
+        .expect("try_rrblup_standardized_grm_gpu");
+
+        assert_eq!(gpu_grm.len(), cpu_grm.len());
+        let mut max_abs_diff = 0.0_f64;
+        for (a, b) in gpu_grm.iter().zip(cpu_grm.iter()) {
+            max_abs_diff = max_abs_diff.max((a - b).abs());
+        }
+        assert!(
+            max_abs_diff < 1e-4,
+            "GPU GRM diverged from CPU reference: max_abs_diff={max_abs_diff:.3e}"
+        );
+
+        // Verify SharedGpuResidentCache was populated with PCG LUTs & matching key.
+        let mut pcg_luts = Vec::new();
+        crate::bed2bit_gpu::build_standardized_luts_f32(
+            &row_flip,
+            &row_mean,
+            &row_inv_sd,
+            &mut pcg_luts,
+        );
+        let hit = crate::bed2bit_gpu::peek_shared_gpu_resident_matching(
+            ctx.backend_tag(),
+            &source_fp,
+            bps,
+            padded_n,
+            m,
+            m,
+            true,
+            |r| {
+                (
+                    crate::bed2bit_gpu::digest_u64_pair_opt_usize(Some(&row_indices[..r])),
+                    crate::bed2bit_gpu::digest_u64_pair_f32(&pcg_luts[..r * 4]),
+                )
+            },
+        );
+        assert!(
+            hit.is_some(),
+            "expected GRM GPU build to populate SharedGpuResidentCache for PCG"
+        );
+        assert_eq!(hit.unwrap().0, m);
 
         clear_rrblup_gpu_resident_cache();
         let _ = std::fs::remove_dir_all(&dir);

@@ -3231,6 +3231,139 @@ int jx_ascend_bed2bit_resident_ss(
     return 0;
 }
 
+static void ascend_host_resident_ss_batch(
+    const JxAscendPackedMatrix* mat,
+    const uint32_t* sample_mults_rm,
+    uint32_t padded_n,
+    uint32_t k,
+    uint32_t centered,
+    double* out_sum_ss_f64
+) {
+    for (uint32_t c = 0u; c < k; ++c) {
+        out_sum_ss_f64[c] = 0.0;
+    }
+    const uint32_t n = mat->n;
+    const uint32_t full_bytes = n >> 2;
+    const uint32_t rem = n & 3u;
+    const uint32_t* ridx = mat->use_row_indices && !mat->row_idx.empty() ? mat->row_idx.data() : nullptr;
+
+    for (uint32_t r = 0u; r < mat->m_rows; ++r) {
+        const uint32_t src_r = ridx ? ridx[r] : r;
+        const uint8_t* row_ptr = mat->packed.data()
+            + static_cast<size_t>(src_r) * static_cast<size_t>(mat->bytes_per_snp);
+        const float* lut = mat->luts.data() + static_cast<size_t>(r) * 4u;
+        const double v0 = static_cast<double>(lut[0]);
+        const double v1 = static_cast<double>(lut[1]);
+        const double v2 = static_cast<double>(lut[2]);
+        const double v3 = static_cast<double>(lut[3]);
+        const double d01 = v0 - v1; const double d01_sq = d01 * d01;
+        const double d02 = v0 - v2; const double d02_sq = d02 * d02;
+        const double d03 = v0 - v3; const double d03_sq = d03 * d03;
+        const double d12 = v1 - v2; const double d12_sq = d12 * d12;
+        const double d13 = v1 - v3; const double d13_sq = d13 * d13;
+        const double d23 = v2 - v3; const double d23_sq = d23 * d23;
+        const double v0_sq = v0 * v0;
+        const double v1_sq = v1 * v1;
+        const double v2_sq = v2 * v2;
+        const double v3_sq = v3 * v3;
+
+        for (uint32_t c = 0u; c < k; ++c) {
+            const uint32_t* sample_mult = sample_mults_rm
+                + static_cast<size_t>(c) * static_cast<size_t>(padded_n);
+            uint64_t c0 = 0u, c1 = 0u, c2 = 0u, c3 = 0u;
+            for (uint32_t b = 0u; b < full_bytes; ++b) {
+                const uint32_t byte_u8 = row_ptr[b];
+                const size_t s = static_cast<size_t>(b) * 4u;
+                const uint32_t m0 = sample_mult[s];
+                const uint32_t m1 = sample_mult[s + 1u];
+                const uint32_t m2 = sample_mult[s + 2u];
+                const uint32_t m3 = sample_mult[s + 3u];
+                const uint32_t k0 = byte_u8 & 3u;
+                const uint32_t k1 = (byte_u8 >> 2u) & 3u;
+                const uint32_t k2 = (byte_u8 >> 4u) & 3u;
+                const uint32_t k3 = (byte_u8 >> 6u) & 3u;
+                c0 += (k0 == 0u ? m0 : 0u) + (k1 == 0u ? m1 : 0u) + (k2 == 0u ? m2 : 0u) + (k3 == 0u ? m3 : 0u);
+                c1 += (k0 == 1u ? m0 : 0u) + (k1 == 1u ? m1 : 0u) + (k2 == 1u ? m2 : 0u) + (k3 == 1u ? m3 : 0u);
+                c2 += (k0 == 2u ? m0 : 0u) + (k1 == 2u ? m1 : 0u) + (k2 == 2u ? m2 : 0u) + (k3 == 2u ? m3 : 0u);
+                c3 += (k0 == 3u ? m0 : 0u) + (k1 == 3u ? m1 : 0u) + (k2 == 3u ? m2 : 0u) + (k3 == 3u ? m3 : 0u);
+            }
+            if (rem > 0u) {
+                const uint32_t byte_u8 = row_ptr[full_bytes];
+                const size_t s = static_cast<size_t>(full_bytes) * 4u;
+                for (uint32_t lane = 0u; lane < rem; ++lane) {
+                    const uint32_t m = sample_mult[s + lane];
+                    const uint32_t code = (byte_u8 >> (lane * 2u)) & 3u;
+                    if (code == 0u) c0 += m;
+                    else if (code == 1u) c1 += m;
+                    else if (code == 2u) c2 += m;
+                    else c3 += m;
+                }
+            }
+            const double f0 = static_cast<double>(c0);
+            const double f1 = static_cast<double>(c1);
+            const double f2 = static_cast<double>(c2);
+            const double f3 = static_cast<double>(c3);
+            if (centered != 0u) {
+                const double n_tot = f0 + f1 + f2 + f3;
+                if (n_tot > 0.0) {
+                    const double inv_n = 1.0 / n_tot;
+                    out_sum_ss_f64[c] += (f0 * inv_n) * (f1 * d01_sq + f2 * d02_sq + f3 * d03_sq)
+                                       + (f1 * inv_n) * (f2 * d12_sq + f3 * d13_sq)
+                                       + (f2 * inv_n) * (f3 * d23_sq);
+                }
+            } else {
+                out_sum_ss_f64[c] += f0 * v0_sq + f1 * v1_sq + f2 * v2_sq + f3 * v3_sq;
+            }
+        }
+    }
+}
+
+int jx_ascend_bed2bit_resident_ss_batch(
+    JxAscendBed2BitCtx* ctx,
+    const JxAscendPackedMatrix* mat,
+    const uint32_t* sample_mults_rm,
+    uint32_t padded_n,
+    uint32_t k,
+    uint32_t centered,
+    double* out_sum_ss_f64,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !mat || !sample_mults_rm || !out_sum_ss_f64 || k == 0u) {
+        write_err(err_buf, err_cap, "invalid arguments to ascend resident_ss_batch");
+        return -1;
+    }
+    if (mat->m_rows == 0u || mat->n == 0u) {
+        for (uint32_t c = 0u; c < k; ++c) out_sum_ss_f64[c] = 0.0;
+        return 0;
+    }
+    if (padded_n != mat->bytes_per_snp * 4u) {
+        write_err(err_buf, err_cap, "padded_n mismatch in ascend resident_ss_batch");
+        return -2;
+    }
+    if (mat->d_packed == nullptr && mat->buf_dense_f32 == nullptr) {
+        std::lock_guard<std::mutex> lock(ctx->staging_mu);
+        ascend_host_resident_ss_batch(mat, sample_mults_rm, padded_n, k, centered, out_sum_ss_f64);
+        for (uint32_t c = 0u; c < k; ++c) {
+            if (!std::isfinite(out_sum_ss_f64[c]) || out_sum_ss_f64[c] < 0.0) {
+                write_err(err_buf, err_cap, "Ascend host resident_ss_batch produced non-finite or negative value");
+                return -8;
+            }
+        }
+        return 0;
+    }
+    for (uint32_t c = 0u; c < k; ++c) {
+        const uint32_t* col_mult = sample_mults_rm + static_cast<size_t>(c) * static_cast<size_t>(padded_n);
+        int rc = jx_ascend_bed2bit_resident_ss(
+            ctx, mat, col_mult, padded_n, centered, &out_sum_ss_f64[c], err_buf, err_cap
+        );
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    return 0;
+}
+
 int jx_ascend_bed2bit_ztz_resident(
     JxAscendBed2BitCtx* ctx,
     const JxAscendPackedMatrix* mat,

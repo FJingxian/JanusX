@@ -468,6 +468,9 @@ struct PcgStageTimingAccum {
     xmul_secs: f64,
     xtmul_secs: f64,
     callback_secs: f64,
+    gpu_luts_secs: f64,
+    gpu_upload_secs: f64,
+    iter0_ss_secs: f64,
     gpu_resident_ok_chunks: u64,
     gpu_stream_ok_chunks: u64,
     gpu_fallback_chunks: u64,
@@ -1719,6 +1722,39 @@ struct PackedChunkBuffer {
     has_rel_indices: bool,
 }
 
+#[inline]
+fn compact_packed_chunk_for_gpu<'a>(
+    packed_slice: &'a [u8],
+    bps: usize,
+    cur_rows: usize,
+    rel_map: Option<&[usize]>,
+    base_offset: usize,
+    compact_buf: &'a mut Vec<u8>,
+) -> Option<&'a [u8]> {
+    let need_bytes = cur_rows.saturating_mul(bps);
+    match rel_map {
+        Some(mp) => {
+            let is_contig = mp.len() == cur_rows && mp.iter().enumerate().all(|(i, &r)| i == r);
+            if is_contig && packed_slice.len() >= need_bytes {
+                Some(&packed_slice[..need_bytes])
+            } else {
+                compact_buf.clear();
+                compact_buf.reserve(need_bytes);
+                for &src in &mp[..cur_rows] {
+                    let off = src.saturating_mul(bps);
+                    let row_bytes = packed_slice.get(off..off + bps)?;
+                    compact_buf.extend_from_slice(row_bytes);
+                }
+                Some(&compact_buf[..need_bytes])
+            }
+        }
+        None => {
+            let start = base_offset.saturating_mul(bps);
+            packed_slice.get(start..start.saturating_add(need_bytes))
+        }
+    }
+}
+
 struct RrblupDualFusedPcgOperator<'a> {
     source: RrblupPcgSource<'a>,
     bytes_per_snp: usize,
@@ -1736,6 +1772,7 @@ struct RrblupDualFusedPcgOperator<'a> {
     stage_accum: &'a Mutex<PcgStageTimingAccum>,
     q_full: Vec<f32>,
     train_mult: Vec<u32>,
+    ss_plan: Option<crate::bed2bit_gpu::Bit2SubsetCountPlan>,
     u_locals: Vec<Vec<f32>>,
     ss_locals: Vec<f64>,
     rel_indices: Vec<usize>,
@@ -1745,7 +1782,7 @@ struct RrblupDualFusedPcgOperator<'a> {
     gpu_resident_ss: Option<f64>,
     gpu_luts: Vec<f32>,
     gpu_u_full_f64: Vec<f64>,
-    gpu_rel_u32: Vec<u32>,
+    gpu_compact_buf: Vec<u8>,
     sum_ss_global: &'a mut f64,
     sum_ss_captured: &'a mut bool,
 }
@@ -1775,18 +1812,34 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
             .map(|tp| tp.current_num_threads().max(1))
             .unwrap_or(1usize);
         let train_mult = build_train_sample_multiplicity(sample_idx, padded_n);
+        let ss_plan = crate::bed2bit_gpu::Bit2SubsetCountPlan::new(bytes_per_snp, sample_idx);
         let gpu_ctx = crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(m, padded_n, 1)?;
         let mut gpu_luts = Vec::new();
         let mut gpu_resident = None;
         let mut gpu_resident_rows = 0usize;
         let mut gpu_resident_ss: Option<f64> = None;
         if let Some(ctx) = gpu_ctx.as_ref() {
+            let t_luts = if stage_timing {
+                Some(Instant::now())
+            } else {
+                None
+            };
             crate::bed2bit_gpu::build_standardized_luts_f32(
                 row_flip,
                 row_mean,
                 row_inv_sd,
                 &mut gpu_luts,
             );
+            if let Some(ts) = t_luts {
+                if let Ok(mut acc) = stage_accum.lock() {
+                    acc.gpu_luts_secs += ts.elapsed().as_secs_f64();
+                }
+            }
+            let t_gpu_upload = if stage_timing {
+                Some(Instant::now())
+            } else {
+                None
+            };
             let allow_resident = !matches!(
                 std::env::var("JX_BED2BIT_GPU_RESIDENT")
                     .unwrap_or_else(|_| "1".to_string())
@@ -1967,10 +2020,6 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
                                 );
                                 let mut rel_buf: Vec<usize> = Vec::with_capacity(row_step);
                                 let mut compact_buf: Vec<u8> = Vec::new();
-                                let ss_plan = crate::bed2bit_gpu::Bit2SubsetCountPlan::new(
-                                    bytes_per_snp,
-                                    sample_idx,
-                                );
                                 let mut st = 0usize;
                                 let mut ss_acc = 0.0_f64;
                                 let n_f64 = n_train as f64;
@@ -2091,6 +2140,11 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
                     }
                 }
             }
+            if let Some(ts) = t_gpu_upload {
+                if let Ok(mut acc) = stage_accum.lock() {
+                    acc.gpu_upload_secs += ts.elapsed().as_secs_f64();
+                }
+            }
         }
         let gpu_u_full_f64 = if gpu_ctx.is_some() {
             vec![0.0_f64; padded_n]
@@ -2114,6 +2168,7 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
             stage_accum,
             q_full: vec![0.0_f32; padded_n],
             train_mult,
+            ss_plan,
             u_locals: (0..n_threads).map(|_| vec![0.0_f32; padded_n]).collect(),
             ss_locals: vec![0.0_f64; n_threads],
             rel_indices: Vec::new(),
@@ -2123,7 +2178,7 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
             gpu_resident_ss,
             gpu_luts,
             gpu_u_full_f64,
-            gpu_rel_u32: Vec::new(),
+            gpu_compact_buf: Vec::new(),
             sum_ss_global,
             sum_ss_captured,
         })
@@ -2134,6 +2189,147 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
             self.gpu_ctx.as_ref().map(|c| c.backend_tag().to_string()),
             self.gpu_resident.is_some(),
         )
+    }
+
+    /// Recovers `beta = Z @ alpha_full`, intercept `alpha_use = y_mean - dot(row_mu, beta)`,
+    /// and test-set predictions `Z_test @ beta + alpha_use` directly on GPU by reusing the
+    /// resident prefix (full or hybrid) plus streaming tail.
+    ///
+    /// Uses the identity `dot(row_mu, beta) = dot(train_mult, Z^T @ beta) / n_train`, so a
+    /// single `u_all = Z^T @ beta` pass supplies both `alpha_use` and `pred_test` without a
+    /// CPU 2-bit scan.
+    fn try_gpu_recover_beta_and_test(
+        &mut self,
+        test_idx: &[usize],
+        alpha_c: &[f32],
+        y_mean: f64,
+    ) -> Option<(Vec<f32>, f32, Vec<f64>)> {
+        if !*self.sum_ss_captured || self.m == 0 || self.n_train == 0 {
+            return None;
+        }
+        let ctx = self.gpu_ctx.as_ref()?.clone();
+        let bps = self.bytes_per_snp;
+        let padded_n = bps.saturating_mul(4);
+        let m = self.m;
+
+        let mut alpha_full = vec![0.0_f32; padded_n];
+        for (i, &sid) in self.sample_idx.iter().enumerate() {
+            alpha_full[sid] += alpha_c[i];
+        }
+        let rhs_alpha = ctx.prepare_rhs_f32(&alpha_full, padded_n, 1, false).ok()?;
+        let mut beta = vec![0.0_f32; m];
+        let mut u_all = vec![0.0_f64; padded_n];
+
+        // Phase 1: Resident prefix [0..gpu_resident_rows) on GPU (zero genotype H2D).
+        let res_rows = self.gpu_resident_rows.min(m);
+        if res_rows > 0 {
+            let resident = self.gpu_resident.as_ref()?;
+            let slice_step = self.block_rows.max(65_536).min(res_rows);
+            let mut st = 0usize;
+            while st < res_rows {
+                let cur = (res_rows - st).min(slice_step);
+                ctx.gemm_fwd_resident_slice_f32(
+                    resident,
+                    st,
+                    cur,
+                    &rhs_alpha,
+                    &mut beta[st..st + cur],
+                )
+                .ok()?;
+                ctx.gemm_adj_resident_slice_f64(
+                    resident,
+                    st,
+                    cur,
+                    &beta[st..st + cur],
+                    1,
+                    &mut u_all,
+                    st > 0,
+                )
+                .ok()?;
+                st += cur;
+            }
+        }
+
+        // Phase 2: Streaming tail [res_rows..m) on GPU.
+        if res_rows < m {
+            let row_step = self.block_rows.max(1).min(m);
+            for row_start in (res_rows..m).step_by(row_step) {
+                let cur_rows = (m - row_start).min(row_step);
+                let row_end = row_start + cur_rows;
+                let (packed_slice, rel_map, base_offset): (&[u8], Option<&[usize]>, usize) =
+                    match &mut self.source {
+                        RrblupPcgSource::Resident { packed_flat, .. } => {
+                            if let Some(indices) = self.packed_row_indices {
+                                (*packed_flat, Some(&indices[row_start..row_end]), 0usize)
+                            } else {
+                                (*packed_flat, None, row_start)
+                            }
+                        }
+                        RrblupPcgSource::Windowed { matrix, .. } => {
+                            if let Some(indices) = self.packed_row_indices {
+                                self.rel_indices.clear();
+                                let slice = matrix
+                                    .prepare_source_rows(
+                                        &indices[row_start..row_end],
+                                        &mut self.rel_indices,
+                                    )
+                                    .ok()?;
+                                (slice, Some(self.rel_indices.as_slice()), 0usize)
+                            } else {
+                                let slice = matrix.read_source_range(row_start, row_end).ok()?;
+                                (slice, None, 0usize)
+                            }
+                        }
+                    };
+                let packed_for_gpu = compact_packed_chunk_for_gpu(
+                    packed_slice,
+                    bps,
+                    cur_rows,
+                    rel_map,
+                    base_offset,
+                    &mut self.gpu_compact_buf,
+                )?;
+                let lut_slice = &self.gpu_luts[row_start * 4..row_end * 4];
+                ctx.gemm_fwd_f32(
+                    packed_for_gpu,
+                    bps,
+                    None,
+                    lut_slice,
+                    cur_rows,
+                    padded_n,
+                    &rhs_alpha,
+                    &mut beta[row_start..row_end],
+                )
+                .ok()?;
+                ctx.gemm_adj_chunk_f64(
+                    packed_for_gpu,
+                    bps,
+                    None,
+                    lut_slice,
+                    cur_rows,
+                    padded_n,
+                    &beta[row_start..row_end],
+                    1,
+                    &mut u_all,
+                    row_start > 0,
+                )
+                .ok()?;
+            }
+        }
+
+        let dot_mean_beta: f64 = self
+            .train_mult
+            .iter()
+            .zip(u_all.iter())
+            .map(|(&cnt, &u)| (cnt as f64) * u)
+            .sum::<f64>()
+            / (self.n_train as f64);
+        let alpha_use = (y_mean - dot_mean_beta) as f32;
+        let pred_test_ret: Vec<f64> = test_idx
+            .iter()
+            .map(|&sid| u_all[sid] + (alpha_use as f64))
+            .collect();
+        Some((beta, alpha_use, pred_test_ret))
     }
 }
 
@@ -2176,11 +2372,17 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
                     .is_ok()
                 {
                     if capture_ss {
+                        let t_ss = if self.stage_timing {
+                            Some(Instant::now())
+                        } else {
+                            None
+                        };
                         if let RrblupPcgSource::Resident { packed_flat, .. } = &self.source {
                             let row_flip = self.row_flip;
                             let row_mean = self.row_mean;
                             let row_inv_sd = self.row_inv_sd;
                             let train_mult = self.train_mult.as_slice();
+                            let ss_plan = self.ss_plan.as_ref();
                             let packed_row_indices = self.packed_row_indices;
                             let compute_ss = || -> f64 {
                                 (0..self.m)
@@ -2199,7 +2401,12 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
                                             row_mean[global_r],
                                             inv_sd,
                                         );
-                                        let cnt = row_2bit_train_counts(row, train_mult);
+                                        let cnt = if let Some(plan) = ss_plan {
+                                            let (c0, c2, c3) = plan.count_c023(row);
+                                            [c0, 0, c2, c3]
+                                        } else {
+                                            row_2bit_train_counts(row, train_mult)
+                                        };
                                         row_2bit_centered_ss(&cnt, &v_lut, n_f64).1
                                     })
                                     .sum()
@@ -2210,6 +2417,11 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
                                 compute_ss()
                             };
                             *self.sum_ss_captured = true;
+                        }
+                        if let Some(ts) = t_ss {
+                            if let Ok(mut acc) = self.stage_accum.lock() {
+                                acc.iter0_ss_secs += ts.elapsed().as_secs_f64();
+                            }
                         }
                     }
                     let mut sum_u = 0.0_f64;
@@ -2246,6 +2458,7 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
 
         let mut io_acc = 0.0_f64;
         let mut fused_acc = 0.0_f64;
+        let mut iter0_ss_acc = 0.0_f64;
         let m = self.m;
         let mut stream_start_row = 0usize;
         let mut resident_ok_iter: u64 = 0;
@@ -2273,11 +2486,13 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
                         if let Some(ss_prefix) = self.gpu_resident_ss {
                             self.ss_locals[0] += ss_prefix;
                         } else if let RrblupPcgSource::Resident { packed_flat, .. } = &self.source {
+                            let t_ss = self.stage_timing.then(Instant::now);
                             let res_rows = self.gpu_resident_rows;
                             let row_flip = self.row_flip;
                             let row_mean = self.row_mean;
                             let row_inv_sd = self.row_inv_sd;
                             let train_mult = self.train_mult.as_slice();
+                            let ss_plan = self.ss_plan.as_ref();
                             let packed_row_indices = self.packed_row_indices;
                             let compute_ss = || -> f64 {
                                 (0..res_rows)
@@ -2296,7 +2511,12 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
                                             row_mean[global_r],
                                             inv_sd,
                                         );
-                                        let cnt = row_2bit_train_counts(row, train_mult);
+                                        let cnt = if let Some(plan) = ss_plan {
+                                            let (c0, c2, c3) = plan.count_c023(row);
+                                            [c0, 0, c2, c3]
+                                        } else {
+                                            row_2bit_train_counts(row, train_mult)
+                                        };
                                         row_2bit_centered_ss(&cnt, &v_lut, n_f64).1
                                     })
                                     .sum()
@@ -2306,6 +2526,9 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
                             } else {
                                 compute_ss()
                             };
+                            if let Some(ts) = t_ss {
+                                iter0_ss_acc += ts.elapsed().as_secs_f64();
+                            }
                         }
                     }
                 } else {
@@ -2318,6 +2541,7 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
         let n_threads = self.u_locals.len().max(1);
         let q_full = self.q_full.as_slice();
         let train_mult = self.train_mult.as_slice();
+        let ss_plan = self.ss_plan.as_ref();
         let row_flip = self.row_flip;
         let row_mean = self.row_mean;
         let row_inv_sd = self.row_inv_sd;
@@ -2329,7 +2553,7 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
         let gpu_ctx_opt = self.gpu_ctx.as_deref();
         let gpu_luts = self.gpu_luts.as_slice();
         let gpu_u_full_f64 = &mut self.gpu_u_full_f64;
-        let gpu_rel_u32 = &mut self.gpu_rel_u32;
+        let gpu_compact_buf = &mut self.gpu_compact_buf;
         let mut gpu_failed = gpu_ctx_opt.is_none();
         let mut gpu_ok_chunks_iter: u64 = 0;
         let mut gpu_fallback_chunks_iter: u64 = 0;
@@ -2348,41 +2572,15 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
             };
             if !gpu_failed {
                 if let Some(ctx) = gpu_ctx_opt {
-                    let (packed_for_gpu, ridx_ok): (&[u8], Option<bool>) = match rel_map {
-                        Some(mp) => {
-                            gpu_rel_u32.clear();
-                            gpu_rel_u32.reserve(cur_rows);
-                            let mut all_fit = true;
-                            for &src in &mp[..cur_rows] {
-                                if let Ok(v) = u32::try_from(src) {
-                                    gpu_rel_u32.push(v);
-                                } else {
-                                    all_fit = false;
-                                    break;
-                                }
-                            }
-                            (packed_slice, Some(all_fit))
-                        }
-                        None => (
-                            &packed_slice[base_offset * bps..(base_offset + cur_rows) * bps],
-                            None,
-                        ),
-                    };
-                    let gpu_res = match ridx_ok {
-                        Some(false) => Err("row index exceeds u32::MAX".to_string()),
-                        Some(true) => ctx.ztz_chunk_f64(
-                            packed_for_gpu,
-                            bps,
-                            Some(gpu_rel_u32.as_slice()),
-                            &gpu_luts[row_start * 4..(row_start + cur_rows) * 4],
-                            cur_rows,
-                            padded_n,
-                            q_full,
-                            1,
-                            gpu_u_full_f64.as_mut_slice(),
-                            true,
-                        ),
-                        None => ctx.ztz_chunk_f64(
+                    let gpu_res = match compact_packed_chunk_for_gpu(
+                        packed_slice,
+                        bps,
+                        cur_rows,
+                        rel_map,
+                        base_offset,
+                        gpu_compact_buf,
+                    ) {
+                        Some(packed_for_gpu) => ctx.ztz_chunk_f64(
                             packed_for_gpu,
                             bps,
                             None,
@@ -2394,9 +2592,11 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
                             gpu_u_full_f64.as_mut_slice(),
                             true,
                         ),
+                        None => Err("packed row index out of bounds".to_string()),
                     };
                     if gpu_res.is_ok() {
                         if capture_ss {
+                            let t_ss = stage_timing.then(Instant::now);
                             let compute_ss = || -> f64 {
                                 (0..cur_rows)
                                     .into_par_iter()
@@ -2415,7 +2615,12 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
                                             row_mean[global_r],
                                             inv_sd,
                                         );
-                                        let cnt = row_2bit_train_counts(row, train_mult);
+                                        let cnt = if let Some(plan) = ss_plan {
+                                            let (c0, c2, c3) = plan.count_c023(row);
+                                            [c0, 0, c2, c3]
+                                        } else {
+                                            row_2bit_train_counts(row, train_mult)
+                                        };
                                         row_2bit_centered_ss(&cnt, &v_lut, n_f64).1
                                     })
                                     .sum()
@@ -2425,6 +2630,9 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
                             } else {
                                 compute_ss()
                             };
+                            if let Some(ts) = t_ss {
+                                iter0_ss_acc += ts.elapsed().as_secs_f64();
+                            }
                         }
                         gpu_ok_chunks_iter = gpu_ok_chunks_iter.saturating_add(1);
                         if let Some(ts) = t1 {
@@ -2652,6 +2860,7 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
             if let Ok(mut acc) = self.stage_accum.lock() {
                 acc.decode_secs += io_acc;
                 acc.xmul_secs += fused_acc;
+                acc.iter0_ss_secs += iter0_ss_acc;
                 acc.gpu_resident_ok_chunks =
                     acc.gpu_resident_ok_chunks.saturating_add(resident_ok_iter);
                 acc.gpu_stream_ok_chunks =
@@ -5875,6 +6084,8 @@ fn rrblup_pcg_bed_impl<'py>(
         ));
     }
 
+    let stage_timing = env_truthy("JX_GS_PCG_STAGE_TIMING");
+    let api_t0 = stage_timing.then(Instant::now);
     let fn_name = match scale_mode {
         RrblupScaleMode::Standardized => "rrblup_pcg_bed",
         RrblupScaleMode::Centered => "rrblupc_pcg_bed",
@@ -5906,6 +6117,7 @@ fn rrblup_pcg_bed_impl<'py>(
     let bytes_per_snp: usize;
     let m_total: usize;
     let resident_packed_flat: Option<Cow<[u8]>>;
+    let t_load_bed = stage_timing.then(Instant::now);
 
     if let Some(packed_ro) = packed {
         external_packed_ro = Some(packed_ro);
@@ -6069,6 +6281,8 @@ fn rrblup_pcg_bed_impl<'py>(
             maf_full.len()
         )));
     }
+    let load_bed_secs = t_load_bed.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+    let t_row_flip = stage_timing.then(Instant::now);
 
     let row_flip_full: Vec<bool> = if use_external_packed || use_external_stats {
         let row_flip_ro = external_row_flip_ro
@@ -6103,6 +6317,8 @@ fn rrblup_pcg_bed_impl<'py>(
             row_flip_full.len()
         )));
     }
+    let row_flip_secs = t_row_flip.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+    let t_stats_prep = stage_timing.then(Instant::now);
     let row_mean_external_full: Option<Vec<f32>> = if let Some(row_mean_ro) = row_mean {
         Some(
             match crate::stats_common::array_standard_slice(&row_mean_ro) {
@@ -6230,7 +6446,6 @@ fn rrblup_pcg_bed_impl<'py>(
     } else {
         progress_every.max(1)
     };
-    let stage_timing = env_truthy("JX_GS_PCG_STAGE_TIMING");
     let stage_log_every = std::env::var("JX_GS_PCG_STAGE_LOG_EVERY")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -6262,6 +6477,9 @@ fn rrblup_pcg_bed_impl<'py>(
 
     let y_mean = y_vec_f64.iter().sum::<f64>() / (n_train as f64);
     let y_center_f32: Vec<f32> = y_vec_f64.iter().map(|v| (*v - y_mean) as f32).collect();
+    let stats_prep_secs = t_stats_prep
+        .map(|t| t.elapsed().as_secs_f64())
+        .unwrap_or(0.0);
 
     let (
         pred_train_ret,
@@ -6301,7 +6519,8 @@ fn rrblup_pcg_bed_impl<'py>(
                         n_samples,
                         dual_row_step,
                     )?;
-                    let dual_op = if dual_fused {
+                    let t_op_init = stage_timing.then(Instant::now);
+                    let mut dual_op = if dual_fused {
                         RrblupDualAnyPcgOperator::Fused(RrblupDualFusedPcgOperator::new(
                             dual_source,
                             bytes_per_snp,
@@ -6345,20 +6564,24 @@ fn rrblup_pcg_bed_impl<'py>(
                             sum_ss_captured: &mut sum_ss_captured,
                         })
                     };
+                    let op_init_secs = t_op_init
+                        .map(|t| t.elapsed().as_secs_f64())
+                        .unwrap_or(0.0);
                     let (dual_gpu_backend, dual_gpu_resident_planned) = match &dual_op {
                         RrblupDualAnyPcgOperator::Fused(op) => op.gpu_backend_info(),
                         RrblupDualAnyPcgOperator::Block(_) => (None, false),
                     };
+                    let t_pcg_solve = stage_timing.then(Instant::now);
                     let pcg_res = pcg_solve(
                         &y_center_f32,
                         None,
                         max_iter,
                         tol_use,
                         1e-20_f64,
-                        dual_op,
+                        &mut dual_op,
                         IdentityPreconditioner,
                         |iters_now, iters_max, rel_res_now| {
-                            let cb_t0 = Instant::now();
+                            let cb_t0 = stage_timing.then(Instant::now);
                             if ((iters_now == 0usize) && (last_notified == 0usize))
                                 || (iters_now >= last_notified.saturating_add(notify_step))
                                 || (iters_now == iters_max)
@@ -6385,11 +6608,13 @@ fn rrblup_pcg_bed_impl<'py>(
                             if (iters_now & 7) == 0 {
                                 check_ctrlc()?;
                             }
-                            let cb_elapsed = cb_t0.elapsed().as_secs_f64();
-                            if stage_timing {
+                            if let Some(ts) = cb_t0 {
+                                let cb_elapsed = ts.elapsed().as_secs_f64();
                                 if let Ok(mut acc) = stage_accum.lock() {
                                     acc.callback_secs += cb_elapsed;
                                 }
+                            }
+                            if stage_timing {
                                 if (iters_now % stage_log_every) == 0 || iters_now == iters_max {
                                     if let Ok(acc) = stage_accum.lock() {
                                         let elapsed = pcg_t0.elapsed().as_secs_f64().max(1e-12_f64);
@@ -6474,52 +6699,76 @@ fn rrblup_pcg_bed_impl<'py>(
                             );
                         }
                     }
-                    let mut recover_source = build_rrblup_source(
-                        resident_packed,
-                        bytes_per_snp,
-                        prefix.as_str(),
-                        n_samples,
-                        dual_row_step,
-                    )?;
-                    let (beta, alpha_use, pred_test_ret, sum_ss_rec) = if dual_fused {
-                        rrblup_dual_recover_beta_and_test_fused(
-                            &mut recover_source,
-                            bytes_per_snp,
-                            row_flip_keep.as_ref(),
-                            &row_mean,
-                            &row_inv_sd,
-                            &train_idx,
-                            &test_idx,
-                            packed_row_indices.as_deref(),
-                            dual_row_step,
-                            &alpha_c,
-                            y_mean,
-                            !sum_ss_captured,
-                            pool_ref,
-                        )?
-                    } else {
-                        rrblup_dual_recover_beta_and_test(
-                            &mut recover_source,
-                            n_samples,
-                            row_flip_keep.as_ref(),
-                            &row_mean,
-                            &row_inv_sd,
-                            &train_idx,
-                            full_train_fast,
-                            &test_idx,
-                            full_test_fast,
-                            packed_row_indices.as_deref(),
-                            row_step,
-                            &alpha_c,
-                            y_mean,
-                            !sum_ss_captured,
-                            &code4_lut,
-                            pool_ref,
-                        )?
+                    let pcg_solve_secs = t_pcg_solve
+                        .map(|t| t.elapsed().as_secs_f64())
+                        .unwrap_or(0.0);
+                    let t_recover = stage_timing.then(Instant::now);
+                    let gpu_recovered = match &mut dual_op {
+                        RrblupDualAnyPcgOperator::Fused(op) => {
+                            op.try_gpu_recover_beta_and_test(&test_idx, &alpha_c, y_mean)
+                        }
+                        RrblupDualAnyPcgOperator::Block(_) => None,
                     };
+                    drop(dual_op);
+                    let (beta, alpha_use, pred_test_ret, sum_ss_rec) = if let Some((
+                        beta_gpu,
+                        alpha_gpu,
+                        pred_test_gpu,
+                    )) = gpu_recovered
+                    {
+                        (beta_gpu, alpha_gpu, pred_test_gpu, sum_ss_global)
+                    } else {
+                        let mut recover_source = build_rrblup_source(
+                            resident_packed,
+                            bytes_per_snp,
+                            prefix.as_str(),
+                            n_samples,
+                            dual_row_step,
+                        )?;
+                        if dual_fused {
+                            rrblup_dual_recover_beta_and_test_fused(
+                                &mut recover_source,
+                                bytes_per_snp,
+                                row_flip_keep.as_ref(),
+                                &row_mean,
+                                &row_inv_sd,
+                                &train_idx,
+                                &test_idx,
+                                packed_row_indices.as_deref(),
+                                dual_row_step,
+                                &alpha_c,
+                                y_mean,
+                                !sum_ss_captured,
+                                pool_ref,
+                            )?
+                        } else {
+                            rrblup_dual_recover_beta_and_test(
+                                &mut recover_source,
+                                n_samples,
+                                row_flip_keep.as_ref(),
+                                &row_mean,
+                                &row_inv_sd,
+                                &train_idx,
+                                full_train_fast,
+                                &test_idx,
+                                full_test_fast,
+                                packed_row_indices.as_deref(),
+                                row_step,
+                                &alpha_c,
+                                y_mean,
+                                !sum_ss_captured,
+                                &code4_lut,
+                                pool_ref,
+                            )?
+                        }
+                    };
+                    let recover_beta_secs = t_recover
+                        .map(|t| t.elapsed().as_secs_f64())
+                        .unwrap_or(0.0);
                     if !sum_ss_captured {
                         sum_ss_global = sum_ss_rec;
                     }
+                    let t_train_pred = stage_timing.then(Instant::now);
                     let (pred_train_ret, pve_trainvar) = rrblup_dual_finalize_train_predictions(
                         resident_packed,
                         bytes_per_snp,
@@ -6560,6 +6809,31 @@ fn rrblup_pcg_bed_impl<'py>(
                         } else {
                             f64::NAN
                         };
+                    let train_pred_secs = t_train_pred
+                        .map(|t| t.elapsed().as_secs_f64())
+                        .unwrap_or(0.0);
+                    if stage_timing {
+                        if let Ok(acc) = stage_accum.lock() {
+                            let api_total = api_t0
+                                .map(|t| t.elapsed().as_secs_f64())
+                                .unwrap_or(0.0);
+                            eprintln!(
+                                "rrBLUP-PCG(dual) api breakdown load_bed={:.3}s row_flip={:.3}s stats_prep={:.3}s op_init={:.3}s (luts={:.3}s gpu_upload={:.3}s) pcg_solve={:.3}s (xmul={:.3}s iter0_ss={:.3}s) recover_beta={:.3}s train_pred={:.3}s api_total={:.3}s",
+                                load_bed_secs,
+                                row_flip_secs,
+                                stats_prep_secs,
+                                op_init_secs,
+                                acc.gpu_luts_secs,
+                                acc.gpu_upload_secs,
+                                pcg_solve_secs,
+                                acc.xmul_secs,
+                                acc.iter0_ss_secs,
+                                recover_beta_secs,
+                                train_pred_secs,
+                                api_total
+                            );
+                        }
+                    }
                     return Ok((
                         pred_train_ret,
                         pred_test_ret,

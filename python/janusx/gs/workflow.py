@@ -8117,6 +8117,7 @@ def GSapi(
     bayes_posterior: int = 1000,
     model_state: dict[str, typing.Any] | None = None,
     _rrblup_pcg_precomputed_out: tuple | None = None,
+    _rrblup_lambda_auto_precomputed: dict[str, typing.Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """
     Core genomic selection API.
@@ -9079,17 +9080,20 @@ def GSapi(
                 lambda_auto_info: dict[str, typing.Any] | None = None
                 lambda_auto_enabled = _cfg_truthy(rr_cfg.get("lambda_auto", "on"), default=True)
                 if bool(lambda_auto_enabled):
-                    lambda_auto_info = _estimate_rrblup_lambda_subsample_reml(
-                        y_train=np.asarray(Y, dtype=np.float64).reshape(-1),
-                        packed_ctx=packed_train,
-                        train_sample_indices=train_abs,
-                        n_jobs=max(1, int(n_jobs)),
-                        cfg=rr_cfg,
-                        progress_hook=lambda event, payload: _emit_rrblup_progress(
-                            str(event),
-                            **dict(payload),
-                        ),
-                    )
+                    if _rrblup_lambda_auto_precomputed is not None:
+                        lambda_auto_info = dict(_rrblup_lambda_auto_precomputed)
+                    else:
+                        lambda_auto_info = _estimate_rrblup_lambda_subsample_reml(
+                            y_train=np.asarray(Y, dtype=np.float64).reshape(-1),
+                            packed_ctx=packed_train,
+                            train_sample_indices=train_abs,
+                            n_jobs=max(1, int(n_jobs)),
+                            cfg=rr_cfg,
+                            progress_hook=lambda event, payload: _emit_rrblup_progress(
+                                str(event),
+                                **dict(payload),
+                            ),
+                        )
                     # Keep the actual PCG solve lambda on the estimator-returned
                     # equation scale. VC-derived fields are useful for reporting,
                     # but reprojecting sigma_e2/sigma_g2 back onto a fresh
@@ -11813,14 +11817,119 @@ def _run_method_task(
                     flush=True,
                 )
 
+    fold1_lambda_auto_precomputed: dict[str, typing.Any] | None = None
     if cv_splits is not None:
+        cv_total = int(max(1, len(cv_splits)))
         if (
             method == "rrBLUP"
-            and str(rrblup_solver).strip().lower() == "pcg"
-            and (not _cfg_truthy(rrblup_cfg_base.get("lambda_auto", "on"), default=True))
+            and packed_method_ctx is not None
+            and train_sample_indices is not None
+            and len(cv_splits) >= 1
+            and os.getenv("JX_RRBLUP_PCG_BATCH", "1").strip().lower() not in {"0", "false", "off", "no"}
+            and os.getenv("JX_RRBLUP_PCG_SPACE", "dual").strip().lower() == "dual"
+            and os.getenv("JX_RRBLUP_PCG_DUAL_FUSED", "1").strip().lower() not in {"0", "false", "off", "no"}
+            and _resolve_rrblup_standardized_mode() != "strict_train"
         ):
-            _try_precompute_rrblup_pcg_batch(0, float(rrblup_cfg_base.get("lambda_value", 1.0)))
-        cv_total = int(max(1, len(cv_splits)))
+            f1_tr_idx_pre = np.asarray(cv_splits[0][1], dtype=np.int64).reshape(-1)
+            n_snp_cv_pre = int(
+                _packed_ctx_active_rows(typing.cast(dict[str, typing.Any], packed_method_ctx))
+            )
+            solver_n_train_pre = [
+                int(np.asarray(tr_idx_pre, dtype=np.int64).reshape(-1).shape[0])
+                for _, tr_idx_pre in cv_splits
+            ]
+            has_ext_test_pre = bool(
+                test_sample_indices is not None
+                and int(np.asarray(test_sample_indices).size) > 0
+            )
+            want_export_pre = bool(
+                bool(save_model_artifact) and _is_binary_jxmodel_artifact_supported(method)
+            )
+            if has_ext_test_pre or want_export_pre:
+                solver_n_train_pre.append(int(np.asarray(train_sample_indices).size))
+            resolved_rr_solvers_cv = {
+                _resolve_rrblup_solver(
+                    solver=str(rrblup_solver),
+                    n_train=int(n_train_pre),
+                    n_snp=int(n_snp_cv_pre),
+                    cfg=rrblup_cfg_base,
+                )
+                for n_train_pre in solver_n_train_pre
+            }
+            if resolved_rr_solvers_cv == {"pcg"}:
+                lam_auto_cv = _cfg_truthy(rrblup_cfg_base.get("lambda_auto", "on"), default=True)
+                if not lam_auto_cv:
+                    _try_precompute_rrblup_pcg_batch(0, float(rrblup_cfg_base.get("lambda_value", 1.0)))
+                elif rrblup_cv_reuse_enabled and rrblup_cv_selected is None:
+                    try:
+                        rr_cfg_f1_pre = dict(rrblup_cfg_base)
+                        rr_strat_f1 = str(
+                            rr_cfg_f1_pre.get("lambda_auto_strategy", "he_first")
+                        ).strip().lower()
+                        rr_cfg_f1_pre["he_enable"] = (
+                            "on" if rr_strat_f1 in {"he_first", "he_only"} else "off"
+                        )
+                        f1_tr_abs_pre = np.ascontiguousarray(
+                            np.asarray(train_sample_indices, dtype=np.int64).reshape(-1)[f1_tr_idx_pre],
+                            dtype=np.int64,
+                        )
+                        f1_y_pre = np.ascontiguousarray(
+                            np.asarray(train_pheno, dtype=np.float64).reshape(-1)[f1_tr_idx_pre],
+                            dtype=np.float64,
+                        )
+                        f1_prog_pre = None
+                        if rrblup_progress_hook is not None:
+                            def _f1_pre_prog(
+                                event: str,
+                                payload: dict[str, typing.Any],
+                                *,
+                                _cv_total: int = int(cv_total),
+                            ) -> None:
+                                pp = dict(payload)
+                                pp.setdefault("fold", 1)
+                                pp.setdefault("cv_total", int(_cv_total))
+                                pp.setdefault("phase_label", f"fold 1/{_cv_total}")
+                                rrblup_progress_hook(str(event), pp)
+                            f1_prog_pre = _f1_pre_prog
+                        lam_info_pre = _estimate_rrblup_lambda_subsample_reml(
+                            y_train=f1_y_pre,
+                            packed_ctx=typing.cast(dict[str, typing.Any], packed_method_ctx),
+                            train_sample_indices=f1_tr_abs_pre,
+                            n_jobs=max(1, int(n_jobs)),
+                            cfg=rr_cfg_f1_pre,
+                            progress_hook=f1_prog_pre,
+                        )
+                        lam_auto_val = float(lam_info_pre.get("lambda_equation", np.nan))
+                        if np.isfinite(lam_auto_val) and lam_auto_val >= 0.0:
+                            lam_eq_f1 = float(max(lam_auto_val, 1e-8))
+                            lam_scale_f1 = str(
+                                rr_cfg_f1_pre.get("lambda_scale", "equation")
+                            ).strip().lower()
+                            sel_lam_f1 = float(
+                                _rrblup_lambda_equation_to_raw(
+                                    lambda_equation=lam_eq_f1,
+                                    lambda_scale=lam_scale_f1,
+                                    n_train=int(f1_tr_idx_pre.shape[0]),
+                                )
+                            )
+                            fold1_lambda_auto_precomputed = dict(lam_info_pre)
+                            rrblup_cv_selected = {"lambda_value": float(sel_lam_f1)}
+                            if _GS_DEBUG_STAGE:
+                                print(
+                                    "[GS-DEBUG] rrBLUP CV full-batch reuse armed "
+                                    f"lambda={sel_lam_f1:.6g}",
+                                    flush=True,
+                                )
+                            _try_precompute_rrblup_pcg_batch(0, float(sel_lam_f1))
+                    except Exception as ex:
+                        fold1_lambda_auto_precomputed = None
+                        rrblup_cv_selected = None
+                        rrblup_batch_precomputed.clear()
+                        if _GS_DEBUG_STAGE:
+                            print(
+                                f"[GS-DEBUG] rrBLUP fold1 HE pre-batch fallback: {ex}",
+                                flush=True,
+                            )
         oof_pred = np.full((int(train_pheno.shape[0]),), np.nan, dtype=np.float64)
         oof_truth = np.asarray(train_pheno, dtype=np.float64).reshape(-1)
         _emit_stage("cv_start", method=str(method), total=int(cv_total))
@@ -12011,7 +12120,11 @@ def _run_method_task(
                     else:
                         # REML-first mode can keep fold-level HE disabled.
                         rr_cfg_call["he_enable"] = "off"
-                    if rrblup_cv_reuse_enabled and rrblup_cv_selected is not None:
+                    if (
+                        rrblup_cv_reuse_enabled
+                        and rrblup_cv_selected is not None
+                        and not (int(fold_id) == 1 and fold1_lambda_auto_precomputed is not None)
+                    ):
                         rr_cfg_call["lambda_value"] = float(rrblup_cv_selected["lambda_value"])
                         rr_cfg_call["lambda_auto"] = "off"
                     rr_state_call = {}
@@ -12067,6 +12180,9 @@ def _run_method_task(
                     bayes_burnin=bayes_burnin,
                     bayes_posterior=bayes_posterior,
                     _rrblup_pcg_precomputed_out=rrblup_batch_precomputed.get(("fold", int(fold_id))),
+                    _rrblup_lambda_auto_precomputed=(
+                        fold1_lambda_auto_precomputed if int(fold_id) == 1 else None
+                    ),
                 )
                 if _is_gblup_method(str(method)) and gblup_state_call is not None:
                     _append_gblup_vc_row(int(fold_id), dict(gblup_state_call))

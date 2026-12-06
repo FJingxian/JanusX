@@ -24,7 +24,7 @@
 
 use pyo3::prelude::*;
 use rayon::prelude::*;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pyo3::create_exception!(
     janusx,
@@ -773,6 +773,16 @@ mod gpu_ffi {
             usize,
         ) -> i32,
         pub(super) destroy_packed_matrix: unsafe extern "C" fn(*mut c_void),
+        pub(super) resident_ss: unsafe extern "C" fn(
+            *mut c_void,
+            *const c_void,
+            *const u32,
+            u32,
+            u32,
+            *mut f64,
+            *mut c_char,
+            usize,
+        ) -> i32,
         pub(super) ztz_resident: unsafe extern "C" fn(
             *mut c_void,
             *const c_void,
@@ -1025,6 +1035,17 @@ mod gpu_ffi {
                     ) -> i32;
                     #[link_name = concat!($prefix, "_destroy_packed_matrix")]
                     fn destroy_packed_matrix(mat: *mut c_void);
+                    #[link_name = concat!($prefix, "_resident_ss")]
+                    fn resident_ss(
+                        ctx: *mut c_void,
+                        mat: *const c_void,
+                        sample_mult: *const u32,
+                        padded_n: u32,
+                        centered: u32,
+                        out_sum_ss_f64: *mut f64,
+                        err_buf: *mut c_char,
+                        err_cap: usize,
+                    ) -> i32;
                     #[link_name = concat!($prefix, "_ztz_resident")]
                     fn ztz_resident(
                         ctx: *mut c_void,
@@ -1228,6 +1249,7 @@ mod gpu_ffi {
                     packed_matrix_write_rows,
                     packed_matrix_write_luts,
                     destroy_packed_matrix,
+                    resident_ss,
                     ztz_resident,
                     ztz_chunk,
                     gemm_fwd,
@@ -1276,12 +1298,7 @@ mod gpu_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> *mut c_void;
-        #[cfg(jx_metal_bed2bit)]
-        pub(super) fn jx_metal_bed2bit_packed_matrix_host_ptr(
-            mat: *const c_void,
-            out_ptr: *mut *const u8,
-            out_len: *mut usize,
-        ) -> i32;
+
         #[cfg(jx_cuda_bed2bit)]
         pub(super) fn jx_cuda_bed2bit_device_count() -> u32;
         #[cfg(jx_cuda_bed2bit)]
@@ -1578,27 +1595,6 @@ impl Bed2BitPackedMatrix {
             let _ = (row_start, src_lut4);
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
         }
-    }
-
-    /// Returns a read-only host view of the contiguous packed 2-bit rows when the matrix
-    /// resides in CPU-visible unified memory (Apple Metal `MTLResourceStorageModeShared`)
-    /// and does not use row indirection. Returns `None` on discrete GPU/NPU backends.
-    pub(crate) fn packed_host_slice(&self, backend_tag: &str) -> Option<&[u8]> {
-        #[cfg(jx_metal_bed2bit)]
-        {
-            if backend_tag == "metal" && !self.raw.is_null() {
-                let mut ptr: *const u8 = std::ptr::null();
-                let mut len: usize = 0;
-                let rc = unsafe {
-                    gpu_ffi::jx_metal_bed2bit_packed_matrix_host_ptr(self.raw, &mut ptr, &mut len)
-                };
-                if rc == 0 && !ptr.is_null() && len > 0 {
-                    return Some(unsafe { std::slice::from_raw_parts(ptr, len) });
-                }
-            }
-        }
-        let _ = backend_tag;
-        None
     }
 }
 
@@ -2460,6 +2456,63 @@ impl Bed2BitGpuContext {
         #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit)))]
         {
             let _ = bytes_per_snp;
+            Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+
+    /// Computes the total sum-of-squares across all rows of a resident 2-bit GPU matrix
+    /// weighted by per-sample multiplicities `sample_mult` (length `padded_n = ((n + 3) / 4) * 4`).
+    /// - `centered = true`: per-row centered sum-of-squares (rrBLUP `iter0_ss` / trace).
+    /// - `centered = false`: per-row raw sum-of-squares (HE `k_diag_sum_squares`).
+    pub(crate) fn resident_ss_f64(
+        &self,
+        mat: &Bed2BitPackedMatrix,
+        sample_mult: &[u32],
+        centered: bool,
+    ) -> Result<f64, String> {
+        if mat.m_rows == 0 || mat.n == 0 {
+            return Ok(0.0);
+        }
+        let padded_n = ((mat.n + 3) / 4) * 4;
+        if sample_mult.len() < padded_n {
+            return Err(format!(
+                "resident_ss_f64: sample_mult too small (got {}, need {})",
+                sample_mult.len(),
+                padded_n
+            ));
+        }
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
+        {
+            let padded_n_u32 =
+                u32::try_from(padded_n).map_err(|_| "padded_n exceeds u32::MAX".to_string())?;
+            let mut out_ss = 0.0_f64;
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let rc = unsafe {
+                (self.vtable.resident_ss)(
+                    self.raw,
+                    mat.raw,
+                    sample_mult.as_ptr(),
+                    padded_n_u32,
+                    if centered { 1 } else { 0 },
+                    &mut out_ss,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(gpu_ffi::c_err_to_string(&err_buf));
+            }
+            if !out_ss.is_finite() || out_ss < 0.0 {
+                return Err(format!(
+                    "resident_ss_f64: backend {} returned non-finite or negative sum-of-squares ({out_ss})",
+                    self.backend_tag
+                ));
+            }
+            Ok(out_ss)
+        }
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit)))]
+        {
+            let _ = (mat, sample_mult, centered);
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
         }
     }
@@ -3754,6 +3807,189 @@ pub(crate) fn plan_double_buffer_chunk_rows_from_budget(
     Some(aligned)
 }
 
+/// Cache key identifying a windowed GPU-resident 2-bit packed BED matrix shared across
+/// HE variance-component estimation and rrBLUP-PCG CV folds / final refit.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SharedGpuResidentCacheKey {
+    pub(crate) backend_tag: String,
+    pub(crate) source_fingerprint: String,
+    pub(crate) bytes_per_snp: usize,
+    pub(crate) padded_n: usize,
+    pub(crate) m_total: usize,
+    pub(crate) resident_rows: usize,
+    pub(crate) row_indices_digest: (u64, u64),
+    pub(crate) luts_digest: (u64, u64),
+}
+
+struct CachedSharedGpuResident {
+    key: SharedGpuResidentCacheKey,
+    matrix: Arc<Bed2BitPackedMatrix>,
+}
+
+type SharedGpuResidentCacheSlot = Arc<Mutex<Option<CachedSharedGpuResident>>>;
+
+static NEXT_SHARED_GPU_CACHE_SCOPE_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+thread_local! {
+    static SCOPED_GPU_RESIDENT_CACHE: std::cell::RefCell<Vec<(u64, SharedGpuResidentCacheSlot)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn active_shared_gpu_resident_cache_slot() -> Option<SharedGpuResidentCacheSlot> {
+    SCOPED_GPU_RESIDENT_CACHE.with(|cell| cell.borrow().last().map(|(_, slot)| Arc::clone(slot)))
+}
+
+/// Enters a fresh isolated GPU-resident cache scope on the current thread (e.g. one GS run).
+/// Must be paired with `exit_shared_gpu_resident_cache_scope`.
+pub(crate) fn enter_shared_gpu_resident_cache_scope() -> u64 {
+    let scope_id =
+        NEXT_SHARED_GPU_CACHE_SCOPE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let slot = Arc::new(Mutex::new(None));
+    SCOPED_GPU_RESIDENT_CACHE.with(|cell| {
+        cell.borrow_mut().push((scope_id, slot));
+    });
+    scope_id
+}
+
+/// Exits `scope_id` on the current thread and immediately drops any GPU matrix cached in it.
+pub(crate) fn exit_shared_gpu_resident_cache_scope(scope_id: u64) {
+    let removed = SCOPED_GPU_RESIDENT_CACHE.with(|cell| {
+        let mut stack = cell.borrow_mut();
+        if let Some(pos) = stack.iter().rposition(|(id, _)| *id == scope_id) {
+            Some(stack.remove(pos).1)
+        } else {
+            None
+        }
+    });
+    if let Some(slot) = removed {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = None;
+        }
+    }
+}
+
+/// Returns whether an isolated GPU-resident cache scope is active on the current thread.
+#[inline]
+pub(crate) fn has_active_shared_gpu_resident_cache_scope() -> bool {
+    SCOPED_GPU_RESIDENT_CACHE.with(|cell| !cell.borrow().is_empty())
+}
+
+/// RAII guard for a scoped GPU-resident cache on the current thread.
+pub(crate) struct SharedGpuResidentCacheScope {
+    scope_id: Option<u64>,
+}
+
+impl SharedGpuResidentCacheScope {
+    #[cfg(test)]
+    pub(crate) fn enter() -> Self {
+        Self {
+            scope_id: Some(enter_shared_gpu_resident_cache_scope()),
+        }
+    }
+
+    /// Reuses an existing outer scope (e.g. GS pipeline) if active; otherwise opens a local
+    /// scope that is automatically cleared and popped on drop (e.g. standalone HE call).
+    pub(crate) fn enter_if_none() -> Self {
+        if has_active_shared_gpu_resident_cache_scope() {
+            Self { scope_id: None }
+        } else {
+            Self {
+                scope_id: Some(enter_shared_gpu_resident_cache_scope()),
+            }
+        }
+    }
+}
+
+impl Drop for SharedGpuResidentCacheScope {
+    fn drop(&mut self) {
+        if let Some(id) = self.scope_id.take() {
+            exit_shared_gpu_resident_cache_scope(id);
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn digest_u64_pair_f32(vals: &[f32]) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ (vals.len() as u64);
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15 ^ ((vals.len() as u64).rotate_left(17));
+    for &v in vals {
+        let bits = v.to_bits() as u64;
+        h1 ^= bits;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.wrapping_add(bits.wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        h2 = (h2 ^ (h2 >> 29)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    (h1, h2)
+}
+
+#[inline]
+pub(crate) fn digest_u64_pair_opt_usize(vals: Option<&[usize]>) -> (u64, u64) {
+    match vals {
+        None => (0u64, 0u64),
+        Some(slice) => {
+            let mut h1: u64 = 0x517c_c1b7_2722_0a95 ^ (slice.len() as u64);
+            let mut h2: u64 = 0xd6e8_feb8_6659_fd93 ^ ((slice.len() as u64).rotate_left(23));
+            for &v in slice {
+                let x = v as u64;
+                h1 ^= x;
+                h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+                h2 = h2.wrapping_add(x.wrapping_mul(0xbf58_476d_1ce4_e5b9));
+                h2 = (h2 ^ (h2 >> 31)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            }
+            (h1, h2)
+        }
+    }
+}
+
+/// Looks up `key` in the active thread-local GPU-resident cache scope; on mismatch, evicts
+/// any stale cached GPU buffer immediately before the caller allocates a new resident matrix.
+/// Returns `None` without caching when no cache scope is active.
+pub(crate) fn lookup_or_evict_shared_gpu_resident(
+    key: &SharedGpuResidentCacheKey,
+) -> Option<Arc<Bed2BitPackedMatrix>> {
+    let slot = active_shared_gpu_resident_cache_slot()?;
+    slot.lock().ok().and_then(|mut guard| {
+        if let Some(entry) = guard.as_ref() {
+            if entry.key == *key {
+                return Some(Arc::clone(&entry.matrix));
+            }
+        }
+        *guard = None;
+        None
+    })
+}
+
+/// Stores a newly uploaded GPU-resident matrix in the active thread-local cache scope.
+/// No-op when no cache scope is active.
+pub(crate) fn store_shared_gpu_resident(
+    key: SharedGpuResidentCacheKey,
+    matrix: Arc<Bed2BitPackedMatrix>,
+) {
+    if let Some(slot) = active_shared_gpu_resident_cache_slot() {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(CachedSharedGpuResident { key, matrix });
+        }
+    }
+}
+
+/// Drops any cached GPU-resident packed matrix in the active thread-local cache scope.
+pub(crate) fn clear_shared_gpu_resident_cache() {
+    if let Some(slot) = active_shared_gpu_resident_cache_slot() {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = None;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn shared_gpu_resident_cache_is_populated() -> bool {
+    active_shared_gpu_resident_cache_slot()
+        .and_then(|slot| slot.lock().ok().map(|guard| guard.is_some()))
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -4079,6 +4315,92 @@ mod tests {
         assert_eq!(
             super::plan_partial_resident_rows(1, 1, 1, None, |_| true),
             None
+        );
+    }
+
+    #[test]
+    fn gpu_resident_ss_matches_cpu_centered_and_raw_with_subset_and_dups() {
+        let Ok(ctx) = Bed2BitGpuContext::global() else {
+            return;
+        };
+
+        let n = 67usize;
+        let bps = (n + 3) / 4;
+        let padded_n = bps * 4;
+        let m_total = 48usize;
+        let mut packed = vec![0u8; m_total * bps];
+        for (i, b) in packed.iter_mut().enumerate() {
+            *b = ((i * 53 + 29) % 251) as u8;
+        }
+        let row_indices_u32: Vec<u32> = (0..m_total as u32).step_by(2).collect();
+        let rows = row_indices_u32.len();
+        let mut luts = Vec::with_capacity(rows * 4);
+        for r in 0..rows {
+            let base = (r as f32) * 0.1 - 1.2;
+            luts.extend_from_slice(&[base, 0.0, base + 0.7, base + 1.4]);
+        }
+
+        // Subset with gaps, non-zero tail samples, and a duplicate sample index.
+        let mut sample_mult = vec![0u32; padded_n];
+        let mut n_train = 0usize;
+        for s in (0..n).step_by(2) {
+            let mult = if s % 6 == 0 { 2u32 } else { 1u32 };
+            sample_mult[s] = mult;
+            n_train += mult as usize;
+        }
+        // Put non-zero garbage in padding lanes [n..padded_n) to verify bridge clamps tail.
+        for slot in &mut sample_mult[n..padded_n] {
+            *slot = 7;
+        }
+
+        let mut cpu_centered = 0.0_f64;
+        let mut cpu_raw = 0.0_f64;
+        for (r, &src_u32) in row_indices_u32.iter().enumerate() {
+            let row = &packed[(src_u32 as usize) * bps..(src_u32 as usize + 1) * bps];
+            let lut = &luts[r * 4..(r + 1) * 4];
+            let mut sum = 0.0_f64;
+            let mut sumsq = 0.0_f64;
+            for s in 0..n {
+                let mult = sample_mult[s] as f64;
+                if mult == 0.0 {
+                    continue;
+                }
+                let code = ((row[s >> 2] >> ((s & 3) * 2)) & 0b11) as usize;
+                let v = lut[code] as f64;
+                sum += mult * v;
+                sumsq += mult * v * v;
+            }
+            cpu_raw += sumsq;
+            cpu_centered += (sumsq - (sum * sum) / (n_train as f64)).max(0.0);
+        }
+
+        let mat = ctx
+            .create_packed_matrix(
+                &packed,
+                bps,
+                Some(row_indices_u32.as_slice()),
+                &luts,
+                rows,
+                n,
+            )
+            .expect("create_packed_matrix");
+
+        let gpu_centered = ctx
+            .resident_ss_f64(&mat, &sample_mult, true)
+            .expect("resident_ss_f64 centered");
+        let gpu_raw = ctx
+            .resident_ss_f64(&mat, &sample_mult, false)
+            .expect("resident_ss_f64 raw");
+
+        let rel_c = (gpu_centered - cpu_centered).abs() / cpu_centered.abs().max(1e-12);
+        let rel_r = (gpu_raw - cpu_raw).abs() / cpu_raw.abs().max(1e-12);
+        assert!(
+            rel_c < 1e-5,
+            "resident_ss centered mismatch: gpu={gpu_centered}, cpu={cpu_centered}, rel={rel_c:.3e}"
+        );
+        assert!(
+            rel_r < 1e-5,
+            "resident_ss raw mismatch: gpu={gpu_raw}, cpu={cpu_raw}, rel={rel_r:.3e}"
         );
     }
 }

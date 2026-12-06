@@ -284,7 +284,8 @@ use reml::{
     lmm_rotate_x_y_with_ut_f64, lmm_rotate_y_with_ut_f64, ml_loglike_null_f32,
 };
 use rrblup::{
-    clear_rrblup_gpu_resident_cache, rrblup_exact_snp_fit_prepared_bed,
+    clear_rrblup_gpu_resident_cache, enter_rrblup_gpu_resident_cache_scope,
+    exit_rrblup_gpu_resident_cache_scope, rrblup_exact_snp_fit_prepared_bed,
     rrblup_exact_snp_prepare_bed_from_meta, rrblup_exact_snp_prepare_bed_from_raw_cache,
     rrblup_exact_snp_prepare_raw_bed_from_meta, rrblup_pcg_bed,
     rrblup_standardized_grm_from_source, rrblupc_exact_snp_fit_prepared_bed,
@@ -815,6 +816,8 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     )?)?;
     m.add_function(wrap_pyfunction!(spreml_sparse_reml_brent_from_jxgrm, m)?)?;
     m.add_function(wrap_pyfunction!(susie_rss_f64, m)?)?;
+    m.add_function(wrap_pyfunction!(enter_rrblup_gpu_resident_cache_scope, m)?)?;
+    m.add_function(wrap_pyfunction!(exit_rrblup_gpu_resident_cache_scope, m)?)?;
     m.add_function(wrap_pyfunction!(clear_rrblup_gpu_resident_cache, m)?)?;
     m.add_function(wrap_pyfunction!(rrblup_pcg_bed, m)?)?;
     m.add_function(wrap_pyfunction!(rrblup_standardized_grm_from_source, m)?)?;

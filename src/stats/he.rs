@@ -1885,6 +1885,168 @@ fn apply_grm_to_mat_f32_fused_2bit_from_source(
         let mut gpu_ss_total = 0.0_f64;
         let mut gpu_ok = true;
         let mut gpu_ok_chunks_local: u64 = 0;
+        let mut gpu_resident_done = false;
+
+        // Shared GPU-resident 2-bit matrix fast path (reused across HE probe batches AND
+        // subsequent rrBLUP-PCG CV folds / final refit so BED is read/uploaded only once).
+        let allow_resident = !matches!(
+            std::env::var("JX_BED2BIT_GPU_RESIDENT")
+                .unwrap_or_else(|_| "1".to_string())
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "false" | "off" | "no"
+        );
+        let cache_enabled = crate::bed2bit_gpu::resident_cache_enabled()
+            && crate::bed2bit_gpu::has_active_shared_gpu_resident_cache_scope();
+        let max_res_override = crate::bed2bit_gpu::resident_max_rows_override();
+        let allow_full =
+            allow_resident && cache_enabled && max_res_override.map_or(true, |cap| cap >= m);
+        let windowed_cache_key = if allow_full && m > 0 {
+            match &*source {
+                HeGrmSource::Windowed { matrix, .. } => {
+                    matrix.source_fingerprint().and_then(|fp| {
+                        let full_packed_bytes = m.saturating_mul(bps);
+                        let full_res_bytes = (full_packed_bytes as u64)
+                            .saturating_add((m as u64).saturating_mul(16));
+                        let (_, dense_ztz_gpu, _, _) =
+                            gpu_ctx.rsvd_resident_peaks(0, m, padded_n, n_rhs, true);
+                        let (_, compact_ztz_gpu, _, _) =
+                            gpu_ctx.rsvd_resident_peaks(0, m, padded_n, n_rhs, false);
+                        let approve_dense = if gpu_ctx.can_materialize_dense_f32(m, padded_n)
+                            && gpu_ctx
+                                .can_hold_peak_bytes(full_res_bytes.saturating_add(dense_ztz_gpu))
+                        {
+                            Some(true)
+                        } else if gpu_ctx
+                            .can_hold_peak_bytes(full_res_bytes.saturating_add(compact_ztz_gpu))
+                            && gpu_ctx.can_hold_resident(full_packed_bytes, m)
+                        {
+                            Some(false)
+                        } else {
+                            None
+                        }?;
+                        Some((
+                            crate::bed2bit_gpu::SharedGpuResidentCacheKey {
+                                backend_tag: gpu_ctx.backend_tag().to_string(),
+                                source_fingerprint: fp.to_string(),
+                                bytes_per_snp: bps,
+                                padded_n,
+                                m_total: m,
+                                resident_rows: m,
+                                row_indices_digest: crate::bed2bit_gpu::digest_u64_pair_opt_usize(
+                                    row_source_indices,
+                                ),
+                                luts_digest: crate::bed2bit_gpu::digest_u64_pair_f32(&gpu_luts),
+                            },
+                            approve_dense,
+                        ))
+                    })
+                }
+                HeGrmSource::Resident { .. } => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some((key, approve_dense)) = windowed_cache_key {
+            let mut resident_mat = crate::bed2bit_gpu::lookup_or_evict_shared_gpu_resident(&key);
+            if let Some(ref mat_arc) = resident_mat {
+                gpu_ctx.set_packed_matrix_dense_materialize(mat_arc, approve_dense);
+            }
+            if resident_mat.is_none() {
+                let t_load = Instant::now();
+                if let HeGrmSource::Windowed { matrix, .. } = source {
+                    if let Ok(mut mat) =
+                        gpu_ctx.create_packed_matrix_streaming(bps, &gpu_luts, m, padded_n)
+                    {
+                        let preload_step =
+                            ((64 * 1024 * 1024) / bps.max(1)).clamp(row_step, m.max(1));
+                        let mut rel_tmp = Vec::<usize>::new();
+                        let mut compact_buf = Vec::<u8>::new();
+                        let mut load_ok = true;
+                        let mut st = 0usize;
+                        while st < m {
+                            let ed = he_fused_2bit_bounded_chunk_end(
+                                st,
+                                m,
+                                preload_step,
+                                bps,
+                                row_source_indices,
+                            );
+                            let cur_rows = ed - st;
+                            let res = if let Some(indices) = row_source_indices {
+                                rel_tmp.clear();
+                                matrix.prepare_source_rows(&indices[st..ed], &mut rel_tmp)
+                            } else {
+                                matrix.read_source_range(st, ed)
+                            };
+                            match res {
+                                Ok(slice) => {
+                                    let write_res = if row_source_indices.is_some() {
+                                        let need = cur_rows.saturating_mul(bps);
+                                        compact_buf.clear();
+                                        compact_buf.reserve(need);
+                                        for &rel_r in &rel_tmp {
+                                            let off = rel_r * bps;
+                                            compact_buf.extend_from_slice(&slice[off..off + bps]);
+                                        }
+                                        mat.write_rows(st, cur_rows, &compact_buf)
+                                    } else {
+                                        mat.write_rows(st, cur_rows, slice)
+                                    };
+                                    if write_res.is_err() {
+                                        load_ok = false;
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    load_ok = false;
+                                    break;
+                                }
+                            }
+                            st = ed;
+                        }
+                        if load_ok {
+                            gpu_ctx.set_packed_matrix_dense_materialize(&mat, approve_dense);
+                            let mat_arc = Arc::new(mat);
+                            crate::bed2bit_gpu::store_shared_gpu_resident(
+                                key,
+                                Arc::clone(&mat_arc),
+                            );
+                            resident_mat = Some(mat_arc);
+                            gpu_decode_acc += t_load.elapsed().as_secs_f64();
+                        }
+                    }
+                }
+            }
+            if let Some(mat_arc) = resident_mat {
+                let t_gpu = Instant::now();
+                let ztz_res =
+                    gpu_ctx.ztz_resident_f64(&mat_arc, &rhs_full, n_rhs, &mut out_full_f64, false);
+                let ss_res = if ztz_res.is_ok() && want_ss {
+                    gpu_ctx.resident_ss_f64(&mat_arc, &sample_mult, false)
+                } else {
+                    Ok(0.0_f64)
+                };
+                match (ztz_res, ss_res) {
+                    (Ok(()), Ok(ss_val)) => {
+                        gpu_ss_total = ss_val;
+                        gpu_ok_chunks_local = gpu_ok_chunks_local.saturating_add(1);
+                        gpu_exec_acc += t_gpu.elapsed().as_secs_f64();
+                        gpu_resident_done = true;
+                    }
+                    _ => {
+                        crate::bed2bit_gpu::clear_shared_gpu_resident_cache();
+                        out_full_f64.fill(0.0_f64);
+                    }
+                }
+            }
+        } else {
+            // Unkeyed source or resident cache disabled: evict any stale cached GPU matrix
+            // before streaming so VRAM stays strictly within the 80% memory ceiling.
+            crate::bed2bit_gpu::clear_shared_gpu_resident_cache();
+        }
 
         let mut run_gpu_chunk = |st: usize,
                                  cur_rows: usize,
@@ -1992,7 +2154,9 @@ fn apply_grm_to_mat_f32_fused_2bit_from_source(
             true
         };
 
-        if use_double_buffer {
+        if gpu_resident_done {
+            // Resident GPU execution already populated `out_full_f64` (and `gpu_ss_total`).
+        } else if use_double_buffer {
             let mut next_row = 0usize;
             let producer_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
             let producer_err_bg = Arc::clone(&producer_err);
@@ -2903,6 +3067,7 @@ fn he_variance_components_with_source_mode(
     grm_scale_override: Option<f64>,
     use_fused_2bit: bool,
 ) -> Result<HePcgResult, String> {
+    let _he_cache_scope = crate::bed2bit_gpu::SharedGpuResidentCacheScope::enter_if_none();
     let stage_timing = env_truthy("JX_GS_HE_STAGE_TIMING");
     let stage_log_every = std::env::var("JX_GS_HE_STAGE_LOG_EVERY")
         .ok()
@@ -4518,6 +4683,240 @@ mod tests {
             "unexpected producer error: {err_msg}"
         );
         drop(src_err);
+        std::fs::remove_dir_all(dir).expect("remove temp BED dir");
+    }
+
+    #[test]
+    fn he_fused_2bit_shared_gpu_resident_cache_reuses_and_evicts() {
+        let n_samples = 512usize;
+        let m = 256usize;
+        let (packed, bps) = make_synthetic_packed_bed(n_samples, m);
+        let row_flip: Vec<bool> = (0..m).map(|i| (i % 3) == 0).collect();
+        let row_mean: Vec<f32> = (0..m)
+            .map(|i| 0.25 + 0.5 * (((i * 17) % 100) as f32 / 100.0))
+            .collect();
+        let mut row_inv_sd: Vec<f32> = (0..m)
+            .map(|i| 1.1 + 0.4 * (((i * 11) % 100) as f32 / 100.0))
+            .collect();
+        row_inv_sd[0] = 0.0_f32;
+        let sample_idx: Vec<usize> = (0..n_samples).filter(|&i| i % 5 != 0).collect();
+        let n_out = sample_idx.len();
+        let n_rhs = 8usize;
+        let m_scale = (m - 1) as f32;
+        let rhs: Vec<f32> = (0..n_out * n_rhs)
+            .map(|idx| ((idx as f32) * 0.19).sin() - 0.25 * ((idx as f32) * 0.07).cos())
+            .collect();
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before unix epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("janusx_he_gpu_cache_{stamp}"));
+        std::fs::create_dir_all(&dir).expect("create temp BED dir");
+        let prefix = dir.join("tiny");
+        let mut bed_bytes = Vec::with_capacity(3 + packed.len());
+        bed_bytes.extend_from_slice(&[0x6c, 0x1b, 0x01]);
+        bed_bytes.extend_from_slice(&packed);
+        std::fs::write(prefix.with_extension("bed"), &bed_bytes).expect("write BED");
+        let fam_text: String = (0..n_samples)
+            .map(|i| format!("F{i} I{i} 0 0 1 -9\n"))
+            .collect();
+        std::fs::write(prefix.with_extension("fam"), fam_text).expect("write FAM");
+        let prefix_str = prefix.to_string_lossy().into_owned();
+
+        // CPU reference via block path.
+        let code4_lut = &packed_byte_lut().code4;
+        let mut ws = GrmApplyWorkspace::new();
+        let mut src_ref = HeGrmSource::Resident {
+            packed_flat: &packed,
+            bytes_per_snp: bps,
+        };
+        let mut out_ref = vec![0.0_f32; n_out * n_rhs];
+        let mut ss_ref = 0.0_f64;
+        apply_grm_to_mat_f32_with_workspace_from_source(
+            &mut src_ref,
+            n_samples,
+            &row_flip,
+            &row_mean,
+            &row_inv_sd,
+            &sample_idx,
+            false,
+            None,
+            64,
+            &rhs,
+            n_rhs,
+            m_scale,
+            code4_lut,
+            None,
+            &mut ws,
+            None,
+            Some(&mut ss_ref),
+            &mut out_ref,
+        )
+        .expect("block ref");
+
+        let cache_scope = crate::bed2bit_gpu::SharedGpuResidentCacheScope::enter();
+        crate::bed2bit_gpu::clear_shared_gpu_resident_cache();
+        let padded_n = bps * 4;
+        let gpu_available =
+            crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(m, padded_n, n_rhs)
+                .ok()
+                .flatten()
+                .is_some();
+
+        // First windowed call populates shared GPU-resident cache when a GPU backend is active.
+        let mut src_win1 = HeGrmSource::Windowed {
+            matrix: WindowedBedMatrix::open_pread(&prefix_str, 1).expect("open pread 1"),
+            bytes_per_snp: bps,
+        };
+        let mut out_win1 = vec![0.0_f32; n_out * n_rhs];
+        let mut ss_win1 = 0.0_f64;
+        apply_grm_to_mat_f32_fused_2bit_from_source(
+            &mut src_win1,
+            &row_flip,
+            &row_mean,
+            &row_inv_sd,
+            &sample_idx,
+            None,
+            64,
+            &rhs,
+            n_rhs,
+            m_scale,
+            None,
+            None,
+            Some(&mut ss_win1),
+            &mut out_win1,
+        )
+        .expect("windowed call 1");
+
+        if gpu_available && crate::bed2bit_gpu::resident_cache_enabled() {
+            assert!(
+                crate::bed2bit_gpu::shared_gpu_resident_cache_is_populated(),
+                "expected windowed HE call to populate shared GPU-resident cache"
+            );
+        }
+
+        // Second windowed call reuses cached GPU matrix and produces matching results.
+        let mut src_win2 = HeGrmSource::Windowed {
+            matrix: WindowedBedMatrix::open_pread(&prefix_str, 1).expect("open pread 2"),
+            bytes_per_snp: bps,
+        };
+        let mut out_win2 = vec![0.0_f32; n_out * n_rhs];
+        let mut ss_win2 = 0.0_f64;
+        apply_grm_to_mat_f32_fused_2bit_from_source(
+            &mut src_win2,
+            &row_flip,
+            &row_mean,
+            &row_inv_sd,
+            &sample_idx,
+            None,
+            64,
+            &rhs,
+            n_rhs,
+            m_scale,
+            None,
+            None,
+            Some(&mut ss_win2),
+            &mut out_win2,
+        )
+        .expect("windowed call 2");
+
+        let ss_rel1 = (ss_win1 - ss_ref).abs() / ss_ref.abs().max(1.0);
+        let ss_rel2 = (ss_win2 - ss_ref).abs() / ss_ref.abs().max(1.0);
+        assert!(
+            ss_rel1 < 1e-5 && ss_rel2 < 1e-5,
+            "HE GPU resident SS mismatch: ref={ss_ref}, win1={ss_win1}, win2={ss_win2}"
+        );
+        let max_diff = out_win2
+            .iter()
+            .zip(out_ref.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_diff < 1e-4, "HE GPU resident out max_diff={max_diff}");
+
+        // Switching to an unkeyed in-memory Resident source must evict the shared cache slot.
+        let mut src_mem = HeGrmSource::Resident {
+            packed_flat: &packed,
+            bytes_per_snp: bps,
+        };
+        let mut out_mem = vec![0.0_f32; n_out * n_rhs];
+        apply_grm_to_mat_f32_fused_2bit_from_source(
+            &mut src_mem,
+            &row_flip,
+            &row_mean,
+            &row_inv_sd,
+            &sample_idx,
+            None,
+            64,
+            &rhs,
+            n_rhs,
+            m_scale,
+            None,
+            None,
+            None,
+            &mut out_mem,
+        )
+        .expect("resident call");
+        assert!(
+            !crate::bed2bit_gpu::shared_gpu_resident_cache_is_populated(),
+            "expected unkeyed Resident source in HE to evict shared GPU-resident cache"
+        );
+
+        crate::bed2bit_gpu::clear_shared_gpu_resident_cache();
+        drop(cache_scope);
+        assert!(
+            !crate::bed2bit_gpu::has_active_shared_gpu_resident_cache_scope(),
+            "expected dropping scope to exit active GPU-resident cache scope"
+        );
+
+        // Standalone HE call outside any outer GS scope must release its temporary GPU cache on return.
+        let mut src_standalone = HeGrmSource::Windowed {
+            matrix: WindowedBedMatrix::open_pread(&prefix_str, 1).expect("open pread standalone"),
+            bytes_per_snp: bps,
+        };
+        let row_maf: Vec<f32> = row_mean
+            .iter()
+            .map(|&mu| (mu * 0.5).clamp(0.01, 0.49))
+            .collect();
+        let y_standalone: Vec<f64> = (0..n_out)
+            .map(|i| ((i as f64) * 0.23).sin() + 0.3 * ((i as f64) * 0.11).cos())
+            .collect();
+        let _ = he_variance_components_with_source_mode(
+            &mut src_standalone,
+            n_samples,
+            &row_flip,
+            &row_maf,
+            &sample_idx,
+            None,
+            &y_standalone,
+            None,
+            0,
+            16,
+            8,
+            64,
+            1e-12,
+            false,
+            16,
+            1e-6,
+            20260512,
+            false,
+            256,
+            None,
+            Some(&row_mean),
+            Some(&row_inv_sd),
+            Some(m_scale as f64),
+            true,
+        )
+        .expect("standalone windowed HE");
+        assert!(
+            !crate::bed2bit_gpu::shared_gpu_resident_cache_is_populated()
+                && !crate::bed2bit_gpu::has_active_shared_gpu_resident_cache_scope(),
+            "expected standalone HE call to release GPU-resident cache before returning"
+        );
+
+        drop(src_standalone);
+        drop(src_win1);
+        drop(src_win2);
         std::fs::remove_dir_all(dir).expect("remove temp BED dir");
     }
 }

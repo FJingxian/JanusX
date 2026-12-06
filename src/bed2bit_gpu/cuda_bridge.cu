@@ -862,6 +862,92 @@ __global__ void bed2bit_unpack_panel_f16(
     }
 }
 
+// 8. Resident 2-bit Matrix Sum-of-Squares (exact f64 per-row Lagrange / raw SS)
+__global__ void bed2bit_resident_ss_kernel(
+    const uint8_t* __restrict__ packed,
+    const float4* __restrict__ row_luts,
+    const uint4* __restrict__ sample_mult,
+    double* __restrict__ partials,
+    uint32_t m_rows,
+    uint32_t bytes_per_snp,
+    uint32_t use_row_indices,
+    uint32_t centered,
+    uint32_t total_warps,
+    const uint32_t* __restrict__ row_indices
+) {
+    const uint32_t warp_id = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp_global = blockIdx.x * 4u + warp_id;
+    double acc = 0.0;
+
+    for (uint32_t row = warp_global; row < m_rows; row += total_warps) {
+        const uint32_t src_row = (use_row_indices != 0u) ? row_indices[row] : row;
+        const uint8_t* row_ptr = packed + static_cast<uint64_t>(src_row) * static_cast<uint64_t>(bytes_per_snp);
+        uint32_t c0 = 0u;
+        uint32_t c1 = 0u;
+        uint32_t c2 = 0u;
+        uint32_t c3 = 0u;
+
+        for (uint32_t b = lane; b < bytes_per_snp; b += 32u) {
+            const uint32_t byte_u8 = static_cast<uint32_t>(row_ptr[b]);
+            const uint4 m4 = sample_mult[b];
+            const uint32_t k0 = byte_u8 & 3u;
+            const uint32_t k1 = (byte_u8 >> 2u) & 3u;
+            const uint32_t k2 = (byte_u8 >> 4u) & 3u;
+            const uint32_t k3 = (byte_u8 >> 6u) & 3u;
+            c0 += (k0 == 0u ? m4.x : 0u) + (k1 == 0u ? m4.y : 0u)
+                + (k2 == 0u ? m4.z : 0u) + (k3 == 0u ? m4.w : 0u);
+            c1 += (k0 == 1u ? m4.x : 0u) + (k1 == 1u ? m4.y : 0u)
+                + (k2 == 1u ? m4.z : 0u) + (k3 == 1u ? m4.w : 0u);
+            c2 += (k0 == 2u ? m4.x : 0u) + (k1 == 2u ? m4.y : 0u)
+                + (k2 == 2u ? m4.z : 0u) + (k3 == 2u ? m4.w : 0u);
+            c3 += (k0 == 3u ? m4.x : 0u) + (k1 == 3u ? m4.y : 0u)
+                + (k2 == 3u ? m4.z : 0u) + (k3 == 3u ? m4.w : 0u);
+        }
+
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            c0 += __shfl_down_sync(0xffffffffu, c0, offset);
+            c1 += __shfl_down_sync(0xffffffffu, c1, offset);
+            c2 += __shfl_down_sync(0xffffffffu, c2, offset);
+            c3 += __shfl_down_sync(0xffffffffu, c3, offset);
+        }
+
+        if (lane == 0u) {
+            const float4 lut = row_luts[row];
+            const double v0 = static_cast<double>(lut.x);
+            const double v1 = static_cast<double>(lut.y);
+            const double v2 = static_cast<double>(lut.z);
+            const double v3 = static_cast<double>(lut.w);
+            const double f0 = static_cast<double>(c0);
+            const double f1 = static_cast<double>(c1);
+            const double f2 = static_cast<double>(c2);
+            const double f3 = static_cast<double>(c3);
+            if (centered != 0u) {
+                const double n_tot = f0 + f1 + f2 + f3;
+                if (n_tot > 0.0) {
+                    const double d01 = v0 - v1;
+                    const double d02 = v0 - v2;
+                    const double d03 = v0 - v3;
+                    const double d12 = v1 - v2;
+                    const double d13 = v1 - v3;
+                    const double d23 = v2 - v3;
+                    const double inv_n = 1.0 / n_tot;
+                    acc += (f0 * inv_n) * (f1 * d01 * d01 + f2 * d02 * d02 + f3 * d03 * d03)
+                         + (f1 * inv_n) * (f2 * d12 * d12 + f3 * d13 * d13)
+                         + (f2 * inv_n) * (f3 * d23 * d23);
+                }
+            } else {
+                acc += f0 * v0 * v0 + f1 * v1 * v1 + f2 * v2 * v2 + f3 * v3 * v3;
+            }
+        }
+    }
+
+    if (lane == 0u && warp_global < total_warps) {
+        partials[warp_global] = acc;
+    }
+}
+
 void launch_fwd_tile(
     uint32_t k_tile,
     dim3 grid,
@@ -1999,6 +2085,78 @@ void jx_cuda_bed2bit_destroy_packed_matrix(JxCudaPackedMatrix* mat) {
     if (mat->buf_luts) cudaFree(mat->buf_luts);
     if (mat->buf_row_idx) cudaFree(mat->buf_row_idx);
     delete mat;
+}
+
+int jx_cuda_bed2bit_resident_ss(
+    JxCudaBed2BitCtx* ctx,
+    const JxCudaPackedMatrix* mat,
+    const uint32_t* sample_mult,
+    uint32_t padded_n,
+    uint32_t centered,
+    double* out_sum_ss_f64,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !mat || !sample_mult || !out_sum_ss_f64) {
+        write_err(err_buf, err_cap, "invalid arguments to cuda resident_ss");
+        return -1;
+    }
+    if (mat->m_rows == 0u || mat->n == 0u) {
+        *out_sum_ss_f64 = 0.0;
+        return 0;
+    }
+    if (padded_n != mat->padded_n) {
+        write_err(err_buf, err_cap, "padded_n mismatch in cuda resident_ss");
+        return -2;
+    }
+    if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) return -2;
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+
+    const uint32_t n_blocks = std::min<uint32_t>((mat->m_rows + 3u) / 4u, 2048u);
+    const uint32_t total_warps = n_blocks * 4u;
+    const size_t mult_bytes = static_cast<size_t>(padded_n) * sizeof(uint32_t);
+    const size_t partials_bytes = static_cast<size_t>(total_warps) * sizeof(double);
+    if (!ensure_device_buffer(ctx->buf_v, ctx->cap_v, mult_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_out, ctx->cap_out, partials_bytes, err_buf, err_cap)) {
+        return -4;
+    }
+
+    std::vector<uint32_t> host_mult(padded_n, 0u);
+    std::memcpy(host_mult.data(), sample_mult, static_cast<size_t>(mat->n) * sizeof(uint32_t));
+    if (!check_cuda(
+            cudaMemcpyAsync(ctx->buf_v, host_mult.data(), mult_bytes, cudaMemcpyHostToDevice, ctx->stream),
+            "H2D sample_mult in resident_ss", err_buf, err_cap)) {
+        return -5;
+    }
+
+    bed2bit_resident_ss_kernel<<<n_blocks, 128, 0, ctx->stream>>>(
+        static_cast<const uint8_t*>(mat->buf_packed),
+        static_cast<const float4*>(mat->buf_luts),
+        static_cast<const uint4*>(ctx->buf_v),
+        static_cast<double*>(ctx->buf_out),
+        mat->m_rows,
+        mat->bytes_per_snp,
+        mat->use_row_indices,
+        centered ? 1u : 0u,
+        total_warps,
+        static_cast<const uint32_t*>(mat->buf_row_idx)
+    );
+
+    std::vector<double> host_partials(total_warps, 0.0);
+    if (!check_cuda(cudaGetLastError(), "resident_ss kernel launch", err_buf, err_cap) ||
+        !check_cuda(
+            cudaMemcpyAsync(host_partials.data(), ctx->buf_out, partials_bytes, cudaMemcpyDeviceToHost, ctx->stream),
+            "D2H partials in resident_ss", err_buf, err_cap) ||
+        !check_cuda(cudaStreamSynchronize(ctx->stream), "sync resident_ss", err_buf, err_cap)) {
+        return -7;
+    }
+
+    double total = 0.0;
+    for (uint32_t i = 0u; i < total_warps; ++i) {
+        total += host_partials[i];
+    }
+    *out_sum_ss_f64 = total;
+    return 0;
 }
 
 int jx_cuda_bed2bit_ztz_resident(

@@ -97,6 +97,7 @@ struct JxMetalBed2BitCtx {
     id<MTLComputePipelineState> pso_sumsq_sg32 = nil;
     id<MTLComputePipelineState> pso_unpack_panel = nil;
     id<MTLComputePipelineState> pso_unpack_panel_f16 = nil;
+    id<MTLComputePipelineState> pso_resident_ss = nil;
     std::string device_name;
     uint64_t max_working_set_bytes = 0;
 
@@ -517,12 +518,13 @@ JxMetalBed2BitCtx* jx_metal_bed2bit_create(
         ctx->pso_sumsq_sg32 = make_pso(device, lib, "bed2bit_fvlmm_row_sumsq_sg32", err_buf, err_cap);
         ctx->pso_unpack_panel = make_pso(device, lib, "bed2bit_unpack_panel_f32", err_buf, err_cap);
         ctx->pso_unpack_panel_f16 = make_pso(device, lib, "bed2bit_unpack_panel_f16", err_buf, err_cap);
+        ctx->pso_resident_ss = make_pso(device, lib, "bed2bit_resident_ss", err_buf, err_cap);
 
         if (!ctx->pso_gemv_k1 || !ctx->pso_fwd_sg8 || !ctx->pso_fwd_sg16 || !ctx->pso_fwd_sg32 ||
             !ctx->pso_zt_k1 || !ctx->pso_red_k1 || !ctx->pso_zt_sg8 || !ctx->pso_zt_sg16 ||
             !ctx->pso_zt_sg32 || !ctx->pso_red_rm || !ctx->pso_sumsq_sg8 ||
             !ctx->pso_sumsq_sg16 || !ctx->pso_sumsq_sg32 || !ctx->pso_unpack_panel ||
-            !ctx->pso_unpack_panel_f16) {
+            !ctx->pso_unpack_panel_f16 || !ctx->pso_resident_ss) {
             delete ctx;
             return nullptr;
         }
@@ -939,28 +941,109 @@ int jx_metal_bed2bit_packed_matrix_write_luts(
     return 0;
 }
 
-int jx_metal_bed2bit_packed_matrix_host_ptr(
-    const JxMetalPackedMatrix* mat,
-    const uint8_t** out_ptr,
-    size_t* out_len
-) {
-    if (!mat || !out_ptr || !out_len || mat->use_row_indices != 0u || mat->buf_packed == nil) {
-        return -1;
-    }
-    const size_t need =
-        static_cast<size_t>(mat->m_rows) * static_cast<size_t>(mat->bytes_per_snp);
-    if ([mat->buf_packed length] < need) {
-        return -2;
-    }
-    *out_ptr = static_cast<const uint8_t*>([mat->buf_packed contents]);
-    *out_len = need;
-    return 0;
-}
-
 void jx_metal_bed2bit_destroy_packed_matrix(JxMetalPackedMatrix* mat) {
     if (!mat) return;
     @autoreleasepool {
         delete mat;
+    }
+}
+
+struct BedResidentSsParams {
+    uint32_t M;
+    uint32_t bytes_per_snp;
+    uint32_t use_row_indices;
+    uint32_t centered;
+    uint32_t total_simds;
+};
+
+int jx_metal_bed2bit_resident_ss(
+    JxMetalBed2BitCtx* ctx,
+    const JxMetalPackedMatrix* mat,
+    const uint32_t* sample_mult,
+    uint32_t padded_n,
+    uint32_t centered,
+    double* out_sum_ss_f64,
+    char* err_buf,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        if (!ctx || !mat || !sample_mult || !out_sum_ss_f64) {
+            write_err(err_buf, err_cap, "invalid arguments to resident_ss");
+            return -1;
+        }
+        if (mat->m_rows == 0u || mat->n == 0u) {
+            *out_sum_ss_f64 = 0.0;
+            return 0;
+        }
+        if (padded_n != mat->padded_n) {
+            write_err(err_buf, err_cap, "padded_n mismatch in resident_ss");
+            return -2;
+        }
+        std::lock_guard<std::mutex> lock(ctx->staging_mu);
+
+        const uint32_t n_tgs = std::min<uint32_t>((mat->m_rows + 3u) / 4u, 2048u);
+        const uint32_t total_simds = n_tgs * 4u;
+        const size_t mult_bytes = static_cast<size_t>(padded_n) * sizeof(uint32_t);
+        const size_t partials_bytes = static_cast<size_t>(total_simds) * sizeof(float);
+        if (!ensure_shared_buffer(ctx->device, ctx->buf_v, ctx->cap_v, mult_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_out, ctx->cap_out, partials_bytes, err_buf, err_cap)) {
+            return -4;
+        }
+
+        uint32_t* mult_dst = static_cast<uint32_t*>([ctx->buf_v contents]);
+        std::memcpy(mult_dst, sample_mult, static_cast<size_t>(mat->n) * sizeof(uint32_t));
+        if (padded_n > mat->n) {
+            std::memset(mult_dst + mat->n, 0, static_cast<size_t>(padded_n - mat->n) * sizeof(uint32_t));
+        }
+
+        BedResidentSsParams params{};
+        params.M = mat->m_rows;
+        params.bytes_per_snp = mat->bytes_per_snp;
+        params.use_row_indices = mat->use_row_indices;
+        params.centered = centered ? 1u : 0u;
+        params.total_simds = total_simds;
+
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        if (cb == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create command buffer for resident_ss");
+            return -5;
+        }
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create compute encoder for resident_ss");
+            return -6;
+        }
+        [enc setComputePipelineState:ctx->pso_resident_ss];
+        [enc setBuffer:mat->buf_packed offset:0 atIndex:0];
+        [enc setBuffer:mat->buf_luts offset:0 atIndex:1];
+        [enc setBuffer:ctx->buf_v offset:0 atIndex:2];
+        [enc setBuffer:ctx->buf_out offset:0 atIndex:3];
+        [enc setBytes:&params length:sizeof(params) atIndex:4];
+        [enc setBuffer:mat->buf_row_idx offset:0 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        if ([cb status] != MTLCommandBufferStatusCompleted) {
+            NSError* err = [cb error];
+            std::string msg = "Metal resident_ss command buffer failed";
+            if (err != nil) {
+                msg += ": ";
+                msg += [[err localizedDescription] UTF8String];
+            }
+            write_err(err_buf, err_cap, msg);
+            return -7;
+        }
+
+        const float* p_src = static_cast<const float*>([ctx->buf_out contents]);
+        double total = 0.0;
+        for (uint32_t i = 0u; i < total_simds; ++i) {
+            total += static_cast<double>(p_src[i]);
+        }
+        *out_sum_ss_f64 = total;
+        return 0;
     }
 }
 

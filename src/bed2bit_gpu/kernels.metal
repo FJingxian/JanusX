@@ -703,3 +703,99 @@ kernel void bed2bit_unpack_panel_f16(
         if (col + 2u < p.N) panel[dst_base + 2u] = half(decode_2bit((byte_u8 >> 4u) & 3u, lut));
     }
 }
+
+// =============================================================================
+// 7. Resident 2-bit Matrix Sum-of-Squares (centered for rrBLUP / raw for HE)
+//    128 threads = 4 simdgroups, 1 simdgroup per SNP row (grid-stride over M).
+//    Uses Lagrange identity in centered mode to avoid FP32 catastrophic
+//    cancellation; outputs one FP32 partial sum per simdgroup for exact f64
+//    host reduction.
+// =============================================================================
+struct BedResidentSsParams {
+    uint M;
+    uint bytes_per_snp;
+    uint use_row_indices;
+    uint centered;
+    uint total_simds;
+};
+
+kernel void bed2bit_resident_ss(
+    device const uchar*   packed      [[buffer(0)]],
+    device const float4*  row_luts    [[buffer(1)]],
+    device const uint4*   sample_mult [[buffer(2)]], // [bytes_per_snp] uint4, tail lanes = 0
+    device float*         partials    [[buffer(3)]], // [total_simds]
+    constant BedResidentSsParams& p   [[buffer(4)]],
+    device const uint*    row_indices [[buffer(5)]],
+    uint tg_id                        [[threadgroup_position_in_grid]],
+    uint simd_id                      [[simdgroup_index_in_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]],
+    uint simds_per_tg                 [[simdgroups_per_threadgroup]]
+) {
+    uint sg_global = tg_id * simds_per_tg + simd_id;
+    float acc = 0.0f;
+
+    for (uint row = sg_global; row < p.M; row += p.total_simds) {
+        uint src_row = (p.use_row_indices != 0u) ? row_indices[row] : row;
+        device const uchar* row_ptr = packed + ulong(src_row) * ulong(p.bytes_per_snp);
+        uint c0 = 0u;
+        uint c1 = 0u;
+        uint c2 = 0u;
+        uint c3 = 0u;
+
+        for (uint b = lane; b < p.bytes_per_snp; b += 32u) {
+            uint byte_u8 = uint(row_ptr[b]);
+            uint4 m4 = sample_mult[b];
+            uint k0 = byte_u8 & 3u;
+            uint k1 = (byte_u8 >> 2u) & 3u;
+            uint k2 = (byte_u8 >> 4u) & 3u;
+            uint k3 = (byte_u8 >> 6u) & 3u;
+            c0 += (k0 == 0u ? m4.x : 0u) + (k1 == 0u ? m4.y : 0u)
+                + (k2 == 0u ? m4.z : 0u) + (k3 == 0u ? m4.w : 0u);
+            c1 += (k0 == 1u ? m4.x : 0u) + (k1 == 1u ? m4.y : 0u)
+                + (k2 == 1u ? m4.z : 0u) + (k3 == 1u ? m4.w : 0u);
+            c2 += (k0 == 2u ? m4.x : 0u) + (k1 == 2u ? m4.y : 0u)
+                + (k2 == 2u ? m4.z : 0u) + (k3 == 2u ? m4.w : 0u);
+            c3 += (k0 == 3u ? m4.x : 0u) + (k1 == 3u ? m4.y : 0u)
+                + (k2 == 3u ? m4.z : 0u) + (k3 == 3u ? m4.w : 0u);
+        }
+
+        c0 = simd_sum(c0);
+        c1 = simd_sum(c1);
+        c2 = simd_sum(c2);
+        c3 = simd_sum(c3);
+
+        if (lane == 0u) {
+            float4 lut = row_luts[row];
+            float f0 = float(c0);
+            float f1 = float(c1);
+            float f2 = float(c2);
+            float f3 = float(c3);
+            if (p.centered != 0u) {
+                float n_tot = f0 + f1 + f2 + f3;
+                if (n_tot > 0.0f) {
+                    float inv_n = 1.0f / n_tot;
+                    float d01 = lut.x - lut.y;
+                    float d02 = lut.x - lut.z;
+                    float d03 = lut.x - lut.w;
+                    float d12 = lut.y - lut.z;
+                    float d13 = lut.y - lut.w;
+                    float d23 = lut.z - lut.w;
+                    float row_ss = (f0 * inv_n) * (f1 * (d01 * d01) + f2 * (d02 * d02) + f3 * (d03 * d03))
+                                 + (f1 * inv_n) * (f2 * (d12 * d12) + f3 * (d13 * d13))
+                                 + (f2 * inv_n) * (f3 * (d23 * d23));
+                    acc += row_ss;
+                }
+            } else {
+                float row_ss = f0 * (lut.x * lut.x)
+                             + f1 * (lut.y * lut.y)
+                             + f2 * (lut.z * lut.z)
+                             + f3 * (lut.w * lut.w);
+                acc += row_ss;
+            }
+        }
+    }
+
+    if (lane == 0u && sg_global < p.total_simds) {
+        partials[sg_global] = acc;
+    }
+}

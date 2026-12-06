@@ -19232,6 +19232,12 @@ def _run_gs_pipeline_impl(
     return_result: bool = False,
 ) -> typing.Optional[dict[str, typing.Any]]:
     resident_tokens: list[int] = []
+    gpu_cache_scope_token: typing.Optional[int] = None
+    if _jxrs is not None and hasattr(_jxrs, "enter_rrblup_gpu_resident_cache_scope"):
+        try:
+            gpu_cache_scope_token = int(_jxrs.enter_rrblup_gpu_resident_cache_scope())
+        except Exception:
+            gpu_cache_scope_token = None
     try:
         return _run_gs_pipeline_impl_body(
             args=args,
@@ -19241,7 +19247,16 @@ def _run_gs_pipeline_impl(
             _resident_tokens=resident_tokens,
         )
     finally:
-        if _jxrs is not None and hasattr(_jxrs, "clear_rrblup_gpu_resident_cache"):
+        if (
+            gpu_cache_scope_token is not None
+            and _jxrs is not None
+            and hasattr(_jxrs, "exit_rrblup_gpu_resident_cache_scope")
+        ):
+            try:
+                _jxrs.exit_rrblup_gpu_resident_cache_scope(gpu_cache_scope_token)
+            except Exception:
+                pass
+        elif _jxrs is not None and hasattr(_jxrs, "clear_rrblup_gpu_resident_cache"):
             try:
                 _jxrs.clear_rrblup_gpu_resident_cache()
             except Exception:

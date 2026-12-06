@@ -3882,7 +3882,6 @@ pub(crate) struct SharedGpuResidentCacheScope {
 }
 
 impl SharedGpuResidentCacheScope {
-    #[cfg(test)]
     pub(crate) fn enter() -> Self {
         Self {
             scope_id: Some(enter_shared_gpu_resident_cache_scope()),
@@ -3941,6 +3940,46 @@ pub(crate) fn digest_u64_pair_opt_usize(vals: Option<&[usize]>) -> (u64, u64) {
             (h1, h2)
         }
     }
+}
+
+/// Peeks the active thread-local GPU-resident cache for a matching dataset prefix without
+/// evicting it, so planners on live-free-memory backends (CUDA/Ascend) can reuse an already
+/// resident prefix without double-counting its footprint against `gpu_budget_bytes()`.
+pub(crate) fn peek_shared_gpu_resident_matching<F>(
+    backend_tag: &str,
+    source_fingerprint: &str,
+    bytes_per_snp: usize,
+    padded_n: usize,
+    m_total: usize,
+    max_resident_rows: usize,
+    allow_partial: bool,
+    verify_prefix: F,
+) -> Option<(usize, Arc<Bed2BitPackedMatrix>)>
+where
+    F: FnOnce(usize) -> ((u64, u64), (u64, u64)),
+{
+    let slot = active_shared_gpu_resident_cache_slot()?;
+    slot.lock().ok().and_then(|guard| {
+        let entry = guard.as_ref()?;
+        let k = &entry.key;
+        if k.backend_tag != backend_tag
+            || k.source_fingerprint != source_fingerprint
+            || k.bytes_per_snp != bytes_per_snp
+            || k.padded_n != padded_n
+            || k.m_total != m_total
+            || k.resident_rows == 0
+            || k.resident_rows > max_resident_rows
+            || (k.resident_rows < m_total && !allow_partial)
+        {
+            return None;
+        }
+        let (row_indices_digest, luts_digest) = verify_prefix(k.resident_rows);
+        if k.row_indices_digest == row_indices_digest && k.luts_digest == luts_digest {
+            Some((k.resident_rows, Arc::clone(&entry.matrix)))
+        } else {
+            None
+        }
+    })
 }
 
 /// Looks up `key` in the active thread-local GPU-resident cache scope; on mismatch, evicts

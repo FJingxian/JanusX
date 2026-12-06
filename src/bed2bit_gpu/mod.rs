@@ -172,6 +172,82 @@ pub(crate) fn format_pcg_gpu_exec_tag(
     }
 }
 
+/// Whether hybrid partial-resident + streaming-tail mode is enabled (default: on).
+/// Set `JX_BED2BIT_GPU_PARTIAL_RESIDENT=0` to force all-or-nothing resident vs. streaming.
+pub(crate) fn partial_resident_enabled() -> bool {
+    !matches!(
+        std::env::var("JX_BED2BIT_GPU_PARTIAL_RESIDENT")
+            .unwrap_or_else(|_| "1".to_string())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+/// Optional cap on GPU-resident SNP rows (`JX_BED2BIT_GPU_RESIDENT_MAX_ROWS=<R>`).
+/// When set to `0 < R < total_rows`, forces hybrid partial-resident mode with at most `R` rows
+/// resident on GPU and the remaining tail streamed.
+pub(crate) fn resident_max_rows_override() -> Option<usize> {
+    std::env::var("JX_BED2BIT_GPU_RESIDENT_MAX_ROWS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+}
+
+/// Plans the largest partial-resident prefix row count `0 < r < total_rows` that satisfies
+/// `fits(r)` under the caller's device and host memory budgets.
+///
+/// Returns `None` if fewer than `min_rows` fit (unless `max_rows_override` is explicitly set,
+/// in which case any `1 <= r <= min(override, total_rows - 1)` that fits is accepted).
+pub(crate) fn plan_partial_resident_rows<F>(
+    total_rows: usize,
+    min_rows: usize,
+    align_rows: usize,
+    max_rows_override: Option<usize>,
+    fits: F,
+) -> Option<usize>
+where
+    F: Fn(usize) -> bool,
+{
+    if total_rows <= 1 {
+        return None;
+    }
+    let upper = max_rows_override
+        .map(|cap| cap.min(total_rows - 1))
+        .unwrap_or(total_rows - 1);
+    let min_r = if max_rows_override.is_some() {
+        1
+    } else {
+        min_rows.max(1)
+    };
+    if upper < min_r || !fits(min_r) {
+        return None;
+    }
+    let best = if fits(upper) {
+        upper
+    } else {
+        let mut lo = min_r;
+        let mut hi = upper;
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fits(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+    if align_rows > 1 && max_rows_override.is_none() {
+        let aligned = (best / align_rows) * align_rows;
+        if aligned >= min_r && fits(aligned) {
+            return Some(aligned);
+        }
+    }
+    Some(best)
+}
+
 /// Minimum FLOP-equivalent (`rows * n * k`) for `Auto` mode to offload a chunk to GPU.
 /// Below this threshold, CPU BLAS is typically faster than GPU command submission overhead.
 const AUTO_MIN_WORK_ELEMENTS: u64 = 4_000_000;
@@ -1247,6 +1323,9 @@ mod gpu_ffi {
             mat: *const c_void,
         ) -> i32;
         #[cfg(jx_ascend_bed2bit)]
+        pub(super) fn jx_ascend_bed2bit_packed_matrix_is_device_resident(mat: *const c_void)
+            -> i32;
+        #[cfg(jx_ascend_bed2bit)]
         pub(super) fn jx_ascend_bed2bit_packed_matrix_set_dense_materialize(
             mat: *mut c_void,
             allow: u32,
@@ -1979,6 +2058,21 @@ impl Bed2BitGpuContext {
         }
         let _ = mat;
         false
+    }
+
+    /// Returns whether `mat` actually resides in GPU/NPU device memory (false when Ascend fell
+    /// back to host RAM due to unpack kernel disabled or HBM allocation failure).
+    pub(crate) fn packed_matrix_is_device_resident(&self, mat: &Bed2BitPackedMatrix) -> bool {
+        #[cfg(jx_ascend_bed2bit)]
+        {
+            if self.backend_tag == "ascend" {
+                return unsafe {
+                    gpu_ffi::jx_ascend_bed2bit_packed_matrix_is_device_resident(mat.raw) != 0
+                };
+            }
+        }
+        let _ = mat;
+        true
     }
 
     /// Locks the approved dense FP32 materialization policy onto a resident matrix so
@@ -3916,5 +4010,35 @@ mod tests {
             10_000,
         );
         assert_eq!(under_min, None);
+    }
+
+    #[test]
+    fn partial_resident_planner_respects_budget_min_threshold_alignment_and_override() {
+        // Total 100,000 rows, budget fits up to 37,500 rows, min 10,000, align 1,024 -> 36,864
+        let planned =
+            super::plan_partial_resident_rows(100_000, 10_000, 1024, None, |r| r <= 37_500);
+        assert_eq!(planned, Some(36_864));
+        assert_eq!(planned.unwrap() % 1024, 0);
+
+        // Budget fits fewer than min_rows -> None (stay pure streaming)
+        let too_small =
+            super::plan_partial_resident_rows(100_000, 10_000, 1024, None, |r| r <= 9_999);
+        assert_eq!(too_small, None);
+
+        // Explicit override clamps upper bound and allows small prefixes for testing
+        let overridden =
+            super::plan_partial_resident_rows(2_000, 1_000, 1024, Some(300), |r| r <= 1_500);
+        assert_eq!(overridden, Some(300));
+
+        // Override still respects fits()
+        let overridden_tight =
+            super::plan_partial_resident_rows(2_000, 1_000, 1024, Some(300), |r| r <= 180);
+        assert_eq!(overridden_tight, Some(180));
+
+        // total_rows <= 1 cannot split into resident + tail
+        assert_eq!(
+            super::plan_partial_resident_rows(1, 1, 1, None, |_| true),
+            None
+        );
     }
 }

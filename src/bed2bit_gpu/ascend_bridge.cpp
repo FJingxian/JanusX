@@ -2413,6 +2413,10 @@ int jx_ascend_bed2bit_packed_matrix_needs_stream_staging(const JxAscendPackedMat
     return (mat && mat->d_packed == nullptr && api.has_unpack_kernel) ? 1 : 0;
 }
 
+int jx_ascend_bed2bit_packed_matrix_is_device_resident(const JxAscendPackedMatrix* mat) {
+    return (mat && (mat->d_packed != nullptr || mat->buf_dense_f32 != nullptr)) ? 1 : 0;
+}
+
 void jx_ascend_bed2bit_packed_matrix_set_dense_materialize(
     JxAscendPackedMatrix* mat,
     uint32_t allow

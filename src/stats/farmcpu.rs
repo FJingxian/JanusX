@@ -51,6 +51,7 @@ use crate::bedmath::{
 };
 use crate::blas::{
     cblas_dgemm_dispatch, CblasInt, OpenBlasThreadGuard, CBLAS_NO_TRANS, CBLAS_ROW_MAJOR,
+    CBLAS_TRANS,
 };
 use crate::brent::brent_minimize;
 use crate::eigh::symmetric_eigh_f64_row_major;
@@ -510,10 +511,11 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 struct FarmcpuExactRemPrepared {
     n: usize,
     p: usize,
-    y_flat: Vec<f64>,
     rank_x: usize,
     x_flat: Vec<f64>,
     ixx: Vec<f64>,
+    xtx: Vec<f64>,
+    xty_resid: Vec<f64>,
     y_resid: Vec<f64>,
     y_resid_ss: f64,
 }
@@ -2292,35 +2294,60 @@ fn prepare_farmcpu_exact_rem(
     if x.len() != n * p {
         return Err("invalid X length in ll score".to_string());
     }
-    let (ixx, rank_x) = pinv_for_row_major_x_with_rank(x, n, p)?;
+    // Center y before forming X^T y whenever column 0 is a unit intercept so
+    // large constant offsets (e.g. y + 1e8) do not contaminate the OLS projection.
+    let has_unit_intercept = (0..n).all(|i| (x[i * p] - 1.0_f64).abs() <= 1e-12);
+    let y_mean = if has_unit_intercept {
+        y.iter().sum::<f64>() / (n as f64)
+    } else {
+        0.0_f64
+    };
+    let mut xtx = vec![0.0_f64; p * p];
+    let mut xty = vec![0.0_f64; p];
+    for i in 0..n {
+        let yi = y[i] - y_mean;
+        let row = &x[i * p..(i + 1) * p];
+        for a in 0..p {
+            let va = row[a];
+            xty[a] += va * yi;
+            for b in a..p {
+                xtx[a * p + b] += va * row[b];
+            }
+        }
+    }
+    for a in 0..p {
+        for b in 0..a {
+            xtx[a * p + b] = xtx[b * p + a];
+        }
+    }
+    let (ixx, rank_x) = pinv_xtx_with_rank(&xtx, p)?;
     if rank_x == 0 || rank_x >= n {
         return Err(format!(
             "invalid fixed-effect rank for exact FarmCPU REML: rank_x={rank_x}, n={n}"
         ));
     }
-    let mut xty = vec![0.0_f64; p];
-    for i in 0..n {
-        let yi = y[i];
-        let row = &x[i * p..(i + 1) * p];
-        for a in 0..p {
-            xty[a] += row[a] * yi;
-        }
-    }
     let mut beta_y = vec![0.0_f64; p];
     matvec_into(&ixx, p, &xty, &mut beta_y);
     let mut y_resid = vec![0.0_f64; n];
+    let mut xty_resid = vec![0.0_f64; p];
+    let mut y_resid_ss = 0.0_f64;
     for i in 0..n {
         let row = &x[i * p..(i + 1) * p];
-        y_resid[i] = y[i] - dot(row, &beta_y);
+        let yr = (y[i] - y_mean) - dot(row, &beta_y);
+        y_resid[i] = yr;
+        y_resid_ss += yr * yr;
+        for a in 0..p {
+            xty_resid[a] += row[a] * yr;
+        }
     }
-    let y_resid_ss = y_resid.iter().map(|v| v * v).sum::<f64>();
     Ok(FarmcpuExactRemPrepared {
         n,
         p,
-        y_flat: y.to_vec(),
         rank_x,
         x_flat: x.to_vec(),
         ixx,
+        xtx,
+        xty_resid,
         y_resid,
         y_resid_ss,
     })
@@ -2410,9 +2437,6 @@ fn farmcpu_ll_score_from_sample_major_prepared(
         }
     }
 
-    // Stage1 evaluates several (window, lead-count) combinations in parallel,
-    // so keep each exact eigh single-threaded to avoid nested BLAS oversubscription.
-    let _blas_guard = OpenBlasThreadGuard::enter(1);
     let (evals_all, evecs_all, _eig_backend) = symmetric_eigh_f64_row_major(&a_star, k)?;
     if evals_all.is_empty() {
         return Err("exact FarmCPU REML eigendecomposition returned empty spectrum".to_string());
@@ -2567,11 +2591,13 @@ fn farmcpu_ll_score_from_sample_major_legacy_prepared(
         }
     }
 
+    // Use y_resid = y - X beta_ols (exact profile-likelihood invariance under y -> y - X b0)
+    // and evaluate part222 directly from residuals without quadratic expansion.
     let mut u1tx = vec![0.0_f64; r * p];
     let mut u1ty = vec![0.0_f64; r];
     for row in 0..n {
         let x_row = &prepared.x_flat[row * p..(row + 1) * p];
-        let yi = prepared.y_flat[row];
+        let yi = prepared.y_resid[row];
         let u1_row = &u1[row * r..(row + 1) * r];
         for comp in 0..r {
             let uval = u1_row[comp];
@@ -2592,7 +2618,7 @@ fn farmcpu_ll_score_from_sample_major_legacy_prepared(
         for comp in 0..r {
             proj_y += u1_row[comp] * u1ty[comp];
         }
-        y_resid[row] = prepared.y_flat[row] - proj_y;
+        y_resid[row] = prepared.y_resid[row] - proj_y;
         for a in 0..p {
             let mut proj_x = 0.0_f64;
             for comp in 0..r {
@@ -2618,12 +2644,18 @@ fn farmcpu_ll_score_from_sample_major_legacy_prepared(
 
     let mut best_ll = f64::NEG_INFINITY;
     let delta_end_inclusive = delta_end + 1e-12_f64;
+    let part11 = (n as f64) * (2.0_f64 * std::f64::consts::PI).ln();
+    let mut beta1 = vec![0.0_f64; p * p];
+    let mut beta3 = vec![0.0_f64; p];
+    let mut beta_mat = vec![0.0_f64; p * p];
+    let mut beta_rhs = vec![0.0_f64; p];
+    let mut beta = vec![0.0_f64; p];
     let mut expv = delta_start;
     while expv <= delta_end_inclusive {
         let delta = expv.exp();
         if delta.is_finite() && delta > 0.0_f64 {
-            let mut beta1 = vec![0.0_f64; p * p];
-            let mut beta3 = vec![0.0_f64; p];
+            beta1.fill(0.0_f64);
+            beta3.fill(0.0_f64);
             let mut part12 = 0.0_f64;
             if r > 0 {
                 for comp in 0..r {
@@ -2646,8 +2678,6 @@ fn farmcpu_ll_score_from_sample_major_legacy_prepared(
             }
             if part12.is_finite() {
                 let delta_inv = 1.0_f64 / delta;
-                let mut beta_mat = vec![0.0_f64; p * p];
-                let mut beta_rhs = vec![0.0_f64; p];
                 for a in 0..p {
                     beta_rhs[a] = beta3[a] + x_resid_t_y_resid[a] * delta_inv;
                     for b in 0..p {
@@ -2656,10 +2686,8 @@ fn farmcpu_ll_score_from_sample_major_legacy_prepared(
                     }
                 }
                 let beta_pinv = pinv_square_svd(&beta_mat, p, pinv_rcond)?;
-                let mut beta = vec![0.0_f64; p];
                 matvec_into(&beta_pinv, p, &beta_rhs, &mut beta);
 
-                let part11 = (n as f64) * (2.0_f64 * std::f64::consts::PI).ln();
                 let part13 = ((n - r) as f64) * delta.ln();
                 let part1 = -0.5_f64 * (part11 + part12 + part13);
 
@@ -2696,6 +2724,243 @@ fn farmcpu_ll_score_from_sample_major_legacy_prepared(
         return Err("legacy FarmCPU ll scorer failed to find a finite optimum".to_string());
     }
     Ok(-2.0_f64 * best_ll)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn farmcpu_ll_score_from_legacy_sufficient_stats(
+    n: usize,
+    p: usize,
+    d: &[f64],
+    u1tx: &[f64],
+    u1ty: &[f64],
+    x_resid_t_x_resid: &[f64],
+    x_resid_t_y_resid: &[f64],
+    y_resid_ss: f64,
+    delta_start: f64,
+    delta_end: f64,
+    delta_step: f64,
+    pinv_rcond: f64,
+) -> Result<f64, String> {
+    let r = d.len();
+    let mut best_ll = f64::NEG_INFINITY;
+    let delta_end_inclusive = delta_end + 1e-12_f64;
+    let part11 = (n as f64) * (2.0_f64 * std::f64::consts::PI).ln();
+    let mut beta1 = vec![0.0_f64; p * p];
+    let mut beta3 = vec![0.0_f64; p];
+    let mut beta_mat = vec![0.0_f64; p * p];
+    let mut beta_rhs = vec![0.0_f64; p];
+    let mut beta = vec![0.0_f64; p];
+    let mut expv = delta_start;
+    while expv <= delta_end_inclusive {
+        let delta = expv.exp();
+        if delta.is_finite() && delta > 0.0_f64 {
+            beta1.fill(0.0_f64);
+            beta3.fill(0.0_f64);
+            let mut part12 = 0.0_f64;
+            if r > 0 {
+                for comp in 0..r {
+                    let denom = d[comp] + delta;
+                    if !(denom.is_finite() && denom > 0.0_f64) {
+                        part12 = f64::NAN;
+                        break;
+                    }
+                    let w = 1.0_f64 / denom;
+                    part12 += denom.ln();
+                    let u_row = &u1tx[comp * p..(comp + 1) * p];
+                    for a in 0..p {
+                        beta3[a] += u_row[a] * w * u1ty[comp];
+                        let ua = u_row[a] * w;
+                        for b in 0..p {
+                            beta1[a * p + b] += ua * u_row[b];
+                        }
+                    }
+                }
+            }
+            if part12.is_finite() {
+                let delta_inv = 1.0_f64 / delta;
+                for a in 0..p {
+                    beta_rhs[a] = beta3[a] + x_resid_t_y_resid[a] * delta_inv;
+                    for b in 0..p {
+                        beta_mat[a * p + b] =
+                            beta1[a * p + b] + x_resid_t_x_resid[a * p + b] * delta_inv;
+                    }
+                }
+                let beta_pinv = pinv_square_svd(&beta_mat, p, pinv_rcond)?;
+                matvec_into(&beta_pinv, p, &beta_rhs, &mut beta);
+
+                let part13 = ((n - r) as f64) * delta.ln();
+                let part1 = -0.5_f64 * (part11 + part12 + part13);
+
+                let mut part221 = 0.0_f64;
+                if r > 0 {
+                    for comp in 0..r {
+                        let u_row = &u1tx[comp * p..(comp + 1) * p];
+                        let resid_u = u1ty[comp] - dot(u_row, &beta);
+                        part221 += (resid_u * resid_u) / (d[comp] + delta);
+                    }
+                }
+
+                let mut quad_beta = 0.0_f64;
+                for a in 0..p {
+                    let ba = beta[a];
+                    let mut row_acc = 0.0_f64;
+                    for b in 0..p {
+                        row_acc += x_resid_t_x_resid[a * p + b] * beta[b];
+                    }
+                    quad_beta += ba * row_acc;
+                }
+                let part222 = (y_resid_ss - 2.0_f64 * dot(&beta, x_resid_t_y_resid) + quad_beta)
+                    .max(0.0_f64)
+                    / delta;
+
+                let sigma_term = (part221 + part222) / (n as f64);
+                if sigma_term.is_finite() && sigma_term > 0.0_f64 {
+                    let part2 = -0.5_f64 * ((n as f64) + (n as f64) * sigma_term.ln());
+                    let ll = part1 + part2;
+                    if ll > best_ll {
+                        best_ll = ll;
+                    }
+                }
+            }
+        }
+        expv += delta_step;
+    }
+
+    if !best_ll.is_finite() {
+        return Err("legacy FarmCPU ll scorer failed to find a finite optimum".to_string());
+    }
+    Ok(-2.0_f64 * best_ll)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn farmcpu_ll_score_from_gram_legacy_prepared(
+    prepared: &FarmcpuExactRemPrepared,
+    gtg: &[f64],
+    gtx: &[f64],
+    gty: &[f64],
+    k: usize,
+    any_zero_var: bool,
+    delta_exp_start: f64,
+    delta_exp_end: f64,
+    delta_step: f64,
+    svd_eps: f64,
+    pinv_rcond: f64,
+) -> Result<f64, String> {
+    let n = prepared.n;
+    let p = prepared.p;
+    if k == 0 {
+        return Err("legacy FarmCPU ll scorer received zero candidate markers".to_string());
+    }
+    if gtg.len() != k.saturating_mul(k) || gtx.len() != k.saturating_mul(p) || gty.len() != k {
+        return Err("invalid Gram/cross-product lengths in legacy FarmCPU ll score".to_string());
+    }
+    if !(delta_step.is_finite() && delta_step > 0.0_f64) {
+        return Err("legacy FarmCPU ll scorer requires finite delta_step > 0".to_string());
+    }
+    if !(svd_eps.is_finite() && svd_eps >= 0.0_f64) {
+        return Err("legacy FarmCPU ll scorer requires finite svd_eps >= 0".to_string());
+    }
+    if !(pinv_rcond.is_finite() && pinv_rcond >= 0.0_f64) {
+        return Err("legacy FarmCPU ll scorer requires finite pinv_rcond >= 0".to_string());
+    }
+
+    let (delta_start, delta_end) = if n <= 1 || any_zero_var {
+        (100.0_f64, 100.0_f64)
+    } else {
+        (delta_exp_start, delta_exp_end)
+    };
+    if delta_start > delta_end {
+        return Err("legacy FarmCPU ll scorer received empty delta grid".to_string());
+    }
+
+    let mut gtg_sym = vec![0.0_f64; k * k];
+    for a in 0..k {
+        gtg_sym[a * k + a] = gtg[a * k + a];
+        for b in (a + 1)..k {
+            let v = 0.5_f64 * (gtg[a * k + b] + gtg[b * k + a]);
+            gtg_sym[a * k + b] = v;
+            gtg_sym[b * k + a] = v;
+        }
+    }
+
+    let (evals_all, evecs_all, _eig_backend) = symmetric_eigh_f64_row_major(&gtg_sym, k)?;
+    let max_eval = evals_all.last().copied().unwrap_or(0.0_f64).max(0.0_f64);
+    let tol = (svd_eps * svd_eps).max(max_eval * 1e-13_f64);
+    let keep_cols: Vec<usize> = evals_all
+        .iter()
+        .copied()
+        .enumerate()
+        .filter_map(|(idx, ev)| if ev > tol { Some(idx) } else { None })
+        .collect();
+    let r = keep_cols.len();
+    if r > n {
+        return Err(format!(
+            "Gram legacy FarmCPU ll rank exceeds sample count: r={r}, n={n}"
+        ));
+    }
+
+    let mut d = Vec::with_capacity(r);
+    let mut u1tx = vec![0.0_f64; r * p];
+    let mut u1ty = vec![0.0_f64; r];
+    for (comp, &eig_col) in keep_cols.iter().enumerate() {
+        let ev = evals_all[eig_col];
+        d.push(ev);
+        let inv_s = 1.0_f64 / ev.sqrt();
+        let mut acc_y = 0.0_f64;
+        let u1tx_row = &mut u1tx[comp * p..(comp + 1) * p];
+        for j in 0..k {
+            let v_ji = evecs_all[j * k + eig_col];
+            acc_y += v_ji * gty[j];
+            let gtx_row = &gtx[j * p..(j + 1) * p];
+            for a in 0..p {
+                u1tx_row[a] += v_ji * gtx_row[a];
+            }
+        }
+        u1ty[comp] = acc_y * inv_s;
+        for a in 0..p {
+            u1tx_row[a] *= inv_s;
+        }
+    }
+
+    let mut x_resid_t_x_resid = prepared.xtx.clone();
+    let mut x_resid_t_y_resid = prepared.xty_resid.clone();
+    let mut u1ty_ss = 0.0_f64;
+    for comp in 0..r {
+        let uy = u1ty[comp];
+        u1ty_ss += uy * uy;
+        let u_row = &u1tx[comp * p..(comp + 1) * p];
+        for a in 0..p {
+            let ua = u_row[a];
+            x_resid_t_y_resid[a] -= ua * uy;
+            for b in a..p {
+                x_resid_t_x_resid[a * p + b] -= ua * u_row[b];
+            }
+        }
+    }
+    for a in 0..p {
+        if x_resid_t_x_resid[a * p + a] < 0.0_f64 {
+            x_resid_t_x_resid[a * p + a] = 0.0_f64;
+        }
+        for b in 0..a {
+            x_resid_t_x_resid[a * p + b] = x_resid_t_x_resid[b * p + a];
+        }
+    }
+    let y_resid_ss = (prepared.y_resid_ss - u1ty_ss).max(0.0_f64);
+
+    farmcpu_ll_score_from_legacy_sufficient_stats(
+        n,
+        p,
+        &d,
+        &u1tx,
+        &u1ty,
+        &x_resid_t_x_resid,
+        &x_resid_t_y_resid,
+        y_resid_ss,
+        delta_start,
+        delta_end,
+        delta_step,
+        pinv_rcond,
+    )
 }
 
 pub(crate) fn farmcpu_super_keep_from_sample_major(
@@ -3353,27 +3618,6 @@ fn pinv_square_svd(a_flat: &[f64], q: usize, rcond: f64) -> Result<Vec<f64>, Str
     Ok(inverse)
 }
 
-fn pinv_for_row_major_x_with_rank(
-    x_flat: &[f64],
-    n: usize,
-    q: usize,
-) -> Result<(Vec<f64>, usize), String> {
-    if x_flat.len() != n.saturating_mul(q) {
-        return Err("X shape mismatch for X'X pseudo-inverse".to_string());
-    }
-    let mut xtx = vec![0.0_f64; q * q];
-    for i in 0..n {
-        let row = &x_flat[i * q..(i + 1) * q];
-        for a in 0..q {
-            let va = row[a];
-            for b in 0..q {
-                xtx[a * q + b] += va * row[b];
-            }
-        }
-    }
-    pinv_xtx_with_rank(&xtx, q)
-}
-
 #[inline]
 fn farmcpu_raw_qtn_threshold_override() -> Option<f64> {
     if let Ok(raw) = std::env::var("JX_FARMCPU_RAW_QTN_THRESHOLD") {
@@ -3425,12 +3669,26 @@ fn farmcpu_best_rem_lead_set(
         });
     }
 
+    // Pin OpenBLAS to 1 thread once outside the Rayon parallel sections so
+    // worker threads never race on the process-global BLAS thread count.
+    let _blas_guard = OpenBlasThreadGuard::enter(1);
     let rem_task = || {
         // Ranking depends on this iteration's FEM p-values and window size,
         // not the requested number of leads. Share it across nbin candidates
         // only within this REM search; never reuse scores across iterations.
+        struct PerSizeRemBundle {
+            ranked: Vec<usize>,
+            sample_major: Vec<f64>, // row-major (n, max_k)
+            gtg: Vec<f64>,          // row-major (max_k, max_k)
+            gtx: Vec<f64>,          // row-major (max_k, p)
+            gty: Vec<f64>,          // len max_k
+            col_zero_var: Vec<bool>,
+        }
+
+        let rem_prep_ref = rem_prepared.as_ref().expect("prepared REM scorer missing");
+        let p_rem = rem_prep_ref.p;
         let max_leads = nbin_vals.iter().copied().max().unwrap_or(0);
-        let ranked_by_size: HashMap<i64, Vec<usize>> = if max_leads > 0 {
+        let bundles_by_size: HashMap<i64, Result<PerSizeRemBundle, String>> = if max_leads > 0 {
             let mut unique_sizes: Vec<i64> = szbin_i64.to_vec();
             unique_sizes.sort_unstable();
             unique_sizes.dedup();
@@ -3439,44 +3697,185 @@ fn farmcpu_best_rem_lead_set(
                 .map(|sz| {
                     let mut ranked = rank_bin_leads(sz, femp, global_pos);
                     ranked.truncate(max_leads);
-                    (sz, ranked)
+                    let max_k = ranked.len();
+                    if max_k == 0 {
+                        return (
+                            sz,
+                            Ok(PerSizeRemBundle {
+                                ranked,
+                                sample_major: Vec::new(),
+                                gtg: Vec::new(),
+                                gtx: Vec::new(),
+                                gty: Vec::new(),
+                                col_zero_var: Vec::new(),
+                            }),
+                        );
+                    }
+                    let sample_major = match packed_source.decode_rows_to_sample_major(
+                        &ranked,
+                        row_indices,
+                        sample_idx,
+                        row_flip,
+                        row_maf,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return (sz, Err(e)),
+                    };
+                    let mut col_zero_var = vec![false; max_k];
+                    if n <= 1 {
+                        col_zero_var.fill(true);
+                    } else {
+                        let inv_n = 1.0_f64 / (n as f64);
+                        for col in 0..max_k {
+                            let mut mean = 0.0_f64;
+                            for row in 0..n {
+                                mean += sample_major[row * max_k + col];
+                            }
+                            mean *= inv_n;
+                            let mut ss = 0.0_f64;
+                            for row in 0..n {
+                                let z = sample_major[row * max_k + col] - mean;
+                                ss += z * z;
+                            }
+                            if ss / ((n - 1) as f64) == 0.0_f64 {
+                                col_zero_var[col] = true;
+                            }
+                        }
+                    }
+
+                    let mut gtg = Vec::new();
+                    let mut gtx = Vec::new();
+                    let mut gty = Vec::new();
+                    if matches!(raw_rem_scorer, FarmcpuRawRemScorer::LegacyPrepared) && n > 1 {
+                        gtg = vec![0.0_f64; max_k * max_k];
+                        gtx = vec![0.0_f64; max_k * p_rem];
+                        gty = vec![0.0_f64; max_k];
+                        unsafe {
+                            cblas_dgemm_dispatch(
+                                CBLAS_ROW_MAJOR,
+                                CBLAS_TRANS,
+                                CBLAS_NO_TRANS,
+                                max_k as CblasInt,
+                                max_k as CblasInt,
+                                n as CblasInt,
+                                1.0,
+                                sample_major.as_ptr(),
+                                max_k as CblasInt,
+                                sample_major.as_ptr(),
+                                max_k as CblasInt,
+                                0.0,
+                                gtg.as_mut_ptr(),
+                                max_k as CblasInt,
+                            );
+                            cblas_dgemm_dispatch(
+                                CBLAS_ROW_MAJOR,
+                                CBLAS_TRANS,
+                                CBLAS_NO_TRANS,
+                                max_k as CblasInt,
+                                p_rem as CblasInt,
+                                n as CblasInt,
+                                1.0,
+                                sample_major.as_ptr(),
+                                max_k as CblasInt,
+                                rem_prep_ref.x_flat.as_ptr(),
+                                p_rem as CblasInt,
+                                0.0,
+                                gtx.as_mut_ptr(),
+                                p_rem as CblasInt,
+                            );
+                            cblas_dgemm_dispatch(
+                                CBLAS_ROW_MAJOR,
+                                CBLAS_TRANS,
+                                CBLAS_NO_TRANS,
+                                max_k as CblasInt,
+                                1 as CblasInt,
+                                n as CblasInt,
+                                1.0,
+                                sample_major.as_ptr(),
+                                max_k as CblasInt,
+                                rem_prep_ref.y_resid.as_ptr(),
+                                1 as CblasInt,
+                                0.0,
+                                gty.as_mut_ptr(),
+                                1 as CblasInt,
+                            );
+                        }
+                    }
+                    (
+                        sz,
+                        Ok(PerSizeRemBundle {
+                            ranked,
+                            sample_major,
+                            gtg,
+                            gtx,
+                            gty,
+                            col_zero_var,
+                        }),
+                    )
                 })
                 .collect()
         } else {
             HashMap::new()
         };
+
         combine
             .par_iter()
             .map(|&(sz, nn)| {
-                let mut leadidx = ranked_by_size
-                    .get(&sz)
-                    .map(|ranked| ranked[..ranked.len().min(nn)].to_vec())
-                    .unwrap_or_default();
-                leadidx.sort_unstable();
-                let sample_major = packed_source.decode_rows_to_sample_major(
-                    &leadidx,
-                    row_indices,
-                    sample_idx,
-                    row_flip,
-                    row_maf,
-                );
-                let sample_major = match sample_major {
-                    Ok(v) => v,
-                    Err(_) => {
-                        return FarmcpuRemComboResult {
-                            sz,
-                            n_lead: nn,
-                            score: f64::INFINITY,
-                            leadidx,
-                        }
-                    }
+                let Some(Ok(bundle)) = bundles_by_size.get(&sz) else {
+                    return FarmcpuRemComboResult {
+                        sz,
+                        n_lead: nn,
+                        score: f64::INFINITY,
+                        leadidx: Vec::new(),
+                    };
                 };
+                let max_k = bundle.ranked.len();
+                let k = max_k.min(nn);
+                let mut leadidx = bundle.ranked[..k].to_vec();
+                leadidx.sort_unstable();
+                if k == 0 {
+                    return FarmcpuRemComboResult {
+                        sz,
+                        n_lead: nn,
+                        score: f64::INFINITY,
+                        leadidx,
+                    };
+                }
                 let score = match raw_rem_scorer {
+                    FarmcpuRawRemScorer::LegacyPrepared if n > k && !bundle.gtg.is_empty() => {
+                        let any_zero_var = bundle.col_zero_var[..k].iter().any(|&z| z);
+                        let mut gtg_sub = vec![0.0_f64; k * k];
+                        for r in 0..k {
+                            gtg_sub[r * k..(r + 1) * k]
+                                .copy_from_slice(&bundle.gtg[r * max_k..r * max_k + k]);
+                        }
+                        let gtx_sub = &bundle.gtx[..k * p_rem];
+                        let gty_sub = &bundle.gty[..k];
+                        farmcpu_ll_score_from_gram_legacy_prepared(
+                            rem_prep_ref,
+                            &gtg_sub,
+                            gtx_sub,
+                            gty_sub,
+                            k,
+                            any_zero_var,
+                            -5.0,
+                            5.0,
+                            0.1,
+                            1e-8,
+                            1e-12,
+                        )
+                    }
                     FarmcpuRawRemScorer::LegacyPrepared => {
+                        let mut sample_major_sub = vec![0.0_f64; n * k];
+                        for row in 0..n {
+                            sample_major_sub[row * k..(row + 1) * k].copy_from_slice(
+                                &bundle.sample_major[row * max_k..row * max_k + k],
+                            );
+                        }
                         farmcpu_ll_score_from_sample_major_legacy_prepared(
-                            rem_prepared.as_ref().expect("prepared REM scorer missing"),
-                            &sample_major,
-                            leadidx.len(),
+                            rem_prep_ref,
+                            &sample_major_sub,
+                            k,
                             -5.0,
                             5.0,
                             0.1,
@@ -3485,10 +3884,16 @@ fn farmcpu_best_rem_lead_set(
                         )
                     }
                     FarmcpuRawRemScorer::ExactSpectrum => {
+                        let mut sample_major_sub = vec![0.0_f64; n * k];
+                        for row in 0..n {
+                            sample_major_sub[row * k..(row + 1) * k].copy_from_slice(
+                                &bundle.sample_major[row * max_k..row * max_k + k],
+                            );
+                        }
                         farmcpu_ll_score_from_sample_major_prepared(
-                            rem_prepared.as_ref().expect("prepared REM scorer missing"),
-                            &sample_major,
-                            leadidx.len(),
+                            rem_prep_ref,
+                            &sample_major_sub,
+                            k,
                             -5.0,
                             5.0,
                             1e-4,
@@ -7464,7 +7869,11 @@ mod tests {
 
 #[cfg(test)]
 mod farmcpu_output_format_tests {
-    use super::{append_farmcpu_output_row, farmcpu_qtn_source_row};
+    use super::{
+        append_farmcpu_output_row, farmcpu_ll_score_from_gram_legacy_prepared,
+        farmcpu_ll_score_from_sample_major_legacy_prepared, farmcpu_qtn_source_row,
+        prepare_farmcpu_exact_rem,
+    };
 
     #[test]
     fn qtn_source_row_prefers_original_source_mapping_over_compact_row_index() {
@@ -7515,5 +7924,140 @@ mod farmcpu_output_format_tests {
             qtn,
             "1\t10\trs1\tA\tG\t0.1235\t0.1000\t0.2500\t0.1250\t4.0000e0\t3.0000e-2\t19\n"
         );
+    }
+
+    #[test]
+    fn farmcpu_legacy_rem_gram_matches_svd_exactly() {
+        let n = 300usize;
+        let k = 40usize;
+        let p = 5usize;
+
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || -> u64 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state
+        };
+        let mut next_f64 = || -> f64 { ((next_u64() >> 11) as f64) / ((1u64 << 53) as f64) - 0.5 };
+
+        let mut x = vec![0.0_f64; n * p];
+        for i in 0..n {
+            x[i * p] = 1.0;
+            for a in 1..p {
+                x[i * p + a] = next_f64() * 2.0;
+            }
+        }
+        let mut y_base = vec![0.0_f64; n];
+        for i in 0..n {
+            y_base[i] = 0.7 * x[i * p + 1] - 0.4 * x[i * p + 2] + next_f64();
+        }
+        let mut g_base = vec![0.0_f64; n * k];
+        for i in 0..n {
+            for j in 0..k {
+                g_base[i * k + j] = (next_u64() % 3) as f64;
+            }
+        }
+
+        let run_case = |label: &str, y: &[f64], g: &[f64]| -> (f64, f64) {
+            let prepared = prepare_farmcpu_exact_rem(y, &x, n, p).expect("prepare");
+            let svd_score = farmcpu_ll_score_from_sample_major_legacy_prepared(
+                &prepared, g, k, -5.0, 5.0, 0.1, 1e-8, 1e-12,
+            )
+            .expect("svd score");
+
+            let mut gtg = vec![0.0_f64; k * k];
+            let mut gtx = vec![0.0_f64; k * p];
+            let mut gty_resid = vec![0.0_f64; k];
+            let mut any_zero_var = false;
+            for col in 0..k {
+                let mut mean = 0.0_f64;
+                for row in 0..n {
+                    mean += g[row * k + col];
+                }
+                mean /= n as f64;
+                let mut ss = 0.0_f64;
+                for row in 0..n {
+                    let z = g[row * k + col] - mean;
+                    ss += z * z;
+                }
+                if ss / ((n - 1) as f64) == 0.0_f64 {
+                    any_zero_var = true;
+                }
+            }
+            for row in 0..n {
+                let g_row = &g[row * k..(row + 1) * k];
+                let x_row = &x[row * p..(row + 1) * p];
+                let yr = prepared.y_resid[row];
+                for a in 0..k {
+                    let ga = g_row[a];
+                    gty_resid[a] += ga * yr;
+                    for b in 0..k {
+                        gtg[a * k + b] += ga * g_row[b];
+                    }
+                    for c in 0..p {
+                        gtx[a * p + c] += ga * x_row[c];
+                    }
+                }
+            }
+            let gram_score = farmcpu_ll_score_from_gram_legacy_prepared(
+                &prepared,
+                &gtg,
+                &gtx,
+                &gty_resid,
+                k,
+                any_zero_var,
+                -5.0,
+                5.0,
+                0.1,
+                1e-8,
+                1e-12,
+            )
+            .expect("gram score");
+            let diff = (svd_score - gram_score).abs();
+            assert!(
+                diff < 1e-7,
+                "{label}: svd_score={svd_score}, gram_score={gram_score}, diff={diff}"
+            );
+            (svd_score, gram_score)
+        };
+
+        // (a) standard full-rank
+        let (base_svd, _base_gram) = run_case("standard", &y_base, &g_base);
+
+        // (b) rank-deficient / duplicated columns
+        let mut g_rank_def = g_base.clone();
+        for i in 0..n {
+            g_rank_def[i * k + 5] = g_rank_def[i * k + 1];
+            g_rank_def[i * k + 17] = 2.0 * g_rank_def[i * k + 2];
+        }
+        run_case("rank_deficient", &y_base, &g_rank_def);
+
+        // (c) zero-variance column
+        let mut g_zero_var = g_base.clone();
+        for i in 0..n {
+            g_zero_var[i * k + 10] = 1.0;
+        }
+        run_case("zero_var", &y_base, &g_zero_var);
+
+        // (d) large-mean y (+1000.0 and +1e8): verify both Gram-vs-SVD parity
+        // and shift invariance against the unshifted baseline.
+        for &(label, shift) in &[
+            ("large_mean_1e3", 1_000.0_f64),
+            ("large_mean_1e8", 1.0e8_f64),
+        ] {
+            let y_shifted: Vec<f64> = y_base.iter().map(|&v| v + shift).collect();
+            let (svd_shifted, gram_shifted) = run_case(label, &y_shifted, &g_base);
+            assert!(
+                (svd_shifted - base_svd).abs() < 1e-6,
+                "{label}: svd shift drift={}, base={base_svd}, shifted={svd_shifted}",
+                (svd_shifted - base_svd).abs()
+            );
+            assert!(
+                (gram_shifted - base_svd).abs() < 1e-6,
+                "{label}: gram shift drift={}, base={base_svd}, shifted={gram_shifted}",
+                (gram_shifted - base_svd).abs()
+            );
+        }
     }
 }

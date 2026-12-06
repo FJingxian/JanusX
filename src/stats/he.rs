@@ -17,6 +17,7 @@ use crate::gload::WindowedBedMatrix;
 use crate::linalg::{cholesky_inplace, cholesky_solve_into};
 use crate::packed::bed_packed_row_flip_mask;
 use crate::pipeline::run_double_buffer;
+use crate::rrblup::compact_packed_chunk_for_gpu;
 use crate::stats_common::{env_truthy, get_cached_pool, map_err_string_to_py, parse_index_vec_i64};
 
 pub const HE_BOUNDARY_INTERIOR: u8 = 0;
@@ -1770,7 +1771,44 @@ fn apply_grm_to_mat_f32_fused_2bit_from_source(
     m_scale: f32,
     pool: Option<&Arc<rayon::ThreadPool>>,
     timing: Option<&mut HeApplyTiming>,
+    trace_sum_squares: Option<&mut f64>,
+    out: &mut [f32],
+) -> Result<(), String> {
+    apply_grm_to_mat_f32_fused_2bit_from_source_with_cap(
+        source,
+        row_flip,
+        row_mean,
+        row_inv_sd,
+        sample_idx,
+        row_source_indices,
+        block_rows,
+        rhs,
+        n_rhs,
+        m_scale,
+        pool,
+        timing,
+        trace_sum_squares,
+        crate::bed2bit_gpu::resident_max_rows_override(),
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_grm_to_mat_f32_fused_2bit_from_source_with_cap(
+    source: &mut HeGrmSource<'_>,
+    row_flip: &[bool],
+    row_mean: &[f32],
+    row_inv_sd: &[f32],
+    sample_idx: &[usize],
+    row_source_indices: Option<&[usize]>,
+    block_rows: usize,
+    rhs: &[f32],
+    n_rhs: usize,
+    m_scale: f32,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+    timing: Option<&mut HeApplyTiming>,
     mut trace_sum_squares: Option<&mut f64>,
+    resident_rows_cap_override: Option<usize>,
     out: &mut [f32],
 ) -> Result<(), String> {
     let m = row_flip.len();
@@ -1879,7 +1917,7 @@ fn apply_grm_to_mat_f32_fused_2bit_from_source(
             None
         };
         let mut out_full_f64 = vec![0.0_f64; padded_n.saturating_mul(n_rhs)];
-        let mut gpu_rel_u32 = Vec::<u32>::new();
+        let mut gpu_compact_buf = Vec::<u8>::new();
         let mut gpu_decode_acc = 0.0_f64;
         let mut gpu_exec_acc = 0.0_f64;
         let mut gpu_ss_total = 0.0_f64;
@@ -1887,8 +1925,9 @@ fn apply_grm_to_mat_f32_fused_2bit_from_source(
         let mut gpu_ok_chunks_local: u64 = 0;
         let mut gpu_resident_done = false;
 
-        // Shared GPU-resident 2-bit matrix fast path (reused across HE probe batches AND
-        // subsequent rrBLUP-PCG CV folds / final refit so BED is read/uploaded only once).
+        // Shared GPU-resident 2-bit matrix fast path (full or hybrid partial-resident prefix,
+        // reused across HE probe batches AND subsequent rrBLUP-PCG CV folds / final refit so
+        // the resident BED prefix is read and uploaded only once).
         let allow_resident = !matches!(
             std::env::var("JX_BED2BIT_GPU_RESIDENT")
                 .unwrap_or_else(|_| "1".to_string())
@@ -1899,49 +1938,25 @@ fn apply_grm_to_mat_f32_fused_2bit_from_source(
         );
         let cache_enabled = crate::bed2bit_gpu::resident_cache_enabled()
             && crate::bed2bit_gpu::has_active_shared_gpu_resident_cache_scope();
-        let max_res_override = crate::bed2bit_gpu::resident_max_rows_override();
-        let allow_full =
-            allow_resident && cache_enabled && max_res_override.map_or(true, |cap| cap >= m);
-        let windowed_cache_key = if allow_full && m > 0 {
+        let allow_full = allow_resident
+            && cache_enabled
+            && resident_rows_cap_override.map_or(true, |cap| cap >= m);
+        let allow_partial = allow_resident
+            && cache_enabled
+            && crate::bed2bit_gpu::partial_resident_enabled()
+            && m > 1
+            && resident_rows_cap_override != Some(0);
+        let max_res_rows = if allow_resident && cache_enabled {
+            resident_rows_cap_override.unwrap_or(m).min(m)
+        } else {
+            0
+        };
+        let tail_chunk = row_step.min(m).max(1);
+        let is_metal = gpu_ctx.backend_tag() == "metal";
+        let source_fp_owned = if max_res_rows > 0 && m > 0 {
             match &*source {
                 HeGrmSource::Windowed { matrix, .. } => {
-                    matrix.source_fingerprint().and_then(|fp| {
-                        let full_packed_bytes = m.saturating_mul(bps);
-                        let full_res_bytes = (full_packed_bytes as u64)
-                            .saturating_add((m as u64).saturating_mul(16));
-                        let (_, dense_ztz_gpu, _, _) =
-                            gpu_ctx.rsvd_resident_peaks(0, m, padded_n, n_rhs, true);
-                        let (_, compact_ztz_gpu, _, _) =
-                            gpu_ctx.rsvd_resident_peaks(0, m, padded_n, n_rhs, false);
-                        let approve_dense = if gpu_ctx.can_materialize_dense_f32(m, padded_n)
-                            && gpu_ctx
-                                .can_hold_peak_bytes(full_res_bytes.saturating_add(dense_ztz_gpu))
-                        {
-                            Some(true)
-                        } else if gpu_ctx
-                            .can_hold_peak_bytes(full_res_bytes.saturating_add(compact_ztz_gpu))
-                            && gpu_ctx.can_hold_resident(full_packed_bytes, m)
-                        {
-                            Some(false)
-                        } else {
-                            None
-                        }?;
-                        Some((
-                            crate::bed2bit_gpu::SharedGpuResidentCacheKey {
-                                backend_tag: gpu_ctx.backend_tag().to_string(),
-                                source_fingerprint: fp.to_string(),
-                                bytes_per_snp: bps,
-                                padded_n,
-                                m_total: m,
-                                resident_rows: m,
-                                row_indices_digest: crate::bed2bit_gpu::digest_u64_pair_opt_usize(
-                                    row_source_indices,
-                                ),
-                                luts_digest: crate::bed2bit_gpu::digest_u64_pair_f32(&gpu_luts),
-                            },
-                            approve_dense,
-                        ))
-                    })
+                    matrix.source_fingerprint().map(str::to_string)
                 }
                 HeGrmSource::Resident { .. } => None,
             }
@@ -1949,103 +1964,267 @@ fn apply_grm_to_mat_f32_fused_2bit_from_source(
             None
         };
 
-        if let Some((key, approve_dense)) = windowed_cache_key {
-            let mut resident_mat = crate::bed2bit_gpu::lookup_or_evict_shared_gpu_resident(&key);
-            if let Some(ref mat_arc) = resident_mat {
-                gpu_ctx.set_packed_matrix_dense_materialize(mat_arc, approve_dense);
-            }
-            if resident_mat.is_none() {
-                let t_load = Instant::now();
-                if let HeGrmSource::Windowed { matrix, .. } = source {
-                    if let Ok(mut mat) =
-                        gpu_ctx.create_packed_matrix_streaming(bps, &gpu_luts, m, padded_n)
+        let mut resident_mat: Option<Arc<crate::bed2bit_gpu::Bed2BitPackedMatrix>> = None;
+        let mut resident_rows = 0usize;
+
+        // 1. Cache-first reuse: check if a matching full or partial prefix is already resident
+        //    without double-counting its footprint against live CUDA/Ascend free memory.
+        if let Some(ref fp) = source_fp_owned {
+            if let Some((cached_rows, cached_mat)) =
+                crate::bed2bit_gpu::peek_shared_gpu_resident_matching(
+                    gpu_ctx.backend_tag(),
+                    fp,
+                    bps,
+                    padded_n,
+                    m,
+                    max_res_rows,
+                    allow_partial,
+                    |r| {
+                        (
+                            crate::bed2bit_gpu::digest_u64_pair_opt_usize(
+                                row_source_indices.map(|idx| &idx[..r]),
+                            ),
+                            crate::bed2bit_gpu::digest_u64_pair_f32(
+                                &gpu_luts[..r.saturating_mul(4)],
+                            ),
+                        )
+                    },
+                )
+            {
+                let cached_res_bytes =
+                    (cached_rows as u64).saturating_mul((bps as u64).saturating_add(16));
+                let accounted_res_bytes = if is_metal { cached_res_bytes } else { 0u64 };
+                let fit_approve_dense = if cached_rows == m {
+                    let full_packed_bytes = m.saturating_mul(bps);
+                    let (_, dense_ztz_gpu, _, _) =
+                        gpu_ctx.rsvd_resident_peaks(0, m, padded_n, n_rhs, true);
+                    let (_, compact_ztz_gpu, _, _) =
+                        gpu_ctx.rsvd_resident_peaks(0, m, padded_n, n_rhs, false);
+                    if gpu_ctx.can_materialize_dense_f32(m, padded_n)
+                        && gpu_ctx
+                            .can_hold_peak_bytes(accounted_res_bytes.saturating_add(dense_ztz_gpu))
                     {
-                        let preload_step =
-                            ((64 * 1024 * 1024) / bps.max(1)).clamp(row_step, m.max(1));
-                        let mut rel_tmp = Vec::<usize>::new();
-                        let mut compact_buf = Vec::<u8>::new();
-                        let mut load_ok = true;
-                        let mut st = 0usize;
-                        while st < m {
-                            let ed = he_fused_2bit_bounded_chunk_end(
-                                st,
-                                m,
-                                preload_step,
-                                bps,
-                                row_source_indices,
+                        Some(true)
+                    } else if gpu_ctx
+                        .can_hold_peak_bytes(accounted_res_bytes.saturating_add(compact_ztz_gpu))
+                        && (!is_metal || gpu_ctx.can_hold_resident(full_packed_bytes, m))
+                    {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                } else {
+                    let (_, ztz_gpu_peak) = gpu_ctx.rsvd_gpu_scratch_peaks(
+                        0,
+                        cached_rows.max(tail_chunk),
+                        padded_n,
+                        n_rhs,
+                        true,
+                    );
+                    if gpu_ctx.can_hold_peak_bytes(accounted_res_bytes.saturating_add(ztz_gpu_peak))
+                    {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(approve_dense) = fit_approve_dense {
+                    gpu_ctx.set_packed_matrix_dense_materialize(&cached_mat, approve_dense);
+                    resident_mat = Some(cached_mat);
+                    resident_rows = cached_rows;
+                }
+            }
+        }
+
+        // 2. Fresh 2-tier resident planning (Full -> Hybrid) on cache miss.
+        if resident_mat.is_none() {
+            // Evict any stale or non-reusable cached GPU matrix before querying live free
+            // VRAM/HBM on CUDA/Ascend or falling back to pure streaming.
+            crate::bed2bit_gpu::clear_shared_gpu_resident_cache();
+
+            if let Some(ref fp) = source_fp_owned {
+                let full_packed_bytes = m.saturating_mul(bps);
+                let full_res_bytes =
+                    (full_packed_bytes as u64).saturating_add((m as u64).saturating_mul(16));
+                let (target_rows, approve_dense) = if allow_full {
+                    let (_, dense_ztz_gpu, _, _) =
+                        gpu_ctx.rsvd_resident_peaks(0, m, padded_n, n_rhs, true);
+                    let (_, compact_ztz_gpu, _, _) =
+                        gpu_ctx.rsvd_resident_peaks(0, m, padded_n, n_rhs, false);
+                    if gpu_ctx.can_materialize_dense_f32(m, padded_n)
+                        && gpu_ctx.can_hold_peak_bytes(full_res_bytes.saturating_add(dense_ztz_gpu))
+                    {
+                        (m, true)
+                    } else if gpu_ctx
+                        .can_hold_peak_bytes(full_res_bytes.saturating_add(compact_ztz_gpu))
+                        && gpu_ctx.can_hold_resident(full_packed_bytes, m)
+                    {
+                        (m, false)
+                    } else {
+                        (0, false)
+                    }
+                } else {
+                    (0, false)
+                };
+                let (target_rows, approve_dense) = if target_rows > 0 {
+                    (target_rows, approve_dense)
+                } else if allow_partial {
+                    let min_hybrid_rows = (m / 10)
+                        .max(tail_chunk.min(m.saturating_sub(1)))
+                        .min(resident_rows_cap_override.unwrap_or(m))
+                        .max(1);
+                    let align_rows = if resident_rows_cap_override.is_some() {
+                        1usize
+                    } else {
+                        1024usize
+                    };
+                    let planned = crate::bed2bit_gpu::plan_partial_resident_rows(
+                        m,
+                        min_hybrid_rows,
+                        align_rows,
+                        resident_rows_cap_override,
+                        |r| {
+                            let res_mat_bytes =
+                                (r as u64).saturating_mul((bps as u64).saturating_add(16));
+                            let (_, ztz_gpu_peak) = gpu_ctx.rsvd_gpu_scratch_peaks(
+                                0,
+                                r.max(tail_chunk),
+                                padded_n,
+                                n_rhs,
+                                true,
                             );
-                            let cur_rows = ed - st;
-                            let res = if let Some(indices) = row_source_indices {
-                                rel_tmp.clear();
-                                matrix.prepare_source_rows(&indices[st..ed], &mut rel_tmp)
-                            } else {
-                                matrix.read_source_range(st, ed)
-                            };
-                            match res {
-                                Ok(slice) => {
-                                    let write_res = if row_source_indices.is_some() {
-                                        let need = cur_rows.saturating_mul(bps);
-                                        compact_buf.clear();
-                                        compact_buf.reserve(need);
-                                        for &rel_r in &rel_tmp {
-                                            let off = rel_r * bps;
-                                            compact_buf.extend_from_slice(&slice[off..off + bps]);
+                            gpu_ctx.can_hold_peak_bytes(res_mat_bytes.saturating_add(ztz_gpu_peak))
+                        },
+                    );
+                    (planned.unwrap_or(0), false)
+                } else {
+                    (0, false)
+                };
+
+                if target_rows > 0 {
+                    let prefix_luts = &gpu_luts[..target_rows.saturating_mul(4)];
+                    let key = crate::bed2bit_gpu::SharedGpuResidentCacheKey {
+                        backend_tag: gpu_ctx.backend_tag().to_string(),
+                        source_fingerprint: fp.clone(),
+                        bytes_per_snp: bps,
+                        padded_n,
+                        m_total: m,
+                        resident_rows: target_rows,
+                        row_indices_digest: crate::bed2bit_gpu::digest_u64_pair_opt_usize(
+                            row_source_indices.map(|idx| &idx[..target_rows]),
+                        ),
+                        luts_digest: crate::bed2bit_gpu::digest_u64_pair_f32(prefix_luts),
+                    };
+                    let t_load = Instant::now();
+                    if let HeGrmSource::Windowed { matrix, .. } = source {
+                        if let Ok(mut mat) = gpu_ctx.create_packed_matrix_streaming(
+                            bps,
+                            prefix_luts,
+                            target_rows,
+                            padded_n,
+                        ) {
+                            let preload_step =
+                                ((64 * 1024 * 1024) / bps.max(1)).clamp(row_step, target_rows);
+                            let mut rel_tmp = Vec::<usize>::new();
+                            let mut compact_buf = Vec::<u8>::new();
+                            let mut load_ok = true;
+                            let mut st = 0usize;
+                            while st < target_rows {
+                                let ed = he_fused_2bit_bounded_chunk_end(
+                                    st,
+                                    target_rows,
+                                    preload_step,
+                                    bps,
+                                    row_source_indices,
+                                );
+                                let cur_rows = ed - st;
+                                let res = if let Some(indices) = row_source_indices {
+                                    rel_tmp.clear();
+                                    matrix.prepare_source_rows(&indices[st..ed], &mut rel_tmp)
+                                } else {
+                                    matrix.read_source_range(st, ed)
+                                };
+                                match res {
+                                    Ok(slice) => {
+                                        let write_res = if row_source_indices.is_some() {
+                                            let need = cur_rows.saturating_mul(bps);
+                                            compact_buf.clear();
+                                            compact_buf.reserve(need);
+                                            for &rel_r in &rel_tmp {
+                                                let off = rel_r * bps;
+                                                compact_buf
+                                                    .extend_from_slice(&slice[off..off + bps]);
+                                            }
+                                            mat.write_rows(st, cur_rows, &compact_buf)
+                                        } else {
+                                            mat.write_rows(st, cur_rows, slice)
+                                        };
+                                        if write_res.is_err() {
+                                            load_ok = false;
+                                            break;
                                         }
-                                        mat.write_rows(st, cur_rows, &compact_buf)
-                                    } else {
-                                        mat.write_rows(st, cur_rows, slice)
-                                    };
-                                    if write_res.is_err() {
+                                    }
+                                    Err(_) => {
                                         load_ok = false;
                                         break;
                                     }
                                 }
-                                Err(_) => {
-                                    load_ok = false;
-                                    break;
+                                st = ed;
+                            }
+                            if load_ok {
+                                if target_rows < m
+                                    && !gpu_ctx.packed_matrix_is_device_resident(&mat)
+                                {
+                                    // Ascend fell back to host RAM in hybrid mode; drop and run
+                                    // pure streaming so we never cache host RAM as device-resident.
+                                } else {
+                                    gpu_ctx
+                                        .set_packed_matrix_dense_materialize(&mat, approve_dense);
+                                    let mat_arc = Arc::new(mat);
+                                    crate::bed2bit_gpu::store_shared_gpu_resident(
+                                        key,
+                                        Arc::clone(&mat_arc),
+                                    );
+                                    resident_mat = Some(mat_arc);
+                                    resident_rows = target_rows;
+                                    gpu_decode_acc += t_load.elapsed().as_secs_f64();
                                 }
                             }
-                            st = ed;
-                        }
-                        if load_ok {
-                            gpu_ctx.set_packed_matrix_dense_materialize(&mat, approve_dense);
-                            let mat_arc = Arc::new(mat);
-                            crate::bed2bit_gpu::store_shared_gpu_resident(
-                                key,
-                                Arc::clone(&mat_arc),
-                            );
-                            resident_mat = Some(mat_arc);
-                            gpu_decode_acc += t_load.elapsed().as_secs_f64();
                         }
                     }
                 }
             }
-            if let Some(mat_arc) = resident_mat {
-                let t_gpu = Instant::now();
-                let ztz_res =
-                    gpu_ctx.ztz_resident_f64(&mat_arc, &rhs_full, n_rhs, &mut out_full_f64, false);
-                let ss_res = if ztz_res.is_ok() && want_ss {
-                    gpu_ctx.resident_ss_f64(&mat_arc, &sample_mult, false)
-                } else {
-                    Ok(0.0_f64)
-                };
-                match (ztz_res, ss_res) {
-                    (Ok(()), Ok(ss_val)) => {
-                        gpu_ss_total = ss_val;
-                        gpu_ok_chunks_local = gpu_ok_chunks_local.saturating_add(1);
-                        gpu_exec_acc += t_gpu.elapsed().as_secs_f64();
+        }
+
+        // 3. Execute resident prefix [0..resident_rows) on GPU; any remaining rows
+        //    [resident_rows..m) are accumulated by the streaming tail below.
+        let mut stream_start_row = 0usize;
+        if let Some(mat_arc) = resident_mat.take() {
+            let t_gpu = Instant::now();
+            let ztz_res =
+                gpu_ctx.ztz_resident_f64(&mat_arc, &rhs_full, n_rhs, &mut out_full_f64, false);
+            let ss_res = if ztz_res.is_ok() && want_ss {
+                gpu_ctx.resident_ss_f64(&mat_arc, &sample_mult, false)
+            } else {
+                Ok(0.0_f64)
+            };
+            match (ztz_res, ss_res) {
+                (Ok(()), Ok(ss_val)) => {
+                    gpu_ss_total = ss_val;
+                    gpu_ok_chunks_local = gpu_ok_chunks_local.saturating_add(1);
+                    gpu_exec_acc += t_gpu.elapsed().as_secs_f64();
+                    stream_start_row = resident_rows;
+                    if resident_rows == m {
                         gpu_resident_done = true;
                     }
-                    _ => {
-                        crate::bed2bit_gpu::clear_shared_gpu_resident_cache();
-                        out_full_f64.fill(0.0_f64);
-                    }
+                }
+                _ => {
+                    drop(mat_arc);
+                    crate::bed2bit_gpu::clear_shared_gpu_resident_cache();
+                    out_full_f64.fill(0.0_f64);
+                    gpu_ss_total = 0.0_f64;
                 }
             }
-        } else {
-            // Unkeyed source or resident cache disabled: evict any stale cached GPU matrix
-            // before streaming so VRAM stays strictly within the 80% memory ceiling.
-            crate::bed2bit_gpu::clear_shared_gpu_resident_cache();
         }
 
         let mut run_gpu_chunk = |st: usize,
@@ -2058,53 +2237,29 @@ fn apply_grm_to_mat_f32_fused_2bit_from_source(
                 return false;
             }
             let t_gpu = Instant::now();
-            let (packed_for_gpu, ridx_ok): (&[u8], Option<bool>) = match rel_map {
-                Some(mp) => {
-                    gpu_rel_u32.clear();
-                    gpu_rel_u32.reserve(cur_rows);
-                    let mut all_fit = true;
-                    for &src in &mp[..cur_rows] {
-                        if let Ok(v) = u32::try_from(src) {
-                            gpu_rel_u32.push(v);
-                        } else {
-                            all_fit = false;
-                            break;
-                        }
-                    }
-                    (packed_slice, Some(all_fit))
-                }
-                None => (
-                    &packed_slice[base_offset * bps..(base_offset + cur_rows) * bps],
-                    None,
-                ),
+            let Some(packed_for_gpu) = compact_packed_chunk_for_gpu(
+                packed_slice,
+                bps,
+                cur_rows,
+                rel_map,
+                base_offset,
+                &mut gpu_compact_buf,
+            ) else {
+                gpu_ok = false;
+                return false;
             };
-            let res = match ridx_ok {
-                Some(false) => Err("row index exceeds u32::MAX".to_string()),
-                Some(true) => gpu_ctx.ztz_chunk_f64(
-                    packed_for_gpu,
-                    bps,
-                    Some(gpu_rel_u32.as_slice()),
-                    &gpu_luts[st * 4..(st + cur_rows) * 4],
-                    cur_rows,
-                    padded_n,
-                    &rhs_full,
-                    n_rhs,
-                    &mut out_full_f64,
-                    true,
-                ),
-                None => gpu_ctx.ztz_chunk_f64(
-                    packed_for_gpu,
-                    bps,
-                    None,
-                    &gpu_luts[st * 4..(st + cur_rows) * 4],
-                    cur_rows,
-                    padded_n,
-                    &rhs_full,
-                    n_rhs,
-                    &mut out_full_f64,
-                    true,
-                ),
-            };
+            let res = gpu_ctx.ztz_chunk_f64(
+                packed_for_gpu,
+                bps,
+                None,
+                &gpu_luts[st * 4..(st + cur_rows) * 4],
+                cur_rows,
+                padded_n,
+                &rhs_full,
+                n_rhs,
+                &mut out_full_f64,
+                true,
+            );
             if res.is_err() {
                 gpu_ok = false;
                 return false;
@@ -2154,10 +2309,12 @@ fn apply_grm_to_mat_f32_fused_2bit_from_source(
             true
         };
 
+        let use_double_buffer_tail = matches!(source, HeGrmSource::Windowed { .. })
+            && m.saturating_sub(stream_start_row) > row_step;
         if gpu_resident_done {
             // Resident GPU execution already populated `out_full_f64` (and `gpu_ss_total`).
-        } else if use_double_buffer {
-            let mut next_row = 0usize;
+        } else if use_double_buffer_tail {
+            let mut next_row = stream_start_row;
             let producer_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
             let producer_err_bg = Arc::clone(&producer_err);
             let init_cap = row_step.saturating_mul(bps);
@@ -2251,7 +2408,7 @@ fn apply_grm_to_mat_f32_fused_2bit_from_source(
             let gpu_row_step = ((64 * 1024 * 1024) / bps.max(1)).clamp(row_step, m.max(1));
             let mut rel_indices = Vec::<usize>::with_capacity(gpu_row_step);
             let mut source_rows_tmp = Vec::<usize>::with_capacity(gpu_row_step);
-            for st in (0..m).step_by(gpu_row_step) {
+            for st in (stream_start_row..m).step_by(gpu_row_step) {
                 let ed = (st + gpu_row_step).min(m);
                 let cur_rows = ed - st;
                 let t_io = Instant::now();
@@ -2309,7 +2466,9 @@ fn apply_grm_to_mat_f32_fused_2bit_from_source(
             }
             return Ok(());
         }
-        // A failed GPU apply discards every partial result and replays all rows.
+        // A failed GPU apply discards every partial result, releases any cached GPU matrix,
+        // and replays all rows on CPU.
+        crate::bed2bit_gpu::clear_shared_gpu_resident_cache();
         gpu_replay_on_cpu = true;
     }
 
@@ -4917,6 +5076,275 @@ mod tests {
         drop(src_standalone);
         drop(src_win1);
         drop(src_win2);
+        std::fs::remove_dir_all(dir).expect("remove temp BED dir");
+    }
+
+    #[test]
+    fn he_gpu_hybrid_partial_resident_caches_and_matches_reference() {
+        let n_samples = 256usize;
+        let m = 256usize;
+        let bps = n_samples.div_ceil(4);
+        let mut packed = vec![0u8; m * bps];
+        for r in 0..m {
+            for b in 0..bps {
+                let mut byte = 0u8;
+                for k in 0..4 {
+                    let s = b * 4 + k;
+                    let code = match (r * 29 + s * 13 + (r ^ s)) % 10 {
+                        0..=5 => 0b00,
+                        6 | 7 => 0b10,
+                        8 => 0b11,
+                        _ => 0b01,
+                    };
+                    byte |= code << (2 * k);
+                }
+                packed[r * bps + b] = byte;
+            }
+        }
+        let row_flip: Vec<bool> = (0..m).map(|i| (i % 3) == 0).collect();
+        let row_mean: Vec<f32> = (0..m)
+            .map(|i| 0.25 + 0.5 * (((i * 19) % 100) as f32 / 100.0))
+            .collect();
+        let mut row_inv_sd: Vec<f32> = (0..m)
+            .map(|i| 1.0 + 0.4 * (((i * 11) % 100) as f32 / 100.0))
+            .collect();
+        row_inv_sd[0] = 0.0_f32;
+        let sample_idx: Vec<usize> = (0..200).collect();
+        let n_out = sample_idx.len();
+        let n_rhs = 8usize;
+        let rhs: Vec<f32> = (0..n_out * n_rhs)
+            .map(|i| ((i as f32) * 0.17).sin() - 0.25 * ((i as f32) * 0.09).cos())
+            .collect();
+        let m_scale = (m - 1) as f32;
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("janusx_he_hybrid_cache_{stamp}"));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let prefix = dir.join("he_hybrid");
+        let mut bed_bytes = Vec::with_capacity(3 + packed.len());
+        bed_bytes.extend_from_slice(&[0x6c, 0x1b, 0x01]);
+        bed_bytes.extend_from_slice(&packed);
+        std::fs::write(prefix.with_extension("bed"), &bed_bytes).expect("write bed");
+        let fam_text: String = (0..n_samples)
+            .map(|i| format!("F{i} I{i} 0 0 1 -9\n"))
+            .collect();
+        std::fs::write(prefix.with_extension("fam"), fam_text).expect("write fam");
+        let prefix_str = prefix.to_string_lossy().into_owned();
+
+        // CPU block reference
+        let code4_lut = packed_byte_lut().code4;
+        let mut src_ref = HeGrmSource::Resident {
+            packed_flat: &packed,
+            bytes_per_snp: bps,
+        };
+        let mut ws = GrmApplyWorkspace::new();
+        let mut out_ref = vec![0.0_f32; n_out * n_rhs];
+        let mut ss_ref = 0.0_f64;
+        apply_grm_to_mat_f32_with_workspace_from_source(
+            &mut src_ref,
+            n_samples,
+            &row_flip,
+            &row_mean,
+            &row_inv_sd,
+            &sample_idx,
+            false,
+            None,
+            64,
+            &rhs,
+            n_rhs,
+            m_scale,
+            &code4_lut,
+            None,
+            &mut ws,
+            None,
+            Some(&mut ss_ref),
+            &mut out_ref,
+        )
+        .expect("block ref");
+
+        let cache_scope = crate::bed2bit_gpu::SharedGpuResidentCacheScope::enter();
+        crate::bed2bit_gpu::clear_shared_gpu_resident_cache();
+        let padded_n = bps * 4;
+        let gpu_ctx_opt =
+            crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(m, padded_n, n_rhs)
+                .ok()
+                .flatten();
+
+        // 1. Hybrid partial-resident (128/256): populates cache on call 1, reuses exact Arc on call 2.
+        let mut src_hyb1 = HeGrmSource::Windowed {
+            matrix: WindowedBedMatrix::open_pread(&prefix_str, 1).expect("open pread hyb1"),
+            bytes_per_snp: bps,
+        };
+        let mut out_hyb1 = vec![0.0_f32; n_out * n_rhs];
+        let mut ss_hyb1 = 0.0_f64;
+        apply_grm_to_mat_f32_fused_2bit_from_source_with_cap(
+            &mut src_hyb1,
+            &row_flip,
+            &row_mean,
+            &row_inv_sd,
+            &sample_idx,
+            None,
+            64,
+            &rhs,
+            n_rhs,
+            m_scale,
+            None,
+            None,
+            Some(&mut ss_hyb1),
+            Some(128),
+            &mut out_hyb1,
+        )
+        .expect("hybrid call 1");
+
+        let mut cached_arc_1 = None;
+        if let Some(ref gpu_ctx) = gpu_ctx_opt {
+            if crate::bed2bit_gpu::resident_cache_enabled()
+                && crate::bed2bit_gpu::partial_resident_enabled()
+            {
+                let mut luts = Vec::new();
+                crate::bed2bit_gpu::build_standardized_luts_f32(
+                    &row_flip,
+                    &row_mean,
+                    &row_inv_sd,
+                    &mut luts,
+                );
+                let fp = match &src_hyb1 {
+                    HeGrmSource::Windowed { matrix, .. } => {
+                        matrix.source_fingerprint().expect("fp").to_string()
+                    }
+                    HeGrmSource::Resident { .. } => unreachable!(),
+                };
+                let hit = crate::bed2bit_gpu::peek_shared_gpu_resident_matching(
+                    gpu_ctx.backend_tag(),
+                    &fp,
+                    bps,
+                    padded_n,
+                    m,
+                    128,
+                    true,
+                    |r| {
+                        (
+                            crate::bed2bit_gpu::digest_u64_pair_opt_usize(None),
+                            crate::bed2bit_gpu::digest_u64_pair_f32(&luts[..r * 4]),
+                        )
+                    },
+                );
+                if let Some((rows, arc)) = hit {
+                    assert_eq!(rows, 128);
+                    cached_arc_1 = Some((fp, luts, arc));
+                }
+            }
+        }
+
+        let mut src_hyb2 = HeGrmSource::Windowed {
+            matrix: WindowedBedMatrix::open_pread(&prefix_str, 1).expect("open pread hyb2"),
+            bytes_per_snp: bps,
+        };
+        let mut out_hyb2 = vec![0.0_f32; n_out * n_rhs];
+        let mut ss_hyb2 = 0.0_f64;
+        apply_grm_to_mat_f32_fused_2bit_from_source_with_cap(
+            &mut src_hyb2,
+            &row_flip,
+            &row_mean,
+            &row_inv_sd,
+            &sample_idx,
+            None,
+            64,
+            &rhs,
+            n_rhs,
+            m_scale,
+            None,
+            None,
+            Some(&mut ss_hyb2),
+            Some(128),
+            &mut out_hyb2,
+        )
+        .expect("hybrid call 2");
+
+        if let (Some(ref gpu_ctx), Some((fp, luts, arc1))) = (&gpu_ctx_opt, cached_arc_1) {
+            let (rows2, arc2) = crate::bed2bit_gpu::peek_shared_gpu_resident_matching(
+                gpu_ctx.backend_tag(),
+                &fp,
+                bps,
+                padded_n,
+                m,
+                128,
+                true,
+                |r| {
+                    (
+                        crate::bed2bit_gpu::digest_u64_pair_opt_usize(None),
+                        crate::bed2bit_gpu::digest_u64_pair_f32(&luts[..r * 4]),
+                    )
+                },
+            )
+            .expect("expected hybrid cache hit on call 2");
+            assert_eq!(rows2, 128);
+            assert!(
+                Arc::ptr_eq(&arc1, &arc2),
+                "expected second hybrid HE call to reuse the exact cached GPU prefix"
+            );
+        }
+
+        for (tag, out_got, ss_got) in [("hyb1", &out_hyb1, ss_hyb1), ("hyb2", &out_hyb2, ss_hyb2)] {
+            let ss_rel = (ss_got - ss_ref).abs() / ss_ref.abs().max(1.0);
+            assert!(
+                ss_rel < 1e-5,
+                "{tag} ss mismatch: ref={ss_ref}, got={ss_got}"
+            );
+            let max_diff = out_got
+                .iter()
+                .zip(out_ref.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(max_diff < 1e-4, "{tag} out max_diff={max_diff}");
+        }
+
+        // 2. Pure streaming (cap=Some(0)) must evict cached prefix and match reference.
+        let mut src_stream = HeGrmSource::Windowed {
+            matrix: WindowedBedMatrix::open_pread(&prefix_str, 1).expect("open pread stream"),
+            bytes_per_snp: bps,
+        };
+        let mut out_stream = vec![0.0_f32; n_out * n_rhs];
+        let mut ss_stream = 0.0_f64;
+        apply_grm_to_mat_f32_fused_2bit_from_source_with_cap(
+            &mut src_stream,
+            &row_flip,
+            &row_mean,
+            &row_inv_sd,
+            &sample_idx,
+            None,
+            64,
+            &rhs,
+            n_rhs,
+            m_scale,
+            None,
+            None,
+            Some(&mut ss_stream),
+            Some(0),
+            &mut out_stream,
+        )
+        .expect("stream call");
+        assert!(
+            !crate::bed2bit_gpu::shared_gpu_resident_cache_is_populated(),
+            "expected pure streaming HE call to evict cached prefix"
+        );
+        let ss_rel_s = (ss_stream - ss_ref).abs() / ss_ref.abs().max(1.0);
+        assert!(ss_rel_s < 1e-5, "stream ss mismatch: rel={ss_rel_s}");
+        let max_diff_s = out_stream
+            .iter()
+            .zip(out_ref.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_diff_s < 1e-4, "stream out max_diff={max_diff_s}");
+
+        crate::bed2bit_gpu::clear_shared_gpu_resident_cache();
+        drop(cache_scope);
+        drop(src_stream);
+        drop(src_hyb1);
+        drop(src_hyb2);
         std::fs::remove_dir_all(dir).expect("remove temp BED dir");
     }
 }

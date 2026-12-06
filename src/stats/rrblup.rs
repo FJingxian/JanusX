@@ -1723,7 +1723,7 @@ struct PackedChunkBuffer {
 }
 
 #[inline]
-fn compact_packed_chunk_for_gpu<'a>(
+pub(crate) fn compact_packed_chunk_for_gpu<'a>(
     packed_slice: &'a [u8],
     bps: usize,
     cur_rows: usize,
@@ -1868,8 +1868,26 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
             );
             if allow_resident && m > 0 {
                 let max_res_override = crate::bed2bit_gpu::resident_max_rows_override();
-                let allow_partial = crate::bed2bit_gpu::partial_resident_enabled();
+                let allow_partial = crate::bed2bit_gpu::partial_resident_enabled()
+                    && m > 1
+                    && max_res_override != Some(0);
                 let allow_full = max_res_override.map_or(true, |cap| cap >= m);
+                let max_res_rows = max_res_override.unwrap_or(m).min(m);
+                let tail_chunk = block_rows.min(m).max(1);
+                let is_metal = ctx.backend_tag() == "metal";
+                let cache_enabled = crate::bed2bit_gpu::resident_cache_enabled()
+                    && crate::bed2bit_gpu::has_active_shared_gpu_resident_cache_scope();
+                let source_fp_owned = if cache_enabled {
+                    match &source {
+                        RrblupPcgSource::Windowed { matrix, .. } => {
+                            matrix.source_fingerprint().map(str::to_string)
+                        }
+                        RrblupPcgSource::Resident { .. } => None,
+                    }
+                } else {
+                    None
+                };
+
                 let full_packed_bytes = match &source {
                     RrblupPcgSource::Resident { packed_flat, .. } => {
                         if packed_row_indices.is_some() {
@@ -1882,118 +1900,179 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
                 };
                 let full_res_bytes =
                     (full_packed_bytes as u64).saturating_add((m as u64).saturating_mul(16));
-                let (target_rows, approve_dense) = if allow_full {
-                    let (_, dense_ztz_gpu, _, _) = ctx.rsvd_resident_peaks(0, m, padded_n, 1, true);
-                    let (_, compact_ztz_gpu, _, _) =
-                        ctx.rsvd_resident_peaks(0, m, padded_n, 1, false);
-                    if ctx.can_materialize_dense_f32(m, padded_n)
-                        && ctx.can_hold_peak_bytes(full_res_bytes.saturating_add(dense_ztz_gpu))
-                    {
-                        (m, true)
-                    } else if ctx
-                        .can_hold_peak_bytes(full_res_bytes.saturating_add(compact_ztz_gpu))
-                        && ctx.can_hold_resident(full_packed_bytes, m)
-                    {
-                        (m, false)
-                    } else {
-                        (0, false)
-                    }
-                } else {
-                    (0, false)
-                };
-                let (target_rows, approve_dense) = if target_rows > 0 {
-                    (target_rows, approve_dense)
-                } else if allow_partial && m > 1 {
-                    let tail_chunk = block_rows.min(m).max(1);
-                    let min_hybrid_rows = (m / 10).max(tail_chunk.min(m.saturating_sub(1))).max(1);
-                    let planned = crate::bed2bit_gpu::plan_partial_resident_rows(
-                        m,
-                        min_hybrid_rows,
-                        1024,
-                        max_res_override,
-                        |r| {
-                            let res_mat_bytes = (r as u64)
-                                .saturating_mul((bytes_per_snp as u64).saturating_add(16));
-                            let (_, ztz_gpu_peak) =
-                                ctx.rsvd_gpu_scratch_peaks(0, r.max(tail_chunk), padded_n, 1, true);
-                            ctx.can_hold_peak_bytes(res_mat_bytes.saturating_add(ztz_gpu_peak))
-                        },
-                    );
-                    (planned.unwrap_or(0), false)
-                } else {
-                    (0, false)
-                };
 
-                let cache_enabled = crate::bed2bit_gpu::resident_cache_enabled()
-                    && crate::bed2bit_gpu::has_active_shared_gpu_resident_cache_scope();
-                if !cache_enabled || target_rows == 0 {
-                    clear_rrblup_gpu_resident_cache();
-                }
-
-                if target_rows > 0 {
-                    let prefix_luts = &gpu_luts[..target_rows.saturating_mul(4)];
-                    let windowed_cache_key: Option<crate::bed2bit_gpu::SharedGpuResidentCacheKey> =
-                        if cache_enabled {
-                            match &source {
-                                RrblupPcgSource::Windowed { matrix, .. } => matrix
-                                    .source_fingerprint()
-                                    .map(|fp| crate::bed2bit_gpu::SharedGpuResidentCacheKey {
-                                        backend_tag: ctx.backend_tag().to_string(),
-                                        source_fingerprint: fp.to_string(),
-                                        bytes_per_snp,
-                                        padded_n,
-                                        m_total: m,
-                                        resident_rows: target_rows,
-                                        row_indices_digest:
-                                            crate::bed2bit_gpu::digest_u64_pair_opt_usize(
-                                                packed_row_indices.map(|idx| &idx[..target_rows]),
-                                            ),
-                                        luts_digest: crate::bed2bit_gpu::digest_u64_pair_f32(
-                                            prefix_luts,
+                // 1. Cache-first reuse (avoids double-counting already-resident VRAM/HBM on
+                //    CUDA/Ascend live free-memory budgets and reuses HE's partial prefix).
+                let mut cached_hit = false;
+                if max_res_rows > 0 {
+                    if let Some(ref fp) = source_fp_owned {
+                        if let Some((cached_rows, cached_mat)) =
+                            crate::bed2bit_gpu::peek_shared_gpu_resident_matching(
+                                ctx.backend_tag(),
+                                fp,
+                                bytes_per_snp,
+                                padded_n,
+                                m,
+                                max_res_rows,
+                                allow_partial,
+                                |r| {
+                                    (
+                                        crate::bed2bit_gpu::digest_u64_pair_opt_usize(
+                                            packed_row_indices.map(|idx| &idx[..r]),
                                         ),
-                                    }),
-                                RrblupPcgSource::Resident { .. } => None,
-                            }
-                        } else {
-                            None
-                        };
-
-                    let mut cached_hit = false;
-                    if let Some(ref key) = windowed_cache_key {
-                        if let Some(mat) =
-                            crate::bed2bit_gpu::lookup_or_evict_shared_gpu_resident(key)
+                                        crate::bed2bit_gpu::digest_u64_pair_f32(
+                                            &gpu_luts[..r.saturating_mul(4)],
+                                        ),
+                                    )
+                                },
+                            )
                         {
-                            ctx.set_packed_matrix_dense_materialize(&mat, approve_dense);
-                            let t_ss = stage_timing.then(Instant::now);
-                            match ctx.resident_ss_f64(&mat, &train_mult, true) {
-                                Ok(ss_acc) => {
-                                    if let Some(ts) = t_ss {
-                                        if let Ok(mut acc) = stage_accum.lock() {
-                                            acc.iter0_ss_secs += ts.elapsed().as_secs_f64();
-                                        }
-                                    }
-                                    if target_rows == m {
-                                        *sum_ss_global = ss_acc;
-                                        *sum_ss_captured = true;
-                                    } else {
-                                        gpu_resident_ss = Some(ss_acc);
-                                    }
-                                    gpu_resident = Some(mat);
-                                    gpu_resident_rows = target_rows;
-                                    cached_hit = true;
+                            let cached_res_bytes = (cached_rows as u64)
+                                .saturating_mul((bytes_per_snp as u64).saturating_add(16));
+                            let accounted_res_bytes = if is_metal { cached_res_bytes } else { 0 };
+                            let fit_approve_dense = if cached_rows == m {
+                                let (_, dense_ztz_gpu, _, _) =
+                                    ctx.rsvd_resident_peaks(0, m, padded_n, 1, true);
+                                let (_, compact_ztz_gpu, _, _) =
+                                    ctx.rsvd_resident_peaks(0, m, padded_n, 1, false);
+                                if ctx.can_materialize_dense_f32(m, padded_n)
+                                    && ctx.can_hold_peak_bytes(
+                                        accounted_res_bytes.saturating_add(dense_ztz_gpu),
+                                    )
+                                {
+                                    Some(true)
+                                } else if ctx.can_hold_peak_bytes(
+                                    accounted_res_bytes.saturating_add(compact_ztz_gpu),
+                                ) && (!is_metal
+                                    || ctx.can_hold_resident(full_packed_bytes, m))
+                                {
+                                    Some(false)
+                                } else {
+                                    None
                                 }
-                                Err(_) => {
-                                    clear_rrblup_gpu_resident_cache();
+                            } else {
+                                let (_, ztz_gpu_peak) = ctx.rsvd_gpu_scratch_peaks(
+                                    0,
+                                    cached_rows.max(tail_chunk),
+                                    padded_n,
+                                    1,
+                                    true,
+                                );
+                                if ctx.can_hold_peak_bytes(
+                                    accounted_res_bytes.saturating_add(ztz_gpu_peak),
+                                ) {
+                                    Some(false)
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(approve_dense) = fit_approve_dense {
+                                ctx.set_packed_matrix_dense_materialize(&cached_mat, approve_dense);
+                                let t_ss = stage_timing.then(Instant::now);
+                                match ctx.resident_ss_f64(&cached_mat, &train_mult, true) {
+                                    Ok(ss_acc) => {
+                                        if let Some(ts) = t_ss {
+                                            if let Ok(mut acc) = stage_accum.lock() {
+                                                acc.iter0_ss_secs += ts.elapsed().as_secs_f64();
+                                            }
+                                        }
+                                        if cached_rows == m {
+                                            *sum_ss_global = ss_acc;
+                                            *sum_ss_captured = true;
+                                        } else {
+                                            gpu_resident_ss = Some(ss_acc);
+                                        }
+                                        gpu_resident = Some(cached_mat);
+                                        gpu_resident_rows = cached_rows;
+                                        cached_hit = true;
+                                    }
+                                    Err(_) => {
+                                        drop(cached_mat);
+                                        clear_rrblup_gpu_resident_cache();
+                                    }
                                 }
                             }
                         }
-                    } else {
-                        // Unkeyed input (e.g. in-memory packed or missing fingerprint): evict
-                        // any previously cached windowed GPU buffer before allocating a new one.
-                        clear_rrblup_gpu_resident_cache();
                     }
+                }
 
-                    if !cached_hit {
+                // 2. Fresh 2-tier resident planning (Full -> Hybrid) on cache miss.
+                if !cached_hit {
+                    // Evict any stale or non-reusable cached GPU buffer before querying live
+                    // free memory on CUDA/Ascend.
+                    clear_rrblup_gpu_resident_cache();
+
+                    let (target_rows, approve_dense) = if allow_full {
+                        let (_, dense_ztz_gpu, _, _) =
+                            ctx.rsvd_resident_peaks(0, m, padded_n, 1, true);
+                        let (_, compact_ztz_gpu, _, _) =
+                            ctx.rsvd_resident_peaks(0, m, padded_n, 1, false);
+                        if ctx.can_materialize_dense_f32(m, padded_n)
+                            && ctx.can_hold_peak_bytes(full_res_bytes.saturating_add(dense_ztz_gpu))
+                        {
+                            (m, true)
+                        } else if ctx
+                            .can_hold_peak_bytes(full_res_bytes.saturating_add(compact_ztz_gpu))
+                            && ctx.can_hold_resident(full_packed_bytes, m)
+                        {
+                            (m, false)
+                        } else {
+                            (0, false)
+                        }
+                    } else {
+                        (0, false)
+                    };
+                    let (target_rows, approve_dense) = if target_rows > 0 {
+                        (target_rows, approve_dense)
+                    } else if allow_partial {
+                        let min_hybrid_rows = (m / 10)
+                            .max(tail_chunk.min(m.saturating_sub(1)))
+                            .min(max_res_override.unwrap_or(m))
+                            .max(1);
+                        let align_rows = if max_res_override.is_some() {
+                            1usize
+                        } else {
+                            1024usize
+                        };
+                        let planned = crate::bed2bit_gpu::plan_partial_resident_rows(
+                            m,
+                            min_hybrid_rows,
+                            align_rows,
+                            max_res_override,
+                            |r| {
+                                let res_mat_bytes = (r as u64)
+                                    .saturating_mul((bytes_per_snp as u64).saturating_add(16));
+                                let (_, ztz_gpu_peak) = ctx.rsvd_gpu_scratch_peaks(
+                                    0,
+                                    r.max(tail_chunk),
+                                    padded_n,
+                                    1,
+                                    true,
+                                );
+                                ctx.can_hold_peak_bytes(res_mat_bytes.saturating_add(ztz_gpu_peak))
+                            },
+                        );
+                        (planned.unwrap_or(0), false)
+                    } else {
+                        (0, false)
+                    };
+
+                    if target_rows > 0 {
+                        let prefix_luts = &gpu_luts[..target_rows.saturating_mul(4)];
+                        let windowed_cache_key = source_fp_owned.as_ref().map(|fp| {
+                            crate::bed2bit_gpu::SharedGpuResidentCacheKey {
+                                backend_tag: ctx.backend_tag().to_string(),
+                                source_fingerprint: fp.clone(),
+                                bytes_per_snp,
+                                padded_n,
+                                m_total: m,
+                                resident_rows: target_rows,
+                                row_indices_digest: crate::bed2bit_gpu::digest_u64_pair_opt_usize(
+                                    packed_row_indices.map(|idx| &idx[..target_rows]),
+                                ),
+                                luts_digest: crate::bed2bit_gpu::digest_u64_pair_f32(prefix_luts),
+                            }
+                        });
                         let mut fresh_resident: Option<crate::bed2bit_gpu::Bed2BitPackedMatrix> =
                             None;
                         match &mut source {
@@ -2201,8 +2280,6 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
                                 gpu_resident_rows = target_rows;
                             }
                         }
-                    }
-                    if !cached_hit {
                         if let Some(ts) = t_gpu_upload {
                             if let Ok(mut acc) = stage_accum.lock() {
                                 acc.gpu_upload_secs += ts.elapsed().as_secs_f64();
@@ -2210,6 +2287,8 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
                         }
                     }
                 }
+            } else {
+                clear_rrblup_gpu_resident_cache();
             }
         }
         let gpu_u_full_f64 = if gpu_ctx.is_some() {

@@ -3982,24 +3982,6 @@ where
     })
 }
 
-/// Looks up `key` in the active thread-local GPU-resident cache scope; on mismatch, evicts
-/// any stale cached GPU buffer immediately before the caller allocates a new resident matrix.
-/// Returns `None` without caching when no cache scope is active.
-pub(crate) fn lookup_or_evict_shared_gpu_resident(
-    key: &SharedGpuResidentCacheKey,
-) -> Option<Arc<Bed2BitPackedMatrix>> {
-    let slot = active_shared_gpu_resident_cache_slot()?;
-    slot.lock().ok().and_then(|mut guard| {
-        if let Some(entry) = guard.as_ref() {
-            if entry.key == *key {
-                return Some(Arc::clone(&entry.matrix));
-            }
-        }
-        *guard = None;
-        None
-    })
-}
-
 /// Stores a newly uploaded GPU-resident matrix in the active thread-local cache scope.
 /// No-op when no cache scope is active.
 pub(crate) fn store_shared_gpu_resident(

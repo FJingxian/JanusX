@@ -3842,6 +3842,11 @@ fn rsvd_gpu_resident_enabled() -> bool {
     }
 }
 
+/// Conservative device workspace reserve (64 MiB) for Ascend CANN `aclnnMm` / `aclnnInplaceAddmm`
+/// during cold-start RSVD budget admission, so partial-resident planning does not pack prefix rows
+/// up to 100% of `--memory` and leave zero headroom for operator workspace.
+const ASCEND_OP_WORKSPACE_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
+
 enum RsvdGpuMode {
     Resident(crate::bed2bit_gpu::Bed2BitPackedMatrix),
     Hybrid {
@@ -3852,6 +3857,7 @@ enum RsvdGpuMode {
     Streaming {
         lut4: Vec<f32>,
     },
+    Disabled,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -3866,6 +3872,7 @@ struct RsvdGpuState {
     ctx: Arc<crate::bed2bit_gpu::Bed2BitGpuContext>,
     mode: RsvdGpuMode,
     chunk_rows: usize,
+    resident_rows_planned: usize,
     init_dev_budget_cap: u64,
     ztz_dev_budget_cap: u64,
     preload_s: f64,
@@ -3873,6 +3880,7 @@ struct RsvdGpuState {
     stream_ok: u64,
     cpu_fallback: u64,
     disabled: bool,
+    last_error: Option<String>,
 }
 
 impl RsvdGpuState {
@@ -3914,6 +3922,11 @@ impl RsvdGpuState {
             None
         };
 
+        let op_ws_reserve: u64 = if ctx.backend_tag() == "ascend" {
+            ASCEND_OP_WORKSPACE_RESERVE_BYTES
+        } else {
+            0
+        };
         let host_f64_one = (n as u64).saturating_mul(kp as u64).saturating_mul(8);
         let streaming_peak_for_rows = |rows: usize| -> u64 {
             let (init_gpu_peak, ztz_gpu_peak) = ctx.rsvd_gpu_scratch_peaks(rows, rows, n, kp, true);
@@ -3929,12 +3942,14 @@ impl RsvdGpuState {
             let host_f64_stream = host_f64_one.saturating_mul(3);
             let init_stage_peak = lut_bytes
                 .saturating_add(init_gpu_peak)
+                .saturating_add(op_ws_reserve)
                 .saturating_add(init_host_pinned)
                 .saturating_add(host_f64_stream)
                 .saturating_add(host_compact)
                 .saturating_add(host_omega);
             let ztz_stage_peak = lut_bytes
                 .saturating_add(ztz_gpu_peak)
+                .saturating_add(op_ws_reserve)
                 .saturating_add(ztz_host_pinned)
                 .saturating_add(host_f64_stream)
                 .saturating_add(host_compact);
@@ -4033,6 +4048,7 @@ impl RsvdGpuState {
                 ctx.rsvd_resident_peaks(chunk_rows, m, n, kp, allow_dense);
             let resident_init_peak = resident_mat_bytes
                 .saturating_add(res_init_gpu_peak)
+                .saturating_add(op_ws_reserve)
                 .saturating_add(res_init_host_pinned)
                 .saturating_add(host_f64_one.saturating_mul(3))
                 .saturating_add(
@@ -4042,6 +4058,7 @@ impl RsvdGpuState {
                 );
             let resident_ztz_peak = resident_mat_bytes
                 .saturating_add(res_ztz_gpu_peak)
+                .saturating_add(op_ws_reserve)
                 .saturating_add(res_ztz_host_pinned)
                 .saturating_add(host_f64_one.saturating_mul(2));
             resident_preload_peak
@@ -4135,6 +4152,7 @@ impl RsvdGpuState {
                         ctx.rsvd_host_scratch_peaks(chunk_rows, m, n, kp, true);
                     let settled_init_peak = resident_mat_bytes
                         .saturating_add(settled_init_gpu)
+                        .saturating_add(op_ws_reserve)
                         .saturating_add(settled_init_host)
                         .saturating_add(host_f64_one.saturating_mul(3))
                         .saturating_add(
@@ -4144,6 +4162,7 @@ impl RsvdGpuState {
                         );
                     let settled_ztz_peak = resident_mat_bytes
                         .saturating_add(settled_ztz_gpu)
+                        .saturating_add(op_ws_reserve)
                         .saturating_add(settled_ztz_host)
                         .saturating_add(host_f64_one.saturating_mul(2));
                     let settled_peak = settled_init_peak.max(settled_ztz_peak);
@@ -4177,6 +4196,7 @@ impl RsvdGpuState {
                         ctx,
                         mode: RsvdGpuMode::Resident(mat),
                         chunk_rows,
+                        resident_rows_planned: m,
                         init_dev_budget_cap,
                         ztz_dev_budget_cap,
                         preload_s: preload_t0.elapsed().as_secs_f64(),
@@ -4184,6 +4204,7 @@ impl RsvdGpuState {
                         stream_ok: 0,
                         cpu_fallback: 0,
                         disabled: false,
+                        last_error: None,
                     }));
                 }
             }
@@ -4226,6 +4247,7 @@ impl RsvdGpuState {
                 let init_peak = res_mat_bytes
                     .saturating_add(tail_lut_bytes)
                     .saturating_add(h_init_gpu)
+                    .saturating_add(op_ws_reserve)
                     .saturating_add(h_init_host)
                     .saturating_add(hybrid_f64_stream)
                     .saturating_add(hybrid_compact)
@@ -4233,6 +4255,7 @@ impl RsvdGpuState {
                 let ztz_peak = res_mat_bytes
                     .saturating_add(tail_lut_bytes)
                     .saturating_add(h_ztz_gpu)
+                    .saturating_add(op_ws_reserve)
                     .saturating_add(h_ztz_host)
                     .saturating_add(hybrid_f64_stream)
                     .saturating_add(hybrid_compact);
@@ -4349,6 +4372,7 @@ impl RsvdGpuState {
                             tail_lut4,
                         },
                         chunk_rows,
+                        resident_rows_planned: resident_rows,
                         init_dev_budget_cap,
                         ztz_dev_budget_cap,
                         preload_s: preload_t0.elapsed().as_secs_f64(),
@@ -4356,6 +4380,7 @@ impl RsvdGpuState {
                         stream_ok: 0,
                         cpu_fallback: 0,
                         disabled: false,
+                        last_error: None,
                     }));
                 }
             }
@@ -4393,6 +4418,7 @@ impl RsvdGpuState {
             ctx,
             mode: RsvdGpuMode::Streaming { lut4 },
             chunk_rows,
+            resident_rows_planned: 0,
             init_dev_budget_cap,
             ztz_dev_budget_cap,
             preload_s: preload_t0.elapsed().as_secs_f64(),
@@ -4400,6 +4426,7 @@ impl RsvdGpuState {
             stream_ok: 0,
             cpu_fallback: 0,
             disabled: false,
+            last_error: None,
         }))
     }
 
@@ -4584,6 +4611,7 @@ impl RsvdGpuState {
                 self.stream_ok = self.stream_ok.saturating_add(1);
                 Ok(())
             }
+            RsvdGpuMode::Disabled => Err("RSVD GPU mode is disabled".to_string()),
         }
     }
 
@@ -4742,7 +4770,256 @@ impl RsvdGpuState {
                 self.stream_ok = self.stream_ok.saturating_add(1);
                 Ok(())
             }
+            RsvdGpuMode::Disabled => Err("RSVD GPU mode is disabled".to_string()),
         }
+    }
+
+    fn current_resident_rows(&self, m: usize) -> usize {
+        match &self.mode {
+            RsvdGpuMode::Resident(_) => m,
+            RsvdGpuMode::Hybrid { resident_rows, .. } => *resident_rows,
+            RsvdGpuMode::Streaming { .. } | RsvdGpuMode::Disabled => 0,
+        }
+    }
+
+    fn is_recoverable_budget_err(err: &str) -> bool {
+        err.contains("approved memory budget")
+            || err.contains("workspace")
+            || err.contains("memory ceiling")
+    }
+
+    fn release_buffers(&mut self) {
+        self.mode = RsvdGpuMode::Disabled;
+        self.disabled = true;
+    }
+
+    /// Attempts a recoverable GPU downgrade on runtime budget/workspace errors before falling
+    /// back to CPU: Resident/Hybrid -> halved Hybrid prefix -> GPU pure Streaming.
+    /// Always records the original error and failed prefix row count, and releases previous
+    /// resident/LUT buffers before allocating the downgraded mode.
+    fn try_downgrade_on_error(
+        &mut self,
+        backend: &PackedBedRsvd,
+        kp: usize,
+        memory_mb: usize,
+        stage: &str,
+        err: &str,
+        allow_shrink_prefix: bool,
+        allow_downgrade: bool,
+    ) -> Result<bool, String> {
+        let m = backend.n_snps;
+        let n = backend.n_samples;
+        let bps = backend.bytes_per_snp;
+        let prev_rows = self.current_resident_rows(m);
+        let detail = format!(
+            "{stage}(resident_rows={prev_rows},init_cap={},ztz_cap={}): {err}",
+            self.init_dev_budget_cap, self.ztz_dev_budget_cap
+        );
+        emit_rsvd_time_debug("stream_sample/gpu_downgrade", &detail);
+        self.last_error = Some(detail);
+
+        let was_resident_or_hybrid = matches!(
+            self.mode,
+            RsvdGpuMode::Resident(_) | RsvdGpuMode::Hybrid { .. }
+        );
+        // Release old GPU matrix & LUTs immediately so neither downgrade nor CPU fallback
+        // retains dead device/host memory.
+        self.mode = RsvdGpuMode::Disabled;
+        if !allow_downgrade || !was_resident_or_hybrid || !Self::is_recoverable_budget_err(err) {
+            self.disabled = true;
+            return Ok(false);
+        }
+
+        let mem_budget_bytes = if memory_mb > 0 {
+            Some((memory_mb as u64).saturating_mul(1024 * 1024))
+        } else {
+            None
+        };
+        let row_indices = packed_backend_row_indices(backend);
+        let packed_flat = &backend.storage.as_slice()[backend.payload_offset..];
+        let chunk_rows = self.chunk_rows.min(m).max(1);
+        let lut_chunk = chunk_rows.max(4096);
+        let build_lut_range = |base_row: usize, count: usize| -> Result<Vec<f32>, String> {
+            let mut out = vec![0.0_f32; count.saturating_mul(4)];
+            let mut rel = 0usize;
+            while rel < count {
+                check_ctrlc()?;
+                let cur_rows = (count - rel).min(lut_chunk);
+                let dst_slice = &mut out[rel * 4..(rel + cur_rows) * 4];
+                dst_slice
+                    .par_chunks_mut(4)
+                    .enumerate()
+                    .for_each(|(off, dst)| {
+                        let idx = base_row + rel + off;
+                        let mean_g = 2.0_f32 * backend.row_freq[idx];
+                        if backend.row_flip[idx] {
+                            dst[0] = 2.0_f32 - mean_g;
+                            dst[1] = 0.0_f32;
+                            dst[2] = 1.0_f32 - mean_g;
+                            dst[3] = -mean_g;
+                        } else {
+                            dst[0] = -mean_g;
+                            dst[1] = 0.0_f32;
+                            dst[2] = 1.0_f32 - mean_g;
+                            dst[3] = 2.0_f32 - mean_g;
+                        }
+                    });
+                rel += cur_rows;
+            }
+            Ok(out)
+        };
+        let host_f64_one = (n as u64).saturating_mul(kp as u64).saturating_mul(8);
+        let host_f64_stream = host_f64_one.saturating_mul(3);
+        let host_compact = if row_indices.is_some() {
+            (chunk_rows as u64).saturating_mul(bps as u64)
+        } else {
+            0
+        };
+        let host_omega = (chunk_rows as u64)
+            .saturating_mul(kp as u64)
+            .saturating_mul(4);
+
+        // Step 1: Try halving the resident prefix to free budget for operator workspace.
+        let min_hybrid_rows = (m / 10).max(chunk_rows.min(m.saturating_sub(1))).max(1);
+        let halved_raw = prev_rows / 2;
+        let shorter_rows = if halved_raw >= 2048 {
+            (halved_raw / 1024) * 1024
+        } else {
+            halved_raw
+        };
+        if allow_shrink_prefix
+            && crate::bed2bit_gpu::partial_resident_enabled()
+            && shorter_rows >= min_hybrid_rows
+            && shorter_rows < prev_rows
+        {
+            let prefix_packed_bytes = shorter_rows.saturating_mul(bps);
+            let prefix_luts = build_lut_range(0, shorter_rows)?;
+            let mat_opt = if let Some(ridx) = row_indices {
+                match self
+                    .ctx
+                    .create_packed_matrix_streaming(bps, &prefix_luts, shorter_rows, n)
+                {
+                    Ok(mut mat) => {
+                        let mut compact = vec![0u8; chunk_rows.saturating_mul(bps)];
+                        let mut row_start = 0usize;
+                        let mut ok = true;
+                        while row_start < shorter_rows {
+                            check_ctrlc()?;
+                            let cur_rows = (shorter_rows - row_start).min(chunk_rows);
+                            let need = cur_rows.saturating_mul(bps);
+                            for (local_i, &src_row) in
+                                ridx[row_start..row_start + cur_rows].iter().enumerate()
+                            {
+                                let Some(src_off) = src_row.checked_mul(bps) else {
+                                    ok = false;
+                                    break;
+                                };
+                                let Some(src_end) = src_off.checked_add(bps) else {
+                                    ok = false;
+                                    break;
+                                };
+                                let Some(src_slice) = packed_flat.get(src_off..src_end) else {
+                                    ok = false;
+                                    break;
+                                };
+                                let dst_off = local_i * bps;
+                                compact[dst_off..dst_off + bps].copy_from_slice(src_slice);
+                            }
+                            if !ok
+                                || mat
+                                    .write_rows(row_start, cur_rows, &compact[..need])
+                                    .is_err()
+                            {
+                                ok = false;
+                                break;
+                            }
+                            row_start += cur_rows;
+                        }
+                        ok.then_some(mat)
+                    }
+                    Err(_) => None,
+                }
+            } else if packed_flat.len() >= prefix_packed_bytes {
+                self.ctx
+                    .create_packed_matrix(
+                        &packed_flat[..prefix_packed_bytes],
+                        bps,
+                        None,
+                        &prefix_luts,
+                        shorter_rows,
+                        n,
+                    )
+                    .ok()
+            } else {
+                None
+            };
+            drop(prefix_luts);
+            if let Some(mat) =
+                mat_opt.filter(|m_mat| self.ctx.packed_matrix_is_device_resident(m_mat))
+            {
+                self.ctx.set_packed_matrix_dense_materialize(&mat, false);
+                let res_mat_bytes =
+                    (shorter_rows as u64).saturating_mul((bps as u64).saturating_add(16));
+                let tail_lut_bytes = ((m - shorter_rows) as u64).saturating_mul(16);
+                let (h_init_host, h_ztz_host) = self.ctx.rsvd_host_scratch_peaks(
+                    chunk_rows,
+                    shorter_rows.max(chunk_rows),
+                    n,
+                    kp,
+                    true,
+                );
+                let init_non_dev = res_mat_bytes
+                    .saturating_add(tail_lut_bytes)
+                    .saturating_add(h_init_host)
+                    .saturating_add(host_f64_stream)
+                    .saturating_add(host_compact)
+                    .saturating_add(host_omega);
+                let ztz_non_dev = res_mat_bytes
+                    .saturating_add(tail_lut_bytes)
+                    .saturating_add(h_ztz_host)
+                    .saturating_add(host_f64_stream)
+                    .saturating_add(host_compact);
+                self.init_dev_budget_cap = mem_budget_bytes
+                    .map(|b| b.saturating_sub(init_non_dev).max(1))
+                    .unwrap_or(0);
+                self.ztz_dev_budget_cap = mem_budget_bytes
+                    .map(|b| b.saturating_sub(ztz_non_dev).max(1))
+                    .unwrap_or(0);
+                self.resident_rows_planned = shorter_rows;
+                let tail_lut4 = build_lut_range(shorter_rows, m - shorter_rows)?;
+                self.mode = RsvdGpuMode::Hybrid {
+                    resident: mat,
+                    resident_rows: shorter_rows,
+                    tail_lut4,
+                };
+                return Ok(true);
+            }
+        }
+
+        // Step 2: Downgrade to GPU pure streaming with full freed budget headroom.
+        let lut_bytes = (m as u64).saturating_mul(16);
+        let (stream_init_host, stream_ztz_host) = self
+            .ctx
+            .rsvd_host_scratch_peaks(chunk_rows, chunk_rows, n, kp, true);
+        let stream_init_non_dev = lut_bytes
+            .saturating_add(stream_init_host)
+            .saturating_add(host_f64_stream)
+            .saturating_add(host_compact)
+            .saturating_add(host_omega);
+        let stream_ztz_non_dev = lut_bytes
+            .saturating_add(stream_ztz_host)
+            .saturating_add(host_f64_stream)
+            .saturating_add(host_compact);
+        self.init_dev_budget_cap = mem_budget_bytes
+            .map(|b| b.saturating_sub(stream_init_non_dev).max(1))
+            .unwrap_or(0);
+        self.ztz_dev_budget_cap = mem_budget_bytes
+            .map(|b| b.saturating_sub(stream_ztz_non_dev).max(1))
+            .unwrap_or(0);
+        self.resident_rows_planned = 0;
+        let lut4 = build_lut_range(0, m)?;
+        self.mode = RsvdGpuMode::Streaming { lut4 };
+        Ok(true)
     }
 
     fn stats(&self) -> RsvdGpuRunStats {
@@ -4912,17 +5189,38 @@ fn rsvd_stream_sample_packed_impl_with_gpu(
 
     let t_stage = Instant::now();
     let mut y = if let Some(gpu) = gpu_state.as_mut().filter(|g| !g.disabled) {
-        match gpu.gemm_adj_random_omega_f64(backend, seed, kp, &mut y_f64_scratch) {
-            Ok(()) => y_f64_scratch.iter().map(|&v| v as f32).collect(),
-            Err(e) => {
-                if e.contains(crate::stats_common::INTERRUPTED_MSG) {
-                    return Err(e);
+        let mut gpu_ok = false;
+        for attempt in 0..3 {
+            match gpu.gemm_adj_random_omega_f64(backend, seed, kp, &mut y_f64_scratch) {
+                Ok(()) => {
+                    gpu_ok = true;
+                    break;
                 }
-                check_ctrlc()?;
-                gpu.disabled = true;
-                gpu.cpu_fallback = gpu.cpu_fallback.saturating_add(1);
-                compute_at_random_omega_packed(backend, kp, seed)?
+                Err(e) => {
+                    if e.contains(crate::stats_common::INTERRUPTED_MSG) {
+                        return Err(e);
+                    }
+                    check_ctrlc()?;
+                    if !gpu.try_downgrade_on_error(
+                        backend,
+                        kp,
+                        memory_mb,
+                        "init_proj",
+                        &e,
+                        attempt == 0,
+                        attempt < 2,
+                    )? {
+                        break;
+                    }
+                }
             }
+        }
+        if gpu_ok {
+            y_f64_scratch.iter().map(|&v| v as f32).collect()
+        } else {
+            gpu.release_buffers();
+            gpu.cpu_fallback = gpu.cpu_fallback.saturating_add(1);
+            compute_at_random_omega_packed(backend, kp, seed)?
         }
     } else {
         compute_at_random_omega_packed(backend, kp, seed)?
@@ -4975,26 +5273,47 @@ fn rsvd_stream_sample_packed_impl_with_gpu(
         let t_power_mul = Instant::now();
         let mut kernel_timing = RsvdKernelTiming::default();
         y = if let Some(gpu) = gpu_state.as_mut().filter(|g| !g.disabled) {
-            match gpu.ztz_f64(backend, &q, kp, &mut y_f64_scratch) {
-                Ok(()) => y_f64_scratch.iter().map(|&v| v as f32).collect(),
-                Err(e) => {
-                    if e.contains(crate::stats_common::INTERRUPTED_MSG) {
-                        return Err(e);
+            let mut gpu_ok = false;
+            for attempt in 0..3 {
+                match gpu.ztz_f64(backend, &q, kp, &mut y_f64_scratch) {
+                    Ok(()) => {
+                        gpu_ok = true;
+                        break;
                     }
-                    check_ctrlc()?;
-                    gpu.disabled = true;
-                    gpu.cpu_fallback = gpu.cpu_fallback.saturating_add(1);
-                    compute_ata_omega_packed(
-                        backend,
-                        &q,
-                        kp,
-                        if measure_kernel_timing {
-                            Some(&mut kernel_timing)
-                        } else {
-                            None
-                        },
-                    )?
+                    Err(e) => {
+                        if e.contains(crate::stats_common::INTERRUPTED_MSG) {
+                            return Err(e);
+                        }
+                        check_ctrlc()?;
+                        if !gpu.try_downgrade_on_error(
+                            backend,
+                            kp,
+                            memory_mb,
+                            "ztz",
+                            &e,
+                            attempt == 0,
+                            attempt < 2,
+                        )? {
+                            break;
+                        }
+                    }
                 }
+            }
+            if gpu_ok {
+                y_f64_scratch.iter().map(|&v| v as f32).collect()
+            } else {
+                gpu.release_buffers();
+                gpu.cpu_fallback = gpu.cpu_fallback.saturating_add(1);
+                compute_ata_omega_packed(
+                    backend,
+                    &q,
+                    kp,
+                    if measure_kernel_timing {
+                        Some(&mut kernel_timing)
+                    } else {
+                        None
+                    },
+                )?
             }
         } else {
             compute_ata_omega_packed(
@@ -5047,17 +5366,38 @@ fn rsvd_stream_sample_packed_impl_with_gpu(
 
     let t_stage = Instant::now();
     let gram = if let Some(gpu) = gpu_state.as_mut().filter(|g| !g.disabled) {
-        match gpu.ztz_f64(backend, &q, kp, &mut y_f64_scratch) {
-            Ok(()) => gram_from_q_and_ztzq(&q, &y_f64_scratch, n, kp),
-            Err(e) => {
-                if e.contains(crate::stats_common::INTERRUPTED_MSG) {
-                    return Err(e);
+        let mut gpu_ok = false;
+        for attempt in 0..3 {
+            match gpu.ztz_f64(backend, &q, kp, &mut y_f64_scratch) {
+                Ok(()) => {
+                    gpu_ok = true;
+                    break;
                 }
-                check_ctrlc()?;
-                gpu.disabled = true;
-                gpu.cpu_fallback = gpu.cpu_fallback.saturating_add(1);
-                compute_gram_aq_packed(backend, &q, kp)?
+                Err(e) => {
+                    if e.contains(crate::stats_common::INTERRUPTED_MSG) {
+                        return Err(e);
+                    }
+                    check_ctrlc()?;
+                    if !gpu.try_downgrade_on_error(
+                        backend,
+                        kp,
+                        memory_mb,
+                        "gram",
+                        &e,
+                        attempt == 0,
+                        attempt < 2,
+                    )? {
+                        break;
+                    }
+                }
             }
+        }
+        if gpu_ok {
+            gram_from_q_and_ztzq(&q, &y_f64_scratch, n, kp)
+        } else {
+            gpu.release_buffers();
+            gpu.cpu_fallback = gpu.cpu_fallback.saturating_add(1);
+            compute_gram_aq_packed(backend, &q, kp)?
         }
     } else {
         compute_gram_aq_packed(backend, &q, kp)?
@@ -5111,25 +5451,53 @@ fn rsvd_stream_sample_packed_impl_with_gpu(
         || env_truthy_local("JX_GWAS_TIMING")
         || env_truthy_local("JX_PCA_TIMING")
     {
-        let (gpu_tag, preload_s, gpu_chunk_rows) = match gpu_state.as_ref() {
-            Some(gpu) => (gpu.exec_tag(), gpu.preload_s, gpu.chunk_rows),
-            None => ("off".to_string(), 0.0_f64, 0usize),
-        };
-        eprintln!(
-            "[rsvd] bed2bit_gpu={} gpu_chunk_rows={} backend={:.3}s preload={:.3}s init_proj={:.3}s power_mul={:.3}s gram={:.3}s total={:.3}s n={} m={} kp={} power_iters={}",
-            gpu_tag,
-            gpu_chunk_rows,
-            backend_elapsed_s,
-            preload_s,
-            init_proj_s,
-            power_mul_s,
-            gram_s,
-            total_s,
-            n,
-            m,
-            kp,
-            power_iters_done,
-        );
+        let (gpu_tag, preload_s, gpu_chunk_rows, gpu_resident_rows, gpu_last_err) =
+            match gpu_state.as_ref() {
+                Some(gpu) => (
+                    gpu.exec_tag(),
+                    gpu.preload_s,
+                    gpu.chunk_rows,
+                    gpu.resident_rows_planned,
+                    gpu.last_error.as_deref().unwrap_or(""),
+                ),
+                None => ("off".to_string(), 0.0_f64, 0usize, 0usize, ""),
+            };
+        if gpu_last_err.is_empty() {
+            eprintln!(
+                "[rsvd] bed2bit_gpu={} gpu_resident_rows={} gpu_chunk_rows={} backend={:.3}s preload={:.3}s init_proj={:.3}s power_mul={:.3}s gram={:.3}s total={:.3}s n={} m={} kp={} power_iters={}",
+                gpu_tag,
+                gpu_resident_rows,
+                gpu_chunk_rows,
+                backend_elapsed_s,
+                preload_s,
+                init_proj_s,
+                power_mul_s,
+                gram_s,
+                total_s,
+                n,
+                m,
+                kp,
+                power_iters_done
+            );
+        } else {
+            eprintln!(
+                "[rsvd] bed2bit_gpu={} gpu_resident_rows={} gpu_chunk_rows={} gpu_last_err=\"{}\" backend={:.3}s preload={:.3}s init_proj={:.3}s power_mul={:.3}s gram={:.3}s total={:.3}s n={} m={} kp={} power_iters={}",
+                gpu_tag,
+                gpu_resident_rows,
+                gpu_chunk_rows,
+                gpu_last_err,
+                backend_elapsed_s,
+                preload_s,
+                init_proj_s,
+                power_mul_s,
+                gram_s,
+                total_s,
+                n,
+                m,
+                kp,
+                power_iters_done
+            );
+        }
     }
     emit_rsvd_time_debug(
         "stream_sample/summary",

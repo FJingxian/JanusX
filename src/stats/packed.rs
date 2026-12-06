@@ -412,7 +412,7 @@ pub fn bed_stream_empirical_stats_f64<'py>(
     let pool = get_cached_pool(threads)?;
     let (sum_rows, sq_sum_rows) = py
         .detach(|| -> Result<_, String> {
-            let mut matrix = WindowedBedMatrix::open(&source_prefix, target_window_mb)?;
+            let mut matrix = WindowedBedMatrix::open_pread(&source_prefix, target_window_mb)?;
             let mut rel_indices = Vec::<usize>::with_capacity(block_rows);
             let mut sum_rows = vec![0.0_f64; eff_m];
             let mut sq_sum_rows = vec![0.0_f64; eff_m];
@@ -538,7 +538,7 @@ pub fn bed_stream_empirical_stats_subset_f64<'py>(
     let pool = get_cached_pool(threads)?;
     let (sum_rows, sq_sum_rows) = py
         .detach(|| -> Result<_, String> {
-            let mut matrix = WindowedBedMatrix::open(&source_prefix, target_window_mb)?;
+            let mut matrix = WindowedBedMatrix::open_pread(&source_prefix, target_window_mb)?;
             let mut rel_indices = Vec::<usize>::with_capacity(block_rows);
             let mut sum_rows = vec![0.0_f64; eff_m];
             let mut sq_sum_rows = vec![0.0_f64; eff_m];
@@ -737,7 +737,7 @@ pub fn bed_decode_rows_f32_from_meta<'py>(
 
     let (out, rows, n_out) = py
         .detach(move || -> Result<(Vec<f32>, usize, usize), String> {
-            let mut matrix = WindowedBedMatrix::open(&prefix, window_mb)?;
+            let mut matrix = WindowedBedMatrix::open_pread(&prefix, window_mb)?;
             let n_samples_full = matrix.n_samples_full();
             let sample_idx = if let Some(raw) = sample_idx_raw.as_ref() {
                 parse_index_vec_i64(raw.as_slice(), n_samples_full, "sample_indices")

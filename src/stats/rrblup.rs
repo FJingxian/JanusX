@@ -730,7 +730,7 @@ fn build_rrblup_source<'a>(
         })
     } else {
         let window_mb = rrblup_stream_window_mb(n_samples, block_rows);
-        let matrix = WindowedBedMatrix::open(prefix, window_mb)?;
+        let matrix = WindowedBedMatrix::open_pread(prefix, window_mb)?;
         Ok(RrblupPcgSource::Windowed {
             matrix,
             bytes_per_snp,
@@ -7555,7 +7555,7 @@ pub fn rrblup_standardized_grm_from_source<'py>(
         .detach(move || -> Result<Vec<f64>, String> {
             let mut matrix = if resident_packed.is_none() {
                 let window_mb = rrblup_stream_window_mb(n_samples, row_step).max(64);
-                let matrix = WindowedBedMatrix::open(&source_prefix, window_mb)?;
+                let matrix = WindowedBedMatrix::open_pread(&source_prefix, window_mb)?;
                 if matrix.n_samples_full() != n_samples {
                     return Err(format!(
                         "rrBLUP GRM sample count mismatch: BED has {}, metadata says {n_samples}.",
@@ -9222,14 +9222,13 @@ mod tests {
         )
         .expect("resident dual pcg");
 
-        let win_mat = WindowedBedMatrix::open(&prefix_str, 1).expect("open windowed BED");
+        let win_source =
+            build_rrblup_source(None, bytes_per_snp, &prefix_str, n_samples, block_rows)
+                .expect("open windowed BED");
         let mut sum_ss_win = 0.0_f64;
         let mut cap_win = false;
         let win_op = RrblupDualPcgOperator {
-            source: RrblupPcgSource::Windowed {
-                matrix: win_mat,
-                bytes_per_snp,
-            },
+            source: win_source,
             n_samples,
             n_train: n_samples,
             m: eff_m,

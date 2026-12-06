@@ -2790,7 +2790,7 @@ pub(crate) fn he_variance_components_meta_stream_with_covariates(
         block_rows
     };
     let window_mb = he_stream_window_mb(window_rows, bytes_per_snp, mmap_window_mb);
-    let matrix = WindowedBedMatrix::open(prefix, window_mb)?;
+    let matrix = WindowedBedMatrix::open_pread(prefix, window_mb)?;
     let mut source = HeGrmSource::Windowed {
         matrix,
         bytes_per_snp,

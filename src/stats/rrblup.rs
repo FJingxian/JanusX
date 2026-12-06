@@ -8067,33 +8067,34 @@ fn rrblup_dual_fused_pcg_batch_solve(
 
         let notify_step = progress_every.max(1);
         let mut last_notified = 0usize;
-        let mut notify_batch_progress = |iters_now: usize, rel_res_now: f64, force: bool| -> Result<(), String> {
-            if let Some(cb) = progress_callback {
-                if force
-                    || (iters_now == 0 && last_notified == 0)
-                    || iters_now >= last_notified.saturating_add(notify_step)
-                    || iters_now == max_iter
-                {
-                    last_notified = iters_now;
-                    Python::attach(|py2| -> PyResult<()> {
-                        py2.check_signals()?;
-                        match cb.call1(py2, (iters_now, max_iter, rel_res_now)) {
-                            Ok(_) => {}
-                            Err(err) => {
-                                if err.is_instance_of::<PyTypeError>(py2) {
-                                    cb.call1(py2, (iters_now, max_iter))?;
-                                } else {
-                                    return Err(err);
+        let mut notify_batch_progress =
+            |iters_now: usize, rel_res_now: f64, force: bool| -> Result<(), String> {
+                if let Some(cb) = progress_callback {
+                    if force
+                        || (iters_now == 0 && last_notified == 0)
+                        || iters_now >= last_notified.saturating_add(notify_step)
+                        || iters_now == max_iter
+                    {
+                        last_notified = iters_now;
+                        Python::attach(|py2| -> PyResult<()> {
+                            py2.check_signals()?;
+                            match cb.call1(py2, (iters_now, max_iter, rel_res_now)) {
+                                Ok(_) => {}
+                                Err(err) => {
+                                    if err.is_instance_of::<PyTypeError>(py2) {
+                                        cb.call1(py2, (iters_now, max_iter))?;
+                                    } else {
+                                        return Err(err);
+                                    }
                                 }
                             }
-                        }
-                        Ok(())
-                    })
-                    .map_err(|e| e.to_string())?;
+                            Ok(())
+                        })
+                        .map_err(|e| e.to_string())?;
+                    }
                 }
-            }
-            Ok(())
-        };
+                Ok(())
+            };
         let init_max_res = rel_res_list.iter().copied().fold(0.0_f64, f64::max);
         notify_batch_progress(0usize, init_max_res, false)?;
 

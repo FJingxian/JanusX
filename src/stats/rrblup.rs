@@ -1755,6 +1755,114 @@ fn compact_packed_chunk_for_gpu<'a>(
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct RrblupGpuResidentCacheKey {
+    backend_tag: String,
+    source_fingerprint: String,
+    bytes_per_snp: usize,
+    padded_n: usize,
+    m_total: usize,
+    resident_rows: usize,
+    approve_dense: bool,
+    row_indices_digest: (u64, u64),
+    luts_digest: (u64, u64),
+}
+
+struct CachedRrblupGpuResident {
+    key: RrblupGpuResidentCacheKey,
+    matrix: Arc<crate::bed2bit_gpu::Bed2BitPackedMatrix>,
+}
+
+static RRBLUP_GPU_RESIDENT_CACHE: OnceLock<Mutex<Option<CachedRrblupGpuResident>>> =
+    OnceLock::new();
+
+#[inline]
+fn rrblup_gpu_resident_cache_slot() -> &'static Mutex<Option<CachedRrblupGpuResident>> {
+    RRBLUP_GPU_RESIDENT_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+#[inline]
+fn digest_u64_pair_f32(vals: &[f32]) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ (vals.len() as u64);
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15 ^ ((vals.len() as u64).rotate_left(17));
+    for &v in vals {
+        let bits = v.to_bits() as u64;
+        h1 ^= bits;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.wrapping_add(bits.wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        h2 = (h2 ^ (h2 >> 29)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    (h1, h2)
+}
+
+#[inline]
+fn digest_u64_pair_opt_usize(vals: Option<&[usize]>) -> (u64, u64) {
+    match vals {
+        None => (0u64, 0u64),
+        Some(slice) => {
+            let mut h1: u64 = 0x517c_c1b7_2722_0a95 ^ (slice.len() as u64);
+            let mut h2: u64 = 0xd6e8_feb8_6659_fd93 ^ ((slice.len() as u64).rotate_left(23));
+            for &v in slice {
+                let x = v as u64;
+                h1 ^= x;
+                h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+                h2 = h2.wrapping_add(x.wrapping_mul(0xbf58_476d_1ce4_e5b9));
+                h2 = (h2 ^ (h2 >> 31)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            }
+            (h1, h2)
+        }
+    }
+}
+
+/// Drops any cached cross-fold/cross-trait GPU-resident rrBLUP packed matrix immediately.
+#[pyfunction]
+pub fn clear_rrblup_gpu_resident_cache() {
+    if let Ok(mut guard) = rrblup_gpu_resident_cache_slot().lock() {
+        *guard = None;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_packed_prefix_centered_ss(
+    packed_bytes: &[u8],
+    bytes_per_snp: usize,
+    rows: usize,
+    row_flip: &[bool],
+    row_mean: &[f32],
+    row_inv_sd: &[f32],
+    train_mult: &[u32],
+    ss_plan: Option<&crate::bed2bit_gpu::Bit2SubsetCountPlan>,
+    n_train: usize,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) -> f64 {
+    let n_f64 = n_train as f64;
+    let compute = || -> f64 {
+        (0..rows)
+            .into_par_iter()
+            .map(|global_r| {
+                let inv_sd = row_inv_sd[global_r];
+                if inv_sd == 0.0_f32 {
+                    return 0.0_f64;
+                }
+                let row = &packed_bytes[global_r * bytes_per_snp..(global_r + 1) * bytes_per_snp];
+                let v_lut = row_2bit_value_lut(row_flip[global_r], row_mean[global_r], inv_sd);
+                let cnt = if let Some(plan) = ss_plan {
+                    let (c0, c2, c3) = plan.count_c023(row);
+                    [c0, 0, c2, c3]
+                } else {
+                    row_2bit_train_counts(row, train_mult)
+                };
+                row_2bit_centered_ss(&cnt, &v_lut, n_f64).1
+            })
+            .sum()
+    };
+    if let Some(tp) = pool {
+        tp.install(compute)
+    } else {
+        compute()
+    }
+}
+
 struct RrblupDualFusedPcgOperator<'a> {
     source: RrblupPcgSource<'a>,
     bytes_per_snp: usize,
@@ -1777,7 +1885,7 @@ struct RrblupDualFusedPcgOperator<'a> {
     ss_locals: Vec<f64>,
     rel_indices: Vec<usize>,
     gpu_ctx: Option<Arc<crate::bed2bit_gpu::Bed2BitGpuContext>>,
-    gpu_resident: Option<crate::bed2bit_gpu::Bed2BitPackedMatrix>,
+    gpu_resident: Option<Arc<crate::bed2bit_gpu::Bed2BitPackedMatrix>>,
     gpu_resident_rows: usize,
     gpu_resident_ss: Option<f64>,
     gpu_luts: Vec<f32>,
@@ -1906,243 +2014,365 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
                     (0, false)
                 };
 
+                let cache_enabled = crate::bed2bit_gpu::resident_cache_enabled();
+                if !cache_enabled || target_rows == 0 {
+                    clear_rrblup_gpu_resident_cache();
+                }
+
                 if target_rows > 0 {
                     let prefix_luts = &gpu_luts[..target_rows.saturating_mul(4)];
-                    match &mut source {
-                        RrblupPcgSource::Resident { packed_flat, .. } => {
-                            if target_rows == m {
-                                let ridx_u32_opt: Option<Result<Vec<u32>, _>> = packed_row_indices
-                                    .map(|idx| {
-                                        idx.iter()
-                                            .map(|&v| u32::try_from(v))
-                                            .collect::<Result<Vec<u32>, _>>()
-                                    });
-                                match ridx_u32_opt {
-                                    Some(Ok(ridx_u32)) => {
-                                        gpu_resident = ctx
-                                            .create_packed_matrix(
-                                                packed_flat,
-                                                bytes_per_snp,
-                                                Some(ridx_u32.as_slice()),
-                                                prefix_luts,
-                                                m,
-                                                padded_n,
-                                            )
-                                            .ok();
+                    let windowed_cache_key: Option<RrblupGpuResidentCacheKey> = if cache_enabled {
+                        match &source {
+                            RrblupPcgSource::Windowed { matrix, .. } => matrix
+                                .source_fingerprint()
+                                .map(|fp| RrblupGpuResidentCacheKey {
+                                    backend_tag: ctx.backend_tag().to_string(),
+                                    source_fingerprint: fp.to_string(),
+                                    bytes_per_snp,
+                                    padded_n,
+                                    m_total: m,
+                                    resident_rows: target_rows,
+                                    approve_dense,
+                                    row_indices_digest: digest_u64_pair_opt_usize(
+                                        packed_row_indices.map(|idx| &idx[..target_rows]),
+                                    ),
+                                    luts_digest: digest_u64_pair_f32(prefix_luts),
+                                }),
+                            RrblupPcgSource::Resident { .. } => None,
+                        }
+                    } else {
+                        None
+                    };
+
+                    let mut cached_hit = false;
+                    if let Some(ref key) = windowed_cache_key {
+                        let cached_mat =
+                            rrblup_gpu_resident_cache_slot()
+                                .lock()
+                                .ok()
+                                .and_then(|mut guard| {
+                                    if let Some(entry) = guard.as_ref() {
+                                        if entry.key == *key {
+                                            return Some(Arc::clone(&entry.matrix));
+                                        }
                                     }
-                                    None => {
-                                        gpu_resident = ctx
+                                    // Drop stale cached GPU buffer before allocating a new one.
+                                    *guard = None;
+                                    None
+                                });
+                        if let Some(mat) = cached_mat {
+                            let need_bytes = target_rows.saturating_mul(bytes_per_snp);
+                            if let Some(host_bytes) = mat
+                                .packed_host_slice(ctx.backend_tag())
+                                .filter(|s| s.len() >= need_bytes)
+                            {
+                                let t_ss = stage_timing.then(Instant::now);
+                                let ss_acc = compute_packed_prefix_centered_ss(
+                                    host_bytes,
+                                    bytes_per_snp,
+                                    target_rows,
+                                    row_flip,
+                                    row_mean,
+                                    row_inv_sd,
+                                    &train_mult,
+                                    ss_plan.as_ref(),
+                                    n_train,
+                                    pool,
+                                );
+                                if let Some(ts) = t_ss {
+                                    if let Ok(mut acc) = stage_accum.lock() {
+                                        acc.iter0_ss_secs += ts.elapsed().as_secs_f64();
+                                    }
+                                }
+                                if target_rows == m {
+                                    *sum_ss_global = ss_acc;
+                                    *sum_ss_captured = true;
+                                } else {
+                                    gpu_resident_ss = Some(ss_acc);
+                                }
+                                gpu_resident = Some(mat);
+                                gpu_resident_rows = target_rows;
+                                cached_hit = true;
+                            } else {
+                                clear_rrblup_gpu_resident_cache();
+                            }
+                        }
+                    } else {
+                        // Unkeyed input (e.g. in-memory packed or missing fingerprint): evict
+                        // any previously cached windowed GPU buffer before allocating a new one.
+                        clear_rrblup_gpu_resident_cache();
+                    }
+
+                    if !cached_hit {
+                        let mut fresh_resident: Option<crate::bed2bit_gpu::Bed2BitPackedMatrix> =
+                            None;
+                        match &mut source {
+                            RrblupPcgSource::Resident { packed_flat, .. } => {
+                                if target_rows == m {
+                                    let ridx_u32_opt: Option<Result<Vec<u32>, _>> =
+                                        packed_row_indices.map(|idx| {
+                                            idx.iter()
+                                                .map(|&v| u32::try_from(v))
+                                                .collect::<Result<Vec<u32>, _>>()
+                                        });
+                                    match ridx_u32_opt {
+                                        Some(Ok(ridx_u32)) => {
+                                            fresh_resident = ctx
+                                                .create_packed_matrix(
+                                                    packed_flat,
+                                                    bytes_per_snp,
+                                                    Some(ridx_u32.as_slice()),
+                                                    prefix_luts,
+                                                    m,
+                                                    padded_n,
+                                                )
+                                                .ok();
+                                        }
+                                        None => {
+                                            fresh_resident = ctx
+                                                .create_packed_matrix(
+                                                    packed_flat,
+                                                    bytes_per_snp,
+                                                    None,
+                                                    prefix_luts,
+                                                    m,
+                                                    padded_n,
+                                                )
+                                                .ok();
+                                        }
+                                        Some(Err(_)) => {}
+                                    }
+                                } else if let Some(indices) = packed_row_indices {
+                                    // Partial resident with row indirection: compact only [0..target_rows)
+                                    // so GPU HBM holds only target_rows instead of the full packed_flat.
+                                    if let Ok(mut mat) = ctx.create_packed_matrix_streaming(
+                                        bytes_per_snp,
+                                        prefix_luts,
+                                        target_rows,
+                                        padded_n,
+                                    ) {
+                                        let step = block_rows.min(target_rows).max(1);
+                                        let mut compact_buf =
+                                            vec![0u8; step.saturating_mul(bytes_per_snp)];
+                                        let mut st = 0usize;
+                                        let mut load_ok = true;
+                                        while st < target_rows {
+                                            let cur_rows = (target_rows - st).min(step);
+                                            let need = cur_rows.saturating_mul(bytes_per_snp);
+                                            for (local_i, &src_r) in
+                                                indices[st..st + cur_rows].iter().enumerate()
+                                            {
+                                                let off = src_r.saturating_mul(bytes_per_snp);
+                                                let Some(src_slice) =
+                                                    packed_flat.get(off..off + bytes_per_snp)
+                                                else {
+                                                    load_ok = false;
+                                                    break;
+                                                };
+                                                let dst_off = local_i * bytes_per_snp;
+                                                compact_buf[dst_off..dst_off + bytes_per_snp]
+                                                    .copy_from_slice(src_slice);
+                                            }
+                                            if !load_ok
+                                                || mat
+                                                    .write_rows(st, cur_rows, &compact_buf[..need])
+                                                    .is_err()
+                                            {
+                                                load_ok = false;
+                                                break;
+                                            }
+                                            st += cur_rows;
+                                        }
+                                        if load_ok {
+                                            fresh_resident = Some(mat);
+                                        }
+                                    }
+                                } else {
+                                    let need_bytes = target_rows.saturating_mul(bytes_per_snp);
+                                    if packed_flat.len() >= need_bytes {
+                                        fresh_resident = ctx
                                             .create_packed_matrix(
-                                                packed_flat,
+                                                &packed_flat[..need_bytes],
                                                 bytes_per_snp,
                                                 None,
                                                 prefix_luts,
-                                                m,
+                                                target_rows,
                                                 padded_n,
                                             )
                                             .ok();
                                     }
-                                    Some(Err(_)) => {}
                                 }
-                            } else if let Some(indices) = packed_row_indices {
-                                // Partial resident with row indirection: compact only [0..target_rows)
-                                // so GPU HBM holds only target_rows instead of the full packed_flat.
+                            }
+                            RrblupPcgSource::Windowed { matrix, .. } => {
+                                let t_load = Instant::now();
                                 if let Ok(mut mat) = ctx.create_packed_matrix_streaming(
                                     bytes_per_snp,
                                     prefix_luts,
                                     target_rows,
                                     padded_n,
                                 ) {
-                                    let step = block_rows.min(target_rows).max(1);
-                                    let mut compact_buf =
-                                        vec![0u8; step.saturating_mul(bytes_per_snp)];
+                                    let row_step = fused_2bit_packed_row_step(
+                                        block_rows,
+                                        bytes_per_snp,
+                                        target_rows,
+                                    );
+                                    let mut rel_buf: Vec<usize> = Vec::with_capacity(row_step);
+                                    let mut compact_buf: Vec<u8> = Vec::new();
                                     let mut st = 0usize;
+                                    let mut ss_acc = 0.0_f64;
+                                    let n_f64 = n_train as f64;
                                     let mut load_ok = true;
                                     while st < target_rows {
-                                        let cur_rows = (target_rows - st).min(step);
-                                        let need = cur_rows.saturating_mul(bytes_per_snp);
-                                        for (local_i, &src_r) in
-                                            indices[st..st + cur_rows].iter().enumerate()
-                                        {
-                                            let off = src_r.saturating_mul(bytes_per_snp);
-                                            let Some(src_slice) =
-                                                packed_flat.get(off..off + bytes_per_snp)
-                                            else {
-                                                load_ok = false;
-                                                break;
-                                            };
-                                            let dst_off = local_i * bytes_per_snp;
-                                            compact_buf[dst_off..dst_off + bytes_per_snp]
-                                                .copy_from_slice(src_slice);
-                                        }
-                                        if !load_ok
-                                            || mat
-                                                .write_rows(st, cur_rows, &compact_buf[..need])
-                                                .is_err()
-                                        {
-                                            load_ok = false;
-                                            break;
-                                        }
-                                        st += cur_rows;
-                                    }
-                                    if load_ok {
-                                        gpu_resident = Some(mat);
-                                    }
-                                }
-                            } else {
-                                let need_bytes = target_rows.saturating_mul(bytes_per_snp);
-                                if packed_flat.len() >= need_bytes {
-                                    gpu_resident = ctx
-                                        .create_packed_matrix(
-                                            &packed_flat[..need_bytes],
-                                            bytes_per_snp,
-                                            None,
-                                            prefix_luts,
+                                        let ed = fused_2bit_bounded_chunk_end(
+                                            st,
                                             target_rows,
-                                            padded_n,
-                                        )
-                                        .ok();
-                                }
-                            }
-                        }
-                        RrblupPcgSource::Windowed { matrix, .. } => {
-                            let t_load = Instant::now();
-                            if let Ok(mut mat) = ctx.create_packed_matrix_streaming(
-                                bytes_per_snp,
-                                prefix_luts,
-                                target_rows,
-                                padded_n,
-                            ) {
-                                let row_step = fused_2bit_packed_row_step(
-                                    block_rows,
-                                    bytes_per_snp,
-                                    target_rows,
-                                );
-                                let mut rel_buf: Vec<usize> = Vec::with_capacity(row_step);
-                                let mut compact_buf: Vec<u8> = Vec::new();
-                                let mut st = 0usize;
-                                let mut ss_acc = 0.0_f64;
-                                let n_f64 = n_train as f64;
-                                let mut load_ok = true;
-                                while st < target_rows {
-                                    let ed = fused_2bit_bounded_chunk_end(
-                                        st,
-                                        target_rows,
-                                        row_step,
-                                        bytes_per_snp,
-                                        packed_row_indices,
-                                    );
-                                    let cur_rows = ed - st;
-                                    let need_bytes = cur_rows.saturating_mul(bytes_per_snp);
-                                    let chunk_res: Result<&[u8], String> = if let Some(indices) =
-                                        packed_row_indices
-                                    {
-                                        rel_buf.clear();
-                                        matrix
-                                            .prepare_source_rows(&indices[st..ed], &mut rel_buf)
-                                            .map(|slice| {
-                                                let is_contig = rel_buf.len() == cur_rows
-                                                    && rel_buf
-                                                        .iter()
-                                                        .enumerate()
-                                                        .all(|(i, &r)| i == r);
-                                                if is_contig && slice.len() >= need_bytes {
-                                                    &slice[..need_bytes]
-                                                } else {
-                                                    compact_buf.clear();
-                                                    compact_buf.reserve(need_bytes);
-                                                    for &rel_r in &rel_buf {
-                                                        let off = rel_r * bytes_per_snp;
-                                                        compact_buf.extend_from_slice(
-                                                            &slice[off..off + bytes_per_snp],
-                                                        );
-                                                    }
-                                                    compact_buf.as_slice()
+                                            row_step,
+                                            bytes_per_snp,
+                                            packed_row_indices,
+                                        );
+                                        let cur_rows = ed - st;
+                                        let need_bytes = cur_rows.saturating_mul(bytes_per_snp);
+                                        let chunk_res: Result<&[u8], String> =
+                                            if let Some(indices) = packed_row_indices {
+                                                rel_buf.clear();
+                                                matrix
+                                                    .prepare_source_rows(
+                                                        &indices[st..ed],
+                                                        &mut rel_buf,
+                                                    )
+                                                    .map(|slice| {
+                                                        let is_contig = rel_buf.len() == cur_rows
+                                                            && rel_buf
+                                                                .iter()
+                                                                .enumerate()
+                                                                .all(|(i, &r)| i == r);
+                                                        if is_contig && slice.len() >= need_bytes {
+                                                            &slice[..need_bytes]
+                                                        } else {
+                                                            compact_buf.clear();
+                                                            compact_buf.reserve(need_bytes);
+                                                            for &rel_r in &rel_buf {
+                                                                let off = rel_r * bytes_per_snp;
+                                                                compact_buf.extend_from_slice(
+                                                                    &slice
+                                                                        [off..off + bytes_per_snp],
+                                                                );
+                                                            }
+                                                            compact_buf.as_slice()
+                                                        }
+                                                    })
+                                            } else {
+                                                matrix
+                                                    .read_source_range(st, ed)
+                                                    .map(|s| &s[..need_bytes])
+                                            };
+                                        match chunk_res {
+                                            Ok(chunk_bytes) => {
+                                                if mat
+                                                    .write_rows(st, cur_rows, chunk_bytes)
+                                                    .is_err()
+                                                {
+                                                    load_ok = false;
+                                                    break;
                                                 }
-                                            })
-                                    } else {
-                                        matrix.read_source_range(st, ed).map(|s| &s[..need_bytes])
-                                    };
-                                    match chunk_res {
-                                        Ok(chunk_bytes) => {
-                                            if mat.write_rows(st, cur_rows, chunk_bytes).is_err() {
+                                                let compute_ss = || -> f64 {
+                                                    (0..cur_rows)
+                                                        .into_par_iter()
+                                                        .map(|local_r| {
+                                                            let global_r = st + local_r;
+                                                            let inv_sd = row_inv_sd[global_r];
+                                                            if inv_sd == 0.0_f32 {
+                                                                return 0.0_f64;
+                                                            }
+                                                            let row = &chunk_bytes[local_r
+                                                                * bytes_per_snp
+                                                                ..(local_r + 1) * bytes_per_snp];
+                                                            let v_lut = row_2bit_value_lut(
+                                                                row_flip[global_r],
+                                                                row_mean[global_r],
+                                                                inv_sd,
+                                                            );
+                                                            let cnt =
+                                                                if let Some(ref plan) = ss_plan {
+                                                                    let (c0, c2, c3) =
+                                                                        plan.count_c023(row);
+                                                                    [c0, 0, c2, c3]
+                                                                } else {
+                                                                    row_2bit_train_counts(
+                                                                        row,
+                                                                        &train_mult,
+                                                                    )
+                                                                };
+                                                            row_2bit_centered_ss(
+                                                                &cnt, &v_lut, n_f64,
+                                                            )
+                                                            .1
+                                                        })
+                                                        .sum()
+                                                };
+                                                ss_acc += if let Some(tp) = pool {
+                                                    tp.install(compute_ss)
+                                                } else {
+                                                    compute_ss()
+                                                };
+                                            }
+                                            Err(_) => {
                                                 load_ok = false;
                                                 break;
                                             }
-                                            let compute_ss = || -> f64 {
-                                                (0..cur_rows)
-                                                    .into_par_iter()
-                                                    .map(|local_r| {
-                                                        let global_r = st + local_r;
-                                                        let inv_sd = row_inv_sd[global_r];
-                                                        if inv_sd == 0.0_f32 {
-                                                            return 0.0_f64;
-                                                        }
-                                                        let row = &chunk_bytes[local_r
-                                                            * bytes_per_snp
-                                                            ..(local_r + 1) * bytes_per_snp];
-                                                        let v_lut = row_2bit_value_lut(
-                                                            row_flip[global_r],
-                                                            row_mean[global_r],
-                                                            inv_sd,
-                                                        );
-                                                        let cnt = if let Some(ref plan) = ss_plan {
-                                                            let (c0, c2, c3) = plan.count_c023(row);
-                                                            [c0, 0, c2, c3]
-                                                        } else {
-                                                            row_2bit_train_counts(row, &train_mult)
-                                                        };
-                                                        row_2bit_centered_ss(&cnt, &v_lut, n_f64).1
-                                                    })
-                                                    .sum()
-                                            };
-                                            ss_acc += if let Some(tp) = pool {
-                                                tp.install(compute_ss)
-                                            } else {
-                                                compute_ss()
-                                            };
                                         }
-                                        Err(_) => {
-                                            load_ok = false;
-                                            break;
+                                        st = ed;
+                                    }
+                                    if load_ok {
+                                        if target_rows == m {
+                                            *sum_ss_global = ss_acc;
+                                            *sum_ss_captured = true;
+                                        } else {
+                                            gpu_resident_ss = Some(ss_acc);
                                         }
-                                    }
-                                    st = ed;
-                                }
-                                if load_ok {
-                                    if target_rows == m {
-                                        *sum_ss_global = ss_acc;
-                                        *sum_ss_captured = true;
-                                    } else {
-                                        gpu_resident_ss = Some(ss_acc);
-                                    }
-                                    if stage_timing {
-                                        if let Ok(mut acc) = stage_accum.lock() {
-                                            acc.decode_secs += t_load.elapsed().as_secs_f64();
+                                        if stage_timing {
+                                            if let Ok(mut acc) = stage_accum.lock() {
+                                                acc.decode_secs += t_load.elapsed().as_secs_f64();
+                                            }
                                         }
+                                        fresh_resident = Some(mat);
                                     }
-                                    gpu_resident = Some(mat);
                                 }
                             }
                         }
-                    }
-                    if let Some(mat) = gpu_resident.take() {
-                        if target_rows < m && !ctx.packed_matrix_is_device_resident(&mat) {
-                            // Ascend fell back to host RAM while dense FP32 is disabled in hybrid
-                            // mode; drop the host copy and run pure streaming so the exec tag
-                            // accurately reflects streaming execution.
-                            gpu_resident_ss = None;
-                        } else {
-                            ctx.set_packed_matrix_dense_materialize(&mat, approve_dense);
-                            gpu_resident = Some(mat);
-                            gpu_resident_rows = target_rows;
+                        if let Some(mat) = fresh_resident {
+                            if target_rows < m && !ctx.packed_matrix_is_device_resident(&mat) {
+                                // Ascend fell back to host RAM while dense FP32 is disabled in hybrid
+                                // mode; drop the host copy and run pure streaming so the exec tag
+                                // accurately reflects streaming execution.
+                                gpu_resident_ss = None;
+                            } else {
+                                ctx.set_packed_matrix_dense_materialize(&mat, approve_dense);
+                                let mat_arc = Arc::new(mat);
+                                if let Some(key) = windowed_cache_key {
+                                    if mat_arc.packed_host_slice(ctx.backend_tag()).is_some() {
+                                        if let Ok(mut guard) =
+                                            rrblup_gpu_resident_cache_slot().lock()
+                                        {
+                                            *guard = Some(CachedRrblupGpuResident {
+                                                key,
+                                                matrix: Arc::clone(&mat_arc),
+                                            });
+                                        }
+                                    }
+                                }
+                                gpu_resident = Some(mat_arc);
+                                gpu_resident_rows = target_rows;
+                            }
                         }
                     }
-                }
-            }
-            if let Some(ts) = t_gpu_upload {
-                if let Ok(mut acc) = stage_accum.lock() {
-                    acc.gpu_upload_secs += ts.elapsed().as_secs_f64();
+                    if !cached_hit {
+                        if let Some(ts) = t_gpu_upload {
+                            if let Ok(mut acc) = stage_accum.lock() {
+                                acc.gpu_upload_secs += ts.elapsed().as_secs_f64();
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2223,7 +2453,7 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
         // Phase 1: Resident prefix [0..gpu_resident_rows) on GPU (zero genotype H2D).
         let res_rows = self.gpu_resident_rows.min(m);
         if res_rows > 0 {
-            let resident = self.gpu_resident.as_ref()?;
+            let resident = self.gpu_resident.as_deref()?;
             let slice_step = self.block_rows.max(65_536).min(res_rows);
             let mut st = 0usize;
             while st < res_rows {
@@ -2360,7 +2590,8 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
 
         // Fast path A: full-resident 2-bit BED on GPU (zero per-iteration upload).
         if self.gpu_resident_rows == self.m {
-            if let (Some(ctx), Some(resident)) = (self.gpu_ctx.as_ref(), self.gpu_resident.as_ref())
+            if let (Some(ctx), Some(resident)) =
+                (self.gpu_ctx.as_ref(), self.gpu_resident.as_deref())
             {
                 let t_gpu = if self.stage_timing {
                     Some(Instant::now())
@@ -2466,7 +2697,8 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
         // Fast path B: hybrid partial-resident prefix [0..gpu_resident_rows) on GPU
         // plus streaming tail [gpu_resident_rows..m) accumulated into gpu_u_full_f64.
         if self.gpu_resident_rows > 0 && self.gpu_resident_rows < m {
-            if let (Some(ctx), Some(resident)) = (self.gpu_ctx.as_ref(), self.gpu_resident.as_ref())
+            if let (Some(ctx), Some(resident)) =
+                (self.gpu_ctx.as_ref(), self.gpu_resident.as_deref())
             {
                 let t_res = if self.stage_timing {
                     Some(Instant::now())
@@ -9803,5 +10035,255 @@ mod tests {
         let ed_20x =
             fused_2bit_bounded_chunk_end(0, sparse_20x.len(), step_50k, 12_500, Some(&sparse_20x));
         assert_eq!(ed_20x, step_50k);
+    }
+
+    #[test]
+    fn rrblup_gpu_resident_cache_reuses_across_folds_and_invalidates() {
+        clear_rrblup_gpu_resident_cache();
+
+        // Digest sanity checks (always run on all targets).
+        assert_ne!(
+            digest_u64_pair_f32(&[1.0, 2.0, 3.0, 4.0]),
+            digest_u64_pair_f32(&[1.0, 2.0, 3.0, 4.5])
+        );
+        assert_ne!(
+            digest_u64_pair_opt_usize(Some(&[0, 2, 4])),
+            digest_u64_pair_opt_usize(Some(&[0, 2, 5]))
+        );
+        assert_ne!(
+            digest_u64_pair_opt_usize(None),
+            digest_u64_pair_opt_usize(Some(&[0]))
+        );
+
+        let n_samples = 64usize;
+        let m = 4_096usize;
+        let bps = n_samples.div_ceil(4);
+        let mut packed = vec![0u8; m * bps];
+        for r in 0..m {
+            for b in 0..bps {
+                packed[r * bps + b] = ((r * 37 + b * 19 + 7) % 251) as u8;
+            }
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "janusx_rrblup_gpu_cache_{}_{stamp}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let prefix = dir.join("toy");
+        let prefix_str = prefix.to_string_lossy().into_owned();
+        let fam: String = (0..n_samples)
+            .map(|i| format!("F{i} I{i} 0 0 0 -9\n"))
+            .collect();
+        std::fs::write(format!("{prefix_str}.fam"), fam).expect("write fam");
+        let bim: String = (0..m)
+            .map(|j| format!("1 rs{j} 0 {} A G\n", (j + 1) * 10))
+            .collect();
+        std::fs::write(format!("{prefix_str}.bim"), bim).expect("write bim");
+        let mut bed = Vec::with_capacity(3 + packed.len());
+        bed.extend_from_slice(&[0x6C, 0x1B, 0x01]);
+        bed.extend_from_slice(&packed);
+        std::fs::write(format!("{prefix_str}.bed"), &bed).expect("write bed");
+
+        let row_flip: Vec<bool> = (0..m).map(|j| (j % 3) == 0).collect();
+        let row_mean: Vec<f32> = (0..m)
+            .map(|j| 0.3 + 0.4 * ((j % 17) as f32 / 17.0))
+            .collect();
+        let row_inv_sd: Vec<f32> = (0..m)
+            .map(|j| 1.1 + 0.3 * ((j % 11) as f32 / 11.0))
+            .collect();
+        let train_fold1: Vec<usize> = (0..48).collect();
+        let train_fold2: Vec<usize> = (16..64).collect();
+        let stage_accum = Mutex::new(PcgStageTimingAccum::default());
+
+        let mut ss_fold1 = 0.0_f64;
+        let mut cap_fold1 = false;
+        let src1 = build_rrblup_source(None, bps, &prefix_str, n_samples, 512).expect("src1");
+        let op1 = RrblupDualFusedPcgOperator::new(
+            src1,
+            bps,
+            train_fold1.len(),
+            m,
+            &row_flip,
+            &row_mean,
+            &row_inv_sd,
+            &train_fold1,
+            None,
+            512,
+            None,
+            10.0,
+            false,
+            &stage_accum,
+            &mut ss_fold1,
+            &mut cap_fold1,
+        )
+        .expect("op1");
+
+        let cached_ptr_1 = op1
+            .gpu_resident
+            .as_ref()
+            .filter(|mat| {
+                op1.gpu_ctx
+                    .as_ref()
+                    .and_then(|c| mat.packed_host_slice(c.backend_tag()))
+                    .is_some()
+            })
+            .map(Arc::clone);
+
+        if let Some(arc1) = cached_ptr_1 {
+            // Fold 2 with different train_idx must reuse the exact same Arc<Bed2BitPackedMatrix>.
+            let mut ss_fold2_cached = 0.0_f64;
+            let mut cap_fold2_cached = false;
+            let src2 = build_rrblup_source(None, bps, &prefix_str, n_samples, 512).expect("src2");
+            let mut op2 = RrblupDualFusedPcgOperator::new(
+                src2,
+                bps,
+                train_fold2.len(),
+                m,
+                &row_flip,
+                &row_mean,
+                &row_inv_sd,
+                &train_fold2,
+                None,
+                512,
+                None,
+                10.0,
+                false,
+                &stage_accum,
+                &mut ss_fold2_cached,
+                &mut cap_fold2_cached,
+            )
+            .expect("op2");
+            assert!(*op2.sum_ss_captured);
+            let arc2 = op2.gpu_resident.as_ref().expect("op2 resident");
+            assert!(
+                Arc::ptr_eq(&arc1, arc2),
+                "expected fold 2 to reuse cached Metal resident matrix"
+            );
+
+            let rhs: Vec<f32> = (0..train_fold2.len())
+                .map(|i| ((i as f32) * 0.17).sin())
+                .collect();
+            let mut out_cached = vec![0.0_f32; train_fold2.len()];
+            op2.apply(&rhs, &mut out_cached).expect("op2 apply");
+
+            // Compare against fresh uncached build on fold 2.
+            clear_rrblup_gpu_resident_cache();
+            let mut ss_fold2_fresh = 0.0_f64;
+            let mut cap_fold2_fresh = false;
+            let src2_fresh =
+                build_rrblup_source(None, bps, &prefix_str, n_samples, 512).expect("src2_fresh");
+            let mut op2_fresh = RrblupDualFusedPcgOperator::new(
+                src2_fresh,
+                bps,
+                train_fold2.len(),
+                m,
+                &row_flip,
+                &row_mean,
+                &row_inv_sd,
+                &train_fold2,
+                None,
+                512,
+                None,
+                10.0,
+                false,
+                &stage_accum,
+                &mut ss_fold2_fresh,
+                &mut cap_fold2_fresh,
+            )
+            .expect("op2_fresh");
+            let mut out_fresh = vec![0.0_f32; train_fold2.len()];
+            op2_fresh
+                .apply(&rhs, &mut out_fresh)
+                .expect("op2_fresh apply");
+
+            assert!((*op2.sum_ss_global - *op2_fresh.sum_ss_global).abs() < 1e-6);
+            let max_diff = out_cached
+                .iter()
+                .zip(out_fresh.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(max_diff < 1e-5, "cached vs fresh max_diff={max_diff}");
+
+            // Changing row_mean must miss and replace the cached Arc.
+            let mut row_mean_mod = row_mean.clone();
+            row_mean_mod[0] += 0.25;
+            let mut ss_mod = 0.0_f64;
+            let mut cap_mod = false;
+            let src3 = build_rrblup_source(None, bps, &prefix_str, n_samples, 512).expect("src3");
+            let op3 = RrblupDualFusedPcgOperator::new(
+                src3,
+                bps,
+                train_fold2.len(),
+                m,
+                &row_flip,
+                &row_mean_mod,
+                &row_inv_sd,
+                &train_fold2,
+                None,
+                512,
+                None,
+                10.0,
+                false,
+                &stage_accum,
+                &mut ss_mod,
+                &mut cap_mod,
+            )
+            .expect("op3");
+            let arc3 = op3.gpu_resident.as_ref().expect("op3 resident");
+            assert!(
+                !Arc::ptr_eq(op2_fresh.gpu_resident.as_ref().unwrap(), arc3),
+                "expected LUT change to invalidate cached resident matrix"
+            );
+
+            // Switching to an unkeyed in-memory packed source must evict the cached slot
+            // before allocating a new resident matrix.
+            assert!(rrblup_gpu_resident_cache_slot()
+                .lock()
+                .expect("cache lock")
+                .is_some());
+            let mut ss_mem = 0.0_f64;
+            let mut cap_mem = false;
+            let src_mem = build_rrblup_source(Some(&packed), bps, &prefix_str, n_samples, 512)
+                .expect("src_mem");
+            let _op_mem = RrblupDualFusedPcgOperator::new(
+                src_mem,
+                bps,
+                train_fold2.len(),
+                m,
+                &row_flip,
+                &row_mean_mod,
+                &row_inv_sd,
+                &train_fold2,
+                None,
+                512,
+                None,
+                10.0,
+                false,
+                &stage_accum,
+                &mut ss_mem,
+                &mut cap_mem,
+            )
+            .expect("op_mem");
+            assert!(
+                rrblup_gpu_resident_cache_slot()
+                    .lock()
+                    .expect("cache lock")
+                    .is_none(),
+                "expected unkeyed in-memory packed source to evict cached windowed GPU matrix"
+            );
+        }
+
+        clear_rrblup_gpu_resident_cache();
+        assert!(rrblup_gpu_resident_cache_slot()
+            .lock()
+            .expect("cache lock")
+            .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

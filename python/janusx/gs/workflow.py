@@ -19241,6 +19241,11 @@ def _run_gs_pipeline_impl(
             _resident_tokens=resident_tokens,
         )
     finally:
+        if _jxrs is not None and hasattr(_jxrs, "clear_rrblup_gpu_resident_cache"):
+            try:
+                _jxrs.clear_rrblup_gpu_resident_cache()
+            except Exception:
+                pass
         for tok in reversed(resident_tokens):
             _release_gs_pgen_resident(tok)
 
@@ -23495,6 +23500,12 @@ def _run_gs_pipeline_impl_body(
             logger=logger,
         )
         shared_additive_gblup_cache = None
+
+    if _jxrs is not None and hasattr(_jxrs, "clear_rrblup_gpu_resident_cache"):
+        try:
+            _jxrs.clear_rrblup_gpu_resident_cache()
+        except Exception:
+            pass
 
     if top_enabled:
         available_traits = [

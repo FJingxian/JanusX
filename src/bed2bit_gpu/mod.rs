@@ -195,6 +195,19 @@ pub(crate) fn resident_max_rows_override() -> Option<usize> {
         .filter(|&v| v > 0)
 }
 
+/// Whether cross-fold / cross-trait reuse of a windowed GPU-resident 2-bit packed matrix is
+/// enabled (default: on). Set `JX_BED2BIT_GPU_RESIDENT_CACHE=0` to disable.
+pub(crate) fn resident_cache_enabled() -> bool {
+    !matches!(
+        std::env::var("JX_BED2BIT_GPU_RESIDENT_CACHE")
+            .unwrap_or_else(|_| "1".to_string())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
 /// Plans the largest partial-resident prefix row count `0 < r < total_rows` that satisfies
 /// `fits(r)` under the caller's device and host memory budgets.
 ///
@@ -1263,6 +1276,12 @@ mod gpu_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> *mut c_void;
+        #[cfg(jx_metal_bed2bit)]
+        pub(super) fn jx_metal_bed2bit_packed_matrix_host_ptr(
+            mat: *const c_void,
+            out_ptr: *mut *const u8,
+            out_len: *mut usize,
+        ) -> i32;
         #[cfg(jx_cuda_bed2bit)]
         pub(super) fn jx_cuda_bed2bit_device_count() -> u32;
         #[cfg(jx_cuda_bed2bit)]
@@ -1559,6 +1578,27 @@ impl Bed2BitPackedMatrix {
             let _ = (row_start, src_lut4);
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
         }
+    }
+
+    /// Returns a read-only host view of the contiguous packed 2-bit rows when the matrix
+    /// resides in CPU-visible unified memory (Apple Metal `MTLResourceStorageModeShared`)
+    /// and does not use row indirection. Returns `None` on discrete GPU/NPU backends.
+    pub(crate) fn packed_host_slice(&self, backend_tag: &str) -> Option<&[u8]> {
+        #[cfg(jx_metal_bed2bit)]
+        {
+            if backend_tag == "metal" && !self.raw.is_null() {
+                let mut ptr: *const u8 = std::ptr::null();
+                let mut len: usize = 0;
+                let rc = unsafe {
+                    gpu_ffi::jx_metal_bed2bit_packed_matrix_host_ptr(self.raw, &mut ptr, &mut len)
+                };
+                if rc == 0 && !ptr.is_null() && len > 0 {
+                    return Some(unsafe { std::slice::from_raw_parts(ptr, len) });
+                }
+            }
+        }
+        let _ = backend_tag;
+        None
     }
 }
 

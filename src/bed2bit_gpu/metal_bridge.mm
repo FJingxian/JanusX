@@ -939,6 +939,24 @@ int jx_metal_bed2bit_packed_matrix_write_luts(
     return 0;
 }
 
+int jx_metal_bed2bit_packed_matrix_host_ptr(
+    const JxMetalPackedMatrix* mat,
+    const uint8_t** out_ptr,
+    size_t* out_len
+) {
+    if (!mat || !out_ptr || !out_len || mat->use_row_indices != 0u || mat->buf_packed == nil) {
+        return -1;
+    }
+    const size_t need =
+        static_cast<size_t>(mat->m_rows) * static_cast<size_t>(mat->bytes_per_snp);
+    if ([mat->buf_packed length] < need) {
+        return -2;
+    }
+    *out_ptr = static_cast<const uint8_t*>([mat->buf_packed contents]);
+    *out_len = need;
+    return 0;
+}
+
 void jx_metal_bed2bit_destroy_packed_matrix(JxMetalPackedMatrix* mat) {
     if (!mat) return;
     @autoreleasepool {

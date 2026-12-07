@@ -1930,6 +1930,21 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
                             let cached_res_bytes = (cached_rows as u64)
                                 .saturating_mul((bytes_per_snp as u64).saturating_add(16));
                             let accounted_res_bytes = if is_metal { cached_res_bytes } else { 0 };
+                            // If an earlier stage (e.g. HE with larger K_pad) only cached a partial
+                            // prefix, upgrade to full-resident when PCG itself fits all `m` rows.
+                            let can_upgrade_partial_to_full = cached_rows < m && allow_full && {
+                                let (_, compact_ztz_gpu, _, _) =
+                                    ctx.rsvd_resident_peaks(0, m, padded_n, 1, false);
+                                let need = if is_metal {
+                                    full_res_bytes.saturating_add(compact_ztz_gpu)
+                                } else {
+                                    full_res_bytes
+                                        .saturating_sub(cached_res_bytes)
+                                        .saturating_add(compact_ztz_gpu)
+                                };
+                                ctx.can_hold_peak_bytes(need)
+                                    && (!is_metal || ctx.can_hold_resident(full_packed_bytes, m))
+                            };
                             let fit_approve_dense = if cached_rows == m {
                                 let (_, dense_ztz_gpu, _, _) =
                                     ctx.rsvd_resident_peaks(0, m, padded_n, 1, true);
@@ -1950,6 +1965,8 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
                                 } else {
                                     None
                                 }
+                            } else if can_upgrade_partial_to_full {
+                                None
                             } else {
                                 let (_, ztz_gpu_peak) = ctx.rsvd_gpu_scratch_peaks(
                                     0,
@@ -8044,7 +8061,25 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
                 // this cached matrix's allocation, so only Metal's static ceiling needs
                 // `cached_res_bytes` added here.
                 let accounted_res_bytes = if is_metal { cached_res_bytes } else { 0u64 };
-                let mut cand_k = tasks.len().min(32);
+                // Do not keep a small partial prefix from HE if batch PCG itself fits all `m` rows.
+                let can_upgrade_partial_to_full = cached_rows < m && allow_full && {
+                    let (_, compact_ztz_gpu, _, _) =
+                        ctx.rsvd_resident_peaks(0, m, padded_n, tasks.len().min(32), false);
+                    let need = if is_metal {
+                        full_res_bytes.saturating_add(compact_ztz_gpu)
+                    } else {
+                        full_res_bytes
+                            .saturating_sub(cached_res_bytes)
+                            .saturating_add(compact_ztz_gpu)
+                    };
+                    ctx.can_hold_peak_bytes(need)
+                        && (!is_metal || ctx.can_hold_resident(full_packed_bytes, m))
+                };
+                let mut cand_k = if can_upgrade_partial_to_full {
+                    0usize
+                } else {
+                    tasks.len().min(32)
+                };
                 while cand_k >= 1 {
                     if cached_rows == m {
                         let (_, dense_ztz_gpu, _, _) =

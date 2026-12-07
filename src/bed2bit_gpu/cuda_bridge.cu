@@ -95,12 +95,23 @@ uint32_t choose_k_tile(uint32_t k) {
     return 32u;
 }
 
-uint32_t choose_n_strips(uint32_t m_rows) {
-    if (m_rows >= 8192u) return 64u;
-    if (m_rows >= 2048u) return 32u;
-    if (m_rows >= 512u) return 16u;
-    if (m_rows >= 128u) return 8u;
-    return 1u;
+uint32_t choose_n_strips(uint32_t m_rows, uint32_t padded_n, uint32_t k_pad) {
+    uint32_t strips = 1u;
+    if (m_rows >= 8192u) strips = 64u;
+    else if (m_rows >= 2048u) strips = 32u;
+    else if (m_rows >= 512u) strips = 16u;
+    else if (m_rows >= 128u) strips = 8u;
+    constexpr uint64_t MAX_PARTIALS_BYTES = 256ull * 1024ull * 1024ull;
+    const uint64_t per_strip_bytes =
+        static_cast<uint64_t>(padded_n) * static_cast<uint64_t>(std::max(1u, k_pad)) * sizeof(float);
+    if (per_strip_bytes > 0u) {
+        uint64_t cap = MAX_PARTIALS_BYTES / per_strip_bytes;
+        if (cap < 1u) cap = 1u;
+        if (static_cast<uint64_t>(strips) > cap) {
+            strips = static_cast<uint32_t>(cap);
+        }
+    }
+    return std::max(1u, strips);
 }
 
 uint32_t round_up_u32(uint32_t x, uint32_t align) {
@@ -1462,7 +1473,7 @@ static int run_ztz_on_buffers(
     const size_t v_elems = static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad);
     const size_t v_bytes = v_elems * sizeof(float);
     const size_t t_bytes = static_cast<size_t>(slab_rows_cap) * static_cast<size_t>(k_pad) * sizeof(float);
-    const uint32_t max_strips = choose_n_strips(slab_rows_cap);
+    const uint32_t max_strips = choose_n_strips(slab_rows_cap, padded_n, k_pad);
     const size_t partials_bytes = (k_tile == 1u)
         ? static_cast<size_t>(max_strips) * static_cast<size_t>(bytes_per_snp) * 4u * sizeof(float)
         : static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
@@ -1499,7 +1510,7 @@ static int run_ztz_on_buffers(
 
     for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_rows_cap) {
         const uint32_t cur_m = std::min(slab_rows_cap, m_rows - slab_start);
-        const uint32_t n_strips = choose_n_strips(cur_m);
+        const uint32_t n_strips = choose_n_strips(cur_m, padded_n, k_pad);
         const uint32_t strip_rows = (cur_m + n_strips - 1u) / n_strips;
 
         const uint8_t* slab_packed = (use_row_indices == 0u)
@@ -1616,7 +1627,7 @@ static int run_gemm_adj_on_buffers(
     const uint32_t slab_rows_cap = std::min(m_rows, max_slab_rows);
 
     const size_t t_bytes = static_cast<size_t>(slab_rows_cap) * static_cast<size_t>(k_pad) * sizeof(float);
-    const uint32_t max_strips = choose_n_strips(slab_rows_cap);
+    const uint32_t max_strips = choose_n_strips(slab_rows_cap, padded_n, k_pad);
     const size_t partials_bytes = (k_tile == 1u)
         ? static_cast<size_t>(max_strips) * static_cast<size_t>(bytes_per_snp) * 4u * sizeof(float)
         : static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
@@ -1635,7 +1646,7 @@ static int run_gemm_adj_on_buffers(
 
     for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_rows_cap) {
         const uint32_t cur_m = std::min(slab_rows_cap, m_rows - slab_start);
-        const uint32_t n_strips = choose_n_strips(cur_m);
+        const uint32_t n_strips = choose_n_strips(cur_m, padded_n, k_pad);
         const uint32_t strip_rows = (cur_m + n_strips - 1u) / n_strips;
 
         const size_t cur_t_elems = static_cast<size_t>(cur_m) * static_cast<size_t>(k_pad);
@@ -1971,7 +1982,7 @@ void jx_cuda_bed2bit_rsvd_scratch_peaks(
     auto slab_t_and_partials = [&](uint32_t rows, size_t& t_bytes, size_t& partials_bytes) {
         const uint32_t slab_cap = std::min(rows, max_slab_rows);
         t_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(k_pad) * sizeof(float);
-        const uint32_t max_strips = choose_n_strips(slab_cap);
+        const uint32_t max_strips = choose_n_strips(slab_cap, padded_n, k_pad);
         partials_bytes = (k_tile == 1u)
             ? static_cast<size_t>(max_strips) * static_cast<size_t>(bps) * 4u * sizeof(float)
             : static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);

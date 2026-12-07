@@ -3276,7 +3276,7 @@ fn grm_gpu_peak_bytes_for_rows(
 /// Automatically shrinks the chunk when a large block does not fit, and returns `None`
 /// only when even `min_rows` exceeds `budget_bytes`.
 #[allow(clippy::too_many_arguments)]
-fn plan_grm_gpu_chunk_rows_from_budget(
+pub(crate) fn plan_grm_gpu_chunk_rows_from_budget(
     backend_tag: &str,
     budget_bytes: u64,
     retained_staging_bytes: u64,

@@ -515,6 +515,333 @@ fn decode_meta_block_f32(
     Ok(())
 }
 
+fn gblup_gpu_enabled() -> bool {
+    std::env::var("JX_GBLUP_GPU")
+        .ok()
+        .map(|s| {
+            let t = s.trim().to_ascii_lowercase();
+            !matches!(t.as_str(), "0" | "false" | "no" | "off")
+        })
+        .unwrap_or(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_gblup_meta_gpu_chunk(
+    matrix: &mut GblupPackedMatrix,
+    row_source_indices: &[usize],
+    row_flip: &[bool],
+    row_maf: &[f32],
+    row_start: usize,
+    row_end: usize,
+    bytes_per_snp: usize,
+    n_samples: usize,
+    mode: StreamKernelMode,
+    rel_indices: &mut Vec<usize>,
+    out_packed: &mut Vec<u8>,
+    out_lut4: &mut Vec<f32>,
+    out_row_sum: &mut [f64],
+) -> Result<f64, String> {
+    let cur_rows = row_end.saturating_sub(row_start);
+    let packed_slice =
+        matrix.prepare_source_rows(&row_source_indices[row_start..row_end], rel_indices)?;
+    let need_packed = cur_rows.saturating_mul(bytes_per_snp);
+    out_packed.clear();
+    out_packed.reserve(need_packed);
+    let is_contig =
+        rel_indices.len() == cur_rows && rel_indices.iter().enumerate().all(|(i, &r)| i == r);
+    if is_contig && packed_slice.len() >= need_packed {
+        out_packed.extend_from_slice(&packed_slice[..need_packed]);
+    } else {
+        for &rel_r in rel_indices.iter() {
+            let off = rel_r.saturating_mul(bytes_per_snp);
+            out_packed.extend_from_slice(&packed_slice[off..off + bytes_per_snp]);
+        }
+    }
+    out_lut4.resize(cur_rows.saturating_mul(4), 0.0_f32);
+    let n_f64 = n_samples as f64;
+    let mut varsum = 0.0_f64;
+    match mode {
+        StreamKernelMode::Additive => {
+            for i in 0..cur_rows {
+                let idx = row_start + i;
+                let p = row_maf[idx].clamp(0.0_f32, 1.0_f32) as f64;
+                let mean_g = 2.0_f64 * p;
+                let var = 2.0_f64 * p * (1.0_f64 - p);
+                let m = mean_g as f32;
+                let lut = if row_flip[idx] {
+                    [2.0_f32 - m, 0.0_f32, 1.0_f32 - m, -m]
+                } else {
+                    [-m, 0.0_f32, 1.0_f32 - m, 2.0_f32 - m]
+                };
+                out_lut4[i * 4..i * 4 + 4].copy_from_slice(&lut);
+                varsum += var;
+                out_row_sum[i] = mean_g * n_f64;
+            }
+        }
+        StreamKernelMode::StandardizedAdditive => {
+            for i in 0..cur_rows {
+                let idx = row_start + i;
+                let p_f32 = row_maf[idx].clamp(0.0_f32, 1.0_f32);
+                let m = 2.0_f32 * p_f32;
+                let var_f32 = 2.0_f32 * p_f32 * (1.0_f32 - p_f32);
+                let s = if var_f32 > 1e-12_f32 {
+                    1.0_f32 / var_f32.sqrt()
+                } else {
+                    0.0_f32
+                };
+                let lut = if row_flip[idx] {
+                    [(2.0_f32 - m) * s, 0.0_f32, (1.0_f32 - m) * s, -m * s]
+                } else {
+                    [-m * s, 0.0_f32, (1.0_f32 - m) * s, (2.0_f32 - m) * s]
+                };
+                out_lut4[i * 4..i * 4 + 4].copy_from_slice(&lut);
+                out_row_sum[i] = 2.0_f64 * (p_f32 as f64) * n_f64;
+            }
+        }
+    }
+    Ok(varsum)
+}
+
+fn gblup_grm_timing_enabled() -> bool {
+    for var in ["JX_GBLUP_GRM_TIMING", "JX_GWAS_TIMING"] {
+        if let Ok(raw) = std::env::var(var) {
+            let t = raw.trim().to_ascii_lowercase();
+            if !t.is_empty() && !matches!(t.as_str(), "0" | "false" | "no" | "off") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_build_grm_from_meta_stream_gpu<P>(
+    matrix: &mut GblupPackedMatrix,
+    row_source_indices: &[usize],
+    row_flip: &[bool],
+    row_maf: &[f32],
+    n_samples: usize,
+    bytes_per_snp: usize,
+    mode: StreamKernelMode,
+    notify_step: usize,
+    last_notified: &mut usize,
+    progress: &mut Option<P>,
+) -> Result<Option<(Vec<f64>, Vec<f64>, f64)>, String>
+where
+    P: FnMut(usize, usize) -> Result<(), String>,
+{
+    let eff_m = row_source_indices.len();
+    let Some(gpu_ctx) =
+        crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(eff_m, n_samples, n_samples)?
+    else {
+        return Ok(None);
+    };
+    let use_fp16 = std::env::var("JX_GRM_GPU_PREC")
+        .ok()
+        .map(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "fp16" | "f16" | "half"
+            )
+        })
+        .unwrap_or(false);
+    let Some(planned_rows) = crate::grm::plan_grm_gpu_chunk_rows_from_budget(
+        gpu_ctx.backend_tag(),
+        gpu_ctx.gpu_budget_bytes(),
+        gpu_ctx.current_staging_bytes(),
+        n_samples,
+        bytes_per_snp,
+        use_fp16,
+        256,
+        32_768,
+        eff_m,
+    ) else {
+        return Ok(None);
+    };
+    let chunk_rows = std::env::var("JX_GRM_GPU_CHUNK_ROWS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .map(|v| v.min(planned_rows))
+        .unwrap_or(planned_rows)
+        .min(eff_m)
+        .max(1);
+    let flush_every = std::env::var("JX_GRM_GPU_FLUSH_EVERY")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(16usize);
+    let Ok(mut accum) =
+        gpu_ctx.create_grm_accum(n_samples, chunk_rows, bytes_per_snp, use_fp16, flush_every)
+    else {
+        return Ok(None);
+    };
+
+    struct GblupGpuChunk {
+        packed: Vec<u8>,
+        lut4: Vec<f32>,
+        row_start: usize,
+        row_end: usize,
+        varsum: f64,
+    }
+    impl GblupGpuChunk {
+        fn new(cap_rows: usize, bps: usize) -> Self {
+            Self {
+                packed: Vec::with_capacity(cap_rows.saturating_mul(bps)),
+                lut4: Vec::with_capacity(cap_rows.saturating_mul(4)),
+                row_start: 0,
+                row_end: 0,
+                varsum: 0.0,
+            }
+        }
+    }
+
+    let timing = gblup_grm_timing_enabled();
+    let total_t0 = std::time::Instant::now();
+    let mut prep_secs = 0.0_f64;
+    let mut gpu_secs = 0.0_f64;
+    let mut gpu_chunks = 0u64;
+
+    let mut grm = vec![0.0_f64; n_samples.saturating_mul(n_samples)];
+    let mut row_sum_all = vec![0.0_f64; eff_m];
+    let mut varsum_acc = 0.0_f64;
+    let mut rel_indices = Vec::<usize>::with_capacity(chunk_rows);
+    let mut chunk_a = GblupGpuChunk::new(chunk_rows, bytes_per_snp);
+    let mut chunk_b = GblupGpuChunk::new(chunk_rows, bytes_per_snp);
+
+    let first_end = chunk_rows.min(eff_m);
+    chunk_a.row_start = 0;
+    chunk_a.row_end = first_end;
+    let prep_t0 = std::time::Instant::now();
+    chunk_a.varsum = fill_gblup_meta_gpu_chunk(
+        matrix,
+        row_source_indices,
+        row_flip,
+        row_maf,
+        0,
+        first_end,
+        bytes_per_snp,
+        n_samples,
+        mode,
+        &mut rel_indices,
+        &mut chunk_a.packed,
+        &mut chunk_a.lut4,
+        &mut row_sum_all[0..first_end],
+    )?;
+    prep_secs += prep_t0.elapsed().as_secs_f64();
+    let mut next_start = first_end;
+    let mut use_a = true;
+
+    loop {
+        check_ctrlc()?;
+        let (cur, next) = if use_a {
+            (&chunk_a, &mut chunk_b)
+        } else {
+            (&chunk_b, &mut chunk_a)
+        };
+        let cur_rows = cur.row_end.saturating_sub(cur.row_start);
+        let cur_end = cur.row_end;
+        let cur_varsum = cur.varsum;
+        let has_next = next_start < eff_m;
+        let next_s = next_start;
+        let next_e = (next_start + chunk_rows).min(eff_m);
+        let next_row_sum_slice = &mut row_sum_all[next_s..next_e];
+
+        let (gpu_res, prep_res, gpu_dt, prep_dt) = std::thread::scope(|scope| {
+            let gpu_handle = scope.spawn(|| -> (Result<(), String>, f64) {
+                let gt0 = std::time::Instant::now();
+                let r = accum.push_chunk(
+                    &cur.packed[..cur_rows * bytes_per_snp],
+                    &cur.lut4[..cur_rows * 4],
+                    cur_rows,
+                    &mut grm,
+                );
+                (r, gt0.elapsed().as_secs_f64())
+            });
+            let (prep_r, pt) = if has_next {
+                let pt0 = std::time::Instant::now();
+                next.row_start = next_s;
+                next.row_end = next_e;
+                let r = fill_gblup_meta_gpu_chunk(
+                    matrix,
+                    row_source_indices,
+                    row_flip,
+                    row_maf,
+                    next_s,
+                    next_e,
+                    bytes_per_snp,
+                    n_samples,
+                    mode,
+                    &mut rel_indices,
+                    &mut next.packed,
+                    &mut next.lut4,
+                    next_row_sum_slice,
+                )
+                .map(|vs| {
+                    next.varsum = vs;
+                });
+                (r, pt0.elapsed().as_secs_f64())
+            } else {
+                (Ok(()), 0.0_f64)
+            };
+            let (gpu_r, gt) = gpu_handle
+                .join()
+                .unwrap_or_else(|_| (Err("GBLUP GRM GPU worker thread panicked".to_string()), 0.0));
+            (gpu_r, prep_r, gt, pt)
+        });
+        if gpu_res.is_err() {
+            return Ok(None);
+        }
+        prep_res?;
+        gpu_chunks = gpu_chunks.saturating_add(1);
+        gpu_secs += gpu_dt;
+        prep_secs += prep_dt;
+        if has_next {
+            next_start = next_e;
+        }
+        varsum_acc += cur_varsum;
+        if (cur_end >= last_notified.saturating_add(notify_step)) || (cur_end == eff_m) {
+            *last_notified = cur_end;
+            if let Some(cb) = progress.as_mut() {
+                cb(cur_end, eff_m)?;
+            }
+        }
+        if !has_next {
+            break;
+        }
+        use_a = !use_a;
+    }
+    let fin_t0 = std::time::Instant::now();
+    if accum.finish(&mut grm).is_err() {
+        return Ok(None);
+    }
+    gpu_secs += fin_t0.elapsed().as_secs_f64();
+    let scale = if mode == StreamKernelMode::StandardizedAdditive {
+        eff_m as f64
+    } else {
+        if !(varsum_acc.is_finite() && varsum_acc > 0.0) {
+            return Err("build_grm_from_meta_stream: invalid centered GRM denominator".to_string());
+        }
+        varsum_acc
+    };
+    grm_scale_and_symmetrize_inplace_f64(&mut grm, n_samples, 1.0_f64 / scale);
+    if timing {
+        eprintln!(
+            "gblup_meta_grm GPU ({}): m={}, n={}, chunks={}, chunk_rows={}, prec={}, prep={:.3}s, gpu={:.3}s, total={:.3}s",
+            gpu_ctx.backend_tag(),
+            eff_m,
+            n_samples,
+            gpu_chunks,
+            chunk_rows,
+            if use_fp16 { "fp16" } else { "fp32" },
+            prep_secs,
+            gpu_secs,
+            total_t0.elapsed().as_secs_f64()
+        );
+    }
+    Ok(Some((grm, row_sum_all, scale)))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_grm_from_meta_stream<P>(
     prefix: &str,
@@ -570,6 +897,24 @@ where
     } else {
         progress_every.max(1)
     };
+    let mut last_notified = 0usize;
+
+    if full_sample_fast && gblup_gpu_enabled() {
+        if let Some(gpu_out) = try_build_grm_from_meta_stream_gpu(
+            &mut matrix,
+            row_source_indices,
+            row_flip,
+            row_maf,
+            n_samples,
+            bytes_per_snp,
+            mode,
+            notify_step,
+            &mut last_notified,
+            &mut progress,
+        )? {
+            return Ok(gpu_out);
+        }
+    }
 
     let _blas_guard = OpenBlasThreadGuard::enter(threads.max(1));
     let mut grm = vec![0.0_f64; n_train * n_train];
@@ -577,7 +922,6 @@ where
     let mut grm_tmp = vec![0.0_f32; n_train * n_train];
     let mut varsum_acc = 0.0_f64;
     let mut row_sum_all = vec![0.0_f64; eff_m];
-    let mut last_notified = 0usize;
     let overlap_enabled = std::env::var("JX_GBLUP_GRM_OVERLAP")
         .ok()
         .map(|s| {
@@ -3379,8 +3723,121 @@ mod pgen_stream_tests {
             .to_vec();
         assert_eq!(rel, [0, 2]);
         assert_eq!(rows, [0x78, 0x78, 0x00]);
+        drop(matrix);
 
         fs::remove_dir_all(dir).expect("remove temporary PGEN directory");
+    }
+
+    #[test]
+    fn gblup_meta_gpu_chunk_matches_cpu_decode_for_additive_and_standardized() {
+        let dir = std::env::temp_dir().join(format!(
+            "jx_gblup_gpu_chunk_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("create temp BED dir");
+        let prefix = dir.join("toy");
+        let n_samples = 4usize;
+        let bytes_per_snp = 1usize;
+        // 3 SNPs x 4 samples (PLINK BED 2-bit codes: 00=0, 01=missing, 10=1, 11=2).
+        let mut bed = vec![0x6c_u8, 0x1b, 0x01];
+        bed.extend_from_slice(&[0xe4_u8, 0x1b, 0xd2]);
+        fs::write(prefix.with_extension("bed"), &bed).expect("write BED");
+        fs::write(
+            prefix.with_extension("bim"),
+            "1\trs1\t0\t10\tA\tG\n1\trs2\t0\t20\tC\tT\n1\trs3\t0\t30\tG\tA\n",
+        )
+        .expect("write BIM");
+        fs::write(
+            prefix.with_extension("fam"),
+            "1 s1 0 0 1 -9\n1 s2 0 0 1 -9\n1 s3 0 0 1 -9\n1 s4 0 0 1 -9\n",
+        )
+        .expect("write FAM");
+
+        let row_source_indices = [2usize, 0usize];
+        let row_flip = [true, false];
+        let row_maf = [0.25_f32, 0.40_f32];
+        let train_idx = [0usize, 1, 2, 3];
+
+        for mode in [
+            super::StreamKernelMode::Additive,
+            super::StreamKernelMode::StandardizedAdditive,
+        ] {
+            let mut matrix =
+                GblupPackedMatrix::open(prefix.to_str().unwrap(), n_samples, 1).expect("open BED");
+            let mut rel_gpu = Vec::new();
+            let mut packed_gpu = Vec::new();
+            let mut lut4_gpu = Vec::new();
+            let mut row_sum_gpu = vec![0.0_f64; 2];
+            let varsum_gpu = super::fill_gblup_meta_gpu_chunk(
+                &mut matrix,
+                &row_source_indices,
+                &row_flip,
+                &row_maf,
+                0,
+                2,
+                bytes_per_snp,
+                n_samples,
+                mode,
+                &mut rel_gpu,
+                &mut packed_gpu,
+                &mut lut4_gpu,
+                &mut row_sum_gpu,
+            )
+            .expect("fill GPU chunk");
+
+            let mut rel_cpu = Vec::new();
+            let packed_slice = matrix
+                .prepare_source_rows(&row_source_indices, &mut rel_cpu)
+                .expect("prepare CPU rows");
+            let mut block_cpu = vec![0.0_f32; 2 * n_samples];
+            let mut varsum_cpu = vec![0.0_f64; 2];
+            let mut row_sum_cpu = vec![0.0_f64; 2];
+            super::decode_meta_block_f32(
+                packed_slice,
+                &rel_cpu,
+                bytes_per_snp,
+                n_samples,
+                &row_flip,
+                &row_maf,
+                &train_idx,
+                true,
+                None,
+                mode,
+                &mut block_cpu,
+                &mut varsum_cpu,
+                &mut row_sum_cpu,
+                None,
+            )
+            .expect("decode CPU block");
+            drop(matrix);
+
+            let cpu_vs_sum: f64 = varsum_cpu.iter().sum();
+            assert!((varsum_gpu - cpu_vs_sum).abs() < 1e-12);
+            for r in 0..2 {
+                assert!((row_sum_gpu[r] - row_sum_cpu[r]).abs() < 1e-12);
+                let byte = packed_gpu[r * bytes_per_snp];
+                for s in 0..n_samples {
+                    let code = ((byte >> (s * 2)) & 0x03) as usize;
+                    let v_gpu = lut4_gpu[r * 4 + code];
+                    let v_cpu = block_cpu[r * n_samples + s];
+                    assert!(
+                        (v_gpu - v_cpu).abs() <= 1e-6,
+                        "mode={:?} row={} s={} gpu={} cpu={}",
+                        mode,
+                        r,
+                        s,
+                        v_gpu,
+                        v_cpu
+                    );
+                }
+            }
+        }
+
+        fs::remove_dir_all(dir).expect("remove temporary BED directory");
     }
 
     #[test]

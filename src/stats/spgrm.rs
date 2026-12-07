@@ -3837,6 +3837,423 @@ pub fn write_sparse_grm_csc(path: &str, csc: &SparseGrmCsc) -> Result<(), String
     Ok(())
 }
 
+#[inline]
+fn spgrm_gpu_enabled() -> bool {
+    !matches!(
+        std::env::var("JX_SPGRM_GPU")
+            .unwrap_or_else(|_| "1".to_string())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+fn resolve_spgrm_gpu_context(
+    m_hint: usize,
+    n_use: usize,
+) -> PyResult<Option<Arc<crate::bed2bit_gpu::Bed2BitGpuContext>>> {
+    if !spgrm_gpu_enabled() || m_hint == 0 || n_use == 0 {
+        return Ok(None);
+    }
+    crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(m_hint, n_use, n_use)
+        .map_err(crate::bed2bit_gpu::Bed2BitGpuInitError::new_err)
+}
+
+fn spgrm_gpu_host_grm_budget_bytes(memory_plan: &SpgrmMemoryPlan) -> usize {
+    const DEFAULT_MAX_HOST_GRM_BYTES: usize = 2 * 1024 * 1024 * 1024;
+    if let Some(mb) =
+        parse_positive_env_f64(&["JX_SPGRM_GPU_MAX_HOST_MB", "JANUSX_SPGRM_GPU_MAX_HOST_MB"])
+    {
+        return ((mb * 1024.0 * 1024.0).round() as usize).max(16 * 1024 * 1024);
+    }
+    if let Some(target_mb) = spgrm_decode_target_mb() {
+        let target_bytes = (target_mb * 1024.0 * 1024.0).round() as usize;
+        return target_bytes.max(memory_plan.max_decoded_bytes);
+    }
+    DEFAULT_MAX_HOST_GRM_BYTES
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_spgrm_gpu_chunk(
+    row_start: usize,
+    row_end: usize,
+    sample_idx: &[usize],
+    sample_identity: bool,
+    bytes_per_snp_use: usize,
+    meta: &crate::gfreader::PreparedBedLogicMetaOwned,
+    row_mean: &[f32],
+    row_inv_sd: &[f32],
+    bed_window: Option<&mut WindowedBedMatrix>,
+    full_mmap: Option<&Mmap>,
+    source_reader: Option<&mut crate::gload::PackedBedSourceReader>,
+    source_scratch: &mut Vec<u8>,
+    rel_row_indices: &mut Vec<usize>,
+    out_packed: &mut Vec<u8>,
+    out_lut4: &mut Vec<f32>,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) -> Result<(), String> {
+    let cur_rows = row_end.saturating_sub(row_start);
+    out_packed.resize(cur_rows.saturating_mul(bytes_per_snp_use), 0u8);
+    out_lut4.resize(cur_rows.saturating_mul(4), 0.0_f32);
+    if cur_rows == 0 {
+        return Ok(());
+    }
+
+    let bps_full = meta.bytes_per_snp;
+    let (packed_src, row_offsets): (&[u8], &[usize]) = if let Some(reader) = source_reader {
+        let selected_source_rows = &meta.row_source_indices[row_start..row_end];
+        if selected_source_rows
+            .windows(2)
+            .any(|pair| pair[0] >= pair[1])
+        {
+            return Err("PGEN sparse-GRM source rows must be strictly increasing".to_string());
+        }
+        let packed_len = cur_rows
+            .checked_mul(bps_full)
+            .ok_or_else(|| "PGEN sparse-GRM packed block size overflow".to_string())?;
+        source_scratch.resize(packed_len, 0u8);
+        for (local_row, &source_row) in selected_source_rows.iter().enumerate() {
+            let start = local_row * bps_full;
+            let end = start + bps_full;
+            if reader.read_source_block(source_row, 1, &mut source_scratch[start..end])? != 1 {
+                return Err(format!(
+                    "PGEN ended while reading sparse-GRM source row {source_row}"
+                ));
+            }
+        }
+        rel_row_indices.clear();
+        rel_row_indices.extend(0..cur_rows);
+        (source_scratch.as_slice(), rel_row_indices.as_slice())
+    } else if let Some(window) = bed_window {
+        let slice = window.prepare_source_rows(
+            &meta.row_source_indices[row_start..row_end],
+            rel_row_indices,
+        )?;
+        (slice, rel_row_indices.as_slice())
+    } else {
+        let mmap = full_mmap.ok_or_else(|| "internal error: missing full BED mmap".to_string())?;
+        (&mmap[3..], &meta.row_source_indices[row_start..row_end])
+    };
+
+    let fill_row = |local_r: usize, dst_row: &mut [u8], lut_dst: &mut [f32]| {
+        let global_r = row_start + local_r;
+        let src_r = row_offsets[local_r];
+        let src_row = &packed_src[src_r * bps_full..(src_r + 1) * bps_full];
+        let mean_g = row_mean[global_r];
+        let inv_sd = row_inv_sd[global_r];
+        let lut = if meta.row_flip[global_r] {
+            [
+                (2.0_f32 - mean_g) * inv_sd,
+                0.0_f32,
+                (1.0_f32 - mean_g) * inv_sd,
+                (0.0_f32 - mean_g) * inv_sd,
+            ]
+        } else {
+            [
+                (0.0_f32 - mean_g) * inv_sd,
+                0.0_f32,
+                (1.0_f32 - mean_g) * inv_sd,
+                (2.0_f32 - mean_g) * inv_sd,
+            ]
+        };
+        lut_dst.copy_from_slice(&lut);
+        if sample_identity {
+            dst_row.copy_from_slice(src_row);
+        } else {
+            dst_row.fill(0u8);
+            for (out_s, &src_s) in sample_idx.iter().enumerate() {
+                let code = (src_row[src_s >> 2] >> ((src_s & 3) << 1)) & 0x03;
+                dst_row[out_s >> 2] |= code << ((out_s & 3) << 1);
+            }
+        }
+    };
+
+    if !sample_identity && cur_rows >= 64 {
+        let mut run = || {
+            out_packed
+                .par_chunks_mut(bytes_per_snp_use)
+                .zip(out_lut4.par_chunks_mut(4))
+                .enumerate()
+                .for_each(|(local_r, (dst_row, lut_dst))| {
+                    fill_row(local_r, dst_row, lut_dst);
+                });
+        };
+        if let Some(tp) = pool {
+            tp.install(run);
+        } else {
+            run();
+        }
+    } else {
+        for (local_r, (dst_row, lut_dst)) in out_packed
+            .chunks_mut(bytes_per_snp_use)
+            .zip(out_lut4.chunks_mut(4))
+            .enumerate()
+        {
+            fill_row(local_r, dst_row, lut_dst);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spgrm_try_gpu_stream_gram_f64(
+    gpu_ctx: &crate::bed2bit_gpu::Bed2BitGpuContext,
+    sample_idx: &[usize],
+    meta: &crate::gfreader::PreparedBedLogicMetaOwned,
+    row_mean: &[f32],
+    row_inv_sd: &[f32],
+    host_grm_budget_bytes: usize,
+    mut bed_window: Option<&mut WindowedBedMatrix>,
+    full_mmap: Option<&Mmap>,
+    mut source_reader: Option<&mut crate::gload::PackedBedSourceReader>,
+    source_scratch: &mut Vec<u8>,
+    progress_callback: Option<&Py<PyAny>>,
+    progress_done_offset: usize,
+    notify_step: usize,
+    last_notified: &mut usize,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+    stage_timing: bool,
+    tag: &str,
+) -> Result<Option<Vec<f64>>, String> {
+    let n_use = sample_idx.len();
+    let m = meta.row_source_indices.len();
+    if n_use == 0 || m == 0 {
+        return Ok(None);
+    }
+    let Some(host_grm_bytes) = n_use
+        .checked_mul(n_use)
+        .and_then(|v| v.checked_mul(std::mem::size_of::<f64>()))
+    else {
+        return Ok(None);
+    };
+    if host_grm_bytes > host_grm_budget_bytes {
+        return Ok(None);
+    }
+    let bytes_per_snp_use = n_use.div_ceil(4);
+    let sample_identity =
+        n_use == meta.n_samples && is_identity_indices(sample_idx, meta.n_samples);
+    let use_fp16 = std::env::var("JX_GRM_GPU_PREC")
+        .ok()
+        .map(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "fp16" | "f16" | "half"
+            )
+        })
+        .unwrap_or(false);
+    let Some(planned_rows) = crate::grm::plan_grm_gpu_chunk_rows_from_budget(
+        gpu_ctx.backend_tag(),
+        gpu_ctx.gpu_budget_bytes(),
+        gpu_ctx.current_staging_bytes(),
+        n_use,
+        bytes_per_snp_use,
+        use_fp16,
+        256,
+        32_768,
+        m,
+    ) else {
+        return Ok(None);
+    };
+    let chunk_rows = std::env::var("JX_GRM_GPU_CHUNK_ROWS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .map(|v| v.min(planned_rows))
+        .unwrap_or(planned_rows)
+        .min(m)
+        .max(1);
+    let flush_every = std::env::var("JX_GRM_GPU_FLUSH_EVERY")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(16usize);
+    let Ok(mut accum) =
+        gpu_ctx.create_grm_accum(n_use, chunk_rows, bytes_per_snp_use, use_fp16, flush_every)
+    else {
+        return Ok(None);
+    };
+
+    struct SpgrmGpuChunk {
+        packed: Vec<u8>,
+        lut4: Vec<f32>,
+        row_start: usize,
+        row_end: usize,
+    }
+    impl SpgrmGpuChunk {
+        fn new(cap_rows: usize, bps: usize) -> Self {
+            Self {
+                packed: Vec::with_capacity(cap_rows.saturating_mul(bps)),
+                lut4: Vec::with_capacity(cap_rows.saturating_mul(4)),
+                row_start: 0,
+                row_end: 0,
+            }
+        }
+    }
+
+    let total_t0 = Instant::now();
+    let mut prep_secs = 0.0_f64;
+    let mut gpu_secs = 0.0_f64;
+    let mut gpu_chunks = 0u64;
+    let total_progress = progress_done_offset.saturating_add(m).max(1);
+    spgrm_progress_notify(
+        progress_callback,
+        progress_done_offset,
+        total_progress,
+        notify_step,
+        last_notified,
+        true,
+    )?;
+
+    let mut grm = vec![0.0_f64; n_use.saturating_mul(n_use)];
+    let mut rel_row_indices = Vec::<usize>::with_capacity(chunk_rows);
+    let mut chunk_a = SpgrmGpuChunk::new(chunk_rows, bytes_per_snp_use);
+    let mut chunk_b = SpgrmGpuChunk::new(chunk_rows, bytes_per_snp_use);
+
+    let first_end = chunk_rows.min(m);
+    chunk_a.row_start = 0;
+    chunk_a.row_end = first_end;
+    let prep_t0 = Instant::now();
+    fill_spgrm_gpu_chunk(
+        0,
+        first_end,
+        sample_idx,
+        sample_identity,
+        bytes_per_snp_use,
+        meta,
+        row_mean,
+        row_inv_sd,
+        bed_window.as_deref_mut(),
+        full_mmap,
+        source_reader.as_deref_mut(),
+        source_scratch,
+        &mut rel_row_indices,
+        &mut chunk_a.packed,
+        &mut chunk_a.lut4,
+        pool,
+    )?;
+    prep_secs += prep_t0.elapsed().as_secs_f64();
+    let mut next_start = first_end;
+    let mut use_a = true;
+
+    loop {
+        check_ctrlc()?;
+        let (cur, next) = if use_a {
+            (&chunk_a, &mut chunk_b)
+        } else {
+            (&chunk_b, &mut chunk_a)
+        };
+        let cur_rows = cur.row_end.saturating_sub(cur.row_start);
+        let cur_end = cur.row_end;
+        let has_next = next_start < m;
+        let next_s = next_start;
+        let next_e = (next_start + chunk_rows).min(m);
+
+        let (gpu_res, prep_res, gpu_dt, prep_dt) = std::thread::scope(|scope| {
+            let gpu_handle = scope.spawn(|| -> (Result<(), String>, f64) {
+                let gt0 = Instant::now();
+                let r = accum.push_chunk(
+                    &cur.packed[..cur_rows * bytes_per_snp_use],
+                    &cur.lut4[..cur_rows * 4],
+                    cur_rows,
+                    &mut grm,
+                );
+                (r, gt0.elapsed().as_secs_f64())
+            });
+            let (prep_r, pt) = if has_next {
+                let pt0 = Instant::now();
+                next.row_start = next_s;
+                next.row_end = next_e;
+                let r = fill_spgrm_gpu_chunk(
+                    next_s,
+                    next_e,
+                    sample_idx,
+                    sample_identity,
+                    bytes_per_snp_use,
+                    meta,
+                    row_mean,
+                    row_inv_sd,
+                    bed_window.as_deref_mut(),
+                    full_mmap,
+                    source_reader.as_deref_mut(),
+                    source_scratch,
+                    &mut rel_row_indices,
+                    &mut next.packed,
+                    &mut next.lut4,
+                    pool,
+                );
+                (r, pt0.elapsed().as_secs_f64())
+            } else {
+                (Ok(()), 0.0_f64)
+            };
+            let (gpu_r, gt) = gpu_handle
+                .join()
+                .unwrap_or_else(|_| (Err("spgrm GPU worker panicked".to_string()), 0.0));
+            (gpu_r, prep_r, gt, pt)
+        });
+        gpu_secs += gpu_dt;
+        prep_secs += prep_dt;
+        if let Err(err) = gpu_res {
+            if stage_timing || crate::stats_common::env_truthy("JX_GWAS_TIMING") {
+                eprintln!(
+                    "[spgrm] mode={} bed2bit_gpu=cpu({}_fallback=1) reason={}",
+                    tag,
+                    gpu_ctx.backend_tag(),
+                    err
+                );
+            }
+            return Ok(None);
+        }
+        prep_res?;
+        gpu_chunks += 1;
+        spgrm_progress_notify(
+            progress_callback,
+            progress_done_offset.saturating_add(cur_end),
+            total_progress,
+            notify_step,
+            last_notified,
+            false,
+        )?;
+        if !has_next {
+            break;
+        }
+        next_start = next_e;
+        use_a = !use_a;
+    }
+    let fin_t0 = Instant::now();
+    if let Err(err) = accum.finish(&mut grm) {
+        if stage_timing || crate::stats_common::env_truthy("JX_GWAS_TIMING") {
+            eprintln!(
+                "[spgrm] mode={} bed2bit_gpu=cpu({}_fallback=1) reason={}",
+                tag,
+                gpu_ctx.backend_tag(),
+                err
+            );
+        }
+        return Ok(None);
+    }
+    gpu_secs += fin_t0.elapsed().as_secs_f64();
+
+    if stage_timing || crate::stats_common::env_truthy("JX_GWAS_TIMING") {
+        let gpu_tag =
+            crate::bed2bit_gpu::format_gpu_exec_tag(Some(gpu_ctx.backend_tag()), gpu_chunks, 0);
+        eprintln!(
+            "[spgrm] mode={} bed2bit_gpu={} prec={} flush={} prep={:.3}s gpu={:.3}s total={:.3}s n={} m={} chunk_rows={}",
+            tag,
+            gpu_tag,
+            if use_fp16 { "fp16" } else { "fp32" },
+            flush_every,
+            prep_secs,
+            gpu_secs,
+            total_t0.elapsed().as_secs_f64(),
+            n_use,
+            m,
+            chunk_rows,
+        );
+    }
+    Ok(Some(grm))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spgrm_stream_bed_to_jxgrm_core(
     bed_prefix: &str,
@@ -3853,6 +4270,7 @@ fn spgrm_stream_bed_to_jxgrm_core(
     progress_callback: Option<&Py<PyAny>>,
     progress_every: usize,
     progress_done_offset: usize,
+    gpu_ctx: Option<&crate::bed2bit_gpu::Bed2BitGpuContext>,
 ) -> Result<(String, usize, usize), String> {
     let n_samples_full = meta.n_samples;
     if n_samples_full == 0 {
@@ -4000,163 +4418,232 @@ fn spgrm_stream_bed_to_jxgrm_core(
         let mut nnz_total = 0usize;
         let mut buffer = Vec::<SpgrmEntry>::new();
 
-        spgrm_progress_notify(
-            progress_callback,
-            progress_done_offset,
-            total_progress,
-            notify_step,
-            &mut last_notified,
-            true,
-        )?;
+        let host_grm_budget_bytes = spgrm_gpu_host_grm_budget_bytes(&memory_plan);
+        let gpu_grm = if let Some(ctx) = gpu_ctx {
+            spgrm_try_gpu_stream_gram_f64(
+                ctx,
+                sample_idx,
+                &meta,
+                row_mean.as_slice(),
+                row_inv_sd.as_slice(),
+                host_grm_budget_bytes,
+                bed_window.as_mut(),
+                full_mmap.as_ref(),
+                pgen_reader.as_mut(),
+                &mut pgen_scratch,
+                progress_callback,
+                progress_done_offset,
+                notify_step,
+                &mut last_notified,
+                pool.as_ref(),
+                timing.is_some(),
+                "stream",
+            )?
+        } else {
+            None
+        };
+        let used_gpu = gpu_grm.is_some();
 
-        for (batch_idx, batch) in task_batches.iter().enumerate() {
-            let task_batch = &tasks[batch.start..batch.end];
-            let (stripe_template, mut task_accum) =
-                spgrm_build_stream_batch(task_batch, row_step, sample_idx, n_samples_full, threads);
-
-            if use_double_buffer {
-                let decode_error = Arc::new(Mutex::new(None::<String>));
-                let producer_error = decode_error.clone();
-                let mut next_row_start = 0usize;
-                let mut rel_row_indices = Vec::<usize>::new();
-                let make_buffer = || SpgrmDecodedBatchBuffer {
-                    stripe_scratch: stripe_template.clone(),
-                    row_start: 0usize,
-                    cur_rows: 0usize,
-                };
-                let producer = |buf: &mut SpgrmDecodedBatchBuffer| -> bool {
-                    if next_row_start >= m {
-                        buf.row_start = 0usize;
-                        buf.cur_rows = 0usize;
-                        return false;
+        if let Some(grm_f64) = gpu_grm {
+            let t_threshold = Instant::now();
+            buffer.reserve(n_use.saturating_mul(8).min(spill_nnz_limit));
+            for col in 0..n_use {
+                for row in col..n_use {
+                    let scaled = grm_f64[row * n_use + col] * inv_scale;
+                    if !scaled.is_finite() {
+                        return Err(format!(
+                            "Sparse GRM produced non-finite value at pair ({row}, {col})"
+                        ));
                     }
-                    let row_start = next_row_start;
-                    match spgrm_decode_stream_batch_buffer(
-                        buf,
-                        row_start,
-                        row_step,
-                        m,
-                        sample_idx,
-                        &meta,
-                        row_mean.as_slice(),
-                        row_inv_sd.as_slice(),
-                        bed_window.as_mut(),
-                        full_mmap.as_ref(),
-                        pgen_reader.as_mut(),
-                        &mut pgen_scratch,
-                        &mut rel_row_indices,
-                        code4_lut,
-                        pool.as_ref(),
-                        timing.as_deref(),
-                    ) {
-                        Ok(()) => {
-                            next_row_start = row_start + buf.cur_rows;
-                            next_row_start < m
-                        }
-                        Err(err) => {
-                            *producer_error.lock().unwrap() = Some(err);
-                            buf.row_start = usize::MAX;
-                            buf.cur_rows = 0usize;
-                            false
-                        }
+                    if row == col || spgrm_keep_value(scaled, threshold, abs_threshold) {
+                        buffer.push(SpgrmEntry {
+                            col: col as u32,
+                            row: row as u32,
+                            value: scaled,
+                        });
+                        nnz_total = nnz_total.saturating_add(1);
                     }
-                };
-                let consumer_error = decode_error.clone();
-                let consumer = |buf: &mut SpgrmDecodedBatchBuffer| -> Result<(), String> {
-                    if buf.cur_rows == 0 {
-                        if buf.row_start == usize::MAX {
-                            return Err(consumer_error
-                                .lock()
-                                .unwrap()
-                                .take()
-                                .unwrap_or_else(|| "Sparse GRM decode failed".to_string()));
-                        }
-                        return Ok(());
-                    }
-                    spgrm_consume_stream_batch_buffer(
-                        buf,
-                        task_accum.as_mut_slice(),
-                        batch_idx,
-                        m,
-                        progress_done_offset,
-                        total_progress,
-                        notify_step,
-                        &mut last_notified,
-                        progress_callback,
-                        threads,
-                        pool.as_ref(),
-                        timing.as_deref(),
-                    )
-                };
-                run_double_buffer(2usize, make_buffer, producer, consumer)?;
-                let decode_err = decode_error.lock().unwrap().take();
-                if let Some(err) = decode_err {
-                    return Err(err);
                 }
-            } else {
-                let mut decoded = SpgrmDecodedBatchBuffer {
-                    stripe_scratch: stripe_template,
-                    row_start: 0usize,
-                    cur_rows: 0usize,
-                };
-                let mut rel_row_indices = Vec::<usize>::new();
-                for row_start in (0..m).step_by(row_step) {
-                    spgrm_decode_stream_batch_buffer(
-                        &mut decoded,
-                        row_start,
-                        row_step,
-                        m,
-                        sample_idx,
-                        &meta,
-                        row_mean.as_slice(),
-                        row_inv_sd.as_slice(),
-                        bed_window.as_mut(),
-                        full_mmap.as_ref(),
-                        pgen_reader.as_mut(),
-                        &mut pgen_scratch,
-                        &mut rel_row_indices,
-                        code4_lut,
-                        pool.as_ref(),
-                        timing.as_deref(),
-                    )?;
-                    spgrm_consume_stream_batch_buffer(
-                        &decoded,
-                        task_accum.as_mut_slice(),
-                        batch_idx,
-                        m,
-                        progress_done_offset,
-                        total_progress,
-                        notify_step,
-                        &mut last_notified,
-                        progress_callback,
-                        threads,
-                        pool.as_ref(),
-                        timing.as_deref(),
-                    )?;
+                if buffer.len() >= spill_nnz_limit {
+                    let chunk_path = spgrm_chunk_path(&out_path, chunk_idx);
+                    let t_spill = Instant::now();
+                    let _ = spill_sorted_entries_to_chunk(&chunk_path, &mut buffer)?;
+                    if let Some(timing) = timing.as_deref() {
+                        timing.add_spill_ns(spgrm_elapsed_ns(t_spill));
+                    }
+                    chunk_paths.push(chunk_path);
+                    chunk_idx = chunk_idx.saturating_add(1);
                 }
             }
-
-            let t_threshold = Instant::now();
-            let mut entries = spgrm_collect_batch_entries(
-                task_accum.as_slice(),
-                inv_scale,
-                threshold,
-                abs_threshold,
-            )?;
             if let Some(timing) = timing.as_deref() {
                 timing.add_threshold_ns(spgrm_elapsed_ns(t_threshold));
             }
-            nnz_total = nnz_total.saturating_add(entries.len());
-            buffer.append(&mut entries);
-            if buffer.len() >= spill_nnz_limit {
-                let chunk_path = spgrm_chunk_path(&out_path, chunk_idx);
-                let t_spill = Instant::now();
-                let _ = spill_sorted_entries_to_chunk(&chunk_path, &mut buffer)?;
-                if let Some(timing) = timing.as_deref() {
-                    timing.add_spill_ns(spgrm_elapsed_ns(t_spill));
+        } else {
+            if last_notified == 0 {
+                spgrm_progress_notify(
+                    progress_callback,
+                    progress_done_offset,
+                    total_progress,
+                    notify_step,
+                    &mut last_notified,
+                    true,
+                )?;
+            }
+
+            for (batch_idx, batch) in task_batches.iter().enumerate() {
+                let task_batch = &tasks[batch.start..batch.end];
+                let (stripe_template, mut task_accum) = spgrm_build_stream_batch(
+                    task_batch,
+                    row_step,
+                    sample_idx,
+                    n_samples_full,
+                    threads,
+                );
+
+                if use_double_buffer {
+                    let decode_error = Arc::new(Mutex::new(None::<String>));
+                    let producer_error = decode_error.clone();
+                    let mut next_row_start = 0usize;
+                    let mut rel_row_indices = Vec::<usize>::new();
+                    let make_buffer = || SpgrmDecodedBatchBuffer {
+                        stripe_scratch: stripe_template.clone(),
+                        row_start: 0usize,
+                        cur_rows: 0usize,
+                    };
+                    let producer = |buf: &mut SpgrmDecodedBatchBuffer| -> bool {
+                        if next_row_start >= m {
+                            buf.row_start = 0usize;
+                            buf.cur_rows = 0usize;
+                            return false;
+                        }
+                        let row_start = next_row_start;
+                        match spgrm_decode_stream_batch_buffer(
+                            buf,
+                            row_start,
+                            row_step,
+                            m,
+                            sample_idx,
+                            &meta,
+                            row_mean.as_slice(),
+                            row_inv_sd.as_slice(),
+                            bed_window.as_mut(),
+                            full_mmap.as_ref(),
+                            pgen_reader.as_mut(),
+                            &mut pgen_scratch,
+                            &mut rel_row_indices,
+                            code4_lut,
+                            pool.as_ref(),
+                            timing.as_deref(),
+                        ) {
+                            Ok(()) => {
+                                next_row_start = row_start + buf.cur_rows;
+                                next_row_start < m
+                            }
+                            Err(err) => {
+                                *producer_error.lock().unwrap() = Some(err);
+                                buf.row_start = usize::MAX;
+                                buf.cur_rows = 0usize;
+                                false
+                            }
+                        }
+                    };
+                    let consumer_error = decode_error.clone();
+                    let consumer = |buf: &mut SpgrmDecodedBatchBuffer| -> Result<(), String> {
+                        if buf.cur_rows == 0 {
+                            if buf.row_start == usize::MAX {
+                                return Err(consumer_error
+                                    .lock()
+                                    .unwrap()
+                                    .take()
+                                    .unwrap_or_else(|| "Sparse GRM decode failed".to_string()));
+                            }
+                            return Ok(());
+                        }
+                        spgrm_consume_stream_batch_buffer(
+                            buf,
+                            task_accum.as_mut_slice(),
+                            batch_idx,
+                            m,
+                            progress_done_offset,
+                            total_progress,
+                            notify_step,
+                            &mut last_notified,
+                            progress_callback,
+                            threads,
+                            pool.as_ref(),
+                            timing.as_deref(),
+                        )
+                    };
+                    run_double_buffer(2usize, make_buffer, producer, consumer)?;
+                    let decode_err = decode_error.lock().unwrap().take();
+                    if let Some(err) = decode_err {
+                        return Err(err);
+                    }
+                } else {
+                    let mut decoded = SpgrmDecodedBatchBuffer {
+                        stripe_scratch: stripe_template,
+                        row_start: 0usize,
+                        cur_rows: 0usize,
+                    };
+                    let mut rel_row_indices = Vec::<usize>::new();
+                    for row_start in (0..m).step_by(row_step) {
+                        spgrm_decode_stream_batch_buffer(
+                            &mut decoded,
+                            row_start,
+                            row_step,
+                            m,
+                            sample_idx,
+                            &meta,
+                            row_mean.as_slice(),
+                            row_inv_sd.as_slice(),
+                            bed_window.as_mut(),
+                            full_mmap.as_ref(),
+                            pgen_reader.as_mut(),
+                            &mut pgen_scratch,
+                            &mut rel_row_indices,
+                            code4_lut,
+                            pool.as_ref(),
+                            timing.as_deref(),
+                        )?;
+                        spgrm_consume_stream_batch_buffer(
+                            &decoded,
+                            task_accum.as_mut_slice(),
+                            batch_idx,
+                            m,
+                            progress_done_offset,
+                            total_progress,
+                            notify_step,
+                            &mut last_notified,
+                            progress_callback,
+                            threads,
+                            pool.as_ref(),
+                            timing.as_deref(),
+                        )?;
+                    }
                 }
-                chunk_paths.push(chunk_path);
-                chunk_idx = chunk_idx.saturating_add(1);
+
+                let t_threshold = Instant::now();
+                let mut entries = spgrm_collect_batch_entries(
+                    task_accum.as_slice(),
+                    inv_scale,
+                    threshold,
+                    abs_threshold,
+                )?;
+                if let Some(timing) = timing.as_deref() {
+                    timing.add_threshold_ns(spgrm_elapsed_ns(t_threshold));
+                }
+                nnz_total = nnz_total.saturating_add(entries.len());
+                buffer.append(&mut entries);
+                if buffer.len() >= spill_nnz_limit {
+                    let chunk_path = spgrm_chunk_path(&out_path, chunk_idx);
+                    let t_spill = Instant::now();
+                    let _ = spill_sorted_entries_to_chunk(&chunk_path, &mut buffer)?;
+                    if let Some(timing) = timing.as_deref() {
+                        timing.add_spill_ns(spgrm_elapsed_ns(t_spill));
+                    }
+                    chunk_paths.push(chunk_path);
+                    chunk_idx = chunk_idx.saturating_add(1);
+                }
             }
         }
 
@@ -4186,10 +4673,15 @@ fn spgrm_stream_bed_to_jxgrm_core(
             out
         }?;
 
+        let final_total_progress = if used_gpu {
+            progress_done_offset.saturating_add(m).max(1)
+        } else {
+            total_progress
+        };
         spgrm_progress_notify(
             progress_callback,
-            total_progress,
-            total_progress,
+            final_total_progress,
+            final_total_progress,
             notify_step,
             &mut last_notified,
             true,
@@ -4617,6 +5109,7 @@ fn grm_stream_bed_full_f32_to_npy_core(
     mmap_window_mb: Option<usize>,
     progress_callback: Option<&Py<PyAny>>,
     progress_every: usize,
+    gpu_ctx: Option<&crate::bed2bit_gpu::Bed2BitGpuContext>,
 ) -> Result<(usize, usize), String> {
     let n_samples_full = meta.n_samples;
     if n_samples_full == 0 {
@@ -4736,147 +5229,203 @@ fn grm_stream_bed_full_f32_to_npy_core(
         out.fill(0.0_f32);
         let mut last_notified = 0usize;
 
-        spgrm_progress_notify(
-            progress_callback,
-            0usize,
-            total_progress,
-            notify_step,
-            &mut last_notified,
-            true,
-        )?;
+        let host_grm_budget_bytes = spgrm_gpu_host_grm_budget_bytes(&memory_plan);
+        let mut pgen_scratch = Vec::<u8>::new();
+        let gpu_grm = if let Some(ctx) = gpu_ctx {
+            spgrm_try_gpu_stream_gram_f64(
+                ctx,
+                sample_idx,
+                &meta,
+                row_mean.as_slice(),
+                row_inv_sd.as_slice(),
+                host_grm_budget_bytes,
+                bed_window.as_mut(),
+                full_mmap.as_ref(),
+                None,
+                &mut pgen_scratch,
+                progress_callback,
+                0usize,
+                notify_step,
+                &mut last_notified,
+                pool.as_ref(),
+                timing.is_some(),
+                "dense-full",
+            )?
+        } else {
+            None
+        };
+        let used_gpu = gpu_grm.is_some();
 
-        for (batch_idx, batch) in task_batches.iter().enumerate() {
-            let task_batch = &tasks[batch.start..batch.end];
-            let (stripe_template, mut task_accum) =
-                spgrm_build_stream_batch(task_batch, row_step, sample_idx, n_samples_full, threads);
-
-            if use_double_buffer {
-                let decode_error = Arc::new(Mutex::new(None::<String>));
-                let producer_error = decode_error.clone();
-                let mut next_row_start = 0usize;
-                let mut rel_row_indices = Vec::<usize>::new();
-                let make_buffer = || SpgrmDecodedBatchBuffer {
-                    stripe_scratch: stripe_template.clone(),
-                    row_start: 0usize,
-                    cur_rows: 0usize,
-                };
-                let producer = |buf: &mut SpgrmDecodedBatchBuffer| -> bool {
-                    if next_row_start >= m {
-                        buf.row_start = 0usize;
-                        buf.cur_rows = 0usize;
-                        return false;
+        if let Some(grm_f64) = gpu_grm {
+            for row in 0..n_use {
+                for col in 0..=row {
+                    let scaled = grm_f64[row * n_use + col] * inv_scale;
+                    if !scaled.is_finite() {
+                        return Err(format!(
+                            "Dense GRM produced non-finite value at pair ({row}, {col})"
+                        ));
                     }
-                    let row_start = next_row_start;
-                    match spgrm_decode_stream_batch_buffer(
-                        buf,
-                        row_start,
-                        row_step,
-                        m,
-                        sample_idx,
-                        &meta,
-                        row_mean.as_slice(),
-                        row_inv_sd.as_slice(),
-                        bed_window.as_mut(),
-                        full_mmap.as_ref(),
-                        None,
-                        &mut Vec::new(),
-                        &mut rel_row_indices,
-                        code4_lut,
-                        pool.as_ref(),
-                        timing.as_deref(),
-                    ) {
-                        Ok(()) => {
-                            next_row_start = row_start + buf.cur_rows;
-                            next_row_start < m
-                        }
-                        Err(err) => {
-                            *producer_error.lock().unwrap() = Some(err);
-                            buf.row_start = usize::MAX;
-                            buf.cur_rows = 0usize;
-                            false
-                        }
-                    }
-                };
-                let consumer_error = decode_error.clone();
-                let consumer = |buf: &mut SpgrmDecodedBatchBuffer| -> Result<(), String> {
-                    if buf.cur_rows == 0 {
-                        if buf.row_start == usize::MAX {
-                            return Err(consumer_error.lock().unwrap().take().unwrap_or_else(
-                                || "Dense GRM full writer decode failed".to_string(),
-                            ));
-                        }
-                        return Ok(());
-                    }
-                    spgrm_consume_stream_batch_buffer(
-                        buf,
-                        task_accum.as_mut_slice(),
-                        batch_idx,
-                        m,
-                        0usize,
-                        total_progress,
-                        notify_step,
-                        &mut last_notified,
-                        progress_callback,
-                        threads,
-                        pool.as_ref(),
-                        timing.as_deref(),
-                    )
-                };
-                run_double_buffer(2usize, make_buffer, producer, consumer)?;
-                let decode_err = decode_error.lock().unwrap().take();
-                if let Some(err) = decode_err {
-                    return Err(err);
-                }
-            } else {
-                let mut decoded = SpgrmDecodedBatchBuffer {
-                    stripe_scratch: stripe_template,
-                    row_start: 0usize,
-                    cur_rows: 0usize,
-                };
-                let mut rel_row_indices = Vec::<usize>::new();
-                for row_start in (0..m).step_by(row_step) {
-                    spgrm_decode_stream_batch_buffer(
-                        &mut decoded,
-                        row_start,
-                        row_step,
-                        m,
-                        sample_idx,
-                        &meta,
-                        row_mean.as_slice(),
-                        row_inv_sd.as_slice(),
-                        bed_window.as_mut(),
-                        full_mmap.as_ref(),
-                        None,
-                        &mut Vec::new(),
-                        &mut rel_row_indices,
-                        code4_lut,
-                        pool.as_ref(),
-                        timing.as_deref(),
-                    )?;
-                    spgrm_consume_stream_batch_buffer(
-                        &decoded,
-                        task_accum.as_mut_slice(),
-                        batch_idx,
-                        m,
-                        0usize,
-                        total_progress,
-                        notify_step,
-                        &mut last_notified,
-                        progress_callback,
-                        threads,
-                        pool.as_ref(),
-                        timing.as_deref(),
-                    )?;
+                    let v = scaled as f32;
+                    out[row * n_use + col] = v;
+                    out[col * n_use + row] = v;
                 }
             }
+        } else {
+            if last_notified == 0 {
+                spgrm_progress_notify(
+                    progress_callback,
+                    0usize,
+                    total_progress,
+                    notify_step,
+                    &mut last_notified,
+                    true,
+                )?;
+            }
 
-            spgrm_collect_batch_dense_full_matrix(task_accum.as_slice(), inv_scale, n_use, out)?;
+            for (batch_idx, batch) in task_batches.iter().enumerate() {
+                let task_batch = &tasks[batch.start..batch.end];
+                let (stripe_template, mut task_accum) = spgrm_build_stream_batch(
+                    task_batch,
+                    row_step,
+                    sample_idx,
+                    n_samples_full,
+                    threads,
+                );
+
+                if use_double_buffer {
+                    let decode_error = Arc::new(Mutex::new(None::<String>));
+                    let producer_error = decode_error.clone();
+                    let mut next_row_start = 0usize;
+                    let mut rel_row_indices = Vec::<usize>::new();
+                    let make_buffer = || SpgrmDecodedBatchBuffer {
+                        stripe_scratch: stripe_template.clone(),
+                        row_start: 0usize,
+                        cur_rows: 0usize,
+                    };
+                    let producer = |buf: &mut SpgrmDecodedBatchBuffer| -> bool {
+                        if next_row_start >= m {
+                            buf.row_start = 0usize;
+                            buf.cur_rows = 0usize;
+                            return false;
+                        }
+                        let row_start = next_row_start;
+                        match spgrm_decode_stream_batch_buffer(
+                            buf,
+                            row_start,
+                            row_step,
+                            m,
+                            sample_idx,
+                            &meta,
+                            row_mean.as_slice(),
+                            row_inv_sd.as_slice(),
+                            bed_window.as_mut(),
+                            full_mmap.as_ref(),
+                            None,
+                            &mut Vec::new(),
+                            &mut rel_row_indices,
+                            code4_lut,
+                            pool.as_ref(),
+                            timing.as_deref(),
+                        ) {
+                            Ok(()) => {
+                                next_row_start = row_start + buf.cur_rows;
+                                next_row_start < m
+                            }
+                            Err(err) => {
+                                *producer_error.lock().unwrap() = Some(err);
+                                buf.row_start = usize::MAX;
+                                buf.cur_rows = 0usize;
+                                false
+                            }
+                        }
+                    };
+                    let consumer_error = decode_error.clone();
+                    let consumer = |buf: &mut SpgrmDecodedBatchBuffer| -> Result<(), String> {
+                        if buf.cur_rows == 0 {
+                            if buf.row_start == usize::MAX {
+                                return Err(consumer_error.lock().unwrap().take().unwrap_or_else(
+                                    || "Dense GRM full writer decode failed".to_string(),
+                                ));
+                            }
+                            return Ok(());
+                        }
+                        spgrm_consume_stream_batch_buffer(
+                            buf,
+                            task_accum.as_mut_slice(),
+                            batch_idx,
+                            m,
+                            0usize,
+                            total_progress,
+                            notify_step,
+                            &mut last_notified,
+                            progress_callback,
+                            threads,
+                            pool.as_ref(),
+                            timing.as_deref(),
+                        )
+                    };
+                    run_double_buffer(2usize, make_buffer, producer, consumer)?;
+                    let decode_err = decode_error.lock().unwrap().take();
+                    if let Some(err) = decode_err {
+                        return Err(err);
+                    }
+                } else {
+                    let mut decoded = SpgrmDecodedBatchBuffer {
+                        stripe_scratch: stripe_template,
+                        row_start: 0usize,
+                        cur_rows: 0usize,
+                    };
+                    let mut rel_row_indices = Vec::<usize>::new();
+                    for row_start in (0..m).step_by(row_step) {
+                        spgrm_decode_stream_batch_buffer(
+                            &mut decoded,
+                            row_start,
+                            row_step,
+                            m,
+                            sample_idx,
+                            &meta,
+                            row_mean.as_slice(),
+                            row_inv_sd.as_slice(),
+                            bed_window.as_mut(),
+                            full_mmap.as_ref(),
+                            None,
+                            &mut Vec::new(),
+                            &mut rel_row_indices,
+                            code4_lut,
+                            pool.as_ref(),
+                            timing.as_deref(),
+                        )?;
+                        spgrm_consume_stream_batch_buffer(
+                            &decoded,
+                            task_accum.as_mut_slice(),
+                            batch_idx,
+                            m,
+                            0usize,
+                            total_progress,
+                            notify_step,
+                            &mut last_notified,
+                            progress_callback,
+                            threads,
+                            pool.as_ref(),
+                            timing.as_deref(),
+                        )?;
+                    }
+                }
+
+                spgrm_collect_batch_dense_full_matrix(
+                    task_accum.as_slice(),
+                    inv_scale,
+                    n_use,
+                    out,
+                )?;
+            }
         }
 
+        let final_total_progress = if used_gpu { m.max(1) } else { total_progress };
         spgrm_progress_notify(
             progress_callback,
-            total_progress,
-            total_progress,
+            final_total_progress,
+            final_total_progress,
             notify_step,
             &mut last_notified,
             true,
@@ -4889,7 +5438,8 @@ fn grm_stream_bed_full_f32_to_npy_core(
     Ok((m, n_use))
 }
 
-pub fn spgrm_bed_to_jxgrm_core(
+#[allow(clippy::too_many_arguments)]
+fn spgrm_bed_to_jxgrm_core_with_gpu(
     prefix: &str,
     sample_idx: Option<&[usize]>,
     out_prefix: &str,
@@ -4906,6 +5456,7 @@ pub fn spgrm_bed_to_jxgrm_core(
     mmap_window_mb: Option<usize>,
     progress_callback: Option<&Py<PyAny>>,
     progress_every: usize,
+    gpu_ctx: Option<&crate::bed2bit_gpu::Bed2BitGpuContext>,
 ) -> Result<(String, usize, usize), String> {
     let bed_prefix = normalize_plink_prefix_local(prefix);
     if bed_prefix.is_empty() {
@@ -4976,6 +5527,47 @@ pub fn spgrm_bed_to_jxgrm_core(
         progress_callback,
         progress_every,
         progress_done_offset,
+        gpu_ctx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spgrm_bed_to_jxgrm_core(
+    prefix: &str,
+    sample_idx: Option<&[usize]>,
+    out_prefix: &str,
+    method: usize,
+    threshold: f64,
+    abs_threshold: bool,
+    maf_threshold: f32,
+    max_missing_rate: f32,
+    het_threshold: f32,
+    snps_only: bool,
+    block_rows: usize,
+    sample_block: usize,
+    threads: usize,
+    mmap_window_mb: Option<usize>,
+    progress_callback: Option<&Py<PyAny>>,
+    progress_every: usize,
+) -> Result<(String, usize, usize), String> {
+    spgrm_bed_to_jxgrm_core_with_gpu(
+        prefix,
+        sample_idx,
+        out_prefix,
+        method,
+        threshold,
+        abs_threshold,
+        maf_threshold,
+        max_missing_rate,
+        het_threshold,
+        snps_only,
+        block_rows,
+        sample_block,
+        threads,
+        mmap_window_mb,
+        progress_callback,
+        progress_every,
+        None,
     )
 }
 
@@ -5207,9 +5799,14 @@ pub fn spgrm_bed_to_jxgrm<'py>(
     } else {
         None
     };
+    let n_use_hint = sample_idx_vec
+        .as_ref()
+        .map(|v| v.len())
+        .unwrap_or(n_samples_full);
+    let gpu_ctx = resolve_spgrm_gpu_context(block_rows.max(4096), n_use_hint)?;
     let out_use = out_prefix.unwrap_or_else(|| bed_prefix.clone());
     py.detach(move || {
-        spgrm_bed_to_jxgrm_core(
+        spgrm_bed_to_jxgrm_core_with_gpu(
             &bed_prefix,
             sample_idx_vec.as_deref(),
             &out_use,
@@ -5226,6 +5823,7 @@ pub fn spgrm_bed_to_jxgrm<'py>(
             mmap_window_mb,
             progress_callback.as_ref(),
             progress_every,
+            gpu_ctx.as_deref(),
         )
     })
     .map_err(map_err_string_to_py)
@@ -5332,6 +5930,11 @@ pub fn spgrm_bed_to_jxgrm_from_meta<'py>(
         )));
     }
 
+    let n_use_hint = sample_idx_vec
+        .as_ref()
+        .map(|v| v.len())
+        .unwrap_or(n_samples_full);
+    let gpu_ctx = resolve_spgrm_gpu_context(row_source_vec.len(), n_use_hint)?;
     let out_use = out_prefix.unwrap_or_else(|| bed_prefix.clone());
     py.detach(move || {
         let selected_idx: Cow<'_, [usize]> = match sample_idx_vec.as_deref() {
@@ -5364,6 +5967,7 @@ pub fn spgrm_bed_to_jxgrm_from_meta<'py>(
             progress_callback.as_ref(),
             progress_every,
             0usize,
+            gpu_ctx.as_deref(),
         )
     })
     .map_err(map_err_string_to_py)
@@ -5779,6 +6383,7 @@ pub fn grm_bed_f32_tiled_from_meta_to_npy<'py>(
         bytes_per_snp: n_samples_full.div_ceil(4),
     };
 
+    let gpu_ctx = resolve_spgrm_gpu_context(meta.row_source_indices.len(), selected_idx.len())?;
     py.detach(move || {
         grm_stream_bed_full_f32_to_npy_core(
             &bed_prefix,
@@ -5792,6 +6397,7 @@ pub fn grm_bed_f32_tiled_from_meta_to_npy<'py>(
             mmap_window_mb,
             progress_callback.as_ref(),
             progress_every,
+            gpu_ctx.as_deref(),
         )
     })
     .map_err(map_err_string_to_py)
@@ -6677,5 +7283,107 @@ mod tests {
         assert!(!spgrm_keep_value(-1e-6, 0.0, false));
         assert!(!spgrm_keep_value(0.0, 0.0, false));
         assert!(spgrm_keep_value(1e-6, 0.0, false));
+    }
+
+    #[test]
+    fn spgrm_gpu_stream_matches_cpu_full_and_subset_both_methods() {
+        Python::initialize();
+        let gpu_ctx = match crate::bed2bit_gpu::Bed2BitGpuContext::global() {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let n_full = 25usize;
+        let m_total = 40usize;
+        let mut sample_major = vec![vec![Some(0u8); m_total]; n_full];
+        for s in 0..n_full {
+            for m in 0..m_total {
+                sample_major[s][m] = match (s * 7 + m * 5 + (s % 3)) % 9 {
+                    0 => None,
+                    1 | 2 | 3 => Some(0u8),
+                    4 | 5 | 6 => Some(1u8),
+                    _ => Some(2u8),
+                };
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("jx_spgrm_gpu_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bed_prefix = dir.join("toy").to_string_lossy().to_string();
+        write_toy_plink(&bed_prefix, &sample_major);
+
+        for method in [1usize, 2usize] {
+            for subset_mode in [false, true] {
+                let sample_idx: Option<Vec<usize>> = if subset_mode {
+                    Some((0..n_full).filter(|s| s % 4 != 1).rev().collect())
+                } else {
+                    None
+                };
+                let out_cpu = dir
+                    .join(format!("cpu_m{method}_sub{subset_mode}"))
+                    .to_string_lossy()
+                    .to_string();
+                let out_gpu = dir
+                    .join(format!("gpu_m{method}_sub{subset_mode}"))
+                    .to_string_lossy()
+                    .to_string();
+                let (p_cpu, n_cpu, nnz_cpu) = spgrm_bed_to_jxgrm_core_with_gpu(
+                    &bed_prefix,
+                    sample_idx.as_deref(),
+                    &out_cpu,
+                    method,
+                    -1.0,
+                    false,
+                    0.0,
+                    1.0,
+                    0.0,
+                    false,
+                    16,
+                    8,
+                    2,
+                    None,
+                    None,
+                    0,
+                    None,
+                )
+                .expect("cpu spgrm");
+                let (p_gpu, n_gpu, nnz_gpu) = spgrm_bed_to_jxgrm_core_with_gpu(
+                    &bed_prefix,
+                    sample_idx.as_deref(),
+                    &out_gpu,
+                    method,
+                    -1.0,
+                    false,
+                    0.0,
+                    1.0,
+                    0.0,
+                    false,
+                    16,
+                    8,
+                    2,
+                    None,
+                    None,
+                    0,
+                    Some(&gpu_ctx),
+                )
+                .expect("gpu spgrm");
+                assert_eq!(n_cpu, n_gpu);
+                assert_eq!(nnz_cpu, nnz_gpu);
+                let csc_cpu = crate::cholesky::read_sparse_grm_csc(&p_cpu).expect("read cpu csc");
+                let csc_gpu = crate::cholesky::read_sparse_grm_csc(&p_gpu).expect("read gpu csc");
+                assert_eq!(csc_cpu.n_samples, csc_gpu.n_samples);
+                assert_eq!(csc_cpu.nnz, csc_gpu.nnz);
+                assert_eq!(csc_cpu.col_ptr, csc_gpu.col_ptr);
+                assert_eq!(csc_cpu.row_indices, csc_gpu.row_indices);
+                let mut max_abs = 0.0_f64;
+                for (&a, &b) in csc_cpu.values.iter().zip(csc_gpu.values.iter()) {
+                    max_abs = max_abs.max((a - b).abs());
+                }
+                assert!(
+                    max_abs < 1e-4,
+                    "method={method} subset={subset_mode}: max_abs={max_abs}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

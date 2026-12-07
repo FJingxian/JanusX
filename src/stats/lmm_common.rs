@@ -591,6 +591,32 @@ impl StreamingChunk {
         }
     }
 
+    pub(crate) fn new_gpu_packed(
+        capacity: usize,
+        n: usize,
+        out_cols: usize,
+        bytes_per_snp: usize,
+    ) -> Self {
+        Self {
+            packed_block: vec![0u8; capacity.saturating_mul(bytes_per_snp)],
+            g_block: Vec::new(),
+            miss_block: vec![0usize; capacity],
+            indices: Vec::with_capacity(capacity),
+            flip: Vec::with_capacity(capacity),
+            maf: Vec::with_capacity(capacity),
+            miss_rate: Vec::with_capacity(capacity),
+            chrom: Vec::with_capacity(capacity),
+            pos: Vec::with_capacity(capacity),
+            snp: Vec::with_capacity(capacity),
+            a0: Vec::with_capacity(capacity),
+            a1: Vec::with_capacity(capacity),
+            rot_block: vec![0.0_f32; capacity.saturating_mul(n)],
+            out_block: vec![0.0_f64; capacity.saturating_mul(out_cols)],
+            rows: 0,
+            scanned_to: 0,
+        }
+    }
+
     pub(crate) fn new_decoded(capacity: usize, n: usize, out_cols: usize) -> Self {
         Self::new(capacity, n, out_cols, 0, false)
     }

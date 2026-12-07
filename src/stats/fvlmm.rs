@@ -2793,6 +2793,13 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
             let stage_timing = fvlmm_bed_stage_timing_enabled();
             let stage_total_t0 = Instant::now();
             let stage_decode_nanos = AtomicU64::new(0);
+            let stage_prod_bed_io_nanos = AtomicU64::new(0);
+            let stage_prod_bim_io_nanos = AtomicU64::new(0);
+            let stage_prod_bim_parse_nanos = AtomicU64::new(0);
+            let stage_prod_qc_nanos = AtomicU64::new(0);
+            let stage_prod_collect_nanos = AtomicU64::new(0);
+            let stage_prod_decode_pack_nanos = AtomicU64::new(0);
+            let stage_prod_chunks = AtomicU64::new(0);
             let stage_projection_nanos = AtomicU64::new(0);
             let stage_association_nanos = AtomicU64::new(0);
             let stage_tsv_nanos = AtomicU64::new(0);
@@ -2866,6 +2873,7 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                 0
             };
             let mut rel_row_indices: Vec<usize> = Vec::with_capacity(scan_chunk_snps);
+            let mut raw_bim_chunk = gfcore::RawBimChunk::default();
 
             // --- Producer: count (rayon) + filter + metadata + decode ---
             let mut chunk_start = 0usize;
@@ -2919,6 +2927,7 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                 let ranged_sites = if bimranges.is_empty() {
                     None
                 } else {
+                    let bim_t0 = stage_timing.then(Instant::now);
                     let sites = match bim_reader.read_range_filtered(
                         chunk_start,
                         chunk_end,
@@ -2936,9 +2945,15 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                             return false;
                         }
                     };
+                    if let Some(t0) = bim_t0 {
+                        record_elapsed_nanos(&stage_prod_bim_parse_nanos, t0);
+                    }
                     if sites.is_empty() {
                         chunk.scanned_to = chunk_end;
                         chunk_start = chunk_end;
+                        if let Some(t0) = decode_t0 {
+                            record_elapsed_nanos(&stage_decode_nanos, t0);
+                        }
                         return chunk_start < total_scan_units;
                     }
                     matched_range_rows = true;
@@ -2954,6 +2969,7 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                 let mut ranged_sites = ranged_sites;
                 let mut sparse_ranged_sites: Option<Vec<gfcore::SiteInfo>> = None;
                 let mut pread_packed_len = 0usize;
+                let bed_io_t0 = stage_timing.then(Instant::now);
                 let window_packed: Option<&[u8]> = if use_pread_bed {
                     let reader = match packed_reader.as_mut() {
                         Some(reader) => reader,
@@ -3027,64 +3043,24 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                         }
                     }
                 };
-                let (scan_offsets, chunk_sites) = if let Some(sites) = sparse_ranged_sites {
-                    (Vec::new(), sites)
-                } else if let Some(sites) = ranged_sites {
-                    sites
-                        .into_iter()
-                        .map(|(row, site)| (row - source_start, site))
-                        .unzip()
-                } else if let Some((source_rows, _, _, _)) = prepared_batch.as_ref() {
-                    match bim_reader.read_selected_rows(source_rows) {
-                        Ok(sites) => (Vec::new(), sites),
-                        Err(e) => {
-                            let _ = producer_err_bg.set(e);
-                            return false;
-                        }
-                    }
-                } else {
-                    match bim_reader.read_range(chunk_start, chunk_end) {
-                        Ok(sites) => (Vec::new(), sites),
-                        Err(e) => {
-                            let _ = producer_err_bg.set(e);
-                            return false;
-                        }
-                    }
-                };
-
-                if let Some((source_rows, row_flip_batch, row_maf_batch, miss_count_batch)) =
-                    prepared_batch.as_ref()
+                if let Some(t0) = bed_io_t0 {
+                    record_elapsed_nanos(&stage_prod_bed_io_nanos, t0);
+                }
+                if sparse_ranged_sites.is_none()
+                    && ranged_sites.is_none()
+                    && prepared_batch.is_none()
                 {
-                    let src_start = prepared_src_start.unwrap_or(0usize);
-                    for (offset, site) in chunk_sites.into_iter().enumerate() {
-                        let snp_name = resolve_snp_name(&site.snp, &site.chrom, site.pos);
-                        let local_src = if prepared_uses_window {
-                            rel_row_indices[offset]
-                        } else {
-                            source_rows[offset].saturating_sub(src_start)
-                        };
-                        chunk.indices.push(local_src);
-                        chunk.flip.push(row_flip_batch[offset]);
-                        chunk.maf.push(row_maf_batch[offset]);
-                        chunk.miss_rate.push(0.0_f32);
-                        chunk.miss_block[chunk.rows] = miss_count_batch[offset];
-                        chunk.chrom.push(site.chrom);
-                        chunk.pos.push(site.pos as i64);
-                        chunk.snp.push(snp_name);
-                        chunk.a0.push(site.ref_allele);
-                        chunk.a1.push(site.alt_allele);
-                        chunk.rows += 1;
-                    }
-                } else {
-                    // ---- rayon parallel: per-SNP counting + numeric filter ----
+                    // Fast default path: run QC on packed BED bytes first, then read raw BIM
+                    // bytes and materialize String metadata only for rows passing QC + snps_only.
+                    let n_chunk_rows = chunk_end.saturating_sub(chunk_start);
+                    let qc_t0 = stage_timing.then(Instant::now);
                     let qc_packed: &[u8] =
                         window_packed.unwrap_or(&chunk.packed_block[..pread_packed_len]);
-                    let counts: Vec<Option<SnpCounts>> = (0..chunk_sites.len())
+                    let counts: Vec<Option<SnpCounts>> = (0..n_chunk_rows)
                         .into_par_iter()
                         .map(|offset| {
-                            let local_idx = scan_offsets.get(offset).copied().unwrap_or(offset);
                             let row = &qc_packed
-                                [local_idx * bytes_per_snp..(local_idx + 1) * bytes_per_snp];
+                                [offset * bytes_per_snp..(offset + 1) * bytes_per_snp];
                             let qc = evaluate_packed_bed_row_qc(
                                 row,
                                 n_samples_full,
@@ -3114,40 +3090,194 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                             })
                         })
                         .collect();
+                    if let Some(t0) = qc_t0 {
+                        record_elapsed_nanos(&stage_prod_qc_nanos, t0);
+                    }
 
-                    // ---- Sequential: snps_only filter + metadata collection ----
-                    for (offset, (cnts_opt, site)) in
-                        counts.into_iter().zip(chunk_sites.into_iter()).enumerate()
+                    let bim_io_t0 = stage_timing.then(Instant::now);
+                    if let Err(e) =
+                        bim_reader.read_raw_range(chunk_start, chunk_end, &mut raw_bim_chunk)
                     {
-                        let cnts = match cnts_opt {
-                            Some(c) => c,
-                            None => continue,
-                        };
-                        if snps_only {
-                            if !is_simple_snp_allele(&site.ref_allele)
-                                || !is_simple_snp_allele(&site.alt_allele)
+                        let _ = producer_err_bg.set(e);
+                        return false;
+                    }
+                    if let Some(t0) = bim_io_t0 {
+                        record_elapsed_nanos(&stage_prod_bim_io_nanos, t0);
+                    }
+
+                    let bim_parse_t0 = stage_timing.then(Instant::now);
+                    let parse_res = bim_reader.parse_raw_chunk_masked_with(
+                        &raw_bim_chunk,
+                        |offset| counts[offset].is_some(),
+                        |offset, chrom, pos, snp, a0, a1| {
+                            let Some(cnts) = counts[offset].as_ref() else {
+                                return;
+                            };
+                            if snps_only && (!is_simple_snp_allele(a0) || !is_simple_snp_allele(a1))
                             {
-                                continue;
+                                return;
+                            }
+                            let snp_name = resolve_snp_name(snp, chrom, pos);
+                            chunk.indices.push(offset);
+                            chunk.flip.push(cnts.flip);
+                            chunk.maf.push(cnts.maf);
+                            chunk.miss_rate.push(cnts.miss_rate);
+                            chunk.miss_block[chunk.rows] = cnts.missing_count;
+                            chunk.chrom.push(chrom.to_owned());
+                            chunk.pos.push(pos as i64);
+                            chunk.snp.push(snp_name);
+                            chunk.a0.push(a0.to_owned());
+                            chunk.a1.push(a1.to_owned());
+                            chunk.rows += 1;
+                        },
+                    );
+                    if let Some(t0) = bim_parse_t0 {
+                        record_elapsed_nanos(&stage_prod_bim_parse_nanos, t0);
+                    }
+                    if let Err(e) = parse_res {
+                        let _ = producer_err_bg.set(e);
+                        return false;
+                    }
+                } else {
+                    let bim_t0 = stage_timing.then(Instant::now);
+                    let (scan_offsets, chunk_sites) = if let Some(sites) = sparse_ranged_sites {
+                        (Vec::new(), sites)
+                    } else if let Some(sites) = ranged_sites {
+                        sites
+                            .into_iter()
+                            .map(|(row, site)| (row - source_start, site))
+                            .unzip()
+                    } else if let Some((source_rows, _, _, _)) = prepared_batch.as_ref() {
+                        match bim_reader.read_selected_rows(source_rows) {
+                            Ok(sites) => (Vec::new(), sites),
+                            Err(e) => {
+                                let _ = producer_err_bg.set(e);
+                                return false;
                             }
                         }
-                        let snp_name = resolve_snp_name(&site.snp, &site.chrom, site.pos);
-                        chunk
-                            .indices
-                            .push(scan_offsets.get(offset).copied().unwrap_or(offset));
-                        chunk.flip.push(cnts.flip);
-                        chunk.maf.push(cnts.maf);
-                        chunk.miss_rate.push(cnts.miss_rate);
-                        chunk.miss_block[chunk.rows] = cnts.missing_count;
-                        chunk.chrom.push(site.chrom);
-                        chunk.pos.push(site.pos as i64);
-                        chunk.snp.push(snp_name);
-                        chunk.a0.push(site.ref_allele);
-                        chunk.a1.push(site.alt_allele);
-                        chunk.rows += 1;
+                    } else {
+                        match bim_reader.read_range(chunk_start, chunk_end) {
+                            Ok(sites) => (Vec::new(), sites),
+                            Err(e) => {
+                                let _ = producer_err_bg.set(e);
+                                return false;
+                            }
+                        }
+                    };
+                    if let Some(t0) = bim_t0 {
+                        record_elapsed_nanos(&stage_prod_bim_parse_nanos, t0);
+                    }
+
+                    if let Some((source_rows, row_flip_batch, row_maf_batch, miss_count_batch)) =
+                        prepared_batch.as_ref()
+                    {
+                        let collect_t0 = stage_timing.then(Instant::now);
+                        let src_start = prepared_src_start.unwrap_or(0usize);
+                        for (offset, site) in chunk_sites.into_iter().enumerate() {
+                            let snp_name = resolve_snp_name(&site.snp, &site.chrom, site.pos);
+                            let local_src = if prepared_uses_window {
+                                rel_row_indices[offset]
+                            } else {
+                                source_rows[offset].saturating_sub(src_start)
+                            };
+                            chunk.indices.push(local_src);
+                            chunk.flip.push(row_flip_batch[offset]);
+                            chunk.maf.push(row_maf_batch[offset]);
+                            chunk.miss_rate.push(0.0_f32);
+                            chunk.miss_block[chunk.rows] = miss_count_batch[offset];
+                            chunk.chrom.push(site.chrom);
+                            chunk.pos.push(site.pos as i64);
+                            chunk.snp.push(snp_name);
+                            chunk.a0.push(site.ref_allele);
+                            chunk.a1.push(site.alt_allele);
+                            chunk.rows += 1;
+                        }
+                        if let Some(t0) = collect_t0 {
+                            record_elapsed_nanos(&stage_prod_collect_nanos, t0);
+                        }
+                    } else {
+                        // ---- rayon parallel: per-SNP counting + numeric filter ----
+                        let qc_t0 = stage_timing.then(Instant::now);
+                        let qc_packed: &[u8] =
+                            window_packed.unwrap_or(&chunk.packed_block[..pread_packed_len]);
+                        let counts: Vec<Option<SnpCounts>> = (0..chunk_sites.len())
+                            .into_par_iter()
+                            .map(|offset| {
+                                let local_idx = scan_offsets.get(offset).copied().unwrap_or(offset);
+                                let row = &qc_packed
+                                    [local_idx * bytes_per_snp..(local_idx + 1) * bytes_per_snp];
+                                let qc = evaluate_packed_bed_row_qc(
+                                    row,
+                                    n_samples_full,
+                                    if use_selected {
+                                        Some(sample_idx.as_slice())
+                                    } else {
+                                        None
+                                    },
+                                    if use_selected {
+                                        selected_excluded_sample_indices
+                                    } else {
+                                        None
+                                    },
+                                    n,
+                                    maf_thr,
+                                    miss_thr,
+                                    het_thr,
+                                );
+                                if !qc.keep {
+                                    return None;
+                                }
+                                Some(SnpCounts {
+                                    flip: qc.row_flip,
+                                    maf: qc.alt_freq,
+                                    miss_rate: qc.missing_rate,
+                                    missing_count: qc.missing_count,
+                                })
+                            })
+                            .collect();
+                        if let Some(t0) = qc_t0 {
+                            record_elapsed_nanos(&stage_prod_qc_nanos, t0);
+                        }
+
+                        // ---- Sequential: snps_only filter + metadata collection ----
+                        let collect_t0 = stage_timing.then(Instant::now);
+                        for (offset, (cnts_opt, site)) in
+                            counts.into_iter().zip(chunk_sites.into_iter()).enumerate()
+                        {
+                            let cnts = match cnts_opt {
+                                Some(c) => c,
+                                None => continue,
+                            };
+                            if snps_only {
+                                if !is_simple_snp_allele(&site.ref_allele)
+                                    || !is_simple_snp_allele(&site.alt_allele)
+                                {
+                                    continue;
+                                }
+                            }
+                            let snp_name = resolve_snp_name(&site.snp, &site.chrom, site.pos);
+                            chunk
+                                .indices
+                                .push(scan_offsets.get(offset).copied().unwrap_or(offset));
+                            chunk.flip.push(cnts.flip);
+                            chunk.maf.push(cnts.maf);
+                            chunk.miss_rate.push(cnts.miss_rate);
+                            chunk.miss_block[chunk.rows] = cnts.missing_count;
+                            chunk.chrom.push(site.chrom);
+                            chunk.pos.push(site.pos as i64);
+                            chunk.snp.push(snp_name);
+                            chunk.a0.push(site.ref_allele);
+                            chunk.a1.push(site.alt_allele);
+                            chunk.rows += 1;
+                        }
+                        if let Some(t0) = collect_t0 {
+                            record_elapsed_nanos(&stage_prod_collect_nanos, t0);
+                        }
                     }
                 }
 
                 // ---- Decode (skipped on CPU when fused 2-bit GPU rotation is active) ----
+                let decode_pack_t0 = stage_timing.then(Instant::now);
                 if chunk.rows > 0 {
                     if use_gpu_rot {
                         if let Some(src_packed) = window_packed {
@@ -3185,11 +3315,15 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                         );
                     }
                 }
+                if let Some(t0) = decode_pack_t0 {
+                    record_elapsed_nanos(&stage_prod_decode_pack_nanos, t0);
+                }
 
                 chunk.scanned_to = chunk_end;
                 chunk_start = chunk_end;
                 if let Some(t0) = decode_t0 {
                     record_elapsed_nanos(&stage_decode_nanos, t0);
+                    stage_prod_chunks.fetch_add(1, Ordering::Relaxed);
                 }
                 chunk_start < total_scan_units
             };
@@ -3735,6 +3869,48 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                     proj_threads,
                     assoc_threads,
                     total_scan_units > scan_chunk_snps,
+                );
+                let prod_total = stage_decode_nanos.load(Ordering::Relaxed);
+                let prod_bed_io = stage_prod_bed_io_nanos.load(Ordering::Relaxed);
+                let prod_bim_io = stage_prod_bim_io_nanos.load(Ordering::Relaxed);
+                let prod_bim_parse = stage_prod_bim_parse_nanos.load(Ordering::Relaxed);
+                let prod_qc = stage_prod_qc_nanos.load(Ordering::Relaxed);
+                let prod_collect = stage_prod_collect_nanos.load(Ordering::Relaxed);
+                let prod_decode_pack = stage_prod_decode_pack_nanos.load(Ordering::Relaxed);
+                let prod_acct = prod_bed_io
+                    .saturating_add(prod_bim_io)
+                    .saturating_add(prod_bim_parse)
+                    .saturating_add(prod_qc)
+                    .saturating_add(prod_collect)
+                    .saturating_add(prod_decode_pack);
+                let prod_other = fvlmm_bed_other_nanos(prod_total, prod_acct);
+                let prod_pct = |ns: u64| -> f64 {
+                    if prod_total == 0 {
+                        0.0
+                    } else {
+                        (ns as f64) * 100.0 / (prod_total as f64)
+                    }
+                };
+                eprintln!(
+                    "FvLMM BED producer: bed_io={:.3}s ({:.1}%), bim_io={:.3}s ({:.1}%), bim_parse={:.3}s ({:.1}%), qc={:.3}s ({:.1}%), collect={:.3}s ({:.1}%), decode_pack={:.3}s ({:.1}%), other={:.3}s ({:.1}%), total={:.3}s, chunks={}, prepared={}, gpu_rot={}",
+                    (prod_bed_io as f64) * 1e-9,
+                    prod_pct(prod_bed_io),
+                    (prod_bim_io as f64) * 1e-9,
+                    prod_pct(prod_bim_io),
+                    (prod_bim_parse as f64) * 1e-9,
+                    prod_pct(prod_bim_parse),
+                    (prod_qc as f64) * 1e-9,
+                    prod_pct(prod_qc),
+                    (prod_collect as f64) * 1e-9,
+                    prod_pct(prod_collect),
+                    (prod_decode_pack as f64) * 1e-9,
+                    prod_pct(prod_decode_pack),
+                    (prod_other as f64) * 1e-9,
+                    prod_pct(prod_other),
+                    (prod_total as f64) * 1e-9,
+                    stage_prod_chunks.load(Ordering::Relaxed),
+                    prepared_meta.is_some(),
+                    use_gpu_rot,
                 );
             }
             Ok((total_rows, pve_out, log_det_v_out))

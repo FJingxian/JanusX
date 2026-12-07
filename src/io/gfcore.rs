@@ -195,6 +195,12 @@ pub(crate) fn site_matches_bimranges(chrom: &str, pos: i32, ranges: &[Normalized
     })
 }
 
+#[derive(Default)]
+pub(crate) struct RawBimChunk {
+    pub(crate) data: Vec<u8>,
+    pub(crate) lines: Vec<(usize, usize, usize)>,
+}
+
 pub struct BimChunkReader {
     path: PathBuf,
     reader: Box<dyn BufRead + Send>,
@@ -319,28 +325,142 @@ impl BimChunkReader {
             return Ok(Vec::new());
         }
 
+        let mut line = String::new();
         while self.next_row < start {
-            self.read_next_site()?.ok_or_else(|| {
+            let row_idx = self.read_next_line_into(&mut line)?.ok_or_else(|| {
                 format!(
                     "BIM ended early: needed row {start} but only saw {} rows from {}",
                     self.next_row,
                     self.path.display()
                 )
             })?;
+            let trimmed = line.trim_end();
+            if let Some(columns) = self.pvar_columns {
+                validate_pvar_line(&self.path, row_idx + 1, trimmed, columns)?;
+            } else {
+                validate_bim_line(&self.path, row_idx + 1, trimmed)?;
+            }
         }
 
         let mut sites = Vec::with_capacity(end - start);
         while self.next_row < end {
-            let site = self.read_next_site()?.ok_or_else(|| {
+            let row_idx = self.read_next_line_into(&mut line)?.ok_or_else(|| {
                 format!(
                     "BIM ended early: needed row {end} but only saw {} rows from {}",
                     self.next_row,
                     self.path.display()
                 )
             })?;
+            let trimmed = line.trim_end();
+            let site = if let Some(columns) = self.pvar_columns {
+                parse_pvar_line(&self.path, row_idx + 1, trimmed, columns)?
+            } else {
+                parse_bim_line(&self.path, row_idx + 1, trimmed)?
+            };
             sites.push(site);
         }
         Ok(sites)
+    }
+
+    /// Read raw line bytes for `[start, end)` into a reusable `RawBimChunk`
+    /// without field splitting or per-row `String` allocations.
+    pub(crate) fn read_raw_range(
+        &mut self,
+        start: usize,
+        end: usize,
+        out: &mut RawBimChunk,
+    ) -> Result<(), String> {
+        if start > end {
+            return Err(format!("invalid BIM range: start {start} > end {end}"));
+        }
+        if start < self.next_row {
+            return Err(format!(
+                "BIM range must be read sequentially: requested start {start} < current {}",
+                self.next_row
+            ));
+        }
+        out.data.clear();
+        out.lines.clear();
+        if start == end {
+            return Ok(());
+        }
+
+        let mut skip_buf = Vec::new();
+        while self.next_row < start {
+            skip_buf.clear();
+            let row_idx = self
+                .read_next_raw_line_into(&mut skip_buf)?
+                .ok_or_else(|| {
+                    format!(
+                        "BIM ended early: needed row {start} but only saw {} rows from {}",
+                        self.next_row,
+                        self.path.display()
+                    )
+                })?;
+            let line = std::str::from_utf8(&skip_buf)
+                .map_err(|e| format!("{}:{}: {}", self.path.display(), row_idx + 1, e))?
+                .trim_end();
+            if let Some(columns) = self.pvar_columns {
+                validate_pvar_line(&self.path, row_idx + 1, line, columns)?;
+            } else {
+                validate_bim_line(&self.path, row_idx + 1, line)?;
+            }
+        }
+
+        out.lines.reserve(end - start);
+        while self.next_row < end {
+            let line_start = out.data.len();
+            let Some(row_idx) = self.read_next_raw_line_into(&mut out.data)? else {
+                return Err(format!(
+                    "BIM ended early: needed row {end} but only saw {} rows from {}",
+                    self.next_row,
+                    self.path.display()
+                ));
+            };
+            let mut line_end = out.data.len();
+            while line_end > line_start && matches!(out.data[line_end - 1], b'\n' | b'\r') {
+                line_end -= 1;
+            }
+            out.lines.push((line_start, line_end, row_idx + 1));
+        }
+        Ok(())
+    }
+
+    /// Parse a previously read `RawBimChunk`, validating every row while only
+    /// invoking `on_kept` for rows where `keep(offset)` is true.
+    pub(crate) fn parse_raw_chunk_masked_with<K, F>(
+        &self,
+        raw: &RawBimChunk,
+        mut keep: K,
+        mut on_kept: F,
+    ) -> Result<(), String>
+    where
+        K: FnMut(usize) -> bool,
+        F: FnMut(usize, &str, i32, &str, &str, &str),
+    {
+        if let Some(columns) = self.pvar_columns {
+            for (offset, &(start, end, line_no)) in raw.lines.iter().enumerate() {
+                let line = std::str::from_utf8(&raw.data[start..end])
+                    .map_err(|e| format!("{}:{}: {}", self.path.display(), line_no, e))?
+                    .trim_end();
+                if keep(offset) {
+                    let f = parse_pvar_fields(&self.path, line_no, line, columns)?;
+                    on_kept(offset, f.chrom, f.pos, f.snp, f.ref_allele, f.alt_allele);
+                } else {
+                    validate_pvar_line(&self.path, line_no, line, columns)?;
+                }
+            }
+        } else {
+            for (offset, &(start, end, line_no)) in raw.lines.iter().enumerate() {
+                let line = std::str::from_utf8(&raw.data[start..end])
+                    .map_err(|e| format!("{}:{}: {}", self.path.display(), line_no, e))?;
+                let f = parse_bim_fields(&self.path, line_no, line)?;
+                if keep(offset) {
+                    on_kept(offset, f.chrom, f.pos, f.snp, f.ref_allele, f.alt_allele);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn next_site(&mut self) -> Result<Option<SiteInfo>, String> {
@@ -513,6 +633,7 @@ impl BimChunkReader {
         }
         let mut sites = Vec::with_capacity(row_indices.len());
         let mut prev = None::<usize>;
+        let mut line = String::new();
         for &target in row_indices {
             if let Some(prev_idx) = prev {
                 if target < prev_idx {
@@ -528,21 +649,33 @@ impl BimChunkReader {
                 ));
             }
             while self.next_row < target {
-                self.read_next_site()?.ok_or_else(|| {
+                let row_idx = self.read_next_line_into(&mut line)?.ok_or_else(|| {
                     format!(
                         "BIM ended early: needed row {target} but only saw {} rows from {}",
                         self.next_row,
                         self.path.display()
                     )
                 })?;
+                let trimmed = line.trim_end();
+                if let Some(columns) = self.pvar_columns {
+                    validate_pvar_line(&self.path, row_idx + 1, trimmed, columns)?;
+                } else {
+                    validate_bim_line(&self.path, row_idx + 1, trimmed)?;
+                }
             }
-            let site = self.read_next_site()?.ok_or_else(|| {
+            let row_idx = self.read_next_line_into(&mut line)?.ok_or_else(|| {
                 format!(
                     "BIM ended early: needed row {target} but only saw {} rows from {}",
                     self.next_row,
                     self.path.display()
                 )
             })?;
+            let trimmed = line.trim_end();
+            let site = if let Some(columns) = self.pvar_columns {
+                parse_pvar_line(&self.path, row_idx + 1, trimmed, columns)?
+            } else {
+                parse_bim_line(&self.path, row_idx + 1, trimmed)?
+            };
             sites.push(site);
             prev = Some(target);
         }
@@ -558,6 +691,32 @@ impl BimChunkReader {
                 self.next_row,
                 self.path.display()
             ))
+        }
+    }
+
+    fn read_next_raw_line_into(&mut self, dst: &mut Vec<u8>) -> Result<Option<usize>, String> {
+        loop {
+            let line_start = dst.len();
+            let line_no = self.next_row + 1;
+            let bytes = self
+                .reader
+                .read_until(b'\n', dst)
+                .map_err(|e| format!("{}:{}: {}", self.path.display(), line_no, e))?;
+            if bytes == 0 {
+                return Ok(None);
+            }
+            if self.pvar_columns.is_some() {
+                let content = std::str::from_utf8(&dst[line_start..])
+                    .map_err(|e| format!("{}:{}: {}", self.path.display(), line_no, e))?
+                    .trim_start();
+                if content.is_empty() || content.starts_with('#') {
+                    dst.truncate(line_start);
+                    continue;
+                }
+            }
+            let row_idx = self.next_row;
+            self.next_row = self.next_row.saturating_add(1);
+            return Ok(Some(row_idx));
         }
     }
 
@@ -2184,54 +2343,94 @@ fn read_bim_file(path: &Path) -> Result<Vec<SiteInfo>, String> {
 }
 
 #[inline]
+fn parse_i32_ascii_or_zero(s: &str) -> i32 {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return 0;
+    }
+    let (neg, digits) = if bytes[0] == b'-' {
+        (true, &bytes[1..])
+    } else if bytes[0] == b'+' {
+        (false, &bytes[1..])
+    } else {
+        (false, bytes)
+    };
+    if digits.is_empty() || digits.len() > 9 {
+        return s.parse::<i32>().unwrap_or(0);
+    }
+    let mut acc: i32 = 0;
+    for &b in digits {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return 0;
+        }
+        acc = acc * 10 + d as i32;
+    }
+    if neg {
+        -acc
+    } else {
+        acc
+    }
+}
+
+#[inline]
+fn next_ascii_ws_token<'a>(bytes: &'a [u8], cursor: &mut usize) -> Option<&'a str> {
+    let len = bytes.len();
+    let mut i = *cursor;
+    while i < len && matches!(bytes[i], b' ' | b'\t'..=b'\r') {
+        i += 1;
+    }
+    if i >= len {
+        *cursor = len;
+        return None;
+    }
+    let start = i;
+    while i < len && !matches!(bytes[i], b' ' | b'\t'..=b'\r') {
+        i += 1;
+    }
+    *cursor = i;
+    // SAFETY: Caller only invokes this on `line.is_ascii()`, so every byte boundary is valid UTF-8.
+    Some(unsafe { std::str::from_utf8_unchecked(&bytes[start..i]) })
+}
+
+#[inline]
 fn parse_bim_fields<'a>(
     path: &Path,
     line_no: usize,
     line: &'a str,
 ) -> Result<BimLineFields<'a>, String> {
+    let malformed = || {
+        format!(
+            "Malformed BIM line at {}:{}: {line}",
+            path.display(),
+            line_no
+        )
+    };
+    if line.is_ascii() {
+        let bytes = line.as_bytes();
+        let mut cursor = 0usize;
+        let chrom_tok = next_ascii_ws_token(bytes, &mut cursor).ok_or_else(malformed)?;
+        let snp_tok = next_ascii_ws_token(bytes, &mut cursor).ok_or_else(malformed)?;
+        let _cm_tok = next_ascii_ws_token(bytes, &mut cursor).ok_or_else(malformed)?;
+        let pos_tok = next_ascii_ws_token(bytes, &mut cursor).ok_or_else(malformed)?;
+        let a1_tok = next_ascii_ws_token(bytes, &mut cursor).ok_or_else(malformed)?;
+        let a2_tok = next_ascii_ws_token(bytes, &mut cursor).ok_or_else(malformed)?;
+        return Ok(BimLineFields {
+            chrom: chrom_tok,
+            snp: snp_tok,
+            pos: parse_i32_ascii_or_zero(pos_tok),
+            ref_allele: a1_tok,
+            alt_allele: a2_tok,
+        });
+    }
+
     let mut cols = line.split_whitespace();
-    let chrom_tok = cols.next().ok_or_else(|| {
-        format!(
-            "Malformed BIM line at {}:{}: {line}",
-            path.display(),
-            line_no
-        )
-    })?;
-    let snp_tok = cols.next().ok_or_else(|| {
-        format!(
-            "Malformed BIM line at {}:{}: {line}",
-            path.display(),
-            line_no
-        )
-    })?;
-    let _cm_tok = cols.next().ok_or_else(|| {
-        format!(
-            "Malformed BIM line at {}:{}: {line}",
-            path.display(),
-            line_no
-        )
-    })?;
-    let pos_tok = cols.next().ok_or_else(|| {
-        format!(
-            "Malformed BIM line at {}:{}: {line}",
-            path.display(),
-            line_no
-        )
-    })?;
-    let a1_tok = cols.next().ok_or_else(|| {
-        format!(
-            "Malformed BIM line at {}:{}: {line}",
-            path.display(),
-            line_no
-        )
-    })?;
-    let a2_tok = cols.next().ok_or_else(|| {
-        format!(
-            "Malformed BIM line at {}:{}: {line}",
-            path.display(),
-            line_no
-        )
-    })?;
+    let chrom_tok = cols.next().ok_or_else(malformed)?;
+    let snp_tok = cols.next().ok_or_else(malformed)?;
+    let _cm_tok = cols.next().ok_or_else(malformed)?;
+    let pos_tok = cols.next().ok_or_else(malformed)?;
+    let a1_tok = cols.next().ok_or_else(malformed)?;
+    let a2_tok = cols.next().ok_or_else(malformed)?;
 
     Ok(BimLineFields {
         chrom: chrom_tok,
@@ -5295,6 +5494,64 @@ mod tests {
         assert_eq!(sites.len(), 2);
         assert_eq!(sites[0].snp, "rs2");
         assert_eq!(sites[1].snp, "rs4");
+        reader.ensure_exhausted(4).unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bim_chunk_reader_raw_range_masked_matches_read_range() {
+        let dir = make_temp_dir("bim_raw_range");
+        let prefix = dir.join("toy");
+        let bim_path = prefix.with_extension("bim");
+        fs::write(
+            &bim_path,
+            "1\trs1\t0\t10\tA\tG\r\n2\x0brs2\x0c0\t2000\tC\tT\n3\t.\t0\t300\tG\tA\n4\trs4\t0\t-5\tT\tC\n",
+        )
+        .unwrap();
+
+        let mut reader = BimChunkReader::open(prefix.to_str().unwrap()).unwrap();
+        let mut raw = super::RawBimChunk::default();
+        reader.read_raw_range(0, 4, &mut raw).unwrap();
+        let keep = [false, true, false, true];
+        let mut got = Vec::new();
+        reader
+            .parse_raw_chunk_masked_with(
+                &raw,
+                |offset| keep[offset],
+                |offset, chrom, pos, snp, a0, a1| {
+                    got.push((
+                        offset,
+                        chrom.to_owned(),
+                        pos,
+                        snp.to_owned(),
+                        a0.to_owned(),
+                        a1.to_owned(),
+                    ));
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    1,
+                    "2".to_owned(),
+                    2000,
+                    "rs2".to_owned(),
+                    "C".to_owned(),
+                    "T".to_owned()
+                ),
+                (
+                    3,
+                    "4".to_owned(),
+                    -5,
+                    "rs4".to_owned(),
+                    "T".to_owned(),
+                    "C".to_owned()
+                ),
+            ]
+        );
         reader.ensure_exhausted(4).unwrap();
 
         let _ = fs::remove_dir_all(&dir);

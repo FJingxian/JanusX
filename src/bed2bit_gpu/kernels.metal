@@ -677,6 +677,76 @@ kernel void bed2bit_unpack_panel_f32(
     }
 }
 
+struct BedUnpackIndexedParams {
+    uint M;
+    uint N;
+    uint bytes_per_snp;
+    uint row_stride;
+    uint row_offset;
+    uint use_row_indices;
+};
+
+kernel void bed2bit_unpack_panel_indexed_f32(
+    device const uchar*  packed      [[buffer(0)]],
+    device const float4* row_luts    [[buffer(1)]],
+    device const uint*   row_indices [[buffer(2)]],
+    device float*        panel       [[buffer(3)]], // [M, row_stride] row-major
+    constant BedUnpackIndexedParams& p [[buffer(4)]],
+    uint2 gid                        [[thread_position_in_grid]]
+) {
+    uint b = gid.x;
+    uint row = gid.y;
+    if (b >= p.bytes_per_snp || row >= p.M) return;
+
+    uint g_row = p.row_offset + row;
+    uint src_row = (p.use_row_indices != 0u) ? row_indices[g_row] : g_row;
+    uint byte_u8 = uint(packed[ulong(src_row) * ulong(p.bytes_per_snp) + ulong(b)]);
+    float4 lut = row_luts[g_row];
+    uint col = b * 4u;
+    ulong dst_base = ulong(row) * ulong(p.row_stride) + ulong(col);
+    if (col + 3u < p.N) {
+        panel[dst_base]      = decode_2bit(byte_u8 & 3u, lut);
+        panel[dst_base + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut);
+        panel[dst_base + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut);
+        panel[dst_base + 3u] = decode_2bit((byte_u8 >> 6u) & 3u, lut);
+    } else {
+        if (col < p.N)      panel[dst_base]      = decode_2bit(byte_u8 & 3u, lut);
+        if (col + 1u < p.N) panel[dst_base + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut);
+        if (col + 2u < p.N) panel[dst_base + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut);
+    }
+}
+
+struct BedPanelRowSumSqParams {
+    uint M;
+    uint K;
+    uint row_stride;
+    uint out_offset;
+};
+
+kernel void bed2bit_panel_row_sumsq_f32(
+    device const float* panel    [[buffer(0)]], // [M, row_stride] row-major
+    device float*       out_d    [[buffer(1)]], // [total_M]
+    constant BedPanelRowSumSqParams& p [[buffer(2)]],
+    uint tg_id                   [[threadgroup_position_in_grid]],
+    uint simd_id                 [[simdgroup_index_in_threadgroup]],
+    uint lane                    [[thread_index_in_simdgroup]],
+    uint simds_per_tg            [[simdgroups_per_threadgroup]]
+) {
+    uint row = tg_id * simds_per_tg + simd_id;
+    if (row >= p.M) return;
+
+    device const float* row_ptr = panel + ulong(row) * ulong(p.row_stride);
+    float acc = 0.0f;
+    for (uint c = lane; c < p.K; c += 32u) {
+        float v = row_ptr[c];
+        acc = fma(v, v, acc);
+    }
+    float total = simd_sum(acc);
+    if (lane == 0u) {
+        out_d[p.out_offset + row] = total;
+    }
+}
+
 kernel void bed2bit_unpack_panel_f16(
     device const uchar*  packed   [[buffer(0)]],
     device const float4* row_luts [[buffer(1)]],

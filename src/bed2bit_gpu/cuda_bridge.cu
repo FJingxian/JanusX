@@ -52,6 +52,31 @@ struct BedUnpackParams {
     uint32_t row_stride;
 };
 
+struct BedUnpackIndexedParams {
+    uint32_t M;
+    uint32_t N;
+    uint32_t bytes_per_snp;
+    uint32_t row_stride;
+    uint32_t row_offset;
+    uint32_t use_row_indices;
+};
+
+struct BedPanelRowSumSqParams {
+    uint32_t M;
+    uint32_t K;
+    uint32_t row_stride;
+    uint32_t out_offset;
+};
+
+bool fvlmm_gpu_gemm_enabled() {
+    static const bool enabled = []() {
+        const char* raw = std::getenv("JX_FVLMM_GPU_GEMM");
+        if (!raw || raw[0] == '\0') return true;
+        return !(raw[0] == '0' || raw[0] == 'f' || raw[0] == 'F' || raw[0] == 'n' || raw[0] == 'N');
+    }();
+    return enabled;
+}
+
 void write_err(char* buf, size_t cap, const std::string& msg) {
     if (!buf || cap == 0) return;
     size_t n = std::min(cap - 1, msg.size());
@@ -845,6 +870,62 @@ __global__ void bed2bit_unpack_panel_f32(
     }
 }
 
+__global__ void bed2bit_unpack_panel_indexed_f32(
+    const uint8_t* __restrict__ packed,
+    const float4* __restrict__ row_luts,
+    const uint32_t* __restrict__ row_indices,
+    float* __restrict__ panel,
+    BedUnpackIndexedParams p
+) {
+    const uint32_t b = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t row = blockIdx.y * blockDim.y + threadIdx.y;
+    if (b >= p.bytes_per_snp || row >= p.M) return;
+
+    const uint32_t g_row = p.row_offset + row;
+    const uint32_t src_row = (p.use_row_indices != 0u) ? row_indices[g_row] : g_row;
+    const uint32_t byte_u8 = static_cast<uint32_t>(
+        packed[static_cast<uint64_t>(src_row) * static_cast<uint64_t>(p.bytes_per_snp) + static_cast<uint64_t>(b)]
+    );
+    const float4 lut = row_luts[g_row];
+    const uint32_t col = b * 4u;
+    const uint64_t dst_base = static_cast<uint64_t>(row) * static_cast<uint64_t>(p.row_stride) + static_cast<uint64_t>(col);
+    if (col + 3u < p.N) {
+        panel[dst_base]      = decode_2bit(byte_u8 & 3u, lut);
+        panel[dst_base + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut);
+        panel[dst_base + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut);
+        panel[dst_base + 3u] = decode_2bit((byte_u8 >> 6u) & 3u, lut);
+    } else {
+        if (col < p.N)      panel[dst_base]      = decode_2bit(byte_u8 & 3u, lut);
+        if (col + 1u < p.N) panel[dst_base + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut);
+        if (col + 2u < p.N) panel[dst_base + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut);
+    }
+}
+
+__global__ void bed2bit_panel_row_sumsq_f64(
+    const float* __restrict__ panel,
+    double* __restrict__ out_d,
+    BedPanelRowSumSqParams p
+) {
+    const uint32_t warp_id = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * 4u + warp_id;
+    if (row >= p.M) return;
+
+    const float* row_ptr = panel + static_cast<uint64_t>(row) * static_cast<uint64_t>(p.row_stride);
+    double acc = 0.0;
+    for (uint32_t c = lane; c < p.K; c += 32u) {
+        const double v = static_cast<double>(row_ptr[c]);
+        acc = fma(v, v, acc);
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, offset);
+    }
+    if (lane == 0u) {
+        out_d[p.out_offset + row] = acc;
+    }
+}
+
 __global__ void bed2bit_unpack_panel_f16(
     const uint8_t* __restrict__ packed,
     const float4* __restrict__ row_luts,
@@ -1282,6 +1363,7 @@ struct JxCudaBed2BitCtx {
     uint32_t max_grid_y = 65535u;
 
     mutable std::mutex staging_mu;
+    bool stream_dirty = false;
     void* buf_packed = nullptr;
     size_t cap_packed = 0;
     void* buf_luts = nullptr;
@@ -1302,6 +1384,10 @@ struct JxCudaBed2BitCtx {
     size_t cap_grm_panel = 0;
     void* buf_grm_out = nullptr;
     size_t cap_grm_out = 0;
+    void* buf_fvlmm_panel_z = nullptr;
+    size_t cap_fvlmm_panel_z = 0;
+    void* buf_fvlmm_y_rot = nullptr;
+    size_t cap_fvlmm_y_rot = 0;
 
     // Reusable host staging vectors to avoid per-call allocations.
     std::vector<float> host_v;
@@ -1320,7 +1406,18 @@ struct JxCudaBed2BitCtx {
             + static_cast<uint64_t>(cap_partials)
             + static_cast<uint64_t>(cap_y)
             + static_cast<uint64_t>(cap_grm_panel)
-            + static_cast<uint64_t>(cap_grm_out);
+            + static_cast<uint64_t>(cap_grm_out)
+            + static_cast<uint64_t>(cap_fvlmm_panel_z)
+            + static_cast<uint64_t>(cap_fvlmm_y_rot);
+    }
+
+    bool drain_if_dirty_locked(char* err_buf, size_t err_cap) {
+        if (!stream_dirty) return true;
+        if (!check_cuda(cudaStreamSynchronize(stream), "sync dirty ctx stream", err_buf, err_cap)) {
+            return false;
+        }
+        stream_dirty = false;
+        return true;
     }
 };
 
@@ -1347,6 +1444,7 @@ struct JxCudaPackedMatrix {
 struct JxCudaFvlmmAsyncSlot {
     int device_id = -1;
     cudaStream_t stream = nullptr;
+    cublasHandle_t cublas = nullptr;
     void* buf_packed = nullptr;
     size_t cap_packed = 0;
     void* buf_luts = nullptr;
@@ -1357,6 +1455,10 @@ struct JxCudaFvlmmAsyncSlot {
     size_t cap_d_partials = 0;
     void* buf_proj_out = nullptr;
     size_t cap_proj_out = 0;
+    void* buf_panel_z = nullptr;
+    size_t cap_panel_z = 0;
+    void* buf_y_rot = nullptr;
+    size_t cap_y_rot = 0;
     // Page-locked (pinned) host buffers so H2D/D2H cudaMemcpyAsync is genuinely non-blocking.
     void* host_packed = nullptr;
     size_t cap_host_packed = 0;
@@ -1369,6 +1471,8 @@ struct JxCudaFvlmmAsyncSlot {
     void* host_proj_out = nullptr;
     size_t cap_host_proj_out = 0;
     bool in_flight = false;
+    bool stream_dirty = false;
+    bool used_gemm_path = false;
     uint32_t m_rows = 0;
     uint32_t n_k_tiles = 0;
     uint32_t proj_k = 0;
@@ -1901,7 +2005,17 @@ JxCudaBed2BitCtx* jx_cuda_bed2bit_create(char* err_buf, size_t err_cap) {
 
 void jx_cuda_bed2bit_destroy(JxCudaBed2BitCtx* ctx) {
     if (!ctx) return;
-    if (ctx->stream) cudaStreamSynchronize(ctx->stream);
+    bool dev_ok = true;
+    if (ctx->device_id >= 0) {
+        dev_ok = (cudaSetDevice(ctx->device_id) == cudaSuccess);
+    }
+    if (ctx->stream) {
+        if (!dev_ok || cudaStreamSynchronize(ctx->stream) != cudaSuccess) {
+            // Stream could not be confirmed drained; skip freeing device/host
+            // staging buffers, cuBLAS handle, and stream to avoid DMA UAF.
+            return;
+        }
+    }
     if (ctx->buf_packed) cudaFree(ctx->buf_packed);
     if (ctx->buf_luts) cudaFree(ctx->buf_luts);
     if (ctx->buf_row_idx) cudaFree(ctx->buf_row_idx);
@@ -1912,6 +2026,8 @@ void jx_cuda_bed2bit_destroy(JxCudaBed2BitCtx* ctx) {
     if (ctx->buf_y) cudaFree(ctx->buf_y);
     if (ctx->buf_grm_panel) cudaFree(ctx->buf_grm_panel);
     if (ctx->buf_grm_out) cudaFree(ctx->buf_grm_out);
+    if (ctx->buf_fvlmm_panel_z) cudaFree(ctx->buf_fvlmm_panel_z);
+    if (ctx->buf_fvlmm_y_rot) cudaFree(ctx->buf_fvlmm_y_rot);
     if (ctx->cublas) {
         const CublasApi& cublas = load_cublas_api();
         if (cublas.destroy) cublas.destroy(ctx->cublas);
@@ -2356,6 +2472,7 @@ int jx_cuda_bed2bit_resident_ss_batch(
     }
     if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) return -2;
     std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    if (!ctx->drain_if_dirty_locked(err_buf, err_cap)) return -7;
 
     bool all_binary = true;
     for (uint32_t c = 0u; c < k && all_binary; ++c) {
@@ -2499,6 +2616,7 @@ int jx_cuda_bed2bit_ztz_resident(
     }
     if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) return -2;
     std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    if (!ctx->drain_if_dirty_locked(err_buf, err_cap)) return -7;
     return run_ztz_on_buffers(
         ctx,
         static_cast<const uint8_t*>(mat->buf_packed),
@@ -2545,6 +2663,7 @@ int jx_cuda_bed2bit_ztz_chunk(
     }
 
     std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    if (!ctx->drain_if_dirty_locked(err_buf, err_cap)) return -7;
 
     const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
     const size_t row_idx_bytes = row_indices ? static_cast<size_t>(m_rows) * sizeof(uint32_t) : 64u;
@@ -2610,6 +2729,7 @@ int jx_cuda_bed2bit_gemm_fwd(
     }
 
     std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    if (!ctx->drain_if_dirty_locked(err_buf, err_cap)) return -7;
 
     const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
     const size_t row_idx_bytes = row_indices ? static_cast<size_t>(m_rows) * sizeof(uint32_t) : 64u;
@@ -2704,6 +2824,7 @@ int jx_cuda_bed2bit_gemm_fwd_resident_slice(
     }
 
     std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    if (!ctx->drain_if_dirty_locked(err_buf, err_cap)) return -7;
 
     const size_t out_bytes = need_elems * sizeof(float);
     if (!ensure_device_buffer(ctx->buf_out, ctx->cap_out, out_bytes, err_buf, err_cap)) {
@@ -2752,6 +2873,117 @@ int jx_cuda_bed2bit_gemm_fwd_resident_slice(
     return 0;
 }
 
+struct FvlmmGemmScratchPlan {
+    uint32_t z_stride = 0;
+    uint32_t y_stride = 0;
+    uint32_t sub_m_cap = 0;
+    size_t panel_z_bytes = 0;
+    size_t y_rot_bytes = 0;
+};
+
+static FvlmmGemmScratchPlan plan_fvlmm_gemm_scratch(
+    const JxCudaBed2BitCtx* ctx,
+    uint32_t m_rows,
+    uint32_t n,
+    uint32_t k
+) {
+    FvlmmGemmScratchPlan plan{};
+    plan.z_stride = round_up_u32(n, 16u);
+    plan.y_stride = round_up_u32(k, 16u);
+    const size_t per_row_bytes =
+        (static_cast<size_t>(plan.z_stride) + static_cast<size_t>(plan.y_stride)) * sizeof(float);
+    constexpr size_t MAX_FVLMM_SCRATCH_BYTES = 128u * 1024u * 1024u;
+    const size_t mem_rows =
+        (MAX_FVLMM_SCRATCH_BYTES / std::max<size_t>(per_row_bytes, 8u)) & ~static_cast<size_t>(31u);
+    const size_t grid_rows = static_cast<size_t>(std::max<uint32_t>(1u, ctx->max_grid_y)) * 4u;
+    uint32_t sub_m_cap = static_cast<uint32_t>(std::max<size_t>(64u, std::min(mem_rows, grid_rows)));
+    plan.sub_m_cap = std::min(sub_m_cap, m_rows);
+    plan.panel_z_bytes =
+        static_cast<size_t>(plan.sub_m_cap) * static_cast<size_t>(plan.z_stride) * sizeof(float);
+    plan.y_rot_bytes =
+        static_cast<size_t>(plan.sub_m_cap) * static_cast<size_t>(plan.y_stride) * sizeof(float);
+    return plan;
+}
+
+static int launch_fvlmm_cublas_gemm_on_stream(
+    cudaStream_t stream,
+    cublasHandle_t cublas_handle,
+    const uint8_t* buf_packed,
+    const float4* buf_luts,
+    const uint32_t* buf_row_idx,
+    double* buf_d_out,
+    float* buf_panel_z,
+    float* buf_y_rot,
+    const FvlmmGemmScratchPlan& plan,
+    uint32_t use_row_indices,
+    uint32_t bytes_per_snp,
+    uint32_t m_rows,
+    uint32_t n,
+    const JxCudaRhsMatrix* rhs_u_sqrtw,
+    char* err_buf,
+    size_t err_cap
+) {
+    const CublasApi& cublas = load_cublas_api();
+    const uint32_t k = rhs_u_sqrtw->k;
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    for (uint32_t row_off = 0u; row_off < m_rows; row_off += plan.sub_m_cap) {
+        const uint32_t cur_m = std::min(plan.sub_m_cap, m_rows - row_off);
+
+        BedUnpackIndexedParams up{};
+        up.M = cur_m;
+        up.N = n;
+        up.bytes_per_snp = bytes_per_snp;
+        up.row_stride = plan.z_stride;
+        up.row_offset = row_off;
+        up.use_row_indices = use_row_indices;
+        dim3 block_up(64u, 4u, 1u);
+        dim3 grid_up((bytes_per_snp + 63u) / 64u, (cur_m + 3u) / 4u, 1u);
+        bed2bit_unpack_panel_indexed_f32<<<grid_up, block_up, 0, stream>>>(
+            buf_packed, buf_luts, buf_row_idx, buf_panel_z, up
+        );
+        if (!check_cuda(cudaGetLastError(), "fvlmm unpack_indexed launch", err_buf, err_cap)) {
+            return -6;
+        }
+
+        // Row-major Y_rot[cur_m, k] = panel_Z[cur_m, n] @ rhs_u_sqrtw[n, k]
+        // Viewed in col-major: Y_rot_cm[k, cur_m] = rhs_cm[k, n] @ panel_Z_cm[n, cur_m]
+        if (!check_cublas(
+                cublas.sgemm(
+                    cublas_handle,
+                    CUBLAS_OP_N,
+                    CUBLAS_OP_N,
+                    static_cast<int>(k),
+                    static_cast<int>(cur_m),
+                    static_cast<int>(n),
+                    &alpha,
+                    static_cast<const float*>(rhs_u_sqrtw->buf),
+                    static_cast<int>(rhs_u_sqrtw->k_pad),
+                    buf_panel_z,
+                    static_cast<int>(plan.z_stride),
+                    &beta,
+                    buf_y_rot,
+                    static_cast<int>(plan.y_stride)
+                ),
+                "cublasSgemm FvLMM", err_buf, err_cap)) {
+            return -6;
+        }
+
+        BedPanelRowSumSqParams ss{};
+        ss.M = cur_m;
+        ss.K = k;
+        ss.row_stride = plan.y_stride;
+        ss.out_offset = row_off;
+        bed2bit_panel_row_sumsq_f64<<<(cur_m + 3u) / 4u, 128, 0, stream>>>(
+            buf_y_rot, buf_d_out, ss
+        );
+        if (!check_cuda(cudaGetLastError(), "fvlmm panel_row_sumsq launch", err_buf, err_cap)) {
+            return -6;
+        }
+    }
+    return 0;
+}
+
 int jx_cuda_bed2bit_fvlmm_fused_stats(
     JxCudaBed2BitCtx* ctx,
     const uint8_t* packed,
@@ -2785,52 +3017,107 @@ int jx_cuda_bed2bit_fvlmm_fused_stats(
     }
 
     std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    if (!ctx->drain_if_dirty_locked(err_buf, err_cap)) {
+        return -7;
+    }
 
-    const uint32_t n_k_tiles = rhs_u_sqrtw->k_pad / rhs_u_sqrtw->k_tile;
+    const CublasApi& cublas = load_cublas_api();
+    const bool use_gemm =
+        fvlmm_gpu_gemm_enabled() && cublas.available && (ctx->cublas != nullptr) && (rhs_u_sqrtw->k >= 32u);
+
+    const uint32_t n_k_tiles = use_gemm ? 1u : (rhs_u_sqrtw->k_pad / rhs_u_sqrtw->k_tile);
     const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
     const size_t row_idx_bytes = row_indices ? static_cast<size_t>(m_rows) * sizeof(uint32_t) : 64u;
     const size_t d_partials_elems = static_cast<size_t>(m_rows) * static_cast<size_t>(n_k_tiles);
-    const size_t d_partials_bytes = d_partials_elems * sizeof(float);
+    const size_t d_out_bytes = use_gemm
+        ? (static_cast<size_t>(m_rows) * sizeof(double))
+        : (d_partials_elems * sizeof(float));
     const size_t proj_out_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(rhs_proj->k) * sizeof(float);
+
+    FvlmmGemmScratchPlan gemm_plan{};
+    if (use_gemm) {
+        gemm_plan = plan_fvlmm_gemm_scratch(ctx, m_rows, n, rhs_u_sqrtw->k);
+    }
 
     if (!ensure_device_buffer(ctx->buf_packed, ctx->cap_packed, packed_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(ctx->buf_luts, ctx->cap_luts, luts_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(ctx->buf_row_idx, ctx->cap_row_idx, row_idx_bytes, err_buf, err_cap) ||
-        !ensure_device_buffer(ctx->buf_out, ctx->cap_out, d_partials_bytes, err_buf, err_cap) ||
-        !ensure_device_buffer(ctx->buf_t, ctx->cap_t, proj_out_bytes, err_buf, err_cap)) {
+        !ensure_device_buffer(ctx->buf_out, ctx->cap_out, d_out_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_t, ctx->cap_t, proj_out_bytes, err_buf, err_cap) ||
+        (use_gemm &&
+         (!ensure_device_buffer(ctx->buf_fvlmm_panel_z, ctx->cap_fvlmm_panel_z, gemm_plan.panel_z_bytes, err_buf, err_cap) ||
+          !ensure_device_buffer(ctx->buf_fvlmm_y_rot, ctx->cap_fvlmm_y_rot, gemm_plan.y_rot_bytes, err_buf, err_cap)))) {
         return -4;
     }
+
+    auto fail_drain = [&](int rc) -> int {
+        cudaError_t sync_err = cudaStreamSynchronize(ctx->stream);
+        if (sync_err == cudaSuccess) {
+            ctx->stream_dirty = false;
+        } else {
+            ctx->stream_dirty = true;
+            if (err_buf && err_cap > 0 && err_buf[0] == '\0') {
+                check_cuda(sync_err, "drain ctx stream on fvlmm error", err_buf, err_cap);
+            }
+        }
+        return rc;
+    };
 
     if (!check_cuda(cudaMemcpyAsync(ctx->buf_packed, packed, packed_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D packed fvlmm", err_buf, err_cap) ||
         !check_cuda(cudaMemcpyAsync(ctx->buf_luts, lut4, luts_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D luts fvlmm", err_buf, err_cap) ||
         (row_indices && !check_cuda(
             cudaMemcpyAsync(ctx->buf_row_idx, row_indices, static_cast<size_t>(m_rows) * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream),
             "H2D row_idx fvlmm", err_buf, err_cap))) {
-        return -5;
+        return fail_drain(-5);
     }
 
-    BedGemmParams p_sumsq{};
-    p_sumsq.M = m_rows;
-    p_sumsq.N = n;
-    p_sumsq.bytes_per_snp = bytes_per_snp;
-    p_sumsq.padded_n = rhs_u_sqrtw->padded_n;
-    p_sumsq.K = rhs_u_sqrtw->k;
-    p_sumsq.K_pad = rhs_u_sqrtw->k_pad;
-    p_sumsq.K_out_stride = n_k_tiles;
-    p_sumsq.use_row_indices = row_indices ? 1u : 0u;
-    p_sumsq.n_strips = 1u;
-    p_sumsq.strip_rows = m_rows;
+    const uint32_t use_ridx = row_indices ? 1u : 0u;
+    if (use_gemm) {
+        int rc = launch_fvlmm_cublas_gemm_on_stream(
+            ctx->stream,
+            ctx->cublas,
+            static_cast<const uint8_t*>(ctx->buf_packed),
+            static_cast<const float4*>(ctx->buf_luts),
+            static_cast<const uint32_t*>(ctx->buf_row_idx),
+            static_cast<double*>(ctx->buf_out),
+            static_cast<float*>(ctx->buf_fvlmm_panel_z),
+            static_cast<float*>(ctx->buf_fvlmm_y_rot),
+            gemm_plan,
+            use_ridx,
+            bytes_per_snp,
+            m_rows,
+            n,
+            rhs_u_sqrtw,
+            err_buf,
+            err_cap
+        );
+        if (rc != 0) {
+            return fail_drain(rc);
+        }
+    } else {
+        BedGemmParams p_sumsq{};
+        p_sumsq.M = m_rows;
+        p_sumsq.N = n;
+        p_sumsq.bytes_per_snp = bytes_per_snp;
+        p_sumsq.padded_n = rhs_u_sqrtw->padded_n;
+        p_sumsq.K = rhs_u_sqrtw->k;
+        p_sumsq.K_pad = rhs_u_sqrtw->k_pad;
+        p_sumsq.K_out_stride = n_k_tiles;
+        p_sumsq.use_row_indices = use_ridx;
+        p_sumsq.n_strips = 1u;
+        p_sumsq.strip_rows = m_rows;
 
-    dim3 grid_sumsq(n_k_tiles, (m_rows + 31u) / 32u, 1u);
-    launch_sumsq_tile(
-        rhs_u_sqrtw->k_tile, grid_sumsq, ctx->stream,
-        static_cast<const uint8_t*>(ctx->buf_packed),
-        static_cast<const float4*>(ctx->buf_luts),
-        static_cast<const float*>(rhs_u_sqrtw->buf),
-        static_cast<float*>(ctx->buf_out),
-        p_sumsq,
-        static_cast<const uint32_t*>(ctx->buf_row_idx)
-    );
+        dim3 grid_sumsq(n_k_tiles, (m_rows + 31u) / 32u, 1u);
+        launch_sumsq_tile(
+            rhs_u_sqrtw->k_tile, grid_sumsq, ctx->stream,
+            static_cast<const uint8_t*>(ctx->buf_packed),
+            static_cast<const float4*>(ctx->buf_luts),
+            static_cast<const float*>(rhs_u_sqrtw->buf),
+            static_cast<float*>(ctx->buf_out),
+            p_sumsq,
+            static_cast<const uint32_t*>(ctx->buf_row_idx)
+        );
+    }
 
     BedGemmParams p_proj{};
     p_proj.M = m_rows;
@@ -2840,7 +3127,7 @@ int jx_cuda_bed2bit_fvlmm_fused_stats(
     p_proj.K = rhs_proj->k;
     p_proj.K_pad = rhs_proj->k_pad;
     p_proj.K_out_stride = rhs_proj->k;
-    p_proj.use_row_indices = row_indices ? 1u : 0u;
+    p_proj.use_row_indices = use_ridx;
     p_proj.n_strips = 1u;
     p_proj.strip_rows = m_rows;
 
@@ -2866,22 +3153,37 @@ int jx_cuda_bed2bit_fvlmm_fused_stats(
         );
     }
 
-    ctx->host_d_partials.resize(d_partials_elems);
-    if (!check_cuda(cudaGetLastError(), "fvlmm_fused_stats launch", err_buf, err_cap) ||
-        !check_cuda(cudaMemcpyAsync(ctx->host_d_partials.data(), ctx->buf_out, d_partials_bytes, cudaMemcpyDeviceToHost, ctx->stream), "D2H d_partials", err_buf, err_cap) ||
-        !check_cuda(cudaMemcpyAsync(out_proj_f32, ctx->buf_t, proj_out_bytes, cudaMemcpyDeviceToHost, ctx->stream), "D2H proj_out", err_buf, err_cap) ||
-        !check_cuda(cudaStreamSynchronize(ctx->stream), "sync fvlmm_fused_stats", err_buf, err_cap)) {
-        return -7;
-    }
-
-    const float* p_src = ctx->host_d_partials.data();
-    for (uint32_t r = 0u; r < m_rows; ++r) {
-        const float* row = p_src + static_cast<size_t>(r) * static_cast<size_t>(n_k_tiles);
-        double acc = 0.0;
-        for (uint32_t t = 0u; t < n_k_tiles; ++t) {
-            acc += static_cast<double>(row[t]);
+    if (use_gemm) {
+        if (!check_cuda(cudaGetLastError(), "fvlmm_fused_stats launch", err_buf, err_cap) ||
+            !check_cuda(cudaMemcpyAsync(out_d_f64, ctx->buf_out, d_out_bytes, cudaMemcpyDeviceToHost, ctx->stream), "D2H d_f64", err_buf, err_cap) ||
+            !check_cuda(cudaMemcpyAsync(out_proj_f32, ctx->buf_t, proj_out_bytes, cudaMemcpyDeviceToHost, ctx->stream), "D2H proj_out", err_buf, err_cap)) {
+            return fail_drain(-7);
         }
-        out_d_f64[r] = acc;
+        if (!check_cuda(cudaStreamSynchronize(ctx->stream), "sync fvlmm_fused_stats", err_buf, err_cap)) {
+            ctx->stream_dirty = true;
+            return -7;
+        }
+    } else {
+        ctx->host_d_partials.resize(d_partials_elems);
+        if (!check_cuda(cudaGetLastError(), "fvlmm_fused_stats launch", err_buf, err_cap) ||
+            !check_cuda(cudaMemcpyAsync(ctx->host_d_partials.data(), ctx->buf_out, d_out_bytes, cudaMemcpyDeviceToHost, ctx->stream), "D2H d_partials", err_buf, err_cap) ||
+            !check_cuda(cudaMemcpyAsync(out_proj_f32, ctx->buf_t, proj_out_bytes, cudaMemcpyDeviceToHost, ctx->stream), "D2H proj_out", err_buf, err_cap)) {
+            return fail_drain(-7);
+        }
+        if (!check_cuda(cudaStreamSynchronize(ctx->stream), "sync fvlmm_fused_stats", err_buf, err_cap)) {
+            ctx->stream_dirty = true;
+            return -7;
+        }
+
+        const float* p_src = ctx->host_d_partials.data();
+        for (uint32_t r = 0u; r < m_rows; ++r) {
+            const float* row = p_src + static_cast<size_t>(r) * static_cast<size_t>(n_k_tiles);
+            double acc = 0.0;
+            for (uint32_t t = 0u; t < n_k_tiles; ++t) {
+                acc += static_cast<double>(row[t]);
+            }
+            out_d_f64[r] = acc;
+        }
     }
     return 0;
 }
@@ -2894,20 +3196,35 @@ JxCudaFvlmmAsync* jx_cuda_bed2bit_fvlmm_async_create(void) {
 
 void jx_cuda_bed2bit_fvlmm_async_destroy(JxCudaFvlmmAsync* st) {
     if (!st) return;
+    const CublasApi& cublas = load_cublas_api();
     for (int i = 0; i < 2; ++i) {
         JxCudaFvlmmAsyncSlot& slot = st->slots[i];
+        bool dev_ok = true;
         if (slot.device_id >= 0) {
-            (void)cudaSetDevice(slot.device_id);
+            dev_ok = (cudaSetDevice(slot.device_id) == cudaSuccess);
         }
         if (slot.stream) {
-            cudaStreamSynchronize(slot.stream);
+            if (!dev_ok || cudaStreamSynchronize(slot.stream) != cudaSuccess) {
+                // Stream could not be confirmed drained; skip freeing this slot's
+                // device/pinned buffers, cuBLAS handle, and stream to avoid DMA UAF.
+                continue;
+            }
+        }
+        if (slot.cublas && cublas.destroy) {
+            cublas.destroy(slot.cublas);
+            slot.cublas = nullptr;
+        }
+        if (slot.stream) {
             cudaStreamDestroy(slot.stream);
+            slot.stream = nullptr;
         }
         if (slot.buf_packed) cudaFree(slot.buf_packed);
         if (slot.buf_luts) cudaFree(slot.buf_luts);
         if (slot.buf_row_idx) cudaFree(slot.buf_row_idx);
         if (slot.buf_d_partials) cudaFree(slot.buf_d_partials);
         if (slot.buf_proj_out) cudaFree(slot.buf_proj_out);
+        if (slot.buf_panel_z) cudaFree(slot.buf_panel_z);
+        if (slot.buf_y_rot) cudaFree(slot.buf_y_rot);
         if (slot.host_packed) cudaFreeHost(slot.host_packed);
         if (slot.host_luts) cudaFreeHost(slot.host_luts);
         if (slot.host_row_idx) cudaFreeHost(slot.host_row_idx);
@@ -2948,38 +3265,62 @@ int jx_cuda_bed2bit_fvlmm_async_submit(
         return -3;
     }
 
+    const CublasApi& cublas = load_cublas_api();
     JxCudaFvlmmAsyncSlot& slot = st->slots[slot_idx & 1u];
     if (slot.stream == nullptr) {
         if (!check_cuda(cudaStreamCreate(&slot.stream), "cudaStreamCreate fvlmm async", err_buf, err_cap)) {
             return -4;
         }
         slot.device_id = ctx->device_id;
+        if (cublas.available) {
+            cublasHandle_t handle = nullptr;
+            if (cublas.create(&handle) == CUBLAS_STATUS_SUCCESS &&
+                cublas.set_stream(handle, slot.stream) == CUBLAS_STATUS_SUCCESS) {
+                slot.cublas = handle;
+            } else if (handle) {
+                cublas.destroy(handle);
+            }
+        }
     } else if (slot.device_id != ctx->device_id) {
         write_err(err_buf, err_cap, "FvLMM async slot bound to a different CUDA device");
         return -2;
     }
-    if (slot.in_flight) {
+    if (slot.in_flight || slot.stream_dirty) {
         if (!check_cuda(cudaStreamSynchronize(slot.stream), "sync fvlmm_async_submit", err_buf, err_cap)) {
             return -7;
         }
         slot.in_flight = false;
+        slot.stream_dirty = false;
     }
 
-    const uint32_t n_k_tiles = rhs_u_sqrtw->k_pad / rhs_u_sqrtw->k_tile;
+    const bool use_gemm =
+        fvlmm_gpu_gemm_enabled() && cublas.available && (slot.cublas != nullptr) && (rhs_u_sqrtw->k >= 32u);
+
+    const uint32_t n_k_tiles = use_gemm ? 1u : (rhs_u_sqrtw->k_pad / rhs_u_sqrtw->k_tile);
     const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
     const size_t row_idx_bytes = row_indices ? static_cast<size_t>(m_rows) * sizeof(uint32_t) : 64u;
     const size_t d_partials_elems = static_cast<size_t>(m_rows) * static_cast<size_t>(n_k_tiles);
-    const size_t d_partials_bytes = d_partials_elems * sizeof(float);
+    const size_t d_out_bytes = use_gemm
+        ? (static_cast<size_t>(m_rows) * sizeof(double))
+        : (d_partials_elems * sizeof(float));
     const size_t proj_out_elems = static_cast<size_t>(m_rows) * static_cast<size_t>(rhs_proj->k);
     const size_t proj_out_bytes = proj_out_elems * sizeof(float);
+
+    FvlmmGemmScratchPlan gemm_plan{};
+    if (use_gemm) {
+        gemm_plan = plan_fvlmm_gemm_scratch(ctx, m_rows, n, rhs_u_sqrtw->k);
+    }
 
     if (!ensure_device_buffer(slot.buf_packed, slot.cap_packed, packed_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(slot.buf_luts, slot.cap_luts, luts_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(slot.buf_row_idx, slot.cap_row_idx, row_idx_bytes, err_buf, err_cap) ||
-        !ensure_device_buffer(slot.buf_d_partials, slot.cap_d_partials, d_partials_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(slot.buf_d_partials, slot.cap_d_partials, d_out_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(slot.buf_proj_out, slot.cap_proj_out, proj_out_bytes, err_buf, err_cap) ||
+        (use_gemm &&
+         (!ensure_device_buffer(slot.buf_panel_z, slot.cap_panel_z, gemm_plan.panel_z_bytes, err_buf, err_cap) ||
+          !ensure_device_buffer(slot.buf_y_rot, slot.cap_y_rot, gemm_plan.y_rot_bytes, err_buf, err_cap))) ||
         !ensure_pinned_host_buffer(slot.host_luts, slot.cap_host_luts, luts_bytes, err_buf, err_cap) ||
-        !ensure_pinned_host_buffer(slot.host_d_partials, slot.cap_host_d_partials, d_partials_bytes, err_buf, err_cap) ||
+        !ensure_pinned_host_buffer(slot.host_d_partials, slot.cap_host_d_partials, d_out_bytes, err_buf, err_cap) ||
         !ensure_pinned_host_buffer(slot.host_proj_out, slot.cap_host_proj_out, proj_out_bytes, err_buf, err_cap)) {
         return -4;
     }
@@ -3002,36 +3343,76 @@ int jx_cuda_bed2bit_fvlmm_async_submit(
         ridx_h2d_src = slot.host_row_idx;
     }
 
+    auto fail_drain = [&](int rc) -> int {
+        cudaError_t sync_err = cudaStreamSynchronize(slot.stream);
+        if (sync_err == cudaSuccess) {
+            slot.in_flight = false;
+            slot.stream_dirty = false;
+        } else {
+            slot.in_flight = false;
+            slot.stream_dirty = true;
+            if (err_buf && err_cap > 0 && err_buf[0] == '\0') {
+                check_cuda(sync_err, "drain fvlmm_async_submit stream", err_buf, err_cap);
+            }
+        }
+        return rc;
+    };
+
     if (!check_cuda(cudaMemcpyAsync(slot.buf_packed, packed_h2d_src, packed_bytes, cudaMemcpyHostToDevice, slot.stream), "H2D packed async", err_buf, err_cap) ||
         !check_cuda(cudaMemcpyAsync(slot.buf_luts, slot.host_luts, luts_bytes, cudaMemcpyHostToDevice, slot.stream), "H2D luts async", err_buf, err_cap) ||
         (ridx_h2d_src && !check_cuda(
             cudaMemcpyAsync(slot.buf_row_idx, ridx_h2d_src, static_cast<size_t>(m_rows) * sizeof(uint32_t), cudaMemcpyHostToDevice, slot.stream),
             "H2D row_idx async", err_buf, err_cap))) {
-        return -5;
+        return fail_drain(-5);
     }
 
-    BedGemmParams p_sumsq{};
-    p_sumsq.M = m_rows;
-    p_sumsq.N = n;
-    p_sumsq.bytes_per_snp = bytes_per_snp;
-    p_sumsq.padded_n = rhs_u_sqrtw->padded_n;
-    p_sumsq.K = rhs_u_sqrtw->k;
-    p_sumsq.K_pad = rhs_u_sqrtw->k_pad;
-    p_sumsq.K_out_stride = n_k_tiles;
-    p_sumsq.use_row_indices = row_indices ? 1u : 0u;
-    p_sumsq.n_strips = 1u;
-    p_sumsq.strip_rows = m_rows;
+    const uint32_t use_ridx = row_indices ? 1u : 0u;
+    if (use_gemm) {
+        int rc = launch_fvlmm_cublas_gemm_on_stream(
+            slot.stream,
+            slot.cublas,
+            static_cast<const uint8_t*>(slot.buf_packed),
+            static_cast<const float4*>(slot.buf_luts),
+            static_cast<const uint32_t*>(slot.buf_row_idx),
+            static_cast<double*>(slot.buf_d_partials),
+            static_cast<float*>(slot.buf_panel_z),
+            static_cast<float*>(slot.buf_y_rot),
+            gemm_plan,
+            use_ridx,
+            bytes_per_snp,
+            m_rows,
+            n,
+            rhs_u_sqrtw,
+            err_buf,
+            err_cap
+        );
+        if (rc != 0) {
+            return fail_drain(rc);
+        }
+    } else {
+        BedGemmParams p_sumsq{};
+        p_sumsq.M = m_rows;
+        p_sumsq.N = n;
+        p_sumsq.bytes_per_snp = bytes_per_snp;
+        p_sumsq.padded_n = rhs_u_sqrtw->padded_n;
+        p_sumsq.K = rhs_u_sqrtw->k;
+        p_sumsq.K_pad = rhs_u_sqrtw->k_pad;
+        p_sumsq.K_out_stride = n_k_tiles;
+        p_sumsq.use_row_indices = use_ridx;
+        p_sumsq.n_strips = 1u;
+        p_sumsq.strip_rows = m_rows;
 
-    dim3 grid_sumsq(n_k_tiles, (m_rows + 31u) / 32u, 1u);
-    launch_sumsq_tile(
-        rhs_u_sqrtw->k_tile, grid_sumsq, slot.stream,
-        static_cast<const uint8_t*>(slot.buf_packed),
-        static_cast<const float4*>(slot.buf_luts),
-        static_cast<const float*>(rhs_u_sqrtw->buf),
-        static_cast<float*>(slot.buf_d_partials),
-        p_sumsq,
-        static_cast<const uint32_t*>(slot.buf_row_idx)
-    );
+        dim3 grid_sumsq(n_k_tiles, (m_rows + 31u) / 32u, 1u);
+        launch_sumsq_tile(
+            rhs_u_sqrtw->k_tile, grid_sumsq, slot.stream,
+            static_cast<const uint8_t*>(slot.buf_packed),
+            static_cast<const float4*>(slot.buf_luts),
+            static_cast<const float*>(rhs_u_sqrtw->buf),
+            static_cast<float*>(slot.buf_d_partials),
+            p_sumsq,
+            static_cast<const uint32_t*>(slot.buf_row_idx)
+        );
+    }
 
     BedGemmParams p_proj{};
     p_proj.M = m_rows;
@@ -3041,7 +3422,7 @@ int jx_cuda_bed2bit_fvlmm_async_submit(
     p_proj.K = rhs_proj->k;
     p_proj.K_pad = rhs_proj->k_pad;
     p_proj.K_out_stride = rhs_proj->k;
-    p_proj.use_row_indices = row_indices ? 1u : 0u;
+    p_proj.use_row_indices = use_ridx;
     p_proj.n_strips = 1u;
     p_proj.strip_rows = m_rows;
 
@@ -3068,12 +3449,14 @@ int jx_cuda_bed2bit_fvlmm_async_submit(
     }
 
     if (!check_cuda(cudaGetLastError(), "fvlmm_async_submit launch", err_buf, err_cap) ||
-        !check_cuda(cudaMemcpyAsync(slot.host_d_partials, slot.buf_d_partials, d_partials_bytes, cudaMemcpyDeviceToHost, slot.stream), "D2H d_partials async", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(slot.host_d_partials, slot.buf_d_partials, d_out_bytes, cudaMemcpyDeviceToHost, slot.stream), "D2H d_partials async", err_buf, err_cap) ||
         !check_cuda(cudaMemcpyAsync(slot.host_proj_out, slot.buf_proj_out, proj_out_bytes, cudaMemcpyDeviceToHost, slot.stream), "D2H proj_out async", err_buf, err_cap)) {
-        return -7;
+        return fail_drain(-7);
     }
 
     slot.in_flight = true;
+    slot.stream_dirty = false;
+    slot.used_gemm_path = use_gemm;
     slot.m_rows = m_rows;
     slot.n_k_tiles = n_k_tiles;
     slot.proj_k = rhs_proj->k;
@@ -3103,9 +3486,11 @@ int jx_cuda_bed2bit_fvlmm_async_wait(
         return -2;
     }
     if (!check_cuda(cudaStreamSynchronize(slot.stream), "sync fvlmm_async_wait", err_buf, err_cap)) {
+        slot.stream_dirty = true;
         return -7;
     }
     slot.in_flight = false;
+    slot.stream_dirty = false;
 
     const uint32_t m_rows = slot.m_rows;
     const uint32_t n_k_tiles = slot.n_k_tiles;
@@ -3116,14 +3501,18 @@ int jx_cuda_bed2bit_fvlmm_async_wait(
         return -3;
     }
 
-    const float* p_src = static_cast<const float*>(slot.host_d_partials);
-    for (uint32_t r = 0u; r < m_rows; ++r) {
-        const float* row = p_src + static_cast<size_t>(r) * static_cast<size_t>(n_k_tiles);
-        double acc = 0.0;
-        for (uint32_t t = 0u; t < n_k_tiles; ++t) {
-            acc += static_cast<double>(row[t]);
+    if (slot.used_gemm_path) {
+        std::memcpy(out_d_f64, slot.host_d_partials, need_d * sizeof(double));
+    } else {
+        const float* p_src = static_cast<const float*>(slot.host_d_partials);
+        for (uint32_t r = 0u; r < m_rows; ++r) {
+            const float* row = p_src + static_cast<size_t>(r) * static_cast<size_t>(n_k_tiles);
+            double acc = 0.0;
+            for (uint32_t t = 0u; t < n_k_tiles; ++t) {
+                acc += static_cast<double>(row[t]);
+            }
+            out_d_f64[r] = acc;
         }
-        out_d_f64[r] = acc;
     }
     std::memcpy(out_proj_f32, slot.host_proj_out, need_proj * sizeof(float));
     return 0;
@@ -3161,6 +3550,7 @@ int jx_cuda_bed2bit_grm_syrk_chunk(
     }
 
     std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    if (!ctx->drain_if_dirty_locked(err_buf, err_cap)) return -7;
 
     size_t grm_row_stride = 0u;
     size_t grm_bytes = 0u;
@@ -3343,6 +3733,16 @@ JxCudaGrmAccum* jx_cuda_bed2bit_grm_accum_create(
 
 void jx_cuda_bed2bit_grm_accum_destroy(JxCudaGrmAccum* acc) {
     if (!acc) return;
+    if (acc->ctx && acc->ctx->stream) {
+        bool dev_ok = true;
+        if (acc->ctx->device_id >= 0) {
+            dev_ok = (cudaSetDevice(acc->ctx->device_id) == cudaSuccess);
+        }
+        if (!dev_ok || cudaStreamSynchronize(acc->ctx->stream) != cudaSuccess) {
+            // Stream could not be confirmed drained; skip freeing buffers to avoid DMA UAF.
+            return;
+        }
+    }
     if (acc->buf_packed) cudaFree(acc->buf_packed);
     if (acc->buf_luts) cudaFree(acc->buf_luts);
     if (acc->buf_panel) cudaFree(acc->buf_panel);
@@ -3379,6 +3779,7 @@ int jx_cuda_bed2bit_grm_accum_push(
     }
 
     std::lock_guard<std::mutex> lock(acc->ctx->staging_mu);
+    if (!acc->ctx->drain_if_dirty_locked(err_buf, err_cap)) return -8;
 
     const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
     if (!check_cuda(cudaMemcpyAsync(acc->buf_packed, packed_ptr, need_packed, cudaMemcpyHostToDevice, acc->ctx->stream), "H2D packed grm_accum", err_buf, err_cap) ||
@@ -3515,6 +3916,9 @@ int jx_cuda_bed2bit_grm_accum_finish(
     }
     if (acc->chunks_in_gpu > 0u) {
         std::lock_guard<std::mutex> lock(acc->ctx->staging_mu);
+        if (!acc->ctx->drain_if_dirty_locked(err_buf, err_cap)) {
+            return -3;
+        }
         if (!grm_accum_flush_lower_triangle(acc, out_grm_f64, err_buf, err_cap)) {
             return -3;
         }
@@ -3554,6 +3958,7 @@ int jx_cuda_bed2bit_gemm_adj_resident_slice(
         return -3;
     }
     std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    if (!ctx->drain_if_dirty_locked(err_buf, err_cap)) return -7;
     return run_gemm_adj_on_buffers(
         ctx,
         static_cast<const uint8_t*>(mat->buf_packed),
@@ -3627,6 +4032,7 @@ int jx_cuda_bed2bit_gemm_adj_chunk(
     }
 
     std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    if (!ctx->drain_if_dirty_locked(err_buf, err_cap)) return -7;
 
     const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
     const size_t ridx_bytes = row_indices_u32

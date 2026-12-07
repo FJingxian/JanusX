@@ -470,12 +470,34 @@ struct AsyncFvLmmTsvWriter {
     buf_mb: usize,
 }
 
+struct FvLmmFormattedBatch {
+    parts: Vec<String>,
+    used_parts: usize,
+}
+
+#[inline]
+fn choose_fvlmm_tsv_format_threads(threads: usize, use_gpu_rot: bool) -> usize {
+    let effective = if threads > 0 {
+        threads
+    } else {
+        rayon::current_num_threads()
+    }
+    .max(1);
+    if use_gpu_rot {
+        (effective / 2).clamp(2, 6).min(effective)
+    } else {
+        FVLMM_TSV_FORMAT_THREADS_DEFAULT.min(effective)
+    }
+}
+
 impl AsyncFvLmmTsvWriter {
     fn with_config(
         path: &str,
         block_capacity: usize,
         n_samples: usize,
         schema: AssocResultCols,
+        threads: usize,
+        use_gpu_rot: bool,
         profiling: bool,
     ) -> Result<Self, String> {
         let path_owned = path.to_owned();
@@ -486,12 +508,9 @@ impl AsyncFvLmmTsvWriter {
             2,
             32,
         );
-        let format_threads = env_usize_clamped(
-            "JX_FVLMM_TSV_FORMAT_THREADS",
-            FVLMM_TSV_FORMAT_THREADS_DEFAULT,
-            1,
-            8,
-        );
+        let default_format_threads = choose_fvlmm_tsv_format_threads(threads, use_gpu_rot);
+        let format_threads =
+            env_usize_clamped("JX_FVLMM_TSV_FORMAT_THREADS", default_format_threads, 1, 16);
         const MAX_TEXT_POOL_BYTES: usize = 32 * 1024 * 1024;
         let buf_mb = env_usize_clamped("JX_FVLMM_TSV_BUF_MB", FVLMM_TSV_BUF_MB_DEFAULT, 1, 64);
         let est_text_bytes = block_capacity.saturating_mul(112).max(64 * 1024);
@@ -511,14 +530,23 @@ impl AsyncFvLmmTsvWriter {
                 .map_err(|e| format!("initialize FvLMM TSV buffer pool: {e}"))?;
         }
 
-        let (write_tx, write_rx) = mpsc::sync_channel::<String>(write_queue_depth);
-        let (text_free_tx, text_free_rx) = mpsc::sync_channel::<String>(write_queue_depth);
+        let (write_tx, write_rx) = mpsc::sync_channel::<FvLmmFormattedBatch>(write_queue_depth);
+        let (text_free_tx, text_free_rx) =
+            mpsc::sync_channel::<FvLmmFormattedBatch>(write_queue_depth);
         // Bound recycled buffers. Formatting a block can temporarily exceed this capacity.
         let max_retained_text_cap = (MAX_TEXT_POOL_BYTES / write_queue_depth.max(1)).max(64 * 1024);
-        let init_text_cap = est_text_bytes.min(max_retained_text_cap);
+        let n_parts = format_threads.max(1);
+        let max_retained_part_cap = (max_retained_text_cap / n_parts).max(16 * 1024);
+        let init_part_cap = (est_text_bytes.div_ceil(n_parts)).min(max_retained_part_cap);
         for _ in 0..write_queue_depth {
+            let parts = (0..n_parts)
+                .map(|_| String::with_capacity(init_part_cap))
+                .collect();
             text_free_tx
-                .send(String::with_capacity(init_text_cap))
+                .send(FvLmmFormattedBatch {
+                    parts,
+                    used_parts: 0,
+                })
                 .map_err(|e| format!("initialize FvLMM TSV text pool: {e}"))?;
         }
 
@@ -552,26 +580,37 @@ impl AsyncFvLmmTsvWriter {
                     record_elapsed_nanos(&writer_timing.write_nanos, write_t0);
                 }
 
-                for mut text_buf in write_rx {
+                for mut batch in write_rx {
                     if error.is_none() {
                         if let Some(output) = writer.as_mut() {
+                            let used = batch.used_parts.min(batch.parts.len());
+                            let total_bytes: usize =
+                                batch.parts[..used].iter().map(String::len).sum();
                             writer_timing
                                 .bytes
-                                .fetch_add(text_buf.len() as u64, Ordering::Relaxed);
+                                .fetch_add(total_bytes as u64, Ordering::Relaxed);
                             let write_t0 = Instant::now();
-                            if let Err(e) = output.write_all(text_buf.as_bytes()) {
-                                error = Some(format!("write {path_for_writer}: {e}"));
+                            for p_buf in &batch.parts[..used] {
+                                if !p_buf.is_empty() {
+                                    if let Err(e) = output.write_all(p_buf.as_bytes()) {
+                                        error = Some(format!("write {path_for_writer}: {e}"));
+                                        break;
+                                    }
+                                }
                             }
                             record_elapsed_nanos(&writer_timing.write_nanos, write_t0);
                         }
                     }
-                    if text_buf.capacity() > max_retained_text_cap {
-                        text_buf = String::new();
-                    } else {
-                        text_buf.clear();
+                    for p_buf in &mut batch.parts {
+                        if p_buf.capacity() > max_retained_part_cap {
+                            *p_buf = String::new();
+                        } else {
+                            p_buf.clear();
+                        }
                     }
+                    batch.used_parts = 0;
                     // The formatter can exit with output still queued for writing.
-                    let _ = text_free_tx_worker.send(text_buf);
+                    let _ = text_free_tx_worker.send(batch);
                 }
 
                 if error.is_none() {
@@ -591,8 +630,8 @@ impl AsyncFvLmmTsvWriter {
             .map_err(|e| format!("spawn FvLMM TSV write worker for {path_owned}: {e}"))?;
         drop(text_free_tx);
 
-        // Stage 1: Formatter thread (optionally parallelizes intra-block formatting across
-        // `format_threads` while preserving exact byte-for-byte row ordering).
+        // Stage 1: Formatter thread (parallelizes intra-block formatting directly into
+        // recycled part buffers without concatenating, preserving exact row ordering).
         let path_for_fmt = path_owned.clone();
         let fmt_timing = Arc::clone(&timing);
         let free_tx_worker = free_tx.clone();
@@ -601,7 +640,6 @@ impl AsyncFvLmmTsvWriter {
             .spawn(move || -> Result<(), String> {
                 let worker_t0 = Instant::now();
                 let mut error: Option<String> = None;
-                let mut miss_rate_buf = Vec::with_capacity(block_capacity);
                 let fmt_pool = if format_threads > 1 {
                     rayon::ThreadPoolBuilder::new()
                         .num_threads(format_threads)
@@ -610,23 +648,11 @@ impl AsyncFvLmmTsvWriter {
                 } else {
                     None
                 };
-                let mut part_bufs: Vec<String> = if fmt_pool.is_some() {
-                    (0..format_threads)
-                        .map(|_| {
-                            String::with_capacity(
-                                (block_capacity.div_ceil(format_threads.max(1)))
-                                    .saturating_mul(112),
-                            )
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
 
                 for mut block in rx {
                     if error.is_none() {
                         let rows = block.rows;
-                        let mut text_buf = match text_free_rx.recv() {
+                        let mut batch = match text_free_rx.recv() {
                             Ok(buf) => buf,
                             Err(_) => {
                                 error = Some(format!(
@@ -637,96 +663,90 @@ impl AsyncFvLmmTsvWriter {
                                 break;
                             }
                         };
-                        text_buf.clear();
                         let format_t0 = Instant::now();
-                        miss_rate_buf.clear();
-                        miss_rate_buf.extend(
-                            block.missing[..rows]
-                                .iter()
-                                .map(|&count| missing_rate_from_count(count, n_samples)),
-                        );
-                        let formatted: Result<(), String> = if let Some(tp) =
-                            fmt_pool.as_ref().filter(|_| rows >= 1024)
-                        {
-                            let parts = format_threads.min(rows);
-                            let step = rows.div_ceil(parts);
-                            let res_parts: Vec<Result<(), String>> = tp.install(|| {
-                                part_bufs[..parts]
-                                    .par_iter_mut()
-                                    .enumerate()
-                                    .map(|(p_idx, p_buf)| {
-                                        p_buf.clear();
-                                        let st = p_idx.saturating_mul(step);
-                                        if st >= rows {
-                                            return Ok(());
-                                        }
-                                        let ed = st.saturating_add(step).min(rows);
-                                        append_assoc_block_from_arrays(
-                                            p_buf,
-                                            AssocResultLayout::ResultCols {
-                                                schema,
-                                                row_stride: out_cols,
-                                            },
-                                            "add",
-                                            AssocArraysBlock {
-                                                chrom: &block.chrom[st..ed],
-                                                pos: &block.pos[st..ed],
-                                                snp: &block.snp[st..ed],
-                                                allele0: &block.a0[st..ed],
-                                                allele1: &block.a1[st..ed],
-                                                maf: &block.maf[st..ed],
-                                                miss: AssocMissBlock::Rate(&miss_rate_buf[st..ed]),
-                                            },
-                                            &block.results[st * out_cols..ed * out_cols],
-                                        )
-                                    })
-                                    .collect()
-                            });
-                            let mut first_err = None;
-                            for r in res_parts {
-                                if let Err(e) = r {
-                                    first_err = Some(e);
-                                    break;
+                        let formatted: Result<(), String> =
+                            if let Some(tp) = fmt_pool.as_ref().filter(|_| rows >= 1024) {
+                                let parts = batch.parts.len().min(rows);
+                                let step = rows.div_ceil(parts);
+                                let res_parts: Vec<Result<(), String>> = tp.install(|| {
+                                    batch.parts[..parts]
+                                        .par_iter_mut()
+                                        .enumerate()
+                                        .map(|(p_idx, p_buf)| {
+                                            p_buf.clear();
+                                            let st = p_idx.saturating_mul(step);
+                                            if st >= rows {
+                                                return Ok(());
+                                            }
+                                            let ed = st.saturating_add(step).min(rows);
+                                            append_assoc_block_from_arrays(
+                                                p_buf,
+                                                AssocResultLayout::ResultCols {
+                                                    schema,
+                                                    row_stride: out_cols,
+                                                },
+                                                "add",
+                                                AssocArraysBlock {
+                                                    chrom: &block.chrom[st..ed],
+                                                    pos: &block.pos[st..ed],
+                                                    snp: &block.snp[st..ed],
+                                                    allele0: &block.a0[st..ed],
+                                                    allele1: &block.a1[st..ed],
+                                                    maf: &block.maf[st..ed],
+                                                    miss: AssocMissBlock::CountUsizeF32 {
+                                                        values: &block.missing[st..ed],
+                                                        n_samples,
+                                                    },
+                                                },
+                                                &block.results[st * out_cols..ed * out_cols],
+                                            )
+                                        })
+                                        .collect()
+                                });
+                                batch.used_parts = parts;
+                                let mut first_err = None;
+                                for r in res_parts {
+                                    if let Err(e) = r {
+                                        first_err = Some(e);
+                                        break;
+                                    }
                                 }
-                            }
-                            if let Some(e) = first_err {
-                                Err(e)
+                                match first_err {
+                                    Some(e) => Err(e),
+                                    None => Ok(()),
+                                }
                             } else {
-                                let total_len: usize =
-                                    part_bufs[..parts].iter().map(String::len).sum();
-                                text_buf.reserve(total_len);
-                                for p_buf in &part_bufs[..parts] {
-                                    text_buf.push_str(p_buf.as_str());
-                                }
-                                Ok(())
-                            }
-                        } else {
-                            append_assoc_block_from_arrays(
-                                &mut text_buf,
-                                AssocResultLayout::ResultCols {
-                                    schema,
-                                    row_stride: out_cols,
-                                },
-                                "add",
-                                AssocArraysBlock {
-                                    chrom: &block.chrom,
-                                    pos: &block.pos,
-                                    snp: &block.snp,
-                                    allele0: &block.a0,
-                                    allele1: &block.a1,
-                                    maf: &block.maf,
-                                    miss: AssocMissBlock::Rate(&miss_rate_buf),
-                                },
-                                &block.results[..rows.saturating_mul(out_cols)],
-                            )
-                        };
+                                batch.parts[0].clear();
+                                batch.used_parts = 1;
+                                append_assoc_block_from_arrays(
+                                    &mut batch.parts[0],
+                                    AssocResultLayout::ResultCols {
+                                        schema,
+                                        row_stride: out_cols,
+                                    },
+                                    "add",
+                                    AssocArraysBlock {
+                                        chrom: &block.chrom,
+                                        pos: &block.pos,
+                                        snp: &block.snp,
+                                        allele0: &block.a0,
+                                        allele1: &block.a1,
+                                        maf: &block.maf,
+                                        miss: AssocMissBlock::CountUsizeF32 {
+                                            values: &block.missing[..rows],
+                                            n_samples,
+                                        },
+                                    },
+                                    &block.results[..rows.saturating_mul(out_cols)],
+                                )
+                            };
                         record_elapsed_nanos(&fmt_timing.format_nanos, format_t0);
                         if let Err(e) = formatted {
                             error = Some(format!("format FvLMM TSV {path_for_fmt}: {e}"));
                         } else {
                             fmt_timing.rows.fetch_add(rows as u64, Ordering::Relaxed);
                             fmt_timing.blocks.fetch_add(1, Ordering::Relaxed);
-                            if write_tx.send(text_buf).is_err() {
+                            if write_tx.send(batch).is_err() {
                                 error = Some(format!(
                                     "FvLMM TSV write worker channel closed for {path_for_fmt}"
                                 ));
@@ -883,8 +903,9 @@ fn exchange_fvlmm_output_buffers(chunk: &mut StreamingChunk, block: &mut FvLmmOu
 #[cfg(test)]
 mod tests {
     use super::{
-        choose_fvlmm_bed_pread, fvlmm_bed_other_nanos, fvlmm_prepared_scan_chunk_end,
-        fvlmm_read_packed_source_block, rotate_finalize_pipeline_default_for_backend,
+        choose_fvlmm_bed_pread, choose_fvlmm_tsv_format_threads, fvlmm_bed_other_nanos,
+        fvlmm_prepared_scan_chunk_end, fvlmm_read_packed_source_block,
+        rotate_finalize_pipeline_default_for_backend,
     };
     use crate::gload::PackedBedSourceReader;
     use crate::lmm_common::{
@@ -988,6 +1009,18 @@ mod tests {
         assert!(tile >= 64);
         assert!(tile <= 10_000);
         assert_eq!(10_000usize.div_ceil(tile), 16);
+    }
+
+    #[test]
+    fn fvlmm_tsv_format_threads_scale_with_gpu_mode() {
+        assert_eq!(choose_fvlmm_tsv_format_threads(1, true), 1);
+        assert_eq!(choose_fvlmm_tsv_format_threads(4, true), 2);
+        assert_eq!(choose_fvlmm_tsv_format_threads(8, true), 4);
+        assert_eq!(choose_fvlmm_tsv_format_threads(12, true), 6);
+        assert_eq!(choose_fvlmm_tsv_format_threads(32, true), 6);
+        assert_eq!(choose_fvlmm_tsv_format_threads(1, false), 1);
+        assert_eq!(choose_fvlmm_tsv_format_threads(8, false), 2);
+        assert_eq!(choose_fvlmm_tsv_format_threads(12, false), 2);
     }
 }
 
@@ -2809,6 +2842,8 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                 scan_chunk_snps,
                 n,
                 output_schema,
+                threads,
+                use_gpu_rot,
                 stage_timing,
             )?;
 

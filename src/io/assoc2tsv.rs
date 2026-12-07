@@ -5,9 +5,7 @@ use std::fmt::Write as _;
 
 use crate::gfcore::SiteInfo as CoreSiteInfo;
 use crate::gfreader::SiteInfo as PySiteInfo;
-use crate::linalg::{
-    chisq_from_beta_se_and_optional_plrt, format_chisq_value, sanitize_assoc_pvalue,
-};
+use crate::linalg::{chisq_from_beta_se_and_optional_plrt, sanitize_assoc_pvalue};
 use crate::stats_common::AsyncTsvWriter;
 
 pub(crate) type AssocTsvMetadata = (Vec<String>, Vec<i64>, Vec<String>, Vec<String>, Vec<String>);
@@ -68,6 +66,10 @@ pub(crate) enum AssocMissBlock<'a> {
         values: &'a [usize],
         n_samples: usize,
     },
+    CountUsizeF32 {
+        values: &'a [usize],
+        n_samples: usize,
+    },
     Rate(&'a [f32]),
 }
 
@@ -76,7 +78,7 @@ impl AssocMissBlock<'_> {
     fn len(self) -> usize {
         match self {
             Self::CountI64 { values, .. } => values.len(),
-            Self::CountUsize { values, .. } => values.len(),
+            Self::CountUsize { values, .. } | Self::CountUsizeF32 { values, .. } => values.len(),
             Self::Rate(values) => values.len(),
         }
     }
@@ -84,7 +86,9 @@ impl AssocMissBlock<'_> {
     #[inline]
     fn has_valid_denominator(self) -> bool {
         match self {
-            Self::CountI64 { n_samples, .. } | Self::CountUsize { n_samples, .. } => n_samples > 0,
+            Self::CountI64 { n_samples, .. }
+            | Self::CountUsize { n_samples, .. }
+            | Self::CountUsizeF32 { n_samples, .. } => n_samples > 0,
             Self::Rate(_) => true,
         }
     }
@@ -94,6 +98,9 @@ impl AssocMissBlock<'_> {
         match self {
             Self::CountI64 { values, n_samples } => values[index] as f64 / n_samples as f64,
             Self::CountUsize { values, n_samples } => values[index] as f64 / n_samples as f64,
+            Self::CountUsizeF32 { values, n_samples } => {
+                (values[index] as f32 / n_samples as f32) as f64
+            }
             Self::Rate(values) => values[index] as f64,
         }
     }
@@ -338,6 +345,199 @@ impl Drop for AssocTsvSink {
     }
 }
 
+const DIGIT_PAIRS: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+#[inline]
+fn push_u64(buf: &mut String, mut v: u64) {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    while v >= 100 {
+        let rem = ((v % 100) as usize) * 2;
+        v /= 100;
+        i -= 2;
+        tmp[i] = DIGIT_PAIRS[rem];
+        tmp[i + 1] = DIGIT_PAIRS[rem + 1];
+    }
+    if v >= 10 {
+        let rem = (v as usize) * 2;
+        i -= 2;
+        tmp[i] = DIGIT_PAIRS[rem];
+        tmp[i + 1] = DIGIT_PAIRS[rem + 1];
+    } else {
+        i -= 1;
+        tmp[i] = b'0' + (v as u8);
+    }
+    // SAFETY: `tmp[i..]` contains only ASCII digits '0'..='9'.
+    buf.push_str(unsafe { std::str::from_utf8_unchecked(&tmp[i..]) });
+}
+
+#[inline]
+fn push_i64(buf: &mut String, v: i64) {
+    if v < 0 {
+        buf.push('-');
+    }
+    push_u64(buf, v.unsigned_abs());
+}
+
+#[inline]
+fn push_fixed_4(buf: &mut String, v: f64) {
+    if v.is_finite() {
+        let abs_v = v.abs();
+        // Keep the scaled value below 2^52 so rounding midpoints are representable.
+        if abs_v < 1e11 {
+            let scaled = abs_v * 10_000.0;
+            let frac = scaled - scaled.floor();
+            if (frac - 0.5).abs() > 1e-4 {
+                if v.is_sign_negative() {
+                    buf.push('-');
+                }
+                let n = scaled.round_ties_even() as u64;
+                push_u64(buf, n / 10_000);
+                let rem = (n % 10_000) as usize;
+                let hi = (rem / 100) * 2;
+                let lo = (rem % 100) * 2;
+                let frac_bytes = [
+                    b'.',
+                    DIGIT_PAIRS[hi],
+                    DIGIT_PAIRS[hi + 1],
+                    DIGIT_PAIRS[lo],
+                    DIGIT_PAIRS[lo + 1],
+                ];
+                // SAFETY: `frac_bytes` contains '.' and ASCII digits.
+                buf.push_str(unsafe { std::str::from_utf8_unchecked(&frac_bytes) });
+                return;
+            }
+        }
+    }
+    let _ = write!(buf, "{v:.4}");
+}
+
+#[inline]
+fn pow10_f64_fast(exp: i32) -> f64 {
+    const POW10_POS_LO: [f64; 32] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+        1e17, 1e18, 1e19, 1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28, 1e29, 1e30, 1e31,
+    ];
+    const POW10_POS_HI: [f64; 10] = [
+        1e0, 1e32, 1e64, 1e96, 1e128, 1e160, 1e192, 1e224, 1e256, 1e288,
+    ];
+    const POW10_NEG_LO: [f64; 32] = [
+        1e0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-13,
+        1e-14, 1e-15, 1e-16, 1e-17, 1e-18, 1e-19, 1e-20, 1e-21, 1e-22, 1e-23, 1e-24, 1e-25, 1e-26,
+        1e-27, 1e-28, 1e-29, 1e-30, 1e-31,
+    ];
+    const POW10_NEG_HI: [f64; 10] = [
+        1e0, 1e-32, 1e-64, 1e-96, 1e-128, 1e-160, 1e-192, 1e-224, 1e-256, 1e-288,
+    ];
+    if exp >= 0 {
+        let u = exp as usize;
+        POW10_POS_HI[u >> 5] * POW10_POS_LO[u & 31]
+    } else {
+        let u = (-exp) as usize;
+        POW10_NEG_HI[u >> 5] * POW10_NEG_LO[u & 31]
+    }
+}
+
+#[inline]
+fn push_sci_4(buf: &mut String, v: f64) {
+    if !v.is_finite() {
+        let _ = write!(buf, "{v:.4e}");
+        return;
+    }
+    if v == 0.0 {
+        if v.is_sign_negative() {
+            buf.push_str("-0.0000e0");
+        } else {
+            buf.push_str("0.0000e0");
+        }
+        return;
+    }
+    let abs_v = v.abs();
+    if (1e-300..1e300).contains(&abs_v) {
+        let mut exp = abs_v.log10().floor() as i32;
+        let mut mant = abs_v * pow10_f64_fast(-exp);
+        if mant < 1.0 {
+            exp -= 1;
+            mant = abs_v * pow10_f64_fast(-exp);
+        } else if mant >= 10.0 {
+            exp += 1;
+            mant = abs_v * pow10_f64_fast(-exp);
+        }
+        let scaled = mant * 10_000.0;
+        let frac = scaled - scaled.floor();
+        if (frac - 0.5).abs() > 1e-3 {
+            let n = scaled.round_ties_even() as u32;
+            if (10_000..=99_999).contains(&n) {
+                if v.is_sign_negative() {
+                    buf.push('-');
+                }
+                let d0 = b'0' + (n / 10_000) as u8;
+                let rem = (n % 10_000) as usize;
+                let hi = (rem / 100) * 2;
+                let lo = (rem % 100) * 2;
+                let prefix = [
+                    d0,
+                    b'.',
+                    DIGIT_PAIRS[hi],
+                    DIGIT_PAIRS[hi + 1],
+                    DIGIT_PAIRS[lo],
+                    DIGIT_PAIRS[lo + 1],
+                    b'e',
+                ];
+                // SAFETY: `prefix` contains only ASCII digits, '.', and 'e'.
+                buf.push_str(unsafe { std::str::from_utf8_unchecked(&prefix) });
+                push_i64(buf, exp as i64);
+                return;
+            }
+        }
+    }
+    let _ = write!(buf, "{v:.4e}");
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn push_assoc_prefix_and_basic(
+    text_buf: &mut String,
+    chrom: &str,
+    pos: i64,
+    snp_name: &str,
+    a0: &str,
+    a1: &str,
+    maf: f32,
+    miss_rate: f64,
+    beta: f64,
+    se: f64,
+    chisq: f64,
+    pwald: f64,
+) {
+    text_buf.push_str(chrom);
+    text_buf.push('\t');
+    push_i64(text_buf, pos);
+    text_buf.push('\t');
+    text_buf.push_str(snp_name);
+    text_buf.push('\t');
+    text_buf.push_str(a0);
+    text_buf.push('\t');
+    text_buf.push_str(a1);
+    text_buf.push('\t');
+    push_fixed_4(text_buf, maf as f64);
+    text_buf.push('\t');
+    push_fixed_4(text_buf, miss_rate);
+    text_buf.push('\t');
+    push_fixed_4(text_buf, beta);
+    text_buf.push('\t');
+    push_fixed_4(text_buf, se);
+    text_buf.push('\t');
+    push_sci_4(text_buf, chisq);
+    text_buf.push('\t');
+    push_sci_4(text_buf, pwald);
+}
+
 #[inline]
 fn append_assoc_row_text(
     text_buf: &mut String,
@@ -350,58 +550,33 @@ fn append_assoc_row_text(
     row: &[f64],
 ) {
     let _ = model_key;
-    let a0 = &site.ref_allele;
-    let a1 = &site.alt_allele;
     let beta = row[0];
     let se = row[1];
     let pwald = sanitize_assoc_pvalue(beta, se, row[2]);
     let chisq = chisq_from_beta_se_and_optional_plrt(beta, se, None);
-    let chisq_txt = format_chisq_value(chisq);
+    push_assoc_prefix_and_basic(
+        text_buf,
+        &site.chrom,
+        site.pos as i64,
+        snp_name,
+        &site.ref_allele,
+        &site.alt_allele,
+        maf,
+        miss_rate as f64,
+        beta,
+        se,
+        chisq,
+        pwald,
+    );
     match result_cols {
-        AssocResultCols::Lmm2_6 => {
-            let _ = writeln!(
-                text_buf,
-                "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.4e}\t{:.6e}\t{:.6e}\t{:.4e}",
-                site.chrom,
-                site.pos,
-                snp_name,
-                a0,
-                a1,
-                maf,
-                miss_rate,
-                beta,
-                se,
-                chisq_txt,
-                pwald,
-                row[3],
-                row[4],
-                row[5]
-            );
-        }
+        AssocResultCols::Basic3 => text_buf.push('\n'),
         AssocResultCols::Plrt4 => {
-            let _ = writeln!(
-                text_buf,
-                "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.4e}\t{:.4e}",
-                site.chrom,
-                site.pos,
-                snp_name,
-                a0,
-                a1,
-                maf,
-                miss_rate,
-                beta,
-                se,
-                chisq_txt,
-                pwald,
-                row[3]
-            );
+            text_buf.push('\t');
+            push_sci_4(text_buf, row[3]);
+            text_buf.push('\n');
         }
-        AssocResultCols::Basic3 => {
-            let _ = writeln!(
-                text_buf,
-                "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.4e}",
-                site.chrom, site.pos, snp_name, a0, a1, maf, miss_rate, beta, se, chisq_txt, pwald,
-            );
+        AssocResultCols::Lmm2_6 => {
+            let _ = writeln!(text_buf, "\t{:.6e}\t{:.6e}\t{:.4e}", row[3], row[4], row[5]);
         }
     }
 }
@@ -421,47 +596,25 @@ fn append_assoc_row_from_fields(
     row: &[f64],
 ) {
     let _ = model_key;
-    let a0 = allele0;
-    let a1 = allele1;
     match layout {
         AssocResultLayout::ResultCols { schema, .. } => {
             let beta = row[0];
             let se = row[1];
             let pwald = sanitize_assoc_pvalue(beta, se, row[2]);
-            let chisq_txt =
-                format_chisq_value(chisq_from_beta_se_and_optional_plrt(beta, se, None));
+            let chisq = chisq_from_beta_se_and_optional_plrt(beta, se, None);
+            push_assoc_prefix_and_basic(
+                text_buf, chrom, pos, snp_name, allele0, allele1, maf, miss_rate, beta, se, chisq,
+                pwald,
+            );
             match schema {
-                AssocResultCols::Basic3 => {
-                    let _ = writeln!(
-                        text_buf,
-                        "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.4e}",
-                        chrom, pos, snp_name, a0, a1, maf, miss_rate, beta, se, chisq_txt, pwald,
-                    );
-                }
+                AssocResultCols::Basic3 => text_buf.push('\n'),
                 AssocResultCols::Plrt4 => {
-                    let _ = writeln!(
-                        text_buf,
-                        "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.4e}\t{:.4e}",
-                        chrom,
-                        pos,
-                        snp_name,
-                        a0,
-                        a1,
-                        maf,
-                        miss_rate,
-                        beta,
-                        se,
-                        chisq_txt,
-                        pwald,
-                        row[3],
-                    );
+                    text_buf.push('\t');
+                    push_sci_4(text_buf, row[3]);
+                    text_buf.push('\n');
                 }
                 AssocResultCols::Lmm2_6 => {
-                    let _ = writeln!(
-                        text_buf,
-                        "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.4e}\t{:.6e}\t{:.6e}\t{:.4e}",
-                        chrom, pos, snp_name, a0, a1, maf, miss_rate, beta, se, chisq_txt, pwald, row[3], row[4], row[5],
-                    );
+                    let _ = writeln!(text_buf, "\t{:.6e}\t{:.6e}\t{:.4e}", row[3], row[4], row[5]);
                 }
             }
         }
@@ -475,12 +628,21 @@ fn append_assoc_row_from_fields(
             let beta = row[beta_col];
             let se = row[se_col];
             let pwald = sanitize_assoc_pvalue(beta, se, row[raw_p_col]);
-            let chisq_txt = format_chisq_value(row[chisq_col]);
-            let _ = writeln!(
+            push_assoc_prefix_and_basic(
                 text_buf,
-                "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.4e}",
-                chrom, pos, snp_name, a0, a1, maf, miss_rate, beta, se, chisq_txt, pwald,
+                chrom,
+                pos,
+                snp_name,
+                allele0,
+                allele1,
+                maf,
+                miss_rate,
+                beta,
+                se,
+                row[chisq_col],
+                pwald,
             );
+            text_buf.push('\n');
         }
     }
 }
@@ -799,6 +961,17 @@ mod tests {
         assert_eq!(count_row.split('\t').nth(6), Some("0.0125"));
         assert_eq!(count_i64_row.split('\t').nth(6), Some("0.0125"));
         assert_eq!(rate_row.split('\t').nth(6), Some("0.0125"));
+
+        let legacy_rate = [3.0_f32 / 160.0];
+        let fvlmm_row = format_one_row(AssocMissBlock::CountUsizeF32 {
+            values: &[3],
+            n_samples: 160,
+        });
+        assert_eq!(
+            fvlmm_row,
+            format_one_row(AssocMissBlock::Rate(&legacy_rate))
+        );
+        assert_eq!(fvlmm_row.split('\t').nth(6), Some("0.0188"));
     }
 
     #[test]
@@ -845,5 +1018,97 @@ mod tests {
         assert_eq!(fields[11], "1.234560e-1");
         assert_eq!(fields[12], "1.234567e0");
         assert_eq!(fields[13], "1.0000e-30");
+    }
+
+    #[test]
+    fn fast_formatters_match_std_fmt_byte_for_byte() {
+        let ints = [
+            i64::MIN,
+            -10_000_000_000,
+            -100,
+            -10,
+            -1,
+            0,
+            1,
+            9,
+            10,
+            99,
+            100,
+            123_456_789,
+            i64::MAX,
+        ];
+        for v in ints {
+            let mut s = String::new();
+            push_i64(&mut s, v);
+            assert_eq!(s, format!("{v}"), "push_i64 mismatch for {v}");
+        }
+
+        let floats = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.00004,
+            0.00005,
+            0.00006,
+            0.00015,
+            0.00025,
+            -0.00001,
+            0.12345,
+            0.99999,
+            9.99995,
+            9.99999,
+            12345.6789,
+            -987654.32109,
+            1e-305,
+            f64::MIN_POSITIVE,
+            1e-20,
+            1.23456e-8,
+            9.99996e-8,
+            999_999_999_999.0001,
+            -999_999_999_999.0001,
+            1e12,
+            1e15,
+            1e305,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for v in floats {
+            let mut s_fix = String::new();
+            push_fixed_4(&mut s_fix, v);
+            assert_eq!(s_fix, format!("{v:.4}"), "push_fixed_4 mismatch for {v}");
+
+            let mut s_sci = String::new();
+            push_sci_4(&mut s_sci, v);
+            assert_eq!(s_sci, format!("{v:.4e}"), "push_sci_4 mismatch for {v}");
+        }
+
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for i in 0..2000 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+            let exp = ((i % 41) as i32) - 20;
+            let sign = if (state & 1) == 0 { 1.0 } else { -1.0 };
+            let v = sign * (0.1 + 9.9 * u) * 10.0_f64.powi(exp);
+
+            let mut s_fix = String::new();
+            push_fixed_4(&mut s_fix, v);
+            assert_eq!(
+                s_fix,
+                format!("{v:.4}"),
+                "push_fixed_4 sweep mismatch for {v}"
+            );
+
+            let mut s_sci = String::new();
+            push_sci_4(&mut s_sci, v);
+            assert_eq!(
+                s_sci,
+                format!("{v:.4e}"),
+                "push_sci_4 sweep mismatch for {v}"
+            );
+        }
     }
 }

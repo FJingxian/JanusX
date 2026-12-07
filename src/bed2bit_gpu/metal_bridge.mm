@@ -200,6 +200,7 @@ struct JxMetalBed2BitCtx {
     id<MTLComputePipelineState> pso_garfield_lut4 = nil;
     id<MTLComputePipelineState> pso_garfield_max6_bitset = nil;
     id<MTLComputePipelineState> pso_garfield_max6_blocks = nil;
+    id<MTLComputePipelineState> pso_garfield_max6_blocks_reduce = nil;
     std::string device_name;
     uint64_t max_working_set_bytes = 0;
 
@@ -723,6 +724,7 @@ JxMetalBed2BitCtx* jx_metal_bed2bit_create(
         ctx->pso_garfield_lut4 = make_pso(device, lib, "garfield_build_lut4_i32", err_buf, err_cap);
         ctx->pso_garfield_max6_bitset = make_pso(device, lib, "garfield_max6_bitset_f32", err_buf, err_cap);
         ctx->pso_garfield_max6_blocks = make_pso(device, lib, "garfield_max6_bitset_blocks_f32", err_buf, err_cap);
+        ctx->pso_garfield_max6_blocks_reduce = make_pso(device, lib, "garfield_max6_bitset_blocks_reduce_f32", err_buf, err_cap);
 
         if (!ctx->pso_gemv_k1 || !ctx->pso_fwd_sg8 || !ctx->pso_fwd_sg16 || !ctx->pso_fwd_sg32 ||
             !ctx->pso_zt_k1 || !ctx->pso_red_k1 || !ctx->pso_zt_sg8 || !ctx->pso_zt_sg16 ||
@@ -732,7 +734,8 @@ JxMetalBed2BitCtx* jx_metal_bed2bit_create(
             !ctx->pso_unpack_panel_indexed || !ctx->pso_panel_row_sumsq ||
             !ctx->pso_unpack_panel_f16 || !ctx->pso_resident_ss ||
             !ctx->pso_resident_ss_batch || !ctx->pso_resident_ss_batch_bin ||
-            !ctx->pso_garfield_lut4 || !ctx->pso_garfield_max6_bitset || !ctx->pso_garfield_max6_blocks) {
+            !ctx->pso_garfield_lut4 || !ctx->pso_garfield_max6_bitset || !ctx->pso_garfield_max6_blocks ||
+            !ctx->pso_garfield_max6_blocks_reduce) {
             delete ctx;
             return nullptr;
         }
@@ -4184,6 +4187,168 @@ int jx_metal_bed2bit_max6_pair_blocks_f32(
             return -7;
         }
         std::memcpy(out_scores_f32, [ctx->buf_out contents], out_bytes);
+        return 0;
+    }
+}
+
+struct GarfieldBlockSummary {
+    float max1_score;
+    float max2_score;
+    uint16_t max1_cell;
+    uint16_t scored_count;
+    uint32_t anomaly;
+    uint16_t valid_rows[16];
+};
+static_assert(sizeof(GarfieldBlockSummary) == 48u, "GarfieldBlockSummary must be 48 bytes");
+
+int jx_metal_bed2bit_max6_pair_blocks_reduce_f32(
+    JxMetalBed2BitCtx* ctx,
+    const uint64_t* bits,
+    const uint32_t* n1,
+    const float* y1,
+    uint32_t m_rows,
+    uint32_t row_words,
+    const float* y_f32,
+    uint32_t n,
+    float total_y,
+    uint32_t min_cell,
+    uint32_t include_xor,
+    const uint32_t* block_list,
+    uint32_t num_blocks,
+    GarfieldBlockSummary* out_summaries,
+    size_t out_summaries_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        if (!ctx || !bits || !n1 || !y1 || !y_f32 || !block_list || !out_summaries ||
+            m_rows == 0u || n == 0u || row_words == 0u || num_blocks == 0u) {
+            write_err(err_buf, err_cap, "invalid arguments to jx_metal_bed2bit_max6_pair_blocks_reduce_f32");
+            return -1;
+        }
+        const uint32_t needed_words = (n + 63u) / 64u;
+        if (row_words < needed_words) {
+            write_err(err_buf, err_cap, "row_words too small in max6_pair_blocks_reduce_f32");
+            return -2;
+        }
+        if (out_summaries_len < static_cast<size_t>(num_blocks)) {
+            write_err(err_buf, err_cap, "out_summaries too small in max6_pair_blocks_reduce_f32");
+            return -3;
+        }
+        if (!std::isfinite(total_y)) {
+            write_err(err_buf, err_cap, "non-finite total_y in max6_pair_blocks_reduce_f32");
+            return -2;
+        }
+        float y_max = 0.0f;
+        for (uint32_t s = 0u; s < n; ++s) {
+            const float v = std::fabs(y_f32[s]);
+            if (!std::isfinite(v)) {
+                write_err(err_buf, err_cap, "non-finite y_f32 in max6_pair_blocks_reduce_f32");
+                return -2;
+            }
+            if (v > y_max) y_max = v;
+        }
+        for (uint32_t r = 0u; r < m_rows; ++r) {
+            if (!std::isfinite(y1[r])) {
+                write_err(err_buf, err_cap, "non-finite y1 in max6_pair_blocks_reduce_f32");
+                return -2;
+            }
+        }
+        const float scale = (y_max > 0.0f) ? y_max : 1.0f;
+        const float inv_scale = 1.0f / scale;
+        if (!std::isfinite(inv_scale)) {
+            write_err(err_buf, err_cap, "residual scale underflow in max6_pair_blocks_reduce_f32");
+            return -2;
+        }
+
+        const size_t bits_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(row_words) * sizeof(uint64_t);
+        const size_t off_y = 0u;
+        const size_t off_n1 = align_up_16(off_y + static_cast<size_t>(n) * sizeof(float));
+        const size_t off_y1 = align_up_16(off_n1 + static_cast<size_t>(m_rows) * sizeof(uint32_t));
+        const size_t off_blks = align_up_16(off_y1 + static_cast<size_t>(m_rows) * sizeof(float));
+        const size_t meta_total = off_blks + static_cast<size_t>(num_blocks) * 2u * sizeof(uint32_t);
+
+        const uint32_t n_nibbles = (n + 3u) / 4u;
+        const size_t lut4_bytes = static_cast<size_t>(needed_words) * 256u * sizeof(int32_t);
+        const size_t out_bytes = static_cast<size_t>(num_blocks) * sizeof(GarfieldBlockSummary);
+
+        const uint64_t total_need = static_cast<uint64_t>(bits_bytes)
+            + static_cast<uint64_t>(meta_total)
+            + static_cast<uint64_t>(lut4_bytes)
+            + static_cast<uint64_t>(out_bytes);
+        const uint64_t budget_80 = (ctx->max_working_set_bytes > 0u)
+            ? (ctx->max_working_set_bytes * 4ull / 5ull)
+            : (512ull * 1024ull * 1024ull);
+        if (total_need > budget_80) {
+            write_err(err_buf, err_cap, "max6_pair_blocks_reduce_f32 exceeds 80% Metal working set budget");
+            return -4;
+        }
+
+        std::lock_guard<std::mutex> lock(ctx->staging_mu);
+        if (!ensure_shared_buffer(ctx->device, ctx->buf_packed, ctx->cap_packed, bits_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_luts, ctx->cap_luts, meta_total, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_grm_panel, ctx->cap_grm_panel, lut4_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_out, ctx->cap_out, out_bytes, err_buf, err_cap)) {
+            return -4;
+        }
+
+        std::memcpy([ctx->buf_packed contents], bits, bits_bytes);
+        uint8_t* p_meta = static_cast<uint8_t*>([ctx->buf_luts contents]);
+        std::memcpy(p_meta + off_y, y_f32, static_cast<size_t>(n) * sizeof(float));
+        std::memcpy(p_meta + off_n1, n1, static_cast<size_t>(m_rows) * sizeof(uint32_t));
+        std::memcpy(p_meta + off_y1, y1, static_cast<size_t>(m_rows) * sizeof(float));
+        std::memcpy(p_meta + off_blks, block_list, static_cast<size_t>(num_blocks) * 2u * sizeof(uint32_t));
+
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        if (cb == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create command buffer for max6_pair_blocks_reduce");
+            return -5;
+        }
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create compute encoder for max6_pair_blocks_reduce");
+            return -6;
+        }
+
+        GarfieldBuildLut4Params lp{n, inv_scale};
+        [enc setComputePipelineState:ctx->pso_garfield_lut4];
+        [enc setBuffer:ctx->buf_luts offset:off_y atIndex:0];
+        [enc setBuffer:ctx->buf_grm_panel offset:0 atIndex:1];
+        [enc setBytes:&lp length:sizeof(lp) atIndex:2];
+        constexpr NSUInteger ltg = 64u;
+        [enc dispatchThreadgroups:MTLSizeMake((n_nibbles + ltg - 1u) / ltg, 1u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(ltg, 1u, 1u)];
+
+        const uint64_t tmask = ((n & 63u) == 0u) ? ~0ull : ((1ull << (n & 63u)) - 1ull);
+        GarfieldMax6BitsetParams bp{
+            tmask, m_rows, num_blocks, n, row_words, needed_words, min_cell, include_xor,
+            1u, 0u, 0u, 0u, total_y, scale, inv_scale, 0.0f, 0u
+        };
+        [enc setComputePipelineState:ctx->pso_garfield_max6_blocks_reduce];
+        [enc setBuffer:ctx->buf_packed offset:0 atIndex:0];
+        [enc setBuffer:ctx->buf_grm_panel offset:0 atIndex:1];
+        [enc setBuffer:ctx->buf_luts offset:off_n1 atIndex:2];
+        [enc setBuffer:ctx->buf_luts offset:off_y1 atIndex:3];
+        [enc setBuffer:ctx->buf_luts offset:off_blks atIndex:4];
+        [enc setBuffer:ctx->buf_out offset:0 atIndex:5];
+        [enc setBytes:&bp length:sizeof(bp) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(num_blocks, 1u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+        [enc endEncoding];
+
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] != MTLCommandBufferStatusCompleted) {
+            NSError* err = [cb error];
+            std::string msg = "Metal max6_pair_blocks_reduce command buffer failed";
+            if (err != nil) {
+                msg += ": ";
+                msg += [[err localizedDescription] UTF8String];
+            }
+            write_err(err_buf, err_cap, msg);
+            return -7;
+        }
+        std::memcpy(out_summaries, [ctx->buf_out contents], out_bytes);
         return 0;
     }
 }

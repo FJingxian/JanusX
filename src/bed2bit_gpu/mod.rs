@@ -710,8 +710,23 @@ pub(crate) fn build_standardized_luts_f32(
 // =============================================================================
 // Native GPU/NPU FFI backend (macOS Metal / Windows & Linux CUDA / Linux Ascend)
 // =============================================================================
+/// 48-byte device-reduced summary for a single 16x16 block in Garfield Max6 block-sparse screening.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Max6BlockSummary {
+    pub(crate) max1_score: f32,
+    pub(crate) max2_score: f32,
+    pub(crate) max1_cell: u16,
+    pub(crate) scored_count: u16,
+    pub(crate) anomaly: u32,
+    pub(crate) valid_rows: [u16; 16],
+}
+
+const _: () = assert!(std::mem::size_of::<Max6BlockSummary>() == 48);
+
 #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
 mod gpu_ffi {
+    use super::Max6BlockSummary;
     #[cfg(jx_metal_bed2bit)]
     use std::ffi::CString;
     use std::ffi::{c_char, c_void, CStr};
@@ -1043,12 +1058,31 @@ mod gpu_ffi {
             *mut c_char,
             usize,
         ) -> i32,
+        pub(super) max6_pair_blocks_reduce_f32: unsafe extern "C" fn(
+            *mut c_void,
+            *const u64,
+            *const u32,
+            *const f32,
+            u32,
+            u32,
+            *const f32,
+            u32,
+            f32,
+            u32,
+            u32,
+            *const u32,
+            u32,
+            *mut Max6BlockSummary,
+            usize,
+            *mut c_char,
+            usize,
+        ) -> i32,
     }
 
     macro_rules! declare_backend_vtable {
         ($mod_name:ident, $vtable_name:ident, $prefix:literal) => {
             mod $mod_name {
-                use super::BackendVtable;
+                use super::{BackendVtable, Max6BlockSummary};
                 use std::ffi::{c_char, c_void};
 
                 extern "C" {
@@ -1427,6 +1461,26 @@ mod gpu_ffi {
                         err_buf: *mut c_char,
                         err_cap: usize,
                     ) -> i32;
+                    #[link_name = concat!($prefix, "_max6_pair_blocks_reduce_f32")]
+                    fn max6_pair_blocks_reduce_f32(
+                        ctx: *mut c_void,
+                        bits: *const u64,
+                        n1: *const u32,
+                        y1: *const f32,
+                        m_rows: u32,
+                        row_words: u32,
+                        y_f32: *const f32,
+                        n: u32,
+                        total_y: f32,
+                        min_cell: u32,
+                        include_xor: u32,
+                        block_list: *const u32,
+                        num_blocks: u32,
+                        out_summaries: *mut Max6BlockSummary,
+                        out_summaries_len: usize,
+                        err_buf: *mut c_char,
+                        err_cap: usize,
+                    ) -> i32;
                 }
 
                 pub(crate) static $vtable_name: BackendVtable = BackendVtable {
@@ -1466,6 +1520,7 @@ mod gpu_ffi {
                     max6_pair_tile_f32,
                     max6_pair_tile_filter_f32,
                     max6_pair_blocks_f32,
+                    max6_pair_blocks_reduce_f32,
                 };
             }
             pub(super) use $mod_name::$vtable_name;
@@ -4171,6 +4226,88 @@ impl Bed2BitGpuContext {
                     nb_u32,
                     out_scores_f32.as_mut_ptr(),
                     out_scores_f32.len(),
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc < 0 {
+                return Err(gpu_ffi::c_err_to_string(&err_buf));
+            }
+            Ok(())
+        }
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit)))]
+        {
+            let _ = (m_u32, rw_u32, n_u32, mc_u32, nb_u32, total_y, include_xor);
+            Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+
+    /// Computes device-reduced 48-byte summaries for a sparse list of 16x16 `(bi, bj)` blocks.
+    /// `block_list` has length `2 * num_blocks`; `out_summaries` has length `>= num_blocks`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn max6_pair_blocks_reduce_f32(
+        &self,
+        bits: &[u64],
+        n1: &[u32],
+        y1: &[f32],
+        m_rows: usize,
+        row_words: usize,
+        y_f32: &[f32],
+        n_samples: usize,
+        total_y: f32,
+        min_cell: usize,
+        include_xor: bool,
+        block_list: &[u32],
+        num_blocks: usize,
+        out_summaries: &mut [Max6BlockSummary],
+    ) -> Result<(), String> {
+        if m_rows == 0 || n_samples == 0 || row_words == 0 || num_blocks == 0 {
+            return Ok(());
+        }
+        let need_bits = m_rows
+            .checked_mul(row_words)
+            .ok_or_else(|| "bits size overflow in max6_pair_blocks_reduce_f32".to_string())?;
+        let need_blks = num_blocks
+            .checked_mul(2)
+            .ok_or_else(|| "block_list size overflow in max6_pair_blocks_reduce_f32".to_string())?;
+        if bits.len() < need_bits || n1.len() < m_rows || y1.len() < m_rows {
+            return Err("max6_pair_blocks_reduce_f32 input buffer too small".to_string());
+        }
+        if y_f32.len() < n_samples
+            || block_list.len() < need_blks
+            || out_summaries.len() < num_blocks
+        {
+            return Err("max6_pair_blocks_reduce_f32 y/block/out buffer too small".to_string());
+        }
+        let m_u32 = u32::try_from(m_rows).map_err(|_| "m_rows exceeds u32::MAX".to_string())?;
+        let rw_u32 =
+            u32::try_from(row_words).map_err(|_| "row_words exceeds u32::MAX".to_string())?;
+        let n_u32 =
+            u32::try_from(n_samples).map_err(|_| "n_samples exceeds u32::MAX".to_string())?;
+        let mc_u32 =
+            u32::try_from(min_cell).map_err(|_| "min_cell exceeds u32::MAX".to_string())?;
+        let nb_u32 =
+            u32::try_from(num_blocks).map_err(|_| "num_blocks exceeds u32::MAX".to_string())?;
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
+        {
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let rc = unsafe {
+                (self.vtable.max6_pair_blocks_reduce_f32)(
+                    self.raw,
+                    bits.as_ptr(),
+                    n1.as_ptr(),
+                    y1.as_ptr(),
+                    m_u32,
+                    rw_u32,
+                    y_f32.as_ptr(),
+                    n_u32,
+                    total_y,
+                    mc_u32,
+                    u32::from(include_xor),
+                    block_list.as_ptr(),
+                    nb_u32,
+                    out_summaries.as_mut_ptr(),
+                    out_summaries.len(),
                     err_buf.as_mut_ptr(),
                     err_buf.len(),
                 )

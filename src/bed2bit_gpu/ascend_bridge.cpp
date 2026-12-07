@@ -5685,6 +5685,29 @@ int jx_ascend_bed2bit_max6_pair_blocks_f32(
     return -2;
 }
 
+int jx_ascend_bed2bit_max6_pair_blocks_reduce_f32(
+    JxAscendBed2BitCtx* /*ctx*/,
+    const uint64_t* /*bits*/,
+    const uint32_t* /*n1*/,
+    const float* /*y1*/,
+    uint32_t /*m_rows*/,
+    uint32_t /*row_words*/,
+    const float* /*y_f32*/,
+    uint32_t /*n*/,
+    float /*total_y*/,
+    uint32_t /*min_cell*/,
+    uint32_t /*include_xor*/,
+    const uint32_t* /*block_list*/,
+    uint32_t /*num_blocks*/,
+    void* /*out_summaries*/,
+    size_t /*out_summaries_len*/,
+    char* err_buf,
+    size_t err_cap
+) {
+    write_err(err_buf, err_cap, "block-sparse max6_pair_blocks_reduce_f32 is not supported on Ascend");
+    return -2;
+}
+
 } // extern "C"
 
 #endif // __linux__

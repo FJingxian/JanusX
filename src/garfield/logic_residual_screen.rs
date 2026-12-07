@@ -5,7 +5,7 @@
 //! phenotype, while exact GARFIELD/GLS inference remains a separate step.
 
 use super::score::{validate_continuous_y, PackedYSumLookup};
-use crate::bed2bit_gpu::{Bed2BitGpuContext, Bed2BitGpuMode};
+use crate::bed2bit_gpu::{Bed2BitGpuContext, Bed2BitGpuMode, Max6BlockSummary};
 use crate::blas::ensure_garfield_blas_backend;
 use crate::breader::{gather_rows_by_indices, load_bin01_as_u64_words};
 use crate::bstats::{tail_mask, words_for_samples};
@@ -5017,9 +5017,19 @@ fn try_scan_residual_pairs_max6_batch_gpu(
     let mut score_offers = 0usize;
 
     if fixed_point_lut && tile_m_override.is_none() {
-        // 16x16 Block-Sparse single-launch GPU path: only evaluate 16x16 blocks
-        // that contain at least one eligible pair from a unit in this batch.
-        let mut unit_blk_spans = Vec::<Vec<(u32, usize, usize)>>::with_capacity(units.len());
+        // 16x16 Block-Sparse device-reduced GPU path: each 16x16 block is reduced
+        // on-device to a 48-byte Max6BlockSummary (21.3x less memory/D2H traffic),
+        // followed by a sparse refinement pass only on blocks whose max2_score can
+        // still enter a unit's conservative Top-K admission window.
+        struct UnitBlockSpan {
+            blk: u32,
+            start: usize,
+            end: usize,
+            mask: u16,
+            local_by_bit: [u32; 16],
+        }
+
+        let mut unit_blk_spans = Vec::<Vec<UnitBlockSpan>>::with_capacity(units.len());
         let mut block_set = HashMap::<(u32, u32), usize>::new();
         let mut all_blocks = Vec::<(u32, u32)>::new();
         for (u, slots) in margin_slots_by_unit.iter().enumerate() {
@@ -5027,16 +5037,29 @@ fn try_scan_residual_pairs_max6_batch_gpu(
             let mut idx = 0usize;
             while idx < slots.len() {
                 let b = (slots[idx] / 16) as u32;
+                let base = (b as usize) * 16;
                 let start = idx;
-                idx += 1;
+                let mut mask = 0u16;
+                let mut local_by_bit = [u32::MAX; 16];
                 while idx < slots.len() && (slots[idx] / 16) as u32 == b {
+                    let bit = slots[idx] - base;
+                    mask |= 1u16 << bit;
+                    local_by_bit[bit] = idx as u32;
                     idx += 1;
                 }
-                spans.push((b, start, idx));
+                spans.push(UnitBlockSpan {
+                    blk: b,
+                    start,
+                    end: idx,
+                    mask,
+                    local_by_bit,
+                });
             }
             let groups = units[u].pair_groups;
             for p in 0..spans.len() {
-                let (bi, a_start, a_end) = spans[p];
+                let bi = spans[p].blk;
+                let a_start = spans[p].start;
+                let a_end = spans[p].end;
                 if a_end - a_start >= 2 {
                     let has_cross = groups.map_or(true, |g| {
                         let g0 = g[a_start];
@@ -5048,7 +5071,8 @@ fn try_scan_residual_pairs_max6_batch_gpu(
                         all_blocks.push((bi, bi));
                     }
                 }
-                for &(bj, _, _) in &spans[(p + 1)..] {
+                for span_b in &spans[(p + 1)..] {
+                    let bj = span_b.blk;
                     if !block_set.contains_key(&(bi, bj)) {
                         let id = all_blocks.len();
                         block_set.insert((bi, bj), id);
@@ -5066,12 +5090,18 @@ fn try_scan_residual_pairs_max6_batch_gpu(
             } else {
                 64 * 1024 * 1024
             };
-            let max_blocks = ((cap_bytes / 1024) as usize).clamp(256, 131_072);
-            let mut scores_buf = vec![0.0_f32; all_blocks.len().min(max_blocks) * 256];
-            let mut block_list = Vec::<u32>::with_capacity(all_blocks.len().min(max_blocks) * 2);
+            let max_reduce_blocks = ((cap_bytes / 48) as usize).clamp(256, 524_288);
+            let max_dense_blocks = ((cap_bytes / 1024) as usize).clamp(256, 131_072);
+            let mut summaries_buf =
+                vec![Max6BlockSummary::default(); all_blocks.len().min(max_reduce_blocks)];
+            let mut block_list =
+                Vec::<u32>::with_capacity(all_blocks.len().min(max_reduce_blocks) * 2);
+            let mut refine_scores_buf = Vec::<f32>::new();
+            let mut refine_blk_list = Vec::<u32>::new();
+            let use_par = units.len() >= 2 && rayon::current_num_threads() > 1;
 
-            for chunk_start in (0..all_blocks.len()).step_by(max_blocks) {
-                let chunk_end = (chunk_start + max_blocks).min(all_blocks.len());
+            for chunk_start in (0..all_blocks.len()).step_by(max_reduce_blocks) {
+                let chunk_end = (chunk_start + max_reduce_blocks).min(all_blocks.len());
                 let chunk = &all_blocks[chunk_start..chunk_end];
                 block_list.clear();
                 let mut chunk_map = HashMap::<(u32, u32), usize>::with_capacity(chunk.len());
@@ -5080,8 +5110,7 @@ fn try_scan_residual_pairs_max6_batch_gpu(
                     block_list.push(bj);
                     chunk_map.insert((bi, bj), local_id);
                 }
-                let out_len = chunk.len() * 256;
-                ctx.max6_pair_blocks_f32(
+                ctx.max6_pair_blocks_reduce_f32(
                     &bits_unique,
                     &n1_u32,
                     &y1_f32,
@@ -5094,121 +5123,387 @@ fn try_scan_residual_pairs_max6_batch_gpu(
                     true,
                     &block_list,
                     chunk.len(),
-                    &mut scores_buf[..out_len],
+                    &mut summaries_buf[..chunk.len()],
                 )?;
+                let summaries = &summaries_buf[..chunk.len()];
+                if summaries.iter().any(|s| s.anomaly != 0) {
+                    return Err("Garfield max6 GPU arithmetic anomaly".to_string());
+                }
 
-                let seen_cells: Vec<std::sync::atomic::AtomicU8> = (0..out_len)
-                    .map(|_| std::sync::atomic::AtomicU8::new(0))
-                    .collect();
-                let use_par = units.len() >= 2 && rayon::current_num_threads() > 1;
-                let scores_slice = &scores_buf[..out_len];
-
-                let process_unit = |(u, admitter): (usize, &mut GpuTopKAdmitter)|
-                 -> Result<(usize, usize), String> {
-                        let slots = margin_slots_by_unit[u].as_slice();
-                        let groups = units[u].pair_groups;
-                        let spans = &unit_blk_spans[u];
-                        let mut u_scored = 0usize;
-                        let mut u_unique = 0usize;
-                        for p in 0..spans.len() {
-                            let (bi, a_start, a_end) = spans[p];
-                            let a0 = (bi as usize) * 16;
-                            if a_end - a_start >= 2 {
-                                if let Some(&blk_id) = chunk_map.get(&(bi, bi)) {
-                                    let blk_off = blk_id * 256;
-                                    for la in a_start..a_end {
-                                        let li = slots[la] - a0;
-                                        let ga = groups.map(|g| g[la]);
-                                        let row_off = blk_off + li * 16;
-                                        for lb in (la + 1)..a_end {
-                                            if let (Some(g_a), Some(g_slice)) = (ga, groups) {
-                                                if g_slice[lb] == g_a {
-                                                    continue;
+                // Exact pairs_scored_unique without AtomicU8: full ungrouped blocks
+                // use O(1) scored_count; boundary/grouped blocks OR their 16-bit row masks.
+                let mut block_full = vec![false; chunk.len()];
+                let mut block_union = vec![[0u16; 16]; chunk.len()];
+                for (u, spans) in unit_blk_spans.iter().enumerate() {
+                    let slots = margin_slots_by_unit[u].as_slice();
+                    let groups = units[u].pair_groups;
+                    for p in 0..spans.len() {
+                        let span_a = &spans[p];
+                        let bi = span_a.blk;
+                        let a0 = (bi as usize) * 16;
+                        if span_a.end - span_a.start >= 2 {
+                            if let Some(&blk_id) = chunk_map.get(&(bi, bi)) {
+                                if !block_full[blk_id] {
+                                    if groups.is_none() && span_a.mask == 0xFFFF {
+                                        block_full[blk_id] = true;
+                                    } else if let Some(g) = groups {
+                                        let urows = &mut block_union[blk_id];
+                                        for la in span_a.start..span_a.end {
+                                            let li = slots[la] - a0;
+                                            let ga = g[la];
+                                            let mut rmask = 0u16;
+                                            for lb in (la + 1)..span_a.end {
+                                                if g[lb] != ga {
+                                                    rmask |= 1u16 << (slots[lb] - a0);
                                                 }
                                             }
-                                            let lj = slots[lb] - a0;
-                                            let cell = row_off + lj;
-                                            let s = scores_slice[cell];
-                                            if !s.is_finite() || s < -1.5 {
-                                                return Err(
-                                                    "Garfield max6 GPU arithmetic anomaly"
-                                                        .to_string(),
-                                                );
-                                            }
-                                            if s < 0.0 {
-                                                continue;
-                                            }
-                                            if seen_cells[cell]
-                                                .swap(1, std::sync::atomic::Ordering::Relaxed)
-                                                == 0
-                                            {
-                                                u_unique += 1;
-                                            }
-                                            u_scored += 1;
-                                            admitter.offer(s, la, lb)?;
+                                            urows[li] |= rmask;
+                                        }
+                                    } else {
+                                        let urows = &mut block_union[blk_id];
+                                        for la in span_a.start..span_a.end {
+                                            let li = slots[la] - a0;
+                                            urows[li] |= span_a.mask;
                                         }
                                     }
                                 }
                             }
-                            for &(bj, b_start, b_end) in &spans[(p + 1)..] {
-                                if let Some(&blk_id) = chunk_map.get(&(bi, bj)) {
-                                    let b0 = (bj as usize) * 16;
-                                    let blk_off = blk_id * 256;
-                                    for la in a_start..a_end {
+                        }
+                        for span_b in &spans[(p + 1)..] {
+                            let bj = span_b.blk;
+                            if let Some(&blk_id) = chunk_map.get(&(bi, bj)) {
+                                if !block_full[blk_id] {
+                                    if groups.is_none()
+                                        && span_a.mask == 0xFFFF
+                                        && span_b.mask == 0xFFFF
+                                    {
+                                        block_full[blk_id] = true;
+                                    } else if let Some(g) = groups {
+                                        let b0 = (bj as usize) * 16;
+                                        let urows = &mut block_union[blk_id];
+                                        for la in span_a.start..span_a.end {
+                                            let li = slots[la] - a0;
+                                            let ga = g[la];
+                                            let mut rmask = 0u16;
+                                            for lb in span_b.start..span_b.end {
+                                                if g[lb] != ga {
+                                                    rmask |= 1u16 << (slots[lb] - b0);
+                                                }
+                                            }
+                                            urows[li] |= rmask;
+                                        }
+                                    } else {
+                                        let urows = &mut block_union[blk_id];
+                                        for la in span_a.start..span_a.end {
+                                            let li = slots[la] - a0;
+                                            urows[li] |= span_b.mask;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for blk_id in 0..chunk.len() {
+                    let sum = &summaries[blk_id];
+                    if block_full[blk_id] {
+                        pairs_scored_unique =
+                            pairs_scored_unique.saturating_add(sum.scored_count as usize);
+                    } else {
+                        let urows = &block_union[blk_id];
+                        let mut c = 0usize;
+                        for li in 0..16 {
+                            c += (sum.valid_rows[li] & urows[li]).count_ones() as usize;
+                        }
+                        pairs_scored_unique = pairs_scored_unique.saturating_add(c);
+                    }
+                }
+
+                // Parallel per-unit Pass 1 (exact scored counts + offer block max1)
+                // and Pass 2 (identify rare blocks whose max2_score can still beat cut).
+                let process_unit_pass12 = |(u, admitter): (usize, &mut GpuTopKAdmitter)| -> Result<
+                    (usize, Vec<(usize, usize, usize, bool)>),
+                    String,
+                > {
+                    let slots = margin_slots_by_unit[u].as_slice();
+                    let groups = units[u].pair_groups;
+                    let spans = &unit_blk_spans[u];
+                    let mut u_scored = 0usize;
+                    let mut unit_blks = Vec::<(usize, usize, usize, bool)>::new();
+
+                    for p in 0..spans.len() {
+                        let span_a = &spans[p];
+                        let bi = span_a.blk;
+                        let a0 = (bi as usize) * 16;
+                        if span_a.end - span_a.start >= 2 {
+                            if let Some(&blk_id) = chunk_map.get(&(bi, bi)) {
+                                let sum = &summaries[blk_id];
+                                if sum.scored_count > 0 {
+                                    let mut blk_u_scored = 0usize;
+                                    if groups.is_none() && span_a.mask == 0xFFFF {
+                                        blk_u_scored = sum.scored_count as usize;
+                                    } else if let Some(g) = groups {
+                                        for la in span_a.start..span_a.end {
+                                            let li = slots[la] - a0;
+                                            let vrow = sum.valid_rows[li];
+                                            if vrow == 0 {
+                                                continue;
+                                            }
+                                            let ga = g[la];
+                                            let mut rmask = 0u16;
+                                            for lb in (la + 1)..span_a.end {
+                                                if g[lb] != ga {
+                                                    rmask |= 1u16 << (slots[lb] - a0);
+                                                }
+                                            }
+                                            blk_u_scored += (vrow & rmask).count_ones() as usize;
+                                        }
+                                    } else {
+                                        for la in span_a.start..span_a.end {
+                                            let li = slots[la] - a0;
+                                            blk_u_scored += (sum.valid_rows[li] & span_a.mask)
+                                                .count_ones()
+                                                as usize;
+                                        }
+                                    }
+                                    u_scored += blk_u_scored;
+                                    if top_k > 0 && blk_u_scored > 0 {
+                                        let mut max1_offered = false;
+                                        if sum.max1_cell != u16::MAX {
+                                            let li = (sum.max1_cell >> 4) as usize;
+                                            let lj = (sum.max1_cell & 0xF) as usize;
+                                            let la = span_a.local_by_bit[li];
+                                            let lb = span_a.local_by_bit[lj];
+                                            if la != u32::MAX && lb != u32::MAX {
+                                                let (la_u, lb_u) = (la as usize, lb as usize);
+                                                if la_u < lb_u
+                                                    && groups.map_or(true, |g| g[la_u] != g[lb_u])
+                                                {
+                                                    admitter.offer(sum.max1_score, la_u, lb_u)?;
+                                                    max1_offered = true;
+                                                }
+                                            }
+                                        }
+                                        if sum.max2_score >= 0.0
+                                            && blk_u_scored > usize::from(max1_offered)
+                                        {
+                                            unit_blks.push((blk_id, p, p, max1_offered));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for q in (p + 1)..spans.len() {
+                            let span_b = &spans[q];
+                            let bj = span_b.blk;
+                            if let Some(&blk_id) = chunk_map.get(&(bi, bj)) {
+                                let sum = &summaries[blk_id];
+                                if sum.scored_count > 0 {
+                                    let mut blk_u_scored = 0usize;
+                                    if groups.is_none()
+                                        && span_a.mask == 0xFFFF
+                                        && span_b.mask == 0xFFFF
+                                    {
+                                        blk_u_scored = sum.scored_count as usize;
+                                    } else if let Some(g) = groups {
+                                        let b0 = (bj as usize) * 16;
+                                        for la in span_a.start..span_a.end {
+                                            let li = slots[la] - a0;
+                                            let vrow = sum.valid_rows[li];
+                                            if vrow == 0 {
+                                                continue;
+                                            }
+                                            let ga = g[la];
+                                            let mut rmask = 0u16;
+                                            for lb in span_b.start..span_b.end {
+                                                if g[lb] != ga {
+                                                    rmask |= 1u16 << (slots[lb] - b0);
+                                                }
+                                            }
+                                            blk_u_scored += (vrow & rmask).count_ones() as usize;
+                                        }
+                                    } else {
+                                        for la in span_a.start..span_a.end {
+                                            let li = slots[la] - a0;
+                                            blk_u_scored += (sum.valid_rows[li] & span_b.mask)
+                                                .count_ones()
+                                                as usize;
+                                        }
+                                    }
+                                    u_scored += blk_u_scored;
+                                    if top_k > 0 && blk_u_scored > 0 {
+                                        let mut max1_offered = false;
+                                        if sum.max1_cell != u16::MAX {
+                                            let li = (sum.max1_cell >> 4) as usize;
+                                            let lj = (sum.max1_cell & 0xF) as usize;
+                                            let la = span_a.local_by_bit[li];
+                                            let lb = span_b.local_by_bit[lj];
+                                            if la != u32::MAX && lb != u32::MAX {
+                                                let (la_u, lb_u) = (la as usize, lb as usize);
+                                                if la_u < lb_u
+                                                    && groups.map_or(true, |g| g[la_u] != g[lb_u])
+                                                {
+                                                    admitter.offer(sum.max1_score, la_u, lb_u)?;
+                                                    max1_offered = true;
+                                                }
+                                            }
+                                        }
+                                        if sum.max2_score >= 0.0
+                                            && blk_u_scored > usize::from(max1_offered)
+                                        {
+                                            unit_blks.push((blk_id, p, q, max1_offered));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let mut refine_reqs = Vec::<(usize, usize, usize, bool)>::new();
+                    if top_k > 0 && !unit_blks.is_empty() {
+                        let heap_full = admitter.topk_scores.len() >= top_k;
+                        let cut = admitter.s_admit;
+                        for (blk_id, p, q, max1_offered) in unit_blks {
+                            let max2 = summaries[blk_id].max2_score;
+                            if max2 >= 0.0 && (!heap_full || max2 >= cut) {
+                                refine_reqs.push((blk_id, p, q, max1_offered));
+                            }
+                        }
+                    }
+                    Ok((u_scored, refine_reqs))
+                };
+
+                let pass12: Vec<(usize, Vec<(usize, usize, usize, bool)>)> = if use_par {
+                    admitters
+                        .par_iter_mut()
+                        .enumerate()
+                        .map(process_unit_pass12)
+                        .collect::<Result<Vec<_>, _>>()?
+                } else {
+                    admitters
+                        .iter_mut()
+                        .enumerate()
+                        .map(process_unit_pass12)
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+
+                let mut unit_refine_reqs =
+                    Vec::<Vec<(usize, usize, usize, bool)>>::with_capacity(units.len());
+                let mut refine_blks = Vec::<usize>::new();
+                for (u, (u_scored, reqs)) in pass12.into_iter().enumerate() {
+                    pairs_scored_by_unit[u] = pairs_scored_by_unit[u].saturating_add(u_scored);
+                    score_offers = score_offers.saturating_add(u_scored);
+                    for &(blk_id, _, _, _) in &reqs {
+                        refine_blks.push(blk_id);
+                    }
+                    unit_refine_reqs.push(reqs);
+                }
+
+                if !refine_blks.is_empty() {
+                    refine_blks.sort_unstable();
+                    refine_blks.dedup();
+                    for r_start in (0..refine_blks.len()).step_by(max_dense_blocks) {
+                        let r_end = (r_start + max_dense_blocks).min(refine_blks.len());
+                        let r_chunk = &refine_blks[r_start..r_end];
+                        refine_blk_list.clear();
+                        for &blk_id in r_chunk {
+                            let (bi, bj) = chunk[blk_id];
+                            refine_blk_list.push(bi);
+                            refine_blk_list.push(bj);
+                        }
+                        let r_out_len = r_chunk.len() * 256;
+                        if refine_scores_buf.len() < r_out_len {
+                            refine_scores_buf.resize(r_out_len, 0.0_f32);
+                        }
+                        ctx.max6_pair_blocks_f32(
+                            &bits_unique,
+                            &n1_u32,
+                            &y1_f32,
+                            n_unique,
+                            row_words,
+                            &y_f32,
+                            n_samples,
+                            total_y_f32,
+                            min_cell,
+                            true,
+                            &refine_blk_list,
+                            r_chunk.len(),
+                            &mut refine_scores_buf[..r_out_len],
+                        )?;
+                        let r_scores = &refine_scores_buf[..r_out_len];
+                        let process_refine =
+                            |(u, admitter): (usize, &mut GpuTopKAdmitter)| -> Result<(), String> {
+                                let reqs = &unit_refine_reqs[u];
+                                if reqs.is_empty() {
+                                    return Ok(());
+                                }
+                                let slots = margin_slots_by_unit[u].as_slice();
+                                let groups = units[u].pair_groups;
+                                let spans = &unit_blk_spans[u];
+                                for &(blk_id, p, q, max1_offered) in reqs {
+                                    let Ok(r_pos) = r_chunk.binary_search(&blk_id) else {
+                                        continue;
+                                    };
+                                    let sum = &summaries[blk_id];
+                                    let skip_cell = if max1_offered {
+                                        sum.max1_cell
+                                    } else {
+                                        u16::MAX
+                                    };
+                                    let span_a = &spans[p];
+                                    let span_b = &spans[q];
+                                    let a0 = (span_a.blk as usize) * 16;
+                                    let b0 = (span_b.blk as usize) * 16;
+                                    let r_blk_off = r_pos * 256;
+                                    for la in span_a.start..span_a.end {
                                         let li = slots[la] - a0;
+                                        let vrow = sum.valid_rows[li];
+                                        if vrow == 0 {
+                                            continue;
+                                        }
                                         let ga = groups.map(|g| g[la]);
-                                        let row_off = blk_off + li * 16;
-                                        for lb in b_start..b_end {
+                                        let lb_start = if p == q { la + 1 } else { span_b.start };
+                                        let row_off = r_blk_off + li * 16;
+                                        for lb in lb_start..span_b.end {
                                             if let (Some(g_a), Some(g_slice)) = (ga, groups) {
                                                 if g_slice[lb] == g_a {
                                                     continue;
                                                 }
                                             }
                                             let lj = slots[lb] - b0;
-                                            let cell = row_off + lj;
-                                            let s = scores_slice[cell];
+                                            if (vrow & (1u16 << lj)) == 0 {
+                                                continue;
+                                            }
+                                            let cell_u16 = ((li as u16) << 4) | (lj as u16);
+                                            if cell_u16 == skip_cell {
+                                                continue;
+                                            }
+                                            let s = r_scores[row_off + lj];
                                             if !s.is_finite() || s < -1.5 {
-                                                return Err(
-                                                    "Garfield max6 GPU arithmetic anomaly"
-                                                        .to_string(),
-                                                );
+                                                return Err("Garfield max6 GPU arithmetic anomaly"
+                                                    .to_string());
                                             }
                                             if s < 0.0 {
                                                 continue;
                                             }
-                                            if seen_cells[cell]
-                                                .swap(1, std::sync::atomic::Ordering::Relaxed)
-                                                == 0
-                                            {
-                                                u_unique += 1;
-                                            }
-                                            u_scored += 1;
                                             admitter.offer(s, la, lb)?;
                                         }
                                     }
                                 }
-                            }
+                                Ok(())
+                            };
+                        if use_par {
+                            admitters
+                                .par_iter_mut()
+                                .enumerate()
+                                .try_for_each(process_refine)?;
+                        } else {
+                            admitters
+                                .iter_mut()
+                                .enumerate()
+                                .try_for_each(process_refine)?;
                         }
-                        Ok((u_scored, u_unique))
-                    };
-
-                let counts: Vec<(usize, usize)> = if use_par {
-                    admitters
-                        .par_iter_mut()
-                        .enumerate()
-                        .map(process_unit)
-                        .collect::<Result<Vec<_>, _>>()?
-                } else {
-                    admitters
-                        .iter_mut()
-                        .enumerate()
-                        .map(process_unit)
-                        .collect::<Result<Vec<_>, _>>()?
-                };
-                for (u, (u_scored, u_unique)) in counts.into_iter().enumerate() {
-                    pairs_scored_by_unit[u] = pairs_scored_by_unit[u].saturating_add(u_scored);
-                    score_offers = score_offers.saturating_add(u_scored);
-                    pairs_scored_unique = pairs_scored_unique.saturating_add(u_unique);
+                    }
                 }
             }
         }
@@ -7843,6 +8138,205 @@ mod tests {
         assert_eq!(gpu.units.len(), cpu.units.len());
         for (g, c) in gpu.units.iter().zip(cpu.units.iter()) {
             assert_screen_result_eq(g, c);
+        }
+    }
+
+    #[test]
+    fn garfield_max6_gpu_block_sparse_reduce_summary_and_ties_match_cpu() {
+        let Ok(ctx) = Bed2BitGpuContext::global() else {
+            return;
+        };
+        if !ctx.max6_uses_fixed_point_lut() {
+            return;
+        }
+        // Include duplicate marker rows inside the same 16x16 block to force exact
+        // score ties (max2_score == max1_score), plus unaligned boundary blocks
+        // and top_k = 1 vs top_k = 10 parity against CPU.
+        let n_samples = 135usize;
+        let n_total_rows = 68usize;
+        let row_words = words_for_samples(n_samples);
+        let mut rows = Vec::with_capacity(n_total_rows);
+        for r in 0..n_total_rows {
+            let src = if (4..=7).contains(&r) { 4 } else { r };
+            let values = (0..n_samples)
+                .map(|s| (s * 23 + src * 19 + (s / 6) * 11) % 97 < (32 + (src % 31)))
+                .collect::<Vec<_>>();
+            rows.push(pack(values.as_slice()));
+        }
+        let bits_flat = rows.concat();
+        let residual = (0..n_samples)
+            .map(|s| ((s * 41 % 89) as f64 - 44.0) * 0.05)
+            .collect::<Vec<_>>();
+        let lookup = PackedYSumLookup::build(&residual, n_samples).unwrap();
+        let all_rows = (0..n_total_rows).collect::<Vec<_>>();
+        let margin_table = OneCellMarginTable::build_for_rows(
+            &bits_flat, row_words, &all_rows, &residual, n_samples, &lookup,
+        )
+        .unwrap();
+        let margins = margin_table.select(&all_rows).unwrap();
+
+        // 1) Direct kernel verification: max6_pair_blocks_reduce_f32 vs max6_pair_blocks_f32.
+        let y_scale = garfield_max6_residual_scale(&residual, n_samples).unwrap();
+        let y_f32: Vec<f32> = residual.iter().map(|&v| (v / y_scale) as f32).collect();
+        let n1_u32: Vec<u32> = margins.counts.iter().map(|&c| c as u32).collect();
+        let y1_f32: Vec<f32> = margins.sums.iter().map(|&s| (s / y_scale) as f32).collect();
+        let total_y_f32 = (margins.total_y / y_scale) as f32;
+        let block_list = vec![0u32, 0u32, 0u32, 1u32, 1u32, 1u32, 0u32, 4u32, 4u32, 4u32];
+        let num_blocks = block_list.len() / 2;
+        let mut dense_scores = vec![0.0_f32; num_blocks * 256];
+        let mut summaries = vec![Max6BlockSummary::default(); num_blocks];
+        ctx.max6_pair_blocks_f32(
+            &bits_flat,
+            &n1_u32,
+            &y1_f32,
+            n_total_rows,
+            row_words,
+            &y_f32,
+            n_samples,
+            total_y_f32,
+            4,
+            true,
+            &block_list,
+            num_blocks,
+            &mut dense_scores,
+        )
+        .unwrap();
+        ctx.max6_pair_blocks_reduce_f32(
+            &bits_flat,
+            &n1_u32,
+            &y1_f32,
+            n_total_rows,
+            row_words,
+            &y_f32,
+            n_samples,
+            total_y_f32,
+            4,
+            true,
+            &block_list,
+            num_blocks,
+            &mut summaries,
+        )
+        .unwrap();
+        for blk in 0..num_blocks {
+            let s = &summaries[blk];
+            assert_eq!(s.anomaly, 0);
+            let mut valid_scores = Vec::<(f32, u16)>::new();
+            let mut expected_rows = [0u16; 16];
+            for li in 0..16usize {
+                for lj in 0..16usize {
+                    let v = dense_scores[blk * 256 + li * 16 + lj];
+                    if v >= 0.0 && v.is_finite() {
+                        expected_rows[li] |= 1u16 << lj;
+                        valid_scores.push((v, ((li as u16) << 4) | (lj as u16)));
+                    }
+                }
+            }
+            assert_eq!(s.valid_rows, expected_rows, "blk={blk} valid_rows mismatch");
+            assert_eq!(
+                s.scored_count as usize,
+                valid_scores.len(),
+                "blk={blk} count mismatch"
+            );
+            valid_scores.sort_by(|a, b| b.0.total_cmp(&a.0));
+            if let Some(&(best1, _)) = valid_scores.first() {
+                assert_eq!(
+                    s.max1_score.to_bits(),
+                    best1.to_bits(),
+                    "blk={blk} max1 mismatch"
+                );
+                let cell_score = dense_scores[blk * 256 + s.max1_cell as usize];
+                assert_eq!(
+                    cell_score.to_bits(),
+                    best1.to_bits(),
+                    "blk={blk} max1_cell mismatch"
+                );
+            } else {
+                assert_eq!(s.max1_cell, u16::MAX);
+                assert!(s.max1_score < 0.0);
+            }
+            if let Some(&(best2, _)) = valid_scores.get(1) {
+                assert_eq!(
+                    s.max2_score.to_bits(),
+                    best2.to_bits(),
+                    "blk={blk} max2 mismatch"
+                );
+            } else {
+                assert!(s.max2_score < 0.0);
+            }
+        }
+
+        // 2) Full batch parity with top_k = 1 and top_k = 10 on overlapping windows + ties.
+        let unit_rows: Vec<Vec<usize>> = vec![
+            (0..38).collect(),
+            (3..45).collect(),
+            (12..54).collect(),
+            (20..68).collect(),
+        ];
+        let groups_u1: Vec<usize> = (0..42usize).map(|i| i % 3).collect();
+        let units: Vec<ResidualScreenBatchUnit<'_>> = vec![
+            ResidualScreenBatchUnit {
+                selected_global_rows: unit_rows[0].as_slice(),
+                pair_groups: None,
+            },
+            ResidualScreenBatchUnit {
+                selected_global_rows: unit_rows[1].as_slice(),
+                pair_groups: Some(groups_u1.as_slice()),
+            },
+            ResidualScreenBatchUnit {
+                selected_global_rows: unit_rows[2].as_slice(),
+                pair_groups: None,
+            },
+            ResidualScreenBatchUnit {
+                selected_global_rows: unit_rows[3].as_slice(),
+                pair_groups: None,
+            },
+        ];
+        let pairs_evaluated_by_unit: Vec<usize> = units
+            .iter()
+            .map(residual_batch_unit_pairs_evaluated)
+            .collect();
+        for top_k in [1usize, 10usize] {
+            let cpu = scan_residual_pairs_packed_max6_batch(
+                &bits_flat,
+                row_words,
+                &units,
+                &residual,
+                n_samples,
+                top_k,
+                4,
+                &lookup,
+                &margin_table,
+                false,
+            )
+            .unwrap();
+            let gpu = try_scan_residual_pairs_max6_batch_gpu(
+                &ctx,
+                &bits_flat,
+                row_words,
+                &units,
+                &all_rows,
+                &margins,
+                &unit_rows,
+                &pairs_evaluated_by_unit,
+                &residual,
+                n_samples,
+                top_k,
+                4,
+                &lookup,
+                0.0,
+                all_rows.len(),
+                units.iter().map(|u| u.selected_global_rows.len()).sum(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                gpu.pairs_scored_unique, cpu.pairs_scored_unique,
+                "top_k={top_k}"
+            );
+            assert_eq!(gpu.score_offers, cpu.score_offers, "top_k={top_k}");
+            for (g, c) in gpu.units.iter().zip(cpu.units.iter()) {
+                assert_screen_result_eq(g, c);
+            }
         }
     }
 }

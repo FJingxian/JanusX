@@ -90,6 +90,27 @@ bool fvlmm_gpu_gemm_enabled() {
     return enabled;
 }
 
+bool large_k_gemm_enabled() {
+    static const bool enabled = []() {
+        const char* raw = std::getenv("JX_BED2BIT_LARGE_K_GEMM");
+        if (!raw || raw[0] == '\0') return true;
+        return !(raw[0] == '0' || raw[0] == 'f' || raw[0] == 'F' || raw[0] == 'n' || raw[0] == 'N');
+    }();
+    return enabled;
+}
+
+uint32_t large_k_gemm_threshold() {
+    static const uint32_t thr = []() {
+        const char* raw = std::getenv("JX_BED2BIT_LARGE_K_THRESHOLD");
+        if (!raw || raw[0] == '\0') return 32u;
+        char* end = nullptr;
+        unsigned long v = std::strtoul(raw, &end, 10);
+        if (end == raw || v == 0ul) return 32u;
+        return static_cast<uint32_t>(std::min<unsigned long>(v, 1048576ul));
+    }();
+    return thr;
+}
+
 bool fvlmm_cuda_stage_timing_enabled() {
     const char* raw = std::getenv("JX_FVLMM_BED_STAGE_TIMING");
     if (!raw || raw[0] == '\0') return false;
@@ -3166,6 +3187,153 @@ int jx_cuda_bed2bit_ztz_chunk(
     );
 }
 
+static int run_cuda_gemm_fwd_on_buffers(
+    JxCudaBed2BitCtx* ctx,
+    const uint8_t* d_packed,
+    const float4* d_luts,
+    const uint32_t* d_row_idx,
+    uint32_t use_row_indices,
+    uint32_t bytes_per_snp,
+    uint32_t m_rows,
+    uint32_t n,
+    const JxCudaRhsMatrix* rhs,
+    float* out_y,
+    const char* tag,
+    char* err_buf,
+    size_t err_cap
+) {
+    const size_t out_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(rhs->k) * sizeof(float);
+    auto fail_drain = [&](int rc) -> int {
+        if (cudaStreamSynchronize(ctx->stream) != cudaSuccess) {
+            ctx->stream_dirty = true;
+        }
+        return rc;
+    };
+    bool used_cublas = false;
+
+    if (large_k_gemm_enabled() && rhs->k > large_k_gemm_threshold() && m_rows >= 4u && n >= 4u && ctx->cublas != nullptr) {
+        const CublasApi& cublas = load_cublas_api();
+        if (cublas.available) {
+            const uint32_t z_stride = round_up_u32(n, 16u);
+            const size_t z_row_bytes = static_cast<size_t>(z_stride) * sizeof(float);
+            uint64_t free_mem = 0u;
+            uint64_t total_mem = 0u;
+            const uint64_t avail_bytes = query_live_vram(ctx, free_mem, total_mem)
+                ? free_mem
+                : ctx->max_working_set_bytes;
+            const size_t max_scratch = (avail_bytes > 0u)
+                ? std::min<size_t>(64ull * 1024ull * 1024ull, static_cast<size_t>(avail_bytes / 4u))
+                : (64ull * 1024ull * 1024ull);
+            const size_t grid_m_cap = std::max<size_t>(1u, static_cast<size_t>(ctx->max_grid_y) * 4u);
+            uint32_t sub_m_cap = static_cast<uint32_t>(std::min<size_t>(
+                std::min<size_t>(static_cast<size_t>(m_rows), grid_m_cap),
+                std::max<size_t>(1u, max_scratch / std::max<size_t>(z_row_bytes, 1u))
+            ));
+            if (sub_m_cap >= 1u) {
+                const size_t panel_bytes = static_cast<size_t>(sub_m_cap) * z_row_bytes;
+                if (ensure_device_buffer(ctx->buf_fvlmm_panel_z, ctx->cap_fvlmm_panel_z, panel_bytes, err_buf, err_cap)) {
+                    used_cublas = true;
+                    const float alpha = 1.0f;
+                    const float beta = 0.0f;
+                    for (uint32_t row_off = 0u; row_off < m_rows; row_off += sub_m_cap) {
+                        const uint32_t cur_m = std::min(sub_m_cap, m_rows - row_off);
+                        BedUnpackIndexedParams up{};
+                        up.M = cur_m;
+                        up.M_pad = cur_m;
+                        up.N = n;
+                        up.bytes_per_snp = bytes_per_snp;
+                        up.row_stride = z_stride;
+                        up.row_offset = row_off;
+                        up.use_row_indices = use_row_indices;
+                        dim3 block_up(64u, 4u, 1u);
+                        dim3 grid_up((bytes_per_snp + 63u) / 64u, (cur_m + 3u) / 4u, 1u);
+                        bed2bit_unpack_panel_indexed_f32<<<grid_up, block_up, 0, ctx->stream>>>(
+                            d_packed,
+                            d_luts,
+                            d_row_idx,
+                            static_cast<float*>(ctx->buf_fvlmm_panel_z),
+                            up
+                        );
+                        if (!check_cuda(cudaGetLastError(), "gemm_fwd unpack_indexed launch", err_buf, err_cap)) {
+                            return fail_drain(-7);
+                        }
+                        if (!check_cublas(
+                                cublas.sgemm(
+                                    ctx->cublas,
+                                    CUBLAS_OP_N,
+                                    CUBLAS_OP_N,
+                                    static_cast<int>(rhs->k),
+                                    static_cast<int>(cur_m),
+                                    static_cast<int>(n),
+                                    &alpha,
+                                    static_cast<const float*>(rhs->buf),
+                                    static_cast<int>(rhs->k_pad),
+                                    static_cast<const float*>(ctx->buf_fvlmm_panel_z),
+                                    static_cast<int>(z_stride),
+                                    &beta,
+                                    static_cast<float*>(ctx->buf_out) + static_cast<size_t>(row_off) * static_cast<size_t>(rhs->k),
+                                    static_cast<int>(rhs->k)
+                                ),
+                                "cublasSgemm gemm_fwd",
+                                err_buf,
+                                err_cap
+                            )) {
+                            return fail_drain(-7);
+                        }
+                    }
+                } else if (err_buf && err_cap > 0u) {
+                    err_buf[0] = '\0';
+                }
+            }
+        }
+    }
+
+    if (!used_cublas) {
+        BedGemmParams params{};
+        params.M = m_rows;
+        params.N = n;
+        params.bytes_per_snp = bytes_per_snp;
+        params.padded_n = rhs->padded_n;
+        params.K = rhs->k;
+        params.K_pad = rhs->k_pad;
+        params.K_out_stride = rhs->k;
+        params.use_row_indices = use_row_indices;
+        params.n_strips = 1u;
+        params.strip_rows = m_rows;
+
+        if (rhs->k_tile == 1u) {
+            bed2bit_gemv_k1<<<(m_rows + 3u) / 4u, 128, 0, ctx->stream>>>(
+                d_packed,
+                d_luts,
+                static_cast<const float4*>(rhs->buf),
+                static_cast<float*>(ctx->buf_out),
+                params,
+                d_row_idx
+            );
+        } else {
+            dim3 grid(rhs->k_pad / rhs->k_tile, (m_rows + 31u) / 32u, 1u);
+            launch_fwd_tile(
+                rhs->k_tile, grid, ctx->stream,
+                d_packed,
+                d_luts,
+                static_cast<const float*>(rhs->buf),
+                static_cast<float*>(ctx->buf_out),
+                params,
+                d_row_idx
+            );
+        }
+        if (!check_cuda(cudaGetLastError(), tag, err_buf, err_cap)) {
+            return fail_drain(-7);
+        }
+    }
+
+    if (!check_cuda(cudaMemcpyAsync(out_y, ctx->buf_out, out_bytes, cudaMemcpyDeviceToHost, ctx->stream), "D2H out fwd", err_buf, err_cap) ||
+        !check_cuda(cudaStreamSynchronize(ctx->stream), "sync gemm_fwd", err_buf, err_cap)) {
+        return fail_drain(-7);
+    }
+    return 0;
+}
+
 int jx_cuda_bed2bit_gemm_fwd(
     JxCudaBed2BitCtx* ctx,
     const uint8_t* packed,
@@ -3217,46 +3385,21 @@ int jx_cuda_bed2bit_gemm_fwd(
         return -5;
     }
 
-    BedGemmParams params{};
-    params.M = m_rows;
-    params.N = n;
-    params.bytes_per_snp = bytes_per_snp;
-    params.padded_n = rhs->padded_n;
-    params.K = rhs->k;
-    params.K_pad = rhs->k_pad;
-    params.K_out_stride = rhs->k;
-    params.use_row_indices = row_indices ? 1u : 0u;
-    params.n_strips = 1u;
-    params.strip_rows = m_rows;
-
-    if (rhs->k_tile == 1u) {
-        bed2bit_gemv_k1<<<(m_rows + 3u) / 4u, 128, 0, ctx->stream>>>(
-            static_cast<const uint8_t*>(ctx->buf_packed),
-            static_cast<const float4*>(ctx->buf_luts),
-            static_cast<const float4*>(rhs->buf),
-            static_cast<float*>(ctx->buf_out),
-            params,
-            static_cast<const uint32_t*>(ctx->buf_row_idx)
-        );
-    } else {
-        dim3 grid(rhs->k_pad / rhs->k_tile, (m_rows + 31u) / 32u, 1u);
-        launch_fwd_tile(
-            rhs->k_tile, grid, ctx->stream,
-            static_cast<const uint8_t*>(ctx->buf_packed),
-            static_cast<const float4*>(ctx->buf_luts),
-            static_cast<const float*>(rhs->buf),
-            static_cast<float*>(ctx->buf_out),
-            params,
-            static_cast<const uint32_t*>(ctx->buf_row_idx)
-        );
-    }
-
-    if (!check_cuda(cudaGetLastError(), "gemm_fwd kernel launch", err_buf, err_cap) ||
-        !check_cuda(cudaMemcpyAsync(out_y, ctx->buf_out, out_bytes, cudaMemcpyDeviceToHost, ctx->stream), "D2H out fwd", err_buf, err_cap) ||
-        !check_cuda(cudaStreamSynchronize(ctx->stream), "sync gemm_fwd", err_buf, err_cap)) {
-        return -7;
-    }
-    return 0;
+    return run_cuda_gemm_fwd_on_buffers(
+        ctx,
+        static_cast<const uint8_t*>(ctx->buf_packed),
+        static_cast<const float4*>(ctx->buf_luts),
+        static_cast<const uint32_t*>(ctx->buf_row_idx),
+        row_indices ? 1u : 0u,
+        bytes_per_snp,
+        m_rows,
+        n,
+        rhs,
+        out_y,
+        "gemm_fwd kernel launch",
+        err_buf,
+        err_cap
+    );
 }
 
 int jx_cuda_bed2bit_gemm_fwd_resident_slice(
@@ -3306,38 +3449,21 @@ int jx_cuda_bed2bit_gemm_fwd_resident_slice(
         ? (static_cast<const uint32_t*>(mat->buf_row_idx) + static_cast<uint64_t>(row_start))
         : static_cast<const uint32_t*>(mat->buf_row_idx);
 
-    BedGemmParams params{};
-    params.M = row_count;
-    params.N = mat->n;
-    params.bytes_per_snp = mat->bytes_per_snp;
-    params.padded_n = rhs->padded_n;
-    params.K = rhs->k;
-    params.K_pad = rhs->k_pad;
-    params.K_out_stride = rhs->k;
-    params.use_row_indices = mat->use_row_indices;
-    params.n_strips = 1u;
-    params.strip_rows = row_count;
-
-    if (rhs->k_tile == 1u) {
-        bed2bit_gemv_k1<<<(row_count + 3u) / 4u, 128, 0, ctx->stream>>>(
-            slab_packed, slab_luts, static_cast<const float4*>(rhs->buf),
-            static_cast<float*>(ctx->buf_out), params, slab_ridx
-        );
-    } else {
-        dim3 grid(rhs->k_pad / rhs->k_tile, (row_count + 31u) / 32u, 1u);
-        launch_fwd_tile(
-            rhs->k_tile, grid, ctx->stream,
-            slab_packed, slab_luts, static_cast<const float*>(rhs->buf),
-            static_cast<float*>(ctx->buf_out), params, slab_ridx
-        );
-    }
-
-    if (!check_cuda(cudaGetLastError(), "gemm_fwd_resident_slice launch", err_buf, err_cap) ||
-        !check_cuda(cudaMemcpyAsync(out_y, ctx->buf_out, out_bytes, cudaMemcpyDeviceToHost, ctx->stream), "D2H out fwd_res", err_buf, err_cap) ||
-        !check_cuda(cudaStreamSynchronize(ctx->stream), "sync gemm_fwd_resident_slice", err_buf, err_cap)) {
-        return -7;
-    }
-    return 0;
+    return run_cuda_gemm_fwd_on_buffers(
+        ctx,
+        slab_packed,
+        slab_luts,
+        slab_ridx,
+        mat->use_row_indices,
+        mat->bytes_per_snp,
+        row_count,
+        mat->n,
+        rhs,
+        out_y,
+        "gemm_fwd_resident_slice launch",
+        err_buf,
+        err_cap
+    );
 }
 
 struct FvlmmGemmScratchPlan {

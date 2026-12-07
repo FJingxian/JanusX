@@ -167,6 +167,9 @@ struct JxMetalBed2BitCtx {
     id<MTLComputePipelineState> pso_sumsq_sg16 = nil;
     id<MTLComputePipelineState> pso_sumsq_sg32 = nil;
     id<MTLComputePipelineState> pso_unpack_panel = nil;
+    id<MTLComputePipelineState> pso_unpack_panel_slice = nil;
+    id<MTLComputePipelineState> pso_ld_diag_std = nil;
+    id<MTLComputePipelineState> pso_ld_to_r2_sym = nil;
     id<MTLComputePipelineState> pso_unpack_panel_indexed = nil;
     id<MTLComputePipelineState> pso_panel_row_sumsq = nil;
     id<MTLComputePipelineState> pso_unpack_panel_f16 = nil;
@@ -684,6 +687,9 @@ JxMetalBed2BitCtx* jx_metal_bed2bit_create(
         ctx->pso_sumsq_sg16 = make_pso(device, lib, "bed2bit_fvlmm_row_sumsq_sg16", err_buf, err_cap);
         ctx->pso_sumsq_sg32 = make_pso(device, lib, "bed2bit_fvlmm_row_sumsq_sg32", err_buf, err_cap);
         ctx->pso_unpack_panel = make_pso(device, lib, "bed2bit_unpack_panel_f32", err_buf, err_cap);
+        ctx->pso_unpack_panel_slice = make_pso(device, lib, "bed2bit_unpack_panel_slice_f32", err_buf, err_cap);
+        ctx->pso_ld_diag_std = make_pso(device, lib, "ld_gram_diag_std_f32", err_buf, err_cap);
+        ctx->pso_ld_to_r2_sym = make_pso(device, lib, "ld_gram_to_r2_sym_f32", err_buf, err_cap);
         ctx->pso_unpack_panel_indexed = make_pso(device, lib, "bed2bit_unpack_panel_indexed_f32", err_buf, err_cap);
         ctx->pso_panel_row_sumsq = make_pso(device, lib, "bed2bit_panel_row_sumsq_f32", err_buf, err_cap);
         ctx->pso_unpack_panel_f16 = make_pso(device, lib, "bed2bit_unpack_panel_f16", err_buf, err_cap);
@@ -695,6 +701,7 @@ JxMetalBed2BitCtx* jx_metal_bed2bit_create(
             !ctx->pso_zt_k1 || !ctx->pso_red_k1 || !ctx->pso_zt_sg8 || !ctx->pso_zt_sg16 ||
             !ctx->pso_zt_sg32 || !ctx->pso_red_rm || !ctx->pso_sumsq_sg8 ||
             !ctx->pso_sumsq_sg16 || !ctx->pso_sumsq_sg32 || !ctx->pso_unpack_panel ||
+            !ctx->pso_unpack_panel_slice || !ctx->pso_ld_diag_std || !ctx->pso_ld_to_r2_sym ||
             !ctx->pso_unpack_panel_indexed || !ctx->pso_panel_row_sumsq ||
             !ctx->pso_unpack_panel_f16 || !ctx->pso_resident_ss ||
             !ctx->pso_resident_ss_batch || !ctx->pso_resident_ss_batch_bin) {
@@ -3204,6 +3211,340 @@ int jx_metal_bed2bit_gemm_adj_chunk(
             err_buf,
             err_cap
         );
+    }
+}
+
+struct BedUnpackSliceParams {
+    uint32_t M;
+    uint32_t cur_N;
+    uint32_t bytes_per_snp;
+    uint32_t byte_offset;
+    uint32_t cur_bytes;
+    uint32_t row_stride;
+};
+
+struct LdNormParams {
+    uint32_t M;
+    uint32_t row_stride;
+};
+
+// Computes symmetric LD r^2 matrix from G(m_rows, m_rows) = X_2bit(m_rows, n) * X_2bit(m_rows, n)^T
+// in f32 row-major layout (`out_gram_f32[i * m_rows + j]`), slabbing along the sample dimension
+// so the unpacked panel stays <= 128 MiB and normalizing G -> r^2 in-VRAM.
+// Returns 1 on success (already normalized symmetric r^2), < 0 on error.
+int jx_metal_bed2bit_ld_syrk_f32(
+    JxMetalBed2BitCtx* ctx,
+    const uint8_t* packed_ptr,
+    size_t packed_len,
+    uint32_t bytes_per_snp,
+    const float* lut4_ptr,
+    uint32_t m_rows,
+    uint32_t n,
+    float* out_gram_f32,
+    size_t out_gram_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !packed_ptr || !lut4_ptr || !out_gram_f32) {
+        write_err(err_buf, err_cap, "Null argument to jx_metal_bed2bit_ld_syrk_f32");
+        return -1;
+    }
+    if (m_rows == 0u || n == 0u || bytes_per_snp == 0u) {
+        return 0;
+    }
+    const uint32_t expected_bps = (n / 4u) + ((n & 3u) != 0u);
+    if (bytes_per_snp != expected_bps) {
+        write_err(err_buf, err_cap, "bytes_per_snp mismatch in jx_metal_bed2bit_ld_syrk_f32");
+        return -2;
+    }
+    const size_t need_packed = static_cast<size_t>(m_rows) * static_cast<size_t>(bytes_per_snp);
+    const size_t need_out = static_cast<size_t>(m_rows) * static_cast<size_t>(m_rows);
+    if (packed_len < need_packed || out_gram_len < need_out) {
+        write_err(err_buf, err_cap, "Buffer length too small in jx_metal_bed2bit_ld_syrk_f32");
+        return -2;
+    }
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lock(ctx->staging_mu);
+
+        NSUInteger gram_row_bytes = 0u;
+        size_t gram_bytes = 0u;
+        if (!grm_f32_fits_mps_budget(ctx, m_rows, &gram_row_bytes, &gram_bytes)) {
+            write_err(err_buf, err_cap, "LD Gram f32 matrix exceeds Metal working-set budget");
+            return -4;
+        }
+        const size_t gram_row_stride = static_cast<size_t>(gram_row_bytes / sizeof(float));
+
+        // Slab along the sample dimension (in bytes = 4 samples) to cap panel <= 128 MiB.
+        constexpr size_t MAX_PANEL_BYTES = 128u * 1024u * 1024u;
+        const size_t max_cols = std::max<size_t>(
+            64u,
+            (MAX_PANEL_BYTES / std::max<size_t>(static_cast<size_t>(m_rows) * sizeof(float), 4u)) & ~static_cast<size_t>(3u)
+        );
+        const uint32_t slab_bytes_cap = static_cast<uint32_t>(
+            std::min<size_t>(bytes_per_snp, std::max<size_t>(1u, max_cols / 4u))
+        );
+        const uint32_t max_cur_n = std::min(n, slab_bytes_cap * 4u);
+        const NSUInteger max_panel_row_bytes =
+            [MPSMatrixDescriptor rowBytesForColumns:max_cur_n dataType:MPSDataTypeFloat32];
+        if (max_panel_row_bytes == 0u || (max_panel_row_bytes % sizeof(float)) != 0u) {
+            write_err(err_buf, err_cap, "Invalid MPS panel rowBytes alignment for LD SYRK");
+            return -3;
+        }
+        const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
+        const size_t panel_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(max_panel_row_bytes);
+        if (ctx->max_working_set_bytes > 0u) {
+            const uint64_t total_need = static_cast<uint64_t>(need_packed)
+                + static_cast<uint64_t>(luts_bytes)
+                + static_cast<uint64_t>(panel_bytes)
+                + static_cast<uint64_t>(gram_bytes);
+            const uint64_t budget_80 = (ctx->max_working_set_bytes / 5u) * 4u;
+            if (total_need > budget_80) {
+                write_err(err_buf, err_cap, "LD SYRK working buffers exceed Metal 80% memory ceiling");
+                return -4;
+            }
+        }
+        if (!ensure_shared_buffer(ctx->device, ctx->buf_packed, ctx->cap_packed, need_packed, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_luts, ctx->cap_luts, luts_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_grm_panel, ctx->cap_grm_panel, panel_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_grm_out, ctx->cap_grm_out, gram_bytes, err_buf, err_cap)) {
+            return -5;
+        }
+
+        std::memcpy([ctx->buf_packed contents], packed_ptr, need_packed);
+        std::memcpy([ctx->buf_luts contents], lut4_ptr, luts_bytes);
+
+        MPSMatrixDescriptor* gram_desc =
+            [MPSMatrixDescriptor matrixDescriptorWithRows:m_rows
+                                                 columns:m_rows
+                                                rowBytes:gram_row_bytes
+                                                dataType:MPSDataTypeFloat32];
+        MPSMatrix* mat_gram = [[MPSMatrix alloc] initWithBuffer:ctx->buf_grm_out descriptor:gram_desc];
+        if (mat_gram == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create MPSMatrix for LD Gram output");
+            return -6;
+        }
+
+        uint32_t tile_m = m_rows;
+        uint32_t n_tiles = 1u;
+        if (m_rows >= 512u) {
+            const uint32_t target_tiles = 4u;
+            tile_m = round_up_u32((m_rows + target_tiles - 1u) / target_tiles, 16u);
+            n_tiles = (m_rows + tile_m - 1u) / tile_m;
+        }
+
+        // Cache MPSMatrixMultiplication kernels across full-size accumulation slabs (beta = 1.0).
+        const size_t n_tile_pairs = static_cast<size_t>(n_tiles) * static_cast<size_t>(n_tiles + 1u) / 2u;
+        std::vector<MPSMatrixMultiplication*> cached_mm_acc(n_tile_pairs, nil);
+        MPSMatrix* cached_full_panel = nil;
+
+        auto commit_and_wait = [&](id<MTLCommandBuffer> cmd, const char* label) -> bool {
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            if ([cmd status] != MTLCommandBufferStatusCompleted) {
+                std::string msg = label;
+                if ([cmd error] != nil) {
+                    msg += ": ";
+                    msg += [[[cmd error] localizedDescription] UTF8String];
+                }
+                write_err(err_buf, err_cap, msg);
+                return false;
+            }
+            return true;
+        };
+
+        constexpr uint32_t MAX_SLABS_PER_CB = 8u;
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        if (cb == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create command buffer for LD SYRK");
+            return -7;
+        }
+        uint32_t slabs_in_cb = 0u;
+
+        for (uint32_t byte_off = 0u; byte_off < bytes_per_snp; byte_off += slab_bytes_cap) {
+            const uint32_t cur_bytes = std::min(slab_bytes_cap, bytes_per_snp - byte_off);
+            const uint32_t s_start = byte_off * 4u;
+            const uint32_t cur_n = std::min(cur_bytes * 4u, n - s_start);
+            const bool is_full_slab = (cur_n == max_cur_n);
+            const NSUInteger cur_panel_row_bytes = is_full_slab
+                ? max_panel_row_bytes
+                : [MPSMatrixDescriptor rowBytesForColumns:cur_n dataType:MPSDataTypeFloat32];
+            if (cur_panel_row_bytes == 0u || (cur_panel_row_bytes % sizeof(float)) != 0u) {
+                write_err(err_buf, err_cap, "Invalid MPS slab panel rowBytes alignment for LD SYRK");
+                return -3;
+            }
+            const uint32_t cur_panel_row_stride = static_cast<uint32_t>(cur_panel_row_bytes / sizeof(float));
+
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            if (enc == nil) {
+                write_err(err_buf, err_cap, "Metal failed to create compute encoder for LD unpack");
+                return -8;
+            }
+            BedUnpackSliceParams up{};
+            up.M = m_rows;
+            up.cur_N = cur_n;
+            up.bytes_per_snp = bytes_per_snp;
+            up.byte_offset = byte_off;
+            up.cur_bytes = cur_bytes;
+            up.row_stride = cur_panel_row_stride;
+            [enc setComputePipelineState:ctx->pso_unpack_panel_slice];
+            [enc setBuffer:ctx->buf_packed offset:0 atIndex:0];
+            [enc setBuffer:ctx->buf_luts offset:0 atIndex:1];
+            [enc setBuffer:ctx->buf_grm_panel offset:0 atIndex:2];
+            [enc setBytes:&up length:sizeof(up) atIndex:3];
+            const NSUInteger tg_x = 64u;
+            const NSUInteger tg_y = 4u;
+            [enc dispatchThreadgroups:MTLSizeMake((cur_bytes + tg_x - 1u) / tg_x,
+                                                  (m_rows + tg_y - 1u) / tg_y,
+                                                  1u)
+                threadsPerThreadgroup:MTLSizeMake(tg_x, tg_y, 1u)];
+            [enc endEncoding];
+
+            MPSMatrix* mat_panel = nil;
+            if (is_full_slab) {
+                if (cached_full_panel == nil) {
+                    MPSMatrixDescriptor* panel_desc =
+                        [MPSMatrixDescriptor matrixDescriptorWithRows:m_rows
+                                                             columns:cur_n
+                                                            rowBytes:cur_panel_row_bytes
+                                                            dataType:MPSDataTypeFloat32];
+                    cached_full_panel = [[MPSMatrix alloc] initWithBuffer:ctx->buf_grm_panel descriptor:panel_desc];
+                }
+                mat_panel = cached_full_panel;
+            } else {
+                MPSMatrixDescriptor* panel_desc =
+                    [MPSMatrixDescriptor matrixDescriptorWithRows:m_rows
+                                                         columns:cur_n
+                                                        rowBytes:cur_panel_row_bytes
+                                                        dataType:MPSDataTypeFloat32];
+                mat_panel = [[MPSMatrix alloc] initWithBuffer:ctx->buf_grm_panel descriptor:panel_desc];
+            }
+            if (mat_panel == nil) {
+                write_err(err_buf, err_cap, "Metal failed to create panel MPSMatrix for LD SYRK");
+                return -9;
+            }
+
+            const double beta_val = (byte_off == 0u) ? 0.0 : 1.0;
+            size_t pair_idx = 0u;
+            for (uint32_t ti = 0u; ti < n_tiles; ++ti) {
+                const uint32_t row_start = ti * tile_m;
+                const uint32_t ti_m = std::min(tile_m, m_rows - row_start);
+                for (uint32_t tj = 0u; tj <= ti; ++tj, ++pair_idx) {
+                    const uint32_t col_start = tj * tile_m;
+                    const uint32_t tj_m = std::min(tile_m, m_rows - col_start);
+                    MPSMatrixMultiplication* mm = nil;
+                    if (is_full_slab && beta_val == 1.0) {
+                        if (cached_mm_acc[pair_idx] == nil) {
+                            cached_mm_acc[pair_idx] = [[MPSMatrixMultiplication alloc]
+                                initWithDevice:ctx->device
+                                 transposeLeft:NO
+                                transposeRight:YES
+                                    resultRows:ti_m
+                                 resultColumns:tj_m
+                               interiorColumns:cur_n
+                                         alpha:1.0
+                                          beta:1.0];
+                        }
+                        mm = cached_mm_acc[pair_idx];
+                    } else {
+                        mm = [[MPSMatrixMultiplication alloc]
+                            initWithDevice:ctx->device
+                             transposeLeft:NO
+                            transposeRight:YES
+                                resultRows:ti_m
+                             resultColumns:tj_m
+                           interiorColumns:cur_n
+                                     alpha:1.0
+                                      beta:beta_val];
+                    }
+                    if (mm == nil) {
+                        write_err(err_buf, err_cap, "Metal failed to create MPSMatrixMultiplication for LD SYRK");
+                        return -9;
+                    }
+                    mm.leftMatrixOrigin = MTLOriginMake(row_start, 0u, 0u);
+                    mm.rightMatrixOrigin = MTLOriginMake(col_start, 0u, 0u);
+                    mm.resultMatrixOrigin = MTLOriginMake(row_start, col_start, 0u);
+                    [mm encodeToCommandBuffer:cb
+                                   leftMatrix:mat_panel
+                                  rightMatrix:mat_panel
+                                 resultMatrix:mat_gram];
+                }
+            }
+
+            slabs_in_cb += 1u;
+            const bool has_more = (byte_off + slab_bytes_cap < bytes_per_snp);
+            if (has_more && slabs_in_cb >= MAX_SLABS_PER_CB) {
+                if (!commit_and_wait(cb, "Metal LD SYRK slab batch failed")) {
+                    return -10;
+                }
+                cb = [ctx->queue commandBuffer];
+                if (cb == nil) {
+                    write_err(err_buf, err_cap, "Metal failed to create command buffer for LD SYRK");
+                    return -7;
+                }
+                slabs_in_cb = 0u;
+            }
+        }
+
+        // Normalize lower-triangle Gram -> symmetric r^2 in-place on GPU.
+        // Reuse buf_luts (4 * m_rows floats >= (m_rows + 1) floats) for std_buf + bad_flag.
+        if (!commit_and_wait(cb, "Metal LD SYRK MPS command buffer failed")) {
+            return -10;
+        }
+        const size_t flag_offset = static_cast<size_t>(m_rows) * sizeof(float);
+        auto* bad_flag_ptr = reinterpret_cast<uint32_t*>(
+            static_cast<uint8_t*>([ctx->buf_luts contents]) + flag_offset
+        );
+        *bad_flag_ptr = 0u;
+
+        id<MTLCommandBuffer> cb_norm = [ctx->queue commandBuffer];
+        if (cb_norm == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create command buffer for LD norm");
+            return -7;
+        }
+        id<MTLComputeCommandEncoder> enc_norm = [cb_norm computeCommandEncoder];
+        if (enc_norm == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create compute encoder for LD norm");
+            return -8;
+        }
+        LdNormParams np{};
+        np.M = m_rows;
+        np.row_stride = static_cast<uint32_t>(gram_row_stride);
+        [enc_norm setComputePipelineState:ctx->pso_ld_diag_std];
+        [enc_norm setBuffer:ctx->buf_grm_out offset:0 atIndex:0];
+        [enc_norm setBuffer:ctx->buf_luts offset:0 atIndex:1];
+        [enc_norm setBuffer:ctx->buf_luts offset:flag_offset atIndex:2];
+        [enc_norm setBytes:&np length:sizeof(np) atIndex:3];
+        [enc_norm dispatchThreadgroups:MTLSizeMake((m_rows + 255u) / 256u, 1u, 1u)
+                 threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+        [enc_norm setComputePipelineState:ctx->pso_ld_to_r2_sym];
+        [enc_norm setBuffer:ctx->buf_grm_out offset:0 atIndex:0];
+        [enc_norm setBuffer:ctx->buf_luts offset:0 atIndex:1];
+        [enc_norm setBytes:&np length:sizeof(np) atIndex:2];
+        [enc_norm dispatchThreadgroups:MTLSizeMake((m_rows + 15u) / 16u, (m_rows + 15u) / 16u, 1u)
+                 threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+        [enc_norm endEncoding];
+
+        if (!commit_and_wait(cb_norm, "Metal LD norm command buffer failed")) {
+            return -10;
+        }
+        if (*bad_flag_ptr != 0u) {
+            write_err(err_buf, err_cap, "Non-finite LD Gram diagonal from Metal backend");
+            return -11;
+        }
+
+        const float* gram_src = static_cast<const float*>([ctx->buf_grm_out contents]);
+        if (gram_row_stride == static_cast<size_t>(m_rows)) {
+            std::memcpy(out_gram_f32, gram_src, need_out * sizeof(float));
+        } else {
+            const size_t row_bytes_out = static_cast<size_t>(m_rows) * sizeof(float);
+            for (uint32_t i = 0u; i < m_rows; ++i) {
+                const float* src_row = gram_src + static_cast<size_t>(i) * gram_row_stride;
+                float* dst_row = out_gram_f32 + static_cast<size_t>(i) * static_cast<size_t>(m_rows);
+                std::memcpy(dst_row, src_row, row_bytes_out);
+            }
+        }
+        return 1;
     }
 }
 

@@ -677,6 +677,90 @@ kernel void bed2bit_unpack_panel_f32(
     }
 }
 
+struct BedUnpackSliceParams {
+    uint M;
+    uint cur_N;
+    uint bytes_per_snp;
+    uint byte_offset;
+    uint cur_bytes;
+    uint row_stride;
+};
+
+kernel void bed2bit_unpack_panel_slice_f32(
+    device const uchar*            packed   [[buffer(0)]],
+    device const float4*           row_luts [[buffer(1)]],
+    device float*                  panel    [[buffer(2)]], // [M, row_stride] row-major
+    constant BedUnpackSliceParams& p        [[buffer(3)]],
+    uint2 gid                               [[thread_position_in_grid]]
+) {
+    uint b = gid.x;
+    uint row = gid.y;
+    if (b >= p.cur_bytes || row >= p.M) return;
+
+    uint byte_u8 = uint(packed[ulong(row) * ulong(p.bytes_per_snp) + ulong(p.byte_offset + b)]);
+    float4 lut = row_luts[row];
+    uint col = b * 4u;
+    ulong dst_base = ulong(row) * ulong(p.row_stride) + ulong(col);
+    if (col + 3u < p.cur_N) {
+        panel[dst_base]      = decode_2bit(byte_u8 & 3u, lut);
+        panel[dst_base + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut);
+        panel[dst_base + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut);
+        panel[dst_base + 3u] = decode_2bit((byte_u8 >> 6u) & 3u, lut);
+    } else {
+        if (col < p.cur_N)      panel[dst_base]      = decode_2bit(byte_u8 & 3u, lut);
+        if (col + 1u < p.cur_N) panel[dst_base + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut);
+        if (col + 2u < p.cur_N) panel[dst_base + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut);
+    }
+}
+
+struct LdNormParams {
+    uint M;
+    uint row_stride;
+};
+
+kernel void ld_gram_diag_std_f32(
+    device float*            gram     [[buffer(0)]],
+    device float*            std_buf  [[buffer(1)]],
+    device atomic_uint*      bad_flag [[buffer(2)]],
+    constant LdNormParams&   p        [[buffer(3)]],
+    uint                     i        [[thread_position_in_grid]]
+) {
+    if (i >= p.M) return;
+    ulong idx = ulong(i) * ulong(p.row_stride) + ulong(i);
+    float d = gram[idx];
+    if (!isfinite(d)) {
+        atomic_store_explicit(bad_flag, 1u, memory_order_relaxed);
+        std_buf[i] = 0.0f;
+    } else {
+        std_buf[i] = sqrt(max(d, 0.0f));
+    }
+    gram[idx] = 1.0f;
+}
+
+kernel void ld_gram_to_r2_sym_f32(
+    device float*          gram    [[buffer(0)]],
+    device const float*    std_buf [[buffer(1)]],
+    constant LdNormParams& p       [[buffer(2)]],
+    uint2                  tgid    [[threadgroup_position_in_grid]],
+    uint2                  gid     [[thread_position_in_grid]]
+) {
+    if (tgid.x > tgid.y) return;
+    uint col = gid.x;
+    uint row = gid.y;
+    if (row >= p.M || col >= row) return;
+    ulong lo_idx = ulong(row) * ulong(p.row_stride) + ulong(col);
+    float cov = gram[lo_idx];
+    float den = std_buf[row] * std_buf[col];
+    float corr = (den > 1e-20f) ? (cov / den) : 0.0f;
+    float r2 = corr * corr;
+    if (!isfinite(r2)) {
+        r2 = 0.0f;
+    }
+    r2 = clamp(r2, 0.0f, 1.0f);
+    gram[lo_idx] = r2;
+    gram[ulong(col) * ulong(p.row_stride) + ulong(row)] = r2;
+}
+
 struct BedUnpackIndexedParams {
     uint M;
     uint N;

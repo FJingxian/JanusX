@@ -79,6 +79,57 @@ fn resolve_ld_r2_kernel() -> LdR2Kernel {
 }
 
 #[inline]
+fn ld_gpu_enabled() -> bool {
+    !matches!(
+        std::env::var("JX_LD_GPU")
+            .unwrap_or_else(|_| "1".to_string())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+/// Minimum LD block size and FLOP-equivalent (`m * m * n`) for `Auto` mode GPU offload.
+/// Explicit `Force` mode (`-device gpu0`, `JX_BED2BIT_GPU=1|cuda|metal|ascend`) bypasses this.
+const LD_AUTO_GPU_MIN_M: usize = 512;
+const LD_AUTO_GPU_MIN_WORK: u64 = 2_000_000_000;
+
+fn resolve_ld_gpu_context(
+    m: usize,
+    n_samples: usize,
+) -> PyResult<Option<Arc<crate::bed2bit_gpu::Bed2BitGpuContext>>> {
+    if resolve_ld_r2_kernel() != LdR2Kernel::Blas || !ld_gpu_enabled() || m <= 1 {
+        return Ok(None);
+    }
+    if crate::bed2bit_gpu::Bed2BitGpuMode::from_env() == crate::bed2bit_gpu::Bed2BitGpuMode::Auto {
+        let work = (m as u64)
+            .saturating_mul(m as u64)
+            .saturating_mul(n_samples as u64);
+        if m < LD_AUTO_GPU_MIN_M || work < LD_AUTO_GPU_MIN_WORK {
+            return Ok(None);
+        }
+    }
+    crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(m, m, n_samples)
+        .map_err(crate::bed2bit_gpu::Bed2BitGpuInitError::new_err)
+}
+
+#[inline]
+fn ld_timing_enabled() -> bool {
+    for var in ["JX_LD_TIMING", "JX_GWAS_TIMING"] {
+        if let Ok(raw) = std::env::var(var) {
+            if matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
 fn effective_threads(threads: usize) -> usize {
     if threads > 0 {
         threads
@@ -1085,7 +1136,134 @@ fn ld_r2_matrix_from_packed_rows_bitwise(
     Ok(out)
 }
 
-fn ld_r2_matrix_from_packed_rows_blas(
+fn try_ld_r2_matrix_from_packed_rows_gpu(
+    gpu_ctx: &crate::bed2bit_gpu::Bed2BitGpuContext,
+    packed_rows: &[u8],
+    m: usize,
+    bytes_per_snp: usize,
+    n_samples: usize,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) -> Result<Vec<f32>, String> {
+    if !gpu_ctx.can_hold_grm_f32(m) {
+        return Err(format!(
+            "LD Gram matrix ({m}x{m} f32) exceeds {} working-set budget",
+            gpu_ctx.backend_tag()
+        ));
+    }
+    let t0 = std::time::Instant::now();
+    let byte_lut = packed_byte_lut();
+    let mut lut4 = vec![0.0_f32; m.saturating_mul(4)];
+    {
+        let mut run = || {
+            lut4.par_chunks_mut(4).enumerate().for_each(|(i, dst)| {
+                let row = &packed_rows[i * bytes_per_snp..(i + 1) * bytes_per_snp];
+                let st = compute_packed_row_stats(row, n_samples, byte_lut);
+                let mean_g = st.mean as f32;
+                // Missing code (0b01) maps to 0 after centering,
+                // equivalent to mean-impute then center.
+                dst[0] = 0.0_f32 - mean_g;
+                dst[1] = 0.0_f32;
+                dst[2] = 1.0_f32 - mean_g;
+                dst[3] = 2.0_f32 - mean_g;
+            });
+        };
+        if let Some(tp) = pool {
+            tp.install(run);
+        } else {
+            run();
+        }
+    }
+    let t_lut = t0.elapsed();
+
+    let t_syrk_start = std::time::Instant::now();
+    let mut gram = vec![0.0_f32; m.saturating_mul(m)];
+    let normalized_on_device =
+        gpu_ctx.ld_syrk_f32(packed_rows, bytes_per_snp, &lut4, m, n_samples, &mut gram)?;
+    let t_syrk = t_syrk_start.elapsed();
+
+    let t_norm_start = std::time::Instant::now();
+    if !normalized_on_device {
+        normalize_lower_gram_to_r2_sym(&mut gram, m, gpu_ctx.backend_tag(), pool)?;
+    }
+    if ld_timing_enabled() {
+        let t_norm = t_norm_start.elapsed();
+        eprintln!(
+            "[ld] r2_matrix backend={} m={} n={} total={:.3}s (lut={:.3}s syrk={:.3}s norm={:.3}s)",
+            gpu_ctx.backend_tag(),
+            m,
+            n_samples,
+            t0.elapsed().as_secs_f64(),
+            t_lut.as_secs_f64(),
+            t_syrk.as_secs_f64(),
+            t_norm.as_secs_f64()
+        );
+    }
+    Ok(gram)
+}
+
+/// Normalizes the row-major lower triangle of `gram(m, m)` into a symmetric `r^2` matrix
+/// using parallel row normalization followed by 64x64 cache-blocked mirroring.
+fn normalize_lower_gram_to_r2_sym(
+    gram: &mut [f32],
+    m: usize,
+    backend_tag: &str,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) -> Result<(), String> {
+    let mut std_vec = vec![0.0_f32; m];
+    for i in 0..m {
+        let d = gram[i * m + i];
+        if !d.is_finite() {
+            return Err(format!(
+                "non-finite LD Gram diagonal at row {i} from {backend_tag} backend"
+            ));
+        }
+        std_vec[i] = d.max(0.0_f32).sqrt();
+    }
+    let eps = 1e-20_f32;
+    {
+        let mut run = || {
+            gram.par_chunks_mut(m).enumerate().for_each(|(row, slice)| {
+                let s_row = std_vec[row];
+                for col in 0..row {
+                    let den = s_row * std_vec[col];
+                    let corr = if den > eps { slice[col] / den } else { 0.0_f32 };
+                    let mut r2 = corr * corr;
+                    if !r2.is_finite() {
+                        r2 = 0.0_f32;
+                    }
+                    slice[col] = r2.clamp(0.0_f32, 1.0_f32);
+                }
+                slice[row] = 1.0_f32;
+            });
+        };
+        if let Some(tp) = pool {
+            tp.install(run);
+        } else {
+            run();
+        }
+    }
+    const TILE: usize = 64;
+    let mut bi = 0usize;
+    while bi < m {
+        let bi_end = (bi + TILE).min(m);
+        let mut bj = 0usize;
+        while bj <= bi {
+            let bj_end = (bj + TILE).min(m);
+            for row in bi..bi_end {
+                let row_off = row * m;
+                let col_limit = bj_end.min(row);
+                for col in bj..col_limit {
+                    gram[col * m + row] = gram[row_off + col];
+                }
+            }
+            bj += TILE;
+        }
+        bi += TILE;
+    }
+    Ok(())
+}
+
+fn ld_r2_matrix_from_packed_rows_blas_cpu(
     packed_rows: &[u8],
     m: usize,
     bytes_per_snp: usize,
@@ -1109,6 +1287,7 @@ fn ld_r2_matrix_from_packed_rows_blas(
         return Err("n_samples must be > 0".to_string());
     }
 
+    let t0 = std::time::Instant::now();
     let total_threads = effective_threads(threads);
     let pool = get_cached_pool(total_threads).map_err(|e| e.to_string())?;
     let byte_lut = packed_byte_lut();
@@ -1187,7 +1366,63 @@ fn ld_r2_matrix_from_packed_rows_blas(
             out[col * m + row] = rr;
         }
     }
+    if ld_timing_enabled() {
+        eprintln!(
+            "[ld] r2_matrix backend=cpu_blas m={} n={} total={:.3}s",
+            m,
+            n_samples,
+            t0.elapsed().as_secs_f64()
+        );
+    }
     Ok(out)
+}
+
+fn ld_r2_matrix_from_packed_rows_blas(
+    packed_rows: &[u8],
+    m: usize,
+    bytes_per_snp: usize,
+    n_samples: usize,
+    threads: usize,
+    gpu_ctx: Option<&Arc<crate::bed2bit_gpu::Bed2BitGpuContext>>,
+) -> Result<Vec<f32>, String> {
+    if m == 0 {
+        return Ok(Vec::new());
+    }
+    if m == 1 {
+        return Ok(vec![1.0_f32]);
+    }
+    if packed_rows.len() != m.saturating_mul(bytes_per_snp) {
+        return Err(format!(
+            "packed row length mismatch: got {}, expected {}",
+            packed_rows.len(),
+            m.saturating_mul(bytes_per_snp)
+        ));
+    }
+    if n_samples == 0 {
+        return Err("n_samples must be > 0".to_string());
+    }
+
+    if let Some(ctx) = gpu_ctx {
+        let total_threads = effective_threads(threads);
+        let pool = get_cached_pool(total_threads).map_err(|e| e.to_string())?;
+        match try_ld_r2_matrix_from_packed_rows_gpu(
+            ctx,
+            packed_rows,
+            m,
+            bytes_per_snp,
+            n_samples,
+            pool.as_ref(),
+        ) {
+            Ok(out) => return Ok(out),
+            Err(e) => {
+                if ld_timing_enabled() {
+                    eprintln!("[ld] gpu_syrk fallback to cpu_blas: {e}");
+                }
+            }
+        }
+    }
+
+    ld_r2_matrix_from_packed_rows_blas_cpu(packed_rows, m, bytes_per_snp, n_samples, threads)
 }
 
 #[cfg(test)]
@@ -1321,26 +1556,26 @@ fn ld_r2_matrix_from_packed_rows(
     bytes_per_snp: usize,
     n_samples: usize,
     threads: usize,
+    gpu_ctx: Option<&Arc<crate::bed2bit_gpu::Bed2BitGpuContext>>,
 ) -> Result<Vec<f32>, String> {
     match resolve_ld_r2_kernel() {
         LdR2Kernel::Bitwise => {
             ld_r2_matrix_from_packed_rows_bitwise(packed_rows, m, bytes_per_snp, n_samples, threads)
         }
-        LdR2Kernel::Blas => {
-            ld_r2_matrix_from_packed_rows_blas(packed_rows, m, bytes_per_snp, n_samples, threads)
-                .or_else(|e_blas| {
-                    ld_r2_matrix_from_packed_rows_bitwise(
-                        packed_rows,
-                        m,
-                        bytes_per_snp,
-                        n_samples,
-                        threads,
-                    )
-                    .map_err(|e_bw| {
-                        format!("LD BLAS path failed: {e_blas}; bitwise fallback failed: {e_bw}")
-                    })
+        LdR2Kernel::Blas => ld_r2_matrix_from_packed_rows_blas(
+            packed_rows,
+            m,
+            bytes_per_snp,
+            n_samples,
+            threads,
+            gpu_ctx,
+        )
+        .or_else(|e_blas| {
+            ld_r2_matrix_from_packed_rows_bitwise(packed_rows, m, bytes_per_snp, n_samples, threads)
+                .map_err(|e_bw| {
+                    format!("LD BLAS path failed: {e_blas}; bitwise fallback failed: {e_bw}")
                 })
-        }
+        }),
     }
 }
 
@@ -5056,6 +5291,7 @@ pub fn bed_ldblock_r2_rust<'py>(
         ));
     }
     let bytes_per_snp = (n_samples + 3) / 4;
+    let gpu_ctx = resolve_ld_gpu_context(selected_idx.len(), n_samples)?;
 
     let r2_vec = py
         .detach(|| -> Result<Vec<f32>, String> {
@@ -5067,6 +5303,7 @@ pub fn bed_ldblock_r2_rust<'py>(
                 bytes_per_snp,
                 n_samples,
                 threads,
+                gpu_ctx.as_ref(),
             )
         })
         .map_err(map_err_string_to_py)?;
@@ -5155,5 +5392,133 @@ mod tests {
                 assert_eq!(r[row * 3 + col], r[col * 3 + row]);
             }
         }
+    }
+
+    #[test]
+    fn ld_r2_gpu_syrk_matches_cpu_blas_small_missing_and_monomorphic() {
+        let Ok(ctx) = crate::bed2bit_gpu::Bed2BitGpuContext::global() else {
+            return;
+        };
+        for &(m, n_samples) in &[(16usize, 13usize), (48usize, 67usize)] {
+            let bps = (n_samples + 3) / 4;
+            let mut packed = vec![0u8; m * bps];
+            for r in 0..m {
+                let row = &mut packed[r * bps..(r + 1) * bps];
+                if r == 0 {
+                    // Monomorphic all-00 row
+                    row.fill(0x00);
+                } else if r == 1 {
+                    // All-missing 01 row
+                    row.fill(0x55);
+                } else {
+                    for (b, slot) in row.iter_mut().enumerate() {
+                        *slot = ((r * 73 + b * 37 + 19) % 251) as u8;
+                    }
+                }
+            }
+            let cpu = ld_r2_matrix_from_packed_rows_blas_cpu(&packed, m, bps, n_samples, 2)
+                .expect("cpu blas r2");
+            let gpu = try_ld_r2_matrix_from_packed_rows_gpu(&ctx, &packed, m, bps, n_samples, None)
+                .expect("gpu syrk r2");
+            assert_eq!(gpu.len(), cpu.len());
+            let mut max_abs = 0.0_f32;
+            for i in 0..m {
+                assert_eq!(gpu[i * m + i], 1.0_f32, "diag mismatch at {i}");
+                for j in 0..m {
+                    let g = gpu[i * m + j];
+                    let c = cpu[i * m + j];
+                    assert!(g.is_finite() && (0.0..=1.0).contains(&g));
+                    assert_eq!(g, gpu[j * m + i], "symmetry mismatch ({i},{j})");
+                    if (i == 0 || i == 1 || j == 0 || j == 1) && i != j {
+                        assert_eq!(g, 0.0_f32, "monomorphic/missing off-diag ({i},{j})={g}");
+                    }
+                    let d = (g - c).abs();
+                    if d > max_abs {
+                        max_abs = d;
+                    }
+                }
+            }
+            assert!(
+                max_abs < 1e-4,
+                "GPU vs CPU LD r2 mismatch (m={m}, n={n_samples}): max_abs={max_abs:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn ld_r2_gpu_syrk_matches_cpu_blas_tiled_large_m() {
+        let Ok(ctx) = crate::bed2bit_gpu::Bed2BitGpuContext::global() else {
+            return;
+        };
+        // m >= 512 exercises Metal's 4x4 lower-triangle tiling path.
+        let m = 540usize;
+        let n_samples = 123usize;
+        let bps = (n_samples + 3) / 4;
+        let mut packed = vec![0u8; m * bps];
+        for r in 0..m {
+            let row = &mut packed[r * bps..(r + 1) * bps];
+            for (b, slot) in row.iter_mut().enumerate() {
+                *slot = ((r * 97 + b * 41 + 11) % 253) as u8;
+            }
+        }
+        let cpu = ld_r2_matrix_from_packed_rows_blas_cpu(&packed, m, bps, n_samples, 2)
+            .expect("cpu blas r2");
+        let gpu = try_ld_r2_matrix_from_packed_rows_gpu(&ctx, &packed, m, bps, n_samples, None)
+            .expect("gpu syrk r2");
+        let mut max_abs = 0.0_f32;
+        for i in 0..m {
+            assert_eq!(gpu[i * m + i], 1.0_f32);
+            for j in 0..=i {
+                let g = gpu[i * m + j];
+                assert_eq!(g, gpu[j * m + i]);
+                let d = (g - cpu[i * m + j]).abs();
+                if d > max_abs {
+                    max_abs = d;
+                }
+            }
+        }
+        assert!(
+            max_abs < 1e-4,
+            "GPU vs CPU tiled LD r2 mismatch (m={m}, n={n_samples}): max_abs={max_abs:.3e}"
+        );
+    }
+
+    #[test]
+    fn ld_r2_gpu_syrk_matches_cpu_blas_multi_slab_large_n() {
+        let Ok(ctx) = crate::bed2bit_gpu::Bed2BitGpuContext::global() else {
+            return;
+        };
+        // m * n * 4 = 1024 * 33001 * 4 ≈ 135.2 MiB > 128 MiB -> exercises multi-slab sample tiling
+        // with non-4-multiple n_samples (tail bits in final byte).
+        let m = 1024usize;
+        let n_samples = 33_001usize;
+        let bps = (n_samples + 3) / 4;
+        let mut packed = vec![0u8; m * bps];
+        for r in 0..m {
+            let row = &mut packed[r * bps..(r + 1) * bps];
+            for (b, slot) in row.iter_mut().enumerate() {
+                *slot = ((r.wrapping_mul(131) ^ b.wrapping_mul(53) ^ 0xA5) & 0xFF) as u8;
+            }
+        }
+        let cpu = ld_r2_matrix_from_packed_rows_blas_cpu(&packed, m, bps, n_samples, 4)
+            .expect("cpu blas r2");
+        let gpu = try_ld_r2_matrix_from_packed_rows_gpu(&ctx, &packed, m, bps, n_samples, None)
+            .expect("gpu syrk r2");
+        let mut max_abs = 0.0_f32;
+        for i in 0..m {
+            assert_eq!(gpu[i * m + i], 1.0_f32);
+            for j in 0..=i {
+                let g = gpu[i * m + j];
+                assert_eq!(g, gpu[j * m + i]);
+                let d = (g - cpu[i * m + j]).abs();
+                if d > max_abs {
+                    max_abs = d;
+                }
+            }
+        }
+        assert!(
+            max_abs < 1e-4,
+            "GPU vs CPU multi-slab LD r2 mismatch (m={m}, n={n_samples}): max_abs={max_abs:.3e}"
+        );
     }
 }

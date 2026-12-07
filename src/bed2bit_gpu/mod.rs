@@ -960,6 +960,19 @@ mod gpu_ffi {
             *mut c_char,
             usize,
         ) -> i32,
+        pub(super) ld_syrk_f32: unsafe extern "C" fn(
+            *mut c_void,
+            *const u8,
+            usize,
+            u32,
+            *const f32,
+            u32,
+            u32,
+            *mut f32,
+            usize,
+            *mut c_char,
+            usize,
+        ) -> i32,
     }
 
     macro_rules! declare_backend_vtable {
@@ -1257,6 +1270,20 @@ mod gpu_ffi {
                         err_buf: *mut c_char,
                         err_cap: usize,
                     ) -> i32;
+                    #[link_name = concat!($prefix, "_ld_syrk_f32")]
+                    fn ld_syrk_f32(
+                        ctx: *mut c_void,
+                        packed_ptr: *const u8,
+                        packed_len: usize,
+                        bytes_per_snp: u32,
+                        lut4_ptr: *const f32,
+                        m_rows: u32,
+                        n: u32,
+                        out_gram_f32: *mut f32,
+                        out_gram_len: usize,
+                        err_buf: *mut c_char,
+                        err_cap: usize,
+                    ) -> i32;
                 }
 
                 pub(crate) static $vtable_name: BackendVtable = BackendVtable {
@@ -1292,6 +1319,7 @@ mod gpu_ffi {
                     grm_accum_finish,
                     gemm_adj_resident_slice,
                     gemm_adj_chunk,
+                    ld_syrk_f32,
                 };
             }
             pub(super) use $mod_name::$vtable_name;
@@ -3610,6 +3638,99 @@ impl Bed2BitGpuContext {
         #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit)))]
         {
             let _ = (packed_block, bytes_per_snp, lut4, m_rows, n, grm_out_f64);
+            Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+
+    /// Computes the SNP-by-SNP Gram / LD `r^2` matrix from
+    /// `G(m_rows, m_rows) = X_2bit(m_rows, n_samples) * X_2bit(m_rows, n_samples)^T` in `f32`
+    /// directly from 2-bit packed PLINK BED rows and per-SNP 4-entry float LUTs.
+    ///
+    /// Returns:
+    /// - `Ok(true)`: `out_gram_f32` is already normalized on-device to symmetric `r^2` (`rc == 1`).
+    /// - `Ok(false)`: `out_gram_f32` holds at least the row-major lower triangle of raw `G` (`rc == 0`).
+    pub(crate) fn ld_syrk_f32(
+        &self,
+        packed_rows: &[u8],
+        bytes_per_snp: usize,
+        lut4: &[f32],
+        m_rows: usize,
+        n_samples: usize,
+        out_gram_f32: &mut [f32],
+    ) -> Result<bool, String> {
+        if m_rows == 0 || n_samples == 0 {
+            return Ok(false);
+        }
+        let expected_bps = (n_samples / 4) + usize::from((n_samples & 3) != 0);
+        if bytes_per_snp != expected_bps {
+            return Err(format!(
+                "ld_syrk_f32: bytes_per_snp mismatch (got {bytes_per_snp}, expected {expected_bps})"
+            ));
+        }
+        let need_packed = m_rows
+            .checked_mul(bytes_per_snp)
+            .ok_or_else(|| "packed_rows size overflow in ld_syrk_f32".to_string())?;
+        let need_lut4 = m_rows
+            .checked_mul(4)
+            .ok_or_else(|| "lut4 size overflow in ld_syrk_f32".to_string())?;
+        let need_out = m_rows
+            .checked_mul(m_rows)
+            .ok_or_else(|| "out_gram_f32 size overflow in ld_syrk_f32".to_string())?;
+        if packed_rows.len() < need_packed {
+            return Err(format!(
+                "ld_syrk_f32 packed_rows too small: {} < {}",
+                packed_rows.len(),
+                need_packed
+            ));
+        }
+        if lut4.len() < need_lut4 {
+            return Err("ld_syrk_f32 lut4 too small".to_string());
+        }
+        if out_gram_f32.len() < need_out {
+            return Err(format!(
+                "ld_syrk_f32 out_gram_f32 too small: {} < {}",
+                out_gram_f32.len(),
+                need_out
+            ));
+        }
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
+        {
+            let m_u32 = u32::try_from(m_rows).map_err(|_| "m_rows exceeds u32".to_string())?;
+            let n_u32 =
+                u32::try_from(n_samples).map_err(|_| "n_samples exceeds u32".to_string())?;
+            let bps_u32 = u32::try_from(bytes_per_snp)
+                .map_err(|_| "bytes_per_snp exceeds u32".to_string())?;
+            let mut err_buf = [0 as std::os::raw::c_char; 512];
+            let rc = unsafe {
+                (self.vtable.ld_syrk_f32)(
+                    self.raw,
+                    packed_rows.as_ptr(),
+                    packed_rows.len(),
+                    bps_u32,
+                    lut4.as_ptr(),
+                    m_u32,
+                    n_u32,
+                    out_gram_f32.as_mut_ptr(),
+                    out_gram_f32.len(),
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc < 0 {
+                return Err(gpu_ffi::c_err_to_string(&err_buf));
+            }
+            Ok(rc == 1)
+        }
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit)))]
+        {
+            let _ = (
+                packed_rows,
+                bytes_per_snp,
+                lut4,
+                m_rows,
+                n_samples,
+                out_gram_f32,
+            );
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
         }
     }

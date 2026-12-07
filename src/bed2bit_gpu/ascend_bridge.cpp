@@ -652,6 +652,39 @@ void unpack_bed2bit_to_f32(
     }
 }
 
+void unpack_bed2bit_slice_to_f32(
+    const uint8_t* packed,
+    uint32_t bytes_per_snp,
+    uint32_t byte_offset,
+    uint32_t m_rows,
+    uint32_t cur_n,
+    const float* lut4,
+    float* dst
+) {
+    const uint32_t full_bytes = cur_n >> 2;
+    const uint32_t rem = cur_n & 3u;
+    for (uint32_t r = 0u; r < m_rows; ++r) {
+        const uint8_t* src_row = packed + static_cast<size_t>(r) * static_cast<size_t>(bytes_per_snp) + byte_offset;
+        const float* lut = lut4 + static_cast<size_t>(r) * 4u;
+        float* dst_row = dst + static_cast<size_t>(r) * static_cast<size_t>(cur_n);
+        for (uint32_t b = 0u; b < full_bytes; ++b) {
+            const uint32_t byte_u8 = src_row[b];
+            float* out = dst_row + static_cast<size_t>(b) * 4u;
+            out[0] = lut[byte_u8 & 3u];
+            out[1] = lut[(byte_u8 >> 2u) & 3u];
+            out[2] = lut[(byte_u8 >> 4u) & 3u];
+            out[3] = lut[(byte_u8 >> 6u) & 3u];
+        }
+        if (rem > 0u) {
+            const uint32_t byte_u8 = src_row[full_bytes];
+            float* out = dst_row + static_cast<size_t>(full_bytes) * 4u;
+            for (uint32_t lane = 0u; lane < rem; ++lane) {
+                out[lane] = lut[(byte_u8 >> (lane * 2u)) & 3u];
+            }
+        }
+    }
+}
+
 void unpack_bed2bit_to_f16(
     const uint8_t* packed,
     uint32_t bytes_per_snp,
@@ -5153,6 +5186,165 @@ int jx_ascend_bed2bit_gemm_adj_chunk(
         m_rows, n, t_rm, t_len, k, out_y_f64, out_y_len, accumulate_into_out,
         0u, err_buf, err_cap
     );
+}
+
+int jx_ascend_bed2bit_ld_syrk_f32(
+    JxAscendBed2BitCtx* ctx,
+    const uint8_t* packed_ptr,
+    size_t packed_len,
+    uint32_t bytes_per_snp,
+    const float* lut4_ptr,
+    uint32_t m_rows,
+    uint32_t n,
+    float* out_gram_f32,
+    size_t out_gram_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !packed_ptr || !lut4_ptr || !out_gram_f32) {
+        write_err(err_buf, err_cap, "Null argument to ascend ld_syrk_f32");
+        return -1;
+    }
+    if (m_rows == 0u || n == 0u || bytes_per_snp == 0u) return 0;
+
+    const uint32_t expected_bps = (n / 4u) + ((n & 3u) != 0u);
+    if (bytes_per_snp != expected_bps) {
+        write_err(err_buf, err_cap, "bytes_per_snp mismatch in ascend ld_syrk_f32");
+        return -2;
+    }
+    const size_t need_packed = static_cast<size_t>(m_rows) * static_cast<size_t>(bytes_per_snp);
+    const size_t need_out = static_cast<size_t>(m_rows) * static_cast<size_t>(m_rows);
+    if (packed_len < need_packed || out_gram_len < need_out) {
+        write_err(err_buf, err_cap, "Buffer length too small in ascend ld_syrk_f32");
+        return -2;
+    }
+
+    const AscendApi& api = load_ascend_api();
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    if (!bind_ctx(api, ctx, err_buf, err_cap)) return -2;
+    if (!check_stream_usable(ctx->stream_poisoned, "ld_syrk_f32", err_buf, err_cap)) return -2;
+
+    size_t gram_bytes = 0u;
+    if (!grm_f32_fits_ascend_budget(api, ctx, m_rows, &gram_bytes)) {
+        write_err(err_buf, err_cap, "LD Gram f32 matrix exceeds Ascend HBM budget");
+        return -4;
+    }
+
+    // Slab along the sample dimension (in bytes = 4 samples) to cap panel <= 128 MiB.
+    constexpr size_t MAX_PANEL_BYTES = 128u * 1024u * 1024u;
+    const size_t max_cols = std::max<size_t>(
+        64u,
+        (MAX_PANEL_BYTES / std::max<size_t>(static_cast<size_t>(m_rows) * sizeof(float), 4u)) & ~static_cast<size_t>(3u)
+    );
+    const uint32_t slab_bytes_cap = static_cast<uint32_t>(
+        std::min<size_t>(bytes_per_snp, std::max<size_t>(1u, max_cols / 4u))
+    );
+    const uint32_t max_cur_n = std::min(n, slab_bytes_cap * 4u);
+    const size_t panel_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(max_cur_n) * sizeof(float);
+    const bool use_single_slab_unpack = (slab_bytes_cap >= bytes_per_snp) && api.has_unpack_kernel;
+    const uint32_t unpack_blocks = use_single_slab_unpack ? parse_ascend_unpack_blocks_env() : 0u;
+    const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
+
+    if (!ensure_device_buffer(api, ctx->device_id, ctx->buf_panel, ctx->cap_panel, panel_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(api, ctx->device_id, ctx->buf_grm_out, ctx->cap_grm_out, gram_bytes, err_buf, err_cap) ||
+        !ensure_pinned_host_buffer(api, ctx->host_grm, ctx->cap_host_grm, gram_bytes, err_buf, err_cap)) {
+        return -5;
+    }
+    if (use_single_slab_unpack) {
+        if (!ensure_device_buffer(api, ctx->device_id, ctx->buf_packed, ctx->cap_packed, need_packed, err_buf, err_cap) ||
+            !ensure_device_buffer(api, ctx->device_id, ctx->buf_luts, ctx->cap_luts, luts_bytes, err_buf, err_cap) ||
+            !ensure_pinned_host_buffer(api, ctx->host_packed, ctx->cap_host_packed, need_packed, err_buf, err_cap) ||
+            !ensure_pinned_host_buffer(api, ctx->host_luts, ctx->cap_host_luts, luts_bytes, err_buf, err_cap)) {
+            return -5;
+        }
+    } else if (!ensure_pinned_host_buffer(api, ctx->host_panel, ctx->cap_host_panel, panel_bytes, err_buf, err_cap)) {
+        return -5;
+    }
+
+    aclTensor* ten_g = make_2d_tensor(api, ctx->buf_grm_out, m_rows, m_rows, ACL_FLOAT, false, m_rows, m_rows, 0);
+    if (!ten_g) {
+        write_err(err_buf, err_cap, "Ascend aclCreateTensor failed for LD Gram");
+        return -6;
+    }
+
+    int rc = 0;
+    bool stream_has_pending = false;
+    for (uint32_t byte_off = 0u; byte_off < bytes_per_snp; byte_off += slab_bytes_cap) {
+        const uint32_t cur_bytes = std::min(slab_bytes_cap, bytes_per_snp - byte_off);
+        const uint32_t s_start = byte_off * 4u;
+        const uint32_t cur_n = std::min(cur_bytes * 4u, n - s_start);
+        const size_t cur_panel_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(cur_n) * sizeof(float);
+
+        if (use_single_slab_unpack) {
+            if (!enqueue_stream_packed_unpack_slab(
+                    api, ctx->stream,
+                    ctx->buf_packed, ctx->buf_luts, ctx->host_packed, ctx->host_luts, ctx->buf_panel,
+                    packed_ptr, nullptr, lut4_ptr, 0u, m_rows, n, bytes_per_snp, unpack_blocks,
+                    stream_has_pending, "ld_syrk_f32", err_buf, err_cap)) {
+                rc = -6;
+                break;
+            }
+        } else {
+            unpack_bed2bit_slice_to_f32(
+                packed_ptr, bytes_per_snp, byte_off, m_rows, cur_n,
+                lut4_ptr, static_cast<float*>(ctx->host_panel)
+            );
+            if (!check_acl(
+                    api.rtMemcpyAsync(ctx->buf_panel, cur_panel_bytes, ctx->host_panel, cur_panel_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream),
+                    "H2D panel in ld_syrk_f32", err_buf, err_cap)) {
+                rc = -6;
+                break;
+            }
+            stream_has_pending = true;
+        }
+
+        aclTensor* ten_x = make_2d_tensor(api, ctx->buf_panel, m_rows, cur_n, ACL_FLOAT, false, m_rows, cur_n, 0);
+        aclTensor* ten_xt = make_2d_tensor(api, ctx->buf_panel, m_rows, cur_n, ACL_FLOAT, true, m_rows, cur_n, 0);
+        if (!ten_x || !ten_xt) {
+            if (ten_x) api.destroyTensor(ten_x);
+            if (ten_xt) api.destroyTensor(ten_xt);
+            write_err(err_buf, err_cap, "Ascend aclCreateTensor failed in ld_syrk_f32");
+            rc = -7;
+            break;
+        }
+        const bool ok = run_mm_op(
+                api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace,
+                ten_x, ten_xt, ten_g, byte_off > 0u, ctx->cube_math_type, err_buf, err_cap)
+            && sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync slab in ld_syrk_f32", err_buf, err_cap);
+        if (ok) {
+            stream_has_pending = false;
+        }
+        api.destroyTensor(ten_x);
+        api.destroyTensor(ten_xt);
+        if (!ok) {
+            rc = -8;
+            break;
+        }
+    }
+    api.destroyTensor(ten_g);
+    if (rc != 0) {
+        if (stream_has_pending && !ctx->stream_poisoned) {
+            drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+        }
+        return rc;
+    }
+
+    if (!check_acl(
+            api.rtMemcpyAsync(ctx->host_grm, gram_bytes, ctx->buf_grm_out, gram_bytes, ACL_MEMCPY_DEVICE_TO_HOST, ctx->stream),
+            "D2H ld_syrk_f32", err_buf, err_cap) ||
+        !sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync ld_syrk_f32", err_buf, err_cap)) {
+        return -10;
+    }
+
+    const float* gram_src = static_cast<const float*>(ctx->host_grm);
+    for (size_t i = 0; i < need_out; ++i) {
+        if (!std::isfinite(gram_src[i])) {
+            write_err(err_buf, err_cap, "Ascend ld_syrk_f32 produced non-finite value (Inf/NaN)");
+            return -11;
+        }
+    }
+    std::memcpy(out_gram_f32, gram_src, gram_bytes);
+    return 0;
 }
 
 } // extern "C"

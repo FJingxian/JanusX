@@ -54,6 +54,15 @@ struct BedUnpackParams {
     uint32_t row_stride;
 };
 
+struct BedUnpackSliceParams {
+    uint32_t M;
+    uint32_t cur_N;
+    uint32_t bytes_per_snp;
+    uint32_t byte_offset;
+    uint32_t cur_bytes;
+    uint32_t row_stride;
+};
+
 struct BedUnpackIndexedParams {
     uint32_t M;
     uint32_t M_pad;
@@ -1099,6 +1108,78 @@ __global__ void bed2bit_unpack_panel_f32(
         if (col + 1u < p.N) panel[dst_base + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut);
         if (col + 2u < p.N) panel[dst_base + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut);
     }
+}
+
+__global__ void bed2bit_unpack_panel_slice_f32(
+    const uint8_t* __restrict__ packed,
+    const float4* __restrict__ row_luts,
+    float* __restrict__ panel,
+    BedUnpackSliceParams p
+) {
+    const uint32_t b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= p.cur_bytes) return;
+    const uint32_t col = b * 4u;
+    const uint32_t row_step = gridDim.y * blockDim.y;
+    for (uint32_t row = blockIdx.y * blockDim.y + threadIdx.y; row < p.M; row += row_step) {
+        const uint32_t byte_u8 = static_cast<uint32_t>(
+            packed[static_cast<uint64_t>(row) * static_cast<uint64_t>(p.bytes_per_snp) + static_cast<uint64_t>(p.byte_offset + b)]
+        );
+        const float4 lut = row_luts[row];
+        const uint64_t dst_base = static_cast<uint64_t>(row) * static_cast<uint64_t>(p.row_stride) + static_cast<uint64_t>(col);
+        if (col + 3u < p.cur_N) {
+            panel[dst_base]      = decode_2bit(byte_u8 & 3u, lut);
+            panel[dst_base + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut);
+            panel[dst_base + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut);
+            panel[dst_base + 3u] = decode_2bit((byte_u8 >> 6u) & 3u, lut);
+        } else {
+            if (col < p.cur_N)      panel[dst_base]      = decode_2bit(byte_u8 & 3u, lut);
+            if (col + 1u < p.cur_N) panel[dst_base + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut);
+            if (col + 2u < p.cur_N) panel[dst_base + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut);
+        }
+    }
+}
+
+__global__ void ld_gram_diag_std_f32(
+    float* __restrict__ gram,
+    float* __restrict__ std_buf,
+    uint32_t* __restrict__ bad_flag,
+    uint32_t m_rows,
+    uint32_t row_stride
+) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= m_rows) return;
+    const uint64_t idx = static_cast<uint64_t>(i) * static_cast<uint64_t>(row_stride) + static_cast<uint64_t>(i);
+    const float d = gram[idx];
+    if (!isfinite(d)) {
+        atomicExch(bad_flag, 1u);
+        std_buf[i] = 0.0f;
+    } else {
+        std_buf[i] = sqrtf(fmaxf(d, 0.0f));
+    }
+    gram[idx] = 1.0f;
+}
+
+__global__ void ld_gram_to_r2_sym_f32(
+    float* __restrict__ gram,
+    const float* __restrict__ std_buf,
+    uint32_t m_rows,
+    uint32_t row_stride
+) {
+    if (blockIdx.x > blockIdx.y) return;
+    const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t row = blockIdx.y * blockDim.y + threadIdx.y;
+    if (row >= m_rows || col >= row) return;
+    const uint64_t lo_idx = static_cast<uint64_t>(row) * static_cast<uint64_t>(row_stride) + static_cast<uint64_t>(col);
+    const float cov = gram[lo_idx];
+    const float den = std_buf[row] * std_buf[col];
+    const float corr = (den > 1e-20f) ? (cov / den) : 0.0f;
+    float r2 = corr * corr;
+    if (!isfinite(r2)) {
+        r2 = 0.0f;
+    }
+    r2 = fminf(fmaxf(r2, 0.0f), 1.0f);
+    gram[lo_idx] = r2;
+    gram[static_cast<uint64_t>(col) * static_cast<uint64_t>(row_stride) + static_cast<uint64_t>(row)] = r2;
 }
 
 __global__ void bed2bit_unpack_panel_indexed_f32(
@@ -4963,6 +5044,194 @@ int jx_cuda_bed2bit_pcg_resident_batch(
         }
     }
     return 0;
+}
+
+int jx_cuda_bed2bit_ld_syrk_f32(
+    JxCudaBed2BitCtx* ctx,
+    const uint8_t* packed_ptr,
+    size_t packed_len,
+    uint32_t bytes_per_snp,
+    const float* lut4_ptr,
+    uint32_t m_rows,
+    uint32_t n,
+    float* out_gram_f32,
+    size_t out_gram_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !packed_ptr || !lut4_ptr || !out_gram_f32) {
+        write_err(err_buf, err_cap, "Null argument to jx_cuda_bed2bit_ld_syrk_f32");
+        return -1;
+    }
+    if (m_rows == 0u || n == 0u || bytes_per_snp == 0u) return 0;
+    if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) return -2;
+
+    const uint32_t expected_bps = (n / 4u) + ((n & 3u) != 0u);
+    if (bytes_per_snp != expected_bps) {
+        write_err(err_buf, err_cap, "bytes_per_snp mismatch in jx_cuda_bed2bit_ld_syrk_f32");
+        return -2;
+    }
+    const size_t need_packed = static_cast<size_t>(m_rows) * static_cast<size_t>(bytes_per_snp);
+    const size_t need_out = static_cast<size_t>(m_rows) * static_cast<size_t>(m_rows);
+    if (packed_len < need_packed || out_gram_len < need_out) {
+        write_err(err_buf, err_cap, "Buffer length too small in jx_cuda_bed2bit_ld_syrk_f32");
+        return -2;
+    }
+
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    if (!ctx->drain_if_dirty_locked(err_buf, err_cap)) return -7;
+
+    size_t gram_row_stride = 0u;
+    size_t gram_bytes = 0u;
+    if (!grm_f32_fits_cuda_budget(ctx, m_rows, &gram_row_stride, &gram_bytes)) {
+        write_err(err_buf, err_cap, "LD Gram f32 matrix exceeds CUDA working-set budget");
+        return -4;
+    }
+    const CublasApi& cublas = load_cublas_api();
+    if (!cublas.available || !ctx->cublas) {
+        write_err(err_buf, err_cap, "cuBLAS runtime library is unavailable for LD SYRK");
+        return -4;
+    }
+
+    // Slab along the sample dimension (in bytes = 4 samples) to cap panel <= 128 MiB.
+    constexpr size_t MAX_PANEL_BYTES = 128u * 1024u * 1024u;
+    const size_t max_cols = std::max<size_t>(
+        64u,
+        (MAX_PANEL_BYTES / std::max<size_t>(static_cast<size_t>(m_rows) * sizeof(float), 4u)) & ~static_cast<size_t>(3u)
+    );
+    const uint32_t slab_bytes_cap = static_cast<uint32_t>(
+        std::min<size_t>(bytes_per_snp, std::max<size_t>(1u, max_cols / 4u))
+    );
+    const uint32_t max_cur_n = std::min(n, slab_bytes_cap * 4u);
+    const uint32_t max_panel_row_stride = round_up_u32(max_cur_n, 16u);
+    const size_t panel_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(max_panel_row_stride) * sizeof(float);
+    const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
+
+    if (!ensure_device_buffer(ctx->buf_packed, ctx->cap_packed, need_packed, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_luts, ctx->cap_luts, luts_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_grm_panel, ctx->cap_grm_panel, panel_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_grm_out, ctx->cap_grm_out, gram_bytes, err_buf, err_cap)) {
+        return -5;
+    }
+
+    auto fail_drain = [&](int rc) -> int {
+        cudaError_t sync_err = cudaStreamSynchronize(ctx->stream);
+        if (sync_err == cudaSuccess) {
+            ctx->stream_dirty = false;
+        } else {
+            ctx->stream_dirty = true;
+        }
+        return rc;
+    };
+
+    if (!check_cuda(cudaMemcpyAsync(ctx->buf_packed, packed_ptr, need_packed, cudaMemcpyHostToDevice, ctx->stream), "H2D packed ld_syrk", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(ctx->buf_luts, lut4_ptr, luts_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D luts ld_syrk", err_buf, err_cap)) {
+        return fail_drain(-6);
+    }
+
+    const float alpha = 1.0f;
+    const uint32_t grid_y = std::max<uint32_t>(1u, std::min<uint32_t>((m_rows + 3u) / 4u, ctx->max_grid_y));
+    for (uint32_t byte_off = 0u; byte_off < bytes_per_snp; byte_off += slab_bytes_cap) {
+        const uint32_t cur_bytes = std::min(slab_bytes_cap, bytes_per_snp - byte_off);
+        const uint32_t s_start = byte_off * 4u;
+        const uint32_t cur_n = std::min(cur_bytes * 4u, n - s_start);
+        const uint32_t cur_panel_row_stride = round_up_u32(cur_n, 16u);
+        const float beta = (byte_off == 0u) ? 0.0f : 1.0f;
+
+        BedUnpackSliceParams up{};
+        up.M = m_rows;
+        up.cur_N = cur_n;
+        up.bytes_per_snp = bytes_per_snp;
+        up.byte_offset = byte_off;
+        up.cur_bytes = cur_bytes;
+        up.row_stride = cur_panel_row_stride;
+        dim3 block_up(64u, 4u, 1u);
+        dim3 grid_up((cur_bytes + 63u) / 64u, grid_y, 1u);
+        bed2bit_unpack_panel_slice_f32<<<grid_up, block_up, 0, ctx->stream>>>(
+            static_cast<const uint8_t*>(ctx->buf_packed),
+            static_cast<const float4*>(ctx->buf_luts),
+            static_cast<float*>(ctx->buf_grm_panel),
+            up
+        );
+        if (!check_cuda(cudaGetLastError(), "ld_syrk unpack_slice launch", err_buf, err_cap)) {
+            return fail_drain(-8);
+        }
+
+        // Row-major X(m_rows, cur_n) viewed as col-major A(cur_n, m_rows) with lda = cur_panel_row_stride.
+        // CUBLAS_FILL_MODE_UPPER + CUBLAS_OP_T computes A^T * A = X * X^T into lower triangle in row-major.
+        if (!check_cublas(
+                cublas.ssyrk(
+                    ctx->cublas,
+                    CUBLAS_FILL_MODE_UPPER,
+                    CUBLAS_OP_T,
+                    static_cast<int>(m_rows),
+                    static_cast<int>(cur_n),
+                    &alpha,
+                    static_cast<const float*>(ctx->buf_grm_panel),
+                    static_cast<int>(cur_panel_row_stride),
+                    &beta,
+                    static_cast<float*>(ctx->buf_grm_out),
+                    static_cast<int>(gram_row_stride)
+                ),
+                "cublasSsyrk LD", err_buf, err_cap)) {
+            return fail_drain(-9);
+        }
+    }
+
+    // Normalize lower-triangle Gram -> symmetric r^2 in-place on GPU.
+    // Reuse ctx->buf_luts (4 * m_rows floats >= (m_rows + 1) floats) for std_buf + bad_flag.
+    float* dev_std = static_cast<float*>(ctx->buf_luts);
+    uint32_t* dev_bad_flag = reinterpret_cast<uint32_t*>(dev_std + static_cast<size_t>(m_rows));
+    if (!check_cuda(cudaMemsetAsync(dev_bad_flag, 0, sizeof(uint32_t), ctx->stream), "memset ld bad_flag", err_buf, err_cap)) {
+        return fail_drain(-10);
+    }
+    ld_gram_diag_std_f32<<<(m_rows + 255u) / 256u, 256u, 0, ctx->stream>>>(
+        static_cast<float*>(ctx->buf_grm_out),
+        dev_std,
+        dev_bad_flag,
+        m_rows,
+        static_cast<uint32_t>(gram_row_stride)
+    );
+    if (!check_cuda(cudaGetLastError(), "ld_gram_diag_std_f32 launch", err_buf, err_cap)) {
+        return fail_drain(-10);
+    }
+    dim3 block_norm(16u, 16u, 1u);
+    dim3 grid_norm((m_rows + 15u) / 16u, (m_rows + 15u) / 16u, 1u);
+    ld_gram_to_r2_sym_f32<<<grid_norm, block_norm, 0, ctx->stream>>>(
+        static_cast<float*>(ctx->buf_grm_out),
+        dev_std,
+        m_rows,
+        static_cast<uint32_t>(gram_row_stride)
+    );
+    if (!check_cuda(cudaGetLastError(), "ld_gram_to_r2_sym_f32 launch", err_buf, err_cap)) {
+        return fail_drain(-10);
+    }
+
+    uint32_t host_bad_flag = 0u;
+    if (!check_cuda(cudaMemcpyAsync(&host_bad_flag, dev_bad_flag, sizeof(uint32_t), cudaMemcpyDeviceToHost, ctx->stream), "D2H ld bad_flag", err_buf, err_cap)) {
+        return fail_drain(-10);
+    }
+
+    // Direct D2H into caller-owned out_gram_f32 (eliminates 400 MB ctx->host_grm double-copy).
+    if (gram_row_stride == static_cast<size_t>(m_rows)) {
+        if (!check_cuda(cudaMemcpyAsync(out_gram_f32, ctx->buf_grm_out, need_out * sizeof(float), cudaMemcpyDeviceToHost, ctx->stream), "D2H ld_syrk", err_buf, err_cap)) {
+            return fail_drain(-10);
+        }
+    } else {
+        const size_t row_bytes_out = static_cast<size_t>(m_rows) * sizeof(float);
+        const size_t src_pitch = gram_row_stride * sizeof(float);
+        if (!check_cuda(cudaMemcpy2DAsync(out_gram_f32, row_bytes_out, ctx->buf_grm_out, src_pitch, row_bytes_out, static_cast<size_t>(m_rows), cudaMemcpyDeviceToHost, ctx->stream), "D2H 2D ld_syrk", err_buf, err_cap)) {
+            return fail_drain(-10);
+        }
+    }
+    if (!check_cuda(cudaStreamSynchronize(ctx->stream), "sync ld_syrk", err_buf, err_cap)) {
+        return fail_drain(-10);
+    }
+    if (host_bad_flag != 0u) {
+        write_err(err_buf, err_cap, "Non-finite LD Gram diagonal from CUDA backend");
+        return -11;
+    }
+    return 1;
 }
 
 } // extern "C"

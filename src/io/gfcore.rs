@@ -5558,6 +5558,92 @@ mod tests {
     }
 
     #[test]
+    fn bim_chunk_reader_raw_range_edge_cases_and_pvar_validation() {
+        // 1. parse_i32_ascii_or_zero: 10-digit bounds, overflow, sign, invalid
+        assert_eq!(super::parse_i32_ascii_or_zero("2147483647"), i32::MAX);
+        assert_eq!(super::parse_i32_ascii_or_zero("-2147483648"), i32::MIN);
+        assert_eq!(super::parse_i32_ascii_or_zero("+42"), 42);
+        assert_eq!(super::parse_i32_ascii_or_zero("9999999999"), 0);
+        assert_eq!(super::parse_i32_ascii_or_zero("abc"), 0);
+        assert_eq!(super::parse_i32_ascii_or_zero(""), 0);
+
+        // 2. Multi-chunk RawBimChunk reuse + non-ASCII fallback
+        let dir = make_temp_dir("bim_raw_edges");
+        let prefix = dir.join("multi");
+        fs::write(
+            prefix.with_extension("bim"),
+            "1\trs1\t0\t10\tA\tG\n2\trs_α\t0\t20\tC\tT\n3\trs3\t0\t30\tG\tA\n4\trs4\t0\t40\tT\tC\n",
+        )
+        .unwrap();
+        let mut reader = BimChunkReader::open(prefix.to_str().unwrap()).unwrap();
+        let mut raw = super::RawBimChunk::default();
+        let mut seen = Vec::new();
+        for (st, ed) in [(0, 2), (2, 4)] {
+            reader.read_raw_range(st, ed, &mut raw).unwrap();
+            reader
+                .parse_raw_chunk_masked_with(
+                    &raw,
+                    |_| true,
+                    |_, chrom, pos, snp, a0, a1| {
+                        seen.push((
+                            chrom.to_owned(),
+                            pos,
+                            snp.to_owned(),
+                            a0.to_owned(),
+                            a1.to_owned(),
+                        ));
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(seen.len(), 4);
+        assert_eq!(seen[1].2, "rs_α");
+        assert_eq!(seen[3].1, 40);
+        reader.ensure_exhausted(4).unwrap();
+        drop(reader);
+
+        // 3. Dropped malformed row still errors
+        let bad_prefix = dir.join("bad");
+        fs::write(
+            bad_prefix.with_extension("bim"),
+            "1\trs1\t0\t10\tA\tG\n2\tONLY_THREE\t0\n",
+        )
+        .unwrap();
+        let mut bad_reader = BimChunkReader::open(bad_prefix.to_str().unwrap()).unwrap();
+        bad_reader.read_raw_range(0, 2, &mut raw).unwrap();
+        let err = bad_reader
+            .parse_raw_chunk_masked_with(&raw, |offset| offset == 0, |_, _, _, _, _, _| {})
+            .unwrap_err();
+        assert!(err.contains("Malformed BIM line"), "unexpected err: {err}");
+        drop(bad_reader);
+
+        // 4. PVAR comments/empty lines skipped + multiallelic ALT rejected even if dropped
+        let pvar_prefix = dir.join("pv");
+        fs::write(
+            pvar_prefix.with_extension("pgen"),
+            [0x6c, 0x1b, 0x02, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+        )
+        .unwrap();
+        fs::write(
+            pvar_prefix.with_extension("pvar"),
+            "##meta=1\n#CHROM\tPOS\tID\tREF\tALT\n\n#comment\n1\t100\trs1\tA\tG\n1\t200\trs2\tC\tT,G\n",
+        )
+        .unwrap();
+        let mut pv_reader = BimChunkReader::open(pvar_prefix.to_str().unwrap()).unwrap();
+        pv_reader.read_raw_range(0, 2, &mut raw).unwrap();
+        let pv_err = pv_reader
+            .parse_raw_chunk_masked_with(&raw, |offset| offset == 0, |_, _, _, _, _, _| {})
+            .unwrap_err();
+        assert!(
+            pv_err.contains("only biallelic PGEN variants are supported"),
+            "unexpected pvar err: {pv_err}"
+        );
+        drop(pv_reader);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn txt_iter_reads_header_delim() {
         let dir = make_temp_dir("txt_header_delim");
         let txt_path = dir.join("geno.txt");

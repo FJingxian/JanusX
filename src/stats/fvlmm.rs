@@ -955,6 +955,7 @@ mod tests {
         let packed = fvlmm_read_packed_source_block(&mut reader, 1, 4, &mut out)
             .expect("read source rows [1, 4)");
         assert_eq!(packed, [0x72, 0xB4, 0xA5]);
+        drop(reader);
 
         fs::remove_dir_all(dir).expect("remove temporary BED directory");
     }
@@ -2795,12 +2796,17 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
             let stage_decode_nanos = AtomicU64::new(0);
             let stage_prod_bed_io_nanos = AtomicU64::new(0);
             let stage_prod_bim_io_nanos = AtomicU64::new(0);
-            let stage_prod_bim_parse_nanos = AtomicU64::new(0);
+            let stage_prod_bim_fields_nanos = AtomicU64::new(0);
+            let stage_prod_bim_alloc_nanos = AtomicU64::new(0);
             let stage_prod_qc_nanos = AtomicU64::new(0);
             let stage_prod_collect_nanos = AtomicU64::new(0);
             let stage_prod_decode_pack_nanos = AtomicU64::new(0);
             let stage_prod_chunks = AtomicU64::new(0);
             let stage_projection_nanos = AtomicU64::new(0);
+            let stage_proj_lut_nanos = AtomicU64::new(0);
+            let stage_proj_submit_nanos = AtomicU64::new(0);
+            let stage_proj_wait_nanos = AtomicU64::new(0);
+            let stage_proj_fallback_nanos = AtomicU64::new(0);
             let stage_association_nanos = AtomicU64::new(0);
             let stage_tsv_nanos = AtomicU64::new(0);
             let bed_source_mode = if pgen_source {
@@ -2874,6 +2880,14 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
             };
             let mut rel_row_indices: Vec<usize> = Vec::with_capacity(scan_chunk_snps);
             let mut raw_bim_chunk = gfcore::RawBimChunk::default();
+            let mut kept_bim_spans: Vec<(
+                usize,
+                i32,
+                (usize, usize),
+                (usize, usize),
+                (usize, usize),
+                (usize, usize),
+            )> = Vec::new();
 
             // --- Producer: count (rayon) + filter + metadata + decode ---
             let mut chunk_start = 0usize;
@@ -2946,13 +2960,14 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                         }
                     };
                     if let Some(t0) = bim_t0 {
-                        record_elapsed_nanos(&stage_prod_bim_parse_nanos, t0);
+                        record_elapsed_nanos(&stage_prod_bim_fields_nanos, t0);
                     }
                     if sites.is_empty() {
                         chunk.scanned_to = chunk_end;
                         chunk_start = chunk_end;
                         if let Some(t0) = decode_t0 {
                             record_elapsed_nanos(&stage_decode_nanos, t0);
+                            stage_prod_chunks.fetch_add(1, Ordering::Relaxed);
                         }
                         return chunk_start < total_scan_units;
                     }
@@ -3105,35 +3120,107 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                         record_elapsed_nanos(&stage_prod_bim_io_nanos, t0);
                     }
 
-                    let bim_parse_t0 = stage_timing.then(Instant::now);
-                    let parse_res = bim_reader.parse_raw_chunk_masked_with(
-                        &raw_bim_chunk,
-                        |offset| counts[offset].is_some(),
-                        |offset, chrom, pos, snp, a0, a1| {
-                            let Some(cnts) = counts[offset].as_ref() else {
-                                return;
-                            };
-                            if snps_only && (!is_simple_snp_allele(a0) || !is_simple_snp_allele(a1))
-                            {
-                                return;
+                    let parse_res = if stage_timing {
+                        kept_bim_spans.clear();
+                        let base_ptr = raw_bim_chunk.data.as_ptr() as usize;
+                        let span_of = |s: &str| -> (usize, usize) {
+                            let ptr = s.as_ptr() as usize;
+                            debug_assert!(
+                                ptr >= base_ptr
+                                    && ptr.saturating_add(s.len())
+                                        <= base_ptr.saturating_add(raw_bim_chunk.data.len())
+                            );
+                            let st = ptr - base_ptr;
+                            (st, st + s.len())
+                        };
+                        let bim_fields_t0 = Instant::now();
+                        let res = bim_reader.parse_raw_chunk_masked_with(
+                            &raw_bim_chunk,
+                            |offset| counts[offset].is_some(),
+                            |offset, chrom, pos, snp, a0, a1| {
+                                if counts[offset].is_none() {
+                                    return;
+                                }
+                                if snps_only
+                                    && (!is_simple_snp_allele(a0) || !is_simple_snp_allele(a1))
+                                {
+                                    return;
+                                }
+                                kept_bim_spans.push((
+                                    offset,
+                                    pos,
+                                    span_of(chrom),
+                                    span_of(snp),
+                                    span_of(a0),
+                                    span_of(a1),
+                                ));
+                            },
+                        );
+                        record_elapsed_nanos(&stage_prod_bim_fields_nanos, bim_fields_t0);
+                        if res.is_ok() {
+                            let bim_alloc_t0 = Instant::now();
+                            let raw_bytes = raw_bim_chunk.data.as_slice();
+                            for &(offset, pos, c_sp, s_sp, a0_sp, a1_sp) in &kept_bim_spans {
+                                let Some(cnts) = counts[offset].as_ref() else {
+                                    continue;
+                                };
+                                // SAFETY: slices came from UTF-8 validated `&str` in phase 1.
+                                let chrom = unsafe {
+                                    std::str::from_utf8_unchecked(&raw_bytes[c_sp.0..c_sp.1])
+                                };
+                                let snp = unsafe {
+                                    std::str::from_utf8_unchecked(&raw_bytes[s_sp.0..s_sp.1])
+                                };
+                                let a0 = unsafe {
+                                    std::str::from_utf8_unchecked(&raw_bytes[a0_sp.0..a0_sp.1])
+                                };
+                                let a1 = unsafe {
+                                    std::str::from_utf8_unchecked(&raw_bytes[a1_sp.0..a1_sp.1])
+                                };
+                                let snp_name = resolve_snp_name(snp, chrom, pos);
+                                chunk.indices.push(offset);
+                                chunk.flip.push(cnts.flip);
+                                chunk.maf.push(cnts.maf);
+                                chunk.miss_rate.push(cnts.miss_rate);
+                                chunk.miss_block[chunk.rows] = cnts.missing_count;
+                                chunk.chrom.push(chrom.to_owned());
+                                chunk.pos.push(pos as i64);
+                                chunk.snp.push(snp_name);
+                                chunk.a0.push(a0.to_owned());
+                                chunk.a1.push(a1.to_owned());
+                                chunk.rows += 1;
                             }
-                            let snp_name = resolve_snp_name(snp, chrom, pos);
-                            chunk.indices.push(offset);
-                            chunk.flip.push(cnts.flip);
-                            chunk.maf.push(cnts.maf);
-                            chunk.miss_rate.push(cnts.miss_rate);
-                            chunk.miss_block[chunk.rows] = cnts.missing_count;
-                            chunk.chrom.push(chrom.to_owned());
-                            chunk.pos.push(pos as i64);
-                            chunk.snp.push(snp_name);
-                            chunk.a0.push(a0.to_owned());
-                            chunk.a1.push(a1.to_owned());
-                            chunk.rows += 1;
-                        },
-                    );
-                    if let Some(t0) = bim_parse_t0 {
-                        record_elapsed_nanos(&stage_prod_bim_parse_nanos, t0);
-                    }
+                            record_elapsed_nanos(&stage_prod_bim_alloc_nanos, bim_alloc_t0);
+                        }
+                        res
+                    } else {
+                        bim_reader.parse_raw_chunk_masked_with(
+                            &raw_bim_chunk,
+                            |offset| counts[offset].is_some(),
+                            |offset, chrom, pos, snp, a0, a1| {
+                                let Some(cnts) = counts[offset].as_ref() else {
+                                    return;
+                                };
+                                if snps_only
+                                    && (!is_simple_snp_allele(a0) || !is_simple_snp_allele(a1))
+                                {
+                                    return;
+                                }
+                                let snp_name = resolve_snp_name(snp, chrom, pos);
+                                chunk.indices.push(offset);
+                                chunk.flip.push(cnts.flip);
+                                chunk.maf.push(cnts.maf);
+                                chunk.miss_rate.push(cnts.miss_rate);
+                                chunk.miss_block[chunk.rows] = cnts.missing_count;
+                                chunk.chrom.push(chrom.to_owned());
+                                chunk.pos.push(pos as i64);
+                                chunk.snp.push(snp_name);
+                                chunk.a0.push(a0.to_owned());
+                                chunk.a1.push(a1.to_owned());
+                                chunk.rows += 1;
+                            },
+                        )
+                    };
                     if let Err(e) = parse_res {
                         let _ = producer_err_bg.set(e);
                         return false;
@@ -3147,16 +3234,10 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                             .into_iter()
                             .map(|(row, site)| (row - source_start, site))
                             .unzip()
-                    } else if let Some((source_rows, _, _, _)) = prepared_batch.as_ref() {
-                        match bim_reader.read_selected_rows(source_rows) {
-                            Ok(sites) => (Vec::new(), sites),
-                            Err(e) => {
-                                let _ = producer_err_bg.set(e);
-                                return false;
-                            }
-                        }
                     } else {
-                        match bim_reader.read_range(chunk_start, chunk_end) {
+                        let (source_rows, _, _, _) =
+                            prepared_batch.expect("non-default branch has prepared_batch");
+                        match bim_reader.read_selected_rows(source_rows) {
                             Ok(sites) => (Vec::new(), sites),
                             Err(e) => {
                                 let _ = producer_err_bg.set(e);
@@ -3165,7 +3246,7 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                         }
                     };
                     if let Some(t0) = bim_t0 {
-                        record_elapsed_nanos(&stage_prod_bim_parse_nanos, t0);
+                        record_elapsed_nanos(&stage_prod_bim_fields_nanos, t0);
                     }
 
                     if let Some((source_rows, row_flip_batch, row_maf_batch, miss_count_batch)) =
@@ -3369,11 +3450,13 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                         &mut gpu_proj_f32[..need_proj],
                     )
                     .is_ok();
+                if let Some(t0) = wait_t0 {
+                    let ns = elapsed_nanos_since(t0);
+                    stage_proj_wait_nanos.fetch_add(ns, Ordering::Relaxed);
+                    stage_projection_nanos.fetch_add(ns, Ordering::Relaxed);
+                }
                 if wait_ok {
                     *gpu_ok_chunks = gpu_ok_chunks.saturating_add(1);
-                    if let Some(t0) = wait_t0 {
-                        record_elapsed_nanos(&stage_projection_nanos, t0);
-                    }
                     let association_t0 = stage_timing.then(Instant::now);
                     let boundary_rows = assoc_fixed_lambda_from_fused_stats(
                         &gpu_d_f64[..prev_rows],
@@ -3414,6 +3497,7 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                     }
                 } else {
                     *gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
+                    let fallback_t0 = stage_timing.then(Instant::now);
                     decode_centered_block_packed_model_f32(
                         &prev_chunk.packed_block,
                         bytes_per_snp,
@@ -3438,8 +3522,10 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                         proj_threads,
                         proj_pool.as_ref(),
                     );
-                    if let Some(t0) = wait_t0 {
-                        record_elapsed_nanos(&stage_projection_nanos, t0);
+                    if let Some(t0) = fallback_t0 {
+                        let ns = elapsed_nanos_since(t0);
+                        stage_proj_fallback_nanos.fetch_add(ns, Ordering::Relaxed);
+                        stage_projection_nanos.fetch_add(ns, Ordering::Relaxed);
                     }
                     let association_t0 = stage_timing.then(Instant::now);
                     assoc_fixed_lambda_rot_block_blas_f32(
@@ -3501,9 +3587,9 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                             Some(ref mut async_st),
                         ) = (gpu_fused.as_ref(), gpu_async.as_mut())
                         {
-                            let submit_t0 = stage_timing.then(Instant::now);
                             let cur_slot = next_gpu_slot;
-                            let submit_res = build_centered_additive_luts_f32(
+                            let lut_t0 = stage_timing.then(Instant::now);
+                            let lut_res = build_centered_additive_luts_f32(
                                 &chunk.packed_block,
                                 bytes_per_snp,
                                 &chunk.flip,
@@ -3517,9 +3603,15 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                                 selected_excluded_sample_indices,
                                 &mut gpu_luts,
                                 &mut gpu_row_indices,
-                            )
-                            .and_then(|()| {
-                                async_st.submit(
+                            );
+                            if let Some(t0) = lut_t0 {
+                                let ns = elapsed_nanos_since(t0);
+                                stage_proj_lut_nanos.fetch_add(ns, Ordering::Relaxed);
+                                stage_projection_nanos.fetch_add(ns, Ordering::Relaxed);
+                            }
+                            let submit_res = lut_res.and_then(|()| {
+                                let submit_t0 = stage_timing.then(Instant::now);
+                                let res = async_st.submit(
                                     gpu_ctx,
                                     cur_slot,
                                     &chunk.packed_block,
@@ -3530,11 +3622,14 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                                     n_samples_full,
                                     rhs_u_sqrtw,
                                     rhs_proj,
-                                )
+                                );
+                                if let Some(t0) = submit_t0 {
+                                    let ns = elapsed_nanos_since(t0);
+                                    stage_proj_submit_nanos.fetch_add(ns, Ordering::Relaxed);
+                                    stage_projection_nanos.fetch_add(ns, Ordering::Relaxed);
+                                }
+                                res
                             });
-                            if let Some(t0) = submit_t0 {
-                                record_elapsed_nanos(&stage_projection_nanos, t0);
-                            }
                             if submit_res.is_ok() {
                                 next_gpu_slot ^= 1;
                                 let mut recycled = if let Some(prev) = pending_gpu.take() {
@@ -3603,7 +3698,9 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                                 proj_pool.as_ref(),
                             );
                             if let Some(t0) = projection_t0 {
-                                record_elapsed_nanos(&stage_projection_nanos, t0);
+                                let ns = elapsed_nanos_since(t0);
+                                stage_proj_fallback_nanos.fetch_add(ns, Ordering::Relaxed);
+                                stage_projection_nanos.fetch_add(ns, Ordering::Relaxed);
                             }
                             let association_t0 = stage_timing.then(Instant::now);
                             assoc_fixed_lambda_rot_block_blas_f32(
@@ -3622,7 +3719,6 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                                 record_elapsed_nanos(&stage_association_nanos, t0);
                             }
                         } else {
-                            let projection_t0 = stage_timing.then(Instant::now);
                             let mut fused_on_gpu = false;
                             if let Some((ref gpu_ctx, ref rhs_u_sqrtw, ref rhs_proj)) = gpu_fused {
                                 if gpu_d_f64.len() < rows {
@@ -3632,7 +3728,8 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                                 if gpu_proj_f32.len() < need_proj {
                                     gpu_proj_f32.resize(need_proj, 0.0_f32);
                                 }
-                                let gpu_res = build_centered_additive_luts_f32(
+                                let lut_t0 = stage_timing.then(Instant::now);
+                                let lut_res = build_centered_additive_luts_f32(
                                     &chunk.packed_block,
                                     bytes_per_snp,
                                     &chunk.flip,
@@ -3646,9 +3743,15 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                                     selected_excluded_sample_indices,
                                     &mut gpu_luts,
                                     &mut gpu_row_indices,
-                                )
-                                .and_then(|()| {
-                                    gpu_ctx.fvlmm_fused_stats_f32(
+                                );
+                                if let Some(t0) = lut_t0 {
+                                    let ns = elapsed_nanos_since(t0);
+                                    stage_proj_lut_nanos.fetch_add(ns, Ordering::Relaxed);
+                                    stage_projection_nanos.fetch_add(ns, Ordering::Relaxed);
+                                }
+                                let gpu_res = lut_res.and_then(|()| {
+                                    let submit_t0 = stage_timing.then(Instant::now);
+                                    let res = gpu_ctx.fvlmm_fused_stats_f32(
                                         &chunk.packed_block,
                                         bytes_per_snp,
                                         Some(&gpu_row_indices[..rows]),
@@ -3659,13 +3762,20 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                                         rhs_proj,
                                         &mut gpu_d_f64[..rows],
                                         &mut gpu_proj_f32[..need_proj],
-                                    )
+                                    );
+                                    if let Some(t0) = submit_t0 {
+                                        let ns = elapsed_nanos_since(t0);
+                                        stage_proj_submit_nanos.fetch_add(ns, Ordering::Relaxed);
+                                        stage_projection_nanos.fetch_add(ns, Ordering::Relaxed);
+                                    }
+                                    res
                                 });
                                 if gpu_res.is_ok() {
                                     fused_on_gpu = true;
                                     gpu_ok_chunks = gpu_ok_chunks.saturating_add(1);
                                 } else {
                                     gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
+                                    let fallback_t0 = stage_timing.then(Instant::now);
                                     decode_centered_block_packed_model_f32(
                                         &chunk.packed_block,
                                         bytes_per_snp,
@@ -3681,9 +3791,15 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                                         dense_subset_pos,
                                         &mut chunk.g_block[..rows * n],
                                     );
+                                    if let Some(t0) = fallback_t0 {
+                                        let ns = elapsed_nanos_since(t0);
+                                        stage_proj_fallback_nanos.fetch_add(ns, Ordering::Relaxed);
+                                        stage_projection_nanos.fetch_add(ns, Ordering::Relaxed);
+                                    }
                                 }
                             }
                             if !fused_on_gpu {
+                                let fallback_t0 = stage_timing.then(Instant::now);
                                 rotate_snp_block_with_ut_blas(
                                     &chunk.g_block[..rows * n],
                                     rows,
@@ -3693,9 +3809,11 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                                     proj_threads,
                                     proj_pool.as_ref(),
                                 );
-                            }
-                            if let Some(t0) = projection_t0 {
-                                record_elapsed_nanos(&stage_projection_nanos, t0);
+                                if let Some(t0) = fallback_t0 {
+                                    let ns = elapsed_nanos_since(t0);
+                                    stage_proj_fallback_nanos.fetch_add(ns, Ordering::Relaxed);
+                                    stage_projection_nanos.fetch_add(ns, Ordering::Relaxed);
+                                }
                             }
 
                             let association_t0 = stage_timing.then(Instant::now);
@@ -3873,13 +3991,15 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                 let prod_total = stage_decode_nanos.load(Ordering::Relaxed);
                 let prod_bed_io = stage_prod_bed_io_nanos.load(Ordering::Relaxed);
                 let prod_bim_io = stage_prod_bim_io_nanos.load(Ordering::Relaxed);
-                let prod_bim_parse = stage_prod_bim_parse_nanos.load(Ordering::Relaxed);
+                let prod_bim_fields = stage_prod_bim_fields_nanos.load(Ordering::Relaxed);
+                let prod_bim_alloc = stage_prod_bim_alloc_nanos.load(Ordering::Relaxed);
                 let prod_qc = stage_prod_qc_nanos.load(Ordering::Relaxed);
                 let prod_collect = stage_prod_collect_nanos.load(Ordering::Relaxed);
                 let prod_decode_pack = stage_prod_decode_pack_nanos.load(Ordering::Relaxed);
                 let prod_acct = prod_bed_io
                     .saturating_add(prod_bim_io)
-                    .saturating_add(prod_bim_parse)
+                    .saturating_add(prod_bim_fields)
+                    .saturating_add(prod_bim_alloc)
                     .saturating_add(prod_qc)
                     .saturating_add(prod_collect)
                     .saturating_add(prod_decode_pack);
@@ -3892,13 +4012,15 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                     }
                 };
                 eprintln!(
-                    "FvLMM BED producer: bed_io={:.3}s ({:.1}%), bim_io={:.3}s ({:.1}%), bim_parse={:.3}s ({:.1}%), qc={:.3}s ({:.1}%), collect={:.3}s ({:.1}%), decode_pack={:.3}s ({:.1}%), other={:.3}s ({:.1}%), total={:.3}s, chunks={}, prepared={}, gpu_rot={}",
+                    "FvLMM BED producer: bed_io={:.3}s ({:.1}%), bim_io={:.3}s ({:.1}%), bim_fields={:.3}s ({:.1}%), bim_alloc={:.3}s ({:.1}%), qc={:.3}s ({:.1}%), collect={:.3}s ({:.1}%), decode_pack={:.3}s ({:.1}%), other={:.3}s ({:.1}%), total={:.3}s, chunks={}, prepared={}, gpu_rot={}",
                     (prod_bed_io as f64) * 1e-9,
                     prod_pct(prod_bed_io),
                     (prod_bim_io as f64) * 1e-9,
                     prod_pct(prod_bim_io),
-                    (prod_bim_parse as f64) * 1e-9,
-                    prod_pct(prod_bim_parse),
+                    (prod_bim_fields as f64) * 1e-9,
+                    prod_pct(prod_bim_fields),
+                    (prod_bim_alloc as f64) * 1e-9,
+                    prod_pct(prod_bim_alloc),
                     (prod_qc as f64) * 1e-9,
                     prod_pct(prod_qc),
                     (prod_collect as f64) * 1e-9,
@@ -3911,6 +4033,38 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                     stage_prod_chunks.load(Ordering::Relaxed),
                     prepared_meta.is_some(),
                     use_gpu_rot,
+                );
+                let proj_total = stage_projection_nanos.load(Ordering::Relaxed);
+                let proj_lut = stage_proj_lut_nanos.load(Ordering::Relaxed);
+                let proj_submit = stage_proj_submit_nanos.load(Ordering::Relaxed);
+                let proj_wait = stage_proj_wait_nanos.load(Ordering::Relaxed);
+                let proj_fallback = stage_proj_fallback_nanos.load(Ordering::Relaxed);
+                let proj_acct = proj_lut
+                    .saturating_add(proj_submit)
+                    .saturating_add(proj_wait)
+                    .saturating_add(proj_fallback);
+                let proj_other = fvlmm_bed_other_nanos(proj_total, proj_acct);
+                let proj_pct = |ns: u64| -> f64 {
+                    if proj_total == 0 {
+                        0.0
+                    } else {
+                        (ns as f64) * 100.0 / (proj_total as f64)
+                    }
+                };
+                eprintln!(
+                    "FvLMM BED projection: lut={:.3}s ({:.1}%), submit={:.3}s ({:.1}%), wait={:.3}s ({:.1}%), fallback={:.3}s ({:.1}%), other={:.3}s ({:.1}%), total={:.3}s, async_slots={}",
+                    (proj_lut as f64) * 1e-9,
+                    proj_pct(proj_lut),
+                    (proj_submit as f64) * 1e-9,
+                    proj_pct(proj_submit),
+                    (proj_wait as f64) * 1e-9,
+                    proj_pct(proj_wait),
+                    (proj_fallback as f64) * 1e-9,
+                    proj_pct(proj_fallback),
+                    (proj_other as f64) * 1e-9,
+                    proj_pct(proj_other),
+                    (proj_total as f64) * 1e-9,
+                    gpu_async.is_some(),
                 );
             }
             Ok((total_rows, pve_out, log_det_v_out))

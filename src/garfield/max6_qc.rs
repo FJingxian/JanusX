@@ -360,6 +360,929 @@ pub(super) fn scan_max6_row_qc_and_pack_logic(
     }
 }
 
+const MAX6_LOW_BITS: u64 = 0x5555_5555_5555_5555;
+
+const fn build_max6_nibble_pext_lut() -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    let mut mask = 0u8;
+    while mask < 16 {
+        let mut val = 0u8;
+        while val < 16 {
+            let mut out = 0u8;
+            let mut dst_bit = 0u8;
+            let mut src_bit = 0u8;
+            while src_bit < 4 {
+                if ((mask >> src_bit) & 1) != 0 {
+                    if ((val >> src_bit) & 1) != 0 {
+                        out |= 1u8 << dst_bit;
+                    }
+                    dst_bit += 1;
+                }
+                src_bit += 1;
+            }
+            lut[((mask as usize) << 4) | (val as usize)] = out;
+            val += 1;
+        }
+        mask += 1;
+    }
+    lut
+}
+
+const MAX6_NIBBLE_PEXT_LUT: [u8; 256] = build_max6_nibble_pext_lut();
+
+#[derive(Clone, Copy)]
+struct Max6MonotonicPackWord {
+    byte_offset: u32,
+    byte_len: u8,
+    bit_count: u8,
+    mask: u64,
+    compact_mask: u32,
+    nibble_out_shifts: [u8; 8],
+}
+
+struct Max6WordMaskQcPlan {
+    full_start_byte: usize,
+    full_masks: Vec<u64>,
+    tail_byte_offset: usize,
+    tail_byte_len: usize,
+    tail_mask: u64,
+}
+
+enum Max6QcPackPlan {
+    Identity,
+    Monotonic {
+        full_words: Vec<Max6MonotonicPackWord>,
+        tail_word: Option<Max6MonotonicPackWord>,
+    },
+    Permuted {
+        sample_plan: Vec<LogicSamplePlanEntry>,
+    },
+    Duplicate {
+        sample_plan: Vec<LogicSamplePlanEntry>,
+    },
+}
+
+pub(super) struct Max6QcSamplePlan {
+    n_samples: usize,
+    qc_mask: Option<Max6WordMaskQcPlan>,
+    pack: Max6QcPackPlan,
+}
+
+impl Max6QcSamplePlan {
+    pub(super) fn new(sample_indices: &[usize], n_samples_total: usize) -> Self {
+        let n_samples = sample_indices.len();
+        let max_sample = sample_indices.iter().copied().max().map_or(0, |m| m + 1);
+        let effective_samples_total = n_samples_total.max(max_sample);
+        let bytes_per_variant = effective_samples_total.div_ceil(4);
+        let n_full_u64 = bytes_per_variant / 8;
+        let tail_byte_offset = n_full_u64 * 8;
+        let tail_byte_len = bytes_per_variant - tail_byte_offset;
+        let n_mask_words = n_full_u64 + usize::from(tail_byte_len > 0);
+        let mut word_masks = vec![0u64; n_mask_words];
+        let mut has_duplicates = false;
+        for &src_idx in sample_indices {
+            let word_idx = src_idx >> 5;
+            let bit = 1u64 << ((src_idx & 31) * 2);
+            if word_masks[word_idx] & bit != 0 {
+                has_duplicates = true;
+                break;
+            }
+            word_masks[word_idx] |= bit;
+        }
+
+        if has_duplicates {
+            return Self {
+                n_samples,
+                qc_mask: None,
+                pack: Max6QcPackPlan::Duplicate {
+                    sample_plan: build_logic_sample_plan(sample_indices),
+                },
+            };
+        }
+
+        let first_nz = (0..n_full_u64).find(|&w| word_masks[w] != 0);
+        let last_nz = (0..n_full_u64).rfind(|&w| word_masks[w] != 0);
+        let (full_start_byte, full_masks) = match (first_nz, last_nz) {
+            (Some(first), Some(last)) => (first * 8, word_masks[first..=last].to_vec()),
+            _ => (0, Vec::new()),
+        };
+        let tail_mask = if tail_byte_len > 0 {
+            word_masks[n_full_u64]
+        } else {
+            0
+        };
+        let qc_mask = Some(Max6WordMaskQcPlan {
+            full_start_byte,
+            full_masks,
+            tail_byte_offset,
+            tail_byte_len,
+            tail_mask,
+        });
+
+        let is_identity = n_samples == effective_samples_total
+            && sample_indices
+                .iter()
+                .enumerate()
+                .all(|(dst, &src)| dst == src);
+        let pack = if is_identity {
+            Max6QcPackPlan::Identity
+        } else if sample_indices.windows(2).all(|pair| pair[0] < pair[1]) {
+            let mut full_words = Vec::with_capacity(n_full_u64);
+            let mut tail_word = None;
+            for (word_idx, &mask) in word_masks.iter().enumerate() {
+                if mask == 0 {
+                    continue;
+                }
+                let compact_mask = compact_max6_even_bits_swar(mask);
+                let bit_count = compact_mask.count_ones() as u8;
+                let mut nibble_out_shifts = [0u8; 8];
+                let mut acc_shift = 0u8;
+                for (nibble_idx, slot) in nibble_out_shifts.iter_mut().enumerate() {
+                    *slot = acc_shift;
+                    acc_shift += ((compact_mask >> (nibble_idx * 4)) & 0xf).count_ones() as u8;
+                }
+                let entry = Max6MonotonicPackWord {
+                    byte_offset: (word_idx * 8) as u32,
+                    byte_len: if word_idx < n_full_u64 {
+                        8
+                    } else {
+                        tail_byte_len as u8
+                    },
+                    bit_count,
+                    mask,
+                    compact_mask,
+                    nibble_out_shifts,
+                };
+                if word_idx < n_full_u64 {
+                    full_words.push(entry);
+                } else {
+                    tail_word = Some(entry);
+                }
+            }
+            Max6QcPackPlan::Monotonic {
+                full_words,
+                tail_word,
+            }
+        } else {
+            Max6QcPackPlan::Permuted {
+                sample_plan: build_logic_sample_plan(sample_indices),
+            }
+        };
+
+        Self {
+            n_samples,
+            qc_mask,
+            pack,
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn max6_qc_avx2_runtime_available() -> bool {
+    static AVX2: OnceLock<bool> = OnceLock::new();
+    *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn scan_max6_word_mask_qc_counts_neon(
+    row_slice: &[u8],
+    masks: &[u64],
+) -> (usize, usize, usize, u64, u64) {
+    use std::arch::aarch64::*;
+
+    let mask_bytes = masks.as_ptr() as *const u8;
+    let total_bytes = masks.len() * 8;
+    let mut offset = 0usize;
+
+    let mut total_miss = 0usize;
+    let mut total_het = 0usize;
+    let mut total_alt = 0usize;
+    let mut het_any_v = vdupq_n_u8(0);
+    let mut raw_miss_any_v = vdupq_n_u8(0);
+
+    while offset + 16 <= total_bytes {
+        let mut acc_miss = vdupq_n_u8(0);
+        let mut acc_het = vdupq_n_u8(0);
+        let mut acc_alt = vdupq_n_u8(0);
+        let chunk_end = (offset + 60 * 16).min(total_bytes & !15usize);
+        while offset < chunk_end {
+            let packed = vld1q_u8(row_slice.as_ptr().add(offset));
+            let mask = vld1q_u8(mask_bytes.add(offset));
+            let low = vandq_u8(packed, mask);
+            let high = vandq_u8(vshrq_n_u8::<1>(packed), mask);
+            let miss_bits = veorq_u8(low, high);
+            let het_bits = vbicq_u8(high, low);
+            let raw_miss_bits = vbicq_u8(low, high);
+            let alt_bits = vandq_u8(low, high);
+
+            acc_miss = vaddq_u8(acc_miss, vcntq_u8(miss_bits));
+            acc_het = vaddq_u8(acc_het, vcntq_u8(het_bits));
+            acc_alt = vaddq_u8(acc_alt, vcntq_u8(alt_bits));
+            het_any_v = vorrq_u8(het_any_v, het_bits);
+            raw_miss_any_v = vorrq_u8(raw_miss_any_v, raw_miss_bits);
+            offset += 16;
+        }
+        total_miss += vaddlvq_u16(vpaddlq_u8(acc_miss)) as usize;
+        total_het += vaddlvq_u16(vpaddlq_u8(acc_het)) as usize;
+        total_alt += vaddlvq_u16(vpaddlq_u8(acc_alt)) as usize;
+    }
+
+    let mut het_any = u64::from(vmaxvq_u8(het_any_v) != 0);
+    let mut raw_miss_any = u64::from(vmaxvq_u8(raw_miss_any_v) != 0);
+
+    while offset + 8 <= total_bytes {
+        let packed = u64::from_le_bytes(
+            row_slice[offset..offset + 8]
+                .try_into()
+                .expect("eight packed genotype bytes form one word"),
+        );
+        let mask = masks[offset / 8];
+        let low = packed & mask;
+        let high = (packed >> 1) & mask;
+        let het_bits = high & !low;
+        let raw_miss_bits = low & !high;
+        total_miss += (low ^ high).count_ones() as usize;
+        total_het += het_bits.count_ones() as usize;
+        total_alt += (low & high).count_ones() as usize;
+        het_any |= het_bits;
+        raw_miss_any |= raw_miss_bits;
+        offset += 8;
+    }
+
+    (total_miss, total_het, total_alt, het_any, raw_miss_any)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_max6_word_mask_qc_counts_avx2(
+    row_slice: &[u8],
+    masks: &[u64],
+) -> (usize, usize, usize, u64, u64) {
+    use std::arch::x86_64::*;
+
+    let mask_bytes = masks.as_ptr() as *const u8;
+    let total_bytes = masks.len() * 8;
+    let mut offset = 0usize;
+
+    let zero = _mm256_setzero_si256();
+    let low_nib_mask = _mm256_set1_epi8(0x0f);
+    let popcnt_lut = _mm256_setr_epi8(
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3,
+        3, 4,
+    );
+
+    let mut total_miss = 0usize;
+    let mut total_het = 0usize;
+    let mut total_alt = 0usize;
+    let mut het_any_v = zero;
+    let mut raw_miss_any_v = zero;
+
+    macro_rules! popcnt_u8_avx2 {
+        ($v:expr) => {{
+            let lo = _mm256_and_si256($v, low_nib_mask);
+            let hi = _mm256_and_si256(_mm256_srli_epi16($v, 4), low_nib_mask);
+            _mm256_add_epi8(
+                _mm256_shuffle_epi8(popcnt_lut, lo),
+                _mm256_shuffle_epi8(popcnt_lut, hi),
+            )
+        }};
+    }
+
+    macro_rules! hsum_u8_avx2 {
+        ($acc:expr) => {{
+            let sad = _mm256_sad_epu8($acc, zero);
+            let lo = _mm256_castsi256_si128(sad);
+            let hi = _mm256_extracti128_si256(sad, 1);
+            let sum128 = _mm_add_epi64(lo, hi);
+            let sum_lo = _mm_cvtsi128_si64(sum128) as u64;
+            let sum_hi = _mm_cvtsi128_si64(_mm_srli_si128(sum128, 8)) as u64;
+            (sum_lo + sum_hi) as usize
+        }};
+    }
+
+    while offset + 32 <= total_bytes {
+        let mut acc_miss = zero;
+        let mut acc_het = zero;
+        let mut acc_alt = zero;
+        let chunk_end = (offset + 60 * 32).min(total_bytes & !31usize);
+        while offset < chunk_end {
+            let packed = _mm256_loadu_si256(row_slice.as_ptr().add(offset) as *const __m256i);
+            let mask = _mm256_loadu_si256(mask_bytes.add(offset) as *const __m256i);
+            let low = _mm256_and_si256(packed, mask);
+            let high = _mm256_and_si256(_mm256_srli_epi16(packed, 1), mask);
+            let miss_bits = _mm256_xor_si256(low, high);
+            let het_bits = _mm256_andnot_si256(low, high);
+            let raw_miss_bits = _mm256_andnot_si256(high, low);
+            let alt_bits = _mm256_and_si256(low, high);
+
+            acc_miss = _mm256_add_epi8(acc_miss, popcnt_u8_avx2!(miss_bits));
+            acc_het = _mm256_add_epi8(acc_het, popcnt_u8_avx2!(het_bits));
+            acc_alt = _mm256_add_epi8(acc_alt, popcnt_u8_avx2!(alt_bits));
+            het_any_v = _mm256_or_si256(het_any_v, het_bits);
+            raw_miss_any_v = _mm256_or_si256(raw_miss_any_v, raw_miss_bits);
+            offset += 32;
+        }
+        total_miss += hsum_u8_avx2!(acc_miss);
+        total_het += hsum_u8_avx2!(acc_het);
+        total_alt += hsum_u8_avx2!(acc_alt);
+    }
+
+    let mut het_any = u64::from(_mm256_testz_si256(het_any_v, het_any_v) == 0);
+    let mut raw_miss_any = u64::from(_mm256_testz_si256(raw_miss_any_v, raw_miss_any_v) == 0);
+
+    while offset + 8 <= total_bytes {
+        let packed = u64::from_le_bytes(
+            row_slice[offset..offset + 8]
+                .try_into()
+                .expect("eight packed genotype bytes form one word"),
+        );
+        let mask = masks[offset / 8];
+        let low = packed & mask;
+        let high = (packed >> 1) & mask;
+        let het_bits = high & !low;
+        let raw_miss_bits = low & !high;
+        total_miss += (low ^ high).count_ones() as usize;
+        total_het += het_bits.count_ones() as usize;
+        total_alt += (low & high).count_ones() as usize;
+        het_any |= het_bits;
+        raw_miss_any |= raw_miss_bits;
+        offset += 8;
+    }
+
+    (total_miss, total_het, total_alt, het_any, raw_miss_any)
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn scan_max6_word_mask_qc_counts_scalar(
+    row_slice: &[u8],
+    masks: &[u64],
+) -> (usize, usize, usize, u64, u64) {
+    let mut logic_missing = 0usize;
+    let mut het_count = 0usize;
+    let mut hom_alt = 0usize;
+    let mut het_any = 0u64;
+    let mut raw_missing_any = 0u64;
+    for (bytes, &mask) in row_slice.chunks_exact(8).zip(masks.iter()) {
+        let packed = u64::from_le_bytes(
+            bytes
+                .try_into()
+                .expect("eight packed genotype bytes form one word"),
+        );
+        let low = packed & mask;
+        let high = (packed >> 1) & mask;
+        let het_bits = high & !low;
+        let raw_missing_bits = low & !high;
+        logic_missing += (low ^ high).count_ones() as usize;
+        het_count += het_bits.count_ones() as usize;
+        hom_alt += (low & high).count_ones() as usize;
+        het_any |= het_bits;
+        raw_missing_any |= raw_missing_bits;
+    }
+    (logic_missing, het_count, hom_alt, het_any, raw_missing_any)
+}
+
+#[inline]
+fn scan_max6_word_mask_qc_counts(
+    row: &[u8],
+    plan: &Max6WordMaskQcPlan,
+    n_samples: usize,
+) -> (usize, usize, usize, usize, bool, bool) {
+    let (mut logic_missing, mut het_count, mut hom_alt, mut het_any, mut raw_missing_any) = if !plan
+        .full_masks
+        .is_empty()
+    {
+        let row_slice =
+            &row[plan.full_start_byte..plan.full_start_byte + plan.full_masks.len() * 8];
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is mandatory on aarch64 and `row_slice` has exact length
+            // `full_masks.len() * 8`.
+            unsafe { scan_max6_word_mask_qc_counts_neon(row_slice, plan.full_masks.as_slice()) }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if plan.full_masks.len() >= 4 && max6_qc_avx2_runtime_available() {
+                // SAFETY: runtime feature check guarantees AVX2 support and lengths match.
+                unsafe { scan_max6_word_mask_qc_counts_avx2(row_slice, plan.full_masks.as_slice()) }
+            } else {
+                scan_max6_word_mask_qc_counts_scalar(row_slice, plan.full_masks.as_slice())
+            }
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            scan_max6_word_mask_qc_counts_scalar(row_slice, plan.full_masks.as_slice())
+        }
+    } else {
+        (0, 0, 0, 0, 0)
+    };
+
+    if plan.tail_mask != 0 {
+        let mut tail = [0u8; 8];
+        tail[..plan.tail_byte_len].copy_from_slice(
+            &row[plan.tail_byte_offset..plan.tail_byte_offset + plan.tail_byte_len],
+        );
+        let packed = u64::from_le_bytes(tail);
+        let low = packed & plan.tail_mask;
+        let high = (packed >> 1) & plan.tail_mask;
+        let het_bits = high & !low;
+        let raw_missing_bits = low & !high;
+        logic_missing += (low ^ high).count_ones() as usize;
+        het_count += het_bits.count_ones() as usize;
+        hom_alt += (low & high).count_ones() as usize;
+        het_any |= het_bits;
+        raw_missing_any |= raw_missing_bits;
+    }
+
+    let hom_ref = n_samples
+        .saturating_sub(logic_missing)
+        .saturating_sub(hom_alt);
+    (
+        logic_missing,
+        het_count,
+        hom_alt,
+        hom_ref,
+        het_any != 0,
+        raw_missing_any != 0,
+    )
+}
+
+#[inline(always)]
+fn eval_max6_out_even<const MODE: u8>(packed: u64, mask: u64) -> u64 {
+    let low = packed & mask;
+    let high = (packed >> 1) & mask;
+    match MODE {
+        0 => low & high,
+        1 => low | high,
+        2 => (!(low | high)) & mask,
+        _ => (!(low & high)) & mask,
+    }
+}
+
+#[inline(always)]
+fn compact_monotonic_word_swar(out_even: u64, word: &Max6MonotonicPackWord) -> u64 {
+    let v = compact_max6_even_bits_swar(out_even);
+    if word.bit_count == 32 {
+        return v as u64;
+    }
+    let cm = word.compact_mask;
+    let s = &word.nibble_out_shifts;
+    let lut = &MAX6_NIBBLE_PEXT_LUT;
+    ((lut[(((cm & 0xf) as usize) << 4) | ((v & 0xf) as usize)] as u64) << s[0])
+        | ((lut[((((cm >> 4) & 0xf) as usize) << 4) | (((v >> 4) & 0xf) as usize)] as u64) << s[1])
+        | ((lut[((((cm >> 8) & 0xf) as usize) << 4) | (((v >> 8) & 0xf) as usize)] as u64) << s[2])
+        | ((lut[((((cm >> 12) & 0xf) as usize) << 4) | (((v >> 12) & 0xf) as usize)] as u64)
+            << s[3])
+        | ((lut[((((cm >> 16) & 0xf) as usize) << 4) | (((v >> 16) & 0xf) as usize)] as u64)
+            << s[4])
+        | ((lut[((((cm >> 20) & 0xf) as usize) << 4) | (((v >> 20) & 0xf) as usize)] as u64)
+            << s[5])
+        | ((lut[((((cm >> 24) & 0xf) as usize) << 4) | (((v >> 24) & 0xf) as usize)] as u64)
+            << s[6])
+        | ((lut[((((cm >> 28) & 0xf) as usize) << 4) | (((v >> 28) & 0xf) as usize)] as u64)
+            << s[7])
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+unsafe fn pack_max6_identity_direct_bmi2<const MODE: u8>(
+    row: &[u8],
+    n_samples: usize,
+    dst_words: &mut [u64],
+) {
+    use std::arch::x86_64::_pext_u64;
+
+    let mut sample = 0usize;
+    let mut word_idx = 0usize;
+    while sample + 64 <= n_samples {
+        let byte_start = sample / 4;
+        let p0 = u64::from_le_bytes(
+            row[byte_start..byte_start + 8]
+                .try_into()
+                .expect("eight packed genotype bytes form 32 samples"),
+        );
+        let p1 = u64::from_le_bytes(
+            row[byte_start + 8..byte_start + 16]
+                .try_into()
+                .expect("eight packed genotype bytes form 32 samples"),
+        );
+        let lo = _pext_u64(eval_max6_out_even::<MODE>(p0, MAX6_LOW_BITS), MAX6_LOW_BITS);
+        let hi = _pext_u64(eval_max6_out_even::<MODE>(p1, MAX6_LOW_BITS), MAX6_LOW_BITS);
+        dst_words[word_idx] = lo | (hi << 32);
+        sample += 64;
+        word_idx += 1;
+    }
+
+    let rem = n_samples - sample;
+    if rem > 0 {
+        let byte_start = sample / 4;
+        let lo_samples = rem.min(32);
+        let lo_mask = if lo_samples == 32 {
+            MAX6_LOW_BITS
+        } else {
+            MAX6_LOW_BITS & ((1u64 << (lo_samples * 2)) - 1)
+        };
+        let p0 = if lo_samples == 32 {
+            u64::from_le_bytes(
+                row[byte_start..byte_start + 8]
+                    .try_into()
+                    .expect("eight packed genotype bytes form 32 samples"),
+            )
+        } else {
+            let mut tail = [0u8; 8];
+            let tail_bytes = lo_samples.div_ceil(4);
+            tail[..tail_bytes].copy_from_slice(&row[byte_start..byte_start + tail_bytes]);
+            u64::from_le_bytes(tail)
+        };
+        let lo = _pext_u64(eval_max6_out_even::<MODE>(p0, lo_mask), MAX6_LOW_BITS);
+        let hi = if rem > 32 {
+            let hi_samples = rem - 32;
+            let hi_mask = MAX6_LOW_BITS & ((1u64 << (hi_samples * 2)) - 1);
+            let mut tail = [0u8; 8];
+            let tail_bytes = hi_samples.div_ceil(4);
+            tail[..tail_bytes].copy_from_slice(&row[byte_start + 8..byte_start + 8 + tail_bytes]);
+            let p1 = u64::from_le_bytes(tail);
+            _pext_u64(eval_max6_out_even::<MODE>(p1, hi_mask), MAX6_LOW_BITS)
+        } else {
+            0
+        };
+        dst_words[word_idx] = lo | (hi << 32);
+    }
+}
+
+#[inline]
+fn pack_max6_identity_direct_swar<const MODE: u8>(
+    row: &[u8],
+    n_samples: usize,
+    dst_words: &mut [u64],
+) {
+    let mut sample = 0usize;
+    let mut word_idx = 0usize;
+    while sample + 64 <= n_samples {
+        let byte_start = sample / 4;
+        let p0 = u64::from_le_bytes(
+            row[byte_start..byte_start + 8]
+                .try_into()
+                .expect("eight packed genotype bytes form 32 samples"),
+        );
+        let p1 = u64::from_le_bytes(
+            row[byte_start + 8..byte_start + 16]
+                .try_into()
+                .expect("eight packed genotype bytes form 32 samples"),
+        );
+        let lo = compact_max6_even_bits_swar(eval_max6_out_even::<MODE>(p0, MAX6_LOW_BITS)) as u64;
+        let hi = compact_max6_even_bits_swar(eval_max6_out_even::<MODE>(p1, MAX6_LOW_BITS)) as u64;
+        dst_words[word_idx] = lo | (hi << 32);
+        sample += 64;
+        word_idx += 1;
+    }
+
+    let rem = n_samples - sample;
+    if rem > 0 {
+        let byte_start = sample / 4;
+        let lo_samples = rem.min(32);
+        let lo_mask = if lo_samples == 32 {
+            MAX6_LOW_BITS
+        } else {
+            MAX6_LOW_BITS & ((1u64 << (lo_samples * 2)) - 1)
+        };
+        let p0 = if lo_samples == 32 {
+            u64::from_le_bytes(
+                row[byte_start..byte_start + 8]
+                    .try_into()
+                    .expect("eight packed genotype bytes form 32 samples"),
+            )
+        } else {
+            let mut tail = [0u8; 8];
+            let tail_bytes = lo_samples.div_ceil(4);
+            tail[..tail_bytes].copy_from_slice(&row[byte_start..byte_start + tail_bytes]);
+            u64::from_le_bytes(tail)
+        };
+        let lo = compact_max6_even_bits_swar(eval_max6_out_even::<MODE>(p0, lo_mask)) as u64;
+        let hi = if rem > 32 {
+            let hi_samples = rem - 32;
+            let hi_mask = MAX6_LOW_BITS & ((1u64 << (hi_samples * 2)) - 1);
+            let mut tail = [0u8; 8];
+            let tail_bytes = hi_samples.div_ceil(4);
+            tail[..tail_bytes].copy_from_slice(&row[byte_start + 8..byte_start + 8 + tail_bytes]);
+            let p1 = u64::from_le_bytes(tail);
+            compact_max6_even_bits_swar(eval_max6_out_even::<MODE>(p1, hi_mask)) as u64
+        } else {
+            0
+        };
+        dst_words[word_idx] = lo | (hi << 32);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+unsafe fn pack_max6_monotonic_direct_bmi2<const MODE: u8>(
+    row: &[u8],
+    full_words: &[Max6MonotonicPackWord],
+    tail_word: Option<Max6MonotonicPackWord>,
+    dst_words: &mut [u64],
+) {
+    use std::arch::x86_64::_pext_u64;
+
+    let mut out_idx = 0usize;
+    let mut acc = 0u64;
+    let mut acc_bits = 0u32;
+
+    for word in full_words {
+        let off = word.byte_offset as usize;
+        let packed = u64::from_le_bytes(
+            row[off..off + 8]
+                .try_into()
+                .expect("eight packed genotype bytes form 32 samples"),
+        );
+        let bits = _pext_u64(eval_max6_out_even::<MODE>(packed, word.mask), word.mask);
+        let count = word.bit_count as u32;
+        acc |= bits << acc_bits;
+        acc_bits += count;
+        if acc_bits >= 64 {
+            dst_words[out_idx] = acc;
+            out_idx += 1;
+            acc_bits -= 64;
+            acc = if acc_bits > 0 {
+                bits >> (count - acc_bits)
+            } else {
+                0
+            };
+        }
+    }
+
+    if let Some(word) = tail_word {
+        let off = word.byte_offset as usize;
+        let len = word.byte_len as usize;
+        let mut tail = [0u8; 8];
+        tail[..len].copy_from_slice(&row[off..off + len]);
+        let packed = u64::from_le_bytes(tail);
+        let bits = _pext_u64(eval_max6_out_even::<MODE>(packed, word.mask), word.mask);
+        let count = word.bit_count as u32;
+        acc |= bits << acc_bits;
+        acc_bits += count;
+        if acc_bits >= 64 {
+            dst_words[out_idx] = acc;
+            out_idx += 1;
+            acc_bits -= 64;
+            acc = if acc_bits > 0 {
+                bits >> (count - acc_bits)
+            } else {
+                0
+            };
+        }
+    }
+
+    if acc_bits > 0 {
+        dst_words[out_idx] = acc;
+    }
+}
+
+#[inline]
+fn pack_max6_monotonic_direct_swar<const MODE: u8>(
+    row: &[u8],
+    full_words: &[Max6MonotonicPackWord],
+    tail_word: Option<Max6MonotonicPackWord>,
+    dst_words: &mut [u64],
+) {
+    let mut out_idx = 0usize;
+    let mut acc = 0u64;
+    let mut acc_bits = 0u32;
+
+    for word in full_words {
+        let off = word.byte_offset as usize;
+        let packed = u64::from_le_bytes(
+            row[off..off + 8]
+                .try_into()
+                .expect("eight packed genotype bytes form 32 samples"),
+        );
+        let bits = compact_monotonic_word_swar(eval_max6_out_even::<MODE>(packed, word.mask), word);
+        let count = word.bit_count as u32;
+        acc |= bits << acc_bits;
+        acc_bits += count;
+        if acc_bits >= 64 {
+            dst_words[out_idx] = acc;
+            out_idx += 1;
+            acc_bits -= 64;
+            acc = if acc_bits > 0 {
+                bits >> (count - acc_bits)
+            } else {
+                0
+            };
+        }
+    }
+
+    if let Some(word) = tail_word {
+        let off = word.byte_offset as usize;
+        let len = word.byte_len as usize;
+        let mut tail = [0u8; 8];
+        tail[..len].copy_from_slice(&row[off..off + len]);
+        let packed = u64::from_le_bytes(tail);
+        let bits =
+            compact_monotonic_word_swar(eval_max6_out_even::<MODE>(packed, word.mask), &word);
+        let count = word.bit_count as u32;
+        acc |= bits << acc_bits;
+        acc_bits += count;
+        if acc_bits >= 64 {
+            dst_words[out_idx] = acc;
+            out_idx += 1;
+            acc_bits -= 64;
+            acc = if acc_bits > 0 {
+                bits >> (count - acc_bits)
+            } else {
+                0
+            };
+        }
+    }
+
+    if acc_bits > 0 {
+        dst_words[out_idx] = acc;
+    }
+}
+
+#[inline]
+fn pack_max6_permuted_direct<const MODE: u8>(
+    row: &[u8],
+    sample_plan: &[LogicSamplePlanEntry],
+    dst_words: &mut [u64],
+) {
+    dst_words.fill(0);
+    for entry in sample_plan {
+        let byte = row[entry.src_byte_idx];
+        for lane in 0..entry.n_lanes as usize {
+            let code = (byte >> entry.src_shifts[lane]) & 0b11;
+            let bit_is_one = match MODE {
+                0 => code == 0b11,
+                1 => code != 0b00,
+                2 => code == 0b00,
+                _ => code != 0b11,
+            };
+            if bit_is_one {
+                dst_words[entry.dst_word_idx[lane]] |= entry.dst_bit[lane];
+            }
+        }
+    }
+}
+
+#[inline]
+fn pack_max6_row_logic_fast_dispatch<const MODE: u8>(
+    row: &[u8],
+    plan: &Max6QcSamplePlan,
+    dst_words: &mut [u64],
+) {
+    match &plan.pack {
+        Max6QcPackPlan::Identity => {
+            #[cfg(target_arch = "x86_64")]
+            if max6_identity_pack_bmi2_runtime_available() {
+                // SAFETY: runtime feature check guarantees BMI2 support.
+                unsafe {
+                    pack_max6_identity_direct_bmi2::<MODE>(row, plan.n_samples, dst_words);
+                }
+                return;
+            }
+            pack_max6_identity_direct_swar::<MODE>(row, plan.n_samples, dst_words);
+        }
+        Max6QcPackPlan::Monotonic {
+            full_words,
+            tail_word,
+        } => {
+            #[cfg(target_arch = "x86_64")]
+            if max6_identity_pack_bmi2_runtime_available() {
+                // SAFETY: runtime feature check guarantees BMI2 support.
+                unsafe {
+                    pack_max6_monotonic_direct_bmi2::<MODE>(
+                        row,
+                        full_words.as_slice(),
+                        *tail_word,
+                        dst_words,
+                    );
+                }
+                return;
+            }
+            pack_max6_monotonic_direct_swar::<MODE>(
+                row,
+                full_words.as_slice(),
+                *tail_word,
+                dst_words,
+            );
+        }
+        Max6QcPackPlan::Permuted { sample_plan } => {
+            pack_max6_permuted_direct::<MODE>(row, sample_plan.as_slice(), dst_words);
+        }
+        Max6QcPackPlan::Duplicate { .. } => {
+            unreachable!(
+                "duplicate sample plans are handled directly in scan_max6_row_qc_and_pack_logic_fast"
+            )
+        }
+    }
+}
+
+/// SIMD/word-parallel QC + single-bitplane direct packing for Max6 BIN rows.
+///
+/// Pass 1 counts QC statistics directly from raw PLINK 2-bit bytes using
+/// 64-bit / NEON / AVX2 bit-parallel ops for all non-duplicate sample plans.
+/// Pass 2 only runs when `keep && pack_logic` and writes the final oriented,
+/// majority-imputed single bitplane directly into `dst_words` without any
+/// `missing_words` scratch buffer or pre-zeroing.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scan_max6_row_qc_and_pack_logic_fast(
+    row: &[u8],
+    plan: &Max6QcSamplePlan,
+    maf_threshold: f32,
+    max_missing_rate: f32,
+    het_threshold: f32,
+    simple_snp_alleles: bool,
+    pack_logic: bool,
+    dst_words: &mut [u64],
+) -> Max6FusedRowQc {
+    if let Max6QcPackPlan::Duplicate { sample_plan } = &plan.pack {
+        let mut missing_words = vec![0u64; dst_words.len()];
+        return scan_max6_row_qc_and_pack_logic(
+            row,
+            plan.n_samples,
+            false,
+            sample_plan.as_slice(),
+            maf_threshold,
+            max_missing_rate,
+            het_threshold,
+            simple_snp_alleles,
+            dst_words,
+            missing_words.as_mut_slice(),
+        );
+    }
+
+    let n_samples = plan.n_samples;
+    let qc_mask = plan
+        .qc_mask
+        .as_ref()
+        .expect("non-duplicate Max6QcSamplePlan has a word-mask QC plan");
+    let (logic_missing, het_count, hom_alt, hom_ref, has_het, has_raw_missing) =
+        scan_max6_word_mask_qc_counts(row, qc_mask, n_samples);
+
+    let logic_missing = logic_missing.min(n_samples);
+    let het_count = het_count.min(logic_missing);
+    let raw_missing = logic_missing.saturating_sub(het_count);
+    let non_missing = n_samples.saturating_sub(raw_missing);
+    let missing_rate = if n_samples > 0 {
+        logic_missing as f32 / n_samples as f32
+    } else {
+        0.0
+    };
+    let het_rate = if non_missing > 0 {
+        het_count as f64 / non_missing as f64
+    } else {
+        0.0
+    };
+    let usable_homo = n_samples.saturating_sub(logic_missing);
+    let alt_freq = if usable_homo > 0 {
+        hom_alt as f32 / usable_homo as f32
+    } else {
+        0.0
+    };
+    let maf = alt_freq.min(1.0 - alt_freq).max(0.0);
+
+    let reason =
+        if !crate::gfreader::rate_within_threshold(f64::from(missing_rate), max_missing_rate) {
+            MAX6_FUSED_QC_FAIL_MISSING
+        } else if !crate::gfreader::rate_within_threshold(het_rate, het_threshold) {
+            MAX6_FUSED_QC_FAIL_HET
+        } else if usable_homo == 0 {
+            MAX6_FUSED_QC_FAIL_NO_HOMOZYGOUS
+        } else if !crate::gfreader::maf_passes_threshold(f64::from(maf), maf_threshold) {
+            MAX6_FUSED_QC_FAIL_MAF
+        } else if !simple_snp_alleles {
+            MAX6_FUSED_QC_FAIL_NON_SIMPLE_SNP
+        } else {
+            MAX6_FUSED_QC_KEEP
+        };
+    let row_flip = alt_freq > 0.5_f32;
+    let keep = reason == MAX6_FUSED_QC_KEEP;
+    if keep && pack_logic && n_samples > 0 {
+        let majority_is_one = if row_flip {
+            hom_ref > hom_alt
+        } else {
+            hom_alt > hom_ref
+        };
+        match (row_flip, majority_is_one) {
+            (false, false) => pack_max6_row_logic_fast_dispatch::<0>(row, plan, dst_words),
+            (false, true) => pack_max6_row_logic_fast_dispatch::<1>(row, plan, dst_words),
+            (true, false) => pack_max6_row_logic_fast_dispatch::<2>(row, plan, dst_words),
+            (true, true) => pack_max6_row_logic_fast_dispatch::<3>(row, plan, dst_words),
+        }
+    }
+
+    Max6FusedRowQc {
+        keep,
+        reason,
+        row_flip,
+        has_het,
+        has_raw_missing,
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Max6BitsTempFileOwner {
     pub(super) path: std::path::PathBuf,
@@ -401,8 +1324,6 @@ impl Max6WindowStreamChunk {
         self.sites.clear();
         self.source_rows.clear();
         self.packed_genotypes.clear();
-        self.qc.clear();
-        self.logic_bits.clear();
         self.error = None;
     }
 }
@@ -1253,9 +2174,7 @@ pub(super) fn prepare_max6_global_qc_and_logic_bits(
 
     let n_samples = sample_indices.len();
     let row_words = words_for_samples(n_samples);
-    let sample_identity =
-        n_samples == n_samples_total && sample_indices_are_identity(sample_indices);
-    let sample_plan = build_logic_sample_plan(sample_indices);
+    let qc_plan = Max6QcSamplePlan::new(sample_indices, n_samples_total);
     let sites_all = if snps_only {
         let sites = read_bim(prefix)?;
         if sites.len() != source_marker_count {
@@ -1308,28 +2227,24 @@ pub(super) fn prepare_max6_global_qc_and_logic_bits(
         let mut qc_batch = vec![Max6FusedRowQc::default(); scan_rows];
         let mut row_bits = vec![0u64; batch_words];
         let sites_all_ref = sites_all.as_ref();
-        let process_row =
-            |source_row: usize, row: &[u8], dst_words: &mut [u64], missing_words: &mut [u64]| {
-                let simple_snp_alleles = sites_all_ref
-                    .map(|sites| {
-                        let site = &sites[source_row];
-                        is_simple_snp_allele(&site.ref_allele)
-                            && is_simple_snp_allele(&site.alt_allele)
-                    })
-                    .unwrap_or(true);
-                scan_max6_row_qc_and_pack_logic(
-                    row,
-                    n_samples,
-                    sample_identity,
-                    sample_plan.as_slice(),
-                    maf_threshold,
-                    max_missing_rate,
-                    het_threshold,
-                    simple_snp_alleles,
-                    dst_words,
-                    missing_words,
-                )
-            };
+        let process_row = |source_row: usize, row: &[u8], dst_words: &mut [u64]| {
+            let simple_snp_alleles = sites_all_ref
+                .map(|sites| {
+                    let site = &sites[source_row];
+                    is_simple_snp_allele(&site.ref_allele) && is_simple_snp_allele(&site.alt_allele)
+                })
+                .unwrap_or(true);
+            scan_max6_row_qc_and_pack_logic_fast(
+                row,
+                &qc_plan,
+                maf_threshold,
+                max_missing_rate,
+                het_threshold,
+                simple_snp_alleles,
+                true,
+                dst_words,
+            )
+        };
 
         let it_ref: &BedSnpIter = &bed_iter;
         let mut run_rows = || {
@@ -1337,17 +2252,13 @@ pub(super) fn prepare_max6_global_qc_and_logic_bits(
                 .par_chunks_mut(row_words)
                 .zip(qc_batch.par_iter_mut())
                 .enumerate()
-                .for_each_init(
-                    || vec![0u64; row_words],
-                    |missing_words, (off, (dst_words, qc_dst))| {
-                        let source_row = base + off;
-                        let row = it_ref
-                            .packed_snp_bytes_at(source_row)
-                            .expect("Max6 fused packed row should be mapped");
-                        *qc_dst =
-                            process_row(source_row, &row, dst_words, missing_words.as_mut_slice());
-                    },
-                );
+                .for_each(|(off, (dst_words, qc_dst))| {
+                    let source_row = base + off;
+                    let row = it_ref
+                        .packed_snp_bytes_at(source_row)
+                        .expect("Max6 fused packed row should be mapped");
+                    *qc_dst = process_row(source_row, &row, dst_words);
+                });
         };
         if let Some(pool) = pool.as_ref() {
             pool.install(&mut run_rows);

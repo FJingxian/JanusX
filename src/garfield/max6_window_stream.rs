@@ -858,9 +858,7 @@ pub(super) fn prepare_max6_window_streamed_ld_with_callback(
     };
     source.set_max_chunk_rows(chunk_rows);
     let selected_rows_seen = source.selected_rows_seen();
-    let sample_identity =
-        n_samples == n_samples_total && sample_indices_are_identity(sample_indices);
-    let sample_plan = build_logic_sample_plan(sample_indices);
+    let qc_plan = Max6QcSamplePlan::new(sample_indices, n_samples_total);
     let prep_threads = effective_threads_local(threads).max(1);
     let pool = if prep_threads > 1 {
         crate::stats_common::get_cached_pool(prep_threads).map_err(|error| error.to_string())?
@@ -965,11 +963,14 @@ pub(super) fn prepare_max6_window_streamed_ld_with_callback(
             let required_words = rows
                 .checked_mul(row_words)
                 .ok_or_else(|| "Max6 window logic chunk size overflow".to_string())?;
-            chunk.logic_bits.resize(required_words, 0);
-            chunk.logic_bits.fill(0);
-            chunk.qc.resize(rows, Max6FusedRowQc::default());
-            let qc_batch = &mut chunk.qc;
-            let row_bits = &mut chunk.logic_bits;
+            if chunk.logic_bits.len() < required_words {
+                chunk.logic_bits.resize(required_words, 0);
+            }
+            if chunk.qc.len() < rows {
+                chunk.qc.resize(rows, Max6FusedRowQc::default());
+            }
+            let qc_batch = &mut chunk.qc[..rows];
+            let row_bits = &mut chunk.logic_bits[..required_words];
             let sites = &chunk.sites;
             let packed_genotypes = &chunk.packed_genotypes;
             let mut process_rows = || {
@@ -977,29 +978,25 @@ pub(super) fn prepare_max6_window_streamed_ld_with_callback(
                     .par_chunks_mut(row_words)
                     .zip(qc_batch.par_iter_mut())
                     .enumerate()
-                    .for_each_init(
-                        || vec![0u64; row_words],
-                        |missing_words, (offset, (dst_words, qc_dst))| {
-                            let site = &sites[offset];
-                            let row_start = offset * bytes_per_variant;
-                            let row = &packed_genotypes[row_start..row_start + bytes_per_variant];
-                            let simple_snp_alleles = !snps_only
-                                || (is_simple_snp_allele(&site.ref_allele)
-                                    && is_simple_snp_allele(&site.alt_allele));
-                            *qc_dst = scan_max6_row_qc_and_pack_logic(
-                                row,
-                                n_samples,
-                                sample_identity,
-                                sample_plan.as_slice(),
-                                maf_threshold,
-                                max_missing_rate,
-                                het_threshold,
-                                simple_snp_alleles,
-                                dst_words,
-                                missing_words.as_mut_slice(),
-                            );
-                        },
-                    );
+                    .for_each(|(offset, (dst_words, qc_dst))| {
+                        let site = &sites[offset];
+                        let row_start = offset * bytes_per_variant;
+                        let row = &packed_genotypes[row_start..row_start + bytes_per_variant];
+                        let simple_snp_alleles = !snps_only
+                            || (is_simple_snp_allele(&site.ref_allele)
+                                && is_simple_snp_allele(&site.alt_allele));
+                        let pack_logic = in_pack_scope(site);
+                        *qc_dst = scan_max6_row_qc_and_pack_logic_fast(
+                            row,
+                            &qc_plan,
+                            maf_threshold,
+                            max_missing_rate,
+                            het_threshold,
+                            simple_snp_alleles,
+                            pack_logic,
+                            dst_words,
+                        );
+                    });
             };
             if let Some(pool) = pool.as_ref() {
                 pool.install(process_rows);
@@ -2293,9 +2290,7 @@ pub(super) fn prepare_max6_window_stream(
     let row_words = words_for_samples(n_samples);
     let bytes_per_variant = source.bytes_per_snp();
     let selected_rows_seen = source.selected_rows_seen();
-    let sample_identity =
-        n_samples == n_samples_total && sample_indices_are_identity(sample_indices);
-    let sample_plan = build_logic_sample_plan(sample_indices);
+    let qc_plan = Max6QcSamplePlan::new(sample_indices, n_samples_total);
     let prep_threads = effective_threads_local(threads).max(1);
     let pool = if prep_threads > 1 {
         crate::stats_common::get_cached_pool(prep_threads).map_err(|error| error.to_string())?
@@ -2353,11 +2348,14 @@ pub(super) fn prepare_max6_window_stream(
             let required_words = rows
                 .checked_mul(row_words)
                 .ok_or_else(|| "Max6 window logic chunk size overflow".to_string())?;
-            chunk.logic_bits.resize(required_words, 0);
-            chunk.logic_bits.fill(0);
-            chunk.qc.resize(rows, Max6FusedRowQc::default());
-            let qc_batch = &mut chunk.qc;
-            let row_bits = &mut chunk.logic_bits;
+            if chunk.logic_bits.len() < required_words {
+                chunk.logic_bits.resize(required_words, 0);
+            }
+            if chunk.qc.len() < rows {
+                chunk.qc.resize(rows, Max6FusedRowQc::default());
+            }
+            let qc_batch = &mut chunk.qc[..rows];
+            let row_bits = &mut chunk.logic_bits[..required_words];
             let sites = &chunk.sites;
             let packed_genotypes = &chunk.packed_genotypes;
             let mut process_rows = || {
@@ -2365,29 +2363,25 @@ pub(super) fn prepare_max6_window_stream(
                     .par_chunks_mut(row_words)
                     .zip(qc_batch.par_iter_mut())
                     .enumerate()
-                    .for_each_init(
-                        || vec![0u64; row_words],
-                        |missing_words, (offset, (dst_words, qc_dst))| {
-                            let site = &sites[offset];
-                            let row_start = offset * bytes_per_variant;
-                            let row = &packed_genotypes[row_start..row_start + bytes_per_variant];
-                            let simple_snp_alleles = !snps_only
-                                || (is_simple_snp_allele(&site.ref_allele)
-                                    && is_simple_snp_allele(&site.alt_allele));
-                            *qc_dst = scan_max6_row_qc_and_pack_logic(
-                                row,
-                                n_samples,
-                                sample_identity,
-                                sample_plan.as_slice(),
-                                maf_threshold,
-                                max_missing_rate,
-                                het_threshold,
-                                simple_snp_alleles,
-                                dst_words,
-                                missing_words.as_mut_slice(),
-                            );
-                        },
-                    );
+                    .for_each(|(offset, (dst_words, qc_dst))| {
+                        let site = &sites[offset];
+                        let row_start = offset * bytes_per_variant;
+                        let row = &packed_genotypes[row_start..row_start + bytes_per_variant];
+                        let simple_snp_alleles = !snps_only
+                            || (is_simple_snp_allele(&site.ref_allele)
+                                && is_simple_snp_allele(&site.alt_allele));
+                        let pack_logic = in_pack_scope(site);
+                        *qc_dst = scan_max6_row_qc_and_pack_logic_fast(
+                            row,
+                            &qc_plan,
+                            maf_threshold,
+                            max_missing_rate,
+                            het_threshold,
+                            simple_snp_alleles,
+                            pack_logic,
+                            dst_words,
+                        );
+                    });
             };
             if let Some(pool) = pool.as_ref() {
                 pool.install(process_rows);

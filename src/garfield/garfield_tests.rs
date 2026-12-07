@@ -508,6 +508,158 @@ fn max6_fused_qc_enforces_het_threshold_in_identity_and_subset_paths() {
 }
 
 #[test]
+fn max6_fast_qc_and_pack_matches_reference_across_plans_and_boundaries() {
+    let assert_matches = |n_total: usize,
+                          sample_indices: &[usize],
+                          row: &[u8],
+                          maf: f32,
+                          max_miss: f32,
+                          het: f32,
+                          simple_snp: bool| {
+        let n_samples = sample_indices.len();
+        let row_words = words_for_samples(n_samples);
+        let sample_identity =
+            n_samples == n_total && sample_indices.iter().enumerate().all(|(i, &s)| i == s);
+        let legacy_plan = build_logic_sample_plan(sample_indices);
+        let fast_plan = Max6QcSamplePlan::new(sample_indices, n_total);
+
+        let mut expected_words = vec![0u64; row_words];
+        let mut expected_missing = vec![0u64; row_words];
+        let expected_qc = scan_max6_row_qc_and_pack_logic(
+            row,
+            n_samples,
+            sample_identity,
+            legacy_plan.as_slice(),
+            maf,
+            max_miss,
+            het,
+            simple_snp,
+            expected_words.as_mut_slice(),
+            expected_missing.as_mut_slice(),
+        );
+
+        // Pre-fill dst_words with non-zero garbage to verify direct-overwrite
+        // never leaks stale bits when kept.
+        let mut actual_words = vec![0xDEAD_BEEF_CAFE_BABEu64; row_words];
+        let actual_qc = scan_max6_row_qc_and_pack_logic_fast(
+            row,
+            &fast_plan,
+            maf,
+            max_miss,
+            het,
+            simple_snp,
+            true,
+            actual_words.as_mut_slice(),
+        );
+
+        assert_eq!(actual_qc.keep, expected_qc.keep);
+        assert_eq!(actual_qc.reason, expected_qc.reason);
+        assert_eq!(actual_qc.row_flip, expected_qc.row_flip);
+        assert_eq!(actual_qc.has_het, expected_qc.has_het);
+        assert_eq!(actual_qc.has_raw_missing, expected_qc.has_raw_missing);
+        if expected_qc.keep {
+            assert_eq!(actual_words, expected_words);
+        }
+
+        // Verify pack_logic=false leaves dst_words untouched and matches QC metadata.
+        let sentinel = vec![0x1234_5678_9ABC_DEF0u64; row_words];
+        let mut skipped_words = sentinel.clone();
+        let skipped_qc = scan_max6_row_qc_and_pack_logic_fast(
+            row,
+            &fast_plan,
+            maf,
+            max_miss,
+            het,
+            simple_snp,
+            false,
+            skipped_words.as_mut_slice(),
+        );
+        assert_eq!(skipped_qc.keep, expected_qc.keep);
+        assert_eq!(skipped_qc.reason, expected_qc.reason);
+        assert_eq!(skipped_qc.row_flip, expected_qc.row_flip);
+        assert_eq!(skipped_qc.has_het, expected_qc.has_het);
+        assert_eq!(skipped_qc.has_raw_missing, expected_qc.has_raw_missing);
+        if !sample_indices
+            .iter()
+            .enumerate()
+            .any(|(idx, &s)| sample_indices[..idx].contains(&s))
+        {
+            assert_eq!(skipped_words, sentinel);
+        }
+    };
+
+    let build_row = |n_total: usize, seed: usize| {
+        let mut row = vec![0u8; n_total.div_ceil(4)];
+        for sample in 0..n_total {
+            let code = match seed {
+                0 => ((sample * 5 + sample / 7) % 4) as u8,
+                // Majority hom_alt -> triggers row_flip = true
+                1 => match sample % 11 {
+                    0 => 0b01,
+                    1 => 0b10,
+                    2..=4 => 0b00,
+                    _ => 0b11,
+                },
+                // Majority hom_ref -> triggers row_flip = false
+                2 => match sample % 13 {
+                    0 => 0b01,
+                    1 => 0b10,
+                    2..=4 => 0b11,
+                    _ => 0b00,
+                },
+                // All missing / het -> triggers fail_missing / fail_no_homozygous
+                _ => {
+                    if sample % 2 == 0 {
+                        0b01
+                    } else {
+                        0b10
+                    }
+                }
+            };
+            row[sample >> 2] |= code << ((sample & 3) * 2);
+        }
+        row
+    };
+
+    // 1. Identity plans across 4/32/64/128-sample SIMD & word boundaries.
+    for &n_total in &[1usize, 3, 4, 31, 32, 33, 63, 64, 65, 137, 257] {
+        let samples = (0..n_total).collect::<Vec<_>>();
+        for seed in 0..4 {
+            let row = build_row(n_total, seed);
+            assert_matches(n_total, &samples, &row, 0.01, 0.5, 0.5, true);
+            assert_matches(n_total, &samples, &row, 0.01, 0.5, 0.5, false);
+        }
+    }
+
+    // 2. Monotonic subsets (dense with full 32-sample words + sparse + leading/trailing gaps).
+    let n_total = 315usize;
+    let dense_monotonic = (0..n_total)
+        .filter(|&s| !(64..96).contains(&s) && (s < 128 || s % 7 != 3))
+        .collect::<Vec<_>>();
+    let sparse_monotonic = (37..290).step_by(5).collect::<Vec<_>>();
+    for samples in [&dense_monotonic, &sparse_monotonic] {
+        for seed in 0..4 {
+            let row = build_row(n_total, seed);
+            assert_matches(n_total, samples.as_slice(), &row, 0.01, 0.5, 0.5, true);
+        }
+    }
+
+    // 3. Permuted (non-monotonic, no duplicates) subset.
+    let permuted = dense_monotonic.iter().rev().copied().collect::<Vec<_>>();
+    for seed in 0..3 {
+        let row = build_row(n_total, seed);
+        assert_matches(n_total, permuted.as_slice(), &row, 0.01, 0.5, 0.5, true);
+    }
+
+    // 4. Duplicate sample indices (fallback path).
+    let duplicated = vec![0usize, 5, 5, 17, 63, 64, 17, 99];
+    for seed in 0..3 {
+        let row = build_row(120, seed);
+        assert_matches(120, duplicated.as_slice(), &row, 0.01, 0.5, 0.5, true);
+    }
+}
+
+#[test]
 fn max6_cross_window_parity_compares_unrounded_scores_in_canonical_orientation() {
     let local_orientation = Max6CrossWindowExactScore {
         logic: [1.0, 2.0, 3.0, 4.0, 5.0],

@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -26,6 +27,7 @@ using aclError = int32_t;
 using aclnnStatus = int32_t;
 using aclrtStream = void*;
 using aclrtContext = void*;
+using aclrtEvent = void*;
 
 struct aclTensor;
 struct aclScalar;
@@ -92,6 +94,12 @@ struct AscendApi {
     using FnFreeHost = aclError (*)(void*);
     using FnMemcpy = aclError (*)(void*, size_t, const void*, size_t, aclrtMemcpyKind);
     using FnMemcpyAsync = aclError (*)(void*, size_t, const void*, size_t, aclrtMemcpyKind, aclrtStream);
+    using FnMemcpy2dAsync = aclError (*)(void*, size_t, const void*, size_t, size_t, size_t, aclrtMemcpyKind, aclrtStream);
+    using FnMemsetAsync = aclError (*)(void*, size_t, int32_t, size_t, aclrtStream);
+    using FnCreateEvent = aclError (*)(aclrtEvent*);
+    using FnDestroyEvent = aclError (*)(aclrtEvent);
+    using FnRecordEvent = aclError (*)(aclrtEvent, aclrtStream);
+    using FnEventElapsedTime = aclError (*)(float*, aclrtEvent, aclrtEvent);
 
     using FnCreateTensor = aclTensor* (*)(
         const int64_t*, uint64_t, aclDataType,
@@ -134,6 +142,11 @@ struct AscendApi {
         uint64_t*, aclOpExecutor**
     );
     using FnReduceSumRun = aclnnStatus (*)(void*, uint64_t, aclOpExecutor*, aclrtStream);
+    using FnInplaceCopyGetWs = aclnnStatus (*)(
+        aclTensor*, const aclTensor*,
+        uint64_t*, aclOpExecutor**
+    );
+    using FnInplaceCopyRun = aclnnStatus (*)(void*, uint64_t, aclOpExecutor*, aclrtStream);
     using FnUnpackBed2BitF32 = int (*)(
         aclrtStream, const uint8_t*, const float*, const uint32_t*, float*,
         uint32_t, uint32_t, uint32_t, uint32_t, uint32_t
@@ -142,6 +155,7 @@ struct AscendApi {
     bool available = false;
     bool has_cast = false;
     bool has_fvlmm_ops = false;
+    bool has_inplace_copy = false;
     bool has_unpack_kernel = false;
     std::string load_error;
 
@@ -164,6 +178,12 @@ struct AscendApi {
     FnFreeHost rtFreeHost = nullptr;
     FnMemcpy rtMemcpy = nullptr;
     FnMemcpyAsync rtMemcpyAsync = nullptr;
+    FnMemcpy2dAsync rtMemcpy2dAsync = nullptr;
+    FnMemsetAsync rtMemsetAsync = nullptr;
+    FnCreateEvent rtCreateEvent = nullptr;
+    FnDestroyEvent rtDestroyEvent = nullptr;
+    FnRecordEvent rtRecordEvent = nullptr;
+    FnEventElapsedTime rtEventElapsedTime = nullptr;
 
     FnCreateTensor createTensor = nullptr;
     FnDestroyTensor destroyTensor = nullptr;
@@ -182,6 +202,8 @@ struct AscendApi {
     FnMulRun mulRun = nullptr;
     FnReduceSumGetWs reduceSumGetWs = nullptr;
     FnReduceSumRun reduceSumRun = nullptr;
+    FnInplaceCopyGetWs inplaceCopyGetWs = nullptr;
+    FnInplaceCopyRun inplaceCopyRun = nullptr;
     FnUnpackBed2BitF32 unpackBed2BitF32 = nullptr;
 };
 
@@ -265,6 +287,12 @@ const AscendApi& load_ascend_api() {
         api.rtFreeHost = reinterpret_cast<AscendApi::FnFreeHost>(sym_acl("aclrtFreeHost"));
         api.rtMemcpy = reinterpret_cast<AscendApi::FnMemcpy>(sym_acl("aclrtMemcpy"));
         api.rtMemcpyAsync = reinterpret_cast<AscendApi::FnMemcpyAsync>(sym_acl("aclrtMemcpyAsync"));
+        api.rtMemcpy2dAsync = reinterpret_cast<AscendApi::FnMemcpy2dAsync>(sym_acl("aclrtMemcpy2dAsync"));
+        api.rtMemsetAsync = reinterpret_cast<AscendApi::FnMemsetAsync>(sym_acl("aclrtMemsetAsync"));
+        api.rtCreateEvent = reinterpret_cast<AscendApi::FnCreateEvent>(sym_acl("aclrtCreateEvent"));
+        api.rtDestroyEvent = reinterpret_cast<AscendApi::FnDestroyEvent>(sym_acl("aclrtDestroyEvent"));
+        api.rtRecordEvent = reinterpret_cast<AscendApi::FnRecordEvent>(sym_acl("aclrtRecordEvent"));
+        api.rtEventElapsedTime = reinterpret_cast<AscendApi::FnEventElapsedTime>(sym_acl("aclrtEventElapsedTime"));
 
         api.createTensor = reinterpret_cast<AscendApi::FnCreateTensor>(sym_base("aclCreateTensor"));
         api.destroyTensor = reinterpret_cast<AscendApi::FnDestroyTensor>(sym_base("aclDestroyTensor"));
@@ -283,6 +311,8 @@ const AscendApi& load_ascend_api() {
         api.mulRun = reinterpret_cast<AscendApi::FnMulRun>(sym_op("aclnnMul"));
         api.reduceSumGetWs = reinterpret_cast<AscendApi::FnReduceSumGetWs>(sym_op("aclnnReduceSumGetWorkspaceSize"));
         api.reduceSumRun = reinterpret_cast<AscendApi::FnReduceSumRun>(sym_op("aclnnReduceSum"));
+        api.inplaceCopyGetWs = reinterpret_cast<AscendApi::FnInplaceCopyGetWs>(sym_op("aclnnInplaceCopyGetWorkspaceSize"));
+        api.inplaceCopyRun = reinterpret_cast<AscendApi::FnInplaceCopyRun>(sym_op("aclnnInplaceCopy"));
 
         api.available = (
             api.aclInit && api.rtGetDeviceCount && api.rtSetDevice && api.rtResetDevice &&
@@ -299,6 +329,7 @@ const AscendApi& load_ascend_api() {
             api.reduceSumGetWs && api.reduceSumRun &&
             api.createIntArray && api.destroyIntArray
         );
+        api.has_inplace_copy = (api.inplaceCopyGetWs && api.inplaceCopyRun);
         // Optionally load the Ascend C on-device 2-bit unpack kernel library.
         const char* disable_unpack = std::getenv("JX_ASCEND_DISABLE_UNPACK_KERNEL");
         const bool unpack_disabled = (disable_unpack && (disable_unpack[0] == '1' || disable_unpack[0] == 't' || disable_unpack[0] == 'T'));
@@ -664,6 +695,65 @@ void unpack_bed2bit_to_f16(
     }
 }
 
+bool fvlmm_ascend_stage_timing_enabled() {
+    const char* raw = std::getenv("JX_FVLMM_BED_STAGE_TIMING");
+    if (!raw || raw[0] == '\0') return false;
+    return !(raw[0] == '0' || raw[0] == 'f' || raw[0] == 'F' || raw[0] == 'n' || raw[0] == 'N');
+}
+
+uint32_t round_up_u32(uint32_t x, uint32_t align) {
+    return ((x + align - 1u) / align) * align;
+}
+
+void unpack_bed2bit_to_f32_strided(
+    const uint8_t* packed,
+    uint32_t bytes_per_snp,
+    const uint32_t* row_indices,
+    uint32_t row_start,
+    uint32_t m_rows,
+    uint32_t m_pad,
+    uint32_t n,
+    uint32_t row_stride,
+    const float* lut4,
+    float* dst
+) {
+    const uint32_t full_bytes = n >> 2;
+    const uint32_t rem = n & 3u;
+    for (uint32_t r = 0u; r < m_rows; ++r) {
+        const uint32_t abs_r = row_start + r;
+        const uint32_t src_r = row_indices ? row_indices[abs_r] : abs_r;
+        const uint8_t* src_row = packed + static_cast<size_t>(src_r) * static_cast<size_t>(bytes_per_snp);
+        const float* lut = lut4 + static_cast<size_t>(abs_r) * 4u;
+        float* dst_row = dst + static_cast<size_t>(r) * static_cast<size_t>(row_stride);
+
+        for (uint32_t b = 0u; b < full_bytes; ++b) {
+            const uint32_t byte_u8 = src_row[b];
+            float* out = dst_row + static_cast<size_t>(b) * 4u;
+            out[0] = lut[byte_u8 & 3u];
+            out[1] = lut[(byte_u8 >> 2u) & 3u];
+            out[2] = lut[(byte_u8 >> 4u) & 3u];
+            out[3] = lut[(byte_u8 >> 6u) & 3u];
+        }
+        if (rem > 0u) {
+            const uint32_t byte_u8 = src_row[full_bytes];
+            float* out = dst_row + static_cast<size_t>(full_bytes) * 4u;
+            for (uint32_t lane = 0u; lane < rem; ++lane) {
+                out[lane] = lut[(byte_u8 >> (lane * 2u)) & 3u];
+            }
+        }
+        for (uint32_t c = n; c < row_stride; ++c) {
+            dst_row[c] = 0.0f;
+        }
+    }
+    if (m_pad > m_rows) {
+        std::memset(
+            dst + static_cast<size_t>(m_rows) * static_cast<size_t>(row_stride),
+            0,
+            static_cast<size_t>(m_pad - m_rows) * static_cast<size_t>(row_stride) * sizeof(float)
+        );
+    }
+}
+
 uint32_t choose_panel_slab_rows(uint32_t n, size_t elem_bytes) {
     constexpr size_t MAX_PANEL_BYTES = 128u * 1024u * 1024u;
     const size_t row_bytes = std::max<size_t>(static_cast<size_t>(n) * elem_bytes, 4u);
@@ -685,6 +775,26 @@ aclTensor* make_2d_tensor(
     const int64_t view_dims[2] = { transposed ? cols : rows, transposed ? rows : cols };
     const int64_t stride[2] = { transposed ? 1 : cols, transposed ? cols : 1 };
     const int64_t storage_dims[2] = { storage_rows, storage_cols };
+    return api.createTensor(
+        view_dims, 2u, dtype,
+        stride, offset, ACL_FORMAT_ND,
+        storage_dims, 2u, data
+    );
+}
+
+aclTensor* make_2d_strided_tensor(
+    const AscendApi& api,
+    void* data,
+    int64_t rows,
+    int64_t cols,
+    int64_t ld,
+    int64_t storage_rows,
+    int64_t offset,
+    aclDataType dtype
+) {
+    const int64_t view_dims[2] = { rows, cols };
+    const int64_t stride[2] = { ld, 1 };
+    const int64_t storage_dims[2] = { storage_rows, ld };
     return api.createTensor(
         view_dims, 2u, dtype,
         stride, offset, ACL_FORMAT_ND,
@@ -861,6 +971,18 @@ static void sim_pinned_host_step(
 // Context & Handle Structs
 // =============================================================================
 
+struct AscendFvlmmMergedRhsCache {
+    void* buf = nullptr;
+    size_t cap = 0;
+    uint64_t rhs_u_ver = 0;
+    uint64_t rhs_p_ver = 0;
+    uint32_t n = 0;
+    uint32_t n_pad = 0;
+    uint32_t k_u = 0;
+    uint32_t k_p = 0;
+    uint32_t k_merged_pad = 0;
+};
+
 struct JxAscendBed2BitCtx {
     int32_t device_id = 0;
     aclrtContext acl_ctx = nullptr;
@@ -894,6 +1016,7 @@ struct JxAscendBed2BitCtx {
     size_t cap_packed = 0;
     void* buf_luts = nullptr;
     size_t cap_luts = 0;
+    AscendFvlmmMergedRhsCache fvlmm_merged_rhs;
 
     // Pinned host staging buffers for fast DMA H2D / D2H.
     void* host_panel = nullptr;
@@ -922,15 +1045,18 @@ struct JxAscendBed2BitCtx {
             + static_cast<uint64_t>(cap_grm_out)
             + static_cast<uint64_t>(cap_workspace)
             + static_cast<uint64_t>(cap_packed)
-            + static_cast<uint64_t>(cap_luts);
+            + static_cast<uint64_t>(cap_luts)
+            + static_cast<uint64_t>(fvlmm_merged_rhs.cap);
     }
 };
 
 struct JxAscendRhsMatrix {
     JxAscendBed2BitCtx* ctx = nullptr;
     void* buf = nullptr;
+    uint64_t version_id = 0;
     uint32_t n = 0;
     uint32_t k = 0;
+    std::vector<float> host_data;
 };
 
 struct JxAscendPackedMatrix {
@@ -973,6 +1099,7 @@ struct JxAscendFvlmmAsyncSlot {
     size_t cap_packed = 0;
     void* buf_luts = nullptr;
     size_t cap_luts = 0;
+    AscendFvlmmMergedRhsCache merged_rhs;
 
     void* host_panel = nullptr;
     size_t cap_host_panel = 0;
@@ -987,6 +1114,13 @@ struct JxAscendFvlmmAsyncSlot {
 
     bool in_flight = false;
     bool poisoned = false;
+    bool timing_recorded = false;
+    aclrtEvent ev_start = nullptr;
+    aclrtEvent ev_h2d = nullptr;
+    aclrtEvent ev_unpack = nullptr;
+    aclrtEvent ev_mm = nullptr;
+    aclrtEvent ev_sumsq = nullptr;
+    aclrtEvent ev_end = nullptr;
     uint32_t m_rows = 0;
     uint32_t proj_k = 0;
 };
@@ -994,6 +1128,13 @@ struct JxAscendFvlmmAsyncSlot {
 struct JxAscendFvlmmAsync {
     JxAscendBed2BitCtx* ctx = nullptr;
     JxAscendFvlmmAsyncSlot slots[2];
+    double timing_h2d_ms = 0.0;
+    double timing_unpack_ms = 0.0;
+    double timing_mm_ms = 0.0;
+    double timing_sumsq_ms = 0.0;
+    double timing_proj_d2h_ms = 0.0;
+    double timing_total_ms = 0.0;
+    uint64_t timing_chunks = 0;
 };
 
 struct JxAscendGrmAccum {
@@ -1831,6 +1972,49 @@ static int run_gemm_adj_slabs_locked(
     return 0;
 }
 
+static bool ensure_ascend_fvlmm_merged_rhs(
+    const AscendApi& api,
+    int32_t device_id,
+    AscendFvlmmMergedRhsCache& cache,
+    const JxAscendRhsMatrix* rhs_u,
+    const JxAscendRhsMatrix* rhs_p,
+    uint32_t n_pad,
+    uint32_t k_merged_pad,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (cache.buf != nullptr && cache.rhs_u_ver == rhs_u->version_id &&
+        cache.rhs_p_ver == rhs_p->version_id && cache.n == rhs_u->n &&
+        cache.n_pad == n_pad && cache.k_u == rhs_u->k &&
+        cache.k_p == rhs_p->k && cache.k_merged_pad == k_merged_pad) {
+        return true;
+    }
+    const size_t need_elems = static_cast<size_t>(n_pad) * static_cast<size_t>(k_merged_pad);
+    const size_t need_bytes = need_elems * sizeof(float);
+    if (!ensure_device_buffer(api, device_id, cache.buf, cache.cap, need_bytes, err_buf, err_cap)) {
+        return false;
+    }
+    std::vector<float> host_merged(need_elems, 0.0f);
+    const uint32_t k_u = rhs_u->k;
+    const uint32_t k_p = rhs_p->k;
+    for (uint32_t r = 0u; r < rhs_u->n; ++r) {
+        float* dst_row = host_merged.data() + static_cast<size_t>(r) * static_cast<size_t>(k_merged_pad);
+        std::memcpy(dst_row, rhs_u->host_data.data() + static_cast<size_t>(r) * static_cast<size_t>(k_u), static_cast<size_t>(k_u) * sizeof(float));
+        std::memcpy(dst_row + k_u, rhs_p->host_data.data() + static_cast<size_t>(r) * static_cast<size_t>(k_p), static_cast<size_t>(k_p) * sizeof(float));
+    }
+    if (!check_acl(api.rtMemcpy(cache.buf, need_bytes, host_merged.data(), need_bytes, ACL_MEMCPY_HOST_TO_DEVICE), "H2D merged RHS", err_buf, err_cap)) {
+        return false;
+    }
+    cache.rhs_u_ver = rhs_u->version_id;
+    cache.rhs_p_ver = rhs_p->version_id;
+    cache.n = rhs_u->n;
+    cache.n_pad = n_pad;
+    cache.k_u = k_u;
+    cache.k_p = k_p;
+    cache.k_merged_pad = k_merged_pad;
+    return true;
+}
+
 static bool run_fvlmm_slab_on_stream(
     const AscendApi& api,
     int32_t device_id,
@@ -1844,19 +2028,109 @@ static bool run_fvlmm_slab_on_stream(
     void* buf_t_sq,
     void* buf_d,
     void* buf_proj,
+    const void* merged_rhs_buf,
     uint32_t cur_m,
-    uint32_t n,
+    uint32_t cur_m_use,
+    uint32_t n_use,
+    uint32_t k_merged_pad,
     const JxAscendRhsMatrix* rhs_u_sqrtw,
     const JxAscendRhsMatrix* rhs_proj,
     char* err_buf,
-    size_t err_cap
+    size_t err_cap,
+    aclrtEvent ev_mm = nullptr,
+    aclrtEvent ev_sumsq = nullptr
 ) {
-    aclTensor* ten_z = make_2d_tensor(api, buf_panel, cur_m, n, ACL_FLOAT, false, cur_m, n, 0);
-    aclTensor* ten_u = make_2d_tensor(api, rhs_u_sqrtw->buf, n, rhs_u_sqrtw->k, ACL_FLOAT, false, n, rhs_u_sqrtw->k, 0);
+    const bool use_merged = (merged_rhs_buf != nullptr && api.has_inplace_copy);
+    if (use_merged) {
+        aclTensor* ten_z = make_2d_tensor(api, buf_panel, cur_m_use, n_use, ACL_FLOAT, false, cur_m_use, n_use, 0);
+        aclTensor* ten_rhs = make_2d_tensor(api, const_cast<void*>(merged_rhs_buf), n_use, k_merged_pad, ACL_FLOAT, false, n_use, k_merged_pad, 0);
+        aclTensor* ten_y_full = make_2d_tensor(api, buf_t, cur_m_use, k_merged_pad, ACL_FLOAT, false, cur_m_use, k_merged_pad, 0);
+        aclTensor* ten_t = make_2d_strided_tensor(api, buf_t, cur_m, rhs_u_sqrtw->k, k_merged_pad, cur_m_use, 0, ACL_FLOAT);
+        aclTensor* ten_tsq = make_2d_tensor(api, buf_t_sq, cur_m, rhs_u_sqrtw->k, ACL_FLOAT, false, cur_m, rhs_u_sqrtw->k, 0);
+        aclTensor* ten_d = make_1d_tensor(api, buf_d, cur_m, ACL_FLOAT);
+        aclTensor* ten_p_src = make_2d_strided_tensor(api, buf_t, cur_m, rhs_proj->k, k_merged_pad, cur_m_use, rhs_u_sqrtw->k, ACL_FLOAT);
+        aclTensor* ten_p_dst = make_2d_tensor(api, buf_proj, cur_m, rhs_proj->k, ACL_FLOAT, false, cur_m, rhs_proj->k, 0);
+        const int64_t dim_val[1] = { 1 };
+        aclIntArray* dims = api.createIntArray(dim_val, 1u);
+
+        bool ok = (ten_z && ten_rhs && ten_y_full && ten_t && ten_tsq && ten_d && ten_p_src && ten_p_dst && dims);
+        if (!ok) {
+            write_err(err_buf, err_cap, "Ascend aclCreateTensor/aclCreateIntArray failed in fvlmm merged");
+        }
+        // 1. Single aligned MM: Y[cur_m_use, k_merged_pad] = Z[cur_m_use, n_use] @ RHS_merged[n_use, k_merged_pad]
+        if (ok) {
+            ok = run_mm_op(api, device_id, stream, stream_poisoned, buf_ws, cap_ws,
+                           ten_z, ten_rhs, ten_y_full, false, cube_math_type, err_buf, err_cap);
+        }
+        if (ok && ev_mm && api.rtRecordEvent) {
+            (void)api.rtRecordEvent(ev_mm, stream);
+        }
+        // 2. T_sq = T * T (strided view of leading k_u cols)
+        if (ok) {
+            uint64_t ws_size = 0u;
+            aclOpExecutor* exec = nullptr;
+            aclnnStatus st = api.mulGetWs(ten_t, ten_t, ten_tsq, &ws_size, &exec);
+            ok = check_acl(st, "aclnnMulGetWorkspaceSize", err_buf, err_cap);
+            if (ok && ws_size > 0u) {
+                ok = ensure_stream_workspace(api, device_id, stream, stream_poisoned, buf_ws, cap_ws,
+                                             static_cast<size_t>(ws_size), err_buf, err_cap);
+            }
+            if (ok) {
+                st = api.mulRun(ws_size > 0u ? buf_ws : nullptr, ws_size, exec, stream);
+                ok = check_acl(st, "aclnnMul", err_buf, err_cap);
+            }
+        }
+        // 3. d = sum(T_sq, dim=1)
+        if (ok) {
+            uint64_t ws_size = 0u;
+            aclOpExecutor* exec = nullptr;
+            aclnnStatus st = api.reduceSumGetWs(ten_tsq, dims, false, ACL_FLOAT, ten_d, &ws_size, &exec);
+            ok = check_acl(st, "aclnnReduceSumGetWorkspaceSize", err_buf, err_cap);
+            if (ok && ws_size > 0u) {
+                ok = ensure_stream_workspace(api, device_id, stream, stream_poisoned, buf_ws, cap_ws,
+                                             static_cast<size_t>(ws_size), err_buf, err_cap);
+            }
+            if (ok) {
+                st = api.reduceSumRun(ws_size > 0u ? buf_ws : nullptr, ws_size, exec, stream);
+                ok = check_acl(st, "aclnnReduceSum", err_buf, err_cap);
+            }
+        }
+        if (ok && ev_sumsq && api.rtRecordEvent) {
+            (void)api.rtRecordEvent(ev_sumsq, stream);
+        }
+        // 4. Pack trailing proj cols on-device into contiguous buf_proj so D2H is a single linear transfer.
+        if (ok) {
+            uint64_t ws_size = 0u;
+            aclOpExecutor* exec = nullptr;
+            aclnnStatus st = api.inplaceCopyGetWs(ten_p_dst, ten_p_src, &ws_size, &exec);
+            ok = check_acl(st, "aclnnInplaceCopyGetWorkspaceSize", err_buf, err_cap);
+            if (ok && ws_size > 0u) {
+                ok = ensure_stream_workspace(api, device_id, stream, stream_poisoned, buf_ws, cap_ws,
+                                             static_cast<size_t>(ws_size), err_buf, err_cap);
+            }
+            if (ok) {
+                st = api.inplaceCopyRun(ws_size > 0u ? buf_ws : nullptr, ws_size, exec, stream);
+                ok = check_acl(st, "aclnnInplaceCopy", err_buf, err_cap);
+            }
+        }
+        if (dims) api.destroyIntArray(dims);
+        if (ten_z) api.destroyTensor(ten_z);
+        if (ten_rhs) api.destroyTensor(ten_rhs);
+        if (ten_y_full) api.destroyTensor(ten_y_full);
+        if (ten_t) api.destroyTensor(ten_t);
+        if (ten_tsq) api.destroyTensor(ten_tsq);
+        if (ten_d) api.destroyTensor(ten_d);
+        if (ten_p_src) api.destroyTensor(ten_p_src);
+        if (ten_p_dst) api.destroyTensor(ten_p_dst);
+        return ok;
+    }
+
+    aclTensor* ten_z = make_2d_tensor(api, buf_panel, cur_m, n_use, ACL_FLOAT, false, cur_m, n_use, 0);
+    aclTensor* ten_u = make_2d_tensor(api, rhs_u_sqrtw->buf, n_use, rhs_u_sqrtw->k, ACL_FLOAT, false, n_use, rhs_u_sqrtw->k, 0);
     aclTensor* ten_t = make_2d_tensor(api, buf_t, cur_m, rhs_u_sqrtw->k, ACL_FLOAT, false, cur_m, rhs_u_sqrtw->k, 0);
     aclTensor* ten_tsq = make_2d_tensor(api, buf_t_sq, cur_m, rhs_u_sqrtw->k, ACL_FLOAT, false, cur_m, rhs_u_sqrtw->k, 0);
     aclTensor* ten_d = make_1d_tensor(api, buf_d, cur_m, ACL_FLOAT);
-    aclTensor* ten_rp = make_2d_tensor(api, rhs_proj->buf, n, rhs_proj->k, ACL_FLOAT, false, n, rhs_proj->k, 0);
+    aclTensor* ten_rp = make_2d_tensor(api, rhs_proj->buf, n_use, rhs_proj->k, ACL_FLOAT, false, n_use, rhs_proj->k, 0);
     aclTensor* ten_p = make_2d_tensor(api, buf_proj, cur_m, rhs_proj->k, ACL_FLOAT, false, cur_m, rhs_proj->k, 0);
     const int64_t dim_val[1] = { 1 };
     aclIntArray* dims = api.createIntArray(dim_val, 1u);
@@ -1870,6 +2144,9 @@ static bool run_fvlmm_slab_on_stream(
     if (ok) {
         ok = run_mm_op(api, device_id, stream, stream_poisoned, buf_ws, cap_ws,
                        ten_z, ten_u, ten_t, false, cube_math_type, err_buf, err_cap);
+    }
+    if (ok && ev_mm && api.rtRecordEvent) {
+        (void)api.rtRecordEvent(ev_mm, stream);
     }
     // 2. T_sq = T * T
     if (ok) {
@@ -1900,6 +2177,9 @@ static bool run_fvlmm_slab_on_stream(
             st = api.reduceSumRun(ws_size > 0u ? buf_ws : nullptr, ws_size, exec, stream);
             ok = check_acl(st, "aclnnReduceSum", err_buf, err_cap);
         }
+    }
+    if (ok && ev_sumsq && api.rtRecordEvent) {
+        (void)api.rtRecordEvent(ev_sumsq, stream);
     }
     // 4. P = Z @ rhs_proj
     if (ok) {
@@ -2113,6 +2393,7 @@ void jx_ascend_bed2bit_destroy(JxAscendBed2BitCtx* ctx) {
         if (ctx->buf_workspace) (void)api.rtFree(ctx->buf_workspace);
         if (ctx->buf_packed) (void)api.rtFree(ctx->buf_packed);
         if (ctx->buf_luts) (void)api.rtFree(ctx->buf_luts);
+        if (ctx->fvlmm_merged_rhs.buf) (void)api.rtFree(ctx->fvlmm_merged_rhs.buf);
         if (ctx->host_panel) (void)api.rtFreeHost(ctx->host_panel);
         if (ctx->host_packed) (void)api.rtFreeHost(ctx->host_packed);
         if (ctx->host_luts) (void)api.rtFreeHost(ctx->host_luts);
@@ -2450,17 +2731,16 @@ JxAscendRhsMatrix* jx_ascend_bed2bit_prepare_rhs(
 
     const size_t total_elems = static_cast<size_t>(n) * static_cast<size_t>(k);
     const size_t total_bytes = total_elems * sizeof(float);
-    std::vector<float> host_buf;
-    const float* src_ptr = rhs_data;
+    std::vector<float> host_buf(total_elems);
     if (rhs_is_transposed != 0u) {
-        host_buf.resize(total_elems);
         for (uint32_t col = 0u; col < k; ++col) {
             const float* src_row = rhs_data + static_cast<size_t>(col) * static_cast<size_t>(n);
             for (uint32_t row = 0u; row < n; ++row) {
                 host_buf[static_cast<size_t>(row) * static_cast<size_t>(k) + col] = src_row[row];
             }
         }
-        src_ptr = host_buf.data();
+    } else {
+        std::memcpy(host_buf.data(), rhs_data, total_bytes);
     }
 
     const size_t rhs_alloc_bytes = std::max<size_t>(total_bytes, 64u);
@@ -2474,16 +2754,19 @@ JxAscendRhsMatrix* jx_ascend_bed2bit_prepare_rhs(
             return nullptr;
         }
     }
-    if (!check_acl(api.rtMemcpy(d_buf, total_bytes, src_ptr, total_bytes, ACL_MEMCPY_HOST_TO_DEVICE), "H2D RHS", err_buf, err_cap)) {
+    if (!check_acl(api.rtMemcpy(d_buf, total_bytes, host_buf.data(), total_bytes, ACL_MEMCPY_HOST_TO_DEVICE), "H2D RHS", err_buf, err_cap)) {
         (void)api.rtFree(d_buf);
         return nullptr;
     }
 
+    static std::atomic<uint64_t> next_rhs_version{1u};
     auto* mat = new JxAscendRhsMatrix();
     mat->ctx = ctx;
     mat->buf = d_buf;
+    mat->version_id = next_rhs_version.fetch_add(1u, std::memory_order_relaxed);
     mat->n = n;
     mat->k = k;
+    mat->host_data = std::move(host_buf);
     return mat;
 }
 
@@ -3760,21 +4043,28 @@ int jx_ascend_bed2bit_fvlmm_fused_stats(
     if (!check_stream_usable(ctx->stream_poisoned, "fvlmm_fused_stats", err_buf, err_cap)) return -2;
 
     const bool use_stream_unpack = api.has_unpack_kernel;
+    const bool use_merged = api.has_inplace_copy;
     const uint32_t unpack_blocks = use_stream_unpack ? parse_ascend_unpack_blocks_env() : 0u;
+    const uint32_t n_use = (!use_stream_unpack && use_merged) ? round_up_u32(n, 16u) : n;
+    const uint32_t k_merged_pad = round_up_u32(rhs_u_sqrtw->k + rhs_proj->k, 16u);
     const uint32_t slab_cap = std::min(
         m_rows,
-        choose_panel_slab_rows(std::max(n, rhs_u_sqrtw->k), sizeof(float))
+        choose_panel_slab_rows(std::max(n_use, k_merged_pad), sizeof(float))
     );
-    const size_t panel_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(n) * sizeof(float);
+    const uint32_t slab_cap_pad = round_up_u32(slab_cap, 16u);
+    const size_t panel_bytes = static_cast<size_t>(slab_cap_pad) * static_cast<size_t>(n_use) * sizeof(float);
     const size_t packed_slab_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(bytes_per_snp);
     const size_t luts_slab_bytes = static_cast<size_t>(slab_cap) * 4u * sizeof(float);
-    const size_t t_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(rhs_u_sqrtw->k) * sizeof(float);
+    const size_t t_bytes = use_merged
+        ? (static_cast<size_t>(slab_cap_pad) * static_cast<size_t>(k_merged_pad) * sizeof(float))
+        : (static_cast<size_t>(slab_cap) * static_cast<size_t>(rhs_u_sqrtw->k) * sizeof(float));
+    const size_t t_sq_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(rhs_u_sqrtw->k) * sizeof(float);
     const size_t d_bytes = static_cast<size_t>(slab_cap) * sizeof(float);
     const size_t proj_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(rhs_proj->k) * sizeof(float);
 
     if (!ensure_device_buffer(api, ctx->device_id, ctx->buf_panel, ctx->cap_panel, panel_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(api, ctx->device_id, ctx->buf_t, ctx->cap_t, t_bytes, err_buf, err_cap) ||
-        !ensure_device_buffer(api, ctx->device_id, ctx->buf_out, ctx->cap_out, t_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(api, ctx->device_id, ctx->buf_out, ctx->cap_out, t_sq_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(api, ctx->device_id, ctx->buf_d_vec, ctx->cap_d_vec, d_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(api, ctx->device_id, ctx->buf_y, ctx->cap_y, proj_bytes, err_buf, err_cap) ||
         !ensure_pinned_host_buffer(api, ctx->host_d, ctx->cap_host_d, d_bytes, err_buf, err_cap) ||
@@ -3791,10 +4081,19 @@ int jx_ascend_bed2bit_fvlmm_fused_stats(
     } else if (!ensure_pinned_host_buffer(api, ctx->host_panel, ctx->cap_host_panel, panel_bytes, err_buf, err_cap)) {
         return -4;
     }
+    if (use_merged &&
+        !ensure_ascend_fvlmm_merged_rhs(
+            api, ctx->device_id, ctx->fvlmm_merged_rhs, rhs_u_sqrtw, rhs_proj,
+            n_use, k_merged_pad, err_buf, err_cap)) {
+        return -4;
+    }
 
     for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_cap) {
         const uint32_t cur_m = std::min(slab_cap, m_rows - slab_start);
-        const size_t cur_panel_bytes = static_cast<size_t>(cur_m) * static_cast<size_t>(n) * sizeof(float);
+        const uint32_t cur_m_use = (use_merged && (!use_stream_unpack || api.rtMemsetAsync != nullptr))
+            ? round_up_u32(cur_m, 16u)
+            : cur_m;
+        const size_t cur_panel_bytes = static_cast<size_t>(cur_m_use) * static_cast<size_t>(n_use) * sizeof(float);
         const size_t cur_d_bytes = static_cast<size_t>(cur_m) * sizeof(float);
         const size_t cur_proj_bytes = static_cast<size_t>(cur_m) * static_cast<size_t>(rhs_proj->k) * sizeof(float);
 
@@ -3810,9 +4109,19 @@ int jx_ascend_bed2bit_fvlmm_fused_stats(
                 }
                 return -5;
             }
+            if (cur_m_use > cur_m && api.rtMemsetAsync != nullptr) {
+                const size_t tail_off = static_cast<size_t>(cur_m) * static_cast<size_t>(n_use) * sizeof(float);
+                const size_t tail_bytes = static_cast<size_t>(cur_m_use - cur_m) * static_cast<size_t>(n_use) * sizeof(float);
+                if (!check_acl(
+                        api.rtMemsetAsync(static_cast<uint8_t*>(ctx->buf_panel) + tail_off, tail_bytes, 0, tail_bytes, ctx->stream),
+                        "memset tail rows in fvlmm", err_buf, err_cap)) {
+                    drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+                    return -5;
+                }
+            }
         } else {
-            unpack_bed2bit_to_f32(
-                packed, bytes_per_snp, row_indices, slab_start, cur_m, n,
+            unpack_bed2bit_to_f32_strided(
+                packed, bytes_per_snp, row_indices, slab_start, cur_m, cur_m_use, n, n_use,
                 lut4, static_cast<float*>(ctx->host_panel)
             );
             if (!check_acl(
@@ -3825,7 +4134,8 @@ int jx_ascend_bed2bit_fvlmm_fused_stats(
                 api, ctx->device_id, ctx->stream, ctx->stream_poisoned,
                 ctx->cube_math_type, ctx->buf_workspace, ctx->cap_workspace,
                 ctx->buf_panel, ctx->buf_t, ctx->buf_out, ctx->buf_d_vec, ctx->buf_y,
-                cur_m, n, rhs_u_sqrtw, rhs_proj, err_buf, err_cap)) {
+                use_merged ? ctx->fvlmm_merged_rhs.buf : nullptr,
+                cur_m, cur_m_use, n_use, k_merged_pad, rhs_u_sqrtw, rhs_proj, err_buf, err_cap)) {
             drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
             return -7;
         }
@@ -3878,6 +4188,14 @@ void jx_ascend_bed2bit_fvlmm_async_destroy(JxAscendFvlmmAsync* st) {
                 st->ctx->async_cleanup_failed = true;
                 continue;
             }
+            if (api.rtDestroyEvent) {
+                if (slot.ev_start) { (void)api.rtDestroyEvent(slot.ev_start); slot.ev_start = nullptr; }
+                if (slot.ev_h2d) { (void)api.rtDestroyEvent(slot.ev_h2d); slot.ev_h2d = nullptr; }
+                if (slot.ev_unpack) { (void)api.rtDestroyEvent(slot.ev_unpack); slot.ev_unpack = nullptr; }
+                if (slot.ev_mm) { (void)api.rtDestroyEvent(slot.ev_mm); slot.ev_mm = nullptr; }
+                if (slot.ev_sumsq) { (void)api.rtDestroyEvent(slot.ev_sumsq); slot.ev_sumsq = nullptr; }
+                if (slot.ev_end) { (void)api.rtDestroyEvent(slot.ev_end); slot.ev_end = nullptr; }
+            }
             if (slot.buf_panel) (void)api.rtFree(slot.buf_panel);
             if (slot.buf_t) (void)api.rtFree(slot.buf_t);
             if (slot.buf_t_sq) (void)api.rtFree(slot.buf_t_sq);
@@ -3886,12 +4204,35 @@ void jx_ascend_bed2bit_fvlmm_async_destroy(JxAscendFvlmmAsync* st) {
             if (slot.buf_ws) (void)api.rtFree(slot.buf_ws);
             if (slot.buf_packed) (void)api.rtFree(slot.buf_packed);
             if (slot.buf_luts) (void)api.rtFree(slot.buf_luts);
+            if (slot.merged_rhs.buf) (void)api.rtFree(slot.merged_rhs.buf);
             if (slot.host_panel) (void)api.rtFreeHost(slot.host_panel);
             if (slot.host_packed) (void)api.rtFreeHost(slot.host_packed);
             if (slot.host_luts) (void)api.rtFreeHost(slot.host_luts);
             if (slot.host_d) (void)api.rtFreeHost(slot.host_d);
             if (slot.host_proj) (void)api.rtFreeHost(slot.host_proj);
         }
+    }
+    if (st->timing_chunks > 0u) {
+        const double total_s = st->timing_total_ms * 1e-3;
+        auto pct = [&](double ms) -> double {
+            return (st->timing_total_ms > 0.0) ? (ms * 100.0 / st->timing_total_ms) : 0.0;
+        };
+        std::fprintf(
+            stderr,
+            "FvLMM Ascend events: h2d=%.3fs (%.1f%%), unpack=%.3fs (%.1f%%), mm=%.3fs (%.1f%%), sumsq=%.3fs (%.1f%%), proj_d2h=%.3fs (%.1f%%), total=%.3fs, chunks=%llu\n",
+            st->timing_h2d_ms * 1e-3,
+            pct(st->timing_h2d_ms),
+            st->timing_unpack_ms * 1e-3,
+            pct(st->timing_unpack_ms),
+            st->timing_mm_ms * 1e-3,
+            pct(st->timing_mm_ms),
+            st->timing_sumsq_ms * 1e-3,
+            pct(st->timing_sumsq_ms),
+            st->timing_proj_d2h_ms * 1e-3,
+            pct(st->timing_proj_d2h_ms),
+            total_s,
+            static_cast<unsigned long long>(st->timing_chunks)
+        );
     }
     delete st;
 }
@@ -3950,17 +4291,26 @@ int jx_ascend_bed2bit_fvlmm_async_submit(
     }
 
     const bool use_stream_unpack = api.has_unpack_kernel;
+    const bool use_merged = api.has_inplace_copy;
     const uint32_t unpack_blocks = use_stream_unpack ? parse_ascend_unpack_blocks_env() : 0u;
-    const size_t panel_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(n) * sizeof(float);
+    const uint32_t n_use = (!use_stream_unpack && use_merged) ? round_up_u32(n, 16u) : n;
+    const uint32_t m_use = (use_merged && (!use_stream_unpack || api.rtMemsetAsync != nullptr))
+        ? round_up_u32(m_rows, 16u)
+        : m_rows;
+    const uint32_t k_merged_pad = round_up_u32(rhs_u_sqrtw->k + rhs_proj->k, 16u);
+    const size_t panel_bytes = static_cast<size_t>(m_use) * static_cast<size_t>(n_use) * sizeof(float);
     const size_t packed_slab_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(bytes_per_snp);
     const size_t luts_slab_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
-    const size_t t_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(rhs_u_sqrtw->k) * sizeof(float);
+    const size_t t_bytes = use_merged
+        ? (static_cast<size_t>(m_use) * static_cast<size_t>(k_merged_pad) * sizeof(float))
+        : (static_cast<size_t>(m_rows) * static_cast<size_t>(rhs_u_sqrtw->k) * sizeof(float));
+    const size_t t_sq_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(rhs_u_sqrtw->k) * sizeof(float);
     const size_t d_bytes = static_cast<size_t>(m_rows) * sizeof(float);
     const size_t proj_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(rhs_proj->k) * sizeof(float);
 
     if (!ensure_device_buffer(api, ctx->device_id, slot.buf_panel, slot.cap_panel, panel_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(api, ctx->device_id, slot.buf_t, slot.cap_t, t_bytes, err_buf, err_cap) ||
-        !ensure_device_buffer(api, ctx->device_id, slot.buf_t_sq, slot.cap_t_sq, t_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(api, ctx->device_id, slot.buf_t_sq, slot.cap_t_sq, t_sq_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(api, ctx->device_id, slot.buf_d, slot.cap_d, d_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(api, ctx->device_id, slot.buf_proj, slot.cap_proj, proj_bytes, err_buf, err_cap) ||
         !ensure_pinned_host_buffer(api, slot.host_d, slot.cap_host_d, d_bytes, err_buf, err_cap) ||
@@ -3977,6 +4327,29 @@ int jx_ascend_bed2bit_fvlmm_async_submit(
     } else if (!ensure_pinned_host_buffer(api, slot.host_panel, slot.cap_host_panel, panel_bytes, err_buf, err_cap)) {
         return -4;
     }
+    if (use_merged &&
+        !ensure_ascend_fvlmm_merged_rhs(
+            api, ctx->device_id, slot.merged_rhs, rhs_u_sqrtw, rhs_proj,
+            n_use, k_merged_pad, err_buf, err_cap)) {
+        return -4;
+    }
+
+    const bool want_timing = fvlmm_ascend_stage_timing_enabled() &&
+        api.rtCreateEvent && api.rtDestroyEvent && api.rtRecordEvent && api.rtEventElapsedTime;
+    bool timing_ready = false;
+    if (want_timing) {
+        if (!slot.ev_start) (void)api.rtCreateEvent(&slot.ev_start);
+        if (!slot.ev_h2d) (void)api.rtCreateEvent(&slot.ev_h2d);
+        if (!slot.ev_unpack) (void)api.rtCreateEvent(&slot.ev_unpack);
+        if (!slot.ev_mm) (void)api.rtCreateEvent(&slot.ev_mm);
+        if (!slot.ev_sumsq) (void)api.rtCreateEvent(&slot.ev_sumsq);
+        if (!slot.ev_end) (void)api.rtCreateEvent(&slot.ev_end);
+        timing_ready = (slot.ev_start && slot.ev_h2d && slot.ev_unpack &&
+                        slot.ev_mm && slot.ev_sumsq && slot.ev_end);
+    }
+    if (timing_ready) {
+        (void)api.rtRecordEvent(slot.ev_start, slot.stream);
+    }
 
     if (use_stream_unpack) {
         bool stream_has_pending = false;
@@ -3990,22 +4363,47 @@ int jx_ascend_bed2bit_fvlmm_async_submit(
             }
             return -5;
         }
+        if (timing_ready) {
+            (void)api.rtRecordEvent(slot.ev_h2d, slot.stream);
+        }
+        if (m_use > m_rows && api.rtMemsetAsync != nullptr) {
+            const size_t tail_off = static_cast<size_t>(m_rows) * static_cast<size_t>(n_use) * sizeof(float);
+            const size_t tail_bytes = static_cast<size_t>(m_use - m_rows) * static_cast<size_t>(n_use) * sizeof(float);
+            if (!check_acl(
+                    api.rtMemsetAsync(static_cast<uint8_t*>(slot.buf_panel) + tail_off, tail_bytes, 0, tail_bytes, slot.stream),
+                    "memset tail rows async", err_buf, err_cap)) {
+                drain_enqueued_on_error(api, slot.stream, slot.poisoned);
+                return -5;
+            }
+        }
+        if (timing_ready) {
+            (void)api.rtRecordEvent(slot.ev_unpack, slot.stream);
+        }
     } else {
-        unpack_bed2bit_to_f32(
-            packed, bytes_per_snp, row_indices, 0u, m_rows, n,
+        unpack_bed2bit_to_f32_strided(
+            packed, bytes_per_snp, row_indices, 0u, m_rows, m_use, n, n_use,
             lut4, static_cast<float*>(slot.host_panel)
         );
+        if (timing_ready) {
+            (void)api.rtRecordEvent(slot.ev_unpack, slot.stream);
+        }
         if (!check_acl(
                 api.rtMemcpyAsync(slot.buf_panel, panel_bytes, slot.host_panel, panel_bytes, ACL_MEMCPY_HOST_TO_DEVICE, slot.stream),
                 "H2D panel async", err_buf, err_cap)) {
             return -5;
+        }
+        if (timing_ready) {
+            (void)api.rtRecordEvent(slot.ev_h2d, slot.stream);
         }
     }
     if (!run_fvlmm_slab_on_stream(
             api, ctx->device_id, slot.stream, slot.poisoned,
             ctx->cube_math_type, slot.buf_ws, slot.cap_ws,
             slot.buf_panel, slot.buf_t, slot.buf_t_sq, slot.buf_d, slot.buf_proj,
-            m_rows, n, rhs_u_sqrtw, rhs_proj, err_buf, err_cap)) {
+            use_merged ? slot.merged_rhs.buf : nullptr,
+            m_rows, m_use, n_use, k_merged_pad, rhs_u_sqrtw, rhs_proj, err_buf, err_cap,
+            timing_ready ? slot.ev_mm : nullptr,
+            timing_ready ? slot.ev_sumsq : nullptr)) {
         drain_enqueued_on_error(api, slot.stream, slot.poisoned);
         return -7;
     }
@@ -4018,8 +4416,12 @@ int jx_ascend_bed2bit_fvlmm_async_submit(
         drain_enqueued_on_error(api, slot.stream, slot.poisoned);
         return -8;
     }
+    if (timing_ready) {
+        (void)api.rtRecordEvent(slot.ev_end, slot.stream);
+    }
 
     slot.in_flight = true;
+    slot.timing_recorded = timing_ready;
     slot.m_rows = m_rows;
     slot.proj_k = rhs_proj->k;
     return 0;
@@ -4054,6 +4456,29 @@ int jx_ascend_bed2bit_fvlmm_async_wait(
         return -7;
     }
     slot.in_flight = false;
+    if (slot.timing_recorded && api.rtEventElapsedTime) {
+        float ms_h2d = 0.0f, ms_unpack = 0.0f, ms_mm = 0.0f, ms_sumsq = 0.0f, ms_proj_d2h = 0.0f, ms_total = 0.0f;
+        if (api.has_unpack_kernel) {
+            (void)api.rtEventElapsedTime(&ms_h2d, slot.ev_start, slot.ev_h2d);
+            (void)api.rtEventElapsedTime(&ms_unpack, slot.ev_h2d, slot.ev_unpack);
+            (void)api.rtEventElapsedTime(&ms_mm, slot.ev_unpack, slot.ev_mm);
+        } else {
+            (void)api.rtEventElapsedTime(&ms_unpack, slot.ev_start, slot.ev_unpack);
+            (void)api.rtEventElapsedTime(&ms_h2d, slot.ev_unpack, slot.ev_h2d);
+            (void)api.rtEventElapsedTime(&ms_mm, slot.ev_h2d, slot.ev_mm);
+        }
+        (void)api.rtEventElapsedTime(&ms_sumsq, slot.ev_mm, slot.ev_sumsq);
+        (void)api.rtEventElapsedTime(&ms_proj_d2h, slot.ev_sumsq, slot.ev_end);
+        (void)api.rtEventElapsedTime(&ms_total, slot.ev_start, slot.ev_end);
+        st->timing_h2d_ms += static_cast<double>(ms_h2d);
+        st->timing_unpack_ms += static_cast<double>(ms_unpack);
+        st->timing_mm_ms += static_cast<double>(ms_mm);
+        st->timing_sumsq_ms += static_cast<double>(ms_sumsq);
+        st->timing_proj_d2h_ms += static_cast<double>(ms_proj_d2h);
+        st->timing_total_ms += static_cast<double>(ms_total);
+        st->timing_chunks += 1u;
+        slot.timing_recorded = false;
+    }
 
     const uint32_t m_rows = slot.m_rows;
     const size_t need_proj = static_cast<size_t>(m_rows) * static_cast<size_t>(slot.proj_k);

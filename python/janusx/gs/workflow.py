@@ -9156,7 +9156,7 @@ def GSapi(
                     n_train=int(n_train_local),
                 )
                 pcg_tol = float(rr_cfg.get("pcg_tol", 1e-4))
-                pcg_max_iter = int(max(1, int(rr_cfg.get("pcg_max_iter", 100))))
+                pcg_max_iter = int(max(1, int(rr_cfg.get("pcg_max_iter", 300))))
                 pcg_block_rows = int(
                     max(1, int(rr_cfg.get("pcg_block_rows", rr_cfg.get("snp_block_size", 4096))))
                 )
@@ -11676,7 +11676,7 @@ def _run_method_task(
                 return
             lam_scale_b = str(rrblup_cfg_base.get("lambda_scale", "equation")).strip().lower()
             pcg_tol_b = float(rrblup_cfg_base.get("pcg_tol", 1e-4))
-            pcg_max_iter_b = int(max(1, int(rrblup_cfg_base.get("pcg_max_iter", 100))))
+            pcg_max_iter_b = int(max(1, int(rrblup_cfg_base.get("pcg_max_iter", 300))))
             pcg_std_eps_b = float(
                 max(
                     float(np.finfo(np.float32).eps),
@@ -12398,7 +12398,7 @@ def _run_method_task(
                                         int(
                                             (rr_cfg_call or {}).get(
                                                 "pcg_max_iter",
-                                                rrblup_cfg_base.get("pcg_max_iter", 100),
+                                                rrblup_cfg_base.get("pcg_max_iter", 300),
                                             )
                                         ),
                                     )
@@ -13032,7 +13032,7 @@ def _run_method_task(
                                 int(
                                     (rr_cfg_final or {}).get(
                                         "pcg_max_iter",
-                                        rrblup_cfg_base.get("pcg_max_iter", 100),
+                                        rrblup_cfg_base.get("pcg_max_iter", 300),
                                     )
                                 ),
                             )
@@ -19244,7 +19244,7 @@ def parse_args(argv: typing.Optional[list[str]] = None):
     optional_group.add_argument(
         "--rrblup-pcg-max-iter",
         type=int,
-        default=100,
+        default=300,
         help=argparse.SUPPRESS,
     )
     optional_group.add_argument(

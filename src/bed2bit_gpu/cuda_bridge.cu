@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -471,6 +472,36 @@ __global__ void bed2bit_reduce_k1(
     y_out[b] = sum;
 }
 
+__global__ void bed2bit_reduce_k1_acc_f64(
+    const float4* __restrict__ partials,
+    double* __restrict__ y_out_f64,
+    BedGemmParams p,
+    uint32_t accumulate
+) {
+    const uint32_t b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= p.bytes_per_snp) return;
+    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint32_t s = 0u; s < p.n_strips; ++s) {
+        const float4 v = partials[static_cast<uint64_t>(s) * static_cast<uint64_t>(p.bytes_per_snp) + static_cast<uint64_t>(b)];
+        sum.x += v.x;
+        sum.y += v.y;
+        sum.z += v.z;
+        sum.w += v.w;
+    }
+    const uint64_t base = static_cast<uint64_t>(b) * 4u;
+    if (accumulate != 0u) {
+        y_out_f64[base]      += static_cast<double>(sum.x);
+        y_out_f64[base + 1u] += static_cast<double>(sum.y);
+        y_out_f64[base + 2u] += static_cast<double>(sum.z);
+        y_out_f64[base + 3u] += static_cast<double>(sum.w);
+    } else {
+        y_out_f64[base]      = static_cast<double>(sum.x);
+        y_out_f64[base + 1u] = static_cast<double>(sum.y);
+        y_out_f64[base + 2u] = static_cast<double>(sum.z);
+        y_out_f64[base + 3u] = static_cast<double>(sum.w);
+    }
+}
+
 // 3. Shared-memory register-tiled Forward: T = Z @ V
 //    Block: 128 threads, computes 32 rows x K_TILE cols (K_TILE = 8, 16, 32).
 template <uint32_t K_TILE>
@@ -722,6 +753,197 @@ __global__ void bed2bit_reduce_rm(
             sum += partials[static_cast<uint64_t>(st) * stride + offset];
         }
         y_out[offset] = sum;
+    }
+}
+
+__global__ void bed2bit_reduce_rm_acc_f64(
+    const float* __restrict__ partials,
+    double* __restrict__ y_out_f64,
+    BedGemmParams p,
+    uint32_t accumulate
+) {
+    const uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= p.K_pad) return;
+
+    const uint64_t stride = static_cast<uint64_t>(p.padded_n) * static_cast<uint64_t>(p.K_pad);
+    const uint32_t s_step = gridDim.y * blockDim.y;
+    for (uint32_t s = blockIdx.y * blockDim.y + threadIdx.y; s < p.padded_n; s += s_step) {
+        float sum = 0.0f;
+        const uint64_t offset = static_cast<uint64_t>(s) * static_cast<uint64_t>(p.K_pad) + static_cast<uint64_t>(k);
+        for (uint32_t st = 0u; st < p.n_strips; ++st) {
+            sum += partials[static_cast<uint64_t>(st) * stride + offset];
+        }
+        if (accumulate != 0u) {
+            y_out_f64[offset] += static_cast<double>(sum);
+        } else {
+            y_out_f64[offset] = static_cast<double>(sum);
+        }
+    }
+}
+
+__device__ __forceinline__ double pcg_block_reduce_sum_f64(double val, double* smem) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wid = tid >> 5;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_down_sync(0xffffffffu, val, offset);
+    }
+    if (lane == 0u) {
+        smem[wid] = val;
+    }
+    __syncthreads();
+    if (wid == 0u) {
+        double out = (lane < (blockDim.x >> 5)) ? smem[lane] : 0.0;
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            out += __shfl_down_sync(0xffffffffu, out, offset);
+        }
+        if (lane == 0u) {
+            smem[0] = out;
+        }
+    }
+    __syncthreads();
+    const double res = smem[0];
+    __syncthreads();
+    return res;
+}
+
+__global__ void bed2bit_pcg_center_p_to_q(
+    const uint8_t* __restrict__ mask_rm,
+    const float* __restrict__ p_rm,
+    const double* __restrict__ inv_n,
+    const uint8_t* __restrict__ active,
+    float* __restrict__ q_rm,
+    uint32_t n,
+    uint32_t padded_n,
+    uint32_t k_pad
+) {
+    __shared__ double smem[8];
+    const uint32_t c = blockIdx.x;
+    if (active[c] == 0u) {
+        for (uint32_t s = threadIdx.x; s < padded_n; s += blockDim.x) {
+            q_rm[static_cast<uint64_t>(s) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c)] = 0.0f;
+        }
+        return;
+    }
+    double sum_p = 0.0;
+    for (uint32_t s = threadIdx.x; s < n; s += blockDim.x) {
+        const uint64_t idx = static_cast<uint64_t>(s) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c);
+        if (mask_rm[idx] != 0u) {
+            sum_p += static_cast<double>(p_rm[idx]);
+        }
+    }
+    const float mean_p = static_cast<float>(pcg_block_reduce_sum_f64(sum_p, smem) * inv_n[c]);
+    for (uint32_t s = threadIdx.x; s < padded_n; s += blockDim.x) {
+        const uint64_t idx = static_cast<uint64_t>(s) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c);
+        q_rm[idx] = (s < n && mask_rm[idx] != 0u) ? (p_rm[idx] - mean_p) : 0.0f;
+    }
+}
+
+__global__ void bed2bit_pcg_step_update(
+    const uint8_t* __restrict__ mask_rm,
+    const double* __restrict__ y_f64_rm,
+    const float* __restrict__ lambdas,
+    const double* __restrict__ inv_n,
+    const double* __restrict__ denom_b,
+    float* __restrict__ x_rm,
+    float* __restrict__ r_rm,
+    float* __restrict__ p_rm,
+    double* __restrict__ rz_old,
+    double* __restrict__ rel_res_out,
+    uint32_t* __restrict__ iters_out,
+    uint8_t* __restrict__ active,
+    uint8_t* __restrict__ converged,
+    uint32_t n,
+    uint32_t k_pad,
+    uint32_t cur_iter,
+    double tol,
+    double tiny
+) {
+    __shared__ double smem[8];
+    __shared__ float sh_scalar;
+    __shared__ int sh_flag;
+    const uint32_t c = blockIdx.x;
+    if (active[c] == 0u) return;
+
+    const float lam = lambdas[c];
+    // 1) mean_u = mean_{mask}( (float)y_f64 )
+    double sum_u = 0.0;
+    for (uint32_t s = threadIdx.x; s < n; s += blockDim.x) {
+        const uint64_t idx = static_cast<uint64_t>(s) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c);
+        if (mask_rm[idx] != 0u) {
+            sum_u += static_cast<double>(static_cast<float>(y_f64_rm[idx]));
+        }
+    }
+    const float mean_u = static_cast<float>(pcg_block_reduce_sum_f64(sum_u, smem) * inv_n[c]);
+
+    // 2) denom = dot(p, ap) where ap = ((float)y_f64 - mean_u) + lam * p
+    double denom_acc = 0.0;
+    for (uint32_t s = threadIdx.x; s < n; s += blockDim.x) {
+        const uint64_t idx = static_cast<uint64_t>(s) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c);
+        if (mask_rm[idx] != 0u) {
+            const float pv = p_rm[idx];
+            const float apv = (static_cast<float>(y_f64_rm[idx]) - mean_u) + lam * pv;
+            denom_acc += static_cast<double>(pv) * static_cast<double>(apv);
+        }
+    }
+    const double denom = pcg_block_reduce_sum_f64(denom_acc, smem);
+    if (threadIdx.x == 0u) {
+        if (!isfinite(denom) || denom <= tiny) {
+            active[c] = 0u;
+            sh_flag = 0;
+        } else {
+            sh_scalar = static_cast<float>(rz_old[c] / denom);
+            sh_flag = 1;
+        }
+    }
+    __syncthreads();
+    if (sh_flag == 0) return;
+    const float alpha = sh_scalar;
+
+    // 3) x += alpha * p; r -= alpha * ap; rz_new = dot(r, r)
+    double rz_acc = 0.0;
+    for (uint32_t s = threadIdx.x; s < n; s += blockDim.x) {
+        const uint64_t idx = static_cast<uint64_t>(s) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c);
+        if (mask_rm[idx] != 0u) {
+            const float pv = p_rm[idx];
+            const float apv = (static_cast<float>(y_f64_rm[idx]) - mean_u) + lam * pv;
+            x_rm[idx] += alpha * pv;
+            const float r_new = r_rm[idx] - alpha * apv;
+            r_rm[idx] = r_new;
+            rz_acc += static_cast<double>(r_new) * static_cast<double>(r_new);
+        }
+    }
+    const double rz_new = pcg_block_reduce_sum_f64(rz_acc, smem);
+    if (threadIdx.x == 0u) {
+        const double rel_res = fmax(sqrt(rz_new) / denom_b[c], 0.0);
+        rel_res_out[c] = rel_res;
+        iters_out[c] = cur_iter;
+        if (isfinite(rel_res) && rel_res <= tol) {
+            converged[c] = 1u;
+            active[c] = 0u;
+            sh_flag = 0;
+        } else if (!isfinite(rz_new) || rz_new <= tiny) {
+            active[c] = 0u;
+            sh_flag = 0;
+        } else {
+            const double old_safe = (rz_old[c] > tiny) ? rz_old[c] : tiny;
+            sh_scalar = static_cast<float>(rz_new / old_safe);
+            rz_old[c] = rz_new;
+            sh_flag = 1;
+        }
+    }
+    __syncthreads();
+    if (sh_flag == 0) return;
+    const float beta = sh_scalar;
+
+    // 4) p = r + beta * p
+    for (uint32_t s = threadIdx.x; s < n; s += blockDim.x) {
+        const uint64_t idx = static_cast<uint64_t>(s) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c);
+        if (mask_rm[idx] != 0u) {
+            p_rm[idx] = r_rm[idx] + beta * p_rm[idx];
+        }
     }
 }
 
@@ -1455,6 +1677,8 @@ struct JxCudaBed2BitCtx {
     size_t cap_partials = 0;
     void* buf_y = nullptr;
     size_t cap_y = 0;
+    void* buf_y_f64 = nullptr;
+    size_t cap_y_f64 = 0;
     void* buf_grm_panel = nullptr;
     size_t cap_grm_panel = 0;
     void* buf_grm_out = nullptr;
@@ -1469,6 +1693,7 @@ struct JxCudaBed2BitCtx {
     std::vector<float> host_v;
     std::vector<float> host_t;
     std::vector<float> host_y;
+    std::vector<double> host_y_f64;
     std::vector<float> host_d_partials;
     std::vector<float> host_grm;
 
@@ -1481,6 +1706,7 @@ struct JxCudaBed2BitCtx {
             + static_cast<uint64_t>(cap_t)
             + static_cast<uint64_t>(cap_partials)
             + static_cast<uint64_t>(cap_y)
+            + static_cast<uint64_t>(cap_y_f64)
             + static_cast<uint64_t>(cap_grm_panel)
             + static_cast<uint64_t>(cap_grm_out)
             + static_cast<uint64_t>(cap_fvlmm_panel_z)
@@ -1645,6 +1871,101 @@ static bool grm_f32_fits_cuda_budget(
     return true;
 }
 
+static int enqueue_ztz_slabs_to_f64(
+    cudaStream_t stream,
+    uint32_t max_grid_y,
+    const uint8_t* buf_packed,
+    const float4* buf_luts,
+    const uint32_t* buf_row_idx,
+    uint32_t use_row_indices,
+    uint32_t bytes_per_snp,
+    uint32_t m_rows,
+    uint32_t n,
+    uint32_t k,
+    uint32_t k_tile,
+    uint32_t k_pad,
+    uint32_t slab_rows_cap,
+    const float* d_v,
+    float* d_t,
+    void* d_partials,
+    double* d_y_f64,
+    char* err_buf,
+    size_t err_cap
+) {
+    const uint32_t padded_n = bytes_per_snp * 4u;
+    for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_rows_cap) {
+        const uint32_t cur_m = std::min(slab_rows_cap, m_rows - slab_start);
+        const uint32_t n_strips = choose_n_strips(cur_m, padded_n, k_pad);
+        const uint32_t strip_rows = (cur_m + n_strips - 1u) / n_strips;
+        const uint32_t acc_flag = (slab_start > 0u) ? 1u : 0u;
+
+        const uint8_t* slab_packed = (use_row_indices == 0u)
+            ? (buf_packed + static_cast<uint64_t>(slab_start) * static_cast<uint64_t>(bytes_per_snp))
+            : buf_packed;
+        const float4* slab_luts = buf_luts + static_cast<uint64_t>(slab_start);
+        const uint32_t* slab_ridx = (use_row_indices != 0u)
+            ? (buf_row_idx + static_cast<uint64_t>(slab_start))
+            : buf_row_idx;
+
+        BedGemmParams params{};
+        params.M = cur_m;
+        params.N = n;
+        params.bytes_per_snp = bytes_per_snp;
+        params.padded_n = padded_n;
+        params.K = k;
+        params.K_pad = k_pad;
+        params.K_out_stride = k_pad;
+        params.use_row_indices = use_row_indices;
+        params.n_strips = n_strips;
+        params.strip_rows = strip_rows;
+
+        if (k_tile == 1u) {
+            const uint32_t n_blocks_fwd = (cur_m + 3u) / 4u;
+            bed2bit_gemv_k1<<<n_blocks_fwd, 128, 0, stream>>>(
+                slab_packed, slab_luts, reinterpret_cast<const float4*>(d_v),
+                d_t, params, slab_ridx
+            );
+            dim3 grid_zt((bytes_per_snp + 63u) / 64u, n_strips, 1u);
+            bed2bit_zt_k1_strip<<<grid_zt, 64, 0, stream>>>(
+                slab_packed, slab_luts, d_t,
+                static_cast<float4*>(d_partials), params, slab_ridx
+            );
+            bed2bit_reduce_k1_acc_f64<<<(bytes_per_snp + 63u) / 64u, 64, 0, stream>>>(
+                static_cast<const float4*>(d_partials),
+                d_y_f64, params, acc_flag
+            );
+        } else {
+            dim3 grid_fwd(k_pad / k_tile, (cur_m + 31u) / 32u, 1u);
+            launch_fwd_tile(
+                k_tile, grid_fwd, stream,
+                slab_packed, slab_luts, d_v,
+                d_t, params, slab_ridx
+            );
+            dim3 grid_zt((bytes_per_snp + 7u) / 8u, n_strips, k_pad / k_tile);
+            launch_zt_tile(
+                k_tile, grid_zt, stream,
+                slab_packed, slab_luts, d_t,
+                static_cast<float*>(d_partials), params, slab_ridx
+            );
+            const uint32_t tg_x = std::min<uint32_t>(k_pad, 32u);
+            const uint32_t tg_y = 8u;
+            const uint32_t red_grid_y = std::max<uint32_t>(
+                1u, std::min<uint32_t>((padded_n + tg_y - 1u) / tg_y, max_grid_y)
+            );
+            dim3 grid_red((k_pad + tg_x - 1u) / tg_x, red_grid_y, 1u);
+            dim3 block_red(tg_x, tg_y, 1u);
+            bed2bit_reduce_rm_acc_f64<<<grid_red, block_red, 0, stream>>>(
+                static_cast<const float*>(d_partials),
+                d_y_f64, params, acc_flag
+            );
+        }
+    }
+    if (!check_cuda(cudaGetLastError(), "ztz slab kernel launch", err_buf, err_cap)) {
+        return -7;
+    }
+    return 0;
+}
+
 static int run_ztz_on_buffers(
     JxCudaBed2BitCtx* ctx,
     const uint8_t* buf_packed,
@@ -1675,12 +1996,12 @@ static int run_ztz_on_buffers(
     const size_t partials_bytes = (k_tile == 1u)
         ? static_cast<size_t>(max_strips) * static_cast<size_t>(bytes_per_snp) * 4u * sizeof(float)
         : static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
-    const size_t y_bytes = v_bytes;
+    const size_t y_f64_bytes = v_elems * sizeof(double);
 
     if (!ensure_device_buffer(ctx->buf_v, ctx->cap_v, v_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(ctx->buf_t, ctx->cap_t, t_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(ctx->buf_partials, ctx->cap_partials, partials_bytes, err_buf, err_cap) ||
-        !ensure_device_buffer(ctx->buf_y, ctx->cap_y, y_bytes, err_buf, err_cap)) {
+        !ensure_device_buffer(ctx->buf_y_f64, ctx->cap_y_f64, y_f64_bytes, err_buf, err_cap)) {
         return -4;
     }
 
@@ -1702,99 +2023,66 @@ static int run_ztz_on_buffers(
         return -5;
     }
 
-    ctx->host_y.resize(v_elems);
-    const size_t out_elems = static_cast<size_t>(n) * static_cast<size_t>(k);
-    std::vector<double> chunk_acc(out_elems, 0.0);
-
-    for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_rows_cap) {
-        const uint32_t cur_m = std::min(slab_rows_cap, m_rows - slab_start);
-        const uint32_t n_strips = choose_n_strips(cur_m, padded_n, k_pad);
-        const uint32_t strip_rows = (cur_m + n_strips - 1u) / n_strips;
-
-        const uint8_t* slab_packed = (use_row_indices == 0u)
-            ? (buf_packed + static_cast<uint64_t>(slab_start) * static_cast<uint64_t>(bytes_per_snp))
-            : buf_packed;
-        const float4* slab_luts = buf_luts + static_cast<uint64_t>(slab_start);
-        const uint32_t* slab_ridx = (use_row_indices != 0u)
-            ? (buf_row_idx + static_cast<uint64_t>(slab_start))
-            : buf_row_idx;
-
-        BedGemmParams params{};
-        params.M = cur_m;
-        params.N = n;
-        params.bytes_per_snp = bytes_per_snp;
-        params.padded_n = padded_n;
-        params.K = k;
-        params.K_pad = k_pad;
-        params.K_out_stride = k_pad;
-        params.use_row_indices = use_row_indices;
-        params.n_strips = n_strips;
-        params.strip_rows = strip_rows;
-
-        if (k_tile == 1u) {
-            const uint32_t n_blocks_fwd = (cur_m + 3u) / 4u;
-            bed2bit_gemv_k1<<<n_blocks_fwd, 128, 0, ctx->stream>>>(
-                slab_packed, slab_luts, static_cast<const float4*>(ctx->buf_v),
-                static_cast<float*>(ctx->buf_t), params, slab_ridx
-            );
-            dim3 grid_zt((bytes_per_snp + 63u) / 64u, n_strips, 1u);
-            bed2bit_zt_k1_strip<<<grid_zt, 64, 0, ctx->stream>>>(
-                slab_packed, slab_luts, static_cast<const float*>(ctx->buf_t),
-                static_cast<float4*>(ctx->buf_partials), params, slab_ridx
-            );
-            bed2bit_reduce_k1<<<(bytes_per_snp + 63u) / 64u, 64, 0, ctx->stream>>>(
-                static_cast<const float4*>(ctx->buf_partials),
-                static_cast<float4*>(ctx->buf_y), params
-            );
-        } else {
-            dim3 grid_fwd(k_pad / k_tile, (cur_m + 31u) / 32u, 1u);
-            launch_fwd_tile(
-                k_tile, grid_fwd, ctx->stream,
-                slab_packed, slab_luts, static_cast<const float*>(ctx->buf_v),
-                static_cast<float*>(ctx->buf_t), params, slab_ridx
-            );
-            dim3 grid_zt((bytes_per_snp + 7u) / 8u, n_strips, k_pad / k_tile);
-            launch_zt_tile(
-                k_tile, grid_zt, ctx->stream,
-                slab_packed, slab_luts, static_cast<const float*>(ctx->buf_t),
-                static_cast<float*>(ctx->buf_partials), params, slab_ridx
-            );
-            const uint32_t tg_x = std::min<uint32_t>(k_pad, 32u);
-            const uint32_t tg_y = 8u;
-            const uint32_t red_grid_y = std::max<uint32_t>(
-                1u, std::min<uint32_t>((padded_n + tg_y - 1u) / tg_y, ctx->max_grid_y)
-            );
-            dim3 grid_red((k_pad + tg_x - 1u) / tg_x, red_grid_y, 1u);
-            dim3 block_red(tg_x, tg_y, 1u);
-            bed2bit_reduce_rm<<<grid_red, block_red, 0, ctx->stream>>>(
-                static_cast<const float*>(ctx->buf_partials),
-                static_cast<float*>(ctx->buf_y), params
-            );
-        }
-
-        if (!check_cuda(cudaGetLastError(), "ztz kernel launch", err_buf, err_cap) ||
-            !check_cuda(
-                cudaMemcpyAsync(ctx->host_y.data(), ctx->buf_y, y_bytes, cudaMemcpyDeviceToHost, ctx->stream),
-                "D2H Y in ztz", err_buf, err_cap) ||
-            !check_cuda(cudaStreamSynchronize(ctx->stream), "sync ztz", err_buf, err_cap)) {
-            return -7;
-        }
-
-        const float* y_src = ctx->host_y.data();
-        for (uint32_t row = 0u; row < n; ++row) {
-            const float* src_row = y_src + static_cast<size_t>(row) * static_cast<size_t>(k_pad);
-            double* dst_row = chunk_acc.data() + static_cast<size_t>(row) * static_cast<size_t>(k);
-            for (uint32_t col = 0u; col < k; ++col) {
-                dst_row[col] += static_cast<double>(src_row[col]);
-            }
-        }
+    int rc = enqueue_ztz_slabs_to_f64(
+        ctx->stream,
+        ctx->max_grid_y,
+        buf_packed,
+        buf_luts,
+        buf_row_idx,
+        use_row_indices,
+        bytes_per_snp,
+        m_rows,
+        n,
+        k,
+        k_tile,
+        k_pad,
+        slab_rows_cap,
+        static_cast<const float*>(ctx->buf_v),
+        static_cast<float*>(ctx->buf_t),
+        ctx->buf_partials,
+        static_cast<double*>(ctx->buf_y_f64),
+        err_buf,
+        err_cap
+    );
+    if (rc != 0) {
+        return rc;
     }
 
+    ctx->host_y_f64.resize(v_elems);
+    if (!check_cuda(
+            cudaMemcpyAsync(ctx->host_y_f64.data(), ctx->buf_y_f64, y_f64_bytes, cudaMemcpyDeviceToHost, ctx->stream),
+            "D2H Y_f64 in ztz", err_buf, err_cap) ||
+        !check_cuda(cudaStreamSynchronize(ctx->stream), "sync ztz", err_buf, err_cap)) {
+        return -7;
+    }
+
+    const double* y_src = ctx->host_y_f64.data();
+    const size_t out_elems = static_cast<size_t>(n) * static_cast<size_t>(k);
     if (accumulate_into_out == 0u) {
-        std::memcpy(out_y_f64, chunk_acc.data(), out_elems * sizeof(double));
+        if (k == k_pad) {
+            std::memcpy(out_y_f64, y_src, out_elems * sizeof(double));
+        } else {
+            for (uint32_t row = 0u; row < n; ++row) {
+                std::memcpy(
+                    out_y_f64 + static_cast<size_t>(row) * static_cast<size_t>(k),
+                    y_src + static_cast<size_t>(row) * static_cast<size_t>(k_pad),
+                    static_cast<size_t>(k) * sizeof(double)
+                );
+            }
+        }
     } else {
-        for (size_t i = 0; i < out_elems; ++i) {
-            out_y_f64[i] += chunk_acc[i];
+        if (k == k_pad) {
+            for (size_t i = 0; i < out_elems; ++i) {
+                out_y_f64[i] += y_src[i];
+            }
+        } else {
+            for (uint32_t row = 0u; row < n; ++row) {
+                const double* src_row = y_src + static_cast<size_t>(row) * static_cast<size_t>(k_pad);
+                double* dst_row = out_y_f64 + static_cast<size_t>(row) * static_cast<size_t>(k);
+                for (uint32_t col = 0u; col < k; ++col) {
+                    dst_row[col] += src_row[col];
+                }
+            }
         }
     }
     return 0;
@@ -2118,6 +2406,7 @@ void jx_cuda_bed2bit_destroy(JxCudaBed2BitCtx* ctx) {
     if (ctx->buf_t) cudaFree(ctx->buf_t);
     if (ctx->buf_partials) cudaFree(ctx->buf_partials);
     if (ctx->buf_y) cudaFree(ctx->buf_y);
+    if (ctx->buf_y_f64) cudaFree(ctx->buf_y_f64);
     if (ctx->buf_grm_panel) cudaFree(ctx->buf_grm_panel);
     if (ctx->buf_grm_out) cudaFree(ctx->buf_grm_out);
     if (ctx->buf_fvlmm_panel_z) cudaFree(ctx->buf_fvlmm_panel_z);
@@ -4339,6 +4628,341 @@ int jx_cuda_bed2bit_gemm_adj_chunk(
         err_buf,
         err_cap
     );
+}
+
+typedef int (*JxPcgProgressCallback)(
+    void* user_data,
+    uint32_t iters_now,
+    double max_rel_res,
+    uint32_t all_done
+);
+
+int jx_cuda_bed2bit_pcg_resident_batch(
+    JxCudaBed2BitCtx* ctx,
+    const JxCudaPackedMatrix* mat,
+    const uint8_t* mask_rm,
+    const float* b_rm,
+    const float* lambdas,
+    const uint32_t* n_train_arr,
+    uint32_t k,
+    uint32_t max_iter,
+    double tol,
+    double tiny,
+    uint32_t step_iters,
+    JxPcgProgressCallback progress_cb,
+    void* progress_user,
+    float* out_x_rm,
+    uint32_t* out_iters,
+    uint8_t* out_converged,
+    double* out_rel_res,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !mat || !mask_rm || !b_rm || !lambdas || !n_train_arr ||
+        !out_x_rm || !out_iters || !out_converged || !out_rel_res ||
+        k == 0u || mat->m_rows == 0u || mat->n == 0u) {
+        write_err(err_buf, err_cap, "invalid arguments to pcg_resident_batch");
+        return -1;
+    }
+    if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) return -2;
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    if (!ctx->drain_if_dirty_locked(err_buf, err_cap)) return -7;
+
+    const uint32_t n = mat->n;
+    const uint32_t padded_n = mat->padded_n;
+    const uint32_t k_tile = choose_k_tile(k);
+    const uint32_t k_pad = (k_tile == 1u) ? 1u : round_up_u32(k, k_tile);
+    const uint32_t max_slab_rows = choose_ztz_max_slab_rows(k_pad, ctx->max_grid_y);
+    const uint32_t slab_rows_cap = std::min(mat->m_rows, max_slab_rows);
+
+    const size_t mat_elems = static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad);
+    const size_t mask_bytes = mat_elems * sizeof(uint8_t);
+    const size_t vec_bytes = mat_elems * sizeof(float);
+    const size_t y_f64_bytes = mat_elems * sizeof(double);
+    const size_t t_bytes = static_cast<size_t>(slab_rows_cap) * static_cast<size_t>(k_pad) * sizeof(float);
+    const uint32_t max_strips = choose_n_strips(slab_rows_cap, padded_n, k_pad);
+    const size_t partials_bytes = (k_tile == 1u)
+        ? static_cast<size_t>(max_strips) * static_cast<size_t>(mat->bytes_per_snp) * 4u * sizeof(float)
+        : static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
+
+    // Prepare initial host state matching Rust pcg_solve_into step-for-step.
+    std::vector<uint8_t> h_mask(mat_elems, 0u);
+    std::vector<float> h_b(mat_elems, 0.0f);
+    std::vector<float> h_lambdas(k_pad, 0.0f);
+    std::vector<double> h_inv_n(k_pad, 0.0);
+    std::vector<double> h_denom_b(k_pad, 1e-12);
+    std::vector<double> h_rz_old(k_pad, 0.0);
+    std::vector<double> h_rel_res(k_pad, 0.0);
+    std::vector<uint32_t> h_iters(k_pad, 0u);
+    std::vector<uint8_t> h_active(k_pad, 0u);
+    std::vector<uint8_t> h_converged(k_pad, 0u);
+
+    for (uint32_t s = 0u; s < n; ++s) {
+        const size_t src_off = static_cast<size_t>(s) * static_cast<size_t>(k);
+        const size_t dst_off = static_cast<size_t>(s) * static_cast<size_t>(k_pad);
+        for (uint32_t c = 0u; c < k; ++c) {
+            const uint8_t m_bit = (mask_rm[src_off + c] != 0u) ? 1u : 0u;
+            h_mask[dst_off + c] = m_bit;
+            h_b[dst_off + c] = m_bit ? b_rm[src_off + c] : 0.0f;
+        }
+    }
+
+    uint32_t any_active = 0u;
+    double init_max_res = 0.0;
+    for (uint32_t c = 0u; c < k; ++c) {
+        const uint32_t n_c = n_train_arr[c];
+        h_lambdas[c] = lambdas[c];
+        h_inv_n[c] = (n_c > 0u) ? (1.0 / static_cast<double>(n_c)) : 0.0;
+        double b2 = 0.0;
+        for (uint32_t s = 0u; s < n; ++s) {
+            const size_t idx = static_cast<size_t>(s) * static_cast<size_t>(k_pad) + c;
+            if (h_mask[idx] != 0u) {
+                const double bv = static_cast<double>(h_b[idx]);
+                b2 += bv * bv;
+            }
+        }
+        const double bnorm = std::sqrt(b2);
+        if (!std::isfinite(bnorm)) {
+            write_err(err_buf, err_cap, "PCG invalid RHS norm");
+            return -3;
+        }
+        const double denom_b = (bnorm > 1e-12) ? bnorm : 1e-12;
+        const double rel_res = std::max(bnorm / denom_b, 0.0);
+        h_denom_b[c] = denom_b;
+        h_rz_old[c] = b2;
+        h_rel_res[c] = rel_res;
+        if (rel_res > init_max_res) init_max_res = rel_res;
+        if (n_c == 0u || max_iter == 0u) {
+            h_converged[c] = (n_c == 0u) ? 1u : 0u;
+            h_active[c] = 0u;
+        } else if (std::isfinite(rel_res) && rel_res <= tol) {
+            h_converged[c] = 1u;
+            h_active[c] = 0u;
+        } else {
+            h_active[c] = 1u;
+            any_active = 1u;
+        }
+    }
+
+    if (progress_cb != nullptr) {
+        if (progress_cb(progress_user, 0u, init_max_res, any_active == 0u ? 1u : 0u) != 0) {
+            write_err(err_buf, err_cap, "PCG cancelled by progress callback");
+            return -8;
+        }
+    }
+    if (any_active == 0u) {
+        std::memset(out_x_rm, 0, static_cast<size_t>(n) * static_cast<size_t>(k) * sizeof(float));
+        for (uint32_t c = 0u; c < k; ++c) {
+            out_iters[c] = 0u;
+            out_converged[c] = h_converged[c];
+            out_rel_res[c] = h_rel_res[c];
+        }
+        return 0;
+    }
+
+    // Allocate reusable staging buffers and local PCG device buffers before any stream work.
+    if (!ensure_device_buffer(ctx->buf_v, ctx->cap_v, vec_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_t, ctx->cap_t, t_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_partials, ctx->cap_partials, partials_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_y_f64, ctx->cap_y_f64, y_f64_bytes, err_buf, err_cap)) {
+        return -4;
+    }
+
+    void* d_mask = nullptr;
+    void* d_x = nullptr;
+    void* d_r = nullptr;
+    void* d_p = nullptr;
+    void* d_lambdas = nullptr;
+    void* d_inv_n = nullptr;
+    void* d_denom_b = nullptr;
+    void* d_rz_old = nullptr;
+    void* d_rel_res = nullptr;
+    void* d_iters = nullptr;
+    void* d_active = nullptr;
+    void* d_converged = nullptr;
+
+    auto free_local_bufs = [&]() {
+        if (d_mask) { cudaFree(d_mask); d_mask = nullptr; }
+        if (d_x) { cudaFree(d_x); d_x = nullptr; }
+        if (d_r) { cudaFree(d_r); d_r = nullptr; }
+        if (d_p) { cudaFree(d_p); d_p = nullptr; }
+        if (d_lambdas) { cudaFree(d_lambdas); d_lambdas = nullptr; }
+        if (d_inv_n) { cudaFree(d_inv_n); d_inv_n = nullptr; }
+        if (d_denom_b) { cudaFree(d_denom_b); d_denom_b = nullptr; }
+        if (d_rz_old) { cudaFree(d_rz_old); d_rz_old = nullptr; }
+        if (d_rel_res) { cudaFree(d_rel_res); d_rel_res = nullptr; }
+        if (d_iters) { cudaFree(d_iters); d_iters = nullptr; }
+        if (d_active) { cudaFree(d_active); d_active = nullptr; }
+        if (d_converged) { cudaFree(d_converged); d_converged = nullptr; }
+    };
+
+    const size_t k_f32_bytes = static_cast<size_t>(k_pad) * sizeof(float);
+    const size_t k_f64_bytes = static_cast<size_t>(k_pad) * sizeof(double);
+    const size_t k_u32_bytes = static_cast<size_t>(k_pad) * sizeof(uint32_t);
+    const size_t k_u8_bytes = static_cast<size_t>(k_pad) * sizeof(uint8_t);
+
+    if (!check_cuda(cudaMalloc(&d_mask, mask_bytes), "cudaMalloc pcg mask", err_buf, err_cap) ||
+        !check_cuda(cudaMalloc(&d_x, vec_bytes), "cudaMalloc pcg x", err_buf, err_cap) ||
+        !check_cuda(cudaMalloc(&d_r, vec_bytes), "cudaMalloc pcg r", err_buf, err_cap) ||
+        !check_cuda(cudaMalloc(&d_p, vec_bytes), "cudaMalloc pcg p", err_buf, err_cap) ||
+        !check_cuda(cudaMalloc(&d_lambdas, k_f32_bytes), "cudaMalloc pcg lambdas", err_buf, err_cap) ||
+        !check_cuda(cudaMalloc(&d_inv_n, k_f64_bytes), "cudaMalloc pcg inv_n", err_buf, err_cap) ||
+        !check_cuda(cudaMalloc(&d_denom_b, k_f64_bytes), "cudaMalloc pcg denom_b", err_buf, err_cap) ||
+        !check_cuda(cudaMalloc(&d_rz_old, k_f64_bytes), "cudaMalloc pcg rz_old", err_buf, err_cap) ||
+        !check_cuda(cudaMalloc(&d_rel_res, k_f64_bytes), "cudaMalloc pcg rel_res", err_buf, err_cap) ||
+        !check_cuda(cudaMalloc(&d_iters, k_u32_bytes), "cudaMalloc pcg iters", err_buf, err_cap) ||
+        !check_cuda(cudaMalloc(&d_active, k_u8_bytes), "cudaMalloc pcg active", err_buf, err_cap) ||
+        !check_cuda(cudaMalloc(&d_converged, k_u8_bytes), "cudaMalloc pcg converged", err_buf, err_cap)) {
+        free_local_bufs();
+        return -4;
+    }
+
+    auto fail_drain = [&](int rc) -> int {
+        cudaError_t sync_err = cudaStreamSynchronize(ctx->stream);
+        if (sync_err == cudaSuccess) {
+            ctx->stream_dirty = false;
+            free_local_bufs();
+        } else {
+            ctx->stream_dirty = true;
+            if (err_buf && err_cap > 0 && err_buf[0] == '\0') {
+                check_cuda(sync_err, "drain pcg_resident_batch stream", err_buf, err_cap);
+            }
+        }
+        return rc;
+    };
+
+    if (!check_cuda(cudaMemcpyAsync(d_mask, h_mask.data(), mask_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D pcg mask", err_buf, err_cap) ||
+        !check_cuda(cudaMemsetAsync(d_x, 0, vec_bytes, ctx->stream), "memset pcg x", err_buf, err_cap) ||
+        !check_cuda(cudaMemsetAsync(ctx->buf_v, 0, vec_bytes, ctx->stream), "memset pcg q", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(d_r, h_b.data(), vec_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D pcg r", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(d_p, h_b.data(), vec_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D pcg p", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(d_lambdas, h_lambdas.data(), k_f32_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D pcg lambdas", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(d_inv_n, h_inv_n.data(), k_f64_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D pcg inv_n", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(d_denom_b, h_denom_b.data(), k_f64_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D pcg denom_b", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(d_rz_old, h_rz_old.data(), k_f64_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D pcg rz_old", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(d_rel_res, h_rel_res.data(), k_f64_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D pcg rel_res", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(d_iters, h_iters.data(), k_u32_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D pcg iters", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(d_active, h_active.data(), k_u8_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D pcg active", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(d_converged, h_converged.data(), k_u8_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D pcg converged", err_buf, err_cap)) {
+        return fail_drain(-5);
+    }
+
+    const uint32_t chunk_steps = std::max<uint32_t>(1u, step_iters);
+    uint32_t it = 0u;
+    while (it < max_iter) {
+        const uint32_t run_steps = std::min<uint32_t>(chunk_steps, max_iter - it);
+        for (uint32_t s = 0u; s < run_steps; ++s) {
+            const uint32_t cur_iter = it + s + 1u;
+            bed2bit_pcg_center_p_to_q<<<k, 256, 0, ctx->stream>>>(
+                static_cast<const uint8_t*>(d_mask),
+                static_cast<const float*>(d_p),
+                static_cast<const double*>(d_inv_n),
+                static_cast<const uint8_t*>(d_active),
+                static_cast<float*>(ctx->buf_v),
+                n,
+                padded_n,
+                k_pad
+            );
+            int ztz_rc = enqueue_ztz_slabs_to_f64(
+                ctx->stream,
+                ctx->max_grid_y,
+                static_cast<const uint8_t*>(mat->buf_packed),
+                static_cast<const float4*>(mat->buf_luts),
+                static_cast<const uint32_t*>(mat->buf_row_idx),
+                mat->use_row_indices,
+                mat->bytes_per_snp,
+                mat->m_rows,
+                n,
+                k,
+                k_tile,
+                k_pad,
+                slab_rows_cap,
+                static_cast<const float*>(ctx->buf_v),
+                static_cast<float*>(ctx->buf_t),
+                ctx->buf_partials,
+                static_cast<double*>(ctx->buf_y_f64),
+                err_buf,
+                err_cap
+            );
+            if (ztz_rc != 0) {
+                return fail_drain(ztz_rc);
+            }
+            bed2bit_pcg_step_update<<<k, 256, 0, ctx->stream>>>(
+                static_cast<const uint8_t*>(d_mask),
+                static_cast<const double*>(ctx->buf_y_f64),
+                static_cast<const float*>(d_lambdas),
+                static_cast<const double*>(d_inv_n),
+                static_cast<const double*>(d_denom_b),
+                static_cast<float*>(d_x),
+                static_cast<float*>(d_r),
+                static_cast<float*>(d_p),
+                static_cast<double*>(d_rz_old),
+                static_cast<double*>(d_rel_res),
+                static_cast<uint32_t*>(d_iters),
+                static_cast<uint8_t*>(d_active),
+                static_cast<uint8_t*>(d_converged),
+                n,
+                k_pad,
+                cur_iter,
+                tol,
+                tiny
+            );
+        }
+        it += run_steps;
+        if (!check_cuda(cudaGetLastError(), "pcg_resident_batch step launch", err_buf, err_cap) ||
+            !check_cuda(cudaMemcpyAsync(h_active.data(), d_active, static_cast<size_t>(k) * sizeof(uint8_t), cudaMemcpyDeviceToHost, ctx->stream), "D2H pcg active", err_buf, err_cap) ||
+            !check_cuda(cudaMemcpyAsync(h_rel_res.data(), d_rel_res, static_cast<size_t>(k) * sizeof(double), cudaMemcpyDeviceToHost, ctx->stream), "D2H pcg rel_res", err_buf, err_cap) ||
+            !check_cuda(cudaStreamSynchronize(ctx->stream), "sync pcg_resident_batch step", err_buf, err_cap)) {
+            return fail_drain(-7);
+        }
+
+        uint32_t still_active = 0u;
+        double cur_max_res = 0.0;
+        for (uint32_t c = 0u; c < k; ++c) {
+            if (h_active[c] != 0u) {
+                still_active = 1u;
+                if (h_rel_res[c] > cur_max_res) cur_max_res = h_rel_res[c];
+            }
+        }
+        if (still_active == 0u) {
+            for (uint32_t c = 0u; c < k; ++c) {
+                if (h_rel_res[c] > cur_max_res) cur_max_res = h_rel_res[c];
+            }
+        }
+        if (progress_cb != nullptr) {
+            if (progress_cb(progress_user, it, cur_max_res, still_active == 0u ? 1u : 0u) != 0) {
+                write_err(err_buf, err_cap, "PCG cancelled by progress callback");
+                free_local_bufs();
+                return -8;
+            }
+        }
+        if (still_active == 0u) {
+            break;
+        }
+    }
+
+    ctx->host_y.resize(mat_elems);
+    if (!check_cuda(cudaMemcpyAsync(ctx->host_y.data(), d_x, vec_bytes, cudaMemcpyDeviceToHost, ctx->stream), "D2H pcg x", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(out_iters, d_iters, static_cast<size_t>(k) * sizeof(uint32_t), cudaMemcpyDeviceToHost, ctx->stream), "D2H pcg iters", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(out_converged, d_converged, static_cast<size_t>(k) * sizeof(uint8_t), cudaMemcpyDeviceToHost, ctx->stream), "D2H pcg converged", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(out_rel_res, d_rel_res, static_cast<size_t>(k) * sizeof(double), cudaMemcpyDeviceToHost, ctx->stream), "D2H pcg rel_res final", err_buf, err_cap) ||
+        !check_cuda(cudaStreamSynchronize(ctx->stream), "sync pcg_resident_batch final", err_buf, err_cap)) {
+        return fail_drain(-7);
+    }
+    free_local_bufs();
+
+    if (k == k_pad) {
+        std::memcpy(out_x_rm, ctx->host_y.data(), static_cast<size_t>(n) * static_cast<size_t>(k) * sizeof(float));
+    } else {
+        for (uint32_t s = 0u; s < n; ++s) {
+            std::memcpy(
+                out_x_rm + static_cast<size_t>(s) * static_cast<size_t>(k),
+                ctx->host_y.data() + static_cast<size_t>(s) * static_cast<size_t>(k_pad),
+                static_cast<size_t>(k) * sizeof(float)
+            );
+        }
+    }
+    return 0;
 }
 
 } // extern "C"

@@ -1335,6 +1335,28 @@ mod gpu_ffi {
         ) -> i32;
         #[cfg(jx_cuda_bed2bit)]
         pub(super) fn jx_cuda_bed2bit_create(err_buf: *mut c_char, err_cap: usize) -> *mut c_void;
+        #[cfg(jx_cuda_bed2bit)]
+        pub(super) fn jx_cuda_bed2bit_pcg_resident_batch(
+            ctx: *mut c_void,
+            mat: *const c_void,
+            mask_rm: *const u8,
+            b_rm: *const f32,
+            lambdas: *const f32,
+            n_train_arr: *const u32,
+            k: u32,
+            max_iter: u32,
+            tol: f64,
+            tiny: f64,
+            step_iters: u32,
+            progress_cb: Option<unsafe extern "C" fn(*mut c_void, u32, f64, u32) -> i32>,
+            progress_user: *mut c_void,
+            out_x_rm: *mut f32,
+            out_iters: *mut u32,
+            out_converged: *mut u8,
+            out_rel_res: *mut f64,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
         #[cfg(jx_ascend_bed2bit)]
         pub(super) fn jx_ascend_bed2bit_device_count() -> u32;
         #[cfg(jx_ascend_bed2bit)]
@@ -2679,6 +2701,150 @@ impl Bed2BitGpuContext {
         {
             let _ = (mat, v_rm, out_y_f64, accumulate, staging_budget_cap_bytes);
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
+        }
+    }
+
+    /// Runs the entire dual-space PCG loop on GPU for a full-resident 2-bit matrix (CUDA only).
+    /// Opt-in via `JX_RRBLUP_PCG_GPU_LOOP=1`; returns `None` by default or on non-CUDA backends.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pcg_resident_batch_f32<F>(
+        &self,
+        mat: &Bed2BitPackedMatrix,
+        mask_rm: &[u8],
+        b_rm: &[f32],
+        lambdas: &[f32],
+        n_train_arr: &[u32],
+        k: usize,
+        max_iter: usize,
+        tol: f64,
+        tiny: f64,
+        step_iters: usize,
+        mut on_progress: F,
+    ) -> Option<Result<(Vec<f32>, Vec<usize>, Vec<bool>, Vec<f64>), String>>
+    where
+        F: FnMut(usize, f64, bool) -> Result<(), String>,
+    {
+        let enabled = matches!(
+            std::env::var("JX_RRBLUP_PCG_GPU_LOOP")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "on" | "yes"
+        );
+        if !enabled {
+            return None;
+        }
+        #[cfg(jx_cuda_bed2bit)]
+        {
+            use std::ffi::{c_char, c_void};
+
+            if self.backend_tag() != "cuda" {
+                return None;
+            }
+            let n = mat.n;
+            let need = n.saturating_mul(k);
+            if k == 0
+                || mask_rm.len() < need
+                || b_rm.len() < need
+                || lambdas.len() < k
+                || n_train_arr.len() < k
+            {
+                return Some(Err(
+                    "pcg_resident_batch_f32: input buffer length mismatch".to_string()
+                ));
+            }
+            let k_u32 = match u32::try_from(k) {
+                Ok(v) => v,
+                Err(_) => return Some(Err("pcg_resident_batch_f32: k exceeds u32".to_string())),
+            };
+            let max_iter_u32 = match u32::try_from(max_iter) {
+                Ok(v) => v,
+                Err(_) => {
+                    return Some(Err(
+                        "pcg_resident_batch_f32: max_iter exceeds u32".to_string()
+                    ))
+                }
+            };
+            let step_u32 = u32::try_from(step_iters.max(1)).unwrap_or(u32::MAX);
+
+            struct ProgressBridge<'a, G> {
+                cb: &'a mut G,
+                err: Option<String>,
+            }
+            unsafe extern "C" fn trampoline<G: FnMut(usize, f64, bool) -> Result<(), String>>(
+                user_data: *mut c_void,
+                iters_now: u32,
+                max_rel_res: f64,
+                all_done: u32,
+            ) -> i32 {
+                let bridge = &mut *(user_data as *mut ProgressBridge<'_, G>);
+                match (bridge.cb)(iters_now as usize, max_rel_res, all_done != 0) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        bridge.err = Some(e);
+                        1
+                    }
+                }
+            }
+            let mut bridge = ProgressBridge {
+                cb: &mut on_progress,
+                err: None,
+            };
+            let mut out_x_rm = vec![0.0_f32; need];
+            let mut out_iters_u32 = vec![0u32; k];
+            let mut out_conv_u8 = vec![0u8; k];
+            let mut out_rel_res = vec![0.0_f64; k];
+            let mut err_buf = [0 as c_char; 512];
+            let rc = unsafe {
+                gpu_ffi::jx_cuda_bed2bit_pcg_resident_batch(
+                    self.raw,
+                    mat.raw,
+                    mask_rm.as_ptr(),
+                    b_rm.as_ptr(),
+                    lambdas.as_ptr(),
+                    n_train_arr.as_ptr(),
+                    k_u32,
+                    max_iter_u32,
+                    tol,
+                    tiny,
+                    step_u32,
+                    Some(trampoline::<F>),
+                    (&mut bridge as *mut ProgressBridge<'_, F>) as *mut c_void,
+                    out_x_rm.as_mut_ptr(),
+                    out_iters_u32.as_mut_ptr(),
+                    out_conv_u8.as_mut_ptr(),
+                    out_rel_res.as_mut_ptr(),
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if let Some(cb_err) = bridge.err {
+                return Some(Err(cb_err));
+            }
+            if rc != 0 {
+                return Some(Err(gpu_ffi::c_err_to_string(&err_buf)));
+            }
+            let out_iters: Vec<usize> = out_iters_u32.into_iter().map(|v| v as usize).collect();
+            let out_conv: Vec<bool> = out_conv_u8.into_iter().map(|v| v != 0).collect();
+            return Some(Ok((out_x_rm, out_iters, out_conv, out_rel_res)));
+        }
+        #[cfg(not(jx_cuda_bed2bit))]
+        {
+            let _ = (
+                mat,
+                mask_rm,
+                b_rm,
+                lambdas,
+                n_train_arr,
+                k,
+                max_iter,
+                tol,
+                tiny,
+                step_iters,
+                &mut on_progress,
+            );
+            None
         }
     }
 

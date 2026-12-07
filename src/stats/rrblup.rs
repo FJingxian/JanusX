@@ -2493,6 +2493,100 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
             .collect();
         Some((beta, alpha_use, pred_test_ret))
     }
+
+    fn try_gpu_resident_pcg_solve<F>(
+        &mut self,
+        b: &[f32],
+        max_iter: usize,
+        tol: f64,
+        tiny: f64,
+        step_iters: usize,
+        on_iteration: &mut F,
+    ) -> Option<Result<crate::pcg::PcgResult<f32>, String>>
+    where
+        F: FnMut(usize, usize, f64) -> Result<(), String>,
+    {
+        if self.gpu_resident_rows != self.m || self.m == 0 || self.n_train == 0 {
+            return None;
+        }
+        if !self.train_mult.iter().all(|&v| v <= 1) {
+            return None;
+        }
+        let ctx = self.gpu_ctx.as_ref()?.clone();
+        let resident = self.gpu_resident.as_deref()?;
+        if !*self.sum_ss_captured {
+            let t_ss = self.stage_timing.then(Instant::now);
+            match ctx.resident_ss_f64(resident, &self.train_mult, true) {
+                Ok(ss_gpu) => {
+                    *self.sum_ss_global = ss_gpu;
+                    *self.sum_ss_captured = true;
+                }
+                Err(_) => return None,
+            }
+            if let Some(ts) = t_ss {
+                if let Ok(mut acc) = self.stage_accum.lock() {
+                    acc.iter0_ss_secs += ts.elapsed().as_secs_f64();
+                }
+            }
+        }
+
+        let padded_n = self.bytes_per_snp.saturating_mul(4);
+        let mut mask_rm = vec![0u8; padded_n];
+        let mut b_rm = vec![0.0_f32; padded_n];
+        for (i, &sid) in self.sample_idx.iter().enumerate() {
+            mask_rm[sid] = 1u8;
+            b_rm[sid] = b[i];
+        }
+        let lambdas = [self.lambda_use];
+        let n_train_arr = [self.n_train as u32];
+        let t_gpu = self.stage_timing.then(Instant::now);
+        let mut cb_failed = false;
+        let res = ctx.pcg_resident_batch_f32(
+            resident,
+            &mask_rm,
+            &b_rm,
+            &lambdas,
+            &n_train_arr,
+            1,
+            max_iter,
+            tol,
+            tiny,
+            step_iters,
+            |iters_now, rel_res_now, _all_done| {
+                if let Err(e) = on_iteration(iters_now, max_iter, rel_res_now) {
+                    cb_failed = true;
+                    return Err(e);
+                }
+                Ok(())
+            },
+        )?;
+        match res {
+            Ok((out_x_rm, out_iters, out_conv, out_rel_res)) => {
+                if let Some(ts) = t_gpu {
+                    if let Ok(mut acc) = self.stage_accum.lock() {
+                        acc.xmul_secs += ts.elapsed().as_secs_f64();
+                        acc.gpu_resident_ok_chunks = acc
+                            .gpu_resident_ok_chunks
+                            .saturating_add(out_iters[0].max(1) as u64);
+                    }
+                }
+                let x: Vec<f32> = self.sample_idx.iter().map(|&sid| out_x_rm[sid]).collect();
+                Some(Ok(crate::pcg::PcgResult {
+                    x,
+                    converged: out_conv[0],
+                    iters: out_iters[0],
+                    rel_res: out_rel_res[0],
+                }))
+            }
+            Err(e) => {
+                if cb_failed {
+                    Some(Err(e))
+                } else {
+                    None
+                }
+            }
+        }
+    }
 }
 
 impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
@@ -6777,89 +6871,109 @@ fn rrblup_pcg_bed_impl<'py>(
                         RrblupDualAnyPcgOperator::Block(_) => (None, false),
                     };
                     let t_pcg_solve = stage_timing.then(Instant::now);
-                    let pcg_res = pcg_solve(
-                        &y_center_f32,
-                        None,
-                        max_iter,
-                        tol_use,
-                        1e-20_f64,
-                        &mut dual_op,
-                        IdentityPreconditioner,
-                        |iters_now, iters_max, rel_res_now| {
-                            let cb_t0 = stage_timing.then(Instant::now);
-                            if ((iters_now == 0usize) && (last_notified == 0usize))
-                                || (iters_now >= last_notified.saturating_add(notify_step))
-                                || (iters_now == iters_max)
-                            {
-                                last_notified = iters_now;
-                                if let Some(cb) = progress_callback.as_ref() {
-                                    Python::attach(|py2| -> PyResult<()> {
-                                        py2.check_signals()?;
-                                        match cb.call1(py2, (iters_now, iters_max, rel_res_now)) {
-                                            Ok(_) => {}
-                                            Err(err) => {
-                                                if err.is_instance_of::<PyTypeError>(py2) {
-                                                    cb.call1(py2, (iters_now, iters_max))?;
-                                                } else {
-                                                    return Err(err);
-                                                }
+                    let mut on_dual_iter = |iters_now: usize, iters_max: usize, rel_res_now: f64| -> Result<(), String> {
+                        let cb_t0 = stage_timing.then(Instant::now);
+                        if ((iters_now == 0usize) && (last_notified == 0usize))
+                            || (iters_now >= last_notified.saturating_add(notify_step))
+                            || (iters_now == iters_max)
+                        {
+                            last_notified = iters_now;
+                            if let Some(cb) = progress_callback.as_ref() {
+                                Python::attach(|py2| -> PyResult<()> {
+                                    py2.check_signals()?;
+                                    match cb.call1(py2, (iters_now, iters_max, rel_res_now)) {
+                                        Ok(_) => {}
+                                        Err(err) => {
+                                            if err.is_instance_of::<PyTypeError>(py2) {
+                                                cb.call1(py2, (iters_now, iters_max))?;
+                                            } else {
+                                                return Err(err);
                                             }
                                         }
-                                        Ok(())
-                                    })
-                                    .map_err(|e| e.to_string())?;
-                                }
-                            }
-                            if (iters_now & 7) == 0 {
-                                check_ctrlc()?;
-                            }
-                            if let Some(ts) = cb_t0 {
-                                let cb_elapsed = ts.elapsed().as_secs_f64();
-                                if let Ok(mut acc) = stage_accum.lock() {
-                                    acc.callback_secs += cb_elapsed;
-                                }
-                            }
-                            if stage_timing {
-                                if (iters_now % stage_log_every) == 0 || iters_now == iters_max {
-                                    if let Ok(acc) = stage_accum.lock() {
-                                        let elapsed = pcg_t0.elapsed().as_secs_f64().max(1e-12_f64);
-                                        let decode_s = acc.decode_secs.max(0.0);
-                                        let xmul_s = acc.xmul_secs.max(0.0);
-                                        let xtmul_s = acc.xtmul_secs.max(0.0);
-                                        let cb_s = acc.callback_secs.max(0.0);
-                                        let known = decode_s + xmul_s + xtmul_s + cb_s;
-                                        let update_s = (elapsed - known).max(0.0_f64);
-                                        let pct = |x: f64| -> f64 { (x * 100.0) / elapsed };
-                                        let gpu_tag = crate::bed2bit_gpu::format_pcg_gpu_exec_tag(
-                                            dual_gpu_backend.as_deref(),
-                                            dual_gpu_resident_planned,
-                                            acc.gpu_resident_ok_chunks,
-                                            acc.gpu_stream_ok_chunks,
-                                            acc.gpu_fallback_chunks,
-                                        );
-                                        eprintln!(
-                                            "rrBLUP-PCG(dual) stage timing iter={}/{} decode={:.3}s ({:.1}%) xmul={:.3}s ({:.1}%) xtmul={:.3}s ({:.1}%) update={:.3}s ({:.1}%) callback={:.3}s ({:.1}%) total={:.3}s bed2bit_gpu={}",
-                                            iters_now,
-                                            iters_max,
-                                            decode_s,
-                                            pct(decode_s),
-                                            xmul_s,
-                                            pct(xmul_s),
-                                            xtmul_s,
-                                            pct(xtmul_s),
-                                            update_s,
-                                            pct(update_s),
-                                            cb_s,
-                                            pct(cb_s),
-                                            elapsed,
-                                            gpu_tag
-                                        );
                                     }
+                                    Ok(())
+                                })
+                                .map_err(|e| e.to_string())?;
+                            }
+                        }
+                        if (iters_now & 7) == 0 {
+                            check_ctrlc()?;
+                        }
+                        if let Some(ts) = cb_t0 {
+                            let cb_elapsed = ts.elapsed().as_secs_f64();
+                            if let Ok(mut acc) = stage_accum.lock() {
+                                acc.callback_secs += cb_elapsed;
+                            }
+                        }
+                        if stage_timing {
+                            if (iters_now % stage_log_every) == 0 || iters_now == iters_max {
+                                if let Ok(acc) = stage_accum.lock() {
+                                    let elapsed = pcg_t0.elapsed().as_secs_f64().max(1e-12_f64);
+                                    let decode_s = acc.decode_secs.max(0.0);
+                                    let xmul_s = acc.xmul_secs.max(0.0);
+                                    let xtmul_s = acc.xtmul_secs.max(0.0);
+                                    let cb_s = acc.callback_secs.max(0.0);
+                                    let known = decode_s + xmul_s + xtmul_s + cb_s;
+                                    let update_s = (elapsed - known).max(0.0_f64);
+                                    let pct = |x: f64| -> f64 { (x * 100.0) / elapsed };
+                                    let gpu_tag = crate::bed2bit_gpu::format_pcg_gpu_exec_tag(
+                                        dual_gpu_backend.as_deref(),
+                                        dual_gpu_resident_planned,
+                                        acc.gpu_resident_ok_chunks,
+                                        acc.gpu_stream_ok_chunks,
+                                        acc.gpu_fallback_chunks,
+                                    );
+                                    eprintln!(
+                                        "rrBLUP-PCG(dual) stage timing iter={}/{} decode={:.3}s ({:.1}%) xmul={:.3}s ({:.1}%) xtmul={:.3}s ({:.1}%) update={:.3}s ({:.1}%) callback={:.3}s ({:.1}%) total={:.3}s bed2bit_gpu={}",
+                                        iters_now,
+                                        iters_max,
+                                        decode_s,
+                                        pct(decode_s),
+                                        xmul_s,
+                                        pct(xmul_s),
+                                        xtmul_s,
+                                        pct(xtmul_s),
+                                        update_s,
+                                        pct(update_s),
+                                        cb_s,
+                                        pct(cb_s),
+                                        elapsed,
+                                        gpu_tag
+                                    );
                                 }
                             }
-                            Ok(())
-                        },
-                    )?;
+                        }
+                        Ok(())
+                    };
+                    let gpu_step_iters = if progress_callback.is_some() {
+                        notify_step.clamp(1, 8)
+                    } else {
+                        8usize
+                    };
+                    let gpu_direct = match &mut dual_op {
+                        RrblupDualAnyPcgOperator::Fused(op) => op.try_gpu_resident_pcg_solve(
+                            &y_center_f32,
+                            max_iter,
+                            tol_use,
+                            1e-20_f64,
+                            gpu_step_iters,
+                            &mut on_dual_iter,
+                        ),
+                        RrblupDualAnyPcgOperator::Block(_) => None,
+                    };
+                    let pcg_res = match gpu_direct {
+                        Some(res) => res?,
+                        None => pcg_solve(
+                            &y_center_f32,
+                            None,
+                            max_iter,
+                            tol_use,
+                            1e-20_f64,
+                            &mut dual_op,
+                            IdentityPreconditioner,
+                            on_dual_iter,
+                        )?,
+                    };
                     let converged = pcg_res.converged;
                     let iters_done = pcg_res.iters;
                     let rel_res = pcg_res.rel_res;
@@ -8490,15 +8604,89 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
                 }
                 Ok(())
             };
-        let init_max_res = rel_res_list.iter().copied().fold(0.0_f64, f64::max);
-        notify_batch_progress(0usize, init_max_res, false)?;
-
         let mut tail_ss_list = vec![0.0_f64; k];
         let mut tail_ss_captured = !need_stream_tail;
         let use_double_buffer_tail =
             need_stream_tail && m.saturating_sub(resident_rows) > dual_row_step;
 
         let mut gpu_cg_ok = true;
+        let mut gpu_loop_done = false;
+        if !need_stream_tail {
+            if let Some(ref resident) = resident_arc {
+                let all_binary = train_mults.iter().all(|mult| mult.iter().all(|&v| v <= 1));
+                if all_binary {
+                    let mut mask_rm = vec![0u8; padded_n.saturating_mul(k)];
+                    let mut b_rm = vec![0.0_f32; padded_n.saturating_mul(k)];
+                    let mut lambdas = Vec::with_capacity(k);
+                    let mut n_train_arr = Vec::with_capacity(k);
+                    for (c, task) in chunk_tasks.iter().enumerate() {
+                        lambdas.push(task.lambda_use);
+                        n_train_arr.push(task.train_idx.len() as u32);
+                        for (i, &sid) in task.train_idx.iter().enumerate() {
+                            let off = sid * k + c;
+                            mask_rm[off] = 1u8;
+                            b_rm[off] = task.y_center_f32[i];
+                        }
+                    }
+                    let step_iters = if progress_callback.is_some() {
+                        notify_step.clamp(1, 8)
+                    } else {
+                        8usize
+                    };
+                    let mut cb_failed = false;
+                    if let Some(res) = ctx.pcg_resident_batch_f32(
+                        resident,
+                        &mask_rm,
+                        &b_rm,
+                        &lambdas,
+                        &n_train_arr,
+                        k,
+                        max_iter,
+                        tol_use,
+                        tiny_use,
+                        step_iters,
+                        |iters_now, max_rel_res, all_done| {
+                            if let Err(e) = notify_batch_progress(iters_now, max_rel_res, all_done)
+                            {
+                                cb_failed = true;
+                                return Err(e);
+                            }
+                            if let Err(e) = check_ctrlc() {
+                                cb_failed = true;
+                                return Err(e);
+                            }
+                            Ok(())
+                        },
+                    ) {
+                        match res {
+                            Ok((out_x_rm, out_iters, out_conv, out_rel_res)) => {
+                                for (c, task) in chunk_tasks.iter().enumerate() {
+                                    let x = &mut x_list[c];
+                                    for (i, &sid) in task.train_idx.iter().enumerate() {
+                                        x[i] = out_x_rm[sid * k + c];
+                                    }
+                                    iters_list[c] = out_iters[c];
+                                    converged_list[c] = out_conv[c];
+                                    rel_res_list[c] = out_rel_res[c];
+                                }
+                                active.clear();
+                                gpu_loop_done = true;
+                            }
+                            Err(err) => {
+                                if cb_failed {
+                                    return Err(err);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !gpu_loop_done {
+            let init_max_res = rel_res_list.iter().copied().fold(0.0_f64, f64::max);
+            notify_batch_progress(0usize, init_max_res, false)?;
+        }
+
         for it in 0..max_iter {
             if active.is_empty() {
                 break;

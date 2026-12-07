@@ -254,6 +254,10 @@ def grm_method_cache_tag(mgrm: str, *, legacy: bool = False) -> str:
         return "grm1" if legacy else "cGRM"
     if s == "2":
         return "grm2" if legacy else "sGRM"
+    if s == "2_emp":
+        return "grm2_emp" if legacy else "sGRM_emp"
+    if s == "2_hwe":
+        return "grm2_hwe" if legacy else "sGRM_hwe"
     raw = str(s).replace("\\", "/").rstrip("/")
     base = os.path.basename(raw)
     low = base.lower()

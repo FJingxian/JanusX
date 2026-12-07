@@ -227,6 +227,8 @@ from janusx.script._common.grmio import (
     grm_load_status_open,
     latest_genotype_mtime,
     load_or_materialize_square_grm_cache,
+    load_square_grm_npy_memmap,
+    read_id_file,
 )
 from janusx.script._common.genoio import (
     determine_genotype_source_from_args,
@@ -4805,6 +4807,40 @@ def _build_gblup_cv_grm_once(
     return np.ascontiguousarray(grm, dtype=np.float64)
 
 
+def _rrblup_standardized_grm_disk_cache_paths(
+    packed_ctx: dict[str, typing.Any],
+    *,
+    std_mode_norm: str,
+) -> tuple[str, str, str] | None:
+    if std_mode_norm not in {"empirical_global", "hwe_global"}:
+        return None
+    if not _env_truthy("JX_RRBLUP_STD_GRM_DISK_CACHE", "1"):
+        return None
+    source_prefix = str(packed_ctx.get("source_prefix", "") or "").strip()
+    if source_prefix == "":
+        return None
+    maf_raw = packed_ctx.get("filter_maf", None)
+    geno_raw = packed_ctx.get("filter_missing_rate", None)
+    if maf_raw is None or geno_raw is None:
+        return None
+    maf_val = float(maf_raw)
+    geno_val = float(geno_raw)
+    cache_prefix = grm_cache_prefix_with_params(
+        source_prefix,
+        maf=maf_val,
+        geno=geno_val,
+        snps_only=False,
+    )
+    het_raw = packed_ctx.get("filter_het_threshold", None)
+    if het_raw is not None:
+        het_val = float(het_raw)
+        if np.isfinite(het_val) and het_val < 1.0:
+            cache_prefix = f"{cache_prefix}.het{het_val:g}"
+    mgrm_tag = "2_hwe" if std_mode_norm == "hwe_global" else "2_emp"
+    grm_path, id_path = grm_cache_paths(cache_prefix, mgrm=mgrm_tag)
+    return source_prefix, grm_path, id_path
+
+
 def _build_rrblup_standardized_grm_once(
     *,
     packed_ctx: dict[str, typing.Any],
@@ -4816,6 +4852,9 @@ def _build_rrblup_standardized_grm_once(
     """
     Build a train-train GRM consistent with the active rrBLUP standardized
     operator, including empirical-global and strict-train row statistics.
+    For global standardization modes (empirical_global / hwe_global), reuses
+    a persistent full-sample memmap .npy cache on disk across traits, CV folds,
+    and repeated runs.
     """
     sample_idx = np.ascontiguousarray(
         np.asarray(train_sample_indices, dtype=np.int64).reshape(-1),
@@ -4824,6 +4863,7 @@ def _build_rrblup_standardized_grm_once(
     n = int(sample_idx.shape[0])
     if n <= 0:
         raise ValueError("rrBLUP standardized GRM build requires non-empty sample indices.")
+    n_total = int(packed_ctx["n_samples"])
 
     stats_idx = (
         sample_idx
@@ -4867,8 +4907,16 @@ def _build_rrblup_standardized_grm_once(
             )
         if not same_meta:
             continue
+        cached_grm = entry["grm"]
+        if bool(entry.get("is_identity_full", False)) and int(cached_grm.shape[0]) == n_total:
+            if int(sample_idx.shape[0]) == n_total and np.array_equal(
+                sample_idx, np.arange(n_total, dtype=np.int64)
+            ):
+                return np.ascontiguousarray(cached_grm, dtype=np.float64)
+            return np.ascontiguousarray(
+                cached_grm[np.ix_(sample_idx, sample_idx)], dtype=np.float64
+            )
         cached_sidx = np.asarray(entry["sample_indices"], dtype=np.int64)
-        cached_grm = np.asarray(entry["grm"], dtype=np.float64)
         if np.array_equal(cached_sidx, sample_idx):
             # Promote to MRU.
             if idx_entry > 0:
@@ -4888,76 +4936,152 @@ def _build_rrblup_standardized_grm_once(
     if superset_hit is not None:
         return superset_hit[1]
 
-    block_rows_cfg = int(max(1, int(packed_ctx.get("__gblup_grm_block_rows__", 4096))))
-    block_mb = float(os.getenv("JX_RRBLUP_STD_GRM_BLOCK_MB", "128").strip() or "128")
-    if (not np.isfinite(block_mb)) or (block_mb <= 0.0):
-        block_mb = 128.0
-    # The native double-buffered mixed-precision SSYRK accumulator keeps two
-    # float32 decode blocks in flight (same byte footprint as a single f64 block).
-    row_bytes = max(1, n) * np.dtype(np.float32).itemsize * 2
-    block_rows_budget = int(max(1, (block_mb * 1024.0 * 1024.0) // float(row_bytes)))
-    block_rows = int(max(1, min(m, block_rows_cfg, block_rows_budget)))
-    if _jxrs is None or not hasattr(_jxrs, "rrblup_standardized_grm_from_source"):
-        raise RuntimeError(
-            "Rust rrBLUP standardized GRM backend is unavailable. Rebuild/install JanusX extension."
-        )
+    def _remember_cache_entry(entry: dict[str, typing.Any]) -> None:
+        grm_cache_entries.insert(0, entry)
+        if len(grm_cache_entries) > 4:
+            del grm_cache_entries[4:]
+        packed_ctx["__rrblup_std_grm_cache__"] = grm_cache_entries
 
-    active_rows = np.arange(m, dtype=np.int64)
-    row_indices, row_flip, row_maf, _ = _resolve_packed_decode_rows_and_metadata(
-        packed_ctx,
-        active_rows,
-    )
-    packed_raw = packed_ctx.get("packed", None)
-    packed_payload = None
-    source_prefix = None
-    if packed_raw is not None:
-        packed_payload = np.asarray(packed_raw, dtype=np.uint8)
-        if not packed_payload.flags.c_contiguous:
-            packed_payload = np.ascontiguousarray(packed_payload, dtype=np.uint8)
-    else:
-        source_prefix_raw = packed_ctx.get("source_prefix", None)
-        if source_prefix_raw is None or str(source_prefix_raw).strip() == "":
-            raise ValueError(
-                "rrBLUP standardized GRM requires packed BED data or a source_prefix."
+    def _compute_for_indices(target_idx: np.ndarray) -> np.ndarray:
+        n_target = int(target_idx.shape[0])
+        block_rows_cfg = int(max(1, int(packed_ctx.get("__gblup_grm_block_rows__", 4096))))
+        block_mb = float(os.getenv("JX_RRBLUP_STD_GRM_BLOCK_MB", "128").strip() or "128")
+        if (not np.isfinite(block_mb)) or (block_mb <= 0.0):
+            block_mb = 128.0
+        # The native double-buffered mixed-precision SSYRK accumulator keeps two
+        # float32 decode blocks in flight (same byte footprint as a single f64 block).
+        row_bytes = max(1, n_target) * np.dtype(np.float32).itemsize * 2
+        block_rows_budget = int(max(1, (block_mb * 1024.0 * 1024.0) // float(row_bytes)))
+        block_rows = int(max(1, min(m, block_rows_cfg, block_rows_budget)))
+        if _jxrs is None or not hasattr(_jxrs, "rrblup_standardized_grm_from_source"):
+            raise RuntimeError(
+                "Rust rrBLUP standardized GRM backend is unavailable. Rebuild/install JanusX extension."
             )
-        source_prefix = str(source_prefix_raw)
 
-    grm_raw = _jxrs.rrblup_standardized_grm_from_source(
-        row_indices,
-        row_flip,
-        row_maf,
-        np.ascontiguousarray(np.asarray(row_mean, dtype=np.float32).reshape(-1)),
-        np.ascontiguousarray(np.asarray(row_inv_sd, dtype=np.float32).reshape(-1)),
-        sample_idx,
-        int(packed_ctx["n_samples"]),
-        prefix=source_prefix,
-        packed=packed_payload,
-        block_rows=int(block_rows),
-        threads=max(1, int(n_jobs)),
-        blas_threads=max(1, int(n_jobs)),
-    )
-    grm = np.asarray(grm_raw, dtype=np.float64)
-    if grm.shape != (n, n):
-        raise ValueError(
-            f"rrBLUP standardized GRM backend returned shape={grm.shape}; expected {(n, n)}."
+        active_rows = np.arange(m, dtype=np.int64)
+        row_indices, row_flip, row_maf, _ = _resolve_packed_decode_rows_and_metadata(
+            packed_ctx,
+            active_rows,
         )
-    grm = np.ascontiguousarray(grm, dtype=np.float64)
-    new_entry: dict[str, typing.Any] = {
-        "std_mode": std_mode_norm,
-        "m": m,
-        "m_effective": m_effective,
-        "stats_sample_indices": stats_idx.copy() if std_mode_norm == "strict_train" else None,
-        "sample_indices": sample_idx.copy(),
-        "sample_pos_map": {int(sid): i for i, sid in enumerate(sample_idx.tolist())},
-        "grm": grm,
-    }
-    # Keep a bounded MRU list (max 4 entries) so different-sample traits and
-    # strict_train folds replace stale entries while preserving larger supersets.
-    grm_cache_entries.insert(0, new_entry)
-    max_cache_entries = 4
-    if len(grm_cache_entries) > max_cache_entries:
-        grm_cache_entries = grm_cache_entries[:max_cache_entries]
-    packed_ctx["__rrblup_std_grm_cache__"] = grm_cache_entries
+        packed_raw = packed_ctx.get("packed", None)
+        packed_payload = None
+        source_prefix = None
+        if packed_raw is not None:
+            packed_payload = np.asarray(packed_raw, dtype=np.uint8)
+            if not packed_payload.flags.c_contiguous:
+                packed_payload = np.ascontiguousarray(packed_payload, dtype=np.uint8)
+        else:
+            source_prefix_raw = packed_ctx.get("source_prefix", None)
+            if source_prefix_raw is None or str(source_prefix_raw).strip() == "":
+                raise ValueError(
+                    "rrBLUP standardized GRM requires packed BED data or a source_prefix."
+                )
+            source_prefix = str(source_prefix_raw)
+
+        grm_raw = _jxrs.rrblup_standardized_grm_from_source(
+            row_indices,
+            row_flip,
+            row_maf,
+            np.ascontiguousarray(np.asarray(row_mean, dtype=np.float32).reshape(-1)),
+            np.ascontiguousarray(np.asarray(row_inv_sd, dtype=np.float32).reshape(-1)),
+            target_idx,
+            n_total,
+            prefix=source_prefix,
+            packed=packed_payload,
+            block_rows=int(block_rows),
+            threads=max(1, int(n_jobs)),
+            blas_threads=max(1, int(n_jobs)),
+        )
+        grm_out = np.asarray(grm_raw, dtype=np.float64)
+        if grm_out.shape != (n_target, n_target):
+            raise ValueError(
+                f"rrBLUP standardized GRM backend returned shape={grm_out.shape}; expected {(n_target, n_target)}."
+            )
+        return np.ascontiguousarray(grm_out, dtype=np.float64)
+
+    disk_cache_info = _rrblup_standardized_grm_disk_cache_paths(
+        packed_ctx,
+        std_mode_norm=std_mode_norm,
+    )
+    sample_ids_raw = packed_ctx.get("sample_ids") if disk_cache_info is not None else None
+    sample_id_list = (
+        np.asarray(sample_ids_raw, dtype=str).reshape(-1).tolist()
+        if sample_ids_raw is not None
+        else []
+    )
+    if disk_cache_info is not None and n_total > 0 and len(sample_id_list) == n_total:
+        disk_source_prefix, cache_path, cache_id_path = disk_cache_info
+        cache_dir = os.path.dirname(cache_path)
+        if cache_dir != "":
+            try:
+                os.makedirs(cache_dir, exist_ok=True)
+            except OSError:
+                pass
+        with grm_cache_lock(cache_path):
+            full_ref = None
+            try:
+                g_mtime = latest_genotype_mtime(disk_source_prefix)
+                if read_id_file(cache_id_path) == sample_id_list and (
+                    g_mtime is None or g_mtime <= os.path.getmtime(cache_path)
+                ):
+                    full_ref = load_square_grm_npy_memmap(
+                        cache_path, expected_n=n_total, expected_dtype=np.float64
+                    )
+            except (OSError, ValueError, EOFError):
+                pass
+
+            if full_ref is None:
+                full_ref = _compute_for_indices(np.arange(n_total, dtype=np.int64))
+                tmp_grm = f"{cache_path}.tmp.{os.getpid()}"
+                tmp_ids = f"{cache_id_path}.tmp.{os.getpid()}"
+                try:
+                    save_grm_npy_blocked(
+                        tmp_grm,
+                        full_ref,
+                        dtype=np.float64,
+                        block_rows=int(max(256, min(2048, n_total))),
+                    )
+                    write_id_file(tmp_ids, sample_id_list)
+                    os.replace(tmp_grm, cache_path)
+                    os.replace(tmp_ids, cache_id_path)
+                    full_ref = load_square_grm_npy_memmap(
+                        cache_path, expected_n=n_total, expected_dtype=np.float64
+                    )
+                except (OSError, ValueError):
+                    # Another Windows process can still hold a mapping to the old cache.
+                    pass
+                finally:
+                    for tmp_path in (tmp_grm, tmp_ids):
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
+            _remember_cache_entry(
+                {
+                    "std_mode": std_mode_norm,
+                    "m": m,
+                    "m_effective": m_effective,
+                    "stats_sample_indices": None,
+                    "is_identity_full": True,
+                    "grm": full_ref,
+                }
+            )
+            return np.ascontiguousarray(
+                full_ref[np.ix_(sample_idx, sample_idx)], dtype=np.float64
+            )
+
+    grm = _compute_for_indices(sample_idx)
+    _remember_cache_entry(
+        {
+            "std_mode": std_mode_norm,
+            "m": m,
+            "m_effective": m_effective,
+            "stats_sample_indices": stats_idx.copy() if std_mode_norm == "strict_train" else None,
+            "sample_indices": sample_idx.copy(),
+            "sample_pos_map": {int(sid): i for i, sid in enumerate(sample_idx.tolist())},
+            "grm": grm,
+        }
+    )
     return grm
 
 
@@ -17450,6 +17574,10 @@ def _load_plink_packed_for_lmm(
             "n_total_sites": int(n_total_sites),
             "n_active_sites": int(row_idx.shape[0]),
             "source_prefix": str(genotype_prefix),
+            "filter_maf": float(maf),
+            "filter_missing_rate": float(missing_rate),
+            "filter_het_threshold": float(het_threshold),
+            "sample_ids": sample_ids_arr,
         }
         return sample_ids_arr, packed_ctx
 
@@ -17539,6 +17667,10 @@ def _load_plink_packed_for_lmm(
             "n_total_sites": int(n_total_sites),
             "n_active_sites": int(row_idx.shape[0]),
             "source_prefix": str(genotype_prefix),
+            "filter_maf": float(maf),
+            "filter_missing_rate": float(missing_rate),
+            "filter_het_threshold": float(het_threshold),
+            "sample_ids": sample_ids_arr,
         }
         return sample_ids_arr, packed_ctx
 
@@ -17576,6 +17708,10 @@ def _load_plink_packed_for_lmm(
         "n_total_sites": int(n_total_sites),
         "n_active_sites": int(row_idx.shape[0]),
         "source_prefix": str(genotype_prefix),
+        "filter_maf": float(maf),
+        "filter_missing_rate": float(missing_rate),
+        "filter_het_threshold": float(het_threshold),
+        "sample_ids": sample_ids_arr,
     }
     return sample_ids_arr, packed_ctx
 
@@ -17769,6 +17905,10 @@ def _load_plink_stats_for_lmm(
         "n_total_sites": int(meta.get("n_snps_total", row_idx.shape[0])),
         "n_active_sites": int(row_idx.shape[0]),
         "source_prefix": str(genotype_prefix),
+        "filter_maf": float(maf),
+        "filter_missing_rate": float(missing_rate),
+        "filter_het_threshold": float(het_threshold),
+        "sample_ids": sample_ids_arr,
     }
     if reuse_qc_emp and ("emp_sum_f64" in meta) and ("emp_sq_f64" in meta):
         packed_ctx["__emp_sum_f64__"] = meta["emp_sum_f64"]

@@ -1357,6 +1357,7 @@ def _build_gwas_global_logic_meta(
     max_missing_rate: float,
     het_threshold: float,
     snps_only: bool,
+    include_empirical_stats: bool = False,
 ) -> dict[str, object]:
     source_path = str(prefix)
     plink_prefix = normalize_plink_prefix(source_path)
@@ -1371,21 +1372,46 @@ def _build_gwas_global_logic_meta(
     if hasattr(jxrs, "prepare_bed_logic_meta_selected") and not _is_pgen_prefix(source_path):
         threads_use = int(max(1, detect_effective_threads()))
         mmap_window_mb = int(max(1, _current_bed_memory_mb()))
-        row_idx, miss, af, row_flip, _site_keep, n_samples_full, n_snps_total = jxrs.prepare_bed_logic_meta_selected(
-            source_path,
-            sample_indices=None,
-            maf_threshold=float(maf_threshold),
-            max_missing_rate=float(max_missing_rate),
-            het_threshold=float(het_threshold),
-            snps_only=bool(snps_only),
-            mmap_window_mb=int(mmap_window_mb),
-            threads=threads_use,
-        )
+        emp_sum_arr: np.ndarray | None = None
+        emp_sq_arr: np.ndarray | None = None
+        if bool(include_empirical_stats) and hasattr(jxrs, "prepare_bed_logic_meta_selected_with_empirical"):
+            (
+                row_idx,
+                miss,
+                af,
+                row_flip,
+                _site_keep,
+                emp_sum,
+                emp_sq,
+                n_samples_full,
+                n_snps_total,
+            ) = jxrs.prepare_bed_logic_meta_selected_with_empirical(
+                source_path,
+                maf_threshold=float(maf_threshold),
+                max_missing_rate=float(max_missing_rate),
+                het_threshold=float(het_threshold),
+                snps_only=bool(snps_only),
+                mmap_window_mb=int(mmap_window_mb),
+                threads=threads_use,
+            )
+            emp_sum_arr = np.ascontiguousarray(np.asarray(emp_sum, dtype=np.float64).reshape(-1), dtype=np.float64)
+            emp_sq_arr = np.ascontiguousarray(np.asarray(emp_sq, dtype=np.float64).reshape(-1), dtype=np.float64)
+        else:
+            row_idx, miss, af, row_flip, _site_keep, n_samples_full, n_snps_total = jxrs.prepare_bed_logic_meta_selected(
+                source_path,
+                sample_indices=None,
+                maf_threshold=float(maf_threshold),
+                max_missing_rate=float(max_missing_rate),
+                het_threshold=float(het_threshold),
+                snps_only=bool(snps_only),
+                mmap_window_mb=int(mmap_window_mb),
+                threads=threads_use,
+            )
         row_idx_arr = np.ascontiguousarray(np.asarray(row_idx, dtype=np.int64).reshape(-1), dtype=np.int64)
         if int(row_idx_arr.shape[0]) == 0:
             raise ValueError("GWAS global scan metadata produced zero active SNPs after filtering.")
         maf_arr = np.ascontiguousarray(np.asarray(af, dtype=np.float32).reshape(-1), dtype=np.float32)
-        return {
+        out_meta: dict[str, object] = {
             "row_indices": row_idx_arr,
             "missing_rate": np.ascontiguousarray(np.asarray(miss, dtype=np.float32).reshape(-1), dtype=np.float32),
             "af": maf_arr,
@@ -1399,6 +1425,10 @@ def _build_gwas_global_logic_meta(
             "het_threshold": float(het_threshold),
             "snps_only": bool(snps_only),
         }
+        if emp_sum_arr is not None and emp_sq_arr is not None:
+            out_meta["emp_sum_f64"] = emp_sum_arr
+            out_meta["emp_sq_f64"] = emp_sq_arr
+        return out_meta
 
     if scan_bed_2bit_packed_stats is not None:
         miss_raw, maf_raw, _std_raw, row_flip_raw, het_raw, packed_n = scan_bed_2bit_packed_stats(
@@ -1475,6 +1505,7 @@ def _gwas_logic_meta_global_cached(
     logger: Optional[logging.Logger] = None,
     use_spinner: bool = False,
     emit_status: bool = True,
+    include_empirical_stats: bool = False,
 ) -> dict[str, object]:
     spec = _gwas_global_meta_cache_spec(
         prefix=str(prefix),
@@ -1483,6 +1514,8 @@ def _gwas_logic_meta_global_cached(
         het_threshold=float(het_threshold),
         snps_only=bool(snps_only),
     )
+    if bool(include_empirical_stats):
+        spec["include_empirical_stats"] = True
     cache_key = json.dumps(spec, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
     source_prefix = str(spec.get("source_prefix", ""))
     current_mtime = latest_genotype_mtime(source_prefix) if source_prefix != "" else None
@@ -1529,6 +1562,7 @@ def _gwas_logic_meta_global_cached(
                     max_missing_rate=float(max_missing_rate),
                     het_threshold=float(het_threshold),
                     snps_only=bool(snps_only),
+                    include_empirical_stats=bool(include_empirical_stats),
                 )
                 _GWAS_GLOBAL_SCANMETA_MEM_CACHE[cache_key] = {
                     "source_mtime": current_mtime,

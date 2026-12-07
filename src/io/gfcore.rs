@@ -3328,7 +3328,12 @@ impl BedSnpIter {
     /// Lightweight constructor with mmap windowing for GRM streaming path:
     /// parses FAM count and genotype shape, skips the full PVAR count pass.
     pub fn new_for_grm_window(prefix: &str, mmap_window_mb: usize) -> Result<Self, String> {
-        Self::new_for_grm_window_count_mode(prefix, mmap_window_mb, false)
+        Self::new_for_grm_window_count_mode(prefix, mmap_window_mb, false, false)
+    }
+
+    /// Lightweight constructor with pread windowing for BED metadata/GRM streaming.
+    pub fn new_for_grm_pread_window(prefix: &str, window_mb: usize) -> Result<Self, String> {
+        Self::new_for_grm_window_count_mode(prefix, window_mb, false, true)
     }
 
     /// GARFIELD's range-bounded preparation reads BIM/PVAR rows alongside the
@@ -3338,7 +3343,7 @@ impl BedSnpIter {
         prefix: &str,
         mmap_window_mb: usize,
     ) -> Result<Self, String> {
-        Self::new_for_grm_window_count_mode(prefix, mmap_window_mb, false)
+        Self::new_for_grm_window_count_mode(prefix, mmap_window_mb, false, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3404,6 +3409,7 @@ impl BedSnpIter {
         prefix: &str,
         mmap_window_mb: usize,
         count_pvar_rows: bool,
+        use_pread: bool,
     ) -> Result<Self, String> {
         if mmap_window_mb == 0 {
             return Err("mmap_window_mb must be > 0".into());
@@ -3431,18 +3437,22 @@ impl BedSnpIter {
             Self::open_bed_and_infer_shape(prefix, n_samples)?;
         let window_bytes = mmap_window_mb.saturating_mul(1024 * 1024);
         let window_snps = std::cmp::max(1, window_bytes / bytes_per_snp);
-        let (mmap, mmap_offset, window_len_snps) =
-            Self::map_window(&file, bed_len, 0, window_snps, bytes_per_snp)?;
+        let (mmap, mmap_offset, window_len_snps) = if use_pread {
+            (None, 0usize, 0usize)
+        } else {
+            let (m, off, len) = Self::map_window(&file, bed_len, 0, window_snps, bytes_per_snp)?;
+            (Some(m), off, len)
+        };
         Ok(Self {
             prefix: prefix.to_string(),
             samples: Vec::new(),
             sites: Vec::new(),
-            mmap: Some(mmap),
+            mmap,
             mmap_offset,
             window_snps: Some(window_snps),
             window_start_snp: 0,
             window_len_snps,
-            pread: false,
+            pread: use_pread,
             pread_buffer: Vec::new(),
             bed_len,
             bed_file: Some(file),
@@ -3647,38 +3657,65 @@ impl BedSnpIter {
 
     #[inline]
     fn decode_snp_bytes_counts_only(&self, snp_bytes: &[u8]) -> DecodedSnpRowCounts {
-        let byte_lut = packed_byte_lut();
+        const LO_MASK: u64 = 0x5555_5555_5555_5555;
         let mut counts = DecodedSnpRowCounts::default();
         let full_bytes = self.n_samples / 4;
         let rem = self.n_samples % 4;
-        for &b in snp_bytes.iter().take(full_bytes) {
-            let idx = b as usize;
-            counts.non_missing += byte_lut.nonmiss[idx] as usize;
-            counts.alt_sum += byte_lut.alt_sum[idx] as f64;
-            counts.het_count += byte_lut.het_sum[idx] as usize;
+        let full_slice = &snp_bytes[..full_bytes];
+        let mut chunks = full_slice.chunks_exact(8);
+        let mut miss_words = 0usize;
+        let mut het_words = 0usize;
+        let mut hom_alt_words = 0usize;
+        let mut n_words = 0usize;
+        for chunk in chunks.by_ref() {
+            let w = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            let lo = w & LO_MASK;
+            let hi = (w >> 1) & LO_MASK;
+            miss_words += (lo & !hi).count_ones() as usize;
+            het_words += (hi & !lo).count_ones() as usize;
+            hom_alt_words += (hi & lo).count_ones() as usize;
+            n_words += 1;
         }
-        if rem > 0 {
-            let b = snp_bytes[full_bytes];
-            let idx = b as usize;
-            let codes = &byte_lut.code4[idx];
-            for lane in 0..rem {
-                match codes[lane] {
-                    0b00 => {
-                        counts.non_missing += 1;
+        let mut non_missing = n_words * 32 - miss_words;
+        let mut alt_sum_u = het_words + 2 * hom_alt_words;
+        let mut het_count = het_words;
+
+        let tail = chunks.remainder();
+        if !tail.is_empty() || rem > 0 {
+            let byte_lut = packed_byte_lut();
+            for &b in tail {
+                let idx = b as usize;
+                non_missing += byte_lut.nonmiss[idx] as usize;
+                alt_sum_u += byte_lut.alt_sum[idx] as usize;
+                het_count += byte_lut.het_sum[idx] as usize;
+            }
+            if rem > 0 {
+                let b = snp_bytes[full_bytes];
+                let codes = &byte_lut.code4[b as usize];
+                for &code in &codes[..rem] {
+                    match code {
+                        0b00 => {
+                            non_missing += 1;
+                        }
+                        0b10 => {
+                            non_missing += 1;
+                            alt_sum_u += 1;
+                            het_count += 1;
+                        }
+                        0b11 => {
+                            non_missing += 1;
+                            alt_sum_u += 2;
+                        }
+                        _ => {}
                     }
-                    0b10 => {
-                        counts.non_missing += 1;
-                        counts.alt_sum += 1.0;
-                        counts.het_count += 1;
-                    }
-                    0b11 => {
-                        counts.non_missing += 1;
-                        counts.alt_sum += 2.0;
-                    }
-                    _ => {}
                 }
             }
         }
+        counts.non_missing = non_missing;
+        counts.alt_sum = alt_sum_u as f64;
+        counts.het_count = het_count;
         counts
     }
 

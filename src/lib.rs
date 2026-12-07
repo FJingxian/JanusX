@@ -227,8 +227,9 @@ use gfreader::{
     count_vcf_snps, load_bed_2bit_packed, load_bim_columns, prepare_bed_2bit_packed,
     prepare_bed_fused_qc_packed, prepare_bed_logic_keep_mask,
     prepare_bed_logic_keep_mask_pure_line, prepare_bed_logic_meta_selected,
-    scan_bed_2bit_packed_stats, BedChunkReader, BedChunkReaderFromMeta, HmpChunkReader,
-    PgenChunkReader, SiteInfo, TxtChunkReader, VcfChunkReader,
+    prepare_bed_logic_meta_selected_with_empirical, scan_bed_2bit_packed_stats, BedChunkReader,
+    BedChunkReaderFromMeta, HmpChunkReader, PgenChunkReader, SiteInfo, TxtChunkReader,
+    VcfChunkReader,
 };
 use glm::{
     lm_block_assoc_f32, lm_block_assoc_packed, lm_block_assoc_packed_to_tsv, lm_pgen_to_tsv_f32,
@@ -754,6 +755,10 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(prepare_bed_logic_keep_mask, m)?)?;
     m.add_function(wrap_pyfunction!(prepare_bed_logic_keep_mask_pure_line, m)?)?;
     m.add_function(wrap_pyfunction!(prepare_bed_logic_meta_selected, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        prepare_bed_logic_meta_selected_with_empirical,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(prepare_bed_fused_qc_packed, m)?)?;
     m.add_function(wrap_pyfunction!(count_bimrange_sites, m)?)?;
     m.add_function(wrap_pyfunction!(load_bim_columns, m)?)?;

@@ -5910,6 +5910,7 @@ pub(crate) fn prepare_bed_logic_meta_owned_for_stats_samples_pure_line_intervals
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_bed_logic_meta_owned_for_stats_samples_sparse_windowed(
     prefix: &str,
     maf_threshold: f32,
@@ -5923,6 +5924,38 @@ pub(crate) fn prepare_bed_logic_meta_owned_for_stats_samples_sparse_windowed(
     progress_done_offset: usize,
     progress_every: usize,
 ) -> Result<PreparedBedLogicMetaOwned, String> {
+    prepare_bed_logic_meta_owned_for_stats_samples_sparse_windowed_inner(
+        prefix,
+        maf_threshold,
+        max_missing_rate,
+        het_threshold,
+        snps_only,
+        stats_sample_indices,
+        mmap_window_mb,
+        threads,
+        progress_callback,
+        progress_done_offset,
+        progress_every,
+        false,
+    )
+    .map(|(meta, _, _)| meta)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_bed_logic_meta_owned_for_stats_samples_sparse_windowed_inner(
+    prefix: &str,
+    maf_threshold: f32,
+    max_missing_rate: f32,
+    het_threshold: f32,
+    snps_only: bool,
+    stats_sample_indices: Option<&[usize]>,
+    mmap_window_mb: usize,
+    threads: usize,
+    progress_callback: Option<&Py<PyAny>>,
+    progress_done_offset: usize,
+    progress_every: usize,
+    collect_empirical_stats: bool,
+) -> Result<(PreparedBedLogicMetaOwned, Vec<f64>, Vec<f64>), String> {
     if mmap_window_mb == 0 {
         return Err("mmap_window_mb must be > 0".to_string());
     }
@@ -5935,7 +5968,12 @@ pub(crate) fn prepare_bed_logic_meta_owned_for_stats_samples_sparse_windowed(
     }
 
     let open_iter_t0 = Instant::now();
-    let mut it = BedSnpIter::new_for_grm_window(&bed_prefix, mmap_window_mb)?;
+    let use_pread = crate::stats_common::env_truthy("JX_BED_LOGIC_META_PREAD");
+    let mut it = if use_pread {
+        BedSnpIter::new_for_grm_pread_window(&bed_prefix, mmap_window_mb)?
+    } else {
+        BedSnpIter::new_for_grm_window(&bed_prefix, mmap_window_mb)?
+    };
     let open_iter_secs = open_iter_t0.elapsed().as_secs_f64();
     let n_samples = it.n_samples();
     if n_samples == 0 {
@@ -6023,9 +6061,14 @@ pub(crate) fn prepare_bed_logic_meta_owned_for_stats_samples_sparse_windowed(
         .map_err(|e| e.to_string())?;
     }
 
+    let want_emp = collect_empirical_stats && stats_identity;
+    let mut emp_sum_keep = Vec::<f64>::new();
+    let mut emp_sq_keep = Vec::<f64>::new();
     let mut keep_flags = Vec::<u8>::new();
     let mut missing_batch = Vec::<f32>::new();
     let mut maf_batch = Vec::<f32>::new();
+    let mut emp_sum_batch = Vec::<f64>::new();
+    let mut emp_sq_batch = Vec::<f64>::new();
     while it.cursor() < n_snps {
         let base = it.cursor();
         it.ensure_window_for_snp(base)?;
@@ -6038,66 +6081,138 @@ pub(crate) fn prepare_bed_logic_meta_owned_for_stats_samples_sparse_windowed(
         keep_flags[..scan_rows].fill(0u8);
         missing_batch.resize(scan_rows, 0.0_f32);
         maf_batch.resize(scan_rows, 0.0_f32);
+        if want_emp {
+            emp_sum_batch.resize(scan_rows, 0.0_f64);
+            emp_sq_batch.resize(scan_rows, 0.0_f64);
+        }
 
         let mut run = || {
             let it_ref: &BedSnpIter = &it;
             let sites_all_ref = sites_all.as_ref();
-            keep_flags[..scan_rows]
-                .par_iter_mut()
-                .zip(missing_batch[..scan_rows].par_iter_mut())
-                .zip(maf_batch[..scan_rows].par_iter_mut())
-                .enumerate()
-                .for_each(|(off, ((keep_dst, missing_dst), maf_dst))| {
-                    let snp_idx = base + off;
-                    let counts = if stats_identity {
-                        it_ref
-                            .decode_snp_counts_only_at(snp_idx)
-                            .expect("windowed pre-stat SNP index out of range")
-                    } else {
-                        it_ref
-                            .decode_snp_selected_counts_only_at(
-                                snp_idx,
-                                stats_sample_indices,
-                                stats_excluded_sample_indices.as_deref(),
-                            )
-                            .expect("windowed pre-stat selected SNP index out of range")
-                    };
-                    let non_missing = counts.non_missing;
-                    let alt_sum = counts.alt_sum as usize;
-                    let het_count = counts.het_count;
-                    let (missing_rate, _maf, _std) =
-                        packed_row_stats_from_counts(stats_n_samples, non_missing, alt_sum);
-                    let alt_freq = if non_missing > 0 {
-                        (counts.alt_sum as f32) / (2.0_f32 * non_missing as f32)
-                    } else {
-                        0.0_f32
-                    };
-                    let keep = if !rate_within_threshold(f64::from(missing_rate), max_missing_rate)
-                    {
-                        false
-                    } else if non_missing == 0 {
-                        maf_threshold <= 0.0_f32
-                    } else if apply_het_filter
-                        && !rate_within_threshold(
-                            (het_count as f64) / (non_missing as f64),
-                            het_threshold,
-                        )
-                    {
-                        false
-                    } else {
-                        maf_passes_threshold_from_counts(alt_sum as f64, non_missing, maf_threshold)
-                    };
-                    let pass_snp = if let Some(sites_all_ref) = sites_all_ref {
-                        let site = &sites_all_ref[snp_idx];
-                        is_simple_snp_allele(&site.ref_allele)
-                            && is_simple_snp_allele(&site.alt_allele)
-                    } else {
-                        true
-                    };
-                    *keep_dst = if keep && pass_snp { 1 } else { 0 };
-                    *missing_dst = missing_rate;
-                    *maf_dst = alt_freq;
-                });
+            if want_emp {
+                keep_flags[..scan_rows]
+                    .par_iter_mut()
+                    .zip(missing_batch[..scan_rows].par_iter_mut())
+                    .zip(maf_batch[..scan_rows].par_iter_mut())
+                    .zip(emp_sum_batch[..scan_rows].par_iter_mut())
+                    .zip(emp_sq_batch[..scan_rows].par_iter_mut())
+                    .enumerate()
+                    .for_each(
+                        |(off, ((((keep_dst, missing_dst), maf_dst), sum_dst), sq_dst))| {
+                            let snp_idx = base + off;
+                            let counts = it_ref
+                                .decode_snp_counts_only_at(snp_idx)
+                                .expect("windowed pre-stat SNP index out of range");
+                            let non_missing = counts.non_missing;
+                            let alt_sum = counts.alt_sum as usize;
+                            let het_count = counts.het_count;
+                            let (missing_rate, _maf, _std) =
+                                packed_row_stats_from_counts(stats_n_samples, non_missing, alt_sum);
+                            let alt_freq = if non_missing > 0 {
+                                (counts.alt_sum as f32) / (2.0_f32 * non_missing as f32)
+                            } else {
+                                0.0_f32
+                            };
+                            let keep = if !rate_within_threshold(
+                                f64::from(missing_rate),
+                                max_missing_rate,
+                            ) {
+                                false
+                            } else if non_missing == 0 {
+                                maf_threshold <= 0.0_f32
+                            } else if apply_het_filter
+                                && !rate_within_threshold(
+                                    (het_count as f64) / (non_missing as f64),
+                                    het_threshold,
+                                )
+                            {
+                                false
+                            } else {
+                                maf_passes_threshold_from_counts(
+                                    alt_sum as f64,
+                                    non_missing,
+                                    maf_threshold,
+                                )
+                            };
+                            let pass_snp = if let Some(sites_all_ref) = sites_all_ref {
+                                let site = &sites_all_ref[snp_idx];
+                                is_simple_snp_allele(&site.ref_allele)
+                                    && is_simple_snp_allele(&site.alt_allele)
+                            } else {
+                                true
+                            };
+                            *keep_dst = if keep && pass_snp { 1 } else { 0 };
+                            *missing_dst = missing_rate;
+                            *maf_dst = alt_freq;
+                            // Matches packed_row_sum_sq_from_counts(flip=false) bit-for-bit:
+                            // sum = het + 2 * hom_alt, sum_sq = het + 4 * hom_alt.
+                            let hom_alt = alt_sum.saturating_sub(het_count) / 2;
+                            *sum_dst = het_count.saturating_add(hom_alt.saturating_mul(2)) as f64;
+                            *sq_dst = het_count.saturating_add(hom_alt.saturating_mul(4)) as f64;
+                        },
+                    );
+            } else {
+                keep_flags[..scan_rows]
+                    .par_iter_mut()
+                    .zip(missing_batch[..scan_rows].par_iter_mut())
+                    .zip(maf_batch[..scan_rows].par_iter_mut())
+                    .enumerate()
+                    .for_each(|(off, ((keep_dst, missing_dst), maf_dst))| {
+                        let snp_idx = base + off;
+                        let counts = if stats_identity {
+                            it_ref
+                                .decode_snp_counts_only_at(snp_idx)
+                                .expect("windowed pre-stat SNP index out of range")
+                        } else {
+                            it_ref
+                                .decode_snp_selected_counts_only_at(
+                                    snp_idx,
+                                    stats_sample_indices,
+                                    stats_excluded_sample_indices.as_deref(),
+                                )
+                                .expect("windowed pre-stat selected SNP index out of range")
+                        };
+                        let non_missing = counts.non_missing;
+                        let alt_sum = counts.alt_sum as usize;
+                        let het_count = counts.het_count;
+                        let (missing_rate, _maf, _std) =
+                            packed_row_stats_from_counts(stats_n_samples, non_missing, alt_sum);
+                        let alt_freq = if non_missing > 0 {
+                            (counts.alt_sum as f32) / (2.0_f32 * non_missing as f32)
+                        } else {
+                            0.0_f32
+                        };
+                        let keep =
+                            if !rate_within_threshold(f64::from(missing_rate), max_missing_rate) {
+                                false
+                            } else if non_missing == 0 {
+                                maf_threshold <= 0.0_f32
+                            } else if apply_het_filter
+                                && !rate_within_threshold(
+                                    (het_count as f64) / (non_missing as f64),
+                                    het_threshold,
+                                )
+                            {
+                                false
+                            } else {
+                                maf_passes_threshold_from_counts(
+                                    alt_sum as f64,
+                                    non_missing,
+                                    maf_threshold,
+                                )
+                            };
+                        let pass_snp = if let Some(sites_all_ref) = sites_all_ref {
+                            let site = &sites_all_ref[snp_idx];
+                            is_simple_snp_allele(&site.ref_allele)
+                                && is_simple_snp_allele(&site.alt_allele)
+                        } else {
+                            true
+                        };
+                        *keep_dst = if keep && pass_snp { 1 } else { 0 };
+                        *missing_dst = missing_rate;
+                        *maf_dst = alt_freq;
+                    });
+            }
         };
         if let Some(tp) = pool.as_ref() {
             tp.install(&mut run);
@@ -6113,6 +6228,10 @@ pub(crate) fn prepare_bed_logic_meta_owned_for_stats_samples_sparse_windowed(
                 row_source_indices.push(base + off);
                 missing_rate_keep.push(missing_batch[off]);
                 maf_keep.push(maf_batch[off]);
+                if want_emp {
+                    emp_sum_keep.push(emp_sum_batch[off]);
+                    emp_sq_keep.push(emp_sq_batch[off]);
+                }
             }
         }
         it.set_cursor(base + scan_rows);
@@ -6171,17 +6290,21 @@ pub(crate) fn prepare_bed_logic_meta_owned_for_stats_samples_sparse_windowed(
         true,
     );
 
-    Ok(PreparedBedLogicMetaOwned {
-        site_keep,
-        row_flip: row_flip_keep,
-        row_source_indices,
-        missing_rate: missing_rate_keep,
-        maf: maf_keep,
-        sites: Vec::new(),
-        n_samples,
-        n_snps_total: n_snps,
-        bytes_per_snp,
-    })
+    Ok((
+        PreparedBedLogicMetaOwned {
+            site_keep,
+            row_flip: row_flip_keep,
+            row_source_indices,
+            missing_rate: missing_rate_keep,
+            maf: maf_keep,
+            sites: Vec::new(),
+            n_samples,
+            n_snps_total: n_snps,
+            bytes_per_snp,
+        },
+        emp_sum_keep,
+        emp_sq_keep,
+    ))
 }
 
 pub(crate) fn prepare_bed_logic_meta_owned_for_stats_samples_with_mmap_window(
@@ -9377,6 +9500,117 @@ pub fn prepare_bed_logic_meta_selected<'py>(
         maf_arr,
         row_flip_arr,
         site_keep_arr,
+        prepared.n_samples,
+        prepared.n_snps_total,
+    ))
+}
+
+type BedLogicMetaWithEmpirical<'py> = (
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<f32>>,
+    Bound<'py, PyArray1<f32>>,
+    Bound<'py, PyArray1<bool>>,
+    Bound<'py, PyArray1<bool>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    usize,
+    usize,
+);
+
+#[pyfunction]
+#[pyo3(signature = (
+    prefix,
+    maf_threshold=0.02_f32,
+    max_missing_rate=0.05_f32,
+    het_threshold=0.0_f32,
+    snps_only=false,
+    mmap_window_mb=None,
+    threads=1
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_bed_logic_meta_selected_with_empirical<'py>(
+    py: Python<'py>,
+    prefix: String,
+    maf_threshold: f32,
+    max_missing_rate: f32,
+    het_threshold: f32,
+    snps_only: bool,
+    mmap_window_mb: Option<usize>,
+    threads: usize,
+) -> PyResult<BedLogicMetaWithEmpirical<'py>> {
+    let _input_kind_override =
+        crate::pgen::scoped_input_kind_override(&prefix).map_err(PyRuntimeError::new_err)?;
+    if !(0.0..=0.5).contains(&maf_threshold) {
+        return Err(PyValueError::new_err(
+            "maf_threshold must be within [0, 0.5]",
+        ));
+    }
+    if !(0.0..=1.0).contains(&max_missing_rate) {
+        return Err(PyValueError::new_err(
+            "max_missing_rate must be within [0, 1.0]",
+        ));
+    }
+    if !(0.0..=1.0).contains(&het_threshold) {
+        return Err(PyValueError::new_err(
+            "het_threshold must be within [0, 1.0]",
+        ));
+    }
+    let bed_prefix = normalize_plink_prefix_local(&prefix);
+    let n_samples_full = core::read_fam(&bed_prefix)
+        .map_err(PyRuntimeError::new_err)?
+        .len();
+    if n_samples_full == 0 {
+        return Err(PyRuntimeError::new_err("no samples found in PLINK input"));
+    }
+    let window_mb = mmap_window_mb.filter(|&v| v > 0).unwrap_or(256usize);
+    let (prepared, emp_sum, emp_sq) = py
+        .detach(move || {
+            prepare_bed_logic_meta_owned_for_stats_samples_sparse_windowed_inner(
+                &bed_prefix,
+                maf_threshold,
+                max_missing_rate,
+                het_threshold,
+                snps_only,
+                None,
+                window_mb,
+                threads.max(1),
+                None,
+                0usize,
+                0usize,
+                true,
+            )
+        })
+        .map_err(PyRuntimeError::new_err)?;
+    let row_idx: Vec<i64> = prepared
+        .row_source_indices
+        .iter()
+        .map(|&v| v as i64)
+        .collect();
+    #[allow(deprecated)]
+    let row_idx_arr = PyArray1::from_owned_array(py, Array1::from_vec(row_idx)).into_bound();
+    #[allow(deprecated)]
+    let miss_arr =
+        PyArray1::from_owned_array(py, Array1::from_vec(prepared.missing_rate)).into_bound();
+    #[allow(deprecated)]
+    let maf_arr = PyArray1::from_owned_array(py, Array1::from_vec(prepared.maf)).into_bound();
+    #[allow(deprecated)]
+    let row_flip_arr =
+        PyArray1::from_owned_array(py, Array1::from_vec(prepared.row_flip)).into_bound();
+    #[allow(deprecated)]
+    let site_keep_arr =
+        PyArray1::from_owned_array(py, Array1::from_vec(prepared.site_keep)).into_bound();
+    #[allow(deprecated)]
+    let emp_sum_arr = PyArray1::from_owned_array(py, Array1::from_vec(emp_sum)).into_bound();
+    #[allow(deprecated)]
+    let emp_sq_arr = PyArray1::from_owned_array(py, Array1::from_vec(emp_sq)).into_bound();
+    Ok((
+        row_idx_arr,
+        miss_arr,
+        maf_arr,
+        row_flip_arr,
+        site_keep_arr,
+        emp_sum_arr,
+        emp_sq_arr,
         prepared.n_samples,
         prepared.n_snps_total,
     ))

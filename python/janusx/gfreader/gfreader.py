@@ -1,6 +1,7 @@
 from typing import Union
 import gzip
 import os
+import re
 import warnings
 import shutil
 import sys
@@ -1536,6 +1537,10 @@ def _read_plink_fam_sample_ids(prefix: str) -> list[str]:
     return sample_ids
 
 
+_PLINK_INDENTED_LINE = re.compile(rb"\n[ \t\v\f\x1c-\x1f]")
+_PLINK_LINE_WHITESPACE = b"\n \t\v\f\x1c\x1d\x1e\x1f"
+
+
 def _count_plink_bim_rows(prefix: str) -> int:
     resolved = detect_existing_plink_kind(str(prefix))
     if resolved is None:
@@ -1561,13 +1566,47 @@ def _count_plink_bim_rows(prefix: str) -> int:
         else f"{plink_prefix}.bim"
     )
     n_snps = 0
-    with open_text_auto(variant_path, errors="replace") as handle:
-        for line in handle:
-            row = line.strip()
-            if row and not row.startswith("#"):
+    lower_path = variant_path.lower()
+    if not lower_path.endswith((".gz", ".zst")):
+        # Count LF-delimited ASCII rows in bulk. Other line endings, Unicode
+        # whitespace, comments, and potentially blank rows use the text parser.
+        fast_ok = True
+        last_byte = b""
+        with open(variant_path, "rb") as fh:
+            while True:
+                chunk = fh.read(4 * 1024 * 1024)
+                if not chunk:
+                    break
+                if (
+                    not chunk.isascii()
+                    or b"\r" in chunk
+                    or b"#" in chunk
+                    or b"\n\n" in chunk
+                    or _PLINK_INDENTED_LINE.search(chunk) is not None
+                    or (last_byte in (b"", b"\n") and chunk[0] in _PLINK_LINE_WHITESPACE)
+                ):
+                    fast_ok = False
+                    break
+                n_snps += chunk.count(b"\n")
+                last_byte = chunk[-1:]
+        if fast_ok:
+            if last_byte not in (b"", b"\n"):
                 n_snps += 1
+        else:
+            n_snps = 0
+            with open_text_auto(variant_path, errors="replace") as handle:
+                for line in handle:
+                    row = line.strip()
+                    if row and not row.startswith("#"):
+                        n_snps += 1
+    else:
+        with open_text_auto(variant_path, errors="replace") as handle:
+            for line in handle:
+                row = line.strip()
+                if row and not row.startswith("#"):
+                    n_snps += 1
     if n_snps <= 0:
-        label = "PVAR" if variant_path.lower().endswith((".pvar", ".pvar.zst")) else "BIM"
+        label = "PVAR" if lower_path.endswith((".pvar", ".pvar.zst")) else "BIM"
         raise ValueError(f"{label} contains zero variants: {variant_path}")
     return n_snps
 

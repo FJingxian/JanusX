@@ -84,29 +84,49 @@ import queue as queue_mod
 import concurrent.futures as cf
 
 # ----------------------------------------------------------------------
-# Matplotlib backend configuration (non-interactive, server-safe)
+# Lazy loaders for heavy plotting (matplotlib) and ML (sklearn/xgboost)
+# dependencies so BLUP/rrBLUP/Bayes runs avoid multi-second startup imports.
 # ----------------------------------------------------------------------
-for key in ["MPLBACKEND"]:
-    if key in os.environ:
-        del os.environ[key]
+_GS_PLOT_DEPS: tuple[typing.Any, typing.Any, typing.Any, typing.Any] | None = None
+_GS_ML_MODULE: typing.Any | None = None
 
-import matplotlib as mpl
 
-mpl.use("Agg")
-mpl.rcParams["pdf.fonttype"] = 42
-mpl.rcParams["ps.fonttype"] = 42
-mpl.rcParams["svg.fonttype"] = "none"
+def _load_gs_plot_deps() -> tuple[typing.Any, typing.Any, typing.Any, typing.Any]:
+    global _GS_PLOT_DEPS
+    if _GS_PLOT_DEPS is not None:
+        return _GS_PLOT_DEPS
+    for key in ["MPLBACKEND"]:
+        if key in os.environ:
+            del os.environ[key]
+    import matplotlib as _mpl
 
-logging.getLogger("fontTools.subset").setLevel(logging.ERROR)
-logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
+    _mpl.use("Agg")
+    _mpl.rcParams["pdf.fonttype"] = 42
+    _mpl.rcParams["ps.fonttype"] = 42
+    _mpl.rcParams["svg.fonttype"] = "none"
+    logging.getLogger("fontTools.subset").setLevel(logging.ERROR)
+    logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
+    import matplotlib.pyplot as _plt
+    from janusx.bioplotkit.sci_set import color_set as _color_set
+    from janusx.bioplotkit import gsplot as _gsplot
 
-import matplotlib.pyplot as plt
+    _GS_PLOT_DEPS = (_mpl, _plt, _gsplot, _color_set)
+    return _GS_PLOT_DEPS
+
+
+def _load_ml_module() -> typing.Any:
+    global _GS_ML_MODULE
+    if _GS_ML_MODULE is None:
+        from janusx.pyBLUP import ml as _ml_mod
+
+        _GS_ML_MODULE = _ml_mod
+    return _GS_ML_MODULE
+
+
 import pandas as pd
 import numpy as np
 from scipy.optimize import minimize_scalar
 from scipy.stats import pearsonr, spearmanr
-from janusx.bioplotkit.sci_set import color_set
-from janusx.bioplotkit import gsplot
 from janusx._optional_deps import format_missing_dependency_message
 from janusx.gfreader import (
     inspect_genotype_file,
@@ -122,16 +142,6 @@ from janusx.pyBLUP.bayes import (
     _parse_bayes_diagnostics,
     _resolve_bayes_chain_count,
     bayes_mcmc_defaults as _bayes_mcmc_defaults,
-)
-from janusx.pyBLUP.ml import (
-    MLGS,
-    _HAS_SKLEARN,
-    _SKLEARN_IMPORT_ERROR,
-    _SKLEARN_IMPORT_STATUS,
-    _HAS_XGBOOST,
-    _XGBOOST_IMPORT_ERROR,
-    _XGBOOST_IMPORT_STATUS,
-    threadpool_limits as _ml_threadpool_limits,
 )
 from janusx.script._common.log import setup_logging
 from janusx.script._common.config_render import emit_cli_configuration
@@ -5682,7 +5692,7 @@ def _tune_ml_method_once(
         except Exception:
             return
 
-    model = MLGS(
+    model = _load_ml_module().MLGS(
         y=Y.reshape(-1),
         M=Xtrain,
         method=typing.cast(typing.Any, _ML_METHOD_MAP[method]),
@@ -7721,61 +7731,85 @@ def _ensure_packed_standard_stats_cached(
     elif std_mode == "empirical_global":
         sum_rows_arr: np.ndarray | None = None
         sq_rows_arr: np.ndarray | None = None
-        use_packed_stats = bool(
-            (packed is not None)
-            and (not _packed_ctx_is_lazy_full(packed_ctx))
-            and (_jxrs is not None)
-            and hasattr(_jxrs, "bed_packed_empirical_stats_f64")
-        )
-        if use_packed_stats:
-            if packed is None:
-                raise ValueError("Packed context mismatch: resident packed payload missing.")
-            row_flip = _packed_ctx_select_active_metadata(
-                _ensure_packed_row_flip_cached(packed_ctx),
-                active_row_idx,
-                dtype=np.bool_,
-                name="row_flip",
-            )
-            sum_blk, sq_blk = _jxrs.bed_packed_empirical_stats_f64(  # type: ignore[union-attr]
-                packed,
-                int(n_samples),
-                np.ascontiguousarray(np.asarray(row_flip, dtype=np.bool_).reshape(-1), dtype=np.bool_),
-            )
-            sum_rows_arr = np.ascontiguousarray(np.asarray(sum_blk, dtype=np.float64).reshape(-1), dtype=np.float64)
-            sq_rows_arr = np.ascontiguousarray(np.asarray(sq_blk, dtype=np.float64).reshape(-1), dtype=np.float64)
-            if int(sum_rows_arr.shape[0]) != m:
-                sum_rows_arr = np.ascontiguousarray(sum_rows_arr[active_row_idx], dtype=np.float64)
-                sq_rows_arr = np.ascontiguousarray(sq_rows_arr[active_row_idx], dtype=np.float64)
-        else:
-            source_prefix_raw = packed_ctx.get("source_prefix", None)
-            use_stream_stats = bool(
-                (_jxrs is not None)
-                and hasattr(_jxrs, "bed_stream_empirical_stats_f64")
-                and (source_prefix_raw is not None)
-                and (str(source_prefix_raw).strip() != "")
-            )
-            if use_stream_stats:
-                (
-                    source_prefix,
-                    _site_keep_arg,
-                    row_source_indices_arg,
-                    row_flip_arg,
-                    _row_maf_arg,
-                    mmap_window_mb,
-                ) = _packed_gblup_stream_metadata(
-                    packed_ctx,
-                    mode="a",
-                    block_rows=int(max(1, min(8192, m))),
-                    use_ctx_budget=False,
+        reuse_qc_emp = _env_truthy("JX_GS_REUSE_QC_EMPIRICAL_STATS", "1")
+        if reuse_qc_emp:
+            qc_sum_raw = packed_ctx.get("__emp_sum_f64__", None)
+            qc_sq_raw = packed_ctx.get("__emp_sq_f64__", None)
+            qc_n = int(packed_ctx.get("__emp_stats_n_samples__", 0) or 0)
+            if qc_sum_raw is not None and qc_sq_raw is not None and qc_n == int(n_samples):
+                qc_sum = np.ascontiguousarray(np.asarray(qc_sum_raw, dtype=np.float64).reshape(-1), dtype=np.float64)
+                qc_sq = np.ascontiguousarray(np.asarray(qc_sq_raw, dtype=np.float64).reshape(-1), dtype=np.float64)
+                row_flip_check = _packed_ctx_select_active_metadata(
+                    _ensure_packed_row_flip_cached(packed_ctx),
+                    active_row_idx,
+                    dtype=np.bool_,
+                    name="row_flip",
                 )
-                sum_blk, sq_blk = _jxrs.bed_stream_empirical_stats_f64(  # type: ignore[union-attr]
-                    str(source_prefix),
-                    row_source_indices_arg,
-                    row_flip_arg,
-                    int(mmap_window_mb),
+                if (
+                    int(qc_sum.shape[0]) == m
+                    and int(qc_sq.shape[0]) == m
+                    and not bool(np.any(row_flip_check))
+                ):
+                    sum_rows_arr = qc_sum
+                    sq_rows_arr = qc_sq
+                    packed_ctx.pop("__emp_sum_f64__", None)
+                    packed_ctx.pop("__emp_sq_f64__", None)
+        if sum_rows_arr is None or sq_rows_arr is None:
+            use_packed_stats = bool(
+                (packed is not None)
+                and (not _packed_ctx_is_lazy_full(packed_ctx))
+                and (_jxrs is not None)
+                and hasattr(_jxrs, "bed_packed_empirical_stats_f64")
+            )
+            if use_packed_stats:
+                if packed is None:
+                    raise ValueError("Packed context mismatch: resident packed payload missing.")
+                row_flip = _packed_ctx_select_active_metadata(
+                    _ensure_packed_row_flip_cached(packed_ctx),
+                    active_row_idx,
+                    dtype=np.bool_,
+                    name="row_flip",
+                )
+                sum_blk, sq_blk = _jxrs.bed_packed_empirical_stats_f64(  # type: ignore[union-attr]
+                    packed,
+                    int(n_samples),
+                    np.ascontiguousarray(np.asarray(row_flip, dtype=np.bool_).reshape(-1), dtype=np.bool_),
                 )
                 sum_rows_arr = np.ascontiguousarray(np.asarray(sum_blk, dtype=np.float64).reshape(-1), dtype=np.float64)
                 sq_rows_arr = np.ascontiguousarray(np.asarray(sq_blk, dtype=np.float64).reshape(-1), dtype=np.float64)
+                if int(sum_rows_arr.shape[0]) != m:
+                    sum_rows_arr = np.ascontiguousarray(sum_rows_arr[active_row_idx], dtype=np.float64)
+                    sq_rows_arr = np.ascontiguousarray(sq_rows_arr[active_row_idx], dtype=np.float64)
+            else:
+                source_prefix_raw = packed_ctx.get("source_prefix", None)
+                use_stream_stats = bool(
+                    (_jxrs is not None)
+                    and hasattr(_jxrs, "bed_stream_empirical_stats_f64")
+                    and (source_prefix_raw is not None)
+                    and (str(source_prefix_raw).strip() != "")
+                )
+                if use_stream_stats:
+                    (
+                        source_prefix,
+                        _site_keep_arg,
+                        row_source_indices_arg,
+                        row_flip_arg,
+                        _row_maf_arg,
+                        mmap_window_mb,
+                    ) = _packed_gblup_stream_metadata(
+                        packed_ctx,
+                        mode="a",
+                        block_rows=int(max(1, min(8192, m))),
+                        use_ctx_budget=False,
+                    )
+                    sum_blk, sq_blk = _jxrs.bed_stream_empirical_stats_f64(  # type: ignore[union-attr]
+                        str(source_prefix),
+                        row_source_indices_arg,
+                        row_flip_arg,
+                        int(mmap_window_mb),
+                    )
+                    sum_rows_arr = np.ascontiguousarray(np.asarray(sum_blk, dtype=np.float64).reshape(-1), dtype=np.float64)
+                    sq_rows_arr = np.ascontiguousarray(np.asarray(sq_blk, dtype=np.float64).reshape(-1), dtype=np.float64)
         if sum_rows_arr is not None and sq_rows_arr is not None:
             mean_f64 = np.asarray(sum_rows_arr / float(n_samples), dtype=np.float64)
             var_f64 = np.asarray((sq_rows_arr / float(n_samples)) - mean_f64 * mean_f64, dtype=np.float64)
@@ -10947,7 +10981,7 @@ def GSapi(
     if method in _ML_METHOD_MAP:
         Xtrain_ml = np.ascontiguousarray(np.asarray(Xtrain, dtype=np.float32), dtype=np.float32)
         Xtest_ml = np.ascontiguousarray(np.asarray(Xtest, dtype=np.float32), dtype=np.float32)
-        model = MLGS(
+        model = _load_ml_module().MLGS(
             y=Y.reshape(-1),
             M=Xtrain_ml,
             method=typing.cast(typing.Any, _ML_METHOD_MAP[method]),
@@ -13431,10 +13465,11 @@ def _predict_from_loaded_model_state(
             if thread_limit is not None
             else (1 if m in {"PLS", "KRR"} else None)
         )
-        if (predict_limit is not None) and (_ml_threadpool_limits is not None):
+        _ml_tpl = _load_ml_module().threadpool_limits if predict_limit is not None else None
+        if (predict_limit is not None) and (_ml_tpl is not None):
             # Keep loaded estimators bounded on runtimes where the process
             # already contains multiple OpenMP/BLAS implementations.
-            with _ml_threadpool_limits(limits=predict_limit):
+            with _ml_tpl(limits=predict_limit):
                 predicted = estimator.predict(x)
         else:
             predicted = estimator.predict(x)
@@ -17683,9 +17718,14 @@ def _load_plink_stats_for_lmm(
         raise ValueError(f"Unsupported packed meta layer: {meta_layer!r}")
 
     from janusx.assoc.workflow_model_packed import _gwas_logic_meta_global_cached
+    from janusx.gfreader.gfreader import _read_plink_fam_sample_ids
 
-    sample_ids_raw, _ = inspect_genotype_file(str(genotype_prefix))
+    try:
+        sample_ids_raw = _read_plink_fam_sample_ids(str(genotype_prefix))
+    except Exception:
+        sample_ids_raw, _ = inspect_genotype_file(str(genotype_prefix))
     sample_ids_arr = np.asarray(sample_ids_raw, dtype=str)
+    reuse_qc_emp = _env_truthy("JX_GS_REUSE_QC_EMPIRICAL_STATS", "1")
     meta = _gwas_logic_meta_global_cached(
         str(genotype_prefix),
         maf_threshold=float(maf),
@@ -17696,6 +17736,7 @@ def _load_plink_stats_for_lmm(
         logger=None,
         use_spinner=False,
         emit_status=False,
+        include_empirical_stats=bool(reuse_qc_emp),
     )
     row_idx = np.ascontiguousarray(
         np.asarray(meta["row_indices"], dtype=np.int64).reshape(-1),
@@ -17713,6 +17754,7 @@ def _load_plink_stats_for_lmm(
         np.asarray(meta["row_flip"], dtype=np.bool_).reshape(-1),
         dtype=np.bool_,
     )
+    n_samples_full = int(meta.get("n_samples_full", sample_ids_arr.shape[0]))
     packed_ctx: dict[str, typing.Any] = {
         "missing_rate": miss_arr,
         "af": maf_arr,
@@ -17723,11 +17765,15 @@ def _load_plink_stats_for_lmm(
         "row_indices": row_idx,
         "packed_filter_mode": "stats_only",
         "packed_storage": "metadata",
-        "n_samples": int(meta.get("n_samples_full", sample_ids_arr.shape[0])),
+        "n_samples": n_samples_full,
         "n_total_sites": int(meta.get("n_snps_total", row_idx.shape[0])),
         "n_active_sites": int(row_idx.shape[0]),
         "source_prefix": str(genotype_prefix),
     }
+    if reuse_qc_emp and ("emp_sum_f64" in meta) and ("emp_sq_f64" in meta):
+        packed_ctx["__emp_sum_f64__"] = meta["emp_sum_f64"]
+        packed_ctx["__emp_sq_f64__"] = meta["emp_sq_f64"]
+        packed_ctx["__emp_stats_n_samples__"] = n_samples_full
     return sample_ids_arr, packed_ctx
 
 
@@ -20147,42 +20193,44 @@ def _run_gs_pipeline_impl_body(
         raise SystemExit(1)
     ml_methods = {"RF", "ET", "GBDT", "XGB", "SVM", "ENET", "PLS", "KRR"}
 
-    if any(m in ml_methods for m in methods) and (not _HAS_SKLEARN):
-        skipped_ml = [m for m in methods if m in ml_methods]
-        methods = [m for m in methods if m not in ml_methods]
-        sklearn_state = (
-            "scikit-learn is installed but failed to import, likely due to an "
-            "ABI or runtime-library mismatch."
-            if _SKLEARN_IMPORT_STATUS == "broken"
-            else "scikit-learn is unavailable."
-        )
-        logger.warning(
-            format_missing_dependency_message(
-                "Skip ML models (RF/ET/GBDT/SVM/ENET/PLS/KRR/XGB) because "
-                + sklearn_state,
-                packages=("scikit-learn",),
-                extra="ml",
-                original_error=_SKLEARN_IMPORT_ERROR,
+    if any(m in ml_methods for m in methods):
+        _ml_mod = _load_ml_module()
+        if not _ml_mod._HAS_SKLEARN:
+            skipped_ml = [m for m in methods if m in ml_methods]
+            methods = [m for m in methods if m not in ml_methods]
+            sklearn_state = (
+                "scikit-learn is installed but failed to import, likely due to an "
+                "ABI or runtime-library mismatch."
+                if _ml_mod._SKLEARN_IMPORT_STATUS == "broken"
+                else "scikit-learn is unavailable."
             )
-        )
-        logger.warning("Skipped models: " + ", ".join(skipped_ml))
+            logger.warning(
+                format_missing_dependency_message(
+                    "Skip ML models (RF/ET/GBDT/SVM/ENET/PLS/KRR/XGB) because "
+                    + sklearn_state,
+                    packages=("scikit-learn",),
+                    extra="ml",
+                    original_error=_ml_mod._SKLEARN_IMPORT_ERROR,
+                )
+            )
+            logger.warning("Skipped models: " + ", ".join(skipped_ml))
 
-    if ("XGB" in methods) and (not _HAS_XGBOOST):
-        methods = [m for m in methods if m != "XGB"]
-        xgboost_state = (
-            "xgboost is installed but failed to import, likely due to an ABI or "
-            "runtime-library mismatch."
-            if _XGBOOST_IMPORT_STATUS == "broken"
-            else "xgboost is unavailable."
-        )
-        logger.warning(
-            format_missing_dependency_message(
-                "Skip model XGB because " + xgboost_state,
-                packages=("xgboost",),
-                extra="ml",
-                original_error=_XGBOOST_IMPORT_ERROR,
+        if ("XGB" in methods) and (not _ml_mod._HAS_XGBOOST):
+            methods = [m for m in methods if m != "XGB"]
+            xgboost_state = (
+                "xgboost is installed but failed to import, likely due to an ABI or "
+                "runtime-library mismatch."
+                if _ml_mod._XGBOOST_IMPORT_STATUS == "broken"
+                else "xgboost is unavailable."
             )
-        )
+            logger.warning(
+                format_missing_dependency_message(
+                    "Skip model XGB because " + xgboost_state,
+                    packages=("xgboost",),
+                    extra="ml",
+                    original_error=_ml_mod._XGBOOST_IMPORT_ERROR,
+                )
+            )
 
     if len(methods) == 0:
         logger.error(
@@ -23711,11 +23759,12 @@ def _run_gs_pipeline_impl_body(
                 best_train = res.get("best_train")
                 if best_test is None or best_train is None:
                     continue
-                fig = plt.figure(figsize=(5, 4), dpi=300)
-                gsplot.scatterh(
+                _mpl, _plt, _gsplot, _color_set = _load_gs_plot_deps()
+                fig = _plt.figure(figsize=(5, 4), dpi=300)
+                _gsplot.scatterh(
                     best_test,
                     best_train,
-                    color_set=color_set[0],
+                    color_set=_color_set[0],
                     fig=fig,
                     rasterized=False,
                 )
@@ -23731,7 +23780,7 @@ def _run_gs_pipeline_impl_body(
                 out_svg = os.path.join(gs_model_dir, f"{trait_name}.{svg_method}.svg")
                 # Avoid tight_layout warnings on dense decorations.
                 fig.subplots_adjust(left=0.16, right=0.98, bottom=0.14, top=0.98)
-                with mpl.rc_context({"svg.fonttype": "none"}):
+                with _mpl.rc_context({"svg.fonttype": "none"}):
                     fig.savefig(
                         out_svg,
                         format="svg",
@@ -23739,7 +23788,7 @@ def _run_gs_pipeline_impl_body(
                         facecolor="white",
                         bbox_inches="tight",
                     )
-                plt.close(fig)
+                _plt.close(fig)
                 saved_result_paths.append(str(out_svg))
 
         missing_methods = [m for m in trait_methods if m not in method_result_map]
@@ -24357,6 +24406,27 @@ def _run_gs_pipeline(
             "resource": dict(resource_metrics),
         }
     raise SystemExit(130 if exc is None else 1)
+
+
+_LAZY_ML_ATTRS = {
+    "MLGS": "MLGS",
+    "_HAS_SKLEARN": "_HAS_SKLEARN",
+    "_SKLEARN_IMPORT_ERROR": "_SKLEARN_IMPORT_ERROR",
+    "_SKLEARN_IMPORT_STATUS": "_SKLEARN_IMPORT_STATUS",
+    "_HAS_XGBOOST": "_HAS_XGBOOST",
+    "_XGBOOST_IMPORT_ERROR": "_XGBOOST_IMPORT_ERROR",
+    "_XGBOOST_IMPORT_STATUS": "_XGBOOST_IMPORT_STATUS",
+    "_ml_threadpool_limits": "threadpool_limits",
+}
+_LAZY_PLOT_ATTRS = {"mpl": 0, "plt": 1, "gsplot": 2, "color_set": 3}
+
+
+def __getattr__(name: str) -> typing.Any:
+    if name in _LAZY_ML_ATTRS:
+        return getattr(_load_ml_module(), _LAZY_ML_ATTRS[name])
+    if name in _LAZY_PLOT_ATTRS:
+        return _load_gs_plot_deps()[_LAZY_PLOT_ATTRS[name]]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def main(

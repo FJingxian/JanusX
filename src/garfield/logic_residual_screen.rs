@@ -5,6 +5,7 @@
 //! phenotype, while exact GARFIELD/GLS inference remains a separate step.
 
 use super::score::{validate_continuous_y, PackedYSumLookup};
+use crate::bed2bit_gpu::{Bed2BitGpuContext, Bed2BitGpuMode};
 use crate::blas::ensure_garfield_blas_backend;
 use crate::breader::{gather_rows_by_indices, load_bin01_as_u64_words};
 use crate::bstats::{tail_mask, words_for_samples};
@@ -18,6 +19,7 @@ use std::cmp::Reverse;
 #[cfg(test)]
 use std::collections::HashSet;
 use std::collections::{BinaryHeap, HashMap};
+use std::sync::Arc;
 use std::time::Instant;
 
 // Keep the historical names private to this module while making the
@@ -2524,6 +2526,47 @@ fn scan_residual_pairs_packed_with_mode_options(
         all_pairs
     };
     let pair_scan_started = pair_scan_seconds.as_ref().map(|_| Instant::now());
+    if proposal_mode == ResidualProposalMode::Max6
+        && screen_kernel == ResidualScreenKernel::OneCell
+        && valid_flat.is_none()
+    {
+        if let Some(gpu_ctx) =
+            resolve_garfield_max6_gpu_context(n_rows, n_samples, pairs_evaluated)?
+        {
+            let margins = one_cell_margins
+                .as_ref()
+                .expect("one-cell margins must be initialized");
+            match try_scan_residual_pairs_max6_gpu_with_progress(
+                &gpu_ctx,
+                bits_flat,
+                row_words,
+                n_rows,
+                residual,
+                n_samples,
+                top_k,
+                include_xor,
+                lookup,
+                margins,
+                pair_groups,
+                min_cell,
+                score_threshold,
+                pairs_evaluated,
+                None,
+                &mut progress,
+            ) {
+                Ok(result) => {
+                    if let (Some(elapsed_out), Some(started)) =
+                        (pair_scan_seconds, pair_scan_started)
+                    {
+                        *elapsed_out = started.elapsed().as_secs_f64();
+                    }
+                    return Ok(result);
+                }
+                Err(GarfieldGpuScanError::Progress(err)) => return Err(err),
+                Err(GarfieldGpuScanError::Fallback(_)) => {}
+            }
+        }
+    }
     let (entries, pairs_scored) =
         if score_threshold.is_some() || (top_k > 0 && top_k >= pairs_evaluated) {
             // When K covers the entire window, a heap only inserts every pair
@@ -3429,6 +3472,35 @@ fn scan_residual_pairs_packed_max6_batch_with_min_anchor_len_and_profile(
         .collect::<Vec<_>>();
 
     let prepare_wall_seconds = prepare_started.elapsed().as_secs_f64();
+    let batch_pairs_hint: usize = pairs_evaluated_by_unit
+        .iter()
+        .copied()
+        .fold(0usize, usize::saturating_add);
+    if let Some(gpu_ctx) =
+        resolve_garfield_max6_gpu_context(all_rows.len(), n_samples, batch_pairs_hint)?
+    {
+        if let Ok(result) = try_scan_residual_pairs_max6_batch_gpu(
+            &gpu_ctx,
+            bits_flat,
+            row_words,
+            units,
+            all_rows.as_slice(),
+            &margins,
+            margin_slots_by_unit.as_slice(),
+            pairs_evaluated_by_unit.as_slice(),
+            residual,
+            n_samples,
+            top_k,
+            min_cell,
+            lookup,
+            prepare_wall_seconds,
+            source_rows.len(),
+            membership_count,
+            None,
+        ) {
+            return Ok(result);
+        }
+    }
     let parallel = allow_parallel && rayon::current_num_threads() > 1 && source_rows.len() >= 32;
     let scan_started = Instant::now();
     let profile_anchor_stride = max6_pair_scan_profile_anchor_stride(source_rows.len());
@@ -4144,6 +4216,1222 @@ pub fn garfield_logic_residual_screen_bin_py<'py>(
     out.set_item("screen_kernel", screen_kernel.as_str())?;
     out.set_item("requested_screen_kernel", requested_screen_kernel.as_str())?;
     Ok(out)
+}
+
+const GARFIELD_MAX6_GPU_AUTO_MIN_ROWS: usize = 128;
+const GARFIELD_MAX6_GPU_AUTO_MIN_SAMPLES: usize = 256;
+const GARFIELD_MAX6_GPU_AUTO_MIN_PAIRS: usize = 250_000;
+const GARFIELD_MAX6_GPU_MAX_SAMPLES: usize = 1 << 24;
+const GARFIELD_MAX6_GPU_MIN_FINALIST_BUDGET: usize = 65_536;
+
+fn garfield_max6_gpu_override() -> Option<bool> {
+    let raw = std::env::var("JX_GARFIELD_GPU").ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" | "force" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn garfield_max6_gpu_force_sparse() -> bool {
+    std::env::var("JX_GARFIELD_GPU")
+        .map(|raw| raw.trim().eq_ignore_ascii_case("force"))
+        .unwrap_or(false)
+}
+
+fn resolve_garfield_max6_gpu_context(
+    m_rows: usize,
+    n_samples: usize,
+    pairs_hint: usize,
+) -> Result<Option<Arc<Bed2BitGpuContext>>, String> {
+    if m_rows < 2 || n_samples == 0 || n_samples > GARFIELD_MAX6_GPU_MAX_SAMPLES {
+        return Ok(None);
+    }
+    let explicit = garfield_max6_gpu_override();
+    if explicit == Some(false) {
+        return Ok(None);
+    }
+    match Bed2BitGpuMode::from_env() {
+        Bed2BitGpuMode::Off => Ok(None),
+        Bed2BitGpuMode::Force => Bed2BitGpuContext::maybe_for_opt_in_workload(),
+        Bed2BitGpuMode::Auto => {
+            if n_samples < GARFIELD_MAX6_GPU_AUTO_MIN_SAMPLES {
+                return Ok(None);
+            }
+            if explicit == Some(true) {
+                if m_rows < GARFIELD_MAX6_GPU_AUTO_MIN_ROWS {
+                    return Ok(None);
+                }
+                return Ok(Bed2BitGpuContext::global().ok());
+            }
+            // Auto-trigger GPU on native 1-bit fixed-point LUT backends (Metal/CUDA)
+            // when workload size justifies GPU dispatch.
+            if pairs_hint < GARFIELD_MAX6_GPU_AUTO_MIN_PAIRS {
+                return Ok(None);
+            }
+            let Ok(ctx) = Bed2BitGpuContext::global() else {
+                return Ok(None);
+            };
+            if ctx.max6_uses_fixed_point_lut() {
+                Ok(Some(ctx))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn choose_garfield_max6_tile_m(
+    m_rows: usize,
+    n_samples: usize,
+    gpu_budget_bytes: u64,
+    fixed_point_lut: bool,
+) -> usize {
+    let max_cap = if fixed_point_lut { 2048 } else { 1024 };
+    let max_tile = m_rows.min(max_cap).max(1);
+    let cap_bytes = if gpu_budget_bytes > 0 {
+        (gpu_budget_bytes / 2).min(192 * 1024 * 1024)
+    } else {
+        64 * 1024 * 1024
+    };
+    let n_u64 = n_samples as u64;
+    let needed_words = words_for_samples(n_samples) as u64;
+    let mut tile = max_tile;
+    while tile > 32 {
+        let t = tile as u64;
+        let est = if fixed_point_lut {
+            // bits_a + bits_b + out_scores_f32 + lut4_i32
+            t.saturating_mul(needed_words)
+                .saturating_mul(16)
+                .saturating_add(t.saturating_mul(t).saturating_mul(4))
+                .saturating_add(needed_words.saturating_mul(1024))
+        } else {
+            t.saturating_mul(n_u64.saturating_add(t)).saturating_mul(12)
+        };
+        if est <= cap_bytes {
+            break;
+        }
+        tile /= 2;
+    }
+    if tile >= 32 {
+        (tile & !31).max(32).min(max_tile)
+    } else {
+        tile.max(1)
+    }
+}
+
+fn garfield_max6_residual_scale(residual: &[f64], n_samples: usize) -> Result<f64, String> {
+    let mut y_scale = 0.0_f64;
+    for &v in &residual[..n_samples] {
+        let a = v.abs();
+        if !a.is_finite() {
+            return Err("non-finite residual in Garfield max6 GPU screen".to_string());
+        }
+        if a > y_scale {
+            y_scale = a;
+        }
+    }
+    if !y_scale.is_finite() || y_scale <= 0.0 || y_scale.is_subnormal() {
+        return Err("degenerate residual scale in Garfield max6 GPU screen".to_string());
+    }
+    Ok(y_scale)
+}
+
+fn remap_groups_to_u32(groups: &[usize]) -> Result<Vec<u32>, String> {
+    let mut map = HashMap::<usize, u32>::new();
+    let mut out = Vec::with_capacity(groups.len());
+    for &g in groups {
+        let next_id = u32::try_from(map.len())
+            .map_err(|_| "pair_groups distinct count exceeds u32::MAX".to_string())?;
+        let id = *map.entry(g).or_insert(next_id);
+        out.push(id);
+    }
+    Ok(out)
+}
+
+fn count_tile_evaluated_pairs(
+    m_a: usize,
+    m_b: usize,
+    same_ab: bool,
+    groups_a: Option<&[u32]>,
+    groups_b: Option<&[u32]>,
+) -> usize {
+    let total = if same_ab {
+        m_a.saturating_mul(m_a.saturating_sub(1)) / 2
+    } else {
+        m_a.saturating_mul(m_b)
+    };
+    let (Some(ga), Some(gb)) = (groups_a, groups_b) else {
+        return total;
+    };
+    let mut counts_a = HashMap::<u32, usize>::new();
+    for &g in ga {
+        *counts_a.entry(g).or_insert(0) += 1;
+    }
+    let within = if same_ab {
+        counts_a
+            .values()
+            .map(|&c| c.saturating_mul(c.saturating_sub(1)) / 2)
+            .sum::<usize>()
+    } else {
+        let mut w = 0usize;
+        for &g in gb {
+            if let Some(&ca) = counts_a.get(&g) {
+                w = w.saturating_add(ca);
+            }
+        }
+        w
+    };
+    total.saturating_sub(within)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Max6GpuZErrorBound {
+    delta_z_abs: f64,
+    delta_z_rel: f64,
+}
+
+impl Max6GpuZErrorBound {
+    /// Conservative upper bound on `|sqrt(score_f64) - sqrt(score_f32)|` in
+    /// `y_scale`-normalized units for all valid pairs with `n_samples <= 2^24`
+    /// and cell counts `>= min_cell`.
+    fn compute(
+        residual: &[f64],
+        n_samples: usize,
+        min_cell: usize,
+        y_scale: f64,
+        fixed_point_lut: bool,
+    ) -> Option<Self> {
+        if n_samples < 2
+            || n_samples > GARFIELD_MAX6_GPU_MAX_SAMPLES
+            || !y_scale.is_finite()
+            || y_scale <= 0.0
+        {
+            return None;
+        }
+        let m_eff = min_cell.max(1);
+        if m_eff >= n_samples {
+            return None;
+        }
+        let l1_y_scaled: f64 = residual[..n_samples]
+            .iter()
+            .map(|&v| (v / y_scale).abs())
+            .sum();
+        if !l1_y_scaled.is_finite() {
+            return None;
+        }
+        let n_f = n_samples as f64;
+        let m_f = m_eff as f64;
+        let eps = f32::EPSILON as f64;
+        let delta_s = if fixed_point_lut {
+            // Exact i64 accumulation of Q=2^28 quantized samples (<= n * 2^-29)
+            // plus margin FP32 rounding and 3 cell additions (<= 6 * eps * ||y_s||_1).
+            n_f * 2.0_f64.powi(-29) + 6.0 * eps * l1_y_scaled
+        } else {
+            (4.0 * n_f + 32.0) * eps * l1_y_scaled
+        };
+        let amp_logic5 = 2.0 * (n_f / (m_f * (n_f - m_f))).sqrt();
+        let amp_gate6 = 2.0 / m_f.sqrt();
+        let floor_abs = if fixed_point_lut { 1.0e-6 } else { 1.0e-5 };
+        let delta_z_abs = 2.0 * delta_s * amp_logic5.max(amp_gate6) + floor_abs;
+        let delta_z_rel = if fixed_point_lut {
+            16.0 * eps
+        } else {
+            64.0 * eps
+        };
+        if !delta_z_abs.is_finite() || !delta_z_rel.is_finite() || delta_z_rel >= 0.5 {
+            return None;
+        }
+        Some(Self {
+            delta_z_abs,
+            delta_z_rel,
+        })
+    }
+
+    /// Lower-bound GPU score below which no pair can exceed `thr` in exact FP64.
+    fn gpu_threshold_f32(&self, thr: f64) -> f32 {
+        if thr <= 0.0 {
+            return 0.0;
+        }
+        let z_min = (thr.sqrt() - self.delta_z_abs) / (1.0 + self.delta_z_rel);
+        if z_min <= 0.0 || !z_min.is_finite() {
+            0.0
+        } else {
+            let s = z_min * z_min * (1.0 - 1.0e-6);
+            (s as f32).min(thr as f32)
+        }
+    }
+
+    /// Lower-bound GPU score below which no pair can beat or tie a pair whose
+    /// GPU score is `kth_gpu_score` in exact FP64.
+    fn gpu_topk_admit_f32(&self, kth_gpu_score: f32) -> f32 {
+        if kth_gpu_score <= 0.0 || !kth_gpu_score.is_finite() {
+            return 0.0;
+        }
+        let z_k = (kth_gpu_score as f64).sqrt();
+        let z_low = ((1.0 - self.delta_z_rel) * z_k - self.delta_z_abs).max(0.0);
+        let z_admit = (z_low - self.delta_z_abs) / (1.0 + self.delta_z_rel);
+        if z_admit <= 0.0 || !z_admit.is_finite() {
+            0.0
+        } else {
+            let s = z_admit * z_admit * (1.0 - 1.0e-6);
+            (s as f32).min(kth_gpu_score)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OrderedF32(f32);
+
+impl PartialEq for OrderedF32 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for OrderedF32 {}
+
+impl Ord for OrderedF32 {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl PartialOrd for OrderedF32 {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+struct GpuTopKAdmitter {
+    top_k: usize,
+    bound: Max6GpuZErrorBound,
+    topk_scores: BinaryHeap<Reverse<OrderedF32>>,
+    s_admit: f32,
+    admitted: Vec<(f32, usize, usize)>,
+    max_finalists: usize,
+    prune_trigger: usize,
+}
+
+impl GpuTopKAdmitter {
+    fn new(top_k: usize, bound: Max6GpuZErrorBound) -> Self {
+        let max_finalists = top_k
+            .saturating_mul(64)
+            .max(GARFIELD_MAX6_GPU_MIN_FINALIST_BUDGET);
+        let prune_trigger = max_finalists.saturating_mul(2);
+        Self {
+            top_k,
+            bound,
+            topk_scores: BinaryHeap::with_capacity(top_k.min(1024)),
+            s_admit: 0.0,
+            admitted: Vec::with_capacity(top_k.saturating_mul(4).min(1024)),
+            max_finalists,
+            prune_trigger,
+        }
+    }
+
+    #[inline]
+    fn offer(&mut self, score: f32, first: usize, second: usize) -> Result<(), String> {
+        if self.top_k == 0 {
+            return Ok(());
+        }
+        if self.topk_scores.len() < self.top_k {
+            self.topk_scores.push(Reverse(OrderedF32(score)));
+            if self.topk_scores.len() == self.top_k {
+                let kth = self.topk_scores.peek().unwrap().0 .0;
+                self.s_admit = self.bound.gpu_topk_admit_f32(kth);
+            }
+        } else if score > self.topk_scores.peek().unwrap().0 .0 {
+            *self.topk_scores.peek_mut().unwrap() = Reverse(OrderedF32(score));
+            let kth = self.topk_scores.peek().unwrap().0 .0;
+            self.s_admit = self.bound.gpu_topk_admit_f32(kth);
+        }
+        if score >= self.s_admit {
+            self.admitted.push((score, first, second));
+            if self.admitted.len() >= self.prune_trigger {
+                let cut = self.s_admit;
+                self.admitted.retain(|&(s, _, _)| s >= cut);
+                if self.admitted.len() > self.max_finalists {
+                    return Err(
+                        "Garfield max6 GPU coarse screen exceeded finalist budget".to_string()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn into_pairs(mut self) -> Result<Vec<(usize, usize)>, String> {
+        let cut = self.s_admit;
+        self.admitted.retain(|&(s, _, _)| s >= cut);
+        if self.admitted.len() > self.max_finalists {
+            return Err("Garfield max6 GPU coarse screen exceeded finalist budget".to_string());
+        }
+        Ok(self.admitted.into_iter().map(|(_, a, b)| (a, b)).collect())
+    }
+}
+
+#[derive(Debug)]
+enum GarfieldGpuScanError {
+    Fallback(String),
+    Progress(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+fn try_scan_residual_pairs_max6_gpu(
+    ctx: &Bed2BitGpuContext,
+    bits_flat: &[u64],
+    row_words: usize,
+    n_rows: usize,
+    residual: &[f64],
+    n_samples: usize,
+    top_k: usize,
+    include_xor: bool,
+    lookup: &PackedYSumLookup,
+    margins: &OneCellMargins,
+    pair_groups: Option<&[usize]>,
+    min_cell: usize,
+    score_threshold: Option<f64>,
+    pairs_evaluated: usize,
+    tile_m_override: Option<usize>,
+) -> Result<ResidualScreenResult, String> {
+    try_scan_residual_pairs_max6_gpu_with_progress(
+        ctx,
+        bits_flat,
+        row_words,
+        n_rows,
+        residual,
+        n_samples,
+        top_k,
+        include_xor,
+        lookup,
+        margins,
+        pair_groups,
+        min_cell,
+        score_threshold,
+        pairs_evaluated,
+        tile_m_override,
+        &mut None,
+    )
+    .map_err(|err| match err {
+        GarfieldGpuScanError::Fallback(msg) | GarfieldGpuScanError::Progress(msg) => msg,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_scan_residual_pairs_max6_gpu_with_progress(
+    ctx: &Bed2BitGpuContext,
+    bits_flat: &[u64],
+    row_words: usize,
+    n_rows: usize,
+    residual: &[f64],
+    n_samples: usize,
+    top_k: usize,
+    include_xor: bool,
+    lookup: &PackedYSumLookup,
+    margins: &OneCellMargins,
+    pair_groups: Option<&[usize]>,
+    min_cell: usize,
+    score_threshold: Option<f64>,
+    pairs_evaluated: usize,
+    tile_m_override: Option<usize>,
+    progress: &mut Option<&mut dyn FnMut(usize, usize) -> Result<(), String>>,
+) -> Result<ResidualScreenResult, GarfieldGpuScanError> {
+    let progress_total = pairs_evaluated.max(1);
+    if min_cell > n_samples / 4 {
+        if let Some(cb) = progress.as_deref_mut() {
+            cb(0, progress_total).map_err(GarfieldGpuScanError::Progress)?;
+            cb(progress_total, progress_total).map_err(GarfieldGpuScanError::Progress)?;
+        }
+        return Ok(ResidualScreenResult {
+            candidates: Vec::new(),
+            pairs_evaluated,
+            pairs_scored: 0,
+            n_rows,
+            n_samples,
+        });
+    }
+    let y_scale = garfield_max6_residual_scale(residual, n_samples)
+        .map_err(GarfieldGpuScanError::Fallback)?;
+    let fixed_point_lut = ctx.max6_uses_fixed_point_lut();
+    let error_bound =
+        Max6GpuZErrorBound::compute(residual, n_samples, min_cell, y_scale, fixed_point_lut)
+            .ok_or_else(|| {
+                GarfieldGpuScanError::Fallback(
+                    "cannot establish conservative FP32 error bound for GPU screen".to_string(),
+                )
+            })?;
+    let needed_words = words_for_samples(n_samples);
+    let sample_tail = tail_mask(n_samples);
+    let y_f32: Vec<f32> = residual[..n_samples]
+        .iter()
+        .map(|&v| (v / y_scale) as f32)
+        .collect();
+    let n1_u32: Vec<u32> = margins
+        .counts
+        .iter()
+        .map(|&c| {
+            u32::try_from(c)
+                .map_err(|_| GarfieldGpuScanError::Fallback("margin count exceeds u32::MAX".into()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let y1_f32: Vec<f32> = margins.sums.iter().map(|&s| (s / y_scale) as f32).collect();
+    let total_y_f32 = (margins.total_y / y_scale) as f32;
+    let groups_u32 = pair_groups
+        .map(remap_groups_to_u32)
+        .transpose()
+        .map_err(GarfieldGpuScanError::Fallback)?;
+
+    let tile_m = tile_m_override
+        .unwrap_or_else(|| {
+            choose_garfield_max6_tile_m(n_rows, n_samples, ctx.gpu_budget_bytes(), fixed_point_lut)
+        })
+        .max(1)
+        .min(n_rows);
+    let n_tiles = n_rows.div_ceil(tile_m);
+    let mut scores_buf = Vec::<f32>::new();
+    let filter_cap = GARFIELD_MAX6_GPU_MIN_FINALIST_BUDGET
+        .max(top_k.saturating_mul(64))
+        .min(262_144);
+    let mut filter_pairs = if fixed_point_lut {
+        vec![0u32; filter_cap.saturating_mul(2)]
+    } else {
+        Vec::new()
+    };
+    let mut filter_scores = if fixed_point_lut {
+        vec![0.0_f32; filter_cap]
+    } else {
+        Vec::new()
+    };
+
+    let use_flat = score_threshold.is_some() || (top_k > 0 && top_k >= pairs_evaluated);
+    let scaled_threshold = match score_threshold {
+        Some(thr) if thr > 0.0 => {
+            let z_scaled = thr.sqrt() / y_scale;
+            let s_scaled = z_scaled * z_scaled;
+            if !z_scaled.is_finite() || !s_scaled.is_finite() {
+                return Err(GarfieldGpuScanError::Fallback(
+                    "scaled GPU threshold is not finite".to_string(),
+                ));
+            }
+            Some(s_scaled)
+        }
+        Some(thr) => Some(thr),
+        None => None,
+    };
+    let gpu_thr = scaled_threshold.map(|thr| error_bound.gpu_threshold_f32(thr));
+    if let (Some(thr), Some(g_thr)) = (scaled_threshold, gpu_thr) {
+        if thr > 0.0 && g_thr <= 0.0 && pairs_evaluated > GARFIELD_MAX6_GPU_MIN_FINALIST_BUDGET {
+            return Err(GarfieldGpuScanError::Fallback(
+                "GPU threshold error bound too wide to prune safely".to_string(),
+            ));
+        }
+    }
+    let mut flat_pairs = Vec::<(usize, usize)>::new();
+    let mut admitter = GpuTopKAdmitter::new(if use_flat { 0 } else { top_k }, error_bound);
+    let mut pairs_scored = 0usize;
+    let mut progress_pairs = 0usize;
+    if let Some(cb) = progress.as_deref_mut() {
+        cb(0, progress_total).map_err(GarfieldGpuScanError::Progress)?;
+    }
+
+    for ti in 0..n_tiles {
+        let a0 = ti * tile_m;
+        let a1 = (a0 + tile_m).min(n_rows);
+        let m_a = a1 - a0;
+        let bits_a = &bits_flat[a0 * row_words..a1 * row_words];
+        let n1_a = &n1_u32[a0..a1];
+        let y1_a = &y1_f32[a0..a1];
+        let groups_a = groups_u32.as_deref().map(|g| &g[a0..a1]);
+        for tj in ti..n_tiles {
+            let b0 = tj * tile_m;
+            let b1 = (b0 + tile_m).min(n_rows);
+            let m_b = b1 - b0;
+            let same_ab = ti == tj;
+            let bits_b = &bits_flat[b0 * row_words..b1 * row_words];
+            let n1_b = &n1_u32[b0..b1];
+            let y1_b = &y1_f32[b0..b1];
+            let groups_b = groups_u32.as_deref().map(|g| &g[b0..b1]);
+
+            let cur_min_score = if use_flat {
+                gpu_thr.unwrap_or(0.0)
+            } else {
+                admitter.s_admit
+            };
+            let mut tile_done = false;
+            if fixed_point_lut && cur_min_score > 0.0 {
+                let (tile_scored, emitted, anomalies) = ctx
+                    .max6_pair_tile_filter_f32(
+                        bits_a,
+                        n1_a,
+                        y1_a,
+                        groups_a,
+                        m_a,
+                        bits_b,
+                        n1_b,
+                        y1_b,
+                        groups_b,
+                        m_b,
+                        row_words,
+                        &y_f32,
+                        n_samples,
+                        total_y_f32,
+                        min_cell,
+                        include_xor,
+                        same_ab,
+                        cur_min_score,
+                        &mut filter_pairs,
+                        &mut filter_scores,
+                    )
+                    .map_err(GarfieldGpuScanError::Fallback)?;
+                if anomalies > 0 {
+                    return Err(GarfieldGpuScanError::Fallback(
+                        "Garfield max6 GPU arithmetic anomaly; falling back to CPU".to_string(),
+                    ));
+                }
+                if emitted <= filter_cap {
+                    pairs_scored = pairs_scored.saturating_add(tile_scored);
+                    for idx in 0..emitted {
+                        let gi = a0 + filter_pairs[idx * 2] as usize;
+                        let gj = b0 + filter_pairs[idx * 2 + 1] as usize;
+                        let s = filter_scores[idx];
+                        if use_flat {
+                            flat_pairs.push((gi, gj));
+                        } else {
+                            admitter
+                                .offer(s, gi, gj)
+                                .map_err(GarfieldGpuScanError::Fallback)?;
+                        }
+                    }
+                    tile_done = true;
+                }
+            }
+
+            if !tile_done {
+                let need = m_a.saturating_mul(m_b);
+                if scores_buf.len() < need {
+                    scores_buf.resize(need, 0.0_f32);
+                }
+                ctx.max6_pair_tile_f32(
+                    bits_a,
+                    n1_a,
+                    y1_a,
+                    groups_a,
+                    m_a,
+                    bits_b,
+                    n1_b,
+                    y1_b,
+                    groups_b,
+                    m_b,
+                    row_words,
+                    &y_f32,
+                    n_samples,
+                    total_y_f32,
+                    min_cell,
+                    include_xor,
+                    same_ab,
+                    &mut scores_buf[..need],
+                )
+                .map_err(GarfieldGpuScanError::Fallback)?;
+                for li in 0..m_a {
+                    let j_start = if same_ab { li + 1 } else { 0 };
+                    let row_off = li * m_b;
+                    let gi = a0 + li;
+                    for lj in j_start..m_b {
+                        let s = scores_buf[row_off + lj];
+                        if !s.is_finite() || s < -1.5 {
+                            return Err(GarfieldGpuScanError::Fallback(
+                                "Garfield max6 GPU arithmetic anomaly; falling back to CPU"
+                                    .to_string(),
+                            ));
+                        }
+                        if s < 0.0 {
+                            continue;
+                        }
+                        pairs_scored = pairs_scored.saturating_add(1);
+                        let gj = b0 + lj;
+                        if use_flat {
+                            if gpu_thr.map_or(true, |thr| s >= thr) {
+                                flat_pairs.push((gi, gj));
+                            }
+                        } else {
+                            admitter
+                                .offer(s, gi, gj)
+                                .map_err(GarfieldGpuScanError::Fallback)?;
+                        }
+                    }
+                }
+            }
+
+            if let Some(cb) = progress.as_deref_mut() {
+                let tile_pairs = count_tile_evaluated_pairs(m_a, m_b, same_ab, groups_a, groups_b);
+                progress_pairs = progress_pairs
+                    .saturating_add(tile_pairs)
+                    .min(progress_total);
+                cb(progress_pairs, progress_total).map_err(GarfieldGpuScanError::Progress)?;
+            }
+        }
+    }
+    if let Some(cb) = progress.as_deref_mut() {
+        if progress_pairs < progress_total {
+            cb(progress_total, progress_total).map_err(GarfieldGpuScanError::Progress)?;
+        }
+    }
+
+    let finalist_pairs: Vec<(usize, usize)> = if use_flat {
+        flat_pairs
+    } else {
+        admitter
+            .into_pairs()
+            .map_err(GarfieldGpuScanError::Fallback)?
+    };
+
+    let mut candidates = Vec::with_capacity(finalist_pairs.len());
+    for (first, second) in finalist_pairs {
+        let first_start = first * row_words;
+        let second_start = second * row_words;
+        let first_row = &bits_flat[first_start..first_start + needed_words];
+        let second_row = &bits_flat[second_start..second_start + needed_words];
+        let stats = one_cell_sufficient_stats_packed_no_valid(
+            first_row,
+            second_row,
+            needed_words,
+            sample_tail,
+            residual,
+            first,
+            second,
+            margins,
+            lookup,
+        );
+        let derived = derive_proposal_scores(stats, ResidualProposalMode::Max6);
+        let Some(best_gate) =
+            best_gate_for_proposal(&derived, ResidualProposalMode::Max6, include_xor)
+        else {
+            continue;
+        };
+        if let Some(thr) = score_threshold {
+            if !(best_gate.score > thr) {
+                continue;
+            }
+        }
+        candidates.push(ResidualScreenCandidate {
+            first,
+            second,
+            best_gate,
+            proposal_score: best_gate.score,
+            proposal_source: ResidualProposalSource::Max6,
+            stats,
+            derived,
+        });
+    }
+    candidates.sort_unstable_by(|lhs, rhs| candidate_cmp(rhs, lhs));
+    if score_threshold.is_none() {
+        candidates.truncate(top_k);
+    }
+    Ok(ResidualScreenResult {
+        candidates,
+        pairs_evaluated,
+        pairs_scored,
+        n_rows,
+        n_samples,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_scan_residual_pairs_max6_batch_gpu(
+    ctx: &Bed2BitGpuContext,
+    bits_flat: &[u64],
+    row_words: usize,
+    units: &[ResidualScreenBatchUnit<'_>],
+    all_rows: &[usize],
+    margins: &OneCellMargins,
+    margin_slots_by_unit: &[Vec<usize>],
+    pairs_evaluated_by_unit: &[usize],
+    residual: &[f64],
+    n_samples: usize,
+    top_k: usize,
+    min_cell: usize,
+    lookup: &PackedYSumLookup,
+    prepare_wall_seconds: f64,
+    source_rows_len: usize,
+    membership_count: usize,
+    tile_m_override: Option<usize>,
+) -> Result<ResidualScreenBatchResult, String> {
+    if min_cell > n_samples / 4 {
+        let results = units
+            .iter()
+            .enumerate()
+            .map(|(u, unit)| ResidualScreenResult {
+                candidates: Vec::new(),
+                pairs_evaluated: pairs_evaluated_by_unit[u],
+                pairs_scored: 0,
+                n_rows: unit.selected_global_rows.len(),
+                n_samples,
+            })
+            .collect();
+        return Ok(ResidualScreenBatchResult {
+            units: results,
+            pairs_scored_unique: 0,
+            score_offers: 0,
+            used_direct_fallback: false,
+            timing: ResidualScreenBatchTiming {
+                prepare_wall_seconds,
+                source_rows: source_rows_len,
+                memberships: membership_count,
+                parallel: false,
+                ..Default::default()
+            },
+        });
+    }
+    let y_scale = garfield_max6_residual_scale(residual, n_samples)?;
+    let fixed_point_lut = ctx.max6_uses_fixed_point_lut();
+    let error_bound =
+        Max6GpuZErrorBound::compute(residual, n_samples, min_cell, y_scale, fixed_point_lut)
+            .ok_or_else(|| {
+                "cannot establish conservative FP32 error bound for GPU screen".to_string()
+            })?;
+    let scan_started = Instant::now();
+    let needed_words = words_for_samples(n_samples);
+    let sample_tail = tail_mask(n_samples);
+    let n_unique = all_rows.len();
+    let bits_unique =
+        gather_rows_by_indices(bits_flat, row_words, all_rows, "Max6 batch GPU unique rows")?;
+    let y_f32: Vec<f32> = residual[..n_samples]
+        .iter()
+        .map(|&v| (v / y_scale) as f32)
+        .collect();
+    let n1_u32: Vec<u32> = margins
+        .counts
+        .iter()
+        .map(|&c| u32::try_from(c).map_err(|_| "margin count exceeds u32::MAX".to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let y1_f32: Vec<f32> = margins.sums.iter().map(|&s| (s / y_scale) as f32).collect();
+    let total_y_f32 = (margins.total_y / y_scale) as f32;
+
+    let mut admitters: Vec<GpuTopKAdmitter> = (0..units.len())
+        .map(|_| GpuTopKAdmitter::new(top_k, error_bound))
+        .collect();
+    let mut pairs_scored_by_unit = vec![0usize; units.len()];
+    let mut pairs_scored_unique = 0usize;
+    let mut score_offers = 0usize;
+
+    if fixed_point_lut && tile_m_override.is_none() {
+        // 16x16 Block-Sparse single-launch GPU path: only evaluate 16x16 blocks
+        // that contain at least one eligible pair from a unit in this batch.
+        let mut unit_blk_spans = Vec::<Vec<(u32, usize, usize)>>::with_capacity(units.len());
+        let mut block_set = HashMap::<(u32, u32), usize>::new();
+        let mut all_blocks = Vec::<(u32, u32)>::new();
+        for (u, slots) in margin_slots_by_unit.iter().enumerate() {
+            let mut spans = Vec::new();
+            let mut idx = 0usize;
+            while idx < slots.len() {
+                let b = (slots[idx] / 16) as u32;
+                let start = idx;
+                idx += 1;
+                while idx < slots.len() && (slots[idx] / 16) as u32 == b {
+                    idx += 1;
+                }
+                spans.push((b, start, idx));
+            }
+            let groups = units[u].pair_groups;
+            for p in 0..spans.len() {
+                let (bi, a_start, a_end) = spans[p];
+                if a_end - a_start >= 2 {
+                    let has_cross = groups.map_or(true, |g| {
+                        let g0 = g[a_start];
+                        g[a_start + 1..a_end].iter().any(|&gx| gx != g0)
+                    });
+                    if has_cross && !block_set.contains_key(&(bi, bi)) {
+                        let id = all_blocks.len();
+                        block_set.insert((bi, bi), id);
+                        all_blocks.push((bi, bi));
+                    }
+                }
+                for &(bj, _, _) in &spans[(p + 1)..] {
+                    if !block_set.contains_key(&(bi, bj)) {
+                        let id = all_blocks.len();
+                        block_set.insert((bi, bj), id);
+                        all_blocks.push((bi, bj));
+                    }
+                }
+            }
+            unit_blk_spans.push(spans);
+        }
+
+        if !all_blocks.is_empty() {
+            all_blocks.sort_unstable();
+            let cap_bytes = if ctx.gpu_budget_bytes() > 0 {
+                (ctx.gpu_budget_bytes() / 2).min(128 * 1024 * 1024)
+            } else {
+                64 * 1024 * 1024
+            };
+            let max_blocks = ((cap_bytes / 1024) as usize).clamp(256, 131_072);
+            let mut scores_buf = vec![0.0_f32; all_blocks.len().min(max_blocks) * 256];
+            let mut block_list = Vec::<u32>::with_capacity(all_blocks.len().min(max_blocks) * 2);
+
+            for chunk_start in (0..all_blocks.len()).step_by(max_blocks) {
+                let chunk_end = (chunk_start + max_blocks).min(all_blocks.len());
+                let chunk = &all_blocks[chunk_start..chunk_end];
+                block_list.clear();
+                let mut chunk_map = HashMap::<(u32, u32), usize>::with_capacity(chunk.len());
+                for (local_id, &(bi, bj)) in chunk.iter().enumerate() {
+                    block_list.push(bi);
+                    block_list.push(bj);
+                    chunk_map.insert((bi, bj), local_id);
+                }
+                let out_len = chunk.len() * 256;
+                ctx.max6_pair_blocks_f32(
+                    &bits_unique,
+                    &n1_u32,
+                    &y1_f32,
+                    n_unique,
+                    row_words,
+                    &y_f32,
+                    n_samples,
+                    total_y_f32,
+                    min_cell,
+                    true,
+                    &block_list,
+                    chunk.len(),
+                    &mut scores_buf[..out_len],
+                )?;
+
+                let seen_cells: Vec<std::sync::atomic::AtomicU8> = (0..out_len)
+                    .map(|_| std::sync::atomic::AtomicU8::new(0))
+                    .collect();
+                let use_par = units.len() >= 2 && rayon::current_num_threads() > 1;
+                let scores_slice = &scores_buf[..out_len];
+
+                let process_unit = |(u, admitter): (usize, &mut GpuTopKAdmitter)|
+                 -> Result<(usize, usize), String> {
+                        let slots = margin_slots_by_unit[u].as_slice();
+                        let groups = units[u].pair_groups;
+                        let spans = &unit_blk_spans[u];
+                        let mut u_scored = 0usize;
+                        let mut u_unique = 0usize;
+                        for p in 0..spans.len() {
+                            let (bi, a_start, a_end) = spans[p];
+                            let a0 = (bi as usize) * 16;
+                            if a_end - a_start >= 2 {
+                                if let Some(&blk_id) = chunk_map.get(&(bi, bi)) {
+                                    let blk_off = blk_id * 256;
+                                    for la in a_start..a_end {
+                                        let li = slots[la] - a0;
+                                        let ga = groups.map(|g| g[la]);
+                                        let row_off = blk_off + li * 16;
+                                        for lb in (la + 1)..a_end {
+                                            if let (Some(g_a), Some(g_slice)) = (ga, groups) {
+                                                if g_slice[lb] == g_a {
+                                                    continue;
+                                                }
+                                            }
+                                            let lj = slots[lb] - a0;
+                                            let cell = row_off + lj;
+                                            let s = scores_slice[cell];
+                                            if !s.is_finite() || s < -1.5 {
+                                                return Err(
+                                                    "Garfield max6 GPU arithmetic anomaly"
+                                                        .to_string(),
+                                                );
+                                            }
+                                            if s < 0.0 {
+                                                continue;
+                                            }
+                                            if seen_cells[cell]
+                                                .swap(1, std::sync::atomic::Ordering::Relaxed)
+                                                == 0
+                                            {
+                                                u_unique += 1;
+                                            }
+                                            u_scored += 1;
+                                            admitter.offer(s, la, lb)?;
+                                        }
+                                    }
+                                }
+                            }
+                            for &(bj, b_start, b_end) in &spans[(p + 1)..] {
+                                if let Some(&blk_id) = chunk_map.get(&(bi, bj)) {
+                                    let b0 = (bj as usize) * 16;
+                                    let blk_off = blk_id * 256;
+                                    for la in a_start..a_end {
+                                        let li = slots[la] - a0;
+                                        let ga = groups.map(|g| g[la]);
+                                        let row_off = blk_off + li * 16;
+                                        for lb in b_start..b_end {
+                                            if let (Some(g_a), Some(g_slice)) = (ga, groups) {
+                                                if g_slice[lb] == g_a {
+                                                    continue;
+                                                }
+                                            }
+                                            let lj = slots[lb] - b0;
+                                            let cell = row_off + lj;
+                                            let s = scores_slice[cell];
+                                            if !s.is_finite() || s < -1.5 {
+                                                return Err(
+                                                    "Garfield max6 GPU arithmetic anomaly"
+                                                        .to_string(),
+                                                );
+                                            }
+                                            if s < 0.0 {
+                                                continue;
+                                            }
+                                            if seen_cells[cell]
+                                                .swap(1, std::sync::atomic::Ordering::Relaxed)
+                                                == 0
+                                            {
+                                                u_unique += 1;
+                                            }
+                                            u_scored += 1;
+                                            admitter.offer(s, la, lb)?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok((u_scored, u_unique))
+                    };
+
+                let counts: Vec<(usize, usize)> = if use_par {
+                    admitters
+                        .par_iter_mut()
+                        .enumerate()
+                        .map(process_unit)
+                        .collect::<Result<Vec<_>, _>>()?
+                } else {
+                    admitters
+                        .iter_mut()
+                        .enumerate()
+                        .map(process_unit)
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                for (u, (u_scored, u_unique)) in counts.into_iter().enumerate() {
+                    pairs_scored_by_unit[u] = pairs_scored_by_unit[u].saturating_add(u_scored);
+                    score_offers = score_offers.saturating_add(u_scored);
+                    pairs_scored_unique = pairs_scored_unique.saturating_add(u_unique);
+                }
+            }
+        }
+    } else {
+        let tile_m = tile_m_override
+            .unwrap_or_else(|| {
+                choose_garfield_max6_tile_m(
+                    n_unique,
+                    n_samples,
+                    ctx.gpu_budget_bytes(),
+                    fixed_point_lut,
+                )
+            })
+            .max(1)
+            .min(n_unique);
+
+        let mut unit_tile_spans = Vec::<Vec<(usize, usize, usize)>>::with_capacity(units.len());
+        for slots in margin_slots_by_unit {
+            let mut spans = Vec::new();
+            let mut idx = 0usize;
+            while idx < slots.len() {
+                let t = slots[idx] / tile_m;
+                let start = idx;
+                idx += 1;
+                while idx < slots.len() && slots[idx] / tile_m == t {
+                    idx += 1;
+                }
+                spans.push((t, start, idx));
+            }
+            unit_tile_spans.push(spans);
+        }
+
+        let mut active_map =
+            HashMap::<(usize, usize), Vec<(usize, usize, usize, usize, usize)>>::new();
+        for (u, spans) in unit_tile_spans.iter().enumerate() {
+            for p in 0..spans.len() {
+                let (ti, a_start, a_end) = spans[p];
+                if a_end - a_start >= 2 {
+                    active_map
+                        .entry((ti, ti))
+                        .or_default()
+                        .push((u, a_start, a_end, a_start, a_end));
+                }
+                for &(tj, b_start, b_end) in &spans[(p + 1)..] {
+                    active_map
+                        .entry((ti, tj))
+                        .or_default()
+                        .push((u, a_start, a_end, b_start, b_end));
+                }
+            }
+        }
+        let mut active_tiles: Vec<_> = active_map.into_iter().collect();
+        active_tiles.sort_unstable_by_key(|(pair, _)| *pair);
+
+        if tile_m_override.is_none() && !garfield_max6_gpu_force_sparse() {
+            let total_tile_pairs: u64 = active_tiles
+                .iter()
+                .map(|&((ti, tj), _)| {
+                    let a0 = ti * tile_m;
+                    let m_a = (a0 + tile_m).min(n_unique) - a0;
+                    let b0 = tj * tile_m;
+                    let m_b = (b0 + tile_m).min(n_unique) - b0;
+                    if ti == tj {
+                        (m_a as u64).saturating_mul(m_a.saturating_sub(1) as u64) / 2
+                    } else {
+                        (m_a as u64).saturating_mul(m_b as u64)
+                    }
+                })
+                .sum();
+            let total_unit_pairs: u64 = pairs_evaluated_by_unit.iter().map(|&p| p as u64).sum();
+            if total_tile_pairs > 0 && total_unit_pairs.saturating_mul(2) < total_tile_pairs {
+                return Err(
+                    "Garfield max6 batch tile density too sparse for GPU; using CPU cursor merge"
+                        .to_string(),
+                );
+            }
+        }
+
+        let mut scores_buf = vec![0.0_f32; tile_m.saturating_mul(tile_m)];
+        let mut tile_gen = vec![0u32; tile_m.saturating_mul(tile_m)];
+        let mut gen = 0u32;
+
+        for ((ti, tj), active_units) in active_tiles {
+            let a0 = ti * tile_m;
+            let a1 = (a0 + tile_m).min(n_unique);
+            let m_a = a1 - a0;
+            let b0 = tj * tile_m;
+            let b1 = (b0 + tile_m).min(n_unique);
+            let m_b = b1 - b0;
+            let same_ab = ti == tj;
+            ctx.max6_pair_tile_f32(
+                &bits_unique[a0 * row_words..a1 * row_words],
+                &n1_u32[a0..a1],
+                &y1_f32[a0..a1],
+                None,
+                m_a,
+                &bits_unique[b0 * row_words..b1 * row_words],
+                &n1_u32[b0..b1],
+                &y1_f32[b0..b1],
+                None,
+                m_b,
+                row_words,
+                &y_f32,
+                n_samples,
+                total_y_f32,
+                min_cell,
+                true,
+                same_ab,
+                &mut scores_buf[..m_a * m_b],
+            )?;
+
+            gen = gen.wrapping_add(1);
+            if gen == 0 {
+                tile_gen.fill(0);
+                gen = 1;
+            }
+
+            for (u, a_start, a_end, b_start, b_end) in active_units {
+                let slots = margin_slots_by_unit[u].as_slice();
+                let groups = units[u].pair_groups;
+                let admitter = &mut admitters[u];
+                for la in a_start..a_end {
+                    let li = slots[la] - a0;
+                    let ga = groups.map(|g| g[la]);
+                    let row_off = li * m_b;
+                    let lb_start = if same_ab { la + 1 } else { b_start };
+                    let lb_end = if same_ab { a_end } else { b_end };
+                    for lb in lb_start..lb_end {
+                        if let (Some(g_a), Some(g_slice)) = (ga, groups) {
+                            if g_slice[lb] == g_a {
+                                continue;
+                            }
+                        }
+                        let lj = slots[lb] - b0;
+                        let cell = row_off + lj;
+                        let s = scores_buf[cell];
+                        if !s.is_finite() || s < -1.5 {
+                            return Err(
+                                "Garfield max6 GPU arithmetic anomaly; falling back to CPU"
+                                    .to_string(),
+                            );
+                        }
+                        if s < 0.0 {
+                            continue;
+                        }
+                        if tile_gen[cell] != gen {
+                            tile_gen[cell] = gen;
+                            pairs_scored_unique = pairs_scored_unique.saturating_add(1);
+                        }
+                        score_offers = score_offers.saturating_add(1);
+                        pairs_scored_by_unit[u] = pairs_scored_by_unit[u].saturating_add(1);
+                        admitter.offer(s, la, lb)?;
+                    }
+                }
+            }
+        }
+    }
+    let scan_merge_wall_seconds = scan_started.elapsed().as_secs_f64();
+
+    let finalize_started = Instant::now();
+    let mut results = Vec::with_capacity(units.len());
+    for (u, (unit, admitter)) in units.iter().zip(admitters.into_iter()).enumerate() {
+        let finalist_pairs = admitter.into_pairs()?;
+        let mut candidates = Vec::with_capacity(finalist_pairs.len());
+        for (first_local, second_local) in finalist_pairs {
+            let first_global = unit.selected_global_rows[first_local];
+            let second_global = unit.selected_global_rows[second_local];
+            let first_start = first_global * row_words;
+            let second_start = second_global * row_words;
+            let first_row = &bits_flat[first_start..first_start + needed_words];
+            let second_row = &bits_flat[second_start..second_start + needed_words];
+            let stats = one_cell_sufficient_stats_packed_no_valid(
+                first_row,
+                second_row,
+                needed_words,
+                sample_tail,
+                residual,
+                margin_slots_by_unit[u][first_local],
+                margin_slots_by_unit[u][second_local],
+                margins,
+                lookup,
+            );
+            let derived = derive_proposal_scores(stats, ResidualProposalMode::Max6);
+            let Some(best_gate) =
+                best_gate_for_proposal(&derived, ResidualProposalMode::Max6, true)
+            else {
+                continue;
+            };
+            candidates.push(ResidualScreenCandidate {
+                first: first_local,
+                second: second_local,
+                best_gate,
+                proposal_score: best_gate.score,
+                proposal_source: ResidualProposalSource::Max6,
+                stats,
+                derived,
+            });
+        }
+        candidates.sort_unstable_by(|left, right| candidate_cmp(right, left));
+        candidates.truncate(top_k);
+        results.push(ResidualScreenResult {
+            candidates,
+            pairs_evaluated: pairs_evaluated_by_unit[u],
+            pairs_scored: pairs_scored_by_unit[u],
+            n_rows: unit.selected_global_rows.len(),
+            n_samples,
+        });
+    }
+    Ok(ResidualScreenBatchResult {
+        units: results,
+        pairs_scored_unique,
+        score_offers,
+        used_direct_fallback: false,
+        timing: ResidualScreenBatchTiming {
+            prepare_wall_seconds,
+            scan_merge_wall_seconds,
+            finalize_wall_seconds: finalize_started.elapsed().as_secs_f64(),
+            source_rows: source_rows_len,
+            memberships: membership_count,
+            parallel: false,
+            ..Default::default()
+        },
+    })
 }
 
 #[cfg(test)]
@@ -5758,5 +7046,803 @@ mod tests {
             Some(expected)
         );
         assert_eq!(candidate.proposal_score, expected);
+    }
+
+    fn assert_f64_bit_eq(got: f64, want: f64, ctx: &str) {
+        if got.is_nan() && want.is_nan() {
+            return;
+        }
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "{ctx}: got={got:?}, want={want:?}"
+        );
+    }
+
+    fn assert_opt_f64_bit_eq(got: Option<f64>, want: Option<f64>, ctx: &str) {
+        match (got, want) {
+            (None, None) => {}
+            (Some(a), Some(b)) => assert_f64_bit_eq(a, b, ctx),
+            _ => panic!("{ctx}: got={got:?}, want={want:?}"),
+        }
+    }
+
+    fn assert_screen_result_eq(got: &ResidualScreenResult, want: &ResidualScreenResult) {
+        assert_eq!(got.pairs_evaluated, want.pairs_evaluated, "pairs_evaluated");
+        assert_eq!(got.pairs_scored, want.pairs_scored, "pairs_scored");
+        assert_eq!(got.n_rows, want.n_rows, "n_rows");
+        assert_eq!(got.n_samples, want.n_samples, "n_samples");
+        assert_eq!(
+            got.candidates.len(),
+            want.candidates.len(),
+            "candidates.len()"
+        );
+        for (idx, (g, w)) in got
+            .candidates
+            .iter()
+            .zip(want.candidates.iter())
+            .enumerate()
+        {
+            assert_eq!((g.first, g.second), (w.first, w.second), "cand[{idx}]");
+            assert_eq!(g.best_gate.gate, w.best_gate.gate, "cand[{idx}].gate");
+            assert_eq!(g.best_gate.n_hit, w.best_gate.n_hit, "cand[{idx}].n_hit");
+            assert_f64_bit_eq(g.best_gate.score, w.best_gate.score, "best_gate.score");
+            assert_f64_bit_eq(
+                g.best_gate.signed_score,
+                w.best_gate.signed_score,
+                "best_gate.signed_score",
+            );
+            assert_f64_bit_eq(g.proposal_score, w.proposal_score, "proposal_score");
+            assert_eq!(
+                g.proposal_source, w.proposal_source,
+                "cand[{idx}].proposal_source"
+            );
+            assert_eq!(g.stats.counts, w.stats.counts, "cand[{idx}].counts");
+            assert_eq!(g.stats.n_valid, w.stats.n_valid, "cand[{idx}].n_valid");
+            for cell in 0..4 {
+                assert_f64_bit_eq(g.stats.sums[cell], w.stats.sums[cell], "stats.sums");
+            }
+            for gate_idx in 0..5 {
+                let gl = g.derived.logic5[gate_idx];
+                let wl = w.derived.logic5[gate_idx];
+                assert_eq!(gl.gate, wl.gate, "logic5[{gate_idx}].gate");
+                assert_eq!(gl.n_hit, wl.n_hit, "logic5[{gate_idx}].n_hit");
+                assert_f64_bit_eq(gl.score, wl.score, "logic5.score");
+                assert_f64_bit_eq(gl.signed_score, wl.signed_score, "logic5.signed_score");
+            }
+            assert_opt_f64_bit_eq(
+                g.derived.dosage_interaction_contrast,
+                w.derived.dosage_interaction_contrast,
+                "dosage_interaction_contrast",
+            );
+            assert_opt_f64_bit_eq(
+                g.derived.dosage_interaction_standardized_score,
+                w.derived.dosage_interaction_standardized_score,
+                "dosage_interaction_standardized_score",
+            );
+            assert_opt_f64_bit_eq(
+                g.derived.dosage_product_score,
+                w.derived.dosage_product_score,
+                "dosage_product_score",
+            );
+            assert_opt_f64_bit_eq(
+                g.derived.dosage_product_signed_score,
+                w.derived.dosage_product_signed_score,
+                "dosage_product_signed_score",
+            );
+        }
+    }
+
+    #[test]
+    fn garfield_max6_gpu_single_unit_matches_cpu_with_and_without_groups_and_min_cell() {
+        let Ok(ctx) = Bed2BitGpuContext::global() else {
+            return;
+        };
+        let n_samples = 135usize;
+        let n_rows = 42usize;
+        let row_words = words_for_samples(n_samples);
+        let mut rows = Vec::with_capacity(n_rows);
+        for r in 0..n_rows {
+            let values = (0..n_samples)
+                .map(|s| (s * 29 + r * 19 + (s / 5) * 7) % 103 < (32 + (r % 35)))
+                .collect::<Vec<_>>();
+            rows.push(pack(values.as_slice()));
+        }
+        let bits_flat = rows.concat();
+        let residual = (0..n_samples)
+            .map(|s| ((s * 41 % 97) as f64 - 48.0) * 0.05)
+            .collect::<Vec<_>>();
+        let lookup = PackedYSumLookup::build(&residual, n_samples).unwrap();
+        let margins =
+            OneCellMargins::build(&bits_flat, row_words, n_rows, &residual, n_samples, &lookup)
+                .unwrap();
+        let groups = (0..n_rows).map(|r| r % 3).collect::<Vec<_>>();
+
+        for &(use_groups, min_cell, include_xor) in &[
+            (false, 0usize, true),
+            (false, 8usize, true),
+            (true, 5usize, true),
+            (true, 5usize, false),
+        ] {
+            let grp = use_groups.then_some(groups.as_slice());
+            let cpu =
+                scan_residual_pairs_packed_with_mode_and_kernel_with_context_and_groups_threshold(
+                    &bits_flat,
+                    None,
+                    row_words,
+                    n_rows,
+                    &residual,
+                    n_samples,
+                    15,
+                    include_xor,
+                    ResidualProposalMode::Max6,
+                    ResidualScreenKernel::OneCell,
+                    &lookup,
+                    Some(margins.clone()),
+                    grp,
+                    min_cell,
+                    None,
+                    false,
+                )
+                .unwrap();
+            let gpu = try_scan_residual_pairs_max6_gpu(
+                &ctx,
+                &bits_flat,
+                row_words,
+                n_rows,
+                &residual,
+                n_samples,
+                15,
+                include_xor,
+                &lookup,
+                &margins,
+                grp,
+                min_cell,
+                None,
+                cpu.pairs_evaluated,
+                Some(16),
+            )
+            .unwrap();
+            assert_screen_result_eq(&gpu, &cpu);
+        }
+
+        let full =
+            scan_residual_pairs_packed_with_mode_and_kernel_with_context_and_groups_threshold(
+                &bits_flat,
+                None,
+                row_words,
+                n_rows,
+                &residual,
+                n_samples,
+                1000,
+                true,
+                ResidualProposalMode::Max6,
+                ResidualScreenKernel::OneCell,
+                &lookup,
+                Some(margins.clone()),
+                Some(groups.as_slice()),
+                5,
+                None,
+                false,
+            )
+            .unwrap();
+        let thr = full.candidates[5].proposal_score;
+        let cpu_thr =
+            scan_residual_pairs_packed_with_mode_and_kernel_with_context_and_groups_threshold(
+                &bits_flat,
+                None,
+                row_words,
+                n_rows,
+                &residual,
+                n_samples,
+                1,
+                true,
+                ResidualProposalMode::Max6,
+                ResidualScreenKernel::OneCell,
+                &lookup,
+                Some(margins.clone()),
+                Some(groups.as_slice()),
+                5,
+                Some(thr),
+                false,
+            )
+            .unwrap();
+        let gpu_thr = try_scan_residual_pairs_max6_gpu(
+            &ctx,
+            &bits_flat,
+            row_words,
+            n_rows,
+            &residual,
+            n_samples,
+            1,
+            true,
+            &lookup,
+            &margins,
+            Some(groups.as_slice()),
+            5,
+            Some(thr),
+            cpu_thr.pairs_evaluated,
+            Some(16),
+        )
+        .unwrap();
+        assert_screen_result_eq(&gpu_thr, &cpu_thr);
+    }
+
+    #[test]
+    fn garfield_max6_gpu_batch_matches_cpu_overlapping_units_with_local_groups() {
+        let Ok(ctx) = Bed2BitGpuContext::global() else {
+            return;
+        };
+        let n_samples = 135usize;
+        let row_words = words_for_samples(n_samples);
+        let mut rows = Vec::new();
+        for row in 0..48usize {
+            let values = (0..n_samples)
+                .map(|sample| (sample * 31 + row * 17 + sample / 7) % 101 < (35 + (row % 30)))
+                .collect::<Vec<_>>();
+            rows.push(pack(values.as_slice()));
+        }
+        let bits_flat = rows.concat();
+        let residual = (0..n_samples)
+            .map(|sample| ((sample * 37 % 103) as f64 - 51.0) / 13.0)
+            .collect::<Vec<_>>();
+        let lookup = PackedYSumLookup::build(&residual, n_samples).unwrap();
+        let margin_rows = (0..rows.len()).collect::<Vec<_>>();
+        let margin_table = OneCellMarginTable::build_for_rows(
+            &bits_flat,
+            row_words,
+            margin_rows.as_slice(),
+            &residual,
+            n_samples,
+            &lookup,
+        )
+        .unwrap();
+        let unit_rows = [
+            (0..36usize).collect::<Vec<_>>(),
+            (12..44usize).collect::<Vec<_>>(),
+            (28..48usize).collect::<Vec<_>>(),
+        ];
+        let groups_a = (0..36usize).map(|r| r % 2).collect::<Vec<_>>();
+        let groups_b = (0..32usize).map(|r| r % 3).collect::<Vec<_>>();
+        let units = [
+            ResidualScreenBatchUnit {
+                selected_global_rows: &unit_rows[0],
+                pair_groups: Some(groups_a.as_slice()),
+            },
+            ResidualScreenBatchUnit {
+                selected_global_rows: &unit_rows[1],
+                pair_groups: Some(groups_b.as_slice()),
+            },
+            ResidualScreenBatchUnit {
+                selected_global_rows: &unit_rows[2],
+                pair_groups: None,
+            },
+        ];
+        let cpu = scan_residual_pairs_packed_max6_batch(
+            bits_flat.as_slice(),
+            row_words,
+            &units,
+            residual.as_slice(),
+            n_samples,
+            12,
+            5,
+            &lookup,
+            &margin_table,
+            false,
+        )
+        .unwrap();
+
+        let mut all_rows = Vec::new();
+        for u in &units {
+            all_rows.extend_from_slice(u.selected_global_rows);
+        }
+        all_rows.sort_unstable();
+        all_rows.dedup();
+        let margins = margin_table.select(all_rows.as_slice()).unwrap();
+        let margin_slots_by_unit: Vec<Vec<usize>> = units
+            .iter()
+            .map(|u| {
+                u.selected_global_rows
+                    .iter()
+                    .map(|g| all_rows.binary_search(g).unwrap())
+                    .collect()
+            })
+            .collect();
+        let pairs_evaluated_by_unit: Vec<usize> = units
+            .iter()
+            .map(residual_batch_unit_pairs_evaluated)
+            .collect();
+        let gpu = try_scan_residual_pairs_max6_batch_gpu(
+            &ctx,
+            bits_flat.as_slice(),
+            row_words,
+            &units,
+            all_rows.as_slice(),
+            &margins,
+            margin_slots_by_unit.as_slice(),
+            pairs_evaluated_by_unit.as_slice(),
+            residual.as_slice(),
+            n_samples,
+            12,
+            5,
+            &lookup,
+            0.0,
+            all_rows.len(),
+            all_rows.len(),
+            Some(16),
+        )
+        .unwrap();
+
+        assert_eq!(gpu.units.len(), cpu.units.len());
+        for (g_u, c_u) in gpu.units.iter().zip(cpu.units.iter()) {
+            assert_screen_result_eq(g_u, c_u);
+        }
+        assert_eq!(gpu.pairs_scored_unique, cpu.pairs_scored_unique);
+        assert_eq!(gpu.score_offers, cpu.score_offers);
+    }
+
+    #[test]
+    fn garfield_max6_gpu_top1_recovers_fp64_winner_among_24_fp32_ties() {
+        let Ok(ctx) = Bed2BitGpuContext::global() else {
+            return;
+        };
+        let n_samples = 256usize;
+        let n_rows = 25usize;
+        let row_words = words_for_samples(n_samples);
+
+        // Tiny FP64 ramp that vanishes in f32 (1.0 + 256e-11 rounds to 1.0_f32),
+        // making all 24 pairs (0, 1..=24) tie bit-identically in FP32 while
+        // pair (0, 24) has the strictly highest exact FP64 score.
+        let residual: Vec<f64> = (0..n_samples)
+            .map(|s| {
+                if s < 128 {
+                    1.0 + (s as f64) * 1.0e-11
+                } else {
+                    -1.0 + ((s - 128) as f64) * 1.0e-11
+                }
+            })
+            .collect();
+        let mut rows = Vec::with_capacity(n_rows);
+        let row0: Vec<bool> = (0..n_samples)
+            .map(|s| s < 80 || (128..176).contains(&s))
+            .collect();
+        rows.push(pack(&row0));
+        for r in 1..n_rows {
+            let vals: Vec<bool> = (0..n_samples)
+                .map(|s| {
+                    (r..(r + 48)).contains(&s)
+                        || ((128 + r)..(144 + r)).contains(&s)
+                        || (96..112).contains(&s)
+                        || (192..224).contains(&s)
+                })
+                .collect();
+            rows.push(pack(&vals));
+        }
+        let bits_flat = rows.concat();
+        let groups: Vec<usize> = (0..n_rows).map(|r| usize::from(r > 0)).collect();
+        let lookup = PackedYSumLookup::build(&residual, n_samples).unwrap();
+        let margins =
+            OneCellMargins::build(&bits_flat, row_words, n_rows, &residual, n_samples, &lookup)
+                .unwrap();
+
+        let cpu =
+            scan_residual_pairs_packed_with_mode_and_kernel_with_context_and_groups_threshold(
+                &bits_flat,
+                None,
+                row_words,
+                n_rows,
+                &residual,
+                n_samples,
+                1,
+                true,
+                ResidualProposalMode::Max6,
+                ResidualScreenKernel::OneCell,
+                &lookup,
+                Some(margins.clone()),
+                Some(groups.as_slice()),
+                0,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(cpu.pairs_evaluated, 24);
+        assert_eq!(cpu.candidates.len(), 1);
+        assert_eq!((cpu.candidates[0].first, cpu.candidates[0].second), (0, 24));
+
+        let gpu = try_scan_residual_pairs_max6_gpu(
+            &ctx,
+            &bits_flat,
+            row_words,
+            n_rows,
+            &residual,
+            n_samples,
+            1,
+            true,
+            &lookup,
+            &margins,
+            Some(groups.as_slice()),
+            0,
+            None,
+            cpu.pairs_evaluated,
+            Some(32),
+        )
+        .unwrap();
+        assert_screen_result_eq(&gpu, &cpu);
+    }
+
+    #[test]
+    fn garfield_max6_gpu_large_min_cell_does_not_overflow_signed_i32() {
+        let Ok(ctx) = Bed2BitGpuContext::global() else {
+            return;
+        };
+        let n_samples = 256usize;
+        let n_rows = 8usize;
+        let row_words = words_for_samples(n_samples);
+        let mut rows = Vec::with_capacity(n_rows);
+        for r in 0..n_rows {
+            let vals: Vec<bool> = (0..n_samples)
+                .map(|s| (s * 17 + r * 13) % 100 < 50)
+                .collect();
+            rows.push(pack(&vals));
+        }
+        let bits_flat = rows.concat();
+        let residual: Vec<f64> = (0..n_samples)
+            .map(|s| ((s * 31 % 89) as f64 - 44.0) * 0.05)
+            .collect();
+        let lookup = PackedYSumLookup::build(&residual, n_samples).unwrap();
+        let margins =
+            OneCellMargins::build(&bits_flat, row_words, n_rows, &residual, n_samples, &lookup)
+                .unwrap();
+        let huge_min_cell = 1usize << 31;
+
+        // 1. Scanner-level fast empty return matches CPU.
+        let gpu = try_scan_residual_pairs_max6_gpu(
+            &ctx,
+            &bits_flat,
+            row_words,
+            n_rows,
+            &residual,
+            n_samples,
+            10,
+            true,
+            &lookup,
+            &margins,
+            None,
+            huge_min_cell,
+            None,
+            n_rows * (n_rows - 1) / 2,
+            Some(8),
+        )
+        .unwrap();
+        assert_eq!(gpu.pairs_scored, 0);
+        assert!(gpu.candidates.is_empty());
+
+        // 2. Direct native kernel call must also reject min_cell = 2^31 without i32 overflow.
+        let y_f32: Vec<f32> = residual.iter().map(|&v| v as f32).collect();
+        let n1_u32: Vec<u32> = margins.counts.iter().map(|&c| c as u32).collect();
+        let y1_f32: Vec<f32> = margins.sums.iter().map(|&s| s as f32).collect();
+        let mut out_scores = vec![0.0_f32; n_rows * n_rows];
+        ctx.max6_pair_tile_f32(
+            &bits_flat,
+            &n1_u32,
+            &y1_f32,
+            None,
+            n_rows,
+            &bits_flat,
+            &n1_u32,
+            &y1_f32,
+            None,
+            n_rows,
+            row_words,
+            &y_f32,
+            n_samples,
+            margins.total_y as f32,
+            huge_min_cell,
+            true,
+            true,
+            &mut out_scores,
+        )
+        .unwrap();
+        assert!(out_scores.iter().all(|&s| s < 0.0));
+    }
+
+    #[test]
+    fn garfield_max6_gpu_large_residual_scale_matches_cpu_without_overflow() {
+        let Ok(ctx) = Bed2BitGpuContext::global() else {
+            return;
+        };
+        // Reproduces the 128-row x 256-sample large-scale residual case where
+        // unnormalized FP32 intermediates overflow (~7.68e36 score).
+        let n_samples = 256usize;
+        let n_rows = 128usize;
+        let row_words = words_for_samples(n_samples);
+        let mut rows = Vec::with_capacity(n_rows);
+        for r in 0..n_rows {
+            let values = (0..n_samples)
+                .map(|s| ((s + r * 3) & 1) == 0)
+                .collect::<Vec<_>>();
+            rows.push(pack(values.as_slice()));
+        }
+        let bits_flat = rows.concat();
+        let residual = (0..n_samples)
+            .map(|s| {
+                if (s & 1) == 0 {
+                    1.0e18_f64
+                } else {
+                    -1.0e18_f64
+                }
+            })
+            .collect::<Vec<_>>();
+        let lookup = PackedYSumLookup::build(&residual, n_samples).unwrap();
+        let margins =
+            OneCellMargins::build(&bits_flat, row_words, n_rows, &residual, n_samples, &lookup)
+                .unwrap();
+
+        let cpu =
+            scan_residual_pairs_packed_with_mode_and_kernel_with_context_and_groups_threshold(
+                &bits_flat,
+                None,
+                row_words,
+                n_rows,
+                &residual,
+                n_samples,
+                1,
+                true,
+                ResidualProposalMode::Max6,
+                ResidualScreenKernel::OneCell,
+                &lookup,
+                Some(margins.clone()),
+                None,
+                0,
+                None,
+                false,
+            )
+            .unwrap();
+        let gpu = try_scan_residual_pairs_max6_gpu(
+            &ctx,
+            &bits_flat,
+            row_words,
+            n_rows,
+            &residual,
+            n_samples,
+            1,
+            true,
+            &lookup,
+            &margins,
+            None,
+            0,
+            None,
+            cpu.pairs_evaluated,
+            Some(64),
+        )
+        .unwrap();
+        assert_screen_result_eq(&gpu, &cpu);
+
+        // Direct native call with extreme scale (y ~ 1e20 => score ~ 1e42 > f32::MAX)
+        // must report the -2.0f arithmetic overflow sentinel rather than -1.0f.
+        let extreme_y = (0..n_samples)
+            .map(|s| {
+                if (s & 1) == 0 {
+                    1.0e20_f32
+                } else {
+                    -1.0e20_f32
+                }
+            })
+            .collect::<Vec<_>>();
+        let n1_u32: Vec<u32> = margins.counts[..2].iter().map(|&c| c as u32).collect();
+        let y1_f32 = vec![1.28e22_f32, -1.28e22_f32];
+        let mut out_scores = vec![0.0_f32; 4];
+        ctx.max6_pair_tile_f32(
+            &bits_flat[..2 * row_words],
+            &n1_u32,
+            &y1_f32,
+            None,
+            2,
+            &bits_flat[..2 * row_words],
+            &n1_u32,
+            &y1_f32,
+            None,
+            2,
+            row_words,
+            &extreme_y,
+            n_samples,
+            0.0_f32,
+            0,
+            true,
+            true,
+            &mut out_scores,
+        )
+        .unwrap();
+        assert!(
+            !out_scores[1].is_finite() || out_scores[1] < -1.5,
+            "expected arithmetic anomaly sentinel for >f32::MAX score, got {}",
+            out_scores[1]
+        );
+    }
+
+    #[test]
+    fn garfield_max6_gpu_filtered_multitile_and_progress_match_cpu() {
+        let Ok(ctx) = Bed2BitGpuContext::global() else {
+            return;
+        };
+        let n_samples = 135usize;
+        let n_rows = 48usize;
+        let row_words = words_for_samples(n_samples);
+        let mut rows = Vec::with_capacity(n_rows);
+        for r in 0..n_rows {
+            let values = (0..n_samples)
+                .map(|s| (s * 31 + r * 23 + (s / 7) * 11) % 97 < (30 + (r % 37)))
+                .collect::<Vec<_>>();
+            rows.push(pack(values.as_slice()));
+        }
+        let bits_flat = rows.concat();
+        let residual = (0..n_samples)
+            .map(|s| ((s * 37 % 89) as f64 - 44.0) * 0.04)
+            .collect::<Vec<_>>();
+        let lookup = PackedYSumLookup::build(&residual, n_samples).unwrap();
+        let margins =
+            OneCellMargins::build(&bits_flat, row_words, n_rows, &residual, n_samples, &lookup)
+                .unwrap();
+        let groups = (0..n_rows).map(|r| r % 4).collect::<Vec<_>>();
+
+        let cpu =
+            scan_residual_pairs_packed_with_mode_and_kernel_with_context_and_groups_threshold(
+                &bits_flat,
+                None,
+                row_words,
+                n_rows,
+                &residual,
+                n_samples,
+                8,
+                true,
+                ResidualProposalMode::Max6,
+                ResidualScreenKernel::OneCell,
+                &lookup,
+                Some(margins.clone()),
+                Some(groups.as_slice()),
+                5,
+                None,
+                false,
+            )
+            .unwrap();
+
+        let mut progress_events = Vec::<(usize, usize)>::new();
+        let mut cb = |done: usize, total: usize| -> Result<(), String> {
+            progress_events.push((done, total));
+            Ok(())
+        };
+        // tile_m = 12 => 4x4 upper-triangle = 10 tiles, exercising device-side
+        // filtered emission on tiles 1..9 after tile 0 seeds admitter.s_admit.
+        let gpu = try_scan_residual_pairs_max6_gpu_with_progress(
+            &ctx,
+            &bits_flat,
+            row_words,
+            n_rows,
+            &residual,
+            n_samples,
+            8,
+            true,
+            &lookup,
+            &margins,
+            Some(groups.as_slice()),
+            5,
+            None,
+            cpu.pairs_evaluated,
+            Some(12),
+            &mut Some(&mut cb),
+        )
+        .unwrap();
+        assert_screen_result_eq(&gpu, &cpu);
+        assert!(
+            progress_events.len() >= 2,
+            "expected tile progress notifications"
+        );
+        assert_eq!(
+            progress_events.first().copied(),
+            Some((0, cpu.pairs_evaluated))
+        );
+        assert_eq!(
+            progress_events.last().copied(),
+            Some((cpu.pairs_evaluated, cpu.pairs_evaluated))
+        );
+        assert!(
+            progress_events[..progress_events.len() - 1]
+                .iter()
+                .all(|&(done, total)| done < total && total == cpu.pairs_evaluated),
+            "grouped tile progress must not hit 100% prematurely: {progress_events:?}"
+        );
+    }
+
+    #[test]
+    fn garfield_max6_gpu_block_sparse_batch_matches_cpu() {
+        let Ok(ctx) = Bed2BitGpuContext::global() else {
+            return;
+        };
+        // Narrow-band overlapping sliding windows (8 windows x 36 rows, stride 20)
+        // exercising 16x16 Block-Sparse GPU batch evaluation + parallel per-unit reduction.
+        let n_samples = 135usize;
+        let n_total_rows = 176usize;
+        let row_words = words_for_samples(n_samples);
+        let mut rows = Vec::with_capacity(n_total_rows);
+        for r in 0..n_total_rows {
+            let values = (0..n_samples)
+                .map(|s| (s * 29 + r * 17 + (s / 5) * 13) % 101 < (34 + (r % 33)))
+                .collect::<Vec<_>>();
+            rows.push(pack(values.as_slice()));
+        }
+        let bits_flat = rows.concat();
+        let residual = (0..n_samples)
+            .map(|s| ((s * 43 % 97) as f64 - 48.0) * 0.04)
+            .collect::<Vec<_>>();
+        let lookup = PackedYSumLookup::build(&residual, n_samples).unwrap();
+        let all_rows = (0..n_total_rows).collect::<Vec<_>>();
+        let margin_table = OneCellMarginTable::build_for_rows(
+            &bits_flat, row_words, &all_rows, &residual, n_samples, &lookup,
+        )
+        .unwrap();
+
+        let unit_rows: Vec<Vec<usize>> = (0..8usize)
+            .map(|w| (w * 20..w * 20 + 36).collect())
+            .collect();
+        let group_vecs: Vec<Vec<usize>> = (0..8usize)
+            .map(|w| (0..36usize).map(|i| (i + w) % 3).collect())
+            .collect();
+        let units: Vec<ResidualScreenBatchUnit<'_>> = (0..8usize)
+            .map(|w| ResidualScreenBatchUnit {
+                selected_global_rows: unit_rows[w].as_slice(),
+                pair_groups: if w % 2 == 0 {
+                    Some(group_vecs[w].as_slice())
+                } else {
+                    None
+                },
+            })
+            .collect();
+
+        let cpu = scan_residual_pairs_packed_max6_batch(
+            &bits_flat,
+            row_words,
+            &units,
+            &residual,
+            n_samples,
+            10,
+            4,
+            &lookup,
+            &margin_table,
+            false,
+        )
+        .unwrap();
+
+        let margins = margin_table.select(&all_rows).unwrap();
+        let margin_slots_by_unit = unit_rows.clone();
+        let pairs_evaluated_by_unit: Vec<usize> = units
+            .iter()
+            .map(residual_batch_unit_pairs_evaluated)
+            .collect();
+        let gpu = try_scan_residual_pairs_max6_batch_gpu(
+            &ctx,
+            &bits_flat,
+            row_words,
+            &units,
+            &all_rows,
+            &margins,
+            &margin_slots_by_unit,
+            &pairs_evaluated_by_unit,
+            &residual,
+            n_samples,
+            10,
+            4,
+            &lookup,
+            0.0,
+            all_rows.len(),
+            units.iter().map(|u| u.selected_global_rows.len()).sum(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(gpu.pairs_scored_unique, cpu.pairs_scored_unique);
+        assert_eq!(gpu.score_offers, cpu.score_offers);
+        assert_eq!(gpu.units.len(), cpu.units.len());
+        for (g, c) in gpu.units.iter().zip(cpu.units.iter()) {
+            assert_screen_result_eq(g, c);
+        }
     }
 }

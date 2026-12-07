@@ -197,6 +197,9 @@ struct JxMetalBed2BitCtx {
     id<MTLComputePipelineState> pso_resident_ss = nil;
     id<MTLComputePipelineState> pso_resident_ss_batch = nil;
     id<MTLComputePipelineState> pso_resident_ss_batch_bin = nil;
+    id<MTLComputePipelineState> pso_garfield_lut4 = nil;
+    id<MTLComputePipelineState> pso_garfield_max6_bitset = nil;
+    id<MTLComputePipelineState> pso_garfield_max6_blocks = nil;
     std::string device_name;
     uint64_t max_working_set_bytes = 0;
 
@@ -717,6 +720,9 @@ JxMetalBed2BitCtx* jx_metal_bed2bit_create(
         ctx->pso_resident_ss = make_pso(device, lib, "bed2bit_resident_ss", err_buf, err_cap);
         ctx->pso_resident_ss_batch = make_pso(device, lib, "bed2bit_resident_ss_batch", err_buf, err_cap);
         ctx->pso_resident_ss_batch_bin = make_pso(device, lib, "bed2bit_resident_ss_batch_bin", err_buf, err_cap);
+        ctx->pso_garfield_lut4 = make_pso(device, lib, "garfield_build_lut4_i32", err_buf, err_cap);
+        ctx->pso_garfield_max6_bitset = make_pso(device, lib, "garfield_max6_bitset_f32", err_buf, err_cap);
+        ctx->pso_garfield_max6_blocks = make_pso(device, lib, "garfield_max6_bitset_blocks_f32", err_buf, err_cap);
 
         if (!ctx->pso_gemv_k1 || !ctx->pso_fwd_sg8 || !ctx->pso_fwd_sg16 || !ctx->pso_fwd_sg32 ||
             !ctx->pso_zt_k1 || !ctx->pso_red_k1 || !ctx->pso_zt_sg8 || !ctx->pso_zt_sg16 ||
@@ -725,7 +731,8 @@ JxMetalBed2BitCtx* jx_metal_bed2bit_create(
             !ctx->pso_unpack_panel_slice || !ctx->pso_ld_diag_std || !ctx->pso_ld_to_r2_sym ||
             !ctx->pso_unpack_panel_indexed || !ctx->pso_panel_row_sumsq ||
             !ctx->pso_unpack_panel_f16 || !ctx->pso_resident_ss ||
-            !ctx->pso_resident_ss_batch || !ctx->pso_resident_ss_batch_bin) {
+            !ctx->pso_resident_ss_batch || !ctx->pso_resident_ss_batch_bin ||
+            !ctx->pso_garfield_lut4 || !ctx->pso_garfield_max6_bitset || !ctx->pso_garfield_max6_blocks) {
             delete ctx;
             return nullptr;
         }
@@ -3687,6 +3694,497 @@ int jx_metal_bed2bit_ld_syrk_f32(
             }
         }
         return 1;
+    }
+}
+
+struct GarfieldBuildLut4Params {
+    uint32_t n;
+    float inv_scale;
+};
+
+struct GarfieldMax6BitsetParams {
+    uint64_t tail_mask;
+    uint32_t m_a;
+    uint32_t m_b;
+    uint32_t n;
+    uint32_t row_words;
+    uint32_t needed_words;
+    uint32_t min_cell;
+    uint32_t include_xor;
+    uint32_t same_ab;
+    uint32_t has_groups;
+    uint32_t filter_mode;
+    uint32_t max_out;
+    float total_y;
+    float scale;
+    float inv_scale;
+    float min_score;
+    uint32_t _pad0;
+};
+
+static inline size_t align_up_16(size_t v) {
+    return (v + 15u) & ~size_t(15u);
+}
+
+static int metal_max6_pair_tile_impl(
+    JxMetalBed2BitCtx* ctx,
+    const uint64_t* bits_a,
+    const uint32_t* n1_a,
+    const float* y1_a,
+    const uint32_t* groups_a,
+    uint32_t m_a,
+    const uint64_t* bits_b,
+    const uint32_t* n1_b,
+    const float* y1_b,
+    const uint32_t* groups_b,
+    uint32_t m_b,
+    uint32_t row_words,
+    const float* y_f32,
+    uint32_t n,
+    float total_y,
+    uint32_t min_cell,
+    uint32_t include_xor,
+    uint32_t same_ab,
+    bool filter_mode,
+    float min_score,
+    uint32_t* out_pairs_ij,
+    float* out_scores_f32,
+    size_t out_scores_len,
+    uint64_t* out_meta,
+    char* err_buf,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        if (!ctx || !bits_a || !n1_a || !y1_a || !y_f32 || !out_scores_f32 ||
+            m_a == 0u || m_b == 0u || n == 0u || row_words == 0u) {
+            write_err(err_buf, err_cap, "invalid arguments to jx_metal_bed2bit_max6_pair_tile_f32");
+            return -1;
+        }
+        if (filter_mode && (!out_pairs_ij || !out_meta || out_scores_len == 0u ||
+                            !std::isfinite(min_score) || min_score < 0.0f)) {
+            write_err(err_buf, err_cap, "invalid filter arguments to max6_pair_tile_filter_f32");
+            return -1;
+        }
+        if (same_ab != 0u) {
+            if (m_a != m_b) {
+                write_err(err_buf, err_cap, "same_ab requires m_a == m_b");
+                return -1;
+            }
+            bits_b = bits_a;
+            n1_b = n1_a;
+            y1_b = y1_a;
+            groups_b = groups_a;
+        } else if (!bits_b || !n1_b || !y1_b) {
+            write_err(err_buf, err_cap, "null B arguments to max6_pair_tile_f32");
+            return -1;
+        }
+        const uint32_t needed_words = (n + 63u) / 64u;
+        if (row_words < needed_words) {
+            write_err(err_buf, err_cap, "row_words too small in max6_pair_tile_f32");
+            return -2;
+        }
+        const size_t need_out = static_cast<size_t>(m_a) * static_cast<size_t>(m_b);
+        if (!filter_mode && out_scores_len < need_out) {
+            write_err(err_buf, err_cap, "out_scores_f32 too small in max6_pair_tile_f32");
+            return -3;
+        }
+        if (!std::isfinite(total_y)) {
+            write_err(err_buf, err_cap, "non-finite total_y in max6_pair_tile_f32");
+            return -2;
+        }
+        float y_max = 0.0f;
+        for (uint32_t s = 0u; s < n; ++s) {
+            const float v = std::fabs(y_f32[s]);
+            if (!std::isfinite(v)) {
+                write_err(err_buf, err_cap, "non-finite y_f32 in max6_pair_tile_f32");
+                return -2;
+            }
+            if (v > y_max) y_max = v;
+        }
+        for (uint32_t r = 0u; r < m_a; ++r) {
+            if (!std::isfinite(y1_a[r])) {
+                write_err(err_buf, err_cap, "non-finite y1_a in max6_pair_tile_f32");
+                return -2;
+            }
+        }
+        if (same_ab == 0u) {
+            for (uint32_t r = 0u; r < m_b; ++r) {
+                if (!std::isfinite(y1_b[r])) {
+                    write_err(err_buf, err_cap, "non-finite y1_b in max6_pair_tile_f32");
+                    return -2;
+                }
+            }
+        }
+        const float scale = (y_max > 0.0f) ? y_max : 1.0f;
+        const float inv_scale = 1.0f / scale;
+        if (!std::isfinite(inv_scale)) {
+            write_err(err_buf, err_cap, "residual scale underflow in max6_pair_tile_f32");
+            return -2;
+        }
+        const bool has_groups = (groups_a != nullptr && groups_b != nullptr);
+
+        const size_t bits_a_bytes = static_cast<size_t>(m_a) * static_cast<size_t>(row_words) * sizeof(uint64_t);
+        const size_t bits_b_off = align_up_16(bits_a_bytes);
+        const size_t bits_b_bytes = (same_ab != 0u)
+            ? 0u
+            : (static_cast<size_t>(m_b) * static_cast<size_t>(row_words) * sizeof(uint64_t));
+        const size_t packed_total = bits_b_off + bits_b_bytes;
+
+        const size_t off_y = 0u;
+        const size_t off_n1_a = align_up_16(off_y + static_cast<size_t>(n) * sizeof(float));
+        const size_t off_y1_a = align_up_16(off_n1_a + static_cast<size_t>(m_a) * sizeof(uint32_t));
+        const size_t off_n1_b = align_up_16(off_y1_a + static_cast<size_t>(m_a) * sizeof(float));
+        const size_t off_y1_b = align_up_16(off_n1_b + static_cast<size_t>(m_b) * sizeof(uint32_t));
+        const size_t off_grp_a = align_up_16(off_y1_b + static_cast<size_t>(m_b) * sizeof(float));
+        const size_t off_grp_b = has_groups
+            ? align_up_16(off_grp_a + static_cast<size_t>(m_a) * sizeof(uint32_t))
+            : off_grp_a;
+        const size_t meta_total = has_groups
+            ? (off_grp_b + static_cast<size_t>(m_b) * sizeof(uint32_t))
+            : (off_grp_a + 16u);
+
+        const uint32_t n_nibbles = (n + 3u) / 4u;
+        const size_t lut4_bytes = static_cast<size_t>(needed_words) * 256u * sizeof(int32_t);
+        const uint32_t max_out_u32 = filter_mode
+            ? static_cast<uint32_t>(std::min<size_t>(out_scores_len, UINT32_MAX))
+            : 0u;
+        const size_t off_out_scores = filter_mode ? 16u : 0u;
+        const size_t off_out_pairs = filter_mode
+            ? align_up_16(off_out_scores + static_cast<size_t>(max_out_u32) * sizeof(float))
+            : 0u;
+        const size_t out_bytes = filter_mode
+            ? (off_out_pairs + static_cast<size_t>(max_out_u32) * 2u * sizeof(uint32_t))
+            : (need_out * sizeof(float));
+
+        const uint64_t total_need = static_cast<uint64_t>(packed_total)
+            + static_cast<uint64_t>(meta_total)
+            + static_cast<uint64_t>(lut4_bytes)
+            + static_cast<uint64_t>(out_bytes);
+        const uint64_t budget_80 = (ctx->max_working_set_bytes > 0u)
+            ? (ctx->max_working_set_bytes * 4ull / 5ull)
+            : (512ull * 1024ull * 1024ull);
+        if (total_need > budget_80) {
+            write_err(err_buf, err_cap, "max6_pair_tile_f32 exceeds 80% Metal working set budget");
+            return -4;
+        }
+
+        std::lock_guard<std::mutex> lock(ctx->staging_mu);
+        if (!ensure_shared_buffer(ctx->device, ctx->buf_packed, ctx->cap_packed, packed_total, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_luts, ctx->cap_luts, meta_total, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_grm_panel, ctx->cap_grm_panel, lut4_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_out, ctx->cap_out, out_bytes, err_buf, err_cap)) {
+            return -4;
+        }
+
+        uint8_t* p_bits = static_cast<uint8_t*>([ctx->buf_packed contents]);
+        std::memcpy(p_bits, bits_a, bits_a_bytes);
+        if (same_ab == 0u) {
+            std::memcpy(p_bits + bits_b_off, bits_b, bits_b_bytes);
+        }
+        uint8_t* p_meta = static_cast<uint8_t*>([ctx->buf_luts contents]);
+        std::memcpy(p_meta + off_y, y_f32, static_cast<size_t>(n) * sizeof(float));
+        std::memcpy(p_meta + off_n1_a, n1_a, static_cast<size_t>(m_a) * sizeof(uint32_t));
+        std::memcpy(p_meta + off_y1_a, y1_a, static_cast<size_t>(m_a) * sizeof(float));
+        std::memcpy(p_meta + off_n1_b, n1_b, static_cast<size_t>(m_b) * sizeof(uint32_t));
+        std::memcpy(p_meta + off_y1_b, y1_b, static_cast<size_t>(m_b) * sizeof(float));
+        if (has_groups) {
+            std::memcpy(p_meta + off_grp_a, groups_a, static_cast<size_t>(m_a) * sizeof(uint32_t));
+            std::memcpy(p_meta + off_grp_b, groups_b, static_cast<size_t>(m_b) * sizeof(uint32_t));
+        }
+        uint8_t* p_out = static_cast<uint8_t*>([ctx->buf_out contents]);
+        if (filter_mode) {
+            std::memset(p_out, 0, 16u);
+        }
+
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        if (cb == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create command buffer for max6_pair_tile");
+            return -5;
+        }
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create compute encoder for max6_pair_tile");
+            return -6;
+        }
+
+        GarfieldBuildLut4Params lp{n, inv_scale};
+        [enc setComputePipelineState:ctx->pso_garfield_lut4];
+        [enc setBuffer:ctx->buf_luts offset:off_y atIndex:0];
+        [enc setBuffer:ctx->buf_grm_panel offset:0 atIndex:1];
+        [enc setBytes:&lp length:sizeof(lp) atIndex:2];
+        constexpr NSUInteger ltg = 64u;
+        [enc dispatchThreadgroups:MTLSizeMake((n_nibbles + ltg - 1u) / ltg, 1u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(ltg, 1u, 1u)];
+
+        const uint64_t tmask = ((n & 63u) == 0u) ? ~0ull : ((1ull << (n & 63u)) - 1ull);
+        GarfieldMax6BitsetParams bp{
+            tmask, m_a, m_b, n, row_words, needed_words, min_cell, include_xor,
+            same_ab, has_groups ? 1u : 0u, filter_mode ? 1u : 0u, max_out_u32,
+            total_y, scale, inv_scale, min_score, 0u
+        };
+        [enc setComputePipelineState:ctx->pso_garfield_max6_bitset];
+        [enc setBuffer:ctx->buf_packed offset:0 atIndex:0];
+        [enc setBuffer:ctx->buf_packed offset:(same_ab != 0u ? 0u : bits_b_off) atIndex:1];
+        [enc setBuffer:ctx->buf_grm_panel offset:0 atIndex:2];
+        [enc setBuffer:ctx->buf_luts offset:off_n1_a atIndex:3];
+        [enc setBuffer:ctx->buf_luts offset:off_y1_a atIndex:4];
+        [enc setBuffer:ctx->buf_luts offset:off_n1_b atIndex:5];
+        [enc setBuffer:ctx->buf_luts offset:off_y1_b atIndex:6];
+        [enc setBuffer:ctx->buf_luts offset:off_grp_a atIndex:7];
+        [enc setBuffer:ctx->buf_luts offset:off_grp_b atIndex:8];
+        [enc setBuffer:ctx->buf_out offset:off_out_scores atIndex:9];
+        [enc setBuffer:ctx->buf_out offset:off_out_pairs atIndex:10];
+        [enc setBuffer:ctx->buf_out offset:0 atIndex:11];
+        [enc setBytes:&bp length:sizeof(bp) atIndex:12];
+        constexpr NSUInteger stg = 16u;
+        [enc dispatchThreadgroups:MTLSizeMake((m_b + stg - 1u) / stg, (m_a + stg - 1u) / stg, 1u)
+            threadsPerThreadgroup:MTLSizeMake(stg, stg, 1u)];
+        [enc endEncoding];
+
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] != MTLCommandBufferStatusCompleted) {
+            NSError* err = [cb error];
+            std::string msg = "Metal max6_pair_tile command buffer failed";
+            if (err != nil) {
+                msg += ": ";
+                msg += [[err localizedDescription] UTF8String];
+            }
+            write_err(err_buf, err_cap, msg);
+            return -7;
+        }
+        if (filter_mode) {
+            const uint32_t* meta_u32 = reinterpret_cast<const uint32_t*>(p_out);
+            out_meta[0] = static_cast<uint64_t>(meta_u32[0]);
+            out_meta[1] = static_cast<uint64_t>(meta_u32[1]);
+            out_meta[2] = static_cast<uint64_t>(meta_u32[2]);
+            const uint32_t to_copy = std::min(meta_u32[1], max_out_u32);
+            if (to_copy > 0u) {
+                std::memcpy(out_scores_f32, p_out + off_out_scores, static_cast<size_t>(to_copy) * sizeof(float));
+                std::memcpy(out_pairs_ij, p_out + off_out_pairs, static_cast<size_t>(to_copy) * 2u * sizeof(uint32_t));
+            }
+        } else {
+            std::memcpy(out_scores_f32, p_out, out_bytes);
+        }
+        return 0;
+    }
+}
+
+int jx_metal_bed2bit_max6_pair_tile_f32(
+    JxMetalBed2BitCtx* ctx,
+    const uint64_t* bits_a,
+    const uint32_t* n1_a,
+    const float* y1_a,
+    const uint32_t* groups_a,
+    uint32_t m_a,
+    const uint64_t* bits_b,
+    const uint32_t* n1_b,
+    const float* y1_b,
+    const uint32_t* groups_b,
+    uint32_t m_b,
+    uint32_t row_words,
+    const float* y_f32,
+    uint32_t n,
+    float total_y,
+    uint32_t min_cell,
+    uint32_t include_xor,
+    uint32_t same_ab,
+    float* out_scores_f32,
+    size_t out_scores_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    return metal_max6_pair_tile_impl(
+        ctx, bits_a, n1_a, y1_a, groups_a, m_a, bits_b, n1_b, y1_b, groups_b, m_b,
+        row_words, y_f32, n, total_y, min_cell, include_xor, same_ab,
+        false, 0.0f, nullptr, out_scores_f32, out_scores_len, nullptr, err_buf, err_cap
+    );
+}
+
+int jx_metal_bed2bit_max6_pair_tile_filter_f32(
+    JxMetalBed2BitCtx* ctx,
+    const uint64_t* bits_a,
+    const uint32_t* n1_a,
+    const float* y1_a,
+    const uint32_t* groups_a,
+    uint32_t m_a,
+    const uint64_t* bits_b,
+    const uint32_t* n1_b,
+    const float* y1_b,
+    const uint32_t* groups_b,
+    uint32_t m_b,
+    uint32_t row_words,
+    const float* y_f32,
+    uint32_t n,
+    float total_y,
+    uint32_t min_cell,
+    uint32_t include_xor,
+    uint32_t same_ab,
+    float min_score,
+    uint32_t* out_pairs_ij,
+    float* out_scores_f32,
+    size_t max_out,
+    uint64_t* out_meta,
+    char* err_buf,
+    size_t err_cap
+) {
+    return metal_max6_pair_tile_impl(
+        ctx, bits_a, n1_a, y1_a, groups_a, m_a, bits_b, n1_b, y1_b, groups_b, m_b,
+        row_words, y_f32, n, total_y, min_cell, include_xor, same_ab,
+        true, min_score, out_pairs_ij, out_scores_f32, max_out, out_meta, err_buf, err_cap
+    );
+}
+
+int jx_metal_bed2bit_max6_pair_blocks_f32(
+    JxMetalBed2BitCtx* ctx,
+    const uint64_t* bits,
+    const uint32_t* n1,
+    const float* y1,
+    uint32_t m_rows,
+    uint32_t row_words,
+    const float* y_f32,
+    uint32_t n,
+    float total_y,
+    uint32_t min_cell,
+    uint32_t include_xor,
+    const uint32_t* block_list,
+    uint32_t num_blocks,
+    float* out_scores_f32,
+    size_t out_scores_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        if (!ctx || !bits || !n1 || !y1 || !y_f32 || !block_list || !out_scores_f32 ||
+            m_rows == 0u || n == 0u || row_words == 0u || num_blocks == 0u) {
+            write_err(err_buf, err_cap, "invalid arguments to jx_metal_bed2bit_max6_pair_blocks_f32");
+            return -1;
+        }
+        const uint32_t needed_words = (n + 63u) / 64u;
+        if (row_words < needed_words) {
+            write_err(err_buf, err_cap, "row_words too small in max6_pair_blocks_f32");
+            return -2;
+        }
+        const size_t need_out = static_cast<size_t>(num_blocks) * 256u;
+        if (out_scores_len < need_out) {
+            write_err(err_buf, err_cap, "out_scores_f32 too small in max6_pair_blocks_f32");
+            return -3;
+        }
+        if (!std::isfinite(total_y)) {
+            write_err(err_buf, err_cap, "non-finite total_y in max6_pair_blocks_f32");
+            return -2;
+        }
+        float y_max = 0.0f;
+        for (uint32_t s = 0u; s < n; ++s) {
+            const float v = std::fabs(y_f32[s]);
+            if (!std::isfinite(v)) {
+                write_err(err_buf, err_cap, "non-finite y_f32 in max6_pair_blocks_f32");
+                return -2;
+            }
+            if (v > y_max) y_max = v;
+        }
+        for (uint32_t r = 0u; r < m_rows; ++r) {
+            if (!std::isfinite(y1[r])) {
+                write_err(err_buf, err_cap, "non-finite y1 in max6_pair_blocks_f32");
+                return -2;
+            }
+        }
+        const float scale = (y_max > 0.0f) ? y_max : 1.0f;
+        const float inv_scale = 1.0f / scale;
+        if (!std::isfinite(inv_scale)) {
+            write_err(err_buf, err_cap, "residual scale underflow in max6_pair_blocks_f32");
+            return -2;
+        }
+
+        const size_t bits_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(row_words) * sizeof(uint64_t);
+        const size_t off_y = 0u;
+        const size_t off_n1 = align_up_16(off_y + static_cast<size_t>(n) * sizeof(float));
+        const size_t off_y1 = align_up_16(off_n1 + static_cast<size_t>(m_rows) * sizeof(uint32_t));
+        const size_t off_blks = align_up_16(off_y1 + static_cast<size_t>(m_rows) * sizeof(float));
+        const size_t meta_total = off_blks + static_cast<size_t>(num_blocks) * 2u * sizeof(uint32_t);
+
+        const uint32_t n_nibbles = (n + 3u) / 4u;
+        const size_t lut4_bytes = static_cast<size_t>(needed_words) * 256u * sizeof(int32_t);
+        const size_t out_bytes = need_out * sizeof(float);
+
+        const uint64_t total_need = static_cast<uint64_t>(bits_bytes)
+            + static_cast<uint64_t>(meta_total)
+            + static_cast<uint64_t>(lut4_bytes)
+            + static_cast<uint64_t>(out_bytes);
+        const uint64_t budget_80 = (ctx->max_working_set_bytes > 0u)
+            ? (ctx->max_working_set_bytes * 4ull / 5ull)
+            : (512ull * 1024ull * 1024ull);
+        if (total_need > budget_80) {
+            write_err(err_buf, err_cap, "max6_pair_blocks_f32 exceeds 80% Metal working set budget");
+            return -4;
+        }
+
+        std::lock_guard<std::mutex> lock(ctx->staging_mu);
+        if (!ensure_shared_buffer(ctx->device, ctx->buf_packed, ctx->cap_packed, bits_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_luts, ctx->cap_luts, meta_total, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_grm_panel, ctx->cap_grm_panel, lut4_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_out, ctx->cap_out, out_bytes, err_buf, err_cap)) {
+            return -4;
+        }
+
+        std::memcpy([ctx->buf_packed contents], bits, bits_bytes);
+        uint8_t* p_meta = static_cast<uint8_t*>([ctx->buf_luts contents]);
+        std::memcpy(p_meta + off_y, y_f32, static_cast<size_t>(n) * sizeof(float));
+        std::memcpy(p_meta + off_n1, n1, static_cast<size_t>(m_rows) * sizeof(uint32_t));
+        std::memcpy(p_meta + off_y1, y1, static_cast<size_t>(m_rows) * sizeof(float));
+        std::memcpy(p_meta + off_blks, block_list, static_cast<size_t>(num_blocks) * 2u * sizeof(uint32_t));
+
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        if (cb == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create command buffer for max6_pair_blocks");
+            return -5;
+        }
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create compute encoder for max6_pair_blocks");
+            return -6;
+        }
+
+        GarfieldBuildLut4Params lp{n, inv_scale};
+        [enc setComputePipelineState:ctx->pso_garfield_lut4];
+        [enc setBuffer:ctx->buf_luts offset:off_y atIndex:0];
+        [enc setBuffer:ctx->buf_grm_panel offset:0 atIndex:1];
+        [enc setBytes:&lp length:sizeof(lp) atIndex:2];
+        constexpr NSUInteger ltg = 64u;
+        [enc dispatchThreadgroups:MTLSizeMake((n_nibbles + ltg - 1u) / ltg, 1u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(ltg, 1u, 1u)];
+
+        const uint64_t tmask = ((n & 63u) == 0u) ? ~0ull : ((1ull << (n & 63u)) - 1ull);
+        GarfieldMax6BitsetParams bp{
+            tmask, m_rows, num_blocks, n, row_words, needed_words, min_cell, include_xor,
+            1u, 0u, 0u, 0u, total_y, scale, inv_scale, 0.0f, 0u
+        };
+        [enc setComputePipelineState:ctx->pso_garfield_max6_blocks];
+        [enc setBuffer:ctx->buf_packed offset:0 atIndex:0];
+        [enc setBuffer:ctx->buf_grm_panel offset:0 atIndex:1];
+        [enc setBuffer:ctx->buf_luts offset:off_n1 atIndex:2];
+        [enc setBuffer:ctx->buf_luts offset:off_y1 atIndex:3];
+        [enc setBuffer:ctx->buf_luts offset:off_blks atIndex:4];
+        [enc setBuffer:ctx->buf_out offset:0 atIndex:5];
+        [enc setBytes:&bp length:sizeof(bp) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(num_blocks, 1u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+        [enc endEncoding];
+
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] != MTLCommandBufferStatusCompleted) {
+            NSError* err = [cb error];
+            std::string msg = "Metal max6_pair_blocks command buffer failed";
+            if (err != nil) {
+                msg += ": ";
+                msg += [[err localizedDescription] UTF8String];
+            }
+            write_err(err_buf, err_cap, msg);
+            return -7;
+        }
+        std::memcpy(out_scores_f32, [ctx->buf_out contents], out_bytes);
+        return 0;
     }
 }
 

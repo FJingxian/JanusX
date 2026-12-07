@@ -5347,6 +5347,344 @@ int jx_ascend_bed2bit_ld_syrk_f32(
     return 0;
 }
 
+int jx_ascend_bed2bit_max6_pair_tile_f32(
+    JxAscendBed2BitCtx* ctx,
+    const uint64_t* bits_a,
+    const uint32_t* n1_a,
+    const float* y1_a,
+    const uint32_t* groups_a,
+    uint32_t m_a,
+    const uint64_t* bits_b,
+    const uint32_t* n1_b,
+    const float* y1_b,
+    const uint32_t* groups_b,
+    uint32_t m_b,
+    uint32_t row_words,
+    const float* y_f32,
+    uint32_t n,
+    float total_y,
+    uint32_t min_cell,
+    uint32_t include_xor,
+    uint32_t same_ab,
+    float* out_scores_f32,
+    size_t out_scores_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !bits_a || !n1_a || !y1_a || !y_f32 || !out_scores_f32 ||
+        m_a == 0u || m_b == 0u || n == 0u || row_words == 0u) {
+        write_err(err_buf, err_cap, "invalid arguments to ascend max6_pair_tile_f32");
+        return -1;
+    }
+    if (same_ab != 0u) {
+        if (m_a != m_b) {
+            write_err(err_buf, err_cap, "same_ab requires m_a == m_b");
+            return -1;
+        }
+        bits_b = bits_a;
+        n1_b = n1_a;
+        y1_b = y1_a;
+        groups_b = groups_a;
+    } else if (!bits_b || !n1_b || !y1_b) {
+        write_err(err_buf, err_cap, "null B arguments to ascend max6_pair_tile_f32");
+        return -1;
+    }
+    const uint32_t needed_words = (n + 63u) / 64u;
+    if (row_words < needed_words) {
+        write_err(err_buf, err_cap, "row_words too small in ascend max6_pair_tile_f32");
+        return -2;
+    }
+    const size_t need_out = static_cast<size_t>(m_a) * static_cast<size_t>(m_b);
+    if (out_scores_len < need_out) {
+        write_err(err_buf, err_cap, "out_scores_f32 too small in ascend max6_pair_tile_f32");
+        return -3;
+    }
+    const AscendApi& api = load_ascend_api();
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    if (!bind_ctx(api, ctx, err_buf, err_cap)) {
+        return -2;
+    }
+    if (!check_stream_usable(ctx->stream_poisoned, "max6_pair_tile_f32", err_buf, err_cap)) {
+        return -2;
+    }
+
+    const size_t panel_a_bytes = static_cast<size_t>(m_a) * static_cast<size_t>(n) * sizeof(float);
+    const size_t panel_b_bytes = (same_ab != 0u)
+        ? 0u
+        : (static_cast<size_t>(m_b) * static_cast<size_t>(n) * sizeof(float));
+    const size_t panel_total = panel_a_bytes * 2u + panel_b_bytes;
+    const size_t out_bytes = need_out * sizeof(float);
+
+    if (!ensure_pinned_host_buffer(api, ctx->host_grm, ctx->cap_host_grm, out_bytes * 2u, err_buf, err_cap) ||
+        !ensure_pinned_host_buffer(api, ctx->host_panel, ctx->cap_host_panel, panel_total, err_buf, err_cap) ||
+        !ensure_device_buffer(api, ctx->device_id, ctx->buf_panel, ctx->cap_panel, panel_total, err_buf, err_cap) ||
+        !ensure_device_buffer(api, ctx->device_id, ctx->buf_grm_out, ctx->cap_grm_out, out_bytes * 2u, err_buf, err_cap)) {
+        return -4;
+    }
+
+    float* h_ba = static_cast<float*>(ctx->host_panel);
+    float* h_bya = h_ba + static_cast<size_t>(m_a) * static_cast<size_t>(n);
+    float* h_bb = (same_ab != 0u) ? h_ba : (h_bya + static_cast<size_t>(m_a) * static_cast<size_t>(n));
+    for (uint32_t r = 0u; r < m_a; ++r) {
+        const uint64_t* row_bits = bits_a + static_cast<size_t>(r) * static_cast<size_t>(row_words);
+        float* dst_b = h_ba + static_cast<size_t>(r) * static_cast<size_t>(n);
+        float* dst_by = h_bya + static_cast<size_t>(r) * static_cast<size_t>(n);
+        for (uint32_t s = 0u; s < n; ++s) {
+            const float bit = static_cast<float>((row_bits[s >> 6u] >> (s & 63u)) & 1ull);
+            dst_b[s] = bit;
+            dst_by[s] = bit * y_f32[s];
+        }
+    }
+    if (same_ab == 0u) {
+        for (uint32_t r = 0u; r < m_b; ++r) {
+            const uint64_t* row_bits = bits_b + static_cast<size_t>(r) * static_cast<size_t>(row_words);
+            float* dst_b = h_bb + static_cast<size_t>(r) * static_cast<size_t>(n);
+            for (uint32_t s = 0u; s < n; ++s) {
+                dst_b[s] = static_cast<float>((row_bits[s >> 6u] >> (s & 63u)) & 1ull);
+            }
+        }
+    }
+
+    if (!check_acl(
+            api.rtMemcpyAsync(ctx->buf_panel, panel_total, ctx->host_panel, panel_total, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream),
+            "H2D panels in max6_pair_tile_f32", err_buf, err_cap)) {
+        return -5;
+    }
+
+    uint8_t* d_panel = static_cast<uint8_t*>(ctx->buf_panel);
+    uint8_t* d_out = static_cast<uint8_t*>(ctx->buf_grm_out);
+    void* d_ba = d_panel;
+    void* d_bya = d_panel + panel_a_bytes;
+    void* d_bb = (same_ab != 0u) ? d_ba : (d_panel + panel_a_bytes * 2u);
+    void* d_n11 = d_out;
+    void* d_y11 = d_out + out_bytes;
+
+    aclTensor* t_ba = make_2d_tensor(api, d_ba, m_a, n, ACL_FLOAT, false, m_a, n, 0);
+    aclTensor* t_bya = make_2d_tensor(api, d_bya, m_a, n, ACL_FLOAT, false, m_a, n, 0);
+    aclTensor* t_bb_t = make_2d_tensor(api, d_bb, m_b, n, ACL_FLOAT, true, m_b, n, 0);
+    aclTensor* t_n11 = make_2d_tensor(api, d_n11, m_a, m_b, ACL_FLOAT, false, m_a, m_b, 0);
+    aclTensor* t_y11 = make_2d_tensor(api, d_y11, m_a, m_b, ACL_FLOAT, false, m_a, m_b, 0);
+    if (!t_ba || !t_bya || !t_bb_t || !t_n11 || !t_y11) {
+        if (t_ba) api.destroyTensor(t_ba);
+        if (t_bya) api.destroyTensor(t_bya);
+        if (t_bb_t) api.destroyTensor(t_bb_t);
+        if (t_n11) api.destroyTensor(t_n11);
+        if (t_y11) api.destroyTensor(t_y11);
+        drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+        write_err(err_buf, err_cap, "Ascend aclCreateTensor failed in max6_pair_tile_f32");
+        return -6;
+    }
+
+    const bool ok = run_mm_op(
+            api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace,
+            t_ba, t_bb_t, t_n11, false, ctx->cube_math_type, err_buf, err_cap)
+        && run_mm_op(
+            api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace,
+            t_bya, t_bb_t, t_y11, false, ctx->cube_math_type, err_buf, err_cap)
+        && check_acl(
+            api.rtMemcpyAsync(ctx->host_grm, out_bytes * 2u, ctx->buf_grm_out, out_bytes * 2u, ACL_MEMCPY_DEVICE_TO_HOST, ctx->stream),
+            "D2H max6_pair_tile_f32", err_buf, err_cap)
+        && sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync max6_pair_tile_f32", err_buf, err_cap);
+
+    api.destroyTensor(t_ba);
+    api.destroyTensor(t_bya);
+    api.destroyTensor(t_bb_t);
+    api.destroyTensor(t_n11);
+    api.destroyTensor(t_y11);
+    if (!ok) {
+        if (!ctx->stream_poisoned) {
+            drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+        }
+        return -7;
+    }
+
+    const float* n11_src = static_cast<const float*>(ctx->host_grm);
+    const float* y11_src = n11_src + need_out;
+    const bool has_groups = (groups_a != nullptr && groups_b != nullptr);
+    const int32_t n_i = static_cast<int32_t>(n);
+    const float n_f = static_cast<float>(n);
+    const uint32_t n_logic = (include_xor != 0u) ? 5u : 4u;
+
+    for (uint32_t i = 0u; i < m_a; ++i) {
+        const int32_t na = static_cast<int32_t>(n1_a[i]);
+        const float ya = y1_a[i];
+        const uint32_t ga = has_groups ? groups_a[i] : 0u;
+        for (uint32_t j = 0u; j < m_b; ++j) {
+            const size_t idx = static_cast<size_t>(i) * static_cast<size_t>(m_b) + j;
+            if ((same_ab != 0u && i >= j) || (has_groups && ga == groups_b[j])) {
+                out_scores_f32[idx] = -1.0f;
+                continue;
+            }
+            const int32_t nb = static_cast<int32_t>(n1_b[j]);
+            int32_t n11 = static_cast<int32_t>(std::rintf(n11_src[idx]));
+            const int32_t max_n11 = (na < nb) ? na : nb;
+            if (n11 < 0) n11 = 0;
+            if (n11 > max_n11) n11 = max_n11;
+            const int32_t c3 = n11;
+            const int32_t c2 = na - n11;
+            const int32_t c1 = nb - n11;
+            const int32_t c0 = n_i - na - nb + n11;
+            if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0 ||
+                static_cast<uint32_t>(c0) < min_cell ||
+                static_cast<uint32_t>(c1) < min_cell ||
+                static_cast<uint32_t>(c2) < min_cell ||
+                static_cast<uint32_t>(c3) < min_cell) {
+                out_scores_f32[idx] = -1.0f;
+                continue;
+            }
+            const float y11 = y11_src[idx];
+            const float yb = y1_b[j];
+            if (!std::isfinite(y11) || !std::isfinite(ya) || !std::isfinite(yb) || !std::isfinite(total_y)) {
+                out_scores_f32[idx] = -2.0f;
+                continue;
+            }
+            const float s3 = y11;
+            const float s2 = ya - y11;
+            const float s1 = yb - y11;
+            const float s0 = total_y - ya - yb + y11;
+            float best = -1.0f;
+            bool overflow = false;
+            const int32_t hits[5] = { c3, c1, c2, c0, c1 + c2 };
+            const float sums[5] = { s3, s1, s2, s0, s1 + s2 };
+            const float sqrt_n = std::sqrt(n_f);
+            for (uint32_t g = 0u; g < n_logic; ++g) {
+                const int32_t nh = hits[g];
+                if (nh > 0 && nh < n_i) {
+                    const float hf = static_cast<float>(nh);
+                    const float mf = static_cast<float>(n_i - nh);
+                    const float centered = sums[g] - (hf / n_f) * total_y;
+                    const float z = (std::fabs(centered) / std::sqrt(hf * mf)) * sqrt_n;
+                    if (!std::isfinite(z) || z > 1.82e19f) {
+                        overflow = true;
+                        break;
+                    }
+                    const float sc = z * z;
+                    if (!std::isfinite(sc)) {
+                        overflow = true;
+                        break;
+                    }
+                    if (sc > best) best = sc;
+                }
+            }
+            if (!overflow && best >= 0.0f && c0 > 0 && c1 > 0 && c2 > 0 && c3 > 0) {
+                const float contrast = s3 / static_cast<float>(c3)
+                                     - s2 / static_cast<float>(c2)
+                                     - s1 / static_cast<float>(c1)
+                                     + s0 / static_cast<float>(c0);
+                const float inv_cnt = 1.0f / static_cast<float>(c0)
+                                    + 1.0f / static_cast<float>(c1)
+                                    + 1.0f / static_cast<float>(c2)
+                                    + 1.0f / static_cast<float>(c3);
+                const float z6 = std::fabs(contrast) / std::sqrt(inv_cnt);
+                if (!std::isfinite(z6) || z6 > 1.82e19f) {
+                    overflow = true;
+                } else {
+                    const float dsc = z6 * z6;
+                    if (!std::isfinite(dsc)) {
+                        overflow = true;
+                    } else if (dsc > best) {
+                        best = dsc;
+                    }
+                }
+            }
+            out_scores_f32[idx] = overflow ? -2.0f : best;
+        }
+    }
+    return 0;
+}
+
+int jx_ascend_bed2bit_max6_pair_tile_filter_f32(
+    JxAscendBed2BitCtx* ctx,
+    const uint64_t* bits_a,
+    const uint32_t* n1_a,
+    const float* y1_a,
+    const uint32_t* groups_a,
+    uint32_t m_a,
+    const uint64_t* bits_b,
+    const uint32_t* n1_b,
+    const float* y1_b,
+    const uint32_t* groups_b,
+    uint32_t m_b,
+    uint32_t row_words,
+    const float* y_f32,
+    uint32_t n,
+    float total_y,
+    uint32_t min_cell,
+    uint32_t include_xor,
+    uint32_t same_ab,
+    float min_score,
+    uint32_t* out_pairs_ij,
+    float* out_scores_f32,
+    size_t max_out,
+    uint64_t* out_meta,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!out_pairs_ij || !out_scores_f32 || !out_meta || max_out == 0u ||
+        !std::isfinite(min_score) || min_score < 0.0f) {
+        write_err(err_buf, err_cap, "invalid filter arguments to ascend max6_pair_tile_filter_f32");
+        return -1;
+    }
+    const size_t need = static_cast<size_t>(m_a) * static_cast<size_t>(m_b);
+    std::vector<float> tmp(need, -1.0f);
+    const int rc = jx_ascend_bed2bit_max6_pair_tile_f32(
+        ctx, bits_a, n1_a, y1_a, groups_a, m_a, bits_b, n1_b, y1_b, groups_b, m_b,
+        row_words, y_f32, n, total_y, min_cell, include_xor, same_ab,
+        tmp.data(), tmp.size(), err_buf, err_cap
+    );
+    if (rc != 0) return rc;
+    uint64_t scored = 0u;
+    uint64_t emitted = 0u;
+    uint64_t anomalies = 0u;
+    for (uint32_t i = 0u; i < m_a; ++i) {
+        const uint32_t j_start = (same_ab != 0u) ? (i + 1u) : 0u;
+        const size_t row_off = static_cast<size_t>(i) * static_cast<size_t>(m_b);
+        for (uint32_t j = j_start; j < m_b; ++j) {
+            const float s = tmp[row_off + j];
+            if (!std::isfinite(s) || s < -1.5f) {
+                ++anomalies;
+            } else if (s >= 0.0f) {
+                ++scored;
+                if (s >= min_score) {
+                    if (emitted < max_out) {
+                        out_pairs_ij[emitted * 2u + 0u] = i;
+                        out_pairs_ij[emitted * 2u + 1u] = j;
+                        out_scores_f32[emitted] = s;
+                    }
+                    ++emitted;
+                }
+            }
+        }
+    }
+    out_meta[0] = scored;
+    out_meta[1] = emitted;
+    out_meta[2] = anomalies;
+    return 0;
+}
+
+int jx_ascend_bed2bit_max6_pair_blocks_f32(
+    JxAscendBed2BitCtx* /*ctx*/,
+    const uint64_t* /*bits*/,
+    const uint32_t* /*n1*/,
+    const float* /*y1*/,
+    uint32_t /*m_rows*/,
+    uint32_t /*row_words*/,
+    const float* /*y_f32*/,
+    uint32_t /*n*/,
+    float /*total_y*/,
+    uint32_t /*min_cell*/,
+    uint32_t /*include_xor*/,
+    const uint32_t* /*block_list*/,
+    uint32_t /*num_blocks*/,
+    float* /*out_scores_f32*/,
+    size_t /*out_scores_len*/,
+    char* err_buf,
+    size_t err_cap
+) {
+    write_err(err_buf, err_cap, "block-sparse max6_pair_blocks_f32 is not supported on Ascend");
+    return -2;
+}
+
 } // extern "C"
 
 #endif // __linux__

@@ -1989,6 +1989,50 @@ def main() -> int:
         report_logger.warning(mismatch_msg)
         if terminal_logger is not report_logger:
             terminal_logger.warning(mismatch_msg)
+    skipped_dup_target = int(summary.get("skipped_duplicate_target_markers") or 0)
+    if skipped_dup_target > 0:
+        examples = list(summary.get("skipped_duplicate_target_examples") or [])
+        example_suffix = f" (e.g. {', '.join(examples)})" if examples else ""
+        dup_msg = (
+            f"Skipped {skipped_dup_target:,} duplicate-position target marker(s)"
+            f"{example_suffix}; kept highest-call-rate record."
+        )
+        report_logger.warning(dup_msg)
+        if terminal_logger is not report_logger:
+            terminal_logger.warning(dup_msg)
+    skipped_dup_ref = int(summary.get("skipped_duplicate_reference_markers") or 0)
+    if skipped_dup_ref > 0:
+        examples = list(summary.get("skipped_duplicate_reference_examples") or [])
+        example_suffix = f" (e.g. {', '.join(examples)})" if examples else ""
+        dup_ref_msg = (
+            f"Skipped {skipped_dup_ref:,} duplicate-position reference marker(s)"
+            f"{example_suffix}; kept first record."
+        )
+        report_logger.warning(dup_ref_msg)
+        if terminal_logger is not report_logger:
+            terminal_logger.warning(dup_ref_msg)
+    skipped_inv_ref = int(summary.get("skipped_invalid_reference_markers") or 0)
+    if skipped_inv_ref > 0:
+        examples = list(summary.get("skipped_invalid_reference_examples") or [])
+        example_suffix = f" (e.g. {', '.join(examples)})" if examples else ""
+        inv_ref_msg = (
+            f"Skipped {skipped_inv_ref:,} invalid reference marker(s)"
+            f"{example_suffix}; reference requires phased nonmissing biallelic variants."
+        )
+        report_logger.warning(inv_ref_msg)
+        if terminal_logger is not report_logger:
+            terminal_logger.warning(inv_ref_msg)
+    skipped_multi_target = int(summary.get("skipped_multiallelic_target_markers") or 0)
+    if skipped_multi_target > 0:
+        examples = list(summary.get("skipped_multiallelic_target_examples") or [])
+        example_suffix = f" (e.g. {', '.join(examples)})" if examples else ""
+        multi_msg = (
+            f"Skipped {skipped_multi_target:,} target-only multiallelic marker(s)"
+            f"{example_suffix}; imputation requires biallelic variants."
+        )
+        report_logger.warning(multi_msg)
+        if terminal_logger is not report_logger:
+            terminal_logger.warning(multi_msg)
     if str(args.format).lower() == "pfile":
         generated_outputs = [
             Path(f"{output}.pgen"),

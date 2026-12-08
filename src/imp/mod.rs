@@ -71,6 +71,10 @@ struct ReferenceWindowStream {
     last_emitted_target_pos: Option<u64>,
     last_emitted_chromosome: Option<String>,
     pending_carry_start_cm: Option<f64>,
+    skipped_duplicate_count: u64,
+    skipped_duplicate_examples: Vec<String>,
+    skipped_invalid_count: u64,
+    skipped_invalid_examples: Vec<String>,
     profile_decode_elapsed: Duration,
     profile_validate_elapsed: Duration,
     profile_map_elapsed: Duration,
@@ -432,10 +436,38 @@ impl ReferenceWindowStream {
             last_emitted_target_pos: None,
             last_emitted_chromosome: None,
             pending_carry_start_cm: None,
+            skipped_duplicate_count: 0,
+            skipped_duplicate_examples: Vec::new(),
+            skipped_invalid_count: 0,
+            skipped_invalid_examples: Vec::new(),
             profile_decode_elapsed: Duration::ZERO,
             profile_validate_elapsed: Duration::ZERO,
             profile_map_elapsed: Duration::ZERO,
         })
+    }
+
+    fn duplicate_summary(&self) -> (u64, Vec<String>) {
+        (
+            self.skipped_duplicate_count,
+            self.skipped_duplicate_examples.clone(),
+        )
+    }
+
+    fn invalid_summary(&self) -> (u64, Vec<String>) {
+        (
+            self.skipped_invalid_count,
+            self.skipped_invalid_examples.clone(),
+        )
+    }
+
+    fn record_invalid(&mut self, chrom: &str, pos: u64, reason: &str) {
+        self.skipped_invalid_count = self.skipped_invalid_count.saturating_add(1);
+        if self.skipped_invalid_examples.len() < 5 {
+            let label = format!("{chrom}:{pos} ({reason})");
+            if !self.skipped_invalid_examples.contains(&label) {
+                self.skipped_invalid_examples.push(label);
+            }
+        }
     }
 
     fn window_for(
@@ -504,12 +536,12 @@ impl ReferenceWindowStream {
         if self
             .carry
             .first()
-            .is_some_and(|(row, _, _)| row.meta.chrom != target.chrom)
+            .is_some_and(|(row, _, _)| !types::chrom_names_match(&row.meta.chrom, &target.chrom))
         {
             self.carry.clear();
         }
         self.carry.retain(|(row, _, _)| {
-            row.meta.chrom == target.chrom
+            types::chrom_names_match(&row.meta.chrom, &target.chrom)
                 && previous_emitted_pos.map_or(true, |previous| row.meta.pos > previous)
         });
         let filter_to_target = !config.impute;
@@ -536,10 +568,10 @@ impl ReferenceWindowStream {
             ));
         }
         loop {
-            let Some((row, cm, group)) = self.read_next()? else {
+            let Some((mut row, cm, group)) = self.read_next()? else {
                 break;
             };
-            if row.meta.chrom != target.chrom {
+            if !types::chrom_names_match(&row.meta.chrom, &target.chrom) {
                 if !saw_reference_in_window {
                     // Reference-only contigs and contigs absent from the
                     // current target are consumed until the current contig is found.
@@ -547,6 +579,9 @@ impl ReferenceWindowStream {
                 }
                 self.pending = Some((row, cm, group));
                 break;
+            }
+            if row.meta.chrom != target.chrom {
+                row.meta.chrom = target.chrom.clone();
             }
             if output_region_start.is_some_and(|start| row.meta.pos < start) {
                 continue;
@@ -693,74 +728,86 @@ impl ReferenceWindowStream {
             return Ok(Some(pending));
         }
         let profile_stream = std::env::var_os("JANUSX_IMP_HMM_PROFILE").is_some();
-        let decode_started = profile_stream.then(Instant::now);
-        let row = self.reader.next_biallelic_reference_row()?;
-        if let Some(started) = decode_started {
-            self.profile_decode_elapsed += started.elapsed();
-        }
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        if row.meta.alt_alleles.len() != 1 {
-            return Err(format!(
-                "reference input must be biallelic for imputation; {}:{} has {} ALT alleles",
-                row.meta.chrom,
-                row.meta.pos,
-                row.meta.alt_alleles.len()
-            ));
-        }
-        if matches!(row.meta.ref_allele.as_str(), "" | "." | "0")
-            || matches!(row.meta.alt_alleles[0].as_str(), "" | "." | "0")
-        {
-            return Err(format!(
-                "reference variant at {}:{} has a missing REF/ALT allele ({}>{})",
-                row.meta.chrom,
-                row.meta.pos,
-                row.meta.ref_allele,
-                row.meta.alt_alleles[0]
-            ));
-        }
-        let validate_started = profile_stream.then(Instant::now);
-        types::validate_biallelic_reference_calls(&row)?;
-        if let Some(started) = validate_started {
-            self.profile_validate_elapsed += started.elapsed();
-        }
-        let chrom = row.meta.chrom.clone();
-        if let Some(previous_chrom) = self.last_chromosome.as_ref() {
-            if chrom == *previous_chrom {
-                if row.meta.pos <= self.last_pos {
-                    return Err(format!(
-                        "reference positions are not strictly increasing: {}:{} follows {}:{}",
-                        chrom, row.meta.pos, previous_chrom, self.last_pos
-                    ));
+        loop {
+            let decode_started = profile_stream.then(Instant::now);
+            let row = self.reader.next_biallelic_reference_row()?;
+            if let Some(started) = decode_started {
+                self.profile_decode_elapsed += started.elapsed();
+            }
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let chrom = row.meta.chrom.clone();
+            let mut switched_from_chrom: Option<String> = None;
+            if let Some(previous_chrom) = self.last_chromosome.as_ref() {
+                if chrom == *previous_chrom {
+                    if row.meta.pos < self.last_pos {
+                        return Err(format!(
+                            "reference positions are not strictly increasing: {}:{} follows {}:{}",
+                            chrom, row.meta.pos, previous_chrom, self.last_pos
+                        ));
+                    }
+                    if row.meta.pos == self.last_pos {
+                        self.skipped_duplicate_count =
+                            self.skipped_duplicate_count.saturating_add(1);
+                        if self.skipped_duplicate_examples.len() < 5 {
+                            let label = format!("{chrom}:{}", row.meta.pos);
+                            if !self.skipped_duplicate_examples.contains(&label) {
+                                self.skipped_duplicate_examples.push(label);
+                            }
+                        }
+                        continue;
+                    }
+                } else {
+                    if self.seen_chromosomes.contains_key(&chrom) {
+                        return Err(format!(
+                            "reference chromosome {chrom} reappears after another chromosome"
+                        ));
+                    }
+                    switched_from_chrom = Some(previous_chrom.clone());
                 }
-            } else {
-                self.seen_chromosomes.insert(previous_chrom.clone(), ());
-                if self.seen_chromosomes.contains_key(&chrom) {
-                    return Err(format!(
-                        "reference chromosome {chrom} reappears after another chromosome"
-                    ));
-                }
+            }
+            if row.meta.alt_alleles.len() != 1 {
+                self.record_invalid(&chrom, row.meta.pos, "multiallelic");
+                continue;
+            }
+            if matches!(row.meta.ref_allele.as_str(), "" | "." | "0")
+                || matches!(row.meta.alt_alleles[0].as_str(), "" | "." | "0")
+            {
+                self.record_invalid(&chrom, row.meta.pos, "missing REF/ALT");
+                continue;
+            }
+            let validate_started = profile_stream.then(Instant::now);
+            let calls_valid = types::validate_biallelic_reference_calls(&row).is_ok();
+            if let Some(started) = validate_started {
+                self.profile_validate_elapsed += started.elapsed();
+            }
+            if !calls_valid {
+                self.record_invalid(&chrom, row.meta.pos, "unphased/missing GT");
+                continue;
+            }
+            if let Some(previous_chrom) = switched_from_chrom {
+                self.seen_chromosomes.insert(previous_chrom, ());
                 self.last_cm = f64::NEG_INFINITY;
             }
+            let map_started = profile_stream.then(Instant::now);
+            let cm = self.map.cm_at(&chrom, row.meta.pos)?;
+            if let Some(started) = map_started {
+                self.profile_map_elapsed += started.elapsed();
+            }
+            if cm + f64::EPSILON < self.last_cm {
+                return Err(format!(
+                    "reference genetic positions decrease at {}:{}",
+                    chrom, row.meta.pos
+                ));
+            }
+            let group = self.sequence_groups.push(&chrom, &row.calls)?;
+            let compact = reference_store::CompactReferenceRow::from_validated_variant_row(row)?;
+            self.last_chromosome = Some(chrom);
+            self.last_pos = compact.meta.pos;
+            self.last_cm = cm;
+            return Ok(Some((compact, cm, group)));
         }
-        let map_started = profile_stream.then(Instant::now);
-        let cm = self.map.cm_at(&chrom, row.meta.pos)?;
-        if let Some(started) = map_started {
-            self.profile_map_elapsed += started.elapsed();
-        }
-        if cm + f64::EPSILON < self.last_cm {
-            return Err(format!(
-                "reference genetic positions decrease at {}:{}",
-                chrom, row.meta.pos
-            ));
-        }
-        let group = self.sequence_groups.push(&chrom, &row.calls)?;
-        let compact = reference_store::CompactReferenceRow::from_validated_variant_row(row)?;
-        self.last_chromosome = Some(chrom);
-        self.last_pos = compact.meta.pos;
-        self.last_cm = cm;
-        Ok(Some((compact, cm, group)))
     }
 }
 
@@ -1330,6 +1377,14 @@ where
         harmonized_monomorphic_markers: 0,
         skipped_allele_mismatch_markers: 0,
         skipped_allele_mismatch_examples: Vec::new(),
+        skipped_duplicate_target_markers: 0,
+        skipped_duplicate_target_examples: Vec::new(),
+        skipped_duplicate_reference_markers: 0,
+        skipped_duplicate_reference_examples: Vec::new(),
+        skipped_invalid_reference_markers: 0,
+        skipped_invalid_reference_examples: Vec::new(),
+        skipped_multiallelic_target_markers: 0,
+        skipped_multiallelic_target_examples: Vec::new(),
     };
     let mut harmonization_report = impute::AlleleHarmonizationReport::default();
     let mut previous_phase_carry = Vec::new();
@@ -1551,6 +1606,7 @@ where
                     raw_target_rows,
                     &compact_ref.metas,
                     Some(&mut harmonization_report),
+                    perform_imputation,
                 )?,
             ),
             Some(ActiveReferenceWindow::Phased(reference_window, _, _)) => Some(
@@ -1558,6 +1614,7 @@ where
                     raw_target_rows,
                     &reference_window.rows,
                     Some(&mut harmonization_report),
+                    perform_imputation,
                 )?,
             ),
             None => None,
@@ -2212,6 +2269,21 @@ where
     summary.harmonized_monomorphic_markers = harmonized_mono;
     summary.skipped_allele_mismatch_markers = skipped_mismatch;
     summary.skipped_allele_mismatch_examples = mismatch_examples;
+    let (multi_target_count, multi_target_examples) =
+        harmonization_report.multiallelic_counts_and_examples();
+    summary.skipped_multiallelic_target_markers = multi_target_count;
+    summary.skipped_multiallelic_target_examples = multi_target_examples;
+    let (dup_target_count, dup_target_examples) = windows.duplicate_summary();
+    summary.skipped_duplicate_target_markers = dup_target_count;
+    summary.skipped_duplicate_target_examples = dup_target_examples;
+    if let Some(reference_stream) = reference.as_ref() {
+        let (dup_ref_count, dup_ref_examples) = reference_stream.duplicate_summary();
+        summary.skipped_duplicate_reference_markers = dup_ref_count;
+        summary.skipped_duplicate_reference_examples = dup_ref_examples;
+        let (inv_ref_count, inv_ref_examples) = reference_stream.invalid_summary();
+        summary.skipped_invalid_reference_markers = inv_ref_count;
+        summary.skipped_invalid_reference_examples = inv_ref_examples;
+    }
     if summary.variants_written == 0 {
         return Err(
             "no target or reference markers remain inside the requested -bimrange".to_owned(),

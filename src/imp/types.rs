@@ -1937,17 +1937,26 @@ impl RegionFilter {
     }
 }
 
-pub(crate) fn normalize_region_chromosome(value: &str) -> String {
+#[inline]
+fn strip_chr_prefix(value: &str) -> &str {
     let trimmed = value.trim();
-    let without_prefix = if trimmed
+    if trimmed
         .get(..3)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("chr"))
     {
         &trimmed[3..]
     } else {
         trimmed
-    };
-    without_prefix.to_ascii_uppercase()
+    }
+}
+
+pub(crate) fn normalize_region_chromosome(value: &str) -> String {
+    strip_chr_prefix(value).to_ascii_uppercase()
+}
+
+#[inline]
+pub(crate) fn chrom_names_match(left: &str, right: &str) -> bool {
+    left == right || strip_chr_prefix(left).eq_ignore_ascii_case(strip_chr_prefix(right))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2229,6 +2238,22 @@ pub struct ImpSummary {
     pub skipped_allele_mismatch_markers: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_allele_mismatch_examples: Vec<String>,
+    #[serde(default)]
+    pub skipped_duplicate_target_markers: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_duplicate_target_examples: Vec<String>,
+    #[serde(default)]
+    pub skipped_duplicate_reference_markers: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_duplicate_reference_examples: Vec<String>,
+    #[serde(default)]
+    pub skipped_invalid_reference_markers: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_invalid_reference_examples: Vec<String>,
+    #[serde(default)]
+    pub skipped_multiallelic_target_markers: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_multiallelic_target_examples: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -2277,6 +2302,14 @@ impl Default for ImpSummary {
             harmonized_monomorphic_markers: 0,
             skipped_allele_mismatch_markers: 0,
             skipped_allele_mismatch_examples: Vec::new(),
+            skipped_duplicate_target_markers: 0,
+            skipped_duplicate_target_examples: Vec::new(),
+            skipped_duplicate_reference_markers: 0,
+            skipped_duplicate_reference_examples: Vec::new(),
+            skipped_invalid_reference_markers: 0,
+            skipped_invalid_reference_examples: Vec::new(),
+            skipped_multiallelic_target_markers: 0,
+            skipped_multiallelic_target_examples: Vec::new(),
         }
     }
 }

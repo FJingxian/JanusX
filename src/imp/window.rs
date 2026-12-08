@@ -97,8 +97,18 @@ impl GeneticMap {
         }
     }
 
+    fn points_for(&self, chrom: &str) -> Option<&[(u64, f64)]> {
+        if let Some(points) = self.by_chromosome.get(chrom) {
+            return Some(points.as_slice());
+        }
+        self.by_chromosome
+            .iter()
+            .find(|(key, _)| super::types::chrom_names_match(key, chrom))
+            .map(|(_, points)| points.as_slice())
+    }
+
     pub(crate) fn cm_at(&self, chrom: &str, pos: u64) -> Result<f64, String> {
-        let Some(points) = self.by_chromosome.get(chrom) else {
+        let Some(points) = self.points_for(chrom) else {
             if self.use_fallback {
                 return Ok(pos as f64 / 1_000_000.0);
             }
@@ -145,8 +155,7 @@ impl GeneticMap {
             cm * 1_000_000.0
         } else {
             let points = self
-                .by_chromosome
-                .get(chrom)
+                .points_for(chrom)
                 .ok_or_else(|| format!("genetic map has no chromosome {chrom}"))?;
             if points.is_empty() {
                 return Err(format!(
@@ -194,6 +203,21 @@ impl GeneticMap {
 
 /// Stateful window reader. Only the previous overlap, the active window, and
 /// one pending row are retained; rows outside this range are never revisited.
+const MAX_DUPLICATE_POSITION_EXAMPLES: usize = 5;
+
+#[inline]
+fn target_row_quality_score(row: &VariantRow) -> (bool, bool, usize) {
+    let concrete_alleles = !matches!(row.meta.ref_allele.as_str(), "" | "." | "0")
+        && row.meta.alt_alleles.len() == 1
+        && !matches!(row.meta.alt_alleles[0].as_str(), "" | "." | "0");
+    let called_alleles: usize = row
+        .calls
+        .iter()
+        .map(|call| usize::from(call.alleles[0].is_some()) + usize::from(call.alleles[1].is_some()))
+        .sum();
+    (called_alleles > 0, concrete_alleles, called_alleles)
+}
+
 pub(crate) struct WindowCursor<I>
 where
     I: Iterator<Item = Result<VariantRow, String>>,
@@ -204,6 +228,7 @@ where
     overlap_cm: f64,
     window_markers: usize,
     pending: Option<(VariantRow, f64)>,
+    lookahead: Option<VariantRow>,
     carry: Vec<(VariantRow, f64)>,
     outgoing_phase_carry_len: usize,
     window_index: u64,
@@ -214,6 +239,9 @@ where
     seen_chromosomes: HashMap<String, ()>,
     region_filter: Option<RegionFilter>,
     last_window_region_interval: Option<(String, usize)>,
+    deduplicate_positions: bool,
+    skipped_duplicate_count: u64,
+    skipped_duplicate_examples: Vec<String>,
 }
 
 impl<I> WindowCursor<I>
@@ -228,6 +256,7 @@ where
             overlap_cm: config.overlap,
             window_markers: config.window_markers,
             pending: None,
+            lookahead: None,
             carry: Vec::new(),
             outgoing_phase_carry_len: 0,
             window_index: 0,
@@ -238,6 +267,26 @@ where
             seen_chromosomes: HashMap::new(),
             region_filter: config.region_filter(),
             last_window_region_interval: None,
+            deduplicate_positions: config.reference.is_some(),
+            skipped_duplicate_count: 0,
+            skipped_duplicate_examples: Vec::new(),
+        }
+    }
+
+    pub(crate) fn duplicate_summary(&self) -> (u64, Vec<String>) {
+        (
+            self.skipped_duplicate_count,
+            self.skipped_duplicate_examples.clone(),
+        )
+    }
+
+    fn record_duplicate(&mut self, chrom: &str, pos: u64) {
+        self.skipped_duplicate_count = self.skipped_duplicate_count.saturating_add(1);
+        if self.skipped_duplicate_examples.len() < MAX_DUPLICATE_POSITION_EXAMPLES {
+            let label = format!("{chrom}:{pos}");
+            if !self.skipped_duplicate_examples.contains(&label) {
+                self.skipped_duplicate_examples.push(label);
+            }
         }
     }
 
@@ -429,23 +478,24 @@ where
     }
 
     fn read_next(&mut self) -> Result<Option<(VariantRow, f64)>, String> {
+        if let Some(pending) = self.pending.take() {
+            return Ok(Some(pending));
+        }
         loop {
-            let next = if let Some(pending) = self.pending.take() {
-                Some(pending)
+            let mut row = if let Some(lookahead) = self.lookahead.take() {
+                lookahead
             } else {
-                let Some(row) = self.rows.next() else {
+                let Some(next) = self.rows.next() else {
                     return Ok(None);
                 };
-                Some((row?, 0.0))
-            };
-            let Some((row, pending_cm)) = next else {
-                return Ok(None);
+                next?
             };
             let chrom = row.meta.chrom.clone();
+            let pos = row.meta.pos;
             // Normalized contig aliases can occupy separate blocks in the
             // input. Passing the end of one block cannot exhaust the query.
             let (start, end) = if let Some(filter) = self.region_filter.as_ref() {
-                let Some((_, start, end)) = filter.interval_for(&chrom, row.meta.pos) else {
+                let Some((_, start, end)) = filter.interval_for(&chrom, pos) else {
                     continue;
                 };
                 (start, end)
@@ -454,11 +504,15 @@ where
             };
             if let Some(previous_chrom) = self.last_chromosome.as_ref() {
                 if chrom == *previous_chrom {
-                    if row.meta.pos < self.last_pos {
+                    if pos < self.last_pos {
                         return Err(format!(
                             "input positions are not sorted: {}:{} follows {}:{}",
-                            chrom, row.meta.pos, previous_chrom, self.last_pos
+                            chrom, pos, previous_chrom, self.last_pos
                         ));
+                    }
+                    if self.deduplicate_positions && pos == self.last_pos {
+                        self.record_duplicate(&chrom, pos);
+                        continue;
                     }
                 } else {
                     self.seen_chromosomes.insert(previous_chrom.clone(), ());
@@ -470,19 +524,37 @@ where
                     self.last_cm = f64::NEG_INFINITY;
                 }
             }
-            let cm = if pending_cm != 0.0 {
-                pending_cm
-            } else {
-                self.map.cm_at(&chrom, row.meta.pos)?
-            };
+            // When a reference panel is present, collapse consecutive duplicate
+            // physical positions, preferring any called record over all-missing,
+            // then concrete (non-placeholder) alleles, then higher call rate.
+            if self.deduplicate_positions {
+                let mut best_score: Option<(bool, bool, usize)> = None;
+                while let Some(next_res) = self.rows.next() {
+                    let candidate = next_res?;
+                    if candidate.meta.chrom == chrom && candidate.meta.pos == pos {
+                        let current_best =
+                            *best_score.get_or_insert_with(|| target_row_quality_score(&row));
+                        let cand_score = target_row_quality_score(&candidate);
+                        if cand_score > current_best {
+                            row = candidate;
+                            best_score = Some(cand_score);
+                        }
+                        self.record_duplicate(&chrom, pos);
+                    } else {
+                        self.lookahead = Some(candidate);
+                        break;
+                    }
+                }
+            }
+            let cm = self.map.cm_at(&chrom, pos)?;
             if cm + f64::EPSILON < self.last_cm {
                 return Err(format!(
                     "genetic positions decrease at {}:{} ({} cM after {} cM)",
-                    chrom, row.meta.pos, cm, self.last_cm
+                    chrom, pos, cm, self.last_cm
                 ));
             }
             self.last_chromosome = Some(chrom.clone());
-            self.last_pos = row.meta.pos;
+            self.last_pos = pos;
             self.last_cm = cm;
 
             // An explicit -bimrange is a hard analysis boundary, as Beagle's
@@ -868,5 +940,100 @@ mod tests {
                 vec![("3".to_owned(), 4_000_000), ("3".to_owned(), 5_000_000)],
             ]
         );
+    }
+
+    #[test]
+    fn duplicate_target_positions_keep_highest_quality_and_still_reject_unsorted() {
+        let make_row = |pos: u64, id: &str, r: &str, a: &str, calls: Vec<DiploidCall>| {
+            Ok(VariantRow {
+                meta: VariantMeta {
+                    chrom: "1".to_owned(),
+                    pos,
+                    id: id.to_owned(),
+                    ref_allele: r.to_owned(),
+                    alt_alleles: vec![a.to_owned()],
+                },
+                calls: DiploidCalls::from_calls(calls),
+            })
+        };
+        let full = vec![
+            DiploidCall {
+                alleles: [Some(0), Some(1)],
+                phased: false,
+            },
+            DiploidCall {
+                alleles: [Some(1), Some(1)],
+                phased: false,
+            },
+        ];
+        let partial = vec![
+            DiploidCall {
+                alleles: [None, None],
+                phased: false,
+            },
+            DiploidCall {
+                alleles: [Some(1), Some(1)],
+                phased: false,
+            },
+        ];
+        let all_missing = vec![
+            DiploidCall {
+                alleles: [None, None],
+                phased: false,
+            },
+            DiploidCall {
+                alleles: [None, None],
+                phased: false,
+            },
+        ];
+        let rows = vec![
+            make_row(100, "v1", "A", "G", full.clone()),
+            // Duplicate at 200: first has missing call, second has full calls -> keep second
+            make_row(200, "v2_low", "C", "T", partial.clone()),
+            make_row(200, "v2_high", "C", "T", full.clone()),
+            // Duplicate at 300: equal quality -> keep first
+            make_row(300, "v3_first", "G", "A", full.clone()),
+            make_row(300, "v3_second", "G", "A", full.clone()),
+            // Duplicate at 400: all-missing concrete C>T vs called monomorphic 0>C -> keep called 0>C
+            make_row(400, "v4_empty", "C", "T", all_missing),
+            make_row(400, "v4_mono", "0", "C", full.clone()),
+        ];
+        let config = ImpConfig {
+            reference: Some(std::path::PathBuf::from("ref.vcf")),
+            ..ImpConfig::default()
+        };
+        let mut cursor =
+            WindowCursor::new(rows.into_iter(), GeneticMap::default_1cm_per_mb(), &config);
+        let window = cursor.next_window().unwrap().unwrap();
+        let ids = window
+            .rows
+            .iter()
+            .map(|r| (r.meta.pos, r.meta.id.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            vec![
+                (100, "v1"),
+                (200, "v2_high"),
+                (300, "v3_first"),
+                (400, "v4_mono")
+            ]
+        );
+        let (dup_count, dup_examples) = cursor.duplicate_summary();
+        assert_eq!(dup_count, 3);
+        assert_eq!(
+            dup_examples,
+            vec!["1:200".to_owned(), "1:300".to_owned(), "1:400".to_owned()]
+        );
+
+        // Unsorted positions (pos < prev_pos) must still fail!
+        let unsorted = vec![
+            make_row(300, "u1", "A", "G", full.clone()),
+            make_row(200, "u2", "C", "T", full),
+        ];
+        let mut bad_cursor =
+            WindowCursor::new(unsorted.into_iter(), GeneticMap::default_1cm_per_mb(), &config);
+        let err = bad_cursor.next_window().unwrap_err();
+        assert!(err.contains("not sorted"));
     }
 }

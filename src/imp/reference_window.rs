@@ -73,7 +73,7 @@ impl ReferenceWindowSchedule {
                     "reference input has no remaining markers for chromosome {chrom}"
                 ));
             };
-            if record.0.meta.chrom != chrom {
+            if !super::types::chrom_names_match(&record.0.meta.chrom, &chrom) {
                 continue;
             }
             // Region context may start far into a chromosome. Do not create
@@ -105,15 +105,18 @@ impl ReferenceWindowSchedule {
             end_pos = end_pos.max(first_target_pos.saturating_add(1));
         }
         while reference_rows.len() < config.window_markers {
-            let Some(record) = references.read_next()? else {
+            let Some(mut record) = references.read_next()? else {
                 break;
             };
-            if record.0.meta.chrom != chrom
+            if !super::types::chrom_names_match(&record.0.meta.chrom, &chrom)
                 || record.0.meta.pos >= end_pos
                 || record.0.meta.pos > output_end
             {
                 references.pending = Some(record);
                 break;
+            }
+            if record.0.meta.chrom != chrom {
+                record.0.meta.chrom = chrom.clone();
             }
             reference_rows.push(record);
         }
@@ -127,7 +130,7 @@ impl ReferenceWindowSchedule {
         let terminal_reference = references
             .pending
             .as_ref()
-            .map_or(true, |row| row.0.meta.chrom != chrom);
+            .map_or(true, |row| !super::types::chrom_names_match(&row.0.meta.chrom, &chrom));
         let target_end_pos = if terminal_reference {
             u64::MAX
         } else if capped {
@@ -191,15 +194,20 @@ impl ReferenceWindowSchedule {
                     end.max(target_rows.last().unwrap().0.meta.pos)
                 });
             loop {
-                let Some(record) = references.read_next()? else {
+                let Some(mut record) = references.read_next()? else {
                     break;
                 };
-                if record.0.meta.chrom != chrom || record.0.meta.pos > context_end {
+                if !super::types::chrom_names_match(&record.0.meta.chrom, &chrom)
+                    || record.0.meta.pos > context_end
+                {
                     references.pending = Some(record);
                     break;
                 }
                 if reference_rows.len() >= config.window_markers {
                     return Err("terminal reference window exceeds --window-markers".to_owned());
+                }
+                if record.0.meta.chrom != chrom {
+                    record.0.meta.chrom = chrom.clone();
                 }
                 reference_rows.push(record);
             }

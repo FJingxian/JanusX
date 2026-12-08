@@ -28,6 +28,8 @@ pub(crate) struct AlleleHarmonizationReport {
     harmonized_monomorphic_sites: HashSet<(String, u64)>,
     skipped_mismatch_sites: HashSet<(String, u64)>,
     skipped_mismatch_examples: Vec<String>,
+    skipped_multiallelic_target_sites: HashSet<(String, u64)>,
+    skipped_multiallelic_target_examples: Vec<String>,
 }
 
 impl AlleleHarmonizationReport {
@@ -54,11 +56,34 @@ impl AlleleHarmonizationReport {
         }
     }
 
+    pub(crate) fn record_multiallelic_target(&mut self, target: &VariantMeta) {
+        if self
+            .skipped_multiallelic_target_sites
+            .insert((target.chrom.clone(), target.pos))
+            && self.skipped_multiallelic_target_examples.len() < MAX_ALLELE_MISMATCH_EXAMPLES
+        {
+            self.skipped_multiallelic_target_examples.push(format!(
+                "{}:{} ({}>{})",
+                target.chrom,
+                target.pos,
+                target.ref_allele,
+                target.alt_alleles.join(",")
+            ));
+        }
+    }
+
     pub(crate) fn counts_and_examples(&self) -> (u64, u64, Vec<String>) {
         (
             self.harmonized_monomorphic_sites.len() as u64,
             self.skipped_mismatch_sites.len() as u64,
             self.skipped_mismatch_examples.clone(),
+        )
+    }
+
+    pub(crate) fn multiallelic_counts_and_examples(&self) -> (u64, Vec<String>) {
+        (
+            self.skipped_multiallelic_target_sites.len() as u64,
+            self.skipped_multiallelic_target_examples.clone(),
         )
     }
 }
@@ -76,27 +101,41 @@ pub(crate) struct ReferenceMarkerAlignment {
 impl ReferenceMarkerAlignment {
     #[cfg(test)]
     pub(crate) fn new(target: &[VariantRow], reference: &[PhasedRow]) -> Result<Self, String> {
-        Self::new_with_report(target, reference, None)
+        Self::new_with_report(target, reference, None, false)
     }
 
     pub(crate) fn new_with_report(
         target: &[VariantRow],
         reference: &[PhasedRow],
         report: Option<&mut AlleleHarmonizationReport>,
+        imputation_mode: bool,
     ) -> Result<Self, String> {
         validate_sorted_unique(target.iter().map(|row| &row.meta), "target")?;
         validate_sorted_unique(reference.iter().map(|row| &row.meta), "reference")?;
-        Self::build_impl(target, reference.len(), |index| &reference[index].meta, report)
+        Self::build_impl(
+            target,
+            reference.len(),
+            |index| &reference[index].meta,
+            report,
+            imputation_mode,
+        )
     }
 
     pub(crate) fn new_from_metas_with_report(
         target: &[VariantRow],
         reference: &[VariantMeta],
         report: Option<&mut AlleleHarmonizationReport>,
+        imputation_mode: bool,
     ) -> Result<Self, String> {
         validate_sorted_unique(target.iter().map(|row| &row.meta), "target")?;
         validate_sorted_unique(reference.iter(), "reference")?;
-        Self::build_impl(target, reference.len(), |index| &reference[index], report)
+        Self::build_impl(
+            target,
+            reference.len(),
+            |index| &reference[index],
+            report,
+            imputation_mode,
+        )
     }
 
     fn build_impl<'a>(
@@ -104,6 +143,7 @@ impl ReferenceMarkerAlignment {
         reference_len: usize,
         reference_meta: impl Fn(usize) -> &'a VariantMeta,
         mut report: Option<&mut AlleleHarmonizationReport>,
+        imputation_mode: bool,
     ) -> Result<Self, String> {
         let mut reference_index = 0usize;
         let mut reference_rows = Vec::with_capacity(target.len());
@@ -154,6 +194,11 @@ impl ReferenceMarkerAlignment {
                     }
                 },
                 None => {
+                    if imputation_mode && target_row.meta.alt_alleles.len() != 1 {
+                        if let Some(rep) = report.as_deref_mut() {
+                            rep.record_multiallelic_target(&target_row.meta);
+                        }
+                    }
                     reference_rows.push(None);
                     reference_swaps.push(false);
                     resolved_target_alleles.push(None);
@@ -1771,7 +1816,7 @@ fn impute_window_with_output(
     if target.rows.len() != target.cm_positions.len() {
         return Err("target window rows and map positions have different lengths".to_owned());
     }
-    if target.chrom != reference.chrom() {
+    if !super::types::chrom_names_match(&target.chrom, reference.chrom()) {
         return Err(format!(
             "target and reference windows must be on the same chromosome ({} versus {})",
             target.chrom,
@@ -1866,12 +1911,9 @@ fn impute_window_with_output(
         if let Some(t_idx) = effective_target_index {
             let row = &target.rows[t_idx];
             if row.meta.alt_alleles.len() != 1 {
-                return Err(format!(
-                    "reference imputation currently requires biallelic variants; {}:{} has {} ALT alleles",
-                    row.meta.chrom,
-                    row.meta.pos,
-                    row.meta.alt_alleles.len()
-                ));
+                // Skip target-only multiallelic variants during biallelic imputation
+                // rather than aborting mid-run (already recorded in the summary warning).
+                continue;
             }
         }
         let meta = effective_target_index
@@ -4705,9 +4747,13 @@ fn validate_sorted_unique<'a>(
 }
 
 fn compare_position(left: &VariantMeta, right: &VariantMeta) -> Ordering {
-    left.chrom
-        .cmp(&right.chrom)
-        .then_with(|| left.pos.cmp(&right.pos))
+    if super::types::chrom_names_match(&left.chrom, &right.chrom) {
+        left.pos.cmp(&right.pos)
+    } else {
+        left.chrom
+            .cmp(&right.chrom)
+            .then_with(|| left.pos.cmp(&right.pos))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6464,6 +6510,7 @@ mod allele_harmonization_tests {
             &target_rows,
             &ref_rows,
             Some(&mut report),
+            true,
         )
         .expect("alignment must not fail on monomorphic or mismatched alleles");
 

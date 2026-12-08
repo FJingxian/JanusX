@@ -47,7 +47,8 @@ using the final background design and writes pseudo-QTN rows.
 use crate::assoc2tsv::resolve_assoc_tsv_metadata;
 use crate::bedmath::{
     additive_missing_impute_value, decode_mean_imputed_additive_packed_block_rows_f64_stats,
-    decode_plink_bed_hardcall, packed_byte_lut, packed_row_missing_count_selected,
+    decode_plink_bed_hardcall, is_identity_indices, packed_byte_lut,
+    packed_row_missing_count_selected,
 };
 use crate::blas::{
     cblas_dgemm_dispatch, CblasInt, OpenBlasThreadGuard, CBLAS_NO_TRANS, CBLAS_ROW_MAJOR,
@@ -2068,8 +2069,7 @@ fn build_farmcpu_gpu_resident_cache(
         return None;
     }
     let count_plan = crate::bed2bit_gpu::Bit2SubsetCountPlan::new(bytes_per_snp, sample_idx)?;
-    let sample_identity =
-        sample_idx.len() == n_samples && sample_idx.iter().enumerate().all(|(i, &s)| i == s);
+    let sample_identity = is_identity_indices(sample_idx, n_samples);
     let impute_major = farmcpu_raw_major_impute_enabled();
     let force_stream = env_truthy("JX_FARMCPU_GPU_STREAM");
     let packed_bytes = m.checked_mul(bytes_per_snp);
@@ -4215,7 +4215,7 @@ fn scan_packed_full_matrix_reduced(
         .map(|idx| ixx_flat[idx * q0 + idx])
         .collect::<Vec<f64>>();
     let code4_lut = &packed_byte_lut().code4;
-    let full_sample_fast = sample_idx.iter().enumerate().all(|(i, &s)| i == s);
+    let full_sample_fast = is_identity_indices(sample_idx, n_samples);
     let impute_major = farmcpu_raw_major_impute_enabled();
     let blas_threads = farmcpu_scan_blas_threads(threads);
 
@@ -5128,7 +5128,7 @@ fn write_farmcpu_packed_main_scan(
 
     let pool = get_cached_pool(threads).map_err(|e| e.to_string())?;
     let code4_lut = &packed_byte_lut().code4;
-    let full_sample_fast = sample_idx.iter().enumerate().all(|(i, &s)| i == s);
+    let full_sample_fast = is_identity_indices(sample_idx, n_samples);
     let impute_major = farmcpu_raw_major_impute_enabled();
     let blas_threads = farmcpu_scan_blas_threads(threads);
     let row_block = farmcpu_scan_row_block_size(n, m);

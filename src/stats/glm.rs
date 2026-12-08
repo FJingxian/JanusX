@@ -28,7 +28,8 @@ use crate::assoc2tsv::{
     send_text_buf, AssocArraysBlock, AssocCoreSitesBlock, AssocMissBlock, AssocResultLayout,
 };
 use crate::bedmath::{
-    adaptive_grm_block_rows, decode_mean_imputed_additive_packed_block_rows_f32, packed_byte_lut,
+    adaptive_grm_block_rows, decode_mean_imputed_additive_packed_block_rows_f32,
+    is_identity_indices, packed_byte_lut,
 };
 use crate::blas::{
     cblas_dgemm_dispatch, rust_sgemm_prefers_rayon_rowmajor_f32_kernel, BlasThreadGuard, CblasInt,
@@ -3810,7 +3811,7 @@ pub fn lm_block_assoc_packed<'py>(
     };
 
     let code4_lut = &packed_byte_lut().code4;
-    let full_sample_fast = sample_idx.iter().enumerate().all(|(i, &s)| i == s);
+    let full_sample_fast = is_identity_indices(&sample_idx, n_samples);
     let pool = get_cached_pool(threads)?;
     let block_rows = chunk_size.min(m).max(1);
 
@@ -4191,7 +4192,7 @@ pub fn lm_block_assoc_packed_to_tsv<'py>(
     let row_missing_owned: Vec<f32> = row_missing.to_vec();
 
     let code4_lut = &packed_byte_lut().code4;
-    let full_sample_fast = sample_idx.iter().enumerate().all(|(i, &s)| i == s);
+    let full_sample_fast = is_identity_indices(&sample_idx, n_samples);
     let pool = get_cached_pool(threads)?;
     let block_rows = chunk_size.min(m).max(1);
 

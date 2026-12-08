@@ -1003,6 +1003,8 @@ pub(crate) fn decode_mean_imputed_additive_packed_block_rows_f32(
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> Result<(), String> {
     let n_out = sample_idx.len();
+    // A caller's fast-path hint must not decode more samples than the output holds.
+    let full_sample_fast = full_sample_fast && n_out == n_samples;
     if n_out == 0 {
         return Ok(());
     }
@@ -1085,6 +1087,7 @@ pub(crate) fn decode_mean_imputed_additive_packed_block_rows_f64_stats(
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> Result<(), String> {
     let n_out = sample_idx.len();
+    let full_sample_fast = full_sample_fast && n_out == n_samples;
     if n_out == 0 {
         return Ok(());
     }
@@ -1218,6 +1221,7 @@ pub(crate) fn decode_standardized_packed_block_rows_f32_with_plan(
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> Result<(), String> {
     let n_out = sample_idx.len();
+    let full_sample_fast = full_sample_fast && n_out == n_samples;
     if n_out == 0 {
         return Ok(());
     }

@@ -5531,6 +5531,7 @@ fn spgrm_bed_to_jxgrm_core_with_gpu(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn spgrm_bed_to_jxgrm_core(
     prefix: &str,

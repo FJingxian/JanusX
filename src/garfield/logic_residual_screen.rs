@@ -4606,6 +4606,7 @@ impl GpuTopKAdmitter {
 
 #[derive(Debug)]
 enum GarfieldGpuScanError {
+    #[cfg_attr(not(test), allow(dead_code))]
     Fallback(String),
     Progress(String),
 }

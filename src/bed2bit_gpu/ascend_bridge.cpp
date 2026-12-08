@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -6007,7 +6008,15 @@ static int ascend_max6_pair_blocks_impl(
         return -2;
     }
 
-    constexpr uint64_t kMaxResidentPanelBytes = 256ull * 1024ull * 1024ull;
+    const auto t_fn_start = std::chrono::steady_clock::now();
+    const char* prof_env = std::getenv("JX_GARFIELD_STAGE_PROFILE");
+    const bool profile_ascend = (prof_env != nullptr && prof_env[0] == '1' && prof_env[1] == '\0');
+    double unpack_h2d_ms = 0.0;
+    double mm_d2h_ms = 0.0;
+    double score_reduce_ms = 0.0;
+    size_t super_tile_count = 0u;
+
+    constexpr uint64_t kMaxResidentPanelBytes = 2048ull * 1024ull * 1024ull;
     const uint64_t resident_panel_bytes =
         total_used_rows * static_cast<uint64_t>(n) * sizeof(float);
     const size_t stream_panel_bytes =
@@ -6040,6 +6049,7 @@ static int ascend_max6_pair_blocks_impl(
     }
 
     if (use_resident_panel) {
+        const auto t_u0 = std::chrono::steady_clock::now();
         float* h_panel = static_cast<float*>(ctx->host_panel);
         const size_t n_sts = active_sts.size();
         const unsigned int hw_threads = std::thread::hardware_concurrency();
@@ -6081,6 +6091,11 @@ static int ascend_max6_pair_blocks_impl(
                 ),
                 "H2D resident panels in max6_pair_blocks", err_buf, err_cap)) {
             return -5;
+        }
+        if (profile_ascend) {
+            unpack_h2d_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_u0
+            ).count();
         }
     }
 
@@ -6166,6 +6181,8 @@ static int ascend_max6_pair_blocks_impl(
             return -6;
         }
 
+        ++super_tile_count;
+        const auto t_mm0 = std::chrono::steady_clock::now();
         const bool ok = run_mm_op(
                 api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace,
                 t_ba_stack, t_bb_t, t_out_stack, false, ctx->cube_math_type, err_buf, err_cap)
@@ -6186,102 +6203,159 @@ static int ascend_max6_pair_blocks_impl(
             }
             return -7;
         }
+        if (profile_ascend) {
+            mm_d2h_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_mm0
+            ).count();
+        }
 
+        const auto t_sc0 = std::chrono::steady_clock::now();
         const float* n11_src = static_cast<const float*>(ctx->host_grm);
         const float* y11_src = n11_src + tile_elems;
 
-        for (size_t k = pos; k < end; ++k) {
-            const uint32_t blk_idx = st_blks[k].second;
-            const uint32_t bi = block_list[static_cast<size_t>(blk_idx) * 2u + 0u];
-            const uint32_t bj = block_list[static_cast<size_t>(blk_idx) * 2u + 1u];
-            const uint32_t li0 = (bi & 15u) << 4u;
-            const uint32_t lj0 = (bj & 15u) << 4u;
-            const uint32_t gi0 = bi << 4u;
-            const uint32_t gj0 = bj << 4u;
+        auto score_block_range = [&](size_t k_begin, size_t k_end) {
+            for (size_t k = k_begin; k < k_end; ++k) {
+                const uint32_t blk_idx = st_blks[k].second;
+                const uint32_t bi = block_list[static_cast<size_t>(blk_idx) * 2u + 0u];
+                const uint32_t bj = block_list[static_cast<size_t>(blk_idx) * 2u + 1u];
+                const uint32_t li0 = (bi & 15u) << 4u;
+                const uint32_t lj0 = (bj & 15u) << 4u;
+                const uint32_t gi0 = bi << 4u;
+                const uint32_t gj0 = bj << 4u;
 
-            if (reduce_mode) {
-                GarfieldBlockSummary summary{};
-                float m1 = -1.0f;
-                float m2 = -1.0f;
-                uint16_t c1 = static_cast<uint16_t>(0xFFFFu);
-                uint16_t scored_cnt = 0u;
-                uint32_t anom = 0u;
-                for (uint32_t lr = 0u; lr < 16u; ++lr) {
-                    const uint32_t gi = gi0 + lr;
-                    uint16_t row_mask = 0u;
-                    if (gi < m_rows) {
+                if (reduce_mode) {
+                    GarfieldBlockSummary summary{};
+                    float m1 = -1.0f;
+                    float m2 = -1.0f;
+                    uint16_t c1 = static_cast<uint16_t>(0xFFFFu);
+                    uint16_t scored_cnt = 0u;
+                    uint32_t anom = 0u;
+                    for (uint32_t lr = 0u; lr < 16u; ++lr) {
+                        const uint32_t gi = gi0 + lr;
+                        uint16_t row_mask = 0u;
+                        if (gi < m_rows) {
+                            const uint32_t na = n1[gi];
+                            const float ya = y1[gi];
+                            const size_t row_off =
+                                static_cast<size_t>(li0 + lr) * static_cast<size_t>(cur_b);
+                            for (uint32_t lc = 0u; lc < 16u; ++lc) {
+                                const uint32_t gj = gj0 + lc;
+                                if (gj >= m_rows || gi >= gj) {
+                                    continue;
+                                }
+                                const size_t idx = row_off + static_cast<size_t>(lj0 + lc);
+                                const float val = ascend_score_max6_pair_f32(
+                                    na, n1[gj], ya, y1[gj], n11_src[idx], y11_src[idx],
+                                    n_i, n_f, inv_n, total_y, total_y_fin, min_cell, n_logic
+                                );
+                                if (std::isfinite(val) && val >= 0.0f) {
+                                    row_mask |= static_cast<uint16_t>(1u << lc);
+                                    ++scored_cnt;
+                                    const uint16_t cell_id = static_cast<uint16_t>((lr << 4u) | lc);
+                                    if (val > m1) {
+                                        m2 = m1;
+                                        m1 = val;
+                                        c1 = cell_id;
+                                    } else if (val == m1) {
+                                        m2 = m1;
+                                        if (cell_id < c1) {
+                                            c1 = cell_id;
+                                        }
+                                    } else if (val > m2) {
+                                        m2 = val;
+                                    }
+                                } else if (val != -1.0f) {
+                                    anom = 1u;
+                                }
+                            }
+                        }
+                        summary.valid_rows[lr] = row_mask;
+                    }
+                    summary.max1_score = m1;
+                    summary.max2_score = m2;
+                    summary.max1_cell = c1;
+                    summary.scored_count = scored_cnt;
+                    summary.anomaly = anom;
+                    out_summaries[blk_idx] = summary;
+                } else {
+                    float* dst_blk = out_scores_f32 + static_cast<size_t>(blk_idx) * 256u;
+                    for (uint32_t lr = 0u; lr < 16u; ++lr) {
+                        const uint32_t gi = gi0 + lr;
+                        float* dst_row = dst_blk + static_cast<size_t>(lr) * 16u;
+                        if (gi >= m_rows) {
+                            for (uint32_t lc = 0u; lc < 16u; ++lc) {
+                                dst_row[lc] = -1.0f;
+                            }
+                            continue;
+                        }
                         const uint32_t na = n1[gi];
                         const float ya = y1[gi];
-                        const size_t row_off = static_cast<size_t>(li0 + lr) * static_cast<size_t>(cur_b);
+                        const size_t row_off =
+                            static_cast<size_t>(li0 + lr) * static_cast<size_t>(cur_b);
                         for (uint32_t lc = 0u; lc < 16u; ++lc) {
                             const uint32_t gj = gj0 + lc;
                             if (gj >= m_rows || gi >= gj) {
+                                dst_row[lc] = -1.0f;
                                 continue;
                             }
                             const size_t idx = row_off + static_cast<size_t>(lj0 + lc);
-                            const float val = ascend_score_max6_pair_f32(
+                            dst_row[lc] = ascend_score_max6_pair_f32(
                                 na, n1[gj], ya, y1[gj], n11_src[idx], y11_src[idx],
                                 n_i, n_f, inv_n, total_y, total_y_fin, min_cell, n_logic
                             );
-                            if (std::isfinite(val) && val >= 0.0f) {
-                                row_mask |= static_cast<uint16_t>(1u << lc);
-                                ++scored_cnt;
-                                const uint16_t cell_id = static_cast<uint16_t>((lr << 4u) | lc);
-                                if (val > m1) {
-                                    m2 = m1;
-                                    m1 = val;
-                                    c1 = cell_id;
-                                } else if (val == m1) {
-                                    m2 = m1;
-                                    if (cell_id < c1) {
-                                        c1 = cell_id;
-                                    }
-                                } else if (val > m2) {
-                                    m2 = val;
-                                }
-                            } else if (val != -1.0f) {
-                                anom = 1u;
-                            }
                         }
-                    }
-                    summary.valid_rows[lr] = row_mask;
-                }
-                summary.max1_score = m1;
-                summary.max2_score = m2;
-                summary.max1_cell = c1;
-                summary.scored_count = scored_cnt;
-                summary.anomaly = anom;
-                out_summaries[blk_idx] = summary;
-            } else {
-                float* dst_blk = out_scores_f32 + static_cast<size_t>(blk_idx) * 256u;
-                for (uint32_t lr = 0u; lr < 16u; ++lr) {
-                    const uint32_t gi = gi0 + lr;
-                    float* dst_row = dst_blk + static_cast<size_t>(lr) * 16u;
-                    if (gi >= m_rows) {
-                        for (uint32_t lc = 0u; lc < 16u; ++lc) {
-                            dst_row[lc] = -1.0f;
-                        }
-                        continue;
-                    }
-                    const uint32_t na = n1[gi];
-                    const float ya = y1[gi];
-                    const size_t row_off = static_cast<size_t>(li0 + lr) * static_cast<size_t>(cur_b);
-                    for (uint32_t lc = 0u; lc < 16u; ++lc) {
-                        const uint32_t gj = gj0 + lc;
-                        if (gj >= m_rows || gi >= gj) {
-                            dst_row[lc] = -1.0f;
-                            continue;
-                        }
-                        const size_t idx = row_off + static_cast<size_t>(lj0 + lc);
-                        dst_row[lc] = ascend_score_max6_pair_f32(
-                            na, n1[gj], ya, y1[gj], n11_src[idx], y11_src[idx],
-                            n_i, n_f, inv_n, total_y, total_y_fin, min_cell, n_logic
-                        );
                     }
                 }
             }
+        };
+
+        const size_t n_tile_blks = end - pos;
+        const unsigned int hw_threads_sc = std::thread::hardware_concurrency();
+        const size_t sc_workers = (n_tile_blks >= 16u && hw_threads_sc > 1u)
+            ? std::min<size_t>(n_tile_blks / 8u, std::min<size_t>(static_cast<size_t>(hw_threads_sc), 8u))
+            : 1u;
+        if (sc_workers > 1u) {
+            std::vector<std::thread> workers;
+            workers.reserve(sc_workers - 1u);
+            const size_t chunk = (n_tile_blks + sc_workers - 1u) / sc_workers;
+            for (size_t t = 1u; t < sc_workers; ++t) {
+                const size_t kb = pos + t * chunk;
+                if (kb >= end) break;
+                const size_t ke = std::min(end, kb + chunk);
+                workers.emplace_back(score_block_range, kb, ke);
+            }
+            score_block_range(pos, std::min(end, pos + chunk));
+            for (auto& w : workers) {
+                w.join();
+            }
+        } else {
+            score_block_range(pos, end);
+        }
+        if (profile_ascend) {
+            score_reduce_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_sc0
+            ).count();
         }
         pos = end;
+    }
+    if (profile_ascend) {
+        const double total_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_fn_start
+        ).count();
+        std::fprintf(
+            stderr,
+            "[MAX6-ASCEND-REDUCE] mode=%s resident=%d m=%u n=%u blocks=%u super_tiles=%zu total=%.2fms (unpack_h2d=%.2fms mm_d2h=%.2fms score_reduce=%.2fms)\n",
+            reduce_mode ? "reduce" : "refine",
+            use_resident_panel ? 1 : 0,
+            m_rows,
+            n,
+            num_blocks,
+            super_tile_count,
+            total_ms,
+            unpack_h2d_ms,
+            mm_d2h_ms,
+            score_reduce_ms
+        );
     }
     return 0;
 }

@@ -1800,7 +1800,51 @@ pub(super) fn run_max6_fused_grm_int_scan(
         let final_screen_subset_audit_ref = &mut final_screen_subset_audit_pairs_checked;
 
         let grm_handle = scope.spawn(move || -> Result<(), String> {
-            while let Ok(screened) = rx_grm.recv() {
+            let compact_batch_grm_bits = |screened: &mut FusedScreenedBatch| -> usize {
+                let Some(plan) = screened.pair_plan.as_mut() else {
+                    screened.batch_bits.clear();
+                    screened.batch_bits.shrink_to_fit();
+                    screened.batch_source_rows_len = 0;
+                    return 0;
+                };
+                if plan.global_pairs.is_empty() {
+                    screened.batch_bits.clear();
+                    screened.batch_bits.shrink_to_fit();
+                    screened.batch_source_rows_len = 0;
+                    return 0;
+                }
+                let row_words = screened.row_words;
+                let mut remap = vec![usize::MAX; screened.batch_source_rows_len];
+                let mut used_rows = Vec::with_capacity(plan.global_pairs.len().saturating_mul(2));
+                for &(left, right) in plan.global_pairs.iter() {
+                    if remap[left] == usize::MAX {
+                        remap[left] = used_rows.len();
+                        used_rows.push(left);
+                    }
+                    if remap[right] == usize::MAX {
+                        remap[right] = used_rows.len();
+                        used_rows.push(right);
+                    }
+                }
+                let mut compact_bits = Vec::with_capacity(used_rows.len().saturating_mul(row_words));
+                for &old_row in used_rows.iter() {
+                    let start = old_row.saturating_mul(row_words);
+                    compact_bits
+                        .extend_from_slice(&screened.batch_bits[start..start + row_words]);
+                }
+                for pair in plan.global_pairs.iter_mut() {
+                    pair.0 = remap[pair.0];
+                    pair.1 = remap[pair.1];
+                }
+                screened.batch_bits = compact_bits;
+                screened.batch_source_rows_len = used_rows.len();
+                used_rows.len()
+            };
+
+            let mut finalize_batch = |screened: FusedScreenedBatch,
+                                      precomputed_grm: Option<grm_max6::GrmIntScoreBatch>,
+                                      precomputed_wall_secs: f64|
+             -> Result<(), String> {
                 let FusedScreenedBatch {
                     selections,
                     mut scans,
@@ -1915,11 +1959,13 @@ pub(super) fn run_max6_fused_grm_int_scan(
                             .grm_int_batch_unique_pairs_sum
                             .saturating_add(pair_plan.global_pairs.len());
 
-                    let grm_int_started = Instant::now();
+                    let grm_int_started = precomputed_grm.is_none().then(Instant::now);
                     let shared_grm_int_by_unit = if pair_plan.global_pairs.is_empty() {
                         vec![None; scan_unit_indices.len()]
                     } else {
-                        let batch = if p_c.is_some() {
+                        let batch = if let Some(precomputed) = precomputed_grm {
+                            precomputed
+                        } else if p_c.is_some() {
                             grm_max6::grm_int_interaction_scores_packed_with_context(
                                 batch_bits.as_slice(),
                                 row_words,
@@ -2063,8 +2109,13 @@ pub(super) fn run_max6_fused_grm_int_scan(
                             })
                             .collect::<Result<Vec<_>, String>>()?
                     };
-                    observed_scan_timing_ref.grm_int_batch_wall_seconds +=
-                        grm_int_started.elapsed().as_secs_f64();
+                    if let Some(started) = grm_int_started {
+                        observed_scan_timing_ref.grm_int_batch_wall_seconds +=
+                            started.elapsed().as_secs_f64();
+                    } else {
+                        observed_scan_timing_ref.grm_int_batch_wall_seconds +=
+                            precomputed_wall_secs;
+                    }
 
                     let result_drain_started = Instant::now();
                     let per_unit_kernel_seconds =
@@ -2302,7 +2353,148 @@ pub(super) fn run_max6_fused_grm_int_scan(
                 }
                 observed_scan_timing_ref.scan_result_drain_wall_seconds +=
                     format_drain_started.elapsed().as_secs_f64();
+                Ok(())
+            };
+
+            let flush_pending = |pending: &mut Vec<FusedScreenedBatch>,
+                                 finalize_batch: &mut dyn FnMut(
+                FusedScreenedBatch,
+                Option<grm_max6::GrmIntScoreBatch>,
+                f64,
+            ) -> Result<(), String>|
+             -> Result<(), String> {
+                if pending.is_empty() {
+                    return Ok(());
+                }
+                if pending.len() == 1 {
+                    let single = pending.pop().expect("pending has one batch");
+                    return finalize_batch(single, None, 0.0);
+                }
+                let mut merged_row_words = 0usize;
+                let mut total_rows = 0usize;
+                let mut total_pairs = 0usize;
+                for batch in pending.iter() {
+                    if let Some(plan) = batch.pair_plan.as_ref() {
+                        if !plan.global_pairs.is_empty() {
+                            if merged_row_words == 0 {
+                                merged_row_words = batch.row_words;
+                            } else if merged_row_words != batch.row_words {
+                                return Err(
+                                    "fused Max6 coalesced batches have inconsistent row widths"
+                                        .to_string(),
+                                );
+                            }
+                            total_rows = total_rows.saturating_add(batch.batch_source_rows_len);
+                            total_pairs = total_pairs.saturating_add(plan.global_pairs.len());
+                        }
+                    }
+                }
+                if total_pairs == 0 {
+                    for batch in pending.drain(..) {
+                        finalize_batch(batch, None, 0.0)?;
+                    }
+                    return Ok(());
+                }
+                let mut merged_bits =
+                    Vec::with_capacity(total_rows.saturating_mul(merged_row_words));
+                let mut merged_pairs = Vec::with_capacity(total_pairs);
+                let mut pair_ranges = Vec::with_capacity(pending.len());
+                let mut row_offset = 0usize;
+                for batch in pending.iter() {
+                    let start_pair = merged_pairs.len();
+                    if let Some(plan) = batch.pair_plan.as_ref() {
+                        if !plan.global_pairs.is_empty() {
+                            merged_bits.extend_from_slice(batch.batch_bits.as_slice());
+                            for &(left, right) in plan.global_pairs.iter() {
+                                merged_pairs.push((left + row_offset, right + row_offset));
+                            }
+                            row_offset = row_offset.saturating_add(batch.batch_source_rows_len);
+                        }
+                    }
+                    pair_ranges.push((start_pair, merged_pairs.len()));
+                }
+                let grm_int_started = Instant::now();
+                let merged_scores = grm_max6::grm_int_interaction_scores_packed_with_context(
+                    merged_bits.as_slice(),
+                    merged_row_words,
+                    n_samples,
+                    row_offset,
+                    merged_pairs.as_slice(),
+                    p_c,
+                    no_grm_projector,
+                    projected_y_slice,
+                    score_scale,
+                    dense_ctx_ref,
+                    stage_pool_ref,
+                )?;
+                let merged_wall_secs = grm_int_started.elapsed().as_secs_f64();
+                if merged_scores.chisq.len() != merged_pairs.len()
+                    || merged_scores.invalid.len() != merged_pairs.len()
+                {
+                    return Err(format!(
+                        "fused Max6 coalesced scorer returned {} scores / {} statuses for {} pairs",
+                        merged_scores.chisq.len(),
+                        merged_scores.invalid.len(),
+                        merged_pairs.len()
+                    ));
+                }
+                let mut diagnostics_attached = false;
+                for (batch, (p_start, p_end)) in pending.drain(..).zip(pair_ranges) {
+                    if p_start == p_end {
+                        finalize_batch(batch, None, 0.0)?;
+                    } else {
+                        let (diagnostics, wall_secs) = if !diagnostics_attached {
+                            diagnostics_attached = true;
+                            (merged_scores.diagnostics, merged_wall_secs)
+                        } else {
+                            (grm_max6::GrmIntScoreDiagnostics::default(), 0.0)
+                        };
+                        let sliced = grm_max6::GrmIntScoreBatch {
+                            chisq: merged_scores.chisq[p_start..p_end].to_vec(),
+                            invalid: merged_scores.invalid[p_start..p_end].to_vec(),
+                            diagnostics,
+                        };
+                        finalize_batch(batch, Some(sliced), wall_secs)?;
+                    }
+                }
+                Ok(())
+            };
+
+            const GRM_INT_COALESCE_TARGET_BYTES: usize = 48 * 1024 * 1024;
+            const MAX_COALESCED_BATCHES: usize = 16;
+            let bytes_per_endpoint = n_samples
+                .saturating_mul(2)
+                .saturating_mul(std::mem::size_of::<f64>())
+                .max(1);
+            let target_endpoints =
+                (GRM_INT_COALESCE_TARGET_BYTES / bytes_per_endpoint).clamp(256, 1024);
+            let mut pending = Vec::<FusedScreenedBatch>::with_capacity(MAX_COALESCED_BATCHES);
+            let mut pending_endpoints = 0usize;
+
+            while let Ok(mut screened) = rx_grm.recv() {
+                if p_c.is_some() {
+                    let raw_pairs = screened
+                        .pair_plan
+                        .as_ref()
+                        .map_or(0, |plan| plan.global_pairs.len());
+                    if pending.is_empty() && raw_pairs >= target_endpoints {
+                        finalize_batch(screened, None, 0.0)?;
+                    } else {
+                        let ep_count = compact_batch_grm_bits(&mut screened);
+                        pending.push(screened);
+                        pending_endpoints = pending_endpoints.saturating_add(ep_count);
+                        if pending_endpoints >= target_endpoints
+                            || pending.len() >= MAX_COALESCED_BATCHES
+                        {
+                            flush_pending(&mut pending, &mut finalize_batch)?;
+                            pending_endpoints = 0;
+                        }
+                    }
+                } else {
+                    finalize_batch(screened, None, 0.0)?;
+                }
             }
+            flush_pending(&mut pending, &mut finalize_batch)?;
             Ok(())
         });
 

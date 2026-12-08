@@ -3511,7 +3511,7 @@ fn scan_residual_pairs_packed_max6_batch_with_min_anchor_len_and_profile(
     if let Some(gpu_ctx) =
         resolve_garfield_max6_gpu_context(all_rows.len(), n_samples, batch_pairs_hint)?
     {
-        if let Ok(result) = try_scan_residual_pairs_max6_batch_gpu(
+        match try_scan_residual_pairs_max6_batch_gpu(
             &gpu_ctx,
             bits_flat,
             row_words,
@@ -3530,7 +3530,21 @@ fn scan_residual_pairs_packed_max6_batch_with_min_anchor_len_and_profile(
             membership_count,
             None,
         ) {
-            return Ok(result);
+            Ok(result) => return Ok(result),
+            Err(err) => {
+                use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+                static FALLBACK_COUNT: AtomicUsize = AtomicUsize::new(0);
+                let count = FALLBACK_COUNT.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                if count == 1 || super::garfield_stage_profile_enabled() {
+                    eprintln!(
+                        "[MAX6-GPU-FALLBACK] count={} m_unique={} n_samples={} reason={}",
+                        count,
+                        all_rows.len(),
+                        n_samples,
+                        err
+                    );
+                }
+            }
         }
     }
     let parallel = allow_parallel && rayon::current_num_threads() > 1 && source_rows.len() >= 32;
@@ -4461,7 +4475,9 @@ impl Max6GpuZErrorBound {
             // plus margin FP32 rounding and 3 cell additions (<= 6 * eps * ||y_s||_1).
             n_f * 2.0_f64.powi(-29) + 6.0 * eps * l1_y_scaled
         } else {
-            (4.0 * n_f + 32.0) * eps * l1_y_scaled
+            // Blocked 16-wide FP32 Cube MMA accumulation (cube_math_type=0):
+            // inner 16-term block + ceil(n/16) outer steps with safety margin.
+            ((n_f / 16.0).ceil() + 32.0) * eps * l1_y_scaled
         };
         let amp_logic5 = 2.0 * (n_f / (m_f * (n_f - m_f))).sqrt();
         let amp_gate6 = 2.0 / m_f.sqrt();

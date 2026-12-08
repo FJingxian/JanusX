@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -1817,131 +1818,6 @@ __global__ void garfield_max6_bitset_f32(
     }
 }
 
-__global__ void garfield_max6_bitset_blocks_f32(
-    const uint64_t* __restrict__ bits,
-    const int32_t* __restrict__ lut4,
-    const uint32_t* __restrict__ n1,
-    const float* __restrict__ y1,
-    const uint32_t* __restrict__ block_list,
-    float* __restrict__ out_scores,
-    GarfieldMax6BitsetParams p
-) {
-    const uint32_t blk = blockIdx.x;
-    if (blk >= p.m_b) return;
-    __shared__ uint32_t a_sh[256];
-    __shared__ uint32_t b_sh[256];
-    __shared__ int4 lut_sh_v4[512];
-
-    const uint32_t bi = block_list[static_cast<uint64_t>(blk) * 2ull + 0ull];
-    const uint32_t bj = block_list[static_cast<uint64_t>(blk) * 2ull + 1ull];
-    const uint32_t i0 = bi << 4u;
-    const uint32_t j0 = bj << 4u;
-    const uint32_t tx = threadIdx.x;
-    const uint32_t ty = threadIdx.y;
-    const uint32_t i = i0 + ty;
-    const uint32_t j = j0 + tx;
-    const uint32_t tid = (ty << 4u) + tx;
-    const bool in_bounds = (i < p.m_a) && (j < p.m_a);
-    bool active = in_bounds && (i < j);
-
-    uint32_t na = 0u;
-    uint32_t nb = 0u;
-    int64_t lower = 0;
-    int64_t upper = 0;
-    if (active) {
-        na = n1[i];
-        nb = n1[j];
-        if (na > p.n || nb > p.n) {
-            active = false;
-        } else {
-            const int64_t n64 = static_cast<int64_t>(p.n);
-            const int64_t na64 = static_cast<int64_t>(na);
-            const int64_t nb64 = static_cast<int64_t>(nb);
-            const int64_t m64 = static_cast<int64_t>(p.min_cell);
-            const int64_t lb_a = na64 + nb64 + m64 - n64;
-            lower = (m64 > lb_a) ? m64 : lb_a;
-            const int64_t ub_a = na64 - m64;
-            const int64_t ub_b = nb64 - m64;
-            upper = (ub_a < ub_b) ? ub_a : ub_b;
-            if (lower > upper || lower < 0 || upper < 0) {
-                active = false;
-            }
-        }
-    }
-
-    uint32_t n11 = 0u;
-    int64_t y11_acc = 0;
-    garfield_max6_scan_words_sh_cuda(
-        bits, bits, lut4, p, i0, j0, p.m_a, tx, ty, tid,
-        active, lower, upper, a_sh, b_sh, lut_sh_v4, n11, y11_acc
-    );
-
-    float out_val = -1.0f;
-    if (active) {
-        const uint32_t c3 = n11;
-        const uint32_t c2 = na - n11;
-        const uint32_t c1 = nb - n11;
-        const uint32_t c0 = p.n - na - nb + n11;
-
-        constexpr float INV_Q_SCALE = 1.0f / 268435456.0f;
-        const float y11_s = static_cast<float>(y11_acc) * INV_Q_SCALE;
-        const float ya_s = y1[i] * p.inv_scale;
-        const float yb_s = y1[j] * p.inv_scale;
-        const float tot_s = p.total_y * p.inv_scale;
-        const float s3 = y11_s;
-        const float s2 = ya_s - y11_s;
-        const float s1 = yb_s - y11_s;
-        const float s0 = tot_s - ya_s - yb_s + y11_s;
-        const float n_f = static_cast<float>(p.n);
-        float best_s = -1.0f;
-
-        const uint32_t hits[5] = { c3, c1, c2, c0, c1 + c2 };
-        const float sums[5] = { s3, s1, s2, s0, s1 + s2 };
-        const uint32_t n_logic = (p.include_xor != 0u) ? 5u : 4u;
-        for (uint32_t g = 0u; g < n_logic; ++g) {
-            const uint32_t nh = hits[g];
-            if (nh > 0u && nh < p.n) {
-                const float hf = static_cast<float>(nh);
-                const float mf = static_cast<float>(p.n - nh);
-                const float centered = sums[g] - (hf / n_f) * tot_s;
-                const float sc = (centered * centered) * (n_f / (hf * mf));
-                if (sc > best_s) {
-                    best_s = sc;
-                }
-            }
-        }
-        if (best_s >= 0.0f && c0 > 0u && c1 > 0u && c2 > 0u && c3 > 0u) {
-            const float contrast = s3 / static_cast<float>(c3)
-                                 - s2 / static_cast<float>(c2)
-                                 - s1 / static_cast<float>(c1)
-                                 + s0 / static_cast<float>(c0);
-            const float inv_cnt = 1.0f / static_cast<float>(c0)
-                                + 1.0f / static_cast<float>(c1)
-                                + 1.0f / static_cast<float>(c2)
-                                + 1.0f / static_cast<float>(c3);
-            const float dsc = (contrast * contrast) / inv_cnt;
-            if (dsc > best_s) {
-                best_s = dsc;
-            }
-        }
-
-        if (best_s >= 0.0f) {
-            if (p.scale == 1.0f) {
-                out_val = best_s;
-            } else {
-                const float z_out = sqrtf(best_s) * p.scale;
-                if (z_out > 1.82e19f || !isfinite(z_out)) {
-                    out_val = -2.0f;
-                } else {
-                    const float sc_out = z_out * z_out;
-                    out_val = (sc_out <= 3.402823466e+38f && isfinite(sc_out)) ? sc_out : -2.0f;
-                }
-            }
-        }
-    }
-    out_scores[static_cast<uint64_t>(blk) * 256ull + static_cast<uint64_t>(ty) * 16ull + tx] = out_val;
-}
-
 struct GarfieldBlockSummary {
     float max1_score;
     float max2_score;
@@ -2051,6 +1927,247 @@ __device__ __forceinline__ bool garfield_init_pair_bounds_cuda(
     lo_out = static_cast<uint32_t>(lower);
     up_out = static_cast<uint32_t>(upper);
     return true;
+}
+
+__global__ void garfield_max6_bitset_blocks_f32(
+    const uint64_t* __restrict__ bits,
+    const int32_t* __restrict__ lut4,
+    const uint32_t* __restrict__ n1,
+    const float* __restrict__ y1,
+    const uint32_t* __restrict__ block_list,
+    float* __restrict__ out_scores,
+    GarfieldMax6BitsetParams p
+) {
+    // 8x8 threadblock (64 threads = 2 warps): 2x2 pair reuse + 4-bit LUT,
+    // matching garfield_max6_bitset_blocks_reduce_f32.
+    const uint32_t blk = blockIdx.x;
+    if (blk >= p.m_b) return;
+
+    const uint32_t bi = block_list[static_cast<uint64_t>(blk) * 2ull + 0ull];
+    const uint32_t bj = block_list[static_cast<uint64_t>(blk) * 2ull + 1ull];
+    const uint32_t i0 = bi << 4u;
+    const uint32_t j0 = bj << 4u;
+    const uint32_t tx = threadIdx.x;
+    const uint32_t ty = threadIdx.y;
+    const uint32_t tid = (ty << 3u) | tx;
+
+    const uint32_t r0 = ty << 1u;
+    const uint32_t r1 = r0 | 1u;
+    const uint32_t c0 = tx << 1u;
+    const uint32_t c1 = c0 | 1u;
+    const uint32_t gr_i0 = i0 + r0;
+    const uint32_t gr_i1 = i0 + r1;
+    const uint32_t gr_j0 = j0 + c0;
+    const uint32_t gr_j1 = j0 + c1;
+
+    const bool in_i0 = (gr_i0 < p.m_a);
+    const bool in_i1 = (gr_i1 < p.m_a);
+    const bool in_j0 = (gr_j0 < p.m_a);
+    const bool in_j1 = (gr_j1 < p.m_a);
+
+    const uint32_t na0 = in_i0 ? n1[gr_i0] : 0u;
+    const uint32_t na1 = in_i1 ? n1[gr_i1] : 0u;
+    const uint32_t nb0 = in_j0 ? n1[gr_j0] : 0u;
+    const uint32_t nb1 = in_j1 ? n1[gr_j1] : 0u;
+
+    uint32_t lo00, up00, lo01, up01, lo10, up10, lo11, up11;
+    bool act00 = garfield_init_pair_bounds_cuda(in_i0 && in_j0 && (gr_i0 < gr_j0), na0, nb0, p.n, p.min_cell, lo00, up00);
+    bool act01 = garfield_init_pair_bounds_cuda(in_i0 && in_j1 && (gr_i0 < gr_j1), na0, nb1, p.n, p.min_cell, lo01, up01);
+    bool act10 = garfield_init_pair_bounds_cuda(in_i1 && in_j0 && (gr_i1 < gr_j0), na1, nb0, p.n, p.min_cell, lo10, up10);
+    bool act11 = garfield_init_pair_bounds_cuda(in_i1 && in_j1 && (gr_i1 < gr_j1), na1, nb1, p.n, p.min_cell, lo11, up11);
+    bool any_act = act00 || act01 || act10 || act11;
+
+    __shared__ uint2 a_sh_v2[128];
+    __shared__ uint2 b_sh_v2[128];
+    __shared__ int4  lut_sh_v4[512];
+    uint32_t* a_sh = reinterpret_cast<uint32_t*>(a_sh_v2);
+    uint32_t* b_sh = reinterpret_cast<uint32_t*>(b_sh_v2);
+    const int32_t* lut_sh = reinterpret_cast<const int32_t*>(lut_sh_v4);
+
+    constexpr uint32_t CHUNK_WORDS = 8u;
+    uint32_t n11_00 = 0u, n11_01 = 0u, n11_10 = 0u, n11_11 = 0u;
+    int64_t y11_00 = 0, y11_01 = 0, y11_10 = 0, y11_11 = 0;
+
+    if (p.min_cell > 0u) {
+        for (uint32_t w0 = 0u; w0 < p.needed_words; w0 += CHUNK_WORDS) {
+            const uint32_t cw = (p.needed_words - w0 < CHUNK_WORDS) ? (p.needed_words - w0) : CHUNK_WORDS;
+            const uint32_t total_elems = cw << 4u;
+            for (uint32_t idx = tid; idx < total_elems; idx += 64u) {
+                const uint32_t r = idx / cw;
+                const uint32_t w = idx - r * cw;
+                const uint32_t gw = w0 + w;
+                const uint64_t mask = (gw + 1u == p.needed_words) ? p.tail_mask : ~0ull;
+                const uint32_t ga = i0 + r;
+                const uint32_t gb = j0 + r;
+                const uint64_t va = (ga < p.m_a)
+                    ? (bits[static_cast<uint64_t>(ga) * static_cast<uint64_t>(p.row_words) + gw] & mask)
+                    : 0ull;
+                const uint64_t vb = (gb < p.m_a)
+                    ? (bits[static_cast<uint64_t>(gb) * static_cast<uint64_t>(p.row_words) + gw] & mask)
+                    : 0ull;
+                const uint32_t u0 = w << 1u;
+                a_sh[(u0 << 4u) | r] = static_cast<uint32_t>(va);
+                a_sh[((u0 + 1u) << 4u) | r] = static_cast<uint32_t>(va >> 32u);
+                b_sh[(u0 << 4u) | r] = static_cast<uint32_t>(vb);
+                b_sh[((u0 + 1u) << 4u) | r] = static_cast<uint32_t>(vb >> 32u);
+            }
+            __syncthreads();
+            if (any_act) {
+                const uint32_t cu = cw << 1u;
+                for (uint32_t u = 0u; u < cu; ++u) {
+                    const uint2 av = a_sh_v2[(u << 3u) | ty];
+                    const uint2 bv = b_sh_v2[(u << 3u) | tx];
+                    n11_00 += static_cast<uint32_t>(__popc(av.x & bv.x));
+                    n11_01 += static_cast<uint32_t>(__popc(av.x & bv.y));
+                    n11_10 += static_cast<uint32_t>(__popc(av.y & bv.x));
+                    n11_11 += static_cast<uint32_t>(__popc(av.y & bv.y));
+                }
+                const uint32_t processed = (w0 + cw) << 6u;
+                const uint32_t rem = (processed < p.n) ? (p.n - processed) : 0u;
+                if (act00 && (n11_00 > up00 || static_cast<uint64_t>(n11_00) + rem < lo00)) act00 = false;
+                if (act01 && (n11_01 > up01 || static_cast<uint64_t>(n11_01) + rem < lo01)) act01 = false;
+                if (act10 && (n11_10 > up10 || static_cast<uint64_t>(n11_10) + rem < lo10)) act10 = false;
+                if (act11 && (n11_11 > up11 || static_cast<uint64_t>(n11_11) + rem < lo11)) act11 = false;
+                any_act = act00 || act01 || act10 || act11;
+            }
+            __syncthreads();
+        }
+        if (act00 && (n11_00 < lo00 || n11_00 > up00)) act00 = false;
+        if (act01 && (n11_01 < lo01 || n11_01 > up01)) act01 = false;
+        if (act10 && (n11_10 < lo10 || n11_10 > up10)) act10 = false;
+        if (act11 && (n11_11 < lo11 || n11_11 > up11)) act11 = false;
+        any_act = act00 || act01 || act10 || act11;
+
+        if (__syncthreads_or(any_act ? 1 : 0)) {
+            for (uint32_t w0 = 0u; w0 < p.needed_words; w0 += CHUNK_WORDS) {
+                const uint32_t cw = (p.needed_words - w0 < CHUNK_WORDS) ? (p.needed_words - w0) : CHUNK_WORDS;
+                const uint32_t total_elems = cw << 4u;
+                for (uint32_t idx = tid; idx < total_elems; idx += 64u) {
+                    const uint32_t r = idx / cw;
+                    const uint32_t w = idx - r * cw;
+                    const uint32_t gw = w0 + w;
+                    const uint64_t mask = (gw + 1u == p.needed_words) ? p.tail_mask : ~0ull;
+                    const uint32_t ga = i0 + r;
+                    const uint32_t gb = j0 + r;
+                    const uint64_t va = (ga < p.m_a)
+                        ? (bits[static_cast<uint64_t>(ga) * static_cast<uint64_t>(p.row_words) + gw] & mask)
+                        : 0ull;
+                    const uint64_t vb = (gb < p.m_a)
+                        ? (bits[static_cast<uint64_t>(gb) * static_cast<uint64_t>(p.row_words) + gw] & mask)
+                        : 0ull;
+                    const uint32_t u0 = w << 1u;
+                    a_sh[(u0 << 4u) | r] = static_cast<uint32_t>(va);
+                    a_sh[((u0 + 1u) << 4u) | r] = static_cast<uint32_t>(va >> 32u);
+                    b_sh[(u0 << 4u) | r] = static_cast<uint32_t>(vb);
+                    b_sh[((u0 + 1u) << 4u) | r] = static_cast<uint32_t>(vb >> 32u);
+                }
+                const int4* lut4_src = reinterpret_cast<const int4*>(lut4 + (static_cast<uint64_t>(w0) << 8u));
+                const uint32_t n_v4 = cw << 6u;
+                for (uint32_t idx = tid; idx < n_v4; idx += 64u) {
+                    lut_sh_v4[idx] = lut4_src[idx];
+                }
+                __syncthreads();
+                if (any_act) {
+                    const uint32_t cu = cw << 1u;
+                    for (uint32_t u = 0u; u < cu; ++u) {
+                        const uint2 av = a_sh_v2[(u << 3u) | ty];
+                        const uint2 bv = b_sh_v2[(u << 3u) | tx];
+                        const uint32_t lut_base = u << 7u;
+                        if (act00) {
+                            const uint32_t inter = av.x & bv.x;
+                            if (inter != 0u) y11_00 += garfield_accum_u32_lut4_sh_cuda(inter, lut_base, lut_sh);
+                        }
+                        if (act01) {
+                            const uint32_t inter = av.x & bv.y;
+                            if (inter != 0u) y11_01 += garfield_accum_u32_lut4_sh_cuda(inter, lut_base, lut_sh);
+                        }
+                        if (act10) {
+                            const uint32_t inter = av.y & bv.x;
+                            if (inter != 0u) y11_10 += garfield_accum_u32_lut4_sh_cuda(inter, lut_base, lut_sh);
+                        }
+                        if (act11) {
+                            const uint32_t inter = av.y & bv.y;
+                            if (inter != 0u) y11_11 += garfield_accum_u32_lut4_sh_cuda(inter, lut_base, lut_sh);
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    } else {
+        for (uint32_t w0 = 0u; w0 < p.needed_words; w0 += CHUNK_WORDS) {
+            const uint32_t cw = (p.needed_words - w0 < CHUNK_WORDS) ? (p.needed_words - w0) : CHUNK_WORDS;
+            const uint32_t total_elems = cw << 4u;
+            for (uint32_t idx = tid; idx < total_elems; idx += 64u) {
+                const uint32_t r = idx / cw;
+                const uint32_t w = idx - r * cw;
+                const uint32_t gw = w0 + w;
+                const uint64_t mask = (gw + 1u == p.needed_words) ? p.tail_mask : ~0ull;
+                const uint32_t ga = i0 + r;
+                const uint32_t gb = j0 + r;
+                const uint64_t va = (ga < p.m_a)
+                    ? (bits[static_cast<uint64_t>(ga) * static_cast<uint64_t>(p.row_words) + gw] & mask)
+                    : 0ull;
+                const uint64_t vb = (gb < p.m_a)
+                    ? (bits[static_cast<uint64_t>(gb) * static_cast<uint64_t>(p.row_words) + gw] & mask)
+                    : 0ull;
+                const uint32_t u0 = w << 1u;
+                a_sh[(u0 << 4u) | r] = static_cast<uint32_t>(va);
+                a_sh[((u0 + 1u) << 4u) | r] = static_cast<uint32_t>(va >> 32u);
+                b_sh[(u0 << 4u) | r] = static_cast<uint32_t>(vb);
+                b_sh[((u0 + 1u) << 4u) | r] = static_cast<uint32_t>(vb >> 32u);
+            }
+            const int4* lut4_src = reinterpret_cast<const int4*>(lut4 + (static_cast<uint64_t>(w0) << 8u));
+            const uint32_t n_v4 = cw << 6u;
+            for (uint32_t idx = tid; idx < n_v4; idx += 64u) {
+                lut_sh_v4[idx] = lut4_src[idx];
+            }
+            __syncthreads();
+            if (any_act) {
+                const uint32_t cu = cw << 1u;
+                for (uint32_t u = 0u; u < cu; ++u) {
+                    const uint2 av = a_sh_v2[(u << 3u) | ty];
+                    const uint2 bv = b_sh_v2[(u << 3u) | tx];
+                    const uint32_t lut_base = u << 7u;
+                    if (act00) {
+                        const uint32_t inter = av.x & bv.x;
+                        n11_00 += static_cast<uint32_t>(__popc(inter));
+                        if (inter != 0u) y11_00 += garfield_accum_u32_lut4_sh_cuda(inter, lut_base, lut_sh);
+                    }
+                    if (act01) {
+                        const uint32_t inter = av.x & bv.y;
+                        n11_01 += static_cast<uint32_t>(__popc(inter));
+                        if (inter != 0u) y11_01 += garfield_accum_u32_lut4_sh_cuda(inter, lut_base, lut_sh);
+                    }
+                    if (act10) {
+                        const uint32_t inter = av.y & bv.x;
+                        n11_10 += static_cast<uint32_t>(__popc(inter));
+                        if (inter != 0u) y11_10 += garfield_accum_u32_lut4_sh_cuda(inter, lut_base, lut_sh);
+                    }
+                    if (act11) {
+                        const uint32_t inter = av.y & bv.y;
+                        n11_11 += static_cast<uint32_t>(__popc(inter));
+                        if (inter != 0u) y11_11 += garfield_accum_u32_lut4_sh_cuda(inter, lut_base, lut_sh);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const float ya0 = in_i0 ? y1[gr_i0] : 0.0f;
+    const float ya1 = in_i1 ? y1[gr_i1] : 0.0f;
+    const float yb0 = in_j0 ? y1[gr_j0] : 0.0f;
+    const float yb1 = in_j1 ? y1[gr_j1] : 0.0f;
+    const uint64_t blk_base = static_cast<uint64_t>(blk) * 256ull;
+    out_scores[blk_base + static_cast<uint64_t>(r0) * 16ull + c0] =
+        act00 ? garfield_score_pair_f32_cuda(n11_00, y11_00, na0, nb0, ya0, yb0, p) : -1.0f;
+    out_scores[blk_base + static_cast<uint64_t>(r0) * 16ull + c1] =
+        act01 ? garfield_score_pair_f32_cuda(n11_01, y11_01, na0, nb1, ya0, yb1, p) : -1.0f;
+    out_scores[blk_base + static_cast<uint64_t>(r1) * 16ull + c0] =
+        act10 ? garfield_score_pair_f32_cuda(n11_10, y11_10, na1, nb0, ya1, yb0, p) : -1.0f;
+    out_scores[blk_base + static_cast<uint64_t>(r1) * 16ull + c1] =
+        act11 ? garfield_score_pair_f32_cuda(n11_11, y11_11, na1, nb1, ya1, yb1, p) : -1.0f;
 }
 
 __device__ __forceinline__ void garfield_merge_cell_top2_cuda(
@@ -2912,6 +3029,22 @@ struct JxCudaBed2BitCtx {
     void* buf_fvlmm_y_rot = nullptr;
     size_t cap_fvlmm_y_rot = 0;
     FvlmmMergedRhsCache fvlmm_merged_rhs;
+
+    // One-shot Reduce -> Refine device cache metadata for max6 bitset blocks.
+    bool max6_cache_valid = false;
+    const uint64_t* max6_cache_bits_ptr = nullptr;
+    const uint32_t* max6_cache_n1_ptr = nullptr;
+    const float* max6_cache_y1_ptr = nullptr;
+    const float* max6_cache_y_ptr = nullptr;
+    uint32_t max6_cache_m_rows = 0u;
+    uint32_t max6_cache_row_words = 0u;
+    uint32_t max6_cache_n = 0u;
+    float max6_cache_scale = 0.0f;
+    float max6_cache_total_y = 0.0f;
+    uint64_t max6_cache_fingerprint = 0ull;
+    size_t max6_cache_cap_packed = 0u;
+    size_t max6_cache_cap_luts = 0u;
+    size_t max6_cache_cap_grm_panel = 0u;
 
     // Reusable host staging vectors to avoid per-call allocations.
     std::vector<float> host_v;
@@ -4277,6 +4410,7 @@ int jx_cuda_bed2bit_ztz_chunk(
 
     const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
     const size_t row_idx_bytes = row_indices ? static_cast<size_t>(m_rows) * sizeof(uint32_t) : 64u;
+    ctx->max6_cache_valid = false;
     if (!ensure_device_buffer(ctx->buf_packed, ctx->cap_packed, packed_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(ctx->buf_luts, ctx->cap_luts, luts_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(ctx->buf_row_idx, ctx->cap_row_idx, row_idx_bytes, err_buf, err_cap)) {
@@ -4492,6 +4626,7 @@ int jx_cuda_bed2bit_gemm_fwd(
     const size_t row_idx_bytes = row_indices ? static_cast<size_t>(m_rows) * sizeof(uint32_t) : 64u;
     const size_t out_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(rhs->k) * sizeof(float);
 
+    ctx->max6_cache_valid = false;
     if (!ensure_device_buffer(ctx->buf_packed, ctx->cap_packed, packed_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(ctx->buf_luts, ctx->cap_luts, luts_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(ctx->buf_row_idx, ctx->cap_row_idx, row_idx_bytes, err_buf, err_cap) ||
@@ -4823,6 +4958,7 @@ int jx_cuda_bed2bit_fvlmm_fused_stats(
         gemm_plan = plan_fvlmm_gemm_scratch(ctx, m_rows, n, rhs_u_sqrtw->k + rhs_proj->k);
     }
 
+    ctx->max6_cache_valid = false;
     if (!ensure_device_buffer(ctx->buf_packed, ctx->cap_packed, packed_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(ctx->buf_luts, ctx->cap_luts, luts_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(ctx->buf_row_idx, ctx->cap_row_idx, row_idx_bytes, err_buf, err_cap) ||
@@ -5455,6 +5591,7 @@ int jx_cuda_bed2bit_grm_syrk_chunk(
 
     const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
     const size_t panel_bytes = static_cast<size_t>(slab_rows_cap) * panel_row_bytes;
+    ctx->max6_cache_valid = false;
     if (!ensure_device_buffer(ctx->buf_packed, ctx->cap_packed, need_packed, err_buf, err_cap) ||
         !ensure_device_buffer(ctx->buf_luts, ctx->cap_luts, luts_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(ctx->buf_grm_panel, ctx->cap_grm_panel, panel_bytes, err_buf, err_cap) ||
@@ -5927,6 +6064,7 @@ int jx_cuda_bed2bit_gemm_adj_chunk(
     const size_t ridx_bytes = row_indices_u32
         ? static_cast<size_t>(m_rows) * sizeof(uint32_t)
         : 64u;
+    ctx->max6_cache_valid = false;
     if (!ensure_device_buffer(ctx->buf_packed, ctx->cap_packed, packed_len, err_buf, err_cap) ||
         !ensure_device_buffer(ctx->buf_luts, ctx->cap_luts, luts_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(ctx->buf_row_idx, ctx->cap_row_idx, ridx_bytes, err_buf, err_cap)) {
@@ -6355,6 +6493,7 @@ int jx_cuda_bed2bit_ld_syrk_f32(
     const size_t panel_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(max_panel_row_stride) * sizeof(float);
     const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
 
+    ctx->max6_cache_valid = false;
     if (!ensure_device_buffer(ctx->buf_packed, ctx->cap_packed, need_packed, err_buf, err_cap) ||
         !ensure_device_buffer(ctx->buf_luts, ctx->cap_luts, luts_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(ctx->buf_grm_panel, ctx->cap_grm_panel, panel_bytes, err_buf, err_cap) ||
@@ -6625,6 +6764,7 @@ static int cuda_max6_pair_tile_impl(
         ? (off_out_pairs + static_cast<size_t>(max_out_u32) * 2u * sizeof(uint32_t))
         : (need_out * sizeof(float));
 
+    ctx->max6_cache_valid = false;
     if (!ensure_device_buffer(ctx->buf_packed, ctx->cap_packed, packed_total, err_buf, err_cap) ||
         !ensure_device_buffer(ctx->buf_luts, ctx->cap_luts, meta_total, err_buf, err_cap) ||
         !ensure_device_buffer(ctx->buf_grm_panel, ctx->cap_grm_panel, lut4_bytes, err_buf, err_cap) ||
@@ -6840,65 +6980,116 @@ int jx_cuda_bed2bit_max6_pair_blocks_f32(
 
     std::lock_guard<std::mutex> lock(ctx->staging_mu);
     if (!ctx->drain_if_dirty_locked(err_buf, err_cap)) return -7;
+    const auto t_fn0 = std::chrono::steady_clock::now();
+    const char* prof_env = std::getenv("JX_GARFIELD_STAGE_PROFILE");
+    const bool profile_cuda = (prof_env != nullptr && prof_env[0] == '1' && prof_env[1] == '\0');
     auto fail_drain = [&](int rc) -> int {
+        ctx->max6_cache_valid = false;
         if (cudaStreamSynchronize(ctx->stream) != cudaSuccess) {
             ctx->stream_dirty = true;
         }
         return rc;
     };
 
-    const size_t bits_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(row_words) * sizeof(uint64_t);
+    const size_t bits_words = static_cast<size_t>(m_rows) * static_cast<size_t>(row_words);
+    const size_t bits_bytes = bits_words * sizeof(uint64_t);
     const size_t off_y = 0u;
     const size_t off_n1 = align_up_16_cuda(off_y + static_cast<size_t>(n) * sizeof(float));
     const size_t off_y1 = align_up_16_cuda(off_n1 + static_cast<size_t>(m_rows) * sizeof(uint32_t));
-    const size_t off_blks = align_up_16_cuda(off_y1 + static_cast<size_t>(m_rows) * sizeof(float));
-    const size_t meta_total = off_blks + static_cast<size_t>(num_blocks) * 2u * sizeof(uint32_t);
+    const size_t meta_total = align_up_16_cuda(off_y1 + static_cast<size_t>(m_rows) * sizeof(float));
+    const size_t blks_bytes = static_cast<size_t>(num_blocks) * 2u * sizeof(uint32_t);
 
     const uint32_t n_nibbles = needed_words * 16u;
     const size_t lut4_bytes = static_cast<size_t>(needed_words) * 256u * sizeof(int32_t);
     const size_t out_bytes = need_out * sizeof(float);
 
-    if (!ensure_device_buffer(ctx->buf_packed, ctx->cap_packed, bits_bytes, err_buf, err_cap) ||
-        !ensure_device_buffer(ctx->buf_luts, ctx->cap_luts, meta_total, err_buf, err_cap) ||
-        !ensure_device_buffer(ctx->buf_grm_panel, ctx->cap_grm_panel, lut4_bytes, err_buf, err_cap) ||
+    auto hash_u64 = [](uint64_t h, uint64_t v) -> uint64_t {
+        h ^= v;
+        h *= 1099511628211ull;
+        return h;
+    };
+    uint64_t fp = 14695981039346656037ull;
+    fp = hash_u64(fp, bits[0]);
+    fp = hash_u64(fp, bits[bits_words / 2u]);
+    fp = hash_u64(fp, bits[bits_words - 1u]);
+    fp = hash_u64(fp, static_cast<uint64_t>(n1[0]) | (static_cast<uint64_t>(n1[m_rows - 1u]) << 32u));
+    uint32_t y_first_bits = 0u, y_last_bits = 0u;
+    std::memcpy(&y_first_bits, &y_f32[0], sizeof(uint32_t));
+    std::memcpy(&y_last_bits, &y_f32[n - 1u], sizeof(uint32_t));
+    fp = hash_u64(fp, static_cast<uint64_t>(y_first_bits) | (static_cast<uint64_t>(y_last_bits) << 32u));
+
+    const bool cache_hit = ctx->max6_cache_valid
+        && ctx->max6_cache_bits_ptr == bits
+        && ctx->max6_cache_n1_ptr == n1
+        && ctx->max6_cache_y1_ptr == y1
+        && ctx->max6_cache_y_ptr == y_f32
+        && ctx->max6_cache_m_rows == m_rows
+        && ctx->max6_cache_row_words == row_words
+        && ctx->max6_cache_n == n
+        && ctx->max6_cache_scale == scale
+        && ctx->max6_cache_total_y == total_y
+        && ctx->max6_cache_fingerprint == fp
+        && ctx->cap_packed == ctx->max6_cache_cap_packed
+        && ctx->cap_luts == ctx->max6_cache_cap_luts
+        && ctx->cap_grm_panel == ctx->max6_cache_cap_grm_panel
+        && ctx->cap_packed >= bits_bytes
+        && ctx->cap_luts >= meta_total
+        && ctx->cap_grm_panel >= lut4_bytes;
+
+    if (!ensure_device_buffer(ctx->buf_row_idx, ctx->cap_row_idx, blks_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(ctx->buf_out, ctx->cap_out, out_bytes, err_buf, err_cap)) {
+        ctx->max6_cache_valid = false;
         return -4;
+    }
+    if (!cache_hit) {
+        if (!ensure_device_buffer(ctx->buf_packed, ctx->cap_packed, bits_bytes, err_buf, err_cap) ||
+            !ensure_device_buffer(ctx->buf_luts, ctx->cap_luts, meta_total, err_buf, err_cap) ||
+            !ensure_device_buffer(ctx->buf_grm_panel, ctx->cap_grm_panel, lut4_bytes, err_buf, err_cap)) {
+            ctx->max6_cache_valid = false;
+            return -4;
+        }
     }
 
     uint8_t* d_bits = static_cast<uint8_t*>(ctx->buf_packed);
     uint8_t* d_meta = static_cast<uint8_t*>(ctx->buf_luts);
-    if (!check_cuda(cudaMemcpyAsync(d_bits, bits, bits_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D bits max6_blocks", err_buf, err_cap) ||
-        !check_cuda(cudaMemcpyAsync(d_meta + off_y, y_f32, static_cast<size_t>(n) * sizeof(float), cudaMemcpyHostToDevice, ctx->stream), "H2D y max6_blocks", err_buf, err_cap) ||
-        !check_cuda(cudaMemcpyAsync(d_meta + off_n1, n1, static_cast<size_t>(m_rows) * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream), "H2D n1 max6_blocks", err_buf, err_cap) ||
-        !check_cuda(cudaMemcpyAsync(d_meta + off_y1, y1, static_cast<size_t>(m_rows) * sizeof(float), cudaMemcpyHostToDevice, ctx->stream), "H2D y1 max6_blocks", err_buf, err_cap) ||
-        !check_cuda(cudaMemcpyAsync(d_meta + off_blks, block_list, static_cast<size_t>(num_blocks) * 2u * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream), "H2D blks max6_blocks", err_buf, err_cap)) {
+    int32_t* d_lut4 = static_cast<int32_t*>(ctx->buf_grm_panel);
+    uint32_t* d_blks = static_cast<uint32_t*>(ctx->buf_row_idx);
+
+    if (!cache_hit) {
+        if (!check_cuda(cudaMemcpyAsync(d_bits, bits, bits_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D bits max6_blocks", err_buf, err_cap) ||
+            !check_cuda(cudaMemcpyAsync(d_meta + off_y, y_f32, static_cast<size_t>(n) * sizeof(float), cudaMemcpyHostToDevice, ctx->stream), "H2D y max6_blocks", err_buf, err_cap) ||
+            !check_cuda(cudaMemcpyAsync(d_meta + off_n1, n1, static_cast<size_t>(m_rows) * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream), "H2D n1 max6_blocks", err_buf, err_cap) ||
+            !check_cuda(cudaMemcpyAsync(d_meta + off_y1, y1, static_cast<size_t>(m_rows) * sizeof(float), cudaMemcpyHostToDevice, ctx->stream), "H2D y1 max6_blocks", err_buf, err_cap)) {
+            return fail_drain(-5);
+        }
+        GarfieldBuildLut4Params lp{n, inv_scale};
+        garfield_build_lut4_i32<<<(n_nibbles + 63u) / 64u, 64u, 0, ctx->stream>>>(
+            reinterpret_cast<const float*>(d_meta + off_y),
+            d_lut4,
+            lp
+        );
+        if (!check_cuda(cudaGetLastError(), "garfield_build_lut4_i32 blocks", err_buf, err_cap)) {
+            return fail_drain(-6);
+        }
+    }
+    if (!check_cuda(cudaMemcpyAsync(d_blks, block_list, blks_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D blks max6_blocks", err_buf, err_cap)) {
         return fail_drain(-5);
     }
-
-    int32_t* d_lut4 = static_cast<int32_t*>(ctx->buf_grm_panel);
-    GarfieldBuildLut4Params lp{n, inv_scale};
-    garfield_build_lut4_i32<<<(n_nibbles + 63u) / 64u, 64u, 0, ctx->stream>>>(
-        reinterpret_cast<const float*>(d_meta + off_y),
-        d_lut4,
-        lp
-    );
-    if (!check_cuda(cudaGetLastError(), "garfield_build_lut4_i32 blocks", err_buf, err_cap)) {
-        return fail_drain(-6);
-    }
+    const auto t_k0 = std::chrono::steady_clock::now();
 
     const uint64_t tmask = ((n & 63u) == 0u) ? ~0ull : ((1ull << (n & 63u)) - 1ull);
     GarfieldMax6BitsetParams bp{
         tmask, m_rows, num_blocks, n, row_words, needed_words, min_cell, include_xor,
         1u, 0u, 0u, 0u, total_y, scale, inv_scale, 0.0f, 0u
     };
-    dim3 sc_block(16u, 16u, 1u);
+    dim3 sc_block(8u, 8u, 1u);
     dim3 sc_grid(num_blocks, 1u, 1u);
     garfield_max6_bitset_blocks_f32<<<sc_grid, sc_block, 0, ctx->stream>>>(
         reinterpret_cast<const uint64_t*>(d_bits),
         d_lut4,
         reinterpret_cast<const uint32_t*>(d_meta + off_n1),
         reinterpret_cast<const float*>(d_meta + off_y1),
-        reinterpret_cast<const uint32_t*>(d_meta + off_blks),
+        d_blks,
         static_cast<float*>(ctx->buf_out),
         bp
     );
@@ -6906,6 +7097,17 @@ int jx_cuda_bed2bit_max6_pair_blocks_f32(
         !check_cuda(cudaMemcpyAsync(out_scores_f32, ctx->buf_out, out_bytes, cudaMemcpyDeviceToHost, ctx->stream), "D2H max6_blocks scores", err_buf, err_cap) ||
         !check_cuda(cudaStreamSynchronize(ctx->stream), "sync max6_pair_blocks", err_buf, err_cap)) {
         return fail_drain(-8);
+    }
+    if (profile_cuda) {
+        const auto t_end = std::chrono::steady_clock::now();
+        const double h2d_lut_ms = std::chrono::duration<double, std::milli>(t_k0 - t_fn0).count();
+        const double kernel_d2h_ms = std::chrono::duration<double, std::milli>(t_end - t_k0).count();
+        const double total_ms = std::chrono::duration<double, std::milli>(t_end - t_fn0).count();
+        std::fprintf(
+            stderr,
+            "[MAX6-CUDA-REDUCE] mode=refine cache_hit=%d m=%u n=%u blocks=%u total=%.2fms (h2d_lut=%.2fms kernel_d2h=%.2fms)\n",
+            cache_hit ? 1 : 0, m_rows, n, num_blocks, total_ms, h2d_lut_ms, kernel_d2h_ms
+        );
     }
     return 0;
 }
@@ -6972,51 +7174,102 @@ int jx_cuda_bed2bit_max6_pair_blocks_reduce_f32(
 
     std::lock_guard<std::mutex> lock(ctx->staging_mu);
     if (!ctx->drain_if_dirty_locked(err_buf, err_cap)) return -7;
+    const auto t_fn0 = std::chrono::steady_clock::now();
+    const char* prof_env = std::getenv("JX_GARFIELD_STAGE_PROFILE");
+    const bool profile_cuda = (prof_env != nullptr && prof_env[0] == '1' && prof_env[1] == '\0');
     auto fail_drain = [&](int rc) -> int {
+        ctx->max6_cache_valid = false;
         if (cudaStreamSynchronize(ctx->stream) != cudaSuccess) {
             ctx->stream_dirty = true;
         }
         return rc;
     };
 
-    const size_t bits_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(row_words) * sizeof(uint64_t);
+    const size_t bits_words = static_cast<size_t>(m_rows) * static_cast<size_t>(row_words);
+    const size_t bits_bytes = bits_words * sizeof(uint64_t);
     const size_t off_y = 0u;
     const size_t off_n1 = align_up_16_cuda(off_y + static_cast<size_t>(n) * sizeof(float));
     const size_t off_y1 = align_up_16_cuda(off_n1 + static_cast<size_t>(m_rows) * sizeof(uint32_t));
-    const size_t off_blks = align_up_16_cuda(off_y1 + static_cast<size_t>(m_rows) * sizeof(float));
-    const size_t meta_total = off_blks + static_cast<size_t>(num_blocks) * 2u * sizeof(uint32_t);
+    const size_t meta_total = align_up_16_cuda(off_y1 + static_cast<size_t>(m_rows) * sizeof(float));
+    const size_t blks_bytes = static_cast<size_t>(num_blocks) * 2u * sizeof(uint32_t);
 
     const uint32_t n_nibbles = needed_words * 16u;
     const size_t lut4_bytes = static_cast<size_t>(needed_words) * 256u * sizeof(int32_t);
     const size_t out_bytes = static_cast<size_t>(num_blocks) * sizeof(GarfieldBlockSummary);
 
-    if (!ensure_device_buffer(ctx->buf_packed, ctx->cap_packed, bits_bytes, err_buf, err_cap) ||
-        !ensure_device_buffer(ctx->buf_luts, ctx->cap_luts, meta_total, err_buf, err_cap) ||
-        !ensure_device_buffer(ctx->buf_grm_panel, ctx->cap_grm_panel, lut4_bytes, err_buf, err_cap) ||
+    auto hash_u64 = [](uint64_t h, uint64_t v) -> uint64_t {
+        h ^= v;
+        h *= 1099511628211ull;
+        return h;
+    };
+    uint64_t fp = 14695981039346656037ull;
+    fp = hash_u64(fp, bits[0]);
+    fp = hash_u64(fp, bits[bits_words / 2u]);
+    fp = hash_u64(fp, bits[bits_words - 1u]);
+    fp = hash_u64(fp, static_cast<uint64_t>(n1[0]) | (static_cast<uint64_t>(n1[m_rows - 1u]) << 32u));
+    uint32_t y_first_bits = 0u, y_last_bits = 0u;
+    std::memcpy(&y_first_bits, &y_f32[0], sizeof(uint32_t));
+    std::memcpy(&y_last_bits, &y_f32[n - 1u], sizeof(uint32_t));
+    fp = hash_u64(fp, static_cast<uint64_t>(y_first_bits) | (static_cast<uint64_t>(y_last_bits) << 32u));
+
+    const bool cache_hit = ctx->max6_cache_valid
+        && ctx->max6_cache_bits_ptr == bits
+        && ctx->max6_cache_n1_ptr == n1
+        && ctx->max6_cache_y1_ptr == y1
+        && ctx->max6_cache_y_ptr == y_f32
+        && ctx->max6_cache_m_rows == m_rows
+        && ctx->max6_cache_row_words == row_words
+        && ctx->max6_cache_n == n
+        && ctx->max6_cache_scale == scale
+        && ctx->max6_cache_total_y == total_y
+        && ctx->max6_cache_fingerprint == fp
+        && ctx->cap_packed == ctx->max6_cache_cap_packed
+        && ctx->cap_luts == ctx->max6_cache_cap_luts
+        && ctx->cap_grm_panel == ctx->max6_cache_cap_grm_panel
+        && ctx->cap_packed >= bits_bytes
+        && ctx->cap_luts >= meta_total
+        && ctx->cap_grm_panel >= lut4_bytes;
+
+    if (!ensure_device_buffer(ctx->buf_row_idx, ctx->cap_row_idx, blks_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(ctx->buf_out, ctx->cap_out, out_bytes, err_buf, err_cap)) {
+        ctx->max6_cache_valid = false;
         return -4;
+    }
+    if (!cache_hit) {
+        if (!ensure_device_buffer(ctx->buf_packed, ctx->cap_packed, bits_bytes, err_buf, err_cap) ||
+            !ensure_device_buffer(ctx->buf_luts, ctx->cap_luts, meta_total, err_buf, err_cap) ||
+            !ensure_device_buffer(ctx->buf_grm_panel, ctx->cap_grm_panel, lut4_bytes, err_buf, err_cap)) {
+            ctx->max6_cache_valid = false;
+            return -4;
+        }
     }
 
     uint8_t* d_bits = static_cast<uint8_t*>(ctx->buf_packed);
     uint8_t* d_meta = static_cast<uint8_t*>(ctx->buf_luts);
-    if (!check_cuda(cudaMemcpyAsync(d_bits, bits, bits_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D bits max6_blocks_reduce", err_buf, err_cap) ||
-        !check_cuda(cudaMemcpyAsync(d_meta + off_y, y_f32, static_cast<size_t>(n) * sizeof(float), cudaMemcpyHostToDevice, ctx->stream), "H2D y max6_blocks_reduce", err_buf, err_cap) ||
-        !check_cuda(cudaMemcpyAsync(d_meta + off_n1, n1, static_cast<size_t>(m_rows) * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream), "H2D n1 max6_blocks_reduce", err_buf, err_cap) ||
-        !check_cuda(cudaMemcpyAsync(d_meta + off_y1, y1, static_cast<size_t>(m_rows) * sizeof(float), cudaMemcpyHostToDevice, ctx->stream), "H2D y1 max6_blocks_reduce", err_buf, err_cap) ||
-        !check_cuda(cudaMemcpyAsync(d_meta + off_blks, block_list, static_cast<size_t>(num_blocks) * 2u * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream), "H2D blks max6_blocks_reduce", err_buf, err_cap)) {
+    int32_t* d_lut4 = static_cast<int32_t*>(ctx->buf_grm_panel);
+    uint32_t* d_blks = static_cast<uint32_t*>(ctx->buf_row_idx);
+
+    if (!cache_hit) {
+        if (!check_cuda(cudaMemcpyAsync(d_bits, bits, bits_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D bits max6_blocks_reduce", err_buf, err_cap) ||
+            !check_cuda(cudaMemcpyAsync(d_meta + off_y, y_f32, static_cast<size_t>(n) * sizeof(float), cudaMemcpyHostToDevice, ctx->stream), "H2D y max6_blocks_reduce", err_buf, err_cap) ||
+            !check_cuda(cudaMemcpyAsync(d_meta + off_n1, n1, static_cast<size_t>(m_rows) * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream), "H2D n1 max6_blocks_reduce", err_buf, err_cap) ||
+            !check_cuda(cudaMemcpyAsync(d_meta + off_y1, y1, static_cast<size_t>(m_rows) * sizeof(float), cudaMemcpyHostToDevice, ctx->stream), "H2D y1 max6_blocks_reduce", err_buf, err_cap)) {
+            return fail_drain(-5);
+        }
+        GarfieldBuildLut4Params lp{n, inv_scale};
+        garfield_build_lut4_i32<<<(n_nibbles + 63u) / 64u, 64u, 0, ctx->stream>>>(
+            reinterpret_cast<const float*>(d_meta + off_y),
+            d_lut4,
+            lp
+        );
+        if (!check_cuda(cudaGetLastError(), "garfield_build_lut4_i32 blocks_reduce", err_buf, err_cap)) {
+            return fail_drain(-6);
+        }
+    }
+    if (!check_cuda(cudaMemcpyAsync(d_blks, block_list, blks_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D blks max6_blocks_reduce", err_buf, err_cap)) {
         return fail_drain(-5);
     }
-
-    int32_t* d_lut4 = static_cast<int32_t*>(ctx->buf_grm_panel);
-    GarfieldBuildLut4Params lp{n, inv_scale};
-    garfield_build_lut4_i32<<<(n_nibbles + 63u) / 64u, 64u, 0, ctx->stream>>>(
-        reinterpret_cast<const float*>(d_meta + off_y),
-        d_lut4,
-        lp
-    );
-    if (!check_cuda(cudaGetLastError(), "garfield_build_lut4_i32 blocks_reduce", err_buf, err_cap)) {
-        return fail_drain(-6);
-    }
+    const auto t_k0 = std::chrono::steady_clock::now();
 
     const uint64_t tmask = ((n & 63u) == 0u) ? ~0ull : ((1ull << (n & 63u)) - 1ull);
     GarfieldMax6BitsetParams bp{
@@ -7030,7 +7283,7 @@ int jx_cuda_bed2bit_max6_pair_blocks_reduce_f32(
         d_lut4,
         reinterpret_cast<const uint32_t*>(d_meta + off_n1),
         reinterpret_cast<const float*>(d_meta + off_y1),
-        reinterpret_cast<const uint32_t*>(d_meta + off_blks),
+        d_blks,
         static_cast<GarfieldBlockSummary*>(ctx->buf_out),
         bp
     );
@@ -7038,6 +7291,31 @@ int jx_cuda_bed2bit_max6_pair_blocks_reduce_f32(
         !check_cuda(cudaMemcpyAsync(out_summaries, ctx->buf_out, out_bytes, cudaMemcpyDeviceToHost, ctx->stream), "D2H max6_blocks_reduce summaries", err_buf, err_cap) ||
         !check_cuda(cudaStreamSynchronize(ctx->stream), "sync max6_pair_blocks_reduce", err_buf, err_cap)) {
         return fail_drain(-8);
+    }
+    ctx->max6_cache_valid = true;
+    ctx->max6_cache_bits_ptr = bits;
+    ctx->max6_cache_n1_ptr = n1;
+    ctx->max6_cache_y1_ptr = y1;
+    ctx->max6_cache_y_ptr = y_f32;
+    ctx->max6_cache_m_rows = m_rows;
+    ctx->max6_cache_row_words = row_words;
+    ctx->max6_cache_n = n;
+    ctx->max6_cache_scale = scale;
+    ctx->max6_cache_total_y = total_y;
+    ctx->max6_cache_fingerprint = fp;
+    ctx->max6_cache_cap_packed = ctx->cap_packed;
+    ctx->max6_cache_cap_luts = ctx->cap_luts;
+    ctx->max6_cache_cap_grm_panel = ctx->cap_grm_panel;
+    if (profile_cuda) {
+        const auto t_end = std::chrono::steady_clock::now();
+        const double h2d_lut_ms = std::chrono::duration<double, std::milli>(t_k0 - t_fn0).count();
+        const double kernel_d2h_ms = std::chrono::duration<double, std::milli>(t_end - t_k0).count();
+        const double total_ms = std::chrono::duration<double, std::milli>(t_end - t_fn0).count();
+        std::fprintf(
+            stderr,
+            "[MAX6-CUDA-REDUCE] mode=reduce cache_hit=%d m=%u n=%u blocks=%u total=%.2fms (h2d_lut=%.2fms kernel_d2h=%.2fms)\n",
+            cache_hit ? 1 : 0, m_rows, n, num_blocks, total_ms, h2d_lut_ms, kernel_d2h_ms
+        );
     }
     return 0;
 }

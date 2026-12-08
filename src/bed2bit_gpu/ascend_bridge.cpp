@@ -6,10 +6,12 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -101,6 +103,7 @@ struct AscendApi {
     using FnCreateEvent = aclError (*)(aclrtEvent*);
     using FnDestroyEvent = aclError (*)(aclrtEvent);
     using FnRecordEvent = aclError (*)(aclrtEvent, aclrtStream);
+    using FnSynchronizeEvent = aclError (*)(aclrtEvent);
     using FnEventElapsedTime = aclError (*)(float*, aclrtEvent, aclrtEvent);
 
     using FnCreateTensor = aclTensor* (*)(
@@ -185,6 +188,7 @@ struct AscendApi {
     FnCreateEvent rtCreateEvent = nullptr;
     FnDestroyEvent rtDestroyEvent = nullptr;
     FnRecordEvent rtRecordEvent = nullptr;
+    FnSynchronizeEvent rtSynchronizeEvent = nullptr;
     FnEventElapsedTime rtEventElapsedTime = nullptr;
 
     FnCreateTensor createTensor = nullptr;
@@ -294,6 +298,7 @@ const AscendApi& load_ascend_api() {
         api.rtCreateEvent = reinterpret_cast<AscendApi::FnCreateEvent>(sym_acl("aclrtCreateEvent"));
         api.rtDestroyEvent = reinterpret_cast<AscendApi::FnDestroyEvent>(sym_acl("aclrtDestroyEvent"));
         api.rtRecordEvent = reinterpret_cast<AscendApi::FnRecordEvent>(sym_acl("aclrtRecordEvent"));
+        api.rtSynchronizeEvent = reinterpret_cast<AscendApi::FnSynchronizeEvent>(sym_acl("aclrtSynchronizeEvent"));
         api.rtEventElapsedTime = reinterpret_cast<AscendApi::FnEventElapsedTime>(sym_acl("aclrtEventElapsedTime"));
 
         api.createTensor = reinterpret_cast<AscendApi::FnCreateTensor>(sym_base("aclCreateTensor"));
@@ -1018,6 +1023,107 @@ struct AscendFvlmmMergedRhsCache {
     uint32_t k_merged_pad = 0;
 };
 
+// Lightweight persistent worker pool to avoid per-tile pthread create/join.
+struct AscendWorkerPool {
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::vector<std::thread> workers;
+    std::function<void(size_t, size_t)> current_fn;
+    size_t total_items = 0u;
+    size_t active_threads = 0u;
+    uint64_t generation = 0u;
+    size_t remaining = 0u;
+    bool stop = false;
+
+    ~AscendWorkerPool() {
+        shutdown();
+    }
+
+    void ensure_started(size_t max_threads) {
+        if (!workers.empty() || max_threads <= 1u) return;
+        const size_t n_bg = max_threads - 1u;
+        workers.reserve(n_bg);
+        for (size_t tid = 1u; tid <= n_bg; ++tid) {
+            workers.emplace_back([this, tid]() {
+                uint64_t seen_gen = 0u;
+                for (;;) {
+                    std::function<void(size_t, size_t)> fn;
+                    size_t n_items = 0u;
+                    size_t n_thr = 0u;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_work.wait(lk, [&]() { return stop || generation != seen_gen; });
+                        if (stop) return;
+                        seen_gen = generation;
+                        fn = current_fn;
+                        n_items = total_items;
+                        n_thr = active_threads;
+                    }
+                    if (tid < n_thr) {
+                        const size_t chunk = (n_items + n_thr - 1u) / n_thr;
+                        const size_t begin = tid * chunk;
+                        if (begin < n_items) {
+                            const size_t end = std::min(n_items, begin + chunk);
+                            fn(begin, end);
+                        }
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        if (--remaining == 0u) {
+                            cv_done.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    void parallel_for(size_t n_items, size_t max_threads, const std::function<void(size_t, size_t)>& fn) {
+        if (n_items == 0u) return;
+        const size_t n_thr = std::min(n_items, max_threads);
+        if (n_thr <= 1u) {
+            fn(0u, n_items);
+            return;
+        }
+        ensure_started(max_threads);
+        const size_t eff_thr = std::min(n_thr, workers.size() + 1u);
+        if (eff_thr <= 1u) {
+            fn(0u, n_items);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            current_fn = fn;
+            total_items = n_items;
+            active_threads = eff_thr;
+            remaining = workers.size();
+            ++generation;
+        }
+        cv_work.notify_all();
+        const size_t chunk = (n_items + eff_thr - 1u) / eff_thr;
+        fn(0u, std::min(n_items, chunk));
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&]() { return remaining == 0u; });
+            current_fn = nullptr;
+        }
+    }
+
+    void shutdown() {
+        if (workers.empty()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
+        workers.clear();
+    }
+};
+
 struct JxAscendBed2BitCtx {
     int32_t device_id = 0;
     aclrtContext acl_ctx = nullptr;
@@ -1068,6 +1174,21 @@ struct JxAscendBed2BitCtx {
     size_t cap_host_d = 0;
     void* host_grm = nullptr;
     size_t cap_host_grm = 0;
+
+    // Persistent ARM worker pool & double-buffer events for max6_pair_blocks.
+    AscendWorkerPool worker_pool;
+    aclrtEvent ev_max6_d2h[2] = {nullptr, nullptr};
+
+    // Resident panel cache metadata for Reduce -> Refine reuse in buf_panel.
+    bool max6_panel_cache_valid = false;
+    const uint64_t* max6_panel_cache_bits_ptr = nullptr;
+    const float* max6_panel_cache_y_ptr = nullptr;
+    uint32_t max6_panel_cache_m_rows = 0u;
+    uint32_t max6_panel_cache_row_words = 0u;
+    uint32_t max6_panel_cache_n = 0u;
+    uint32_t max6_panel_cache_super_rows = 0u;
+    uint64_t max6_panel_cache_fingerprint = 0ull;
+    size_t max6_panel_cache_cap_panel = 0u;
 
     uint64_t retained_staging_bytes_locked() const {
         return static_cast<uint64_t>(cap_panel)
@@ -1564,6 +1685,7 @@ static int run_ztz_stream_slabs_locked(
         return -4;
     }
     if (!resident_dense_f32) {
+        ctx->max6_panel_cache_valid = false;
         if (!ensure_non_ws_buf(ctx->buf_panel, ctx->cap_panel, panel_bytes)) {
             return -4;
         }
@@ -1850,6 +1972,7 @@ static int run_gemm_adj_slabs_locked(
         return -4;
     }
     if (!resident_dense_f32) {
+        ctx->max6_panel_cache_valid = false;
         if (!ensure_non_ws_buf(ctx->buf_panel, ctx->cap_panel, panel_bytes)) {
             return -4;
         }
@@ -2436,9 +2559,14 @@ void jx_ascend_bed2bit_destroy(JxAscendBed2BitCtx* ctx) {
         if (ctx->host_y) (void)api.rtFreeHost(ctx->host_y);
         if (ctx->host_d) (void)api.rtFreeHost(ctx->host_d);
         if (ctx->host_grm) (void)api.rtFreeHost(ctx->host_grm);
+        if (api.rtDestroyEvent) {
+            if (ctx->ev_max6_d2h[0]) (void)api.rtDestroyEvent(ctx->ev_max6_d2h[0]);
+            if (ctx->ev_max6_d2h[1]) (void)api.rtDestroyEvent(ctx->ev_max6_d2h[1]);
+        }
         (void)api.rtDestroyContext(ctx->acl_ctx);
         (void)api.rtResetDevice(ctx->device_id);
     }
+    ctx->worker_pool.shutdown();
     delete ctx;
 }
 
@@ -3330,6 +3458,7 @@ int jx_ascend_bed2bit_resident_ss(
         }
     }
     if (!mat->buf_dense_f32 || centered != 0u) {
+        ctx->max6_panel_cache_valid = false;
         if (!ensure_device_buffer(api, ctx->device_id, ctx->buf_panel, ctx->cap_panel, panel_bytes, err_buf, err_cap)) {
             return -4;
         }
@@ -3795,6 +3924,7 @@ int jx_ascend_bed2bit_gemm_fwd(
     const size_t packed_slab_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(bytes_per_snp);
     const size_t luts_slab_bytes = static_cast<size_t>(slab_cap) * 4u * sizeof(float);
     const size_t out_slab_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(rhs->k) * sizeof(float);
+    ctx->max6_panel_cache_valid = false;
     if (!ensure_device_buffer(api, ctx->device_id, ctx->buf_panel, ctx->cap_panel, panel_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(api, ctx->device_id, ctx->buf_out, ctx->cap_out, out_slab_bytes, err_buf, err_cap) ||
         !ensure_pinned_host_buffer(api, ctx->host_y, ctx->cap_host_y, out_slab_bytes, err_buf, err_cap)) {
@@ -3936,6 +4066,7 @@ int jx_ascend_bed2bit_gemm_fwd_resident_slice(
         return -4;
     }
     if (!mat->buf_dense_f32) {
+        ctx->max6_panel_cache_valid = false;
         if (!ensure_device_buffer(api, ctx->device_id, ctx->buf_panel, ctx->cap_panel, panel_bytes, err_buf, err_cap)) {
             return -4;
         }
@@ -4097,6 +4228,7 @@ int jx_ascend_bed2bit_fvlmm_fused_stats(
     const size_t d_bytes = static_cast<size_t>(slab_cap) * sizeof(float);
     const size_t proj_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(rhs_proj->k) * sizeof(float);
 
+    ctx->max6_panel_cache_valid = false;
     if (!ensure_device_buffer(api, ctx->device_id, ctx->buf_panel, ctx->cap_panel, panel_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(api, ctx->device_id, ctx->buf_t, ctx->cap_t, t_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(api, ctx->device_id, ctx->buf_out, ctx->cap_out, t_sq_bytes, err_buf, err_cap) ||
@@ -4578,6 +4710,7 @@ int jx_ascend_bed2bit_grm_syrk_chunk(
     const size_t panel_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(n) * sizeof(float);
     const size_t packed_slab_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(bytes_per_snp);
     const size_t luts_slab_bytes = static_cast<size_t>(slab_cap) * 4u * sizeof(float);
+    ctx->max6_panel_cache_valid = false;
     if (!ensure_device_buffer(api, ctx->device_id, ctx->buf_panel, ctx->cap_panel, panel_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(api, ctx->device_id, ctx->buf_grm_out, ctx->cap_grm_out, grm_bytes, err_buf, err_cap) ||
         !ensure_pinned_host_buffer(api, ctx->host_grm, ctx->cap_host_grm, grm_bytes, err_buf, err_cap)) {
@@ -5247,6 +5380,7 @@ int jx_ascend_bed2bit_ld_syrk_f32(
     const uint32_t unpack_blocks = use_single_slab_unpack ? parse_ascend_unpack_blocks_env() : 0u;
     const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
 
+    ctx->max6_panel_cache_valid = false;
     if (!ensure_device_buffer(api, ctx->device_id, ctx->buf_panel, ctx->cap_panel, panel_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(api, ctx->device_id, ctx->buf_grm_out, ctx->cap_grm_out, gram_bytes, err_buf, err_cap) ||
         !ensure_pinned_host_buffer(api, ctx->host_grm, ctx->cap_host_grm, gram_bytes, err_buf, err_cap)) {
@@ -5426,6 +5560,7 @@ static int ascend_max6_pair_tile_impl(
     const size_t panel_total = panel_a_bytes * 2u + panel_b_bytes;
     const size_t out_bytes = need_out * sizeof(float);
 
+    ctx->max6_panel_cache_valid = false;
     if (!ensure_pinned_host_buffer(api, ctx->host_grm, ctx->cap_host_grm, out_bytes * 2u, err_buf, err_cap) ||
         !ensure_pinned_host_buffer(api, ctx->host_panel, ctx->cap_host_panel, panel_total, err_buf, err_cap) ||
         !ensure_device_buffer(api, ctx->device_id, ctx->buf_panel, ctx->cap_panel, panel_total, err_buf, err_cap) ||
@@ -5960,16 +6095,16 @@ static int ascend_max6_pair_blocks_impl(
         }
     }
 
-    // Group 16x16 blocks into 256x256 (16x16 blocks) super-tiles for high Cube
-    // utilization while avoiding wasted FLOPs on empty off-band tiles.
-    constexpr uint32_t kSuperShift = 4u;   // 16 blocks per super-tile side
-    constexpr uint32_t kSuperRows = 256u;  // 16 * 16 markers per super-tile side
+    // Group 16x16 blocks into 512x512 (32x32 blocks) super-tiles to keep 910B3
+    // Cube units saturated and cut aclnnMm/D2H/sync round-trips by ~3.7x.
+    constexpr uint32_t kSuperShift = 5u;   // 32 blocks per super-tile side
+    constexpr uint32_t kSuperBlkMask = (1u << kSuperShift) - 1u;
+    constexpr uint32_t kSuperRows = 512u;  // 32 * 16 markers per super-tile side
     const uint32_t n_blk = (m_rows + 15u) / 16u;
     const uint32_t n_super = (n_blk + (1u << kSuperShift) - 1u) >> kSuperShift;
 
     std::vector<std::pair<uint64_t, uint32_t>> st_blks;
     st_blks.reserve(num_blocks);
-    std::vector<uint8_t> used_st(n_super, 0u);
     for (uint32_t blk_idx = 0u; blk_idx < num_blocks; ++blk_idx) {
         const uint32_t bi = block_list[static_cast<size_t>(blk_idx) * 2u + 0u];
         const uint32_t bj = block_list[static_cast<size_t>(blk_idx) * 2u + 1u];
@@ -5979,24 +6114,39 @@ static int ascend_max6_pair_blocks_impl(
         }
         const uint32_t si = bi >> kSuperShift;
         const uint32_t sj = bj >> kSuperShift;
-        used_st[si] = 1u;
-        used_st[sj] = 1u;
         st_blks.emplace_back((static_cast<uint64_t>(si) << 32u) | static_cast<uint64_t>(sj), blk_idx);
     }
     std::sort(st_blks.begin(), st_blks.end());
 
-    std::vector<uint32_t> active_sts;
-    std::vector<uint32_t> st_slot(n_super, UINT32_MAX);
-    std::vector<uint64_t> st_row_off;
-    uint64_t total_used_rows = 0u;
-    for (uint32_t s = 0u; s < n_super; ++s) {
-        if (!used_st[s]) continue;
-        const uint32_t row0 = s * kSuperRows;
-        const uint32_t cur_m = std::min(kSuperRows, m_rows - row0);
-        st_slot[s] = static_cast<uint32_t>(active_sts.size());
-        active_sts.push_back(s);
-        st_row_off.push_back(total_used_rows);
-        total_used_rows += static_cast<uint64_t>(cur_m) * 2u;
+    struct SuperTileJob {
+        uint32_t si;
+        uint32_t sj;
+        uint32_t cur_a;
+        uint32_t cur_b;
+        size_t pos;
+        size_t end;
+        size_t tile_elems;
+        size_t tile_out_bytes;
+    };
+    std::vector<SuperTileJob> tiles;
+    {
+        size_t pos = 0u;
+        while (pos < st_blks.size()) {
+            const uint64_t key = st_blks[pos].first;
+            size_t end = pos + 1u;
+            while (end < st_blks.size() && st_blks[end].first == key) {
+                ++end;
+            }
+            const uint32_t si = static_cast<uint32_t>(key >> 32u);
+            const uint32_t sj = static_cast<uint32_t>(key & 0xFFFFFFFFull);
+            const uint32_t cur_a = std::min(kSuperRows, m_rows - si * kSuperRows);
+            const uint32_t cur_b = std::min(kSuperRows, m_rows - sj * kSuperRows);
+            const size_t tile_elems = static_cast<size_t>(cur_a) * static_cast<size_t>(cur_b);
+            tiles.push_back(SuperTileJob{
+                si, sj, cur_a, cur_b, pos, end, tile_elems, tile_elems * 2u * sizeof(float)
+            });
+            pos = end;
+        }
     }
 
     const AscendApi& api = load_ascend_api();
@@ -6014,26 +6164,68 @@ static int ascend_max6_pair_blocks_impl(
     double unpack_h2d_ms = 0.0;
     double mm_d2h_ms = 0.0;
     double score_reduce_ms = 0.0;
-    size_t super_tile_count = 0u;
 
     constexpr uint64_t kMaxResidentPanelBytes = 2048ull * 1024ull * 1024ull;
+    const uint64_t total_resident_rows = static_cast<uint64_t>(m_rows) * 2u;
     const uint64_t resident_panel_bytes =
-        total_used_rows * static_cast<uint64_t>(n) * sizeof(float);
+        total_resident_rows * static_cast<uint64_t>(n) * sizeof(float);
     const size_t stream_panel_bytes =
         static_cast<size_t>(kSuperRows) * 3u * static_cast<size_t>(n) * sizeof(float);
-    const size_t out_alloc_bytes =
+    const size_t slot_out_bytes =
         static_cast<size_t>(kSuperRows) * static_cast<size_t>(kSuperRows) * 2u * sizeof(float);
 
+    bool can_double_buf = (api.rtCreateEvent && api.rtRecordEvent && api.rtSynchronizeEvent);
+    if (can_double_buf) {
+        if (!ctx->ev_max6_d2h[0] && api.rtCreateEvent(&ctx->ev_max6_d2h[0]) != ACL_SUCCESS) {
+            ctx->ev_max6_d2h[0] = nullptr;
+        }
+        if (!ctx->ev_max6_d2h[1] && api.rtCreateEvent(&ctx->ev_max6_d2h[1]) != ACL_SUCCESS) {
+            ctx->ev_max6_d2h[1] = nullptr;
+        }
+        can_double_buf = (ctx->ev_max6_d2h[0] != nullptr && ctx->ev_max6_d2h[1] != nullptr);
+    }
+
+    const size_t out_alloc_bytes = can_double_buf ? (slot_out_bytes * 2u) : slot_out_bytes;
     if (!ensure_pinned_host_buffer(api, ctx->host_grm, ctx->cap_host_grm, out_alloc_bytes, err_buf, err_cap) ||
         !ensure_device_buffer(api, ctx->device_id, ctx->buf_grm_out, ctx->cap_grm_out, out_alloc_bytes, err_buf, err_cap)) {
         return -4;
     }
 
+    auto hash_u64 = [](uint64_t h, uint64_t v) -> uint64_t {
+        h ^= v;
+        h *= 1099511628211ull;
+        return h;
+    };
+    const size_t bits_words = static_cast<size_t>(m_rows) * static_cast<size_t>(row_words);
+    uint64_t panel_fp = 14695981039346656037ull;
+    panel_fp = hash_u64(panel_fp, bits[0]);
+    panel_fp = hash_u64(panel_fp, bits[bits_words / 2u]);
+    panel_fp = hash_u64(panel_fp, bits[bits_words - 1u]);
+    uint32_t yf0 = 0u, yfm = 0u, yfl = 0u;
+    std::memcpy(&yf0, &y_f32[0], sizeof(uint32_t));
+    std::memcpy(&yfm, &y_f32[n / 2u], sizeof(uint32_t));
+    std::memcpy(&yfl, &y_f32[n - 1u], sizeof(uint32_t));
+    panel_fp = hash_u64(panel_fp, static_cast<uint64_t>(yf0) | (static_cast<uint64_t>(yfl) << 32u));
+    panel_fp = hash_u64(panel_fp, static_cast<uint64_t>(yfm));
+
     bool use_resident_panel = (resident_panel_bytes <= kMaxResidentPanelBytes);
+    bool panel_cache_hit = use_resident_panel
+        && ctx->max6_panel_cache_valid
+        && ctx->max6_panel_cache_bits_ptr == bits
+        && ctx->max6_panel_cache_y_ptr == y_f32
+        && ctx->max6_panel_cache_m_rows == m_rows
+        && ctx->max6_panel_cache_row_words == row_words
+        && ctx->max6_panel_cache_n == n
+        && ctx->max6_panel_cache_super_rows == kSuperRows
+        && ctx->max6_panel_cache_fingerprint == panel_fp
+        && ctx->cap_panel == ctx->max6_panel_cache_cap_panel
+        && ctx->cap_panel >= static_cast<size_t>(resident_panel_bytes);
+
     size_t panel_alloc_bytes = use_resident_panel
         ? static_cast<size_t>(resident_panel_bytes)
         : stream_panel_bytes;
-    if (use_resident_panel) {
+    if (use_resident_panel && !panel_cache_hit) {
+        ctx->max6_panel_cache_valid = false;
         char res_err[256] = {0};
         if (!ensure_pinned_host_buffer(api, ctx->host_panel, ctx->cap_host_panel, panel_alloc_bytes, res_err, sizeof(res_err)) ||
             !ensure_device_buffer(api, ctx->device_id, ctx->buf_panel, ctx->cap_panel, panel_alloc_bytes, res_err, sizeof(res_err))) {
@@ -6042,47 +6234,34 @@ static int ascend_max6_pair_blocks_impl(
         }
     }
     if (!use_resident_panel) {
+        ctx->max6_panel_cache_valid = false;
         if (!ensure_pinned_host_buffer(api, ctx->host_panel, ctx->cap_host_panel, panel_alloc_bytes, err_buf, err_cap) ||
             !ensure_device_buffer(api, ctx->device_id, ctx->buf_panel, ctx->cap_panel, panel_alloc_bytes, err_buf, err_cap)) {
             return -4;
         }
     }
 
-    if (use_resident_panel) {
+    const unsigned int hw_threads = std::thread::hardware_concurrency();
+    const size_t max_pool_threads = (hw_threads > 1u)
+        ? std::min<size_t>(static_cast<size_t>(hw_threads), 8u)
+        : 1u;
+
+    if (use_resident_panel && !panel_cache_hit) {
         const auto t_u0 = std::chrono::steady_clock::now();
         float* h_panel = static_cast<float*>(ctx->host_panel);
-        const size_t n_sts = active_sts.size();
-        const unsigned int hw_threads = std::thread::hardware_concurrency();
-        const size_t n_workers = (n_sts >= 2u && resident_panel_bytes >= (1ull << 20u) && hw_threads > 1u)
-            ? std::min<size_t>(n_sts, std::min<size_t>(static_cast<size_t>(hw_threads), 8u))
+        const size_t n_unpack_workers = (n_super >= 2u && resident_panel_bytes >= (1ull << 20u))
+            ? max_pool_threads
             : 1u;
-        auto unpack_range = [&](size_t s_begin, size_t s_end) {
-            for (size_t idx = s_begin; idx < s_end; ++idx) {
-                const uint32_t s = active_sts[idx];
-                const uint32_t row0 = s * kSuperRows;
+        ctx->worker_pool.parallel_for(n_super, n_unpack_workers, [&](size_t s_begin, size_t s_end) {
+            for (size_t s = s_begin; s < s_end; ++s) {
+                const uint32_t row0 = static_cast<uint32_t>(s) * kSuperRows;
                 const uint32_t cur_m = std::min(kSuperRows, m_rows - row0);
-                float* dst_b = h_panel + st_row_off[idx] * static_cast<uint64_t>(n);
+                const uint64_t row_off = static_cast<uint64_t>(row0) * 2u;
+                float* dst_b = h_panel + row_off * static_cast<uint64_t>(n);
                 float* dst_by = dst_b + static_cast<size_t>(cur_m) * static_cast<size_t>(n);
                 ascend_unpack_max6_super_tile_f32(bits, row_words, y_f32, n, row0, cur_m, dst_b, dst_by);
             }
-        };
-        if (n_workers > 1u) {
-            std::vector<std::thread> workers;
-            workers.reserve(n_workers - 1u);
-            const size_t chunk = (n_sts + n_workers - 1u) / n_workers;
-            for (size_t t = 1u; t < n_workers; ++t) {
-                const size_t sb = t * chunk;
-                if (sb >= n_sts) break;
-                const size_t se = std::min(n_sts, sb + chunk);
-                workers.emplace_back(unpack_range, sb, se);
-            }
-            unpack_range(0u, std::min(n_sts, chunk));
-            for (auto& w : workers) {
-                w.join();
-            }
-        } else {
-            unpack_range(0u, n_sts);
-        }
+        });
 
         if (!check_acl(
                 api.rtMemcpyAsync(
@@ -6090,6 +6269,7 @@ static int ascend_max6_pair_blocks_impl(
                     ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream
                 ),
                 "H2D resident panels in max6_pair_blocks", err_buf, err_cap)) {
+            ctx->max6_panel_cache_valid = false;
             return -5;
         }
         if (profile_ascend) {
@@ -6104,54 +6284,46 @@ static int ascend_max6_pair_blocks_impl(
     const float inv_n = 1.0f / n_f;
     const uint32_t n_logic = (include_xor != 0u) ? 5u : 4u;
     const bool total_y_fin = std::isfinite(total_y);
-    const int64_t resident_storage_rows = static_cast<int64_t>(total_used_rows);
+    const int64_t resident_storage_rows = static_cast<int64_t>(total_resident_rows);
+    const bool use_double_buf = use_resident_panel && can_double_buf && tiles.size() > 1u;
 
-    size_t pos = 0u;
-    while (pos < st_blks.size()) {
-        const uint64_t key = st_blks[pos].first;
-        size_t end = pos + 1u;
-        while (end < st_blks.size() && st_blks[end].first == key) {
-            ++end;
-        }
-        const uint32_t si = static_cast<uint32_t>(key >> 32u);
-        const uint32_t sj = static_cast<uint32_t>(key & 0xFFFFFFFFull);
-        const uint32_t a0 = si * kSuperRows;
-        const uint32_t b0 = sj * kSuperRows;
-        const uint32_t cur_a = std::min(kSuperRows, m_rows - a0);
-        const uint32_t cur_b = std::min(kSuperRows, m_rows - b0);
-        const uint32_t cur_a2 = cur_a * 2u;
-        const size_t tile_elems = static_cast<size_t>(cur_a) * static_cast<size_t>(cur_b);
-        const size_t tile_out_bytes = tile_elems * 2u * sizeof(float);
+    auto enqueue_tile = [&](size_t tile_idx, size_t slot) -> int {
+        const SuperTileJob& tj = tiles[tile_idx];
+        const uint32_t cur_a2 = tj.cur_a * 2u;
+        uint8_t* dev_out_ptr = static_cast<uint8_t*>(ctx->buf_grm_out) + slot * slot_out_bytes;
+        uint8_t* host_out_ptr = static_cast<uint8_t*>(ctx->host_grm) + slot * slot_out_bytes;
 
         aclTensor* t_ba_stack = nullptr;
         aclTensor* t_bb_t = nullptr;
         aclTensor* t_out_stack = make_2d_tensor(
-            api, ctx->buf_grm_out, cur_a2, cur_b, ACL_FLOAT, false, cur_a2, cur_b, 0
+            api, dev_out_ptr, cur_a2, tj.cur_b, ACL_FLOAT, false, cur_a2, tj.cur_b, 0
         );
 
         if (use_resident_panel) {
             const int64_t off_a =
-                static_cast<int64_t>(st_row_off[st_slot[si]]) * static_cast<int64_t>(n);
+                static_cast<int64_t>(tj.si) * static_cast<int64_t>(kSuperRows) * 2 * static_cast<int64_t>(n);
             const int64_t off_b =
-                static_cast<int64_t>(st_row_off[st_slot[sj]]) * static_cast<int64_t>(n);
+                static_cast<int64_t>(tj.sj) * static_cast<int64_t>(kSuperRows) * 2 * static_cast<int64_t>(n);
             t_ba_stack = make_2d_tensor(
                 api, ctx->buf_panel, cur_a2, n, ACL_FLOAT, false, resident_storage_rows, n, off_a
             );
             t_bb_t = make_2d_tensor(
-                api, ctx->buf_panel, cur_b, n, ACL_FLOAT, true, resident_storage_rows, n, off_b
+                api, ctx->buf_panel, tj.cur_b, n, ACL_FLOAT, true, resident_storage_rows, n, off_b
             );
         } else {
+            const uint32_t a0 = tj.si * kSuperRows;
+            const uint32_t b0 = tj.sj * kSuperRows;
             float* h_ba = static_cast<float*>(ctx->host_panel);
-            float* h_bya = h_ba + static_cast<size_t>(cur_a) * static_cast<size_t>(n);
-            ascend_unpack_max6_super_tile_f32(bits, row_words, y_f32, n, a0, cur_a, h_ba, h_bya);
+            float* h_bya = h_ba + static_cast<size_t>(tj.cur_a) * static_cast<size_t>(n);
+            ascend_unpack_max6_super_tile_f32(bits, row_words, y_f32, n, a0, tj.cur_a, h_ba, h_bya);
             size_t h2d_bytes = static_cast<size_t>(cur_a2) * static_cast<size_t>(n) * sizeof(float);
             int64_t total_tmp_rows = static_cast<int64_t>(cur_a2);
             int64_t off_b = 0;
-            if (si != sj) {
-                float* h_bb = h_bya + static_cast<size_t>(cur_a) * static_cast<size_t>(n);
-                ascend_unpack_max6_super_tile_f32(bits, row_words, y_f32, n, b0, cur_b, h_bb, nullptr);
-                h2d_bytes += static_cast<size_t>(cur_b) * static_cast<size_t>(n) * sizeof(float);
-                total_tmp_rows += static_cast<int64_t>(cur_b);
+            if (tj.si != tj.sj) {
+                float* h_bb = h_bya + static_cast<size_t>(tj.cur_a) * static_cast<size_t>(n);
+                ascend_unpack_max6_super_tile_f32(bits, row_words, y_f32, n, b0, tj.cur_b, h_bb, nullptr);
+                h2d_bytes += static_cast<size_t>(tj.cur_b) * static_cast<size_t>(n) * sizeof(float);
+                total_tmp_rows += static_cast<int64_t>(tj.cur_b);
                 off_b = static_cast<int64_t>(cur_a2) * static_cast<int64_t>(n);
             }
             if (!check_acl(
@@ -6168,7 +6340,7 @@ static int ascend_max6_pair_blocks_impl(
                 api, ctx->buf_panel, cur_a2, n, ACL_FLOAT, false, total_tmp_rows, n, 0
             );
             t_bb_t = make_2d_tensor(
-                api, ctx->buf_panel, cur_b, n, ACL_FLOAT, true, total_tmp_rows, n, off_b
+                api, ctx->buf_panel, tj.cur_b, n, ACL_FLOAT, true, total_tmp_rows, n, off_b
             );
         }
 
@@ -6181,23 +6353,63 @@ static int ascend_max6_pair_blocks_impl(
             return -6;
         }
 
-        ++super_tile_count;
-        const auto t_mm0 = std::chrono::steady_clock::now();
-        const bool ok = run_mm_op(
+        bool ok = run_mm_op(
                 api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace,
                 t_ba_stack, t_bb_t, t_out_stack, false, ctx->cube_math_type, err_buf, err_cap)
             && check_acl(
                 api.rtMemcpyAsync(
-                    ctx->host_grm, tile_out_bytes, ctx->buf_grm_out, tile_out_bytes,
+                    host_out_ptr, tj.tile_out_bytes, dev_out_ptr, tj.tile_out_bytes,
                     ACL_MEMCPY_DEVICE_TO_HOST, ctx->stream
                 ),
-                "D2H super-tile in max6_pair_blocks", err_buf, err_cap)
-            && sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync max6_pair_blocks", err_buf, err_cap);
+                "D2H super-tile in max6_pair_blocks", err_buf, err_cap);
+        if (ok && use_double_buf) {
+            ok = check_acl(
+                api.rtRecordEvent(ctx->ev_max6_d2h[slot], ctx->stream),
+                "record D2H event in max6_pair_blocks", err_buf, err_cap
+            );
+        }
 
         api.destroyTensor(t_ba_stack);
         api.destroyTensor(t_bb_t);
         api.destroyTensor(t_out_stack);
         if (!ok) {
+            ctx->max6_panel_cache_valid = false;
+            if (!ctx->stream_poisoned) {
+                drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+            }
+            return -7;
+        }
+        return 0;
+    };
+
+    if (!tiles.empty()) {
+        const auto t_mm0 = std::chrono::steady_clock::now();
+        int rc = enqueue_tile(0u, 0u);
+        if (rc != 0) return rc;
+        if (profile_ascend) {
+            mm_d2h_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_mm0
+            ).count();
+        }
+    }
+
+    for (size_t t = 0u; t < tiles.size(); ++t) {
+        const size_t cur_slot = use_double_buf ? (t & 1u) : 0u;
+        const size_t next_slot = use_double_buf ? ((t + 1u) & 1u) : 0u;
+
+        const auto t_mm0 = std::chrono::steady_clock::now();
+        if (use_double_buf && (t + 1u < tiles.size())) {
+            int rc = enqueue_tile(t + 1u, next_slot);
+            if (rc != 0) return rc;
+        }
+        bool synced = use_double_buf
+            ? check_acl(
+                api.rtSynchronizeEvent(ctx->ev_max6_d2h[cur_slot]),
+                "sync D2H event in max6_pair_blocks", err_buf, err_cap)
+            : sync_stream_checked(
+                api, ctx->stream, ctx->stream_poisoned, "sync max6_pair_blocks", err_buf, err_cap);
+        if (!synced) {
+            ctx->max6_panel_cache_valid = false;
             if (!ctx->stream_poisoned) {
                 drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
             }
@@ -6210,16 +6422,25 @@ static int ascend_max6_pair_blocks_impl(
         }
 
         const auto t_sc0 = std::chrono::steady_clock::now();
-        const float* n11_src = static_cast<const float*>(ctx->host_grm);
-        const float* y11_src = n11_src + tile_elems;
+        const SuperTileJob& tj = tiles[t];
+        const float* n11_src = reinterpret_cast<const float*>(
+            static_cast<const uint8_t*>(ctx->host_grm) + cur_slot * slot_out_bytes
+        );
+        const float* y11_src = n11_src + tj.tile_elems;
+        const uint32_t cur_b = tj.cur_b;
+        const size_t pos = tj.pos;
+        const size_t n_tile_blks = tj.end - tj.pos;
 
-        auto score_block_range = [&](size_t k_begin, size_t k_end) {
-            for (size_t k = k_begin; k < k_end; ++k) {
+        const size_t sc_workers = (n_tile_blks >= 16u)
+            ? std::min<size_t>(n_tile_blks / 8u, max_pool_threads)
+            : 1u;
+        ctx->worker_pool.parallel_for(n_tile_blks, sc_workers, [&](size_t off_begin, size_t off_end) {
+            for (size_t k = pos + off_begin; k < pos + off_end; ++k) {
                 const uint32_t blk_idx = st_blks[k].second;
                 const uint32_t bi = block_list[static_cast<size_t>(blk_idx) * 2u + 0u];
                 const uint32_t bj = block_list[static_cast<size_t>(blk_idx) * 2u + 1u];
-                const uint32_t li0 = (bi & 15u) << 4u;
-                const uint32_t lj0 = (bj & 15u) << 4u;
+                const uint32_t li0 = (bi & kSuperBlkMask) << 4u;
+                const uint32_t lj0 = (bj & kSuperBlkMask) << 4u;
                 const uint32_t gi0 = bi << 4u;
                 const uint32_t gj0 = bj << 4u;
 
@@ -6307,50 +6528,52 @@ static int ascend_max6_pair_blocks_impl(
                     }
                 }
             }
-        };
-
-        const size_t n_tile_blks = end - pos;
-        const unsigned int hw_threads_sc = std::thread::hardware_concurrency();
-        const size_t sc_workers = (n_tile_blks >= 16u && hw_threads_sc > 1u)
-            ? std::min<size_t>(n_tile_blks / 8u, std::min<size_t>(static_cast<size_t>(hw_threads_sc), 8u))
-            : 1u;
-        if (sc_workers > 1u) {
-            std::vector<std::thread> workers;
-            workers.reserve(sc_workers - 1u);
-            const size_t chunk = (n_tile_blks + sc_workers - 1u) / sc_workers;
-            for (size_t t = 1u; t < sc_workers; ++t) {
-                const size_t kb = pos + t * chunk;
-                if (kb >= end) break;
-                const size_t ke = std::min(end, kb + chunk);
-                workers.emplace_back(score_block_range, kb, ke);
-            }
-            score_block_range(pos, std::min(end, pos + chunk));
-            for (auto& w : workers) {
-                w.join();
-            }
-        } else {
-            score_block_range(pos, end);
-        }
+        });
         if (profile_ascend) {
             score_reduce_ms += std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t_sc0
             ).count();
         }
-        pos = end;
+
+        if (!use_double_buf && (t + 1u < tiles.size())) {
+            const auto t_mm1 = std::chrono::steady_clock::now();
+            int rc = enqueue_tile(t + 1u, 0u);
+            if (rc != 0) return rc;
+            if (profile_ascend) {
+                mm_d2h_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_mm1
+                ).count();
+            }
+        }
     }
+
+    if (use_resident_panel) {
+        ctx->max6_panel_cache_valid = true;
+        ctx->max6_panel_cache_bits_ptr = bits;
+        ctx->max6_panel_cache_y_ptr = y_f32;
+        ctx->max6_panel_cache_m_rows = m_rows;
+        ctx->max6_panel_cache_row_words = row_words;
+        ctx->max6_panel_cache_n = n;
+        ctx->max6_panel_cache_super_rows = kSuperRows;
+        ctx->max6_panel_cache_fingerprint = panel_fp;
+        ctx->max6_panel_cache_cap_panel = ctx->cap_panel;
+    }
+
     if (profile_ascend) {
         const double total_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_fn_start
         ).count();
         std::fprintf(
             stderr,
-            "[MAX6-ASCEND-REDUCE] mode=%s resident=%d m=%u n=%u blocks=%u super_tiles=%zu total=%.2fms (unpack_h2d=%.2fms mm_d2h=%.2fms score_reduce=%.2fms)\n",
+            "[MAX6-ASCEND-REDUCE] mode=%s resident=%d cache_hit=%d double_buf=%d m=%u n=%u blocks=%u super_tiles=%zu total=%.2fms (unpack_h2d=%.2fms mm_d2h=%.2fms score_reduce=%.2fms)\n",
             reduce_mode ? "reduce" : "refine",
             use_resident_panel ? 1 : 0,
+            panel_cache_hit ? 1 : 0,
+            use_double_buf ? 1 : 0,
             m_rows,
             n,
             num_blocks,
-            super_tile_count,
+            tiles.size(),
             total_ms,
             unpack_h2d_ms,
             mm_d2h_ms,

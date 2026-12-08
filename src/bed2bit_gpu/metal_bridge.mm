@@ -44,6 +44,15 @@ bool ztz_stage_timing_enabled() {
     return enabled;
 }
 
+bool garfield_stage_profile_enabled() {
+    static const bool enabled = []() {
+        const char* raw = std::getenv("JX_GARFIELD_STAGE_PROFILE");
+        if (!raw || raw[0] == '\0') return false;
+        return raw[0] == '1' || raw[0] == 't' || raw[0] == 'T' || raw[0] == 'y' || raw[0] == 'Y';
+    }();
+    return enabled;
+}
+
 bool fvlmm_gpu_gemm_enabled() {
     static const bool enabled = []() {
         const char* raw = std::getenv("JX_FVLMM_GPU_GEMM");
@@ -4201,6 +4210,34 @@ struct GarfieldBlockSummary {
 };
 static_assert(sizeof(GarfieldBlockSummary) == 48u, "GarfieldBlockSummary must be 48 bytes");
 
+struct JxMetalMax6ReduceProfile {
+    uint64_t calls;
+    uint64_t total_blocks;
+    uint64_t total_bits_bytes;
+    uint64_t total_meta_bytes;
+    uint64_t total_out_bytes;
+    double validate_s;
+    double lock_alloc_s;
+    double h2d_memcpy_s;
+    double encode_commit_s;
+    double wait_wall_s;
+    double gpu_exec_s;
+    double kernel_exec_s;
+    double d2h_memcpy_s;
+    double total_wall_s;
+};
+
+static std::mutex g_max6_reduce_prof_mu;
+static JxMetalMax6ReduceProfile g_max6_reduce_prof{};
+
+void jx_metal_bed2bit_max6_reduce_profile_take(JxMetalMax6ReduceProfile* out) {
+    std::lock_guard<std::mutex> lock(g_max6_reduce_prof_mu);
+    if (out) {
+        *out = g_max6_reduce_prof;
+    }
+    g_max6_reduce_prof = JxMetalMax6ReduceProfile{};
+}
+
 int jx_metal_bed2bit_max6_pair_blocks_reduce_f32(
     JxMetalBed2BitCtx* ctx,
     const uint64_t* bits,
@@ -4221,6 +4258,11 @@ int jx_metal_bed2bit_max6_pair_blocks_reduce_f32(
     size_t err_cap
 ) {
     @autoreleasepool {
+        const bool prof = garfield_stage_profile_enabled();
+        const auto t_entry = prof
+            ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
+
         if (!ctx || !bits || !n1 || !y1 || !y_f32 || !block_list || !out_summaries ||
             m_rows == 0u || n == 0u || row_words == 0u || num_blocks == 0u) {
             write_err(err_buf, err_cap, "invalid arguments to jx_metal_bed2bit_max6_pair_blocks_reduce_f32");
@@ -4283,6 +4325,9 @@ int jx_metal_bed2bit_max6_pair_blocks_reduce_f32(
             write_err(err_buf, err_cap, "max6_pair_blocks_reduce_f32 exceeds 80% Metal working set budget");
             return -4;
         }
+        const auto t_val = prof
+            ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
 
         std::lock_guard<std::mutex> lock(ctx->staging_mu);
         if (!ensure_shared_buffer(ctx->device, ctx->buf_packed, ctx->cap_packed, bits_bytes, err_buf, err_cap) ||
@@ -4291,6 +4336,9 @@ int jx_metal_bed2bit_max6_pair_blocks_reduce_f32(
             !ensure_shared_buffer(ctx->device, ctx->buf_out, ctx->cap_out, out_bytes, err_buf, err_cap)) {
             return -4;
         }
+        const auto t_alloc = prof
+            ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
 
         std::memcpy([ctx->buf_packed contents], bits, bits_bytes);
         uint8_t* p_meta = static_cast<uint8_t*>([ctx->buf_luts contents]);
@@ -4298,6 +4346,9 @@ int jx_metal_bed2bit_max6_pair_blocks_reduce_f32(
         std::memcpy(p_meta + off_n1, n1, static_cast<size_t>(m_rows) * sizeof(uint32_t));
         std::memcpy(p_meta + off_y1, y1, static_cast<size_t>(m_rows) * sizeof(float));
         std::memcpy(p_meta + off_blks, block_list, static_cast<size_t>(num_blocks) * 2u * sizeof(uint32_t));
+        const auto t_h2d = prof
+            ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
 
         id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
         if (cb == nil) {
@@ -4333,11 +4384,17 @@ int jx_metal_bed2bit_max6_pair_blocks_reduce_f32(
         [enc setBuffer:ctx->buf_out offset:0 atIndex:5];
         [enc setBytes:&bp length:sizeof(bp) atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(num_blocks, 1u, 1u)
-            threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+            threadsPerThreadgroup:MTLSizeMake(8u, 8u, 1u)];
         [enc endEncoding];
 
         [cb commit];
+        const auto t_commit = prof
+            ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
         [cb waitUntilCompleted];
+        const auto t_wait = prof
+            ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
         if ([cb status] != MTLCommandBufferStatusCompleted) {
             NSError* err = [cb error];
             std::string msg = "Metal max6_pair_blocks_reduce command buffer failed";
@@ -4349,6 +4406,32 @@ int jx_metal_bed2bit_max6_pair_blocks_reduce_f32(
             return -7;
         }
         std::memcpy(out_summaries, [ctx->buf_out contents], out_bytes);
+        if (prof) {
+            const auto t_end = std::chrono::steady_clock::now();
+            const double gpu_s = [cb GPUStartTime];
+            const double gpu_e = [cb GPUEndTime];
+            const double kern_s = [cb kernelStartTime];
+            const double kern_e = [cb kernelEndTime];
+            std::lock_guard<std::mutex> plock(g_max6_reduce_prof_mu);
+            g_max6_reduce_prof.calls += 1u;
+            g_max6_reduce_prof.total_blocks += static_cast<uint64_t>(num_blocks);
+            g_max6_reduce_prof.total_bits_bytes += static_cast<uint64_t>(bits_bytes);
+            g_max6_reduce_prof.total_meta_bytes += static_cast<uint64_t>(meta_total);
+            g_max6_reduce_prof.total_out_bytes += static_cast<uint64_t>(out_bytes);
+            g_max6_reduce_prof.validate_s += std::chrono::duration<double>(t_val - t_entry).count();
+            g_max6_reduce_prof.lock_alloc_s += std::chrono::duration<double>(t_alloc - t_val).count();
+            g_max6_reduce_prof.h2d_memcpy_s += std::chrono::duration<double>(t_h2d - t_alloc).count();
+            g_max6_reduce_prof.encode_commit_s += std::chrono::duration<double>(t_commit - t_h2d).count();
+            g_max6_reduce_prof.wait_wall_s += std::chrono::duration<double>(t_wait - t_commit).count();
+            if (gpu_e > gpu_s) {
+                g_max6_reduce_prof.gpu_exec_s += (gpu_e - gpu_s);
+            }
+            if (kern_e > kern_s) {
+                g_max6_reduce_prof.kernel_exec_s += (kern_e - kern_s);
+            }
+            g_max6_reduce_prof.d2h_memcpy_s += std::chrono::duration<double>(t_end - t_wait).count();
+            g_max6_reduce_prof.total_wall_s += std::chrono::duration<double>(t_end - t_entry).count();
+        }
         return 0;
     }
 }

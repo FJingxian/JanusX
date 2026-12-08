@@ -1368,6 +1368,9 @@ pub(super) fn run_max6_grmmax6_pipeline(
                 timing.scan_merge_wall_seconds;
             max6_observed_scan_timing.screen_heap_merge_task_seconds += timing.merge_task_seconds;
             max6_observed_scan_timing.screen_finalist_wall_seconds += timing.finalize_wall_seconds;
+            max6_observed_scan_timing
+                .gpu_batch_timing
+                .accumulate(timing.gpu_batch);
             max6_observed_scan_timing.screen_parallel_batches += usize::from(timing.parallel);
             max6_observed_scan_timing.screen_serial_batches += usize::from(!timing.parallel);
             max6_observed_scan_timing.screen_source_rows_sum += timing.source_rows;
@@ -2212,6 +2215,7 @@ pub(super) fn run_max6_grmmax6_pipeline(
         max6_pairs_tsv = Some(pair_path);
     }
 
+    maybe_print_max6_gpu_batch_profile(&max6_observed_scan_timing);
     let timing_scan_wall_s = scan_t0.elapsed().as_secs_f64();
     let timing_total_wall_s = total_wall_t0.elapsed().as_secs_f64();
     Ok(GarfieldLogicPipelineResult {

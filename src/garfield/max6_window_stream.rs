@@ -1665,6 +1665,9 @@ pub(super) fn run_max6_fused_grm_int_scan(
                 batch_timing.scan_merge_wall_seconds;
             observed_scan_timing.screen_heap_merge_task_seconds += batch_timing.merge_task_seconds;
             observed_scan_timing.screen_finalist_wall_seconds += batch_timing.finalize_wall_seconds;
+            observed_scan_timing
+                .gpu_batch_timing
+                .accumulate(batch_timing.gpu_batch);
             observed_scan_timing.screen_parallel_batches = observed_scan_timing
                 .screen_parallel_batches
                 .saturating_add(usize::from(batch_timing.parallel));
@@ -2203,6 +2206,7 @@ pub(super) fn run_max6_fused_grm_int_scan(
     result.units_scanned = stream.selected_window_count;
     result.timing_total_wall_s = total_wall_seconds;
     observed_scan_timing.upstream_timing = stream.upstream_timing;
+    maybe_print_max6_gpu_batch_profile(&observed_scan_timing);
     result.timing_scan_wall_s = scan_wall_seconds;
     result.max6_observed_scan_timing = observed_scan_timing;
     result.skipped_messages = skipped_messages;

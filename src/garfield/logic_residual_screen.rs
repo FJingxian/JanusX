@@ -1109,6 +1109,37 @@ impl ResidualScreenPairScanProfile {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ResidualScreenGpuBatchTiming {
+    pub(crate) gpu_batches: usize,
+    pub(crate) total_blocks: usize,
+    pub(crate) refine_blocks: usize,
+    pub(crate) finalist_pairs: usize,
+    pub(crate) gather_pack_seconds: f64,
+    pub(crate) block_plan_seconds: f64,
+    pub(crate) gpu_reduce_seconds: f64,
+    pub(crate) host_unique_count_seconds: f64,
+    pub(crate) host_pass12_seconds: f64,
+    pub(crate) gpu_refine_kernel_seconds: f64,
+    pub(crate) host_refine_merge_seconds: f64,
+}
+
+impl ResidualScreenGpuBatchTiming {
+    pub(crate) fn accumulate(&mut self, other: Self) {
+        self.gpu_batches = self.gpu_batches.saturating_add(other.gpu_batches);
+        self.total_blocks = self.total_blocks.saturating_add(other.total_blocks);
+        self.refine_blocks = self.refine_blocks.saturating_add(other.refine_blocks);
+        self.finalist_pairs = self.finalist_pairs.saturating_add(other.finalist_pairs);
+        self.gather_pack_seconds += other.gather_pack_seconds;
+        self.block_plan_seconds += other.block_plan_seconds;
+        self.gpu_reduce_seconds += other.gpu_reduce_seconds;
+        self.host_unique_count_seconds += other.host_unique_count_seconds;
+        self.host_pass12_seconds += other.host_pass12_seconds;
+        self.gpu_refine_kernel_seconds += other.gpu_refine_kernel_seconds;
+        self.host_refine_merge_seconds += other.host_refine_merge_seconds;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ResidualScreenBatchTiming {
     pub(crate) prepare_wall_seconds: f64,
     pub(crate) scan_merge_wall_seconds: f64,
@@ -1133,6 +1164,7 @@ pub(crate) struct ResidualScreenBatchTiming {
     pub(crate) source_rows: usize,
     pub(crate) memberships: usize,
     pub(crate) pair_scan_profile: ResidualScreenPairScanProfile,
+    pub(crate) gpu_batch: ResidualScreenGpuBatchTiming,
     pub(crate) parallel: bool,
 }
 
@@ -3801,6 +3833,7 @@ fn scan_residual_pairs_packed_max6_batch_with_min_anchor_len_and_profile(
             source_rows: source_rows.len(),
             memberships: membership_count,
             pair_scan_profile: state.pair_scan_profile,
+            gpu_batch: ResidualScreenGpuBatchTiming::default(),
             parallel,
         },
     })
@@ -4991,7 +5024,13 @@ fn try_scan_residual_pairs_max6_batch_gpu(
             .ok_or_else(|| {
                 "cannot establish conservative FP32 error bound for GPU screen".to_string()
             })?;
+    let profile = super::garfield_stage_profile_enabled();
+    let mut gpu_timing = ResidualScreenGpuBatchTiming {
+        gpu_batches: 1,
+        ..Default::default()
+    };
     let scan_started = Instant::now();
+    let gather_started = profile.then(Instant::now);
     let needed_words = words_for_samples(n_samples);
     let sample_tail = tail_mask(n_samples);
     let n_unique = all_rows.len();
@@ -5015,6 +5054,9 @@ fn try_scan_residual_pairs_max6_batch_gpu(
     let mut pairs_scored_by_unit = vec![0usize; units.len()];
     let mut pairs_scored_unique = 0usize;
     let mut score_offers = 0usize;
+    if let Some(t0) = gather_started {
+        gpu_timing.gather_pack_seconds += t0.elapsed().as_secs_f64();
+    }
 
     if fixed_point_lut && tile_m_override.is_none() {
         // 16x16 Block-Sparse device-reduced GPU path: each 16x16 block is reduced
@@ -5029,6 +5071,7 @@ fn try_scan_residual_pairs_max6_batch_gpu(
             local_by_bit: [u32; 16],
         }
 
+        let plan_started = profile.then(Instant::now);
         let mut unit_blk_spans = Vec::<Vec<UnitBlockSpan>>::with_capacity(units.len());
         let mut block_set = HashMap::<(u32, u32), usize>::new();
         let mut all_blocks = Vec::<(u32, u32)>::new();
@@ -5082,8 +5125,13 @@ fn try_scan_residual_pairs_max6_batch_gpu(
             }
             unit_blk_spans.push(spans);
         }
+        if let Some(t0) = plan_started {
+            gpu_timing.block_plan_seconds += t0.elapsed().as_secs_f64();
+        }
 
         if !all_blocks.is_empty() {
+            gpu_timing.total_blocks = gpu_timing.total_blocks.saturating_add(all_blocks.len());
+            let plan_sort_started = profile.then(Instant::now);
             all_blocks.sort_unstable();
             let cap_bytes = if ctx.gpu_budget_bytes() > 0 {
                 (ctx.gpu_budget_bytes() / 2).min(128 * 1024 * 1024)
@@ -5099,8 +5147,12 @@ fn try_scan_residual_pairs_max6_batch_gpu(
             let mut refine_scores_buf = Vec::<f32>::new();
             let mut refine_blk_list = Vec::<u32>::new();
             let use_par = units.len() >= 2 && rayon::current_num_threads() > 1;
+            if let Some(t0) = plan_sort_started {
+                gpu_timing.block_plan_seconds += t0.elapsed().as_secs_f64();
+            }
 
             for chunk_start in (0..all_blocks.len()).step_by(max_reduce_blocks) {
+                let chunk_plan_started = profile.then(Instant::now);
                 let chunk_end = (chunk_start + max_reduce_blocks).min(all_blocks.len());
                 let chunk = &all_blocks[chunk_start..chunk_end];
                 block_list.clear();
@@ -5110,6 +5162,10 @@ fn try_scan_residual_pairs_max6_batch_gpu(
                     block_list.push(bj);
                     chunk_map.insert((bi, bj), local_id);
                 }
+                if let Some(t0) = chunk_plan_started {
+                    gpu_timing.block_plan_seconds += t0.elapsed().as_secs_f64();
+                }
+                let reduce_started = profile.then(Instant::now);
                 ctx.max6_pair_blocks_reduce_f32(
                     &bits_unique,
                     &n1_u32,
@@ -5125,6 +5181,9 @@ fn try_scan_residual_pairs_max6_batch_gpu(
                     chunk.len(),
                     &mut summaries_buf[..chunk.len()],
                 )?;
+                if let Some(t0) = reduce_started {
+                    gpu_timing.gpu_reduce_seconds += t0.elapsed().as_secs_f64();
+                }
                 let summaries = &summaries_buf[..chunk.len()];
                 if summaries.iter().any(|s| s.anomaly != 0) {
                     return Err("Garfield max6 GPU arithmetic anomaly".to_string());
@@ -5132,6 +5191,7 @@ fn try_scan_residual_pairs_max6_batch_gpu(
 
                 // Exact pairs_scored_unique without AtomicU8: full ungrouped blocks
                 // use O(1) scored_count; boundary/grouped blocks OR their 16-bit row masks.
+                let unique_started = profile.then(Instant::now);
                 let mut block_full = vec![false; chunk.len()];
                 let mut block_union = vec![[0u16; 16]; chunk.len()];
                 for (u, spans) in unit_blk_spans.iter().enumerate() {
@@ -5219,8 +5279,13 @@ fn try_scan_residual_pairs_max6_batch_gpu(
                     }
                 }
 
+                if let Some(t0) = unique_started {
+                    gpu_timing.host_unique_count_seconds += t0.elapsed().as_secs_f64();
+                }
+
                 // Parallel per-unit Pass 1 (exact scored counts + offer block max1)
                 // and Pass 2 (identify rare blocks whose max2_score can still beat cut).
+                let pass12_started = profile.then(Instant::now);
                 let process_unit_pass12 = |(u, admitter): (usize, &mut GpuTopKAdmitter)| -> Result<
                     (usize, Vec<(usize, usize, usize, bool)>),
                     String,
@@ -5399,9 +5464,15 @@ fn try_scan_residual_pairs_max6_batch_gpu(
                     unit_refine_reqs.push(reqs);
                 }
 
+                if let Some(t0) = pass12_started {
+                    gpu_timing.host_pass12_seconds += t0.elapsed().as_secs_f64();
+                }
+
                 if !refine_blks.is_empty() {
                     refine_blks.sort_unstable();
                     refine_blks.dedup();
+                    gpu_timing.refine_blocks =
+                        gpu_timing.refine_blocks.saturating_add(refine_blks.len());
                     for r_start in (0..refine_blks.len()).step_by(max_dense_blocks) {
                         let r_end = (r_start + max_dense_blocks).min(refine_blks.len());
                         let r_chunk = &refine_blks[r_start..r_end];
@@ -5415,6 +5486,7 @@ fn try_scan_residual_pairs_max6_batch_gpu(
                         if refine_scores_buf.len() < r_out_len {
                             refine_scores_buf.resize(r_out_len, 0.0_f32);
                         }
+                        let refine_kernel_started = profile.then(Instant::now);
                         ctx.max6_pair_blocks_f32(
                             &bits_unique,
                             &n1_u32,
@@ -5430,6 +5502,10 @@ fn try_scan_residual_pairs_max6_batch_gpu(
                             r_chunk.len(),
                             &mut refine_scores_buf[..r_out_len],
                         )?;
+                        if let Some(t0) = refine_kernel_started {
+                            gpu_timing.gpu_refine_kernel_seconds += t0.elapsed().as_secs_f64();
+                        }
+                        let refine_merge_started = profile.then(Instant::now);
                         let r_scores = &refine_scores_buf[..r_out_len];
                         let process_refine =
                             |(u, admitter): (usize, &mut GpuTopKAdmitter)| -> Result<(), String> {
@@ -5502,6 +5578,9 @@ fn try_scan_residual_pairs_max6_batch_gpu(
                                 .iter_mut()
                                 .enumerate()
                                 .try_for_each(process_refine)?;
+                        }
+                        if let Some(t0) = refine_merge_started {
+                            gpu_timing.host_refine_merge_seconds += t0.elapsed().as_secs_f64();
                         }
                     }
                 }
@@ -5667,6 +5746,9 @@ fn try_scan_residual_pairs_max6_batch_gpu(
     let mut results = Vec::with_capacity(units.len());
     for (u, (unit, admitter)) in units.iter().zip(admitters.into_iter()).enumerate() {
         let finalist_pairs = admitter.into_pairs()?;
+        gpu_timing.finalist_pairs = gpu_timing
+            .finalist_pairs
+            .saturating_add(finalist_pairs.len());
         let mut candidates = Vec::with_capacity(finalist_pairs.len());
         for (first_local, second_local) in finalist_pairs {
             let first_global = unit.selected_global_rows[first_local];
@@ -5723,6 +5805,7 @@ fn try_scan_residual_pairs_max6_batch_gpu(
             finalize_wall_seconds: finalize_started.elapsed().as_secs_f64(),
             source_rows: source_rows_len,
             memberships: membership_count,
+            gpu_batch: gpu_timing,
             parallel: false,
             ..Default::default()
         },

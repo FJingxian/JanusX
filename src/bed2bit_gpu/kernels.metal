@@ -1736,6 +1736,133 @@ struct GarfieldBlockSummary {
     ushort valid_rows[16];
 };
 
+static inline float garfield_score_pair_f32(
+    uint n11,
+    long y11_acc,
+    uint na,
+    uint nb,
+    float ya,
+    float yb,
+    constant GarfieldMax6BitsetParams& p
+) {
+    uint c3 = n11;
+    uint c2 = na - n11;
+    uint c1 = nb - n11;
+    uint c0 = p.n - na - nb + n11;
+
+    constexpr float INV_Q_SCALE = 1.0f / 268435456.0f;
+    float y11_s = float(y11_acc) * INV_Q_SCALE;
+    float ya_s = ya * p.inv_scale;
+    float yb_s = yb * p.inv_scale;
+    float tot_s = p.total_y * p.inv_scale;
+    float s3 = y11_s;
+    float s2 = ya_s - y11_s;
+    float s1 = yb_s - y11_s;
+    float s0 = tot_s - ya_s - yb_s + y11_s;
+    float n_f = float(p.n);
+    float best_s = -1.0f;
+
+    uint hits[5] = { c3, c1, c2, c0, c1 + c2 };
+    float sums[5] = { s3, s1, s2, s0, s1 + s2 };
+    uint n_logic = (p.include_xor != 0u) ? 5u : 4u;
+    for (uint g = 0u; g < n_logic; ++g) {
+        uint nh = hits[g];
+        if (nh > 0u && nh < p.n) {
+            float hf = float(nh);
+            float mf = float(p.n - nh);
+            float centered = sums[g] - (hf / n_f) * tot_s;
+            float sc = (centered * centered) * (n_f / (hf * mf));
+            if (sc > best_s) {
+                best_s = sc;
+            }
+        }
+    }
+    if (best_s >= 0.0f && c0 > 0u && c1 > 0u && c2 > 0u && c3 > 0u) {
+        float contrast = s3 / float(c3) - s2 / float(c2) - s1 / float(c1) + s0 / float(c0);
+        float inv_cnt = 1.0f / float(c0) + 1.0f / float(c1) + 1.0f / float(c2) + 1.0f / float(c3);
+        float dsc = (contrast * contrast) / inv_cnt;
+        if (dsc > best_s) {
+            best_s = dsc;
+        }
+    }
+
+    if (best_s < 0.0f) {
+        return -1.0f;
+    }
+    if (p.scale == 1.0f) {
+        return best_s;
+    }
+    float z_out = sqrt(best_s) * p.scale;
+    bool z_fin = (as_type<uint>(z_out) & 0x7F800000u) != 0x7F800000u;
+    if (!z_fin || z_out > 1.82e19f) {
+        return -2.0f;
+    }
+    float sc_out = z_out * z_out;
+    bool sc_fin = (as_type<uint>(sc_out) & 0x7F800000u) != 0x7F800000u;
+    return sc_fin ? sc_out : -2.0f;
+}
+
+static inline bool garfield_init_pair_bounds(
+    bool active,
+    uint na,
+    uint nb,
+    uint n,
+    uint min_cell,
+    thread uint& lo_out,
+    thread uint& up_out
+) {
+    lo_out = 0u;
+    up_out = 0u;
+    if (!active || na > n || nb > n) {
+        return false;
+    }
+    long n64 = long(n);
+    long na64 = long(na);
+    long nb64 = long(nb);
+    long m64 = long(min_cell);
+    long lb_a = na64 + nb64 + m64 - n64;
+    long lower = (m64 > lb_a) ? m64 : lb_a;
+    long ub_a = na64 - m64;
+    long ub_b = nb64 - m64;
+    long upper = (ub_a < ub_b) ? ub_a : ub_b;
+    if (lower > upper || lower < 0l || upper < 0l) {
+        return false;
+    }
+    lo_out = uint(lower);
+    up_out = uint(upper);
+    return true;
+}
+
+static inline void garfield_merge_cell_top2(
+    float val,
+    ushort cell_id,
+    thread float& m1,
+    thread float& m2,
+    thread ushort& c1,
+    thread uchar& anom,
+    thread bool& is_valid_out
+) {
+    bool fin = (as_type<uint>(val) & 0x7F800000u) != 0x7F800000u;
+    bool valid = fin && (val >= 0.0f);
+    is_valid_out = valid;
+    if (valid) {
+        if (val > m1) {
+            m2 = m1;
+            m1 = val;
+            c1 = cell_id;
+        } else if (val == m1) {
+            m2 = m1;
+            if (cell_id < c1) {
+                c1 = cell_id;
+            }
+        } else if (val > m2) {
+            m2 = val;
+        }
+    } else if (val != -1.0f) {
+        anom = uchar(1u);
+    }
+}
+
 kernel void garfield_max6_bitset_blocks_reduce_f32(
     device const ulong*          bits          [[buffer(0)]],
     device const int*            lut4          [[buffer(1)]],
@@ -1747,6 +1874,9 @@ kernel void garfield_max6_bitset_blocks_reduce_f32(
     uint2 tgid                                 [[threadgroup_position_in_grid]],
     uint2 tid2                                 [[thread_position_in_threadgroup]]
 ) {
+    // 8x8 threadgroup (64 threads = 2 SIMD groups): 2x2 pair reuse + 4-bit LUT.
+    // Each thread scores 4 pairs (r0/r1 x c0/c1), halving shared bitset loads
+    // per pair while scanning 8 u64 words (512 samples) per chunk.
     uint blk = tgid.x;
     if (blk >= p.m_b) return;
     uint bi = block_list[ulong(blk) * 2ul + 0ul];
@@ -1755,128 +1885,284 @@ kernel void garfield_max6_bitset_blocks_reduce_f32(
     uint j0 = bj << 4u;
     uint tx = tid2.x;
     uint ty = tid2.y;
-    uint i = i0 + ty;
-    uint j = j0 + tx;
-    uint tid = (ty << 4u) + tx;
-    bool in_bounds = (i < p.m_a) && (j < p.m_a);
-    bool active = in_bounds && (i < j);
+    uint tid = (ty << 3u) | tx;
 
-    uint na = 0u;
-    uint nb = 0u;
-    long lower = 0l;
-    long upper = 0l;
-    if (active) {
-        na = n1[i];
-        nb = n1[j];
-        if (na > p.n || nb > p.n) {
-            active = false;
-        } else {
-            long n64 = long(p.n);
-            long na64 = long(na);
-            long nb64 = long(nb);
-            long m64 = long(p.min_cell);
-            long lb_a = na64 + nb64 + m64 - n64;
-            lower = (m64 > lb_a) ? m64 : lb_a;
-            long ub_a = na64 - m64;
-            long ub_b = nb64 - m64;
-            upper = (ub_a < ub_b) ? ub_a : ub_b;
-            if (lower > upper || lower < 0l || upper < 0l) {
-                active = false;
-            }
-        }
-    }
+    uint r0 = ty << 1u;
+    uint r1 = r0 | 1u;
+    uint c0 = tx << 1u;
+    uint c1 = c0 | 1u;
+    uint gr_i0 = i0 + r0;
+    uint gr_i1 = i0 + r1;
+    uint gr_j0 = j0 + c0;
+    uint gr_j1 = j0 + c1;
 
-    threadgroup uint a_sh[256];
-    threadgroup uint b_sh[256];
-    threadgroup int4 lut_sh_v4[512];
+    bool in_i0 = (gr_i0 < p.m_a);
+    bool in_i1 = (gr_i1 < p.m_a);
+    bool in_j0 = (gr_j0 < p.m_a);
+    bool in_j1 = (gr_j1 < p.m_a);
+
+    uint na0 = in_i0 ? n1[gr_i0] : 0u;
+    uint na1 = in_i1 ? n1[gr_i1] : 0u;
+    uint nb0 = in_j0 ? n1[gr_j0] : 0u;
+    uint nb1 = in_j1 ? n1[gr_j1] : 0u;
+
+    uint lo00, up00, lo01, up01, lo10, up10, lo11, up11;
+    bool act00 = garfield_init_pair_bounds(in_i0 && in_j0 && (gr_i0 < gr_j0), na0, nb0, p.n, p.min_cell, lo00, up00);
+    bool act01 = garfield_init_pair_bounds(in_i0 && in_j1 && (gr_i0 < gr_j1), na0, nb1, p.n, p.min_cell, lo01, up01);
+    bool act10 = garfield_init_pair_bounds(in_i1 && in_j0 && (gr_i1 < gr_j0), na1, nb0, p.n, p.min_cell, lo10, up10);
+    bool act11 = garfield_init_pair_bounds(in_i1 && in_j1 && (gr_i1 < gr_j1), na1, nb1, p.n, p.min_cell, lo11, up11);
+    bool any_act = act00 || act01 || act10 || act11;
+
+    threadgroup uint2 a_sh_v2[128];
+    threadgroup uint2 b_sh_v2[128];
+    threadgroup int4  lut_sh_v4[512];
     threadgroup atomic_uint sh_any_active;
 
-    uint n11 = 0u;
-    long y11_acc = 0l;
-    garfield_max6_scan_words_sh(
-        bits, bits, lut4, p, i0, j0, p.m_a, tx, ty, tid,
-        active, lower, upper, a_sh, b_sh, lut_sh_v4, &sh_any_active, n11, y11_acc
-    );
+    threadgroup uint* a_sh = reinterpret_cast<threadgroup uint*>(a_sh_v2);
+    threadgroup uint* b_sh = reinterpret_cast<threadgroup uint*>(b_sh_v2);
+    threadgroup const int* lut_sh = reinterpret_cast<threadgroup const int*>(lut_sh_v4);
 
-    float out_val = -1.0f;
-    if (active) {
-        uint c3 = n11;
-        uint c2 = na - n11;
-        uint c1 = nb - n11;
-        uint c0 = p.n - na - nb + n11;
+    constexpr uint CHUNK_WORDS = 8u;
+    uint n11_00 = 0u, n11_01 = 0u, n11_10 = 0u, n11_11 = 0u;
+    long y11_00 = 0l, y11_01 = 0l, y11_10 = 0l, y11_11 = 0l;
 
-        constexpr float INV_Q_SCALE = 1.0f / 268435456.0f;
-        float y11_s = float(y11_acc) * INV_Q_SCALE;
-        float ya_s = y1[i] * p.inv_scale;
-        float yb_s = y1[j] * p.inv_scale;
-        float tot_s = p.total_y * p.inv_scale;
-        float s3 = y11_s;
-        float s2 = ya_s - y11_s;
-        float s1 = yb_s - y11_s;
-        float s0 = tot_s - ya_s - yb_s + y11_s;
-        float n_f = float(p.n);
-        float best_s = -1.0f;
-
-        uint hits[5] = { c3, c1, c2, c0, c1 + c2 };
-        float sums[5] = { s3, s1, s2, s0, s1 + s2 };
-        uint n_logic = (p.include_xor != 0u) ? 5u : 4u;
-        for (uint g = 0u; g < n_logic; ++g) {
-            uint nh = hits[g];
-            if (nh > 0u && nh < p.n) {
-                float hf = float(nh);
-                float mf = float(p.n - nh);
-                float centered = sums[g] - (hf / n_f) * tot_s;
-                float sc = (centered * centered) * (n_f / (hf * mf));
-                if (sc > best_s) {
-                    best_s = sc;
+    if (p.min_cell > 0u) {
+        // Pass 1: popcount-only min_cell gate in 8-word (512-sample) 32-bit chunks.
+        for (uint w0 = 0u; w0 < p.needed_words; w0 += CHUNK_WORDS) {
+            uint cw = min(CHUNK_WORDS, p.needed_words - w0);
+            uint total_elems = cw << 4u;
+            for (uint idx = tid; idx < total_elems; idx += 64u) {
+                uint r = idx / cw;
+                uint w = idx - r * cw;
+                uint gw = w0 + w;
+                ulong mask = (gw + 1u == p.needed_words) ? p.tail_mask : ~0ul;
+                uint ga = i0 + r;
+                uint gb = j0 + r;
+                ulong va = (ga < p.m_a)
+                    ? (bits[ulong(ga) * ulong(p.row_words) + ulong(gw)] & mask)
+                    : 0ul;
+                ulong vb = (gb < p.m_a)
+                    ? (bits[ulong(gb) * ulong(p.row_words) + ulong(gw)] & mask)
+                    : 0ul;
+                uint u0 = w << 1u;
+                a_sh[(u0 << 4u) | r] = uint(va);
+                a_sh[((u0 + 1u) << 4u) | r] = uint(va >> 32u);
+                b_sh[(u0 << 4u) | r] = uint(vb);
+                b_sh[((u0 + 1u) << 4u) | r] = uint(vb >> 32u);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (any_act) {
+                uint cu = cw << 1u;
+                for (uint u = 0u; u < cu; ++u) {
+                    uint2 av = a_sh_v2[(u << 3u) | ty];
+                    uint2 bv = b_sh_v2[(u << 3u) | tx];
+                    n11_00 += popcount(av.x & bv.x);
+                    n11_01 += popcount(av.x & bv.y);
+                    n11_10 += popcount(av.y & bv.x);
+                    n11_11 += popcount(av.y & bv.y);
                 }
+                uint processed = (w0 + cw) << 6u;
+                uint rem = (processed < p.n) ? (p.n - processed) : 0u;
+                if (act00 && (n11_00 > up00 || ulong(n11_00) + ulong(rem) < ulong(lo00))) act00 = false;
+                if (act01 && (n11_01 > up01 || ulong(n11_01) + ulong(rem) < ulong(lo01))) act01 = false;
+                if (act10 && (n11_10 > up10 || ulong(n11_10) + ulong(rem) < ulong(lo10))) act10 = false;
+                if (act11 && (n11_11 > up11 || ulong(n11_11) + ulong(rem) < ulong(lo11))) act11 = false;
+                any_act = act00 || act01 || act10 || act11;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (act00 && (n11_00 < lo00 || n11_00 > up00)) act00 = false;
+        if (act01 && (n11_01 < lo01 || n11_01 > up01)) act01 = false;
+        if (act10 && (n11_10 < lo10 || n11_10 > up10)) act10 = false;
+        if (act11 && (n11_11 < lo11 || n11_11 > up11)) act11 = false;
+        any_act = act00 || act01 || act10 || act11;
+
+        if (tid == 0u) {
+            atomic_store_explicit(&sh_any_active, 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (any_act) {
+            atomic_store_explicit(&sh_any_active, 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Pass 2: skip completely if no pair in this 16x16 block passed min_cell.
+        if (atomic_load_explicit(&sh_any_active, memory_order_relaxed) != 0u) {
+            for (uint w0 = 0u; w0 < p.needed_words; w0 += CHUNK_WORDS) {
+                uint cw = min(CHUNK_WORDS, p.needed_words - w0);
+                uint total_elems = cw << 4u;
+                for (uint idx = tid; idx < total_elems; idx += 64u) {
+                    uint r = idx / cw;
+                    uint w = idx - r * cw;
+                    uint gw = w0 + w;
+                    ulong mask = (gw + 1u == p.needed_words) ? p.tail_mask : ~0ul;
+                    uint ga = i0 + r;
+                    uint gb = j0 + r;
+                    ulong va = (ga < p.m_a)
+                        ? (bits[ulong(ga) * ulong(p.row_words) + ulong(gw)] & mask)
+                        : 0ul;
+                    ulong vb = (gb < p.m_a)
+                        ? (bits[ulong(gb) * ulong(p.row_words) + ulong(gw)] & mask)
+                        : 0ul;
+                    uint u0 = w << 1u;
+                    a_sh[(u0 << 4u) | r] = uint(va);
+                    a_sh[((u0 + 1u) << 4u) | r] = uint(va >> 32u);
+                    b_sh[(u0 << 4u) | r] = uint(vb);
+                    b_sh[((u0 + 1u) << 4u) | r] = uint(vb >> 32u);
+                }
+                device const int4* lut4_src =
+                    reinterpret_cast<device const int4*>(lut4 + (ulong(w0) << 8u));
+                uint n_v4 = cw << 6u;
+                for (uint idx = tid; idx < n_v4; idx += 64u) {
+                    lut_sh_v4[idx] = lut4_src[idx];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (any_act) {
+                    uint cu = cw << 1u;
+                    for (uint u = 0u; u < cu; ++u) {
+                        uint2 av = a_sh_v2[(u << 3u) | ty];
+                        uint2 bv = b_sh_v2[(u << 3u) | tx];
+                        uint lut_base = u << 7u;
+                        if (act00) {
+                            uint inter = av.x & bv.x;
+                            if (inter != 0u) y11_00 += garfield_accum_u32_lut4_sh(inter, lut_base, lut_sh);
+                        }
+                        if (act01) {
+                            uint inter = av.x & bv.y;
+                            if (inter != 0u) y11_01 += garfield_accum_u32_lut4_sh(inter, lut_base, lut_sh);
+                        }
+                        if (act10) {
+                            uint inter = av.y & bv.x;
+                            if (inter != 0u) y11_10 += garfield_accum_u32_lut4_sh(inter, lut_base, lut_sh);
+                        }
+                        if (act11) {
+                            uint inter = av.y & bv.y;
+                            if (inter != 0u) y11_11 += garfield_accum_u32_lut4_sh(inter, lut_base, lut_sh);
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
-        if (best_s >= 0.0f && c0 > 0u && c1 > 0u && c2 > 0u && c3 > 0u) {
-            float contrast = s3 / float(c3) - s2 / float(c2) - s1 / float(c1) + s0 / float(c0);
-            float inv_cnt = 1.0f / float(c0) + 1.0f / float(c1) + 1.0f / float(c2) + 1.0f / float(c3);
-            float dsc = (contrast * contrast) / inv_cnt;
-            if (dsc > best_s) {
-                best_s = dsc;
+    } else {
+        // Single fused pass when min_cell == 0.
+        for (uint w0 = 0u; w0 < p.needed_words; w0 += CHUNK_WORDS) {
+            uint cw = min(CHUNK_WORDS, p.needed_words - w0);
+            uint total_elems = cw << 4u;
+            for (uint idx = tid; idx < total_elems; idx += 64u) {
+                uint r = idx / cw;
+                uint w = idx - r * cw;
+                uint gw = w0 + w;
+                ulong mask = (gw + 1u == p.needed_words) ? p.tail_mask : ~0ul;
+                uint ga = i0 + r;
+                uint gb = j0 + r;
+                ulong va = (ga < p.m_a)
+                    ? (bits[ulong(ga) * ulong(p.row_words) + ulong(gw)] & mask)
+                    : 0ul;
+                ulong vb = (gb < p.m_a)
+                    ? (bits[ulong(gb) * ulong(p.row_words) + ulong(gw)] & mask)
+                    : 0ul;
+                uint u0 = w << 1u;
+                a_sh[(u0 << 4u) | r] = uint(va);
+                a_sh[((u0 + 1u) << 4u) | r] = uint(va >> 32u);
+                b_sh[(u0 << 4u) | r] = uint(vb);
+                b_sh[((u0 + 1u) << 4u) | r] = uint(vb >> 32u);
             }
-        }
-
-        if (best_s >= 0.0f) {
-            if (p.scale == 1.0f) {
-                out_val = best_s;
-            } else {
-                float z_out = sqrt(best_s) * p.scale;
-                bool z_fin = (as_type<uint>(z_out) & 0x7F800000u) != 0x7F800000u;
-                if (!z_fin || z_out > 1.82e19f) {
-                    out_val = -2.0f;
-                } else {
-                    float sc_out = z_out * z_out;
-                    bool sc_fin = (as_type<uint>(sc_out) & 0x7F800000u) != 0x7F800000u;
-                    out_val = sc_fin ? sc_out : -2.0f;
+            device const int4* lut4_src =
+                reinterpret_cast<device const int4*>(lut4 + (ulong(w0) << 8u));
+            uint n_v4 = cw << 6u;
+            for (uint idx = tid; idx < n_v4; idx += 64u) {
+                lut_sh_v4[idx] = lut4_src[idx];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (any_act) {
+                uint cu = cw << 1u;
+                for (uint u = 0u; u < cu; ++u) {
+                    uint2 av = a_sh_v2[(u << 3u) | ty];
+                    uint2 bv = b_sh_v2[(u << 3u) | tx];
+                    uint lut_base = u << 7u;
+                    if (act00) {
+                        uint inter = av.x & bv.x;
+                        if (inter != 0u) {
+                            n11_00 += popcount(inter);
+                            y11_00 += garfield_accum_u32_lut4_sh(inter, lut_base, lut_sh);
+                        }
+                    }
+                    if (act01) {
+                        uint inter = av.x & bv.y;
+                        if (inter != 0u) {
+                            n11_01 += popcount(inter);
+                            y11_01 += garfield_accum_u32_lut4_sh(inter, lut_base, lut_sh);
+                        }
+                    }
+                    if (act10) {
+                        uint inter = av.y & bv.x;
+                        if (inter != 0u) {
+                            n11_10 += popcount(inter);
+                            y11_10 += garfield_accum_u32_lut4_sh(inter, lut_base, lut_sh);
+                        }
+                    }
+                    if (act11) {
+                        uint inter = av.y & bv.y;
+                        if (inter != 0u) {
+                            n11_11 += popcount(inter);
+                            y11_11 += garfield_accum_u32_lut4_sh(inter, lut_base, lut_sh);
+                        }
+                    }
                 }
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 
-    bool out_fin = (as_type<uint>(out_val) & 0x7F800000u) != 0x7F800000u;
-    bool is_valid = out_fin && (out_val >= 0.0f);
-    bool is_anom = (!is_valid) && (out_val != -1.0f);
+    float ya0 = (act00 || act01) ? y1[gr_i0] : 0.0f;
+    float ya1 = (act10 || act11) ? y1[gr_i1] : 0.0f;
+    float yb0 = (act00 || act10) ? y1[gr_j0] : 0.0f;
+    float yb1 = (act01 || act11) ? y1[gr_j1] : 0.0f;
 
-    threadgroup float sh_max1[256];
-    threadgroup float sh_max2[256];
-    threadgroup ushort sh_cell1[256];
-    threadgroup uchar sh_anom[256];
-    threadgroup uchar sh_vbit[16][16];
-    threadgroup ushort sh_vrows[16];
+    float v00 = act00 ? garfield_score_pair_f32(n11_00, y11_00, na0, nb0, ya0, yb0, p) : -1.0f;
+    float v01 = act01 ? garfield_score_pair_f32(n11_01, y11_01, na0, nb1, ya0, yb1, p) : -1.0f;
+    float v10 = act10 ? garfield_score_pair_f32(n11_10, y11_10, na1, nb0, ya1, yb0, p) : -1.0f;
+    float v11 = act11 ? garfield_score_pair_f32(n11_11, y11_11, na1, nb1, ya1, yb1, p) : -1.0f;
 
-    sh_max1[tid] = is_valid ? out_val : -1.0f;
-    sh_max2[tid] = -1.0f;
-    sh_cell1[tid] = is_valid ? ushort(tid) : ushort(0xFFFFu);
-    sh_anom[tid] = is_anom ? uchar(1u) : uchar(0u);
-    sh_vbit[ty][tx] = is_valid ? uchar(1u) : uchar(0u);
+    float loc_m1 = -1.0f;
+    float loc_m2 = -1.0f;
+    ushort loc_c1 = ushort(0xFFFFu);
+    uchar loc_anom = uchar(0u);
+    bool ok00 = false, ok01 = false, ok10 = false, ok11 = false;
+
+    garfield_merge_cell_top2(v00, ushort((r0 << 4u) | c0), loc_m1, loc_m2, loc_c1, loc_anom, ok00);
+    garfield_merge_cell_top2(v01, ushort((r0 << 4u) | c1), loc_m1, loc_m2, loc_c1, loc_anom, ok01);
+    garfield_merge_cell_top2(v10, ushort((r1 << 4u) | c0), loc_m1, loc_m2, loc_c1, loc_anom, ok10);
+    garfield_merge_cell_top2(v11, ushort((r1 << 4u) | c1), loc_m1, loc_m2, loc_c1, loc_anom, ok11);
+
+    uint row0_bits = (ok00 ? (1u << c0) : 0u) | (ok01 ? (1u << c1) : 0u);
+    uint row1_bits = (ok10 ? (1u << c0) : 0u) | (ok11 ? (1u << c1) : 0u);
+
+    threadgroup float sh_max1[64];
+    threadgroup float sh_max2[64];
+    threadgroup ushort sh_cell1[64];
+    threadgroup uchar sh_anom[64];
+    threadgroup atomic_uint sh_vrows[16];
+
+    if (tid < 16u) {
+        atomic_store_explicit(&sh_vrows[tid], 0u, memory_order_relaxed);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (row0_bits != 0u) {
+        atomic_fetch_or_explicit(&sh_vrows[r0], row0_bits, memory_order_relaxed);
+    }
+    if (row1_bits != 0u) {
+        atomic_fetch_or_explicit(&sh_vrows[r1], row1_bits, memory_order_relaxed);
+    }
+    sh_max1[tid] = loc_m1;
+    sh_max2[tid] = loc_m2;
+    sh_cell1[tid] = loc_c1;
+    sh_anom[tid] = loc_anom;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
         if (tid < stride) {
             float a1 = sh_max1[tid];
             float a2 = sh_max2[tid];
@@ -1887,6 +2173,11 @@ kernel void garfield_max6_bitset_blocks_reduce_f32(
                 sh_max2[tid] = (a1 > b2) ? a1 : b2;
                 sh_max1[tid] = b1;
                 sh_cell1[tid] = b1_c;
+            } else if (b1 == a1 && a1 >= 0.0f) {
+                sh_max2[tid] = a1;
+                if (b1_c < sh_cell1[tid]) {
+                    sh_cell1[tid] = b1_c;
+                }
             } else {
                 sh_max2[tid] = (b1 > a2) ? b1 : a2;
             }
@@ -1896,21 +2187,13 @@ kernel void garfield_max6_bitset_blocks_reduce_f32(
     }
 
     if (tid < 16u) {
-        ushort mask = 0u;
-        for (uint c = 0u; c < 16u; ++c) {
-            if (sh_vbit[tid][c] != 0u) {
-                mask |= ushort(1u << c);
-            }
-        }
-        sh_vrows[tid] = mask;
-        out_summaries[blk].valid_rows[tid] = mask;
+        out_summaries[blk].valid_rows[tid] =
+            ushort(atomic_load_explicit(&sh_vrows[tid], memory_order_relaxed));
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
     if (tid == 0u) {
         uint cnt = 0u;
         for (uint r = 0u; r < 16u; ++r) {
-            cnt += popcount(uint(sh_vrows[r]));
+            cnt += popcount(atomic_load_explicit(&sh_vrows[r], memory_order_relaxed));
         }
         out_summaries[blk].max1_score = sh_max1[0];
         out_summaries[blk].max2_score = sh_max2[0];

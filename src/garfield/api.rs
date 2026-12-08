@@ -1103,6 +1103,28 @@ pub fn garfield_logic_search_bed_py<'py>(
         "timing_max6_batch_heap_merge_task_sum_s",
         batch_timing.screen_heap_merge_task_seconds,
     )?;
+    let gpu_batch_timing = batch_timing.gpu_batch_timing;
+    out.set_item("max6_gpu_batches", gpu_batch_timing.gpu_batches)?;
+    out.set_item("max6_gpu_total_blocks", gpu_batch_timing.total_blocks)?;
+    out.set_item("max6_gpu_refine_blocks", gpu_batch_timing.refine_blocks)?;
+    out.set_item("max6_gpu_finalist_pairs", gpu_batch_timing.finalist_pairs)?;
+    for (name, seconds) in [
+        ("gather_pack", gpu_batch_timing.gather_pack_seconds),
+        ("block_plan", gpu_batch_timing.block_plan_seconds),
+        ("reduce", gpu_batch_timing.gpu_reduce_seconds),
+        (
+            "host_unique_count",
+            gpu_batch_timing.host_unique_count_seconds,
+        ),
+        ("host_pass12", gpu_batch_timing.host_pass12_seconds),
+        ("refine_kernel", gpu_batch_timing.gpu_refine_kernel_seconds),
+        (
+            "host_refine_merge",
+            gpu_batch_timing.host_refine_merge_seconds,
+        ),
+    ] {
+        out.set_item(format!("timing_max6_gpu_{name}_wall_s"), seconds)?;
+    }
     out.set_item(
         "max6_batch_parallel_count",
         batch_timing.screen_parallel_batches,

@@ -3831,6 +3831,7 @@ struct Max6ObservedScanTiming {
     screen_pair_scan_merge_wall_seconds: f64,
     screen_heap_merge_task_seconds: f64,
     screen_finalist_wall_seconds: f64,
+    gpu_batch_timing: logic_residual_screen::ResidualScreenGpuBatchTiming,
     grm_int_batch_wall_seconds: f64,
     scan_result_drain_wall_seconds: f64,
     screen_parallel_batches: usize,
@@ -4016,6 +4017,57 @@ impl Max6ObservedScanTiming {
             .exact_input_self_pairs
             .saturating_add(unit.exact_input_self_pairs);
         self.screen_profile.accumulate(unit.screen_profile);
+    }
+}
+
+fn maybe_print_max6_gpu_batch_profile(timing: &Max6ObservedScanTiming) {
+    let g = timing.gpu_batch_timing;
+    if !garfield_stage_profile_enabled() || g.gpu_batches == 0 {
+        return;
+    }
+    let refine_pct = if g.total_blocks > 0 {
+        (g.refine_blocks as f64 / g.total_blocks as f64) * 100.0
+    } else {
+        0.0
+    };
+    eprintln!(
+        "[MAX6-GPU-BATCH] batches={} total_blocks={} refine_blocks={} ({:.2}%) finalist_pairs={} | pair_scan_merge={:.3}s [gather_pack={:.3}s block_plan={:.3}s gpu_reduce={:.3}s host_unique={:.3}s host_pass12={:.3}s gpu_refine_kernel={:.3}s host_refine_merge={:.3}s] fp64_finalize={:.3}s",
+        g.gpu_batches,
+        g.total_blocks,
+        g.refine_blocks,
+        refine_pct,
+        g.finalist_pairs,
+        timing.screen_pair_scan_merge_wall_seconds,
+        g.gather_pack_seconds,
+        g.block_plan_seconds,
+        g.gpu_reduce_seconds,
+        g.host_unique_count_seconds,
+        g.host_pass12_seconds,
+        g.gpu_refine_kernel_seconds,
+        g.host_refine_merge_seconds,
+        timing.screen_finalist_wall_seconds,
+    );
+    if let Some(m) = crate::bed2bit_gpu::take_metal_max6_reduce_profile() {
+        let wait_overhead_s = (m.wait_wall_s - m.gpu_exec_s).max(0.0);
+        const MIB: f64 = 1024.0 * 1024.0;
+        eprintln!(
+            "[MAX6-METAL-REDUCE] calls={} blocks={} data(bits={:.1}MiB meta={:.1}MiB out={:.1}MiB) | wall={:.3}s [validate={:.3}s lock_alloc={:.3}s h2d_copy={:.3}s encode_commit={:.3}s wait_wall={:.3}s (gpu_exec={:.3}s wait_overhead={:.3}s kernel_sched={:.3}s) d2h_copy={:.3}s]",
+            m.calls,
+            m.total_blocks,
+            m.total_bits_bytes as f64 / MIB,
+            m.total_meta_bytes as f64 / MIB,
+            m.total_out_bytes as f64 / MIB,
+            m.total_wall_s,
+            m.validate_s,
+            m.lock_alloc_s,
+            m.h2d_memcpy_s,
+            m.encode_commit_s,
+            m.wait_wall_s,
+            m.gpu_exec_s,
+            wait_overhead_s,
+            m.kernel_exec_s,
+            m.d2h_memcpy_s,
+        );
     }
 }
 

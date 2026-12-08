@@ -724,9 +724,44 @@ pub(crate) struct Max6BlockSummary {
 
 const _: () = assert!(std::mem::size_of::<Max6BlockSummary>() == 48);
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MetalMax6ReduceProfile {
+    pub(crate) calls: u64,
+    pub(crate) total_blocks: u64,
+    pub(crate) total_bits_bytes: u64,
+    pub(crate) total_meta_bytes: u64,
+    pub(crate) total_out_bytes: u64,
+    pub(crate) validate_s: f64,
+    pub(crate) lock_alloc_s: f64,
+    pub(crate) h2d_memcpy_s: f64,
+    pub(crate) encode_commit_s: f64,
+    pub(crate) wait_wall_s: f64,
+    pub(crate) gpu_exec_s: f64,
+    pub(crate) kernel_exec_s: f64,
+    pub(crate) d2h_memcpy_s: f64,
+    pub(crate) total_wall_s: f64,
+}
+
+pub(crate) fn take_metal_max6_reduce_profile() -> Option<MetalMax6ReduceProfile> {
+    #[cfg(jx_metal_bed2bit)]
+    {
+        let mut prof = MetalMax6ReduceProfile::default();
+        unsafe {
+            gpu_ffi::jx_metal_bed2bit_max6_reduce_profile_take(&mut prof);
+        }
+        if prof.calls > 0 {
+            return Some(prof);
+        }
+    }
+    None
+}
+
 #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
 mod gpu_ffi {
     use super::Max6BlockSummary;
+    #[cfg(jx_metal_bed2bit)]
+    use super::MetalMax6ReduceProfile;
     #[cfg(jx_metal_bed2bit)]
     use std::ffi::CString;
     use std::ffi::{c_char, c_void, CStr};
@@ -1551,6 +1586,8 @@ mod gpu_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> *mut c_void;
+        #[cfg(jx_metal_bed2bit)]
+        pub(super) fn jx_metal_bed2bit_max6_reduce_profile_take(out: *mut MetalMax6ReduceProfile);
 
         #[cfg(jx_cuda_bed2bit)]
         pub(super) fn jx_cuda_bed2bit_device_count() -> u32;

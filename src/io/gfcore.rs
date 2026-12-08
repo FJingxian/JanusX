@@ -255,6 +255,7 @@ impl BimChunkReader {
             crate::pgen::open_text_reader(&path)?
         } else {
             let file = File::open(&path).map_err(|e| e.to_string())?;
+            crate::gload::hint_file_sequential(&file);
             Box::new(BufReader::with_capacity(8 * 1024 * 1024, file))
         };
         let pvar_columns = if pgen_source {

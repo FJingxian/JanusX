@@ -167,6 +167,7 @@ struct BlockMeta {
 pub(crate) struct PgenReader {
     path: PathBuf,
     file: BufReader<File>,
+    file_pos: Option<u64>,
     file_size: u64,
     mode: StorageMode,
     n_samples: usize,
@@ -174,6 +175,8 @@ pub(crate) struct PgenReader {
     bytes_per_variant: usize,
     variant_block_offsets: Vec<u64>,
     block_meta_offsets: Vec<u64>,
+    meta_cache: Vec<u8>,
+    meta_cache_start: u64,
     record_type_bits: usize,
     record_length_bytes: usize,
     fixed_data_offset: u64,
@@ -222,14 +225,16 @@ impl PgenReader {
         let raw_file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         if preload_nocache {
             crate::gload::hint_file_nocache(&raw_file);
+        } else {
+            crate::gload::hint_file_sequential(&raw_file);
         }
         let file_size = raw_file
             .metadata()
             .map_err(|e| format!("stat {}: {e}", path.display()))?
             .len();
-        // PGEN's variable records are individually sized. A BufReader avoids
-        // issuing one operating-system read for every variant during a scan.
-        let mut file = BufReader::with_capacity(1 << 20, raw_file);
+        // PGEN's variable records are individually sized. An 8 MiB BufReader
+        // batches sequential reads cleanly on both local SSD and NFS mounts.
+        let mut file = BufReader::with_capacity(8 << 20, raw_file);
         let mut magic = [0u8; 3];
         file.read_exact(&mut magic)
             .map_err(|e| format!("read PGEN header {}: {e}", path.display()))?;
@@ -413,6 +418,7 @@ impl PgenReader {
         let mut out = Self {
             path: path.to_path_buf(),
             file,
+            file_pos: None,
             file_size,
             mode,
             n_samples,
@@ -420,6 +426,8 @@ impl PgenReader {
             bytes_per_variant,
             variant_block_offsets,
             block_meta_offsets,
+            meta_cache: Vec::new(),
+            meta_cache_start: 0,
             record_type_bits,
             record_length_bytes,
             fixed_data_offset,
@@ -894,6 +902,7 @@ impl PgenReader {
         self.next_variant = 0;
         self.record_offset = self.fixed_data_offset;
         self.current_block = None;
+        self.file_pos = None;
         self.base_categories.fill(0xff);
         self.current_categories.fill(0xff);
         if matches!(self.mode, StorageMode::Variable) {
@@ -951,13 +960,20 @@ impl PgenReader {
             self.block_records_len = block_bytes;
             crate::gload::hint_file_dontneed(self.file.get_ref(), aligned_start, read_len as u64);
         } else {
-            self.file
-                .seek(SeekFrom::Start(block_data_offset))
-                .map_err(|e| format!("seek {} variant block: {e}", self.path.display()))?;
+            // On Windows FileExt::seek_read also changes the file cursor.
+            // Positioned metadata or sparse reads can invalidate this offset.
+            if !cfg!(unix) || self.file_pos != Some(block_data_offset) {
+                self.file_pos = None;
+                self.file
+                    .seek(SeekFrom::Start(block_data_offset))
+                    .map_err(|e| format!("seek {} variant block: {e}", self.path.display()))?;
+            }
             self.block_records.resize(block_bytes, 0);
+            self.file_pos = None;
             self.file
                 .read_exact(&mut self.block_records)
                 .map_err(|e| format!("read {} variant block payload: {e}", self.path.display()))?;
+            self.file_pos = block_data_offset.checked_add(block_bytes as u64);
             self.block_records_lead = 0;
             self.block_records_len = block_bytes;
         }
@@ -1003,22 +1019,61 @@ impl PgenReader {
         let length_bytes_len = rows
             .checked_mul(self.record_length_bytes)
             .ok_or_else(|| "PGEN block length table size overflow".to_string())?;
-        let mut header_reader = self
-            .file
-            .get_ref()
-            .try_clone()
-            .map_err(|e| format!("clone {} header reader: {e}", self.path.display()))?;
-        header_reader
-            .seek(SeekFrom::Start(meta_start))
-            .map_err(|e| format!("seek {} block metadata: {e}", self.path.display()))?;
-        let mut packed_types = vec![0u8; type_bytes_len];
-        header_reader
-            .read_exact(&mut packed_types)
-            .map_err(|e| format!("read {} record types: {e}", self.path.display()))?;
-        let mut packed_lengths = vec![0u8; length_bytes_len];
-        header_reader
-            .read_exact(&mut packed_lengths)
-            .map_err(|e| format!("read {} record lengths: {e}", self.path.display()))?;
+        let need_meta_bytes = type_bytes_len
+            .checked_add(length_bytes_len)
+            .ok_or_else(|| "PGEN block metadata size overflow".to_string())?;
+        let meta_end = meta_start
+            .checked_add(need_meta_bytes as u64)
+            .ok_or_else(|| "PGEN block metadata offset overflow".to_string())?;
+        if meta_end > self.file_size {
+            return Err(format!(
+                "{}: truncated PGEN block metadata at block {block_idx}",
+                self.path.display()
+            ));
+        }
+        // Positioned reads preserve the sequential cursor on Unix.
+        // On sequential block scans, batch up to 4 MiB of contiguous metadata
+        // into `meta_cache` to avoid two small RPCs per block.
+        let cache_end = self
+            .meta_cache_start
+            .saturating_add(self.meta_cache.len() as u64);
+        if meta_start < self.meta_cache_start || meta_end > cache_end {
+            const META_PREFETCH_BYTES: usize = 4 << 20;
+            let sequential = self
+                .current_block
+                .map_or(block_idx == 0, |prev| block_idx == prev.saturating_add(1));
+            let meta_limit = self
+                .variant_block_offsets
+                .first()
+                .copied()
+                .unwrap_or(self.file_size)
+                .min(self.file_size);
+            let fetch_len = if sequential && meta_limit > meta_start {
+                let avail = (meta_limit - meta_start).min(usize::MAX as u64) as usize;
+                META_PREFETCH_BYTES
+                    .max(need_meta_bytes)
+                    .min(avail)
+                    .max(need_meta_bytes)
+            } else {
+                need_meta_bytes
+            };
+            self.meta_cache.resize(fetch_len, 0);
+            if let Err(err) = crate::gload::read_file_exact_at(
+                self.file.get_ref(),
+                &mut self.meta_cache[..fetch_len],
+                meta_start,
+            ) {
+                self.meta_cache.clear();
+                return Err(format!(
+                    "read {} block metadata: {err}",
+                    self.path.display()
+                ));
+            }
+            self.meta_cache_start = meta_start;
+        }
+        let rel = (meta_start - self.meta_cache_start) as usize;
+        let packed_types = &self.meta_cache[rel..rel + type_bytes_len];
+        let packed_lengths = &self.meta_cache[rel + type_bytes_len..rel + need_meta_bytes];
         let mut record_types = Vec::with_capacity(rows);
         let mut record_lengths = Vec::with_capacity(rows);
         for idx in 0..rows {
@@ -2654,6 +2709,7 @@ pub(crate) fn read_psam_fid_iids(path_or_prefix: &str) -> Result<Vec<(String, St
 
 pub(crate) fn open_text_reader(path: &Path) -> Result<Box<dyn BufRead + Send>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    crate::gload::hint_file_sequential(&file);
     if path
         .to_string_lossy()
         .to_ascii_lowercase()
@@ -3487,6 +3543,23 @@ mod tests {
         );
         assert_eq!(all_rows[PGEN_BLOCK_VARIANTS], 0xff);
         assert_eq!(all_rows[PGEN_BLOCK_VARIANTS + 1], 0xfc);
+
+        // A sparse read can move the underlying file cursor on Windows.
+        // The all-reference first block and the second block share a data offset.
+        let mut reader = PgenReader::open(&file.0, n_samples, records.len()).unwrap();
+        assert_eq!(reader.read_source_block(0, 1, &mut late).unwrap(), 1);
+        reader
+            .read_source_rows_sparse(&[PGEN_BLOCK_VARIANTS + 1], &mut late)
+            .unwrap();
+        assert_eq!(late, [0xfc]);
+        let mut tail = [0u8; 2];
+        assert_eq!(
+            reader
+                .read_source_block(PGEN_BLOCK_VARIANTS, 2, &mut tail)
+                .unwrap(),
+            2
+        );
+        assert_eq!(tail, [0xff, 0xfc]);
     }
 
     #[test]

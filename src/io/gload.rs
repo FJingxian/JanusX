@@ -477,6 +477,27 @@ pub(crate) fn hint_file_nocache(file: &File) {
     }
 }
 
+pub(crate) fn hint_file_sequential(file: &File) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            let _ = libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 1);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = file;
+    }
+}
+
 pub(crate) fn hint_file_dontneed(file: &File, offset: u64, len: u64) {
     #[cfg(target_os = "linux")]
     {

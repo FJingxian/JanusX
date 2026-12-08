@@ -3979,6 +3979,12 @@ impl Bed2BitGpuContext {
         matches!(self.backend_tag.as_str(), "metal" | "cuda")
     }
 
+    /// Whether the backend implements the 16x16 block-sparse Max6 reduce and
+    /// refinement kernels (`max6_pair_blocks_reduce_f32` / `max6_pair_blocks_f32`).
+    pub(crate) fn max6_supports_block_sparse(&self) -> bool {
+        matches!(self.backend_tag.as_str(), "metal" | "cuda" | "ascend")
+    }
+
     /// Computes Garfield Max6 scores for a rectangular tile of binary marker bitsets.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn max6_pair_tile_f32(

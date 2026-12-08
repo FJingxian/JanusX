@@ -10,6 +10,7 @@
 //! opt-in and separately labeled in callers, benchmarks, and reports.
 
 use super::residual::NoGrmCovariateProjector;
+use crate::bed2bit_gpu::{Bed2BitGpuContext, Bed2BitGpuMode, Bed2BitGrmIntDenseCtx};
 use crate::blas::{
     cblas_dgemm_dispatch, ensure_garfield_blas_backend, CblasInt, CBLAS_NO_TRANS, CBLAS_ROW_MAJOR,
     CBLAS_TRANS,
@@ -724,6 +725,7 @@ pub(crate) struct GrmIntDenseContext {
     ones_z_ones: f64,
     py_sum: f64,
     d_tot: f64,
+    gpu_ctx: Option<Bed2BitGrmIntDenseCtx>,
 }
 
 impl GrmIntDenseContext {
@@ -767,6 +769,40 @@ impl GrmIntDenseContext {
         let ones_z_ones = z_ones.iter().sum::<f64>();
         let py_sum = projected_y.iter().sum::<f64>();
         let d_tot = metric_diag.iter().sum::<f64>();
+        let garfield_gpu_disabled = std::env::var("JX_GARFIELD_GPU")
+            .ok()
+            .is_some_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no"
+                )
+            });
+        let gpu_ctx = if !garfield_gpu_disabled && Bed2BitGpuMode::from_env() != Bed2BitGpuMode::Off
+        {
+            match Bed2BitGpuContext::global() {
+                Ok(gpu) => match gpu.create_grm_int_dense_ctx(
+                    p_c,
+                    projected_y,
+                    &metric_diag,
+                    &z_ones,
+                    n_samples,
+                    ones_z_ones,
+                    py_sum,
+                    d_tot,
+                ) {
+                    Ok(ctx_opt) => ctx_opt,
+                    Err(err) => {
+                        if super::garfield_stage_profile_enabled() {
+                            eprintln!("[GRM-INT-CUDA] init fallback to CPU: {err}");
+                        }
+                        None
+                    }
+                },
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
         Ok(Self {
             n_samples,
             metric_diag,
@@ -774,6 +810,7 @@ impl GrmIntDenseContext {
             ones_z_ones,
             py_sum,
             d_tot,
+            gpu_ctx,
         })
     }
 }
@@ -929,21 +966,34 @@ pub(crate) fn grm_int_interaction_scores_packed_with_context(
         let py_sum = ctx.py_sum;
         let d_tot = ctx.d_tot;
 
-        // Bound peak X + Z workspace per sub-batch to GRM_INT_MAX_BATCH_WORKSPACE_BYTES.
+        // Bound peak X + Z workspace per sub-batch to GRM_INT_MAX_BATCH_WORKSPACE_BYTES on CPU.
+        // On GPU (where X is 1-bit/INT8 and Z is resident in VRAM), allow larger sub-batches up to
+        // 4096 endpoints (bounded to 128 MiB of Z) for higher Tensor Core utilization and dedup.
         // If even 2 endpoints exceed the budget, fall back to a bounded 1-pair-at-a-time path.
         const MAX_ENDPOINT_DGEMM_BLOCK: usize = 2048;
-        let bytes_per_endpoint = n_samples
-            .saturating_mul(2)
-            .saturating_mul(std::mem::size_of::<f64>())
-            .max(1);
-        let budget_endpoints = GRM_INT_MAX_BATCH_WORKSPACE_BYTES / bytes_per_endpoint;
-        let max_endpoints_per_batch = budget_endpoints.min(MAX_ENDPOINT_DGEMM_BLOCK);
+        const MAX_ENDPOINT_GPU_BLOCK: usize = 4096;
+        const GRM_INT_GPU_MAX_Z_BYTES: usize = 128 * 1024 * 1024;
+        let max_endpoints_per_batch = if ctx.gpu_ctx.is_some() {
+            let gpu_z_bytes_per_ep = n_samples.saturating_mul(std::mem::size_of::<f64>()).max(1);
+            (GRM_INT_GPU_MAX_Z_BYTES / gpu_z_bytes_per_ep).min(MAX_ENDPOINT_GPU_BLOCK)
+        } else {
+            let bytes_per_endpoint = n_samples
+                .saturating_mul(2)
+                .saturating_mul(std::mem::size_of::<f64>())
+                .max(1);
+            let budget_endpoints = GRM_INT_MAX_BATCH_WORKSPACE_BYTES / bytes_per_endpoint;
+            budget_endpoints.min(MAX_ENDPOINT_DGEMM_BLOCK)
+        };
 
         let mut global_to_local = vec![usize::MAX; n_markers];
         let mut endpoint_rows = Vec::with_capacity(max_endpoints_per_batch.max(2));
         let mut local_pairs = Vec::new();
         let mut x_block = Vec::<f64>::new();
         let mut z_endpoints = Vec::<f64>::new();
+        let mut gpu_ep_bits = Vec::<u64>::new();
+        let mut gpu_pairs_ij = Vec::<u32>::new();
+        let mut gpu_chisq = Vec::<f64>::new();
+        let mut gpu_status = Vec::<u8>::new();
         let mut pair_start = 0usize;
 
         while pair_start < candidate_pairs.len() {
@@ -985,6 +1035,85 @@ pub(crate) fn grm_int_interaction_scores_packed_with_context(
             }
 
             let ep_count = endpoint_rows.len();
+            if let Some(gpu_ctx) = ctx.gpu_ctx.as_ref() {
+                let n_pairs_batch = local_pairs.len();
+                gpu_ep_bits.resize(ep_count.saturating_mul(words), 0u64);
+                for (local_idx, &global_ep) in endpoint_rows.iter().enumerate() {
+                    let src_off = global_ep * row_words;
+                    let dst_off = local_idx * words;
+                    gpu_ep_bits[dst_off..dst_off + words]
+                        .copy_from_slice(&bits[src_off..src_off + words]);
+                }
+                gpu_pairs_ij.clear();
+                gpu_pairs_ij.reserve(n_pairs_batch.saturating_mul(2));
+                for &(left, right) in &local_pairs {
+                    gpu_pairs_ij.push(left as u32);
+                    gpu_pairs_ij.push(right as u32);
+                }
+                gpu_chisq.resize(n_pairs_batch, f64::NAN);
+                gpu_status.resize(n_pairs_batch, 3u8);
+                match gpu_ctx.score_batch(
+                    &gpu_ep_bits,
+                    ep_count,
+                    &gpu_pairs_ij,
+                    n_pairs_batch,
+                    score_scale,
+                    &mut gpu_chisq,
+                    &mut gpu_status,
+                ) {
+                    Ok(()) => {
+                        let gpu_workspace_bytes = ep_count
+                            .saturating_mul(n_samples)
+                            .saturating_mul(std::mem::size_of::<f64>());
+                        result.diagnostics.max_workspace_bytes = result
+                            .diagnostics
+                            .max_workspace_bytes
+                            .max(gpu_workspace_bytes);
+                        result.diagnostics.batches = result.diagnostics.batches.saturating_add(1);
+                        for offset in 0..n_pairs_batch {
+                            let output_index = pair_start + offset;
+                            match gpu_status[offset] {
+                                0 => result.chisq[output_index] = gpu_chisq[offset],
+                                1 => {
+                                    result.invalid[output_index] =
+                                        Some(GrmIntInvalidScore::SingularEndpointDesign);
+                                    result.diagnostics.singular_endpoint_design = result
+                                        .diagnostics
+                                        .singular_endpoint_design
+                                        .saturating_add(1);
+                                }
+                                2 => {
+                                    result.invalid[output_index] =
+                                        Some(GrmIntInvalidScore::NegligibleInteractionInformation);
+                                    result
+                                        .diagnostics
+                                        .negligible_residual_interaction_information = result
+                                        .diagnostics
+                                        .negligible_residual_interaction_information
+                                        .saturating_add(1);
+                                }
+                                _ => {
+                                    result.invalid[output_index] =
+                                        Some(GrmIntInvalidScore::Nonfinite);
+                                    result.diagnostics.nonfinite =
+                                        result.diagnostics.nonfinite.saturating_add(1);
+                                }
+                            }
+                        }
+                        for &global in &endpoint_rows {
+                            global_to_local[global] = usize::MAX;
+                        }
+                        pair_start = batch_end;
+                        continue;
+                    }
+                    Err(err) => {
+                        if super::garfield_stage_profile_enabled() {
+                            eprintln!("[GRM-INT-CUDA] batch fallback to CPU: {err}");
+                        }
+                    }
+                }
+            }
+
             let matrix_len = checked_matrix_len(ep_count, n_samples, "GRM-INT X/Z endpoints")?;
             if x_block.len() < matrix_len {
                 x_block.resize(matrix_len, 0.0);
@@ -6120,6 +6249,115 @@ mod tests {
                 .negligible_residual_interaction_information,
             1
         );
+    }
+
+    #[test]
+    fn grm_int_dense_context_gpu_matches_cpu_parity_and_invalid_classes() {
+        let n = 135usize;
+        let m_base = 14usize;
+        let m_total = m_base + 2; // last 2 markers are duplicates to trigger SingularEndpointDesign
+        let words = n.div_ceil(64);
+        let mut x = vec![0.0_f64; n * m_total];
+        for marker in 0..m_base {
+            // Mix low-support and >50% high-support markers to exercise complement path.
+            let threshold = if marker % 3 == 0 { 70 } else { 30 };
+            for sample in 0..n {
+                let h = sample
+                    .wrapping_mul(1_664_525)
+                    .wrapping_add(marker.wrapping_mul(1_013_904_223))
+                    .wrapping_add(0x9E37_79B9)
+                    % 100;
+                if h < threshold {
+                    x[sample * m_total + marker] = 1.0;
+                }
+            }
+        }
+        for sample in 0..n {
+            let v = if sample % 4 == 0 { 1.0 } else { 0.0 };
+            x[sample * m_total + m_base] = v;
+            x[sample * m_total + m_base + 1] = v;
+        }
+        let packed = pack_grm_int_test_markers(&x, n, m_total);
+        let grm = (0..n)
+            .flat_map(|r| (0..n).map(move |c| 0.4_f64.powi(r.abs_diff(c) as i32)))
+            .collect::<Vec<_>>();
+        let cov = (0..n).map(|s| (s as f64) * 0.03 - 1.5).collect::<Vec<_>>();
+        let p_c = build_exact_projection_from_grm_rust(&grm, n, Some(&cov), 1, 1, 0.85, true, false)
+            .unwrap();
+        let y = (0..n)
+            .map(|s| ((s as f64) * 0.11).sin() + 0.4 * x[s * m_total] * x[s * m_total + 1])
+            .collect::<Vec<_>>();
+        let projected_y = matvec_row_major(&p_c, n, &y);
+
+        let mut pairs = Vec::new();
+        for i in 0..m_total {
+            for j in (i + 1)..m_total {
+                pairs.push((i, j));
+            }
+        }
+
+        let ctx_gpu = super::GrmIntDenseContext::new(&p_c, &projected_y, n, None).unwrap();
+        let ctx_cpu = super::GrmIntDenseContext {
+            n_samples: ctx_gpu.n_samples,
+            metric_diag: ctx_gpu.metric_diag.clone(),
+            z_ones: ctx_gpu.z_ones.clone(),
+            ones_z_ones: ctx_gpu.ones_z_ones,
+            py_sum: ctx_gpu.py_sum,
+            d_tot: ctx_gpu.d_tot,
+            gpu_ctx: None,
+        };
+        let scale = 1.37;
+        let got = super::grm_int_interaction_scores_packed_with_context(
+            &packed,
+            words,
+            n,
+            m_total,
+            &pairs,
+            Some(&p_c),
+            None,
+            &projected_y,
+            scale,
+            Some(&ctx_gpu),
+            None,
+        )
+        .unwrap();
+        let expected = super::grm_int_interaction_scores_packed_with_context(
+            &packed,
+            words,
+            n,
+            m_total,
+            &pairs,
+            Some(&p_c),
+            None,
+            &projected_y,
+            scale,
+            Some(&ctx_cpu),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(got.invalid, expected.invalid);
+        assert_eq!(
+            got.diagnostics.singular_endpoint_design,
+            expected.diagnostics.singular_endpoint_design
+        );
+        assert!(got.diagnostics.singular_endpoint_design >= 1);
+        assert_eq!(
+            got.diagnostics.negligible_residual_interaction_information,
+            expected.diagnostics.negligible_residual_interaction_information
+        );
+        assert_eq!(got.diagnostics.nonfinite, expected.diagnostics.nonfinite);
+        for (idx, (&a, &b)) in got.chisq.iter().zip(expected.chisq.iter()).enumerate() {
+            if b.is_nan() {
+                assert!(a.is_nan(), "pair {idx}: expected NaN, got {a}");
+            } else {
+                let rel = (a - b).abs() / b.abs().max(1.0);
+                assert!(
+                    rel < 1.0e-11,
+                    "pair {idx} mismatch: gpu={a:.15e}, cpu={b:.15e}, rel={rel:.3e}"
+                );
+            }
+        }
     }
 
     #[test]

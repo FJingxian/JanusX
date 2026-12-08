@@ -1598,45 +1598,42 @@ pub(super) fn run_max6_fused_grm_int_scan(
                 // Sorting by source row gives every unit a sorted compact membership
                 // list, while repeated markers across overlapping windows share one
                 // packed row and one GRM-INT score.
-                let mut source_row_origin = HashMap::<usize, (usize, usize)>::new();
+                let total_sel_rows: usize = selections
+                    .iter()
+                    .map(|s| s.prepared_local.selected_global_rows.len())
+                    .sum();
+                let mut origin_entries = Vec::<(usize, u32, u32)>::with_capacity(total_sel_rows);
                 let mut unit_source_rows = Vec::<Vec<usize>>::with_capacity(selections.len());
                 for (selection_index, selection) in selections.iter().enumerate() {
+                    let candidate_source_rows = selection
+                        .candidate_source_rows
+                        .as_deref()
+                        .unwrap_or(selection.prepared_source.selected_global_rows.as_slice());
                     let mut rows =
                         Vec::with_capacity(selection.prepared_local.selected_global_rows.len());
                     for &local_row in selection.prepared_local.selected_global_rows.iter() {
-                        let candidate_source_rows = selection
-                            .candidate_source_rows
-                            .as_deref()
-                            .unwrap_or(selection.prepared_source.selected_global_rows.as_slice());
                         let source_row = *candidate_source_rows.get(local_row).ok_or_else(|| {
                             format!(
                                 "fused Max6 selected row {local_row} is outside candidate metadata for '{}'",
                                 selection.unit.label
                             )
                         })?;
-                        source_row_origin
-                            .entry(source_row)
-                            .or_insert((selection_index, local_row));
+                        origin_entries.push((source_row, selection_index as u32, local_row as u32));
                         rows.push(source_row);
                     }
                     unit_source_rows.push(rows);
                 }
-                let mut batch_source_rows = source_row_origin.keys().copied().collect::<Vec<_>>();
-                batch_source_rows.sort_unstable();
-                let source_to_batch = batch_source_rows
+                origin_entries.sort_unstable_by_key(|entry| entry.0);
+                origin_entries.dedup_by_key(|entry| entry.0);
+                let batch_source_rows = origin_entries
                     .iter()
-                    .enumerate()
-                    .map(|(index, &source_row)| (source_row, index))
-                    .collect::<HashMap<_, _>>();
-                let mut batch_bits =
-                    Vec::<u64>::with_capacity(batch_source_rows.len().saturating_mul(row_words));
-                for &source_row in batch_source_rows.iter() {
-                    let (selection_index, local_row) = *source_row_origin
-                        .get(&source_row)
-                        .ok_or_else(|| {
-                            format!("fused Max6 source row {source_row} lost its packed row")
-                        })?;
-                    let selection = &selections[selection_index];
+                    .map(|entry| entry.0)
+                    .collect::<Vec<_>>();
+                let mut batch_bits = vec![0u64; batch_source_rows.len().saturating_mul(row_words)];
+                let copy_row = |(batch_idx, dst): (usize, &mut [u64])| -> Result<(), String> {
+                    let (_, sel_idx_u32, local_row_u32) = origin_entries[batch_idx];
+                    let selection = &selections[sel_idx_u32 as usize];
+                    let local_row = local_row_u32 as usize;
                     let start = local_row.saturating_mul(row_words);
                     let end = start.saturating_add(row_words);
                     let row = selection.bits.bits().get(start..end).ok_or_else(|| {
@@ -1645,21 +1642,68 @@ pub(super) fn run_max6_fused_grm_int_scan(
                             selection.unit.label
                         )
                     })?;
-                    batch_bits.extend_from_slice(row);
+                    dst.copy_from_slice(row);
+                    Ok(())
+                };
+                if let (Some(pool), true) = (stage_pool_ref, batch_source_rows.len() >= 256) {
+                    pool.install(|| {
+                        batch_bits
+                            .par_chunks_exact_mut(row_words)
+                            .enumerate()
+                            .try_for_each(copy_row)
+                    })?;
+                } else {
+                    for (batch_idx, dst) in batch_bits.chunks_exact_mut(row_words).enumerate() {
+                        copy_row((batch_idx, dst))?;
+                    }
                 }
-                let unit_selected_rows = unit_source_rows
-                    .iter()
-                    .map(|source_rows| {
-                        source_rows
+                let unit_selected_rows = if let (Some(&min_sr), Some(&max_sr)) =
+                    (batch_source_rows.first(), batch_source_rows.last())
+                {
+                    let span = max_sr.saturating_sub(min_sr);
+                    if span <= 2_000_000 {
+                        let mut dense_map = vec![u32::MAX; span + 1];
+                        for (idx, &sr) in batch_source_rows.iter().enumerate() {
+                            dense_map[sr - min_sr] = idx as u32;
+                        }
+                        unit_source_rows
                             .iter()
-                            .map(|source_row| {
-                                source_to_batch.get(source_row).copied().ok_or_else(|| {
-                                    format!("fused Max6 source row {source_row} has no batch index")
-                                })
+                            .map(|source_rows| {
+                                source_rows
+                                    .iter()
+                                    .map(|&sr| {
+                                        let mapped = dense_map[sr - min_sr];
+                                        if mapped == u32::MAX {
+                                            Err(format!(
+                                                "fused Max6 source row {sr} has no batch index"
+                                            ))
+                                        } else {
+                                            Ok(mapped as usize)
+                                        }
+                                    })
+                                    .collect::<Result<Vec<_>, String>>()
                             })
-                            .collect::<Result<Vec<_>, String>>()
-                    })
-                    .collect::<Result<Vec<_>, String>>()?;
+                            .collect::<Result<Vec<_>, String>>()?
+                    } else {
+                        unit_source_rows
+                            .iter()
+                            .map(|source_rows| {
+                                source_rows
+                                    .iter()
+                                    .map(|sr| {
+                                        batch_source_rows.binary_search(sr).map_err(|_| {
+                                            format!(
+                                                "fused Max6 source row {sr} has no batch index"
+                                            )
+                                        })
+                                    })
+                                    .collect::<Result<Vec<_>, String>>()
+                            })
+                            .collect::<Result<Vec<_>, String>>()?
+                    }
+                } else {
+                    vec![Vec::new(); unit_source_rows.len()]
+                };
                 let scan_unit_indices = unit_selected_rows
                     .iter()
                     .enumerate()
@@ -1702,13 +1746,14 @@ pub(super) fn run_max6_fused_grm_int_scan(
                             })
                             .collect::<Vec<_>>();
                         let all_batch_rows = (0..batch_source_rows.len()).collect::<Vec<_>>();
-                        let batch_margins = OneCellMarginTable::build_for_rows(
+                        let batch_margins = OneCellMarginTable::build_for_rows_with_pool(
                             batch_bits.as_slice(),
                             row_words,
                             all_batch_rows.as_slice(),
                             train_residualized_y,
                             n_samples,
                             shared_y_lookup_ref,
+                            stage_pool_ref,
                         )?;
                         let screen_started = Instant::now();
                         let prepare_secs = screen_started
@@ -2203,11 +2248,11 @@ pub(super) fn run_max6_fused_grm_int_scan(
                     return Err("fused Max6 window batch result count mismatch".to_string());
                 }
                 let format_drain_started = Instant::now();
-                let mut pair_text = String::with_capacity(1024 * 1024);
-                let mut provenance_text = String::with_capacity(256 * 1024);
-                for (selection, unit_result) in selections.iter().zip(scans.into_iter()) {
-                    let mut unit_pair_text = String::with_capacity(64 * 1024);
-                    let unit_output_rows = unit_result.outputs.len();
+                let write_pairs = pair_writer_ref.is_some();
+                let write_prov = provenance_writer_ref.is_some() && !interval_unit_mode;
+                let mut prov_starts = Vec::<usize>::with_capacity(selections.len());
+                let mut total_output_rows = 0usize;
+                for (selection, unit_result) in selections.iter().zip(scans.iter()) {
                     let chrom = selection
                         .metadata
                         .spans
@@ -2231,17 +2276,36 @@ pub(super) fn run_max6_fused_grm_int_scan(
                         .saturating_add(unit_result.screen_pairs_passed);
                     *final_screen_subset_audit_ref = final_screen_subset_audit_ref
                         .saturating_add(unit_result.final_screen_subset_audit_pairs_checked);
-                    if let Some(message) = unit_result.skipped_message {
-                        skipped_messages_ref.push(message);
+                    if let Some(ref message) = unit_result.skipped_message {
+                        skipped_messages_ref.push(message.clone());
                     }
-                    let pair_text_target = if interval_unit_mode {
-                        &mut unit_pair_text
+                    let unit_rows = unit_result.outputs.len();
+                    total_output_rows = total_output_rows.saturating_add(unit_rows);
+                    *output_count_ref = output_count_ref.saturating_add(unit_rows);
+                    prov_starts.push(*output_row_index_ref);
+                    if write_prov {
+                        *output_row_index_ref = output_row_index_ref.saturating_add(unit_rows);
+                    }
+                }
+
+                let format_unit = |idx: usize| -> Result<(String, String), String> {
+                    let selection = &selections[idx];
+                    let unit_result = &scans[idx];
+                    let unit_rows = unit_result.outputs.len();
+                    let mut unit_pair = if write_pairs && unit_rows > 0 {
+                        String::with_capacity(unit_rows.saturating_mul(140))
                     } else {
-                        &mut pair_text
+                        String::new()
                     };
+                    let mut unit_prov = if write_prov && unit_rows > 0 {
+                        String::with_capacity(unit_rows.saturating_mul(32))
+                    } else {
+                        String::new()
+                    };
+                    let mut prov_row = prov_starts[idx];
+                    use std::fmt::Write as _;
                     for record in unit_result.outputs.iter() {
-                        *output_count_ref = output_count_ref.saturating_add(1);
-                        if pair_writer_ref.is_some() {
+                        if write_pairs {
                             let first_site = selection
                                 .bits
                                 .sites
@@ -2271,83 +2335,123 @@ pub(super) fn run_max6_fused_grm_int_scan(
                                     train_idx_local,
                                 )?,
                             };
-                            let best_channel = max6_output_channel_label(
-                                record.best_channel,
-                                first_site,
-                                second_site,
-                            );
-                            let four_cell = format_max6_four_cell_counts(
-                                four_cell_counts,
-                                first_site,
-                                second_site,
-                            );
                             let min_count = four_cell_counts.iter().min().copied().unwrap_or(0);
-                            use std::fmt::Write as _;
                             if garfield_snp_name_missing(first_site.snp()) {
                                 write!(
-                                    pair_text_target,
+                                    &mut unit_pair,
                                     "{}_{}",
                                     first_site.chrom(),
                                     first_site.pos
                                 )
                                 .map_err(|error| error.to_string())?;
                             } else {
-                                pair_text_target.push_str(first_site.snp().trim());
+                                unit_pair.push_str(first_site.snp().trim());
                             }
-                            pair_text_target.push('\t');
+                            unit_pair.push('\t');
                             if garfield_snp_name_missing(second_site.snp()) {
                                 write!(
-                                    pair_text_target,
+                                    &mut unit_pair,
                                     "{}_{}",
                                     second_site.chrom(),
                                     second_site.pos
                                 )
                                 .map_err(|error| error.to_string())?;
                             } else {
-                                pair_text_target.push_str(second_site.snp().trim());
+                                unit_pair.push_str(second_site.snp().trim());
                             }
-                            writeln!(
-                                pair_text_target,
-                                "\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                            write!(
+                                &mut unit_pair,
+                                "\t{}\t{}\t{}\t{}\t{}\t",
                                 first_site.chrom(),
                                 first_site.pos,
                                 second_site.chrom(),
                                 second_site.pos,
                                 record.candidate_rank,
-                                format_max6_score_value(record.max6),
-                                best_channel,
-                                four_cell,
-                                min_count,
-                                format_max6_score_value(record.dosage),
-                                format_max6_pvalue(max6_chi2_reference_pvalue(record.dosage)),
                             )
                             .map_err(|error| error.to_string())?;
+                            write_max6_score_value(&mut unit_pair, record.max6);
+                            unit_pair.push('\t');
+                            write_max6_channel_and_four_cell(
+                                &mut unit_pair,
+                                record.best_channel,
+                                four_cell_counts,
+                                first_site,
+                                second_site,
+                            );
+                            write!(&mut unit_pair, "\t{}\t", min_count)
+                                .map_err(|error| error.to_string())?;
+                            write_max6_score_value(&mut unit_pair, record.dosage);
+                            unit_pair.push('\t');
+                            write_max6_pvalue(
+                                &mut unit_pair,
+                                max6_chi2_reference_pvalue(record.dosage),
+                            );
+                            unit_pair.push('\n');
                         }
-                        if provenance_writer_ref.is_some() && !interval_unit_mode {
-                            *output_row_index_ref = output_row_index_ref.saturating_add(1);
-                            use std::fmt::Write as _;
+                        if write_prov {
+                            prov_row = prov_row.saturating_add(1);
                             writeln!(
-                                &mut provenance_text,
+                                &mut unit_prov,
                                 "{}\t{}\t{}",
-                                *output_row_index_ref, record.unit_index, selection.unit.label
+                                prov_row, record.unit_index, selection.unit.label
                             )
                             .map_err(|error| error.to_string())?;
                         }
                     }
-                    if let Some(spool) = gene_output_spool_ref.as_mut() {
-                        spool.append(
-                            selection.metadata.original_unit_index,
-                            selection.unit.label.as_str(),
-                            unit_pair_text.as_str(),
-                            unit_output_rows,
-                        )?;
+                    Ok((unit_pair, unit_prov))
+                };
+
+                let formatted_units: Vec<(String, String)> = if write_pairs || write_prov {
+                    if let (Some(pool), true) =
+                        (stage_pool_ref, selections.len() >= 4 && total_output_rows >= 64)
+                    {
+                        pool.install(|| {
+                            (0..selections.len())
+                                .into_par_iter()
+                                .map(format_unit)
+                                .collect::<Result<Vec<_>, String>>()
+                        })?
+                    } else {
+                        (0..selections.len())
+                            .map(format_unit)
+                            .collect::<Result<Vec<_>, String>>()?
                     }
-                }
-                if !interval_unit_mode {
+                } else {
+                    Vec::new()
+                };
+
+                if interval_unit_mode {
+                    if let Some(spool) = gene_output_spool_ref.as_mut() {
+                        for (idx, selection) in selections.iter().enumerate() {
+                            let unit_text = formatted_units
+                                .get(idx)
+                                .map(|(p, _)| p.as_str())
+                                .unwrap_or("");
+                            spool.append(
+                                selection.metadata.original_unit_index,
+                                selection.unit.label.as_str(),
+                                unit_text,
+                                scans[idx].outputs.len(),
+                            )?;
+                        }
+                    }
+                } else {
                     if let Some(writer) = pair_writer_ref.as_ref() {
+                        let total_pair_bytes: usize =
+                            formatted_units.iter().map(|(p, _)| p.len()).sum();
+                        let mut pair_text = String::with_capacity(total_pair_bytes);
+                        for (p, _) in formatted_units.iter() {
+                            pair_text.push_str(p);
+                        }
                         writer.send_text(&mut pair_text)?;
                     }
                     if let Some(writer) = provenance_writer_ref.as_ref() {
+                        let total_prov_bytes: usize =
+                            formatted_units.iter().map(|(_, pv)| pv.len()).sum();
+                        let mut provenance_text = String::with_capacity(total_prov_bytes);
+                        for (_, pv) in formatted_units.iter() {
+                            provenance_text.push_str(pv);
+                        }
                         writer.send_text(&mut provenance_text)?;
                     }
                 }

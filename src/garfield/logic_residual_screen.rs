@@ -3440,63 +3440,64 @@ fn scan_residual_pairs_packed_max6_batch_with_min_anchor_len_and_profile(
         });
     }
 
-    let mut all_rows = Vec::with_capacity(membership_count);
-    for unit in units {
-        all_rows.extend_from_slice(unit.selected_global_rows);
-    }
-    all_rows.sort_unstable();
-    all_rows.dedup();
+    let (min_row, max_row) = units.iter().fold((usize::MAX, 0usize), |(mn, mx), unit| {
+        match (
+            unit.selected_global_rows.first(),
+            unit.selected_global_rows.last(),
+        ) {
+            (Some(&first), Some(&last)) => (mn.min(first), mx.max(last)),
+            _ => (mn, mx),
+        }
+    });
+    let span = if min_row <= max_row {
+        max_row - min_row + 1
+    } else {
+        0
+    };
+    let (all_rows, margin_slots_by_unit) = if span > 0 && span <= 2_000_000 {
+        let mut row_to_slot = vec![u32::MAX; span];
+        for unit in units {
+            for &global_row in unit.selected_global_rows {
+                row_to_slot[global_row - min_row] = 0;
+            }
+        }
+        let mut all_rows = Vec::new();
+        for (offset, slot) in row_to_slot.iter_mut().enumerate() {
+            if *slot != u32::MAX {
+                *slot = all_rows.len() as u32;
+                all_rows.push(min_row + offset);
+            }
+        }
+        let mut margin_slots_by_unit = Vec::with_capacity(units.len());
+        for unit in units {
+            let mut margin_slots = Vec::with_capacity(unit.selected_global_rows.len());
+            for &global_row in unit.selected_global_rows {
+                margin_slots.push(row_to_slot[global_row - min_row] as usize);
+            }
+            margin_slots_by_unit.push(margin_slots);
+        }
+        (all_rows, margin_slots_by_unit)
+    } else {
+        let mut all_rows = Vec::with_capacity(membership_count);
+        for unit in units {
+            all_rows.extend_from_slice(unit.selected_global_rows);
+        }
+        all_rows.sort_unstable();
+        all_rows.dedup();
+        let mut margin_slots_by_unit = Vec::with_capacity(units.len());
+        for unit in units {
+            let mut margin_slots = Vec::with_capacity(unit.selected_global_rows.len());
+            for &global_row in unit.selected_global_rows {
+                let margin_slot = all_rows
+                    .binary_search(&global_row)
+                    .expect("batch margin rows contain every unit membership");
+                margin_slots.push(margin_slot);
+            }
+            margin_slots_by_unit.push(margin_slots);
+        }
+        (all_rows, margin_slots_by_unit)
+    };
     let margins = margin_table.select(all_rows.as_slice())?;
-    let mut margin_slots_by_unit = Vec::with_capacity(units.len());
-    let mut records = Vec::with_capacity(membership_count);
-    for (unit_index, unit) in units.iter().enumerate() {
-        let mut margin_slots = Vec::with_capacity(unit.selected_global_rows.len());
-        for (local_index, &global_row) in unit.selected_global_rows.iter().enumerate() {
-            let margin_slot = all_rows
-                .binary_search(&global_row)
-                .expect("batch margin rows contain every unit membership");
-            margin_slots.push(margin_slot);
-            records.push(ResidualBatchMembershipRecord {
-                global_row,
-                margin_slot,
-                unit_index,
-                local_index,
-                group: unit.pair_groups.map(|groups| groups[local_index]),
-            });
-        }
-        margin_slots_by_unit.push(margin_slots);
-    }
-    records.sort_unstable_by_key(|record| (record.global_row, record.unit_index));
-    let mut source_rows = Vec::<ResidualBatchSourceRow>::new();
-    let mut memberships = Vec::<ResidualBatchMembership>::with_capacity(records.len());
-    let mut record_start = 0usize;
-    while record_start < records.len() {
-        let global_row = records[record_start].global_row;
-        let margin_slot = records[record_start].margin_slot;
-        let membership_start = memberships.len();
-        let mut record_end = record_start + 1;
-        memberships.push(ResidualBatchMembership {
-            unit_index: records[record_start].unit_index,
-            local_index: records[record_start].local_index,
-            group: records[record_start].group,
-        });
-        while record_end < records.len() && records[record_end].global_row == global_row {
-            let record = records[record_end];
-            memberships.push(ResidualBatchMembership {
-                unit_index: record.unit_index,
-                local_index: record.local_index,
-                group: record.group,
-            });
-            record_end += 1;
-        }
-        source_rows.push(ResidualBatchSourceRow {
-            global_row,
-            margin_slot,
-            membership_start,
-            membership_end: memberships.len(),
-        });
-        record_start = record_end;
-    }
 
     let pairs_evaluated_by_unit = units
         .iter()
@@ -3526,7 +3527,7 @@ fn scan_residual_pairs_packed_max6_batch_with_min_anchor_len_and_profile(
             min_cell,
             lookup,
             prepare_wall_seconds,
-            source_rows.len(),
+            all_rows.len(),
             membership_count,
             None,
         ) {
@@ -3547,6 +3548,53 @@ fn scan_residual_pairs_packed_max6_batch_with_min_anchor_len_and_profile(
             }
         }
     }
+
+    let cpu_prep_started = Instant::now();
+    let mut records = Vec::with_capacity(membership_count);
+    for (unit_index, unit) in units.iter().enumerate() {
+        let margin_slots = &margin_slots_by_unit[unit_index];
+        for (local_index, &global_row) in unit.selected_global_rows.iter().enumerate() {
+            records.push(ResidualBatchMembershipRecord {
+                global_row,
+                margin_slot: margin_slots[local_index],
+                unit_index,
+                local_index,
+                group: unit.pair_groups.map(|groups| groups[local_index]),
+            });
+        }
+    }
+    records.sort_unstable_by_key(|record| (record.global_row, record.unit_index));
+    let mut source_rows = Vec::<ResidualBatchSourceRow>::with_capacity(all_rows.len());
+    let mut memberships = Vec::<ResidualBatchMembership>::with_capacity(records.len());
+    let mut record_start = 0usize;
+    while record_start < records.len() {
+        let global_row = records[record_start].global_row;
+        let margin_slot = records[record_start].margin_slot;
+        let membership_start = memberships.len();
+        let mut record_end = record_start + 1;
+        memberships.push(ResidualBatchMembership {
+            unit_index: records[record_start].unit_index,
+            local_index: records[record_start].local_index,
+            group: records[record_start].group,
+        });
+        while record_end < records.len() && records[record_end].global_row == global_row {
+            let record = records[record_end];
+            memberships.push(ResidualBatchMembership {
+                unit_index: record.unit_index,
+                local_index: record.local_index,
+                group: record.group,
+            });
+            record_end += 1;
+        }
+        source_rows.push(ResidualBatchSourceRow {
+            global_row,
+            margin_slot,
+            membership_start,
+            membership_end: memberships.len(),
+        });
+        record_start = record_end;
+    }
+    let prepare_wall_seconds = prepare_wall_seconds + cpu_prep_started.elapsed().as_secs_f64();
     let parallel = allow_parallel && rayon::current_num_threads() > 1 && source_rows.len() >= 32;
     let scan_started = Instant::now();
     let profile_anchor_stride = max6_pair_scan_profile_anchor_stride(source_rows.len());

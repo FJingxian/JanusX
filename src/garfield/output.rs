@@ -329,15 +329,22 @@ pub(super) fn format_optional_score(value: Option<f64>) -> String {
 }
 
 #[inline]
-pub(super) fn format_max6_score_value(value: f64) -> String {
+pub(super) fn write_max6_score_value(out: &mut String, value: f64) {
+    use std::fmt::Write as _;
     if !value.is_finite() {
-        return "NA".to_string();
-    }
-    if value.abs() < 0.0001 {
-        format!("{value:.4e}")
+        out.push_str("NA");
+    } else if value.abs() < 0.0001 {
+        let _ = write!(out, "{value:.4e}");
     } else {
-        format!("{value:.4}")
+        let _ = write!(out, "{value:.4}");
     }
+}
+
+#[inline]
+pub(super) fn format_max6_score_value(value: f64) -> String {
+    let mut out = String::new();
+    write_max6_score_value(&mut out, value);
+    out
 }
 
 pub(super) fn attach_logic_rule_permutation_fdr(records: &mut [GarfieldLogicRuleRecord]) {
@@ -630,11 +637,21 @@ pub(super) fn max6_chi2_reference_pvalue(score: f64) -> Option<f64> {
 }
 
 #[inline]
-pub(super) fn format_max6_pvalue(pvalue: Option<f64>) -> String {
+pub(super) fn write_max6_pvalue(out: &mut String, pvalue: Option<f64>) {
+    use std::fmt::Write as _;
     match pvalue.filter(|p| p.is_finite() && (0.0..=1.0).contains(p)) {
-        Some(p) => format!("{p:.4e}"),
-        None => "NA".to_string(),
+        Some(p) => {
+            let _ = write!(out, "{p:.4e}");
+        }
+        None => out.push_str("NA"),
     }
+}
+
+#[inline]
+pub(super) fn format_max6_pvalue(pvalue: Option<f64>) -> String {
+    let mut out = String::new();
+    write_max6_pvalue(&mut out, pvalue);
+    out
 }
 
 pub(super) fn max6_output_channel_label(
@@ -845,6 +862,106 @@ pub(super) fn format_max6_four_cell_counts(
         "{left0}{right0}:{};{left0}{right1}:{};{left1}{right0}:{};{left1}{right1}:{}",
         counts[0], counts[1], counts[2], counts[3]
     )
+}
+
+/// Zero-allocation combined writer for `"{best_channel}\t{four_cell}"`.
+/// Computes physical site ordering once and matches `max6_output_channel_label`
+/// + `format_max6_four_cell_counts` character-for-character.
+pub(super) fn write_max6_channel_and_four_cell(
+    out: &mut String,
+    channel: &str,
+    counts: [usize; 4],
+    first_site: &GarfieldLogicSite,
+    second_site: &GarfieldLogicSite,
+) {
+    use std::fmt::Write as _;
+    let first_key = (
+        chrom_sort_key(first_site.chrom()),
+        first_site.pos,
+        first_site.snp(),
+    );
+    let second_key = (
+        chrom_sort_key(second_site.chrom()),
+        second_site.pos,
+        second_site.snp(),
+    );
+    let (left_site, right_site, first_is_left) = if first_key <= second_key {
+        (first_site, second_site, true)
+    } else {
+        (second_site, first_site, false)
+    };
+    let left0 = left_site.ref_allele();
+    let left1 = left_site.alt_allele();
+    let right0 = right_site.ref_allele();
+    let right1 = right_site.alt_allele();
+    let hap = |first: usize, second: usize| -> (&str, &str) {
+        let (left, right) = if first_is_left {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        (
+            if left == 0 { left0 } else { left1 },
+            if right == 0 { right0 } else { right1 },
+        )
+    };
+    match channel {
+        "AND00" => {
+            let (l, r) = hap(0, 0);
+            out.push_str("AND(");
+            out.push_str(l);
+            out.push_str(r);
+            out.push(')');
+        }
+        "AND01" => {
+            let (l, r) = hap(0, 1);
+            out.push_str("AND(");
+            out.push_str(l);
+            out.push_str(r);
+            out.push(')');
+        }
+        "AND10" => {
+            let (l, r) = hap(1, 0);
+            out.push_str("AND(");
+            out.push_str(l);
+            out.push_str(r);
+            out.push(')');
+        }
+        "AND11" => {
+            let (l, r) = hap(1, 1);
+            out.push_str("AND(");
+            out.push_str(l);
+            out.push_str(r);
+            out.push(')');
+        }
+        "XOR" => {
+            let (l0, r0) = hap(0, 1);
+            let (l1, r1) = hap(1, 0);
+            let ord = l0
+                .bytes()
+                .chain(r0.bytes())
+                .cmp(l1.bytes().chain(r1.bytes()));
+            let ((a0, a1), (b0, b1)) = if ord.is_le() {
+                ((l0, r0), (l1, r1))
+            } else {
+                ((l1, r1), (l0, r0))
+            };
+            out.push_str("XOR(");
+            out.push_str(a0);
+            out.push_str(a1);
+            out.push(',');
+            out.push_str(b0);
+            out.push_str(b1);
+            out.push(')');
+        }
+        "DOSAGE_PRODUCT" => out.push_str("Dosage"),
+        _ => out.push_str(channel),
+    }
+    let _ = write!(
+        out,
+        "\t{left0}{right0}:{};{left0}{right1}:{};{left1}{right0}:{};{left1}{right1}:{}",
+        counts[0], counts[1], counts[2], counts[3]
+    );
 }
 
 pub(super) fn max6_bonferroni_cutoff(pair_count: usize) -> Result<(f64, f64), String> {

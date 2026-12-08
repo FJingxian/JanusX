@@ -7321,3 +7321,1708 @@ int jx_cuda_bed2bit_max6_pair_blocks_reduce_f32(
 }
 
 } // extern "C"
+
+// =============================================================================
+// GARFIELD GRM-INT Dense P_C CUDA Offload
+// =============================================================================
+
+namespace {
+
+__device__ __forceinline__ double grm_int_warp_reduce_sum_f64(double val) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_down_sync(0xffffffffu, val, offset);
+    }
+    return val;
+}
+
+__device__ __forceinline__ uint32_t grm_int_warp_reduce_sum_u32(uint32_t val) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_down_sync(0xffffffffu, val, offset);
+    }
+    return val;
+}
+
+__device__ __forceinline__ uint8_t grm_int_fwl_score_device(
+    double a00,
+    double a11,
+    double a01,
+    double b0,
+    double b1,
+    double t0,
+    double t1,
+    double q,
+    double c,
+    double interaction_reference,
+    double score_scale,
+    double* out_chisq
+) {
+    constexpr double GRM_INT_DENOMINATOR_EPS = 1.0e-12;
+    const double qnan = __longlong_as_double(0x7ff8000000000000LL);
+    *out_chisq = qnan;
+    if (!isfinite(a00) || !isfinite(a11) || !isfinite(a01) ||
+        !isfinite(b0) || !isfinite(b1) || !isfinite(t0) || !isfinite(t1) ||
+        !isfinite(q) || !isfinite(c) || !isfinite(interaction_reference) ||
+        !isfinite(score_scale) || score_scale <= 0.0) {
+        return 3u;
+    }
+    const double metric_scale = fmax(a00, a11);
+    if (!(a00 > 0.0 && a11 > 0.0 && isfinite(metric_scale) && metric_scale > 0.0)) {
+        return 1u;
+    }
+    const double d0 = a00 / metric_scale;
+    const double d1 = a11 / metric_scale;
+    const double off = a01 / metric_scale;
+    const double relative_det = d0 * d1 - off * off;
+    if (!(isfinite(relative_det) && relative_det > GRM_INT_DENOMINATOR_EPS * d0 * d1)) {
+        return 1u;
+    }
+    const double by0 = b0 / metric_scale;
+    const double by1 = b1 / metric_scale;
+    const double th0 = t0 / metric_scale;
+    const double th1 = t1 / metric_scale;
+    const double beta_y0 = (d1 * by0 - off * by1) / relative_det;
+    const double beta_y1 = (-off * by0 + d0 * by1) / relative_det;
+    const double beta_h0 = (d1 * th0 - off * th1) / relative_det;
+    const double beta_h1 = (-off * th0 + d0 * th1) / relative_det;
+    const double numerator = c - t0 * beta_y0 - t1 * beta_y1;
+    const double denominator = q - t0 * beta_h0 - t1 * beta_h1;
+    const double denominator_scale = fmax(
+        fmax(fabs(q), fabs(t0 * beta_h0)),
+        fmax(fabs(t1 * beta_h1), fabs(interaction_reference))
+    );
+    if (!isfinite(beta_y0) || !isfinite(beta_y1) ||
+        !isfinite(beta_h0) || !isfinite(beta_h1) ||
+        !isfinite(numerator) || !isfinite(denominator)) {
+        return 3u;
+    }
+    if (!(isfinite(denominator_scale) && denominator_scale > 0.0 &&
+          denominator > GRM_INT_DENOMINATOR_EPS * denominator_scale)) {
+        return 2u;
+    }
+    const double chisq = score_scale * numerator * numerator / denominator;
+    if (isfinite(chisq) && chisq >= 0.0) {
+        *out_chisq = chisq;
+        return 0u;
+    }
+    return 3u;
+}
+
+// Kernel 1: Per-endpoint support, b_e = x_e' py, d_e = x_e' metric_diag
+__global__ void grm_int_endpoint_prep_kernel(
+    const uint64_t* __restrict__ ep_bits,
+    const double* __restrict__ d_py,
+    const double* __restrict__ d_metric_diag,
+    uint32_t* __restrict__ out_support,
+    double* __restrict__ out_b,
+    double* __restrict__ out_d,
+    uint32_t ep_count,
+    uint32_t words,
+    uint64_t last_mask
+) {
+    const uint32_t e = blockIdx.x;
+    if (e >= ep_count) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wid = tid >> 5u;
+    const uint64_t* row = ep_bits + static_cast<uint64_t>(e) * static_cast<uint64_t>(words);
+
+    uint32_t loc_sup = 0u;
+    double loc_b = 0.0;
+    double loc_d = 0.0;
+    for (uint32_t w = tid; w < words; w += blockDim.x) {
+        const uint64_t valid = (w + 1u == words) ? last_mask : ~0ull;
+        unsigned long long bw = static_cast<unsigned long long>(row[w] & valid);
+        loc_sup += static_cast<uint32_t>(__popcll(bw));
+        const uint32_t base = w << 6u;
+        while (bw != 0ull) {
+            const uint32_t bit = static_cast<uint32_t>(__ffsll(static_cast<long long>(bw)) - 1);
+            bw &= (bw - 1ull);
+            const uint32_t s = base + bit;
+            loc_b += d_py[s];
+            loc_d += d_metric_diag[s];
+        }
+    }
+
+    loc_sup = grm_int_warp_reduce_sum_u32(loc_sup);
+    loc_b = grm_int_warp_reduce_sum_f64(loc_b);
+    loc_d = grm_int_warp_reduce_sum_f64(loc_d);
+
+    __shared__ uint32_t sh_sup[4];
+    __shared__ double sh_b[4];
+    __shared__ double sh_d[4];
+    if (lane == 0u) {
+        sh_sup[wid] = loc_sup;
+        sh_b[wid] = loc_b;
+        sh_d[wid] = loc_d;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        const uint32_t n_warps = blockDim.x >> 5u;
+        uint32_t tot_sup = 0u;
+        double tot_b = 0.0;
+        double tot_d = 0.0;
+        for (uint32_t w = 0u; w < n_warps; ++w) {
+            tot_sup += sh_sup[w];
+            tot_b += sh_b[w];
+            tot_d += sh_d[w];
+        }
+        out_support[e] = tot_sup;
+        out_b[e] = tot_b;
+        out_d[e] = tot_d;
+    }
+}
+
+// Kernel 2: 1-bit sparse Z = X_endpoints @ P_C (FP64, 16 endpoints x 128 cols per block)
+__global__ void grm_int_sparse_x_pc_kernel(
+    const uint64_t* __restrict__ ep_bits,
+    const uint32_t* __restrict__ ep_support,
+    const double* __restrict__ d_pc,
+    const double* __restrict__ d_z_ones,
+    double* __restrict__ out_z,
+    uint32_t ep_count,
+    uint32_t n,
+    uint32_t words,
+    uint64_t last_mask
+) {
+    constexpr uint32_t E_TILE = 16u;
+    const uint32_t e_base = blockIdx.y * E_TILE;
+    if (e_base >= ep_count) return;
+    const uint32_t cur_e = (ep_count - e_base < E_TILE) ? (ep_count - e_base) : E_TILE;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t col = blockIdx.x * blockDim.x + tid;
+
+    __shared__ uint8_t sh_comp[E_TILE];
+    __shared__ uint64_t sh_bits[E_TILE];
+    __shared__ uint64_t sh_union;
+
+    if (tid < E_TILE) {
+        sh_comp[tid] = (tid < cur_e && ep_support[e_base + tid] > (n >> 1u)) ? 1u : 0u;
+    }
+    __syncthreads();
+
+    double acc[E_TILE];
+    #pragma unroll
+    for (uint32_t k = 0u; k < E_TILE; ++k) {
+        acc[k] = 0.0;
+    }
+
+    for (uint32_t w = 0u; w < words; ++w) {
+        if (tid < E_TILE) {
+            const uint64_t valid = (w + 1u == words) ? last_mask : ~0ull;
+            unsigned long long bw = 0ull;
+            if (tid < cur_e) {
+                uint64_t raw = ep_bits[static_cast<uint64_t>(e_base + tid) * static_cast<uint64_t>(words) + w];
+                if (sh_comp[tid] != 0u) raw = ~raw;
+                bw = static_cast<unsigned long long>(raw & valid);
+            }
+            sh_bits[tid] = static_cast<uint64_t>(bw);
+            unsigned long long u = bw;
+            u |= __shfl_xor_sync(0x0000ffffu, u, 8);
+            u |= __shfl_xor_sync(0x0000ffffu, u, 4);
+            u |= __shfl_xor_sync(0x0000ffffu, u, 2);
+            u |= __shfl_xor_sync(0x0000ffffu, u, 1);
+            if (tid == 0u) {
+                sh_union = static_cast<uint64_t>(u);
+            }
+        }
+        __syncthreads();
+
+        unsigned long long u = static_cast<unsigned long long>(sh_union);
+        const uint32_t row_base = w << 6u;
+        while (u != 0ull) {
+            const uint32_t bit = static_cast<uint32_t>(__ffsll(static_cast<long long>(u)) - 1);
+            u &= (u - 1ull);
+            const uint32_t r = row_base + bit;
+            const double p_val = (col < n)
+                ? d_pc[static_cast<uint64_t>(r) * static_cast<uint64_t>(n) + static_cast<uint64_t>(col)]
+                : 0.0;
+            const uint64_t bmask = 1ull << bit;
+            #pragma unroll
+            for (uint32_t k = 0u; k < E_TILE; ++k) {
+                if ((sh_bits[k] & bmask) != 0ull) {
+                    acc[k] += p_val;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (col < n) {
+        const double z1_c = d_z_ones[col];
+        for (uint32_t k = 0u; k < cur_e; ++k) {
+            const double val = (sh_comp[k] != 0u) ? (z1_c - acc[k]) : acc[k];
+            out_z[static_cast<uint64_t>(e_base + k) * static_cast<uint64_t>(n) + static_cast<uint64_t>(col)] = val;
+        }
+    }
+}
+
+// Kernel 3: Per-endpoint a_diag_e = x_e' z_e and z_sum_e = 1' z_e
+__global__ void grm_int_endpoint_reduce_z_kernel(
+    const uint64_t* __restrict__ ep_bits,
+    const double* __restrict__ d_ep_z,
+    double* __restrict__ out_a_diag,
+    double* __restrict__ out_z_sum,
+    uint32_t ep_count,
+    uint32_t n,
+    uint32_t words
+) {
+    const uint32_t e = blockIdx.x;
+    if (e >= ep_count) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wid = tid >> 5u;
+    const uint64_t* row_bits = ep_bits + static_cast<uint64_t>(e) * static_cast<uint64_t>(words);
+    const double* z_row = d_ep_z + static_cast<uint64_t>(e) * static_cast<uint64_t>(n);
+
+    double loc_a = 0.0;
+    double loc_z = 0.0;
+    for (uint32_t s = tid; s < n; s += blockDim.x) {
+        const double zs = z_row[s];
+        loc_z += zs;
+        if (((row_bits[s >> 6u] >> (s & 63u)) & 1ull) != 0ull) {
+            loc_a += zs;
+        }
+    }
+
+    loc_a = grm_int_warp_reduce_sum_f64(loc_a);
+    loc_z = grm_int_warp_reduce_sum_f64(loc_z);
+
+    __shared__ double sh_a[4];
+    __shared__ double sh_z[4];
+    if (lane == 0u) {
+        sh_a[wid] = loc_a;
+        sh_z[wid] = loc_z;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        const uint32_t n_warps = blockDim.x >> 5u;
+        double tot_a = 0.0;
+        double tot_z = 0.0;
+        for (uint32_t w = 0u; w < n_warps; ++w) {
+            tot_a += sh_a[w];
+            tot_z += sh_z[w];
+        }
+        out_a_diag[e] = tot_a;
+        out_z_sum[e] = tot_z;
+    }
+}
+
+// Kernel 4: Warp-per-pair exact min-cell q_cell + FWL interaction score
+__global__ void grm_int_score_pairs_warp_kernel(
+    const uint64_t* __restrict__ ep_bits,
+    const double* __restrict__ d_ep_z,
+    const uint32_t* __restrict__ ep_support,
+    const double* __restrict__ ep_a_diag,
+    const double* __restrict__ ep_b,
+    const double* __restrict__ ep_d,
+    const double* __restrict__ ep_z_sum,
+    const double* __restrict__ d_pc,
+    const double* __restrict__ d_py,
+    const double* __restrict__ d_metric_diag,
+    const double* __restrict__ d_z_ones,
+    const uint32_t* __restrict__ pairs_ij,
+    double* __restrict__ out_chisq,
+    uint8_t* __restrict__ out_status,
+    uint32_t n_pairs,
+    uint32_t n,
+    uint32_t words,
+    uint64_t last_mask,
+    uint32_t warps_per_block,
+    uint32_t warp_sh_stride_bytes,
+    double ones_z_ones,
+    double py_sum,
+    double d_tot,
+    double score_scale
+) {
+    extern __shared__ uint8_t sh_raw[];
+
+    const uint32_t warp_id = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t pair_idx = blockIdx.x * warps_per_block + warp_id;
+    if (pair_idx >= n_pairs) return;
+
+    uint16_t* s_idx = reinterpret_cast<uint16_t*>(
+        sh_raw + static_cast<size_t>(warp_id) * static_cast<size_t>(warp_sh_stride_bytes)
+    );
+
+    const uint32_t left = pairs_ij[static_cast<uint64_t>(pair_idx) * 2ull + 0ull];
+    const uint32_t right = pairs_ij[static_cast<uint64_t>(pair_idx) * 2ull + 1ull];
+    const uint64_t* row0 = ep_bits + static_cast<uint64_t>(left) * static_cast<uint64_t>(words);
+    const uint64_t* row1 = ep_bits + static_cast<uint64_t>(right) * static_cast<uint64_t>(words);
+    const double* z0 = d_ep_z + static_cast<uint64_t>(left) * static_cast<uint64_t>(n);
+    const double* z1 = d_ep_z + static_cast<uint64_t>(right) * static_cast<uint64_t>(n);
+
+    const uint32_t s0 = ep_support[left];
+    const uint32_t s1 = ep_support[right];
+
+    // 1. Count n11 across words
+    uint32_t loc_n11 = 0u;
+    for (uint32_t w = lane; w < words; w += 32u) {
+        const uint64_t valid = (w + 1u == words) ? last_mask : ~0ull;
+        const unsigned long long inter = static_cast<unsigned long long>(row0[w] & row1[w] & valid);
+        loc_n11 += static_cast<uint32_t>(__popcll(inter));
+    }
+    const uint32_t n11 = __shfl_sync(0xffffffffu, grm_int_warp_reduce_sum_u32(loc_n11), 0);
+
+    const uint32_t counts[4] = { n + n11 - s0 - s1, s1 - n11, s0 - n11, n11 };
+    uint32_t chosen = 0u;
+    for (uint32_t c_idx = 1u; c_idx < 4u; ++c_idx) {
+        if (counts[c_idx] < counts[chosen]) {
+            chosen = c_idx;
+        }
+    }
+
+    // 2. Compact S_min sample indices into per-warp shared memory
+    uint32_t s_len = 0u;
+    for (uint32_t w0 = 0u; w0 < words; w0 += 32u) {
+        const uint32_t w = w0 + lane;
+        unsigned long long sel = 0ull;
+        if (w < words) {
+            const uint64_t valid = (w + 1u == words) ? last_mask : ~0ull;
+            const uint64_t b0_w = row0[w];
+            const uint64_t b1_w = row1[w];
+            uint64_t raw = 0ull;
+            if (chosen == 0u) raw = ~(b0_w | b1_w);
+            else if (chosen == 1u) raw = (~b0_w) & b1_w;
+            else if (chosen == 2u) raw = b0_w & (~b1_w);
+            else raw = b0_w & b1_w;
+            sel = static_cast<unsigned long long>(raw & valid);
+        }
+        const uint32_t cnt = static_cast<uint32_t>(__popcll(sel));
+        uint32_t prefix = cnt;
+        #pragma unroll
+        for (int delta = 1; delta < 32; delta <<= 1) {
+            const uint32_t up = __shfl_up_sync(0xffffffffu, prefix, delta);
+            if (lane >= static_cast<uint32_t>(delta)) {
+                prefix += up;
+            }
+        }
+        uint32_t write_pos = s_len + (prefix - cnt);
+        const uint32_t chunk_total = __shfl_sync(0xffffffffu, prefix, 31);
+        const uint32_t base = w << 6u;
+        while (sel != 0ull) {
+            const uint32_t bit = static_cast<uint32_t>(__ffsll(static_cast<long long>(sel)) - 1);
+            sel &= (sel - 1ull);
+            s_idx[write_pos++] = static_cast<uint16_t>(base + bit);
+        }
+        s_len += chunk_total;
+    }
+    __syncwarp();
+
+    // 3. Exact upper-triangular quadratic form q_cell on S_min (2-row unrolled MLP + __ldg)
+    double loc_q_diag = 0.0;
+    double loc_q_upper = 0.0;
+    uint32_t i = 0u;
+    for (; i + 1u < s_len; i += 2u) {
+        const uint32_t r0 = static_cast<uint32_t>(s_idx[i]);
+        const uint32_t r1 = static_cast<uint32_t>(s_idx[i + 1u]);
+        const double* p_row0 = d_pc + static_cast<uint64_t>(r0) * static_cast<uint64_t>(n);
+        const double* p_row1 = d_pc + static_cast<uint64_t>(r1) * static_cast<uint64_t>(n);
+        if (lane == 0u) {
+            loc_q_diag += __ldg(&p_row0[r0]) + __ldg(&p_row1[r1]);
+            loc_q_upper += __ldg(&p_row0[r1]);
+        }
+        for (uint32_t j = i + 2u + lane; j < s_len; j += 32u) {
+            const uint32_t col = static_cast<uint32_t>(s_idx[j]);
+            loc_q_upper += __ldg(&p_row0[col]) + __ldg(&p_row1[col]);
+        }
+    }
+    if (i < s_len && lane == 0u) {
+        const uint32_t r = static_cast<uint32_t>(s_idx[i]);
+        loc_q_diag += __ldg(&d_pc[static_cast<uint64_t>(r) * static_cast<uint64_t>(n) + static_cast<uint64_t>(r)]);
+    }
+
+    // 4. Pairwise cross-terms a01_lr, a01_rl and 11-cell projections
+    const bool comp0 = (s0 > (n >> 1u));
+    const bool comp1 = (s1 > (n >> 1u));
+    double loc_a01_lr = 0.0;
+    double loc_a01_rl = 0.0;
+    for (uint32_t w = lane; w < words; w += 32u) {
+        const uint64_t valid = (w + 1u == words) ? last_mask : ~0ull;
+        const uint32_t base = w << 6u;
+        unsigned long long sel0 = static_cast<unsigned long long>((comp0 ? ~row0[w] : row0[w]) & valid);
+        while (sel0 != 0ull) {
+            const uint32_t bit = static_cast<uint32_t>(__ffsll(static_cast<long long>(sel0)) - 1);
+            sel0 &= (sel0 - 1ull);
+            loc_a01_lr += z1[base + bit];
+        }
+        unsigned long long sel1 = static_cast<unsigned long long>((comp1 ? ~row1[w] : row1[w]) & valid);
+        while (sel1 != 0ull) {
+            const uint32_t bit = static_cast<uint32_t>(__ffsll(static_cast<long long>(sel1)) - 1);
+            sel1 &= (sel1 - 1ull);
+            loc_a01_rl += z0[base + bit];
+        }
+    }
+
+    double loc_u0 = 0.0;
+    double loc_u1 = 0.0;
+    double loc_w11 = 0.0;
+    double loc_c11 = 0.0;
+    double loc_d11 = 0.0;
+    if (chosen == 3u) {
+        for (uint32_t idx = lane; idx < s_len; idx += 32u) {
+            const uint32_t s = static_cast<uint32_t>(s_idx[idx]);
+            loc_u0 += z0[s];
+            loc_u1 += z1[s];
+            loc_w11 += d_z_ones[s];
+            loc_c11 += d_py[s];
+            loc_d11 += d_metric_diag[s];
+        }
+    } else {
+        for (uint32_t w = lane; w < words; w += 32u) {
+            const uint64_t valid = (w + 1u == words) ? last_mask : ~0ull;
+            unsigned long long sel = static_cast<unsigned long long>(row0[w] & row1[w] & valid);
+            const uint32_t base = w << 6u;
+            while (sel != 0ull) {
+                const uint32_t bit = static_cast<uint32_t>(__ffsll(static_cast<long long>(sel)) - 1);
+                sel &= (sel - 1ull);
+                const uint32_t s = base + bit;
+                loc_u0 += z0[s];
+                loc_u1 += z1[s];
+                loc_w11 += d_z_ones[s];
+                loc_c11 += d_py[s];
+                loc_d11 += d_metric_diag[s];
+            }
+        }
+    }
+
+    const double q_upper = grm_int_warp_reduce_sum_f64(loc_q_upper);
+    const double sum_a01_lr = grm_int_warp_reduce_sum_f64(loc_a01_lr);
+    const double sum_a01_rl = grm_int_warp_reduce_sum_f64(loc_a01_rl);
+    const double u0 = grm_int_warp_reduce_sum_f64(loc_u0);
+    const double u1 = grm_int_warp_reduce_sum_f64(loc_u1);
+    const double w11_z_ones = grm_int_warp_reduce_sum_f64(loc_w11);
+    const double c11 = grm_int_warp_reduce_sum_f64(loc_c11);
+    const double d11 = grm_int_warp_reduce_sum_f64(loc_d11);
+
+    if (lane == 0u) {
+        const double q_cell = loc_q_diag + 2.0 * q_upper;
+        const double m0 = static_cast<double>(s0) / static_cast<double>(n);
+        const double m1 = static_cast<double>(s1) / static_cast<double>(n);
+        const double a00 = ep_a_diag[left];
+        const double a11 = ep_a_diag[right];
+        const double b0 = ep_b[left];
+        const double b1 = ep_b[right];
+        const double d0 = ep_d[left];
+        const double d1 = ep_d[right];
+        const double z_sum_0 = ep_z_sum[left];
+        const double z_sum_1 = ep_z_sum[right];
+
+        const double a01_lr = comp0 ? (z_sum_1 - sum_a01_lr) : sum_a01_lr;
+        const double a01_rl = comp1 ? (z_sum_0 - sum_a01_rl) : sum_a01_rl;
+        const double a01 = 0.5 * (a01_lr + a01_rl);
+
+        double q_11 = q_cell;
+        if (chosen == 0u) {
+            q_11 = q_cell - a00 - a11 - 2.0 * a01 + 2.0 * u0 + 2.0 * u1
+                 - ones_z_ones + 2.0 * z_sum_0 + 2.0 * z_sum_1 - 2.0 * w11_z_ones;
+        } else if (chosen == 1u) {
+            q_11 = q_cell - a11 + 2.0 * u1;
+        } else if (chosen == 2u) {
+            q_11 = q_cell - a00 + 2.0 * u0;
+        }
+
+        const double t0 = u0 - m1 * a00 - m0 * a01 + m0 * m1 * z_sum_0;
+        const double t1 = u1 - m1 * a01 - m0 * a11 + m0 * m1 * z_sum_1;
+        const double q = q_11 - 2.0 * m1 * u0 - 2.0 * m0 * u1
+                       + 2.0 * m0 * m1 * w11_z_ones
+                       + m1 * m1 * a00
+                       + m0 * m0 * a11
+                       + 2.0 * m0 * m1 * a01
+                       - 2.0 * m0 * m1 * m1 * z_sum_0
+                       - 2.0 * m0 * m0 * m1 * z_sum_1
+                       + m0 * m0 * m1 * m1 * ones_z_ones;
+        const double c = c11 - m1 * b0 - m0 * b1 + m0 * m1 * py_sum;
+        const double interaction_reference = (1.0 - 2.0 * m0) * (1.0 - 2.0 * m1) * d11
+                                           + m1 * m1 * (1.0 - 2.0 * m0) * d0
+                                           + m0 * m0 * (1.0 - 2.0 * m1) * d1
+                                           + m0 * m0 * m1 * m1 * d_tot;
+
+        double chisq = 0.0;
+        const uint8_t status = grm_int_fwl_score_device(
+            a00, a11, a01, b0, b1, t0, t1, q, c,
+            interaction_reference, score_scale, &chisq
+        );
+        out_chisq[pair_idx] = chisq;
+        out_status[pair_idx] = status;
+    }
+}
+
+// 8-slice INT8 Ozaki quantization of P_C (column-scaled, 7 bits/slice = 56 bits -> full FP64 accuracy)
+// Stored transposed as d_pc_i8[s * n_pad * n_pad + c * n_pad + r] for CUBLAS_OP_T x CUBLAS_OP_N IMMA.
+constexpr uint32_t GRM_INT_OZAKI_SLICES = 8u;
+
+__global__ void grm_int_ozaki_quantize_pc_kernel(
+    const double* __restrict__ d_pc,
+    int8_t* __restrict__ d_pc_i8,
+    double* __restrict__ d_col_scale0,
+    uint32_t n,
+    uint32_t n_pad
+) {
+    const uint32_t c = blockIdx.x;
+    if (c >= n) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wid = tid >> 5u;
+
+    double loc_max = 0.0;
+    for (uint32_t r = tid; r < n; r += blockDim.x) {
+        const double v = fabs(d_pc[static_cast<uint64_t>(r) * static_cast<uint64_t>(n) + static_cast<uint64_t>(c)]);
+        if (v > loc_max) loc_max = v;
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const double other = __shfl_down_sync(0xffffffffu, loc_max, offset);
+        if (other > loc_max) loc_max = other;
+    }
+    __shared__ double sh_max[8];
+    __shared__ double sh_delta0;
+    if (lane == 0u) {
+        sh_max[wid] = loc_max;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        double m = 0.0;
+        const uint32_t n_warps = blockDim.x >> 5u;
+        for (uint32_t w = 0u; w < n_warps; ++w) {
+            if (sh_max[w] > m) m = sh_max[w];
+        }
+        double d0 = 0.0;
+        if (m > 0.0 && isfinite(m)) {
+            int exp_c = 0;
+            (void)frexp(m, &exp_c);
+            d0 = ldexp(1.0, exp_c - 6);
+        }
+        d_col_scale0[c] = d0;
+        sh_delta0 = d0;
+    }
+    __syncthreads();
+
+    const double delta0 = sh_delta0;
+    if (delta0 == 0.0) return;
+
+    const uint64_t slice_stride = static_cast<uint64_t>(n_pad) * static_cast<uint64_t>(n_pad);
+    const uint64_t col_off = static_cast<uint64_t>(c) * static_cast<uint64_t>(n_pad);
+    constexpr uint32_t kOzakiSlices = 8u;
+    for (uint32_t r = tid; r < n; r += blockDim.x) {
+        double rem = d_pc[static_cast<uint64_t>(r) * static_cast<uint64_t>(n) + static_cast<uint64_t>(c)];
+        double delta = delta0;
+        #pragma unroll
+        for (uint32_t s = 0u; s < kOzakiSlices; ++s) {
+            long long q_ll = llrint(rem / delta);
+            if (q_ll > 64LL) q_ll = 64LL;
+            else if (q_ll < -64LL) q_ll = -64LL;
+            d_pc_i8[static_cast<uint64_t>(s) * slice_stride + col_off + static_cast<uint64_t>(r)] = static_cast<int8_t>(q_ll);
+            rem -= static_cast<double>(q_ll) * delta;
+            delta *= (1.0 / 128.0);
+        }
+    }
+}
+
+__global__ void grm_int_unpack_bits_to_i8_kernel(
+    const uint64_t* __restrict__ ep_bits,
+    int8_t* __restrict__ out_x_i8,
+    uint32_t m_rows,
+    uint32_t m_pad,
+    uint32_t n,
+    uint32_t n_pad,
+    uint32_t words
+) {
+    const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t row = blockIdx.y * blockDim.y + threadIdx.y;
+    if (row >= m_pad || col >= n_pad) return;
+    int8_t v = 0;
+    if (row < m_rows && col < n) {
+        const uint64_t w = ep_bits[static_cast<uint64_t>(row) * static_cast<uint64_t>(words) + (col >> 6u)];
+        v = static_cast<int8_t>((w >> (col & 63u)) & 1ull);
+    }
+    out_x_i8[static_cast<uint64_t>(row) * static_cast<uint64_t>(n_pad) + static_cast<uint64_t>(col)] = v;
+}
+
+__global__ void grm_int_ozaki_accum_i32_to_f64_kernel(
+    const int32_t* __restrict__ z_i32,
+    const double* __restrict__ d_col_scale0,
+    double* __restrict__ out_z_f64,
+    uint32_t m_rows,
+    uint32_t n,
+    uint32_t n_pad,
+    double slice_pow2,
+    uint32_t accumulate
+) {
+    const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t row = blockIdx.y * blockDim.y + threadIdx.y;
+    if (row >= m_rows || col >= n) return;
+    const int32_t q = z_i32[static_cast<uint64_t>(row) * static_cast<uint64_t>(n_pad) + static_cast<uint64_t>(col)];
+    const double term = static_cast<double>(q) * (d_col_scale0[col] * slice_pow2);
+    const uint64_t dst_idx = static_cast<uint64_t>(row) * static_cast<uint64_t>(n) + static_cast<uint64_t>(col);
+    if (accumulate != 0u) {
+        out_z_f64[dst_idx] += term;
+    } else {
+        out_z_f64[dst_idx] = term;
+    }
+}
+
+__global__ void grm_int_cache_store_misses_kernel(
+    const double* __restrict__ miss_z,
+    const uint32_t* __restrict__ miss_support,
+    const double* __restrict__ miss_a_diag,
+    const double* __restrict__ miss_b,
+    const double* __restrict__ miss_d,
+    const double* __restrict__ miss_z_sum,
+    const uint32_t* __restrict__ miss_cache_slot,
+    double* __restrict__ cache_z,
+    uint32_t* __restrict__ cache_support,
+    double* __restrict__ cache_a_diag,
+    double* __restrict__ cache_b,
+    double* __restrict__ cache_d,
+    double* __restrict__ cache_z_sum,
+    uint32_t miss_count,
+    uint32_t n
+) {
+    const uint32_t m = blockIdx.y;
+    if (m >= miss_count) return;
+    const uint32_t dst_slot = miss_cache_slot[m];
+    if (dst_slot == 0xffffffffu) return;
+    const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col < n) {
+        cache_z[static_cast<uint64_t>(dst_slot) * static_cast<uint64_t>(n) + static_cast<uint64_t>(col)] =
+            miss_z[static_cast<uint64_t>(m) * static_cast<uint64_t>(n) + static_cast<uint64_t>(col)];
+    }
+    if (blockIdx.x == 0u && threadIdx.x == 0u) {
+        cache_support[dst_slot] = miss_support[m];
+        cache_a_diag[dst_slot] = miss_a_diag[m];
+        cache_b[dst_slot] = miss_b[m];
+        cache_d[dst_slot] = miss_d[m];
+        cache_z_sum[dst_slot] = miss_z_sum[m];
+    }
+}
+
+__global__ void grm_int_cache_assemble_ep_kernel(
+    const uint32_t* __restrict__ ep_src_tag,
+    const double* __restrict__ cache_z,
+    const uint32_t* __restrict__ cache_support,
+    const double* __restrict__ cache_a_diag,
+    const double* __restrict__ cache_b,
+    const double* __restrict__ cache_d,
+    const double* __restrict__ cache_z_sum,
+    const double* __restrict__ miss_z,
+    const uint32_t* __restrict__ miss_support,
+    const double* __restrict__ miss_a_diag,
+    const double* __restrict__ miss_b,
+    const double* __restrict__ miss_d,
+    const double* __restrict__ miss_z_sum,
+    double* __restrict__ ep_z,
+    uint32_t* __restrict__ ep_support,
+    double* __restrict__ ep_a_diag,
+    double* __restrict__ ep_b,
+    double* __restrict__ ep_d,
+    double* __restrict__ ep_z_sum,
+    uint32_t ep_count,
+    uint32_t n
+) {
+    const uint32_t e = blockIdx.y;
+    if (e >= ep_count) return;
+    const uint32_t tag = ep_src_tag[e];
+    const bool is_hit = ((tag & 0x80000000u) != 0u);
+    const uint32_t src_idx = tag & 0x7fffffffu;
+    const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col < n) {
+        const double* src_z = is_hit
+            ? (cache_z + static_cast<uint64_t>(src_idx) * static_cast<uint64_t>(n))
+            : (miss_z + static_cast<uint64_t>(src_idx) * static_cast<uint64_t>(n));
+        ep_z[static_cast<uint64_t>(e) * static_cast<uint64_t>(n) + static_cast<uint64_t>(col)] = src_z[col];
+    }
+    if (blockIdx.x == 0u && threadIdx.x == 0u) {
+        if (is_hit) {
+            ep_support[e] = cache_support[src_idx];
+            ep_a_diag[e] = cache_a_diag[src_idx];
+            ep_b[e] = cache_b[src_idx];
+            ep_d[e] = cache_d[src_idx];
+            ep_z_sum[e] = cache_z_sum[src_idx];
+        } else {
+            ep_support[e] = miss_support[src_idx];
+            ep_a_diag[e] = miss_a_diag[src_idx];
+            ep_b[e] = miss_b[src_idx];
+            ep_d[e] = miss_d[src_idx];
+            ep_z_sum[e] = miss_z_sum[src_idx];
+        }
+    }
+}
+
+static uint64_t grm_int_hash_bitset(const uint64_t* row, uint32_t words, uint64_t last_mask) {
+    uint64_t h = 0x9e3779b97f4a7c15ull ^ static_cast<uint64_t>(words);
+    for (uint32_t w = 0u; w < words; ++w) {
+        uint64_t v = row[w];
+        if (w + 1u == words) v &= last_mask;
+        v += 0x9e3779b97f4a7c15ull;
+        v = (v ^ (v >> 30u)) * 0xbf58476d1ce4e5b9ull;
+        v = (v ^ (v >> 27u)) * 0x94d049bb133111ebull;
+        v ^= (v >> 31u);
+        h ^= v + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
+    }
+    return h;
+}
+
+static bool grm_int_bitset_equal(
+    const uint64_t* a,
+    const uint64_t* b,
+    uint32_t words,
+    uint64_t last_mask
+) {
+    for (uint32_t w = 0u; w + 1u < words; ++w) {
+        if (a[w] != b[w]) return false;
+    }
+    return (words == 0u) || (((a[words - 1u] ^ b[words - 1u]) & last_mask) == 0ull);
+}
+
+static bool grm_int_env_flag_enabled(const char* name, bool default_val) {
+    const char* raw = std::getenv(name);
+    if (!raw || raw[0] == '\0') return default_val;
+    return !(raw[0] == '0' || raw[0] == 'f' || raw[0] == 'F' || raw[0] == 'n' || raw[0] == 'N');
+}
+
+} // namespace
+
+struct JxCudaGrmIntCtx {
+    int device_id = 0;
+    uint32_t n = 0u;
+    uint32_t n_pad = 0u;
+    uint32_t words = 0u;
+    uint64_t last_mask = ~0ull;
+    double ones_z_ones = 0.0;
+    double py_sum = 0.0;
+    double d_tot = 0.0;
+
+    cudaStream_t stream = nullptr;
+    cublasHandle_t cublas = nullptr;
+    std::mutex mu;
+    bool stream_dirty = false;
+    bool ozaki_ready = false;
+
+    // Trait-resident device buffers
+    void* d_pc = nullptr;
+    void* d_py = nullptr;
+    void* d_metric_diag = nullptr;
+    void* d_z_ones = nullptr;
+
+    // Trait-resident 8-slice INT8 Ozaki P_C buffers
+    void* d_pc_i8 = nullptr;
+    void* d_col_scale0 = nullptr;
+    void* d_x_i8 = nullptr;
+    size_t cap_x_i8 = 0u;
+    void* d_z_i32 = nullptr;
+    size_t cap_z_i32 = 0u;
+
+    // Cross-batch GPU-resident exact bitset-keyed endpoint cache
+    uint32_t cache_cap = 0u;
+    uint32_t cache_epoch = 0u;
+    uint32_t cache_evict_rr = 0u;
+    void* d_cache_z = nullptr;
+    void* d_cache_support = nullptr;
+    void* d_cache_a_diag = nullptr;
+    void* d_cache_b = nullptr;
+    void* d_cache_d = nullptr;
+    void* d_cache_z_sum = nullptr;
+    std::vector<uint64_t> host_cache_bits;
+    std::vector<uint64_t> host_cache_hash;
+    std::vector<uint8_t> host_cache_valid;
+    std::vector<uint32_t> host_slot_epoch;
+
+    // Miss staging buffers (used when cache is active)
+    void* d_miss_bits = nullptr;
+    size_t cap_miss_bits = 0u;
+    void* d_miss_z = nullptr;
+    size_t cap_miss_z = 0u;
+    void* d_miss_support = nullptr;
+    size_t cap_miss_support = 0u;
+    void* d_miss_a_diag = nullptr;
+    size_t cap_miss_a_diag = 0u;
+    void* d_miss_b = nullptr;
+    size_t cap_miss_b = 0u;
+    void* d_miss_d = nullptr;
+    size_t cap_miss_d = 0u;
+    void* d_miss_z_sum = nullptr;
+    size_t cap_miss_z_sum = 0u;
+    void* d_miss_cache_slot = nullptr;
+    size_t cap_miss_cache_slot = 0u;
+    void* d_ep_src_tag = nullptr;
+    size_t cap_ep_src_tag = 0u;
+    std::vector<uint64_t> host_miss_bits;
+    std::vector<uint32_t> host_miss_cache_slot;
+    std::vector<uint64_t> host_miss_hash;
+    std::vector<uint32_t> host_ep_src_tag;
+
+    // Reusable per-batch scratch buffers
+    void* d_ep_bits = nullptr;
+    size_t cap_ep_bits = 0u;
+    void* d_ep_z = nullptr;
+    size_t cap_ep_z = 0u;
+    void* d_ep_support = nullptr;
+    size_t cap_ep_support = 0u;
+    void* d_ep_a_diag = nullptr;
+    size_t cap_ep_a_diag = 0u;
+    void* d_ep_b = nullptr;
+    size_t cap_ep_b = 0u;
+    void* d_ep_d = nullptr;
+    size_t cap_ep_d = 0u;
+    void* d_ep_z_sum = nullptr;
+    size_t cap_ep_z_sum = 0u;
+    void* d_pairs_ij = nullptr;
+    size_t cap_pairs_ij = 0u;
+    void* d_out_chisq = nullptr;
+    size_t cap_out_chisq = 0u;
+    void* d_out_status = nullptr;
+    size_t cap_out_status = 0u;
+
+    // Optional CUDA events for per-stage profiling when JX_GARFIELD_STAGE_PROFILE=1
+    bool prof_enabled = false;
+    cudaEvent_t ev0 = nullptr;
+    cudaEvent_t ev1 = nullptr;
+    cudaEvent_t ev2 = nullptr;
+    cudaEvent_t ev3 = nullptr;
+    cudaEvent_t ev4 = nullptr;
+    uint64_t prof_calls = 0ull;
+    uint64_t prof_endpoints = 0ull;
+    uint64_t prof_cache_hits = 0ull;
+    uint64_t prof_cache_misses = 0ull;
+    uint64_t prof_pairs = 0ull;
+    double prof_total_ms = 0.0;
+    double prof_h2d_prep_ms = 0.0;
+    double prof_xpc_ms = 0.0;
+    double prof_qpairs_ms = 0.0;
+    double prof_d2h_ms = 0.0;
+};
+
+static int grm_int_compute_x_pc_locked(
+    JxCudaGrmIntCtx* g,
+    const uint64_t* d_bits,
+    const uint32_t* d_support,
+    double* d_out_z,
+    uint32_t m_rows,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (m_rows == 0u) return 0;
+    if (g->ozaki_ready && g->cublas != nullptr && g->d_pc_i8 != nullptr && g->d_col_scale0 != nullptr) {
+        const CublasApi& cublas = load_cublas_api();
+        if (cublas.available && cublas.gemm_ex != nullptr) {
+            const uint32_t m_pad = round_up_u32(m_rows, 16u);
+            const uint32_t n_pad = g->n_pad;
+            const size_t x_i8_bytes = static_cast<size_t>(m_pad) * static_cast<size_t>(n_pad) * sizeof(int8_t);
+            const size_t z_i32_bytes = static_cast<size_t>(m_pad) * static_cast<size_t>(n_pad) * sizeof(int32_t);
+            if (ensure_device_buffer(g->d_x_i8, g->cap_x_i8, x_i8_bytes, err_buf, err_cap) &&
+                ensure_device_buffer(g->d_z_i32, g->cap_z_i32, z_i32_bytes, err_buf, err_cap)) {
+                dim3 block_u(32u, 8u, 1u);
+                dim3 grid_u((n_pad + 31u) / 32u, (m_pad + 7u) / 8u, 1u);
+                grm_int_unpack_bits_to_i8_kernel<<<grid_u, block_u, 0, g->stream>>>(
+                    d_bits,
+                    static_cast<int8_t*>(g->d_x_i8),
+                    m_rows,
+                    m_pad,
+                    g->n,
+                    n_pad,
+                    g->words
+                );
+                if (!check_cuda(cudaGetLastError(), "grm_int_unpack_bits_to_i8_kernel", err_buf, err_cap)) {
+                    return -6;
+                }
+
+                const int32_t alpha_i32 = 1;
+                const int32_t beta_i32 = 0;
+                const uint64_t slice_stride = static_cast<uint64_t>(n_pad) * static_cast<uint64_t>(n_pad);
+                const int8_t* pc_i8_base = static_cast<const int8_t*>(g->d_pc_i8);
+                dim3 block_acc(32u, 8u, 1u);
+                dim3 grid_acc((g->n + 31u) / 32u, (m_rows + 7u) / 8u, 1u);
+
+                bool ozaki_ok = true;
+                double slice_pow2 = 1.0;
+                for (uint32_t s = 0u; s < GRM_INT_OZAKI_SLICES; ++s) {
+                    cublasStatus_t st = cublas.gemm_ex(
+                        g->cublas,
+                        CUBLAS_OP_T,
+                        CUBLAS_OP_N,
+                        static_cast<int>(n_pad),
+                        static_cast<int>(m_pad),
+                        static_cast<int>(n_pad),
+                        &alpha_i32,
+                        pc_i8_base + static_cast<uint64_t>(s) * slice_stride,
+                        CUDA_R_8I,
+                        static_cast<int>(n_pad),
+                        g->d_x_i8,
+                        CUDA_R_8I,
+                        static_cast<int>(n_pad),
+                        &beta_i32,
+                        g->d_z_i32,
+                        CUDA_R_32I,
+                        static_cast<int>(n_pad),
+                        CUBLAS_COMPUTE_32I,
+                        CUBLAS_GEMM_DEFAULT_TENSOR_OP
+                    );
+                    if (st != CUBLAS_STATUS_SUCCESS) {
+                        st = cublas.gemm_ex(
+                            g->cublas,
+                            CUBLAS_OP_T,
+                            CUBLAS_OP_N,
+                            static_cast<int>(n_pad),
+                            static_cast<int>(m_pad),
+                            static_cast<int>(n_pad),
+                            &alpha_i32,
+                            pc_i8_base + static_cast<uint64_t>(s) * slice_stride,
+                            CUDA_R_8I,
+                            static_cast<int>(n_pad),
+                            g->d_x_i8,
+                            CUDA_R_8I,
+                            static_cast<int>(n_pad),
+                            &beta_i32,
+                            g->d_z_i32,
+                            CUDA_R_32I,
+                            static_cast<int>(n_pad),
+                            CUBLAS_COMPUTE_32I,
+                            CUBLAS_GEMM_DEFAULT
+                        );
+                    }
+                    if (st != CUBLAS_STATUS_SUCCESS) {
+                        ozaki_ok = false;
+                        g->ozaki_ready = false;
+                        break;
+                    }
+                    grm_int_ozaki_accum_i32_to_f64_kernel<<<grid_acc, block_acc, 0, g->stream>>>(
+                        static_cast<const int32_t*>(g->d_z_i32),
+                        static_cast<const double*>(g->d_col_scale0),
+                        d_out_z,
+                        m_rows,
+                        g->n,
+                        n_pad,
+                        slice_pow2,
+                        (s > 0u) ? 1u : 0u
+                    );
+                    if (!check_cuda(cudaGetLastError(), "grm_int_ozaki_accum_i32_to_f64_kernel", err_buf, err_cap)) {
+                        return -6;
+                    }
+                    slice_pow2 *= (1.0 / 128.0);
+                }
+                if (ozaki_ok) {
+                    return 0;
+                }
+            } else if (err_buf && err_cap > 0u) {
+                err_buf[0] = '\0';
+            }
+        }
+    }
+
+    // Fallback: 1-bit sparse FP64 kernel
+    dim3 grid_xpc((g->n + 127u) / 128u, (m_rows + 15u) / 16u, 1u);
+    grm_int_sparse_x_pc_kernel<<<grid_xpc, 128, 0, g->stream>>>(
+        d_bits,
+        d_support,
+        static_cast<const double*>(g->d_pc),
+        static_cast<const double*>(g->d_z_ones),
+        d_out_z,
+        m_rows,
+        g->n,
+        g->words,
+        g->last_mask
+    );
+    if (!check_cuda(cudaGetLastError(), "grm_int_sparse_x_pc_kernel launch", err_buf, err_cap)) {
+        return -6;
+    }
+    return 0;
+}
+
+extern "C" {
+
+JxCudaGrmIntCtx* jx_cuda_bed2bit_grm_int_create(
+    JxCudaBed2BitCtx* ctx,
+    const double* p_c,
+    const double* projected_y,
+    const double* metric_diag,
+    const double* z_ones,
+    uint32_t n,
+    double ones_z_ones,
+    double py_sum,
+    double d_tot,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !p_c || !projected_y || !metric_diag || !z_ones || n == 0u || n > 65535u) {
+        write_err(err_buf, err_cap, "Invalid arguments to jx_cuda_bed2bit_grm_int_create");
+        return nullptr;
+    }
+    if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) {
+        return nullptr;
+    }
+
+    const size_t pc_bytes = static_cast<size_t>(n) * static_cast<size_t>(n) * sizeof(double);
+    const size_t vec_bytes = static_cast<size_t>(n) * sizeof(double);
+    const size_t alloc_pc = std::max<size_t>(pc_bytes, 64u);
+    const size_t alloc_vec = std::max<size_t>(vec_bytes, 64u);
+    const size_t total_alloc = alloc_pc + alloc_vec * 3u;
+
+    void* d_pc = nullptr;
+    void* d_py = nullptr;
+    void* d_metric_diag = nullptr;
+    void* d_z_ones = nullptr;
+    {
+        std::lock_guard<std::mutex> alloc_lock(cuda_device_alloc_mutex(ctx->device_id));
+        if (!cuda_check_vram_budget_delta(total_alloc, err_buf, err_cap)) {
+            return nullptr;
+        }
+        if (!check_cuda(cudaMalloc(&d_pc, alloc_pc), "cudaMalloc grm_int P_C", err_buf, err_cap) ||
+            !check_cuda(cudaMalloc(&d_py, alloc_vec), "cudaMalloc grm_int py", err_buf, err_cap) ||
+            !check_cuda(cudaMalloc(&d_metric_diag, alloc_vec), "cudaMalloc grm_int metric_diag", err_buf, err_cap) ||
+            !check_cuda(cudaMalloc(&d_z_ones, alloc_vec), "cudaMalloc grm_int z_ones", err_buf, err_cap)) {
+            if (d_pc) cudaFree(d_pc);
+            if (d_py) cudaFree(d_py);
+            if (d_metric_diag) cudaFree(d_metric_diag);
+            if (d_z_ones) cudaFree(d_z_ones);
+            return nullptr;
+        }
+    }
+
+    cudaStream_t stream = nullptr;
+    if (!check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cudaStreamCreateWithFlags grm_int", err_buf, err_cap)) {
+        cudaFree(d_pc);
+        cudaFree(d_py);
+        cudaFree(d_metric_diag);
+        cudaFree(d_z_ones);
+        return nullptr;
+    }
+
+    if (!check_cuda(cudaMemcpyAsync(d_pc, p_c, pc_bytes, cudaMemcpyHostToDevice, stream), "H2D grm_int P_C", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(d_py, projected_y, vec_bytes, cudaMemcpyHostToDevice, stream), "H2D grm_int py", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(d_metric_diag, metric_diag, vec_bytes, cudaMemcpyHostToDevice, stream), "H2D grm_int metric_diag", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(d_z_ones, z_ones, vec_bytes, cudaMemcpyHostToDevice, stream), "H2D grm_int z_ones", err_buf, err_cap) ||
+        !check_cuda(cudaStreamSynchronize(stream), "sync grm_int create", err_buf, err_cap)) {
+        cudaStreamDestroy(stream);
+        cudaFree(d_pc);
+        cudaFree(d_py);
+        cudaFree(d_metric_diag);
+        cudaFree(d_z_ones);
+        return nullptr;
+    }
+
+    auto* g = new JxCudaGrmIntCtx();
+    g->device_id = ctx->device_id;
+    g->n = n;
+    g->n_pad = round_up_u32(n, 16u);
+    g->words = (n + 63u) / 64u;
+    const uint32_t rem = n % 64u;
+    g->last_mask = (rem == 0u) ? ~0ull : ((1ull << rem) - 1ull);
+    g->ones_z_ones = ones_z_ones;
+    g->py_sum = py_sum;
+    g->d_tot = d_tot;
+    g->stream = stream;
+    g->d_pc = d_pc;
+    g->d_py = d_py;
+    g->d_metric_diag = d_metric_diag;
+    g->d_z_ones = d_z_ones;
+
+    // Opportunistically initialize dedicated cuBLAS handle + 8-slice INT8 Ozaki P_C.
+    const CublasApi& cublas = load_cublas_api();
+    if (grm_int_env_flag_enabled("JX_GARFIELD_GRM_INT_OZAKI", true) && cublas.available && cublas.gemm_ex != nullptr) {
+        cublasHandle_t h = nullptr;
+        if (cublas.create(&h) == CUBLAS_STATUS_SUCCESS && cublas.set_stream(h, stream) == CUBLAS_STATUS_SUCCESS) {
+            const size_t pc_i8_bytes = static_cast<size_t>(GRM_INT_OZAKI_SLICES)
+                * static_cast<size_t>(g->n_pad) * static_cast<size_t>(g->n_pad) * sizeof(int8_t);
+            const size_t alloc_pc_i8 = std::max<size_t>(pc_i8_bytes, 64u);
+            const size_t alloc_scale = std::max<size_t>(vec_bytes, 64u);
+            void* d_pc_i8 = nullptr;
+            void* d_col_scale0 = nullptr;
+            char tmp_err[128] = {0};
+            bool alloc_ok = false;
+            {
+                std::lock_guard<std::mutex> alloc_lock(cuda_device_alloc_mutex(ctx->device_id));
+                if (cuda_check_vram_budget_delta(alloc_pc_i8 + alloc_scale, tmp_err, sizeof(tmp_err)) &&
+                    cudaMalloc(&d_pc_i8, alloc_pc_i8) == cudaSuccess &&
+                    cudaMalloc(&d_col_scale0, alloc_scale) == cudaSuccess) {
+                    alloc_ok = true;
+                }
+            }
+            if (alloc_ok) {
+                if (cudaMemsetAsync(d_pc_i8, 0, pc_i8_bytes, stream) == cudaSuccess) {
+                    grm_int_ozaki_quantize_pc_kernel<<<n, 256, 0, stream>>>(
+                        static_cast<const double*>(d_pc),
+                        static_cast<int8_t*>(d_pc_i8),
+                        static_cast<double*>(d_col_scale0),
+                        n,
+                        g->n_pad
+                    );
+                    if (cudaGetLastError() == cudaSuccess && cudaStreamSynchronize(stream) == cudaSuccess) {
+                        g->cublas = h;
+                        g->d_pc_i8 = d_pc_i8;
+                        g->d_col_scale0 = d_col_scale0;
+                        g->ozaki_ready = true;
+                    }
+                }
+            }
+            if (!g->ozaki_ready) {
+                if (d_pc_i8) cudaFree(d_pc_i8);
+                if (d_col_scale0) cudaFree(d_col_scale0);
+                if (cublas.destroy) cublas.destroy(h);
+            }
+        } else if (h && cublas.destroy) {
+            cublas.destroy(h);
+        }
+    }
+
+    // Opt-in GPU-resident 2-way endpoint Z cache (up to 256 MiB / 12.5% free VRAM).
+    // Disabled by default because streaming window scans typically have ~1% cross-batch
+    // endpoint reuse; enable via JX_GARFIELD_GRM_INT_CACHE=1 when reuse is high.
+    if (grm_int_env_flag_enabled("JX_GARFIELD_GRM_INT_CACHE", false)) {
+        size_t free_mem = 0u;
+        size_t total_mem = 0u;
+        if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess && free_mem > 0u) {
+            const size_t max_cache_bytes = std::min<size_t>(256ull * 1024ull * 1024ull, free_mem / 8u);
+            const size_t per_slot = static_cast<size_t>(n) * sizeof(double) + sizeof(uint32_t) + 4u * sizeof(double);
+            uint32_t chosen_cap = 0u;
+            const uint32_t candidates[3] = { 8192u, 4096u, 2048u };
+            for (uint32_t cap : candidates) {
+                if (static_cast<size_t>(cap) * per_slot <= max_cache_bytes) {
+                    chosen_cap = cap;
+                    break;
+                }
+            }
+            if (chosen_cap > 0u) {
+                const size_t cz_bytes = static_cast<size_t>(chosen_cap) * static_cast<size_t>(n) * sizeof(double);
+                const size_t cu32_bytes = static_cast<size_t>(chosen_cap) * sizeof(uint32_t);
+                const size_t cf64_bytes = static_cast<size_t>(chosen_cap) * sizeof(double);
+                const size_t tot_cache = cz_bytes + cu32_bytes + 4u * cf64_bytes;
+                char tmp_err[128] = {0};
+                std::lock_guard<std::mutex> alloc_lock(cuda_device_alloc_mutex(ctx->device_id));
+                if (cuda_check_vram_budget_delta(tot_cache, tmp_err, sizeof(tmp_err))) {
+                    if (cudaMalloc(&g->d_cache_z, cz_bytes) == cudaSuccess &&
+                        cudaMalloc(&g->d_cache_support, cu32_bytes) == cudaSuccess &&
+                        cudaMalloc(&g->d_cache_a_diag, cf64_bytes) == cudaSuccess &&
+                        cudaMalloc(&g->d_cache_b, cf64_bytes) == cudaSuccess &&
+                        cudaMalloc(&g->d_cache_d, cf64_bytes) == cudaSuccess &&
+                        cudaMalloc(&g->d_cache_z_sum, cf64_bytes) == cudaSuccess) {
+                        g->cache_cap = chosen_cap;
+                        g->host_cache_bits.assign(static_cast<size_t>(chosen_cap) * static_cast<size_t>(g->words), 0ull);
+                        g->host_cache_hash.assign(chosen_cap, 0ull);
+                        g->host_cache_valid.assign(chosen_cap, 0u);
+                        g->host_slot_epoch.assign(chosen_cap, 0u);
+                    } else {
+                        if (g->d_cache_z) { cudaFree(g->d_cache_z); g->d_cache_z = nullptr; }
+                        if (g->d_cache_support) { cudaFree(g->d_cache_support); g->d_cache_support = nullptr; }
+                        if (g->d_cache_a_diag) { cudaFree(g->d_cache_a_diag); g->d_cache_a_diag = nullptr; }
+                        if (g->d_cache_b) { cudaFree(g->d_cache_b); g->d_cache_b = nullptr; }
+                        if (g->d_cache_d) { cudaFree(g->d_cache_d); g->d_cache_d = nullptr; }
+                        if (g->d_cache_z_sum) { cudaFree(g->d_cache_z_sum); g->d_cache_z_sum = nullptr; }
+                    }
+                }
+            }
+        }
+    }
+
+    const char* prof_env = std::getenv("JX_GARFIELD_STAGE_PROFILE");
+    if (prof_env != nullptr && prof_env[0] == '1' && prof_env[1] == '\0') {
+        if (cudaEventCreate(&g->ev0) == cudaSuccess &&
+            cudaEventCreate(&g->ev1) == cudaSuccess &&
+            cudaEventCreate(&g->ev2) == cudaSuccess &&
+            cudaEventCreate(&g->ev3) == cudaSuccess &&
+            cudaEventCreate(&g->ev4) == cudaSuccess) {
+            g->prof_enabled = true;
+        }
+    }
+    return g;
+}
+
+void jx_cuda_bed2bit_grm_int_destroy(JxCudaGrmIntCtx* g) {
+    if (!g) return;
+    bool dev_ok = true;
+    if (g->device_id >= 0) {
+        dev_ok = (cudaSetDevice(g->device_id) == cudaSuccess);
+    }
+    if (g->stream) {
+        if (!dev_ok || cudaStreamSynchronize(g->stream) != cudaSuccess) {
+            return;
+        }
+    }
+    const char* prof_env = std::getenv("JX_GARFIELD_STAGE_PROFILE");
+    if (prof_env != nullptr && prof_env[0] == '1' && prof_env[1] == '\0' && g->prof_calls > 0ull) {
+        const double hit_pct = (g->prof_endpoints > 0ull)
+            ? (100.0 * static_cast<double>(g->prof_cache_hits) / static_cast<double>(g->prof_endpoints))
+            : 0.0;
+        std::fprintf(
+            stderr,
+            "[GRM-INT-CUDA] n=%u mode=%s cache_cap=%u batches=%llu endpoints=%llu (hit=%.1f%% misses=%llu) pairs=%llu total=%.3fs (h2d_prep=%.3fs x_pc=%.3fs q_pairs=%.3fs d2h=%.3fs)\n",
+            g->n,
+            g->ozaki_ready ? "ozaki_i8" : "sparse_f64",
+            g->cache_cap,
+            static_cast<unsigned long long>(g->prof_calls),
+            static_cast<unsigned long long>(g->prof_endpoints),
+            hit_pct,
+            static_cast<unsigned long long>(g->prof_cache_misses),
+            static_cast<unsigned long long>(g->prof_pairs),
+            g->prof_total_ms * 1e-3,
+            g->prof_h2d_prep_ms * 1e-3,
+            g->prof_xpc_ms * 1e-3,
+            g->prof_qpairs_ms * 1e-3,
+            g->prof_d2h_ms * 1e-3
+        );
+    }
+    if (g->ev0) cudaEventDestroy(g->ev0);
+    if (g->ev1) cudaEventDestroy(g->ev1);
+    if (g->ev2) cudaEventDestroy(g->ev2);
+    if (g->ev3) cudaEventDestroy(g->ev3);
+    if (g->ev4) cudaEventDestroy(g->ev4);
+    if (g->d_pc) cudaFree(g->d_pc);
+    if (g->d_py) cudaFree(g->d_py);
+    if (g->d_metric_diag) cudaFree(g->d_metric_diag);
+    if (g->d_z_ones) cudaFree(g->d_z_ones);
+    if (g->d_pc_i8) cudaFree(g->d_pc_i8);
+    if (g->d_col_scale0) cudaFree(g->d_col_scale0);
+    if (g->d_x_i8) cudaFree(g->d_x_i8);
+    if (g->d_z_i32) cudaFree(g->d_z_i32);
+    if (g->d_cache_z) cudaFree(g->d_cache_z);
+    if (g->d_cache_support) cudaFree(g->d_cache_support);
+    if (g->d_cache_a_diag) cudaFree(g->d_cache_a_diag);
+    if (g->d_cache_b) cudaFree(g->d_cache_b);
+    if (g->d_cache_d) cudaFree(g->d_cache_d);
+    if (g->d_cache_z_sum) cudaFree(g->d_cache_z_sum);
+    if (g->d_miss_bits) cudaFree(g->d_miss_bits);
+    if (g->d_miss_z) cudaFree(g->d_miss_z);
+    if (g->d_miss_support) cudaFree(g->d_miss_support);
+    if (g->d_miss_a_diag) cudaFree(g->d_miss_a_diag);
+    if (g->d_miss_b) cudaFree(g->d_miss_b);
+    if (g->d_miss_d) cudaFree(g->d_miss_d);
+    if (g->d_miss_z_sum) cudaFree(g->d_miss_z_sum);
+    if (g->d_miss_cache_slot) cudaFree(g->d_miss_cache_slot);
+    if (g->d_ep_src_tag) cudaFree(g->d_ep_src_tag);
+    if (g->d_ep_bits) cudaFree(g->d_ep_bits);
+    if (g->d_ep_z) cudaFree(g->d_ep_z);
+    if (g->d_ep_support) cudaFree(g->d_ep_support);
+    if (g->d_ep_a_diag) cudaFree(g->d_ep_a_diag);
+    if (g->d_ep_b) cudaFree(g->d_ep_b);
+    if (g->d_ep_d) cudaFree(g->d_ep_d);
+    if (g->d_ep_z_sum) cudaFree(g->d_ep_z_sum);
+    if (g->d_pairs_ij) cudaFree(g->d_pairs_ij);
+    if (g->d_out_chisq) cudaFree(g->d_out_chisq);
+    if (g->d_out_status) cudaFree(g->d_out_status);
+    if (g->cublas) {
+        const CublasApi& cublas = load_cublas_api();
+        if (cublas.destroy) cublas.destroy(g->cublas);
+    }
+    if (g->stream) cudaStreamDestroy(g->stream);
+    delete g;
+}
+
+int jx_cuda_bed2bit_grm_int_score_batch(
+    JxCudaGrmIntCtx* g,
+    const uint64_t* ep_bits,
+    uint32_t ep_count,
+    const uint32_t* pairs_ij,
+    uint32_t n_pairs,
+    double score_scale,
+    double* out_chisq,
+    uint8_t* out_status,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!g || !ep_bits || !pairs_ij || !out_chisq || !out_status) {
+        write_err(err_buf, err_cap, "Null argument to jx_cuda_bed2bit_grm_int_score_batch");
+        return -1;
+    }
+    if (n_pairs == 0u) return 0;
+    if (ep_count == 0u) {
+        write_err(err_buf, err_cap, "ep_count == 0 with n_pairs > 0 in grm_int_score_batch");
+        return -2;
+    }
+    if (!bind_cuda_device(g->device_id, err_buf, err_cap)) {
+        return -3;
+    }
+
+    std::lock_guard<std::mutex> lock(g->mu);
+    if (g->stream_dirty) {
+        if (!check_cuda(cudaStreamSynchronize(g->stream), "sync dirty grm_int stream", err_buf, err_cap)) {
+            return -7;
+        }
+        g->stream_dirty = false;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    bool cache_store_enqueued = false;
+    auto fail_drain = [&](int rc) -> int {
+        if (cache_store_enqueued) {
+            for (uint32_t dst : g->host_miss_cache_slot) {
+                if (dst != 0xffffffffu && dst < g->host_cache_valid.size()) {
+                    g->host_cache_valid[dst] = 0u;
+                }
+            }
+        }
+        if (cudaStreamSynchronize(g->stream) != cudaSuccess) {
+            g->stream_dirty = true;
+        }
+        return rc;
+    };
+
+    const size_t ep_bits_bytes = static_cast<size_t>(ep_count) * static_cast<size_t>(g->words) * sizeof(uint64_t);
+    const size_t ep_z_bytes = static_cast<size_t>(ep_count) * static_cast<size_t>(g->n) * sizeof(double);
+    const size_t ep_u32_bytes = static_cast<size_t>(ep_count) * sizeof(uint32_t);
+    const size_t ep_f64_bytes = static_cast<size_t>(ep_count) * sizeof(double);
+    const size_t pairs_bytes = static_cast<size_t>(n_pairs) * 2u * sizeof(uint32_t);
+    const size_t chisq_bytes = static_cast<size_t>(n_pairs) * sizeof(double);
+    const size_t status_bytes = static_cast<size_t>(n_pairs) * sizeof(uint8_t);
+
+    if (!ensure_device_buffer(g->d_ep_bits, g->cap_ep_bits, ep_bits_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(g->d_ep_z, g->cap_ep_z, ep_z_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(g->d_ep_support, g->cap_ep_support, ep_u32_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(g->d_ep_a_diag, g->cap_ep_a_diag, ep_f64_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(g->d_ep_b, g->cap_ep_b, ep_f64_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(g->d_ep_d, g->cap_ep_d, ep_f64_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(g->d_ep_z_sum, g->cap_ep_z_sum, ep_f64_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(g->d_pairs_ij, g->cap_pairs_ij, pairs_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(g->d_out_chisq, g->cap_out_chisq, chisq_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(g->d_out_status, g->cap_out_status, status_bytes, err_buf, err_cap)) {
+        return -4;
+    }
+
+    const bool use_cache = (g->cache_cap > 0u);
+    uint32_t miss_count = ep_count;
+    uint32_t hit_count = 0u;
+    if (use_cache) {
+        g->cache_epoch += 1u;
+        if (g->cache_epoch == 0u) {
+            std::fill(g->host_slot_epoch.begin(), g->host_slot_epoch.end(), 0u);
+            g->cache_epoch = 1u;
+        }
+        const uint32_t mask = g->cache_cap - 1u;
+        const uint32_t epoch = g->cache_epoch;
+        g->host_ep_src_tag.resize(ep_count);
+        g->host_miss_bits.clear();
+        g->host_miss_cache_slot.clear();
+        g->host_miss_hash.clear();
+
+        // Pass 1: Probe all hits first and pin their cache slots with `epoch`
+        // so Pass 2 victim selection can never evict a slot hit later in the same batch.
+        struct PendingMiss {
+            uint32_t e;
+            uint32_t s0;
+            uint32_t s1;
+            uint64_t h;
+        };
+        std::vector<PendingMiss> pending_misses;
+        pending_misses.reserve(ep_count);
+
+        for (uint32_t e = 0u; e < ep_count; ++e) {
+            const uint64_t* row = ep_bits + static_cast<size_t>(e) * static_cast<size_t>(g->words);
+            const uint64_t h = grm_int_hash_bitset(row, g->words, g->last_mask);
+            const uint32_t s0 = static_cast<uint32_t>(h) & mask;
+            const uint32_t s1 = static_cast<uint32_t>(h >> 16u) & mask;
+            uint32_t hit_slot = 0xffffffffu;
+            if (g->host_cache_valid[s0] != 0u && g->host_cache_hash[s0] == h &&
+                grm_int_bitset_equal(row, &g->host_cache_bits[static_cast<size_t>(s0) * g->words], g->words, g->last_mask)) {
+                hit_slot = s0;
+            } else if (s1 != s0 && g->host_cache_valid[s1] != 0u && g->host_cache_hash[s1] == h &&
+                grm_int_bitset_equal(row, &g->host_cache_bits[static_cast<size_t>(s1) * g->words], g->words, g->last_mask)) {
+                hit_slot = s1;
+            }
+            if (hit_slot != 0xffffffffu) {
+                g->host_slot_epoch[hit_slot] = epoch;
+                g->host_ep_src_tag[e] = 0x80000000u | hit_slot;
+                hit_count += 1u;
+            } else {
+                pending_misses.push_back(PendingMiss{ e, s0, s1, h });
+            }
+        }
+
+        // Pass 2: Assign unique non-pinned victim slots for misses.
+        for (const PendingMiss& pm : pending_misses) {
+            const uint64_t* row = ep_bits + static_cast<size_t>(pm.e) * static_cast<size_t>(g->words);
+            const uint32_t m_idx = static_cast<uint32_t>(g->host_miss_cache_slot.size());
+            g->host_ep_src_tag[pm.e] = m_idx;
+            const size_t old_sz = g->host_miss_bits.size();
+            g->host_miss_bits.resize(old_sz + g->words);
+            std::memcpy(&g->host_miss_bits[old_sz], row, static_cast<size_t>(g->words) * sizeof(uint64_t));
+            g->host_miss_bits[old_sz + g->words - 1u] &= g->last_mask;
+
+            uint32_t victim = 0xffffffffu;
+            if (g->host_slot_epoch[pm.s0] != epoch && g->host_cache_valid[pm.s0] == 0u) {
+                victim = pm.s0;
+            } else if (g->host_slot_epoch[pm.s1] != epoch && g->host_cache_valid[pm.s1] == 0u) {
+                victim = pm.s1;
+            } else {
+                const uint32_t pref = ((g->cache_evict_rr++ & 1u) != 0u) ? pm.s1 : pm.s0;
+                const uint32_t alt = (pref == pm.s0) ? pm.s1 : pm.s0;
+                if (g->host_slot_epoch[pref] != epoch) victim = pref;
+                else if (g->host_slot_epoch[alt] != epoch) victim = alt;
+            }
+            if (victim != 0xffffffffu) {
+                g->host_slot_epoch[victim] = epoch;
+            }
+            g->host_miss_cache_slot.push_back(victim);
+            g->host_miss_hash.push_back(pm.h);
+        }
+        miss_count = static_cast<uint32_t>(g->host_miss_cache_slot.size());
+    }
+
+    if (g->prof_enabled) (void)cudaEventRecord(g->ev0, g->stream);
+
+    if (!check_cuda(cudaMemcpyAsync(g->d_ep_bits, ep_bits, ep_bits_bytes, cudaMemcpyHostToDevice, g->stream), "H2D grm_int ep_bits", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(g->d_pairs_ij, pairs_ij, pairs_bytes, cudaMemcpyHostToDevice, g->stream), "H2D grm_int pairs_ij", err_buf, err_cap)) {
+        return fail_drain(-5);
+    }
+
+    if (use_cache) {
+        if (!ensure_device_buffer(g->d_ep_src_tag, g->cap_ep_src_tag, ep_u32_bytes, err_buf, err_cap) ||
+            !check_cuda(cudaMemcpyAsync(g->d_ep_src_tag, g->host_ep_src_tag.data(), ep_u32_bytes, cudaMemcpyHostToDevice, g->stream), "H2D grm_int ep_src_tag", err_buf, err_cap)) {
+            return fail_drain(-5);
+        }
+        if (miss_count > 0u) {
+            const size_t mb_bytes = static_cast<size_t>(miss_count) * static_cast<size_t>(g->words) * sizeof(uint64_t);
+            const size_t mz_bytes = static_cast<size_t>(miss_count) * static_cast<size_t>(g->n) * sizeof(double);
+            const size_t mu32_bytes = static_cast<size_t>(miss_count) * sizeof(uint32_t);
+            const size_t mf64_bytes = static_cast<size_t>(miss_count) * sizeof(double);
+            if (!ensure_device_buffer(g->d_miss_bits, g->cap_miss_bits, mb_bytes, err_buf, err_cap) ||
+                !ensure_device_buffer(g->d_miss_z, g->cap_miss_z, mz_bytes, err_buf, err_cap) ||
+                !ensure_device_buffer(g->d_miss_support, g->cap_miss_support, mu32_bytes, err_buf, err_cap) ||
+                !ensure_device_buffer(g->d_miss_a_diag, g->cap_miss_a_diag, mf64_bytes, err_buf, err_cap) ||
+                !ensure_device_buffer(g->d_miss_b, g->cap_miss_b, mf64_bytes, err_buf, err_cap) ||
+                !ensure_device_buffer(g->d_miss_d, g->cap_miss_d, mf64_bytes, err_buf, err_cap) ||
+                !ensure_device_buffer(g->d_miss_z_sum, g->cap_miss_z_sum, mf64_bytes, err_buf, err_cap) ||
+                !ensure_device_buffer(g->d_miss_cache_slot, g->cap_miss_cache_slot, mu32_bytes, err_buf, err_cap)) {
+                return fail_drain(-4);
+            }
+            if (!check_cuda(cudaMemcpyAsync(g->d_miss_bits, g->host_miss_bits.data(), mb_bytes, cudaMemcpyHostToDevice, g->stream), "H2D grm_int miss_bits", err_buf, err_cap) ||
+                !check_cuda(cudaMemcpyAsync(g->d_miss_cache_slot, g->host_miss_cache_slot.data(), mu32_bytes, cudaMemcpyHostToDevice, g->stream), "H2D grm_int miss_slot", err_buf, err_cap)) {
+                return fail_drain(-5);
+            }
+            grm_int_endpoint_prep_kernel<<<miss_count, 128, 0, g->stream>>>(
+                static_cast<const uint64_t*>(g->d_miss_bits),
+                static_cast<const double*>(g->d_py),
+                static_cast<const double*>(g->d_metric_diag),
+                static_cast<uint32_t*>(g->d_miss_support),
+                static_cast<double*>(g->d_miss_b),
+                static_cast<double*>(g->d_miss_d),
+                miss_count,
+                g->words,
+                g->last_mask
+            );
+            if (!check_cuda(cudaGetLastError(), "grm_int_endpoint_prep_kernel launch", err_buf, err_cap)) {
+                return fail_drain(-6);
+            }
+        }
+        if (g->prof_enabled) (void)cudaEventRecord(g->ev1, g->stream);
+
+        if (miss_count > 0u) {
+            int xpc_rc = grm_int_compute_x_pc_locked(
+                g,
+                static_cast<const uint64_t*>(g->d_miss_bits),
+                static_cast<const uint32_t*>(g->d_miss_support),
+                static_cast<double*>(g->d_miss_z),
+                miss_count,
+                err_buf,
+                err_cap
+            );
+            if (xpc_rc != 0) {
+                return fail_drain(xpc_rc);
+            }
+            grm_int_endpoint_reduce_z_kernel<<<miss_count, 128, 0, g->stream>>>(
+                static_cast<const uint64_t*>(g->d_miss_bits),
+                static_cast<const double*>(g->d_miss_z),
+                static_cast<double*>(g->d_miss_a_diag),
+                static_cast<double*>(g->d_miss_z_sum),
+                miss_count,
+                g->n,
+                g->words
+            );
+            if (!check_cuda(cudaGetLastError(), "grm_int_endpoint_reduce_z_kernel launch", err_buf, err_cap)) {
+                return fail_drain(-6);
+            }
+        }
+        // Assemble ep_* from cache hits + fresh misses BEFORE writing misses back to d_cache_*.
+        dim3 grid_asm((g->n + 255u) / 256u, ep_count, 1u);
+        grm_int_cache_assemble_ep_kernel<<<grid_asm, 256, 0, g->stream>>>(
+            static_cast<const uint32_t*>(g->d_ep_src_tag),
+            static_cast<const double*>(g->d_cache_z),
+            static_cast<const uint32_t*>(g->d_cache_support),
+            static_cast<const double*>(g->d_cache_a_diag),
+            static_cast<const double*>(g->d_cache_b),
+            static_cast<const double*>(g->d_cache_d),
+            static_cast<const double*>(g->d_cache_z_sum),
+            static_cast<const double*>(g->d_miss_z),
+            static_cast<const uint32_t*>(g->d_miss_support),
+            static_cast<const double*>(g->d_miss_a_diag),
+            static_cast<const double*>(g->d_miss_b),
+            static_cast<const double*>(g->d_miss_d),
+            static_cast<const double*>(g->d_miss_z_sum),
+            static_cast<double*>(g->d_ep_z),
+            static_cast<uint32_t*>(g->d_ep_support),
+            static_cast<double*>(g->d_ep_a_diag),
+            static_cast<double*>(g->d_ep_b),
+            static_cast<double*>(g->d_ep_d),
+            static_cast<double*>(g->d_ep_z_sum),
+            ep_count,
+            g->n
+        );
+        if (!check_cuda(cudaGetLastError(), "grm_int_cache_assemble_ep_kernel launch", err_buf, err_cap)) {
+            return fail_drain(-6);
+        }
+        if (miss_count > 0u) {
+            dim3 grid_store((g->n + 255u) / 256u, miss_count, 1u);
+            grm_int_cache_store_misses_kernel<<<grid_store, 256, 0, g->stream>>>(
+                static_cast<const double*>(g->d_miss_z),
+                static_cast<const uint32_t*>(g->d_miss_support),
+                static_cast<const double*>(g->d_miss_a_diag),
+                static_cast<const double*>(g->d_miss_b),
+                static_cast<const double*>(g->d_miss_d),
+                static_cast<const double*>(g->d_miss_z_sum),
+                static_cast<const uint32_t*>(g->d_miss_cache_slot),
+                static_cast<double*>(g->d_cache_z),
+                static_cast<uint32_t*>(g->d_cache_support),
+                static_cast<double*>(g->d_cache_a_diag),
+                static_cast<double*>(g->d_cache_b),
+                static_cast<double*>(g->d_cache_d),
+                static_cast<double*>(g->d_cache_z_sum),
+                miss_count,
+                g->n
+            );
+            if (!check_cuda(cudaGetLastError(), "grm_int_cache_store_misses_kernel launch", err_buf, err_cap)) {
+                return fail_drain(-6);
+            }
+            cache_store_enqueued = true;
+        }
+        if (g->prof_enabled) (void)cudaEventRecord(g->ev2, g->stream);
+    } else {
+        // Kernel 1: per-endpoint support, b_e, d_e
+        grm_int_endpoint_prep_kernel<<<ep_count, 128, 0, g->stream>>>(
+            static_cast<const uint64_t*>(g->d_ep_bits),
+            static_cast<const double*>(g->d_py),
+            static_cast<const double*>(g->d_metric_diag),
+            static_cast<uint32_t*>(g->d_ep_support),
+            static_cast<double*>(g->d_ep_b),
+            static_cast<double*>(g->d_ep_d),
+            ep_count,
+            g->words,
+            g->last_mask
+        );
+        if (!check_cuda(cudaGetLastError(), "grm_int_endpoint_prep_kernel launch", err_buf, err_cap)) {
+            return fail_drain(-6);
+        }
+        if (g->prof_enabled) (void)cudaEventRecord(g->ev1, g->stream);
+
+        // Kernel 2: Ozaki INT8 Tensor Core GEMM (or 1-bit sparse FP64 fallback) for Z = X_endpoints @ P_C
+        int xpc_rc = grm_int_compute_x_pc_locked(
+            g,
+            static_cast<const uint64_t*>(g->d_ep_bits),
+            static_cast<const uint32_t*>(g->d_ep_support),
+            static_cast<double*>(g->d_ep_z),
+            ep_count,
+            err_buf,
+            err_cap
+        );
+        if (xpc_rc != 0) {
+            return fail_drain(xpc_rc);
+        }
+
+        // Kernel 3: per-endpoint a_diag_e, z_sum_e
+        grm_int_endpoint_reduce_z_kernel<<<ep_count, 128, 0, g->stream>>>(
+            static_cast<const uint64_t*>(g->d_ep_bits),
+            static_cast<const double*>(g->d_ep_z),
+            static_cast<double*>(g->d_ep_a_diag),
+            static_cast<double*>(g->d_ep_z_sum),
+            ep_count,
+            g->n,
+            g->words
+        );
+        if (!check_cuda(cudaGetLastError(), "grm_int_endpoint_reduce_z_kernel launch", err_buf, err_cap)) {
+            return fail_drain(-6);
+        }
+        if (g->prof_enabled) (void)cudaEventRecord(g->ev2, g->stream);
+    }
+
+    // Kernel 4: warp-per-pair min-cell q_cell + exact FWL score
+    const uint32_t max_smin = (g->n / 4u) + 1u;
+    const uint32_t warp_sh_stride_bytes = round_up_u32(max_smin * static_cast<uint32_t>(sizeof(uint16_t)), 16u);
+    constexpr uint32_t MAX_DYNAMIC_SHMEM = 44u * 1024u;
+    uint32_t warps_per_block = 4u;
+    if (warp_sh_stride_bytes * 4u > MAX_DYNAMIC_SHMEM) {
+        warps_per_block = (warp_sh_stride_bytes * 2u <= MAX_DYNAMIC_SHMEM) ? 2u : 1u;
+    }
+    const uint32_t threads_per_block = warps_per_block * 32u;
+    const size_t shmem_bytes = static_cast<size_t>(warps_per_block) * static_cast<size_t>(warp_sh_stride_bytes);
+    const uint32_t n_blocks = (n_pairs + warps_per_block - 1u) / warps_per_block;
+
+    grm_int_score_pairs_warp_kernel<<<n_blocks, threads_per_block, shmem_bytes, g->stream>>>(
+        static_cast<const uint64_t*>(g->d_ep_bits),
+        static_cast<const double*>(g->d_ep_z),
+        static_cast<const uint32_t*>(g->d_ep_support),
+        static_cast<const double*>(g->d_ep_a_diag),
+        static_cast<const double*>(g->d_ep_b),
+        static_cast<const double*>(g->d_ep_d),
+        static_cast<const double*>(g->d_ep_z_sum),
+        static_cast<const double*>(g->d_pc),
+        static_cast<const double*>(g->d_py),
+        static_cast<const double*>(g->d_metric_diag),
+        static_cast<const double*>(g->d_z_ones),
+        static_cast<const uint32_t*>(g->d_pairs_ij),
+        static_cast<double*>(g->d_out_chisq),
+        static_cast<uint8_t*>(g->d_out_status),
+        n_pairs,
+        g->n,
+        g->words,
+        g->last_mask,
+        warps_per_block,
+        warp_sh_stride_bytes,
+        g->ones_z_ones,
+        g->py_sum,
+        g->d_tot,
+        score_scale
+    );
+    if (!check_cuda(cudaGetLastError(), "grm_int_score_pairs_warp_kernel launch", err_buf, err_cap)) {
+        return fail_drain(-6);
+    }
+    if (g->prof_enabled) (void)cudaEventRecord(g->ev3, g->stream);
+
+    if (!check_cuda(cudaMemcpyAsync(out_chisq, g->d_out_chisq, chisq_bytes, cudaMemcpyDeviceToHost, g->stream), "D2H grm_int chisq", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(out_status, g->d_out_status, status_bytes, cudaMemcpyDeviceToHost, g->stream), "D2H grm_int status", err_buf, err_cap)) {
+        return fail_drain(-8);
+    }
+    if (g->prof_enabled) (void)cudaEventRecord(g->ev4, g->stream);
+    if (!check_cuda(cudaStreamSynchronize(g->stream), "sync grm_int score_batch", err_buf, err_cap)) {
+        return fail_drain(-8);
+    }
+
+    // Commit cache metadata only after device sync confirms d_cache_* stores completed.
+    if (use_cache && miss_count > 0u) {
+        for (uint32_t m = 0u; m < miss_count; ++m) {
+            const uint32_t dst = g->host_miss_cache_slot[m];
+            if (dst == 0xffffffffu) continue;
+            std::memcpy(
+                &g->host_cache_bits[static_cast<size_t>(dst) * g->words],
+                &g->host_miss_bits[static_cast<size_t>(m) * g->words],
+                static_cast<size_t>(g->words) * sizeof(uint64_t)
+            );
+            g->host_cache_hash[dst] = g->host_miss_hash[m];
+            g->host_cache_valid[dst] = 1u;
+        }
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    g->prof_calls += 1ull;
+    g->prof_endpoints += static_cast<uint64_t>(ep_count);
+    g->prof_cache_hits += static_cast<uint64_t>(hit_count);
+    g->prof_cache_misses += static_cast<uint64_t>(miss_count);
+    g->prof_pairs += static_cast<uint64_t>(n_pairs);
+    g->prof_total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    if (g->prof_enabled) {
+        float ms01 = 0.0f, ms12 = 0.0f, ms23 = 0.0f, ms34 = 0.0f;
+        if (cudaEventElapsedTime(&ms01, g->ev0, g->ev1) == cudaSuccess &&
+            cudaEventElapsedTime(&ms12, g->ev1, g->ev2) == cudaSuccess &&
+            cudaEventElapsedTime(&ms23, g->ev2, g->ev3) == cudaSuccess &&
+            cudaEventElapsedTime(&ms34, g->ev3, g->ev4) == cudaSuccess) {
+            g->prof_h2d_prep_ms += static_cast<double>(ms01);
+            g->prof_xpc_ms += static_cast<double>(ms12);
+            g->prof_qpairs_ms += static_cast<double>(ms23);
+            g->prof_d2h_ms += static_cast<double>(ms34);
+        }
+    }
+    return 0;
+}
+
+} // extern "C"

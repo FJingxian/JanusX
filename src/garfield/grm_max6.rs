@@ -20,6 +20,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use pyo3::BoundObject;
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
@@ -713,6 +714,70 @@ fn grm_int_fwl_score_from_geometry(
     }
 }
 
+/// Precomputed trait-level dense `P_C` scalars and vectors reused across all
+/// GRM-INT candidate batches so `z_ones = P_C @ 1` is computed once per trait
+/// instead of once per batch.
+pub(crate) struct GrmIntDenseContext {
+    n_samples: usize,
+    metric_diag: Vec<f64>,
+    z_ones: Vec<f64>,
+    ones_z_ones: f64,
+    py_sum: f64,
+    d_tot: f64,
+}
+
+impl GrmIntDenseContext {
+    pub(crate) fn new(
+        p_c: &[f64],
+        projected_y: &[f64],
+        n_samples: usize,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Result<Self, String> {
+        let expected = checked_matrix_len(n_samples, n_samples, "GRM-INT P_C")?;
+        if p_c.len() != expected {
+            return Err(format!(
+                "GRM-INT P_C shape mismatch: got {} values, expected {expected}",
+                p_c.len()
+            ));
+        }
+        if projected_y.len() != n_samples {
+            return Err(format!(
+                "GRM-INT projected phenotype length mismatch: got {}, expected {n_samples}",
+                projected_y.len()
+            ));
+        }
+        let metric_diag: Vec<f64> = (0..n_samples)
+            .map(|s| p_c[s * n_samples + s].abs())
+            .collect();
+        let mut z_ones = vec![0.0_f64; n_samples];
+        if let (Some(pool), true) = (pool, n_samples >= 512) {
+            pool.install(|| {
+                z_ones.par_iter_mut().enumerate().for_each(|(row, dst)| {
+                    let p_row = &p_c[row * n_samples..(row + 1) * n_samples];
+                    *dst = p_row.iter().sum::<f64>();
+                });
+            });
+        } else {
+            for (row, dst) in z_ones.iter_mut().enumerate() {
+                *dst = p_c[row * n_samples..(row + 1) * n_samples]
+                    .iter()
+                    .sum::<f64>();
+            }
+        }
+        let ones_z_ones = z_ones.iter().sum::<f64>();
+        let py_sum = projected_y.iter().sum::<f64>();
+        let d_tot = metric_diag.iter().sum::<f64>();
+        Ok(Self {
+            n_samples,
+            metric_diag,
+            z_ones,
+            ones_z_ones,
+            py_sum,
+            d_tot,
+        })
+    }
+}
+
 /// Compute conditional one-df interaction scores for an already selected set
 /// of packed binary marker pairs. The endpoint main effects are projected out
 /// under the same P_C metric as the phenotype; no GRM-Max6 gate channels are
@@ -728,6 +793,45 @@ pub(crate) fn grm_int_interaction_scores_packed(
     no_grm_projector: Option<&NoGrmCovariateProjector>,
     projected_y: &[f64],
     score_scale: f64,
+) -> Result<GrmIntScoreBatch, String> {
+    grm_int_interaction_scores_packed_with_context(
+        bits,
+        row_words,
+        n_samples,
+        n_markers,
+        candidate_pairs,
+        p_c,
+        no_grm_projector,
+        projected_y,
+        score_scale,
+        None,
+        None,
+    )
+}
+
+/// Parallel batch-level GRM-INT scorer with optional trait-level `GrmIntDenseContext`.
+///
+/// For dense symmetric `P_C`:
+/// - Computes `Z_endpoints = X_endpoints @ P_C` once per unique endpoint inside
+///   workspace-bounded sub-batches (`X + Z <= GRM_INT_MAX_BATCH_WORKSPACE_BYTES`,
+///   at most 2048 endpoints, falling back to 1 pair at a time if the budget
+///   cannot hold 2 endpoints) while reusing workspace buffers across sub-batches.
+/// - Evaluates each pair's exact sparsest-cell quadratic form `q_cell`
+///   (`|S_min| <= n_samples / 4`) via 4-way unrolled upper-triangular gather
+///   and symmetric `t0 = z0'h, t1 = z1'h` without forming `P_C @ h`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn grm_int_interaction_scores_packed_with_context(
+    bits: &[u64],
+    row_words: usize,
+    n_samples: usize,
+    n_markers: usize,
+    candidate_pairs: &[(usize, usize)],
+    p_c: Option<&[f64]>,
+    no_grm_projector: Option<&NoGrmCovariateProjector>,
+    projected_y: &[f64],
+    score_scale: f64,
+    dense_ctx: Option<&GrmIntDenseContext>,
+    pool: Option<&rayon::ThreadPool>,
 ) -> Result<GrmIntScoreBatch, String> {
     let started = Instant::now();
     if n_samples == 0 || n_markers < 2 || row_words < n_samples.div_ceil(64) {
@@ -760,8 +864,8 @@ pub(crate) fn grm_int_interaction_scores_packed(
             let expected = checked_matrix_len(n_samples, n_samples, "GRM-INT P_C")?;
             // The full dense projection is checked once before unit scanning
             // by the pipeline. Keep only this O(1) shape guard here; this
-            // scorer is called once per unit, so rescanning P_C would add an
-            // avoidable O(units * n_samples^2) validation pass.
+            // scorer is called once per batch/unit, so rescanning P_C would add
+            // an avoidable O(units * n_samples^2) validation pass.
             if matrix.len() != expected {
                 return Err(format!(
                     "GRM-INT P_C shape mismatch: got {} values, expected {expected}",
@@ -801,21 +905,494 @@ pub(crate) fn grm_int_interaction_scores_packed(
         result.diagnostics.elapsed_seconds = started.elapsed().as_secs_f64();
         return Ok(result);
     }
+
+    if let Some(matrix) = p_c {
+        let words = n_samples.div_ceil(64);
+        let last_bits = n_samples % 64;
+        let last_mask = if last_bits == 0 {
+            u64::MAX
+        } else {
+            (1u64 << last_bits) - 1
+        };
+
+        let owned_ctx;
+        let ctx = match dense_ctx {
+            Some(ctx) if ctx.n_samples == n_samples => ctx,
+            _ => {
+                owned_ctx = GrmIntDenseContext::new(matrix, projected_y, n_samples, pool)?;
+                &owned_ctx
+            }
+        };
+        let metric_diag = ctx.metric_diag.as_slice();
+        let z_ones = ctx.z_ones.as_slice();
+        let ones_z_ones = ctx.ones_z_ones;
+        let py_sum = ctx.py_sum;
+        let d_tot = ctx.d_tot;
+
+        // Bound peak X + Z workspace per sub-batch to GRM_INT_MAX_BATCH_WORKSPACE_BYTES.
+        // If even 2 endpoints exceed the budget, fall back to a bounded 1-pair-at-a-time path.
+        const MAX_ENDPOINT_DGEMM_BLOCK: usize = 2048;
+        let bytes_per_endpoint = n_samples
+            .saturating_mul(2)
+            .saturating_mul(std::mem::size_of::<f64>())
+            .max(1);
+        let budget_endpoints = GRM_INT_MAX_BATCH_WORKSPACE_BYTES / bytes_per_endpoint;
+        let max_endpoints_per_batch = budget_endpoints.min(MAX_ENDPOINT_DGEMM_BLOCK);
+
+        let mut global_to_local = vec![usize::MAX; n_markers];
+        let mut endpoint_rows = Vec::with_capacity(max_endpoints_per_batch.max(2));
+        let mut local_pairs = Vec::new();
+        let mut x_block = Vec::<f64>::new();
+        let mut z_endpoints = Vec::<f64>::new();
+        let mut pair_start = 0usize;
+
+        while pair_start < candidate_pairs.len() {
+            endpoint_rows.clear();
+            local_pairs.clear();
+            let mut batch_end = pair_start;
+
+            if max_endpoints_per_batch < 2 {
+                let (left, right) = candidate_pairs[pair_start];
+                global_to_local[left] = endpoint_rows.len();
+                endpoint_rows.push(left);
+                if global_to_local[right] == usize::MAX {
+                    global_to_local[right] = endpoint_rows.len();
+                    endpoint_rows.push(right);
+                }
+                local_pairs.push((global_to_local[left], global_to_local[right]));
+                batch_end = pair_start + 1;
+            } else {
+                while batch_end < candidate_pairs.len() {
+                    let (left, right) = candidate_pairs[batch_end];
+                    let add_left = usize::from(global_to_local[left] == usize::MAX);
+                    let add_right =
+                        usize::from(right != left && global_to_local[right] == usize::MAX);
+                    let next_endpoints = endpoint_rows.len().saturating_add(add_left + add_right);
+                    if batch_end > pair_start && next_endpoints > max_endpoints_per_batch {
+                        break;
+                    }
+                    if global_to_local[left] == usize::MAX {
+                        global_to_local[left] = endpoint_rows.len();
+                        endpoint_rows.push(left);
+                    }
+                    if global_to_local[right] == usize::MAX {
+                        global_to_local[right] = endpoint_rows.len();
+                        endpoint_rows.push(right);
+                    }
+                    local_pairs.push((global_to_local[left], global_to_local[right]));
+                    batch_end += 1;
+                }
+            }
+
+            let ep_count = endpoint_rows.len();
+            let matrix_len = checked_matrix_len(ep_count, n_samples, "GRM-INT X/Z endpoints")?;
+            if x_block.len() < matrix_len {
+                x_block.resize(matrix_len, 0.0);
+            }
+            x_block[..matrix_len].fill(0.0);
+            if z_endpoints.len() < matrix_len {
+                z_endpoints.resize(matrix_len, 0.0);
+            }
+            let workspace_bytes = matrix_len
+                .saturating_mul(2)
+                .saturating_mul(std::mem::size_of::<f64>());
+            result.diagnostics.max_workspace_bytes =
+                result.diagnostics.max_workspace_bytes.max(workspace_bytes);
+            result.diagnostics.batches = result.diagnostics.batches.saturating_add(1);
+
+            let mut endpoint_supports = vec![0usize; ep_count];
+            let mut endpoint_means = vec![0.0_f64; ep_count];
+            let mut endpoint_a_diag = vec![0.0_f64; ep_count];
+            let mut endpoint_b = vec![0.0_f64; ep_count];
+            let mut endpoint_z_sum = vec![0.0_f64; ep_count];
+            let mut endpoint_d = vec![0.0_f64; ep_count];
+
+            let build_x_slice = |local_idx: usize, dst: &mut [f64]| -> (usize, f64, f64) {
+                let global_endpoint = endpoint_rows[local_idx];
+                let row_offset = global_endpoint * row_words;
+                let mut support = 0usize;
+                let mut b_val = 0.0_f64;
+                let mut d_val = 0.0_f64;
+                for word in 0..words {
+                    let valid = if word + 1 == words {
+                        last_mask
+                    } else {
+                        u64::MAX
+                    };
+                    let mut bits_w = bits[row_offset + word] & valid;
+                    support += bits_w.count_ones() as usize;
+                    let base = word * 64;
+                    while bits_w != 0 {
+                        let bit = bits_w.trailing_zeros() as usize;
+                        let s = base + bit;
+                        dst[s] = 1.0;
+                        b_val += projected_y[s];
+                        d_val += metric_diag[s];
+                        bits_w &= bits_w - 1;
+                    }
+                }
+                (support, b_val, d_val)
+            };
+
+            if let (Some(pool), true) = (pool, ep_count >= 16) {
+                pool.install(|| {
+                    x_block[..matrix_len]
+                        .par_chunks_mut(n_samples)
+                        .zip(endpoint_supports.par_iter_mut())
+                        .zip(endpoint_means.par_iter_mut())
+                        .zip(endpoint_b.par_iter_mut())
+                        .zip(endpoint_d.par_iter_mut())
+                        .enumerate()
+                        .for_each(|(off, ((((dst, sup_dst), mean_dst), b_dst), d_dst))| {
+                            let (sup, bv, dv) = build_x_slice(off, dst);
+                            *sup_dst = sup;
+                            *mean_dst = sup as f64 / n_samples as f64;
+                            *b_dst = bv;
+                            *d_dst = dv;
+                        });
+                });
+            } else {
+                for (off, dst) in x_block[..matrix_len].chunks_mut(n_samples).enumerate() {
+                    let (sup, bv, dv) = build_x_slice(off, dst);
+                    endpoint_supports[off] = sup;
+                    endpoint_means[off] = sup as f64 / n_samples as f64;
+                    endpoint_b[off] = bv;
+                    endpoint_d[off] = dv;
+                }
+            }
+
+            dgemm_row_major(
+                false,
+                false,
+                ep_count,
+                n_samples,
+                n_samples,
+                &x_block[..matrix_len],
+                matrix,
+                &mut z_endpoints[..matrix_len],
+            )?;
+
+            let reduce_z_slice = |local_idx: usize, ze: &[f64]| -> (f64, f64) {
+                let global_endpoint = endpoint_rows[local_idx];
+                let row_offset = global_endpoint * row_words;
+                let mut a_val = 0.0_f64;
+                for word in 0..words {
+                    let valid = if word + 1 == words {
+                        last_mask
+                    } else {
+                        u64::MAX
+                    };
+                    let mut bits_w = bits[row_offset + word] & valid;
+                    let base = word * 64;
+                    while bits_w != 0 {
+                        let bit = bits_w.trailing_zeros() as usize;
+                        a_val += ze[base + bit];
+                        bits_w &= bits_w - 1;
+                    }
+                }
+                let z_sum = ze.iter().sum::<f64>();
+                (a_val, z_sum)
+            };
+
+            if let (Some(pool), true) = (pool, ep_count >= 16) {
+                pool.install(|| {
+                    z_endpoints[..matrix_len]
+                        .par_chunks(n_samples)
+                        .zip(endpoint_a_diag.par_iter_mut())
+                        .zip(endpoint_z_sum.par_iter_mut())
+                        .enumerate()
+                        .for_each(|(off, ((ze, a_dst), zs_dst))| {
+                            let (av, zs) = reduce_z_slice(off, ze);
+                            *a_dst = av;
+                            *zs_dst = zs;
+                        });
+                });
+            } else {
+                for (off, ze) in z_endpoints[..matrix_len].chunks(n_samples).enumerate() {
+                    let (av, zs) = reduce_z_slice(off, ze);
+                    endpoint_a_diag[off] = av;
+                    endpoint_z_sum[off] = zs;
+                }
+            }
+
+            let z_active = &z_endpoints[..matrix_len];
+            let score_pair_with_scratch = |&(left, right): &(usize, usize),
+                                           indices: &mut Vec<usize>|
+             -> Result<f64, GrmIntInvalidScore> {
+                let g_left = endpoint_rows[left];
+                let g_right = endpoint_rows[right];
+                let row0 = &bits[g_left * row_words..g_left * row_words + words];
+                let row1 = &bits[g_right * row_words..g_right * row_words + words];
+                let s0 = endpoint_supports[left];
+                let s1 = endpoint_supports[right];
+                let m0 = endpoint_means[left];
+                let m1 = endpoint_means[right];
+                let a00 = endpoint_a_diag[left];
+                let a11 = endpoint_a_diag[right];
+                let b0 = endpoint_b[left];
+                let b1 = endpoint_b[right];
+                let d0 = endpoint_d[left];
+                let d1 = endpoint_d[right];
+                let z_sum_0 = endpoint_z_sum[left];
+                let z_sum_1 = endpoint_z_sum[right];
+                let z0 = &z_active[left * n_samples..(left + 1) * n_samples];
+                let z1 = &z_active[right * n_samples..(right + 1) * n_samples];
+
+                let mut n11 = 0usize;
+                for word in 0..words {
+                    let valid = if word + 1 == words {
+                        last_mask
+                    } else {
+                        u64::MAX
+                    };
+                    n11 += (row0[word] & row1[word] & valid).count_ones() as usize;
+                }
+                let n00 = n_samples + n11 - s0 - s1;
+                let counts = [n00, s1 - n11, s0 - n11, n11];
+                let mut chosen = 0usize;
+                for c_idx in 1..4 {
+                    if counts[c_idx] < counts[chosen] {
+                        chosen = c_idx;
+                    }
+                }
+
+                indices.clear();
+                for word in 0..words {
+                    let valid = if word + 1 == words {
+                        last_mask
+                    } else {
+                        u64::MAX
+                    };
+                    let b_left = row0[word];
+                    let b_right = row1[word];
+                    let mut sel = match chosen {
+                        0 => !(b_left | b_right),
+                        1 => !b_left & b_right,
+                        2 => b_left & !b_right,
+                        3 => b_left & b_right,
+                        _ => unreachable!(),
+                    } & valid;
+                    let base = word * 64;
+                    while sel != 0 {
+                        indices.push(base + sel.trailing_zeros() as usize);
+                        sel &= sel - 1;
+                    }
+                }
+
+                let mut q_diag = 0.0_f64;
+                let mut q_upper = 0.0_f64;
+                for (pos, &r) in indices.iter().enumerate() {
+                    let p_row = &matrix[r * n_samples..];
+                    q_diag += p_row[r];
+                    let tail = &indices[(pos + 1)..];
+                    let mut chunks = tail.chunks_exact(4);
+                    let mut a0 = 0.0_f64;
+                    let mut a1 = 0.0_f64;
+                    let mut a2 = 0.0_f64;
+                    let mut a3 = 0.0_f64;
+                    for c in &mut chunks {
+                        a0 += p_row[c[0]];
+                        a1 += p_row[c[1]];
+                        a2 += p_row[c[2]];
+                        a3 += p_row[c[3]];
+                    }
+                    let mut row_upper = (a0 + a1) + (a2 + a3);
+                    for &col in chunks.remainder() {
+                        row_upper += p_row[col];
+                    }
+                    q_upper += row_upper;
+                }
+                let q_cell = q_diag + 2.0 * q_upper;
+
+                let sum_over_bits =
+                    |row_bits: &[u64], vec: &[f64], vec_sum: f64, sup: usize| -> f64 {
+                        if sup <= n_samples / 2 {
+                            let mut acc = 0.0_f64;
+                            for word in 0..words {
+                                let valid = if word + 1 == words {
+                                    last_mask
+                                } else {
+                                    u64::MAX
+                                };
+                                let mut sel = row_bits[word] & valid;
+                                let base = word * 64;
+                                while sel != 0 {
+                                    acc += vec[base + sel.trailing_zeros() as usize];
+                                    sel &= sel - 1;
+                                }
+                            }
+                            acc
+                        } else {
+                            let mut comp = 0.0_f64;
+                            for word in 0..words {
+                                let valid = if word + 1 == words {
+                                    last_mask
+                                } else {
+                                    u64::MAX
+                                };
+                                let mut sel = (!row_bits[word]) & valid;
+                                let base = word * 64;
+                                while sel != 0 {
+                                    comp += vec[base + sel.trailing_zeros() as usize];
+                                    sel &= sel - 1;
+                                }
+                            }
+                            vec_sum - comp
+                        }
+                    };
+                let a01_lr = sum_over_bits(row0, z1, z_sum_1, s0);
+                let a01_rl = sum_over_bits(row1, z0, z_sum_0, s1);
+                let a01 = 0.5 * (a01_lr + a01_rl);
+
+                let mut u0 = 0.0_f64;
+                let mut u1 = 0.0_f64;
+                let mut w11_z_ones = 0.0_f64;
+                let mut c11 = 0.0_f64;
+                let mut d11 = 0.0_f64;
+                if chosen == 3 {
+                    for &s in indices.iter() {
+                        u0 += z0[s];
+                        u1 += z1[s];
+                        w11_z_ones += z_ones[s];
+                        c11 += projected_y[s];
+                        d11 += metric_diag[s];
+                    }
+                } else {
+                    for word in 0..words {
+                        let valid = if word + 1 == words {
+                            last_mask
+                        } else {
+                            u64::MAX
+                        };
+                        let mut sel = row0[word] & row1[word] & valid;
+                        let base = word * 64;
+                        while sel != 0 {
+                            let s = base + sel.trailing_zeros() as usize;
+                            u0 += z0[s];
+                            u1 += z1[s];
+                            w11_z_ones += z_ones[s];
+                            c11 += projected_y[s];
+                            d11 += metric_diag[s];
+                            sel &= sel - 1;
+                        }
+                    }
+                }
+
+                let q_11 = match chosen {
+                    0 => {
+                        q_cell - a00 - a11 - 2.0 * a01 + 2.0 * u0 + 2.0 * u1 - ones_z_ones
+                            + 2.0 * z_sum_0
+                            + 2.0 * z_sum_1
+                            - 2.0 * w11_z_ones
+                    }
+                    1 => q_cell - a11 + 2.0 * u1,
+                    2 => q_cell - a00 + 2.0 * u0,
+                    3 => q_cell,
+                    _ => unreachable!(),
+                };
+
+                let t0 = u0 - m1 * a00 - m0 * a01 + m0 * m1 * z_sum_0;
+                let t1 = u1 - m1 * a01 - m0 * a11 + m0 * m1 * z_sum_1;
+                let q = q_11 - 2.0 * m1 * u0 - 2.0 * m0 * u1
+                    + 2.0 * m0 * m1 * w11_z_ones
+                    + m1 * m1 * a00
+                    + m0 * m0 * a11
+                    + 2.0 * m0 * m1 * a01
+                    - 2.0 * m0 * m1 * m1 * z_sum_0
+                    - 2.0 * m0 * m0 * m1 * z_sum_1
+                    + m0 * m0 * m1 * m1 * ones_z_ones;
+                let c = c11 - m1 * b0 - m0 * b1 + m0 * m1 * py_sum;
+                let interaction_reference = (1.0 - 2.0 * m0) * (1.0 - 2.0 * m1) * d11
+                    + m1 * m1 * (1.0 - 2.0 * m0) * d0
+                    + m0 * m0 * (1.0 - 2.0 * m1) * d1
+                    + m0 * m0 * m1 * m1 * d_tot;
+
+                grm_int_fwl_score_from_geometry(
+                    a00,
+                    a11,
+                    a01,
+                    b0,
+                    b1,
+                    t0,
+                    t1,
+                    q,
+                    c,
+                    interaction_reference,
+                    score_scale,
+                )
+            };
+
+            let outcomes: Vec<Result<f64, GrmIntInvalidScore>> =
+                if let (Some(pool), true) = (pool, local_pairs.len() >= 64) {
+                    pool.install(|| {
+                        local_pairs
+                            .par_chunks(64)
+                            .flat_map_iter(|chunk| {
+                                let mut indices = Vec::with_capacity(n_samples / 4 + 1);
+                                chunk
+                                    .iter()
+                                    .map(|pair| score_pair_with_scratch(pair, &mut indices))
+                                    .collect::<Vec<_>>()
+                            })
+                            .collect()
+                    })
+                } else {
+                    let mut indices = Vec::with_capacity(n_samples / 4 + 1);
+                    local_pairs
+                        .iter()
+                        .map(|pair| score_pair_with_scratch(pair, &mut indices))
+                        .collect()
+                };
+
+            for (offset, score) in outcomes.into_iter().enumerate() {
+                let output_index = pair_start + offset;
+                match score {
+                    Ok(chisq) => result.chisq[output_index] = chisq,
+                    Err(GrmIntInvalidScore::SingularEndpointDesign) => {
+                        result.invalid[output_index] =
+                            Some(GrmIntInvalidScore::SingularEndpointDesign);
+                        result.diagnostics.singular_endpoint_design = result
+                            .diagnostics
+                            .singular_endpoint_design
+                            .saturating_add(1);
+                    }
+                    Err(GrmIntInvalidScore::NegligibleInteractionInformation) => {
+                        result.invalid[output_index] =
+                            Some(GrmIntInvalidScore::NegligibleInteractionInformation);
+                        result
+                            .diagnostics
+                            .negligible_residual_interaction_information = result
+                            .diagnostics
+                            .negligible_residual_interaction_information
+                            .saturating_add(1);
+                    }
+                    Err(GrmIntInvalidScore::Nonfinite) => {
+                        result.invalid[output_index] = Some(GrmIntInvalidScore::Nonfinite);
+                        result.diagnostics.nonfinite =
+                            result.diagnostics.nonfinite.saturating_add(1);
+                    }
+                }
+            }
+
+            for &global in &endpoint_rows {
+                global_to_local[global] = usize::MAX;
+            }
+            pair_start = batch_end;
+        }
+
+        result.diagnostics.elapsed_seconds = started.elapsed().as_secs_f64();
+        return Ok(result);
+    }
+
     let bytes_per_candidate = n_samples
         .saturating_mul(6)
         .saturating_mul(std::mem::size_of::<f64>())
         .max(1);
     let budget_batch = (GRM_INT_MAX_BATCH_WORKSPACE_BYTES / bytes_per_candidate).max(1);
     let batch_size = budget_batch.min(GRM_INT_MAX_BATCH_CANDIDATES);
-    let metric_diag = if let Some(matrix) = p_c {
-        (0..n_samples)
-            .map(|sample| matrix[sample * n_samples + sample].abs())
-            .collect::<Vec<_>>()
-    } else {
-        no_grm_projector
-            .expect("validated no-GRM projector")
-            .projected_diagonal()
-    };
+    let metric_diag = no_grm_projector
+        .expect("validated no-GRM projector")
+        .projected_diagonal();
 
     let mut batch_start = 0usize;
     while batch_start < candidate_pairs.len() {
@@ -855,245 +1432,114 @@ pub(crate) fn grm_int_interaction_scores_packed(
             result.diagnostics.max_workspace_bytes.max(workspace_bytes);
         result.diagnostics.batches = result.diagnostics.batches.saturating_add(1);
 
-        if let Some(matrix) = p_c {
-            // Store design_t in contiguous (n_cols, n_samples) row-major layout.
-            // Because P_C is symmetric, (P_C * D)^T = D^T * P_C, so every
-            // unpacking, interaction construction, and dot product runs at unit
-            // stride for SIMD vectorization.
-            let mut design_t = vec![0.0; total_len];
-            let mut endpoint_means = vec![0.0; n_endpoints];
-            {
-                let (x_part, h_part) = design_t.split_at_mut(n_endpoints * n_samples);
-                for (local_endpoint, &global_endpoint) in endpoint_rows.iter().enumerate() {
-                    let row_offset = global_endpoint * row_words;
-                    let dst =
-                        &mut x_part[local_endpoint * n_samples..(local_endpoint + 1) * n_samples];
-                    let mut sum = 0.0;
-                    for sample in 0..n_samples {
-                        let value = ((bits[row_offset + sample / 64] >> (sample % 64)) & 1) as f64;
-                        dst[sample] = value;
-                        sum += value;
-                    }
-                    endpoint_means[local_endpoint] = sum / n_samples as f64;
-                }
-                for (pair_column, &(left, right)) in local_pairs.iter().enumerate() {
-                    let x0 = &x_part[left * n_samples..(left + 1) * n_samples];
-                    let x1 = &x_part[right * n_samples..(right + 1) * n_samples];
-                    let m0 = endpoint_means[left];
-                    let m1 = endpoint_means[right];
-                    let dst = &mut h_part[pair_column * n_samples..(pair_column + 1) * n_samples];
-                    for sample in 0..n_samples {
-                        dst[sample] = (x0[sample] - m0) * (x1[sample] - m1);
-                    }
-                }
-            }
-            let mut z_t = vec![0.0; total_len];
-            dgemm_row_major(
-                false, false, n_cols, n_samples, n_samples, &design_t, matrix, &mut z_t,
-            )?;
-
-            let mut endpoint_a_diag = vec![0.0; n_endpoints];
-            let mut endpoint_b = vec![0.0; n_endpoints];
-            for e in 0..n_endpoints {
-                let xe = &design_t[e * n_samples..(e + 1) * n_samples];
-                let ze = &z_t[e * n_samples..(e + 1) * n_samples];
-                let mut a_val = 0.0;
-                let mut b_val = 0.0;
-                for sample in 0..n_samples {
-                    let x_s = xe[sample];
-                    a_val += x_s * ze[sample];
-                    b_val += x_s * projected_y[sample];
-                }
-                endpoint_a_diag[e] = a_val;
-                endpoint_b[e] = b_val;
-            }
-
-            for (pair_column, &(left, right)) in local_pairs.iter().enumerate() {
-                let a00 = endpoint_a_diag[left];
-                let a11 = endpoint_a_diag[right];
-                let b0 = endpoint_b[left];
-                let b1 = endpoint_b[right];
-                let h_col = n_endpoints + pair_column;
-                let x0 = &design_t[left * n_samples..(left + 1) * n_samples];
-                let x1 = &design_t[right * n_samples..(right + 1) * n_samples];
-                let z0 = &z_t[left * n_samples..(left + 1) * n_samples];
-                let z1 = &z_t[right * n_samples..(right + 1) * n_samples];
-                let h = &design_t[h_col * n_samples..(h_col + 1) * n_samples];
-                let ph = &z_t[h_col * n_samples..(h_col + 1) * n_samples];
-                let mut a01_lr = 0.0;
-                let mut a01_rl = 0.0;
-                let mut t0 = 0.0;
-                let mut t1 = 0.0;
-                let mut q = 0.0;
-                let mut c = 0.0;
-                let mut interaction_reference = 0.0;
-                for sample in 0..n_samples {
-                    let x0_s = x0[sample];
-                    let x1_s = x1[sample];
-                    let h_s = h[sample];
-                    let ph_s = ph[sample];
-                    a01_lr += x0_s * z1[sample];
-                    a01_rl += x1_s * z0[sample];
-                    t0 += x0_s * ph_s;
-                    t1 += x1_s * ph_s;
-                    q += h_s * ph_s;
-                    c += h_s * projected_y[sample];
-                    interaction_reference += h_s * h_s * metric_diag[sample];
-                }
-                let a01 = 0.5 * (a01_lr + a01_rl);
-                let score = grm_int_fwl_score_from_geometry(
-                    a00,
-                    a11,
-                    a01,
-                    b0,
-                    b1,
-                    t0,
-                    t1,
-                    q,
-                    c,
-                    interaction_reference,
-                    score_scale,
-                );
-                let output_index = batch_start + pair_column;
-                match score {
-                    Ok(chisq) => result.chisq[output_index] = chisq,
-                    Err(GrmIntInvalidScore::SingularEndpointDesign) => {
-                        result.invalid[output_index] =
-                            Some(GrmIntInvalidScore::SingularEndpointDesign);
-                        result.diagnostics.singular_endpoint_design = result
-                            .diagnostics
-                            .singular_endpoint_design
-                            .saturating_add(1);
-                    }
-                    Err(GrmIntInvalidScore::NegligibleInteractionInformation) => {
-                        result.invalid[output_index] =
-                            Some(GrmIntInvalidScore::NegligibleInteractionInformation);
-                        result
-                            .diagnostics
-                            .negligible_residual_interaction_information = result
-                            .diagnostics
-                            .negligible_residual_interaction_information
-                            .saturating_add(1);
-                    }
-                    Err(GrmIntInvalidScore::Nonfinite) => {
-                        result.invalid[output_index] = Some(GrmIntInvalidScore::Nonfinite);
-                        result.diagnostics.nonfinite =
-                            result.diagnostics.nonfinite.saturating_add(1);
-                    }
-                }
-            }
-        } else {
-            let mut design_block = vec![0.0; total_len];
-            let mut endpoint_means = vec![0.0; n_endpoints];
-            for (local_endpoint, &global_endpoint) in endpoint_rows.iter().enumerate() {
-                let row_offset = global_endpoint * row_words;
-                let mut sum = 0.0;
-                for sample in 0..n_samples {
-                    let value = ((bits[row_offset + sample / 64] >> (sample % 64)) & 1) as f64;
-                    design_block[sample * n_cols + local_endpoint] = value;
-                    sum += value;
-                }
-                endpoint_means[local_endpoint] = sum / n_samples as f64;
-            }
+        let mut design_block = vec![0.0; total_len];
+        let mut endpoint_means = vec![0.0; n_endpoints];
+        for (local_endpoint, &global_endpoint) in endpoint_rows.iter().enumerate() {
+            let row_offset = global_endpoint * row_words;
+            let mut sum = 0.0;
             for sample in 0..n_samples {
-                let row = &mut design_block[sample * n_cols..(sample + 1) * n_cols];
-                let (x_row, h_row) = row.split_at_mut(n_endpoints);
-                for (pair_column, &(left, right)) in local_pairs.iter().enumerate() {
-                    h_row[pair_column] = (x_row[left] - endpoint_means[left])
-                        * (x_row[right] - endpoint_means[right]);
-                }
+                let value = ((bits[row_offset + sample / 64] >> (sample % 64)) & 1) as f64;
+                design_block[sample * n_cols + local_endpoint] = value;
+                sum += value;
             }
-            let mut z_block = vec![0.0; total_len];
-            let projector = no_grm_projector.expect("validated no-GRM projector");
-            projector.project_row_major_columns_into(
-                design_block.as_slice(),
-                n_cols,
-                z_block.as_mut_slice(),
-            )?;
+            endpoint_means[local_endpoint] = sum / n_samples as f64;
+        }
+        for sample in 0..n_samples {
+            let row = &mut design_block[sample * n_cols..(sample + 1) * n_cols];
+            let (x_row, h_row) = row.split_at_mut(n_endpoints);
+            for (pair_column, &(left, right)) in local_pairs.iter().enumerate() {
+                h_row[pair_column] =
+                    (x_row[left] - endpoint_means[left]) * (x_row[right] - endpoint_means[right]);
+            }
+        }
+        let mut z_block = vec![0.0; total_len];
+        let projector = no_grm_projector.expect("validated no-GRM projector");
+        projector.project_row_major_columns_into(
+            design_block.as_slice(),
+            n_cols,
+            z_block.as_mut_slice(),
+        )?;
 
-            let mut endpoint_a_diag = vec![0.0; n_endpoints];
-            let mut endpoint_b = vec![0.0; n_endpoints];
+        let mut endpoint_a_diag = vec![0.0; n_endpoints];
+        let mut endpoint_b = vec![0.0; n_endpoints];
+        for sample in 0..n_samples {
+            let base = sample * n_cols;
+            let py_s = projected_y[sample];
+            let x_row = &design_block[base..base + n_endpoints];
+            let z_row = &z_block[base..base + n_endpoints];
+            for e in 0..n_endpoints {
+                let xe = x_row[e];
+                endpoint_a_diag[e] += xe * z_row[e];
+                endpoint_b[e] += xe * py_s;
+            }
+        }
+
+        for (pair_column, &(left, right)) in local_pairs.iter().enumerate() {
+            let a00 = endpoint_a_diag[left];
+            let a11 = endpoint_a_diag[right];
+            let b0 = endpoint_b[left];
+            let b1 = endpoint_b[right];
+            let mut a01_lr = 0.0;
+            let mut a01_rl = 0.0;
+            let mut t0 = 0.0;
+            let mut t1 = 0.0;
+            let mut q = 0.0;
+            let mut c = 0.0;
+            let mut interaction_reference = 0.0;
+            let h_col = n_endpoints + pair_column;
             for sample in 0..n_samples {
                 let base = sample * n_cols;
-                let py_s = projected_y[sample];
-                let x_row = &design_block[base..base + n_endpoints];
-                let z_row = &z_block[base..base + n_endpoints];
-                for e in 0..n_endpoints {
-                    let xe = x_row[e];
-                    endpoint_a_diag[e] += xe * z_row[e];
-                    endpoint_b[e] += xe * py_s;
-                }
+                let x0 = design_block[base + left];
+                let x1 = design_block[base + right];
+                let z0 = z_block[base + left];
+                let z1 = z_block[base + right];
+                let interaction = design_block[base + h_col];
+                let p_interaction = z_block[base + h_col];
+                a01_lr += x0 * z1;
+                a01_rl += x1 * z0;
+                t0 += x0 * p_interaction;
+                t1 += x1 * p_interaction;
+                q += interaction * p_interaction;
+                c += interaction * projected_y[sample];
+                interaction_reference += interaction * interaction * metric_diag[sample];
             }
-
-            for (pair_column, &(left, right)) in local_pairs.iter().enumerate() {
-                let a00 = endpoint_a_diag[left];
-                let a11 = endpoint_a_diag[right];
-                let b0 = endpoint_b[left];
-                let b1 = endpoint_b[right];
-                let mut a01_lr = 0.0;
-                let mut a01_rl = 0.0;
-                let mut t0 = 0.0;
-                let mut t1 = 0.0;
-                let mut q = 0.0;
-                let mut c = 0.0;
-                let mut interaction_reference = 0.0;
-                let h_col = n_endpoints + pair_column;
-                for sample in 0..n_samples {
-                    let base = sample * n_cols;
-                    let x0 = design_block[base + left];
-                    let x1 = design_block[base + right];
-                    let z0 = z_block[base + left];
-                    let z1 = z_block[base + right];
-                    let interaction = design_block[base + h_col];
-                    let p_interaction = z_block[base + h_col];
-                    a01_lr += x0 * z1;
-                    a01_rl += x1 * z0;
-                    t0 += x0 * p_interaction;
-                    t1 += x1 * p_interaction;
-                    q += interaction * p_interaction;
-                    c += interaction * projected_y[sample];
-                    interaction_reference += interaction * interaction * metric_diag[sample];
+            let a01 = 0.5 * (a01_lr + a01_rl);
+            let score = grm_int_fwl_score_from_geometry(
+                a00,
+                a11,
+                a01,
+                b0,
+                b1,
+                t0,
+                t1,
+                q,
+                c,
+                interaction_reference,
+                score_scale,
+            );
+            let output_index = batch_start + pair_column;
+            match score {
+                Ok(chisq) => result.chisq[output_index] = chisq,
+                Err(GrmIntInvalidScore::SingularEndpointDesign) => {
+                    result.invalid[output_index] = Some(GrmIntInvalidScore::SingularEndpointDesign);
+                    result.diagnostics.singular_endpoint_design = result
+                        .diagnostics
+                        .singular_endpoint_design
+                        .saturating_add(1);
                 }
-                let a01 = 0.5 * (a01_lr + a01_rl);
-                let score = grm_int_fwl_score_from_geometry(
-                    a00,
-                    a11,
-                    a01,
-                    b0,
-                    b1,
-                    t0,
-                    t1,
-                    q,
-                    c,
-                    interaction_reference,
-                    score_scale,
-                );
-                let output_index = batch_start + pair_column;
-                match score {
-                    Ok(chisq) => result.chisq[output_index] = chisq,
-                    Err(GrmIntInvalidScore::SingularEndpointDesign) => {
-                        result.invalid[output_index] =
-                            Some(GrmIntInvalidScore::SingularEndpointDesign);
-                        result.diagnostics.singular_endpoint_design = result
-                            .diagnostics
-                            .singular_endpoint_design
-                            .saturating_add(1);
-                    }
-                    Err(GrmIntInvalidScore::NegligibleInteractionInformation) => {
-                        result.invalid[output_index] =
-                            Some(GrmIntInvalidScore::NegligibleInteractionInformation);
-                        result
-                            .diagnostics
-                            .negligible_residual_interaction_information = result
-                            .diagnostics
-                            .negligible_residual_interaction_information
-                            .saturating_add(1);
-                    }
-                    Err(GrmIntInvalidScore::Nonfinite) => {
-                        result.invalid[output_index] = Some(GrmIntInvalidScore::Nonfinite);
-                        result.diagnostics.nonfinite =
-                            result.diagnostics.nonfinite.saturating_add(1);
-                    }
+                Err(GrmIntInvalidScore::NegligibleInteractionInformation) => {
+                    result.invalid[output_index] =
+                        Some(GrmIntInvalidScore::NegligibleInteractionInformation);
+                    result
+                        .diagnostics
+                        .negligible_residual_interaction_information = result
+                        .diagnostics
+                        .negligible_residual_interaction_information
+                        .saturating_add(1);
+                }
+                Err(GrmIntInvalidScore::Nonfinite) => {
+                    result.invalid[output_index] = Some(GrmIntInvalidScore::Nonfinite);
+                    result.diagnostics.nonfinite = result.diagnostics.nonfinite.saturating_add(1);
                 }
             }
         }

@@ -5922,13 +5922,13 @@ fn try_scan_residual_pairs_max6_batch_gpu(
     let scan_merge_wall_seconds = scan_started.elapsed().as_secs_f64();
 
     let finalize_started = Instant::now();
-    let mut results = Vec::with_capacity(units.len());
-    for (u, (unit, admitter)) in units.iter().zip(admitters.into_iter()).enumerate() {
+    let finalize_unit = |u: usize,
+                         unit: &ResidualScreenBatchUnit<'_>,
+                         admitter: GpuTopKAdmitter|
+     -> Result<(usize, ResidualScreenResult), String> {
         let finalist_pairs = admitter.into_pairs()?;
-        gpu_timing.finalist_pairs = gpu_timing
-            .finalist_pairs
-            .saturating_add(finalist_pairs.len());
-        let mut candidates = Vec::with_capacity(finalist_pairs.len());
+        let finalist_count = finalist_pairs.len();
+        let mut candidates = Vec::with_capacity(finalist_count);
         for (first_local, second_local) in finalist_pairs {
             let first_global = unit.selected_global_rows[first_local];
             let second_global = unit.selected_global_rows[second_local];
@@ -5965,13 +5965,36 @@ fn try_scan_residual_pairs_max6_batch_gpu(
         }
         candidates.sort_unstable_by(|left, right| candidate_cmp(right, left));
         candidates.truncate(top_k);
-        results.push(ResidualScreenResult {
-            candidates,
-            pairs_evaluated: pairs_evaluated_by_unit[u],
-            pairs_scored: pairs_scored_by_unit[u],
-            n_rows: unit.selected_global_rows.len(),
-            n_samples,
-        });
+        Ok((
+            finalist_count,
+            ResidualScreenResult {
+                candidates,
+                pairs_evaluated: pairs_evaluated_by_unit[u],
+                pairs_scored: pairs_scored_by_unit[u],
+                n_rows: unit.selected_global_rows.len(),
+                n_samples,
+            },
+        ))
+    };
+    let finalized: Vec<(usize, ResidualScreenResult)> = if units.len() >= 4 {
+        units
+            .par_iter()
+            .zip(admitters.into_par_iter())
+            .enumerate()
+            .map(|(u, (unit, admitter))| finalize_unit(u, unit, admitter))
+            .collect::<Result<Vec<_>, String>>()?
+    } else {
+        units
+            .iter()
+            .zip(admitters.into_iter())
+            .enumerate()
+            .map(|(u, (unit, admitter))| finalize_unit(u, unit, admitter))
+            .collect::<Result<Vec<_>, String>>()?
+    };
+    let mut results = Vec::with_capacity(finalized.len());
+    for (finalist_count, unit_result) in finalized {
+        gpu_timing.finalist_pairs = gpu_timing.finalist_pairs.saturating_add(finalist_count);
+        results.push(unit_result);
     }
     Ok(ResidualScreenBatchResult {
         units: results,

@@ -5973,7 +5973,7 @@ fn streamed_window_preparation_matches_full_qc_and_scopes_bimrange() {
         .unwrap();
         let mut observed = Vec::<(String, Vec<usize>)>::new();
         let mut collect_selections =
-            |selections: &[Max6StreamWindowSelection], _pool: Option<&rayon::ThreadPool>| {
+            |selections: Vec<Max6StreamWindowSelection>, _pool: Option<&rayon::ThreadPool>| {
                 observed.extend(selections.iter().map(|selection| {
                     (
                         selection.unit.label.clone(),
@@ -6060,7 +6060,7 @@ fn streamed_window_preparation_matches_full_qc_and_scopes_bimrange() {
         .unwrap();
         let mut observed = Vec::<(usize, Vec<usize>, Option<Vec<usize>>)>::new();
         let mut collect_selections =
-            |selections: &[Max6StreamWindowSelection], _pool: Option<&rayon::ThreadPool>| {
+            |selections: Vec<Max6StreamWindowSelection>, _pool: Option<&rayon::ThreadPool>| {
                 observed.extend(selections.iter().map(|selection| {
                     (
                         selection.metadata.original_unit_index,
@@ -6155,7 +6155,7 @@ fn streamed_window_preparation_matches_full_qc_and_scopes_bimrange() {
     .unwrap();
     let mut subset_observed = Vec::<(usize, Vec<usize>)>::new();
     let mut collect_subset_selections =
-        |selections: &[Max6StreamWindowSelection], _pool: Option<&rayon::ThreadPool>| {
+        |selections: Vec<Max6StreamWindowSelection>, _pool: Option<&rayon::ThreadPool>| {
             subset_observed.extend(selections.iter().map(|selection| {
                 (
                     selection.metadata.original_unit_index,

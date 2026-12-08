@@ -768,8 +768,8 @@ pub(super) fn prepare_max6_window_streamed_ld(
     )
 }
 
-pub(super) type Max6WindowFusedBatchCallback<'a> =
-    dyn FnMut(&[Max6StreamWindowSelection], Option<&rayon::ThreadPool>) -> Result<(), String> + 'a;
+pub(super) type Max6WindowFusedBatchCallback<'a> = dyn FnMut(Vec<Max6StreamWindowSelection>, Option<&rayon::ThreadPool>) -> Result<(), String>
+    + 'a;
 pub(super) type Max6WindowStreamProgressCallback<'a> =
     dyn FnMut(usize, usize) -> Result<(), String> + 'a;
 
@@ -924,7 +924,7 @@ pub(super) fn prepare_max6_window_streamed_ld_with_callback(
     let mut qc_pack_wall_seconds = 0.0_f64;
     let mut window_emit_wall_seconds = 0.0_f64;
     let mut ld_select_wall_seconds = 0.0_f64;
-    let pipeline_depth = if logic_mem_budget_bytes == 0 { 4 } else { 2 };
+    let pipeline_depth = if logic_mem_budget_bytes == 0 { 6 } else { 4 };
 
     let (mut metadata_source, mut genotype_source) = source.into_sources();
     crate::pipeline::run_three_stage(
@@ -1183,7 +1183,7 @@ pub(super) fn prepare_max6_window_streamed_ld_with_callback(
                         )?;
                         ld_select_wall_seconds += ld_started.elapsed().as_secs_f64();
                         if let Some(callback) = on_batch.as_deref_mut() {
-                            callback(&selections, pool.as_deref())?;
+                            callback(selections, pool.as_deref())?;
                         }
                         task_batch_bytes = 0;
                         emit_started = Instant::now();
@@ -1273,7 +1273,7 @@ pub(super) fn prepare_max6_window_streamed_ld_with_callback(
     )?;
     ld_select_wall_seconds += final_ld_started.elapsed().as_secs_f64();
     if let Some(callback) = on_batch.as_deref_mut() {
-        callback(&selections, pool.as_deref())?;
+        callback(selections, pool.as_deref())?;
     }
 
     if qc_row_count == 0 {
@@ -1456,7 +1456,7 @@ pub(super) fn run_max6_fused_grm_int_scan(
     let _pair_tmp_owner = pair_tmp_path
         .as_ref()
         .map(|path| Max6BitsTempFileOwner { path: path.clone() });
-    let pair_writer = if let Some(path) = pair_tmp_path.as_ref() {
+    let mut pair_writer = if let Some(path) = pair_tmp_path.as_ref() {
         let header = format!("{MAX6_GRM_INT_PAIRS_HEADER}\n");
         Some(crate::stats_common::AsyncTsvWriter::with_config(
             path.to_string_lossy().as_ref(),
@@ -1485,7 +1485,7 @@ pub(super) fn run_max6_fused_grm_int_scan(
     let _provenance_tmp_owner = provenance_tmp_path
         .as_ref()
         .map(|path| Max6BitsTempFileOwner { path: path.clone() });
-    let provenance_writer = if let Some(path) = provenance_tmp_path.as_ref() {
+    let mut provenance_writer = if let Some(path) = provenance_tmp_path.as_ref() {
         Some(crate::stats_common::AsyncTsvWriter::with_config(
             path.to_string_lossy().as_ref(),
             b"output_row_index\tunit_index_zero_based\tunit_label\n",
@@ -1512,581 +1512,35 @@ pub(super) fn run_max6_fused_grm_int_scan(
     let mut skipped_messages = Vec::<String>::new();
     let shared_grm_int_score_pairs = parse_env_usize("JX_GARFIELD_GRM_INT_SCORE_PAIRS")
         .unwrap_or(if cfg!(windows) { 32 } else { 64 });
-    let mut on_batch = |selections: &[Max6StreamWindowSelection],
-                        pool: Option<&rayon::ThreadPool>|
-     -> Result<(), String> {
-        if selections.is_empty() {
-            return Ok(());
-        }
-        let _blas_guard = (selections.len() > 1).then(|| BlasThreadGuard::enter(1));
-        let batch_scan_started = Instant::now();
-        let row_words = selections[0].bits.row_words;
-        if selections
-            .iter()
-            .any(|selection| selection.bits.row_words != row_words)
-        {
-            return Err(format!(
-                "fused Max6 {unit_kind} batch has inconsistent row widths"
-            ));
-        }
-
-        // Keep only LD-selected rows for the current bounded window batch.
-        // Sorting by source row gives every unit a sorted compact membership
-        // list, while repeated markers across overlapping windows share one
-        // packed row and one GRM-INT score.
-        let mut source_row_origin = HashMap::<usize, (usize, usize)>::new();
-        let mut unit_source_rows = Vec::<Vec<usize>>::with_capacity(selections.len());
-        for (selection_index, selection) in selections.iter().enumerate() {
-            let mut rows = Vec::with_capacity(selection.prepared_local.selected_global_rows.len());
-            for &local_row in selection.prepared_local.selected_global_rows.iter() {
-                let candidate_source_rows = selection
-                    .candidate_source_rows
-                    .as_deref()
-                    .unwrap_or(selection.prepared_source.selected_global_rows.as_slice());
-                let source_row = *candidate_source_rows.get(local_row).ok_or_else(|| {
-                    format!(
-                        "fused Max6 selected row {local_row} is outside candidate metadata for '{}'",
-                        selection.unit.label
-                    )
-                })?;
-                source_row_origin
-                    .entry(source_row)
-                    .or_insert((selection_index, local_row));
-                rows.push(source_row);
-            }
-            unit_source_rows.push(rows);
-        }
-        let mut batch_source_rows = source_row_origin.keys().copied().collect::<Vec<_>>();
-        batch_source_rows.sort_unstable();
-        let source_to_batch = batch_source_rows
-            .iter()
-            .enumerate()
-            .map(|(index, &source_row)| (source_row, index))
-            .collect::<HashMap<_, _>>();
-        let mut batch_bits =
-            Vec::<u64>::with_capacity(batch_source_rows.len().saturating_mul(row_words));
-        for &source_row in batch_source_rows.iter() {
-            let (selection_index, local_row) = *source_row_origin
-                .get(&source_row)
-                .ok_or_else(|| format!("fused Max6 source row {source_row} lost its packed row"))?;
-            let selection = &selections[selection_index];
-            let start = local_row.saturating_mul(row_words);
-            let end = start.saturating_add(row_words);
-            let row = selection.bits.bits().get(start..end).ok_or_else(|| {
-                format!(
-                    "fused Max6 packed row {local_row} is outside window '{}'",
-                    selection.unit.label
-                )
-            })?;
-            batch_bits.extend_from_slice(row);
-        }
-        let unit_selected_rows = unit_source_rows
-            .iter()
-            .map(|source_rows| {
-                source_rows
-                    .iter()
-                    .map(|source_row| {
-                        source_to_batch.get(source_row).copied().ok_or_else(|| {
-                            format!("fused Max6 source row {source_row} has no batch index")
-                        })
-                    })
-                    .collect::<Result<Vec<_>, String>>()
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let scan_unit_indices = unit_selected_rows
-            .iter()
-            .enumerate()
-            .filter_map(|(index, rows)| (rows.len() >= 2).then_some(index))
-            .collect::<Vec<_>>();
-        let mut scans = (0..selections.len())
-            .map(|index| {
-                if unit_selected_rows[index].len() >= 2 {
-                    None
-                } else {
-                    Some(Max6GrmMax6UnitScan {
-                        outputs: Vec::new(),
-                        permutation_pool: None,
-                        deferred_screen: None,
-                        screen_pairs_passed: 0,
-                        final_screen_subset_audit_pairs_checked: 0,
-                        candidate_pair_keys: Vec::new(),
-                        candidate_score_observations: Vec::new(),
-                        window_unique_candidate_endpoints: 0,
-                        timing: Max6ObservedUnitTiming::default(),
-                        skipped_message: Some(format!(
-                            "unit '{}' has fewer than two SNPs after Max6 marker selection",
-                            selections[index].unit.label
-                        )),
-                    })
-                }
-            })
-            .collect::<Vec<_>>();
-
-        if !scan_unit_indices.is_empty() {
-            let batch_units = scan_unit_indices
-                .iter()
-                .map(|&index| logic_residual_screen::ResidualScreenBatchUnit {
-                    selected_global_rows: unit_selected_rows[index].as_slice(),
-                    pair_groups: selections[index].prepared_local.pair_groups.as_deref(),
-                })
-                .collect::<Vec<_>>();
-            let all_batch_rows = (0..batch_source_rows.len()).collect::<Vec<_>>();
-            let batch_margins = OneCellMarginTable::build_for_rows(
-                batch_bits.as_slice(),
-                row_words,
-                all_batch_rows.as_slice(),
-                train_fit.residualized_y.as_slice(),
-                n_samples,
-                &shared_y_lookup,
-            )?;
-            let screen_started = Instant::now();
-            let batch_screen = logic_residual_screen::scan_residual_pairs_packed_max6_batch(
-                batch_bits.as_slice(),
-                row_words,
-                batch_units.as_slice(),
-                train_fit.residualized_y.as_slice(),
-                n_samples,
-                max6_grmmax6_screen_top_k(true, final_top_k),
-                min_cell,
-                &shared_y_lookup,
-                &batch_margins,
-                true,
-            )?;
-            let screen_kernel_seconds = screen_started.elapsed().as_secs_f64();
-            let batch_timing = batch_screen.timing;
-            observed_scan_timing.screen_batch_count =
-                observed_scan_timing.screen_batch_count.saturating_add(1);
-            observed_scan_timing.screen_batch_prepare_wall_seconds += screen_started
-                .duration_since(batch_scan_started)
-                .as_secs_f64();
-            observed_scan_timing.screen_membership_prepare_wall_seconds +=
-                batch_timing.prepare_wall_seconds;
-            observed_scan_timing.screen_pair_scan_merge_wall_seconds +=
-                batch_timing.scan_merge_wall_seconds;
-            observed_scan_timing.screen_heap_merge_task_seconds += batch_timing.merge_task_seconds;
-            observed_scan_timing.screen_finalist_wall_seconds += batch_timing.finalize_wall_seconds;
-            observed_scan_timing
-                .gpu_batch_timing
-                .accumulate(batch_timing.gpu_batch);
-            observed_scan_timing.screen_parallel_batches = observed_scan_timing
-                .screen_parallel_batches
-                .saturating_add(usize::from(batch_timing.parallel));
-            observed_scan_timing.screen_serial_batches = observed_scan_timing
-                .screen_serial_batches
-                .saturating_add(usize::from(!batch_timing.parallel));
-            observed_scan_timing.screen_source_rows_sum = observed_scan_timing
-                .screen_source_rows_sum
-                .saturating_add(batch_timing.source_rows);
-            observed_scan_timing.screen_source_rows_max = observed_scan_timing
-                .screen_source_rows_max
-                .max(batch_timing.source_rows);
-            observed_scan_timing.screen_memberships_sum = observed_scan_timing
-                .screen_memberships_sum
-                .saturating_add(batch_timing.memberships);
-            observed_scan_timing
-                .screen_batch_profiles
-                .push(Max6BatchScanProfile {
-                    scan_merge_wall_seconds: batch_timing.scan_merge_wall_seconds,
-                    fold_task_count: batch_timing.fold_task_count,
-                    fold_task_wall_sum_seconds: batch_timing.fold_task_wall_sum_seconds,
-                    fold_task_wall_max_seconds: batch_timing.fold_task_wall_max_seconds,
-                    fold_anchor_count_min: batch_timing.fold_anchor_count_min,
-                    fold_anchor_count_max: batch_timing.fold_anchor_count_max,
-                    fold_active_workers: batch_timing.fold_active_workers,
-                    worker_task_wall_min_seconds: batch_timing.worker_task_wall_min_seconds,
-                    worker_task_wall_median_seconds: batch_timing.worker_task_wall_median_seconds,
-                    worker_task_wall_max_seconds: batch_timing.worker_task_wall_max_seconds,
-                    worker_finish_skew_seconds: batch_timing.worker_finish_skew_seconds,
-                    post_last_fold_tail_seconds: batch_timing.post_last_fold_tail_seconds,
-                    topk_merge_task_seconds: batch_timing.topk_merge_task_seconds,
-                    topk_merge_max_task_seconds: batch_timing.topk_merge_max_task_seconds,
-                    topk_merge_task_count: batch_timing.topk_merge_task_count,
-                    topk_merge_critical_path_seconds: batch_timing.topk_merge_critical_path_seconds,
-                    scan_reduce_critical_path_seconds: batch_timing
-                        .scan_reduce_critical_path_seconds,
-                    pair_profile_sampled_anchors: batch_timing.pair_scan_profile.sampled_anchors,
-                    pair_profile_sampled_pairs: batch_timing.pair_scan_profile.sampled_pairs,
-                    pair_profile_sampled_scored_pairs: batch_timing
-                        .pair_scan_profile
-                        .sampled_scored_pairs,
-                    pair_profile_sampled_score_offers: batch_timing
-                        .pair_scan_profile
-                        .sampled_score_offers,
-                    pair_profile_cursor_merge_seconds: batch_timing
-                        .pair_scan_profile
-                        .cursor_merge_seconds,
-                    pair_profile_min_cell_gate_seconds: batch_timing
-                        .pair_scan_profile
-                        .min_cell_gate_seconds,
-                    pair_profile_sufficient_stats_seconds: batch_timing
-                        .pair_scan_profile
-                        .sufficient_stats_seconds,
-                    pair_profile_topk_offer_seconds: batch_timing
-                        .pair_scan_profile
-                        .topk_offer_seconds,
-                });
-            if batch_screen.used_direct_fallback {
-                observed_scan_timing.screen_batch_direct_fallbacks = observed_scan_timing
-                    .screen_batch_direct_fallbacks
-                    .saturating_add(1);
-            } else {
-                observed_scan_timing.screen_batch_pairs_scored_unique = observed_scan_timing
-                    .screen_batch_pairs_scored_unique
-                    .saturating_add(batch_screen.pairs_scored_unique);
-                observed_scan_timing.screen_batch_score_offers = observed_scan_timing
-                    .screen_batch_score_offers
-                    .saturating_add(batch_screen.score_offers);
-            }
-            if batch_screen.units.len() != scan_unit_indices.len() {
-                return Err(format!(
-                    "fused Max6 batch scanner returned {} unit screens for {} requested units",
-                    batch_screen.units.len(),
-                    scan_unit_indices.len()
-                ));
-            }
-
-            let selected_rows_by_unit = scan_unit_indices
-                .iter()
-                .map(|&index| unit_selected_rows[index].as_slice())
-                .collect::<Vec<_>>();
-            let local_pairs_by_unit = batch_screen
-                .units
-                .iter()
-                .map(|screen| {
-                    screen
-                        .candidates
-                        .iter()
-                        .map(|candidate| (candidate.first, candidate.second))
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>();
-            let pair_plan = max6_shared_candidate_pair_plan(
-                selected_rows_by_unit.as_slice(),
-                local_pairs_by_unit.as_slice(),
-            )?;
-            let grm_int_started = Instant::now();
-            let shared_grm_int_by_unit = if pair_plan.global_pairs.is_empty() {
-                vec![None; scan_unit_indices.len()]
-            } else {
-                let score_chunk = |candidate_pairs: &[(usize, usize)]| {
-                    grm_max6::grm_int_interaction_scores_packed(
-                        batch_bits.as_slice(),
-                        row_words,
-                        n_samples,
-                        batch_source_rows.len(),
-                        candidate_pairs,
-                        p_c,
-                        no_grm_projector,
-                        projected_y.as_slice(),
-                        score_scale,
-                    )
-                };
-                let scored_chunks = if let Some(pool) = pool {
-                    pool.install(|| {
-                        pair_plan
-                            .global_pairs
-                            .par_chunks(shared_grm_int_score_pairs.max(1))
-                            .map(score_chunk)
-                            .collect::<Result<Vec<_>, String>>()
-                    })?
-                } else {
-                    pair_plan
-                        .global_pairs
-                        .chunks(shared_grm_int_score_pairs.max(1))
-                        .map(score_chunk)
-                        .collect::<Result<Vec<_>, String>>()?
-                };
-                let mut unique_chisq = Vec::with_capacity(pair_plan.global_pairs.len());
-                let mut unique_invalid = Vec::with_capacity(pair_plan.global_pairs.len());
-                let mut shared_diagnostics = grm_max6::GrmIntScoreDiagnostics::default();
-                for batch in scored_chunks {
-                    if batch.chisq.len() != batch.invalid.len() {
-                        return Err(
-                            "fused Max6 shared scores/statuses have different lengths".to_string()
-                        );
-                    }
-                    unique_chisq.extend(batch.chisq);
-                    unique_invalid.extend(batch.invalid);
-                    shared_diagnostics.batches = shared_diagnostics
-                        .batches
-                        .saturating_add(batch.diagnostics.batches);
-                    shared_diagnostics.max_workspace_bytes = shared_diagnostics
-                        .max_workspace_bytes
-                        .max(batch.diagnostics.max_workspace_bytes);
-                    shared_diagnostics.elapsed_seconds += batch.diagnostics.elapsed_seconds;
-                }
-                if unique_chisq.len() != pair_plan.global_pairs.len()
-                    || unique_invalid.len() != pair_plan.global_pairs.len()
-                {
-                    return Err(format!(
-                        "fused Max6 scorer returned {} scores / {} statuses for {} unique pairs",
-                        unique_chisq.len(),
-                        unique_invalid.len(),
-                        pair_plan.global_pairs.len()
-                    ));
-                }
-                let diagnostic_recipient =
-                    max6_shared_grm_int_diagnostic_recipient(&pair_plan.unit_pair_indices);
-                pair_plan
-                    .unit_pair_indices
-                    .iter()
-                    .enumerate()
-                    .map(|(unit_index, pair_indices)| {
-                        let mut chisq = Vec::with_capacity(pair_indices.len());
-                        let mut invalid = Vec::with_capacity(pair_indices.len());
-                        let mut diagnostics = grm_max6::GrmIntScoreDiagnostics::default();
-                        for &pair_index in pair_indices {
-                            chisq.push(*unique_chisq.get(pair_index).ok_or_else(|| {
-                                format!("fused Max6 pair score index {pair_index} is out of range")
-                            })?);
-                            let status = *unique_invalid.get(pair_index).ok_or_else(|| {
-                                format!("fused Max6 pair status index {pair_index} is out of range")
-                            })?;
-                            invalid.push(status);
-                            match status {
-                                Some(grm_max6::GrmIntInvalidScore::SingularEndpointDesign) => {
-                                    diagnostics.singular_endpoint_design =
-                                        diagnostics.singular_endpoint_design.saturating_add(1);
-                                }
-                                Some(
-                                    grm_max6::GrmIntInvalidScore::NegligibleInteractionInformation,
-                                ) => {
-                                    diagnostics.negligible_residual_interaction_information =
-                                        diagnostics
-                                            .negligible_residual_interaction_information
-                                            .saturating_add(1);
-                                }
-                                Some(grm_max6::GrmIntInvalidScore::Nonfinite) => {
-                                    diagnostics.nonfinite = diagnostics.nonfinite.saturating_add(1);
-                                }
-                                None => {}
-                            }
-                        }
-                        if diagnostic_recipient == Some(unit_index) {
-                            diagnostics.batches = shared_diagnostics.batches;
-                            diagnostics.max_workspace_bytes =
-                                shared_diagnostics.max_workspace_bytes;
-                            diagnostics.elapsed_seconds = shared_diagnostics.elapsed_seconds;
-                        }
-                        Ok(Some(grm_max6::GrmIntScoreBatch {
-                            chisq,
-                            invalid,
-                            diagnostics,
-                        }))
-                    })
-                    .collect::<Result<Vec<_>, String>>()?
-            };
-            observed_scan_timing.grm_int_batch_wall_seconds +=
-                grm_int_started.elapsed().as_secs_f64();
-
-            let result_drain_started = Instant::now();
-            for (batch_index, &selection_index) in scan_unit_indices.iter().enumerate() {
-                let selection = &selections[selection_index];
-                let precomputed = Max6PrecomputedScreen {
-                    screen: batch_screen.units[batch_index].clone(),
-                    kernel_seconds: screen_kernel_seconds / scan_unit_indices.len().max(1) as f64,
-                    shared_grm_int: shared_grm_int_by_unit[batch_index].clone(),
-                };
-                let mut unit_beam_params = beam_params.clone();
-                unit_beam_params.allow_parallel &= pool.is_none();
-                let unit_result = scan_max6_grmmax6_unit(
-                    &selection.unit,
-                    selection.metadata.original_unit_index,
-                    unit_kind,
-                    response,
-                    engine,
-                    importance,
-                    perm_cfg,
-                    ml_top_k,
-                    ml_top_frac,
-                    tree_cfg,
-                    &selection.bits,
-                    train_idx_local,
-                    test_idx_local,
-                    train_fit.residualized_y.as_slice(),
-                    &shared_y_lookup,
-                    None,
-                    p_c,
-                    no_grm_projector,
-                    projected_y.as_slice(),
-                    y,
-                    score_scale,
-                    scaled_total_quadratic,
-                    &unit_beam_params,
-                    final_top_k,
-                    min_cell,
-                    true,
-                    false,
-                    true,
-                    Some(&selection.prepared_local),
-                    None,
-                    false,
-                    false,
-                    None,
-                    false,
-                    Some(precomputed),
-                    None,
-                )?;
-                scans[selection_index] = Some(unit_result);
-            }
-            observed_scan_timing.scan_result_drain_wall_seconds +=
-                result_drain_started.elapsed().as_secs_f64();
-        }
-        let scans = scans
-            .into_iter()
-            .map(|scan| scan.ok_or_else(|| "fused Max6 batch lost a scan result".to_string()))
-            .collect::<Result<Vec<_>, String>>()?;
-        if scans.len() != selections.len() {
-            return Err("fused Max6 window batch result count mismatch".to_string());
-        }
-        let _batch_elapsed = batch_scan_started.elapsed().as_secs_f64();
-        let format_drain_started = Instant::now();
-        let mut pair_text = String::with_capacity(1024 * 1024);
-        let mut provenance_text = String::with_capacity(256 * 1024);
-        for (selection, unit_result) in selections.iter().zip(scans.into_iter()) {
-            let mut unit_pair_text = String::with_capacity(64 * 1024);
-            let unit_output_rows = unit_result.outputs.len();
-            let chrom = selection
-                .metadata
-                .spans
-                .first()
-                .map(|span| span.chrom.as_str())
-                .ok_or_else(|| {
-                    format!(
-                        "fused Max6 window '{}' has no chromosome span",
-                        selection.unit.label
-                    )
-                })?;
-            let pair_universe_chrom = if unit_kind == "geneset" {
-                "__max6_geneset_global__"
-            } else {
-                chrom
-            };
-            pair_universe_accumulator
-                .push_window(pair_universe_chrom, &selection.prepared_source)?;
-            observed_scan_timing.accumulate_unit(unit_result.timing);
-            screen_candidate_count =
-                screen_candidate_count.saturating_add(unit_result.screen_pairs_passed);
-            final_screen_subset_audit_pairs_checked = final_screen_subset_audit_pairs_checked
-                .saturating_add(unit_result.final_screen_subset_audit_pairs_checked);
-            if let Some(message) = unit_result.skipped_message {
-                skipped_messages.push(message);
-            }
-            let pair_text_target = if interval_unit_mode {
-                &mut unit_pair_text
-            } else {
-                &mut pair_text
-            };
-            for record in unit_result.outputs.iter() {
-                output_count = output_count.saturating_add(1);
-                if pair_writer.is_some() {
-                    let first_site = selection
-                        .bits
-                        .sites
-                        .get(record.first_global_row)
-                        .ok_or_else(|| {
-                            format!(
-                                "fused Max6 first site index out of range: {}",
-                                record.first_global_row
-                            )
-                        })?;
-                    let second_site = selection
-                        .bits
-                        .sites
-                        .get(record.second_global_row)
-                        .ok_or_else(|| {
-                            format!(
-                                "fused Max6 second site index out of range: {}",
-                                record.second_global_row
-                            )
-                        })?;
-                    let four_cell_counts = match record.four_cell_counts {
-                        Some(counts) => counts,
-                        None => max6_pair_four_cell_counts(
-                            &selection.bits,
-                            record.first_global_row,
-                            record.second_global_row,
-                            train_idx_local,
-                        )?,
-                    };
-                    let best_channel =
-                        max6_output_channel_label(record.best_channel, first_site, second_site);
-                    let four_cell =
-                        format_max6_four_cell_counts(four_cell_counts, first_site, second_site);
-                    let min_count = four_cell_counts.iter().min().copied().unwrap_or(0);
-                    use std::fmt::Write as _;
-                    if garfield_snp_name_missing(first_site.snp()) {
-                        write!(
-                            pair_text_target,
-                            "{}_{}",
-                            first_site.chrom(),
-                            first_site.pos
-                        )
-                        .map_err(|error| error.to_string())?;
-                    } else {
-                        pair_text_target.push_str(first_site.snp().trim());
-                    }
-                    pair_text_target.push('\t');
-                    if garfield_snp_name_missing(second_site.snp()) {
-                        write!(
-                            pair_text_target,
-                            "{}_{}",
-                            second_site.chrom(),
-                            second_site.pos
-                        )
-                        .map_err(|error| error.to_string())?;
-                    } else {
-                        pair_text_target.push_str(second_site.snp().trim());
-                    }
-                    writeln!(
-                        pair_text_target,
-                        "\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                        first_site.chrom(),
-                        first_site.pos,
-                        second_site.chrom(),
-                        second_site.pos,
-                        record.candidate_rank,
-                        format_max6_score_value(record.max6),
-                        best_channel,
-                        four_cell,
-                        min_count,
-                        format_max6_score_value(record.dosage),
-                        format_max6_pvalue(max6_chi2_reference_pvalue(record.dosage)),
-                    )
-                    .map_err(|error| error.to_string())?;
-                }
-                if provenance_writer.is_some() && !interval_unit_mode {
-                    output_row_index = output_row_index.saturating_add(1);
-                    use std::fmt::Write as _;
-                    writeln!(
-                        &mut provenance_text,
-                        "{}\t{}\t{}",
-                        output_row_index, record.unit_index, selection.unit.label
-                    )
-                    .map_err(|error| error.to_string())?;
-                }
-            }
-            if let Some(spool) = gene_output_spool.as_mut() {
-                spool.append(
-                    selection.metadata.original_unit_index,
-                    selection.unit.label.as_str(),
-                    unit_pair_text.as_str(),
-                    unit_output_rows,
-                )?;
-            }
-        }
-        if !interval_unit_mode {
-            if let Some(writer) = pair_writer.as_ref() {
-                writer.send_text(&mut pair_text)?;
-            }
-            if let Some(writer) = provenance_writer.as_ref() {
-                writer.send_text(&mut provenance_text)?;
-            }
-        }
-        observed_scan_timing.scan_result_drain_wall_seconds +=
-            format_drain_started.elapsed().as_secs_f64();
-        Ok(())
+    let stage_threads = effective_threads_local(threads).max(1);
+    let stage_pool = if stage_threads > 1 {
+        crate::stats_common::get_cached_pool(stage_threads).map_err(|error| error.to_string())?
+    } else {
+        None
     };
+    let grm_int_dense_ctx = p_c
+        .map(|matrix| {
+            grm_max6::GrmIntDenseContext::new(
+                matrix,
+                projected_y.as_slice(),
+                n_samples,
+                stage_pool.as_deref(),
+            )
+        })
+        .transpose()?;
+
+    struct FusedScreenedBatch {
+        selections: Vec<Max6StreamWindowSelection>,
+        scans: Vec<Option<Max6GrmMax6UnitScan>>,
+        scan_unit_indices: Vec<usize>,
+        batch_source_rows_len: usize,
+        batch_bits: Vec<u64>,
+        row_words: usize,
+        batch_screen: Option<logic_residual_screen::ResidualScreenBatchResult>,
+        pair_plan: Option<Max6SharedCandidatePairPlan>,
+        screen_kernel_seconds: f64,
+        screen_batch_prepare_wall_seconds: f64,
+    }
 
     let progress_stage = match unit_kind {
         "gene" => "garfield_gene_fused_scan",
@@ -2115,48 +1569,807 @@ pub(super) fn run_max6_fused_grm_int_scan(
     } else {
         None
     };
-    let stream = if interval_unit_mode {
-        prepare_max6_interval_streamed_ld_with_callback(
-            unit_kind,
-            prefix,
-            sample_ids,
-            sample_indices,
-            gene_groups.expect("gene groups were validated"),
-            gene_group_names.expect("gene labels were validated"),
-            scan_bimranges,
-            maf_threshold,
-            max_missing_rate,
-            het_threshold,
-            snps_only,
-            threads,
-            logic_mem_budget_bytes,
-            ld_tag_r2,
-            None,
-            Some(&mut on_batch),
-            on_stream_progress,
-        )?
-    } else {
-        prepare_max6_window_streamed_ld_with_callback(
-            prefix,
-            sample_ids,
-            sample_indices,
-            extension,
-            step,
-            scan_bimranges,
-            maf_threshold,
-            max_missing_rate,
-            het_threshold,
-            snps_only,
-            threads,
-            logic_mem_budget_bytes,
-            ld_tag_r2,
-            None,
-            !write_provenance,
-            Some(&mut on_batch),
-            on_stream_progress,
-        )?
-    };
-    drop(on_batch);
+
+    let stream = std::thread::scope(|scope| -> Result<Max6WindowStreamLdPrep, String> {
+        let (tx_screen, rx_screen) =
+            std::sync::mpsc::sync_channel::<Vec<Max6StreamWindowSelection>>(1);
+        let (tx_grm, rx_grm) = std::sync::mpsc::sync_channel::<FusedScreenedBatch>(1);
+
+        let stage_pool_ref = stage_pool.as_deref();
+        let train_residualized_y = train_fit.residualized_y.as_slice();
+        let shared_y_lookup_ref = &shared_y_lookup;
+        let screen_handle = scope.spawn(move || -> Result<(), String> {
+            while let Ok(selections) = rx_screen.recv() {
+                if selections.is_empty() {
+                    continue;
+                }
+                let batch_scan_started = Instant::now();
+                let row_words = selections[0].bits.row_words;
+                if selections
+                    .iter()
+                    .any(|selection| selection.bits.row_words != row_words)
+                {
+                    return Err(format!(
+                        "fused Max6 {unit_kind} batch has inconsistent row widths"
+                    ));
+                }
+
+                // Keep only LD-selected rows for the current bounded window batch.
+                // Sorting by source row gives every unit a sorted compact membership
+                // list, while repeated markers across overlapping windows share one
+                // packed row and one GRM-INT score.
+                let mut source_row_origin = HashMap::<usize, (usize, usize)>::new();
+                let mut unit_source_rows = Vec::<Vec<usize>>::with_capacity(selections.len());
+                for (selection_index, selection) in selections.iter().enumerate() {
+                    let mut rows =
+                        Vec::with_capacity(selection.prepared_local.selected_global_rows.len());
+                    for &local_row in selection.prepared_local.selected_global_rows.iter() {
+                        let candidate_source_rows = selection
+                            .candidate_source_rows
+                            .as_deref()
+                            .unwrap_or(selection.prepared_source.selected_global_rows.as_slice());
+                        let source_row = *candidate_source_rows.get(local_row).ok_or_else(|| {
+                            format!(
+                                "fused Max6 selected row {local_row} is outside candidate metadata for '{}'",
+                                selection.unit.label
+                            )
+                        })?;
+                        source_row_origin
+                            .entry(source_row)
+                            .or_insert((selection_index, local_row));
+                        rows.push(source_row);
+                    }
+                    unit_source_rows.push(rows);
+                }
+                let mut batch_source_rows = source_row_origin.keys().copied().collect::<Vec<_>>();
+                batch_source_rows.sort_unstable();
+                let source_to_batch = batch_source_rows
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &source_row)| (source_row, index))
+                    .collect::<HashMap<_, _>>();
+                let mut batch_bits =
+                    Vec::<u64>::with_capacity(batch_source_rows.len().saturating_mul(row_words));
+                for &source_row in batch_source_rows.iter() {
+                    let (selection_index, local_row) = *source_row_origin
+                        .get(&source_row)
+                        .ok_or_else(|| {
+                            format!("fused Max6 source row {source_row} lost its packed row")
+                        })?;
+                    let selection = &selections[selection_index];
+                    let start = local_row.saturating_mul(row_words);
+                    let end = start.saturating_add(row_words);
+                    let row = selection.bits.bits().get(start..end).ok_or_else(|| {
+                        format!(
+                            "fused Max6 packed row {local_row} is outside window '{}'",
+                            selection.unit.label
+                        )
+                    })?;
+                    batch_bits.extend_from_slice(row);
+                }
+                let unit_selected_rows = unit_source_rows
+                    .iter()
+                    .map(|source_rows| {
+                        source_rows
+                            .iter()
+                            .map(|source_row| {
+                                source_to_batch.get(source_row).copied().ok_or_else(|| {
+                                    format!("fused Max6 source row {source_row} has no batch index")
+                                })
+                            })
+                            .collect::<Result<Vec<_>, String>>()
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                let scan_unit_indices = unit_selected_rows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, rows)| (rows.len() >= 2).then_some(index))
+                    .collect::<Vec<_>>();
+                let scans = (0..selections.len())
+                    .map(|index| {
+                        if unit_selected_rows[index].len() >= 2 {
+                            None
+                        } else {
+                            Some(Max6GrmMax6UnitScan {
+                                outputs: Vec::new(),
+                                permutation_pool: None,
+                                deferred_screen: None,
+                                screen_pairs_passed: 0,
+                                final_screen_subset_audit_pairs_checked: 0,
+                                candidate_pair_keys: Vec::new(),
+                                candidate_score_observations: Vec::new(),
+                                window_unique_candidate_endpoints: 0,
+                                timing: Max6ObservedUnitTiming::default(),
+                                skipped_message: Some(format!(
+                                    "unit '{}' has fewer than two SNPs after Max6 marker selection",
+                                    selections[index].unit.label
+                                )),
+                            })
+                        }
+                    })
+                    .collect::<Vec<_>>();
+
+                let (batch_screen, pair_plan, screen_kernel_seconds, screen_prepare_seconds) =
+                    if !scan_unit_indices.is_empty() {
+                        let batch_units = scan_unit_indices
+                            .iter()
+                            .map(|&index| logic_residual_screen::ResidualScreenBatchUnit {
+                                selected_global_rows: unit_selected_rows[index].as_slice(),
+                                pair_groups: selections[index]
+                                    .prepared_local
+                                    .pair_groups
+                                    .as_deref(),
+                            })
+                            .collect::<Vec<_>>();
+                        let all_batch_rows = (0..batch_source_rows.len()).collect::<Vec<_>>();
+                        let batch_margins = OneCellMarginTable::build_for_rows(
+                            batch_bits.as_slice(),
+                            row_words,
+                            all_batch_rows.as_slice(),
+                            train_residualized_y,
+                            n_samples,
+                            shared_y_lookup_ref,
+                        )?;
+                        let screen_started = Instant::now();
+                        let prepare_secs = screen_started
+                            .duration_since(batch_scan_started)
+                            .as_secs_f64();
+                        let run_batch_screen = || {
+                            logic_residual_screen::scan_residual_pairs_packed_max6_batch(
+                                batch_bits.as_slice(),
+                                row_words,
+                                batch_units.as_slice(),
+                                train_residualized_y,
+                                n_samples,
+                                max6_grmmax6_screen_top_k(true, final_top_k),
+                                min_cell,
+                                shared_y_lookup_ref,
+                                &batch_margins,
+                                stage_pool_ref.is_some(),
+                            )
+                        };
+                        let batch_screen = if let Some(pool) = stage_pool_ref {
+                            pool.install(run_batch_screen)?
+                        } else {
+                            run_batch_screen()?
+                        };
+                        let kernel_secs = screen_started.elapsed().as_secs_f64();
+                        if batch_screen.units.len() != scan_unit_indices.len() {
+                            return Err(format!(
+                                "fused Max6 batch scanner returned {} unit screens for {} requested units",
+                                batch_screen.units.len(),
+                                scan_unit_indices.len()
+                            ));
+                        }
+                        let selected_rows_by_unit = scan_unit_indices
+                            .iter()
+                            .map(|&index| unit_selected_rows[index].as_slice())
+                            .collect::<Vec<_>>();
+                        let local_pairs_by_unit = batch_screen
+                            .units
+                            .iter()
+                            .map(|screen| {
+                                screen
+                                    .candidates
+                                    .iter()
+                                    .map(|candidate| (candidate.first, candidate.second))
+                                    .collect::<Vec<_>>()
+                            })
+                            .collect::<Vec<_>>();
+                        let pair_plan = max6_shared_candidate_pair_plan(
+                            selected_rows_by_unit.as_slice(),
+                            local_pairs_by_unit.as_slice(),
+                        )?;
+                        (Some(batch_screen), Some(pair_plan), kernel_secs, prepare_secs)
+                    } else {
+                        (None, None, 0.0, 0.0)
+                    };
+
+                let msg = FusedScreenedBatch {
+                    selections,
+                    scans,
+                    scan_unit_indices,
+                    batch_source_rows_len: batch_source_rows.len(),
+                    batch_bits,
+                    row_words,
+                    batch_screen,
+                    pair_plan,
+                    screen_kernel_seconds,
+                    screen_batch_prepare_wall_seconds: screen_prepare_seconds,
+                };
+                if tx_grm.send(msg).is_err() {
+                    break;
+                }
+            }
+            drop(tx_grm);
+            Ok(())
+        });
+
+        let dense_ctx_ref = grm_int_dense_ctx.as_ref();
+        let projected_y_slice = projected_y.as_slice();
+        let beam_params_ref = beam_params;
+        let pair_writer_ref = &mut pair_writer;
+        let provenance_writer_ref = &mut provenance_writer;
+        let gene_output_spool_ref = &mut gene_output_spool;
+        let observed_scan_timing_ref = &mut observed_scan_timing;
+        let pair_universe_accumulator_ref = &mut pair_universe_accumulator;
+        let skipped_messages_ref = &mut skipped_messages;
+        let output_count_ref = &mut output_count;
+        let output_row_index_ref = &mut output_row_index;
+        let screen_candidate_count_ref = &mut screen_candidate_count;
+        let final_screen_subset_audit_ref = &mut final_screen_subset_audit_pairs_checked;
+
+        let grm_handle = scope.spawn(move || -> Result<(), String> {
+            while let Ok(screened) = rx_grm.recv() {
+                let FusedScreenedBatch {
+                    selections,
+                    mut scans,
+                    scan_unit_indices,
+                    batch_source_rows_len,
+                    batch_bits,
+                    row_words,
+                    batch_screen,
+                    pair_plan,
+                    screen_kernel_seconds,
+                    screen_batch_prepare_wall_seconds,
+                } = screened;
+
+                if let (Some(batch_screen), Some(pair_plan)) = (batch_screen, pair_plan) {
+                    let batch_timing = batch_screen.timing;
+                    observed_scan_timing_ref.screen_batch_count = observed_scan_timing_ref
+                        .screen_batch_count
+                        .saturating_add(1);
+                    observed_scan_timing_ref.screen_batch_prepare_wall_seconds +=
+                        screen_batch_prepare_wall_seconds;
+                    observed_scan_timing_ref.screen_membership_prepare_wall_seconds +=
+                        batch_timing.prepare_wall_seconds;
+                    observed_scan_timing_ref.screen_pair_scan_merge_wall_seconds +=
+                        batch_timing.scan_merge_wall_seconds;
+                    observed_scan_timing_ref.screen_heap_merge_task_seconds +=
+                        batch_timing.merge_task_seconds;
+                    observed_scan_timing_ref.screen_finalist_wall_seconds +=
+                        batch_timing.finalize_wall_seconds;
+                    observed_scan_timing_ref
+                        .gpu_batch_timing
+                        .accumulate(batch_timing.gpu_batch);
+                    observed_scan_timing_ref.screen_parallel_batches = observed_scan_timing_ref
+                        .screen_parallel_batches
+                        .saturating_add(usize::from(batch_timing.parallel));
+                    observed_scan_timing_ref.screen_serial_batches = observed_scan_timing_ref
+                        .screen_serial_batches
+                        .saturating_add(usize::from(!batch_timing.parallel));
+                    observed_scan_timing_ref.screen_source_rows_sum = observed_scan_timing_ref
+                        .screen_source_rows_sum
+                        .saturating_add(batch_timing.source_rows);
+                    observed_scan_timing_ref.screen_source_rows_max = observed_scan_timing_ref
+                        .screen_source_rows_max
+                        .max(batch_timing.source_rows);
+                    observed_scan_timing_ref.screen_memberships_sum = observed_scan_timing_ref
+                        .screen_memberships_sum
+                        .saturating_add(batch_timing.memberships);
+                    observed_scan_timing_ref
+                        .screen_batch_profiles
+                        .push(Max6BatchScanProfile {
+                            scan_merge_wall_seconds: batch_timing.scan_merge_wall_seconds,
+                            fold_task_count: batch_timing.fold_task_count,
+                            fold_task_wall_sum_seconds: batch_timing.fold_task_wall_sum_seconds,
+                            fold_task_wall_max_seconds: batch_timing.fold_task_wall_max_seconds,
+                            fold_anchor_count_min: batch_timing.fold_anchor_count_min,
+                            fold_anchor_count_max: batch_timing.fold_anchor_count_max,
+                            fold_active_workers: batch_timing.fold_active_workers,
+                            worker_task_wall_min_seconds: batch_timing.worker_task_wall_min_seconds,
+                            worker_task_wall_median_seconds: batch_timing
+                                .worker_task_wall_median_seconds,
+                            worker_task_wall_max_seconds: batch_timing.worker_task_wall_max_seconds,
+                            worker_finish_skew_seconds: batch_timing.worker_finish_skew_seconds,
+                            post_last_fold_tail_seconds: batch_timing.post_last_fold_tail_seconds,
+                            topk_merge_task_seconds: batch_timing.topk_merge_task_seconds,
+                            topk_merge_max_task_seconds: batch_timing.topk_merge_max_task_seconds,
+                            topk_merge_task_count: batch_timing.topk_merge_task_count,
+                            topk_merge_critical_path_seconds: batch_timing
+                                .topk_merge_critical_path_seconds,
+                            scan_reduce_critical_path_seconds: batch_timing
+                                .scan_reduce_critical_path_seconds,
+                            pair_profile_sampled_anchors: batch_timing
+                                .pair_scan_profile
+                                .sampled_anchors,
+                            pair_profile_sampled_pairs: batch_timing
+                                .pair_scan_profile
+                                .sampled_pairs,
+                            pair_profile_sampled_scored_pairs: batch_timing
+                                .pair_scan_profile
+                                .sampled_scored_pairs,
+                            pair_profile_sampled_score_offers: batch_timing
+                                .pair_scan_profile
+                                .sampled_score_offers,
+                            pair_profile_cursor_merge_seconds: batch_timing
+                                .pair_scan_profile
+                                .cursor_merge_seconds,
+                            pair_profile_min_cell_gate_seconds: batch_timing
+                                .pair_scan_profile
+                                .min_cell_gate_seconds,
+                            pair_profile_sufficient_stats_seconds: batch_timing
+                                .pair_scan_profile
+                                .sufficient_stats_seconds,
+                            pair_profile_topk_offer_seconds: batch_timing
+                                .pair_scan_profile
+                                .topk_offer_seconds,
+                        });
+                    if batch_screen.used_direct_fallback {
+                        observed_scan_timing_ref.screen_batch_direct_fallbacks =
+                            observed_scan_timing_ref
+                                .screen_batch_direct_fallbacks
+                                .saturating_add(1);
+                    } else {
+                        observed_scan_timing_ref.screen_batch_pairs_scored_unique =
+                            observed_scan_timing_ref
+                                .screen_batch_pairs_scored_unique
+                                .saturating_add(batch_screen.pairs_scored_unique);
+                        observed_scan_timing_ref.screen_batch_score_offers =
+                            observed_scan_timing_ref
+                                .screen_batch_score_offers
+                                .saturating_add(batch_screen.score_offers);
+                    }
+                    observed_scan_timing_ref.grm_int_batch_unique_pairs_sum =
+                        observed_scan_timing_ref
+                            .grm_int_batch_unique_pairs_sum
+                            .saturating_add(pair_plan.global_pairs.len());
+
+                    let grm_int_started = Instant::now();
+                    let shared_grm_int_by_unit = if pair_plan.global_pairs.is_empty() {
+                        vec![None; scan_unit_indices.len()]
+                    } else {
+                        let batch = if p_c.is_some() {
+                            grm_max6::grm_int_interaction_scores_packed_with_context(
+                                batch_bits.as_slice(),
+                                row_words,
+                                n_samples,
+                                batch_source_rows_len,
+                                pair_plan.global_pairs.as_slice(),
+                                p_c,
+                                no_grm_projector,
+                                projected_y_slice,
+                                score_scale,
+                                dense_ctx_ref,
+                                stage_pool_ref,
+                            )?
+                        } else {
+                            let score_chunk = |candidate_pairs: &[(usize, usize)]| {
+                                grm_max6::grm_int_interaction_scores_packed(
+                                    batch_bits.as_slice(),
+                                    row_words,
+                                    n_samples,
+                                    batch_source_rows_len,
+                                    candidate_pairs,
+                                    p_c,
+                                    no_grm_projector,
+                                    projected_y_slice,
+                                    score_scale,
+                                )
+                            };
+                            let scored_chunks = if let Some(pool) = stage_pool_ref {
+                                pool.install(|| {
+                                    pair_plan
+                                        .global_pairs
+                                        .par_chunks(shared_grm_int_score_pairs.max(1))
+                                        .map(score_chunk)
+                                        .collect::<Result<Vec<_>, String>>()
+                                })?
+                            } else {
+                                pair_plan
+                                    .global_pairs
+                                    .chunks(shared_grm_int_score_pairs.max(1))
+                                    .map(score_chunk)
+                                    .collect::<Result<Vec<_>, String>>()?
+                            };
+                            let mut merged = grm_max6::GrmIntScoreBatch {
+                                chisq: Vec::with_capacity(pair_plan.global_pairs.len()),
+                                invalid: Vec::with_capacity(pair_plan.global_pairs.len()),
+                                diagnostics: grm_max6::GrmIntScoreDiagnostics::default(),
+                            };
+                            for chunk in scored_chunks {
+                                if chunk.chisq.len() != chunk.invalid.len() {
+                                    return Err(
+                                        "fused Max6 shared scores/statuses have different lengths"
+                                            .to_string(),
+                                    );
+                                }
+                                merged.chisq.extend(chunk.chisq);
+                                merged.invalid.extend(chunk.invalid);
+                                merged.diagnostics.batches = merged
+                                    .diagnostics
+                                    .batches
+                                    .saturating_add(chunk.diagnostics.batches);
+                                merged.diagnostics.max_workspace_bytes = merged
+                                    .diagnostics
+                                    .max_workspace_bytes
+                                    .max(chunk.diagnostics.max_workspace_bytes);
+                                merged.diagnostics.elapsed_seconds +=
+                                    chunk.diagnostics.elapsed_seconds;
+                            }
+                            merged
+                        };
+                        if batch.chisq.len() != pair_plan.global_pairs.len()
+                            || batch.invalid.len() != pair_plan.global_pairs.len()
+                        {
+                            return Err(format!(
+                                "fused Max6 scorer returned {} scores / {} statuses for {} unique pairs",
+                                batch.chisq.len(),
+                                batch.invalid.len(),
+                                pair_plan.global_pairs.len()
+                            ));
+                        }
+                        let unique_chisq = batch.chisq;
+                        let unique_invalid = batch.invalid;
+                        let shared_diagnostics = batch.diagnostics;
+                        let diagnostic_recipient =
+                            max6_shared_grm_int_diagnostic_recipient(&pair_plan.unit_pair_indices);
+                        pair_plan
+                            .unit_pair_indices
+                            .iter()
+                            .enumerate()
+                            .map(|(unit_index, pair_indices)| {
+                                let mut chisq = Vec::with_capacity(pair_indices.len());
+                                let mut invalid = Vec::with_capacity(pair_indices.len());
+                                let mut diagnostics = grm_max6::GrmIntScoreDiagnostics::default();
+                                for &pair_index in pair_indices {
+                                    chisq.push(*unique_chisq.get(pair_index).ok_or_else(|| {
+                                        format!(
+                                            "fused Max6 pair score index {pair_index} is out of range"
+                                        )
+                                    })?);
+                                    let status = *unique_invalid.get(pair_index).ok_or_else(|| {
+                                        format!(
+                                            "fused Max6 pair status index {pair_index} is out of range"
+                                        )
+                                    })?;
+                                    invalid.push(status);
+                                    match status {
+                                        Some(
+                                            grm_max6::GrmIntInvalidScore::SingularEndpointDesign,
+                                        ) => {
+                                            diagnostics.singular_endpoint_design = diagnostics
+                                                .singular_endpoint_design
+                                                .saturating_add(1);
+                                        }
+                                        Some(
+                                            grm_max6::GrmIntInvalidScore::NegligibleInteractionInformation,
+                                        ) => {
+                                            diagnostics
+                                                .negligible_residual_interaction_information =
+                                                diagnostics
+                                                    .negligible_residual_interaction_information
+                                                    .saturating_add(1);
+                                        }
+                                        Some(grm_max6::GrmIntInvalidScore::Nonfinite) => {
+                                            diagnostics.nonfinite =
+                                                diagnostics.nonfinite.saturating_add(1);
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                if diagnostic_recipient == Some(unit_index) {
+                                    diagnostics.batches = shared_diagnostics.batches;
+                                    diagnostics.max_workspace_bytes =
+                                        shared_diagnostics.max_workspace_bytes;
+                                    diagnostics.elapsed_seconds =
+                                        shared_diagnostics.elapsed_seconds;
+                                }
+                                Ok(Some(grm_max6::GrmIntScoreBatch {
+                                    chisq,
+                                    invalid,
+                                    diagnostics,
+                                }))
+                            })
+                            .collect::<Result<Vec<_>, String>>()?
+                    };
+                    observed_scan_timing_ref.grm_int_batch_wall_seconds +=
+                        grm_int_started.elapsed().as_secs_f64();
+
+                    let result_drain_started = Instant::now();
+                    let per_unit_kernel_seconds =
+                        screen_kernel_seconds / scan_unit_indices.len().max(1) as f64;
+                    let run_unit_scan = |(batch_index, &selection_index): (usize, &usize)| {
+                        let selection = &selections[selection_index];
+                        let precomputed = Max6PrecomputedScreen {
+                            screen: batch_screen.units[batch_index].clone(),
+                            kernel_seconds: per_unit_kernel_seconds,
+                            shared_grm_int: shared_grm_int_by_unit[batch_index].clone(),
+                        };
+                        let mut unit_beam_params = beam_params_ref.clone();
+                        unit_beam_params.allow_parallel = false;
+                        let unit_result = scan_max6_grmmax6_unit(
+                            &selection.unit,
+                            selection.metadata.original_unit_index,
+                            unit_kind,
+                            response,
+                            engine,
+                            importance,
+                            perm_cfg,
+                            ml_top_k,
+                            ml_top_frac,
+                            tree_cfg,
+                            &selection.bits,
+                            train_idx_local,
+                            test_idx_local,
+                            train_residualized_y,
+                            shared_y_lookup_ref,
+                            None,
+                            p_c,
+                            no_grm_projector,
+                            projected_y_slice,
+                            y,
+                            score_scale,
+                            scaled_total_quadratic,
+                            &unit_beam_params,
+                            final_top_k,
+                            min_cell,
+                            true,
+                            false,
+                            true,
+                            Some(&selection.prepared_local),
+                            None,
+                            false,
+                            false,
+                            None,
+                            false,
+                            Some(precomputed),
+                            None,
+                        )?;
+                        Ok::<(usize, Max6GrmMax6UnitScan), String>((selection_index, unit_result))
+                    };
+                    let unit_scans = if let (Some(pool), true) =
+                        (stage_pool_ref, scan_unit_indices.len() >= 4)
+                    {
+                        pool.install(|| {
+                            scan_unit_indices
+                                .par_iter()
+                                .enumerate()
+                                .map(run_unit_scan)
+                                .collect::<Result<Vec<_>, String>>()
+                        })?
+                    } else {
+                        scan_unit_indices
+                            .iter()
+                            .enumerate()
+                            .map(run_unit_scan)
+                            .collect::<Result<Vec<_>, String>>()?
+                    };
+                    for (selection_index, unit_result) in unit_scans {
+                        scans[selection_index] = Some(unit_result);
+                    }
+                    observed_scan_timing_ref.scan_result_drain_wall_seconds +=
+                        result_drain_started.elapsed().as_secs_f64();
+                }
+
+                let scans = scans
+                    .into_iter()
+                    .map(|scan| {
+                        scan.ok_or_else(|| "fused Max6 batch lost a scan result".to_string())
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                if scans.len() != selections.len() {
+                    return Err("fused Max6 window batch result count mismatch".to_string());
+                }
+                let format_drain_started = Instant::now();
+                let mut pair_text = String::with_capacity(1024 * 1024);
+                let mut provenance_text = String::with_capacity(256 * 1024);
+                for (selection, unit_result) in selections.iter().zip(scans.into_iter()) {
+                    let mut unit_pair_text = String::with_capacity(64 * 1024);
+                    let unit_output_rows = unit_result.outputs.len();
+                    let chrom = selection
+                        .metadata
+                        .spans
+                        .first()
+                        .map(|span| span.chrom.as_str())
+                        .ok_or_else(|| {
+                            format!(
+                                "fused Max6 window '{}' has no chromosome span",
+                                selection.unit.label
+                            )
+                        })?;
+                    let pair_universe_chrom = if unit_kind == "geneset" {
+                        "__max6_geneset_global__"
+                    } else {
+                        chrom
+                    };
+                    pair_universe_accumulator_ref
+                        .push_window(pair_universe_chrom, &selection.prepared_source)?;
+                    observed_scan_timing_ref.accumulate_unit(unit_result.timing);
+                    *screen_candidate_count_ref = screen_candidate_count_ref
+                        .saturating_add(unit_result.screen_pairs_passed);
+                    *final_screen_subset_audit_ref = final_screen_subset_audit_ref
+                        .saturating_add(unit_result.final_screen_subset_audit_pairs_checked);
+                    if let Some(message) = unit_result.skipped_message {
+                        skipped_messages_ref.push(message);
+                    }
+                    let pair_text_target = if interval_unit_mode {
+                        &mut unit_pair_text
+                    } else {
+                        &mut pair_text
+                    };
+                    for record in unit_result.outputs.iter() {
+                        *output_count_ref = output_count_ref.saturating_add(1);
+                        if pair_writer_ref.is_some() {
+                            let first_site = selection
+                                .bits
+                                .sites
+                                .get(record.first_global_row)
+                                .ok_or_else(|| {
+                                    format!(
+                                        "fused Max6 first site index out of range: {}",
+                                        record.first_global_row
+                                    )
+                                })?;
+                            let second_site = selection
+                                .bits
+                                .sites
+                                .get(record.second_global_row)
+                                .ok_or_else(|| {
+                                    format!(
+                                        "fused Max6 second site index out of range: {}",
+                                        record.second_global_row
+                                    )
+                                })?;
+                            let four_cell_counts = match record.four_cell_counts {
+                                Some(counts) => counts,
+                                None => max6_pair_four_cell_counts(
+                                    &selection.bits,
+                                    record.first_global_row,
+                                    record.second_global_row,
+                                    train_idx_local,
+                                )?,
+                            };
+                            let best_channel = max6_output_channel_label(
+                                record.best_channel,
+                                first_site,
+                                second_site,
+                            );
+                            let four_cell = format_max6_four_cell_counts(
+                                four_cell_counts,
+                                first_site,
+                                second_site,
+                            );
+                            let min_count = four_cell_counts.iter().min().copied().unwrap_or(0);
+                            use std::fmt::Write as _;
+                            if garfield_snp_name_missing(first_site.snp()) {
+                                write!(
+                                    pair_text_target,
+                                    "{}_{}",
+                                    first_site.chrom(),
+                                    first_site.pos
+                                )
+                                .map_err(|error| error.to_string())?;
+                            } else {
+                                pair_text_target.push_str(first_site.snp().trim());
+                            }
+                            pair_text_target.push('\t');
+                            if garfield_snp_name_missing(second_site.snp()) {
+                                write!(
+                                    pair_text_target,
+                                    "{}_{}",
+                                    second_site.chrom(),
+                                    second_site.pos
+                                )
+                                .map_err(|error| error.to_string())?;
+                            } else {
+                                pair_text_target.push_str(second_site.snp().trim());
+                            }
+                            writeln!(
+                                pair_text_target,
+                                "\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                                first_site.chrom(),
+                                first_site.pos,
+                                second_site.chrom(),
+                                second_site.pos,
+                                record.candidate_rank,
+                                format_max6_score_value(record.max6),
+                                best_channel,
+                                four_cell,
+                                min_count,
+                                format_max6_score_value(record.dosage),
+                                format_max6_pvalue(max6_chi2_reference_pvalue(record.dosage)),
+                            )
+                            .map_err(|error| error.to_string())?;
+                        }
+                        if provenance_writer_ref.is_some() && !interval_unit_mode {
+                            *output_row_index_ref = output_row_index_ref.saturating_add(1);
+                            use std::fmt::Write as _;
+                            writeln!(
+                                &mut provenance_text,
+                                "{}\t{}\t{}",
+                                *output_row_index_ref, record.unit_index, selection.unit.label
+                            )
+                            .map_err(|error| error.to_string())?;
+                        }
+                    }
+                    if let Some(spool) = gene_output_spool_ref.as_mut() {
+                        spool.append(
+                            selection.metadata.original_unit_index,
+                            selection.unit.label.as_str(),
+                            unit_pair_text.as_str(),
+                            unit_output_rows,
+                        )?;
+                    }
+                }
+                if !interval_unit_mode {
+                    if let Some(writer) = pair_writer_ref.as_ref() {
+                        writer.send_text(&mut pair_text)?;
+                    }
+                    if let Some(writer) = provenance_writer_ref.as_ref() {
+                        writer.send_text(&mut provenance_text)?;
+                    }
+                }
+                observed_scan_timing_ref.scan_result_drain_wall_seconds +=
+                    format_drain_started.elapsed().as_secs_f64();
+            }
+            Ok(())
+        });
+
+        let mut on_batch = |selections: Vec<Max6StreamWindowSelection>,
+                            _pool: Option<&rayon::ThreadPool>|
+         -> Result<(), String> {
+            if selections.is_empty() {
+                return Ok(());
+            }
+            tx_screen
+                .send(selections)
+                .map_err(|_| "fused Max6 async screen worker stopped early".to_string())
+        };
+
+        let stream_res = if interval_unit_mode {
+            prepare_max6_interval_streamed_ld_with_callback(
+                unit_kind,
+                prefix,
+                sample_ids,
+                sample_indices,
+                gene_groups.expect("gene groups were validated"),
+                gene_group_names.expect("gene labels were validated"),
+                scan_bimranges,
+                maf_threshold,
+                max_missing_rate,
+                het_threshold,
+                snps_only,
+                threads,
+                logic_mem_budget_bytes,
+                ld_tag_r2,
+                None,
+                Some(&mut on_batch),
+                on_stream_progress,
+            )
+        } else {
+            prepare_max6_window_streamed_ld_with_callback(
+                prefix,
+                sample_ids,
+                sample_indices,
+                extension,
+                step,
+                scan_bimranges,
+                maf_threshold,
+                max_missing_rate,
+                het_threshold,
+                snps_only,
+                threads,
+                logic_mem_budget_bytes,
+                ld_tag_r2,
+                None,
+                !write_provenance,
+                Some(&mut on_batch),
+                on_stream_progress,
+            )
+        };
+        drop(tx_screen);
+
+        let screen_res = screen_handle
+            .join()
+            .map_err(|_| "fused Max6 async screen worker panicked".to_string())?;
+        let grm_res = grm_handle
+            .join()
+            .map_err(|_| "fused Max6 async GRM-INT worker panicked".to_string())?;
+        grm_res?;
+        screen_res?;
+        stream_res
+    })?;
     if let Some(spool) = gene_output_spool.take() {
         spool.replay(pair_writer.as_ref(), provenance_writer.as_ref())?;
     }

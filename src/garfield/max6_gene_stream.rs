@@ -655,7 +655,7 @@ fn flush_max6_gene_stream_tasks(
     )?;
     *ld_select_wall_seconds += ld_started.elapsed().as_secs_f64();
     if let Some(callback) = on_batch.as_deref_mut() {
-        callback(&selections, pool)?;
+        callback(selections, pool)?;
     }
     *task_batch_bytes = 0;
     *flush_wall_seconds += flush_started.elapsed().as_secs_f64();

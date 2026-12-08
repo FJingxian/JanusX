@@ -1110,9 +1110,7 @@ pub(super) fn run_max6_grmmax6_pipeline(
             },
         )
     };
-    // candidate_rerank_exact contains BLAS calls. Keep them single-threaded
-    // while windows are parallel so -t is a process-level cap.
-    let _blas_guard = outer_parallel.then(|| BlasThreadGuard::enter(1));
+
     // Reuse the same cost-aware/coalesced scheduler as the regular window
     // path.  A fixed `2 * threads` chunk count leaves the next wave waiting
     // for the slowest window in the previous wave and was especially visible
@@ -1143,6 +1141,11 @@ pub(super) fn run_max6_grmmax6_pipeline(
         None
     };
     let use_max6_batch_screen = max6_batch_chunks.is_some();
+    // candidate_rerank_exact contains BLAS calls. Keep them single-threaded
+    // while windows are parallel so -t is a process-level cap, except when
+    // whole-batch dense P_C GRM-INT runs sequentially per batch.
+    let _blas_guard = (outer_parallel && !(use_max6_batch_screen && grm_int_only && p_c.is_some()))
+        .then(|| BlasThreadGuard::enter(1));
     let scan_unit_chunks = if let Some(chunks) = max6_batch_chunks {
         chunks
     } else if outer_parallel {
@@ -1225,6 +1228,16 @@ pub(super) fn run_max6_grmmax6_pipeline(
     };
     let shared_grm_int_score_pairs = parse_env_usize("JX_GARFIELD_GRM_INT_SCORE_PAIRS")
         .unwrap_or(if cfg!(windows) { 32 } else { 64 });
+    let grm_int_dense_ctx = p_c
+        .map(|matrix| {
+            grm_max6::GrmIntDenseContext::new(
+                matrix,
+                projected_y.as_slice(),
+                logic_bits.n_samples,
+                outer_pool.as_ref(),
+            )
+        })
+        .transpose()?;
     for unit_chunk in scan_unit_chunks.iter() {
         let chunk_results = if cross_window_union_rerank {
             let batches = unit_chunk
@@ -1465,56 +1478,82 @@ pub(super) fn run_max6_grmmax6_pipeline(
                     selected_rows_by_unit.as_slice(),
                     local_pairs_by_unit.as_slice(),
                 )?;
+                max6_observed_scan_timing.grm_int_batch_unique_pairs_sum =
+                    max6_observed_scan_timing
+                        .grm_int_batch_unique_pairs_sum
+                        .saturating_add(pair_plan.global_pairs.len());
                 let bits = logic_bits.bits();
                 let marker_count = bits.len() / logic_bits.row_words;
-                let score_pair_chunk = |candidate_pairs: &[(usize, usize)]| {
-                    grm_max6::grm_int_interaction_scores_packed(
+                let (unique_chisq, unique_invalid, shared_diagnostics) = if p_c.is_some() {
+                    let batch = grm_max6::grm_int_interaction_scores_packed_with_context(
                         bits,
                         logic_bits.row_words,
                         logic_bits.n_samples,
                         marker_count,
-                        candidate_pairs,
+                        pair_plan.global_pairs.as_slice(),
                         p_c,
                         no_grm_projector,
                         projected_y.as_slice(),
                         score_scale,
-                    )
-                };
-                let score_chunks = if let Some(pool) = outer_pool.as_ref() {
-                    pool.install(|| {
-                        pair_plan
-                            .global_pairs
-                            .par_chunks(shared_grm_int_score_pairs)
-                            .map(score_pair_chunk)
-                            .collect::<Result<Vec<_>, String>>()
-                    })?
-                } else {
-                    pair_plan
-                        .global_pairs
-                        .chunks(shared_grm_int_score_pairs)
-                        .map(score_pair_chunk)
-                        .collect::<Result<Vec<_>, String>>()?
-                };
-
-                let mut unique_chisq = Vec::with_capacity(pair_plan.global_pairs.len());
-                let mut unique_invalid = Vec::with_capacity(pair_plan.global_pairs.len());
-                let mut shared_diagnostics = grm_max6::GrmIntScoreDiagnostics::default();
-                for batch in score_chunks {
+                        grm_int_dense_ctx.as_ref(),
+                        outer_pool.as_ref(),
+                    )?;
                     if batch.chisq.len() != batch.invalid.len() {
                         return Err(
                             "shared GRM-INT scores/statuses have different lengths".to_string()
                         );
                     }
-                    unique_chisq.extend(batch.chisq);
-                    unique_invalid.extend(batch.invalid);
-                    shared_diagnostics.batches = shared_diagnostics
-                        .batches
-                        .saturating_add(batch.diagnostics.batches);
-                    shared_diagnostics.max_workspace_bytes = shared_diagnostics
-                        .max_workspace_bytes
-                        .max(batch.diagnostics.max_workspace_bytes);
-                    shared_diagnostics.elapsed_seconds += batch.diagnostics.elapsed_seconds;
-                }
+                    (batch.chisq, batch.invalid, batch.diagnostics)
+                } else {
+                    let score_pair_chunk = |candidate_pairs: &[(usize, usize)]| {
+                        grm_max6::grm_int_interaction_scores_packed(
+                            bits,
+                            logic_bits.row_words,
+                            logic_bits.n_samples,
+                            marker_count,
+                            candidate_pairs,
+                            p_c,
+                            no_grm_projector,
+                            projected_y.as_slice(),
+                            score_scale,
+                        )
+                    };
+                    let score_chunks = if let Some(pool) = outer_pool.as_ref() {
+                        pool.install(|| {
+                            pair_plan
+                                .global_pairs
+                                .par_chunks(shared_grm_int_score_pairs)
+                                .map(score_pair_chunk)
+                                .collect::<Result<Vec<_>, String>>()
+                        })?
+                    } else {
+                        pair_plan
+                            .global_pairs
+                            .chunks(shared_grm_int_score_pairs)
+                            .map(score_pair_chunk)
+                            .collect::<Result<Vec<_>, String>>()?
+                    };
+                    let mut unique_chisq = Vec::with_capacity(pair_plan.global_pairs.len());
+                    let mut unique_invalid = Vec::with_capacity(pair_plan.global_pairs.len());
+                    let mut shared_diagnostics = grm_max6::GrmIntScoreDiagnostics::default();
+                    for batch in score_chunks {
+                        if batch.chisq.len() != batch.invalid.len() {
+                            return Err(
+                                "shared GRM-INT scores/statuses have different lengths".to_string()
+                            );
+                        }
+                        unique_chisq.extend(batch.chisq);
+                        unique_invalid.extend(batch.invalid);
+                        shared_diagnostics.batches = shared_diagnostics
+                            .batches
+                            .saturating_add(batch.diagnostics.batches);
+                        shared_diagnostics.max_workspace_bytes = shared_diagnostics
+                            .max_workspace_bytes
+                            .max(batch.diagnostics.max_workspace_bytes);
+                        shared_diagnostics.elapsed_seconds += batch.diagnostics.elapsed_seconds;
+                    }
+                    (unique_chisq, unique_invalid, shared_diagnostics)
+                };
                 if unique_chisq.len() != pair_plan.global_pairs.len()
                     || unique_invalid.len() != pair_plan.global_pairs.len()
                 {

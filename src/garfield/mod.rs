@@ -3875,6 +3875,7 @@ struct Max6ObservedScanTiming {
     exact_candidate_pairs: usize,
     scored_candidate_pairs: usize,
     grm_int_pair_occurrences: usize,
+    grm_int_batch_unique_pairs_sum: usize,
     grm_int_singular_endpoint_design_pairs: usize,
     grm_int_negligible_interaction_information_pairs: usize,
     grm_int_nonfinite_pairs: usize,
@@ -4021,8 +4022,33 @@ impl Max6ObservedScanTiming {
 }
 
 fn maybe_print_max6_gpu_batch_profile(timing: &Max6ObservedScanTiming) {
+    if !garfield_stage_profile_enabled() {
+        return;
+    }
+    let u = timing.upstream_timing;
+    eprintln!(
+        "[MAX6-WSCAN-PROFILE] units={} upstream(meta_io={:.3}s geno_io={:.3}s qc_pack={:.3}s win_emit={:.3}s ld_sel={:.3}s chunks={}) screen(batches={} prep={:.3}s mem_prep={:.3}s scan_merge={:.3}s finalize={:.3}s) grm_int(wall={:.3}s batch_unique_pairs_sum={} pair_occ={} batches={} task_sum={:.3}s) drain={:.3}s",
+        timing.units_timed,
+        u.metadata_io_wall_seconds,
+        u.genotype_io_wall_seconds,
+        u.qc_pack_wall_seconds,
+        u.window_emit_wall_seconds,
+        u.ld_select_wall_seconds,
+        u.chunks_read,
+        timing.screen_batch_count,
+        timing.screen_batch_prepare_wall_seconds,
+        timing.screen_membership_prepare_wall_seconds,
+        timing.screen_pair_scan_merge_wall_seconds,
+        timing.screen_finalist_wall_seconds,
+        timing.grm_int_batch_wall_seconds,
+        timing.grm_int_batch_unique_pairs_sum,
+        timing.screen_candidate_pairs,
+        timing.grm_int_batches,
+        timing.grm_int_task_seconds,
+        timing.scan_result_drain_wall_seconds,
+    );
     let g = timing.gpu_batch_timing;
-    if !garfield_stage_profile_enabled() || g.gpu_batches == 0 {
+    if g.gpu_batches == 0 {
         return;
     }
     let refine_pct = if g.total_blocks > 0 {

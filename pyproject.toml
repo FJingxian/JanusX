@@ -18,6 +18,9 @@ license = {file = "LICENSE"}
 keywords = ["GWAS", "GS", "REML", "Kmer"]
 
 [project.optional-dependencies]
+cuda = [
+    "nvidia-cublas-cu12; sys_platform == 'linux' or (sys_platform == 'win32' and platform_machine == 'AMD64')",
+]
 adamixture = [
     "adamixture==1.9.6",
 ]

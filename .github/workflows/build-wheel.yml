@@ -358,6 +358,63 @@ jobs:
             --github-env "$env:GITHUB_ENV" `
             --verbose
 
+      - name: Restore Windows CUDA redist cache
+        if: ${{ matrix.label == 'windows-x86_64' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/janusx-cuda-cache
+          key: cuda-redist-windows-x86_64-12.8.1-${{ hashFiles('.ci-helpers/scripts/ci/install_cuda_redist.py') }}
+
+      - name: Install minimal CUDA Toolkit (Windows x86_64)
+        if: ${{ matrix.label == 'windows-x86_64' }}
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "janusx-cuda-cache"
+          python .ci-helpers/scripts/ci/install_cuda_redist.py `
+            --version 12.8.1 `
+            --platform windows-x86_64 `
+            --dest "$dest" `
+            --github-env "$env:GITHUB_ENV" `
+            --verbose
+
+      - name: Pin CUDA 12.8.1-compatible MSVC v143 toolset (Windows x86_64)
+        if: ${{ matrix.label == 'windows-x86_64' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere.exe not found at $vswhere"
+          }
+          $installPaths = & $vswhere -all -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $selectedVer = $null
+          $selectedCl = $null
+          foreach ($inst in $installPaths) {
+            if (-not $inst) { continue }
+            $msvcRoot = Join-Path $inst "VC\Tools\MSVC"
+            if (-not (Test-Path $msvcRoot)) { continue }
+            $candidates = Get-ChildItem -Path $msvcRoot -Directory | Where-Object {
+              $_.Name -match '^14\.(3\d|4\d)\.\d+$' -and
+              (Test-Path (Join-Path $_.FullName "bin\Hostx64\x64\cl.exe"))
+            } | Sort-Object { [version]$_.Name } -Descending
+            if ($candidates) {
+              $best = $candidates | Select-Object -First 1
+              if (-not $selectedVer -or ([version]$best.Name -gt [version]$selectedVer)) {
+                $selectedVer = $best.Name
+                $selectedCl = Join-Path $best.FullName "bin\Hostx64\x64\cl.exe"
+              }
+            }
+          }
+          if (-not $selectedVer -or -not $selectedCl) {
+            throw "No CUDA 12.8.1-compatible MSVC v143 (14.3x/14.4x) toolset found on runner."
+          }
+          Write-Host "[wheel-win64] Pinned MSVC v143 toolset: $selectedVer ($selectedCl)"
+          & "$env:CUDA_PATH\bin\nvcc.exe" --version
+          & $selectedCl 2>&1 | Select-Object -First 2
+          "JANUSX_CUDA_MSVC_TOOLSET=$selectedVer" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "JANUSX_CUDA_HOST_COMPILER=$selectedCl" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "JANUSX_BUILD_VERBOSE=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Restore vcpkg binary cache
         if: ${{ matrix.label == 'windows-arm64' }}
         uses: actions/cache@v4
@@ -457,6 +514,28 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/janusx-openblas-cache/prefix"
 
+      - name: Restore Linux CUDA redist cache
+        if: ${{ matrix.platform == 'linux' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/janusx-cuda-cache
+          key: cuda-redist-${{ matrix.label }}-12.4.1-${{ hashFiles('.ci-helpers/scripts/ci/install_cuda_redist.py') }}
+
+      - name: Install minimal CUDA Toolkit (Linux)
+        if: ${{ matrix.platform == 'linux' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          CUDA_PLAT="linux-x86_64"
+          if [[ "${{ matrix.label }}" == "linux-aarch64" ]]; then
+            CUDA_PLAT="linux-sbsa"
+          fi
+          python3 .ci-helpers/scripts/ci/install_cuda_redist.py \
+            --version 12.4.1 \
+            --platform "${CUDA_PLAT}" \
+            --dest "${RUNNER_TEMP}/janusx-cuda-cache" \
+            --verbose
+
       - name: Build wheels (Linux)
         if: ${{ matrix.platform == 'linux' }}
         shell: bash
@@ -468,6 +547,7 @@ jobs:
           docker run --rm \
             -v "$PWD:/io" \
             -v "${RUNNER_TEMP}/janusx-openblas-cache:/openblas-cache" \
+            -v "${RUNNER_TEMP}/janusx-cuda-cache:/cuda-cache:ro" \
             -w /io \
             "$IMAGE" \
             bash -lc "
@@ -492,6 +572,11 @@ jobs:
                 . /io/.ci-helpers/scripts/ci/build_linux_openblas.sh
               fi
               rm -rf /openblas-cache/build
+              export CUDA_PATH=/cuda-cache
+              export JANUSX_REQUIRE_CUDA_BED2BIT=1
+              export JANUSX_BUILD_VERBOSE=1
+              /cuda-cache/bin/nvcc --version
+              gcc --version | head -n 1
               export JANUSX_REQUIRE_OPENBLAS=1
               export JANUSX_STRICT_KMC_BIND=1
               ${INTERP} -m build --wheel --outdir dist_raw --no-isolation

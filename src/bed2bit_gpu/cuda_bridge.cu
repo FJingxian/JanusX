@@ -236,6 +236,21 @@ const CublasApi& load_cublas_api() {
     static CublasApi api;
     static std::once_flag once;
     std::call_once(once, []() {
+        auto append_env_dir_list = [](std::vector<std::string>& dst, const char* var, char sep) {
+            if (const char* raw = std::getenv(var); raw && raw[0] != '\0') {
+                std::string s(raw);
+                size_t start = 0;
+                while (start <= s.size()) {
+                    size_t pos = s.find(sep, start);
+                    std::string item = (pos == std::string::npos) ? s.substr(start) : s.substr(start, pos - start);
+                    if (!item.empty()) {
+                        dst.push_back(item);
+                    }
+                    if (pos == std::string::npos) break;
+                    start = pos + 1;
+                }
+            }
+        };
 #ifdef _WIN32
         const char* candidates[] = {
 #ifdef JX_CUDA_CUBLAS_DLL
@@ -246,12 +261,76 @@ const CublasApi& load_cublas_api() {
             "cublas64_11.dll",
         };
         HMODULE mod = nullptr;
-        for (const char* name : candidates) {
-            mod = LoadLibraryExA(name, nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-            if (!mod) {
-                mod = LoadLibraryA(name);
+        auto try_load_from_dirs = [&](const std::vector<std::string>& dirs) {
+            for (const std::string& dir : dirs) {
+                for (const char* name : candidates) {
+                    std::string full = dir + "\\" + name;
+                    mod = LoadLibraryExA(full.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+                    if (mod) return;
+                }
             }
-            if (mod) break;
+        };
+        // 1. Highest priority: explicit JX_CUDA_CUBLAS_DIR (e.g. user pin or pip nvidia-cublas-cu12).
+        std::vector<std::string> explicit_dirs;
+        append_env_dir_list(explicit_dirs, "JX_CUDA_CUBLAS_DIR", ';');
+        try_load_from_dirs(explicit_dirs);
+        // 2. Default system / process DLL search order.
+        if (!mod) {
+            for (const char* name : candidates) {
+                mod = LoadLibraryExA(name, nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+                if (!mod) {
+                    mod = LoadLibraryA(name);
+                }
+                if (mod) break;
+            }
+        }
+        // 3. Fallback: CUDA Toolkit / Conda environment directories.
+        if (!mod) {
+            std::vector<std::string> search_dirs;
+            const char* env_roots[] = { "CUDA_PATH", "CUDA_HOME", "CUDAToolkit_ROOT" };
+            for (const char* var : env_roots) {
+                if (const char* val = std::getenv(var); val && val[0] != '\0') {
+                    std::string root(val);
+                    search_dirs.push_back(root + "\\bin");
+                    search_dirs.push_back(root + "\\bin\\x64");
+                }
+            }
+            if (const char* conda = std::getenv("CONDA_PREFIX"); conda && conda[0] != '\0') {
+                search_dirs.push_back(std::string(conda) + "\\Library\\bin");
+            }
+            std::string cuda_base = "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA";
+            if (const char* pf = std::getenv("ProgramFiles"); pf && pf[0] != '\0') {
+                cuda_base = std::string(pf) + "\\NVIDIA GPU Computing Toolkit\\CUDA";
+            }
+            WIN32_FIND_DATAA fd;
+            HANDLE hfind = FindFirstFileA((cuda_base + "\\v*").c_str(), &fd);
+            if (hfind != INVALID_HANDLE_VALUE) {
+                auto parse_ver = [](const std::string& name) -> std::pair<int, int> {
+                    int maj = 0, min = 0;
+                    const char* p = name.c_str();
+                    if (*p == 'v' || *p == 'V') ++p;
+                    char* end = nullptr;
+                    maj = static_cast<int>(std::strtol(p, &end, 10));
+                    if (end && *end == '.') {
+                        min = static_cast<int>(std::strtol(end + 1, nullptr, 10));
+                    }
+                    return { maj, min };
+                };
+                std::vector<std::pair<std::pair<int, int>, std::string>> ver_dirs;
+                do {
+                    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && fd.cFileName[0] != '.') {
+                        std::string fname(fd.cFileName);
+                        ver_dirs.push_back({ parse_ver(fname), cuda_base + "\\" + fname });
+                    }
+                } while (FindNextFileA(hfind, &fd));
+                FindClose(hfind);
+                std::sort(ver_dirs.rbegin(), ver_dirs.rend());
+                for (const auto& kv : ver_dirs) {
+                    search_dirs.push_back(kv.second + "\\bin");
+                    search_dirs.push_back(kv.second + "\\bin\\x64");
+                }
+            }
+            try_load_from_dirs(search_dirs);
         }
         if (!mod) return;
         auto sym = [&](const char* fn) -> void* {
@@ -264,10 +343,62 @@ const CublasApi& load_cublas_api() {
             "libcublas.so.11",
             "libcublas.so",
         };
+        const char* lt_candidates[] = {
+            "libcublasLt.so.12",
+            "libcublasLt.so.13",
+            "libcublasLt.so.11",
+            "libcublasLt.so",
+        };
         void* mod = nullptr;
-        for (const char* name : candidates) {
-            mod = dlopen(name, RTLD_LAZY | RTLD_LOCAL);
-            if (mod) break;
+        auto try_dlopen_from_dirs = [&](const std::vector<std::string>& dirs) {
+            for (const std::string& dir : dirs) {
+                for (size_t idx = 0; idx < 4; ++idx) {
+                    // Pre-load sibling libcublasLt when present so dlopen of
+                    // libcublas.so.* succeeds even without LD_LIBRARY_PATH.
+                    std::string lt_full = dir + "/" + lt_candidates[idx];
+                    (void)dlopen(lt_full.c_str(), RTLD_LAZY | RTLD_GLOBAL);
+                    std::string full = dir + "/" + candidates[idx];
+                    mod = dlopen(full.c_str(), RTLD_LAZY | RTLD_LOCAL);
+                    if (mod) return;
+                }
+            }
+        };
+        // 1. Highest priority: explicit JX_CUDA_CUBLAS_DIR (e.g. user pin or pip nvidia-cublas-cu12).
+        std::vector<std::string> explicit_dirs;
+        append_env_dir_list(explicit_dirs, "JX_CUDA_CUBLAS_DIR", ':');
+        try_dlopen_from_dirs(explicit_dirs);
+        // 2. Default system / LD_LIBRARY_PATH search order.
+        if (!mod) {
+            for (const char* name : candidates) {
+                mod = dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+                if (mod) break;
+            }
+        }
+        // 3. Fallback: CUDA Toolkit / Conda environment directories.
+        if (!mod) {
+            std::vector<std::string> search_dirs;
+            auto append_cuda_root_lib_dirs = [&](const std::string& root) {
+                search_dirs.push_back(root + "/lib64");
+#if defined(__aarch64__)
+                search_dirs.push_back(root + "/targets/sbsa-linux/lib");
+                search_dirs.push_back(root + "/targets/x86_64-linux/lib");
+#else
+                search_dirs.push_back(root + "/targets/x86_64-linux/lib");
+                search_dirs.push_back(root + "/targets/sbsa-linux/lib");
+#endif
+                search_dirs.push_back(root + "/lib");
+            };
+            const char* env_roots[] = { "CUDA_PATH", "CUDA_HOME", "CUDAToolkit_ROOT" };
+            for (const char* var : env_roots) {
+                if (const char* val = std::getenv(var); val && val[0] != '\0') {
+                    append_cuda_root_lib_dirs(std::string(val));
+                }
+            }
+            if (const char* conda = std::getenv("CONDA_PREFIX"); conda && conda[0] != '\0') {
+                append_cuda_root_lib_dirs(std::string(conda));
+            }
+            append_cuda_root_lib_dirs("/usr/local/cuda");
+            try_dlopen_from_dirs(search_dirs);
         }
         if (!mod) return;
         auto sym = [&](const char* fn) -> void* {

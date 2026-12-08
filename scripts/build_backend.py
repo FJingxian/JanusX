@@ -664,11 +664,162 @@ def _inject_artifacts_into_wheel(
         rebuilt.replace(wheel_path)
 
 
+def _find_linux_ascend_toolkit() -> Path | None:
+    if not sys.platform.startswith("linux"):
+        return None
+    candidates: list[Path] = []
+    for var in ("ASCEND_TOOLKIT_HOME", "ASCEND_HOME_PATH"):
+        raw = str(os.environ.get(var, "")).strip()
+        if raw:
+            candidates.append(Path(raw))
+    candidates.append(Path("/usr/local/Ascend/ascend-toolkit/latest"))
+    for cand in candidates:
+        if not cand.is_dir():
+            continue
+        has_cmake = any(
+            (cand / sub / "ascendc.cmake").is_file()
+            for sub in (
+                "compiler/tikcpp/ascendc_kernel_cmake",
+                "tools/tikcpp/ascendc_kernel_cmake",
+                "atc/tikcpp/ascendc_kernel_cmake",
+            )
+        )
+        has_compiler = (
+            shutil.which("bisheng") is not None
+            or shutil.which("ccec") is not None
+            or (cand / "compiler" / "ccec_compiler" / "bin" / "bisheng").is_file()
+            or (cand / "compiler" / "ccec_compiler" / "bin" / "ccec").is_file()
+        )
+        if has_cmake or has_compiler:
+            return cand
+    return None
+
+
+_ASCEND_OPS_REQUIRED_SYMBOL = "jx_ascendc_unpack_bed2bit_f32"
+
+
+def _verify_ascend_ops_so(so_path: Path) -> None:
+    if not so_path.is_file() or so_path.stat().st_size == 0:
+        raise RuntimeError(f"Ascend C ops library is missing or empty: {so_path}")
+    with so_path.open("rb") as fh:
+        magic = fh.read(4)
+    if magic != b"\x7fELF":
+        raise RuntimeError(f"Ascend C ops library is not a valid ELF binary: {so_path}")
+
+    nm_bin = shutil.which("nm")
+    if nm_bin:
+        proc = subprocess.run(
+            [nm_bin, "-D", "--defined-only", str(so_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if proc.returncode == 0:
+            found = any(
+                line.strip().split()[-1] == _ASCEND_OPS_REQUIRED_SYMBOL
+                for line in (proc.stdout or "").splitlines()
+                if line.strip()
+            )
+            if not found:
+                raise RuntimeError(
+                    f"Ascend C ops library {so_path} does not export required symbol "
+                    f"{_ASCEND_OPS_REQUIRED_SYMBOL!r}"
+                )
+            return
+
+    readelf_bin = shutil.which("readelf")
+    if readelf_bin:
+        proc = subprocess.run(
+            [readelf_bin, "--dyn-syms", "-W", str(so_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if proc.returncode == 0:
+            found = any(
+                (_ASCEND_OPS_REQUIRED_SYMBOL in line.split()) and ("UND" not in line.split())
+                for line in (proc.stdout or "").splitlines()
+            )
+            if not found:
+                raise RuntimeError(
+                    f"Ascend C ops library {so_path} does not export required symbol "
+                    f"{_ASCEND_OPS_REQUIRED_SYMBOL!r}"
+                )
+            return
+
+    raise RuntimeError(
+        f"Cannot verify dynamic export {_ASCEND_OPS_REQUIRED_SYMBOL!r} for {so_path}: "
+        "neither `nm` nor `readelf` succeeded on this host."
+    )
+
+
+def _collect_linux_ascend_ops() -> tuple[list[Path], tempfile.TemporaryDirectory[str] | None]:
+    if not sys.platform.startswith("linux"):
+        return [], None
+    if _env_flag("JANUSX_DISABLE_ASCEND_OPS") or _env_flag("JANUSX_DISABLE_ASCEND_BED2BIT"):
+        return [], None
+
+    require_ops = _env_flag("JANUSX_REQUIRE_ASCEND_OPS")
+    root = _project_root()
+    prebuilt = root / "python" / "janusx" / "libjx_ascend_bed2bit_ops.so"
+    if prebuilt.is_file():
+        try:
+            _verify_ascend_ops_so(prebuilt)
+            return [prebuilt], None
+        except Exception as exc:
+            if require_ops:
+                raise RuntimeError(f"Prebuilt Ascend C ops validation failed: {exc}") from exc
+            print(
+                f"[build-backend] warning: ignoring invalid prebuilt Ascend C ops ({exc}).",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    toolkit = _find_linux_ascend_toolkit()
+    script = root / "scripts" / "build_ascend_ops.sh"
+    if toolkit is None or not script.is_file():
+        if require_ops:
+            raise RuntimeError(
+                "JANUSX_REQUIRE_ASCEND_OPS=1 but Ascend CANN Ascend C compiler was not found."
+            )
+        return [], None
+
+    td = tempfile.TemporaryDirectory(prefix="janusx_ascend_ops_")
+    out_dir = Path(td.name)
+    env = os.environ.copy()
+    env.setdefault("ASCEND_TOOLKIT_HOME", str(toolkit))
+    ccec_bin = toolkit / "compiler" / "ccec_compiler" / "bin"
+    if ccec_bin.is_dir():
+        env["PATH"] = str(ccec_bin) + os.pathsep + env.get("PATH", "")
+    try:
+        subprocess.run(
+            ["bash", str(script), str(out_dir)],
+            check=True,
+            env=env,
+        )
+        built = out_dir / "libjx_ascend_bed2bit_ops.so"
+        _verify_ascend_ops_so(built)
+    except Exception as exc:
+        td.cleanup()
+        if require_ops:
+            raise RuntimeError(f"Failed to build/verify Ascend C unpack ops: {exc}") from exc
+        print(
+            f"[build-backend] warning: optional Ascend C ops build/validation failed ({exc}); "
+            "continuing with runtime dlopen Ascend NPU backend.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return [], None
+
+    return [built], td
+
+
 def _inject_runtime_artifacts(
     wheel_directory: str,
     wheel_name: str,
     win_dlls: list[Path],
     mac_dylibs: list[Path],
+    linux_pkg_libs: list[Path] | None = None,
     *,
     require_bundled_extension: bool,
 ) -> None:
@@ -677,6 +828,8 @@ def _inject_runtime_artifacts(
         artifacts.append((dll, Path("janusx") / dll.name))
     for dylib in mac_dylibs:
         artifacts.append((dylib, Path("janusx.libs") / dylib.name))
+    for so_lib in (linux_pkg_libs or []):
+        artifacts.append((so_lib, Path("janusx") / so_lib.name))
 
     if len(artifacts) == 0:
         return
@@ -693,6 +846,9 @@ def _inject_runtime_artifacts(
     if mac_dylibs:
         joined = ", ".join(sorted(d.name for d in mac_dylibs))
         print(f"[build-backend] injected macOS dylibs: {joined}", flush=True)
+    if linux_pkg_libs:
+        joined = ", ".join(sorted(d.name for d in linux_pkg_libs))
+        print(f"[build-backend] injected Linux package libs: {joined}", flush=True)
 
 
 def get_requires_for_build_wheel(config_settings: dict[str, Any] | None = None) -> list[str]:
@@ -705,10 +861,70 @@ def get_requires_for_build_sdist(config_settings: dict[str, Any] | None = None) 
     return _MATURIN.get_requires_for_build_sdist(config_settings)
 
 
+def repair_corrupted_cargo_registry_src(*, dry_run: bool = False) -> int:
+    """Diagnostic helper (never run automatically during PEP 517 hooks).
+
+    Removes unpacked Cargo registry crate directories that still have `.cargo-ok`
+    but are missing `Cargo.toml`, ONLY when a matching `.crate` archive exists
+    under `$CARGO_HOME/registry/cache/<index>/<crate>.crate` so Cargo can safely
+    re-unpack it.
+    """
+    raw_home = str(os.environ.get("CARGO_HOME", "")).strip()
+    try:
+        cargo_home = Path(raw_home) if raw_home else (Path.home() / ".cargo")
+        src_root = cargo_home / "registry" / "src"
+        cache_root = cargo_home / "registry" / "cache"
+        if not src_root.is_dir():
+            return 0
+    except OSError:
+        return 0
+
+    repaired = 0
+    try:
+        index_dirs = list(src_root.iterdir())
+    except OSError:
+        return 0
+
+    for index_dir in index_dirs:
+        try:
+            if index_dir.is_symlink() or not index_dir.is_dir():
+                continue
+            crate_dirs = list(index_dir.iterdir())
+        except OSError:
+            continue
+        cache_index_dir = cache_root / index_dir.name
+        for crate_dir in crate_dirs:
+            try:
+                if crate_dir.is_symlink() or not crate_dir.is_dir():
+                    continue
+                ok_marker = crate_dir / ".cargo-ok"
+                manifest = crate_dir / "Cargo.toml"
+                archive = cache_index_dir / f"{crate_dir.name}.crate"
+                if ok_marker.is_file() and not manifest.is_file() and archive.is_file():
+                    if not dry_run:
+                        try:
+                            shutil.rmtree(crate_dir)
+                        except OSError:
+                            ok_marker.unlink(missing_ok=True)
+                    repaired += 1
+            except OSError:
+                continue
+
+    if repaired > 0:
+        verb = "found" if dry_run else "repaired"
+        print(
+            f"[build-backend] {verb} {repaired} corrupted Cargo registry src "
+            f"dir(s) missing Cargo.toml under {src_root}",
+            flush=True,
+        )
+    return repaired
+
+
 def prepare_metadata_for_build_wheel(
     metadata_directory: str,
     config_settings: dict[str, Any] | None = None,
 ) -> str:
+    _ensure_maturin_on_path()
     return _MATURIN.prepare_metadata_for_build_wheel(metadata_directory, config_settings)
 
 
@@ -723,6 +939,7 @@ def prepare_metadata_for_build_editable(
     metadata_directory: str,
     config_settings: dict[str, Any] | None = None,
 ) -> str:
+    _ensure_maturin_on_path()
     fn = getattr(_MATURIN, "prepare_metadata_for_build_editable", None)
     if fn is None:
         return prepare_metadata_for_build_wheel(metadata_directory, config_settings)
@@ -743,26 +960,32 @@ def build_editable(
 ) -> str:
     win_dlls = _collect_windows_runtime_dlls()
     mac_dylibs = _collect_macos_openblas_dylibs()
-    if sys.platform.startswith("win") and _env_flag("JANUSX_REQUIRE_OPENBLAS"):
-        has_openblas_dll = any("openblas" in p.name.lower() for p in win_dlls)
-        if not has_openblas_dll:
-            raise RuntimeError(
-                "JANUSX_REQUIRE_OPENBLAS=1 but no OpenBLAS runtime DLL was found for wheel bundling. "
-                "Set OPENBLAS_BIN_DIR/OPENBLAS_LIB_DIR or use a conda env with OpenBLAS in Library/bin."
-            )
-    _ensure_maturin_on_path()
-    fn = getattr(_MATURIN, "build_editable", None)
-    if fn is None:
-        return build_wheel(wheel_directory, config_settings, metadata_directory)
-    wheel_name = fn(wheel_directory, config_settings, metadata_directory)
-    _inject_runtime_artifacts(
-        wheel_directory,
-        wheel_name,
-        win_dlls,
-        mac_dylibs,
-        require_bundled_extension=False,
-    )
-    return wheel_name
+    linux_ascend_ops, ascend_td = _collect_linux_ascend_ops()
+    try:
+        if sys.platform.startswith("win") and _env_flag("JANUSX_REQUIRE_OPENBLAS"):
+            has_openblas_dll = any("openblas" in p.name.lower() for p in win_dlls)
+            if not has_openblas_dll:
+                raise RuntimeError(
+                    "JANUSX_REQUIRE_OPENBLAS=1 but no OpenBLAS runtime DLL was found for wheel bundling. "
+                    "Set OPENBLAS_BIN_DIR/OPENBLAS_LIB_DIR or use a conda env with OpenBLAS in Library/bin."
+                )
+        _ensure_maturin_on_path()
+        fn = getattr(_MATURIN, "build_editable", None)
+        if fn is None:
+            return build_wheel(wheel_directory, config_settings, metadata_directory)
+        wheel_name = fn(wheel_directory, config_settings, metadata_directory)
+        _inject_runtime_artifacts(
+            wheel_directory,
+            wheel_name,
+            win_dlls,
+            mac_dylibs,
+            linux_ascend_ops,
+            require_bundled_extension=False,
+        )
+        return wheel_name
+    finally:
+        if ascend_td is not None:
+            ascend_td.cleanup()
 
 
 def build_wheel(
@@ -772,39 +995,66 @@ def build_wheel(
 ) -> str:
     win_dlls = _collect_windows_runtime_dlls()
     mac_dylibs = _collect_macos_openblas_dylibs()
-    if sys.platform.startswith("win") and _env_flag("JANUSX_REQUIRE_OPENBLAS"):
-        has_openblas_dll = any("openblas" in p.name.lower() for p in win_dlls)
-        if not has_openblas_dll:
-            raise RuntimeError(
-                "JANUSX_REQUIRE_OPENBLAS=1 but no OpenBLAS runtime DLL was found for wheel bundling. "
-                "Set OPENBLAS_BIN_DIR/OPENBLAS_LIB_DIR or use a conda env with OpenBLAS in Library/bin."
-            )
-    _ensure_maturin_on_path()
+    linux_ascend_ops, ascend_td = _collect_linux_ascend_ops()
     try:
-        wheel_name = _MATURIN.build_wheel(
-            wheel_directory,
-            config_settings,
-            metadata_directory,
-        )
-    except FileNotFoundError as exc:
-        missing = str(getattr(exc, "filename", "")).strip().lower()
-        if missing != "maturin":
-            raise
-        print(
-            "[build-backend] warning: `maturin` executable not found on PATH; "
-            "falling back to `python -m maturin`.",
-            flush=True,
-        )
-        wheel_name = _build_wheel_via_python_module(
-            wheel_directory,
-            config_settings,
-        )
+        if sys.platform.startswith("win") and _env_flag("JANUSX_REQUIRE_OPENBLAS"):
+            has_openblas_dll = any("openblas" in p.name.lower() for p in win_dlls)
+            if not has_openblas_dll:
+                raise RuntimeError(
+                    "JANUSX_REQUIRE_OPENBLAS=1 but no OpenBLAS runtime DLL was found for wheel bundling. "
+                    "Set OPENBLAS_BIN_DIR/OPENBLAS_LIB_DIR or use a conda env with OpenBLAS in Library/bin."
+                )
+        _ensure_maturin_on_path()
+        try:
+            wheel_name = _MATURIN.build_wheel(
+                wheel_directory,
+                config_settings,
+                metadata_directory,
+            )
+        except FileNotFoundError as exc:
+            missing = str(getattr(exc, "filename", "")).strip().lower()
+            if missing != "maturin":
+                raise
+            print(
+                "[build-backend] warning: `maturin` executable not found on PATH; "
+                "falling back to `python -m maturin`.",
+                flush=True,
+            )
+            wheel_name = _build_wheel_via_python_module(
+                wheel_directory,
+                config_settings,
+            )
 
-    _inject_runtime_artifacts(
-        wheel_directory,
-        wheel_name,
-        win_dlls,
-        mac_dylibs,
-        require_bundled_extension=True,
+        _inject_runtime_artifacts(
+            wheel_directory,
+            wheel_name,
+            win_dlls,
+            mac_dylibs,
+            linux_ascend_ops,
+            require_bundled_extension=True,
+        )
+        return wheel_name
+    finally:
+        if ascend_td is not None:
+            ascend_td.cleanup()
+
+
+if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser(description="JanusX build backend diagnostic utilities.")
+    ap.add_argument(
+        "--repair-cargo-cache",
+        action="store_true",
+        help="Repair corrupted Cargo registry/src dirs that have a matching .crate archive.",
     )
-    return wheel_name
+    ap.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report corrupted Cargo registry/src dirs without deleting them.",
+    )
+    cli_args = ap.parse_args()
+    if cli_args.repair_cargo_cache:
+        repair_corrupted_cargo_registry_src(dry_run=cli_args.dry_run)
+    else:
+        ap.print_help()

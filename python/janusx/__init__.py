@@ -725,6 +725,53 @@ def _validate_windows_library_environment(library_dirs: list[Path] | None = None
                     )
 
 
+def _discover_pip_nvidia_cublas_dirs() -> list[Path]:
+    """Locate runtime library dirs installed by `nvidia-cublas-cu12` (pip extra `janusx[cuda]`)."""
+    subdir = "bin" if os.name == "nt" else "lib"
+    roots: list[str] = list(sys.path)
+    try:
+        roots.extend(site.getsitepackages())
+    except Exception:
+        pass
+    try:
+        user_site = site.getusersitepackages()
+        if isinstance(user_site, str):
+            roots.append(user_site)
+        else:
+            roots.extend(user_site)
+    except Exception:
+        pass
+
+    out: list[Path] = []
+    seen: set[str] = set()
+    for raw in roots:
+        text = str(raw).strip()
+        if not text:
+            continue
+        cand = Path(text) / "nvidia" / "cublas" / subdir
+        try:
+            if not cand.is_dir():
+                continue
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        key = str(resolved).lower() if os.name == "nt" else str(resolved)
+        if key not in seen:
+            seen.add(key)
+            out.append(resolved)
+    return out
+
+
+def _init_cuda_cublas_runtime_hint() -> None:
+    if sys.platform not in ("linux", "win32"):
+        return
+    if str(os.environ.get("JX_CUDA_CUBLAS_DIR", "")).strip():
+        return
+    cublas_dirs = _discover_pip_nvidia_cublas_dirs()
+    if cublas_dirs:
+        os.environ["JX_CUDA_CUBLAS_DIR"] = os.pathsep.join(str(d) for d in cublas_dirs)
+
+
 def _windows_dll_search_dirs() -> list[Path]:
     pkg_dirs: list[Path] = []
     for raw in globals().get("__path__", [Path(__file__).resolve().parent]):
@@ -746,8 +793,9 @@ def _windows_dll_search_dirs() -> list[Path]:
         if raw:
             candidates.append(Path(raw))
 
-    # Add CUDA Toolkit runtime DLL directories when CUDA is installed so
-    # cudart64_*.dll and cublas64_*.dll resolve on Windows Python 3.8+.
+    # Add pip-installed nvidia-cublas-cu12 and CUDA Toolkit runtime DLL directories
+    # so cudart64_*.dll and cublas64_*.dll resolve on Windows Python 3.8+.
+    candidates.extend(_discover_pip_nvidia_cublas_dirs())
     for variable in ("CUDA_PATH", "CUDA_HOME", "CUDAToolkit_ROOT"):
         raw = str(os.environ.get(variable, "")).strip()
         if raw:
@@ -803,6 +851,7 @@ def _init_windows_dll_search_path() -> None:
             pass
 
 
+_init_cuda_cublas_runtime_hint()
 _init_windows_dll_search_path()
 
 

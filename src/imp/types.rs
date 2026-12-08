@@ -2223,6 +2223,12 @@ pub struct ImpSummary {
     pub direct_bypass_fraction: f64,
     pub parameter_trace: Vec<HMMParameterTrace>,
     pub hmm_trace: Vec<ImpHmmTrace>,
+    #[serde(default)]
+    pub harmonized_monomorphic_markers: u64,
+    #[serde(default)]
+    pub skipped_allele_mismatch_markers: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_allele_mismatch_examples: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -2268,6 +2274,9 @@ impl Default for ImpSummary {
             direct_bypass_fraction: 0.0,
             parameter_trace: Vec::new(),
             hmm_trace: Vec::new(),
+            harmonized_monomorphic_markers: 0,
+            skipped_allele_mismatch_markers: 0,
+            skipped_allele_mismatch_examples: Vec::new(),
         }
     }
 }

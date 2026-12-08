@@ -140,6 +140,7 @@ enum PostPhaseJob {
         previous_emitted_pos: Option<u64>,
         reference_emit_end_pos: Option<u64>,
         orientation_flips: Vec<bool>,
+        reference_marker_alignment: Option<impute::ReferenceMarkerAlignment>,
         region_filter: Option<Arc<types::RegionFilter>>,
         worker_pool: Arc<rayon::ThreadPool>,
     },
@@ -294,6 +295,7 @@ fn process_post_phase_job(
             previous_emitted_pos,
             reference_emit_end_pos,
             orientation_flips,
+            reference_marker_alignment,
             region_filter,
             worker_pool,
         } => {
@@ -317,6 +319,7 @@ fn process_post_phase_job(
                 previous_emitted_pos,
                 reference_emit_end_pos,
                 &orientation_flips,
+                reference_marker_alignment.as_ref(),
                 worker_pool.as_ref(),
                 &mut |rows, indices| {
                     let started = profile.then(Instant::now);
@@ -704,6 +707,17 @@ impl ReferenceWindowStream {
                 row.meta.chrom,
                 row.meta.pos,
                 row.meta.alt_alleles.len()
+            ));
+        }
+        if matches!(row.meta.ref_allele.as_str(), "" | "." | "0")
+            || matches!(row.meta.alt_alleles[0].as_str(), "" | "." | "0")
+        {
+            return Err(format!(
+                "reference variant at {}:{} has a missing REF/ALT allele ({}>{})",
+                row.meta.chrom,
+                row.meta.pos,
+                row.meta.ref_allele,
+                row.meta.alt_alleles[0]
             ));
         }
         let validate_started = profile_stream.then(Instant::now);
@@ -1313,7 +1327,11 @@ where
         direct_bypass_fraction: 0.0,
         parameter_trace: Vec::new(),
         hmm_trace: Vec::new(),
+        harmonized_monomorphic_markers: 0,
+        skipped_allele_mismatch_markers: 0,
+        skipped_allele_mismatch_examples: Vec::new(),
     };
+    let mut harmonization_report = impute::AlleleHarmonizationReport::default();
     let mut previous_phase_carry = Vec::new();
     let mut reference_schedule = reference_window::ReferenceWindowSchedule::default();
     let mut pool: Option<(usize, Arc<rayon::ThreadPool>)> = None;
@@ -1524,12 +1542,23 @@ where
             }
             _ => max_allele_bits(&window.rows, &[]),
         };
+        // Inspect raw unspliced target genotypes so overlap-spliced calls from
+        // previous windows never trigger false placeholder-allele downgrades.
+        let raw_target_rows = &carrier_window_storage.as_ref().unwrap_or(&window).rows;
         let reference_marker_alignment = match reference_window_data.as_ref() {
             Some(ActiveReferenceWindow::Compact(compact_ref)) => Some(
-                impute::ReferenceMarkerAlignment::new_from_metas(&window.rows, &compact_ref.metas)?,
+                impute::ReferenceMarkerAlignment::new_from_metas_with_report(
+                    raw_target_rows,
+                    &compact_ref.metas,
+                    Some(&mut harmonization_report),
+                )?,
             ),
             Some(ActiveReferenceWindow::Phased(reference_window, _, _)) => Some(
-                impute::ReferenceMarkerAlignment::new(&window.rows, &reference_window.rows)?,
+                impute::ReferenceMarkerAlignment::new_with_report(
+                    raw_target_rows,
+                    &reference_window.rows,
+                    Some(&mut harmonization_report),
+                )?,
             ),
             None => None,
         };
@@ -1936,7 +1965,6 @@ where
             phase_result?
         };
         drop(carrier_window_storage);
-        drop(reference_marker_alignment);
         drop(low_frequency_data);
         let expected_reference_haplotypes = samples
             .len()
@@ -2028,6 +2056,7 @@ where
                     previous_emitted_pos,
                     reference_emit_end_pos,
                     orientation_flips,
+                    reference_marker_alignment,
                     region_filter: region_filter.clone(),
                     worker_pool: Arc::clone(&worker_pool),
                 };
@@ -2093,6 +2122,9 @@ where
                         reference_stream.last_emitted_target_pos = Some(last.meta.pos);
                         reference_stream.last_emitted_chromosome = Some(last.meta.chrom.clone());
                     }
+                }
+                if let Some(alignment) = reference_marker_alignment.as_ref() {
+                    alignment.apply_monomorphic_metadata(&mut phased.rows);
                 }
                 writer.submit(PostPhaseJob::Write {
                     indices: (phased.emit_start..phased.emit_end).collect(),
@@ -2175,6 +2207,11 @@ where
     }
     writer.finish()?;
     summary.variants_written = completed_rows.load(Ordering::Relaxed);
+    let (harmonized_mono, skipped_mismatch, mismatch_examples) =
+        harmonization_report.counts_and_examples();
+    summary.harmonized_monomorphic_markers = harmonized_mono;
+    summary.skipped_allele_mismatch_markers = skipped_mismatch;
+    summary.skipped_allele_mismatch_examples = mismatch_examples;
     if summary.variants_written == 0 {
         return Err(
             "no target or reference markers remain inside the requested -bimrange".to_owned(),

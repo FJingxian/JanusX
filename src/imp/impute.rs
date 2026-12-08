@@ -10,6 +10,7 @@ use super::types::{
 use rayon::prelude::*;
 use rayon::ThreadPool;
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,48 @@ fn hard_call_alt(p_alt: f32) -> u16 {
     (p_alt > 0.5) as u16
 }
 
+const MAX_ALLELE_MISMATCH_EXAMPLES: usize = 5;
+
+#[derive(Debug, Default)]
+pub(crate) struct AlleleHarmonizationReport {
+    harmonized_monomorphic_sites: HashSet<(String, u64)>,
+    skipped_mismatch_sites: HashSet<(String, u64)>,
+    skipped_mismatch_examples: Vec<String>,
+}
+
+impl AlleleHarmonizationReport {
+    pub(crate) fn record_monomorphic(&mut self, chrom: &str, pos: u64) {
+        self.harmonized_monomorphic_sites
+            .insert((chrom.to_owned(), pos));
+    }
+
+    pub(crate) fn record_mismatch(&mut self, target: &VariantMeta, reference: &VariantMeta) {
+        if self
+            .skipped_mismatch_sites
+            .insert((target.chrom.clone(), target.pos))
+            && self.skipped_mismatch_examples.len() < MAX_ALLELE_MISMATCH_EXAMPLES
+        {
+            self.skipped_mismatch_examples.push(format!(
+                "{}:{} ({}>{} vs {}>{})",
+                target.chrom,
+                target.pos,
+                target.ref_allele,
+                target.alt_alleles.join(","),
+                reference.ref_allele,
+                reference.alt_alleles.join(",")
+            ));
+        }
+    }
+
+    pub(crate) fn counts_and_examples(&self) -> (u64, u64, Vec<String>) {
+        (
+            self.harmonized_monomorphic_sites.len() as u64,
+            self.skipped_mismatch_sites.len() as u64,
+            self.skipped_mismatch_examples.clone(),
+        )
+    }
+}
+
 /// One sorted-window alignment shared by reference phasing and low-frequency
 /// marker classification. Reference row ids and allele swaps are retained so
 /// callers do not rebuild the same target/reference merge more than once.
@@ -27,32 +70,45 @@ fn hard_call_alt(p_alt: f32) -> u16 {
 pub(crate) struct ReferenceMarkerAlignment {
     reference_rows: Vec<Option<usize>>,
     reference_swaps: Vec<bool>,
+    resolved_target_alleles: Vec<Option<(String, String)>>,
 }
 
 impl ReferenceMarkerAlignment {
+    #[cfg(test)]
     pub(crate) fn new(target: &[VariantRow], reference: &[PhasedRow]) -> Result<Self, String> {
-        validate_sorted_unique(target.iter().map(|row| &row.meta), "target")?;
-        validate_sorted_unique(reference.iter().map(|row| &row.meta), "reference")?;
-        Self::build_impl(target, reference.len(), |index| &reference[index].meta)
+        Self::new_with_report(target, reference, None)
     }
 
-    pub(crate) fn new_from_metas(
+    pub(crate) fn new_with_report(
+        target: &[VariantRow],
+        reference: &[PhasedRow],
+        report: Option<&mut AlleleHarmonizationReport>,
+    ) -> Result<Self, String> {
+        validate_sorted_unique(target.iter().map(|row| &row.meta), "target")?;
+        validate_sorted_unique(reference.iter().map(|row| &row.meta), "reference")?;
+        Self::build_impl(target, reference.len(), |index| &reference[index].meta, report)
+    }
+
+    pub(crate) fn new_from_metas_with_report(
         target: &[VariantRow],
         reference: &[VariantMeta],
+        report: Option<&mut AlleleHarmonizationReport>,
     ) -> Result<Self, String> {
         validate_sorted_unique(target.iter().map(|row| &row.meta), "target")?;
         validate_sorted_unique(reference.iter(), "reference")?;
-        Self::build_impl(target, reference.len(), |index| &reference[index])
+        Self::build_impl(target, reference.len(), |index| &reference[index], report)
     }
 
     fn build_impl<'a>(
         target: &[VariantRow],
         reference_len: usize,
         reference_meta: impl Fn(usize) -> &'a VariantMeta,
+        mut report: Option<&mut AlleleHarmonizationReport>,
     ) -> Result<Self, String> {
         let mut reference_index = 0usize;
         let mut reference_rows = Vec::with_capacity(target.len());
         let mut reference_swaps = Vec::with_capacity(target.len());
+        let mut resolved_target_alleles = Vec::with_capacity(target.len());
         for target_row in target {
             while reference_index < reference_len
                 && compare_position(reference_meta(reference_index), &target_row.meta)
@@ -63,17 +119,51 @@ impl ReferenceMarkerAlignment {
             let matched_meta = (reference_index < reference_len)
                 .then(|| reference_meta(reference_index))
                 .filter(|ref_meta| compare_position(ref_meta, &target_row.meta) == Ordering::Equal);
-            reference_rows.push(matched_meta.map(|_| reference_index));
-            reference_swaps.push(
-                matched_meta
-                    .map(|ref_meta| harmonization(&target_row.meta, ref_meta))
-                    .transpose()?
-                    .unwrap_or(false),
-            );
+            match matched_meta {
+                Some(ref_meta) => match classify_harmonization_with_calls(target_row, ref_meta) {
+                    AlleleHarmonizationOutcome::Exact => {
+                        reference_rows.push(Some(reference_index));
+                        reference_swaps.push(false);
+                        resolved_target_alleles.push(None);
+                    }
+                    AlleleHarmonizationOutcome::Swapped => {
+                        reference_rows.push(Some(reference_index));
+                        reference_swaps.push(true);
+                        resolved_target_alleles.push(None);
+                    }
+                    AlleleHarmonizationOutcome::MonomorphicHarmonized {
+                        swap_reference,
+                        resolved_ref,
+                        resolved_alt,
+                        ..
+                    } => {
+                        if let Some(rep) = report.as_deref_mut() {
+                            rep.record_monomorphic(&target_row.meta.chrom, target_row.meta.pos);
+                        }
+                        reference_rows.push(Some(reference_index));
+                        reference_swaps.push(swap_reference);
+                        resolved_target_alleles.push(Some((resolved_ref, resolved_alt)));
+                    }
+                    AlleleHarmonizationOutcome::Mismatch => {
+                        if let Some(rep) = report.as_deref_mut() {
+                            rep.record_mismatch(&target_row.meta, ref_meta);
+                        }
+                        reference_rows.push(None);
+                        reference_swaps.push(false);
+                        resolved_target_alleles.push(None);
+                    }
+                },
+                None => {
+                    reference_rows.push(None);
+                    reference_swaps.push(false);
+                    resolved_target_alleles.push(None);
+                }
+            }
         }
         Ok(Self {
             reference_rows,
             reference_swaps,
+            resolved_target_alleles,
         })
     }
 
@@ -92,8 +182,24 @@ impl ReferenceMarkerAlignment {
         self.reference_swaps[marker]
     }
 
+    #[inline(always)]
+    pub(crate) fn resolved_target_alleles(&self, marker: usize) -> Option<&(String, String)> {
+        self.resolved_target_alleles[marker].as_ref()
+    }
+
     pub(crate) fn reference_present(&self) -> impl Iterator<Item = bool> + '_ {
         self.reference_rows.iter().map(Option::is_some)
+    }
+
+    /// Apply resolved reference alleles for harmonized monomorphic target sites
+    /// so `--only-phase` with `-ref` also emits clean REF/ALT metadata.
+    pub(crate) fn apply_monomorphic_metadata(&self, rows: &mut [PhasedRow]) {
+        for (row, resolved) in rows.iter_mut().zip(&self.resolved_target_alleles) {
+            if let Some((ref_a, alt_a)) = resolved {
+                row.meta.ref_allele = ref_a.clone();
+                row.meta.alt_alleles = vec![alt_a.clone()];
+            }
+        }
     }
 }
 
@@ -322,7 +428,6 @@ fn merged_marker_count_impl<'a>(
                     Ordering::Less => target_index += 1,
                     Ordering::Greater => reference_index += 1,
                     Ordering::Equal => {
-                        harmonization(&target_row.meta, ref_meta)?;
                         target_index += 1;
                         reference_index += 1;
                     }
@@ -1521,6 +1626,7 @@ pub(crate) fn impute_window_prevalidated(
         previous_emitted_pos,
         reference_emit_end_pos,
         orientation_flips,
+        None,
         pool,
         None,
     )
@@ -1554,6 +1660,7 @@ pub(crate) fn impute_window_stream(
         previous_emitted_pos,
         reference_emit_end_pos,
         orientation_flips,
+        None,
         pool,
         Some(emit),
     )
@@ -1571,6 +1678,7 @@ pub(crate) fn impute_window_stream_compact(
     previous_emitted_pos: Option<u64>,
     reference_emit_end_pos: Option<u64>,
     orientation_flips: &[bool],
+    precomputed_alignment: Option<&ReferenceMarkerAlignment>,
     pool: &ThreadPool,
     emit: &mut dyn FnMut(&[PhasedRow], &[usize]) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -1588,6 +1696,7 @@ pub(crate) fn impute_window_stream_compact(
         previous_emitted_pos,
         reference_emit_end_pos,
         orientation_flips,
+        precomputed_alignment,
         pool,
         Some(emit),
     )
@@ -1641,6 +1750,7 @@ fn impute_window_with_output(
     previous_emitted_pos: Option<u64>,
     reference_emit_end_pos: Option<u64>,
     orientation_flips: &[bool],
+    precomputed_alignment: Option<&ReferenceMarkerAlignment>,
     pool: &ThreadPool,
     mut emit: Option<&mut dyn FnMut(&[PhasedRow], &[usize]) -> Result<(), String>>,
 ) -> Result<ImputedWindow, String> {
@@ -1685,16 +1795,6 @@ fn impute_window_with_output(
     if reference.len() != reference_groups.len() {
         return Err("reference window rows and sequence groups have different lengths".to_owned());
     }
-    for row in &target.rows {
-        if row.meta.alt_alleles.len() != 1 {
-            return Err(format!(
-                "reference imputation currently requires biallelic variants; {}:{} has {} ALT alleles",
-                row.meta.chrom,
-                row.meta.pos,
-                row.meta.alt_alleles.len()
-            ));
-        }
-    }
     let target_samples = target.rows[0].calls.len();
     let target_accounting = target_marker_accounting(target);
     let reference_samples = reference.n_samples();
@@ -1724,20 +1824,61 @@ fn impute_window_with_output(
     let mut target_row_indices = Vec::with_capacity(merged_indices.len());
     let mut reference_row_indices = Vec::with_capacity(merged_indices.len());
     let mut reference_swaps = Vec::with_capacity(merged_indices.len());
+    let mut resolved_target_alleles: Vec<Option<(String, String)>> =
+        Vec::with_capacity(merged_indices.len());
     let mut merged_cm = Vec::with_capacity(merged_indices.len());
     for (target_index, reference_index) in merged_indices {
-        let target_meta = target_index.map(|index| &target.rows[index].meta);
         let reference_meta = reference_index.map(|index| reference.meta(index));
-        let swap = match (target_meta, reference_meta) {
-            (Some(target_meta), Some(reference_meta)) => {
-                harmonization(target_meta, reference_meta)?
+        let (effective_target_index, swap, allele_override) = match (target_index, reference_index) {
+            (Some(t_idx), Some(r_idx)) => {
+                if let Some(alignment) = precomputed_alignment {
+                    if alignment.reference_row(t_idx) == Some(r_idx) {
+                        (
+                            Some(t_idx),
+                            alignment.reference_swap(t_idx),
+                            alignment.resolved_target_alleles(t_idx).cloned(),
+                        )
+                    } else {
+                        (None, false, None)
+                    }
+                } else {
+                    let reference_meta = reference.meta(r_idx);
+                    match classify_harmonization_with_calls(&target.rows[t_idx], reference_meta) {
+                        AlleleHarmonizationOutcome::Exact => (Some(t_idx), false, None),
+                        AlleleHarmonizationOutcome::Swapped => (Some(t_idx), true, None),
+                        AlleleHarmonizationOutcome::MonomorphicHarmonized {
+                            swap_reference,
+                            resolved_ref,
+                            resolved_alt,
+                            ..
+                        } => (
+                            Some(t_idx),
+                            swap_reference,
+                            Some((resolved_ref, resolved_alt)),
+                        ),
+                        // Skip mismatched target observation and impute cleanly from reference.
+                        AlleleHarmonizationOutcome::Mismatch => (None, false, None),
+                    }
+                }
             }
-            _ => false,
+            _ => (target_index, false, None),
         };
-        let meta = target_meta
+        if let Some(t_idx) = effective_target_index {
+            let row = &target.rows[t_idx];
+            if row.meta.alt_alleles.len() != 1 {
+                return Err(format!(
+                    "reference imputation currently requires biallelic variants; {}:{} has {} ALT alleles",
+                    row.meta.chrom,
+                    row.meta.pos,
+                    row.meta.alt_alleles.len()
+                ));
+            }
+        }
+        let meta = effective_target_index
+            .map(|index| &target.rows[index].meta)
             .or(reference_meta)
             .ok_or_else(|| "target/reference position has no variant metadata".to_owned())?;
-        let cm = target_index
+        let cm = effective_target_index
             .map(|index| target.cm_positions[index])
             .or_else(|| reference_index.map(|index| reference_cm_positions[index]))
             .ok_or_else(|| format!("missing map position for {}:{}", meta.chrom, meta.pos))?;
@@ -1747,9 +1888,10 @@ fn impute_window_with_output(
                 meta.chrom, meta.pos
             ));
         }
-        target_row_indices.push(target_index);
+        target_row_indices.push(effective_target_index);
         reference_row_indices.push(reference_index);
         reference_swaps.push(swap);
+        resolved_target_alleles.push(allele_override);
         merged_cm.push(cm);
     }
 
@@ -1762,12 +1904,18 @@ fn impute_window_with_output(
         drop(reference);
         let metadata = target_row_indices
             .iter()
-            .map(|target_index| {
-                target_index
+            .zip(&resolved_target_alleles)
+            .map(|(target_index, allele_override)| {
+                let mut meta = target_index
                     .map(|index| target.rows[index].meta.clone())
-                    .ok_or_else(|| "direct target fast path missing target metadata".to_owned())
+                    .ok_or_else(|| "direct target fast path missing target metadata".to_owned())?;
+                if let Some((ref_a, alt_a)) = allele_override {
+                    meta.ref_allele = ref_a.clone();
+                    meta.alt_alleles = vec![alt_a.clone()];
+                }
+                Ok(meta)
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, String>>()?;
         // Every output marker is present in the target VCF. Phasing has
         // already recovered its genotype, so reference imputation and
         // posterior projection cannot change any value.
@@ -1933,9 +2081,18 @@ fn impute_window_with_output(
         }
     };
     let mut metadata = Vec::with_capacity(target_row_indices.len());
-    for (&target_index, &reference_index) in target_row_indices.iter().zip(&reference_row_indices) {
+    for ((&target_index, &reference_index), allele_override) in target_row_indices
+        .iter()
+        .zip(&reference_row_indices)
+        .zip(resolved_target_alleles)
+    {
         let meta = if let Some(index) = target_index {
-            target.rows[index].meta.clone()
+            let mut meta = target.rows[index].meta.clone();
+            if let Some((ref_a, alt_a)) = allele_override {
+                meta.ref_allele = ref_a;
+                meta.alt_alleles = vec![alt_a];
+            }
+            meta
         } else if let Some(index) = reference_index {
             reference_metas[index]
                 .take()
@@ -4553,36 +4710,130 @@ fn compare_position(left: &VariantMeta, right: &VariantMeta) -> Ordering {
         .then_with(|| left.pos.cmp(&right.pos))
 }
 
-fn harmonization(target: &VariantMeta, reference: &VariantMeta) -> Result<bool, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AlleleHarmonizationOutcome {
+    Exact,
+    Swapped,
+    MonomorphicHarmonized {
+        swap_reference: bool,
+        placeholder_allele_index: u16,
+        resolved_ref: String,
+        resolved_alt: String,
+    },
+    Mismatch,
+}
+
+#[inline]
+fn is_missing_allele_placeholder(allele: &str) -> bool {
+    matches!(allele, "0" | "." | "")
+}
+
+pub(crate) fn classify_harmonization(
+    target: &VariantMeta,
+    reference: &VariantMeta,
+) -> AlleleHarmonizationOutcome {
     if target.alt_alleles.len() != 1 || reference.alt_alleles.len() != 1 {
-        if target.ref_allele == reference.ref_allele && target.alt_alleles == reference.alt_alleles
+        if target.ref_allele.eq_ignore_ascii_case(&reference.ref_allele)
+            && target.alt_alleles.len() == reference.alt_alleles.len()
+            && target
+                .alt_alleles
+                .iter()
+                .zip(&reference.alt_alleles)
+                .all(|(left, right)| left.eq_ignore_ascii_case(right))
         {
-            return Ok(false);
+            return AlleleHarmonizationOutcome::Exact;
         }
-        return Err(format!(
-            "cannot harmonize multiallelic variants at {}:{}",
-            target.chrom, target.pos
-        ));
+        return AlleleHarmonizationOutcome::Mismatch;
     }
-    if target.ref_allele == reference.ref_allele
-        && target.alt_alleles[0] == reference.alt_alleles[0]
-    {
-        Ok(false)
-    } else if target.ref_allele == reference.alt_alleles[0]
-        && target.alt_alleles[0] == reference.ref_allele
-    {
-        Ok(true)
-    } else {
-        Err(format!(
-            "target/reference alleles do not match at {}:{} ({}>{} versus {}>{})",
-            target.chrom,
-            target.pos,
-            target.ref_allele,
-            target.alt_alleles.join(","),
-            reference.ref_allele,
-            reference.alt_alleles.join(",")
-        ))
+
+    let t_ref = target.ref_allele.as_str();
+    let t_alt = target.alt_alleles[0].as_str();
+    let r_ref = reference.ref_allele.as_str();
+    let r_alt = reference.alt_alleles[0].as_str();
+
+    if t_ref.eq_ignore_ascii_case(r_ref) && t_alt.eq_ignore_ascii_case(r_alt) {
+        return AlleleHarmonizationOutcome::Exact;
     }
+    if t_ref.eq_ignore_ascii_case(r_alt) && t_alt.eq_ignore_ascii_case(r_ref) {
+        return AlleleHarmonizationOutcome::Swapped;
+    }
+
+    // Auto-harmonize PLINK/VCF monomorphic placeholder alleles (`0` or `.`) when
+    // exactly one target allele is observed and unambiguously matches reference.
+    // All-missing sites (`0>0` / `.>.`) fall through to `Mismatch` so they are
+    // skipped on target and imputed cleanly from the reference panel.
+    if !is_missing_allele_placeholder(r_ref) && !is_missing_allele_placeholder(r_alt) {
+        let t_ref_missing = is_missing_allele_placeholder(t_ref);
+        let t_alt_missing = is_missing_allele_placeholder(t_alt);
+        match (t_ref_missing, t_alt_missing) {
+            (true, false) => {
+                // Target coding: 0=placeholder, 1=t_alt
+                if t_alt.eq_ignore_ascii_case(r_ref) {
+                    return AlleleHarmonizationOutcome::MonomorphicHarmonized {
+                        swap_reference: true,
+                        placeholder_allele_index: 0,
+                        resolved_ref: r_alt.to_owned(),
+                        resolved_alt: r_ref.to_owned(),
+                    };
+                }
+                if t_alt.eq_ignore_ascii_case(r_alt) {
+                    return AlleleHarmonizationOutcome::MonomorphicHarmonized {
+                        swap_reference: false,
+                        placeholder_allele_index: 0,
+                        resolved_ref: r_ref.to_owned(),
+                        resolved_alt: r_alt.to_owned(),
+                    };
+                }
+            }
+            (false, true) => {
+                // Target coding: 0=t_ref, 1=placeholder
+                if t_ref.eq_ignore_ascii_case(r_ref) {
+                    return AlleleHarmonizationOutcome::MonomorphicHarmonized {
+                        swap_reference: false,
+                        placeholder_allele_index: 1,
+                        resolved_ref: r_ref.to_owned(),
+                        resolved_alt: r_alt.to_owned(),
+                    };
+                }
+                if t_ref.eq_ignore_ascii_case(r_alt) {
+                    return AlleleHarmonizationOutcome::MonomorphicHarmonized {
+                        swap_reference: true,
+                        placeholder_allele_index: 1,
+                        resolved_ref: r_alt.to_owned(),
+                        resolved_alt: r_ref.to_owned(),
+                    };
+                }
+            }
+            (true, true) | (false, false) => {}
+        }
+    }
+
+    AlleleHarmonizationOutcome::Mismatch
+}
+
+/// Same as `classify_harmonization`, plus verifies that no observed target call
+/// carries the placeholder allele index (e.g. a malformed `C>.` VCF row with `0/1`).
+/// If any sample carries the placeholder allele, downgrades to `Mismatch`.
+pub(crate) fn classify_harmonization_with_calls(
+    target_row: &VariantRow,
+    reference: &VariantMeta,
+) -> AlleleHarmonizationOutcome {
+    let outcome = classify_harmonization(&target_row.meta, reference);
+    if let AlleleHarmonizationOutcome::MonomorphicHarmonized {
+        placeholder_allele_index,
+        ..
+    } = &outcome
+    {
+        let placeholder = Some(*placeholder_allele_index);
+        let carries_placeholder = target_row
+            .calls
+            .iter()
+            .any(|call| call.alleles[0] == placeholder || call.alleles[1] == placeholder);
+        if carries_placeholder {
+            return AlleleHarmonizationOutcome::Mismatch;
+        }
+    }
+    outcome
 }
 
 #[cfg(test)]
@@ -5977,5 +6228,347 @@ mod interpolation_fast_path_tests {
                 assert_eq!(observed.to_bits(), expected.to_bits());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod allele_harmonization_tests {
+    use super::{
+        classify_harmonization, impute_window_prevalidated, AlleleHarmonizationOutcome,
+        AlleleHarmonizationReport, ReferenceMarkerAlignment,
+    };
+    use crate::imp::types::{
+        DiploidCall, DiploidCalls, HMMConfig, ImputeConfig, PhaseWindow, PhasedRow, PhasedWindow,
+        VariantMeta, VariantRow, VcfOutputFields,
+    };
+
+    fn meta(pos: u64, ref_allele: &str, alt_allele: &str) -> VariantMeta {
+        VariantMeta {
+            chrom: "1".to_owned(),
+            pos,
+            id: format!("v{pos}"),
+            ref_allele: ref_allele.to_owned(),
+            alt_alleles: vec![alt_allele.to_owned()],
+        }
+    }
+
+    #[test]
+    fn classify_harmonization_handles_monomorphic_and_mismatch_cases() {
+        let ref_ct = meta(179_183_976, "C", "T");
+
+        // Exact & swapped
+        assert_eq!(
+            classify_harmonization(&meta(179_183_976, "C", "T"), &ref_ct),
+            AlleleHarmonizationOutcome::Exact
+        );
+        assert_eq!(
+            classify_harmonization(&meta(179_183_976, "T", "C"), &ref_ct),
+            AlleleHarmonizationOutcome::Swapped
+        );
+
+        // PLINK monomorphic 0>C vs C>T -> target 1=C matches ref 0=C, so swap reference
+        assert_eq!(
+            classify_harmonization(&meta(179_183_976, "0", "C"), &ref_ct),
+            AlleleHarmonizationOutcome::MonomorphicHarmonized {
+                swap_reference: true,
+                placeholder_allele_index: 0,
+                resolved_ref: "T".to_owned(),
+                resolved_alt: "C".to_owned(),
+            }
+        );
+
+        // PLINK monomorphic 0>T vs C>T -> target 1=T matches ref 1=T, no swap
+        assert_eq!(
+            classify_harmonization(&meta(179_183_976, "0", "T"), &ref_ct),
+            AlleleHarmonizationOutcome::MonomorphicHarmonized {
+                swap_reference: false,
+                placeholder_allele_index: 0,
+                resolved_ref: "C".to_owned(),
+                resolved_alt: "T".to_owned(),
+            }
+        );
+
+        // C>0 and T>. monomorphic
+        assert_eq!(
+            classify_harmonization(&meta(179_183_976, "C", "0"), &ref_ct),
+            AlleleHarmonizationOutcome::MonomorphicHarmonized {
+                swap_reference: false,
+                placeholder_allele_index: 1,
+                resolved_ref: "C".to_owned(),
+                resolved_alt: "T".to_owned(),
+            }
+        );
+        assert_eq!(
+            classify_harmonization(&meta(179_183_976, "T", "."), &ref_ct),
+            AlleleHarmonizationOutcome::MonomorphicHarmonized {
+                swap_reference: true,
+                placeholder_allele_index: 1,
+                resolved_ref: "T".to_owned(),
+                resolved_alt: "C".to_owned(),
+            }
+        );
+        // All-missing 0>0 / .>. must be treated as Mismatch so it is imputed from reference
+        assert_eq!(
+            classify_harmonization(&meta(179_183_976, "0", "0"), &ref_ct),
+            AlleleHarmonizationOutcome::Mismatch
+        );
+        assert_eq!(
+            classify_harmonization(&meta(179_183_976, ".", "."), &ref_ct),
+            AlleleHarmonizationOutcome::Mismatch
+        );
+
+        // True mismatches
+        assert_eq!(
+            classify_harmonization(&meta(179_183_976, "0", "A"), &ref_ct),
+            AlleleHarmonizationOutcome::Mismatch
+        );
+        assert_eq!(
+            classify_harmonization(&meta(179_183_976, "A", "G"), &ref_ct),
+            AlleleHarmonizationOutcome::Mismatch
+        );
+
+        // Malformed C>. row whose call actually carries placeholder allele index 1 -> Mismatch
+        let dirty_row = VariantRow {
+            meta: meta(179_183_976, "C", "."),
+            calls: DiploidCalls::from_calls(vec![DiploidCall {
+                alleles: [Some(0), Some(1)],
+                phased: false,
+            }]),
+        };
+        assert_eq!(
+            super::classify_harmonization_with_calls(&dirty_row, &ref_ct),
+            AlleleHarmonizationOutcome::Mismatch
+        );
+    }
+
+    #[test]
+    fn reference_alignment_and_imputation_harmonize_monomorphic_and_skip_mismatch() {
+        let target_rows = vec![
+            VariantRow {
+                meta: meta(100, "A", "G"),
+                calls: DiploidCalls::from_calls(vec![DiploidCall {
+                    alleles: [Some(0), Some(1)],
+                    phased: true,
+                }]),
+            },
+            // Monomorphic PLINK 0>C vs ref C>T (target has 1|1 = C|C)
+            VariantRow {
+                meta: meta(200, "0", "C"),
+                calls: DiploidCalls::from_calls(vec![DiploidCall {
+                    alleles: [Some(1), Some(1)],
+                    phased: true,
+                }]),
+            },
+            // Incompatible mismatch A>G vs ref C>T
+            VariantRow {
+                meta: meta(300, "A", "G"),
+                calls: DiploidCalls::from_calls(vec![DiploidCall {
+                    alleles: [Some(0), Some(0)],
+                    phased: true,
+                }]),
+            },
+            VariantRow {
+                meta: meta(400, "C", "A"),
+                calls: DiploidCalls::from_calls(vec![DiploidCall {
+                    alleles: [Some(1), Some(0)],
+                    phased: true,
+                }]),
+            },
+        ];
+
+        let ref_rows = vec![
+            PhasedRow {
+                meta: meta(100, "A", "G"),
+                calls: DiploidCalls::from_calls(vec![
+                    DiploidCall {
+                        alleles: [Some(0), Some(1)],
+                        phased: true,
+                    },
+                    DiploidCall {
+                        alleles: [Some(1), Some(0)],
+                        phased: true,
+                    },
+                ]),
+                dosage: None,
+                ap1: None,
+                ap2: None,
+                gp: None,
+                info_af: None,
+                info_dr2: None,
+                imputed: false,
+            },
+            PhasedRow {
+                meta: meta(200, "C", "T"),
+                calls: DiploidCalls::from_calls(vec![
+                    DiploidCall {
+                        alleles: [Some(0), Some(0)],
+                        phased: true,
+                    },
+                    DiploidCall {
+                        alleles: [Some(0), Some(1)],
+                        phased: true,
+                    },
+                ]),
+                dosage: None,
+                ap1: None,
+                ap2: None,
+                gp: None,
+                info_af: None,
+                info_dr2: None,
+                imputed: false,
+            },
+            PhasedRow {
+                meta: meta(300, "C", "T"),
+                calls: DiploidCalls::from_calls(vec![
+                    DiploidCall {
+                        alleles: [Some(1), Some(1)],
+                        phased: true,
+                    },
+                    DiploidCall {
+                        alleles: [Some(1), Some(1)],
+                        phased: true,
+                    },
+                ]),
+                dosage: None,
+                ap1: None,
+                ap2: None,
+                gp: None,
+                info_af: None,
+                info_dr2: None,
+                imputed: false,
+            },
+            PhasedRow {
+                meta: meta(400, "C", "A"),
+                calls: DiploidCalls::from_calls(vec![
+                    DiploidCall {
+                        alleles: [Some(1), Some(0)],
+                        phased: true,
+                    },
+                    DiploidCall {
+                        alleles: [Some(0), Some(1)],
+                        phased: true,
+                    },
+                ]),
+                dosage: None,
+                ap1: None,
+                ap2: None,
+                gp: None,
+                info_af: None,
+                info_dr2: None,
+                imputed: false,
+            },
+        ];
+
+        let mut report = AlleleHarmonizationReport::default();
+        let alignment = ReferenceMarkerAlignment::new_with_report(
+            &target_rows,
+            &ref_rows,
+            Some(&mut report),
+        )
+        .expect("alignment must not fail on monomorphic or mismatched alleles");
+
+        assert_eq!(alignment.reference_row(0), Some(0));
+        assert!(!alignment.reference_swap(0));
+        assert_eq!(alignment.reference_row(1), Some(1));
+        assert!(alignment.reference_swap(1));
+        // Mismatched marker is unpaired from reference during phasing
+        assert_eq!(alignment.reference_row(2), None);
+        assert_eq!(alignment.reference_row(3), Some(3));
+
+        let (mono_count, mismatch_count, examples) = report.counts_and_examples();
+        assert_eq!(mono_count, 1);
+        assert_eq!(mismatch_count, 1);
+        assert_eq!(examples, vec!["1:300 (A>G vs C>T)".to_owned()]);
+
+        let target_window = PhaseWindow {
+            chrom: "1".to_owned(),
+            index: 0,
+            cm_positions: vec![0.001, 0.002, 0.003, 0.004],
+            incoming_overlap_len: 0,
+            emit_start: 0,
+            emit_end: 4,
+            rows: target_rows.clone(),
+        };
+        let phased_target = PhasedWindow {
+            chrom: "1".to_owned(),
+            index: 0,
+            rows: target_rows
+                .into_iter()
+                .map(|row| PhasedRow {
+                    meta: row.meta,
+                    calls: row.calls,
+                    dosage: None,
+                    ap1: None,
+                    ap2: None,
+                    gp: None,
+                    info_af: None,
+                    info_dr2: None,
+                    imputed: false,
+                })
+                .collect(),
+            emit_start: 0,
+            emit_end: 4,
+        };
+        let ref_window = PhasedWindow {
+            chrom: "1".to_owned(),
+            index: 0,
+            rows: ref_rows,
+            emit_start: 0,
+            emit_end: 4,
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let imputed = impute_window_prevalidated(
+            &target_window,
+            &phased_target,
+            ref_window,
+            &[0.001, 0.002, 0.003, 0.004],
+            &ImputeConfig {
+                states: 10,
+                window_markers: 100,
+                segment_cm: 6.0,
+                step_cm: 0.1,
+                nsteps: 7,
+                cluster_cm: 0.005,
+                output: VcfOutputFields {
+                    dosage: true,
+                    allele_probabilities: false,
+                    genotype_probabilities: false,
+                },
+            },
+            &HMMConfig {
+                ne: 1_000_000,
+                recombination_intensity: 0.04,
+                err: 1e-4,
+                em: false,
+                burnin: 1,
+                iterations: 1,
+                initial_lr: 0.0,
+                phase_states: 10,
+                haplotype_count: 6,
+            },
+            42,
+            None,
+            None,
+            &[false],
+            &pool,
+        )
+        .expect("imputation must succeed without aborting on allele mismatch");
+
+        assert_eq!(imputed.rows.len(), 4);
+        // Position 200 (0>C vs C>T) has resolved metadata T>C (no `0` placeholder!)
+        assert_eq!(imputed.rows[1].meta.ref_allele, "T");
+        assert_eq!(imputed.rows[1].meta.alt_alleles, vec!["C".to_owned()]);
+        assert!(!imputed.rows[1].imputed);
+        // Position 300 (mismatched A>G vs C>T) was imputed from reference (C>T, all 1|1)
+        assert_eq!(imputed.rows[2].meta.ref_allele, "C");
+        assert_eq!(imputed.rows[2].meta.alt_alleles, vec!["T".to_owned()]);
+        assert!(imputed.rows[2].imputed);
+        assert_eq!(
+            imputed.rows[2].calls.get(0).unwrap().alleles,
+            [Some(1), Some(1)]
+        );
     }
 }

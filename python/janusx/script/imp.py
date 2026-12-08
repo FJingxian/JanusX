@@ -1962,6 +1962,33 @@ def main() -> int:
     )
     processing_elapsed = reporter.elapsed_seconds()
     reporter.close()
+    harmonized_mono = int(summary.get("harmonized_monomorphic_markers") or 0)
+    if harmonized_mono > 0:
+        mono_msg = (
+            f"Harmonized {harmonized_mono:,} monomorphic target marker(s) "
+            "(missing allele placeholder e.g. 0/.) against reference alleles."
+        )
+        report_logger.info(mono_msg)
+        if terminal_logger is not report_logger:
+            terminal_logger.info(mono_msg)
+    skipped_mismatch = int(summary.get("skipped_allele_mismatch_markers") or 0)
+    if skipped_mismatch > 0:
+        examples = list(summary.get("skipped_allele_mismatch_examples") or [])
+        example_suffix = (
+            f" (e.g. {', '.join(examples)})" if examples else ""
+        )
+        action_note = (
+            "excluded from reference phasing"
+            if bool(args.only_phase)
+            else "imputed from reference panel"
+        )
+        mismatch_msg = (
+            f"Skipped {skipped_mismatch:,} target/reference allele-mismatched marker(s)"
+            f"{example_suffix}; {action_note}."
+        )
+        report_logger.warning(mismatch_msg)
+        if terminal_logger is not report_logger:
+            terminal_logger.warning(mismatch_msg)
     if str(args.format).lower() == "pfile":
         generated_outputs = [
             Path(f"{output}.pgen"),

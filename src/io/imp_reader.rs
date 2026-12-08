@@ -942,7 +942,9 @@ fn parse_vcf_record(
             pos_text
         )
     })?;
-    if alt.is_empty() || alt == "." || alt.split(',').any(str::is_empty) {
+    if alt.is_empty()
+        || (alt != "." && alt.split(',').any(|token| token.is_empty() || token == "."))
+    {
         return Err(format!(
             "{}:{}: VCF record has an empty or missing ALT allele",
             path.display(),

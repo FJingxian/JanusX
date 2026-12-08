@@ -136,7 +136,130 @@ def _find_openblas_dependency_hint(openblas_meta: dict) -> str | None:
     return None
 
 
-def _verify_layout(root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+_RUNTIME_DEP_PREFIXES = (
+    "libflang",
+    "flang-rt",
+    "libflang-rt",
+    "libwinpthread",
+    "winpthreads",
+    "pthreads-win32",
+)
+
+_PE_MACHINE_BY_SUBDIR = {
+    "win-64": 0x8664,
+    "win-arm64": 0xAA64,
+}
+
+
+def _pe_machine_from_bytes(blob: bytes) -> int | None:
+    if len(blob) < 0x40 or blob[:2] != b"MZ":
+        return None
+    pe_off = int.from_bytes(blob[0x3C:0x40], "little")
+    if pe_off + 6 > len(blob) or blob[pe_off : pe_off + 4] != b"PE\x00\x00":
+        return None
+    return int.from_bytes(blob[pe_off + 4 : pe_off + 6], "little")
+
+
+def _compare_ver_tuples(a: tuple[int, ...], b: tuple[int, ...]) -> int:
+    n = max(len(a), len(b))
+    pa = a + (0,) * (n - len(a))
+    pb = b + (0,) * (n - len(b))
+    return (pa > pb) - (pa < pb)
+
+
+def _version_matches_clause(version: str, clause: str) -> bool:
+    c = clause.strip()
+    if not c or c == "*":
+        return True
+    m = re.match(r"^(>=|<=|!=|==|>|<|=)\s*(.+)$", c)
+    if m is None:
+        op, rhs = "==", c
+    else:
+        op, rhs = m.group(1), m.group(2).strip()
+    if rhs.endswith(".*"):
+        prefix_tuple = _parse_ver_tuple(rhs[:-2])
+        ver_tuple = _parse_ver_tuple(version)
+        matched = ver_tuple[: len(prefix_tuple)] == prefix_tuple
+        return (not matched) if op == "!=" else matched
+    cmp = _compare_ver_tuples(_parse_ver_tuple(version), _parse_ver_tuple(rhs))
+    if op in ("==", "="):
+        return cmp == 0
+    if op == "!=":
+        return cmp != 0
+    if op == ">=":
+        return cmp >= 0
+    if op == "<=":
+        return cmp <= 0
+    if op == ">":
+        return cmp > 0
+    if op == "<":
+        return cmp < 0
+    return True
+
+
+def _version_matches_spec(version: str, spec: str) -> bool:
+    s = spec.strip()
+    if not s:
+        return True
+    return all(_version_matches_clause(version, part) for part in s.split(",") if part.strip())
+
+
+def _pick_latest_package(
+    repodata: dict,
+    pkg_name: str,
+    ver_spec: str = "",
+) -> tuple[str, dict] | None:
+    cands: list[tuple[tuple[int, ...], int, str, dict]] = []
+    for fn, meta in _iter_repodata_records(repodata):
+        if meta.get("name") != pkg_name:
+            continue
+        ver_str = str(meta.get("version", "0"))
+        if ver_spec and not _version_matches_spec(ver_str, ver_spec):
+            continue
+        ver = _parse_ver_tuple(ver_str)
+        bn = int(meta.get("build_number", 0))
+        cands.append((ver, bn, fn, meta))
+    if not cands:
+        return None
+    cands.sort()
+    _, _, fn, meta = cands[-1]
+    return fn, meta
+
+
+def _collect_companion_runtime_packages(
+    repodata: dict,
+    libopenblas_meta: dict,
+) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    queue: list[dict] = [libopenblas_meta]
+    while queue:
+        current = queue.pop(0)
+        deps = current.get("depends", [])
+        if not isinstance(deps, list):
+            continue
+        for raw in deps:
+            parts = str(raw).strip().split()
+            if not parts:
+                continue
+            pkg_name = parts[0]
+            ver_spec = parts[1] if len(parts) >= 2 else ""
+            if not pkg_name or pkg_name in seen:
+                continue
+            low = pkg_name.lower()
+            if "openmp" in low or "omp" in low:
+                continue
+            if not any(low == pfx or low.startswith(pfx) for pfx in _RUNTIME_DEP_PREFIXES):
+                continue
+            picked = _pick_latest_package(repodata, pkg_name, ver_spec)
+            if picked is not None:
+                seen.add(pkg_name)
+                out.append(picked[0])
+                queue.append(picked[1])
+    return out
+
+
+def _verify_layout(root: pathlib.Path, subdir: str) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
     lib_dir = root / "Library" / "lib"
     bin_dir = root / "Library" / "bin"
     include_dir = root / "Library" / "include"
@@ -150,6 +273,15 @@ def _verify_layout(root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, path
     if not cblas_h.is_file():
         raise RuntimeError(f"missing header: {cblas_h}")
 
+    expected_machine = _PE_MACHINE_BY_SUBDIR.get(subdir.lower())
+    if expected_machine is not None:
+        for dll_path in sorted(p for p in bin_dir.glob("*.dll") if p.is_file()):
+            actual_machine = _pe_machine_from_bytes(dll_path.read_bytes())
+            if actual_machine != expected_machine:
+                raise RuntimeError(
+                    f"{dll_path.name} PE machine mismatch for {subdir}: "
+                    f"expected 0x{expected_machine:04X}, got {actual_machine!r}"
+                )
     blob = openblas_dll.read_bytes()
     required_tokens = [b"openblas_set_num_threads", b"openblas_get_num_threads", b"dsyevd_", b"dsyevr_"]
     missing = [tok.decode("ascii", "ignore") for tok in required_tokens if tok not in blob]
@@ -201,14 +333,15 @@ def main() -> int:
 
     openblas_fn, openblas_meta = _pick_openblas_package(repodata, flavor)
     dep_hint = _find_openblas_dependency_hint(openblas_meta)
-    libopenblas_fn, _libopenblas_meta = _pick_matching_libopenblas(
+    libopenblas_fn, libopenblas_meta = _pick_matching_libopenblas(
         repodata,
         version=str(openblas_meta.get("version", "")),
         flavor=flavor,
         dep_hint=dep_hint,
     )
+    companion_fns = _collect_companion_runtime_packages(repodata, libopenblas_meta)
 
-    for fn in (openblas_fn, libopenblas_fn):
+    for fn in (openblas_fn, libopenblas_fn, *companion_fns):
         url = f"https://conda.anaconda.org/conda-forge/{subdir}/{fn}"
         out = dl_dir / fn
         _download(url, out)
@@ -218,7 +351,8 @@ def main() -> int:
         if args.verbose:
             print(f"[condaforge-openblas] extracted: {out.name}")
 
-    lib_dir, bin_dir, include_dir = _verify_layout(dest_root)
+    lib_dir, bin_dir, include_dir = _verify_layout(dest_root, subdir)
+    dlls = sorted(p.name for p in bin_dir.glob("*.dll") if p.is_file())
 
     env_items = {
         "OPENBLAS_LIB_DIR": str(lib_dir),
@@ -232,8 +366,14 @@ def main() -> int:
         _append_github_env(str(args.github_env), env_items)
 
     print("[condaforge-openblas] selected:")
+    print(f"  subdir       : {subdir}")
     print(f"  openblas     : {openblas_fn}")
     print(f"  libopenblas  : {libopenblas_fn}")
+    if companion_fns:
+        print(f"  companions   : {', '.join(companion_fns)}")
+    if args.verbose:
+        print(f"  depends      : {libopenblas_meta.get('depends', [])}")
+        print(f"  dlls         : {', '.join(dlls)}")
     print("[condaforge-openblas] exports:")
     for k, v in env_items.items():
         print(f"  {k}={v}")

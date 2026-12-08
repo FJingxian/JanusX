@@ -258,10 +258,13 @@ def _collect_windows_runtime_dlls() -> list[Path]:
         "lapack*.dll",
         "libblas*.dll",
         "blas*.dll",
+        "libflang*.dll",
+        "flang*.dll",
         "libgfortran*.dll",
         "libquadmath*.dll",
         "libgcc_s*.dll",
         "libwinpthread*.dll",
+        "pthread*.dll",
         "libstdc++*.dll",
     ]
     picked: dict[str, Path] = {}

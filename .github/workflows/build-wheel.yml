@@ -415,91 +415,17 @@ jobs:
           "JANUSX_CUDA_HOST_COMPILER=$selectedCl" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "JANUSX_BUILD_VERBOSE=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Restore vcpkg binary cache
-        if: ${{ matrix.label == 'windows-arm64' }}
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/vcpkg-binary-cache
-          key: vcpkg-openblas-arm64-windows-static-md-lapack-v2
-
-      - name: Install OpenBLAS (Windows ARM64 via vcpkg)
+      - name: Install OpenBLAS (Windows ARM64, conda-forge threaded)
         if: ${{ matrix.label == 'windows-arm64' }}
         shell: pwsh
         run: |
-          $binaryCache = Join-Path $env:RUNNER_TEMP "vcpkg-binary-cache"
-          New-Item -ItemType Directory -Force -Path $binaryCache | Out-Null
-          $env:VCPKG_BINARY_SOURCES = "clear;files,$binaryCache,readwrite"
-          $vcpkgRoot = $env:VCPKG_INSTALLATION_ROOT
-          if (-not $vcpkgRoot -or -not (Test-Path $vcpkgRoot)) {
-            $vcpkgRoot = Join-Path $env:RUNNER_TEMP "vcpkg"
-            git clone --depth=1 https://github.com/microsoft/vcpkg $vcpkgRoot
-          }
-          if (-not (Test-Path "$vcpkgRoot\vcpkg.exe")) {
-            & "$vcpkgRoot\bootstrap-vcpkg.bat" -disableMetrics
-          }
-
-          # Keep static-md for ARM64 cross-build; Rust side will detect static
-          # layout and switch OpenBLAS extern linkage to kind=static.
-          $triplet = "arm64-windows-static-md"
-
-          # The stock port disables LAPACK. Keep NOFORTRAN=ON so OpenBLAS uses
-          # the C LAPACK sources on Windows ARM64.
-          $overlayRoot = Join-Path $env:RUNNER_TEMP "vcpkg-overlays"
-          New-Item -ItemType Directory -Force -Path $overlayRoot | Out-Null
-          $overlayPort = Join-Path $overlayRoot "openblas"
-          Copy-Item -LiteralPath (Join-Path $vcpkgRoot "ports\openblas") -Destination $overlayPort -Recurse
-          $portfile = Join-Path $overlayPort "portfile.cmake"
-          $port = Get-Content -LiteralPath $portfile -Raw
-          $configure = "vcpkg_cmake_configure("
-          $withoutLapack = "-DBUILD_WITHOUT_LAPACK=ON"
-          if (-not $port.Contains($configure) -or -not $port.Contains($withoutLapack) -or
-              -not $port.Contains("-DNOFORTRAN=ON")) {
-            throw "The vcpkg OpenBLAS port changed. Review the Windows ARM64 LAPACK overlay."
-          }
-          $configureWithLapack = @'
-          if(VCPKG_TARGET_ARCHITECTURE STREQUAL "arm64")
-              list(APPEND OPTIONS -DBUILD_WITHOUT_LAPACK=OFF -DUSE_OPENMP=OFF)
-          else()
-              list(APPEND OPTIONS -DBUILD_WITHOUT_LAPACK=ON)
-          endif()
-          vcpkg_cmake_configure(
-          '@
-          $port = $port.Replace($withoutLapack, "").Replace($configure, $configureWithLapack)
-          [System.IO.File]::WriteAllText($portfile, $port)
-
-          & "$vcpkgRoot\vcpkg.exe" install "openblas[threads]:$triplet" "--overlay-ports=$overlayPort"
-          if ($LASTEXITCODE -ne 0) {
-            throw "vcpkg install openblas[threads] failed for triplet $triplet"
-          }
-          & "$vcpkgRoot\vcpkg.exe" install "zlib:$triplet"
-          if ($LASTEXITCODE -ne 0) {
-            throw "vcpkg install zlib failed for triplet $triplet"
-          }
-
-          $installed = Join-Path $vcpkgRoot "installed\$triplet"
-          $binDir = Join-Path $installed "bin"
-          # zlib 1.4 names the Windows static library libzs.lib.  Older
-          # ports used zlibstatic.lib/zlib.lib, so keep those names as
-          # fallbacks instead of assuming the filename starts with z.
-          $zlibNames = @("libzs.lib", "zlibstatic.lib", "zlib.lib", "libz.lib", "zlib1.lib", "z.lib")
-          $zlibLib = $zlibNames |
-            ForEach-Object {
-              Get-Item -LiteralPath (Join-Path "$installed\lib" $_) -ErrorAction SilentlyContinue
-            } |
-            Select-Object -First 1
-          if (-not $zlibLib) {
-            $availableLibs = (Get-ChildItem -Path "$installed\lib" -Filter "*.lib" -File -ErrorAction SilentlyContinue |
-              Select-Object -ExpandProperty Name) -join ", "
-            throw "No zlib library found under $installed\\lib. Available .lib files: $availableLibs"
-          }
-          if (Test-Path $binDir) {
-            "OPENBLAS_BIN_DIR=$binDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          }
-          "OPENBLAS_LIB_DIR=$installed\lib" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "OPENBLAS_INCLUDE_DIR=$installed\include" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "VCPKG_LIB_DIR=$installed\lib" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "JANUSX_ZLIB_LIB_DIR=$installed\lib" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "JANUSX_ZLIB_LIB=$($zlibLib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $dest = Join-Path $env:RUNNER_TEMP "condaforge-openblas-win-arm64"
+          python .ci-helpers/scripts/ci/install_windows_condaforge_openblas.py `
+            --subdir win-arm64 `
+            --flavor pthreads `
+            --dest "$dest" `
+            --github-env "$env:GITHUB_ENV" `
+            --verbose
 
       - name: Restore Linux OpenBLAS cache
         if: ${{ matrix.platform == 'linux' }}
@@ -607,12 +533,31 @@ jobs:
             # Cross-building Windows ARM64 from x64 host: avoid binding to host-arch Python import libs.
             export PYO3_CROSS=1
             export PYO3_CROSS_PYTHON_VERSION=3.10
-            # Fail at link time if the static archive lacks LAPACK.
+            # conda-forge win-arm64 libopenblas bundles clang-cl NEON assembly kernels + LAPACK.
             export JANUSX_FORCE_OPENBLAS_LAPACK=1
             # Skip KMC prebuild on cross target; vendored pybind11 in KMC is not
             # Python 3.14 friendly and this path is not required for arm64 wheel sanity.
             export JANUSX_PREBUILD_KMC_BIND=0
             maturin build --release --out dist --target ${{ matrix.target }} --features blas-openblas,python-extension
+            # Inject ONLY ARM64 runtime DLLs from OPENBLAS_BIN_DIR (never host x64 dirs).
+            python - <<'PY'
+          import glob, os, sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path("scripts").resolve()))
+          import build_backend as bb
+          bin_dir = Path(os.environ["OPENBLAS_BIN_DIR"]).resolve()
+          win_dlls = sorted(
+              p for p in bin_dir.glob("*.dll")
+              if p.is_file() and not any(tok in p.name.lower() for tok in ("libomp", "libgomp", "libiomp", "vcomp"))
+          )
+          if not any("openblas" in p.name.lower() for p in win_dlls):
+              raise SystemExit(f"No openblas DLL found in OPENBLAS_BIN_DIR={bin_dir}")
+          wheels = sorted(glob.glob("dist/*.whl"))
+          if len(wheels) != 1:
+              raise SystemExit(f"Expected 1 wheel in dist/, got {wheels}")
+          w = Path(wheels[0])
+          bb._inject_runtime_artifacts(str(w.parent), w.name, win_dlls, [], require_bundled_extension=True)
+          PY
           else
             maturin build --release --out dist --target ${{ matrix.target }} --interpreter python --features blas-openblas,python-extension
           fi
@@ -820,6 +765,14 @@ jobs:
           import os
           import zipfile
 
+          def pe_machine(blob: bytes) -> int | None:
+              if len(blob) < 0x40 or blob[:2] != b"MZ":
+                  return None
+              pe_off = int.from_bytes(blob[0x3C:0x40], "little")
+              if pe_off + 6 > len(blob) or blob[pe_off:pe_off + 4] != b"PE\x00\x00":
+                  return None
+              return int.from_bytes(blob[pe_off + 4:pe_off + 6], "little")
+
           wheels = glob.glob("dist/*.whl")
           print(f"[windows-arm64] built wheels: {wheels}")
           if len(wheels) != 1:
@@ -829,9 +782,31 @@ jobs:
               raise SystemExit(f"Expected win_arm64 wheel, got {wheel}")
           with zipfile.ZipFile(wheel, "r") as zf:
               names = zf.namelist()
-          if not any(name.endswith(".pyd") for name in names):
-              raise SystemExit("No .pyd extension module found inside wheel")
-          print("[windows-arm64] runtime probe skipped on x64 host; static wheel sanity check passed.")
+              pyd_names = [n for n in names if n.endswith(".pyd")]
+              all_dll_names = [n for n in names if n.lower().endswith(".dll")]
+              openblas_dlls = [
+                  n for n in all_dll_names if "openblas" in os.path.basename(n).lower()
+              ]
+              if not pyd_names:
+                  raise SystemExit("No .pyd extension module found inside wheel")
+              if not openblas_dlls:
+                  raise SystemExit(f"No bundled openblas.dll found inside wheel; entries={names}")
+              omp_dlls = [
+                  n
+                  for n in all_dll_names
+                  if any(
+                      tok in os.path.basename(n).lower()
+                      for tok in ("libomp", "libgomp", "libiomp", "vcomp")
+                  )
+              ]
+              if omp_dlls:
+                  raise SystemExit(f"Unexpected OpenMP DLL bundled in wheel: {omp_dlls}")
+              for member in pyd_names + all_dll_names:
+                  mach = pe_machine(zf.read(member))
+                  print(f"[windows-arm64] PE check {member}: machine=0x{mach:04X}" if mach else f"[windows-arm64] PE check {member}: invalid")
+                  if mach != 0xAA64:
+                      raise SystemExit(f"Expected ARM64 PE (0xAA64) for {member}, got {mach!r}")
+          print("[windows-arm64] static wheel & ARM64 PE sanity check passed.")
           PY
 
       - name: Stage final wheel artifact
@@ -927,15 +902,45 @@ jobs:
           "$PY" -m pip install "numpy>=1.23"
           "$PY" -m pip install --force-reinstall --no-deps dist/*.whl
           "$PY" - <<'PY'
+          import ctypes
           import os
+          import pathlib
           import platform
+          import time
           import numpy as np
+          import janusx
           import janusx.janusx as _jx
 
           arch = platform.machine().lower()
           print(f"[windows-arm64] platform.machine()={arch}")
           if "arm" not in arch and "aarch64" not in arch:
               raise SystemExit(f"Expected ARM64 Python runtime, got {arch!r}")
+
+          pkg_dir = pathlib.Path(janusx.__file__).resolve().parent
+          ob_dll = pkg_dir / "openblas.dll"
+          if not ob_dll.is_file():
+              raise SystemExit(f"Expected bundled openblas.dll in {pkg_dir}")
+          bad_omp = [
+              p.name
+              for p in sorted(pkg_dir.glob("*.dll"))
+              if any(tok in p.name.lower() for tok in ("libomp", "libgomp", "libiomp", "vcomp"))
+          ]
+          if bad_omp:
+              raise SystemExit(f"Unexpected OpenMP DLL bundled in {pkg_dir}: {bad_omp}")
+          lib = ctypes.CDLL(str(ob_dll))
+          lib.openblas_get_config.restype = ctypes.c_char_p
+          lib.openblas_get_corename.restype = ctypes.c_char_p
+          lib.openblas_get_parallel.restype = ctypes.c_int
+          cfg = (lib.openblas_get_config() or b"").decode("utf-8", "ignore")
+          core = (lib.openblas_get_corename() or b"").decode("utf-8", "ignore")
+          parallel = int(lib.openblas_get_parallel())
+          print(f"[windows-arm64] openblas config={cfg!r} core={core!r} parallel={parallel}")
+          if parallel != 1:
+              raise SystemExit(f"Expected pthreads OpenBLAS (parallel=1), got {parallel}")
+          if not core or any(tok in core.upper() for tok in ("GENERIC", "UNKNOWN")):
+              raise SystemExit(f"Expected ARM64 assembly OpenBLAS core, got core={core!r} (config={cfg!r})")
+          if "NO_CBLAS" in cfg.upper():
+              raise SystemExit(f"Unexpected NO_CBLAS OpenBLAS build: config={cfg!r}")
 
           backend = _jx.rust_sgemm_backend()
           print(f"[windows-arm64] rust_sgemm_backend={backend}")
@@ -960,8 +965,9 @@ jobs:
               )
 
           rng = np.random.default_rng(20260501)
-          raw = rng.random((128, 128), dtype=np.float64) - 0.5
+          raw = rng.random((256, 256), dtype=np.float64) - 0.5
           a = np.ascontiguousarray(0.5 * (raw + raw.T), dtype=np.float64)
+          t0 = time.perf_counter()
           evals, evecs, sgemm_backend, evd_backend, *_ = _jx.rust_eigh_from_array_f64(
               a,
               threads=target,
@@ -969,10 +975,11 @@ jobs:
               jobz="V",
               require_lapack=True,
           )
+          dt_ms = (time.perf_counter() - t0) * 1e3
           residual = float(np.max(np.abs(a @ evecs - evecs * evals)))
           print(
-              f"[windows-arm64] rust_eigh_from_array_f64: sgemm={sgemm_backend} "
-              f"eigh={evd_backend} max_residual={residual:.3e}"
+              f"[windows-arm64] rust_eigh_from_array_f64 (256x256): sgemm={sgemm_backend} "
+              f"eigh={evd_backend} time={dt_ms:.1f}ms max_residual={residual:.3e}"
           )
           if not np.isfinite(residual) or residual > 1e-10:
               raise SystemExit(f"Unexpected eigh residual on Windows ARM64: {residual}")

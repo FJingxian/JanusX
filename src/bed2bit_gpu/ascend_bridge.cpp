@@ -159,10 +159,32 @@ struct AscendApi {
         aclrtStream, const uint8_t*, const float*, const uint32_t*, float*,
         uint32_t, uint32_t, uint32_t, uint32_t, uint32_t
     );
+    using FnMax6BitsetBlocksReduceF32 = int (*)(
+        aclrtStream, const uint64_t*, const uint32_t*, const float*, const float*,
+        const uint32_t*, void*, uint32_t, uint32_t, uint32_t, float, uint32_t,
+        uint32_t, uint32_t, uint32_t
+    );
+    using FnMax6BitsetBlocksF32 = int (*)(
+        aclrtStream, const uint64_t*, const uint32_t*, const float*, const float*,
+        const uint32_t*, float*, uint32_t, uint32_t, uint32_t, float, uint32_t,
+        uint32_t, uint32_t, uint32_t
+    );
+    using FnUnpackMax6PanelF32 = int (*)(
+        aclrtStream, const uint64_t*, const float*, float*,
+        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t
+    );
+    using FnScoreReduceSuperTileF32 = int (*)(
+        aclrtStream, const float*, const uint32_t*, const float*,
+        const uint32_t*, const uint32_t*, void*,
+        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t,
+        uint32_t, uint32_t, uint32_t, uint32_t
+    );
 
     bool available = false;
     bool has_cast = false;
     bool has_fvlmm_ops = false;
+    bool has_max6_bitset_kernel = false;
+    bool has_max6_hetero_kernels = false;
     bool has_inplace_copy = false;
     bool has_unpack_kernel = false;
     std::string load_error;
@@ -214,6 +236,10 @@ struct AscendApi {
     FnInplaceCopyGetWs inplaceCopyGetWs = nullptr;
     FnInplaceCopyRun inplaceCopyRun = nullptr;
     FnUnpackBed2BitF32 unpackBed2BitF32 = nullptr;
+    FnMax6BitsetBlocksReduceF32 max6BitsetBlocksReduceF32 = nullptr;
+    FnMax6BitsetBlocksF32 max6BitsetBlocksF32 = nullptr;
+    FnUnpackMax6PanelF32 unpackMax6PanelF32 = nullptr;
+    FnScoreReduceSuperTileF32 scoreReduceSuperTileF32 = nullptr;
 };
 
 void* dlopen_cann_lib(const char* lib_name, int flags) {
@@ -367,6 +393,38 @@ const AscendApi& load_ascend_api() {
                     dlsym(h_ops, "jx_ascendc_unpack_bed2bit_f32")
                 );
                 api.has_unpack_kernel = (api.unpackBed2BitF32 != nullptr);
+                const char* disable_max6 = std::getenv("JX_ASCEND_DISABLE_MAX6_BITSET_KERNEL");
+                const bool max6_disabled = (disable_max6 && (disable_max6[0] == '1' || disable_max6[0] == 't' || disable_max6[0] == 'T'));
+                if (!max6_disabled) {
+                    api.max6BitsetBlocksReduceF32 =
+                        reinterpret_cast<AscendApi::FnMax6BitsetBlocksReduceF32>(
+                            dlsym(h_ops, "jx_ascendc_max6_bitset_blocks_reduce_f32")
+                        );
+                    api.max6BitsetBlocksF32 =
+                        reinterpret_cast<AscendApi::FnMax6BitsetBlocksF32>(
+                            dlsym(h_ops, "jx_ascendc_max6_bitset_blocks_f32")
+                        );
+                    api.has_max6_bitset_kernel = (
+                        api.max6BitsetBlocksReduceF32 != nullptr &&
+                        api.max6BitsetBlocksF32 != nullptr
+                    );
+                }
+                const char* disable_hetero = std::getenv("JX_ASCEND_DISABLE_MAX6_HETERO_KERNEL");
+                const bool hetero_disabled = (disable_hetero && (disable_hetero[0] == '1' || disable_hetero[0] == 't' || disable_hetero[0] == 'T'));
+                if (!hetero_disabled) {
+                    api.unpackMax6PanelF32 =
+                        reinterpret_cast<AscendApi::FnUnpackMax6PanelF32>(
+                            dlsym(h_ops, "jx_ascendc_unpack_max6_panel_f32")
+                        );
+                    api.scoreReduceSuperTileF32 =
+                        reinterpret_cast<AscendApi::FnScoreReduceSuperTileF32>(
+                            dlsym(h_ops, "jx_ascendc_score_reduce_super_tile_f32")
+                        );
+                    api.has_max6_hetero_kernels = (
+                        api.unpackMax6PanelF32 != nullptr &&
+                        api.scoreReduceSuperTileF32 != nullptr
+                    );
+                }
             }
         }
         if (!api.available) {
@@ -6255,12 +6313,285 @@ static int ascend_max6_pair_blocks_impl(
         }
     }
 
-    // Group 16x16 blocks into 512x512 (32x32 blocks) super-tiles to keep 910B3
-    // Cube units saturated and cut aclnnMm/D2H/sync round-trips by ~3.7x.
+    const uint32_t n_blk = (m_rows + 15u) / 16u;
+    for (uint32_t blk_idx = 0u; blk_idx < num_blocks; ++blk_idx) {
+        const uint32_t bi = block_list[static_cast<size_t>(blk_idx) * 2u + 0u];
+        const uint32_t bj = block_list[static_cast<size_t>(blk_idx) * 2u + 1u];
+        if (bi >= n_blk || bj >= n_blk) {
+            write_err(err_buf, err_cap, "block index out of bounds in ascend max6_pair_blocks");
+            return -2;
+        }
+    }
+
+    const AscendApi& api_fast = load_ascend_api();
+
+    // Cube + Vector all-on-device heterogeneous pipeline (unified for BOTH Pass 1 Reduce
+    // and Pass 3 Refine so Reduce summaries and Refine dense scores match bit-for-bit):
+    //   1) H2D compact 1-bit bits (~8.6 MB) + metadata (skipped on Refine HBM panel cache hit!)
+    //   2) Ascend C Vector kernel unpacks 1-bit -> [B; BY] FP32 panel in 1.6 TB/s HBM (cached)
+    //   3) 1024x1024 Cube aclnnMm computes [n11; y11] in HBM (zero 250 MB D2H!)
+    //   4) Ascend C 64-lane Vector kernel scores 6 gates + emits 48B summaries (Reduce) or
+    //      256 FP32 scores (Refine) in HBM
+    //   5) Single D2H of outputs + single stream sync at batch end
+    constexpr uint64_t kMaxHeteroPanelBytes = 2048ull * 1024ull * 1024ull;
+    const uint64_t hetero_panel_bytes =
+        static_cast<uint64_t>(m_rows) * 2ull * static_cast<uint64_t>(n) * sizeof(float);
+    if (api_fast.has_max6_hetero_kernels && hetero_panel_bytes <= kMaxHeteroPanelBytes) {
+        constexpr uint32_t kSuperShiftH = 6u;
+        constexpr uint32_t kSuperBlkMaskH = (1u << kSuperShiftH) - 1u;
+        constexpr uint32_t kSuperRowsH = 1024u;
+
+        std::vector<std::pair<uint64_t, uint32_t>> st_blks_h;
+        st_blks_h.reserve(num_blocks);
+        for (uint32_t blk_idx = 0u; blk_idx < num_blocks; ++blk_idx) {
+            const uint32_t bi = block_list[static_cast<size_t>(blk_idx) * 2u + 0u];
+            const uint32_t bj = block_list[static_cast<size_t>(blk_idx) * 2u + 1u];
+            const uint32_t si = bi >> kSuperShiftH;
+            const uint32_t sj = bj >> kSuperShiftH;
+            st_blks_h.emplace_back((static_cast<uint64_t>(si) << 32u) | static_cast<uint64_t>(sj), blk_idx);
+        }
+        std::sort(st_blks_h.begin(), st_blks_h.end());
+        // Packed sorted metadata: [blk_idx, bi, bj, 0] per block (16B/block) so AI Cores
+        // batch-load 64 blocks in 1 DMA with zero random-access block_list lookups.
+        std::vector<uint32_t> sorted_blk_meta(static_cast<size_t>(num_blocks) * 4u);
+        struct HeteroTileJob {
+            uint32_t si;
+            uint32_t sj;
+            uint32_t cur_a;
+            uint32_t cur_b;
+            size_t pos;
+            size_t end;
+        };
+        std::vector<HeteroTileJob> htiles;
+        {
+            size_t pos = 0u;
+            while (pos < st_blks_h.size()) {
+                const uint64_t key = st_blks_h[pos].first;
+                size_t end = pos;
+                while (end < st_blks_h.size() && st_blks_h[end].first == key) {
+                    const uint32_t blk_idx = st_blks_h[end].second;
+                    const size_t dst_off = end * 4u;
+                    sorted_blk_meta[dst_off + 0u] = blk_idx;
+                    sorted_blk_meta[dst_off + 1u] = block_list[static_cast<size_t>(blk_idx) * 2u + 0u];
+                    sorted_blk_meta[dst_off + 2u] = block_list[static_cast<size_t>(blk_idx) * 2u + 1u];
+                    sorted_blk_meta[dst_off + 3u] = 0u;
+                    ++end;
+                }
+                const uint32_t si = static_cast<uint32_t>(key >> 32u);
+                const uint32_t sj = static_cast<uint32_t>(key & 0xFFFFFFFFull);
+                const uint32_t cur_a = std::min(kSuperRowsH, m_rows - si * kSuperRowsH);
+                const uint32_t cur_b = std::min(kSuperRowsH, m_rows - sj * kSuperRowsH);
+                htiles.push_back(HeteroTileJob{si, sj, cur_a, cur_b, pos, end});
+                pos = end;
+            }
+        }
+
+        std::lock_guard<std::mutex> lock(ctx->staging_mu);
+        if (!bind_ctx(api_fast, ctx, err_buf, err_cap)) {
+            return -2;
+        }
+        if (!check_stream_usable(ctx->stream_poisoned, "max6_hetero", err_buf, err_cap)) {
+            return -2;
+        }
+        const auto t_fn0 = std::chrono::steady_clock::now();
+        const char* prof_env = std::getenv("JX_GARFIELD_STAGE_PROFILE");
+        const bool profile_ascend = (prof_env != nullptr && prof_env[0] == '1' && prof_env[1] == '\0');
+
+        auto hash_u64 = [](uint64_t h, uint64_t v) -> uint64_t {
+            h ^= v;
+            h *= 1099511628211ull;
+            return h;
+        };
+        const size_t bits_words = static_cast<size_t>(m_rows) * static_cast<size_t>(row_words);
+        uint64_t panel_fp = 14695981039346656037ull;
+        panel_fp = hash_u64(panel_fp, bits[0]);
+        panel_fp = hash_u64(panel_fp, bits[bits_words / 2u]);
+        panel_fp = hash_u64(panel_fp, bits[bits_words - 1u]);
+        uint32_t yf0 = 0u, yfm = 0u, yfl = 0u;
+        std::memcpy(&yf0, &y_f32[0], sizeof(uint32_t));
+        std::memcpy(&yfm, &y_f32[n / 2u], sizeof(uint32_t));
+        std::memcpy(&yfl, &y_f32[n - 1u], sizeof(uint32_t));
+        panel_fp = hash_u64(panel_fp, static_cast<uint64_t>(yf0) | (static_cast<uint64_t>(yfl) << 32u));
+        panel_fp = hash_u64(panel_fp, static_cast<uint64_t>(yfm));
+
+        const bool panel_cache_hit = ctx->max6_panel_cache_valid
+            && ctx->max6_panel_cache_bits_ptr == bits
+            && ctx->max6_panel_cache_y_ptr == y_f32
+            && ctx->max6_panel_cache_m_rows == m_rows
+            && ctx->max6_panel_cache_row_words == row_words
+            && ctx->max6_panel_cache_n == n
+            && ctx->max6_panel_cache_super_rows == kSuperRowsH
+            && ctx->max6_panel_cache_fingerprint == panel_fp
+            && ctx->cap_panel == ctx->max6_panel_cache_cap_panel
+            && ctx->cap_panel >= static_cast<size_t>(hetero_panel_bytes);
+
+        const size_t bits_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(row_words) * sizeof(uint64_t);
+        const size_t y_bytes = static_cast<size_t>(n) * sizeof(float);
+        const size_t n1_bytes = static_cast<size_t>(m_rows) * sizeof(uint32_t);
+        const size_t n1_aligned = (n1_bytes + 31u) & ~static_cast<size_t>(31u);
+        const size_t y1_bytes = static_cast<size_t>(m_rows) * sizeof(float);
+        const size_t meta_bytes = n1_aligned + y1_bytes;
+        const size_t blk_meta_bytes = sorted_blk_meta.size() * sizeof(uint32_t);
+        const size_t tile_out_alloc =
+            static_cast<size_t>(kSuperRowsH) * static_cast<size_t>(kSuperRowsH) * 2u * sizeof(float);
+        const size_t out_bytes = reduce_mode
+            ? (static_cast<size_t>(num_blocks) * sizeof(GarfieldBlockSummary))
+            : (static_cast<size_t>(num_blocks) * 256u * sizeof(float));
+
+        if (!panel_cache_hit) {
+            ctx->max6_panel_cache_valid = false;
+            if (!ensure_device_buffer(api_fast, ctx->device_id, ctx->buf_packed, ctx->cap_packed, bits_bytes, err_buf, err_cap) ||
+                !ensure_device_buffer(api_fast, ctx->device_id, ctx->buf_y, ctx->cap_y, y_bytes, err_buf, err_cap) ||
+                !ensure_device_buffer(api_fast, ctx->device_id, ctx->buf_panel, ctx->cap_panel, static_cast<size_t>(hetero_panel_bytes), err_buf, err_cap)) {
+                return -4;
+            }
+        }
+        if (!ensure_device_buffer(api_fast, ctx->device_id, ctx->buf_luts, ctx->cap_luts, meta_bytes, err_buf, err_cap) ||
+            !ensure_device_buffer(api_fast, ctx->device_id, ctx->buf_d_vec, ctx->cap_d_vec, blk_meta_bytes, err_buf, err_cap) ||
+            !ensure_device_buffer(api_fast, ctx->device_id, ctx->buf_grm_out, ctx->cap_grm_out, tile_out_alloc, err_buf, err_cap) ||
+            !ensure_device_buffer(api_fast, ctx->device_id, ctx->buf_out, ctx->cap_out, out_bytes, err_buf, err_cap) ||
+            !ensure_pinned_host_buffer(api_fast, ctx->host_grm, ctx->cap_host_grm, out_bytes, err_buf, err_cap)) {
+            return -4;
+        }
+
+        uint8_t* d_meta = static_cast<uint8_t*>(ctx->buf_luts);
+        uint32_t* d_blk_meta = static_cast<uint32_t*>(ctx->buf_d_vec);
+        bool h2d_ok = true;
+        if (!panel_cache_hit) {
+            h2d_ok = check_acl(api_fast.rtMemcpyAsync(ctx->buf_packed, bits_bytes, bits, bits_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream), "H2D bits max6_hetero", err_buf, err_cap)
+                && check_acl(api_fast.rtMemcpyAsync(ctx->buf_y, y_bytes, y_f32, y_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream), "H2D y max6_hetero", err_buf, err_cap);
+        }
+        if (!h2d_ok ||
+            !check_acl(api_fast.rtMemcpyAsync(d_meta, n1_bytes, n1, n1_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream), "H2D n1 max6_hetero", err_buf, err_cap) ||
+            !check_acl(api_fast.rtMemcpyAsync(d_meta + n1_aligned, y1_bytes, y1, y1_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream), "H2D y1 max6_hetero", err_buf, err_cap) ||
+            !check_acl(api_fast.rtMemcpyAsync(d_blk_meta, blk_meta_bytes, sorted_blk_meta.data(), blk_meta_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream), "H2D blk_meta max6_hetero", err_buf, err_cap)) {
+            ctx->max6_panel_cache_valid = false;
+            drain_enqueued_on_error(api_fast, ctx->stream, ctx->stream_poisoned);
+            return -5;
+        }
+        const auto t_k0 = std::chrono::steady_clock::now();
+
+        const uint32_t launch_blocks = parse_ascend_unpack_blocks_env();
+        if (!panel_cache_hit) {
+            if (api_fast.unpackMax6PanelF32(
+                    ctx->stream,
+                    static_cast<const uint64_t*>(ctx->buf_packed),
+                    static_cast<const float*>(ctx->buf_y),
+                    static_cast<float*>(ctx->buf_panel),
+                    m_rows, row_words, n, kSuperRowsH, launch_blocks
+                ) != 0) {
+                ctx->max6_panel_cache_valid = false;
+                drain_enqueued_on_error(api_fast, ctx->stream, ctx->stream_poisoned);
+                write_err(err_buf, err_cap, "Ascend C unpack_max6_panel_f32 launch failed");
+                return -7;
+            }
+        }
+
+        const int64_t res_storage_rows = static_cast<int64_t>(m_rows) * 2;
+        const uint32_t* d_n1_ptr = reinterpret_cast<const uint32_t*>(d_meta);
+        const float* d_y1_ptr = reinterpret_cast<const float*>(d_meta + n1_aligned);
+
+        for (const HeteroTileJob& tj : htiles) {
+            const uint32_t cur_a2 = tj.cur_a * 2u;
+            const int64_t off_a =
+                static_cast<int64_t>(tj.si) * static_cast<int64_t>(kSuperRowsH) * 2 * static_cast<int64_t>(n);
+            const int64_t off_b =
+                static_cast<int64_t>(tj.sj) * static_cast<int64_t>(kSuperRowsH) * 2 * static_cast<int64_t>(n);
+            aclTensor* t_ba = make_2d_tensor(
+                api_fast, ctx->buf_panel, cur_a2, n, ACL_FLOAT, false, res_storage_rows, n, off_a
+            );
+            aclTensor* t_bb_t = make_2d_tensor(
+                api_fast, ctx->buf_panel, tj.cur_b, n, ACL_FLOAT, true, res_storage_rows, n, off_b
+            );
+            aclTensor* t_out = make_2d_tensor(
+                api_fast, ctx->buf_grm_out, cur_a2, tj.cur_b, ACL_FLOAT, false, cur_a2, tj.cur_b, 0
+            );
+            if (!t_ba || !t_bb_t || !t_out) {
+                if (t_ba) api_fast.destroyTensor(t_ba);
+                if (t_bb_t) api_fast.destroyTensor(t_bb_t);
+                if (t_out) api_fast.destroyTensor(t_out);
+                ctx->max6_panel_cache_valid = false;
+                drain_enqueued_on_error(api_fast, ctx->stream, ctx->stream_poisoned);
+                write_err(err_buf, err_cap, "Ascend aclCreateTensor failed in max6_hetero");
+                return -6;
+            }
+            const bool mm_ok = run_mm_op(
+                api_fast, ctx->device_id, ctx->stream, ctx->stream_poisoned,
+                ctx->buf_workspace, ctx->cap_workspace,
+                t_ba, t_bb_t, t_out, false, ctx->cube_math_type, err_buf, err_cap
+            );
+            api_fast.destroyTensor(t_ba);
+            api_fast.destroyTensor(t_bb_t);
+            api_fast.destroyTensor(t_out);
+            if (!mm_ok) {
+                ctx->max6_panel_cache_valid = false;
+                if (!ctx->stream_poisoned) {
+                    drain_enqueued_on_error(api_fast, ctx->stream, ctx->stream_poisoned);
+                }
+                return -7;
+            }
+            const uint32_t n_tile_blks = static_cast<uint32_t>(tj.end - tj.pos);
+            if (api_fast.scoreReduceSuperTileF32(
+                    ctx->stream,
+                    static_cast<const float*>(ctx->buf_grm_out),
+                    d_n1_ptr, d_y1_ptr, d_blk_meta, d_blk_meta + tj.pos * 4u, ctx->buf_out,
+                    tj.cur_a, tj.cur_b, kSuperBlkMaskH, m_rows, n,
+                    total_y, min_cell, include_xor, n_tile_blks,
+                    reduce_mode ? 1u : 0u, launch_blocks
+                ) != 0) {
+                ctx->max6_panel_cache_valid = false;
+                drain_enqueued_on_error(api_fast, ctx->stream, ctx->stream_poisoned);
+                write_err(err_buf, err_cap, "Ascend C score_reduce_super_tile_f32 launch failed");
+                return -7;
+            }
+        }
+        const auto t_sync0 = std::chrono::steady_clock::now();
+
+        if (!check_acl(api_fast.rtMemcpyAsync(ctx->host_grm, out_bytes, ctx->buf_out, out_bytes, ACL_MEMCPY_DEVICE_TO_HOST, ctx->stream), "D2H out max6_hetero", err_buf, err_cap) ||
+            !sync_stream_checked(api_fast, ctx->stream, ctx->stream_poisoned, "sync max6_hetero", err_buf, err_cap)) {
+            ctx->max6_panel_cache_valid = false;
+            if (!ctx->stream_poisoned) {
+                drain_enqueued_on_error(api_fast, ctx->stream, ctx->stream_poisoned);
+            }
+            return -7;
+        }
+        if (!panel_cache_hit) {
+            ctx->max6_panel_cache_valid = true;
+            ctx->max6_panel_cache_bits_ptr = bits;
+            ctx->max6_panel_cache_y_ptr = y_f32;
+            ctx->max6_panel_cache_m_rows = m_rows;
+            ctx->max6_panel_cache_row_words = row_words;
+            ctx->max6_panel_cache_n = n;
+            ctx->max6_panel_cache_super_rows = kSuperRowsH;
+            ctx->max6_panel_cache_fingerprint = panel_fp;
+            ctx->max6_panel_cache_cap_panel = ctx->cap_panel;
+        }
+        if (reduce_mode) {
+            std::memcpy(out_summaries, ctx->host_grm, out_bytes);
+        } else {
+            std::memcpy(out_scores_f32, ctx->host_grm, out_bytes);
+        }
+        if (profile_ascend) {
+            const auto t_end = std::chrono::steady_clock::now();
+            const double h2d_ms = std::chrono::duration<double, std::milli>(t_k0 - t_fn0).count();
+            const double enq_ms = std::chrono::duration<double, std::milli>(t_sync0 - t_k0).count();
+            const double sync_ms = std::chrono::duration<double, std::milli>(t_end - t_sync0).count();
+            const double total_ms = std::chrono::duration<double, std::milli>(t_end - t_fn0).count();
+            std::fprintf(
+                stderr,
+                "[MAX6-ASCEND-HETERO] mode=%s cache_hit=%u m=%u n=%u blocks=%u super_tiles=%zu cores=%u total=%.2fms (h2d=%.2fms enqueue=%.2fms sync_d2h=%.2fms)\n",
+                reduce_mode ? "reduce" : "refine",
+                panel_cache_hit ? 1u : 0u,
+                m_rows, n, num_blocks, htiles.size(), launch_blocks, total_ms, h2d_ms, enq_ms, sync_ms
+            );
+        }
+        return 0;
+    }
+
+    // Fallback: group 16x16 blocks into 512x512 (32x32 blocks) super-tiles via aclnnMm.
     constexpr uint32_t kSuperShift = 5u;   // 32 blocks per super-tile side
     constexpr uint32_t kSuperBlkMask = (1u << kSuperShift) - 1u;
     constexpr uint32_t kSuperRows = 512u;  // 32 * 16 markers per super-tile side
-    const uint32_t n_blk = (m_rows + 15u) / 16u;
     const uint32_t n_super = (n_blk + (1u << kSuperShift) - 1u) >> kSuperShift;
 
     std::vector<std::pair<uint64_t, uint32_t>> st_blks;

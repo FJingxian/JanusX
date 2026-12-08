@@ -14,6 +14,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 KERNEL_SRC="${REPO_ROOT}/src/bed2bit_gpu/ascend_bed2bit_unpack.cpp"
+MAX6_KERNEL_SRC="${REPO_ROOT}/src/bed2bit_gpu/ascend_max6_bitset.cpp"
 OUT_DIR="${1:-${REPO_ROOT}/python/janusx}"
 SOC_VERSION="${SOC_VERSION:-Ascend910B3}"
 
@@ -63,6 +64,7 @@ set(ASCEND_CANN_PACKAGE_PATH "${ASCEND_HOME}" CACHE PATH "" FORCE)
 include("${ASCENDC_CMAKE_DIR}/ascendc.cmake")
 ascendc_library(jx_ascend_bed2bit_ops SHARED
     "${KERNEL_SRC}"
+    "${MAX6_KERNEL_SRC}"
 )
 target_link_directories(jx_ascend_bed2bit_ops PRIVATE
     "${ASCEND_HOME}/lib64"
@@ -105,9 +107,10 @@ else
         -lascendcl \
         -lruntime \
         "${KERNEL_SRC}" \
+        "${MAX6_KERNEL_SRC}" \
         -o "${OUT_DIR}/libjx_ascend_bed2bit_ops.so"
 fi
 
 echo "[build_ascend_ops] Built: ${OUT_DIR}/libjx_ascend_bed2bit_ops.so"
 echo "[build_ascend_ops] Verify symbols:"
-nm -D "${OUT_DIR}/libjx_ascend_bed2bit_ops.so" | grep jx_ascendc_unpack_bed2bit_f32 || true
+nm -D "${OUT_DIR}/libjx_ascend_bed2bit_ops.so" | grep -E 'jx_ascendc_(unpack_bed2bit_f32|unpack_max6_panel_f32|score_reduce_super_tile_f32|max6_bitset_blocks)' || true

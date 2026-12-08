@@ -1291,8 +1291,8 @@ __global__ void garfield_build_lut4_i32(
     GarfieldBuildLut4Params p
 ) {
     const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-    const uint32_t n_nibbles = (p.n + 3u) >> 2u;
-    if (gid >= n_nibbles) return;
+    const uint32_t total_nibbles = ((p.n + 63u) >> 6u) << 4u;
+    if (gid >= total_nibbles) return;
     const uint32_t base = gid << 2u;
     constexpr float Q_SCALE = 268435456.0f; // 2^28
     const float f0 = (base + 0u < p.n) ? fminf(fmaxf(y_f32[base + 0u] * p.inv_scale, -1.0f), 1.0f) : 0.0f;
@@ -1336,37 +1336,175 @@ struct GarfieldMax6BitsetParams {
     uint32_t _pad0;
 };
 
-__device__ __forceinline__ int64_t garfield_accum_word_lut4_cuda(
-    uint64_t inter,
-    uint32_t word_idx,
-    const int32_t* __restrict__ lut4
+__device__ __forceinline__ int64_t garfield_accum_u32_lut4_sh_cuda(
+    uint32_t w32,
+    uint32_t base,
+    const int32_t* lut_sh
 ) {
-    int64_t acc = 0;
-    const uint32_t lo = static_cast<uint32_t>(inter);
-    if (lo != 0u) {
-        const uint32_t base = word_idx << 8u;
-        uint32_t n0 = lo & 0xFu;          if (n0 != 0u) acc += static_cast<int64_t>(lut4[base +   0u + n0]);
-        uint32_t n1 = (lo >>  4u) & 0xFu; if (n1 != 0u) acc += static_cast<int64_t>(lut4[base +  16u + n1]);
-        uint32_t n2 = (lo >>  8u) & 0xFu; if (n2 != 0u) acc += static_cast<int64_t>(lut4[base +  32u + n2]);
-        uint32_t n3 = (lo >> 12u) & 0xFu; if (n3 != 0u) acc += static_cast<int64_t>(lut4[base +  48u + n3]);
-        uint32_t n4 = (lo >> 16u) & 0xFu; if (n4 != 0u) acc += static_cast<int64_t>(lut4[base +  64u + n4]);
-        uint32_t n5 = (lo >> 20u) & 0xFu; if (n5 != 0u) acc += static_cast<int64_t>(lut4[base +  80u + n5]);
-        uint32_t n6 = (lo >> 24u) & 0xFu; if (n6 != 0u) acc += static_cast<int64_t>(lut4[base +  96u + n6]);
-        uint32_t n7 = (lo >> 28u) & 0xFu; if (n7 != 0u) acc += static_cast<int64_t>(lut4[base + 112u + n7]);
-    }
-    const uint32_t hi = static_cast<uint32_t>(inter >> 32u);
-    if (hi != 0u) {
-        const uint32_t base = (word_idx << 8u) + 128u;
-        uint32_t n0 = hi & 0xFu;          if (n0 != 0u) acc += static_cast<int64_t>(lut4[base +   0u + n0]);
-        uint32_t n1 = (hi >>  4u) & 0xFu; if (n1 != 0u) acc += static_cast<int64_t>(lut4[base +  16u + n1]);
-        uint32_t n2 = (hi >>  8u) & 0xFu; if (n2 != 0u) acc += static_cast<int64_t>(lut4[base +  32u + n2]);
-        uint32_t n3 = (hi >> 12u) & 0xFu; if (n3 != 0u) acc += static_cast<int64_t>(lut4[base +  48u + n3]);
-        uint32_t n4 = (hi >> 16u) & 0xFu; if (n4 != 0u) acc += static_cast<int64_t>(lut4[base +  64u + n4]);
-        uint32_t n5 = (hi >> 20u) & 0xFu; if (n5 != 0u) acc += static_cast<int64_t>(lut4[base +  80u + n5]);
-        uint32_t n6 = (hi >> 24u) & 0xFu; if (n6 != 0u) acc += static_cast<int64_t>(lut4[base +  96u + n6]);
-        uint32_t n7 = (hi >> 28u) & 0xFu; if (n7 != 0u) acc += static_cast<int64_t>(lut4[base + 112u + n7]);
-    }
+    // Branchless 8-nibble shared-memory lookup (lut_sh[base + k*16 + 0] == 0).
+    int64_t acc = static_cast<int64_t>(lut_sh[base +   0u + ( w32         & 0xFu)]);
+    acc        += static_cast<int64_t>(lut_sh[base +  16u + ((w32 >>  4u) & 0xFu)]);
+    acc        += static_cast<int64_t>(lut_sh[base +  32u + ((w32 >>  8u) & 0xFu)]);
+    acc        += static_cast<int64_t>(lut_sh[base +  48u + ((w32 >> 12u) & 0xFu)]);
+    acc        += static_cast<int64_t>(lut_sh[base +  64u + ((w32 >> 16u) & 0xFu)]);
+    acc        += static_cast<int64_t>(lut_sh[base +  80u + ((w32 >> 20u) & 0xFu)]);
+    acc        += static_cast<int64_t>(lut_sh[base +  96u + ((w32 >> 24u) & 0xFu)]);
+    acc        += static_cast<int64_t>(lut_sh[base + 112u + ((w32 >> 28u) & 0xFu)]);
     return acc;
+}
+
+__device__ __forceinline__ void garfield_max6_scan_words_sh_cuda(
+    const uint64_t* __restrict__ bits_a,
+    const uint64_t* __restrict__ bits_b,
+    const int32_t* __restrict__ lut4,
+    const GarfieldMax6BitsetParams& p,
+    uint32_t i0,
+    uint32_t j0,
+    uint32_t m_b_rows,
+    uint32_t tx,
+    uint32_t ty,
+    uint32_t tid,
+    bool& active,
+    int64_t lower,
+    int64_t upper,
+    uint32_t* a_sh,
+    uint32_t* b_sh,
+    int4* lut_sh_v4,
+    uint32_t& n11_out,
+    int64_t& y11_acc_out
+) {
+    constexpr uint32_t CHUNK_WORDS = 8u;
+    const int32_t* lut_sh = reinterpret_cast<const int32_t*>(lut_sh_v4);
+    uint32_t n11 = 0u;
+    int64_t y11_acc = 0;
+
+    if (p.min_cell > 0u) {
+        for (uint32_t w0 = 0u; w0 < p.needed_words; w0 += CHUNK_WORDS) {
+            const uint32_t cw = (p.needed_words - w0 < CHUNK_WORDS) ? (p.needed_words - w0) : CHUNK_WORDS;
+            const uint32_t total_elems = cw << 4u;
+            if (tid < total_elems) {
+                const uint32_t r = tid / cw;
+                const uint32_t w = tid - r * cw;
+                const uint32_t gw = w0 + w;
+                const uint64_t mask = (gw + 1u == p.needed_words) ? p.tail_mask : ~0ull;
+                const uint32_t gr_a = i0 + r;
+                const uint32_t gr_b = j0 + r;
+                const uint64_t va = (gr_a < p.m_a)
+                    ? (bits_a[static_cast<uint64_t>(gr_a) * static_cast<uint64_t>(p.row_words) + gw] & mask)
+                    : 0ull;
+                const uint64_t vb = (gr_b < m_b_rows)
+                    ? (bits_b[static_cast<uint64_t>(gr_b) * static_cast<uint64_t>(p.row_words) + gw] & mask)
+                    : 0ull;
+                const uint32_t u0 = w << 1u;
+                a_sh[(u0 << 4u) | r] = static_cast<uint32_t>(va);
+                a_sh[((u0 + 1u) << 4u) | r] = static_cast<uint32_t>(va >> 32u);
+                b_sh[(u0 << 4u) | r] = static_cast<uint32_t>(vb);
+                b_sh[((u0 + 1u) << 4u) | r] = static_cast<uint32_t>(vb >> 32u);
+            }
+            __syncthreads();
+            if (active) {
+                const uint32_t cu = cw << 1u;
+                for (uint32_t u = 0u; u < cu; ++u) {
+                    const uint32_t inter = a_sh[(u << 4u) | ty] & b_sh[(u << 4u) | tx];
+                    n11 += static_cast<uint32_t>(__popc(inter));
+                }
+                const uint32_t processed = (w0 + cw) << 6u;
+                const uint32_t rem = (processed < p.n) ? (p.n - processed) : 0u;
+                if (static_cast<int64_t>(n11) > upper ||
+                    static_cast<int64_t>(n11 + rem) < lower) {
+                    active = false;
+                }
+            }
+            __syncthreads();
+        }
+        if (active && (static_cast<int64_t>(n11) < lower || static_cast<int64_t>(n11) > upper)) {
+            active = false;
+        }
+        if (__syncthreads_or(active ? 1 : 0)) {
+            for (uint32_t w0 = 0u; w0 < p.needed_words; w0 += CHUNK_WORDS) {
+                const uint32_t cw = (p.needed_words - w0 < CHUNK_WORDS) ? (p.needed_words - w0) : CHUNK_WORDS;
+                const uint32_t total_elems = cw << 4u;
+                if (tid < total_elems) {
+                    const uint32_t r = tid / cw;
+                    const uint32_t w = tid - r * cw;
+                    const uint32_t gw = w0 + w;
+                    const uint64_t mask = (gw + 1u == p.needed_words) ? p.tail_mask : ~0ull;
+                    const uint32_t gr_a = i0 + r;
+                    const uint32_t gr_b = j0 + r;
+                    const uint64_t va = (gr_a < p.m_a)
+                        ? (bits_a[static_cast<uint64_t>(gr_a) * static_cast<uint64_t>(p.row_words) + gw] & mask)
+                        : 0ull;
+                    const uint64_t vb = (gr_b < m_b_rows)
+                        ? (bits_b[static_cast<uint64_t>(gr_b) * static_cast<uint64_t>(p.row_words) + gw] & mask)
+                        : 0ull;
+                    const uint32_t u0 = w << 1u;
+                    a_sh[(u0 << 4u) | r] = static_cast<uint32_t>(va);
+                    a_sh[((u0 + 1u) << 4u) | r] = static_cast<uint32_t>(va >> 32u);
+                    b_sh[(u0 << 4u) | r] = static_cast<uint32_t>(vb);
+                    b_sh[((u0 + 1u) << 4u) | r] = static_cast<uint32_t>(vb >> 32u);
+                }
+                const int4* lut4_src = reinterpret_cast<const int4*>(lut4 + (static_cast<uint64_t>(w0) << 8u));
+                const uint32_t n_v4 = cw << 6u;
+                for (uint32_t idx = tid; idx < n_v4; idx += 256u) {
+                    lut_sh_v4[idx] = lut4_src[idx];
+                }
+                __syncthreads();
+                if (active) {
+                    const uint32_t cu = cw << 1u;
+                    for (uint32_t u = 0u; u < cu; ++u) {
+                        const uint32_t inter = a_sh[(u << 4u) | ty] & b_sh[(u << 4u) | tx];
+                        if (inter != 0u) {
+                            y11_acc += garfield_accum_u32_lut4_sh_cuda(inter, u << 7u, lut_sh);
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    } else {
+        for (uint32_t w0 = 0u; w0 < p.needed_words; w0 += CHUNK_WORDS) {
+            const uint32_t cw = (p.needed_words - w0 < CHUNK_WORDS) ? (p.needed_words - w0) : CHUNK_WORDS;
+            const uint32_t total_elems = cw << 4u;
+            if (tid < total_elems) {
+                const uint32_t r = tid / cw;
+                const uint32_t w = tid - r * cw;
+                const uint32_t gw = w0 + w;
+                const uint64_t mask = (gw + 1u == p.needed_words) ? p.tail_mask : ~0ull;
+                const uint32_t gr_a = i0 + r;
+                const uint32_t gr_b = j0 + r;
+                const uint64_t va = (gr_a < p.m_a)
+                    ? (bits_a[static_cast<uint64_t>(gr_a) * static_cast<uint64_t>(p.row_words) + gw] & mask)
+                    : 0ull;
+                const uint64_t vb = (gr_b < m_b_rows)
+                    ? (bits_b[static_cast<uint64_t>(gr_b) * static_cast<uint64_t>(p.row_words) + gw] & mask)
+                    : 0ull;
+                const uint32_t u0 = w << 1u;
+                a_sh[(u0 << 4u) | r] = static_cast<uint32_t>(va);
+                a_sh[((u0 + 1u) << 4u) | r] = static_cast<uint32_t>(va >> 32u);
+                b_sh[(u0 << 4u) | r] = static_cast<uint32_t>(vb);
+                b_sh[((u0 + 1u) << 4u) | r] = static_cast<uint32_t>(vb >> 32u);
+            }
+            const int4* lut4_src = reinterpret_cast<const int4*>(lut4 + (static_cast<uint64_t>(w0) << 8u));
+            const uint32_t n_v4 = cw << 6u;
+            for (uint32_t idx = tid; idx < n_v4; idx += 256u) {
+                lut_sh_v4[idx] = lut4_src[idx];
+            }
+            __syncthreads();
+            if (active) {
+                const uint32_t cu = cw << 1u;
+                for (uint32_t u = 0u; u < cu; ++u) {
+                    const uint32_t inter = a_sh[(u << 4u) | ty] & b_sh[(u << 4u) | tx];
+                    if (inter != 0u) {
+                        n11 += static_cast<uint32_t>(__popc(inter));
+                        y11_acc += garfield_accum_u32_lut4_sh_cuda(inter, u << 7u, lut_sh);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    n11_out = n11;
+    y11_acc_out = y11_acc;
 }
 
 __global__ void garfield_max6_bitset_f32(
@@ -1384,9 +1522,9 @@ __global__ void garfield_max6_bitset_f32(
     uint32_t* __restrict__ out_meta,
     GarfieldMax6BitsetParams p
 ) {
-    constexpr uint32_t CHUNK_WORDS = 64u;
-    __shared__ uint64_t a_sh[CHUNK_WORDS][16];
-    __shared__ uint64_t b_sh[CHUNK_WORDS][16];
+    __shared__ uint32_t a_sh[256];
+    __shared__ uint32_t b_sh[256];
+    __shared__ int4 lut_sh_v4[512];
     __shared__ uint32_t sh_counts[2];
 
     const uint32_t tx = threadIdx.x;
@@ -1443,138 +1581,10 @@ __global__ void garfield_max6_bitset_f32(
 
         uint32_t n11 = 0u;
         int64_t y11_acc = 0;
-
-        if (p.needed_words <= CHUNK_WORDS) {
-            const uint32_t nw = p.needed_words;
-            const uint32_t total_elems = 16u * nw;
-            for (uint32_t idx = tid; idx < total_elems; idx += 256u) {
-                const uint32_t r = idx / nw;
-                const uint32_t w = idx - r * nw;
-                const uint64_t mask = (w + 1u == nw) ? p.tail_mask : ~0ull;
-                const uint32_t gr_a = i0 + r;
-                const uint32_t gr_b = j0 + r;
-                a_sh[w][r] = (gr_a < p.m_a)
-                    ? (bits_a[static_cast<uint64_t>(gr_a) * static_cast<uint64_t>(p.row_words) + w] & mask)
-                    : 0ull;
-                b_sh[w][r] = (gr_b < p.m_b)
-                    ? (bits_b[static_cast<uint64_t>(gr_b) * static_cast<uint64_t>(p.row_words) + w] & mask)
-                    : 0ull;
-            }
-            __syncthreads();
-
-            if (active) {
-                if (p.min_cell > 0u) {
-                    uint32_t processed = 0u;
-                    for (uint32_t w = 0u; w < nw; ++w) {
-                        const uint64_t inter = a_sh[w][ty] & b_sh[w][tx];
-                        n11 += static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(inter)));
-                        processed += 64u;
-                        const uint32_t rem = (processed < p.n) ? (p.n - processed) : 0u;
-                        if (static_cast<int64_t>(n11) > upper ||
-                            static_cast<int64_t>(n11 + rem) < lower) {
-                            active = false;
-                            break;
-                        }
-                    }
-                    if (active && (static_cast<int64_t>(n11) < lower || static_cast<int64_t>(n11) > upper)) {
-                        active = false;
-                    }
-                    if (active) {
-                        for (uint32_t w = 0u; w < nw; ++w) {
-                            const uint64_t inter = a_sh[w][ty] & b_sh[w][tx];
-                            if (inter != 0ull) {
-                                y11_acc += garfield_accum_word_lut4_cuda(inter, w, lut4);
-                            }
-                        }
-                    }
-                } else {
-                    for (uint32_t w = 0u; w < nw; ++w) {
-                        const uint64_t inter = a_sh[w][ty] & b_sh[w][tx];
-                        if (inter != 0ull) {
-                            n11 += static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(inter)));
-                            y11_acc += garfield_accum_word_lut4_cuda(inter, w, lut4);
-                        }
-                    }
-                }
-            }
-            __syncthreads();
-        } else {
-            for (uint32_t w0 = 0u; w0 < p.needed_words; w0 += CHUNK_WORDS) {
-                const uint32_t cw = (p.needed_words - w0 < CHUNK_WORDS) ? (p.needed_words - w0) : CHUNK_WORDS;
-                const uint32_t total_elems = 16u * cw;
-                for (uint32_t idx = tid; idx < total_elems; idx += 256u) {
-                    const uint32_t r = idx / cw;
-                    const uint32_t w = idx - r * cw;
-                    const uint32_t gw = w0 + w;
-                    const uint64_t mask = (gw + 1u == p.needed_words) ? p.tail_mask : ~0ull;
-                    const uint32_t gr_a = i0 + r;
-                    const uint32_t gr_b = j0 + r;
-                    a_sh[w][r] = (gr_a < p.m_a)
-                        ? (bits_a[static_cast<uint64_t>(gr_a) * static_cast<uint64_t>(p.row_words) + gw] & mask)
-                        : 0ull;
-                    b_sh[w][r] = (gr_b < p.m_b)
-                        ? (bits_b[static_cast<uint64_t>(gr_b) * static_cast<uint64_t>(p.row_words) + gw] & mask)
-                        : 0ull;
-                }
-                __syncthreads();
-                if (active) {
-                    if (p.min_cell > 0u) {
-                        for (uint32_t w = 0u; w < cw; ++w) {
-                            const uint64_t inter = a_sh[w][ty] & b_sh[w][tx];
-                            n11 += static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(inter)));
-                        }
-                        const uint32_t processed = (w0 + cw) << 6u;
-                        const uint32_t rem = (processed < p.n) ? (p.n - processed) : 0u;
-                        if (static_cast<int64_t>(n11) > upper ||
-                            static_cast<int64_t>(n11 + rem) < lower) {
-                            active = false;
-                        }
-                    } else {
-                        for (uint32_t w = 0u; w < cw; ++w) {
-                            const uint64_t inter = a_sh[w][ty] & b_sh[w][tx];
-                            if (inter != 0ull) {
-                                n11 += static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(inter)));
-                                y11_acc += garfield_accum_word_lut4_cuda(inter, w0 + w, lut4);
-                            }
-                        }
-                    }
-                }
-                __syncthreads();
-            }
-            if (p.min_cell > 0u) {
-                if (active && (static_cast<int64_t>(n11) < lower || static_cast<int64_t>(n11) > upper)) {
-                    active = false;
-                }
-                for (uint32_t w0 = 0u; w0 < p.needed_words; w0 += CHUNK_WORDS) {
-                    const uint32_t cw = (p.needed_words - w0 < CHUNK_WORDS) ? (p.needed_words - w0) : CHUNK_WORDS;
-                    const uint32_t total_elems = 16u * cw;
-                    for (uint32_t idx = tid; idx < total_elems; idx += 256u) {
-                        const uint32_t r = idx / cw;
-                        const uint32_t w = idx - r * cw;
-                        const uint32_t gw = w0 + w;
-                        const uint64_t mask = (gw + 1u == p.needed_words) ? p.tail_mask : ~0ull;
-                        const uint32_t gr_a = i0 + r;
-                        const uint32_t gr_b = j0 + r;
-                        a_sh[w][r] = (gr_a < p.m_a)
-                            ? (bits_a[static_cast<uint64_t>(gr_a) * static_cast<uint64_t>(p.row_words) + gw] & mask)
-                            : 0ull;
-                        b_sh[w][r] = (gr_b < p.m_b)
-                            ? (bits_b[static_cast<uint64_t>(gr_b) * static_cast<uint64_t>(p.row_words) + gw] & mask)
-                            : 0ull;
-                    }
-                    __syncthreads();
-                    if (active) {
-                        for (uint32_t w = 0u; w < cw; ++w) {
-                            const uint64_t inter = a_sh[w][ty] & b_sh[w][tx];
-                            if (inter != 0ull) {
-                                y11_acc += garfield_accum_word_lut4_cuda(inter, w0 + w, lut4);
-                            }
-                        }
-                    }
-                    __syncthreads();
-                }
-            }
-        }
+        garfield_max6_scan_words_sh_cuda(
+            bits_a, bits_b, lut4, p, i0, j0, p.m_b, tx, ty, tid,
+            active, lower, upper, a_sh, b_sh, lut_sh_v4, n11, y11_acc
+        );
 
         float out_val = -1.0f;
         if (active) {
@@ -1687,9 +1697,9 @@ __global__ void garfield_max6_bitset_blocks_f32(
 ) {
     const uint32_t blk = blockIdx.x;
     if (blk >= p.m_b) return;
-    constexpr uint32_t CHUNK_WORDS = 64u;
-    __shared__ uint64_t a_sh[CHUNK_WORDS][16];
-    __shared__ uint64_t b_sh[CHUNK_WORDS][16];
+    __shared__ uint32_t a_sh[256];
+    __shared__ uint32_t b_sh[256];
+    __shared__ int4 lut_sh_v4[512];
 
     const uint32_t bi = block_list[static_cast<uint64_t>(blk) * 2ull + 0ull];
     const uint32_t bj = block_list[static_cast<uint64_t>(blk) * 2ull + 1ull];
@@ -1730,137 +1740,10 @@ __global__ void garfield_max6_bitset_blocks_f32(
 
     uint32_t n11 = 0u;
     int64_t y11_acc = 0;
-
-    if (p.needed_words <= CHUNK_WORDS) {
-        const uint32_t nw = p.needed_words;
-        const uint32_t total_elems = 16u * nw;
-        for (uint32_t idx = tid; idx < total_elems; idx += 256u) {
-            const uint32_t r = idx / nw;
-            const uint32_t w = idx - r * nw;
-            const uint64_t mask = (w + 1u == nw) ? p.tail_mask : ~0ull;
-            const uint32_t gr_a = i0 + r;
-            const uint32_t gr_b = j0 + r;
-            a_sh[w][r] = (gr_a < p.m_a)
-                ? (bits[static_cast<uint64_t>(gr_a) * static_cast<uint64_t>(p.row_words) + w] & mask)
-                : 0ull;
-            b_sh[w][r] = (gr_b < p.m_a)
-                ? (bits[static_cast<uint64_t>(gr_b) * static_cast<uint64_t>(p.row_words) + w] & mask)
-                : 0ull;
-        }
-        __syncthreads();
-
-        if (active) {
-            if (p.min_cell > 0u) {
-                uint32_t processed = 0u;
-                for (uint32_t w = 0u; w < nw; ++w) {
-                    const uint64_t inter = a_sh[w][ty] & b_sh[w][tx];
-                    n11 += static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(inter)));
-                    processed += 64u;
-                    const uint32_t rem = (processed < p.n) ? (p.n - processed) : 0u;
-                    if (static_cast<int64_t>(n11) > upper ||
-                        static_cast<int64_t>(n11 + rem) < lower) {
-                        active = false;
-                        break;
-                    }
-                }
-                if (active && (static_cast<int64_t>(n11) < lower || static_cast<int64_t>(n11) > upper)) {
-                    active = false;
-                }
-                if (active) {
-                    for (uint32_t w = 0u; w < nw; ++w) {
-                        const uint64_t inter = a_sh[w][ty] & b_sh[w][tx];
-                        if (inter != 0ull) {
-                            y11_acc += garfield_accum_word_lut4_cuda(inter, w, lut4);
-                        }
-                    }
-                }
-            } else {
-                for (uint32_t w = 0u; w < nw; ++w) {
-                    const uint64_t inter = a_sh[w][ty] & b_sh[w][tx];
-                    if (inter != 0ull) {
-                        n11 += static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(inter)));
-                        y11_acc += garfield_accum_word_lut4_cuda(inter, w, lut4);
-                    }
-                }
-            }
-        }
-    } else {
-        for (uint32_t w0 = 0u; w0 < p.needed_words; w0 += CHUNK_WORDS) {
-            const uint32_t cw = (p.needed_words - w0 < CHUNK_WORDS) ? (p.needed_words - w0) : CHUNK_WORDS;
-            const uint32_t total_elems = 16u * cw;
-            for (uint32_t idx = tid; idx < total_elems; idx += 256u) {
-                const uint32_t r = idx / cw;
-                const uint32_t w = idx - r * cw;
-                const uint32_t gw = w0 + w;
-                const uint64_t mask = (gw + 1u == p.needed_words) ? p.tail_mask : ~0ull;
-                const uint32_t gr_a = i0 + r;
-                const uint32_t gr_b = j0 + r;
-                a_sh[w][r] = (gr_a < p.m_a)
-                    ? (bits[static_cast<uint64_t>(gr_a) * static_cast<uint64_t>(p.row_words) + gw] & mask)
-                    : 0ull;
-                b_sh[w][r] = (gr_b < p.m_a)
-                    ? (bits[static_cast<uint64_t>(gr_b) * static_cast<uint64_t>(p.row_words) + gw] & mask)
-                    : 0ull;
-            }
-            __syncthreads();
-            if (active) {
-                if (p.min_cell > 0u) {
-                    for (uint32_t w = 0u; w < cw; ++w) {
-                        const uint64_t inter = a_sh[w][ty] & b_sh[w][tx];
-                        n11 += static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(inter)));
-                    }
-                    const uint32_t processed = (w0 + cw) << 6u;
-                    const uint32_t rem = (processed < p.n) ? (p.n - processed) : 0u;
-                    if (static_cast<int64_t>(n11) > upper ||
-                        static_cast<int64_t>(n11 + rem) < lower) {
-                        active = false;
-                    }
-                } else {
-                    for (uint32_t w = 0u; w < cw; ++w) {
-                        const uint64_t inter = a_sh[w][ty] & b_sh[w][tx];
-                        if (inter != 0ull) {
-                            n11 += static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(inter)));
-                            y11_acc += garfield_accum_word_lut4_cuda(inter, w0 + w, lut4);
-                        }
-                    }
-                }
-            }
-            __syncthreads();
-        }
-        if (p.min_cell > 0u) {
-            if (active && (static_cast<int64_t>(n11) < lower || static_cast<int64_t>(n11) > upper)) {
-                active = false;
-            }
-            for (uint32_t w0 = 0u; w0 < p.needed_words; w0 += CHUNK_WORDS) {
-                const uint32_t cw = (p.needed_words - w0 < CHUNK_WORDS) ? (p.needed_words - w0) : CHUNK_WORDS;
-                const uint32_t total_elems = 16u * cw;
-                for (uint32_t idx = tid; idx < total_elems; idx += 256u) {
-                    const uint32_t r = idx / cw;
-                    const uint32_t w = idx - r * cw;
-                    const uint32_t gw = w0 + w;
-                    const uint64_t mask = (gw + 1u == p.needed_words) ? p.tail_mask : ~0ull;
-                    const uint32_t gr_a = i0 + r;
-                    const uint32_t gr_b = j0 + r;
-                    a_sh[w][r] = (gr_a < p.m_a)
-                        ? (bits[static_cast<uint64_t>(gr_a) * static_cast<uint64_t>(p.row_words) + gw] & mask)
-                        : 0ull;
-                    b_sh[w][r] = (gr_b < p.m_a)
-                        ? (bits[static_cast<uint64_t>(gr_b) * static_cast<uint64_t>(p.row_words) + gw] & mask)
-                        : 0ull;
-                }
-                __syncthreads();
-                if (active) {
-                    for (uint32_t w = 0u; w < cw; ++w) {
-                        const uint64_t inter = a_sh[w][ty] & b_sh[w][tx];
-                        if (inter != 0ull) {
-                            y11_acc += garfield_accum_word_lut4_cuda(inter, w0 + w, lut4);
-                        }
-                    }
-                }
-                __syncthreads();
-            }
-        }
-    }
+    garfield_max6_scan_words_sh_cuda(
+        bits, bits, lut4, p, i0, j0, p.m_a, tx, ty, tid,
+        active, lower, upper, a_sh, b_sh, lut_sh_v4, n11, y11_acc
+    );
 
     float out_val = -1.0f;
     if (active) {
@@ -1949,9 +1832,9 @@ __global__ void garfield_max6_bitset_blocks_reduce_f32(
 ) {
     const uint32_t blk = blockIdx.x;
     if (blk >= p.m_b) return;
-    constexpr uint32_t CHUNK_WORDS = 64u;
-    __shared__ uint64_t a_sh[CHUNK_WORDS][16];
-    __shared__ uint64_t b_sh[CHUNK_WORDS][16];
+    __shared__ uint32_t a_sh[256];
+    __shared__ uint32_t b_sh[256];
+    __shared__ int4 lut_sh_v4[512];
 
     const uint32_t bi = block_list[static_cast<uint64_t>(blk) * 2ull + 0ull];
     const uint32_t bj = block_list[static_cast<uint64_t>(blk) * 2ull + 1ull];
@@ -1992,137 +1875,10 @@ __global__ void garfield_max6_bitset_blocks_reduce_f32(
 
     uint32_t n11 = 0u;
     int64_t y11_acc = 0;
-
-    if (p.needed_words <= CHUNK_WORDS) {
-        const uint32_t nw = p.needed_words;
-        const uint32_t total_elems = 16u * nw;
-        for (uint32_t idx = tid; idx < total_elems; idx += 256u) {
-            const uint32_t r = idx / nw;
-            const uint32_t w = idx - r * nw;
-            const uint64_t mask = (w + 1u == nw) ? p.tail_mask : ~0ull;
-            const uint32_t gr_a = i0 + r;
-            const uint32_t gr_b = j0 + r;
-            a_sh[w][r] = (gr_a < p.m_a)
-                ? (bits[static_cast<uint64_t>(gr_a) * static_cast<uint64_t>(p.row_words) + w] & mask)
-                : 0ull;
-            b_sh[w][r] = (gr_b < p.m_a)
-                ? (bits[static_cast<uint64_t>(gr_b) * static_cast<uint64_t>(p.row_words) + w] & mask)
-                : 0ull;
-        }
-        __syncthreads();
-
-        if (active) {
-            if (p.min_cell > 0u) {
-                uint32_t processed = 0u;
-                for (uint32_t w = 0u; w < nw; ++w) {
-                    const uint64_t inter = a_sh[w][ty] & b_sh[w][tx];
-                    n11 += static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(inter)));
-                    processed += 64u;
-                    const uint32_t rem = (processed < p.n) ? (p.n - processed) : 0u;
-                    if (static_cast<int64_t>(n11) > upper ||
-                        static_cast<int64_t>(n11 + rem) < lower) {
-                        active = false;
-                        break;
-                    }
-                }
-                if (active && (static_cast<int64_t>(n11) < lower || static_cast<int64_t>(n11) > upper)) {
-                    active = false;
-                }
-                if (active) {
-                    for (uint32_t w = 0u; w < nw; ++w) {
-                        const uint64_t inter = a_sh[w][ty] & b_sh[w][tx];
-                        if (inter != 0ull) {
-                            y11_acc += garfield_accum_word_lut4_cuda(inter, w, lut4);
-                        }
-                    }
-                }
-            } else {
-                for (uint32_t w = 0u; w < nw; ++w) {
-                    const uint64_t inter = a_sh[w][ty] & b_sh[w][tx];
-                    if (inter != 0ull) {
-                        n11 += static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(inter)));
-                        y11_acc += garfield_accum_word_lut4_cuda(inter, w, lut4);
-                    }
-                }
-            }
-        }
-    } else {
-        for (uint32_t w0 = 0u; w0 < p.needed_words; w0 += CHUNK_WORDS) {
-            const uint32_t cw = (p.needed_words - w0 < CHUNK_WORDS) ? (p.needed_words - w0) : CHUNK_WORDS;
-            const uint32_t total_elems = 16u * cw;
-            for (uint32_t idx = tid; idx < total_elems; idx += 256u) {
-                const uint32_t r = idx / cw;
-                const uint32_t w = idx - r * cw;
-                const uint32_t gw = w0 + w;
-                const uint64_t mask = (gw + 1u == p.needed_words) ? p.tail_mask : ~0ull;
-                const uint32_t gr_a = i0 + r;
-                const uint32_t gr_b = j0 + r;
-                a_sh[w][r] = (gr_a < p.m_a)
-                    ? (bits[static_cast<uint64_t>(gr_a) * static_cast<uint64_t>(p.row_words) + gw] & mask)
-                    : 0ull;
-                b_sh[w][r] = (gr_b < p.m_a)
-                    ? (bits[static_cast<uint64_t>(gr_b) * static_cast<uint64_t>(p.row_words) + gw] & mask)
-                    : 0ull;
-            }
-            __syncthreads();
-            if (active) {
-                if (p.min_cell > 0u) {
-                    for (uint32_t w = 0u; w < cw; ++w) {
-                        const uint64_t inter = a_sh[w][ty] & b_sh[w][tx];
-                        n11 += static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(inter)));
-                    }
-                    const uint32_t processed = (w0 + cw) << 6u;
-                    const uint32_t rem = (processed < p.n) ? (p.n - processed) : 0u;
-                    if (static_cast<int64_t>(n11) > upper ||
-                        static_cast<int64_t>(n11 + rem) < lower) {
-                        active = false;
-                    }
-                } else {
-                    for (uint32_t w = 0u; w < cw; ++w) {
-                        const uint64_t inter = a_sh[w][ty] & b_sh[w][tx];
-                        if (inter != 0ull) {
-                            n11 += static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(inter)));
-                            y11_acc += garfield_accum_word_lut4_cuda(inter, w0 + w, lut4);
-                        }
-                    }
-                }
-            }
-            __syncthreads();
-        }
-        if (p.min_cell > 0u) {
-            if (active && (static_cast<int64_t>(n11) < lower || static_cast<int64_t>(n11) > upper)) {
-                active = false;
-            }
-            for (uint32_t w0 = 0u; w0 < p.needed_words; w0 += CHUNK_WORDS) {
-                const uint32_t cw = (p.needed_words - w0 < CHUNK_WORDS) ? (p.needed_words - w0) : CHUNK_WORDS;
-                const uint32_t total_elems = 16u * cw;
-                for (uint32_t idx = tid; idx < total_elems; idx += 256u) {
-                    const uint32_t r = idx / cw;
-                    const uint32_t w = idx - r * cw;
-                    const uint32_t gw = w0 + w;
-                    const uint64_t mask = (gw + 1u == p.needed_words) ? p.tail_mask : ~0ull;
-                    const uint32_t gr_a = i0 + r;
-                    const uint32_t gr_b = j0 + r;
-                    a_sh[w][r] = (gr_a < p.m_a)
-                        ? (bits[static_cast<uint64_t>(gr_a) * static_cast<uint64_t>(p.row_words) + gw] & mask)
-                        : 0ull;
-                    b_sh[w][r] = (gr_b < p.m_a)
-                        ? (bits[static_cast<uint64_t>(gr_b) * static_cast<uint64_t>(p.row_words) + gw] & mask)
-                        : 0ull;
-                }
-                __syncthreads();
-                if (active) {
-                    for (uint32_t w = 0u; w < cw; ++w) {
-                        const uint64_t inter = a_sh[w][ty] & b_sh[w][tx];
-                        if (inter != 0ull) {
-                            y11_acc += garfield_accum_word_lut4_cuda(inter, w0 + w, lut4);
-                        }
-                    }
-                }
-                __syncthreads();
-            }
-        }
-    }
+    garfield_max6_scan_words_sh_cuda(
+        bits, bits, lut4, p, i0, j0, p.m_a, tx, ty, tid,
+        active, lower, upper, a_sh, b_sh, lut_sh_v4, n11, y11_acc
+    );
 
     float out_val = -1.0f;
     if (active) {
@@ -6459,7 +6215,7 @@ static int cuda_max6_pair_tile_impl(
         ? (off_grp_b + static_cast<size_t>(m_b) * sizeof(uint32_t))
         : (off_grp_a + 16u);
 
-    const uint32_t n_nibbles = (n + 3u) / 4u;
+    const uint32_t n_nibbles = needed_words * 16u;
     const size_t lut4_bytes = static_cast<size_t>(needed_words) * 256u * sizeof(int32_t);
     const uint32_t max_out_u32 = filter_mode
         ? static_cast<uint32_t>(std::min<size_t>(out_scores_len, UINT32_MAX))
@@ -6701,7 +6457,7 @@ int jx_cuda_bed2bit_max6_pair_blocks_f32(
     const size_t off_blks = align_up_16_cuda(off_y1 + static_cast<size_t>(m_rows) * sizeof(float));
     const size_t meta_total = off_blks + static_cast<size_t>(num_blocks) * 2u * sizeof(uint32_t);
 
-    const uint32_t n_nibbles = (n + 3u) / 4u;
+    const uint32_t n_nibbles = needed_words * 16u;
     const size_t lut4_bytes = static_cast<size_t>(needed_words) * 256u * sizeof(int32_t);
     const size_t out_bytes = need_out * sizeof(float);
 
@@ -6833,7 +6589,7 @@ int jx_cuda_bed2bit_max6_pair_blocks_reduce_f32(
     const size_t off_blks = align_up_16_cuda(off_y1 + static_cast<size_t>(m_rows) * sizeof(float));
     const size_t meta_total = off_blks + static_cast<size_t>(num_blocks) * 2u * sizeof(uint32_t);
 
-    const uint32_t n_nibbles = (n + 3u) / 4u;
+    const uint32_t n_nibbles = needed_words * 16u;
     const size_t lut4_bytes = static_cast<size_t>(needed_words) * 256u * sizeof(int32_t);
     const size_t out_bytes = static_cast<size_t>(num_blocks) * sizeof(GarfieldBlockSummary);
 

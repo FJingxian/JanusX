@@ -3846,7 +3846,7 @@ static int metal_max6_pair_tile_impl(
             ? (off_grp_b + static_cast<size_t>(m_b) * sizeof(uint32_t))
             : (off_grp_a + 16u);
 
-        const uint32_t n_nibbles = (n + 3u) / 4u;
+        const uint32_t n_nibbles = needed_words * 16u;
         const size_t lut4_bytes = static_cast<size_t>(needed_words) * 256u * sizeof(int32_t);
         const uint32_t max_out_u32 = filter_mode
             ? static_cast<uint32_t>(std::min<size_t>(out_scores_len, UINT32_MAX))
@@ -4106,7 +4106,7 @@ int jx_metal_bed2bit_max6_pair_blocks_f32(
         const size_t off_blks = align_up_16(off_y1 + static_cast<size_t>(m_rows) * sizeof(float));
         const size_t meta_total = off_blks + static_cast<size_t>(num_blocks) * 2u * sizeof(uint32_t);
 
-        const uint32_t n_nibbles = (n + 3u) / 4u;
+        const uint32_t n_nibbles = needed_words * 16u;
         const size_t lut4_bytes = static_cast<size_t>(needed_words) * 256u * sizeof(int32_t);
         const size_t out_bytes = need_out * sizeof(float);
 
@@ -4268,7 +4268,7 @@ int jx_metal_bed2bit_max6_pair_blocks_reduce_f32(
         const size_t off_blks = align_up_16(off_y1 + static_cast<size_t>(m_rows) * sizeof(float));
         const size_t meta_total = off_blks + static_cast<size_t>(num_blocks) * 2u * sizeof(uint32_t);
 
-        const uint32_t n_nibbles = (n + 3u) / 4u;
+        const uint32_t n_nibbles = needed_words * 16u;
         const size_t lut4_bytes = static_cast<size_t>(needed_words) * 256u * sizeof(int32_t);
         const size_t out_bytes = static_cast<size_t>(num_blocks) * sizeof(GarfieldBlockSummary);
 

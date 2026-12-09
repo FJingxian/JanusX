@@ -1112,6 +1112,32 @@ mod gpu_ffi {
             *mut c_char,
             usize,
         ) -> i32,
+        pub(super) grm_int_create: unsafe extern "C" fn(
+            *mut c_void,
+            *const f64,
+            *const f64,
+            *const f64,
+            *const f64,
+            u32,
+            f64,
+            f64,
+            f64,
+            *mut c_char,
+            usize,
+        ) -> *mut c_void,
+        pub(super) grm_int_destroy: unsafe extern "C" fn(*mut c_void),
+        pub(super) grm_int_score_batch: unsafe extern "C" fn(
+            *mut c_void,
+            *const u64,
+            u32,
+            *const u32,
+            u32,
+            f64,
+            *mut f64,
+            *mut u8,
+            *mut c_char,
+            usize,
+        ) -> i32,
     }
 
     macro_rules! declare_backend_vtable {
@@ -1516,6 +1542,35 @@ mod gpu_ffi {
                         err_buf: *mut c_char,
                         err_cap: usize,
                     ) -> i32;
+                    #[link_name = concat!($prefix, "_grm_int_create")]
+                    fn grm_int_create(
+                        ctx: *mut c_void,
+                        p_c: *const f64,
+                        projected_y: *const f64,
+                        metric_diag: *const f64,
+                        z_ones: *const f64,
+                        n: u32,
+                        ones_z_ones: f64,
+                        py_sum: f64,
+                        d_tot: f64,
+                        err_buf: *mut c_char,
+                        err_cap: usize,
+                    ) -> *mut c_void;
+                    #[link_name = concat!($prefix, "_grm_int_destroy")]
+                    fn grm_int_destroy(g: *mut c_void);
+                    #[link_name = concat!($prefix, "_grm_int_score_batch")]
+                    fn grm_int_score_batch(
+                        g: *mut c_void,
+                        ep_bits: *const u64,
+                        ep_count: u32,
+                        pairs_ij: *const u32,
+                        n_pairs: u32,
+                        score_scale: f64,
+                        out_chisq: *mut f64,
+                        out_status: *mut u8,
+                        err_buf: *mut c_char,
+                        err_cap: usize,
+                    ) -> i32;
                 }
 
                 pub(crate) static $vtable_name: BackendVtable = BackendVtable {
@@ -1556,6 +1611,9 @@ mod gpu_ffi {
                     max6_pair_tile_filter_f32,
                     max6_pair_blocks_f32,
                     max6_pair_blocks_reduce_f32,
+                    grm_int_create,
+                    grm_int_destroy,
+                    grm_int_score_batch,
                 };
             }
             pub(super) use $mod_name::$vtable_name;
@@ -1620,35 +1678,6 @@ mod gpu_ffi {
             out_iters: *mut u32,
             out_converged: *mut u8,
             out_rel_res: *mut f64,
-            err_buf: *mut c_char,
-            err_cap: usize,
-        ) -> i32;
-        #[cfg(jx_cuda_bed2bit)]
-        pub(super) fn jx_cuda_bed2bit_grm_int_create(
-            ctx: *mut c_void,
-            p_c: *const f64,
-            projected_y: *const f64,
-            metric_diag: *const f64,
-            z_ones: *const f64,
-            n: u32,
-            ones_z_ones: f64,
-            py_sum: f64,
-            d_tot: f64,
-            err_buf: *mut c_char,
-            err_cap: usize,
-        ) -> *mut c_void;
-        #[cfg(jx_cuda_bed2bit)]
-        pub(super) fn jx_cuda_bed2bit_grm_int_destroy(g: *mut c_void);
-        #[cfg(jx_cuda_bed2bit)]
-        pub(super) fn jx_cuda_bed2bit_grm_int_score_batch(
-            g: *mut c_void,
-            ep_bits: *const u64,
-            ep_count: u32,
-            pairs_ij: *const u32,
-            n_pairs: u32,
-            score_scale: f64,
-            out_chisq: *mut f64,
-            out_status: *mut u8,
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
@@ -4417,9 +4446,10 @@ impl Bed2BitGpuContext {
     }
 
     /// Uploads trait-level dense `P_C` and projected phenotype vectors into a dedicated
-    /// non-blocking CUDA stream context for GARFIELD `grm_int` scoring.
+    /// non-blocking GPU/NPU stream/queue context for GARFIELD `grm_int` scoring
+    /// (CUDA / Metal / Ascend NPU).
     /// Returns `Ok(None)` when disabled via `JX_GARFIELD_DISABLE_GRM_INT_GPU=1`,
-    /// when `n_samples == 0 || n_samples > 65535`, or on non-CUDA backends.
+    /// when `n_samples == 0 || n_samples > 65535`, or on non-GPU builds.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_grm_int_dense_ctx(
         &self,
@@ -4443,11 +4473,8 @@ impl Bed2BitGpuContext {
         if disabled || n_samples == 0 || n_samples > 65_535 {
             return Ok(None);
         }
-        #[cfg(jx_cuda_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
         {
-            if self.backend_tag != "cuda" {
-                return Ok(None);
-            }
             let expected_pc = n_samples
                 .checked_mul(n_samples)
                 .ok_or_else(|| "grm_int P_C length overflow".to_string())?;
@@ -4461,7 +4488,7 @@ impl Bed2BitGpuContext {
             let n_u32 = u32::try_from(n_samples).map_err(|_| "n_samples exceeds u32".to_string())?;
             let mut err_buf = [0 as std::ffi::c_char; 512];
             let raw = unsafe {
-                gpu_ffi::jx_cuda_bed2bit_grm_int_create(
+                (self.vtable.grm_int_create)(
                     self.raw,
                     p_c.as_ptr(),
                     projected_y.as_ptr(),
@@ -4480,10 +4507,11 @@ impl Bed2BitGpuContext {
             }
             return Ok(Some(Bed2BitGrmIntDenseCtx {
                 raw,
+                vtable: self.vtable,
                 words: n_samples.div_ceil(64),
             }));
         }
-        #[cfg(not(jx_cuda_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit)))]
         {
             let _ = (
                 p_c,
@@ -4499,26 +4527,28 @@ impl Bed2BitGpuContext {
     }
 }
 
-/// Trait-resident CUDA context for GARFIELD `grm_int` exact dense-`P_C` FWL scoring.
-/// Uses its own non-blocking CUDA stream and mutex so it runs concurrently with Max6 screening.
+/// Trait-resident GPU/NPU context for GARFIELD `grm_int` exact dense-`P_C` FWL scoring.
+/// Uses its own dedicated stream/queue and mutex so it runs concurrently with Max6 screening.
 pub(crate) struct Bed2BitGrmIntDenseCtx {
-    #[cfg(jx_cuda_bed2bit)]
+    #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
     raw: *mut std::ffi::c_void,
-    #[cfg(jx_cuda_bed2bit)]
+    #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
+    vtable: &'static gpu_ffi::BackendVtable,
+    #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
     words: usize,
 }
 
-#[cfg(jx_cuda_bed2bit)]
+#[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
 unsafe impl Send for Bed2BitGrmIntDenseCtx {}
-#[cfg(jx_cuda_bed2bit)]
+#[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
 unsafe impl Sync for Bed2BitGrmIntDenseCtx {}
 
 impl Drop for Bed2BitGrmIntDenseCtx {
     fn drop(&mut self) {
-        #[cfg(jx_cuda_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
         unsafe {
             if !self.raw.is_null() {
-                gpu_ffi::jx_cuda_bed2bit_grm_int_destroy(self.raw);
+                (self.vtable.grm_int_destroy)(self.raw);
                 self.raw = std::ptr::null_mut();
             }
         }
@@ -4540,7 +4570,7 @@ impl Bed2BitGrmIntDenseCtx {
         if n_pairs == 0 {
             return Ok(());
         }
-        #[cfg(jx_cuda_bed2bit)]
+        #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
         {
             let need_bits = ep_count
                 .checked_mul(self.words)
@@ -4559,7 +4589,7 @@ impl Bed2BitGrmIntDenseCtx {
             let pairs_u32 = u32::try_from(n_pairs).map_err(|_| "n_pairs exceeds u32".to_string())?;
             let mut err_buf = [0 as std::ffi::c_char; 512];
             let rc = unsafe {
-                gpu_ffi::jx_cuda_bed2bit_grm_int_score_batch(
+                (self.vtable.grm_int_score_batch)(
                     self.raw,
                     ep_bits.as_ptr(),
                     ep_u32,
@@ -4577,7 +4607,7 @@ impl Bed2BitGrmIntDenseCtx {
             }
             Ok(())
         }
-        #[cfg(not(jx_cuda_bed2bit))]
+        #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit)))]
         {
             let _ = (
                 ep_bits,
@@ -4587,7 +4617,7 @@ impl Bed2BitGrmIntDenseCtx {
                 out_chisq,
                 out_status,
             );
-            Err("CUDA grm_int backend is not enabled on this target platform".to_string())
+            Err("bed2bit_gpu grm_int backend is not enabled on this target platform".to_string())
         }
     }
 }

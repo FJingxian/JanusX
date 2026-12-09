@@ -39,6 +39,7 @@ from janusx.assoc.workflow_cache import _gwas_cache_prefix_with_params
 from janusx.gfreader import prepare_bed_logic_keep_mask_pure_line
 from janusx.script._common.cli_args import (
     add_common_covariate_file_or_site_arg,
+    add_common_device_arg,
     add_common_genotype_source_args,
     add_common_grm_file_arg,
     add_common_out_arg,
@@ -47,6 +48,8 @@ from janusx.script._common.cli_args import (
     add_common_thread_arg,
     add_common_trait_selector_args,
     add_common_variant_filter_args,
+    apply_device_env,
+    describe_compute_device_status,
     parse_trait_selector_specs,
 )
 from janusx.script._common.config_render import emit_cli_configuration
@@ -2466,6 +2469,7 @@ def main() -> None:
     optional_group.add_argument("--seed", type=int, default=42, help="Random seed.")
     add_common_thread_arg(optional_group, default_threads=detect_effective_threads(), help_profile="cpu_short")
     optional_group.add_argument("--threads", dest="thread", type=int, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    add_common_device_arg(optional_group)
     add_common_out_arg(optional_group, default=".", help_profile="simple")
     add_common_prefix_arg(optional_group, default=None, help_profile="simple")
     optional_group.add_argument(
@@ -2539,6 +2543,10 @@ def main() -> None:
         parser.error("the following arguments are required: -p/--pheno")
     if len(extras) > 0:
         parser.error("unrecognized arguments: " + " ".join(extras))
+    try:
+        apply_device_env(getattr(args, "device", None))
+    except ValueError as exc:
+        parser.error(str(exc))
     if bool(args.diagnostics) and not bool(args.dev):
         parser.error("--diagnostics requires -dev")
     if bool(args.sampled_screen_null_diagnostic):
@@ -2911,6 +2919,11 @@ def main() -> None:
         ("Seed", int(args.seed)),
     ]
 
+    device_display, device_warning = describe_compute_device_status(
+        requested_device=getattr(args, "device", None),
+        garfield=True,
+    )
+
     emit_cli_configuration(
         logger,
         app_title="JanusX - GARFIELD",
@@ -2918,6 +2931,7 @@ def main() -> None:
         host=socket.gethostname(),
         sections=[("General", general_rows)],
         footer_rows=[
+            ("Device", device_display),
             (
                 "Threads",
                 format_requested_thread_usage(
@@ -2931,6 +2945,8 @@ def main() -> None:
         line_max_chars=_gwas_terminal_config_line_max_chars(60),
     )
     _emit_garfield_command_to_log(logger)
+    if device_warning:
+        logger.warning("%s", device_warning)
     if bool(args.dev) and int(args.null_repeats) < 50:
         logger.warning(
             "Development run uses fewer than 50 Max6 null replicates; "

@@ -1,5 +1,6 @@
 #ifdef __linux__
 
+#include <dirent.h>
 #include <dlfcn.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -285,7 +286,7 @@ void* dlopen_cann_lib(const char* lib_name, int flags) {
     return nullptr;
 }
 
-const AscendApi& load_ascend_api() {
+AscendApi& mutable_ascend_api() {
     static AscendApi api;
     static std::once_flag once;
     std::call_once(once, []() {
@@ -373,72 +374,88 @@ const AscendApi& load_ascend_api() {
             api.createIntArray && api.destroyIntArray
         );
         api.has_inplace_copy = (api.inplaceCopyGetWs && api.inplaceCopyRun);
-        // Optionally load the Ascend C on-device 2-bit unpack kernel library.
-        const char* disable_unpack = std::getenv("JX_ASCEND_DISABLE_UNPACK_KERNEL");
-        const bool unpack_disabled = (disable_unpack && (disable_unpack[0] == '1' || disable_unpack[0] == 't' || disable_unpack[0] == 'T'));
-        if (api.available && !unpack_disabled) {
-            void* h_ops = nullptr;
-            if (const char* explicit_ops = std::getenv("JX_ASCEND_OPS_LIB"); explicit_ops && explicit_ops[0] != '\0') {
-                h_ops = dlopen(explicit_ops, RTLD_LAZY | RTLD_LOCAL);
-            }
-            if (!h_ops) {
-                Dl_info dli;
-                if (dladdr(reinterpret_cast<const void*>(&load_ascend_api), &dli) != 0 && dli.dli_fname) {
-                    std::string self_path(dli.dli_fname);
-                    const size_t slash = self_path.find_last_of('/');
-                    if (slash != std::string::npos) {
-                        std::string sibling = self_path.substr(0, slash + 1) + "libjx_ascend_bed2bit_ops.so";
-                        h_ops = dlopen(sibling.c_str(), RTLD_LAZY | RTLD_LOCAL);
-                    }
-                }
-            }
-            if (!h_ops) {
-                h_ops = dlopen("libjx_ascend_bed2bit_ops.so", RTLD_LAZY | RTLD_LOCAL);
-            }
-            if (h_ops) {
-                api.unpackBed2BitF32 = reinterpret_cast<AscendApi::FnUnpackBed2BitF32>(
-                    dlsym(h_ops, "jx_ascendc_unpack_bed2bit_f32")
-                );
-                api.has_unpack_kernel = (api.unpackBed2BitF32 != nullptr);
-                const char* disable_max6 = std::getenv("JX_ASCEND_DISABLE_MAX6_BITSET_KERNEL");
-                const bool max6_disabled = (disable_max6 && (disable_max6[0] == '1' || disable_max6[0] == 't' || disable_max6[0] == 'T'));
-                if (!max6_disabled) {
-                    api.max6BitsetBlocksReduceF32 =
-                        reinterpret_cast<AscendApi::FnMax6BitsetBlocksReduceF32>(
-                            dlsym(h_ops, "jx_ascendc_max6_bitset_blocks_reduce_f32")
-                        );
-                    api.max6BitsetBlocksF32 =
-                        reinterpret_cast<AscendApi::FnMax6BitsetBlocksF32>(
-                            dlsym(h_ops, "jx_ascendc_max6_bitset_blocks_f32")
-                        );
-                    api.has_max6_bitset_kernel = (
-                        api.max6BitsetBlocksReduceF32 != nullptr &&
-                        api.max6BitsetBlocksF32 != nullptr
-                    );
-                }
-                const char* disable_hetero = std::getenv("JX_ASCEND_DISABLE_MAX6_HETERO_KERNEL");
-                const bool hetero_disabled = (disable_hetero && (disable_hetero[0] == '1' || disable_hetero[0] == 't' || disable_hetero[0] == 'T'));
-                if (!hetero_disabled) {
-                    api.unpackMax6PanelF32 =
-                        reinterpret_cast<AscendApi::FnUnpackMax6PanelF32>(
-                            dlsym(h_ops, "jx_ascendc_unpack_max6_panel_f32")
-                        );
-                    api.scoreReduceSuperTileF32 =
-                        reinterpret_cast<AscendApi::FnScoreReduceSuperTileF32>(
-                            dlsym(h_ops, "jx_ascendc_score_reduce_super_tile_f32")
-                        );
-                    api.has_max6_hetero_kernels = (
-                        api.unpackMax6PanelF32 != nullptr &&
-                        api.scoreReduceSuperTileF32 != nullptr
-                    );
-                }
-            }
-        }
         if (!api.available) {
             api.load_error = "Required AscendCL/aclnn symbols missing from CANN runtime libraries";
         }
     });
     return api;
+}
+
+const AscendApi& load_ascend_api() {
+    return mutable_ascend_api();
+}
+
+// Defer loading libjx_ascend_bed2bit_ops.so until AFTER aclInit() succeeds.
+// AscendC shared libraries contain kernel-registration static constructors
+// that touch libruntime; dlopen-ing them before aclInit() (or during
+// `jx -device` probes) can fail with drvRet=87 / Resource_Busy(EL0005).
+void ensure_ascend_ops_loaded() {
+    static std::once_flag ops_once;
+    std::call_once(ops_once, []() {
+        AscendApi& api = mutable_ascend_api();
+        const char* disable_unpack = std::getenv("JX_ASCEND_DISABLE_UNPACK_KERNEL");
+        const bool unpack_disabled = (disable_unpack && (disable_unpack[0] == '1' || disable_unpack[0] == 't' || disable_unpack[0] == 'T'));
+        if (!api.available || unpack_disabled) {
+            return;
+        }
+        void* h_ops = nullptr;
+        if (const char* explicit_ops = std::getenv("JX_ASCEND_OPS_LIB"); explicit_ops && explicit_ops[0] != '\0') {
+            h_ops = dlopen(explicit_ops, RTLD_LAZY | RTLD_LOCAL);
+        }
+        if (!h_ops) {
+            Dl_info dli;
+            if (dladdr(reinterpret_cast<const void*>(&load_ascend_api), &dli) != 0 && dli.dli_fname) {
+                std::string self_path(dli.dli_fname);
+                const size_t slash = self_path.find_last_of('/');
+                if (slash != std::string::npos) {
+                    std::string sibling = self_path.substr(0, slash + 1) + "libjx_ascend_bed2bit_ops.so";
+                    h_ops = dlopen(sibling.c_str(), RTLD_LAZY | RTLD_LOCAL);
+                }
+            }
+        }
+        if (!h_ops) {
+            h_ops = dlopen("libjx_ascend_bed2bit_ops.so", RTLD_LAZY | RTLD_LOCAL);
+        }
+        if (!h_ops) {
+            return;
+        }
+        api.unpackBed2BitF32 = reinterpret_cast<AscendApi::FnUnpackBed2BitF32>(
+            dlsym(h_ops, "jx_ascendc_unpack_bed2bit_f32")
+        );
+        api.has_unpack_kernel = (api.unpackBed2BitF32 != nullptr);
+        const char* disable_max6 = std::getenv("JX_ASCEND_DISABLE_MAX6_BITSET_KERNEL");
+        const bool max6_disabled = (disable_max6 && (disable_max6[0] == '1' || disable_max6[0] == 't' || disable_max6[0] == 'T'));
+        if (!max6_disabled) {
+            api.max6BitsetBlocksReduceF32 =
+                reinterpret_cast<AscendApi::FnMax6BitsetBlocksReduceF32>(
+                    dlsym(h_ops, "jx_ascendc_max6_bitset_blocks_reduce_f32")
+                );
+            api.max6BitsetBlocksF32 =
+                reinterpret_cast<AscendApi::FnMax6BitsetBlocksF32>(
+                    dlsym(h_ops, "jx_ascendc_max6_bitset_blocks_f32")
+                );
+            api.has_max6_bitset_kernel = (
+                api.max6BitsetBlocksReduceF32 != nullptr &&
+                api.max6BitsetBlocksF32 != nullptr
+            );
+        }
+        const char* disable_hetero = std::getenv("JX_ASCEND_DISABLE_MAX6_HETERO_KERNEL");
+        const bool hetero_disabled = (disable_hetero && (disable_hetero[0] == '1' || disable_hetero[0] == 't' || disable_hetero[0] == 'T'));
+        if (!hetero_disabled) {
+            api.unpackMax6PanelF32 =
+                reinterpret_cast<AscendApi::FnUnpackMax6PanelF32>(
+                    dlsym(h_ops, "jx_ascendc_unpack_max6_panel_f32")
+                );
+            api.scoreReduceSuperTileF32 =
+                reinterpret_cast<AscendApi::FnScoreReduceSuperTileF32>(
+                    dlsym(h_ops, "jx_ascendc_score_reduce_super_tile_f32")
+                );
+            api.has_max6_hetero_kernels = (
+                api.unpackMax6PanelF32 != nullptr &&
+                api.scoreReduceSuperTileF32 != nullptr
+            );
+        }
+    });
 }
 
 uint32_t parse_ascend_unpack_blocks_env() {
@@ -460,12 +477,60 @@ void write_err(char* buf, size_t cap, const std::string& msg) {
     buf[n] = '\0';
 }
 
+bool has_ascend_davinci_device_node() {
+    DIR* dir = opendir("/dev");
+    if (!dir) return true;  // Fail open if /dev cannot be listed.
+    bool found = false;
+    while (struct dirent* ent = readdir(dir)) {
+        const char* name = ent->d_name;
+        if ((std::strncmp(name, "davinci", 7) == 0 && name[7] >= '0' && name[7] <= '9') ||
+            (std::strncmp(name, "vdavinci", 8) == 0 && name[8] >= '0' && name[8] <= '9')) {
+            found = true;
+            break;
+        }
+    }
+    closedir(dir);
+    return found;
+}
+
+std::string summarize_acl_err_msg(const char* detail) {
+    if (!detail || detail[0] == '\0') return {};
+    std::string first_line;
+    std::string drv_line;
+    const char* p = detail;
+    while (*p != '\0') {
+        const char* line_start = p;
+        while (*p != '\0' && *p != '\n' && *p != '\r') ++p;
+        const char* a = line_start;
+        const char* b = p;
+        while (a < b && (*a == ' ' || *a == '\t')) ++a;
+        while (b > a && (b[-1] == ' ' || b[-1] == '\t')) --b;
+        if (a < b) {
+            std::string line(a, static_cast<size_t>(b - a));
+            if (first_line.empty()) {
+                first_line = line;
+            } else if (drv_line.empty() &&
+                       (line.find("drvRet=") != std::string::npos ||
+                        line.find("ret=") != std::string::npos ||
+                        line.find("drvErr=") != std::string::npos)) {
+                drv_line = line;
+            }
+        }
+        while (*p == '\n' || *p == '\r') ++p;
+    }
+    if (!drv_line.empty() && first_line.find(drv_line) == std::string::npos) {
+        return first_line + " | " + drv_line;
+    }
+    return first_line;
+}
+
 bool check_acl(aclError err, const char* context, char* err_buf, size_t err_cap) {
     if (err == ACL_SUCCESS) return true;
     const AscendApi& api = load_ascend_api();
     std::string msg = std::string("Ascend ") + context + " failed (code=" + std::to_string(err) + ")";
     if (api.getRecentErrMsg) {
-        if (const char* detail = api.getRecentErrMsg(); detail && detail[0] != '\0') {
+        const std::string detail = summarize_acl_err_msg(api.getRecentErrMsg());
+        if (!detail.empty()) {
             msg += ": ";
             msg += detail;
         }
@@ -2468,6 +2533,7 @@ static bool grm_accum_flush_lower_triangle(
 extern "C" {
 
 uint32_t jx_ascend_bed2bit_device_count(void) {
+    if (!has_ascend_davinci_device_node()) return 0u;
     const AscendApi& api = load_ascend_api();
     if (!api.available) return 0u;
     aclError init_rc = api.aclInit(nullptr);
@@ -2488,6 +2554,7 @@ int jx_ascend_bed2bit_device_info(
     uint64_t* out_free_bytes,
     uint64_t* out_total_bytes
 ) {
+    if (!has_ascend_davinci_device_node()) return -1;
     const AscendApi& api = load_ascend_api();
     if (!api.available) return -1;
     aclError init_rc = api.aclInit(nullptr);
@@ -2540,6 +2607,10 @@ int jx_ascend_bed2bit_device_info(
 }
 
 JxAscendBed2BitCtx* jx_ascend_bed2bit_create(char* err_buf, size_t err_cap) {
+    if (!has_ascend_davinci_device_node()) {
+        write_err(err_buf, err_cap, "No /dev/davinci* NPU device node found");
+        return nullptr;
+    }
     const AscendApi& api = load_ascend_api();
     if (!api.available) {
         write_err(err_buf, err_cap, api.load_error.empty() ? "Ascend CANN runtime unavailable" : api.load_error);
@@ -2582,6 +2653,7 @@ JxAscendBed2BitCtx* jx_ascend_bed2bit_create(char* err_buf, size_t err_cap) {
         delete ctx;
         return nullptr;
     }
+    ensure_ascend_ops_loaded();
 
     if (api.rtGetSocName) {
         if (const char* soc = api.rtGetSocName(); soc && soc[0] != '\0') {

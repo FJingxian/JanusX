@@ -13,6 +13,13 @@ import sys
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
+from janusx.script._common.cli_args import (
+    _DEVICE_DISABLE_TOKENS,
+    _GARFIELD_GPU_DISABLE_TOKENS,
+    _TRUTHY_ENV_TOKENS,
+    collect_device_env_overrides,
+)
+
 
 def _janusx_version() -> str:
     try:
@@ -173,13 +180,6 @@ def _query_devices() -> dict[str, Any]:
                         **({"memory_scope": "metal_working_set_process_est"} if backend == "metal" else {}),
                     }
                 )
-            if not devices and hasattr(_jx_core, "bed2bit_gpu_backend_info"):
-                try:
-                    info = str(_jx_core.bed2bit_gpu_backend_info()).strip()
-                    if info:
-                        probe_note = info
-                except Exception:
-                    pass
         elif hasattr(_jx_core, "bed2bit_gpu_backend_info"):
             info = str(_jx_core.bed2bit_gpu_backend_info())
             if ":" in info and not info.startswith("cpu"):
@@ -223,6 +223,7 @@ def _query_devices() -> dict[str, Any]:
         },
         "devices": devices,
         "note": probe_note,
+        "env_overrides": collect_device_env_overrides(),
     }
 
 
@@ -320,6 +321,42 @@ def _format_nvidia_smi_table(payload: dict[str, Any]) -> str:
         lines.append(
             "Note: Metal memory shows the recommended working set and current-process allocation (estimated free)."
         )
+
+    env_overrides = payload.get("env_overrides") or {}
+    if env_overrides:
+        override_str = ", ".join(f"{k}={v}" for k, v in env_overrides.items())
+        disabled_global = None
+        for var in ("JX_BED2BIT_GPU", "JX_DEVICE"):
+            val = str(env_overrides.get(var, "")).strip()
+            if val:
+                if val.lower() in _DEVICE_DISABLE_TOKENS:
+                    disabled_global = f"{var}={val}"
+                break
+        disabled_garfield = None
+        raw_gf = str(env_overrides.get("JX_GARFIELD_GPU", "")).strip()
+        if raw_gf.lower() in _GARFIELD_GPU_DISABLE_TOKENS:
+            disabled_garfield = f"JX_GARFIELD_GPU={raw_gf}"
+        disabled_grm_int = (
+            str(env_overrides.get("JX_GARFIELD_DISABLE_GRM_INT_GPU", "")).strip().lower()
+            in _TRUTHY_ENV_TOKENS
+        )
+        if devices and disabled_global:
+            lines.append(
+                f"Warning: GPU acceleration is currently disabled in this shell by {disabled_global} "
+                f"(clear it or pass `-device {devices[0]['id']}` to use GPU)."
+            )
+        elif devices and disabled_garfield:
+            lines.append(
+                f"Warning: GARFIELD GPU acceleration is currently disabled in this shell by {disabled_garfield} "
+                f"(clear it or pass `-device {devices[0]['id']}` to use GPU)."
+            )
+        elif devices and disabled_grm_int:
+            lines.append(
+                "Warning: GARFIELD dense GRM-INT GPU offload is disabled in this shell by "
+                "JX_GARFIELD_DISABLE_GRM_INT_GPU."
+            )
+        else:
+            lines.append(f"Env override: {override_str}")
 
     choices = ["cpu"] + [d["id"] for d in devices]
     lines.append(

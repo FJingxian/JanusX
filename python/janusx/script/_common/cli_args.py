@@ -55,6 +55,8 @@ __all__ = [
     "add_common_trait_selector_args",
     "add_common_variant_filter_args",
     "apply_device_env",
+    "collect_device_env_overrides",
+    "describe_compute_device_status",
     "format_gpu_device_tag",
     "normalize_device_spec",
     "resolve_active_gpu_device_tag",
@@ -733,6 +735,33 @@ def normalize_device_spec(raw: str | None) -> str:
     )
 
 
+_DEVICE_DISABLE_TOKENS = frozenset({"off", "0", "false", "no", "cpu"})
+_GARFIELD_GPU_DISABLE_TOKENS = frozenset({"0", "false", "off", "no"})
+_TRUTHY_ENV_TOKENS = frozenset({"1", "true", "yes", "on"})
+_DEVICE_ENV_KEYS = (
+    "JX_BED2BIT_GPU",
+    "JX_DEVICE",
+    "JX_GARFIELD_GPU",
+    "JX_GARFIELD_DISABLE_GRM_INT_GPU",
+    "JX_GPU_DEVICE_ID",
+    "JX_CUDA_DEVICE_ID",
+    "JX_METAL_DEVICE_ID",
+    "JX_ASCEND_DEVICE_ID",
+)
+
+
+def collect_device_env_overrides() -> dict[str, str]:
+    """Return active non-empty JanusX GPU/device environment variables."""
+    import os
+
+    overrides: dict[str, str] = {}
+    for key in _DEVICE_ENV_KEYS:
+        raw = str(os.environ.get(key, "")).strip()
+        if raw:
+            overrides[key] = raw
+    return overrides
+
+
 def apply_device_env(device: str | None, *, validate: bool = True) -> str:
     """Apply a validated ``-device`` setting to ``JX_BED2BIT_GPU``."""
     import os
@@ -760,10 +789,19 @@ def apply_device_env(device: str | None, *, validate: bool = True) -> str:
                 f"Requested device '{device}' is not available (available: {available}). "
                 "Run 'jx -device' to inspect available devices."
             )
-    if spec == "auto":
-        for key in ("JX_DEVICE", "JX_GPU_DEVICE_ID", "JX_METAL_DEVICE_ID",
-                    "JX_CUDA_DEVICE_ID", "JX_ASCEND_DEVICE_ID"):
+    if spec != "cpu":
+        # Clear stale shell selector/index overrides so explicit `-device auto`
+        # or `-device gpu0` takes precedence over leftover session variables.
+        for key in (
+            "JX_DEVICE",
+            "JX_GPU_DEVICE_ID",
+            "JX_METAL_DEVICE_ID",
+            "JX_CUDA_DEVICE_ID",
+            "JX_ASCEND_DEVICE_ID",
+        ):
             os.environ.pop(key, None)
+        if str(os.environ.get("JX_GARFIELD_GPU", "")).strip().lower() in _GARFIELD_GPU_DISABLE_TOKENS:
+            os.environ.pop("JX_GARFIELD_GPU", None)
     if spec == "cpu":
         os.environ["JX_BED2BIT_GPU"] = "off"
     else:
@@ -778,6 +816,193 @@ def apply_device_env(device: str | None, *, validate: bool = True) -> str:
     return spec
 
 
+_BACKEND_DEVICE_ID_ENV: dict[str, str] = {
+    "metal": "JX_METAL_DEVICE_ID",
+    "cuda": "JX_CUDA_DEVICE_ID",
+    "ascend": "JX_ASCEND_DEVICE_ID",
+}
+
+
+def _parse_optional_nonneg_int_env(var_name: str) -> tuple[int | None, str | None]:
+    import os
+
+    raw = str(os.environ.get(var_name, "")).strip()
+    if not raw:
+        return None, None
+    try:
+        idx = int(raw)
+    except ValueError:
+        return None, f"{var_name}={raw}"
+    if idx < 0:
+        return None, f"{var_name}={raw}"
+    return idx, f"{var_name}={raw}"
+
+
+def _pick_device_by_id_env(
+    devices: Sequence[tuple],
+    *,
+    backend_filter: str | None = None,
+) -> tuple[tuple | None, str | None]:
+    if not devices:
+        return None, None
+    if backend_filter is not None:
+        backends = [str(backend_filter).lower()]
+    else:
+        backends = list(dict.fromkeys(str(dev[1]).lower() for dev in devices))
+
+    last_note: str | None = None
+    for backend in backends:
+        backend_env = _BACKEND_DEVICE_ID_ENV.get(backend)
+        idx: int | None = None
+        note: str | None = None
+        if backend_env:
+            idx, note = _parse_optional_nonneg_int_env(backend_env)
+        if note is None:
+            idx, note = _parse_optional_nonneg_int_env("JX_GPU_DEVICE_ID")
+
+        if note is not None:
+            last_note = note
+            if idx is not None:
+                for dev in devices:
+                    if str(dev[1]).lower() == backend and int(dev[2]) == idx:
+                        return dev, note
+            # Native backend falls through to the next backend if this local index is out of range.
+            continue
+
+        for dev in devices:
+            if str(dev[1]).lower() == backend:
+                return dev, None
+    return None, last_note
+
+
+def _select_device_from_list(
+    devices: Sequence[tuple],
+    *,
+    opt_in: bool = False,
+) -> tuple[tuple | None, str | None]:
+    """Select the active GPU/NPU tuple from ``bed2bit_gpu_list_devices()``."""
+    import os
+
+    if not devices:
+        return None, None
+
+    raw = ""
+    for var in ("JX_BED2BIT_GPU", "JX_DEVICE"):
+        val = str(os.environ.get(var, "")).strip().lower()
+        if val:
+            raw = val
+            break
+    if raw in _DEVICE_DISABLE_TOKENS:
+        return None, None
+    if raw in {"", "auto"}:
+        if opt_in:
+            return None, None
+        return _pick_device_by_id_env(devices, backend_filter=None)
+
+    if raw in {"gpu", "on", "1", "true", "yes", "force"}:
+        return _pick_device_by_id_env(devices, backend_filter=None)
+
+    m = _DEVICE_INDEXED_RE.match(raw)
+    if m is not None:
+        prefix, idx = m.group(1), int(m.group(2))
+        if prefix == "gpu":
+            target = f"gpu{idx}"
+            for dev in devices:
+                if str(dev[0]).lower() == target:
+                    return dev, None
+            return None, None
+        backend_target = "ascend" if prefix == "npu" else prefix
+        for dev in devices:
+            if str(dev[1]).lower() == backend_target and int(dev[2]) == idx:
+                return dev, None
+        return None, None
+
+    backend_target = "ascend" if raw in {"npu", "cann"} else raw
+    return _pick_device_by_id_env(devices, backend_filter=backend_target)
+
+
+def describe_compute_device_status(
+    *,
+    requested_device: str | None = None,
+    garfield: bool = False,
+) -> tuple[str, str | None]:
+    """Return ``(config_display, optional_warning)`` without initializing a GPU context."""
+    import os
+
+    req_spec = normalize_device_spec(requested_device) if requested_device is not None else None
+    if req_spec == "cpu":
+        return "cpu (requested via -device cpu)", None
+
+    # Honor explicit disable switches before probing devices so disabled runs
+    # never touch CUDA/Metal/Ascend drivers (e.g. Ascend temporary ACL context).
+    for var in ("JX_BED2BIT_GPU", "JX_DEVICE"):
+        raw = str(os.environ.get(var, "")).strip()
+        if raw:
+            if raw.lower() in _DEVICE_DISABLE_TOKENS:
+                warn = (
+                    f"GPU acceleration is disabled by environment variable {var}={raw}. "
+                    f"Clear {var} or pass `-device auto` to enable GPU."
+                )
+                return f"cpu (disabled by env {var}={raw})", warn
+            break
+
+    if garfield:
+        raw_gf = str(os.environ.get("JX_GARFIELD_GPU", "")).strip()
+        if raw_gf.lower() in _GARFIELD_GPU_DISABLE_TOKENS:
+            warn = (
+                f"GARFIELD GPU acceleration is disabled by environment variable "
+                f"JX_GARFIELD_GPU={raw_gf}. Clear JX_GARFIELD_GPU or pass `-device auto` to enable GPU."
+            )
+            return f"cpu (disabled by env JX_GARFIELD_GPU={raw_gf})", warn
+
+    devices: list[tuple] = []
+    try:
+        from janusx import janusx as core
+
+        if hasattr(core, "bed2bit_gpu_list_devices"):
+            devices = list(core.bed2bit_gpu_list_devices())
+    except Exception:
+        devices = []
+
+    if not devices:
+        return "cpu (no GPU/NPU detected)", None
+
+    selected, id_env_note = _select_device_from_list(devices, opt_in=False)
+    if selected is None:
+        reason = f"no matching device ({id_env_note})" if id_env_note else "no matching device"
+        warn = (
+            f"Accelerator devices were detected ({', '.join(str(d[0]) for d in devices)}), "
+            f"but the current device selector did not match any device ({reason})."
+        )
+        return f"cpu ({reason})", warn
+
+    dev_id, backend, _local_idx, dev_name = (
+        str(selected[0]),
+        str(selected[1]),
+        int(selected[2]),
+        str(selected[3]),
+    )
+    notes: list[str] = []
+    if req_spec is not None:
+        if req_spec == "auto":
+            notes.append("-device auto candidate")
+        else:
+            notes.append(f"-device {req_spec}")
+    else:
+        env_mode = ""
+        for var in ("JX_BED2BIT_GPU", "JX_DEVICE"):
+            val = str(os.environ.get(var, "")).strip()
+            if val and val.lower() != "auto":
+                env_mode = f"env {var}={val}"
+                break
+        notes.append(env_mode or "auto candidate")
+    if id_env_note:
+        notes.append(f"env {id_env_note}")
+    if garfield and str(os.environ.get("JX_GARFIELD_DISABLE_GRM_INT_GPU", "")).strip().lower() in _TRUTHY_ENV_TOKENS:
+        notes.append("grm_int CPU override via JX_GARFIELD_DISABLE_GRM_INT_GPU")
+    return f"{dev_id} ({backend}: {dev_name}; {', '.join(notes)})", None
+
+
 def resolve_active_gpu_device_tag(*, opt_in: bool = False) -> str | None:
     """Return the GPU candidate selected by device policy, if available."""
     import os
@@ -788,14 +1013,10 @@ def resolve_active_gpu_device_tag(*, opt_in: bool = False) -> str | None:
         if val:
             raw = val
             break
-    if raw in {"off", "0", "false", "no", "cpu"}:
+    if raw in _DEVICE_DISABLE_TOKENS:
         return None
-    if raw in {"", "auto"}:
-        if opt_in:
-            return None
-        mode = "auto"
-    else:
-        mode = "force"
+    if raw in {"", "auto"} and opt_in:
+        return None
 
     try:
         from janusx import janusx as core
@@ -805,32 +1026,8 @@ def resolve_active_gpu_device_tag(*, opt_in: bool = False) -> str | None:
         devices = core.bed2bit_gpu_list_devices()
     except Exception:
         return None
-    if not devices:
-        return None
-
-    if mode == "auto" or raw in {"gpu", "on", "1", "true", "yes", "force"}:
-        return str(devices[0][0])
-
-    m = _DEVICE_INDEXED_RE.match(raw)
-    if m is not None:
-        prefix, idx = m.group(1), int(m.group(2))
-        if prefix == "gpu":
-            target = f"gpu{idx}"
-            for dev_id, *_ in devices:
-                if str(dev_id).lower() == target:
-                    return str(dev_id)
-            return None
-        backend_target = "ascend" if prefix == "npu" else prefix
-        for dev_id, backend, local_idx, *_ in devices:
-            if str(backend).lower() == backend_target and int(local_idx) == idx:
-                return str(dev_id)
-        return None
-
-    backend_target = "ascend" if raw in {"npu", "cann"} else raw
-    for dev_id, backend, *_ in devices:
-        if str(backend).lower() == backend_target:
-            return str(dev_id)
-    return None
+    selected, _ = _select_device_from_list(devices, opt_in=opt_in)
+    return str(selected[0]) if selected is not None else None
 
 
 def format_gpu_device_tag(label: str, *, opt_in: bool = False, enabled: bool = True) -> str:

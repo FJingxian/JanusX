@@ -1,3 +1,4 @@
+#import <Accelerate/Accelerate.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
@@ -180,6 +181,303 @@ bool ensure_private_buffer(
     return true;
 }
 
+// Strict IEEE-754 (fastMathEnabled = NO) MSL kernel for dense grm_int pair reductions.
+// Uses exact double-float (Knuth TwoSum) accumulation so q_cell / a01 / u0 / u1 / w11 / c11 / d11
+// preserve ~48-bit precision before host native FP64 2x2 FWL scoring.
+static const char* const kMetalGrmIntPairsMsl = R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct MetalGrmIntPairsParams {
+    ulong last_mask;
+    uint n;
+    uint words;
+    uint ep_count;
+    uint n_pairs;
+    uint smin_stride;
+    uint simds_per_tg;
+};
+
+struct MetalGrmIntPairReduced {
+    float2 q_cell;
+    float2 a01_lr;
+    float2 a01_rl;
+    float2 u0;
+    float2 u1;
+    float2 w11_z_ones;
+    float2 c11;
+    float2 d11;
+    uint chosen;
+    uint _pad;
+};
+
+inline float2 df_two_sum(float a, float b) {
+    float s = a + b;
+    float bb = s - a;
+    float e = (a - (s - bb)) + (b - bb);
+    return float2(s, e);
+}
+
+inline float2 df_quick_two_sum(float a, float b) {
+    float s = a + b;
+    float e = b - (s - a);
+    return float2(s, e);
+}
+
+inline float2 df_add(float2 a, float2 b) {
+    float2 s = df_two_sum(a.x, b.x);
+    float2 t = df_two_sum(a.y, b.y);
+    s.y += t.x;
+    s = df_quick_two_sum(s.x, s.y);
+    s.y += t.y;
+    return df_quick_two_sum(s.x, s.y);
+}
+
+inline float2 simd_df_sum(float2 v) {
+    for (ushort offset = 16; offset > 0; offset >>= 1) {
+        float hi = simd_shuffle_down(v.x, offset);
+        float lo = simd_shuffle_down(v.y, offset);
+        v = df_add(v, float2(hi, lo));
+    }
+    return v;
+}
+
+inline uint popcnt64(ulong x) {
+    return popcount(uint(x)) + popcount(uint(x >> 32));
+}
+
+kernel void grm_int_score_pairs_simd(
+    device const float2* pc_df [[buffer(0)]],
+    device const float2* z_df [[buffer(1)]],
+    device const float2* py_df [[buffer(2)]],
+    device const float2* mdiag_df [[buffer(3)]],
+    device const float2* z_ones_df [[buffer(4)]],
+    device const ulong* ep_bits [[buffer(5)]],
+    device const uint* support [[buffer(6)]],
+    device const uint* pairs_ij [[buffer(7)]],
+    device MetalGrmIntPairReduced* out_pairs [[buffer(8)]],
+    constant MetalGrmIntPairsParams& params [[buffer(9)]],
+    threadgroup ushort* tg_smin [[threadgroup(0)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint pair_idx = tg_id * params.simds_per_tg + simd_id;
+    if (pair_idx >= params.n_pairs) {
+        return;
+    }
+    const uint ei = pairs_ij[pair_idx * 2u + 0u];
+    const uint ej = pairs_ij[pair_idx * 2u + 1u];
+    if (ei >= params.ep_count || ej >= params.ep_count) {
+        if (lane == 0u) {
+            out_pairs[pair_idx].chosen = 0xffffffffu;
+            out_pairs[pair_idx]._pad = 0u;
+        }
+        return;
+    }
+
+    const uint n = params.n;
+    const uint words = params.words;
+    const ulong last_mask = params.last_mask;
+    const uint half_n = n >> 1u;
+
+    device const ulong* bits_i = ep_bits + ulong(ei) * ulong(words);
+    device const ulong* bits_j = ep_bits + ulong(ej) * ulong(words);
+    device const float2* zi = z_df + ulong(ei) * ulong(n);
+    device const float2* zj = z_df + ulong(ej) * ulong(n);
+    const uint s0 = support[ei];
+    const uint s1 = support[ej];
+
+    // 1. Compute n11 across all 32 lanes and select smallest 4-cell S_min (|S_min| <= n/4).
+    uint n11_part = 0u;
+    for (uint w = lane; w < words; w += 32u) {
+        ulong inter = bits_i[w] & bits_j[w];
+        if (w + 1u == words) inter &= last_mask;
+        n11_part += popcnt64(inter);
+    }
+    const uint n11 = simd_sum(n11_part);
+
+    const uint c0 = n + n11 - s0 - s1;
+    const uint c1 = s1 - n11;
+    const uint c2 = s0 - n11;
+    const uint c3 = n11;
+    uint chosen = 0u;
+    uint best_c = c0;
+    if (c1 < best_c) { best_c = c1; chosen = 1u; }
+    if (c2 < best_c) { best_c = c2; chosen = 2u; }
+    if (c3 < best_c) { chosen = 3u; }
+
+    // 2. Compact S_min sample indices into threadgroup memory via simdgroup prefix sum.
+    threadgroup ushort* s_min = tg_smin + simd_id * params.smin_stride;
+    uint k_cnt = 0u;
+    for (uint w0 = 0u; w0 < words; w0 += 32u) {
+        const uint w = w0 + lane;
+        ulong sel = 0ull;
+        if (w < words) {
+            const ulong bl = bits_i[w];
+            const ulong br = bits_j[w];
+            if (chosen == 0u) sel = ~(bl | br);
+            else if (chosen == 1u) sel = (~bl) & br;
+            else if (chosen == 2u) sel = bl & (~br);
+            else sel = bl & br;
+            if (w + 1u == words) sel &= last_mask;
+        }
+        const uint cnt = popcnt64(sel);
+        const uint excl = simd_prefix_exclusive_sum(cnt);
+        const uint chunk_tot = simd_broadcast(excl + cnt, 31);
+        uint write_pos = k_cnt + excl;
+        const uint base = w << 6u;
+        uint lo = uint(sel);
+        while (lo != 0u) {
+            uint b = ctz(lo);
+            s_min[write_pos++] = ushort(base + b);
+            lo &= lo - 1u;
+        }
+        uint hi = uint(sel >> 32);
+        while (hi != 0u) {
+            uint b = ctz(hi);
+            s_min[write_pos++] = ushort(base + 32u + b);
+            hi &= hi - 1u;
+        }
+        k_cnt += chunk_tot;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. 2-row unrolled upper-triangular quadratic form q_cell = q_diag + 2 * q_upper.
+    float2 q_diag = float2(0.0f, 0.0f);
+    float2 q_upper = float2(0.0f, 0.0f);
+    uint a = 0u;
+    for (; a + 1u < k_cnt; a += 2u) {
+        const uint r0 = uint(s_min[a]);
+        const uint r1 = uint(s_min[a + 1u]);
+        device const float2* row0 = pc_df + ulong(r0) * ulong(n);
+        device const float2* row1 = pc_df + ulong(r1) * ulong(n);
+        if (lane == 0u) {
+            q_diag = df_add(q_diag, row0[r0]);
+            q_diag = df_add(q_diag, row1[r1]);
+            q_upper = df_add(q_upper, row0[r1]);
+        }
+        for (uint b = a + 2u + lane; b < k_cnt; b += 32u) {
+            const uint col = uint(s_min[b]);
+            q_upper = df_add(q_upper, row0[col]);
+            q_upper = df_add(q_upper, row1[col]);
+        }
+    }
+    if (a < k_cnt) {
+        const uint r0 = uint(s_min[a]);
+        device const float2* row0 = pc_df + ulong(r0) * ulong(n);
+        if (lane == 0u) {
+            q_diag = df_add(q_diag, row0[r0]);
+        }
+        for (uint b = a + 1u + lane; b < k_cnt; b += 32u) {
+            const uint col = uint(s_min[b]);
+            q_upper = df_add(q_upper, row0[col]);
+        }
+    }
+    q_upper = simd_df_sum(q_upper);
+
+    // 4. Symmetric a01_lr / a01_rl (with >n/2 complement optimization) + u0, u1, w11_z_ones, c11, d11.
+    const bool flip_i = (s0 > half_n);
+    const bool flip_j = (s1 > half_n);
+    float2 a01_lr = float2(0.0f, 0.0f);
+    float2 a01_rl = float2(0.0f, 0.0f);
+    float2 u0 = float2(0.0f, 0.0f);
+    float2 u1 = float2(0.0f, 0.0f);
+    float2 w11_z = float2(0.0f, 0.0f);
+    float2 c11 = float2(0.0f, 0.0f);
+    float2 d11 = float2(0.0f, 0.0f);
+
+    for (uint w = lane; w < words; w += 32u) {
+        const ulong bl = bits_i[w];
+        const ulong br = bits_j[w];
+        const ulong mask = (w + 1u == words) ? last_mask : ~0ull;
+        const ulong sel_i = (flip_i ? ~bl : bl) & mask;
+        const ulong sel_j = (flip_j ? ~br : br) & mask;
+        const uint base = w << 6u;
+
+        uint lo = uint(sel_i);
+        while (lo != 0u) {
+            a01_lr = df_add(a01_lr, zj[base + ctz(lo)]);
+            lo &= lo - 1u;
+        }
+        uint hi = uint(sel_i >> 32);
+        while (hi != 0u) {
+            a01_lr = df_add(a01_lr, zj[base + 32u + ctz(hi)]);
+            hi &= hi - 1u;
+        }
+
+        lo = uint(sel_j);
+        while (lo != 0u) {
+            a01_rl = df_add(a01_rl, zi[base + ctz(lo)]);
+            lo &= lo - 1u;
+        }
+        hi = uint(sel_j >> 32);
+        while (hi != 0u) {
+            a01_rl = df_add(a01_rl, zi[base + 32u + ctz(hi)]);
+            hi &= hi - 1u;
+        }
+
+        if (chosen != 3u) {
+            const ulong inter = (bl & br) & mask;
+            lo = uint(inter);
+            while (lo != 0u) {
+                const uint s = base + ctz(lo);
+                u0 = df_add(u0, zi[s]);
+                u1 = df_add(u1, zj[s]);
+                w11_z = df_add(w11_z, z_ones_df[s]);
+                c11 = df_add(c11, py_df[s]);
+                d11 = df_add(d11, mdiag_df[s]);
+                lo &= lo - 1u;
+            }
+            hi = uint(inter >> 32);
+            while (hi != 0u) {
+                const uint s = base + 32u + ctz(hi);
+                u0 = df_add(u0, zi[s]);
+                u1 = df_add(u1, zj[s]);
+                w11_z = df_add(w11_z, z_ones_df[s]);
+                c11 = df_add(c11, py_df[s]);
+                d11 = df_add(d11, mdiag_df[s]);
+                hi &= hi - 1u;
+            }
+        }
+    }
+
+    if (chosen == 3u) {
+        for (uint idx = lane; idx < k_cnt; idx += 32u) {
+            const uint s = uint(s_min[idx]);
+            u0 = df_add(u0, zi[s]);
+            u1 = df_add(u1, zj[s]);
+            w11_z = df_add(w11_z, z_ones_df[s]);
+            c11 = df_add(c11, py_df[s]);
+            d11 = df_add(d11, mdiag_df[s]);
+        }
+    }
+
+    a01_lr = simd_df_sum(a01_lr);
+    a01_rl = simd_df_sum(a01_rl);
+    u0 = simd_df_sum(u0);
+    u1 = simd_df_sum(u1);
+    w11_z = simd_df_sum(w11_z);
+    c11 = simd_df_sum(c11);
+    d11 = simd_df_sum(d11);
+
+    if (lane == 0u) {
+        MetalGrmIntPairReduced res;
+        res.q_cell = df_add(q_diag, float2(2.0f * q_upper.x, 2.0f * q_upper.y));
+        res.a01_lr = a01_lr;
+        res.a01_rl = a01_rl;
+        res.u0 = u0;
+        res.u1 = u1;
+        res.w11_z_ones = w11_z;
+        res.c11 = c11;
+        res.d11 = d11;
+        res.chosen = chosen;
+        res._pad = 0u;
+        out_pairs[pair_idx] = res;
+    }
+}
+)METAL";
+
 } // namespace
 
 struct JxMetalBed2BitCtx {
@@ -212,6 +510,7 @@ struct JxMetalBed2BitCtx {
     id<MTLComputePipelineState> pso_garfield_max6_bitset = nil;
     id<MTLComputePipelineState> pso_garfield_max6_blocks = nil;
     id<MTLComputePipelineState> pso_garfield_max6_blocks_reduce = nil;
+    id<MTLComputePipelineState> pso_grm_int_score_pairs = nil;
     std::string device_name;
     uint64_t max_working_set_bytes = 0;
 
@@ -749,6 +1048,23 @@ JxMetalBed2BitCtx* jx_metal_bed2bit_create(
             !ctx->pso_garfield_max6_blocks_reduce) {
             delete ctx;
             return nullptr;
+        }
+
+        // Compile strict IEEE-754 (fastMathEnabled = NO) library for grm_int double-float q_pairs.
+        {
+            MTLCompileOptions* opts_strict = [[MTLCompileOptions alloc] init];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            opts_strict.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+            NSError* strict_err = nil;
+            NSString* strict_src = [NSString stringWithUTF8String:kMetalGrmIntPairsMsl];
+            id<MTLLibrary> strict_lib =
+                [device newLibraryWithSource:strict_src options:opts_strict error:&strict_err];
+            if (strict_lib != nil) {
+                ctx->pso_grm_int_score_pairs =
+                    make_pso(device, strict_lib, "grm_int_score_pairs_simd", nullptr, 0u);
+            }
         }
         return ctx;
     }
@@ -4451,6 +4767,83 @@ inline bool metal_grm_int_profile_enabled() {
     return enabled;
 }
 
+inline bool metal_grm_int_env_default_true(const char* name) {
+    const char* raw = std::getenv(name);
+    if (!raw || raw[0] == '\0') return true;
+    return !(raw[0] == '0' || raw[0] == 'f' || raw[0] == 'F' || raw[0] == 'n' || raw[0] == 'N' ||
+             std::strcmp(raw, "off") == 0 || std::strcmp(raw, "OFF") == 0);
+}
+
+inline bool metal_grm_int_gpu_qpairs_enabled() {
+    static const bool enabled = metal_grm_int_env_default_true("JX_METAL_GRM_INT_GPU_QPAIRS");
+    return enabled;
+}
+
+inline bool metal_grm_int_hetero_xpc_enabled() {
+    static const bool enabled = metal_grm_int_env_default_true("JX_METAL_GRM_INT_HETERO_XPC");
+    return enabled;
+}
+
+inline uint32_t metal_grm_int_gpu_share_pct() {
+    static const uint32_t pct = []() -> uint32_t {
+        const char* raw = std::getenv("JX_METAL_GRM_INT_GPU_SHARE");
+        if (!raw || raw[0] == '\0') return 50u;
+        char* end = nullptr;
+        long v = std::strtol(raw, &end, 10);
+        if (end == raw) return 50u;
+        if (v < 0l) return 0u;
+        if (v > 100l) return 100u;
+        return static_cast<uint32_t>(v);
+    }();
+    return pct;
+}
+
+inline uint32_t metal_grm_int_bucket_m(uint32_t m, uint32_t cap) {
+    if (m <= 64u) return std::min(64u, cap);
+    return std::min(round_up_u32(m, 128u), cap);
+}
+
+struct MetalGrmIntDf {
+    float hi;
+    float lo;
+};
+static_assert(sizeof(MetalGrmIntDf) == 8u, "MetalGrmIntDf must be 8 bytes");
+
+inline MetalGrmIntDf f64_to_df(double v) {
+    const float hi = static_cast<float>(v);
+    const float lo = static_cast<float>(v - static_cast<double>(hi));
+    return MetalGrmIntDf{hi, lo};
+}
+
+inline double df_to_f64(MetalGrmIntDf v) {
+    return static_cast<double>(v.hi) + static_cast<double>(v.lo);
+}
+
+struct MetalGrmIntPairsParams {
+    uint64_t last_mask;
+    uint32_t n;
+    uint32_t words;
+    uint32_t ep_count;
+    uint32_t n_pairs;
+    uint32_t smin_stride;
+    uint32_t simds_per_tg;
+};
+static_assert(sizeof(MetalGrmIntPairsParams) == 32u, "MetalGrmIntPairsParams must be 32 bytes");
+
+struct MetalGrmIntPairReduced {
+    MetalGrmIntDf q_cell;
+    MetalGrmIntDf a01_lr;
+    MetalGrmIntDf a01_rl;
+    MetalGrmIntDf u0;
+    MetalGrmIntDf u1;
+    MetalGrmIntDf w11_z_ones;
+    MetalGrmIntDf c11;
+    MetalGrmIntDf d11;
+    uint32_t chosen;
+    uint32_t _pad;
+};
+static_assert(sizeof(MetalGrmIntPairReduced) == 72u, "MetalGrmIntPairReduced must be 72 bytes");
+
 inline uint8_t metal_grm_int_fwl_score_host(
     double a00,
     double a11,
@@ -4518,6 +4911,7 @@ inline uint8_t metal_grm_int_fwl_score_host(
 struct JxMetalGrmIntDenseCtx {
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
+    id<MTLComputePipelineState> pso_score_pairs = nil;
     std::mutex mu;
 
     uint32_t n = 0;
@@ -4535,6 +4929,12 @@ struct JxMetalGrmIntDenseCtx {
     uint32_t sub_batch_cap = 512;
     double inv_two_b = 0.0;
 
+    bool hetero_xpc = true;
+    uint32_t gpu_share_pct = 50;
+    bool gpu_qpairs_ready = false;
+    uint32_t qpairs_simds_per_tg = 0;
+    uint32_t qpairs_smin_stride = 0;
+
     double ones_z_ones = 0.0;
     double py_sum = 0.0;
     double d_tot = 0.0;
@@ -4551,6 +4951,24 @@ struct JxMetalGrmIntDenseCtx {
     id<MTLBuffer> buf_y = nil;
     std::unordered_map<uint32_t, MPSMatrixMultiplication*> mm_cache;
 
+    // Fixed double-float unified-memory Metal buffers for GPU q_pairs.
+    id<MTLBuffer> buf_pc_df = nil;
+    id<MTLBuffer> buf_py_df = nil;
+    id<MTLBuffer> buf_mdiag_df = nil;
+    id<MTLBuffer> buf_zones_df = nil;
+
+    // Dynamic reusable shared buffers for GPU q_pairs.
+    id<MTLBuffer> buf_z_df = nil;
+    size_t cap_z_df = 0;
+    id<MTLBuffer> buf_ep_bits = nil;
+    size_t cap_ep_bits = 0;
+    id<MTLBuffer> buf_support = nil;
+    size_t cap_support = 0;
+    id<MTLBuffer> buf_pairs_ij = nil;
+    size_t cap_pairs_ij = 0;
+    id<MTLBuffer> buf_pair_out = nil;
+    size_t cap_pair_out = 0;
+
     // Reusable host scratch vectors across score_batch calls.
     std::vector<uint32_t> support;
     std::vector<uint8_t> flipped;
@@ -4559,11 +4977,14 @@ struct JxMetalGrmIntDenseCtx {
     std::vector<double> a_diag;
     std::vector<double> z_sum;
     std::vector<double> z_ep;
+    std::vector<double> x_cpu_f64;
 
     // Profile accumulators.
     uint64_t prof_batches = 0;
     uint64_t prof_endpoints = 0;
     uint64_t prof_pairs = 0;
+    uint64_t prof_gpu_qpairs_batches = 0;
+    uint64_t prof_cpu_qpairs_batches = 0;
     double prof_prep_s = 0.0;
     double prof_x_pc_s = 0.0;
     double prof_z_merge_s = 0.0;
@@ -4618,10 +5039,10 @@ void* jx_metal_bed2bit_grm_int_create(
         sub_cap = std::max<uint32_t>(64u, std::min<uint32_t>(sub_cap, 2048u));
         const size_t x_bytes = static_cast<size_t>(sub_cap) * x_row_bytes;
         const size_t y_bytes = static_cast<size_t>(sub_cap) * y_row_bytes;
-        const uint64_t total_gpu_bytes =
+        const uint64_t base_gpu_bytes =
             static_cast<uint64_t>(p_bytes) + static_cast<uint64_t>(x_bytes) + static_cast<uint64_t>(y_bytes);
         const uint64_t budget_bytes = (ctx->max_working_set_bytes * 4u) / 5u;
-        if (budget_bytes > 0u && total_gpu_bytes > budget_bytes) {
+        if (budget_bytes > 0u && base_gpu_bytes > budget_bytes) {
             write_err(err_buf, err_cap, "Metal grm_int Ozaki P_C buffers exceed 80% working set budget");
             return nullptr;
         }
@@ -4645,6 +5066,7 @@ void* jx_metal_bed2bit_grm_int_create(
         auto* g = new JxMetalGrmIntDenseCtx();
         g->device = ctx->device;
         g->queue = queue;
+        g->pso_score_pairs = ctx->pso_grm_int_score_pairs;
         g->n = n;
         g->words = (n + 63u) / 64u;
         g->last_mask = (n % 64u == 0u) ? ~0ull : ((1ull << (n % 64u)) - 1ull);
@@ -4659,6 +5081,8 @@ void* jx_metal_bed2bit_grm_int_create(
         g->y_row_stride = y_row_stride;
         g->sub_batch_cap = sub_cap;
         g->inv_two_b = std::ldexp(1.0, -static_cast<int>(b));
+        g->hetero_xpc = metal_grm_int_hetero_xpc_enabled();
+        g->gpu_share_pct = metal_grm_int_gpu_share_pct();
         g->ones_z_ones = ones_z_ones;
         g->py_sum = py_sum;
         g->d_tot = d_tot;
@@ -4673,13 +5097,15 @@ void* jx_metal_bed2bit_grm_int_create(
         g->z_ones.assign(z_ones, z_ones + n);
         g->col_scale0.assign(n, 0.0);
 
+        dispatch_queue_t dqueue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+
         // Slice P_C column-by-column into n_slices exact b-bit integer FP32 slices.
         float* p_dst = static_cast<float*>([buf_p_all contents]);
         std::memset(p_dst, 0, p_bytes);
         double* col_scale0_ptr = g->col_scale0.data();
         const double inv_2b = g->inv_two_b;
         const int b_int = static_cast<int>(b);
-        dispatch_apply(static_cast<size_t>(n), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t j_sz) {
+        dispatch_apply(static_cast<size_t>(n), dqueue, ^(size_t j_sz) {
             const uint32_t j = static_cast<uint32_t>(j_sz);
             double max_abs = 0.0;
             for (uint32_t i = 0u; i < n; ++i) {
@@ -4705,6 +5131,63 @@ void* jx_metal_bed2bit_grm_int_create(
                 }
             }
         });
+
+        // Optionally initialize Metal double-float GPU q_pairs buffers if enabled,
+        // threadgroup memory fits within 32 KiB, and total GPU memory fits within 80% budget.
+        if (metal_grm_int_gpu_qpairs_enabled() && g->pso_score_pairs != nil) {
+            const uint32_t smin_stride = round_up_u32((n / 4u) + 1u, 16u);
+            const size_t per_simd_tg_bytes = static_cast<size_t>(smin_stride) * sizeof(uint16_t);
+            uint32_t simds_per_tg = 0u;
+            if (per_simd_tg_bytes * 4u <= 32768u) simds_per_tg = 4u;
+            else if (per_simd_tg_bytes * 2u <= 32768u) simds_per_tg = 2u;
+            else if (per_simd_tg_bytes <= 32768u) simds_per_tg = 1u;
+
+            const size_t pc_df_bytes = nn * sizeof(MetalGrmIntDf);
+            const size_t vec_df_bytes = static_cast<size_t>(n) * sizeof(MetalGrmIntDf);
+            const uint64_t qpairs_fixed_bytes =
+                static_cast<uint64_t>(pc_df_bytes) + 3ull * static_cast<uint64_t>(vec_df_bytes);
+            const bool within_budget =
+                (budget_bytes == 0u) || (base_gpu_bytes + qpairs_fixed_bytes <= budget_bytes);
+
+            if (simds_per_tg > 0u && within_budget) {
+                id<MTLBuffer> buf_pc_df =
+                    [ctx->device newBufferWithLength:std::max<size_t>(pc_df_bytes, 64u)
+                                             options:MTLResourceStorageModeShared];
+                id<MTLBuffer> buf_py_df =
+                    [ctx->device newBufferWithLength:std::max<size_t>(vec_df_bytes, 64u)
+                                             options:MTLResourceStorageModeShared];
+                id<MTLBuffer> buf_mdiag_df =
+                    [ctx->device newBufferWithLength:std::max<size_t>(vec_df_bytes, 64u)
+                                             options:MTLResourceStorageModeShared];
+                id<MTLBuffer> buf_zones_df =
+                    [ctx->device newBufferWithLength:std::max<size_t>(vec_df_bytes, 64u)
+                                             options:MTLResourceStorageModeShared];
+                if (buf_pc_df != nil && buf_py_df != nil && buf_mdiag_df != nil && buf_zones_df != nil) {
+                    auto* pc_df_dst = static_cast<MetalGrmIntDf*>([buf_pc_df contents]);
+                    dispatch_apply(static_cast<size_t>(n), dqueue, ^(size_t i_sz) {
+                        const size_t row_off = i_sz * static_cast<size_t>(n);
+                        for (uint32_t j = 0u; j < n; ++j) {
+                            pc_df_dst[row_off + j] = f64_to_df(p_c[row_off + j]);
+                        }
+                    });
+                    auto* py_df_dst = static_cast<MetalGrmIntDf*>([buf_py_df contents]);
+                    auto* mdiag_df_dst = static_cast<MetalGrmIntDf*>([buf_mdiag_df contents]);
+                    auto* zones_df_dst = static_cast<MetalGrmIntDf*>([buf_zones_df contents]);
+                    for (uint32_t i = 0u; i < n; ++i) {
+                        py_df_dst[i] = f64_to_df(projected_y[i]);
+                        mdiag_df_dst[i] = f64_to_df(metric_diag[i]);
+                        zones_df_dst[i] = f64_to_df(z_ones[i]);
+                    }
+                    g->buf_pc_df = buf_pc_df;
+                    g->buf_py_df = buf_py_df;
+                    g->buf_mdiag_df = buf_mdiag_df;
+                    g->buf_zones_df = buf_zones_df;
+                    g->qpairs_simds_per_tg = simds_per_tg;
+                    g->qpairs_smin_stride = smin_stride;
+                    g->gpu_qpairs_ready = true;
+                }
+            }
+        }
         return g;
     }
 }
@@ -4716,10 +5199,15 @@ void jx_metal_bed2bit_grm_int_destroy(void* raw) {
         if (metal_grm_int_profile_enabled() && g->prof_batches > 0u) {
             std::fprintf(
                 stderr,
-                "[GRM-INT-METAL] n=%u mode=ozaki_f32 slices=%u b=%u batches=%llu endpoints=%llu pairs=%llu total=%.3fs (prep=%.3fs x_pc=%.3fs z_merge=%.3fs q_pairs=%.3fs)\n",
+                "[GRM-INT-METAL] n=%u mode=ozaki_f32 slices=%u b=%u hetero_xpc=%u gpu_share=%u%% gpu_qpairs=%u(%llu/%llu) batches=%llu endpoints=%llu pairs=%llu total=%.3fs (prep=%.3fs x_pc=%.3fs z_merge=%.3fs q_pairs=%.3fs)\n",
                 g->n,
                 g->n_slices,
                 g->slice_bits,
+                g->hetero_xpc ? 1u : 0u,
+                g->gpu_share_pct,
+                g->gpu_qpairs_ready ? 1u : 0u,
+                static_cast<unsigned long long>(g->prof_gpu_qpairs_batches),
+                static_cast<unsigned long long>(g->prof_batches),
                 static_cast<unsigned long long>(g->prof_batches),
                 static_cast<unsigned long long>(g->prof_endpoints),
                 static_cast<unsigned long long>(g->prof_pairs),
@@ -4776,6 +5264,29 @@ int jx_metal_bed2bit_grm_int_score_batch(
         g->z_sum.resize(ep_count);
         g->z_ep.resize(static_cast<size_t>(ep_count) * static_cast<size_t>(n));
 
+        // Decide whether this batch uses Metal GPU q_pairs (small batches stay on CPU to avoid CB overhead).
+        bool use_gpu_qpairs = g->gpu_qpairs_ready && (n_pairs >= 64u);
+        MetalGrmIntDf* z_df_ptr = nullptr;
+        if (use_gpu_qpairs) {
+            const size_t z_df_bytes =
+                static_cast<size_t>(ep_count) * static_cast<size_t>(n) * sizeof(MetalGrmIntDf);
+            const size_t ep_bits_bytes =
+                static_cast<size_t>(ep_count) * static_cast<size_t>(words) * sizeof(uint64_t);
+            const size_t support_bytes = static_cast<size_t>(ep_count) * sizeof(uint32_t);
+            const size_t pairs_ij_bytes = static_cast<size_t>(n_pairs) * 2u * sizeof(uint32_t);
+            const size_t pair_out_bytes =
+                static_cast<size_t>(n_pairs) * sizeof(MetalGrmIntPairReduced);
+            if (ensure_shared_buffer(g->device, g->buf_z_df, g->cap_z_df, z_df_bytes, nullptr, 0u) &&
+                ensure_shared_buffer(g->device, g->buf_ep_bits, g->cap_ep_bits, ep_bits_bytes, nullptr, 0u) &&
+                ensure_shared_buffer(g->device, g->buf_support, g->cap_support, support_bytes, nullptr, 0u) &&
+                ensure_shared_buffer(g->device, g->buf_pairs_ij, g->cap_pairs_ij, pairs_ij_bytes, nullptr, 0u) &&
+                ensure_shared_buffer(g->device, g->buf_pair_out, g->cap_pair_out, pair_out_bytes, nullptr, 0u)) {
+                z_df_ptr = static_cast<MetalGrmIntDf*>([g->buf_z_df contents]);
+            } else {
+                use_gpu_qpairs = false;
+            }
+        }
+
         float* x_buf_ptr = static_cast<float*>([g->buf_x contents]);
         const float* y_buf_ptr = static_cast<const float*>([g->buf_y contents]);
         uint32_t* support_ptr = g->support.data();
@@ -4795,6 +5306,8 @@ int jx_metal_bed2bit_grm_int_score_batch(
         const size_t x_row_bytes = g->x_row_bytes;
         const size_t p_row_bytes = g->p_row_bytes;
         const size_t y_row_bytes = g->y_row_bytes;
+        const bool hetero_xpc = g->hetero_xpc;
+        const uint32_t gpu_share = g->gpu_share_pct;
         dispatch_queue_t dqueue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
 
         MPSMatrixDescriptor* desc_p = [MPSMatrixDescriptor
@@ -4810,150 +5323,288 @@ int jx_metal_bed2bit_grm_int_score_batch(
 
         for (uint32_t e0 = 0u; e0 < ep_count; e0 += g->sub_batch_cap) {
             const uint32_t cur_e = std::min(g->sub_batch_cap, ep_count - e0);
+            uint32_t gpu_e = cur_e;
+            uint32_t cpu_e = 0u;
+            if (hetero_xpc && cur_e >= 64u && gpu_share < 100u) {
+                uint32_t raw_gpu_e = (cur_e * gpu_share) / 100u;
+                if (raw_gpu_e >= 64u && cur_e >= 256u) {
+                    const uint32_t snapped = ((raw_gpu_e + 64u) / 128u) * 128u;
+                    raw_gpu_e = std::min(std::max(snapped, 128u), cur_e);
+                }
+                gpu_e = raw_gpu_e;
+                cpu_e = cur_e - gpu_e;
+            }
+            const uint32_t m_bucket =
+                (gpu_e > 0u) ? metal_grm_int_bucket_m(gpu_e, g->sub_batch_cap) : 0u;
+
             const auto t_p0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
-            // 1. Parallel endpoint prep & X_eff unpack into aligned unified-memory buf_x.
-            dispatch_apply(static_cast<size_t>(cur_e), dqueue, ^(size_t le_sz) {
-                const uint32_t le = static_cast<uint32_t>(le_sz);
-                const uint32_t e = e0 + le;
-                const uint64_t* row_bits = ep_bits + static_cast<size_t>(e) * words;
-                uint32_t sup = 0u;
-                double bv = 0.0;
-                double dv = 0.0;
-                for (uint32_t w = 0u; w < words; ++w) {
-                    uint64_t bits = row_bits[w];
-                    if (w + 1u == words) bits &= last_mask;
-                    sup += static_cast<uint32_t>(__builtin_popcountll(bits));
-                    const uint32_t base = w << 6u;
-                    while (bits != 0ull) {
-                        const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bits));
-                        const uint32_t idx = base + bit;
-                        bv += py_ptr[idx];
-                        dv += mdiag_ptr[idx];
-                        bits &= bits - 1ull;
+            // 1. Prep GPU slice [0, gpu_e) into aligned unified-memory buf_x (zero-pad to m_bucket).
+            if (gpu_e > 0u) {
+                dispatch_apply(static_cast<size_t>(gpu_e), dqueue, ^(size_t le_sz) {
+                    const uint32_t le = static_cast<uint32_t>(le_sz);
+                    const uint32_t e = e0 + le;
+                    const uint64_t* row_bits = ep_bits + static_cast<size_t>(e) * words;
+                    uint32_t sup = 0u;
+                    double bv = 0.0;
+                    double dv = 0.0;
+                    for (uint32_t w = 0u; w < words; ++w) {
+                        uint64_t bits = row_bits[w];
+                        if (w + 1u == words) bits &= last_mask;
+                        sup += static_cast<uint32_t>(__builtin_popcountll(bits));
+                        const uint32_t base = w << 6u;
+                        while (bits != 0ull) {
+                            const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bits));
+                            const uint32_t idx = base + bit;
+                            bv += py_ptr[idx];
+                            dv += mdiag_ptr[idx];
+                            bits &= bits - 1ull;
+                        }
                     }
-                }
-                const uint8_t fl = (sup > half_n) ? 1u : 0u;
-                support_ptr[e] = sup;
-                flipped_ptr[e] = fl;
-                b_ep_ptr[e] = bv;
-                d_ep_ptr[e] = dv;
+                    const uint8_t fl = (sup > half_n) ? 1u : 0u;
+                    support_ptr[e] = sup;
+                    flipped_ptr[e] = fl;
+                    b_ep_ptr[e] = bv;
+                    d_ep_ptr[e] = dv;
 
-                float* x_row = x_buf_ptr + static_cast<size_t>(le) * x_row_stride;
-                const float one_val = (fl != 0u) ? 0.0f : 1.0f;
-                const float zero_val = (fl != 0u) ? 1.0f : 0.0f;
-                for (uint32_t w = 0u; w < words; ++w) {
-                    uint64_t bits = row_bits[w];
-                    if (w + 1u == words) bits &= last_mask;
-                    const uint32_t base = w << 6u;
-                    const uint32_t lim = std::min<uint32_t>(64u, n - base);
-                    for (uint32_t k = 0u; k < lim; ++k) {
-                        x_row[base + k] = ((bits >> k) & 1ull) ? one_val : zero_val;
+                    float* x_row = x_buf_ptr + static_cast<size_t>(le) * x_row_stride;
+                    const float one_val = (fl != 0u) ? 0.0f : 1.0f;
+                    const float zero_val = (fl != 0u) ? 1.0f : 0.0f;
+                    for (uint32_t w = 0u; w < words; ++w) {
+                        uint64_t bits = row_bits[w];
+                        if (w + 1u == words) bits &= last_mask;
+                        const uint32_t base = w << 6u;
+                        const uint32_t lim = std::min<uint32_t>(64u, n - base);
+                        for (uint32_t k = 0u; k < lim; ++k) {
+                            x_row[base + k] = ((bits >> k) & 1ull) ? one_val : zero_val;
+                        }
                     }
+                    for (size_t pad = n; pad < x_row_stride; ++pad) {
+                        x_row[pad] = 0.0f;
+                    }
+                });
+                if (m_bucket > gpu_e) {
+                    std::memset(
+                        x_buf_ptr + static_cast<size_t>(gpu_e) * x_row_stride,
+                        0,
+                        static_cast<size_t>(m_bucket - gpu_e) * x_row_bytes
+                    );
                 }
-                for (size_t pad = n; pad < x_row_stride; ++pad) {
-                    x_row[pad] = 0.0f;
-                }
-            });
+            }
 
             const auto t_g0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (prof) g->prof_prep_s += std::chrono::duration<double>(t_g0 - t_p0).count();
 
-            // 2. Exact FP32 Ozaki GEMM: Y_all[cur_e, n_slices * n] = X_eff[cur_e, n] @ P_all[n, n_slices * n].
-            MPSMatrixMultiplication* mm = nil;
-            auto it = g->mm_cache.find(cur_e);
-            if (it != g->mm_cache.end()) {
-                mm = it->second;
-            } else {
-                mm = [[MPSMatrixMultiplication alloc]
-                    initWithDevice:g->device
-                     transposeLeft:NO
-                    transposeRight:NO
-                        resultRows:cur_e
-                     resultColumns:p_cols
-                   interiorColumns:n
-                             alpha:1.0
-                              beta:0.0];
-                if (mm == nil) {
-                    write_err(err_buf, err_cap, "Metal failed to create MPSMatrixMultiplication for grm_int");
+            // 2a. Launch bucketed Metal MPS Ozaki GEMM asynchronously for [0, gpu_e).
+            id<MTLCommandBuffer> cb = nil;
+            if (gpu_e > 0u) {
+                MPSMatrixMultiplication* mm = nil;
+                auto it = g->mm_cache.find(m_bucket);
+                if (it != g->mm_cache.end()) {
+                    mm = it->second;
+                } else {
+                    mm = [[MPSMatrixMultiplication alloc]
+                        initWithDevice:g->device
+                         transposeLeft:NO
+                        transposeRight:NO
+                            resultRows:m_bucket
+                         resultColumns:p_cols
+                       interiorColumns:n
+                                 alpha:1.0
+                                  beta:0.0];
+                    if (mm == nil) {
+                        write_err(err_buf, err_cap, "Metal failed to create MPSMatrixMultiplication for grm_int");
+                        return -4;
+                    }
+                    g->mm_cache.emplace(m_bucket, mm);
+                }
+                MPSMatrixDescriptor* desc_x = [MPSMatrixDescriptor
+                    matrixDescriptorWithRows:m_bucket
+                                     columns:n
+                                    rowBytes:x_row_bytes
+                                    dataType:MPSDataTypeFloat32];
+                MPSMatrixDescriptor* desc_y = [MPSMatrixDescriptor
+                    matrixDescriptorWithRows:m_bucket
+                                     columns:p_cols
+                                    rowBytes:y_row_bytes
+                                    dataType:MPSDataTypeFloat32];
+                MPSMatrix* mat_x = [[MPSMatrix alloc] initWithBuffer:g->buf_x descriptor:desc_x];
+                MPSMatrix* mat_y = [[MPSMatrix alloc] initWithBuffer:g->buf_y descriptor:desc_y];
+                if (mat_x == nil || mat_y == nil) {
+                    write_err(err_buf, err_cap, "Metal failed to create MPSMatrix for grm_int X/Y");
                     return -4;
                 }
-                if (g->mm_cache.size() < 32u) {
-                    g->mm_cache.emplace(cur_e, mm);
+
+                cb = [g->queue commandBuffer];
+                if (cb == nil) {
+                    write_err(err_buf, err_cap, "Metal failed to create grm_int command buffer");
+                    return -5;
                 }
-            }
-            MPSMatrixDescriptor* desc_x = [MPSMatrixDescriptor
-                matrixDescriptorWithRows:cur_e
-                                 columns:n
-                                rowBytes:x_row_bytes
-                                dataType:MPSDataTypeFloat32];
-            MPSMatrixDescriptor* desc_y = [MPSMatrixDescriptor
-                matrixDescriptorWithRows:cur_e
-                                 columns:p_cols
-                                rowBytes:y_row_bytes
-                                dataType:MPSDataTypeFloat32];
-            MPSMatrix* mat_x = [[MPSMatrix alloc] initWithBuffer:g->buf_x descriptor:desc_x];
-            MPSMatrix* mat_y = [[MPSMatrix alloc] initWithBuffer:g->buf_y descriptor:desc_y];
-            if (mat_x == nil || mat_y == nil) {
-                write_err(err_buf, err_cap, "Metal failed to create MPSMatrix for grm_int X/Y");
-                return -4;
+                [mm encodeToCommandBuffer:cb leftMatrix:mat_x rightMatrix:mat_p resultMatrix:mat_y];
+                [cb commit];
             }
 
-            id<MTLCommandBuffer> cb = [g->queue commandBuffer];
-            if (cb == nil) {
-                write_err(err_buf, err_cap, "Metal failed to create grm_int command buffer");
-                return -5;
+            // 2b. Concurrently execute CPU Accelerate AMX FP64 dgemm + post-processing for [gpu_e, cur_e).
+            if (cpu_e > 0u) {
+                g->x_cpu_f64.resize(static_cast<size_t>(cpu_e) * static_cast<size_t>(n));
+                double* x_cpu_ptr = g->x_cpu_f64.data();
+                const uint32_t cpu_e0 = e0 + gpu_e;
+
+                dispatch_apply(static_cast<size_t>(cpu_e), dqueue, ^(size_t ce_sz) {
+                    const uint32_t ce = static_cast<uint32_t>(ce_sz);
+                    const uint32_t e = cpu_e0 + ce;
+                    const uint64_t* row_bits = ep_bits + static_cast<size_t>(e) * words;
+                    uint32_t sup = 0u;
+                    double bv = 0.0;
+                    double dv = 0.0;
+                    for (uint32_t w = 0u; w < words; ++w) {
+                        uint64_t bits = row_bits[w];
+                        if (w + 1u == words) bits &= last_mask;
+                        sup += static_cast<uint32_t>(__builtin_popcountll(bits));
+                        const uint32_t base = w << 6u;
+                        while (bits != 0ull) {
+                            const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bits));
+                            const uint32_t idx = base + bit;
+                            bv += py_ptr[idx];
+                            dv += mdiag_ptr[idx];
+                            bits &= bits - 1ull;
+                        }
+                    }
+                    const uint8_t fl = (sup > half_n) ? 1u : 0u;
+                    support_ptr[e] = sup;
+                    flipped_ptr[e] = fl;
+                    b_ep_ptr[e] = bv;
+                    d_ep_ptr[e] = dv;
+
+                    double* x_row = x_cpu_ptr + static_cast<size_t>(ce) * static_cast<size_t>(n);
+                    const double one_val = (fl != 0u) ? 0.0 : 1.0;
+                    const double zero_val = (fl != 0u) ? 1.0 : 0.0;
+                    for (uint32_t w = 0u; w < words; ++w) {
+                        uint64_t bits = row_bits[w];
+                        if (w + 1u == words) bits &= last_mask;
+                        const uint32_t base = w << 6u;
+                        const uint32_t lim = std::min<uint32_t>(64u, n - base);
+                        for (uint32_t k = 0u; k < lim; ++k) {
+                            x_row[base + k] = ((bits >> k) & 1ull) ? one_val : zero_val;
+                        }
+                    }
+                });
+
+                double* z_cpu_dst = z_ep_ptr + static_cast<size_t>(cpu_e0) * static_cast<size_t>(n);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                cblas_dgemm(
+                    CblasRowMajor,
+                    CblasNoTrans,
+                    CblasNoTrans,
+                    static_cast<int>(cpu_e),
+                    static_cast<int>(n),
+                    static_cast<int>(n),
+                    1.0,
+                    x_cpu_ptr,
+                    static_cast<int>(n),
+                    pc_ptr,
+                    static_cast<int>(n),
+                    0.0,
+                    z_cpu_dst,
+                    static_cast<int>(n)
+                );
+#pragma clang diagnostic pop
+
+                dispatch_apply(static_cast<size_t>(cpu_e), dqueue, ^(size_t ce_sz) {
+                    const uint32_t ce = static_cast<uint32_t>(ce_sz);
+                    const uint32_t e = cpu_e0 + ce;
+                    double* z_row = z_ep_ptr + static_cast<size_t>(e) * static_cast<size_t>(n);
+                    MetalGrmIntDf* z_df_row =
+                        z_df_ptr ? (z_df_ptr + static_cast<size_t>(e) * static_cast<size_t>(n)) : nullptr;
+                    const bool fl = (flipped_ptr[e] != 0u);
+                    double z_sum_acc = 0.0;
+                    for (uint32_t j = 0u; j < n; ++j) {
+                        double zv = z_row[j];
+                        if (fl) {
+                            zv = z_ones_ptr[j] - zv;
+                            z_row[j] = zv;
+                        }
+                        z_sum_acc += zv;
+                        if (z_df_row) {
+                            z_df_row[j] = f64_to_df(zv);
+                        }
+                    }
+                    z_sum_ptr[e] = z_sum_acc;
+                    const uint64_t* row_bits = ep_bits + static_cast<size_t>(e) * words;
+                    double a_acc = 0.0;
+                    for (uint32_t w = 0u; w < words; ++w) {
+                        uint64_t bits = row_bits[w];
+                        if (w + 1u == words) bits &= last_mask;
+                        const uint32_t base = w << 6u;
+                        while (bits != 0ull) {
+                            const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bits));
+                            a_acc += z_row[base + bit];
+                            bits &= bits - 1ull;
+                        }
+                    }
+                    a_diag_ptr[e] = a_acc;
+                });
             }
-            [mm encodeToCommandBuffer:cb leftMatrix:mat_x rightMatrix:mat_p resultMatrix:mat_y];
-            [cb commit];
-            [cb waitUntilCompleted];
-            if ([cb status] != MTLCommandBufferStatusCompleted) {
-                NSError* err = [cb error];
-                std::string msg = "Metal grm_int MPSMatrixMultiplication failed";
-                if (err != nil) {
-                    msg += ": ";
-                    msg += [[err localizedDescription] UTF8String];
+
+            // 2c. Wait for GPU Ozaki GEMM completion.
+            if (cb != nil) {
+                [cb waitUntilCompleted];
+                if ([cb status] != MTLCommandBufferStatusCompleted) {
+                    NSError* err = [cb error];
+                    std::string msg = "Metal grm_int MPSMatrixMultiplication failed";
+                    if (err != nil) {
+                        msg += ": ";
+                        msg += [[err localizedDescription] UTF8String];
+                    }
+                    write_err(err_buf, err_cap, msg);
+                    return -6;
                 }
-                write_err(err_buf, err_cap, msg);
-                return -6;
             }
 
             const auto t_m0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (prof) g->prof_x_pc_s += std::chrono::duration<double>(t_m0 - t_g0).count();
 
-            // 3. Parallel exact FP64 Horner reconstruction of Z[e, :], z_sum[e], and a_diag[e] = x_e' Z[e].
-            dispatch_apply(static_cast<size_t>(cur_e), dqueue, ^(size_t le_sz) {
-                const uint32_t le = static_cast<uint32_t>(le_sz);
-                const uint32_t e = e0 + le;
-                const float* y_row = y_buf_ptr + static_cast<size_t>(le) * y_row_stride;
-                double* z_row = z_ep_ptr + static_cast<size_t>(e) * n;
-                const bool fl = (flipped_ptr[e] != 0u);
-                double z_sum_acc = 0.0;
-                for (uint32_t j = 0u; j < n; ++j) {
-                    double acc = static_cast<double>(y_row[static_cast<size_t>(n_slices - 1u) * n + j]);
-                    for (int s = static_cast<int>(n_slices) - 2; s >= 0; --s) {
-                        acc = acc * inv_2b + static_cast<double>(y_row[static_cast<size_t>(s) * n + j]);
+            // 3. Parallel exact FP64 Horner reconstruction for GPU slice [0, gpu_e).
+            if (gpu_e > 0u) {
+                dispatch_apply(static_cast<size_t>(gpu_e), dqueue, ^(size_t le_sz) {
+                    const uint32_t le = static_cast<uint32_t>(le_sz);
+                    const uint32_t e = e0 + le;
+                    const float* y_row = y_buf_ptr + static_cast<size_t>(le) * y_row_stride;
+                    double* z_row = z_ep_ptr + static_cast<size_t>(e) * static_cast<size_t>(n);
+                    MetalGrmIntDf* z_df_row =
+                        z_df_ptr ? (z_df_ptr + static_cast<size_t>(e) * static_cast<size_t>(n)) : nullptr;
+                    const bool fl = (flipped_ptr[e] != 0u);
+                    double z_sum_acc = 0.0;
+                    for (uint32_t j = 0u; j < n; ++j) {
+                        double acc = static_cast<double>(y_row[static_cast<size_t>(n_slices - 1u) * n + j]);
+                        for (int s = static_cast<int>(n_slices) - 2; s >= 0; --s) {
+                            acc = acc * inv_2b + static_cast<double>(y_row[static_cast<size_t>(s) * n + j]);
+                        }
+                        double zv = acc * col_scale0_ptr[j];
+                        if (fl) zv = z_ones_ptr[j] - zv;
+                        z_row[j] = zv;
+                        z_sum_acc += zv;
+                        if (z_df_row) {
+                            z_df_row[j] = f64_to_df(zv);
+                        }
                     }
-                    double zv = acc * col_scale0_ptr[j];
-                    if (fl) zv = z_ones_ptr[j] - zv;
-                    z_row[j] = zv;
-                    z_sum_acc += zv;
-                }
-                z_sum_ptr[e] = z_sum_acc;
-                const uint64_t* row_bits = ep_bits + static_cast<size_t>(e) * words;
-                double a_acc = 0.0;
-                for (uint32_t w = 0u; w < words; ++w) {
-                    uint64_t bits = row_bits[w];
-                    if (w + 1u == words) bits &= last_mask;
-                    const uint32_t base = w << 6u;
-                    while (bits != 0ull) {
-                        const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bits));
-                        a_acc += z_row[base + bit];
-                        bits &= bits - 1ull;
+                    z_sum_ptr[e] = z_sum_acc;
+                    const uint64_t* row_bits = ep_bits + static_cast<size_t>(e) * words;
+                    double a_acc = 0.0;
+                    for (uint32_t w = 0u; w < words; ++w) {
+                        uint64_t bits = row_bits[w];
+                        if (w + 1u == words) bits &= last_mask;
+                        const uint32_t base = w << 6u;
+                        while (bits != 0ull) {
+                            const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bits));
+                            a_acc += z_row[base + bit];
+                            bits &= bits - 1ull;
+                        }
                     }
-                }
-                a_diag_ptr[e] = a_acc;
-            });
+                    a_diag_ptr[e] = a_acc;
+                });
+            }
 
             if (prof) {
                 const auto t_m1 = std::chrono::steady_clock::now();
@@ -4961,190 +5612,326 @@ int jx_metal_bed2bit_grm_int_score_batch(
             }
         }
 
-        // 4. Parallel exact FP64 4-cell min-cell q_cell + centered interaction FWL scoring.
+        // 4. 4-cell min-cell q_cell + centered interaction FWL scoring (Metal GPU simdgroup or CPU fallback).
         const auto t_q0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const double ones_z_ones = g->ones_z_ones;
         const double py_sum = g->py_sum;
         const double d_tot = g->d_tot;
         const double inv_n = 1.0 / static_cast<double>(n);
-        const size_t chunk_pairs = 256u;
-        const size_t n_chunks = (static_cast<size_t>(n_pairs) + chunk_pairs - 1u) / chunk_pairs;
-        dispatch_apply(n_chunks, dqueue, ^(size_t c_idx) {
-            const uint32_t p_start = static_cast<uint32_t>(c_idx * chunk_pairs);
-            const uint32_t p_end = std::min<uint32_t>(n_pairs, p_start + static_cast<uint32_t>(chunk_pairs));
-            std::vector<uint32_t> active_idx;
-            active_idx.reserve(n / 4u + 1u);
 
-            auto sum_over_bits = [&](const uint64_t* rbits, const double* vec, double vec_sum, uint32_t sup) -> double {
-                if (sup <= half_n) {
-                    double acc = 0.0;
+        bool ran_gpu_qpairs = false;
+        if (use_gpu_qpairs) {
+            std::memcpy(
+                [g->buf_ep_bits contents],
+                ep_bits,
+                static_cast<size_t>(ep_count) * static_cast<size_t>(words) * sizeof(uint64_t)
+            );
+            std::memcpy(
+                [g->buf_support contents],
+                support_ptr,
+                static_cast<size_t>(ep_count) * sizeof(uint32_t)
+            );
+            std::memcpy(
+                [g->buf_pairs_ij contents],
+                pairs_ij,
+                static_cast<size_t>(n_pairs) * 2u * sizeof(uint32_t)
+            );
+
+            id<MTLCommandBuffer> cb_q = [g->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc_q = (cb_q != nil) ? [cb_q computeCommandEncoder] : nil;
+            if (cb_q != nil && enc_q != nil) {
+                const uint32_t simds_per_tg = g->qpairs_simds_per_tg;
+                const uint32_t smin_stride = g->qpairs_smin_stride;
+                MetalGrmIntPairsParams params{
+                    last_mask, n, words, ep_count, n_pairs, smin_stride, simds_per_tg
+                };
+                const NSUInteger tg_bytes =
+                    static_cast<NSUInteger>(simds_per_tg) * static_cast<NSUInteger>(smin_stride) * sizeof(uint16_t);
+                const NSUInteger n_tgs =
+                    (static_cast<NSUInteger>(n_pairs) + simds_per_tg - 1u) / simds_per_tg;
+
+                [enc_q setComputePipelineState:g->pso_score_pairs];
+                [enc_q setBuffer:g->buf_pc_df offset:0 atIndex:0];
+                [enc_q setBuffer:g->buf_z_df offset:0 atIndex:1];
+                [enc_q setBuffer:g->buf_py_df offset:0 atIndex:2];
+                [enc_q setBuffer:g->buf_mdiag_df offset:0 atIndex:3];
+                [enc_q setBuffer:g->buf_zones_df offset:0 atIndex:4];
+                [enc_q setBuffer:g->buf_ep_bits offset:0 atIndex:5];
+                [enc_q setBuffer:g->buf_support offset:0 atIndex:6];
+                [enc_q setBuffer:g->buf_pairs_ij offset:0 atIndex:7];
+                [enc_q setBuffer:g->buf_pair_out offset:0 atIndex:8];
+                [enc_q setBytes:&params length:sizeof(params) atIndex:9];
+                [enc_q setThreadgroupMemoryLength:tg_bytes atIndex:0];
+                [enc_q dispatchThreadgroups:MTLSizeMake(n_tgs, 1u, 1u)
+                      threadsPerThreadgroup:MTLSizeMake(32u * simds_per_tg, 1u, 1u)];
+                [enc_q endEncoding];
+                [cb_q commit];
+                [cb_q waitUntilCompleted];
+                if ([cb_q status] == MTLCommandBufferStatusCompleted) {
+                    ran_gpu_qpairs = true;
+                }
+            }
+        }
+
+        if (ran_gpu_qpairs) {
+            const auto* red_ptr = static_cast<const MetalGrmIntPairReduced*>([g->buf_pair_out contents]);
+            const size_t chunk_pairs = 512u;
+            const size_t n_chunks = (static_cast<size_t>(n_pairs) + chunk_pairs - 1u) / chunk_pairs;
+            dispatch_apply(n_chunks, dqueue, ^(size_t c_idx) {
+                const uint32_t p_start = static_cast<uint32_t>(c_idx * chunk_pairs);
+                const uint32_t p_end =
+                    std::min<uint32_t>(n_pairs, p_start + static_cast<uint32_t>(chunk_pairs));
+                for (uint32_t p = p_start; p < p_end; ++p) {
+                    const MetalGrmIntPairReduced& r = red_ptr[p];
+                    if (r.chosen > 3u) {
+                        out_chisq[p] = std::nan("");
+                        out_status[p] = 3u;
+                        continue;
+                    }
+                    const uint32_t ei = pairs_ij[static_cast<size_t>(p) * 2u + 0u];
+                    const uint32_t ej = pairs_ij[static_cast<size_t>(p) * 2u + 1u];
+                    const uint32_t s0 = support_ptr[ei];
+                    const uint32_t s1 = support_ptr[ej];
+                    const double m0 = static_cast<double>(s0) * inv_n;
+                    const double m1 = static_cast<double>(s1) * inv_n;
+                    const double a00 = a_diag_ptr[ei];
+                    const double a11 = a_diag_ptr[ej];
+                    const double b0 = b_ep_ptr[ei];
+                    const double b1 = b_ep_ptr[ej];
+                    const double d0 = d_ep_ptr[ei];
+                    const double d1 = d_ep_ptr[ej];
+                    const double z_sum_0 = z_sum_ptr[ei];
+                    const double z_sum_1 = z_sum_ptr[ej];
+
+                    const double q_cell = df_to_f64(r.q_cell);
+                    const double a01_lr_raw = df_to_f64(r.a01_lr);
+                    const double a01_rl_raw = df_to_f64(r.a01_rl);
+                    const double a01_lr = (s0 <= half_n) ? a01_lr_raw : (z_sum_1 - a01_lr_raw);
+                    const double a01_rl = (s1 <= half_n) ? a01_rl_raw : (z_sum_0 - a01_rl_raw);
+                    const double a01 = 0.5 * (a01_lr + a01_rl);
+                    const double u0 = df_to_f64(r.u0);
+                    const double u1 = df_to_f64(r.u1);
+                    const double w11_z_ones = df_to_f64(r.w11_z_ones);
+                    const double c11 = df_to_f64(r.c11);
+                    const double d11 = df_to_f64(r.d11);
+
+                    double q_11 = q_cell;
+                    if (r.chosen == 0u) {
+                        q_11 = q_cell - a00 - a11 - 2.0 * a01 + 2.0 * u0 + 2.0 * u1
+                             - ones_z_ones + 2.0 * z_sum_0 + 2.0 * z_sum_1 - 2.0 * w11_z_ones;
+                    } else if (r.chosen == 1u) {
+                        q_11 = q_cell - a11 + 2.0 * u1;
+                    } else if (r.chosen == 2u) {
+                        q_11 = q_cell - a00 + 2.0 * u0;
+                    }
+
+                    const double t0 = u0 - m1 * a00 - m0 * a01 + m0 * m1 * z_sum_0;
+                    const double t1 = u1 - m1 * a01 - m0 * a11 + m0 * m1 * z_sum_1;
+                    const double q = q_11 - 2.0 * m1 * u0 - 2.0 * m0 * u1
+                                   + 2.0 * m0 * m1 * w11_z_ones
+                                   + m1 * m1 * a00
+                                   + m0 * m0 * a11
+                                   + 2.0 * m0 * m1 * a01
+                                   - 2.0 * m0 * m1 * m1 * z_sum_0
+                                   - 2.0 * m0 * m0 * m1 * z_sum_1
+                                   + m0 * m0 * m1 * m1 * ones_z_ones;
+                    const double c = c11 - m1 * b0 - m0 * b1 + m0 * m1 * py_sum;
+                    const double interaction_reference = (1.0 - 2.0 * m0) * (1.0 - 2.0 * m1) * d11
+                                                       + m1 * m1 * (1.0 - 2.0 * m0) * d0
+                                                       + m0 * m0 * (1.0 - 2.0 * m1) * d1
+                                                       + m0 * m0 * m1 * m1 * d_tot;
+
+                    double chisq = std::nan("");
+                    const uint8_t st = metal_grm_int_fwl_score_host(
+                        a00, a11, a01, b0, b1, t0, t1, q, c,
+                        interaction_reference, score_scale, &chisq
+                    );
+                    out_chisq[p] = chisq;
+                    out_status[p] = st;
+                }
+            });
+            if (prof) g->prof_gpu_qpairs_batches += 1u;
+        } else {
+            const size_t chunk_pairs = 256u;
+            const size_t n_chunks = (static_cast<size_t>(n_pairs) + chunk_pairs - 1u) / chunk_pairs;
+            dispatch_apply(n_chunks, dqueue, ^(size_t c_idx) {
+                const uint32_t p_start = static_cast<uint32_t>(c_idx * chunk_pairs);
+                const uint32_t p_end = std::min<uint32_t>(n_pairs, p_start + static_cast<uint32_t>(chunk_pairs));
+                std::vector<uint32_t> active_idx;
+                active_idx.reserve(n / 4u + 1u);
+
+                auto sum_over_bits = [&](const uint64_t* rbits, const double* vec, double vec_sum, uint32_t sup) -> double {
+                    if (sup <= half_n) {
+                        double acc = 0.0;
+                        for (uint32_t w = 0u; w < words; ++w) {
+                            uint64_t sel = rbits[w];
+                            if (w + 1u == words) sel &= last_mask;
+                            const uint32_t base = w << 6u;
+                            while (sel != 0ull) {
+                                acc += vec[base + static_cast<uint32_t>(__builtin_ctzll(sel))];
+                                sel &= sel - 1ull;
+                            }
+                        }
+                        return acc;
+                    } else {
+                        double comp = 0.0;
+                        for (uint32_t w = 0u; w < words; ++w) {
+                            uint64_t sel = ~rbits[w];
+                            if (w + 1u == words) sel &= last_mask;
+                            const uint32_t base = w << 6u;
+                            while (sel != 0ull) {
+                                comp += vec[base + static_cast<uint32_t>(__builtin_ctzll(sel))];
+                                sel &= sel - 1ull;
+                            }
+                        }
+                        return vec_sum - comp;
+                    }
+                };
+
+                for (uint32_t p = p_start; p < p_end; ++p) {
+                    const uint32_t ei = pairs_ij[static_cast<size_t>(p) * 2u + 0u];
+                    const uint32_t ej = pairs_ij[static_cast<size_t>(p) * 2u + 1u];
+                    if (ei >= ep_count || ej >= ep_count) {
+                        out_chisq[p] = std::nan("");
+                        out_status[p] = 3u;
+                        continue;
+                    }
+                    const uint64_t* bits_i = ep_bits + static_cast<size_t>(ei) * words;
+                    const uint64_t* bits_j = ep_bits + static_cast<size_t>(ej) * words;
+                    const double* zi = z_ep_ptr + static_cast<size_t>(ei) * n;
+                    const double* zj = z_ep_ptr + static_cast<size_t>(ej) * n;
+                    const uint32_t s0 = support_ptr[ei];
+                    const uint32_t s1 = support_ptr[ej];
+                    const double m0 = static_cast<double>(s0) * inv_n;
+                    const double m1 = static_cast<double>(s1) * inv_n;
+                    const double a00 = a_diag_ptr[ei];
+                    const double a11 = a_diag_ptr[ej];
+                    const double b0 = b_ep_ptr[ei];
+                    const double b1 = b_ep_ptr[ej];
+                    const double d0 = d_ep_ptr[ei];
+                    const double d1 = d_ep_ptr[ej];
+                    const double z_sum_0 = z_sum_ptr[ei];
+                    const double z_sum_1 = z_sum_ptr[ej];
+
+                    uint32_t n11 = 0u;
                     for (uint32_t w = 0u; w < words; ++w) {
-                        uint64_t sel = rbits[w];
+                        uint64_t inter = bits_i[w] & bits_j[w];
+                        if (w + 1u == words) inter &= last_mask;
+                        n11 += static_cast<uint32_t>(__builtin_popcountll(inter));
+                    }
+                    const uint32_t counts[4] = { n + n11 - s0 - s1, s1 - n11, s0 - n11, n11 };
+                    uint32_t chosen = 0u;
+                    for (uint32_t c_idx = 1u; c_idx < 4u; ++c_idx) {
+                        if (counts[c_idx] < counts[chosen]) chosen = c_idx;
+                    }
+
+                    active_idx.clear();
+                    for (uint32_t w = 0u; w < words; ++w) {
+                        const uint64_t bl = bits_i[w];
+                        const uint64_t br = bits_j[w];
+                        uint64_t sel = 0ull;
+                        if (chosen == 0u) sel = ~(bl | br);
+                        else if (chosen == 1u) sel = (~bl) & br;
+                        else if (chosen == 2u) sel = bl & (~br);
+                        else sel = bl & br;
                         if (w + 1u == words) sel &= last_mask;
                         const uint32_t base = w << 6u;
                         while (sel != 0ull) {
-                            acc += vec[base + static_cast<uint32_t>(__builtin_ctzll(sel))];
+                            active_idx.push_back(base + static_cast<uint32_t>(__builtin_ctzll(sel)));
                             sel &= sel - 1ull;
                         }
                     }
-                    return acc;
-                } else {
-                    double comp = 0.0;
-                    for (uint32_t w = 0u; w < words; ++w) {
-                        uint64_t sel = ~rbits[w];
-                        if (w + 1u == words) sel &= last_mask;
-                        const uint32_t base = w << 6u;
-                        while (sel != 0ull) {
-                            comp += vec[base + static_cast<uint32_t>(__builtin_ctzll(sel))];
-                            sel &= sel - 1ull;
+
+                    const size_t k_cnt = active_idx.size();
+                    double q_diag = 0.0;
+                    double q_upper = 0.0;
+                    for (size_t a = 0u; a < k_cnt; ++a) {
+                        const uint32_t r = active_idx[a];
+                        const double* pc_row = pc_ptr + static_cast<size_t>(r) * n;
+                        q_diag += pc_row[r];
+                        size_t b_i = a + 1u;
+                        double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+                        for (; b_i + 3u < k_cnt; b_i += 4u) {
+                            a0 += pc_row[active_idx[b_i + 0u]];
+                            a1 += pc_row[active_idx[b_i + 1u]];
+                            a2 += pc_row[active_idx[b_i + 2u]];
+                            a3 += pc_row[active_idx[b_i + 3u]];
                         }
+                        double row_upper = (a0 + a1) + (a2 + a3);
+                        for (; b_i < k_cnt; ++b_i) {
+                            row_upper += pc_row[active_idx[b_i]];
+                        }
+                        q_upper += row_upper;
                     }
-                    return vec_sum - comp;
-                }
-            };
+                    const double q_cell = q_diag + 2.0 * q_upper;
 
-            for (uint32_t p = p_start; p < p_end; ++p) {
-                const uint32_t ei = pairs_ij[static_cast<size_t>(p) * 2u + 0u];
-                const uint32_t ej = pairs_ij[static_cast<size_t>(p) * 2u + 1u];
-                if (ei >= ep_count || ej >= ep_count) {
-                    out_chisq[p] = std::nan("");
-                    out_status[p] = 3u;
-                    continue;
-                }
-                const uint64_t* bits_i = ep_bits + static_cast<size_t>(ei) * words;
-                const uint64_t* bits_j = ep_bits + static_cast<size_t>(ej) * words;
-                const double* zi = z_ep_ptr + static_cast<size_t>(ei) * n;
-                const double* zj = z_ep_ptr + static_cast<size_t>(ej) * n;
-                const uint32_t s0 = support_ptr[ei];
-                const uint32_t s1 = support_ptr[ej];
-                const double m0 = static_cast<double>(s0) * inv_n;
-                const double m1 = static_cast<double>(s1) * inv_n;
-                const double a00 = a_diag_ptr[ei];
-                const double a11 = a_diag_ptr[ej];
-                const double b0 = b_ep_ptr[ei];
-                const double b1 = b_ep_ptr[ej];
-                const double d0 = d_ep_ptr[ei];
-                const double d1 = d_ep_ptr[ej];
-                const double z_sum_0 = z_sum_ptr[ei];
-                const double z_sum_1 = z_sum_ptr[ej];
+                    const double a01_lr = sum_over_bits(bits_i, zj, z_sum_1, s0);
+                    const double a01_rl = sum_over_bits(bits_j, zi, z_sum_0, s1);
+                    const double a01 = 0.5 * (a01_lr + a01_rl);
 
-                uint32_t n11 = 0u;
-                for (uint32_t w = 0u; w < words; ++w) {
-                    uint64_t inter = bits_i[w] & bits_j[w];
-                    if (w + 1u == words) inter &= last_mask;
-                    n11 += static_cast<uint32_t>(__builtin_popcountll(inter));
-                }
-                const uint32_t counts[4] = { n + n11 - s0 - s1, s1 - n11, s0 - n11, n11 };
-                uint32_t chosen = 0u;
-                for (uint32_t c_idx = 1u; c_idx < 4u; ++c_idx) {
-                    if (counts[c_idx] < counts[chosen]) chosen = c_idx;
-                }
-
-                active_idx.clear();
-                for (uint32_t w = 0u; w < words; ++w) {
-                    const uint64_t bl = bits_i[w];
-                    const uint64_t br = bits_j[w];
-                    uint64_t sel = 0ull;
-                    if (chosen == 0u) sel = ~(bl | br);
-                    else if (chosen == 1u) sel = (~bl) & br;
-                    else if (chosen == 2u) sel = bl & (~br);
-                    else sel = bl & br;
-                    if (w + 1u == words) sel &= last_mask;
-                    const uint32_t base = w << 6u;
-                    while (sel != 0ull) {
-                        active_idx.push_back(base + static_cast<uint32_t>(__builtin_ctzll(sel)));
-                        sel &= sel - 1ull;
-                    }
-                }
-
-                const size_t k_cnt = active_idx.size();
-                double q_diag = 0.0;
-                double q_upper = 0.0;
-                for (size_t a = 0u; a < k_cnt; ++a) {
-                    const uint32_t r = active_idx[a];
-                    const double* pc_row = pc_ptr + static_cast<size_t>(r) * n;
-                    q_diag += pc_row[r];
-                    size_t b_i = a + 1u;
-                    double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-                    for (; b_i + 3u < k_cnt; b_i += 4u) {
-                        a0 += pc_row[active_idx[b_i + 0u]];
-                        a1 += pc_row[active_idx[b_i + 1u]];
-                        a2 += pc_row[active_idx[b_i + 2u]];
-                        a3 += pc_row[active_idx[b_i + 3u]];
-                    }
-                    double row_upper = (a0 + a1) + (a2 + a3);
-                    for (; b_i < k_cnt; ++b_i) {
-                        row_upper += pc_row[active_idx[b_i]];
-                    }
-                    q_upper += row_upper;
-                }
-                const double q_cell = q_diag + 2.0 * q_upper;
-
-                const double a01_lr = sum_over_bits(bits_i, zj, z_sum_1, s0);
-                const double a01_rl = sum_over_bits(bits_j, zi, z_sum_0, s1);
-                const double a01 = 0.5 * (a01_lr + a01_rl);
-
-                double u0 = 0.0, u1 = 0.0, w11_z_ones = 0.0, c11 = 0.0, d11 = 0.0;
-                if (chosen == 3u) {
-                    for (uint32_t s : active_idx) {
-                        u0 += zi[s];
-                        u1 += zj[s];
-                        w11_z_ones += z_ones_ptr[s];
-                        c11 += py_ptr[s];
-                        d11 += mdiag_ptr[s];
-                    }
-                } else {
-                    for (uint32_t w = 0u; w < words; ++w) {
-                        uint64_t sel = bits_i[w] & bits_j[w];
-                        if (w + 1u == words) sel &= last_mask;
-                        const uint32_t base = w << 6u;
-                        while (sel != 0ull) {
-                            const uint32_t s = base + static_cast<uint32_t>(__builtin_ctzll(sel));
+                    double u0 = 0.0, u1 = 0.0, w11_z_ones = 0.0, c11 = 0.0, d11 = 0.0;
+                    if (chosen == 3u) {
+                        for (uint32_t s : active_idx) {
                             u0 += zi[s];
                             u1 += zj[s];
                             w11_z_ones += z_ones_ptr[s];
                             c11 += py_ptr[s];
                             d11 += mdiag_ptr[s];
-                            sel &= sel - 1ull;
+                        }
+                    } else {
+                        for (uint32_t w = 0u; w < words; ++w) {
+                            uint64_t sel = bits_i[w] & bits_j[w];
+                            if (w + 1u == words) sel &= last_mask;
+                            const uint32_t base = w << 6u;
+                            while (sel != 0ull) {
+                                const uint32_t s = base + static_cast<uint32_t>(__builtin_ctzll(sel));
+                                u0 += zi[s];
+                                u1 += zj[s];
+                                w11_z_ones += z_ones_ptr[s];
+                                c11 += py_ptr[s];
+                                d11 += mdiag_ptr[s];
+                                sel &= sel - 1ull;
+                            }
                         }
                     }
+
+                    double q_11 = q_cell;
+                    if (chosen == 0u) {
+                        q_11 = q_cell - a00 - a11 - 2.0 * a01 + 2.0 * u0 + 2.0 * u1
+                             - ones_z_ones + 2.0 * z_sum_0 + 2.0 * z_sum_1 - 2.0 * w11_z_ones;
+                    } else if (chosen == 1u) {
+                        q_11 = q_cell - a11 + 2.0 * u1;
+                    } else if (chosen == 2u) {
+                        q_11 = q_cell - a00 + 2.0 * u0;
+                    }
+
+                    const double t0 = u0 - m1 * a00 - m0 * a01 + m0 * m1 * z_sum_0;
+                    const double t1 = u1 - m1 * a01 - m0 * a11 + m0 * m1 * z_sum_1;
+                    const double q = q_11 - 2.0 * m1 * u0 - 2.0 * m0 * u1
+                                   + 2.0 * m0 * m1 * w11_z_ones
+                                   + m1 * m1 * a00
+                                   + m0 * m0 * a11
+                                   + 2.0 * m0 * m1 * a01
+                                   - 2.0 * m0 * m1 * m1 * z_sum_0
+                                   - 2.0 * m0 * m0 * m1 * z_sum_1
+                                   + m0 * m0 * m1 * m1 * ones_z_ones;
+                    const double c = c11 - m1 * b0 - m0 * b1 + m0 * m1 * py_sum;
+                    const double interaction_reference = (1.0 - 2.0 * m0) * (1.0 - 2.0 * m1) * d11
+                                                       + m1 * m1 * (1.0 - 2.0 * m0) * d0
+                                                       + m0 * m0 * (1.0 - 2.0 * m1) * d1
+                                                       + m0 * m0 * m1 * m1 * d_tot;
+
+                    double chisq = std::nan("");
+                    const uint8_t st = metal_grm_int_fwl_score_host(
+                        a00, a11, a01, b0, b1, t0, t1, q, c,
+                        interaction_reference, score_scale, &chisq
+                    );
+                    out_chisq[p] = chisq;
+                    out_status[p] = st;
                 }
-
-                double q_11 = q_cell;
-                if (chosen == 0u) {
-                    q_11 = q_cell - a00 - a11 - 2.0 * a01 + 2.0 * u0 + 2.0 * u1
-                         - ones_z_ones + 2.0 * z_sum_0 + 2.0 * z_sum_1 - 2.0 * w11_z_ones;
-                } else if (chosen == 1u) {
-                    q_11 = q_cell - a11 + 2.0 * u1;
-                } else if (chosen == 2u) {
-                    q_11 = q_cell - a00 + 2.0 * u0;
-                }
-
-                const double t0 = u0 - m1 * a00 - m0 * a01 + m0 * m1 * z_sum_0;
-                const double t1 = u1 - m1 * a01 - m0 * a11 + m0 * m1 * z_sum_1;
-                const double q = q_11 - 2.0 * m1 * u0 - 2.0 * m0 * u1
-                               + 2.0 * m0 * m1 * w11_z_ones
-                               + m1 * m1 * a00
-                               + m0 * m0 * a11
-                               + 2.0 * m0 * m1 * a01
-                               - 2.0 * m0 * m1 * m1 * z_sum_0
-                               - 2.0 * m0 * m0 * m1 * z_sum_1
-                               + m0 * m0 * m1 * m1 * ones_z_ones;
-                const double c = c11 - m1 * b0 - m0 * b1 + m0 * m1 * py_sum;
-                const double interaction_reference = (1.0 - 2.0 * m0) * (1.0 - 2.0 * m1) * d11
-                                                   + m1 * m1 * (1.0 - 2.0 * m0) * d0
-                                                   + m0 * m0 * (1.0 - 2.0 * m1) * d1
-                                                   + m0 * m0 * m1 * m1 * d_tot;
-
-                double chisq = std::nan("");
-                const uint8_t st = metal_grm_int_fwl_score_host(
-                    a00, a11, a01, b0, b1, t0, t1, q, c,
-                    interaction_reference, score_scale, &chisq
-                );
-                out_chisq[p] = chisq;
-                out_status[p] = st;
-            }
-        });
+            });
+            if (prof) g->prof_cpu_qpairs_batches += 1u;
+        }
 
         if (prof) {
             const auto t_end = std::chrono::steady_clock::now();

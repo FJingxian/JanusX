@@ -459,6 +459,7 @@ fn configure_metal_bed2bit_backend() {
     println!("cargo:rustc-link-lib=framework=Metal");
     println!("cargo:rustc-link-lib=framework=MetalPerformanceShaders");
     println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-link-lib=framework=Accelerate");
     println!("cargo:rustc-cfg=jx_metal_bed2bit");
     emit_verbose_note("Metal bed2bit_gpu backend compiled and linked.");
 }

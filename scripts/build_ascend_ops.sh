@@ -16,13 +16,62 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 KERNEL_SRC="${REPO_ROOT}/src/bed2bit_gpu/ascend_bed2bit_unpack.cpp"
 MAX6_KERNEL_SRC="${REPO_ROOT}/src/bed2bit_gpu/ascend_max6_bitset.cpp"
 OUT_DIR="${1:-${REPO_ROOT}/python/janusx}"
-SOC_VERSION="${SOC_VERSION:-Ascend910B3}"
 
-ASCEND_HOME="${ASCEND_TOOLKIT_HOME:-${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}}"
-if [[ ! -d "${ASCEND_HOME}" ]]; then
-    echo "ERROR: Ascend CANN toolkit not found at ${ASCEND_HOME}. Source set_env.sh or set ASCEND_TOOLKIT_HOME." >&2
+ASCEND_HOME="${ASCEND_TOOLKIT_HOME:-${ASCEND_HOME_PATH:-}}"
+if [[ -z "${ASCEND_HOME}" || ! -d "${ASCEND_HOME}" ]]; then
+    CAND_DIRS=("/usr/local/Ascend/ascend-toolkit/latest" "/usr/local/Ascend/cann")
+    if [[ -n "${HOME:-}" ]]; then
+        CAND_DIRS+=("${HOME}/Ascend/ascend-toolkit/latest" "${HOME}/Ascend/cann")
+    fi
+    for cand in "${CAND_DIRS[@]}"; do
+        if [[ -d "${cand}" ]]; then
+            ASCEND_HOME="${cand}"
+            break
+        fi
+    done
+fi
+if [[ -z "${ASCEND_HOME}" || ! -d "${ASCEND_HOME}" ]]; then
+    echo "ERROR: Ascend CANN toolkit not found (checked /usr/local/Ascend and \$HOME/Ascend). Source set_env.sh or set ASCEND_TOOLKIT_HOME." >&2
     exit 1
 fi
+
+# Auto-source CANN set_env.sh when running without a pre-initialized shell.
+if [[ -z "${ASCEND_OPP_PATH:-}" || -z "${ASCEND_AICPU_PATH:-}" ]]; then
+    for env_sh in \
+        "$(dirname "${ASCEND_HOME}")/set_env.sh" \
+        "${ASCEND_HOME}/set_env.sh"; do
+        if [[ -f "${env_sh}" ]]; then
+            echo "[build_ascend_ops] Sourcing CANN environment: ${env_sh}"
+            set +eu
+            # shellcheck disable=SC1090
+            source "${env_sh}"
+            set -euo pipefail
+            break
+        fi
+    done
+fi
+
+if [[ -d "${ASCEND_HOME}/compiler/ccec_compiler/bin" ]]; then
+    export PATH="${ASCEND_HOME}/compiler/ccec_compiler/bin:${PATH}"
+fi
+for lib_dir in "${ASCEND_HOME}/lib64" "${ASCEND_HOME}/runtime/lib64"; do
+    if [[ -d "${lib_dir}" ]]; then
+        export LD_LIBRARY_PATH="${lib_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+    fi
+done
+
+# Auto-detect local NPU SoC when SOC_VERSION is not explicitly provided.
+if [[ -z "${SOC_VERSION:-}" ]] && command -v npu-smi >/dev/null 2>&1; then
+    RAW_SOC="$(npu-smi info 2>/dev/null | awk -F'|' '/^\|[[:space:]]*[0-9]+[[:space:]]+/ { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); split($2, a, /[[:space:]]+/); if (a[2] != "") { print a[2]; exit } }' || true)"
+    if [[ -n "${RAW_SOC}" ]]; then
+        RAW_SOC="${RAW_SOC//-/_}"
+        case "${RAW_SOC}" in
+            Ascend*) SOC_VERSION="${RAW_SOC}" ;;
+            910*|310*) SOC_VERSION="Ascend${RAW_SOC}" ;;
+        esac
+    fi
+fi
+SOC_VERSION="${SOC_VERSION:-Ascend910B3}"
 
 mkdir -p "${OUT_DIR}"
 BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/jx_ascend_ops.XXXXXX")"

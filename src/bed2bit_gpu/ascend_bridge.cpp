@@ -259,6 +259,13 @@ void* dlopen_cann_lib(const char* lib_name, int flags) {
     }
     prefixes.emplace_back("/usr/local/Ascend/ascend-toolkit/latest");
     prefixes.emplace_back("/usr/local/Ascend/nnrt/latest");
+    prefixes.emplace_back("/usr/local/Ascend/cann");
+    if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        std::string h(home);
+        prefixes.emplace_back(h + "/Ascend/ascend-toolkit/latest");
+        prefixes.emplace_back(h + "/Ascend/nnrt/latest");
+        prefixes.emplace_back(h + "/Ascend/cann");
+    }
 
     const char* subdirs[] = {
         "/lib64/",
@@ -2546,10 +2553,11 @@ JxAscendBed2BitCtx* jx_ascend_bed2bit_create(char* err_buf, size_t err_cap) {
     }
 
     uint32_t dev_count = 0u;
-    if (!check_acl(api.rtGetDeviceCount(&dev_count), "aclrtGetDeviceCount", err_buf, err_cap) || dev_count == 0u) {
-        if (dev_count == 0u) {
-            write_err(err_buf, err_cap, "No Huawei Ascend NPU device detected");
-        }
+    if (!check_acl(api.rtGetDeviceCount(&dev_count), "aclrtGetDeviceCount", err_buf, err_cap)) {
+        return nullptr;
+    }
+    if (dev_count == 0u) {
+        write_err(err_buf, err_cap, "No Huawei Ascend NPU device detected");
         return nullptr;
     }
 

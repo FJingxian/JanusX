@@ -54,6 +54,7 @@ python-source = "python"
 cargo-extra-args = "--locked --features python-extension"
 include = [
     { path = "scripts/build_backend.py", format = "sdist" },
+    { path = "scripts/build_ascend_ops.sh", format = "sdist" },
     { path = "doc/THIRD_PARTY_NOTICES.md", format = "sdist" },
     { path = "doc/THIRD_PARTY_NOTICES.md", format = "wheel" },
 ]

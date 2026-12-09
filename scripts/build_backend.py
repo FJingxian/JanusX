@@ -8,6 +8,7 @@ import importlib
 import json
 import os
 import platform
+import re
 import shutil
 import stat
 import sys
@@ -687,8 +688,16 @@ def _find_linux_ascend_toolkit() -> Path | None:
     for var in ("ASCEND_TOOLKIT_HOME", "ASCEND_HOME_PATH"):
         raw = str(os.environ.get(var, "")).strip()
         if raw:
-            candidates.append(Path(raw))
-    candidates.append(Path("/usr/local/Ascend/ascend-toolkit/latest"))
+            candidates.append(Path(raw).expanduser())
+    home = Path.home()
+    candidates.extend(
+        [
+            Path("/usr/local/Ascend/ascend-toolkit/latest"),
+            home / "Ascend" / "ascend-toolkit" / "latest",
+            Path("/usr/local/Ascend/cann"),
+            home / "Ascend" / "cann",
+        ]
+    )
     for cand in candidates:
         if not cand.is_dir():
             continue
@@ -708,6 +717,94 @@ def _find_linux_ascend_toolkit() -> Path | None:
         )
         if has_cmake or has_compiler:
             return cand
+    return None
+
+
+def _normalize_ascend_soc_name(raw: str) -> str | None:
+    token = str(raw or "").strip()
+    if not token or token.lower() in {"unknown", "none", "n/a"}:
+        return None
+    if re.fullmatch(r"Ascend[A-Za-z0-9_]+", token):
+        return token
+    m = re.fullmatch(r"(?:Ascend)?((?:910|310)[A-Za-z0-9_-]*)", token, flags=re.IGNORECASE)
+    if m is not None:
+        suffix = m.group(1).replace("-", "_")
+        return f"Ascend{suffix}"
+    return None
+
+
+def _parse_npu_smi_soc_version(output: str) -> str | None:
+    for line in (output or "").splitlines():
+        m = re.match(r"^\|\s*\d+\s+([A-Za-z0-9_-]+)\s*\|", line.strip())
+        if m is None:
+            continue
+        soc = _normalize_ascend_soc_name(m.group(1))
+        if soc is not None:
+            return soc
+    return None
+
+
+def _detect_linux_ascend_soc_version(toolkit: Path) -> str | None:
+    """Detect local Huawei Ascend NPU SoC (e.g. Ascend910B3) via AscendCL or npu-smi."""
+    if not sys.platform.startswith("linux"):
+        return None
+
+    home = Path.home()
+    lib_candidates: list[str] = ["libascendcl.so"]
+    for base in (
+        toolkit,
+        Path("/usr/local/Ascend/nnrt/latest"),
+        home / "Ascend" / "nnrt" / "latest",
+    ):
+        for sub in ("lib64", "runtime/lib64", "acllib/lib64"):
+            cand = base / sub / "libascendcl.so"
+            if cand.is_file():
+                lib_candidates.append(str(cand))
+
+    for lib_path in lib_candidates:
+        try:
+            lib = ctypes.CDLL(lib_path)
+        except OSError:
+            continue
+        try:
+            fn_soc = getattr(lib, "aclrtGetSocName", None)
+            if fn_soc is None:
+                continue
+            fn_soc.argtypes = []
+            fn_soc.restype = ctypes.c_char_p
+            raw = fn_soc()
+            if not raw:
+                fn_init = getattr(lib, "aclInit", None)
+                if fn_init is not None:
+                    fn_init.argtypes = [ctypes.c_char_p]
+                    fn_init.restype = ctypes.c_int32
+                    rc = int(fn_init(None))
+                    if rc in (0, 100002):
+                        raw = fn_soc()
+            if raw:
+                soc = _normalize_ascend_soc_name(raw.decode("utf-8", errors="ignore"))
+                if soc is not None:
+                    return soc
+        except Exception:
+            continue
+
+    npu_smi = shutil.which("npu-smi")
+    if npu_smi:
+        try:
+            proc = subprocess.run(
+                [npu_smi, "info"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=5,
+            )
+            if proc.returncode == 0:
+                soc = _parse_npu_smi_soc_version(proc.stdout or "")
+                if soc is not None:
+                    return soc
+        except Exception:
+            pass
+
     return None
 
 
@@ -804,9 +901,27 @@ def _collect_linux_ascend_ops() -> tuple[list[Path], tempfile.TemporaryDirectory
     out_dir = Path(td.name)
     env = os.environ.copy()
     env.setdefault("ASCEND_TOOLKIT_HOME", str(toolkit))
+    if not str(env.get("SOC_VERSION", "")).strip():
+        detected_soc = _detect_linux_ascend_soc_version(toolkit)
+        if detected_soc:
+            env["SOC_VERSION"] = detected_soc
+            print(
+                f"[build-backend] detected Ascend NPU SoC: {detected_soc}",
+                flush=True,
+            )
     ccec_bin = toolkit / "compiler" / "ccec_compiler" / "bin"
     if ccec_bin.is_dir():
         env["PATH"] = str(ccec_bin) + os.pathsep + env.get("PATH", "")
+    extra_ld_dirs = [
+        str(d)
+        for d in (toolkit / "lib64", toolkit / "runtime" / "lib64")
+        if d.is_dir()
+    ]
+    if extra_ld_dirs:
+        prev_ld = str(env.get("LD_LIBRARY_PATH", "")).strip()
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(
+            [*extra_ld_dirs, *([prev_ld] if prev_ld else [])]
+        )
     try:
         subprocess.run(
             ["bash", str(script), str(out_dir)],

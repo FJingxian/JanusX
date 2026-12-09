@@ -379,7 +379,7 @@ fn farmcpu_debug_format_marker_list(
     row_idx: Option<&[usize]>,
     chrom: &[String],
     pos: &[i64],
-    pval: &[f64],
+    prior: &FarmcpuStage1Prior,
 ) -> String {
     if idx.is_empty() {
         return "NULL".to_string();
@@ -398,7 +398,7 @@ fn farmcpu_debug_format_marker_list(
             .map(|v| v.as_str())
             .unwrap_or("<missing_chr>");
         let pos_bp = pos.get(marker_idx).copied().unwrap_or(-1_i64);
-        let p = pval.get(marker_idx).copied().unwrap_or(1.0_f64);
+        let p = prior.p_value(marker_idx);
         if p.is_finite() {
             let _ = write!(out, "{src1}|{chrom_name}:{pos_bp}|{p:.6e}");
         } else {
@@ -473,7 +473,7 @@ fn farmcpu_stage1_emit_rem_combo_debug(
     row_idx: Option<&[usize]>,
     chrom: &[String],
     pos: &[i64],
-    pval: &[f64],
+    prior: &FarmcpuStage1Prior,
 ) -> Result<(), String> {
     let route_label = "raw";
     for (combo_idx0, combo) in rem_result.combos.iter().enumerate() {
@@ -497,7 +497,7 @@ fn farmcpu_stage1_emit_rem_combo_debug(
             combo_idx1,
             combo.sz,
             combo.n_lead,
-            farmcpu_debug_format_marker_list(&combo.leadidx, row_idx, chrom, pos, pval),
+            farmcpu_debug_format_marker_list(&combo.leadidx, row_idx, chrom, pos, prior),
         ))?;
     }
     debug.flush()
@@ -1028,15 +1028,20 @@ pub(crate) fn decode_packed_rows_to_sample_major(
     Ok(out)
 }
 
-fn rank_bin_leads(sz: i64, pvalue: &[f64], pos: &[i64]) -> Vec<usize> {
-    if pvalue.is_empty() {
+fn rank_bin_leads_by_abs_t(sz: i64, prior: &FarmcpuStage1Prior, pos: &[i64]) -> Vec<usize> {
+    let abs_t = &prior.abs_t;
+    if abs_t.is_empty() {
         return Vec::new();
     }
 
+    let t_sat = prior.t_evaluator.saturation_abs_t();
+    let has_zero_qtn = prior.zero_qtn_p.is_some();
+
     let mut bin_slots: HashMap<i64, usize> = HashMap::new();
-    let mut bins: Vec<(i64, usize)> = Vec::new();
+    // (bin_id, best_marker_idx, lazily cached exact p-value of best_marker_idx)
+    let mut bins: Vec<(i64, usize, Option<f64>)> = Vec::new();
     let mut previous_bin: Option<(i64, usize)> = None;
-    for idx in 0..pvalue.len() {
+    for idx in 0..abs_t.len() {
         let bin = pos[idx].div_euclid(sz);
         // Genomic rows usually stay in one bin for many consecutive markers.
         // Reuse its slot without hashing every marker; the map also handles
@@ -1045,34 +1050,57 @@ fn rank_bin_leads(sz: i64, pvalue: &[f64], pos: &[i64]) -> Vec<usize> {
             Some((last_bin, slot)) if last_bin == bin => slot,
             _ => {
                 let slot = *bin_slots.entry(bin).or_insert_with(|| {
-                    bins.push((bin, idx));
+                    bins.push((bin, idx, None));
                     bins.len() - 1
                 });
                 previous_bin = Some((bin, slot));
                 slot
             }
         };
-        // Strict comparison retains the first marker for an exact total_cmp
-        // tie, matching the original stable marker sort (including NaNs/-0).
-        if pvalue[idx].total_cmp(&pvalue[bins[slot].1]).is_lt() {
+        let best_idx = bins[slot].1;
+        if idx == best_idx {
+            continue;
+        }
+        let cand_t = abs_t[idx];
+        let best_t = abs_t[best_idx];
+        // Exact equality of |t| yields identical p_two_sided(t), so ties keep first.
+        // Saturation: if best_t >= t_sat (with no zero-p QTN override), best_p is
+        // already f64::MIN_POSITIVE and cannot be beaten.
+        // Outside the df-scaled near-tie band around best_t (guarding against
+        // rounding non-monotonicity and the betacf branch seam), cand_t < best_t
+        // cannot yield a smaller p.
+        if (!has_zero_qtn && best_t >= t_sat)
+            || cand_t == best_t
+            || (cand_t < best_t
+                && (!best_t.is_finite()
+                    || (best_t - cand_t) > prior.t_evaluator.near_tie_tol(best_t)))
+        {
+            continue;
+        }
+        // Evaluate exact p on running maxima and near-ties around best_t,
+        // guaranteeing bit-for-bit identical tie-breaking.
+        let best_p = *bins[slot].2.get_or_insert_with(|| prior.p_value(best_idx));
+        let cand_p = prior.p_value(idx);
+        if cand_p.total_cmp(&best_p).is_lt() {
             bins[slot].1 = idx;
+            bins[slot].2 = Some(cand_p);
         }
     }
 
-    // The old stable lead sort received bins in ascending bin order. Preserve
-    // that secondary key explicitly, independent of hash-map iteration order.
-    bins.sort_unstable_by(|a, b| {
-        pvalue[a.1]
-            .total_cmp(&pvalue[b.1])
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    bins.into_iter().map(|(_, idx)| idx).collect()
+    // Compute exact p once per bin lead (reusing cached values) and sort by a
+    // fixed, strictly transitive (p, bin_id) total order matching legacy behavior.
+    let mut bins_with_p: Vec<(i64, usize, f64)> = bins
+        .into_iter()
+        .map(|(bin, idx, cached_p)| (bin, idx, cached_p.unwrap_or_else(|| prior.p_value(idx))))
+        .collect();
+    bins_with_p.sort_unstable_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+    bins_with_p.into_iter().map(|(_, idx, _)| idx).collect()
 }
 
-fn farmcpu_raw_prepare_seq_qtn(
+fn farmcpu_raw_prepare_seq_qtn_with_lookup(
     qtn_saved: &[usize],
     opt_lead: &[usize],
-    femp: &[f64],
+    p_at: impl Fn(usize) -> f64,
     global_pos: &[i64],
     qtn_threshold: f64,
     keep_saved: bool,
@@ -1099,34 +1127,29 @@ fn farmcpu_raw_prepare_seq_qtn(
         HashSet::new()
     };
     let threshold_enabled = qtn_threshold.is_finite() && qtn_threshold > 0.0;
-    let mut filtered: Vec<usize> = union
+    let mut filtered: Vec<(usize, f64)> = union
         .into_iter()
-        .filter(|&idx| {
+        .filter_map(|idx| {
+            let p = p_at(idx);
             if keep_saved && saved_set.contains(&idx) {
-                return true;
+                return Some((idx, p));
             }
-            if !threshold_enabled {
-                return true;
+            if !threshold_enabled || (p.is_finite() && p < qtn_threshold) {
+                Some((idx, p))
+            } else {
+                None
             }
-            let p = femp.get(idx).copied().unwrap_or(1.0_f64);
-            p.is_finite() && p < qtn_threshold
         })
         .collect();
     if filtered.is_empty() {
         return Vec::new();
     }
 
-    filtered.sort_by(|&a, &b| {
-        femp.get(a)
-            .copied()
-            .unwrap_or(1.0_f64)
-            .total_cmp(&femp.get(b).copied().unwrap_or(1.0_f64))
-            .then_with(|| a.cmp(&b))
-    });
+    filtered.sort_by(|&(a, pa), &(b, pb)| pa.total_cmp(&pb).then_with(|| a.cmp(&b)));
 
     let mut pos_seen: HashSet<i64> = HashSet::with_capacity(filtered.len());
     let mut out: Vec<usize> = Vec::with_capacity(filtered.len());
-    for idx in filtered.into_iter() {
+    for (idx, _) in filtered.into_iter() {
         let gp = global_pos.get(idx).copied().unwrap_or(i64::MIN);
         if pos_seen.insert(gp) {
             out.push(idx);
@@ -1135,21 +1158,23 @@ fn farmcpu_raw_prepare_seq_qtn(
     out
 }
 
-fn farmcpu_fix_zero_pvalues(p: &mut [f64]) {
-    let min_nonzero = p
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .min_by(|a, b| a.total_cmp(b));
-    let Some(base) = min_nonzero else {
-        return;
-    };
-    let repl = (base * 0.01_f64).clamp(f64::MIN_POSITIVE, 1.0_f64);
-    for v in p.iter_mut() {
-        if v.is_finite() && *v <= 0.0 {
-            *v = repl;
-        }
-    }
+#[cfg(test)]
+fn farmcpu_raw_prepare_seq_qtn(
+    qtn_saved: &[usize],
+    opt_lead: &[usize],
+    femp: &[f64],
+    global_pos: &[i64],
+    qtn_threshold: f64,
+    keep_saved: bool,
+) -> Vec<usize> {
+    farmcpu_raw_prepare_seq_qtn_with_lookup(
+        qtn_saved,
+        opt_lead,
+        |idx| femp.get(idx).copied().unwrap_or(1.0_f64),
+        global_pos,
+        qtn_threshold,
+        keep_saved,
+    )
 }
 
 fn farmcpu_sorted_intersection_len(a: &[usize], b: &[usize]) -> usize {
@@ -2169,6 +2194,119 @@ fn build_farmcpu_gpu_resident_cache(
 }
 
 #[allow(clippy::too_many_arguments)]
+struct FarmcpuStage1Prior {
+    abs_t: Vec<f64>,
+    t_evaluator: PreparedStudentT,
+    // Legacy farmcpu_fix_zero_pvalues mapped infinite QTN t^2 sentinels (p = 0.0)
+    // to (min_nonzero_p * 0.01).clamp(f64::MIN_POSITIVE, 1.0). Stored separately
+    // (empty in normal runs) so those QTN indices preserve exact legacy p-values.
+    zero_qtn_p: Option<(HashSet<usize>, f64)>,
+}
+
+impl FarmcpuStage1Prior {
+    #[inline]
+    fn p_value(&self, idx: usize) -> f64 {
+        if let Some((ref zero_set, repl_p)) = self.zero_qtn_p {
+            if zero_set.contains(&idx) {
+                return repl_p;
+            }
+        }
+        let t = self.abs_t.get(idx).copied().unwrap_or(0.0_f64);
+        let p = self.t_evaluator.p_two_sided(t);
+        if p.is_finite() {
+            p.clamp(f64::MIN_POSITIVE, 1.0)
+        } else {
+            1.0_f64
+        }
+    }
+
+    fn min_p_value(&self) -> f64 {
+        if let Some((_, repl_p)) = self.zero_qtn_p {
+            if repl_p.is_finite() {
+                return repl_p;
+            }
+        }
+        let mut max_t = -1.0_f64;
+        for &t in &self.abs_t {
+            if !t.is_nan() && t > max_t {
+                max_t = t;
+            }
+        }
+        if max_t < 0.0 {
+            return f64::INFINITY;
+        }
+        let eval_p = |t: f64| -> f64 {
+            let p = self.t_evaluator.p_two_sided(t);
+            if p.is_finite() {
+                p.clamp(f64::MIN_POSITIVE, 1.0)
+            } else {
+                1.0_f64
+            }
+        };
+        let mut best_p = eval_p(max_t);
+        if max_t.is_finite() {
+            let near_lo = (max_t - self.t_evaluator.near_tie_tol(max_t)).max(0.0);
+            for &t in &self.abs_t {
+                if t >= near_lo && t < max_t {
+                    let p = eval_p(t);
+                    if p.total_cmp(&best_p).is_lt() {
+                        best_p = p;
+                    }
+                }
+            }
+        }
+        best_p
+    }
+
+    fn count_below_p(&self, p_threshold: f64) -> usize {
+        if !p_threshold.is_finite() || p_threshold <= 0.0 {
+            return 0;
+        }
+        if p_threshold <= f64::MIN_POSITIVE {
+            return match self.zero_qtn_p {
+                Some((ref zero_set, repl_p)) if repl_p.is_finite() && repl_p < p_threshold => {
+                    zero_set.len()
+                }
+                _ => 0,
+            };
+        }
+        if p_threshold > 1.0 {
+            return self.abs_t.len();
+        }
+        let Some(t_crit) = self.t_evaluator.critical_abs_t_for_p(p_threshold) else {
+            return (0..self.abs_t.len())
+                .filter(|&idx| {
+                    let p = self.p_value(idx);
+                    p.is_finite() && p < p_threshold
+                })
+                .count();
+        };
+        let guard = self.t_evaluator.near_tie_tol(t_crit) + 1e-12;
+        let lo_guard = (t_crit - guard).max(0.0);
+        let hi_guard = t_crit + guard;
+        let mut count = self
+            .abs_t
+            .iter()
+            .filter(|&&t| {
+                if t.is_finite() && t > hi_guard {
+                    true
+                } else if t >= lo_guard {
+                    let p = self.t_evaluator.p_two_sided(t);
+                    p.is_finite() && p < p_threshold
+                } else {
+                    false
+                }
+            })
+            .count();
+        if let Some((ref zero_set, repl_p)) = self.zero_qtn_p {
+            if !(repl_p.is_finite() && repl_p < p_threshold) {
+                count = count.saturating_sub(zero_set.len());
+            }
+        }
+        count
+    }
+}
+
 fn farmcpu_raw_prior_from_model(
     y: &[f64],
     x_qtn: &[f64],
@@ -2186,11 +2324,11 @@ fn farmcpu_raw_prior_from_model(
     threads: usize,
     gpu_cache: Option<&FarmcpuGpuResidentCache>,
     gpu_telemetry: Option<&mut FarmcpuGpuTelemetry>,
-) -> Result<Vec<f64>, String> {
+) -> Result<FarmcpuStage1Prior, String> {
     if qtn_estimable.len() != qtn_idx.len() {
         return Err("FarmCPU QTN estimability length mismatch".to_string());
     }
-    let (mut prior_p, qtn_min_p) = scan_packed_full_matrix_reduced(
+    let (mut prior_abs_t, qtn_max_t2, t_evaluator) = scan_packed_full_matrix_reduced_abs_t(
         y,
         x_qtn,
         ixx,
@@ -2206,16 +2344,55 @@ fn farmcpu_raw_prior_from_model(
         gpu_cache,
         gpu_telemetry,
     )?;
+    let mut zero_qtn_set: HashSet<usize> = HashSet::new();
     for (j, &idx) in qtn_idx.iter().enumerate() {
-        if qtn_estimable[j]
-            && idx < prior_p.len()
-            && qtn_min_p.get(j).copied().unwrap_or(1.0_f64).is_finite()
-        {
-            prior_p[idx] = qtn_min_p[j];
+        if qtn_estimable[j] && idx < prior_abs_t.len() {
+            let q_t2 = qtn_max_t2.get(j).copied().unwrap_or(-1.0_f64);
+            if !q_t2.is_nan() && q_t2 >= 0.0 {
+                if q_t2.is_infinite() {
+                    prior_abs_t[idx] = f64::INFINITY;
+                    zero_qtn_set.insert(idx);
+                } else {
+                    prior_abs_t[idx] = q_t2.sqrt();
+                }
+            } else {
+                prior_abs_t[idx] = 0.0_f64;
+            }
         }
     }
-    farmcpu_fix_zero_pvalues(&mut prior_p);
-    Ok(prior_p)
+    let zero_qtn_p = if zero_qtn_set.is_empty() {
+        None
+    } else {
+        let mut min_nonzero: Option<f64> = None;
+        for (i, &t) in prior_abs_t.iter().enumerate() {
+            if zero_qtn_set.contains(&i) || t.is_nan() {
+                continue;
+            }
+            let p = t_evaluator.p_two_sided(t);
+            let p = if p.is_finite() {
+                p.clamp(f64::MIN_POSITIVE, 1.0)
+            } else {
+                1.0_f64
+            };
+            if p > 0.0 {
+                min_nonzero = Some(match min_nonzero {
+                    Some(cur) if cur.total_cmp(&p).is_le() => cur,
+                    _ => p,
+                });
+            }
+        }
+        let repl_p = if let Some(base) = min_nonzero {
+            (base * 0.01_f64).clamp(f64::MIN_POSITIVE, 1.0_f64)
+        } else {
+            0.0_f64
+        };
+        Some((zero_qtn_set, repl_p))
+    };
+    Ok(FarmcpuStage1Prior {
+        abs_t: prior_abs_t,
+        t_evaluator,
+        zero_qtn_p,
+    })
 }
 
 fn farmcpu_exact_reml_log10_bounds_from_legacy_delta(
@@ -3173,6 +3350,101 @@ impl PreparedStudentT {
         }
         p.clamp(f64::MIN_POSITIVE, 1.0)
     }
+
+    fn critical_abs_t_for_p(&self, p_threshold: f64) -> Option<f64> {
+        if self.df <= 0 || !p_threshold.is_finite() || p_threshold <= f64::MIN_POSITIVE {
+            return None;
+        }
+        if p_threshold > 1.0 {
+            return Some(0.0_f64);
+        }
+        let mut lo = 0.0_f64;
+        let mut hi = 1.0_f64;
+        while self.p_two_sided(hi) >= p_threshold {
+            lo = hi;
+            if hi >= f64::MAX * 0.5 {
+                if self.p_two_sided(f64::MAX) >= p_threshold {
+                    return None;
+                }
+                hi = f64::MAX;
+                break;
+            }
+            hi *= 2.0_f64;
+        }
+        if !(self.p_two_sided(hi) < p_threshold) {
+            return None;
+        }
+        for _ in 0..64 {
+            let mid = lo + 0.5 * (hi - lo);
+            if mid == lo || mid == hi {
+                break;
+            }
+            if self.p_two_sided(mid) >= p_threshold {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Some(hi)
+    }
+
+    fn saturation_abs_t(&self) -> f64 {
+        if self.df <= 0 {
+            return f64::INFINITY;
+        }
+        let mut lo = 0.0_f64;
+        let mut hi = 1.0_f64;
+        while self.p_two_sided(hi) > f64::MIN_POSITIVE {
+            lo = hi;
+            if hi >= f64::MAX * 0.5 {
+                if self.p_two_sided(f64::MAX) > f64::MIN_POSITIVE {
+                    return f64::INFINITY;
+                }
+                hi = f64::MAX;
+                break;
+            }
+            hi *= 2.0_f64;
+        }
+        for _ in 0..64 {
+            let mid = lo + 0.5 * (hi - lo);
+            if mid == lo || mid == hi {
+                break;
+            }
+            if self.p_two_sided(mid) > f64::MIN_POSITIVE {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        hi
+    }
+
+    #[inline]
+    fn near_tie_tol(&self, t: f64) -> f64 {
+        // Guard against floating-point non-monotonicity in p_two_sided(t):
+        // rounding error in exp(a * ln(x)) scales with df = 2a and peaks
+        // across the betacf branch seam at x == split (|t| ~ sqrt(3)).
+        let df_scale = (self.v * 1e-4).max(1.0);
+        (1e-9 * df_scale).min(1e-3) * t.max(1.0)
+    }
+}
+
+#[inline]
+fn farmcpu_marker_abs_t_from_beta_ve_b22(beta_marker: f64, ve: f64, b22: f64) -> f64 {
+    if !beta_marker.is_finite() || !ve.is_finite() || ve < 0.0 || !b22.is_finite() || b22 <= 0.0 {
+        return 0.0_f64;
+    }
+    let se_marker = (ve / b22).sqrt();
+    if se_marker.is_finite() && se_marker > 0.0 {
+        let abs_t = (beta_marker / se_marker).abs();
+        if abs_t.is_nan() {
+            0.0_f64
+        } else {
+            abs_t
+        }
+    } else {
+        0.0_f64
+    }
 }
 
 #[inline]
@@ -3642,7 +3914,7 @@ fn farmcpu_best_rem_lead_set(
     y: &[f64],
     x_qtn: &[f64],
     q_total: usize,
-    femp: &[f64],
+    prior: &FarmcpuStage1Prior,
     global_pos: &[i64],
     szbin_i64: &[i64],
     nbin_vals: &[usize],
@@ -3673,7 +3945,7 @@ fn farmcpu_best_rem_lead_set(
     // worker threads never race on the process-global BLAS thread count.
     let _blas_guard = OpenBlasThreadGuard::enter(1);
     let rem_task = || {
-        // Ranking depends on this iteration's FEM p-values and window size,
+        // Ranking depends on this iteration's FEM |t| scores and window size,
         // not the requested number of leads. Share it across nbin candidates
         // only within this REM search; never reuse scores across iterations.
         struct PerSizeRemBundle {
@@ -3695,7 +3967,7 @@ fn farmcpu_best_rem_lead_set(
             unique_sizes
                 .into_par_iter()
                 .map(|sz| {
-                    let mut ranked = rank_bin_leads(sz, femp, global_pos);
+                    let mut ranked = rank_bin_leads_by_abs_t(sz, prior, global_pos);
                     ranked.truncate(max_leads);
                     let max_k = ranked.len();
                     if max_k == 0 {
@@ -4122,7 +4394,7 @@ fn scan_packed_full_matrix(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scan_packed_full_matrix_reduced(
+fn scan_packed_full_matrix_reduced_abs_t(
     y: &[f64],
     x_flat: &[f64],   // row-major (n, q0)
     ixx_flat: &[f64], // row-major (q0, q0)
@@ -4137,7 +4409,7 @@ fn scan_packed_full_matrix_reduced(
     threads: usize,
     gpu_cache: Option<&FarmcpuGpuResidentCache>,
     mut gpu_telemetry: Option<&mut FarmcpuGpuTelemetry>,
-) -> Result<(Vec<f64>, Vec<f64>), String> {
+) -> Result<(Vec<f64>, Vec<f64>, PreparedStudentT), String> {
     let n = y.len();
     if n == 0 {
         return Err("empty y".to_string());
@@ -4219,31 +4491,10 @@ fn scan_packed_full_matrix_reduced(
     let impute_major = farmcpu_raw_major_impute_enabled();
     let blas_threads = farmcpu_scan_blas_threads(threads);
 
-    let mut marker_p = vec![1.0_f64; m];
+    let mut marker_abs_t = vec![0.0_f64; m];
     let pool = get_cached_pool(threads).map_err(|e| e.to_string())?;
     let row_block = farmcpu_scan_row_block_size(n, m);
     let mut qtn_max_t2 = vec![-1.0_f64; k_qtn];
-    let finalize_qtn_min_p = |max_t2: &[f64]| -> Vec<f64> {
-        max_t2
-            .iter()
-            .map(|&t2| {
-                if t2 >= 0.0 {
-                    if t2.is_infinite() {
-                        0.0_f64
-                    } else {
-                        let p_q = t_evaluator.p_two_sided(t2.sqrt());
-                        if p_q.is_finite() {
-                            p_q
-                        } else {
-                            1.0_f64
-                        }
-                    }
-                } else {
-                    1.0_f64
-                }
-            })
-            .collect()
-    };
 
     if let Some(cache) = gpu_cache {
         let gpu_rhs_opt =
@@ -4459,7 +4710,7 @@ fn scan_packed_full_matrix_reduced(
                             );
                         }
                     }
-                    let p_slice = &mut marker_p[row_start..row_end];
+                    let abs_t_slice = &mut marker_abs_t[row_start..row_end];
                     let ss_slice: &[f64] = if is_resident {
                         &cache.ss_centered_f64[row_start..row_end]
                     } else if use_a {
@@ -4473,12 +4724,13 @@ fn scan_packed_full_matrix_reduced(
                         &[]
                     };
                     let mut run_stats = || -> (Vec<f64>, Vec<usize>) {
-                        p_slice
+                        abs_t_slice
                             .par_iter_mut()
                             .enumerate()
                             .fold(
                                 || (vec![-1.0_f64; k_qtn], Vec::<usize>::new()),
-                                |(mut local_qtn_max_t2, mut local_boundary), (local_idx, p_out)| {
+                                |(mut local_qtn_max_t2, mut local_boundary),
+                                 (local_idx, abs_t_out)| {
                                     let gx_row =
                                         &gx_slice[local_idx * rhs_cols..(local_idx + 1) * rhs_cols];
                                     let mut proj_sq = 0.0_f64;
@@ -4495,7 +4747,7 @@ fn scan_packed_full_matrix_reduced(
                                         || (ss > 0.0 && b22 <= 1e-4 * ss)
                                     {
                                         local_boundary.push(row_start + local_idx);
-                                        *p_out = 1.0;
+                                        *abs_t_out = 0.0_f64;
                                         return (local_qtn_max_t2, local_boundary);
                                     }
                                     let sy_adj = (gx_row[0] as f64) * y_scale;
@@ -4503,17 +4755,11 @@ fn scan_packed_full_matrix_reduced(
                                     let ve = (ortho_bg_rss - sy_adj * beta_marker).max(0.0)
                                         / (df as f64);
                                     if !beta_marker.is_finite() || !ve.is_finite() || ve < 0.0 {
-                                        *p_out = 1.0;
+                                        *abs_t_out = 0.0_f64;
                                         return (local_qtn_max_t2, local_boundary);
                                     }
-                                    let se_marker = (ve / b22).sqrt();
-                                    let marker_p_raw = if se_marker.is_finite() && se_marker > 0.0 {
-                                        t_evaluator.p_two_sided(beta_marker / se_marker)
-                                    } else {
-                                        1.0_f64
-                                    };
-                                    *p_out =
-                                        sanitize_assoc_pvalue(beta_marker, se_marker, marker_p_raw);
+                                    *abs_t_out =
+                                        farmcpu_marker_abs_t_from_beta_ve_b22(beta_marker, ve, b22);
                                     if k_qtn > 0 {
                                         let inv_b22 = 1.0_f64 / b22;
                                         if r_rest > 0 {
@@ -4610,23 +4856,17 @@ fn scan_packed_full_matrix_reduced(
                             let b22 = ss - dot(&b21_buf, &xs_buf);
                             let df = bg_df - 1;
                             if df <= 0 || b22 <= 1e-8 || !b22.is_finite() {
-                                marker_p[global_idx] = 1.0;
+                                marker_abs_t[global_idx] = 0.0_f64;
                                 continue;
                             }
                             let beta_marker = sy_adj / b22;
                             let ve = (ortho_bg_rss - sy_adj * beta_marker).max(0.0) / (df as f64);
                             if !beta_marker.is_finite() || !ve.is_finite() || ve < 0.0 {
-                                marker_p[global_idx] = 1.0;
+                                marker_abs_t[global_idx] = 0.0_f64;
                                 continue;
                             }
-                            let se_marker = (ve / b22).sqrt();
-                            let marker_p_raw = if se_marker.is_finite() && se_marker > 0.0 {
-                                t_evaluator.p_two_sided(beta_marker / se_marker)
-                            } else {
-                                1.0_f64
-                            };
-                            marker_p[global_idx] =
-                                sanitize_assoc_pvalue(beta_marker, se_marker, marker_p_raw);
+                            marker_abs_t[global_idx] =
+                                farmcpu_marker_abs_t_from_beta_ve_b22(beta_marker, ve, b22);
                             for slot in 0..k_qtn {
                                 let b21_q = b21_buf[q_base + slot];
                                 let beta_q = qtn_bg_beta[slot] - b21_q * beta_marker;
@@ -4727,24 +4967,18 @@ fn scan_packed_full_matrix_reduced(
                             let b22 = ss_slice[local_idx] - dot(b21, xs);
                             let df = bg_df - 1;
                             if df <= 0 || b22 <= 1e-8 || !b22.is_finite() {
-                                marker_p[sub_start + local_idx] = 1.0;
+                                marker_abs_t[sub_start + local_idx] = 0.0_f64;
                                 continue;
                             }
                             let sy_adj = sy_slice[local_idx];
                             let beta_marker = sy_adj / b22;
                             let ve = (ortho_bg_rss - sy_adj * beta_marker).max(0.0) / (df as f64);
                             if !beta_marker.is_finite() || !ve.is_finite() || ve < 0.0 {
-                                marker_p[sub_start + local_idx] = 1.0;
+                                marker_abs_t[sub_start + local_idx] = 0.0_f64;
                                 continue;
                             }
-                            let se_marker = (ve / b22).sqrt();
-                            let marker_p_raw = if se_marker.is_finite() && se_marker > 0.0 {
-                                t_evaluator.p_two_sided(beta_marker / se_marker)
-                            } else {
-                                1.0_f64
-                            };
-                            marker_p[sub_start + local_idx] =
-                                sanitize_assoc_pvalue(beta_marker, se_marker, marker_p_raw);
+                            marker_abs_t[sub_start + local_idx] =
+                                farmcpu_marker_abs_t_from_beta_ve_b22(beta_marker, ve, b22);
                             for slot in 0..k_qtn {
                                 let b21_q = b21[q_base + slot];
                                 let beta_q = qtn_bg_beta[slot] - b21_q * beta_marker;
@@ -4766,7 +5000,7 @@ fn scan_packed_full_matrix_reduced(
                 }
                 row_start = row_end;
             }
-            return Ok((marker_p, finalize_qtn_min_p(&qtn_max_t2)));
+            return Ok((marker_abs_t, qtn_max_t2, t_evaluator));
         } else if let Some(tel) = gpu_telemetry.as_deref_mut() {
             tel.cpu_fallback = tel.cpu_fallback.saturating_add(1);
         }
@@ -4871,21 +5105,21 @@ fn scan_packed_full_matrix_reduced(
             );
         }
 
-        let p_slice = &mut marker_p[row_start..row_end];
+        let abs_t_slice = &mut marker_abs_t[row_start..row_end];
         let block_qtn_max_t2 = if k_qtn > 0 {
             let mut stat_runner = || {
-                p_slice
+                abs_t_slice
                     .par_iter_mut()
                     .enumerate()
                     .fold(
                         || vec![-1.0_f64; k_qtn],
-                        |mut local_qtn_max_t2, (local_idx, p_out)| -> Vec<f64> {
+                        |mut local_qtn_max_t2, (local_idx, abs_t_out)| -> Vec<f64> {
                             let xs = &xs_slice[local_idx * q0..(local_idx + 1) * q0];
                             let b21 = &b21_slice[local_idx * q0..(local_idx + 1) * q0];
                             let b22 = ss_slice[local_idx] - dot(b21, xs);
                             let df = bg_df - 1;
                             if df <= 0 || b22 <= 1e-8 || !b22.is_finite() {
-                                *p_out = 1.0;
+                                *abs_t_out = 0.0_f64;
                                 return local_qtn_max_t2;
                             }
 
@@ -4893,17 +5127,12 @@ fn scan_packed_full_matrix_reduced(
                             let beta_marker = sy_adj / b22;
                             let ve = (bg_rss - sy_adj * beta_marker).max(0.0) / (df as f64);
                             if !beta_marker.is_finite() || !ve.is_finite() || ve < 0.0 {
-                                *p_out = 1.0;
+                                *abs_t_out = 0.0_f64;
                                 return local_qtn_max_t2;
                             }
 
-                            let se_marker = (ve / b22).sqrt();
-                            let marker_p_raw = if se_marker.is_finite() && se_marker > 0.0 {
-                                t_evaluator.p_two_sided(beta_marker / se_marker)
-                            } else {
-                                1.0_f64
-                            };
-                            *p_out = sanitize_assoc_pvalue(beta_marker, se_marker, marker_p_raw);
+                            *abs_t_out =
+                                farmcpu_marker_abs_t_from_beta_ve_b22(beta_marker, ve, b22);
 
                             for slot in 0..k_qtn {
                                 let b21_q = b21[q_base + slot];
@@ -4939,16 +5168,16 @@ fn scan_packed_full_matrix_reduced(
             }
         } else {
             let mut stat_runner = || {
-                p_slice
+                abs_t_slice
                     .par_iter_mut()
                     .enumerate()
-                    .for_each(|(local_idx, p_out)| {
+                    .for_each(|(local_idx, abs_t_out)| {
                         let xs = &xs_slice[local_idx * q0..(local_idx + 1) * q0];
                         let b21 = &b21_slice[local_idx * q0..(local_idx + 1) * q0];
                         let b22 = ss_slice[local_idx] - dot(b21, xs);
                         let df = bg_df - 1;
                         if df <= 0 || b22 <= 1e-8 || !b22.is_finite() {
-                            *p_out = 1.0;
+                            *abs_t_out = 0.0_f64;
                             return;
                         }
 
@@ -4956,17 +5185,11 @@ fn scan_packed_full_matrix_reduced(
                         let beta_marker = sy_adj / b22;
                         let ve = (bg_rss - sy_adj * beta_marker).max(0.0) / (df as f64);
                         if !beta_marker.is_finite() || !ve.is_finite() || ve < 0.0 {
-                            *p_out = 1.0;
+                            *abs_t_out = 0.0_f64;
                             return;
                         }
 
-                        let se_marker = (ve / b22).sqrt();
-                        let marker_p_raw = if se_marker.is_finite() && se_marker > 0.0 {
-                            t_evaluator.p_two_sided(beta_marker / se_marker)
-                        } else {
-                            1.0_f64
-                        };
-                        *p_out = sanitize_assoc_pvalue(beta_marker, se_marker, marker_p_raw);
+                        *abs_t_out = farmcpu_marker_abs_t_from_beta_ve_b22(beta_marker, ve, b22);
                     });
             };
             if let Some(p) = &pool {
@@ -4994,7 +5217,73 @@ fn scan_packed_full_matrix_reduced(
         return Err(err.clone());
     }
 
-    Ok((marker_p, finalize_qtn_min_p(&qtn_max_t2)))
+    Ok((marker_abs_t, qtn_max_t2, t_evaluator))
+}
+
+#[cfg(test)]
+fn scan_packed_full_matrix_reduced(
+    y: &[f64],
+    x_flat: &[f64],
+    ixx_flat: &[f64],
+    packed_source: &FarmcpuPackedSource<'_>,
+    n_samples: usize,
+    row_flip: &[bool],
+    row_maf: &[f32],
+    row_indices: Option<&[usize]>,
+    sample_idx: &[usize],
+    q_base: usize,
+    rank_x: usize,
+    threads: usize,
+    gpu_cache: Option<&FarmcpuGpuResidentCache>,
+    gpu_telemetry: Option<&mut FarmcpuGpuTelemetry>,
+) -> Result<(Vec<f64>, Vec<f64>), String> {
+    let (marker_abs_t, qtn_max_t2, t_evaluator) = scan_packed_full_matrix_reduced_abs_t(
+        y,
+        x_flat,
+        ixx_flat,
+        packed_source,
+        n_samples,
+        row_flip,
+        row_maf,
+        row_indices,
+        sample_idx,
+        q_base,
+        rank_x,
+        threads,
+        gpu_cache,
+        gpu_telemetry,
+    )?;
+    let marker_p = marker_abs_t
+        .into_iter()
+        .map(|t| {
+            let p = t_evaluator.p_two_sided(t);
+            if p.is_finite() {
+                p.clamp(f64::MIN_POSITIVE, 1.0)
+            } else {
+                1.0_f64
+            }
+        })
+        .collect();
+    let qtn_min_p = qtn_max_t2
+        .into_iter()
+        .map(|t2| {
+            if t2 >= 0.0 {
+                if t2.is_infinite() {
+                    0.0_f64
+                } else {
+                    let p_q = t_evaluator.p_two_sided(t2.sqrt());
+                    if p_q.is_finite() {
+                        p_q
+                    } else {
+                        1.0_f64
+                    }
+                }
+            } else {
+                1.0_f64
+            }
+        })
+        .collect();
+    Ok((marker_p, qtn_min_p))
 }
 
 #[inline]
@@ -6531,7 +6820,7 @@ pub fn farmcpu_packed_to_tsv(
             debug.flush().map_err(PyRuntimeError::new_err)?;
         }
         {
-            let mut prior_p_opt: Option<Vec<f64>> = None;
+            let mut prior_p_opt: Option<FarmcpuStage1Prior> = None;
             let mut current_model_cache: Option<(Vec<f64>, usize, Vec<f64>, usize, Vec<bool>)> = None;
             for it_idx in 0..max_iter_i {
                 let iter_t0 = if stage1_timing {
@@ -6711,10 +7000,7 @@ pub fn farmcpu_packed_to_tsv(
                 }
 
                 let prior_p = prior_p_opt.take().expect("raw prior p-values missing");
-                let signal_count = prior_p
-                    .iter()
-                    .filter(|&&p| p.is_finite() && p < raw_qtn_threshold_eff)
-                    .count();
+                let signal_count = prior_p.count_below_p(raw_qtn_threshold_eff);
 
                 let t_rem = if stage1_timing {
                     Some(Instant::now())
@@ -6765,13 +7051,7 @@ pub fn farmcpu_packed_to_tsv(
                     None
                 };
                 let force_loop2_null = if it_idx + 1 == 2 {
-                    prior_p
-                        .iter()
-                        .copied()
-                        .filter(|p| p.is_finite())
-                        .min_by(|a, b| a.total_cmp(b))
-                        .unwrap_or(f64::INFINITY)
-                        > raw_qtn_threshold_eff
+                    prior_p.min_p_value() > raw_qtn_threshold_eff
                 } else {
                     false
                 };
@@ -6779,10 +7059,10 @@ pub fn farmcpu_packed_to_tsv(
                 let qtn_union = if force_loop2_null {
                     Vec::new()
                 } else {
-                    farmcpu_raw_prepare_seq_qtn(
+                    farmcpu_raw_prepare_seq_qtn_with_lookup(
                         &qtn_idx,
                         &opt_lead,
-                        &prior_p,
+                        |idx| prior_p.p_value(idx),
                         &global_pos,
                         raw_qtn_threshold_eff,
                         keep_saved,
@@ -6802,7 +7082,7 @@ pub fn farmcpu_packed_to_tsv(
                             row_maf,
                         )
                         .map_err(PyRuntimeError::new_err)?;
-                    let pvals: Vec<f64> = qtn_union.iter().map(|&ix| prior_p[ix]).collect();
+                    let pvals: Vec<f64> = qtn_union.iter().map(|&ix| prior_p.p_value(ix)).collect();
                     let keep = farmcpu_super_keep_from_sample_major(
                         &sample_major,
                         n,
@@ -6822,7 +7102,7 @@ pub fn farmcpu_packed_to_tsv(
                     .iter()
                     .copied()
                     .filter(|&idx| {
-                        let p = prior_p.get(idx).copied().unwrap_or(1.0_f64);
+                        let p = prior_p.p_value(idx);
                         !(p.is_finite() && p < raw_qtn_threshold_eff)
                     })
                     .collect();

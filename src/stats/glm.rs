@@ -632,6 +632,86 @@ fn lm_assoc_from_qr_projection_raw(
     lm_assoc_from_qr_projection(qg, gy_resid, ss, ctx)
 }
 
+fn lm_assoc_block_from_qr_projection_raw(
+    gx_slice: &[f32],
+    rhs_cols: usize,
+    q_rank: usize,
+    gy_slice: &[f64],
+    ss_slice: &[f64],
+    qr_ctx: &LmQrProjection,
+    out_slice: &mut [f64],
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) {
+    let rows = gy_slice.len();
+    debug_assert_eq!(ss_slice.len(), rows);
+    debug_assert_eq!(out_slice.len(), rows.saturating_mul(5));
+    debug_assert!(gx_slice.len() >= rows.saturating_mul(rhs_cols));
+    debug_assert!(rhs_cols >= 1 + q_rank);
+
+    if rows >= 256 {
+        if let Some(tp) = pool.filter(|tp| tp.current_num_threads() > 1) {
+            tp.install(|| {
+                if q_rank > 0 {
+                    out_slice.par_chunks_mut(5).enumerate().for_each_init(
+                        || vec![0.0_f64; q_rank],
+                        |xts_tmp, (row_idx, out_row)| {
+                            let qg_row =
+                                &gx_slice[row_idx * rhs_cols + 1..row_idx * rhs_cols + 1 + q_rank];
+                            for j in 0..q_rank {
+                                xts_tmp[j] = qg_row[j] as f64;
+                            }
+                            let stats = lm_assoc_from_qr_projection_raw(
+                                &xts_tmp[..q_rank],
+                                gy_slice[row_idx],
+                                ss_slice[row_idx],
+                                qr_ctx,
+                            );
+                            out_row.copy_from_slice(&stats);
+                        },
+                    );
+                } else {
+                    out_slice
+                        .par_chunks_mut(5)
+                        .enumerate()
+                        .for_each(|(row_idx, out_row)| {
+                            let stats = lm_assoc_from_qr_projection_raw(
+                                &[],
+                                gy_slice[row_idx],
+                                ss_slice[row_idx],
+                                qr_ctx,
+                            );
+                            out_row.copy_from_slice(&stats);
+                        });
+                }
+            });
+            return;
+        }
+    }
+
+    if q_rank > 0 {
+        let mut xts_tmp = vec![0.0_f64; q_rank];
+        for row_idx in 0..rows {
+            let qg_row = &gx_slice[row_idx * rhs_cols + 1..row_idx * rhs_cols + 1 + q_rank];
+            for j in 0..q_rank {
+                xts_tmp[j] = qg_row[j] as f64;
+            }
+            let stats = lm_assoc_from_qr_projection_raw(
+                &xts_tmp[..q_rank],
+                gy_slice[row_idx],
+                ss_slice[row_idx],
+                qr_ctx,
+            );
+            out_slice[row_idx * 5..(row_idx + 1) * 5].copy_from_slice(&stats);
+        }
+    } else {
+        for row_idx in 0..rows {
+            let stats =
+                lm_assoc_from_qr_projection_raw(&[], gy_slice[row_idx], ss_slice[row_idx], qr_ctx);
+            out_slice[row_idx * 5..(row_idx + 1) * 5].copy_from_slice(&stats);
+        }
+    }
+}
+
 #[inline]
 fn lm_assoc_from_projection_raw_values(
     qg: &[f64],
@@ -1357,7 +1437,6 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
     let output_row_limit = lm_max_output_rows_env();
     let mut written_total = 0usize;
     let mut kept_total = 0usize;
-    let mut xts_tmp = vec![0.0_f64; q_rank.max(1)];
 
     let lm_parallel_rhs =
         lm_prefer_parallel_small_rhs(scan_chunk_snps.max(1), n, rhs_cols, pool.as_ref());
@@ -1653,31 +1732,16 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
                 &mut chunk.gy_block[..rows],
                 pool.as_ref(),
             );
-            if q_rank > 0 {
-                for row_idx in 0..rows {
-                    let qg_row = &gx_slice[row_idx * rhs_cols + 1..row_idx * rhs_cols + 1 + q_rank];
-                    for j in 0..q_rank {
-                        xts_tmp[j] = qg_row[j] as f64;
-                    }
-                    let stats = lm_assoc_from_qr_projection_raw(
-                        &xts_tmp[..q_rank],
-                        chunk.gy_block[row_idx],
-                        chunk.ss_block[row_idx],
-                        qr_ctx,
-                    );
-                    chunk.out_block[row_idx * 5..(row_idx + 1) * 5].copy_from_slice(&stats);
-                }
-            } else {
-                for row_idx in 0..rows {
-                    let stats = lm_assoc_from_qr_projection_raw(
-                        &xts_tmp[..q_rank],
-                        chunk.gy_block[row_idx],
-                        chunk.ss_block[row_idx],
-                        qr_ctx,
-                    );
-                    chunk.out_block[row_idx * 5..(row_idx + 1) * 5].copy_from_slice(&stats);
-                }
-            }
+            lm_assoc_block_from_qr_projection_raw(
+                gx_slice,
+                rhs_cols,
+                q_rank,
+                &chunk.gy_block[..rows],
+                &chunk.ss_block[..rows],
+                qr_ctx,
+                &mut chunk.out_block[..rows * 5],
+                pool.as_ref(),
+            );
 
             let write_rows = output_row_limit
                 .map(|limit| limit.saturating_sub(written_total).min(rows))
@@ -2311,7 +2375,6 @@ pub(crate) fn lm_stream_bed_additive_prepared_unified(
     let mut xts_block = vec![0.0_f32; scan_block_rows * rhs_add_cols.max(1)];
     let mut row_ss = vec![0.0_f64; scan_block_rows];
     let mut out_buf = vec![0.0_f64; scan_block_rows * 5];
-    let mut xts_tmp = vec![0.0_f64; q_rank.max(1)];
     let mut text = String::with_capacity(scan_block_rows * 112);
     let mut rel_row_indices = Vec::<usize>::with_capacity(scan_block_rows);
     let mut row_start = 0usize;
@@ -2368,20 +2431,16 @@ pub(crate) fn lm_stream_bed_additive_prepared_unified(
             pool.as_ref(),
         );
         row_major_block_sumsq_f64(block_slice, rows_here, n, ss_slice, pool.as_ref());
-        for local_idx in 0..rows_here {
-            let xts_row =
-                &xts_slice[local_idx * rhs_add_cols + 1..local_idx * rhs_add_cols + 1 + q_rank];
-            for j in 0..q_rank {
-                xts_tmp[j] = xts_row[j] as f64;
-            }
-            let stats = lm_assoc_from_qr_projection_raw(
-                &xts_tmp[..q_rank],
-                gy_slice[local_idx],
-                ss_slice[local_idx],
-                qr_ctx,
-            );
-            out_slice[local_idx * 5..(local_idx + 1) * 5].copy_from_slice(&stats);
-        }
+        lm_assoc_block_from_qr_projection_raw(
+            xts_slice,
+            rhs_add_cols,
+            q_rank,
+            &gy_slice[..rows_here],
+            &ss_slice[..rows_here],
+            qr_ctx,
+            &mut out_slice[..rows_here * 5],
+            pool.as_ref(),
+        );
 
         let write_rows = output_row_limit
             .map(|limit| limit.saturating_sub(written_total).min(rows_here))
@@ -2898,7 +2957,6 @@ pub fn lm_pgen_to_tsv_f32<'py>(
         let mut kept_total = 0usize;
         let mut next_progress_emit = progress_block.min(total_scan_units).max(1);
         let mut callback_py_err: Option<PyErr> = None;
-        let mut xts_tmp = vec![0.0_f64; q_rank.max(1)];
         let lm_parallel_rhs =
             lm_prefer_parallel_small_rhs(scan_chunk_snps.max(1), n, rhs_add_cols, pool.as_ref());
         let blas_threads = if lm_parallel_rhs || rust_sgemm_prefers_rayon_rowmajor_f32_kernel() {
@@ -3246,32 +3304,16 @@ pub fn lm_pgen_to_tsv_f32<'py>(
                     &mut chunk.ss_block[..rows],
                     pool.as_ref(),
                 );
-                if q_rank > 0 {
-                    for row_idx in 0..rows {
-                        let qg_row = &gx_slice
-                            [row_idx * rhs_add_cols + 1..row_idx * rhs_add_cols + 1 + q_rank];
-                        for j in 0..q_rank {
-                            xts_tmp[j] = qg_row[j] as f64;
-                        }
-                        let stats = lm_assoc_from_qr_projection_raw(
-                            &xts_tmp[..q_rank],
-                            chunk.gy_block[row_idx],
-                            chunk.ss_block[row_idx],
-                            &qr_ctx,
-                        );
-                        chunk.out_block[row_idx * 5..(row_idx + 1) * 5].copy_from_slice(&stats);
-                    }
-                } else {
-                    for row_idx in 0..rows {
-                        let stats = lm_assoc_from_qr_projection_raw(
-                            &xts_tmp[..q_rank],
-                            chunk.gy_block[row_idx],
-                            chunk.ss_block[row_idx],
-                            &qr_ctx,
-                        );
-                        chunk.out_block[row_idx * 5..(row_idx + 1) * 5].copy_from_slice(&stats);
-                    }
-                }
+                lm_assoc_block_from_qr_projection_raw(
+                    gx_slice,
+                    rhs_add_cols,
+                    q_rank,
+                    &chunk.gy_block[..rows],
+                    &chunk.ss_block[..rows],
+                    &qr_ctx,
+                    &mut chunk.out_block[..rows * 5],
+                    pool.as_ref(),
+                );
 
                 writer.send_chunk(chunk, rows)?;
             }

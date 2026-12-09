@@ -62,9 +62,9 @@ def _best_row_idx_by_fold(
     all_rows: list[tuple[typing.Any, ...]],
 ) -> dict[int, int]:
     # Per-fold best rule:
-    # 1) Pearsonr (.3f) descending
+    # 1) Finite Pearsonr (.3f) preferred over NaN/non-finite, descending
     # 2) non-GBLUP preferred over GBLUP on ties
-    # 3) R2 (raw) descending
+    # 3) Finite R2 (raw) preferred over NaN/non-finite, descending
     # 4) row order
     best_row_idx: dict[int, int] = {}
     best_pear3_by_fold: dict[int, float] = {}
@@ -73,7 +73,8 @@ def _best_row_idx_by_fold(
     for idx, row in enumerate(all_rows):
         m_name, fold_id, pear, _, r2, _, _, _, _ = _unpack_fold_row(row)
         fid = int(fold_id)
-        pear3 = float(f"{float(pear):.3f}")
+        pear_raw = float(pear)
+        pear3 = float(f"{pear_raw:.3f}") if math.isfinite(pear_raw) else float("nan")
         prio = int(_model_priority_for_tie(str(m_name)))
         r2v = float(r2)
         if fid not in best_row_idx:
@@ -85,14 +86,24 @@ def _best_row_idx_by_fold(
         best_pear3 = float(best_pear3_by_fold[fid])
         best_prio = int(best_prio_by_fold[fid])
         best_r2 = float(best_r2_by_fold[fid])
+        pear_finite = math.isfinite(pear3)
+        best_pear_finite = math.isfinite(best_pear3)
         better = False
-        if pear3 > best_pear3:
+        if pear_finite and not best_pear_finite:
             better = True
-        elif pear3 == best_pear3:
-            if prio > best_prio:
+        elif pear_finite == best_pear_finite:
+            if pear_finite and pear3 > best_pear3:
                 better = True
-            elif prio == best_prio and r2v > best_r2:
-                better = True
+            elif (not pear_finite) or (pear3 == best_pear3):
+                if prio > best_prio:
+                    better = True
+                elif prio == best_prio:
+                    r2_finite = math.isfinite(r2v)
+                    best_r2_finite = math.isfinite(best_r2)
+                    if r2_finite and not best_r2_finite:
+                        better = True
+                    elif r2_finite and best_r2_finite and r2v > best_r2:
+                        better = True
         if better:
             best_pear3_by_fold[fid] = pear3
             best_prio_by_fold[fid] = prio

@@ -1523,7 +1523,12 @@ def _resolve_effect_export_method(
 
 
 def _known_jxmodel_methods() -> set[str]:
-    return _GBLUP_METHOD_SET | {"rrBLUP", "BayesA", "BayesB", "BayesC", "BayesR"} | set(_ML_METHOD_MAP.keys())
+    return (
+        {BLUP_METHOD}
+        | _GBLUP_METHOD_SET
+        | {"rrBLUP", "BayesA", "BayesB", "BayesC", "BayesR"}
+        | set(_ML_METHOD_MAP.keys())
+    )
 
 
 def _parse_jxmodel_method_from_name(path_like: str) -> str | None:
@@ -1537,6 +1542,52 @@ def _parse_jxmodel_method_from_name(path_like: str) -> str | None:
     if token in _known_jxmodel_methods():
         return token
     return None
+
+
+def _read_jxmodel_identity(path: str) -> tuple[str | None, str | None]:
+    p = str(path)
+    if not os.path.isfile(p):
+        return None, None
+    if zipfile.is_zipfile(p):
+        try:
+            with zipfile.ZipFile(p, mode="r") as archive:
+                if "manifest.json" in archive.namelist():
+                    manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+                    if isinstance(manifest, dict):
+                        raw_trait = manifest.get("trait", None)
+                        trait_val = (
+                            str(raw_trait)
+                            if raw_trait is not None and str(raw_trait) != ""
+                            else None
+                        )
+                        raw_method = manifest.get("method", None)
+                        method_val = (
+                            str(raw_method).strip()
+                            if raw_method is not None and str(raw_method).strip() != ""
+                            else None
+                        )
+                        return trait_val, method_val
+        except Exception:
+            pass
+    try:
+        payload = _load_jxmodel(p)
+        raw_trait = payload.get("trait", None)
+        trait_val = (
+            str(raw_trait)
+            if raw_trait is not None and str(raw_trait) != ""
+            else None
+        )
+        state = payload.get("model_state", None)
+        state_method = state.get("method", None) if isinstance(state, dict) else None
+        raw_method = payload.get("method", state_method)
+        method_val = (
+            str(raw_method).strip()
+            if raw_method is not None and str(raw_method).strip() != ""
+            else None
+        )
+        return trait_val, method_val
+    except Exception:
+        return None, None
 
 
 def _discover_jxmodel_methods(model_arg: str) -> list[str]:
@@ -1557,6 +1608,14 @@ def _discover_jxmodel_methods(model_arg: str) -> list[str]:
 
     p = str(model_arg)
     if os.path.isfile(p):
+        _, archived_method = _read_jxmodel_identity(p)
+        if archived_method is not None:
+            if _is_top_bundle_method(archived_method):
+                try:
+                    return _from_bundle(_load_jxmodel(p))
+                except Exception:
+                    return []
+            return [archived_method]
         one = _parse_jxmodel_method_from_name(p)
         if one is not None:
             return [one]
@@ -1573,19 +1632,22 @@ def _discover_jxmodel_methods(model_arg: str) -> list[str]:
     found: list[str] = []
     seen: set[str] = set()
     for fp in sorted(glob.glob(os.path.join(p, "*.jxmodel"))):
-        m = _parse_jxmodel_method_from_name(fp)
-        if m is None:
-            try:
-                payload = _load_jxmodel(fp)
-                meth = str(payload.get("method", "")).strip()
-                if _is_top_bundle_method(meth):
-                    for x in _from_bundle(payload):
+        _, archived_method = _read_jxmodel_identity(fp)
+        if archived_method is not None:
+            if _is_top_bundle_method(archived_method):
+                try:
+                    for x in _from_bundle(_load_jxmodel(fp)):
                         if x not in seen:
                             seen.add(x)
                             found.append(x)
-            except Exception:
-                pass
-            continue
+                except Exception:
+                    pass
+                continue
+            m = archived_method
+        else:
+            m = _parse_jxmodel_method_from_name(fp)
+            if m is None:
+                continue
         if m in seen:
             continue
         seen.add(m)
@@ -1610,26 +1672,77 @@ def _resolve_jxmodel_file(
 
     trait_token = str(trait_name)
     method_token = str(method)
+    all_jxmodels = sorted(glob.glob(os.path.join(p, "*.jxmodel")))
+    identities: dict[str, tuple[str | None, str | None]] = {
+        fp: _read_jxmodel_identity(fp) for fp in all_jxmodels
+    }
+
+    meta_matches: list[str] = []
+    for fp in all_jxmodels:
+        arch_trait, arch_method = identities[fp]
+        if arch_trait != trait_token:
+            continue
+        eff_method = arch_method or _parse_jxmodel_method_from_name(fp)
+        if eff_method == method_token:
+            meta_matches.append(fp)
+    if len(meta_matches) == 1:
+        return meta_matches[0]
+    if len(meta_matches) > 1:
+        raise RuntimeError(
+            f"Ambiguous model files for trait={trait_token}, method={method_token}: "
+            + ", ".join(meta_matches[:5])
+            + (" ..." if len(meta_matches) > 5 else "")
+        )
+
+    def _is_compatible(fp: str) -> bool:
+        arch_trait, arch_method = identities.get(fp) or _read_jxmodel_identity(fp)
+        if (
+            arch_trait is not None
+            and arch_trait != ""
+            and arch_trait.upper() != "MULTI"
+            and arch_trait != trait_token
+        ):
+            return False
+        if arch_method is not None and arch_method != "" and arch_method != method_token:
+            return False
+        return True
+
     candidates: list[str] = []
-    # New naming: {trait}.{method}.jxmodel
+    # New naming: {trait}.{method}.jxmodel (legacy fallback when manifest lacks trait)
     new_exact = os.path.join(p, f"{trait_token}.{method_token}.jxmodel")
-    if os.path.isfile(new_exact):
+    if os.path.isfile(new_exact) and _is_compatible(new_exact):
         candidates.append(new_exact)
-    candidates.extend(sorted(glob.glob(os.path.join(p, f"*.{trait_token}.{method_token}.jxmodel"))))
+    candidates.extend(
+        fp
+        for fp in sorted(glob.glob(os.path.join(p, f"*.{trait_token}.{method_token}.jxmodel")))
+        if _is_compatible(fp)
+    )
     # Legacy naming: {prefix}.{trait}.gs.{method}.jxmodel
     if prefix_hint is not None and str(prefix_hint).strip() != "":
         exact = os.path.join(
             p,
             f"{str(prefix_hint)}.{trait_token}.gs.{method_token}.jxmodel",
         )
-        if os.path.isfile(exact):
+        if os.path.isfile(exact) and _is_compatible(exact):
             candidates.append(exact)
-    candidates.extend(sorted(glob.glob(os.path.join(p, f"*.{trait_token}.gs.{method_token}.jxmodel"))))
+    candidates.extend(
+        fp
+        for fp in sorted(glob.glob(os.path.join(p, f"*.{trait_token}.gs.{method_token}.jxmodel")))
+        if _is_compatible(fp)
+    )
     if len(candidates) == 0:
         # Accept generic fallback files inside model directory, e.g. *.rrBLUP.jxmodel
-        candidates.extend(sorted(glob.glob(os.path.join(p, f"*.{method_token}.jxmodel"))))
+        candidates.extend(
+            fp
+            for fp in sorted(glob.glob(os.path.join(p, f"*.{method_token}.jxmodel")))
+            if _is_compatible(fp)
+        )
     if len(candidates) == 0:
-        candidates.extend(sorted(glob.glob(os.path.join(p, f"*.gs.{method_token}.jxmodel"))))
+        candidates.extend(
+            fp
+            for fp in sorted(glob.glob(os.path.join(p, f"*.gs.{method_token}.jxmodel")))
+            if _is_compatible(fp)
+        )
     uniq = list(dict.fromkeys(candidates))
     if len(uniq) == 1:
         return uniq[0]
@@ -4450,19 +4563,29 @@ def _load_phenotype_flexible(path: str) -> pd.DataFrame:
     if header_like:
         sample_name = str(df.iloc[0, 0]).strip() or "sample_id"
         trait_names: list[str] = []
+        seen_trait_counts: dict[str, int] = {}
         for idx, raw_name in enumerate(df.iloc[0, 1:].tolist(), start=1):
-            name = str(raw_name).strip()
-            trait_names.append(name if name != "" else f"V{idx}")
+            base_name = str(raw_name).strip() or f"V{idx}"
+            count = int(seen_trait_counts.get(base_name, 0)) + 1
+            seen_trait_counts[base_name] = count
+            if count == 1:
+                trait_names.append(base_name)
+            else:
+                cand = f"{base_name}_{count}"
+                while cand in seen_trait_counts:
+                    count += 1
+                    cand = f"{base_name}_{count}"
+                seen_trait_counts[cand] = 1
+                trait_names.append(cand)
         df = df.iloc[1:, :].reset_index(drop=True)
         df.columns = [sample_name] + trait_names
     else:
         df = df.copy()
         df.columns = ["sample_id"] + [f"V{i}" for i in range(1, int(df.shape[1]))]
 
-    id_col = df.columns[0]
-    df[id_col] = df[id_col].astype(str).str.strip()
-    data = df.drop(columns=[id_col]).apply(pd.to_numeric, errors="coerce")
-    data.index = df[id_col].astype(str)
+    sample_ids = df.iloc[:, 0].astype(str).str.strip()
+    data = df.iloc[:, 1:].apply(pd.to_numeric, errors="coerce")
+    data.index = sample_ids.astype(str)
     out = data.groupby(data.index, sort=False).mean(numeric_only=True)
     out.index = out.index.astype(str)
     return out
@@ -4659,6 +4782,144 @@ def build_cv_splits(
         )
         for train_idx, test_idx in splitter.split(row)
     ]
+
+
+_SAFE_ASCII_TRAIT_STEM_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+_TRAIT_HASH_SUFFIX_RE = re.compile(r"__[0-9a-f]{8}$", re.IGNORECASE)
+
+
+def _safe_trait_file_stem(trait_name: str) -> str:
+    raw = str(trait_name)
+    if (
+        _SAFE_ASCII_TRAIT_STEM_RE.match(raw) is not None
+        and _TRAIT_HASH_SUFFIX_RE.search(raw) is None
+    ):
+        return raw
+    ascii_base = re.sub(r"[^A-Za-z0-9._-]+", "_", raw.strip()).strip("._")
+    base = ascii_base or "trait"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+    return f"{base}__{digest}"
+
+
+def _build_trait_file_stem_map(trait_names: typing.Sequence[str]) -> dict[str, str]:
+    """Map each trait name to a deterministic, case-insensitively collision-free file stem."""
+    mapping: dict[str, str] = {}
+    used_folded: set[str] = set()
+    for raw_name in trait_names:
+        key = str(raw_name)
+        if key in mapping:
+            continue
+        base = _safe_trait_file_stem(key)
+        cand = base
+        suffix = 2
+        while cand.casefold() in used_folded:
+            cand = f"{base}_{suffix}"
+            suffix += 1
+        used_folded.add(cand.casefold())
+        mapping[key] = cand
+    return mapping
+
+
+def _cleanup_stale_cv_fold_gebv_tables(
+    *,
+    gs_model_dir: str,
+    trait_file_stem: str,
+    keep_folds: int = 0,
+) -> None:
+    if not os.path.isdir(gs_model_dir):
+        return
+    trait_stem = str(trait_file_stem).strip()
+    if trait_stem == "":
+        trait_stem = _safe_trait_file_stem(trait_file_stem)
+    n_keep = max(0, int(keep_folds))
+    fold_pat = re.compile(rf"^{re.escape(trait_stem)}\.cv([0-9]+)\.gebv\.tsv$")
+    try:
+        for entry in os.listdir(gs_model_dir):
+            match = fold_pat.match(entry)
+            if match is None:
+                continue
+            old_fold = int(match.group(1))
+            if old_fold < 1 or old_fold > n_keep:
+                stale_path = os.path.join(gs_model_dir, entry)
+                if os.path.isfile(stale_path):
+                    try:
+                        os.remove(stale_path)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+
+
+def _write_cv_fold_gebv_tables(
+    *,
+    gs_model_dir: str,
+    trait_name: str,
+    trait_file_stem: str | None = None,
+    cv_splits: typing.Sequence[tuple[np.ndarray, np.ndarray]],
+    train_sample_ids: np.ndarray,
+    train_pheno: np.ndarray,
+    trait_methods: typing.Sequence[str],
+    method_result_map: typing.Mapping[str, typing.Mapping[str, typing.Any]],
+    method_display_map: typing.Mapping[str, str],
+) -> list[str]:
+    os.makedirs(gs_model_dir, 0o755, exist_ok=True)
+    sample_ids_1d = np.asarray(train_sample_ids, dtype=str).reshape(-1)
+    y_true_1d = np.asarray(train_pheno, dtype=np.float64).reshape(-1)
+    n_train = int(sample_ids_1d.shape[0])
+    trait_stem = (
+        str(trait_file_stem).strip()
+        if trait_file_stem is not None and str(trait_file_stem).strip() != ""
+        else _safe_trait_file_stem(trait_name)
+    )
+
+    method_oof_cols: list[tuple[str, np.ndarray]] = []
+    used_col_names: set[str] = {"Observed"}
+    for m in trait_methods:
+        m_key = str(m)
+        res = method_result_map.get(m_key)
+        if res is None:
+            continue
+        base_col = str(method_display_map.get(m_key, m_key)).strip() or m_key
+        col_name = base_col
+        suffix = 2
+        while col_name in used_col_names:
+            col_name = f"{base_col}_{suffix}"
+            suffix += 1
+        used_col_names.add(col_name)
+        oof_raw = res.get("oof_pred", None)
+        if oof_raw is not None:
+            oof_arr = np.asarray(oof_raw, dtype=np.float64).reshape(-1)
+            if int(oof_arr.shape[0]) != n_train:
+                oof_arr = np.full((n_train,), np.nan, dtype=np.float64)
+        else:
+            oof_arr = np.full((n_train,), np.nan, dtype=np.float64)
+        method_oof_cols.append((col_name, oof_arr))
+
+    _cleanup_stale_cv_fold_gebv_tables(
+        gs_model_dir=gs_model_dir,
+        trait_file_stem=trait_stem,
+        keep_folds=int(len(cv_splits)),
+    )
+
+    written_paths: list[str] = []
+    for fold_id, (fold_test_idx, _fold_train_idx) in enumerate(cv_splits, start=1):
+        idx = np.asarray(fold_test_idx, dtype=np.int64).reshape(-1)
+        fold_data: dict[str, np.ndarray] = {
+            "Observed": y_true_1d[idx],
+        }
+        for col_name, oof_arr in method_oof_cols:
+            fold_data[col_name] = oof_arr[idx]
+        fold_df = pd.DataFrame(fold_data, index=sample_ids_1d[idx])
+        out_cv_tsv = os.path.join(gs_model_dir, f"{trait_stem}.cv{fold_id}.gebv.tsv")
+        fold_df.to_csv(
+            out_cv_tsv,
+            sep="\t",
+            float_format="%.4f",
+            na_rep="NA",
+            index_label="sample_id",
+        )
+        written_paths.append(str(out_cv_tsv))
+    return written_paths
 
 
 def _mlgs_inner_cv(n_samples: int) -> int:
@@ -14247,7 +14508,6 @@ def _load_model_only_raw_genotype(
                 "snp": np.asarray(snp, dtype=object),
                 "ref": np.asarray(ref, dtype=object),
                 "alt": np.asarray(alt, dtype=object),
-                "af": np.asarray(_maf, dtype=np.float32).reshape(-1),
             },
         )
 
@@ -14400,6 +14660,72 @@ def _prepare_model_only_dense_matrix(
     )
 
 
+def _fill_missing_model_dosage_mean(
+    *,
+    dosage_mean: np.ndarray,
+    source_rows: np.ndarray,
+    row_flip: np.ndarray,
+    n_samples: int,
+    packed_genotype: np.ndarray | None,
+    raw_genotype: np.ndarray | None,
+    model_file: str,
+) -> np.ndarray:
+    """Fill missing training dosage means from raw ALT dosages, then apply row_flip."""
+    out = np.ascontiguousarray(np.asarray(dosage_mean, dtype=np.float32).reshape(-1), dtype=np.float32).copy()
+    missing_idx = np.flatnonzero(~np.isfinite(out))
+    if int(missing_idx.size) > 0:
+        src_rows_arr = np.asarray(source_rows, dtype=np.int64).reshape(-1)
+        flip_arr = np.asarray(row_flip, dtype=np.bool_).reshape(-1)
+        if packed_genotype is not None:
+            miss_src_rows = np.ascontiguousarray(src_rows_arr[missing_idx], dtype=np.int64)
+            if _jxrs is not None and hasattr(_jxrs, "bed_packed_decode_rows_f32"):
+                decoded = np.asarray(
+                    _jxrs.bed_packed_decode_rows_f32(
+                        np.ascontiguousarray(np.asarray(packed_genotype, dtype=np.uint8), dtype=np.uint8),
+                        int(n_samples),
+                        miss_src_rows,
+                        np.zeros(int(miss_src_rows.size), dtype=np.bool_),
+                        np.zeros(int(miss_src_rows.size), dtype=np.float32),
+                        None,
+                        False,
+                    ),
+                    dtype=np.float32,
+                )
+            else:
+                lut = np.array([0.0, np.nan, 1.0, 2.0], dtype=np.float32)
+                rows_bytes = np.asarray(packed_genotype, dtype=np.uint8)[miss_src_rows, :]
+                codes = np.stack(
+                    [
+                        (rows_bytes >> 0) & 0b11,
+                        (rows_bytes >> 2) & 0b11,
+                        (rows_bytes >> 4) & 0b11,
+                        (rows_bytes >> 6) & 0b11,
+                    ],
+                    axis=-1,
+                ).reshape(int(miss_src_rows.size), -1)[:, : int(n_samples)]
+                decoded = lut[codes]
+            for i, row in enumerate(missing_idx.tolist()):
+                values = np.asarray(decoded[i], dtype=np.float32)
+                valid = values[np.isfinite(values) & (values >= 0.0)]
+                if int(valid.size) > 0:
+                    mean_value = float(np.mean(valid))
+                    out[row] = float(2.0 - mean_value) if bool(flip_arr[row]) else mean_value
+        elif raw_genotype is not None:
+            for row in missing_idx.tolist():
+                source_row = int(src_rows_arr[row])
+                values = np.asarray(raw_genotype[source_row], dtype=np.float32)
+                valid = values[np.isfinite(values) & (values >= 0.0)]
+                if int(valid.size) > 0:
+                    mean_value = float(np.mean(valid))
+                    out[row] = float(2.0 - mean_value) if bool(flip_arr[row]) else mean_value
+    if np.any(~np.isfinite(out)):
+        raise ValueError(
+            f"Model {model_file} lacks training imputation statistics and they "
+            "could not be recovered from the prediction genotype."
+        )
+    return out
+
+
 def _run_gs_model_only_prediction(
     *,
     args: typing.Any,
@@ -14503,27 +14829,15 @@ def _run_gs_model_only_prediction(
                 model_path=model_file,
                 n_source=observed_markers,
             )
-        missing_dosage = ~np.isfinite(dosage_mean)
-        if np.any(missing_dosage):
-            source_af = np.asarray(
-                source_meta.get("af", np.asarray([], dtype=np.float32)),
-                dtype=np.float32,
-            ).reshape(-1)
-            for row in np.flatnonzero(missing_dosage).tolist():
-                source_row = int(source_rows[row])
-                if source_af.size == observed_markers and np.isfinite(source_af[source_row]):
-                    dosage_mean[row] = float(2.0 * source_af[source_row])
-                elif raw_genotype is not None:
-                    values = np.asarray(raw_genotype[source_row], dtype=np.float32)
-                    valid = values[np.isfinite(values) & (values >= 0.0)]
-                    if int(valid.size) > 0:
-                        mean_value = float(np.mean(valid))
-                        dosage_mean[row] = float(2.0 - mean_value) if bool(row_flip[row]) else mean_value
-        if np.any(~np.isfinite(dosage_mean)):
-            raise ValueError(
-                f"Model {model_file} lacks training imputation statistics and they "
-                "could not be recovered from the prediction genotype."
-            )
+        dosage_mean = _fill_missing_model_dosage_mean(
+            dosage_mean=dosage_mean,
+            source_rows=source_rows,
+            row_flip=row_flip,
+            n_samples=int(sample_ids.size),
+            packed_genotype=packed_genotype,
+            raw_genotype=raw_genotype,
+            model_file=model_file,
+        )
         if packed_genotype is not None:
             _check_ml_dense_memory_guard(int(sample_ids.size), int(source_rows.size))
             genotype = _decode_model_only_packed(
@@ -14574,6 +14888,7 @@ def _run_gs_model_only_prediction(
     grouped: OrderedDict[str, list[dict[str, typing.Any]]] = OrderedDict()
     for item in predictions:
         grouped.setdefault(str(item["trait"]), []).append(item)
+    model_only_trait_stems = _build_trait_file_stem_map(list(grouped.keys()))
     saved_result_paths: list[str] = []
     summary_rows: list[dict[str, typing.Any]] = []
     for trait, items in grouped.items():
@@ -14611,7 +14926,7 @@ def _run_gs_model_only_prediction(
                     "pve_final": pve_value,
                 }
             )
-        out_tsv = f"{outprefix}.{_sanitize_artifact_token(trait)}.gebv.tsv"
+        out_tsv = f"{outprefix}.{model_only_trait_stems[str(trait)]}.gebv.tsv"
         pd.DataFrame(columns, index=np.asarray(sample_ids, dtype=str)).to_csv(
             out_tsv,
             sep="\t",
@@ -19745,6 +20060,14 @@ def parse_args(argv: typing.Optional[list[str]] = None):
         parser.error("--top-seed must be >= 0.")
     if int(args.seed) < 0:
         parser.error("--seed must be >= 0.")
+    if (args.cv is not None) and (int(args.cv) < 2):
+        parser.error("-cv/--cv must be >= 2.")
+    if (not np.isfinite(float(args.maf))) or (float(args.maf) < 0.0) or (float(args.maf) >= 0.5):
+        parser.error("-maf/--maf must be a finite value in [0, 0.5).")
+    if (not np.isfinite(float(args.geno))) or (float(args.geno) < 0.0) or (float(args.geno) > 1.0):
+        parser.error("-geno/--geno must be a finite value in [0, 1].")
+    if (not np.isfinite(float(args.het))) or (float(args.het) < 0.0) or (float(args.het) > 1.0):
+        parser.error("-het/--het must be a finite value in [0, 1].")
     try:
         apply_device_env(getattr(args, "device", None))
     except ValueError as ex:
@@ -20924,27 +21247,15 @@ def _run_gs_pipeline_impl_body(
                 row_inv = np.ascontiguousarray(state_stat, dtype=np.float32)
                 break
 
-        missing_dosage = ~np.isfinite(dosage_mean)
-        if np.any(missing_dosage):
-            source_af = np.asarray(
-                source_meta.get("af", np.asarray([], dtype=np.float32)),
-                dtype=np.float32,
-            ).reshape(-1)
-            for row in np.flatnonzero(missing_dosage).tolist():
-                source_row = int(source_rows[row])
-                if source_af.size == observed_markers and np.isfinite(source_af[source_row]):
-                    dosage_mean[row] = float(2.0 * source_af[source_row])
-                elif raw_genotype is not None:
-                    values = np.asarray(raw_genotype[source_row], dtype=np.float32)
-                    valid = values[np.isfinite(values) & (values >= 0.0)]
-                    if int(valid.size) > 0:
-                        mean_value = float(np.mean(valid))
-                        dosage_mean[row] = float(2.0 - mean_value) if bool(row_flip[row]) else mean_value
-        if np.any(~np.isfinite(dosage_mean)):
-            raise ValueError(
-                f"Model {model_file} lacks training imputation statistics and they "
-                "could not be recovered from the genotype input."
-            )
+        dosage_mean = _fill_missing_model_dosage_mean(
+            dosage_mean=dosage_mean,
+            source_rows=source_rows,
+            row_flip=row_flip,
+            n_samples=int(sample_ids.size),
+            packed_genotype=packed_genotype,
+            raw_genotype=raw_genotype,
+            model_file=model_file,
+        )
         if packed_genotype is not None:
             _check_ml_dense_memory_guard(int(sample_ids.size), int(source_rows.size))
             genotype_aligned = _decode_model_only_packed(
@@ -21837,6 +22148,7 @@ def _run_gs_pipeline_impl_body(
     # ------------------------------------------------------------------
     single_trait_mode = (pheno.shape[1] == 1)
     trait_order = [str(x) for x in list(pheno.columns)]
+    trait_file_stem_map = _build_trait_file_stem_map(trait_order)
     shared_additive_gblup_n_markers = (
         int(ibd_n_bins)
         if ibd_mode
@@ -22759,7 +23071,8 @@ def _run_gs_pipeline_impl_body(
             top_enabled=bool(top_enabled),
         )
         method_display_map = {str(m): _method_display_name(str(m)) for m in trait_methods}
-        out_tsv = f"{outprefix}.{trait_name}.gebv.tsv"
+        trait_file_stem = trait_file_stem_map[str(trait_name)]
+        out_tsv = f"{outprefix}.{trait_file_stem}.gebv.tsv"
         expected_test_n = int(np.sum(testmask))
         pred_by_method: dict[str, np.ndarray] = {}
         trait_method_summary[str(trait_name)] = {}
@@ -23372,7 +23685,7 @@ def _run_gs_pipeline_impl_body(
                             state_export["beta"] = np.ascontiguousarray(beta_backsolve, dtype=np.float64)
                             state_export["effect_kind"] = "signed_beta"
                             state_export["effect_source"] = "pcg_backsolve"
-                    model_out = os.path.join(gs_model_dir, f"{trait_name}.{m_key}.jxmodel")
+                    model_out = os.path.join(gs_model_dir, f"{trait_file_stem}.{m_key}.jxmodel")
                     marker_table_for_model: pd.DataFrame | None = None
                     fallback_marker_count = None
                     if _looks_like_packed_ctx(trait_packed_ctx):
@@ -23688,6 +24001,17 @@ def _run_gs_pipeline_impl_body(
                         raise ValueError(
                             f"Loaded model mismatch: expected method={m}, got {artifact_method} in {model_file}."
                         )
+                    raw_artifact_trait = artifact.get("trait", None)
+                    artifact_trait = "" if raw_artifact_trait is None else str(raw_artifact_trait)
+                    if (
+                        os.path.isdir(str(args.model))
+                        and artifact_trait != ""
+                        and artifact_trait.upper() != "MULTI"
+                        and artifact_trait != str(trait_name)
+                    ):
+                        raise ValueError(
+                            f"Loaded model mismatch: expected trait={trait_name}, got {artifact_trait} in {model_file}."
+                        )
                     raw_state = artifact.get("model_state", None)
                     if not isinstance(raw_state, dict) or len(raw_state) == 0:
                         raise ValueError(f"Loaded model artifact missing model_state: {model_file}")
@@ -23899,37 +24223,49 @@ def _run_gs_pipeline_impl_body(
                 best_train = res.get("best_train")
                 if best_test is None or best_train is None:
                     continue
-                _mpl, _plt, _gsplot, _color_set = _load_gs_plot_deps()
-                fig = _plt.figure(figsize=(5, 4), dpi=300)
-                _gsplot.scatterh(
-                    best_test,
-                    best_train,
-                    color_set=_color_set[0],
-                    fig=fig,
-                    rasterized=False,
-                )
-                for ax in fig.axes:
-                    if str(ax.get_ylabel()).strip() == "Predicted Value":
-                        ax.set_ylabel(
-                            f"Predicted Value ({method_display_map.get(str(method), str(method))})"
-                        )
-                        break
-                svg_method = _sanitize_artifact_token(
-                    method_display_map.get(str(method), str(method))
-                )
-                out_svg = os.path.join(gs_model_dir, f"{trait_name}.{svg_method}.svg")
-                # Avoid tight_layout warnings on dense decorations.
-                fig.subplots_adjust(left=0.16, right=0.98, bottom=0.14, top=0.98)
-                with _mpl.rc_context({"svg.fonttype": "none"}):
-                    fig.savefig(
-                        out_svg,
-                        format="svg",
-                        transparent=False,
-                        facecolor="white",
-                        bbox_inches="tight",
+                fig = None
+                _plt = None
+                try:
+                    _mpl, _plt, _gsplot, _color_set = _load_gs_plot_deps()
+                    fig = _plt.figure(figsize=(5, 4), dpi=300)
+                    _gsplot.scatterh(
+                        best_test,
+                        best_train,
+                        color_set=_color_set[0],
+                        fig=fig,
+                        rasterized=False,
                     )
-                _plt.close(fig)
-                saved_result_paths.append(str(out_svg))
+                    for ax in fig.axes:
+                        if str(ax.get_ylabel()).strip() == "Predicted Value":
+                            ax.set_ylabel(
+                                f"Predicted Value ({method_display_map.get(str(method), str(method))})"
+                            )
+                            break
+                    svg_method = _sanitize_artifact_token(
+                        method_display_map.get(str(method), str(method))
+                    )
+                    out_svg = os.path.join(
+                        gs_model_dir,
+                        f"{trait_file_stem}.{svg_method}.svg",
+                    )
+                    # Avoid tight_layout warnings on dense decorations.
+                    fig.subplots_adjust(left=0.16, right=0.98, bottom=0.14, top=0.98)
+                    with _mpl.rc_context({"svg.fonttype": "none"}):
+                        fig.savefig(
+                            out_svg,
+                            format="svg",
+                            transparent=False,
+                            facecolor="white",
+                            bbox_inches="tight",
+                        )
+                    saved_result_paths.append(str(out_svg))
+                except Exception as plot_ex:
+                    logger.warning(
+                        f"Skipped CV scatter plot for trait={trait_name}, method={method}: {plot_ex}"
+                    )
+                finally:
+                    if fig is not None and _plt is not None:
+                        _plt.close(fig)
 
         missing_methods = [m for m in trait_methods if m not in method_result_map]
         if len(missing_methods) > 0:
@@ -23976,6 +24312,18 @@ def _run_gs_pipeline_impl_body(
         saved_result_paths.append(str(out_tsv))
 
         if cv_splits is not None:
+            cv_fold_paths = _write_cv_fold_gebv_tables(
+                gs_model_dir=gs_model_dir,
+                trait_name=str(trait_name),
+                trait_file_stem=trait_file_stem,
+                cv_splits=cv_splits,
+                train_sample_ids=np.asarray(samples[trainmask], dtype=str),
+                train_pheno=train_pheno,
+                trait_methods=trait_methods,
+                method_result_map=typing.cast(dict[str, dict[str, typing.Any]], method_result_map),
+                method_display_map=method_display_map,
+            )
+            saved_result_paths.extend(cv_fold_paths)
             gs_output.emit_cv_fold_table(
                 (_stream_only_logger if len(_stream_only_logger.handlers) > 0 else logger),
                 all_rows=all_rows,
@@ -23991,6 +24339,12 @@ def _run_gs_pipeline_impl_body(
                     extended_metrics=True,
                     section_title="Detailed CV fold metrics (log only)",
                 )
+        else:
+            _cleanup_stale_cv_fold_gebv_tables(
+                gs_model_dir=gs_model_dir,
+                trait_file_stem=trait_file_stem,
+                keep_folds=0,
+            )
 
         for m in trait_methods:
             res = method_result_map.get(m)
@@ -24403,6 +24757,7 @@ def _run_gs_pipeline_impl_body(
             "model_directory": str(gs_model_dir),
             "single_trait_model_file_pattern": "{trait}.{method}.jxmodel",
             "effect_file_pattern": "{trait}.{method}.jxmodel",
+            "cv_gebv_file_pattern": "{trait}.cv{fold}.gebv.tsv",
             "summary_file": "summary.json",
             "loaded_model_hint": (
                 "Use --model <model_dir> with self-contained .jxmodel artifacts. "

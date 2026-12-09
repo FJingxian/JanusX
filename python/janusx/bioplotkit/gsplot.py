@@ -134,29 +134,35 @@ def scatterh(
         rasterized_flag = bool(rasterized)
 
     ttest = np.asarray(ttest, dtype=float)
-    tmin = float(np.nanmin(ttest))
-    tmax = float(np.nanmax(ttest))
-    ax2.plot([tmin, tmax], [tmin, tmax], linestyle="--", color=color_set[0], alpha=0.8, label="y = x (Ideal)")
+    ttest_finite = ttest[np.isfinite(ttest)]
+    if ttest_finite.size > 0:
+        tmin = float(np.min(ttest_finite))
+        tmax = float(np.max(ttest_finite))
+        ax2.plot([tmin, tmax], [tmin, tmax], linestyle="--", color=color_set[0], alpha=0.8, label="y = x (Ideal)")
     if ttrain is not None:
         ttrain = np.asarray(ttrain, dtype=float)
+        ttrain_valid = np.isfinite(ttrain[:, 0]) & np.isfinite(ttrain[:, 1])
+        if np.any(ttrain_valid):
+            ax2.scatter(
+                ttrain[ttrain_valid, 0],
+                ttrain[ttrain_valid, 1],
+                color=color_set[1],
+                alpha=0.4,
+                marker="+",
+                label="Train data",
+                rasterized=rasterized_flag,
+            )
+    ttest_valid = np.isfinite(ttest[:, 0]) & np.isfinite(ttest[:, 1])
+    if np.any(ttest_valid):
         ax2.scatter(
-            ttrain[:, 0],
-            ttrain[:, 1],
-            color=color_set[1],
-            alpha=0.4,
-            marker="+",
-            label="Train data",
+            ttest[ttest_valid, 0],
+            ttest[ttest_valid, 1],
+            color=color_set[0],
+            alpha=0.8,
+            marker="*",
+            label="Test data",
             rasterized=rasterized_flag,
         )
-    ax2.scatter(
-        ttest[:, 0],
-        ttest[:, 1],
-        color=color_set[0],
-        alpha=0.8,
-        marker="*",
-        label="Test data",
-        rasterized=rasterized_flag,
-    )
     ax2.set_xlabel("Observed Value")
     ax2.set_ylabel("Predicted Value")
     ax2.legend(loc="upper left")
@@ -182,12 +188,23 @@ def scatterh(
         multialignment="left",
     )
 
+    def _safe_hist(ax_target: plt.Axes, values: np.ndarray, **hist_kwargs: Any) -> None:
+        vals = np.asarray(values, dtype=float).reshape(-1)
+        vals = vals[np.isfinite(vals)]
+        if vals.size == 0:
+            return
+        if float(np.max(vals) - np.min(vals)) <= 0.0:
+            v0 = float(vals[0])
+            ax_target.hist(vals, range=(v0 - 0.5, v0 + 0.5), **hist_kwargs)
+            return
+        ax_target.hist(vals, **hist_kwargs)
+
     if ttrain is not None:
-        ax1.hist(ttrain[:, 0], color=color_set[1], density=True, alpha=0.4, bins=20)
-    ax1.hist(ttest[:, 0], color=color_set[0], density=True, alpha=0.8, bins=20)
+        _safe_hist(ax1, ttrain[:, 0], color=color_set[1], density=True, alpha=0.4, bins=20)
+    _safe_hist(ax1, ttest[:, 0], color=color_set[0], density=True, alpha=0.8, bins=20)
     if ttrain is not None:
-        ax3.hist(ttrain[:, 1], color=color_set[1], density=True, alpha=0.4, orientation="horizontal", bins=20)
-    ax3.hist(ttest[:, 1], color=color_set[0], density=True, alpha=0.8, orientation="horizontal", bins=20)
+        _safe_hist(ax3, ttrain[:, 1], color=color_set[1], density=True, alpha=0.4, orientation="horizontal", bins=20)
+    _safe_hist(ax3, ttest[:, 1], color=color_set[0], density=True, alpha=0.8, orientation="horizontal", bins=20)
 
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)

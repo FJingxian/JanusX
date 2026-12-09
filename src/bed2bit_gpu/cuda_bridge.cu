@@ -8,6 +8,7 @@
 #endif
 #include <windows.h>
 #else
+#include <dirent.h>
 #include <dlfcn.h>
 #endif
 
@@ -331,6 +332,33 @@ const CublasApi& load_cublas_api() {
                     search_dirs.push_back(kv.second + "\\bin\\x64");
                 }
             }
+            // Also check JanusX's auto-fetched minimal CUDA redist cache as a final fallback.
+            std::string redist_base;
+            if (const char* custom_cache = std::getenv("JANUSX_CUDA_CACHE_DIR"); custom_cache && custom_cache[0] != '\0') {
+                redist_base = std::string(custom_cache);
+            } else if (const char* local_app = std::getenv("LOCALAPPDATA"); local_app && local_app[0] != '\0') {
+                redist_base = std::string(local_app) + "\\janusx\\cuda-redist";
+            } else if (const char* user_prof = std::getenv("USERPROFILE"); user_prof && user_prof[0] != '\0') {
+                redist_base = std::string(user_prof) + "\\.cache\\janusx\\cuda-redist";
+            }
+            if (!redist_base.empty()) {
+                WIN32_FIND_DATAA rfd;
+                HANDLE rh = FindFirstFileA((redist_base + "\\*").c_str(), &rfd);
+                if (rh != INVALID_HANDLE_VALUE) {
+                    std::vector<std::string> cached_dirs;
+                    do {
+                        if ((rfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && rfd.cFileName[0] != '.') {
+                            cached_dirs.push_back(redist_base + "\\" + std::string(rfd.cFileName));
+                        }
+                    } while (FindNextFileA(rh, &rfd));
+                    FindClose(rh);
+                    std::sort(cached_dirs.rbegin(), cached_dirs.rend());
+                    for (const std::string& cd : cached_dirs) {
+                        search_dirs.push_back(cd + "\\bin");
+                        search_dirs.push_back(cd + "\\bin\\x64");
+                    }
+                }
+            }
             try_load_from_dirs(search_dirs);
         }
         if (!mod) return;
@@ -399,6 +427,29 @@ const CublasApi& load_cublas_api() {
                 append_cuda_root_lib_dirs(std::string(conda));
             }
             append_cuda_root_lib_dirs("/usr/local/cuda");
+            // Also check JanusX's auto-fetched minimal CUDA redist cache as a final fallback.
+            std::string redist_base;
+            if (const char* custom_cache = std::getenv("JANUSX_CUDA_CACHE_DIR"); custom_cache && custom_cache[0] != '\0') {
+                redist_base = std::string(custom_cache);
+            } else if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && xdg[0] != '\0') {
+                redist_base = std::string(xdg) + "/janusx/cuda-redist";
+            } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+                redist_base = std::string(home) + "/.cache/janusx/cuda-redist";
+            }
+            if (!redist_base.empty()) {
+                if (DIR* dp = opendir(redist_base.c_str())) {
+                    std::vector<std::string> cached_dirs;
+                    while (struct dirent* ent = readdir(dp)) {
+                        if (ent->d_name[0] == '.') continue;
+                        cached_dirs.push_back(redist_base + "/" + std::string(ent->d_name));
+                    }
+                    closedir(dp);
+                    std::sort(cached_dirs.rbegin(), cached_dirs.rend());
+                    for (const std::string& cd : cached_dirs) {
+                        append_cuda_root_lib_dirs(cd);
+                    }
+                }
+            }
             try_dlopen_from_dirs(search_dirs);
         }
         if (!mod) return;
@@ -3683,7 +3734,25 @@ JxCudaBed2BitCtx* jx_cuda_bed2bit_create(char* err_buf, size_t err_cap) {
     int count = 0;
     cudaError_t err = cudaGetDeviceCount(&count);
     if (err != cudaSuccess || count <= 0) {
-        write_err(err_buf, err_cap, "No CUDA GPU device available");
+        if (err != cudaSuccess) {
+            int drv_ver = 0;
+            int rt_ver = 0;
+            (void)cudaDriverGetVersion(&drv_ver);
+            (void)cudaRuntimeGetVersion(&rt_ver);
+            auto fmt_ver = [](int v) -> std::string {
+                if (v <= 0) return "none";
+                return std::to_string(v / 1000) + "." + std::to_string((v % 1000) / 10);
+            };
+            const char* err_name = cudaGetErrorName(err);
+            const char* err_str = cudaGetErrorString(err);
+            std::string msg = std::string("cudaGetDeviceCount failed (")
+                + (err_name ? err_name : "unknown") + " / " + std::to_string(static_cast<int>(err))
+                + "): " + (err_str ? err_str : "unknown CUDA error")
+                + " [driver=" + fmt_ver(drv_ver) + ", runtime=" + fmt_ver(rt_ver) + "]";
+            write_err(err_buf, err_cap, msg);
+        } else {
+            write_err(err_buf, err_cap, "No CUDA GPU device available");
+        }
         return nullptr;
     }
     int dev = 0;

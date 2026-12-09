@@ -173,6 +173,13 @@ def _query_devices() -> dict[str, Any]:
                         **({"memory_scope": "metal_working_set_process_est"} if backend == "metal" else {}),
                     }
                 )
+            if not devices and hasattr(_jx_core, "bed2bit_gpu_backend_info"):
+                try:
+                    info = str(_jx_core.bed2bit_gpu_backend_info()).strip()
+                    if info:
+                        probe_note = info
+                except Exception:
+                    pass
         elif hasattr(_jx_core, "bed2bit_gpu_backend_info"):
             info = str(_jx_core.bed2bit_gpu_backend_info())
             if ":" in info and not info.startswith("cpu"):
@@ -299,8 +306,7 @@ def _format_nvidia_smi_table(payload: dict[str, Any]) -> str:
             free_s = _fmt_mib(dev["free_bytes"])
             lines.append(_row(dev["id"], dev["name"], dev["backend"], mem_usage, free_s, dev["status"]))
     else:
-        note = payload.get("note") or "No GPU/NPU device detected"
-        lines.append(_row("--", note, "none", "N/A / N/A", "N/A", "N/A"))
+        lines.append(_row("--", "No GPU/NPU device detected", "none", "N/A / N/A", "N/A", "N/A"))
 
     lines.append(border_mid)
     cpu = payload["cpu"]
@@ -308,6 +314,8 @@ def _format_nvidia_smi_table(payload: dict[str, Any]) -> str:
     cpu_free_s = _fmt_mib(cpu["free_bytes"])
     lines.append(_row(cpu["id"], cpu["name"], cpu["backend"], cpu_mem, cpu_free_s, cpu["status"]))
     lines.append(border_bot)
+    if not devices and payload.get("note"):
+        lines.append(f"Note: {payload['note']}")
     if any(dev["backend"] == "metal" for dev in devices):
         lines.append(
             "Note: Metal memory shows the recommended working set and current-process allocation (estimated free)."

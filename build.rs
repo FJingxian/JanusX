@@ -523,7 +523,7 @@ fn find_cuda_lib_dir(root: &Path, target_os: &str) -> Option<PathBuf> {
 }
 
 fn find_cuda_include_dirs(root: &Path, target_os: &str) -> Vec<PathBuf> {
-    let mut cands = vec![root.join("include")];
+    let mut cands = vec![root.join("include"), root.join("include").join("cccl")];
     if target_os == "windows" {
         cands.push(root.join("targets").join("x64").join("include"));
     } else {
@@ -1077,6 +1077,7 @@ skipping CUDA bed2bit_gpu backend.",
         }
     }
 
+    let nvcc_ver = parse_nvcc_version(&nvcc).unwrap_or((12, 0));
     if let Some(raw_archs) = env_value("JANUSX_CUDA_ARCHS") {
         if raw_archs.eq_ignore_ascii_case("native") {
             cmd.arg("-arch=native");
@@ -1096,27 +1097,29 @@ skipping CUDA bed2bit_gpu backend.",
                 cmd.arg(format!("-gencode=arch=compute_{a},code=compute_{a}"));
             }
         }
-    } else {
-        let ver = parse_nvcc_version(&nvcc).unwrap_or((12, 0));
-        if ver >= (12, 8) {
-            for a in ["75", "80", "86", "89", "120"] {
-                cmd.arg(format!("-gencode=arch=compute_{a},code=sm_{a}"));
-            }
-            cmd.arg("-gencode=arch=compute_120,code=compute_120");
-        } else if ver >= (11, 8) {
-            for a in ["75", "80", "86", "89"] {
-                cmd.arg(format!("-gencode=arch=compute_{a},code=sm_{a}"));
-            }
-            cmd.arg("-gencode=arch=compute_89,code=compute_89");
-        } else if ver >= (11, 1) {
-            for a in ["75", "80", "86"] {
-                cmd.arg(format!("-gencode=arch=compute_{a},code=sm_{a}"));
-            }
-            cmd.arg("-gencode=arch=compute_86,code=compute_86");
-        } else {
-            cmd.arg("-gencode=arch=compute_70,code=sm_70");
-            cmd.arg("-gencode=arch=compute_70,code=compute_70");
+    } else if nvcc_ver >= (12, 8) {
+        for a in ["75", "80", "86", "89", "90", "120"] {
+            cmd.arg(format!("-gencode=arch=compute_{a},code=sm_{a}"));
         }
+        cmd.arg("-gencode=arch=compute_120,code=compute_120");
+    } else if nvcc_ver >= (12, 0) {
+        for a in ["75", "80", "86", "89", "90"] {
+            cmd.arg(format!("-gencode=arch=compute_{a},code=sm_{a}"));
+        }
+        cmd.arg("-gencode=arch=compute_90,code=compute_90");
+    } else if nvcc_ver >= (11, 8) {
+        for a in ["75", "80", "86", "89"] {
+            cmd.arg(format!("-gencode=arch=compute_{a},code=sm_{a}"));
+        }
+        cmd.arg("-gencode=arch=compute_89,code=compute_89");
+    } else if nvcc_ver >= (11, 1) {
+        for a in ["75", "80", "86"] {
+            cmd.arg(format!("-gencode=arch=compute_{a},code=sm_{a}"));
+        }
+        cmd.arg("-gencode=arch=compute_86,code=compute_86");
+    } else {
+        cmd.arg("-gencode=arch=compute_70,code=sm_70");
+        cmd.arg("-gencode=arch=compute_70,code=compute_70");
     }
 
     let explicit_host_compiler = env_value("JANUSX_CUDA_HOST_COMPILER")
@@ -1124,6 +1127,7 @@ skipping CUDA bed2bit_gpu backend.",
         .or_else(|| env_value("NVCC_CCBIN"));
     let requested_msvc_toolset = env_value("JANUSX_CUDA_MSVC_TOOLSET");
     let mut selected_host_compiler: Option<String> = None;
+    let mut passed_allow_unsupported = false;
 
     if target_os == "windows" {
         cmd.arg("-Xcompiler").arg("/MD,/O2,/EHsc");
@@ -1180,15 +1184,27 @@ skipping CUDA bed2bit_gpu backend.",
                 }
             }
         }
-        // Only pass -allow-unsupported-compiler when no CUDA-supported v143/v142
-        // toolset was selected (e.g. a local developer machine with only VS 2026).
-        let is_supported_v143 = selected_host_compiler
+        // Match MSVC toolset minor ceilings in CUDA crt/host_config.h:
+        // CUDA 11.6..12.4 rejects MSVC 14.40+ (_MSC_VER >= 1940),
+        // CUDA 12.5..13.1 rejects MSVC 14.50+ (_MSC_VER >= 1950),
+        // CUDA 13.2+ supports MSVC 14.5x.
+        let max_supported_msvc_minor = if nvcc_ver >= (13, 2) {
+            60
+        } else if nvcc_ver >= (12, 5) {
+            50
+        } else if nvcc_ver >= (11, 6) {
+            40
+        } else {
+            0
+        };
+        let is_supported_msvc = selected_host_compiler
             .as_deref()
             .and_then(|p| msvc_toolset_from_cl_path(Path::new(p)))
             .and_then(|v| parse_msvc_toolset_version(&v))
-            .is_some_and(|(maj, min, _)| maj == 14 && min < 50);
-        if !is_supported_v143 {
+            .is_some_and(|(maj, min, _)| maj == 14 && min < max_supported_msvc_minor);
+        if !is_supported_msvc {
             cmd.arg("-allow-unsupported-compiler");
+            passed_allow_unsupported = true;
         }
     } else {
         cmd.arg("-Xcompiler").arg("-fPIC,-O3");
@@ -1201,13 +1217,31 @@ skipping CUDA bed2bit_gpu backend.",
     let host_compiler_desc = selected_host_compiler
         .as_deref()
         .unwrap_or("<nvcc default>");
-    let output = cmd.output().unwrap_or_else(|e| {
+    let mut output = cmd.output().unwrap_or_else(|e| {
         panic!(
             "Failed to execute nvcc ({}, host compiler {}): {e}",
             nvcc.display(),
             host_compiler_desc
         );
     });
+    if target_os == "windows" && !output.status.success() && !passed_allow_unsupported {
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .to_ascii_lowercase();
+        if combined.contains("unsupported microsoft visual studio") {
+            cmd.arg("-allow-unsupported-compiler");
+            output = cmd.output().unwrap_or_else(|e| {
+                panic!(
+                    "Failed to execute nvcc ({}, host compiler {}): {e}",
+                    nvcc.display(),
+                    host_compiler_desc
+                );
+            });
+        }
+    }
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);

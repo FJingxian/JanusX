@@ -2,12 +2,18 @@ from __future__ import annotations
 
 import base64
 import csv
+import ctypes
 import hashlib
 import importlib
+import json
 import os
+import platform
 import shutil
+import stat
 import sys
+import tarfile
 import tempfile
+import urllib.request
 import zipfile
 import fnmatch
 import subprocess
@@ -135,6 +141,13 @@ def _build_wheel_via_python_module(
 def _env_flag(name: str) -> bool:
     raw = str(os.environ.get(name, "")).strip().lower()
     return raw in {"1", "true", "yes", "on"}
+
+
+def _env_flag_default_true(name: str) -> bool:
+    raw = str(os.environ.get(name, "")).strip().lower()
+    if not raw:
+        return True
+    return raw not in {"0", "false", "no", "off"}
 
 def _project_root() -> Path:
     here = Path(__file__).resolve()
@@ -817,6 +830,508 @@ def _collect_linux_ascend_ops() -> tuple[list[Path], tempfile.TemporaryDirectory
     return [built], td
 
 
+_CUDA_REDIST_BASE_URL = "https://developer.download.nvidia.com/compute/cuda/redist"
+_CUDA_REDIST_COMPONENTS = ("cuda_nvcc", "cuda_cudart", "cuda_cccl", "libcublas")
+_CUDA_REDIST_REQUIRED_HEADERS = ("cuda_runtime.h", "cuda_fp16.h", "cublas_v2.h")
+
+
+def _cuda_host_platform() -> str | None:
+    if _env_flag("PYO3_CROSS"):
+        return None
+    machine = platform.machine().strip().lower()
+    if sys.platform.startswith("win"):
+        if machine in {"amd64", "x86_64"}:
+            return "windows-x86_64"
+        return None
+    if sys.platform.startswith("linux"):
+        if machine in {"x86_64", "amd64"}:
+            return "linux-x86_64"
+        if machine in {"aarch64", "arm64"}:
+            return "linux-sbsa"
+        return None
+    return None
+
+
+def _cuda_find_lib_dir(root: Path, plat: str) -> Path | None:
+    is_win = plat.startswith("windows-")
+    if is_win:
+        cands = [
+            root / "lib" / "x64",
+            root / "targets" / "x64" / "lib",
+            root / "lib",
+        ]
+        markers = ("cudart_static.lib", "cudart.lib")
+    else:
+        arch_target = "sbsa-linux" if plat == "linux-sbsa" else "x86_64-linux"
+        cands = [
+            root / "lib64",
+            root / "targets" / arch_target / "lib",
+            root / "lib",
+        ]
+        markers = ("libcudart_static.a", "libcudart.so")
+    for cand in cands:
+        if cand.is_dir() and any((cand / m).is_file() for m in markers):
+            return cand
+    return None
+
+
+def _cuda_find_include_dirs(root: Path, plat: str) -> list[Path]:
+    is_win = plat.startswith("windows-")
+    cands = [root / "include", root / "include" / "cccl"]
+    if is_win:
+        cands.append(root / "targets" / "x64" / "include")
+    else:
+        arch_target = "sbsa-linux" if plat == "linux-sbsa" else "x86_64-linux"
+        cands.append(root / "targets" / arch_target / "include")
+    return [p for p in cands if p.is_dir()]
+
+
+def _is_valid_cuda_root(root: Path, plat: str, *, require_static_cudart: bool = False) -> bool:
+    is_win = plat.startswith("windows-")
+    nvcc = root / "bin" / ("nvcc.exe" if is_win else "nvcc")
+    if not nvcc.is_file():
+        return False
+    lib_dir = _cuda_find_lib_dir(root, plat)
+    if lib_dir is None:
+        return False
+    if require_static_cudart:
+        static_lib = "cudart_static.lib" if is_win else "libcudart_static.a"
+        if not (lib_dir / static_lib).is_file():
+            return False
+    inc_dirs = _cuda_find_include_dirs(root, plat)
+    if not inc_dirs:
+        return False
+    return all(
+        any((d / hdr).is_file() for d in inc_dirs)
+        for hdr in _CUDA_REDIST_REQUIRED_HEADERS
+    )
+
+
+def _cuda_root_from_nvcc(nvcc_path: Path, plat: str) -> Path | None:
+    if not nvcc_path.is_file():
+        return None
+    cands = [nvcc_path]
+    try:
+        resolved = nvcc_path.resolve()
+        if resolved not in cands:
+            cands.append(resolved)
+    except OSError:
+        pass
+    for cand in cands:
+        root = cand.parent.parent
+        if root and _is_valid_cuda_root(root, plat):
+            return root
+    return None
+
+
+def _find_existing_cuda_root(plat: str) -> tuple[Path, bool] | None:
+    """Return (cuda_root, needs_cuda_path_export) if a complete local CUDA Toolkit exists."""
+    is_win = plat.startswith("windows-")
+    nvcc_name = "nvcc.exe" if is_win else "nvcc"
+
+    # 1. Explicit CUDA root environment variables.
+    for var in ("CUDA_PATH", "CUDA_HOME", "CUDAToolkit_ROOT"):
+        raw = str(os.environ.get(var, "")).strip()
+        if raw:
+            root = Path(raw)
+            if _is_valid_cuda_root(root, plat):
+                return root, False
+
+    # 2. Explicit NVCC environment variable.
+    raw_nvcc = str(os.environ.get("NVCC", "")).strip()
+    if raw_nvcc:
+        found = _cuda_root_from_nvcc(Path(raw_nvcc), plat)
+        if found is not None:
+            return found, False
+
+    # 3. Standard OS installation locations.
+    if is_win:
+        bases: list[Path] = []
+        pf = str(os.environ.get("ProgramFiles", "")).strip()
+        if pf:
+            bases.append(Path(pf) / "NVIDIA GPU Computing Toolkit" / "CUDA")
+        default_base = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
+        if default_base not in bases:
+            bases.append(default_base)
+        for base in bases:
+            if not base.is_dir():
+                continue
+            try:
+                entries = sorted(base.iterdir(), reverse=True)
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.is_dir() and _is_valid_cuda_root(entry, plat):
+                    return entry, False
+    else:
+        default_link = Path("/usr/local/cuda")
+        if _is_valid_cuda_root(default_link, plat):
+            return default_link, False
+        usr_local = Path("/usr/local")
+        if usr_local.is_dir():
+            try:
+                entries = sorted(usr_local.iterdir(), reverse=True)
+            except OSError:
+                entries = []
+            for entry in entries:
+                if entry.is_dir() and entry.name.startswith("cuda-") and _is_valid_cuda_root(entry, plat):
+                    return entry, False
+
+    # 4. Active Python / Conda environments (including sys.base_prefix during pip isolated builds).
+    env_prefixes: list[tuple[Path, bool]] = []
+    seen_prefixes: set[str] = set()
+    raw_conda = str(os.environ.get("CONDA_PREFIX", "")).strip()
+    prefix_candidates: list[tuple[Path, bool]] = [
+        (Path(sys.prefix), False),
+        (Path(sys.base_prefix), True),
+    ]
+    if raw_conda:
+        prefix_candidates.append((Path(raw_conda), False))
+    for pref, needs_export in prefix_candidates:
+        try:
+            resolved = pref.resolve()
+        except OSError:
+            resolved = pref
+        key = str(resolved).lower() if is_win else str(resolved)
+        if key in seen_prefixes:
+            continue
+        seen_prefixes.add(key)
+        env_prefixes.append((resolved, needs_export))
+    for pref, needs_export in env_prefixes:
+        cand = (pref / "Library") if is_win else pref
+        if _is_valid_cuda_root(cand, plat):
+            # In pip isolated builds, build.rs only sees the temp venv's PYO3_PYTHON,
+            # not sys.base_prefix, so export CUDA_PATH when found via sys.base_prefix.
+            return cand, needs_export
+
+    # 5. Any complete nvcc on PATH.
+    for raw_dir in str(os.environ.get("PATH", "")).split(os.pathsep):
+        d = raw_dir.strip()
+        if not d:
+            continue
+        found = _cuda_root_from_nvcc(Path(d) / nvcc_name, plat)
+        if found is not None:
+            return found, False
+
+    return None
+
+
+def _probe_nvidia_cuda_driver() -> tuple[int, int] | None:
+    """Probe installed NVIDIA CUDA driver via nvcuda.dll / libcuda.so.1.
+
+    Returns `(driver_cuda_version, device_count)` (for example `(13000, 1)`),
+    or `None` when no NVIDIA CUDA driver library is present.
+    """
+    lib = None
+    if sys.platform.startswith("win"):
+        try:
+            lib = ctypes.WinDLL("nvcuda.dll")
+        except OSError:
+            return None
+    elif sys.platform.startswith("linux"):
+        for name in ("libcuda.so.1", "libcuda.so"):
+            try:
+                lib = ctypes.CDLL(name)
+                break
+            except OSError:
+                continue
+        if lib is None:
+            return None
+    else:
+        return None
+
+    try:
+        fn_drv = getattr(lib, "cuDriverGetVersion", None)
+        if fn_drv is None:
+            return None
+        fn_drv.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        fn_drv.restype = ctypes.c_int
+        drv_ver = ctypes.c_int(0)
+        if int(fn_drv(ctypes.byref(drv_ver))) != 0 or int(drv_ver.value) <= 0:
+            return None
+    except Exception:
+        return None
+
+    dev_count = 0
+    try:
+        fn_init = getattr(lib, "cuInit", None)
+        fn_cnt = getattr(lib, "cuDeviceGetCount", None)
+        if fn_init is not None and fn_cnt is not None:
+            fn_init.argtypes = [ctypes.c_uint]
+            fn_init.restype = ctypes.c_int
+            fn_cnt.argtypes = [ctypes.POINTER(ctypes.c_int)]
+            fn_cnt.restype = ctypes.c_int
+            if int(fn_init(0)) == 0:
+                cnt = ctypes.c_int(0)
+                if int(fn_cnt(ctypes.byref(cnt))) == 0 and int(cnt.value) > 0:
+                    dev_count = int(cnt.value)
+    except Exception:
+        dev_count = 0
+
+    return int(drv_ver.value), dev_count
+
+
+def _select_auto_cuda_redist_version(plat: str, driver_ver: int | None) -> str | None:
+    explicit = str(os.environ.get("JANUSX_AUTO_FETCH_CUDA_VERSION", "")).strip()
+    if explicit:
+        return explicit
+    if driver_ver is not None:
+        if driver_ver < 12000:
+            return None
+        if driver_ver >= 12080:
+            return "12.8.1"
+        return "12.4.1"
+    return "12.8.1" if plat.startswith("windows-") else "12.4.1"
+
+
+def _cuda_redist_cache_base() -> Path:
+    explicit = str(os.environ.get("JANUSX_CUDA_CACHE_DIR", "")).strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    if sys.platform.startswith("win"):
+        local_app = str(os.environ.get("LOCALAPPDATA", "")).strip()
+        if local_app:
+            return Path(local_app) / "janusx" / "cuda-redist"
+    else:
+        xdg = str(os.environ.get("XDG_CACHE_HOME", "")).strip()
+        if xdg:
+            return Path(xdg).expanduser() / "janusx" / "cuda-redist"
+    return Path.home() / ".cache" / "janusx" / "cuda-redist"
+
+
+def _cuda_safe_rel_after_strip_top(member_name: str) -> Path | None:
+    norm = member_name.replace("\\", "/").lstrip("/")
+    parts = [p for p in norm.split("/") if p not in ("", ".")]
+    if len(parts) <= 1:
+        return None
+    rel_parts = parts[1:]
+    if any(p == ".." for p in rel_parts):
+        raise RuntimeError(f"Unsafe CUDA redist archive member path: {member_name!r}")
+    return Path(*rel_parts)
+
+
+def _cuda_download_bytes(url: str, *, timeout: int = 20) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "JanusX-BuildBackend/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def _cuda_download_file(url: str, out_path: Path, expected_sha256: str, *, timeout: int = 60) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": "JanusX-BuildBackend/1.0"})
+    h = hashlib.sha256()
+    with urllib.request.urlopen(req, timeout=timeout) as resp, out_path.open("wb") as fh:
+        while True:
+            chunk = resp.read(1 << 20)
+            if not chunk:
+                break
+            fh.write(chunk)
+            h.update(chunk)
+    actual = h.hexdigest().lower()
+    if expected_sha256 and actual != expected_sha256.lower():
+        raise RuntimeError(
+            f"SHA-256 mismatch for {url}: expected {expected_sha256}, got {actual}"
+        )
+
+
+def _cuda_extract_archive_strip_top(archive_path: Path, dest_root: Path) -> None:
+    dest_resolved = dest_root.resolve()
+    lower = archive_path.name.lower()
+    if lower.endswith(".zip"):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for info in zf.infolist():
+                rel = _cuda_safe_rel_after_strip_top(info.filename)
+                if rel is None:
+                    continue
+                target = dest_root / rel
+                if info.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, target.open("wb") as dst:
+                    shutil.copyfileobj(src, dst, length=1 << 20)
+        return
+
+    with tarfile.open(archive_path, mode="r:*") as tf:
+        for member in tf.getmembers():
+            rel = _cuda_safe_rel_after_strip_top(member.name)
+            if rel is None:
+                continue
+            target = dest_root / rel
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            if member.issym():
+                if os.path.isabs(member.linkname):
+                    raise RuntimeError(f"Unsafe absolute symlink in CUDA redist: {member.linkname!r}")
+                link_resolved = (target.parent / member.linkname).resolve()
+                try:
+                    link_resolved.relative_to(dest_resolved)
+                except ValueError as exc:
+                    raise RuntimeError(
+                        f"Symlink escapes CUDA redist root: {member.name!r} -> {member.linkname!r}"
+                    ) from exc
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists() or target.is_symlink():
+                    target.unlink()
+                os.symlink(member.linkname, target)
+                continue
+            if member.isreg():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists() or target.is_symlink():
+                    target.unlink()
+                src = tf.extractfile(member)
+                if src is None:
+                    continue
+                with src, target.open("wb") as dst:
+                    shutil.copyfileobj(src, dst, length=1 << 20)
+                mode = stat.S_IMODE(member.mode)
+                if mode:
+                    os.chmod(target, mode)
+
+
+def _ensure_cached_cuda_redist(version: str, plat: str) -> Path:
+    cache_base = _cuda_redist_cache_base()
+    dest_root = cache_base / f"{version}-{plat}"
+    marker_path = dest_root / ".janusx-cuda-redist-ready"
+    marker_expected = f"{version}:{plat}\n"
+
+    if marker_path.is_file():
+        try:
+            if marker_path.read_text(encoding="utf-8") == marker_expected and _is_valid_cuda_root(
+                dest_root, plat, require_static_cudart=True
+            ):
+                print(
+                    f"[build-backend] reusing cached minimal CUDA {version} ({plat}) at {dest_root}",
+                    flush=True,
+                )
+                return dest_root
+        except OSError:
+            pass
+
+    cache_base.mkdir(parents=True, exist_ok=True)
+    manifest_url = f"{_CUDA_REDIST_BASE_URL}/redistrib_{version}.json"
+    print(
+        f"[build-backend] fetching minimal CUDA {version} ({plat}) redist manifest...",
+        flush=True,
+    )
+    manifest = json.loads(_cuda_download_bytes(manifest_url, timeout=20).decode("utf-8"))
+
+    staging_dir = Path(tempfile.mkdtemp(prefix=f".staging-{version}-{plat}-", dir=str(cache_base)))
+    try:
+        with tempfile.TemporaryDirectory(prefix="janusx_cuda_dl_") as dl_td:
+            dl_dir = Path(dl_td)
+            for comp in _CUDA_REDIST_COMPONENTS:
+                comp_entry = manifest.get(comp)
+                if not isinstance(comp_entry, dict):
+                    raise RuntimeError(f"Component {comp!r} missing from {manifest_url}")
+                plat_entry = comp_entry.get(plat)
+                if not isinstance(plat_entry, dict):
+                    raise RuntimeError(
+                        f"Platform {plat!r} missing for {comp!r} in {manifest_url}"
+                    )
+                rel_path = str(plat_entry["relative_path"]).lstrip("/")
+                sha256 = str(plat_entry.get("sha256", ""))
+                url = f"{_CUDA_REDIST_BASE_URL}/{rel_path}"
+                out_file = dl_dir / Path(rel_path).name
+                print(
+                    f"[build-backend] downloading CUDA {version} component {comp}: {out_file.name}",
+                    flush=True,
+                )
+                _cuda_download_file(url, out_file, sha256, timeout=60)
+                _cuda_extract_archive_strip_top(out_file, staging_dir)
+
+        if not _is_valid_cuda_root(staging_dir, plat, require_static_cudart=True):
+            raise RuntimeError(
+                f"Extracted minimal CUDA {version} ({plat}) failed layout validation in {staging_dir}"
+            )
+        (staging_dir / ".janusx-cuda-redist-ready").write_text(marker_expected, encoding="utf-8")
+
+        # Atomically promote staging_dir -> dest_root; tolerate a concurrent build finishing first.
+        if marker_path.is_file() and _is_valid_cuda_root(dest_root, plat, require_static_cudart=True):
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            return dest_root
+        if dest_root.exists():
+            shutil.rmtree(dest_root, ignore_errors=True)
+        try:
+            staging_dir.rename(dest_root)
+        except OSError:
+            if marker_path.is_file() and _is_valid_cuda_root(dest_root, plat, require_static_cudart=True):
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                return dest_root
+            raise
+        print(
+            f"[build-backend] cached minimal CUDA {version} ({plat}) at {dest_root}",
+            flush=True,
+        )
+        return dest_root
+    except Exception:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+
+
+def _maybe_prepare_cuda_toolchain() -> Path | None:
+    """Best-effort ensure a complete CUDA Toolkit is visible to build.rs.
+
+    - If a complete local CUDA Toolkit already exists, reuse it (exporting
+      `CUDA_PATH` only when needed across pip isolated build envs).
+    - Otherwise, when an NVIDIA CUDA >= 12.0 GPU driver is detected (or
+      explicitly forced), best-effort download and cache minimal official
+      NVIDIA CUDA redistributable components; on offline/network errors,
+      log a warning and fall back cleanly to CPU.
+    """
+    if _env_flag("JANUSX_DISABLE_CUDA_BED2BIT"):
+        return None
+    plat = _cuda_host_platform()
+    if plat is None:
+        return None
+
+    try:
+        existing = _find_existing_cuda_root(plat)
+        if existing is not None:
+            root, needs_export = existing
+            return root if needs_export else None
+
+        if not _env_flag_default_true("JANUSX_AUTO_FETCH_CUDA"):
+            return None
+
+        raw_auto = str(os.environ.get("JANUSX_AUTO_FETCH_CUDA", "")).strip().lower()
+        explicit_fetch = raw_auto in {"1", "true", "yes", "on", "force"} or _env_flag(
+            "JANUSX_REQUIRE_CUDA_BED2BIT"
+        )
+        probed = _probe_nvidia_cuda_driver()
+        if probed is None:
+            if not explicit_fetch:
+                return None
+            driver_ver = None
+        else:
+            driver_ver, dev_count = probed
+            if dev_count <= 0 and not explicit_fetch:
+                return None
+
+        version = _select_auto_cuda_redist_version(plat, driver_ver)
+        if version is None:
+            drv_major = (driver_ver or 0) // 1000
+            drv_minor = ((driver_ver or 0) % 1000) // 10
+            print(
+                f"[build-backend] note: detected NVIDIA driver CUDA {drv_major}.{drv_minor} (< 12.0); "
+                "skipping automatic CUDA 12.x toolkit fetch (update driver or install matching CUDA Toolkit).",
+                file=sys.stderr,
+                flush=True,
+            )
+            return None
+
+        return _ensure_cached_cuda_redist(version, plat)
+    except Exception as exc:
+        print(
+            f"[build-backend] warning: automatic minimal CUDA toolkit setup failed ({exc}); "
+            "falling back to CPU build. Set JANUSX_AUTO_FETCH_CUDA=0 to disable auto-fetch.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+
+
 def _inject_runtime_artifacts(
     wheel_directory: str,
     wheel_name: str,
@@ -964,7 +1479,11 @@ def build_editable(
     win_dlls = _collect_windows_runtime_dlls()
     mac_dylibs = _collect_macos_openblas_dylibs()
     linux_ascend_ops, ascend_td = _collect_linux_ascend_ops()
+    prev_cuda_path = os.environ.get("CUDA_PATH")
+    auto_cuda_root = _maybe_prepare_cuda_toolchain()
     try:
+        if auto_cuda_root is not None:
+            os.environ["CUDA_PATH"] = str(auto_cuda_root)
         if sys.platform.startswith("win") and _env_flag("JANUSX_REQUIRE_OPENBLAS"):
             has_openblas_dll = any("openblas" in p.name.lower() for p in win_dlls)
             if not has_openblas_dll:
@@ -987,6 +1506,11 @@ def build_editable(
         )
         return wheel_name
     finally:
+        if auto_cuda_root is not None:
+            if prev_cuda_path is None:
+                os.environ.pop("CUDA_PATH", None)
+            else:
+                os.environ["CUDA_PATH"] = prev_cuda_path
         if ascend_td is not None:
             ascend_td.cleanup()
 
@@ -999,7 +1523,11 @@ def build_wheel(
     win_dlls = _collect_windows_runtime_dlls()
     mac_dylibs = _collect_macos_openblas_dylibs()
     linux_ascend_ops, ascend_td = _collect_linux_ascend_ops()
+    prev_cuda_path = os.environ.get("CUDA_PATH")
+    auto_cuda_root = _maybe_prepare_cuda_toolchain()
     try:
+        if auto_cuda_root is not None:
+            os.environ["CUDA_PATH"] = str(auto_cuda_root)
         if sys.platform.startswith("win") and _env_flag("JANUSX_REQUIRE_OPENBLAS"):
             has_openblas_dll = any("openblas" in p.name.lower() for p in win_dlls)
             if not has_openblas_dll:
@@ -1038,6 +1566,11 @@ def build_wheel(
         )
         return wheel_name
     finally:
+        if auto_cuda_root is not None:
+            if prev_cuda_path is None:
+                os.environ.pop("CUDA_PATH", None)
+            else:
+                os.environ["CUDA_PATH"] = prev_cuda_path
         if ascend_td is not None:
             ascend_td.cleanup()
 

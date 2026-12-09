@@ -800,12 +800,30 @@ def _windows_dll_search_dirs() -> list[Path]:
         raw = str(os.environ.get(variable, "")).strip()
         if raw:
             candidates.append(Path(raw) / "bin")
+            candidates.append(Path(raw) / "bin" / "x64")
     cuda_default_root = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
     try:
         if cuda_default_root.is_dir():
             for ver_dir in sorted(cuda_default_root.iterdir(), reverse=True):
                 if ver_dir.is_dir():
                     candidates.append(ver_dir / "bin")
+                    candidates.append(ver_dir / "bin" / "x64")
+    except OSError:
+        pass
+    cuda_cache_base = Path(
+        str(os.environ.get("JANUSX_CUDA_CACHE_DIR", "")).strip()
+        or (
+            str(Path(os.environ["LOCALAPPDATA"]) / "janusx" / "cuda-redist")
+            if str(os.environ.get("LOCALAPPDATA", "")).strip()
+            else str(Path.home() / ".cache" / "janusx" / "cuda-redist")
+        )
+    ).expanduser()
+    try:
+        if cuda_cache_base.is_dir():
+            for ver_dir in sorted(cuda_cache_base.iterdir(), reverse=True):
+                if ver_dir.is_dir():
+                    candidates.append(ver_dir / "bin")
+                    candidates.append(ver_dir / "bin" / "x64")
     except OSError:
         pass
 

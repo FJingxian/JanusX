@@ -756,8 +756,10 @@ void ensure_ascend_ops_loaded(const std::string& detected_soc) {
             return;
         }
         void* h_ops = nullptr;
+        bool from_explicit_env = false;
         if (const char* explicit_ops = std::getenv("JX_ASCEND_OPS_LIB"); explicit_ops && explicit_ops[0] != '\0') {
             h_ops = dlopen(explicit_ops, RTLD_LAZY | RTLD_LOCAL);
+            from_explicit_env = (h_ops != nullptr);
         }
         std::string self_dir;
         if (!h_ops) {
@@ -772,18 +774,31 @@ void ensure_ascend_ops_loaded(const std::string& detected_soc) {
                 }
             }
         }
+        auto has_latest_ops = [](void* handle) -> bool {
+            if (!handle) return false;
+            return dlsym(handle, "jx_ascendc_unpack_bed2bit_f32") != nullptr &&
+                   dlsym(handle, "jx_ascendc_bed2bit_gemm_fwd_f32") != nullptr &&
+                   dlsym(handle, "jx_ascendc_bed2bit_gemm_adj_f32") != nullptr;
+        };
         AscendOpsCacheSpec cache_spec;
-        if (!h_ops && !self_dir.empty()) {
+        if (!from_explicit_env && !self_dir.empty() && !has_latest_ops(h_ops)) {
             cache_spec = resolve_ascend_ops_cache_spec(self_dir, detected_soc);
+            void* h_cached = nullptr;
             if (cache_spec.valid && ascend_path_is_file(cache_spec.cached_so)) {
-                h_ops = dlopen(cache_spec.cached_so.c_str(), RTLD_LAZY | RTLD_LOCAL);
+                h_cached = dlopen(cache_spec.cached_so.c_str(), RTLD_LAZY | RTLD_LOCAL);
+            }
+            if (!h_cached && cache_spec.valid && auto_build_ascend_ops_to_cache(cache_spec)) {
+                h_cached = dlopen(cache_spec.cached_so.c_str(), RTLD_LAZY | RTLD_LOCAL);
+            }
+            if (h_cached) {
+                if (h_ops) {
+                    dlclose(h_ops);
+                }
+                h_ops = h_cached;
             }
         }
         if (!h_ops) {
             h_ops = dlopen("libjx_ascend_bed2bit_ops.so", RTLD_LAZY | RTLD_LOCAL);
-        }
-        if (!h_ops && cache_spec.valid && auto_build_ascend_ops_to_cache(cache_spec)) {
-            h_ops = dlopen(cache_spec.cached_so.c_str(), RTLD_LAZY | RTLD_LOCAL);
         }
         if (!h_ops) {
             return;
@@ -2123,6 +2138,11 @@ static int run_ztz_stream_slabs_locked(
     if (!check_stream_usable(ctx->stream_poisoned, "ztz", err_buf, err_cap)) {
         return -2;
     }
+    static const bool ztz_timing = []() {
+        const char* raw = std::getenv("JX_ASCEND_ZTZ_TIMING");
+        return raw && (raw[0] == '1' || raw[0] == 't' || raw[0] == 'T' || raw[0] == 'y' || raw[0] == 'Y');
+    }();
+    const auto ztz_wall_t0 = ztz_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const bool use_fused_ztz = (
         resident_dense_f32 == nullptr &&
         resident_hbm_packed != nullptr &&
@@ -2275,6 +2295,15 @@ static int run_ztz_stream_slabs_locked(
                     }
                 }
             }
+        }
+        if (ztz_timing) {
+            const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ztz_wall_t0).count();
+            const uint32_t n_slabs = (m_rows + fused_slab_cap - 1u) / fused_slab_cap;
+            std::fprintf(
+                stderr,
+                "[ascend_ztz] mode=fused M=%u N=%u k=%u slabs=%u wall=%.2fms (has_fused=%d)\n",
+                m_rows, n, k, n_slabs, wall_ms, api.has_ztz_fused_kernels ? 1 : 0
+            );
         }
         return 0;
     }
@@ -2538,6 +2567,16 @@ static int run_ztz_stream_slabs_locked(
         for (size_t i = 0; i < out_elems; ++i) {
             out_y_f64[i] += static_cast<double>(y_src[i]);
         }
+    }
+    if (ztz_timing) {
+        const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ztz_wall_t0).count();
+        const uint32_t n_slabs = (m_rows + slab_cap - 1u) / slab_cap;
+        const char* mode_str = resident_dense_f32 ? "dense" : (use_hbm_unpack ? "hbm_unpack" : (use_stream_unpack ? "stream_unpack" : "host_unpack"));
+        std::fprintf(
+            stderr,
+            "[ascend_ztz] mode=%s M=%u N=%u k=%u slabs=%u wall=%.2fms (has_fused=%d)\n",
+            mode_str, m_rows, n, k, n_slabs, wall_ms, api.has_ztz_fused_kernels ? 1 : 0
+        );
     }
     return 0;
 }

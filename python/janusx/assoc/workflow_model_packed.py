@@ -5592,21 +5592,64 @@ def run_algwas_packed_fullrank(
         packed_ctx = packed_ctx_obj
         sites_all = None
     else:
-        prefix, full_ids, packed_ctx, sites_all = _prepare_packed_bed_once_for_gwas(
-            genofile=genofile,
-            maf_threshold=float(maf_threshold),
-            max_missing_rate=float(max_missing_rate),
-            het_threshold=float(het_threshold),
-            snps_only=bool(snps_only),
-            use_spinner=bool(use_spinner),
-            preloaded_packed=preloaded_packed,
-            load_site_meta=False,
-            status_label="Loading BED genotype of trait-subset",
-            trait_prepared_meta=trait_prepared_meta,
-            fused_qc_load=bool(fused_qc_load),
-            stats_sample_indices=fused_qc_sample_indices,
-            bimranges=bimranges,
+        use_stream_ctx = (
+            isinstance(trait_prepared_meta, dict)
+            and trait_prepared_meta.get("row_indices") is not None
+            and not (isinstance(preloaded_packed, dict) and preloaded_packed.get("packed") is not None)
+            and not bool(bimranges)
         )
+        if use_stream_ctx:
+            prefix = str(main_prefix)
+            full_ids = _read_bed_fam_iids(prefix)
+            row_idx_meta = np.ascontiguousarray(
+                np.asarray(trait_prepared_meta["row_indices"], dtype=np.int64).reshape(-1),
+                dtype=np.int64,
+            )
+            miss_meta = np.ascontiguousarray(
+                np.asarray(trait_prepared_meta["missing_rate"], dtype=np.float32).reshape(-1),
+                dtype=np.float32,
+            )
+            af_meta = np.ascontiguousarray(
+                np.asarray(
+                    trait_prepared_meta.get("af", trait_prepared_meta["maf"]),
+                    dtype=np.float32,
+                ).reshape(-1),
+                dtype=np.float32,
+            )
+            row_flip_meta = np.ascontiguousarray(
+                np.asarray(trait_prepared_meta["row_flip"], dtype=np.bool_).reshape(-1),
+                dtype=np.bool_,
+            )
+            packed_ctx = {
+                "packed": None,
+                "missing_rate": miss_meta,
+                "maf": af_meta,
+                "af": af_meta,
+                "row_flip": row_flip_meta,
+                "row_indices": row_idx_meta,
+                "source_row_indices": row_idx_meta,
+                "active_row_idx": row_idx_meta,
+                "packed_filter_mode": "stream",
+                "n_samples": int(len(full_ids)),
+                "source_prefix": prefix,
+            }
+            sites_all = None
+        else:
+            prefix, full_ids, packed_ctx, sites_all = _prepare_packed_bed_once_for_gwas(
+                genofile=genofile,
+                maf_threshold=float(maf_threshold),
+                max_missing_rate=float(max_missing_rate),
+                het_threshold=float(het_threshold),
+                snps_only=bool(snps_only),
+                use_spinner=bool(use_spinner),
+                preloaded_packed=preloaded_packed,
+                load_site_meta=False,
+                status_label="Loading BED genotype of trait-subset",
+                trait_prepared_meta=trait_prepared_meta,
+                fused_qc_load=bool(fused_qc_load),
+                stats_sample_indices=fused_qc_sample_indices,
+                bimranges=bimranges,
+            )
     id_to_idx = {sid: i for i, sid in enumerate(full_ids)}
     try:
         sample_map = np.asarray(
@@ -5616,9 +5659,32 @@ def run_algwas_packed_fullrank(
     except KeyError as e:
         raise ValueError("Some aligned sample IDs are not present in packed BED sample order.") from e
 
-    packed, packed_n, packed_row_idx, maf, miss, row_flip = _packed_ctx_active_view_for_gwas(
-        packed_ctx
-    )
+    if packed_ctx.get("packed") is None:
+        packed = None
+        packed_n = int(packed_ctx["n_samples"])
+        packed_row_idx = np.ascontiguousarray(
+            np.asarray(
+                packed_ctx.get("active_row_idx", packed_ctx["row_indices"]),
+                dtype=np.int64,
+            ).reshape(-1),
+            dtype=np.int64,
+        )
+        maf = np.ascontiguousarray(
+            np.asarray(packed_ctx.get("af", packed_ctx["maf"]), dtype=np.float32).reshape(-1),
+            dtype=np.float32,
+        )
+        miss = np.ascontiguousarray(
+            np.asarray(packed_ctx["missing_rate"], dtype=np.float32).reshape(-1),
+            dtype=np.float32,
+        )
+        row_flip = np.ascontiguousarray(
+            np.asarray(packed_ctx["row_flip"], dtype=np.bool_).reshape(-1),
+            dtype=np.bool_,
+        )
+    else:
+        packed, packed_n, packed_row_idx, maf, miss, row_flip = _packed_ctx_active_view_for_gwas(
+            packed_ctx
+        )
     source_row_idx_obj = packed_ctx.get("source_row_indices")
     source_row_idx_for_assoc = (
         None
@@ -5818,7 +5884,7 @@ def run_algwas_packed_fullrank(
             with _gwas_scan_stage_ctx(max(1, int(threads))):
                 unified_done = False
                 stage1_kernel_t0 = time.monotonic()
-                if _gwas_use_rust_unified_v1():
+                if packed is not None and _gwas_use_rust_unified_v1():
                     try:
                         jobs = [
                             {

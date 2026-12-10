@@ -707,7 +707,7 @@ fn read_pvar_chrom_pos_selected(
     Ok((chrom_out, pos_out))
 }
 
-fn resolve_assoc_chrom_pos_metadata(
+pub(crate) fn resolve_assoc_chrom_pos_metadata(
     bed_prefix: Option<&str>,
     chrom: Vec<String>,
     pos: Vec<i64>,
@@ -815,7 +815,7 @@ fn resolve_assoc_chrom_pos_metadata(
     Ok((chrom_out, pos_out))
 }
 
-struct BimSelectedFieldStream {
+pub(crate) struct BimSelectedFieldStream {
     metadata_path: String,
     reader: Box<dyn BufRead + Send>,
     next_line_no: usize,
@@ -824,7 +824,7 @@ struct BimSelectedFieldStream {
 }
 
 impl BimSelectedFieldStream {
-    fn open(prefix: &str) -> Result<Self, String> {
+    pub(crate) fn open(prefix: &str) -> Result<Self, String> {
         let is_pgen = crate::pgen::path_uses_pgen(prefix);
         let normalized_prefix = if is_pgen {
             crate::pgen::normalize_pgen_prefix(prefix)
@@ -863,7 +863,7 @@ impl BimSelectedFieldStream {
         })
     }
 
-    fn read_block(
+    pub(crate) fn read_block(
         &mut self,
         source_rows: &[usize],
     ) -> Result<(Vec<String>, Vec<String>, Vec<String>), String> {
@@ -1197,7 +1197,7 @@ fn farmcpu_sorted_overlap_ratio(a: &[usize], b: &[usize]) -> f64 {
     }
 }
 
-enum FarmcpuPackedSource<'a> {
+pub(crate) enum FarmcpuPackedSource<'a> {
     Slice {
         packed_flat: &'a [u8],
         bytes_per_snp: usize,
@@ -1213,7 +1213,7 @@ enum FarmcpuPackedSource<'a> {
 }
 
 impl<'a> FarmcpuPackedSource<'a> {
-    fn slice(packed_flat: &'a [u8], bytes_per_snp: usize) -> Result<Self, String> {
+    pub(crate) fn slice(packed_flat: &'a [u8], bytes_per_snp: usize) -> Result<Self, String> {
         if bytes_per_snp == 0 {
             return Err("invalid packed shape".to_string());
         }
@@ -1228,7 +1228,7 @@ impl<'a> FarmcpuPackedSource<'a> {
         })
     }
 
-    fn stream(prefix: &str, n_samples_full: usize) -> Result<Self, String> {
+    pub(crate) fn stream(prefix: &str, n_samples_full: usize) -> Result<Self, String> {
         let reader = PackedBedSourceReader::open(prefix, n_samples_full)?;
         let bytes_per_snp = reader.bytes_per_snp();
         let m_packed = reader.n_snps();
@@ -1242,7 +1242,7 @@ impl<'a> FarmcpuPackedSource<'a> {
     }
 
     #[inline]
-    fn bytes_per_snp(&self) -> usize {
+    pub(crate) fn bytes_per_snp(&self) -> usize {
         match self {
             Self::Slice { bytes_per_snp, .. } | Self::Stream { bytes_per_snp, .. } => {
                 *bytes_per_snp
@@ -1251,13 +1251,13 @@ impl<'a> FarmcpuPackedSource<'a> {
     }
 
     #[inline]
-    fn m_packed(&self) -> usize {
+    pub(crate) fn m_packed(&self) -> usize {
         match self {
             Self::Slice { m_packed, .. } | Self::Stream { m_packed, .. } => *m_packed,
         }
     }
 
-    fn open_scan_reader(&self) -> Result<Option<PackedBedSourceReader>, String> {
+    pub(crate) fn open_scan_reader(&self) -> Result<Option<PackedBedSourceReader>, String> {
         match self {
             Self::Slice { .. } => Ok(None),
             Self::Stream {
@@ -1265,6 +1265,91 @@ impl<'a> FarmcpuPackedSource<'a> {
                 n_samples_full,
                 ..
             } => Ok(Some(PackedBedSourceReader::open(prefix, *n_samples_full)?)),
+        }
+    }
+
+    pub(crate) fn read_rows_packed_into(
+        &self,
+        scan_reader: Option<&mut PackedBedSourceReader>,
+        source_rows: &[usize],
+        out: &mut [u8],
+    ) -> Result<(), String> {
+        let bps = self.bytes_per_snp();
+        let need = source_rows.len().saturating_mul(bps);
+        if out.len() < need {
+            return Err(format!(
+                "packed row buffer too small: got {}, need {need}",
+                out.len()
+            ));
+        }
+        if source_rows.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Slice {
+                packed_flat,
+                m_packed,
+                ..
+            } => {
+                for (i, &src_row) in source_rows.iter().enumerate() {
+                    if src_row >= *m_packed {
+                        return Err(format!(
+                            "source row {src_row} out of range (m_packed={m_packed})"
+                        ));
+                    }
+                    out[i * bps..(i + 1) * bps]
+                        .copy_from_slice(&packed_flat[src_row * bps..(src_row + 1) * bps]);
+                }
+                Ok(())
+            }
+            Self::Stream { reader, .. } => {
+                let is_sorted = source_rows.windows(2).all(|w| w[0] <= w[1]);
+                let first = source_rows[0];
+                let last = *source_rows.last().unwrap_or(&first);
+                let span = if is_sorted {
+                    last.saturating_sub(first).saturating_add(1)
+                } else {
+                    usize::MAX
+                };
+                let contiguous = is_sorted && span == source_rows.len();
+                let dense_span = is_sorted
+                    && !contiguous
+                    && span <= source_rows.len().saturating_mul(4).max(4096)
+                    && span.saturating_mul(bps) <= 128 * 1024 * 1024;
+                let mut read_with = |r: &mut PackedBedSourceReader| -> Result<(), String> {
+                    if contiguous {
+                        let got = r.read_source_block(first, span, &mut out[..need])?;
+                        if got != span {
+                            return Err(format!(
+                                "short BED block read: got {got}, expected {span}"
+                            ));
+                        }
+                    } else if dense_span {
+                        let mut raw_buf = vec![0u8; span.saturating_mul(bps)];
+                        let got = r.read_source_block(first, span, &mut raw_buf)?;
+                        if got != span {
+                            return Err(format!("short BED span read: got {got}, expected {span}"));
+                        }
+                        for (i, &src_row) in source_rows.iter().enumerate() {
+                            let rel = src_row - first;
+                            out[i * bps..(i + 1) * bps]
+                                .copy_from_slice(&raw_buf[rel * bps..(rel + 1) * bps]);
+                        }
+                    } else {
+                        r.read_source_rows_sparse(source_rows, &mut out[..need])?;
+                    }
+                    Ok(())
+                };
+                if let Some(r) = scan_reader {
+                    read_with(r)?;
+                } else {
+                    let mut guard = reader
+                        .lock()
+                        .map_err(|_| "packed stream reader mutex poisoned".to_string())?;
+                    read_with(&mut guard)?;
+                }
+                Ok(())
+            }
         }
     }
 

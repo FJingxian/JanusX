@@ -904,7 +904,7 @@ def _format_gwas_models_executed(args, *, show_device_candidate: bool = False) -
     if bool(args.farmcpu):
         models.append(format_gpu_device_tag("FarmCPU", opt_in=False, enabled=gpu_eligible))
     if bool(args.algwas):
-        models.append("ALGWAS")
+        models.append(format_gpu_device_tag("ALGWAS", opt_in=False, enabled=gpu_eligible))
     return ", ".join(models) if len(models) > 0 else "None"
 
 

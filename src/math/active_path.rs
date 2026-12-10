@@ -131,7 +131,9 @@ where
     for outer in 0..cfg.max_outer.max(1) {
         stats.sweeps_last = 0usize;
         stats.peak_active = stats.peak_active.max(state.active_rows.len());
+        let mut cd_converged = true;
         if !state.active_rows.is_empty() {
+            cd_converged = false;
             for _ in 0..cfg.max_sweeps.max(1) {
                 let max_update = if state.active_dense.is_some() {
                     dense_sweep(&mut state, cfg.lambda)?
@@ -142,6 +144,7 @@ where
                 stats.total_sweeps += 1;
                 stats.max_update_last = max_update;
                 if max_update <= cfg.cd_tol {
+                    cd_converged = true;
                     break;
                 }
             }
@@ -152,8 +155,11 @@ where
         let violators = scan_kkt(&mut state, cfg.lambda, cfg.kkt_tol)?;
         stats.outer_iters = outer + 1;
         if violators.is_empty() {
-            stats.converged = true;
-            break;
+            if cd_converged {
+                stats.converged = true;
+                break;
+            }
+            continue;
         }
         stats.total_violators += violators.len();
         let added = extend_rows(&mut state, &violators, cfg.active_cap)?;

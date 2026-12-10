@@ -610,7 +610,7 @@ pub fn gwas_packed_unified_to_tsv<'py>(
                     snp.clone(),
                     allele0.clone(),
                     allele1.clone(),
-                    packed.clone(),
+                    Some(packed.clone()),
                     n_samples,
                     row_flip.clone(),
                     row_maf.clone(),

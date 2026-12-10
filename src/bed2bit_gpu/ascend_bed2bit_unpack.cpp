@@ -408,13 +408,13 @@ public:
         v_cm_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(d_v_cm));
         t_cm_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(d_t_cm));
 
-        // Total UB footprint: ~124 KB (well within 910B3's 192 KB UB).
+        // Total UB footprint: ~156 KB (well within 910B3's 192 KB UB; double-buffered V & packed).
         pipe_.InitBuffer(in_queue_, kBufferNum, kFwdTileBytes);
         pipe_.InitBuffer(lut_queue_, 1, kFwdRowBatch * 4u * sizeof(float));
         if (has_row_idx_) {
             pipe_.InitBuffer(ridx_queue_, 1, kFwdRowBatch * sizeof(uint32_t));
         }
-        pipe_.InitBuffer(v_queue_, 1, kMaxKBlock * kFwdTileElems * sizeof(float));
+        pipe_.InitBuffer(v_queue_, kBufferNum, kMaxKBlock * kFwdTileElems * sizeof(float));
         pipe_.InitBuffer(t_out_queue_, 1, kMaxKBlock * kFwdRowBatch * sizeof(float));
 
         pipe_.InitBuffer(expand_off_buf_, kFwdTileElems * sizeof(uint32_t));
@@ -538,7 +538,39 @@ public:
                     );
                     AscendC::PipeBarrier<PIPE_V>();
 
+                    auto enqueue_v_tile = [&](uint32_t tile_col_byte) {
+                        const uint32_t tile_col_start = tile_col_byte * 4u;
+                        uint32_t tile_elems = n_ - tile_col_start;
+                        if (tile_elems > kFwdTileElems) {
+                            tile_elems = kFwdTileElems;
+                        }
+                        AscendC::LocalTensor<float> v_in = v_queue_.AllocTensor<float>();
+                        AscendC::DataCopyExtParams v_copy{
+                            1,
+                            static_cast<uint32_t>(tile_elems * sizeof(float)),
+                            0, 0, 0
+                        };
+                        AscendC::DataCopyPadExtParams<float> v_pad{false, 0, 0, 0.0f};
+                        for (uint32_t c = 0u; c < cur_k; ++c) {
+                            const uint64_t v_off =
+                                static_cast<uint64_t>(k0 + c) * static_cast<uint64_t>(n_) +
+                                static_cast<uint64_t>(tile_col_start);
+                            AscendC::DataCopyPad(
+                                v_in[c * kFwdTileElems],
+                                v_cm_gm_[v_off],
+                                v_copy,
+                                v_pad
+                            );
+                        }
+                        v_queue_.EnQue(v_in);
+                    };
+                    if (bytes_per_snp_ > 0u) {
+                        enqueue_v_tile(0u);
+                    }
                     for (uint32_t col_byte = 0u; col_byte < bytes_per_snp_; col_byte += kFwdTileBytes) {
+                        if (col_byte + kFwdTileBytes < bytes_per_snp_) {
+                            enqueue_v_tile(col_byte + kFwdTileBytes);
+                        }
                         uint32_t cur_bytes = bytes_per_snp_ - col_byte;
                         if (cur_bytes > kFwdTileBytes) {
                             cur_bytes = kFwdTileBytes;
@@ -551,28 +583,22 @@ public:
                         const int32_t bytes_pad = static_cast<int32_t>((cur_bytes + 31u) & ~31u);
                         const int32_t elems_pad = static_cast<int32_t>((cur_elems + 63u) & ~63u);
 
-                        // Load cur_k contiguous V tiles once for cur_sub rows.
-                        {
-                            AscendC::LocalTensor<float> v_in = v_queue_.AllocTensor<float>();
-                            AscendC::DataCopyExtParams v_copy{
-                                1,
-                                static_cast<uint32_t>(cur_elems * sizeof(float)),
-                                0, 0, 0
-                            };
-                            AscendC::DataCopyPadExtParams<float> v_pad{false, 0, 0, 0.0f};
-                            for (uint32_t c = 0u; c < cur_k; ++c) {
-                                const uint64_t v_off =
-                                    static_cast<uint64_t>(k0 + c) * static_cast<uint64_t>(n_) +
-                                    static_cast<uint64_t>(col_start);
-                                AscendC::DataCopyPad(
-                                    v_in[c * kFwdTileElems],
-                                    v_cm_gm_[v_off],
-                                    v_copy,
-                                    v_pad
-                                );
-                            }
-                            v_queue_.EnQue(v_in);
+                        // Pre-enqueue packed 2-bit tiles for all cur_sub <= kBufferNum rows so
+                        // MTE2 DMA overlaps with vector unpack and multiply-accumulate.
+                        for (uint32_t sr = 0u; sr < cur_sub; ++sr) {
+                            const uint32_t br = sub_r + sr;
+                            const uint32_t abs_r = batch_abs_start + br;
+                            const uint32_t src_r = has_row_idx_ ? ridx_batch.GetValue(br) : abs_r;
+                            const uint64_t packed_off =
+                                static_cast<uint64_t>(src_r) * static_cast<uint64_t>(bytes_per_snp_) +
+                                static_cast<uint64_t>(col_byte);
+                            AscendC::LocalTensor<uint8_t> in_local = in_queue_.AllocTensor<uint8_t>();
+                            AscendC::DataCopyExtParams copy_params{1, cur_bytes, 0, 0, 0};
+                            AscendC::DataCopyPadExtParams<uint8_t> pad_params{false, 0, 0, 0};
+                            AscendC::DataCopyPad(in_local, packed_gm_[packed_off], copy_params, pad_params);
+                            in_queue_.EnQue(in_local);
                         }
+
                         AscendC::LocalTensor<float> v_tiles = v_queue_.DeQue<float>();
                         if (cur_elems < static_cast<uint32_t>(elems_pad)) {
                             AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
@@ -589,20 +615,7 @@ public:
 
                         for (uint32_t sr = 0u; sr < cur_sub; ++sr) {
                             const uint32_t br = sub_r + sr;
-                            const uint32_t abs_r = batch_abs_start + br;
-                            const uint32_t src_r = has_row_idx_ ? ridx_batch.GetValue(br) : abs_r;
                             const uint32_t lut_byte_base = br * static_cast<uint32_t>(4u * sizeof(float));
-                            const uint64_t packed_off =
-                                static_cast<uint64_t>(src_r) * static_cast<uint64_t>(bytes_per_snp_) +
-                                static_cast<uint64_t>(col_byte);
-
-                            {
-                                AscendC::LocalTensor<uint8_t> in_local = in_queue_.AllocTensor<uint8_t>();
-                                AscendC::DataCopyExtParams copy_params{1, cur_bytes, 0, 0, 0};
-                                AscendC::DataCopyPadExtParams<uint8_t> pad_params{false, 0, 0, 0};
-                                AscendC::DataCopyPad(in_local, packed_gm_[packed_off], copy_params, pad_params);
-                                in_queue_.EnQue(in_local);
-                            }
                             AscendC::LocalTensor<uint8_t> in_local = in_queue_.DeQue<uint8_t>();
 
                             AscendC::Cast(in_f16, in_local, AscendC::RoundMode::CAST_NONE, bytes_pad);
@@ -695,7 +708,7 @@ private:
     AscendC::TQue<AscendC::TPosition::VECIN, kBufferNum> in_queue_;
     AscendC::TQue<AscendC::TPosition::VECIN, 1> lut_queue_;
     AscendC::TQue<AscendC::TPosition::VECIN, 1> ridx_queue_;
-    AscendC::TQue<AscendC::TPosition::VECIN, 1> v_queue_;
+    AscendC::TQue<AscendC::TPosition::VECIN, kBufferNum> v_queue_;
     AscendC::TQue<AscendC::TPosition::VECOUT, 1> t_out_queue_;
 
     AscendC::TBuf<AscendC::TPosition::VECCALC> expand_off_buf_;
@@ -745,7 +758,8 @@ public:
         uint32_t m_rows,
         uint32_t n,
         uint32_t k,
-        uint32_t bytes_per_snp
+        uint32_t bytes_per_snp,
+        uint32_t accumulate
     ) {
         const uint32_t block_idx = AscendC::GetBlockIdx();
         const uint32_t block_num = AscendC::GetBlockNum();
@@ -763,6 +777,7 @@ public:
         k_ = k;
         bytes_per_snp_ = bytes_per_snp;
         has_row_idx_ = (d_row_idx != nullptr);
+        accumulate_ = (accumulate != 0u);
 
         packed_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(d_packed));
         lut_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(d_lut4));
@@ -848,8 +863,30 @@ public:
                     cur_k = kMaxKBlock;
                 }
                 AscendC::LocalTensor<float> y_acc = out_queue_.AllocTensor<float>();
-                AscendC::Duplicate(y_acc, 0.0f, static_cast<int32_t>(cur_k * kAdjTileElems));
-                AscendC::PipeBarrier<PIPE_V>();
+                if (accumulate_) {
+                    AscendC::DataCopyExtParams y_in_copy{
+                        1,
+                        static_cast<uint32_t>(cur_elems * sizeof(float)),
+                        0, 0, 0
+                    };
+                    AscendC::DataCopyPadExtParams<float> y_in_pad{false, 0, 0, 0.0f};
+                    for (uint32_t c = 0u; c < cur_k; ++c) {
+                        const uint64_t y_off =
+                            static_cast<uint64_t>(k0 + c) * static_cast<uint64_t>(n_) +
+                            static_cast<uint64_t>(col_start);
+                        AscendC::DataCopyPad(
+                            y_acc[c * kAdjTileElems],
+                            y_cm_gm_[y_off],
+                            y_in_copy,
+                            y_in_pad
+                        );
+                    }
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID3);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID3);
+                } else {
+                    AscendC::Duplicate(y_acc, 0.0f, static_cast<int32_t>(cur_k * kAdjTileElems));
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
 
                 for (uint32_t batch_r = 0u; batch_r < m_rows_; batch_r += kAdjRowBatch) {
                     uint32_t cur_batch = m_rows_ - batch_r;
@@ -915,21 +952,26 @@ public:
                     AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
                     AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
 
-                    for (uint32_t br = 0u; br < cur_batch; ++br) {
-                        const uint32_t abs_r = batch_abs_start + br;
-                        const uint32_t src_r = has_row_idx_ ? ridx_batch.GetValue(br) : abs_r;
-                        const uint32_t lut_byte_base = br * static_cast<uint32_t>(4u * sizeof(float));
+                    auto enqueue_adj_row = [&](uint32_t row_br) {
+                        const uint32_t abs_r = batch_abs_start + row_br;
+                        const uint32_t src_r = has_row_idx_ ? ridx_batch.GetValue(row_br) : abs_r;
                         const uint64_t packed_off =
                             static_cast<uint64_t>(src_r) * static_cast<uint64_t>(bytes_per_snp_) +
                             static_cast<uint64_t>(col_byte);
-
-                        {
-                            AscendC::LocalTensor<uint8_t> in_local = in_queue_.AllocTensor<uint8_t>();
-                            AscendC::DataCopyExtParams copy_params{1, cur_bytes, 0, 0, 0};
-                            AscendC::DataCopyPadExtParams<uint8_t> pad_params{false, 0, 0, 0};
-                            AscendC::DataCopyPad(in_local, packed_gm_[packed_off], copy_params, pad_params);
-                            in_queue_.EnQue(in_local);
+                        AscendC::LocalTensor<uint8_t> in_local = in_queue_.AllocTensor<uint8_t>();
+                        AscendC::DataCopyExtParams copy_params{1, cur_bytes, 0, 0, 0};
+                        AscendC::DataCopyPadExtParams<uint8_t> pad_params{false, 0, 0, 0};
+                        AscendC::DataCopyPad(in_local, packed_gm_[packed_off], copy_params, pad_params);
+                        in_queue_.EnQue(in_local);
+                    };
+                    if (cur_batch > 0u) {
+                        enqueue_adj_row(0u);
+                    }
+                    for (uint32_t br = 0u; br < cur_batch; ++br) {
+                        if (br + 1u < cur_batch) {
+                            enqueue_adj_row(br + 1u);
                         }
+                        const uint32_t lut_byte_base = br * static_cast<uint32_t>(4u * sizeof(float));
                         AscendC::LocalTensor<uint8_t> in_local = in_queue_.DeQue<uint8_t>();
 
                         AscendC::Cast(in_f16, in_local, AscendC::RoundMode::CAST_NONE, bytes_pad);
@@ -1010,6 +1052,7 @@ private:
     uint32_t k_ = 0u;
     uint32_t bytes_per_snp_ = 0u;
     bool has_row_idx_ = false;
+    bool accumulate_ = false;
 };
 
 } // namespace
@@ -1041,10 +1084,11 @@ extern "C" __global__ __aicore__ void jx_ascendc_bed2bit_gemm_adj_f32_kernel(
     uint32_t m_rows,
     uint32_t n,
     uint32_t k,
-    uint32_t bytes_per_snp
+    uint32_t bytes_per_snp,
+    uint32_t accumulate
 ) {
     Bed2BitGemmAdjF32Kernel op;
-    op.Init(d_packed, d_lut4, d_row_idx, d_t_cm, d_y_cm, row_start, m_rows, n, k, bytes_per_snp);
+    op.Init(d_packed, d_lut4, d_row_idx, d_t_cm, d_y_cm, row_start, m_rows, n, k, bytes_per_snp, accumulate);
     op.Process();
 }
 
@@ -1101,7 +1145,8 @@ extern "C" int jx_ascendc_bed2bit_gemm_adj_f32(
     uint32_t n,
     uint32_t k,
     uint32_t bytes_per_snp,
-    uint32_t block_dim
+    uint32_t block_dim,
+    uint32_t accumulate
 ) {
     if (!d_packed || !d_lut4 || !d_t_cm || !d_y_cm || m_rows == 0u || n == 0u || k == 0u) {
         return -1;
@@ -1128,14 +1173,15 @@ extern "C" int jx_ascendc_bed2bit_gemm_adj_f32(
         m_rows,
         n,
         k,
-        bytes_per_snp
+        bytes_per_snp,
+        accumulate
     );
     return 0;
 }
 
 extern "C" uint32_t jx_ascendc_ops_abi_version() {
-    // v2: vector-accumulated Fwd (1 ReduceSum/row) + 512B Axpy Adj.
-    return 2u;
+    // v3: double-buffered MTE2 prefetch in Fwd/Adj + on-device Adj accumulate flag.
+    return 3u;
 }
 #endif // !__CCE_KT_TEST__
 

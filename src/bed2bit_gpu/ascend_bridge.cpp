@@ -176,7 +176,7 @@ struct AscendApi {
     );
     using FnBed2BitGemmAdjF32 = int (*)(
         aclrtStream, const uint8_t*, const float*, const uint32_t*, const float*, float*,
-        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t
+        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t
     );
     using FnMax6BitsetBlocksReduceF32 = int (*)(
         aclrtStream, const uint64_t*, const uint32_t*, const float*, const float*,
@@ -785,7 +785,7 @@ void ensure_ascend_ops_loaded(const std::string& detected_soc) {
             auto fn_ver = reinterpret_cast<FnOpsAbiVersion>(
                 dlsym(handle, "jx_ascendc_ops_abi_version")
             );
-            return fn_ver != nullptr && fn_ver() >= 2u;
+            return fn_ver != nullptr && fn_ver() >= 3u;
         };
         AscendOpsCacheSpec cache_spec;
         if (!from_explicit_env && !self_dir.empty() && !has_latest_ops(h_ops)) {
@@ -2169,7 +2169,7 @@ static int run_ztz_stream_slabs_locked(
     if (use_resident_fused_ztz || use_stream_fused_ztz) {
         const uint32_t blocks = parse_ascend_unpack_blocks_env();
         constexpr size_t MAX_FUSED_T_BYTES = 128u * 1024u * 1024u;
-        constexpr size_t MAX_STREAM_FUSED_PACKED_BYTES = 64u * 1024u * 1024u;
+        constexpr size_t MAX_STREAM_FUSED_PACKED_BYTES = 128u * 1024u * 1024u;
         const size_t row_t_bytes = static_cast<size_t>(k) * sizeof(float);
         uint32_t fused_slab_cap = 0u;
         if (use_resident_fused_ztz) {
@@ -2306,6 +2306,12 @@ static int run_ztz_stream_slabs_locked(
                     d_luts = static_cast<const float*>(resident_hbm_packed->d_luts);
                     d_ridx = static_cast<const uint32_t*>(resident_hbm_packed->d_row_idx);
                 } else {
+                    if (slab_start > 0u) {
+                        // Ensure previous slab finished reading host_packed/host_luts before reuse.
+                        if (!sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync stream_fused slab", err_buf, err_cap)) {
+                            return -8;
+                        }
+                    }
                     const size_t cur_packed_bytes = static_cast<size_t>(cur_m) * static_cast<size_t>(bytes_per_snp);
                     const size_t cur_luts_bytes = static_cast<size_t>(cur_m) * 4u * sizeof(float);
                     if (!row_indices) {
@@ -2355,51 +2361,53 @@ static int run_ztz_stream_slabs_locked(
                     write_err(err_buf, err_cap, "Ascend C fused ztz fwd kernel failed (rc=" + std::to_string(frc) + ")");
                     return -7;
                 }
+                const uint32_t adj_accumulate = (slab_start > 0u) ? 1u : 0u;
                 const int arc = api.bed2bitGemmAdjF32(
                     ctx->stream, d_packed, d_luts, d_ridx,
                     static_cast<const float*>(ctx->buf_t),
                     static_cast<float*>(ctx->buf_y),
-                    kernel_row_start, cur_m, n, k, bytes_per_snp, blocks
+                    kernel_row_start, cur_m, n, k, bytes_per_snp, blocks, adj_accumulate
                 );
                 if (arc != 0) {
                     drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
                     write_err(err_buf, err_cap, "Ascend C fused ztz adj kernel failed (rc=" + std::to_string(arc) + ")");
                     return -7;
                 }
-                if (!check_acl(
-                        api.rtMemcpyAsync(ctx->host_y, y_bytes, ctx->buf_y, y_bytes, ACL_MEMCPY_DEVICE_TO_HOST, ctx->stream),
-                        "D2H Y in fused ztz", err_buf, err_cap)) {
-                    drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
-                    return -8;
-                }
-                if (!sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync D2H Y in fused ztz", err_buf, err_cap)) {
-                    return -8;
-                }
-                const float* y_src = static_cast<const float*>(ctx->host_y);
-                const bool write_overwrite = (slab_start == 0u && accumulate_into_out == 0u);
-                if (k == 1u) {
-                    if (write_overwrite) {
-                        for (uint32_t s = 0u; s < n; ++s) {
-                            out_y_f64[s] = static_cast<double>(y_src[s]);
-                        }
-                    } else {
-                        for (uint32_t s = 0u; s < n; ++s) {
-                            out_y_f64[s] += static_cast<double>(y_src[s]);
-                        }
-                    }
-                } else if (write_overwrite) {
+            }
+            // Single D2H + host accumulation after all slabs have accumulated into buf_y on device.
+            if (!check_acl(
+                    api.rtMemcpyAsync(ctx->host_y, y_bytes, ctx->buf_y, y_bytes, ACL_MEMCPY_DEVICE_TO_HOST, ctx->stream),
+                    "D2H Y in fused ztz", err_buf, err_cap)) {
+                drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+                return -8;
+            }
+            if (!sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync D2H Y in fused ztz", err_buf, err_cap)) {
+                return -8;
+            }
+            const float* y_src = static_cast<const float*>(ctx->host_y);
+            const bool write_overwrite = (accumulate_into_out == 0u);
+            if (k == 1u) {
+                if (write_overwrite) {
                     for (uint32_t s = 0u; s < n; ++s) {
-                        double* dst_row = out_y_f64 + static_cast<size_t>(s) * static_cast<size_t>(k);
-                        for (uint32_t c = 0u; c < k; ++c) {
-                            dst_row[c] = static_cast<double>(y_src[static_cast<size_t>(c) * static_cast<size_t>(n) + static_cast<size_t>(s)]);
-                        }
+                        out_y_f64[s] = static_cast<double>(y_src[s]);
                     }
                 } else {
                     for (uint32_t s = 0u; s < n; ++s) {
-                        double* dst_row = out_y_f64 + static_cast<size_t>(s) * static_cast<size_t>(k);
-                        for (uint32_t c = 0u; c < k; ++c) {
-                            dst_row[c] += static_cast<double>(y_src[static_cast<size_t>(c) * static_cast<size_t>(n) + static_cast<size_t>(s)]);
-                        }
+                        out_y_f64[s] += static_cast<double>(y_src[s]);
+                    }
+                }
+            } else if (write_overwrite) {
+                for (uint32_t s = 0u; s < n; ++s) {
+                    double* dst_row = out_y_f64 + static_cast<size_t>(s) * static_cast<size_t>(k);
+                    for (uint32_t c = 0u; c < k; ++c) {
+                        dst_row[c] = static_cast<double>(y_src[static_cast<size_t>(c) * static_cast<size_t>(n) + static_cast<size_t>(s)]);
+                    }
+                }
+            } else {
+                for (uint32_t s = 0u; s < n; ++s) {
+                    double* dst_row = out_y_f64 + static_cast<size_t>(s) * static_cast<size_t>(k);
+                    for (uint32_t c = 0u; c < k; ++c) {
+                        dst_row[c] += static_cast<double>(y_src[static_cast<size_t>(c) * static_cast<size_t>(n) + static_cast<size_t>(s)]);
                     }
                 }
             }

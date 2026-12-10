@@ -18,14 +18,16 @@ use pyo3::BoundObject;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::thread;
 
 use crate::assoc2tsv::{
-    append_assoc_block_from_arrays, append_assoc_block_from_core_sites, resolve_assoc_tsv_metadata,
-    send_text_buf, AssocArraysBlock, AssocCoreSitesBlock, AssocMissBlock, AssocResultLayout,
+    append_assoc_block_from_arrays, resolve_assoc_tsv_metadata, send_text_buf, AssocArraysBlock,
+    AssocMissBlock, AssocResultLayout,
 };
 use crate::bedmath::{
     adaptive_grm_block_rows, decode_mean_imputed_additive_packed_block_rows_f32,
@@ -40,7 +42,7 @@ use crate::decode::{
     PackedGeneticModel as PackedDecodeGeneticModel,
 };
 use crate::gfcore;
-use crate::gfcore::BimChunkReader;
+use crate::gfcore::{BimChunkReader, RawBimChunk};
 use crate::gfreader::{
     build_sample_selection, count_packed_row_counts,
     count_packed_row_counts_selected_with_excluded, evaluate_packed_snp_qc,
@@ -576,23 +578,14 @@ fn row_major_block_mul_mat_f32_lm(
 }
 
 #[inline]
-fn lm_assoc_from_qr_projection(
-    qg: &[f64],
-    gy_resid: f64,
-    ss: f64,
-    ctx: &LmQrProjection,
-) -> [f64; 5] {
-    lm_assoc_from_projection_residual(qg, gy_resid, ss, ctx.rss0, ctx.n, ctx.rank)
-}
-
-#[inline]
-fn lm_assoc_from_projection_residual(
+fn lm_assoc_from_projection_residual_opt_plrt(
     qg: &[f64],
     gy_resid: f64,
     ss: f64,
     rss0: f64,
     n: usize,
     rank: usize,
+    include_plrt: bool,
 ) -> [f64; 5] {
     debug_assert_eq!(qg.len(), rank);
     let q_quad = qg.iter().map(|v| v * v).sum::<f64>();
@@ -616,8 +609,24 @@ fn lm_assoc_from_projection_residual(
     let t = beta_snp / se_snp;
     let stat = (n as f64) * (1.0 + (t * t) / (df as f64)).ln();
     let pwald = student_t_p_two_sided(t, df);
-    let plrt = lm_plrt_from_t2(t * t, n, df);
+    let plrt = if include_plrt {
+        chi2_sf_df1(stat)
+    } else {
+        f64::NAN
+    };
     [beta_snp, se_snp, stat, pwald, plrt]
+}
+
+#[inline]
+fn lm_assoc_from_projection_residual(
+    qg: &[f64],
+    gy_resid: f64,
+    ss: f64,
+    rss0: f64,
+    n: usize,
+    rank: usize,
+) -> [f64; 5] {
+    lm_assoc_from_projection_residual_opt_plrt(qg, gy_resid, ss, rss0, n, rank, true)
 }
 
 #[inline]
@@ -629,7 +638,9 @@ fn lm_assoc_from_qr_projection_raw(
 ) -> [f64; 5] {
     debug_assert_eq!(qg.len(), ctx.rank);
     let gy_resid = gy_raw - dot(qg, &ctx.qty);
-    lm_assoc_from_qr_projection(qg, gy_resid, ss, ctx)
+    lm_assoc_from_projection_residual_opt_plrt(
+        qg, gy_resid, ss, ctx.rss0, ctx.n, ctx.rank, false,
+    )
 }
 
 fn lm_assoc_block_from_qr_projection_raw(
@@ -823,7 +834,29 @@ impl LmUnifiedStreamingChunk {
     }
 }
 
-const LM_TSV_QUEUE_DEPTH: usize = 2;
+const LM_TSV_QUEUE_DEPTH_DEFAULT: usize = 8;
+const LM_TSV_FORMAT_THREADS_DEFAULT: usize = 2;
+const LM_TSV_WRITE_QUEUE_DEPTH_DEFAULT: usize = 12;
+const LM_TSV_BUF_MB_DEFAULT: usize = 8;
+
+fn lm_env_usize_clamped(key: &str, default: usize, min_v: usize, max_v: usize) -> usize {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|v| v.clamp(min_v, max_v))
+        .unwrap_or(default)
+}
+
+#[inline]
+fn choose_lm_tsv_format_threads(threads: usize) -> usize {
+    let effective = if threads > 0 {
+        threads
+    } else {
+        rayon::current_num_threads()
+    }
+    .max(1);
+    LM_TSV_FORMAT_THREADS_DEFAULT.min(effective)
+}
 
 struct LmOutputBlock {
     chrom: Vec<String>,
@@ -833,6 +866,8 @@ struct LmOutputBlock {
     a1: Vec<String>,
     maf: Vec<f32>,
     missing: Vec<usize>,
+    missing_rate: Vec<f32>,
+    use_missing_rate: bool,
     results: Vec<f64>,
     rows: usize,
 }
@@ -847,6 +882,8 @@ impl LmOutputBlock {
             a1: Vec::with_capacity(capacity),
             maf: Vec::with_capacity(capacity),
             missing: vec![0; capacity],
+            missing_rate: Vec::new(),
+            use_missing_rate: false,
             results: vec![0.0; capacity.saturating_mul(5)],
             rows: 0,
         }
@@ -859,85 +896,279 @@ impl LmOutputBlock {
         self.a0.clear();
         self.a1.clear();
         self.maf.clear();
+        self.missing_rate.clear();
+        self.use_missing_rate = false;
         self.rows = 0;
     }
+}
+
+struct LmFormattedBatch {
+    parts: Vec<String>,
+    used_parts: usize,
 }
 
 struct AsyncLmTsvWriter {
     path: String,
     tx: Option<mpsc::SyncSender<LmOutputBlock>>,
     free_rx: mpsc::Receiver<LmOutputBlock>,
-    handle: Option<thread::JoinHandle<Result<(), String>>>,
+    format_handle: Option<thread::JoinHandle<Result<(), String>>>,
+    write_handle: Option<thread::JoinHandle<Result<(), String>>>,
 }
 
 impl AsyncLmTsvWriter {
     fn with_config(path: &str, block_capacity: usize, n_samples: usize) -> Result<Self, String> {
+        Self::with_threads(path, block_capacity, n_samples, 0)
+    }
+
+    fn with_threads(
+        path: &str,
+        block_capacity: usize,
+        n_samples: usize,
+        threads: usize,
+    ) -> Result<Self, String> {
         let path_owned = path.to_owned();
-        let (tx, rx) = mpsc::sync_channel::<LmOutputBlock>(LM_TSV_QUEUE_DEPTH);
-        let (free_tx, free_rx) = mpsc::sync_channel::<LmOutputBlock>(LM_TSV_QUEUE_DEPTH);
-        for _ in 0..LM_TSV_QUEUE_DEPTH {
+        let queue_depth =
+            lm_env_usize_clamped("JX_LM_TSV_QUEUE_DEPTH", LM_TSV_QUEUE_DEPTH_DEFAULT, 2, 32);
+        let default_format_threads = choose_lm_tsv_format_threads(threads);
+        let format_threads =
+            lm_env_usize_clamped("JX_LM_TSV_FORMAT_THREADS", default_format_threads, 1, 16);
+        const MAX_TEXT_POOL_BYTES: usize = 32 * 1024 * 1024;
+        let buf_mb = lm_env_usize_clamped("JX_LM_TSV_BUF_MB", LM_TSV_BUF_MB_DEFAULT, 1, 64);
+        let est_text_bytes = block_capacity.saturating_mul(112).max(64 * 1024);
+        let auto_write_depth = (MAX_TEXT_POOL_BYTES / est_text_bytes).clamp(2, 48);
+        let write_queue_depth = lm_env_usize_clamped(
+            "JX_LM_TSV_WRITE_QUEUE_DEPTH",
+            LM_TSV_WRITE_QUEUE_DEPTH_DEFAULT.min(auto_write_depth),
+            2,
+            64,
+        );
+
+        let (tx, rx) = mpsc::sync_channel::<LmOutputBlock>(queue_depth);
+        let (free_tx, free_rx) = mpsc::sync_channel::<LmOutputBlock>(queue_depth);
+        for _ in 0..queue_depth {
             free_tx
                 .send(LmOutputBlock::new(block_capacity))
                 .map_err(|e| format!("initialize LM TSV buffer pool: {e}"))?;
         }
 
+        let (write_tx, write_rx) = mpsc::sync_channel::<LmFormattedBatch>(write_queue_depth);
+        let (text_free_tx, text_free_rx) =
+            mpsc::sync_channel::<LmFormattedBatch>(write_queue_depth);
+        let max_retained_text_cap = (MAX_TEXT_POOL_BYTES / write_queue_depth.max(1)).max(64 * 1024);
+        let n_parts = format_threads.max(1);
+        let max_retained_part_cap = (max_retained_text_cap / n_parts).max(16 * 1024);
+        let init_part_cap = (est_text_bytes.div_ceil(n_parts)).min(max_retained_part_cap);
+        for _ in 0..write_queue_depth {
+            let parts = (0..n_parts)
+                .map(|_| String::with_capacity(init_part_cap))
+                .collect();
+            text_free_tx
+                .send(LmFormattedBatch {
+                    parts,
+                    used_parts: 0,
+                })
+                .map_err(|e| format!("initialize LM TSV text pool: {e}"))?;
+        }
+
+        // Stage 2: Dedicated writer thread decoupled from formatting.
         let path_for_writer = path_owned.clone();
         let header = b"chrom\tpos\tsnp\tallele0\tallele1\taf\tmiss\tbeta\tse\tchisq\tpwald\n";
-        let free_tx_worker = free_tx.clone();
-        let handle = thread::Builder::new()
-            .name("lm-tsv-format-write".to_owned())
+        let text_free_tx_worker = text_free_tx.clone();
+        let buf_bytes = buf_mb.saturating_mul(1024 * 1024);
+        let write_handle = thread::Builder::new()
+            .name("lm-tsv-write".to_owned())
             .spawn(move || -> Result<(), String> {
-                let writer =
-                    AsyncTsvWriter::with_config(&path_for_writer, header, 64 * 1024 * 1024, 16)?;
+                let mut error: Option<String> = None;
+                let mut writer = match File::create(&path_for_writer) {
+                    Ok(file) => Some(BufWriter::with_capacity(buf_bytes, file)),
+                    Err(e) => {
+                        error = Some(format!("create {path_for_writer}: {e}"));
+                        None
+                    }
+                };
+                if let Some(output) = writer.as_mut() {
+                    if let Err(e) = output.write_all(header) {
+                        error = Some(format!("write header {path_for_writer}: {e}"));
+                    } else if let Err(e) = output.flush() {
+                        error = Some(format!("flush header {path_for_writer}: {e}"));
+                    }
+                }
 
-                let mut text_buf = String::with_capacity(block_capacity.saturating_mul(112));
+                for mut batch in write_rx {
+                    if error.is_none() {
+                        if let Some(output) = writer.as_mut() {
+                            let used = batch.used_parts.min(batch.parts.len());
+                            for p_buf in &batch.parts[..used] {
+                                if !p_buf.is_empty() {
+                                    if let Err(e) = output.write_all(p_buf.as_bytes()) {
+                                        error = Some(format!("write {path_for_writer}: {e}"));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for p_buf in &mut batch.parts {
+                        if p_buf.capacity() > max_retained_part_cap {
+                            *p_buf = String::new();
+                        } else {
+                            p_buf.clear();
+                        }
+                    }
+                    batch.used_parts = 0;
+                    let _ = text_free_tx_worker.send(batch);
+                }
+
+                if error.is_none() {
+                    if let Some(output) = writer.as_mut() {
+                        if let Err(e) = output.flush() {
+                            error = Some(format!("flush {path_for_writer}: {e}"));
+                        }
+                    }
+                }
+                match error {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
+            })
+            .map_err(|e| format!("spawn LM TSV write worker for {path_owned}: {e}"))?;
+        drop(text_free_tx);
+
+        // Stage 1: Formatter thread (parallelizes intra-block formatting across parts).
+        let path_for_fmt = path_owned.clone();
+        let free_tx_worker = free_tx.clone();
+        let format_handle = thread::Builder::new()
+            .name("lm-tsv-format".to_owned())
+            .spawn(move || -> Result<(), String> {
+                let mut error: Option<String> = None;
+                let fmt_pool = if format_threads > 1 {
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(format_threads)
+                        .build()
+                        .ok()
+                } else {
+                    None
+                };
+                let layout = AssocResultLayout::PrecomputedChisqBasic3 {
+                    row_stride: 5,
+                    beta_col: 0,
+                    se_col: 1,
+                    chisq_col: 2,
+                    raw_p_col: 3,
+                };
+
                 for mut block in rx {
-                    text_buf.clear();
-                    append_assoc_block_from_arrays(
-                        &mut text_buf,
-                        AssocResultLayout::PrecomputedChisqBasic3 {
-                            row_stride: 5,
-                            beta_col: 0,
-                            se_col: 1,
-                            chisq_col: 2,
-                            raw_p_col: 3,
-                        },
-                        "add",
-                        AssocArraysBlock {
-                            chrom: &block.chrom,
-                            pos: &block.pos,
-                            snp: &block.snp,
-                            allele0: &block.a0,
-                            allele1: &block.a1,
-                            maf: &block.maf,
-                            miss: AssocMissBlock::CountUsize {
-                                values: &block.missing[..block.rows],
-                                n_samples,
-                            },
-                        },
-                        &block.results[..block.rows.saturating_mul(5)],
-                    )
-                    .map_err(|e| format!("format LM TSV {path_for_writer}: {e}"))?;
-                    send_text_buf(&writer, &mut text_buf)
-                        .map_err(|e| format!("write LM TSV {path_for_writer}: {e}"))?;
+                    if error.is_none() {
+                        let rows = block.rows;
+                        let mut batch = match text_free_rx.recv() {
+                            Ok(buf) => buf,
+                            Err(_) => {
+                                error = Some(format!(
+                                    "LM TSV write worker stopped early for {path_for_fmt}"
+                                ));
+                                block.clear();
+                                let _ = free_tx_worker.send(block);
+                                break;
+                            }
+                        };
+                        let formatted: Result<(), String> =
+                            if let Some(tp) = fmt_pool.as_ref().filter(|_| rows >= 1024) {
+                                let parts = batch.parts.len().min(rows);
+                                let step = rows.div_ceil(parts);
+                                let res_parts: Vec<Result<(), String>> = tp.install(|| {
+                                    batch.parts[..parts]
+                                        .par_iter_mut()
+                                        .enumerate()
+                                        .map(|(p_idx, p_buf)| {
+                                            p_buf.clear();
+                                            let st = p_idx.saturating_mul(step);
+                                            if st >= rows {
+                                                return Ok(());
+                                            }
+                                            let ed = st.saturating_add(step).min(rows);
+                                            let miss = if block.use_missing_rate {
+                                                AssocMissBlock::Rate(&block.missing_rate[st..ed])
+                                            } else {
+                                                AssocMissBlock::CountUsize {
+                                                    values: &block.missing[st..ed],
+                                                    n_samples,
+                                                }
+                                            };
+                                            append_assoc_block_from_arrays(
+                                                p_buf,
+                                                layout,
+                                                "add",
+                                                AssocArraysBlock {
+                                                    chrom: &block.chrom[st..ed],
+                                                    pos: &block.pos[st..ed],
+                                                    snp: &block.snp[st..ed],
+                                                    allele0: &block.a0[st..ed],
+                                                    allele1: &block.a1[st..ed],
+                                                    maf: &block.maf[st..ed],
+                                                    miss,
+                                                },
+                                                &block.results[st * 5..ed * 5],
+                                            )
+                                        })
+                                        .collect()
+                                });
+                                batch.used_parts = parts;
+                                res_parts.into_iter().find_map(Result::err).map_or(Ok(()), Err)
+                            } else {
+                                batch.parts[0].clear();
+                                batch.used_parts = 1;
+                                let miss = if block.use_missing_rate {
+                                    AssocMissBlock::Rate(&block.missing_rate[..rows])
+                                } else {
+                                    AssocMissBlock::CountUsize {
+                                        values: &block.missing[..rows],
+                                        n_samples,
+                                    }
+                                };
+                                append_assoc_block_from_arrays(
+                                    &mut batch.parts[0],
+                                    layout,
+                                    "add",
+                                    AssocArraysBlock {
+                                        chrom: &block.chrom[..rows],
+                                        pos: &block.pos[..rows],
+                                        snp: &block.snp[..rows],
+                                        allele0: &block.a0[..rows],
+                                        allele1: &block.a1[..rows],
+                                        maf: &block.maf[..rows],
+                                        miss,
+                                    },
+                                    &block.results[..rows.saturating_mul(5)],
+                                )
+                            };
+                        if let Err(e) = formatted {
+                            error = Some(format!("format LM TSV {path_for_fmt}: {e}"));
+                        } else if write_tx.send(batch).is_err() {
+                            error = Some(format!(
+                                "LM TSV write worker channel closed for {path_for_fmt}"
+                            ));
+                        }
+                    }
                     block.clear();
                     if free_tx_worker.send(block).is_err() {
                         break;
                     }
                 }
-
-                writer
-                    .finish()
-                    .map_err(|e| format!("finish LM TSV {path_for_writer}: {e}"))
+                drop(write_tx);
+                match error {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
             })
-            .map_err(|e| format!("spawn LM TSV worker for {path_owned}: {e}"))?;
+            .map_err(|e| format!("spawn LM TSV format worker for {path_owned}: {e}"))?;
         drop(free_tx);
 
         Ok(Self {
             path: path_owned,
             tx: Some(tx),
             free_rx,
-            handle: Some(handle),
+            format_handle: Some(format_handle),
+            write_handle: Some(write_handle),
         })
     }
 
@@ -970,6 +1201,7 @@ impl AsyncLmTsvWriter {
         block.a0.truncate(rows);
         block.a1.truncate(rows);
         block.maf.truncate(rows);
+        block.use_missing_rate = false;
         block.rows = rows;
 
         let send_result = self
@@ -988,22 +1220,79 @@ impl AsyncLmTsvWriter {
         Ok(())
     }
 
+    fn send_prepared_sites(
+        &self,
+        sites: &[gfcore::SiteInfo],
+        maf: &[f32],
+        missing_rate: &[f32],
+        results: &[f64],
+    ) -> Result<(), String> {
+        let rows = sites.len();
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut block = self
+            .free_rx
+            .recv()
+            .map_err(|e| format!("LM TSV output worker stopped for {}: {e}", self.path))?;
+        block.clear();
+        block.chrom.reserve(rows);
+        block.pos.reserve(rows);
+        block.snp.reserve(rows);
+        block.a0.reserve(rows);
+        block.a1.reserve(rows);
+        for site in sites {
+            block.chrom.push(site.chrom.clone());
+            block.pos.push(site.pos as i64);
+            block.snp.push(lm_resolve_snp_name(&site.snp, &site.chrom, site.pos));
+            block.a0.push(site.ref_allele.clone());
+            block.a1.push(site.alt_allele.clone());
+        }
+        block.maf.extend_from_slice(&maf[..rows]);
+        block.missing_rate.extend_from_slice(&missing_rate[..rows]);
+        block.use_missing_rate = true;
+        let need = rows.saturating_mul(5);
+        if block.results.len() < need {
+            block.results.resize(need, 0.0);
+        }
+        block.results[..need].copy_from_slice(&results[..need]);
+        block.rows = rows;
+
+        self.tx
+            .as_ref()
+            .ok_or_else(|| format!("LM TSV writer already closed for {}", self.path))?
+            .send(block)
+            .map_err(|_| format!("send LM TSV block for {}: channel closed", self.path))?;
+        Ok(())
+    }
+
     fn finish(mut self) -> Result<(), String> {
         self.tx.take();
-        if let Some(handle) = self.handle.take() {
+        let fmt_res = if let Some(handle) = self.format_handle.take() {
             handle
                 .join()
-                .map_err(|_| format!("LM TSV worker panicked for {}", self.path))?
+                .map_err(|_| format!("LM TSV format worker panicked for {}", self.path))?
         } else {
             Ok(())
-        }
+        };
+        let write_res = if let Some(handle) = self.write_handle.take() {
+            handle
+                .join()
+                .map_err(|_| format!("LM TSV write worker panicked for {}", self.path))?
+        } else {
+            Ok(())
+        };
+        fmt_res.and(write_res)
     }
 }
 
 impl Drop for AsyncLmTsvWriter {
     fn drop(&mut self) {
         self.tx.take();
-        if let Some(handle) = self.handle.take() {
+        if let Some(handle) = self.format_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.write_handle.take() {
             let _ = handle.join();
         }
     }
@@ -1505,14 +1794,40 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
     let lm_scan_t0 = std::time::Instant::now();
     let mut gpu_ok_chunks = 0u64;
     let mut gpu_fallback_chunks = 0u64;
+    let prod_total_ns = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let prod_bed_io_ns = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let prod_qc_ns = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let prod_bim_io_ns = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let prod_bim_parse_ns = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let prod_pack_ns = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let prod_chunks = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let prod_total_ns_bg = Arc::clone(&prod_total_ns);
+    let prod_bed_io_ns_bg = Arc::clone(&prod_bed_io_ns);
+    let prod_qc_ns_bg = Arc::clone(&prod_qc_ns);
+    let prod_bim_io_ns_bg = Arc::clone(&prod_bim_io_ns);
+    let prod_bim_parse_ns_bg = Arc::clone(&prod_bim_parse_ns);
+    let prod_pack_ns_bg = Arc::clone(&prod_pack_ns);
+    let prod_chunks_bg = Arc::clone(&prod_chunks);
+    let mut cons_proj_ns = 0u64;
+    let mut cons_lut_ns = 0u64;
+    let mut cons_gpu_ns = 0u64;
+    let mut cons_cpu_ns = 0u64;
+    let mut cons_assoc_ns = 0u64;
+    let mut cons_tsv_ns = 0u64;
 
-    let writer = AsyncLmTsvWriter::with_config(out_tsv_path, scan_chunk_snps, n)?;
+    let writer = AsyncLmTsvWriter::with_threads(out_tsv_path, scan_chunk_snps, n, threads)?;
 
     let mut chunk_start = 0usize;
     let mut matched_range_rows = false;
+    let mut raw_bim_chunk = RawBimChunk::default();
     let producer_err = Arc::new(OnceLock::<String>::new());
     let producer_err_bg = Arc::clone(&producer_err);
     let producer = |chunk: &mut LmUnifiedStreamingChunk| -> bool {
+        let prod_t0 = if lm_timing_enabled {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         chunk.clear();
         if let Err(err) = check_ctrlc() {
             let _ = producer_err_bg.set(err);
@@ -1552,6 +1867,11 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
         } else {
             (chunk_start, chunk_end)
         };
+        let bed_io_t0 = if lm_timing_enabled {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         let chunk_packed = match bed_window.read_source_range(source_start, source_end) {
             Ok(slice) => slice,
             Err(e) => {
@@ -1559,113 +1879,203 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
                 return false;
             }
         };
-        let (scan_offsets, chunk_sites) = if let Some(sites) = ranged_sites {
-            sites
-                .into_iter()
-                .map(|(row, site)| (row - source_start, site))
-                .unzip()
-        } else {
-            match bim_reader.read_range(chunk_start, chunk_end) {
-                Ok(sites) => (Vec::new(), sites),
-                Err(e) => {
-                    let _ = producer_err_bg.set(e);
-                    return false;
-                }
+        if let Some(t0) = bed_io_t0 {
+            prod_bed_io_ns_bg.fetch_add(
+                t0.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        let n_chunk_rows = chunk_end.saturating_sub(chunk_start);
+        let eval_row_qc = |local_idx: usize| -> Option<LmUnifiedSnpCounts> {
+            let row = &chunk_packed[local_idx * bytes_per_snp..(local_idx + 1) * bytes_per_snp];
+            let (missing, het, hom_alt) = if use_selected {
+                count_packed_row_counts_selected_with_excluded(
+                    row,
+                    n_samples_full,
+                    sample_indices,
+                    selected_excluded_sample_indices,
+                )
+            } else {
+                count_packed_row_counts(row, n_samples_full)
+            };
+            let qc = evaluate_packed_snp_qc(
+                missing,
+                het,
+                hom_alt,
+                n,
+                maf_threshold,
+                max_missing_rate,
+                het_threshold,
+            );
+            if !qc.keep {
+                return None;
             }
+            let (lut4, sumsq) = if use_gpu_packed {
+                crate::bed2bit_gpu::centered_additive_lut_and_sumsq_from_counts_f32(
+                    n,
+                    qc.missing_count,
+                    qc.het_count,
+                    qc.hom_alt_count,
+                    false,
+                    qc.alt_freq,
+                )
+            } else {
+                ([0.0; 4], 0.0)
+            };
+            Some(LmUnifiedSnpCounts {
+                maf: qc.alt_freq,
+                missing_count: qc.missing_count,
+                lut4,
+                sumsq,
+            })
         };
 
-        let counts: Vec<Option<LmUnifiedSnpCounts>> = (0..chunk_sites.len())
-            .into_par_iter()
-            .map(|offset| {
-                let local_idx = scan_offsets.get(offset).copied().unwrap_or(offset);
-                let row = &chunk_packed[local_idx * bytes_per_snp..(local_idx + 1) * bytes_per_snp];
-                let (missing, het, hom_alt) = if use_selected {
-                    count_packed_row_counts_selected_with_excluded(
-                        row,
-                        n_samples_full,
-                        sample_indices,
-                        selected_excluded_sample_indices,
-                    )
-                } else {
-                    count_packed_row_counts(row, n_samples_full)
-                };
-                let qc = evaluate_packed_snp_qc(
-                    missing,
-                    het,
-                    hom_alt,
-                    n,
-                    maf_threshold,
-                    max_missing_rate,
-                    het_threshold,
-                );
-                if !qc.keep {
-                    return None;
-                }
-
-                let (lut4, sumsq) = if use_gpu_packed {
-                    crate::bed2bit_gpu::centered_additive_lut_and_sumsq_from_counts_f32(
-                        n,
-                        qc.missing_count,
-                        qc.het_count,
-                        qc.hom_alt_count,
-                        false,
-                        qc.alt_freq,
-                    )
-                } else {
-                    ([0.0; 4], 0.0)
-                };
-                Some(LmUnifiedSnpCounts {
-                    maf: qc.alt_freq,
-                    missing_count: qc.missing_count,
-                    lut4,
-                    sumsq,
+        if let Some(sites) = ranged_sites {
+            let (scan_offsets, chunk_sites): (Vec<usize>, Vec<gfcore::SiteInfo>) = sites
+                .into_iter()
+                .map(|(row, site)| (row - source_start, site))
+                .unzip();
+            let counts: Vec<Option<LmUnifiedSnpCounts>> = if let Some(tp) = pool.as_ref() {
+                tp.install(|| {
+                    (0..chunk_sites.len())
+                        .into_par_iter()
+                        .map(|offset| eval_row_qc(scan_offsets[offset]))
+                        .collect()
                 })
-            })
-            .collect();
-
-        for (offset, (cnts_opt, site)) in
-            counts.into_iter().zip(chunk_sites.into_iter()).enumerate()
-        {
-            let cnts = match cnts_opt {
-                Some(c) => c,
-                None => continue,
+            } else {
+                (0..chunk_sites.len())
+                    .map(|offset| eval_row_qc(scan_offsets[offset]))
+                    .collect()
             };
-            if snps_only
-                && (!is_simple_snp_allele(&site.ref_allele)
-                    || !is_simple_snp_allele(&site.alt_allele))
+            for (offset, (cnts_opt, site)) in
+                counts.into_iter().zip(chunk_sites.into_iter()).enumerate()
             {
-                continue;
+                let cnts = match cnts_opt {
+                    Some(c) => c,
+                    None => continue,
+                };
+                if snps_only
+                    && (!is_simple_snp_allele(&site.ref_allele)
+                        || !is_simple_snp_allele(&site.alt_allele))
+                {
+                    continue;
+                }
+                let snp_name = lm_resolve_snp_name(&site.snp, &site.chrom, site.pos);
+                chunk.indices.push(scan_offsets[offset]);
+                chunk.flip.push(false);
+                chunk.maf.push(cnts.maf);
+                if use_gpu_packed {
+                    chunk.lut4.extend_from_slice(&cnts.lut4);
+                    chunk.ss_block[chunk.rows] = cnts.sumsq;
+                }
+                chunk.miss_block[chunk.rows] = cnts.missing_count;
+                chunk.chrom.push(site.chrom);
+                chunk.pos.push(site.pos as i64);
+                chunk.snp.push(snp_name);
+                chunk.a0.push(site.ref_allele);
+                chunk.a1.push(site.alt_allele);
+                chunk.rows += 1;
             }
-            let snp_name = lm_resolve_snp_name(&site.snp, &site.chrom, site.pos);
-            chunk
-                .indices
-                .push(scan_offsets.get(offset).copied().unwrap_or(offset));
-            chunk.flip.push(false);
-            chunk.maf.push(cnts.maf);
-            if use_gpu_packed {
-                chunk.lut4.extend_from_slice(&cnts.lut4);
-                chunk.ss_block[chunk.rows] = cnts.sumsq;
+        } else {
+            // Fast default path: run QC on packed BED bytes first, then read raw BIM
+            // bytes and materialize String metadata only for rows passing QC + snps_only.
+            let qc_t0 = if lm_timing_enabled {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            let counts: Vec<Option<LmUnifiedSnpCounts>> = if let Some(tp) = pool.as_ref() {
+                tp.install(|| (0..n_chunk_rows).into_par_iter().map(eval_row_qc).collect())
+            } else {
+                (0..n_chunk_rows).map(eval_row_qc).collect()
+            };
+            if let Some(t0) = qc_t0 {
+                prod_qc_ns_bg.fetch_add(
+                    t0.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
             }
-            chunk.miss_block[chunk.rows] = cnts.missing_count;
-            chunk.chrom.push(site.chrom);
-            chunk.pos.push(site.pos as i64);
-            chunk.snp.push(snp_name);
-            chunk.a0.push(site.ref_allele);
-            chunk.a1.push(site.alt_allele);
-            chunk.rows += 1;
+            let bim_io_t0 = if lm_timing_enabled {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            if let Err(e) = bim_reader.read_raw_range(chunk_start, chunk_end, &mut raw_bim_chunk) {
+                let _ = producer_err_bg.set(e);
+                return false;
+            }
+            if let Some(t0) = bim_io_t0 {
+                prod_bim_io_ns_bg.fetch_add(
+                    t0.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            let bim_parse_t0 = if lm_timing_enabled {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            if let Err(e) = bim_reader.parse_raw_chunk_masked_with(
+                &raw_bim_chunk,
+                |offset| counts[offset].is_some(),
+                |offset, chrom, pos, snp, a0, a1| {
+                    let Some(cnts) = counts[offset].as_ref() else {
+                        return;
+                    };
+                    if snps_only && (!is_simple_snp_allele(a0) || !is_simple_snp_allele(a1)) {
+                        return;
+                    }
+                    let snp_name = lm_resolve_snp_name(snp, chrom, pos);
+                    chunk.indices.push(offset);
+                    chunk.flip.push(false);
+                    chunk.maf.push(cnts.maf);
+                    if use_gpu_packed {
+                        chunk.lut4.extend_from_slice(&cnts.lut4);
+                        chunk.ss_block[chunk.rows] = cnts.sumsq;
+                    }
+                    chunk.miss_block[chunk.rows] = cnts.missing_count;
+                    chunk.chrom.push(chrom.to_owned());
+                    chunk.pos.push(pos as i64);
+                    chunk.snp.push(snp_name);
+                    chunk.a0.push(a0.to_owned());
+                    chunk.a1.push(a1.to_owned());
+                    chunk.rows += 1;
+                },
+            ) {
+                let _ = producer_err_bg.set(e);
+                return false;
+            }
+            if let Some(t0) = bim_parse_t0 {
+                prod_bim_parse_ns_bg.fetch_add(
+                    t0.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
         }
 
         if chunk.rows > 0 {
+            let pack_t0 = if lm_timing_enabled {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             if use_gpu_packed {
                 let need_bytes = chunk.rows.saturating_mul(bytes_per_snp);
                 if chunk.packed_block.len() < need_bytes {
                     chunk.packed_block.resize(need_bytes, 0);
                 }
-                for (dst_r, &src_r) in chunk.indices.iter().enumerate() {
-                    let src_off = src_r * bytes_per_snp;
-                    let dst_off = dst_r * bytes_per_snp;
-                    chunk.packed_block[dst_off..dst_off + bytes_per_snp]
-                        .copy_from_slice(&chunk_packed[src_off..src_off + bytes_per_snp]);
+                let contiguous_full = chunk.rows == n_chunk_rows
+                    && chunk.indices.first() == Some(&0)
+                    && chunk.indices.last() == Some(&(n_chunk_rows - 1));
+                if contiguous_full {
+                    chunk.packed_block[..need_bytes].copy_from_slice(&chunk_packed[..need_bytes]);
+                } else {
+                    for (dst_r, &src_r) in chunk.indices.iter().enumerate() {
+                        let src_off = src_r * bytes_per_snp;
+                        let dst_off = dst_r * bytes_per_snp;
+                        chunk.packed_block[dst_off..dst_off + bytes_per_snp]
+                            .copy_from_slice(&chunk_packed[src_off..src_off + bytes_per_snp]);
+                    }
                 }
             } else {
                 decode_centered_block_packed_model_f32(
@@ -1684,8 +2094,21 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
                     &mut chunk.g_block[..chunk.rows * n],
                 );
             }
+            if let Some(t0) = pack_t0 {
+                prod_pack_ns_bg.fetch_add(
+                    t0.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
         }
 
+        if let Some(t0) = prod_t0 {
+            prod_total_ns_bg.fetch_add(
+                t0.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            prod_chunks_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         chunk.scanned_to = chunk_end;
         chunk_start = chunk_end;
         chunk_start < n_snps
@@ -1696,11 +2119,21 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
     let consumer = |chunk: &mut LmUnifiedStreamingChunk| {
         let rows = chunk.rows;
         if rows > 0 {
+            let proj_t0 = if lm_timing_enabled {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             let gx_slice = &mut chunk.qg_block[..rows * rhs_cols];
             let mut used_gpu = false;
             if let Some((gpu_ctx, gpu_rhs)) = gpu_state.as_ref() {
                 let packed_slice = &chunk.packed_block[..rows * bytes_per_snp];
                 let use_precomputed_lut = chunk.lut4.len() == rows.saturating_mul(4);
+                let lut_t0 = if lm_timing_enabled {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
                 let lut_ok = if use_precomputed_lut {
                     true
                 } else {
@@ -1722,10 +2155,19 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
                     )
                     .is_ok()
                 };
+                if let Some(t0) = lut_t0 {
+                    cons_lut_ns = cons_lut_ns
+                        .saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+                }
                 let lut_slice: &[f32] = if use_precomputed_lut {
                     &chunk.lut4[..rows * 4]
                 } else {
                     &gpu_luts
+                };
+                let gpu_t0 = if lm_timing_enabled {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
                 };
                 if lut_ok
                     && gpu_ctx
@@ -1746,8 +2188,17 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
                 } else {
                     gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
                 }
+                if let Some(t0) = gpu_t0 {
+                    cons_gpu_ns = cons_gpu_ns
+                        .saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+                }
             }
             if !used_gpu {
+                let cpu_t0 = if lm_timing_enabled {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
                 if use_gpu_packed {
                     let need_g = rows.saturating_mul(n);
                     if chunk.g_block.len() < need_g {
@@ -1786,7 +2237,20 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
                     &mut chunk.ss_block[..rows],
                     pool.as_ref(),
                 );
+                if let Some(t0) = cpu_t0 {
+                    cons_cpu_ns = cons_cpu_ns
+                        .saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+                }
             }
+            if let Some(t0) = proj_t0 {
+                cons_proj_ns = cons_proj_ns
+                    .saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+            }
+            let assoc_t0 = if lm_timing_enabled {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             row_major_block_first_col_f32_to_f64(
                 gx_slice,
                 rows,
@@ -1804,13 +2268,26 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
                 &mut chunk.out_block[..rows * 5],
                 pool.as_ref(),
             );
+            if let Some(t0) = assoc_t0 {
+                cons_assoc_ns = cons_assoc_ns
+                    .saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+            }
 
+            let tsv_t0 = if lm_timing_enabled {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             let write_rows = output_row_limit
                 .map(|limit| limit.saturating_sub(written_total).min(rows))
                 .unwrap_or(rows);
             if write_rows > 0 {
                 writer.send_chunk(chunk, write_rows)?;
                 written_total = written_total.saturating_add(write_rows);
+            }
+            if let Some(t0) = tsv_t0 {
+                cons_tsv_ns = cons_tsv_ns
+                    .saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
             }
         }
 
@@ -1859,19 +2336,49 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
             Ok(())
         });
     }
+    let finish_t0 = if lm_timing_enabled {
+        Some(std::time::Instant::now())
+    } else {
+        None
+    };
     writer.finish()?;
+    if let Some(t0) = finish_t0 {
+        cons_tsv_ns = cons_tsv_ns
+            .saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+    }
     if lm_timing_enabled {
+        let total_s = lm_scan_t0.elapsed().as_secs_f64().max(1e-9);
+        let decode_s = prod_total_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9;
+        let bed_io_s = prod_bed_io_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9;
+        let qc_s = prod_qc_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9;
+        let bim_io_s = prod_bim_io_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9;
+        let bim_parse_s =
+            prod_bim_parse_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9;
+        let pack_s = prod_pack_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9;
+        let chunks = prod_chunks.load(std::sync::atomic::Ordering::Relaxed);
+        let proj_s = cons_proj_ns as f64 * 1e-9;
+        let lut_s = cons_lut_ns as f64 * 1e-9;
+        let gpu_s = cons_gpu_ns as f64 * 1e-9;
+        let cpu_s = cons_cpu_ns as f64 * 1e-9;
+        let assoc_s = cons_assoc_ns as f64 * 1e-9;
+        let tsv_s = cons_tsv_ns as f64 * 1e-9;
         let gpu_tag = crate::bed2bit_gpu::format_gpu_exec_tag(
             gpu_backend_tag.as_deref(),
             gpu_ok_chunks,
             gpu_fallback_chunks,
         );
         eprintln!(
-            "[lm] bed2bit_gpu={} kept={} total={} scan={:.3}s",
-            gpu_tag,
-            kept_total,
-            n_snps,
-            lm_scan_t0.elapsed().as_secs_f64(),
+            "LM BED timing (windowed): decode={decode_s:.3}s ({:.1}%), projection={proj_s:.3}s ({:.1}%), association={assoc_s:.3}s ({:.1}%), tsv={tsv_s:.3}s ({:.1}%), total={total_s:.3}s, rows_scanned={n_snps}, rows_written={written_total}, n={n}, rhs_cols={rhs_cols}, chunk_size={scan_chunk_snps}, bed2bit_gpu={gpu_tag}, threads={threads}",
+            decode_s * 100.0 / total_s,
+            proj_s * 100.0 / total_s,
+            assoc_s * 100.0 / total_s,
+            tsv_s * 100.0 / total_s,
+        );
+        eprintln!(
+            "LM BED producer: bed_io={bed_io_s:.3}s, qc={qc_s:.3}s, bim_io={bim_io_s:.3}s, bim_parse={bim_parse_s:.3}s, pack={pack_s:.3}s, total={decode_s:.3}s, chunks={chunks}, gpu_packed={use_gpu_packed}",
+        );
+        eprintln!(
+            "LM BED projection: lut={lut_s:.3}s, gpu={gpu_s:.3}s, cpu={cpu_s:.3}s, total={proj_s:.3}s",
         );
     }
     Ok((kept_total, n_snps))
@@ -2435,19 +2942,56 @@ pub(crate) fn lm_stream_bed_additive_prepared_unified(
         threads.max(1)
     };
     let _blas_guard = BlasThreadGuard::enter(blas_threads);
-    let writer = AsyncTsvWriter::with_config(
-        out_tsv_path,
-        b"chrom\tpos\tsnp\tallele0\tallele1\taf\tmiss\tbeta\tse\tchisq\tpwald\n",
-        64 * 1024 * 1024,
-        16,
-    )?;
+    let selected_excluded_sample_indices = decode_plan.selected_excluded_sample_indices();
+    let gpu_state = crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(
+        total_scan_units,
+        n_samples_full,
+        rhs_add_cols,
+    )?
+    .and_then(|ctx| {
+        match ctx.prepare_rhs_with_sample_idx_f32(
+            rhs_add_f32,
+            n_samples_full,
+            rhs_add_cols,
+            sample_identity,
+            sample_indices,
+        ) {
+            Ok(rhs) => Some((ctx, rhs)),
+            Err(reason) => {
+                crate::bed2bit_gpu::emit_gpu_fallback_warning("LM", ctx.backend_tag(), &reason);
+                None
+            }
+        }
+    });
+    let gpu_backend_tag = gpu_state
+        .as_ref()
+        .map(|(ctx, _)| ctx.backend_tag().to_string());
+    let lm_timing_enabled = crate::stats_common::env_truthy("JX_GWAS_TIMING")
+        || crate::stats_common::env_truthy("JX_LM_TIMING");
+    let lm_scan_t0 = std::time::Instant::now();
+    let mut gpu_ok_chunks = 0u64;
+    let mut gpu_fallback_chunks = 0u64;
+    let mut prep_bim_ns = 0u64;
+    let mut prep_bed_ns = 0u64;
+    let mut prep_lut_ns = 0u64;
+    let mut prep_gpu_ns = 0u64;
+    let mut prep_cpu_ns = 0u64;
+    let mut prep_assoc_ns = 0u64;
+    let mut prep_tsv_ns = 0u64;
+    let mut prep_chunks = 0u64;
+    let writer = AsyncLmTsvWriter::with_threads(out_tsv_path, scan_block_rows, n, threads)?;
     let mut bim_reader = BimChunkReader::open(norm_prefix)?;
-    let mut block = vec![0.0_f32; scan_block_rows * n];
+    let mut block = if gpu_state.is_some() {
+        Vec::new()
+    } else {
+        vec![0.0_f32; scan_block_rows * n]
+    };
     let mut gy_block = vec![0.0_f64; scan_block_rows];
     let mut xts_block = vec![0.0_f32; scan_block_rows * rhs_add_cols.max(1)];
     let mut row_ss = vec![0.0_f64; scan_block_rows];
     let mut out_buf = vec![0.0_f64; scan_block_rows * 5];
-    let mut text = String::with_capacity(scan_block_rows * 112);
+    let mut gpu_luts = Vec::<f32>::new();
+    let mut gpu_ridx_u32 = Vec::<u32>::new();
     let mut rel_row_indices = Vec::<usize>::with_capacity(scan_block_rows);
     let mut row_start = 0usize;
     let mut next_progress_emit = progress_block.min(total_scan_units).max(1);
@@ -2455,46 +2999,151 @@ pub(crate) fn lm_stream_bed_additive_prepared_unified(
 
     while row_start < total_scan_units {
         check_ctrlc()?;
+        prep_chunks = prep_chunks.saturating_add(1);
         let row_end = (row_start + scan_block_rows).min(total_scan_units);
         let rows_here = row_end - row_start;
         let source_rows_batch = &source_rows[row_start..row_end];
         let row_flip_batch = &row_flip[row_start..row_end];
         let row_maf_batch = &row_maf[row_start..row_end];
         let row_missing_batch = &row_missing[row_start..row_end];
+        let bim_t0 = if lm_timing_enabled {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         let chunk_sites = bim_reader.read_selected_rows(source_rows_batch)?;
+        if let Some(t0) = bim_t0 {
+            prep_bim_ns = prep_bim_ns
+                .saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        }
 
+        let bed_t0 = if lm_timing_enabled {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         let chunk_packed =
             bed_window.prepare_source_rows(source_rows_batch, &mut rel_row_indices)?;
+        if let Some(t0) = bed_t0 {
+            prep_bed_ns = prep_bed_ns
+                .saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        }
         let local_row_indices = rel_row_indices.as_slice();
 
-        let block_slice = &mut block[..rows_here * n];
         let gy_slice = &mut gy_block[..rows_here];
         let xts_slice = &mut xts_block[..rows_here * rhs_add_cols];
-        let ss_slice = &mut row_ss[..rows_here];
         let out_slice = &mut out_buf[..rows_here * 5];
-        decode_mean_imputed_additive_packed_block_rows_f32(
-            chunk_packed,
-            bytes_per_snp,
-            n_samples_full,
-            row_flip_batch,
-            row_maf_batch,
-            sample_indices,
-            sample_identity,
-            Some(local_row_indices),
-            0,
-            block_slice,
-            code4_lut,
-            pool.as_ref(),
-        )?;
-        row_major_block_mul_mat_f32_lm(
-            block_slice,
-            rows_here,
-            n,
-            rhs_add_f32,
-            rhs_add_cols,
-            xts_slice,
-            pool.as_ref(),
-        );
+        let mut used_gpu = false;
+        if let Some((gpu_ctx, gpu_rhs)) = gpu_state.as_ref() {
+            let lut_t0 = if lm_timing_enabled {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            let lut_ok = crate::bed2bit_gpu::build_centered_additive_luts_and_sumsq_f32(
+                chunk_packed,
+                bytes_per_snp,
+                row_flip_batch,
+                row_maf_batch,
+                Some(local_row_indices),
+                0,
+                rows_here,
+                n_samples_full,
+                sample_identity,
+                sample_indices,
+                selected_excluded_sample_indices,
+                &mut gpu_luts,
+                &mut row_ss,
+                &mut gpu_ridx_u32,
+            )
+            .is_ok();
+            if let Some(t0) = lut_t0 {
+                prep_lut_ns = prep_lut_ns
+                    .saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+            }
+            let gpu_t0 = if lm_timing_enabled {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            if lut_ok
+                && gpu_ctx
+                    .gemm_fwd_f32(
+                        chunk_packed,
+                        bytes_per_snp,
+                        Some(gpu_ridx_u32.as_slice()),
+                        gpu_luts.as_slice(),
+                        rows_here,
+                        n_samples_full,
+                        gpu_rhs,
+                        xts_slice,
+                    )
+                    .is_ok()
+            {
+                used_gpu = true;
+                gpu_ok_chunks = gpu_ok_chunks.saturating_add(1);
+            } else {
+                gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
+            }
+            if let Some(t0) = gpu_t0 {
+                prep_gpu_ns = prep_gpu_ns
+                    .saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+            }
+        }
+        if !used_gpu {
+            let cpu_t0 = if lm_timing_enabled {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            let need_g = rows_here.saturating_mul(n);
+            if block.len() < need_g {
+                block.resize(need_g, 0.0_f32);
+            }
+            if row_ss.len() < rows_here {
+                row_ss.resize(rows_here, 0.0);
+            }
+            let block_slice = &mut block[..need_g];
+            decode_mean_imputed_additive_packed_block_rows_f32(
+                chunk_packed,
+                bytes_per_snp,
+                n_samples_full,
+                row_flip_batch,
+                row_maf_batch,
+                sample_indices,
+                sample_identity,
+                Some(local_row_indices),
+                0,
+                block_slice,
+                code4_lut,
+                pool.as_ref(),
+            )?;
+            row_major_block_mul_mat_f32_lm(
+                block_slice,
+                rows_here,
+                n,
+                rhs_add_f32,
+                rhs_add_cols,
+                xts_slice,
+                pool.as_ref(),
+            );
+            row_major_block_sumsq_f64(
+                block_slice,
+                rows_here,
+                n,
+                &mut row_ss[..rows_here],
+                pool.as_ref(),
+            );
+            if let Some(t0) = cpu_t0 {
+                prep_cpu_ns = prep_cpu_ns
+                    .saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+            }
+        }
+        let assoc_t0 = if lm_timing_enabled {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         row_major_block_first_col_f32_to_f64(
             xts_slice,
             rows_here,
@@ -2502,42 +3151,41 @@ pub(crate) fn lm_stream_bed_additive_prepared_unified(
             gy_slice,
             pool.as_ref(),
         );
-        row_major_block_sumsq_f64(block_slice, rows_here, n, ss_slice, pool.as_ref());
         lm_assoc_block_from_qr_projection_raw(
             xts_slice,
             rhs_add_cols,
             q_rank,
             &gy_slice[..rows_here],
-            &ss_slice[..rows_here],
+            &row_ss[..rows_here],
             qr_ctx,
             &mut out_slice[..rows_here * 5],
             pool.as_ref(),
         );
+        if let Some(t0) = assoc_t0 {
+            prep_assoc_ns = prep_assoc_ns
+                .saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        }
 
+        let tsv_t0 = if lm_timing_enabled {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         let write_rows = output_row_limit
             .map(|limit| limit.saturating_sub(written_total).min(rows_here))
             .unwrap_or(rows_here);
         if write_rows > 0 {
-            text.clear();
-            append_assoc_block_from_core_sites(
-                &mut text,
-                AssocResultLayout::PrecomputedChisqBasic3 {
-                    row_stride: 5,
-                    beta_col: 0,
-                    se_col: 1,
-                    chisq_col: 2,
-                    raw_p_col: 3,
-                },
-                "add",
-                AssocCoreSitesBlock {
-                    sites: &chunk_sites[..write_rows],
-                    maf: &row_maf_batch[..write_rows],
-                    miss: AssocMissBlock::Rate(&row_missing_batch[..write_rows]),
-                },
+            writer.send_prepared_sites(
+                &chunk_sites[..write_rows],
+                &row_maf_batch[..write_rows],
+                &row_missing_batch[..write_rows],
                 &out_slice[..write_rows * 5],
             )?;
-            send_text_buf(&writer, &mut text)?;
             written_total = written_total.saturating_add(write_rows);
+        }
+        if let Some(t0) = tsv_t0 {
+            prep_tsv_ns = prep_tsv_ns
+                .saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
         }
 
         if let Some(cb) = progress_callback {
@@ -2575,7 +3223,41 @@ pub(crate) fn lm_stream_bed_additive_prepared_unified(
             Ok(())
         });
     }
+    let finish_t0 = if lm_timing_enabled {
+        Some(std::time::Instant::now())
+    } else {
+        None
+    };
     writer.finish()?;
+    if let Some(t0) = finish_t0 {
+        prep_tsv_ns = prep_tsv_ns
+            .saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+    }
+    if lm_timing_enabled {
+        let total_s = lm_scan_t0.elapsed().as_secs_f64().max(1e-9);
+        let bim_s = prep_bim_ns as f64 * 1e-9;
+        let bed_s = prep_bed_ns as f64 * 1e-9;
+        let lut_s = prep_lut_ns as f64 * 1e-9;
+        let gpu_s = prep_gpu_ns as f64 * 1e-9;
+        let cpu_s = prep_cpu_ns as f64 * 1e-9;
+        let assoc_s = prep_assoc_ns as f64 * 1e-9;
+        let tsv_s = prep_tsv_ns as f64 * 1e-9;
+        let gpu_tag = crate::bed2bit_gpu::format_gpu_exec_tag(
+            gpu_backend_tag.as_deref(),
+            gpu_ok_chunks,
+            gpu_fallback_chunks,
+        );
+        eprintln!(
+            "LM BED timing (prepared): bim={bim_s:.3}s ({:.1}%), bed={bed_s:.3}s ({:.1}%), lut={lut_s:.3}s ({:.1}%), gpu={gpu_s:.3}s ({:.1}%), cpu={cpu_s:.3}s ({:.1}%), assoc={assoc_s:.3}s ({:.1}%), tsv={tsv_s:.3}s ({:.1}%), total={total_s:.3}s, rows={total_scan_units}, written={written_total}, n={n}, rhs_cols={rhs_add_cols}, chunk_size={scan_block_rows}, chunks={prep_chunks}, bed2bit_gpu={gpu_tag}, threads={threads}",
+            bim_s * 100.0 / total_s,
+            bed_s * 100.0 / total_s,
+            lut_s * 100.0 / total_s,
+            gpu_s * 100.0 / total_s,
+            cpu_s * 100.0 / total_s,
+            assoc_s * 100.0 / total_s,
+            tsv_s * 100.0 / total_s,
+        );
+    }
     Ok((kept_total, total_scan_units))
 }
 

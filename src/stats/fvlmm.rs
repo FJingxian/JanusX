@@ -1676,8 +1676,12 @@ fn prepare_fvlmm_gpu_fused_state(
                 dst_row[j] = src_row[j] * sw;
             }
         });
-    let rhs_u_sqrtw = ctx
-        .prepare_ut_with_sample_idx_f32(&u_sqrtw_t, n_samples_full, sample_identity, sample_idx)?;
+    let rhs_u_sqrtw = ctx.prepare_ut_with_sample_idx_f32(
+        &u_sqrtw_t,
+        n_samples_full,
+        sample_identity,
+        sample_idx,
+    )?;
 
     // 2) Build R = [U * py_tilde, U * wx_tilde] of shape (n, 1 + p) row-major.
     let proj_cols = 1usize.saturating_add(p);

@@ -7,11 +7,16 @@
 //! as plain text or zstd-compressed text.
 
 use crate::imp::types::{DiploidCalls, VariantMeta};
+use rayon::prelude::*;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 const PGEN_BLOCK_VARIANTS: usize = 1 << 16;
+const PGEN_MAX_LD_CHAIN: usize = 64;
+const PGEN_DATA_BUF_CAP: usize = 4 << 20;
+const PGEN_PVAR_BUF_CAP: usize = 2 << 20;
+const PGEN_META_BUF_CAP: usize = 256 << 10;
 
 struct TempPathGuard {
     paths: Vec<PathBuf>,
@@ -48,6 +53,7 @@ pub(crate) struct PgenWriter {
     max_record_len: u32,
     max_record_type: u8,
     block_bytes: Vec<u64>,
+    hardcall_state: HardcallEncodeState,
     overwrite_existing: bool,
     finished: bool,
 }
@@ -160,7 +166,7 @@ impl PgenWriter {
                     .map_err(|err| format!("create zstd encoder {}: {err}", temp_pvar.display()))?,
             ))
         } else {
-            PvarSink::Plain(BufWriter::new(pvar_file))
+            PvarSink::Plain(BufWriter::with_capacity(PGEN_PVAR_BUF_CAP, pvar_file))
         };
         writeln!(
             pvar,
@@ -168,7 +174,8 @@ impl PgenWriter {
         )
         .and_then(|_| writeln!(pvar, "#CHROM\tPOS\tID\tREF\tALT\tINFO"))
         .map_err(|err| format!("write {}: {err}", temp_pvar.display()))?;
-        let mut psam = BufWriter::new(
+        let mut psam = BufWriter::with_capacity(
+            PGEN_META_BUF_CAP,
             create_temp_file(&temp_psam)
                 .map_err(|err| format!("create {}: {err}", temp_psam.display()))?,
         );
@@ -178,15 +185,18 @@ impl PgenWriter {
             writeln!(psam, "0\t{sample}")
                 .map_err(|err| format!("write {}: {err}", temp_psam.display()))?;
         }
-        let data = BufWriter::new(
+        let data = BufWriter::with_capacity(
+            PGEN_DATA_BUF_CAP,
             create_temp_file(&temp_data)
                 .map_err(|err| format!("create {}: {err}", temp_data.display()))?,
         );
-        let types = BufWriter::new(
+        let types = BufWriter::with_capacity(
+            PGEN_META_BUF_CAP,
             create_temp_file(&temp_types)
                 .map_err(|err| format!("create {}: {err}", temp_types.display()))?,
         );
-        let lengths = BufWriter::new(
+        let lengths = BufWriter::with_capacity(
+            1 << 20,
             create_temp_file(&temp_lengths)
                 .map_err(|err| format!("create {}: {err}", temp_lengths.display()))?,
         );
@@ -210,6 +220,7 @@ impl PgenWriter {
             max_record_len: 0,
             max_record_type: 0,
             block_bytes: Vec::new(),
+            hardcall_state: HardcallEncodeState::default(),
             overwrite_existing,
             finished: false,
         };
@@ -292,6 +303,8 @@ impl PgenWriter {
         // heterozygote; remaining bits encode the 1|0 orientation.
         let mut record = hardcalls;
         record.extend_from_slice(&phase_info);
+        self.hardcall_state.has_anchor = false;
+        self.hardcall_state.ld_chain_len = 0;
         self.write_encoded_record(0x10, &record, meta)?;
         Ok(())
     }
@@ -299,10 +312,10 @@ impl PgenWriter {
     /// Write an unphased biallelic hard-call row from JanusX's compact
     /// genotype coding (0, 1, 2, and a negative value for missing).
     ///
-    /// This is the streaming counterpart used by the generic Python
-    /// genotype writer.  It deliberately emits the same native PGEN 0x10
-    /// record layout as `write_row`, without constructing a `DiploidCalls`
-    /// object for every marker.
+    /// Emits PLINK 2 spec-compliant unphased Mode `0x10` records (types
+    /// `0..=7`: all-0, sparse difflist, 1-bit + difflist, LD-compressed
+    /// direct/inverted, and uncompressed 2-bit fallback) with no phase
+    /// auxiliary track.
     pub(crate) fn write_hardcall_row(
         &mut self,
         chrom: &str,
@@ -341,23 +354,13 @@ impl PgenWriter {
             }
         }
 
-        // Native PGEN hard-call categories are 0=hom-ref, 1=het,
-        // 2=hom-alt, and 3=missing.  This is intentionally different from
-        // the PLINK BED two-bit ordering used by mode 0x01.
-        let mut record = vec![0u8; self.n_samples.div_ceil(4) + 1];
-        for (sample, &genotype) in row.iter().enumerate() {
-            let category = match genotype {
-                0 => 0u8,
-                1 => 1u8,
-                2 => 2u8,
-                _ => 3u8,
-            };
-            record[sample >> 2] |= category << ((sample & 3) * 2);
-        }
-        // The final byte is the empty phase track used for unphased calls.
-        record[self.n_samples.div_ceil(4)] = 0;
-
-        self.write_record_payload(0x10, &record)?;
+        let allow_ld = (self.variant_count % PGEN_BLOCK_VARIANTS) != 0;
+        let record_type = encode_hardcall_row_compressed(row, allow_ld, &mut self.hardcall_state);
+        let record_len = self.hardcall_state.best_record.len();
+        self.start_record(record_type, record_len)?;
+        self.data
+            .write_all(&self.hardcall_state.best_record)
+            .map_err(|err| format!("write {}: {err}", self.temp_data.display()))?;
         self.write_pvar_row(
             chrom.as_bytes(),
             pos,
@@ -365,6 +368,104 @@ impl PgenWriter {
             ref_allele.as_bytes(),
             alt_allele.as_bytes(),
         )
+    }
+
+    #[inline]
+    pub(crate) fn variant_count(&self) -> usize {
+        self.variant_count
+    }
+
+    /// Write a batch of pre-encoded unphased hard-call chunks produced by
+    /// `encode_hardcall_rows_parallel` alongside their PVAR metadata.
+    pub(crate) fn write_encoded_hardcall_chunks(
+        &mut self,
+        chunks: &[EncodedHardcallChunk],
+        metas: &[HardcallRowMeta<'_>],
+    ) -> Result<(), String> {
+        let total_rows: usize = chunks.iter().map(|c| c.types.len()).sum();
+        if total_rows != metas.len() {
+            return Err(format!(
+                "PGEN batch row count mismatch: encoded={total_rows}, metas={}",
+                metas.len()
+            ));
+        }
+        if total_rows == 0 {
+            return Ok(());
+        }
+        for meta in metas {
+            validate_hardcall_meta(meta)?;
+        }
+        // Reset streaming LD anchor so a subsequent single-row write cannot
+        // reference a stale anchor from before this parallel batch.
+        self.hardcall_state.has_anchor = false;
+        self.hardcall_state.ld_chain_len = 0;
+
+        let mut len_bytes_buf: Vec<u8> = Vec::new();
+        for chunk in chunks {
+            if chunk.types.len() != chunk.lengths.len() {
+                return Err("PGEN encoded chunk types/lengths mismatch".to_owned());
+            }
+            self.data
+                .write_all(&chunk.payload)
+                .map_err(|err| format!("write {}: {err}", self.temp_data.display()))?;
+            self.types
+                .write_all(&chunk.types)
+                .map_err(|err| format!("write {}: {err}", self.temp_types.display()))?;
+            len_bytes_buf.clear();
+            len_bytes_buf.reserve(chunk.lengths.len() * 4);
+            for &len in &chunk.lengths {
+                len_bytes_buf.extend_from_slice(&len.to_le_bytes());
+                self.variant_count += 1;
+                if self.variant_count % PGEN_BLOCK_VARIANTS == 1 {
+                    self.block_bytes.push(0);
+                }
+                if let Some(block) = self.block_bytes.last_mut() {
+                    *block = block.saturating_add(len as u64);
+                }
+            }
+            self.lengths
+                .write_all(&len_bytes_buf)
+                .map_err(|err| format!("write {}: {err}", self.temp_lengths.display()))?;
+            self.max_record_len = self.max_record_len.max(chunk.max_record_len);
+            self.max_record_type = self.max_record_type.max(chunk.max_record_type);
+        }
+
+        for meta in metas {
+            self.write_pvar_row(
+                meta.chrom.as_bytes(),
+                meta.pos,
+                meta.id.as_bytes(),
+                meta.ref_allele.as_bytes(),
+                meta.alt_allele.as_bytes(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Encode and write a batch of unphased hard-call rows in parallel across
+    /// the active Rayon thread pool.
+    #[allow(dead_code)]
+    pub(crate) fn write_hardcall_batch<'a, F>(
+        &mut self,
+        metas: &[HardcallRowMeta<'_>],
+        get_row: F,
+    ) -> Result<(), String>
+    where
+        F: Fn(usize) -> &'a [i8] + Sync,
+    {
+        if metas.is_empty() {
+            return Ok(());
+        }
+        for meta in metas {
+            validate_hardcall_meta(meta)?;
+        }
+        let chunks = encode_hardcall_rows_parallel(
+            self.n_samples,
+            self.variant_count,
+            metas.len(),
+            get_row,
+        )?;
+        self.write_encoded_hardcall_chunks(&chunks, metas)
     }
 
     /// Flush streaming buffers while keeping the temporary PGEN files
@@ -455,8 +556,12 @@ impl PgenWriter {
             .pvar
             .as_mut()
             .ok_or_else(|| "PGEN PVAR writer is unavailable".to_owned())?;
+        let mut pos_buf = [0u8; 20];
+        let pos_bytes = format_u64_ascii(pos, &mut pos_buf);
         pvar.write_all(chrom)
-            .and_then(|_| write!(pvar, "\t{pos}\t"))
+            .and_then(|_| pvar.write_all(b"\t"))
+            .and_then(|_| pvar.write_all(pos_bytes))
+            .and_then(|_| pvar.write_all(b"\t"))
             .and_then(|_| pvar.write_all(id))
             .and_then(|_| pvar.write_all(b"\t"))
             .and_then(|_| pvar.write_all(ref_allele))
@@ -514,7 +619,8 @@ impl PgenWriter {
                 .ok_or_else(|| "PGEN data offset overflow".to_owned())?;
         }
 
-        let mut pgen = BufWriter::new(
+        let mut pgen = BufWriter::with_capacity(
+            PGEN_DATA_BUF_CAP,
             create_temp_file(&self.temp_pgen)
                 .map_err(|err| format!("create {}: {err}", self.temp_pgen.display()))?,
         );
@@ -527,38 +633,58 @@ impl PgenWriter {
             pgen.write_all(&block_offset.to_le_bytes())
                 .map_err(|err| format!("write {} offsets: {err}", self.temp_pgen.display()))?;
         }
-        let mut lengths = BufReader::new(
+        let mut lengths = BufReader::with_capacity(
+            1 << 20,
             File::open(&self.temp_lengths)
                 .map_err(|err| format!("open {}: {err}", self.temp_lengths.display()))?,
         );
-        let mut types = BufReader::new(
+        let mut types = BufReader::with_capacity(
+            PGEN_META_BUF_CAP,
             File::open(&self.temp_types)
                 .map_err(|err| format!("open {}: {err}", self.temp_types.display()))?,
         );
         let mut row_start = 0usize;
+        let mut block_types = Vec::with_capacity(self.variant_count.min(PGEN_BLOCK_VARIANTS));
         let mut packed_types = Vec::new();
+        let mut raw_len_buf = vec![0u8; 64 * 1024];
+        let mut packed_lens = Vec::with_capacity(16 * 1024 * length_bytes);
         for _ in 0..block_count {
             let rows = (self.variant_count - row_start).min(PGEN_BLOCK_VARIANTS);
-            let mut block_types = vec![0u8; rows];
+            block_types.resize(rows, 0);
             types
                 .read_exact(&mut block_types)
                 .map_err(|err| format!("read {}: {err}", self.temp_types.display()))?;
             write_block_record_types(&mut pgen, &block_types, use_4bit_types, &mut packed_types)
                 .map_err(|err| format!("write {} record types: {err}", self.temp_pgen.display()))?;
-            for _ in 0..rows {
-                let mut encoded_len = [0u8; 4];
+            let mut rem = rows;
+            while rem > 0 {
+                let take = rem.min(raw_len_buf.len() / 4);
+                let byte_len = take * 4;
                 lengths
-                    .read_exact(&mut encoded_len)
+                    .read_exact(&mut raw_len_buf[..byte_len])
                     .map_err(|err| format!("read {}: {err}", self.temp_lengths.display()))?;
-                let bytes = u32::from_le_bytes(encoded_len).to_le_bytes();
-                pgen.write_all(&bytes[..length_bytes]).map_err(|err| {
-                    format!("write {} record lengths: {err}", self.temp_pgen.display())
-                })?;
+                if length_bytes == 4 {
+                    pgen.write_all(&raw_len_buf[..byte_len]).map_err(|err| {
+                        format!("write {} record lengths: {err}", self.temp_pgen.display())
+                    })?;
+                } else {
+                    packed_lens.clear();
+                    for chunk in raw_len_buf[..byte_len].chunks_exact(4) {
+                        packed_lens.extend_from_slice(&chunk[..length_bytes]);
+                    }
+                    pgen.write_all(&packed_lens).map_err(|err| {
+                        format!("write {} record lengths: {err}", self.temp_pgen.display())
+                    })?;
+                }
+                rem -= take;
             }
             row_start += rows;
         }
-        let mut records = File::open(&self.temp_data)
-            .map_err(|err| format!("open {}: {err}", self.temp_data.display()))?;
+        let mut records = BufReader::with_capacity(
+            1 << 20,
+            File::open(&self.temp_data)
+                .map_err(|err| format!("open {}: {err}", self.temp_data.display()))?,
+        );
         std::io::copy(&mut records, &mut pgen)
             .map_err(|err| format!("copy PGEN records: {err}"))?;
         pgen.flush()
@@ -921,6 +1047,496 @@ fn push_varint(out: &mut Vec<u8>, mut value: u32) {
         }
         out.push(byte | 0x80);
     }
+}
+
+#[inline]
+fn varint_len(mut value: u32) -> usize {
+    let mut len = 1usize;
+    while value >= 0x80 {
+        value >>= 7;
+        len += 1;
+    }
+    len
+}
+
+#[inline]
+fn invert_pgen_category(cat: u8) -> u8 {
+    match cat {
+        0 => 2,
+        2 => 0,
+        other => other,
+    }
+}
+
+#[inline]
+fn one_bit_pair_code(c0: u8, c1: u8) -> Option<u8> {
+    match (c0, c1) {
+        (0, 1) => Some(1),
+        (0, 2) => Some(2),
+        (0, 3) => Some(3),
+        (1, 2) => Some(5),
+        (1, 3) => Some(6),
+        (2, 3) => Some(9),
+        _ => None,
+    }
+}
+
+/// Reusable scratch buffers and LD anchor state for streaming unphased
+/// hard-call compression in `PgenWriter::write_hardcall_row`.
+#[derive(Default)]
+struct HardcallEncodeState {
+    cur_cats: Vec<u8>,
+    anchor_cats: Vec<u8>,
+    has_anchor: bool,
+    ld_chain_len: usize,
+    diff_samples: Vec<u32>,
+    diff_cats: Vec<u8>,
+    deltas: Vec<u8>,
+    group_delta_lens: Vec<u8>,
+    cand_record: Vec<u8>,
+    best_record: Vec<u8>,
+}
+
+/// Encode a sorted list of `(sample_idx, category)` differences into a PLINK 2
+/// PGEN difflist payload. Returns `false` if any 64-entry group's delta stream
+/// exceeds `63 + 255` bytes or the encoded size is not strictly smaller than
+/// `max_len`.
+fn try_encode_general_difflist(
+    n_samples: usize,
+    diff_samples: &[u32],
+    diff_cats: &[u8],
+    max_len: usize,
+    out: &mut Vec<u8>,
+    deltas: &mut Vec<u8>,
+    group_delta_lens: &mut Vec<u8>,
+) -> bool {
+    debug_assert_eq!(diff_samples.len(), diff_cats.len());
+    let count = diff_samples.len();
+    if count == 0 {
+        out.clear();
+        out.push(0);
+        return out.len() < max_len;
+    }
+    // PLINK 2 PGEN spec caps difflist length at 2 * floor(N / 16) (<= N / 8)
+    // so readers can decode into a fixed-size buffer.
+    if count > 2 * (n_samples / 16) {
+        return false;
+    }
+    let groups = count.div_ceil(64);
+    let id_width = difflist_sample_id_width(n_samples);
+    let values_len = count.div_ceil(4);
+    let min_fixed =
+        varint_len(count as u32) + groups * id_width + groups.saturating_sub(1) + values_len;
+    if min_fixed >= max_len {
+        return false;
+    }
+    deltas.clear();
+    group_delta_lens.clear();
+    for (group_idx, chunk) in diff_samples.chunks(64).enumerate() {
+        let delta_start = deltas.len();
+        for pair in chunk.windows(2) {
+            let delta = pair[1].saturating_sub(pair[0]);
+            push_varint(deltas, delta);
+        }
+        if group_idx + 1 < groups {
+            let delta_len = deltas.len() - delta_start;
+            let Some(stored_len) = delta_len.checked_sub(63) else {
+                return false;
+            };
+            if stored_len > u8::MAX as usize {
+                return false;
+            }
+            group_delta_lens.push(stored_len as u8);
+        }
+        if min_fixed + deltas.len() >= max_len {
+            return false;
+        }
+    }
+    out.clear();
+    push_varint(out, count as u32);
+    for chunk in diff_samples.chunks(64) {
+        let first_id = chunk[0].to_le_bytes();
+        out.extend_from_slice(&first_id[..id_width]);
+    }
+    out.extend_from_slice(group_delta_lens);
+    let val_start = out.len();
+    out.resize(val_start + values_len, 0);
+    for (idx, &cat) in diff_cats.iter().enumerate() {
+        out[val_start + (idx >> 2)] |= (cat & 0x03) << ((idx & 3) * 2);
+    }
+    out.extend_from_slice(deltas);
+    out.len() < max_len
+}
+
+/// Encode an unphased biallelic hard-call row into the most compact PLINK 2
+/// PGEN Mode `0x10` record (`types 0..=7`), writing the winning payload into
+/// `state.best_record` and updating the LD base anchor when appropriate.
+fn encode_hardcall_row_compressed(
+    row: &[i8],
+    allow_ld: bool,
+    state: &mut HardcallEncodeState,
+) -> u8 {
+    let n_samples = row.len();
+    state.cur_cats.resize(n_samples, 0);
+    let mut counts = [0usize; 4];
+    for (dst, &g) in state.cur_cats.iter_mut().zip(row.iter()) {
+        let cat = match g {
+            0 => 0u8,
+            1 => 1u8,
+            2 => 2u8,
+            _ => 3u8,
+        };
+        *dst = cat;
+        counts[cat as usize] += 1;
+    }
+
+    // 1) Constant all-0 -> type 5 (0 bytes). Always optimal.
+    if counts[0] == n_samples {
+        state.best_record.clear();
+        std::mem::swap(&mut state.anchor_cats, &mut state.cur_cats);
+        state.has_anchor = true;
+        state.ld_chain_len = 0;
+        return 5;
+    }
+
+    // Upper bound is uncompressed 2-bit (type 0): ceil(N / 4) bytes.
+    let two_bit_len = n_samples.div_ceil(4);
+    let mut best_type: Option<u8> = None;
+    let mut best_len = two_bit_len;
+
+    // 2) Constant all-2 (type 6) or all-3 (type 7) -> 1 byte ([0]).
+    if counts[2] == n_samples && 1 < best_len {
+        state.best_record.clear();
+        state.best_record.push(0);
+        best_type = Some(6);
+        best_len = 1;
+    } else if counts[3] == n_samples && 1 < best_len {
+        state.best_record.clear();
+        state.best_record.push(0);
+        best_type = Some(7);
+        best_len = 1;
+    }
+
+    // 3) Sparse common-category difflist: type 4 (common=0), 6 (common=2), 7 (common=3).
+    if best_len > 1 {
+        let mut best_common: Option<(u8, u8, usize)> = None;
+        let max_difflist = 2 * (n_samples / 16);
+        for (common_cat, rtype) in [(0u8, 4u8), (2u8, 6u8), (3u8, 7u8)] {
+            let diff_count = n_samples - counts[common_cat as usize];
+            if diff_count > 0 && diff_count <= max_difflist {
+                if best_common.map_or(true, |(_, _, prev)| diff_count < prev) {
+                    best_common = Some((common_cat, rtype, diff_count));
+                }
+            }
+        }
+        if let Some((common_cat, rtype, diff_count)) = best_common {
+            state.diff_samples.clear();
+            state.diff_cats.clear();
+            state.diff_samples.reserve(diff_count);
+            state.diff_cats.reserve(diff_count);
+            for (i, &cat) in state.cur_cats.iter().enumerate() {
+                if cat != common_cat {
+                    state.diff_samples.push(i as u32);
+                    state.diff_cats.push(cat);
+                }
+            }
+            if try_encode_general_difflist(
+                n_samples,
+                &state.diff_samples,
+                &state.diff_cats,
+                best_len,
+                &mut state.cand_record,
+                &mut state.deltas,
+                &mut state.group_delta_lens,
+            ) {
+                std::mem::swap(&mut state.best_record, &mut state.cand_record);
+                best_type = Some(rtype);
+                best_len = state.best_record.len();
+            }
+        }
+    }
+
+    // 4) 1-bit + difflist (type 1) using the two most frequent categories.
+    let bit_bytes = n_samples.div_ceil(8);
+    let one_bit_header_len = 1 + bit_bytes;
+    if one_bit_header_len + 1 < best_len {
+        let mut order = [0u8, 1, 2, 3];
+        order.sort_unstable_by(|&a, &b| counts[b as usize].cmp(&counts[a as usize]));
+        let (c0, c1) = if order[0] < order[1] {
+            (order[0], order[1])
+        } else {
+            (order[1], order[0])
+        };
+        let other_count = n_samples - counts[c0 as usize] - counts[c1 as usize];
+        if let Some(pair_code) = one_bit_pair_code(c0, c1) {
+            if other_count == 0 {
+                state.best_record.clear();
+                state.best_record.resize(one_bit_header_len + 1, 0);
+                state.best_record[0] = pair_code;
+                for (i, &cat) in state.cur_cats.iter().enumerate() {
+                    if cat == c1 {
+                        state.best_record[1 + (i >> 3)] |= 1u8 << (i & 7);
+                    }
+                }
+                // Trailing byte is already 0 (empty difflist).
+                best_type = Some(1);
+                best_len = state.best_record.len();
+            } else if other_count <= 2 * (n_samples / 16) {
+                state.diff_samples.clear();
+                state.diff_cats.clear();
+                state.diff_samples.reserve(other_count);
+                state.diff_cats.reserve(other_count);
+                for (i, &cat) in state.cur_cats.iter().enumerate() {
+                    if cat != c0 && cat != c1 {
+                        state.diff_samples.push(i as u32);
+                        state.diff_cats.push(cat);
+                    }
+                }
+                let max_diff_len = best_len - one_bit_header_len;
+                if try_encode_general_difflist(
+                    n_samples,
+                    &state.diff_samples,
+                    &state.diff_cats,
+                    max_diff_len,
+                    &mut state.cand_record,
+                    &mut state.deltas,
+                    &mut state.group_delta_lens,
+                ) {
+                    state.best_record.clear();
+                    state.best_record.resize(one_bit_header_len, 0);
+                    state.best_record[0] = pair_code;
+                    for (i, &cat) in state.cur_cats.iter().enumerate() {
+                        if cat == c1 {
+                            state.best_record[1 + (i >> 3)] |= 1u8 << (i & 7);
+                        }
+                    }
+                    state.best_record.extend_from_slice(&state.cand_record);
+                    best_type = Some(1);
+                    best_len = state.best_record.len();
+                }
+            }
+        }
+    }
+
+    // 5) LD compression (type 2 direct, type 3 inverted) against the active anchor.
+    if allow_ld && state.has_anchor && state.ld_chain_len < PGEN_MAX_LD_CHAIN && best_len > 1 {
+        let mut diff_direct = 0usize;
+        let mut diff_inv = 0usize;
+        for (&cur, &anc) in state.cur_cats.iter().zip(state.anchor_cats.iter()) {
+            if cur != anc {
+                diff_direct += 1;
+            }
+            if cur != invert_pgen_category(anc) {
+                diff_inv += 1;
+            }
+        }
+        let (use_inv, diff_count) = if diff_direct <= diff_inv {
+            (false, diff_direct)
+        } else {
+            (true, diff_inv)
+        };
+        if diff_count <= 2 * (n_samples / 16) {
+            state.diff_samples.clear();
+            state.diff_cats.clear();
+            state.diff_samples.reserve(diff_count);
+            state.diff_cats.reserve(diff_count);
+            if !use_inv {
+                for (i, (&cur, &anc)) in state
+                    .cur_cats
+                    .iter()
+                    .zip(state.anchor_cats.iter())
+                    .enumerate()
+                {
+                    if cur != anc {
+                        state.diff_samples.push(i as u32);
+                        state.diff_cats.push(cur);
+                    }
+                }
+            } else {
+                // Type 3 applies the difflist BEFORE inverting 0 <-> 2,
+                // so store invert(cur) to land on `cur` after inversion.
+                for (i, (&cur, &anc)) in state
+                    .cur_cats
+                    .iter()
+                    .zip(state.anchor_cats.iter())
+                    .enumerate()
+                {
+                    if cur != invert_pgen_category(anc) {
+                        state.diff_samples.push(i as u32);
+                        state.diff_cats.push(invert_pgen_category(cur));
+                    }
+                }
+            }
+            if try_encode_general_difflist(
+                n_samples,
+                &state.diff_samples,
+                &state.diff_cats,
+                best_len,
+                &mut state.cand_record,
+                &mut state.deltas,
+                &mut state.group_delta_lens,
+            ) {
+                std::mem::swap(&mut state.best_record, &mut state.cand_record);
+                best_type = Some(if use_inv { 3 } else { 2 });
+            }
+        }
+    }
+
+    // 6) Fallback: uncompressed 2-bit (type 0), no trailing phase byte.
+    let final_type = match best_type {
+        Some(t) => t,
+        None => {
+            state.best_record.clear();
+            state.best_record.resize(two_bit_len, 0);
+            for (i, &cat) in state.cur_cats.iter().enumerate() {
+                state.best_record[i >> 2] |= (cat & 0x03) << ((i & 3) * 2);
+            }
+            0
+        }
+    };
+
+    if matches!(final_type, 2 | 3) {
+        state.ld_chain_len += 1;
+    } else {
+        std::mem::swap(&mut state.anchor_cats, &mut state.cur_cats);
+        state.has_anchor = true;
+        state.ld_chain_len = 0;
+    }
+    final_type
+}
+
+#[inline]
+fn format_u64_ascii(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {
+    if value == 0 {
+        buf[19] = b'0';
+        return &buf[19..];
+    }
+    let mut idx = 20usize;
+    while value > 0 {
+        idx -= 1;
+        buf[idx] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    &buf[idx..]
+}
+
+pub(crate) struct HardcallRowMeta<'a> {
+    pub chrom: &'a str,
+    pub pos: u64,
+    pub id: &'a str,
+    pub ref_allele: &'a str,
+    pub alt_allele: &'a str,
+}
+
+pub(crate) struct EncodedHardcallChunk {
+    pub payload: Vec<u8>,
+    pub types: Vec<u8>,
+    pub lengths: Vec<u32>,
+    pub max_record_len: u32,
+    pub max_record_type: u8,
+}
+
+fn validate_hardcall_meta(meta: &HardcallRowMeta<'_>) -> Result<(), String> {
+    if meta.chrom.is_empty() || meta.chrom.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "PGEN chromosome at {}:{} must be nonempty and contain no whitespace",
+            meta.chrom, meta.pos
+        ));
+    }
+    if meta.pos == 0 || meta.pos > i32::MAX as u64 {
+        return Err(format!(
+            "PGEN position {}:{} is outside the supported positive 32-bit range",
+            meta.chrom, meta.pos
+        ));
+    }
+    for (name, value) in [
+        ("variant ID", meta.id),
+        ("REF allele", meta.ref_allele),
+        ("ALT allele", meta.alt_allele),
+    ] {
+        if value.is_empty() || value.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "PGEN {name} at {}:{} must be nonempty and contain no whitespace",
+                meta.chrom, meta.pos
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Encode a batch of unphased hard-call rows into PLINK 2 Mode `0x10` chunks
+/// in parallel using the active Rayon thread pool.
+///
+/// Each parallel sub-chunk starts with a fresh non-LD anchor (`allow_ld = false`
+/// on its first row) and also respects the `PGEN_BLOCK_VARIANTS` (65,536)
+/// boundary so every emitted record is 100% PLINK 2 spec compliant.
+pub(crate) fn encode_hardcall_rows_parallel<'a, F>(
+    n_samples: usize,
+    start_variant_idx: usize,
+    n_rows: usize,
+    get_row: F,
+) -> Result<Vec<EncodedHardcallChunk>, String>
+where
+    F: Fn(usize) -> &'a [i8] + Sync,
+{
+    if n_rows == 0 {
+        return Ok(Vec::new());
+    }
+    let n_threads = rayon::current_num_threads().max(1);
+    let chunk_rows = if n_threads <= 1 || n_rows <= 64 {
+        n_rows
+    } else {
+        let target_chunks = (n_threads * 2).min(n_rows.div_ceil(64)).max(1);
+        n_rows.div_ceil(target_chunks).clamp(64, 512)
+    };
+    let n_chunks = n_rows.div_ceil(chunk_rows);
+
+    (0..n_chunks)
+        .into_par_iter()
+        .map(|chunk_idx| {
+            let sub_start = chunk_idx * chunk_rows;
+            let sub_end = (sub_start + chunk_rows).min(n_rows);
+            let sub_len = sub_end - sub_start;
+            let mut state = HardcallEncodeState::default();
+            let mut payload = Vec::with_capacity(sub_len * (n_samples.div_ceil(8) + 8));
+            let mut types = Vec::with_capacity(sub_len);
+            let mut lengths = Vec::with_capacity(sub_len);
+            let mut max_record_len = 0u32;
+            let mut max_record_type = 0u8;
+
+            for local_idx in 0..sub_len {
+                let row_idx = sub_start + local_idx;
+                let row = get_row(row_idx);
+                if row.len() != n_samples {
+                    return Err(format!(
+                        "PGEN batch row {row_idx} has {} calls; expected {n_samples}",
+                        row.len()
+                    ));
+                }
+                let global_idx = start_variant_idx + row_idx;
+                let allow_ld = local_idx > 0 && (global_idx % PGEN_BLOCK_VARIANTS) != 0;
+                let record_type = encode_hardcall_row_compressed(row, allow_ld, &mut state);
+                let record_len = state.best_record.len();
+                if record_len > u32::MAX as usize {
+                    return Err("PGEN record exceeds the 32-bit record-length limit".to_owned());
+                }
+                let encoded_len = record_len as u32;
+                payload.extend_from_slice(&state.best_record);
+                types.push(record_type);
+                lengths.push(encoded_len);
+                max_record_len = max_record_len.max(encoded_len);
+                max_record_type = max_record_type.max(record_type);
+            }
+
+            Ok(EncodedHardcallChunk {
+                payload,
+                types,
+                lengths,
+                max_record_len,
+                max_record_type,
+            })
+        })
+        .collect()
 }
 
 /// Reusable scratch buffers for zero-allocation presence-record encoding across millions of rows.
@@ -1764,6 +2380,265 @@ mod tests {
                 &decoded[row_idx * n_samples..(row_idx + 1) * n_samples],
                 expected.as_slice(),
                 "row {row_idx} mismatch"
+            );
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn hardcall_writer_compresses_sparse_onebit_and_ld_rows_and_roundtrips() {
+        use super::PgenWriter;
+        use crate::pgen::PgenReader;
+
+        let n_samples = 256usize;
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "janusx-pgen-hardcall-compress-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let prefix = root.join("compressed");
+        let samples: Vec<String> = (0..n_samples).map(|i| format!("S{i}")).collect();
+
+        // Row 0: all-0 (type 5)
+        let row_all0 = vec![0i8; n_samples];
+        // Row 1: sparse rare variant with hom-alt, het, and missing (type 4)
+        let mut row_sparse0 = vec![0i8; n_samples];
+        row_sparse0[3] = 2;
+        row_sparse0[17] = 1;
+        row_sparse0[200] = -9;
+        // Row 2: 1-bit inbred (0/2) with 1% missingness -> type 1 (1-bit + difflist)
+        let mut row_onebit: Vec<i8> = (0..n_samples)
+            .map(|i| if i % 3 == 0 { 2 } else { 0 })
+            .collect();
+        row_onebit[5] = -9;
+        row_onebit[199] = -9;
+        // Row 3: direct LD copy of row 2 with 3 flips (type 2)
+        let mut row_ld_direct = row_onebit.clone();
+        row_ld_direct[10] = 2;
+        row_ld_direct[20] = 1;
+        row_ld_direct[250] = -9;
+        // Row 4: inverted LD copy of row 2 with 2 flips (type 3)
+        let mut row_ld_inv: Vec<i8> = row_onebit
+            .iter()
+            .map(|&g| match g {
+                0 => 2,
+                2 => 0,
+                other => other,
+            })
+            .collect();
+        row_ld_inv[42] = 1;
+        row_ld_inv[128] = -9;
+        // Row 5: dense 4-category row -> uncompressed 2-bit (type 0)
+        let row_dense: Vec<i8> = (0..n_samples)
+            .map(|i| match i % 4 {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                _ => -9,
+            })
+            .collect();
+        // Row 6: sparse common-2 (type 6)
+        let mut row_sparse2 = vec![2i8; n_samples];
+        row_sparse2[1] = 0;
+        row_sparse2[255] = 1;
+        // Row 7: sparse common-missing (type 7)
+        let mut row_sparse3 = vec![-9i8; n_samples];
+        row_sparse3[0] = 0;
+        row_sparse3[77] = 2;
+
+        let rows = vec![
+            row_all0,
+            row_sparse0,
+            row_onebit,
+            row_ld_direct,
+            row_ld_inv,
+            row_dense,
+            row_sparse2,
+            row_sparse3,
+        ];
+
+        let mut writer = PgenWriter::create_overwrite(&prefix, &samples).unwrap();
+        for (idx, row) in rows.iter().enumerate() {
+            writer
+                .write_hardcall_row(
+                    "1",
+                    (idx + 1) as u64 * 100,
+                    &format!("snp{idx}"),
+                    "A",
+                    "G",
+                    row,
+                )
+                .unwrap();
+        }
+        writer.finish().unwrap();
+
+        let pgen_path = prefix.with_extension("pgen");
+        let pgen_bytes = fs::read(&pgen_path).unwrap();
+        // Header must be Mode 0x10 with 4-bit record types (format < 4 -> max_record_type < 16).
+        assert_eq!(&pgen_bytes[..3], &[0x6c, 0x1b, 0x10]);
+        assert!(
+            (pgen_bytes[11] & 0x0f) < 4,
+            "expected 4-bit record types for unphased hard calls, got format={}",
+            pgen_bytes[11]
+        );
+        // Uncompressed 2-bit would be 8 * 64 = 512 bytes of payload alone; compressed file
+        // (including header + index) must be well below 300 bytes.
+        assert!(
+            pgen_bytes.len() < 300,
+            "expected compressed PGEN < 300 bytes, got {}",
+            pgen_bytes.len()
+        );
+
+        let mut reader = PgenReader::open(&pgen_path, n_samples, rows.len()).unwrap();
+        let mut decoded = vec![0.0_f32; rows.len() * n_samples];
+        assert_eq!(
+            reader
+                .read_source_block_f32(0, rows.len(), &mut decoded)
+                .unwrap(),
+            rows.len()
+        );
+        for (row_idx, row) in rows.iter().enumerate() {
+            let expected: Vec<f32> = row
+                .iter()
+                .map(|&g| match g {
+                    0 => 0.0,
+                    1 => 1.0,
+                    2 => 2.0,
+                    _ => -9.0,
+                })
+                .collect();
+            assert_eq!(
+                &decoded[row_idx * n_samples..(row_idx + 1) * n_samples],
+                expected.as_slice(),
+                "hardcall compressed row {row_idx} mismatch"
+            );
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn hardcall_writer_parallel_batch_roundtrips_mixed_with_streaming() {
+        use super::{HardcallRowMeta, PgenWriter};
+        use crate::pgen::PgenReader;
+
+        let n_samples = 192usize;
+        let n_batch_rows = 300usize; // > 64 so Rayon splits into multiple chunks
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "janusx-pgen-parallel-batch-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let prefix = root.join("par_batch");
+        let samples: Vec<String> = (0..n_samples).map(|i| format!("S{i}")).collect();
+
+        let mut all_rows: Vec<Vec<i8>> = Vec::with_capacity(n_batch_rows + 2);
+        // Leading single-row streaming write
+        let lead_row: Vec<i8> = (0..n_samples).map(|i| (i % 3) as i8).collect();
+        all_rows.push(lead_row);
+
+        // Parallel batch rows: mix of all-0, sparse, 1-bit inbred, LD copies, dense
+        for r in 0..n_batch_rows {
+            let row = match r % 5 {
+                0 => vec![0i8; n_samples],
+                1 => {
+                    let mut v = vec![0i8; n_samples];
+                    v[(r * 7) % n_samples] = 2;
+                    v[(r * 13 + 1) % n_samples] = 1;
+                    v[(r * 19 + 3) % n_samples] = -9;
+                    v
+                }
+                2 => (0..n_samples)
+                    .map(|i| if (i + r) % 4 == 0 { 2 } else { 0 })
+                    .collect(),
+                3 => {
+                    // Direct LD neighbor of previous row
+                    let mut v = all_rows.last().unwrap().clone();
+                    v[r % n_samples] = 1;
+                    v[(r * 3 + 5) % n_samples] = -9;
+                    v
+                }
+                _ => (0..n_samples)
+                    .map(|i| match (i + r) % 4 {
+                        0 => 0,
+                        1 => 1,
+                        2 => 2,
+                        _ => -9,
+                    })
+                    .collect(),
+            };
+            all_rows.push(row);
+        }
+
+        // Trailing single-row streaming write after parallel batch
+        let tail_row: Vec<i8> = (0..n_samples)
+            .map(|i| if i % 2 == 0 { 2 } else { 0 })
+            .collect();
+        all_rows.push(tail_row);
+
+        let mut writer = PgenWriter::create_overwrite(&prefix, &samples).unwrap();
+        writer
+            .write_hardcall_row("1", 100, "snp_lead", "A", "G", &all_rows[0])
+            .unwrap();
+
+        let ids: Vec<String> = (0..n_batch_rows).map(|i| format!("snp_{i}")).collect();
+        let metas: Vec<HardcallRowMeta<'_>> = (0..n_batch_rows)
+            .map(|i| HardcallRowMeta {
+                chrom: "1",
+                pos: (i as u64 + 2) * 100,
+                id: ids[i].as_str(),
+                ref_allele: "A",
+                alt_allele: "G",
+            })
+            .collect();
+        writer
+            .write_hardcall_batch(&metas, |i| all_rows[i + 1].as_slice())
+            .unwrap();
+
+        writer
+            .write_hardcall_row(
+                "1",
+                (n_batch_rows as u64 + 2) * 100,
+                "snp_tail",
+                "C",
+                "T",
+                all_rows.last().unwrap(),
+            )
+            .unwrap();
+        writer.finish().unwrap();
+
+        let pgen_path = prefix.with_extension("pgen");
+        let mut reader = PgenReader::open(&pgen_path, n_samples, all_rows.len()).unwrap();
+        let mut decoded = vec![0.0_f32; all_rows.len() * n_samples];
+        assert_eq!(
+            reader
+                .read_source_block_f32(0, all_rows.len(), &mut decoded)
+                .unwrap(),
+            all_rows.len()
+        );
+        for (row_idx, row) in all_rows.iter().enumerate() {
+            let expected: Vec<f32> = row
+                .iter()
+                .map(|&g| match g {
+                    0 => 0.0,
+                    1 => 1.0,
+                    2 => 2.0,
+                    _ => -9.0,
+                })
+                .collect();
+            assert_eq!(
+                &decoded[row_idx * n_samples..(row_idx + 1) * n_samples],
+                expected.as_slice(),
+                "parallel batch row {row_idx} mismatch"
             );
         }
 

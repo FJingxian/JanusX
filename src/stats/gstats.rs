@@ -118,7 +118,6 @@ fn is_simple_snp_allele(allele: &str) -> bool {
     matches!(allele, "A" | "C" | "G" | "T" | "a" | "c" | "g" | "t")
 }
 
-
 #[inline]
 fn packed_site_rates(
     n_samples: usize,
@@ -403,9 +402,21 @@ pub(crate) fn compute_bed_filter_meta(
         .clamp(1, 65_536)
         .min(n_markers_total.max(1));
     let mut packed_block = vec![0u8; block_rows.saturating_mul(bytes_per_snp)];
-    let mut maf = Vec::with_capacity(if is_light_site_stats { n_markers_total } else { 0 });
-    let mut miss = Vec::with_capacity(if is_light_site_stats { n_markers_total } else { 0 });
-    let mut het = Vec::with_capacity(if is_light_site_stats { n_markers_total } else { 0 });
+    let mut maf = Vec::with_capacity(if is_light_site_stats {
+        n_markers_total
+    } else {
+        0
+    });
+    let mut miss = Vec::with_capacity(if is_light_site_stats {
+        n_markers_total
+    } else {
+        0
+    });
+    let mut het = Vec::with_capacity(if is_light_site_stats {
+        n_markers_total
+    } else {
+        0
+    });
     let mut row_flip = Vec::new();
     let mut row_source_indices = Vec::new();
     let mut site_keep = if is_light_site_stats {
@@ -526,7 +537,6 @@ fn compute_joint_site_only_via_meta(
         meta.n_markers_total,
     ))
 }
-
 
 fn compute_individual_counts_core(
     packed_src: &[u8],
@@ -1373,8 +1383,13 @@ fn compute_packed_ldscore(
     let n_snps = site_indices.as_ref().map_or(n_snps_full, Vec::len);
     let mut by_chr = HashMap::<i32, Vec<usize>>::new();
     for sel_i in 0..n_snps {
-        let src_i = site_indices.as_ref().map_or(sel_i, |indices| indices[sel_i]);
-        by_chr.entry(chrom_codes_full[src_i]).or_default().push(sel_i);
+        let src_i = site_indices
+            .as_ref()
+            .map_or(sel_i, |indices| indices[sel_i]);
+        by_chr
+            .entry(chrom_codes_full[src_i])
+            .or_default()
+            .push(sel_i);
     }
 
     let mut m_counts = vec![0_i64; n_snps];
@@ -1386,7 +1401,9 @@ fn compute_packed_ldscore(
         let mut chr_positions = Vec::with_capacity(group_len);
         let mut chr_cm = Vec::with_capacity(group_len);
         for &sel_i in &selected_idx_list {
-            let src_i = site_indices.as_ref().map_or(sel_i, |indices| indices[sel_i]);
+            let src_i = site_indices
+                .as_ref()
+                .map_or(sel_i, |indices| indices[sel_i]);
             group_source_rows.push(src_i);
             chr_chroms.push(chrom_codes_full[src_i]);
             chr_positions.push(positions_full[src_i]);

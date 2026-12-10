@@ -127,10 +127,9 @@ impl ReferenceWindowSchedule {
         if references.pending.is_none() {
             references.pending = references.read_next()?;
         }
-        let terminal_reference = references
-            .pending
-            .as_ref()
-            .map_or(true, |row| !super::types::chrom_names_match(&row.0.meta.chrom, &chrom));
+        let terminal_reference = references.pending.as_ref().map_or(true, |row| {
+            !super::types::chrom_names_match(&row.0.meta.chrom, &chrom)
+        });
         let target_end_pos = if terminal_reference {
             u64::MAX
         } else if capped {

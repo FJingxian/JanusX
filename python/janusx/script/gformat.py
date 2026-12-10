@@ -2871,6 +2871,7 @@ def main() -> None:
     inspect_desc = "Inspecting genotype metadata..."
     if not status_enabled:
         _log_status_file_only(logger, inspect_desc)
+    n_sites: int | None = None
     with CliStatus(
         inspect_desc,
         enabled=status_enabled,
@@ -2890,7 +2891,9 @@ def main() -> None:
                     0.02,
                 )
                 sample_ids = [str(x) for x in vcf_reader.sample_ids]
-                n_sites = int(count_vcf_snps(str(source_path)))
+                # Avoid redundant full-file decompression/line-count pre-scan for
+                # VCF/VCF.GZ; streaming conversion counts sites in a single pass.
+                n_sites = None
             elif use_direct_no_cache and source_kind == "hmp":
                 if source_path is None:
                     raise ValueError(f"HMP source path not found: {gfile}")
@@ -2905,7 +2908,9 @@ def main() -> None:
                     0.02,
                 )
                 sample_ids = [str(x) for x in hmp_reader.sample_ids]
-                n_sites = int(count_hmp_snps(str(source_path)))
+                # Avoid redundant full-file decompression/line-count pre-scan for
+                # HMP/HMP.GZ; streaming conversion counts sites in a single pass.
+                n_sites = None
             elif use_direct_no_cache and source_kind == "txt":
                 txt_arg = str(args.file or gfile)
                 txt_matrix_path, txt_id_path, txt_site_path = _resolve_txt_direct_paths(txt_arg)
@@ -2927,14 +2932,17 @@ def main() -> None:
         except Exception:
             task.fail("Inspecting genotype metadata ...Failed")
             raise
-        task.complete(
-            f"Inspecting genotype metadata ...Finished (n={len(sample_ids)}, nSNP={int(n_sites)})"
-        )
+        if n_sites is not None:
+            inspect_done_msg = (
+                f"Inspecting genotype metadata ...Finished (n={len(sample_ids)}, nSNP={int(n_sites)})"
+            )
+        else:
+            inspect_done_msg = (
+                f"Inspecting genotype metadata ...Finished (n={len(sample_ids)}, nSNP=streaming)"
+            )
+        task.complete(inspect_done_msg)
     if not status_enabled:
-        _log_status_file_only(
-            logger,
-            f"Inspecting genotype metadata ...Finished (n={len(sample_ids)}, nSNP={int(n_sites)})",
-        )
+        _log_status_file_only(logger, inspect_done_msg)
     keep_sample_ids: list[str] | None = None
     if args.keep:
         keep_list = _read_keep_samples(str(args.keep))
@@ -2950,33 +2958,50 @@ def main() -> None:
     use_rust_convert_direct = bool(
         _rust_convert_fastpath_enabled()
         and prune_spec is None
-        and (not source_is_pgen)
         and source_kind in {"plink", "vcf", "hmp"}
-        and out_fmt in {"bfile", "vcf", "hmp"}
+        and out_fmt in {"bfile", "pfile", "vcf", "hmp"}
         and push_snp_sites is None
         and push_bim_range is None
         and (not post_filter.active())
         and output_site_limit is None
     )
     if use_rust_convert_direct:
-        direct_input = str(gfile if source_kind == "plink" else (source_path or gfile))
-        direct_output = str(out_prefix if out_fmt == "bfile" else out_path)
+        direct_input = str(
+            source_reader_input
+            if source_is_pgen
+            else (gfile if source_kind == "plink" else (source_path or gfile))
+        )
+        direct_output = str(
+            out_prefix if out_fmt in {"bfile", "pfile"} else out_path
+        )
+        direct_out_fmt = (
+            "plink"
+            if out_fmt == "bfile"
+            else ("pgen" if out_fmt == "pfile" else str(out_fmt))
+        )
         out_n = int(len(keep_sample_ids) if keep_sample_ids is not None else len(sample_ids))
-        progress_every = max(1000, int(max(1, int(n_sites)) // 200))
+        known_total_sites = int(n_sites) if n_sites is not None else None
+        progress_every = (
+            max(1000, int(max(1, known_total_sites) // 200))
+            if known_total_sites is not None
+            else 10_000
+        )
         convert_stats = None
         backend = "rust-direct-io"
 
         if status_enabled:
             pbar = ProgressAdapter(
-                total=max(1, int(n_sites)),
+                total=(max(1, known_total_sites) if known_total_sites is not None else None),
                 desc="Converting formats",
                 force_animate=True,
                 keep_display=False,
-                show_remaining=True,
+                show_remaining=(known_total_sites is not None),
                 emit_done=False,
             )
             convert_done = 0
-            convert_total = max(1, int(n_sites))
+            convert_total: int | None = (
+                max(1, known_total_sites) if known_total_sites is not None else None
+            )
 
             def _on_convert_progress(done: int, total: int) -> None:
                 nonlocal convert_done, convert_total
@@ -2985,10 +3010,16 @@ def main() -> None:
                     t = int(total)
                 except Exception:
                     return
+                d = int(max(0, d))
+                if convert_total is None:
+                    if d > convert_done:
+                        pbar.update(d - convert_done)
+                        pbar.set_postfix_str(f"{d:,} sites")
+                        convert_done = d
+                    return
                 if t > 0 and t != convert_total and convert_done == 0:
                     convert_total = t
                     pbar.set_total(int(max(1, convert_total)))
-                d = int(max(0, d))
                 d = int(min(d, max(1, convert_total)))
                 if d > convert_done:
                     pbar.update(d - convert_done)
@@ -2999,7 +3030,7 @@ def main() -> None:
                 convert_stats = convert_genotypes(
                     direct_input,
                     direct_output,
-                    out_fmt=("plink" if out_fmt == "bfile" else str(out_fmt)),
+                    out_fmt=direct_out_fmt,
                     progress_callback=_on_convert_progress,
                     progress_every=int(progress_every),
                     threads=int(args.thread),
@@ -3013,11 +3044,16 @@ def main() -> None:
                     snp_name_template=snp_name_template,
                 )
                 seen_n = int(getattr(convert_stats, "n_sites_seen", 0))
-                if seen_n > 0 and convert_done < seen_n:
-                    pbar.set_total(int(max(1, max(convert_total, seen_n))))
-                    pbar.update(seen_n - convert_done)
-                    convert_done = seen_n
                 if seen_n > 0:
+                    if convert_total is not None:
+                        if convert_done < seen_n:
+                            pbar.set_total(int(max(1, max(convert_total, seen_n))))
+                            pbar.update(seen_n - convert_done)
+                            convert_done = seen_n
+                    elif seen_n > convert_done:
+                        pbar.update(seen_n - convert_done)
+                        pbar.set_postfix_str(f"{seen_n:,} sites")
+                        convert_done = seen_n
                     pbar.finish()
             finally:
                 pbar.close()
@@ -3026,7 +3062,7 @@ def main() -> None:
             convert_stats = convert_genotypes(
                 direct_input,
                 direct_output,
-                out_fmt=("plink" if out_fmt == "bfile" else str(out_fmt)),
+                out_fmt=direct_out_fmt,
                 threads=int(args.thread),
                 snps_only=bool(site_type_snps_only),
                 maf=float(args.maf),
@@ -3160,7 +3196,7 @@ def main() -> None:
         or (use_direct_no_cache and out_fmt in {"npy", "txt"})
         or (prune_spec is not None)
     )
-    selected_n_sites: int | None = int(n_sites)
+    selected_n_sites: int | None = int(n_sites) if n_sites is not None else None
     pruned_geno: np.ndarray | None = None
     pruned_sites: list[SiteInfo] | None = None
     packed_prune_keep_mask: np.ndarray | None = None

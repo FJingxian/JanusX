@@ -25,16 +25,14 @@ use crate::assoc2tsv::{
     append_assoc_block_from_arrays, resolve_assoc_tsv_metadata, send_text_buf, AssocArraysBlock,
     AssocMissBlock, AssocResultCols, AssocResultLayout,
 };
+use crate::bed2bit_gpu::centered_additive_lut_from_counts_f32;
 use crate::brent::brent_minimize_with_init;
 use crate::decode::{
     decode_centered_block_packed_model_f32, AdditiveDecodePlan, PackedGeneticModel,
 };
-use crate::bed2bit_gpu::centered_additive_lut_from_counts_f32;
 use crate::gfcore;
 use crate::gfcore::BimChunkReader;
-use crate::gfreader::{
-    evaluate_packed_bed_row_qc, evaluate_packed_snp_qc, is_simple_snp_allele,
-};
+use crate::gfreader::{evaluate_packed_bed_row_qc, evaluate_packed_snp_qc, is_simple_snp_allele};
 use crate::gload::WindowedBedMatrix;
 use crate::linalg::{
     chi2_sf_df1, cholesky_gram_inplace, cholesky_solve_into, student_t_p_two_sided,
@@ -1525,7 +1523,8 @@ where
             let mut gpu_done = false;
             if let Some((ref ctx, ref rhs_ut)) = gpu_rot {
                 let packed_slice = &chunk.packed_block[..rows * bytes_per_snp];
-                let lut_res: Result<&[f32], String> = if chunk.lut4.len() == rows.saturating_mul(4) {
+                let lut_res: Result<&[f32], String> = if chunk.lut4.len() == rows.saturating_mul(4)
+                {
                     Ok(&chunk.lut4[..rows * 4])
                 } else {
                     crate::bed2bit_gpu::build_centered_additive_luts_f32(

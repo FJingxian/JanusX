@@ -4555,7 +4555,8 @@ impl Bed2BitGpuContext {
             {
                 return Err("create_grm_int_dense_ctx: input buffer too small".to_string());
             }
-            let n_u32 = u32::try_from(n_samples).map_err(|_| "n_samples exceeds u32".to_string())?;
+            let n_u32 =
+                u32::try_from(n_samples).map_err(|_| "n_samples exceeds u32".to_string())?;
             let mut err_buf = [0 as std::ffi::c_char; 512];
             let raw = unsafe {
                 (self.vtable.grm_int_create)(
@@ -4656,7 +4657,8 @@ impl Bed2BitGrmIntDenseCtx {
                 return Err("Bed2BitGrmIntDenseCtx::score_batch buffer too small".to_string());
             }
             let ep_u32 = u32::try_from(ep_count).map_err(|_| "ep_count exceeds u32".to_string())?;
-            let pairs_u32 = u32::try_from(n_pairs).map_err(|_| "n_pairs exceeds u32".to_string())?;
+            let pairs_u32 =
+                u32::try_from(n_pairs).map_err(|_| "n_pairs exceeds u32".to_string())?;
             let mut err_buf = [0 as std::ffi::c_char; 512];
             let rc = unsafe {
                 (self.vtable.grm_int_score_batch)(
@@ -5399,16 +5401,14 @@ mod tests {
             let (missing, het, hom_alt) = crate::gfreader::count_packed_row_counts(row, n);
             let (lut_from_counts, sumsq_from_counts) =
                 super::centered_additive_lut_and_sumsq_from_counts_f32(
-                    n,
-                    missing,
-                    het,
-                    hom_alt,
-                    flip[r],
-                    maf[r],
+                    n, missing, het, hom_alt, flip[r], maf[r],
                 );
             assert_eq!(lut_from_counts, lut, "row={r}: count-based LUT mismatch");
             assert_eq!(lut_from_counts, lut_ref, "row={r}: ref LUT mismatch");
-            assert_eq!(sumsq_from_counts, sumsq_ref, "row={r}: count-based sumsq mismatch");
+            assert_eq!(
+                sumsq_from_counts, sumsq_ref,
+                "row={r}: count-based sumsq mismatch"
+            );
             for j in 0..n {
                 let code = ((row[j >> 2] >> ((j & 3) * 2)) & 0b11) as usize;
                 let got = lut[code];

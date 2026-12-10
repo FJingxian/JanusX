@@ -638,9 +638,7 @@ fn lm_assoc_from_qr_projection_raw(
 ) -> [f64; 5] {
     debug_assert_eq!(qg.len(), ctx.rank);
     let gy_resid = gy_raw - dot(qg, &ctx.qty);
-    lm_assoc_from_projection_residual_opt_plrt(
-        qg, gy_resid, ss, ctx.rss0, ctx.n, ctx.rank, false,
-    )
+    lm_assoc_from_projection_residual_opt_plrt(qg, gy_resid, ss, ctx.rss0, ctx.n, ctx.rank, false)
 }
 
 fn lm_assoc_block_from_qr_projection_raw(
@@ -1113,7 +1111,10 @@ impl AsyncLmTsvWriter {
                                         .collect()
                                 });
                                 batch.used_parts = parts;
-                                res_parts.into_iter().find_map(Result::err).map_or(Ok(()), Err)
+                                res_parts
+                                    .into_iter()
+                                    .find_map(Result::err)
+                                    .map_or(Ok(()), Err)
                             } else {
                                 batch.parts[0].clear();
                                 batch.used_parts = 1;
@@ -1244,7 +1245,9 @@ impl AsyncLmTsvWriter {
         for site in sites {
             block.chrom.push(site.chrom.clone());
             block.pos.push(site.pos as i64);
-            block.snp.push(lm_resolve_snp_name(&site.snp, &site.chrom, site.pos));
+            block
+                .snp
+                .push(lm_resolve_snp_name(&site.snp, &site.chrom, site.pos));
             block.a0.push(site.ref_allele.clone());
             block.a1.push(site.alt_allele.clone());
         }
@@ -2343,8 +2346,8 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
     };
     writer.finish()?;
     if let Some(t0) = finish_t0 {
-        cons_tsv_ns = cons_tsv_ns
-            .saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        cons_tsv_ns =
+            cons_tsv_ns.saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
     }
     if lm_timing_enabled {
         let total_s = lm_scan_t0.elapsed().as_secs_f64().max(1e-9);
@@ -3013,8 +3016,8 @@ pub(crate) fn lm_stream_bed_additive_prepared_unified(
         };
         let chunk_sites = bim_reader.read_selected_rows(source_rows_batch)?;
         if let Some(t0) = bim_t0 {
-            prep_bim_ns = prep_bim_ns
-                .saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+            prep_bim_ns =
+                prep_bim_ns.saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
         }
 
         let bed_t0 = if lm_timing_enabled {
@@ -3025,8 +3028,8 @@ pub(crate) fn lm_stream_bed_additive_prepared_unified(
         let chunk_packed =
             bed_window.prepare_source_rows(source_rows_batch, &mut rel_row_indices)?;
         if let Some(t0) = bed_t0 {
-            prep_bed_ns = prep_bed_ns
-                .saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+            prep_bed_ns =
+                prep_bed_ns.saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
         }
         let local_row_indices = rel_row_indices.as_slice();
 
@@ -3162,8 +3165,8 @@ pub(crate) fn lm_stream_bed_additive_prepared_unified(
             pool.as_ref(),
         );
         if let Some(t0) = assoc_t0 {
-            prep_assoc_ns = prep_assoc_ns
-                .saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+            prep_assoc_ns =
+                prep_assoc_ns.saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
         }
 
         let tsv_t0 = if lm_timing_enabled {
@@ -3184,8 +3187,8 @@ pub(crate) fn lm_stream_bed_additive_prepared_unified(
             written_total = written_total.saturating_add(write_rows);
         }
         if let Some(t0) = tsv_t0 {
-            prep_tsv_ns = prep_tsv_ns
-                .saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+            prep_tsv_ns =
+                prep_tsv_ns.saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
         }
 
         if let Some(cb) = progress_callback {
@@ -3230,8 +3233,8 @@ pub(crate) fn lm_stream_bed_additive_prepared_unified(
     };
     writer.finish()?;
     if let Some(t0) = finish_t0 {
-        prep_tsv_ns = prep_tsv_ns
-            .saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        prep_tsv_ns =
+            prep_tsv_ns.saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
     }
     if lm_timing_enabled {
         let total_s = lm_scan_t0.elapsed().as_secs_f64().max(1e-9);

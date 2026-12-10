@@ -1609,14 +1609,14 @@ where
                     perform_imputation,
                 )?,
             ),
-            Some(ActiveReferenceWindow::Phased(reference_window, _, _)) => Some(
-                impute::ReferenceMarkerAlignment::new_with_report(
+            Some(ActiveReferenceWindow::Phased(reference_window, _, _)) => {
+                Some(impute::ReferenceMarkerAlignment::new_with_report(
                     raw_target_rows,
                     &reference_window.rows,
                     Some(&mut harmonization_report),
                     perform_imputation,
-                )?,
-            ),
+                )?)
+            }
             None => None,
         };
         let mut low_frequency_data = if phase_bypass_allowed {

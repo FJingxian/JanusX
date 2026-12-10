@@ -8,7 +8,7 @@ use std::path::Path;
 
 use crate::gfcore::SiteInfo as CoreSiteInfo;
 use crate::gfreader::SiteInfo as PySiteInfo;
-use crate::pgen_writer::PgenWriter;
+use crate::pgen_writer::{encode_hardcall_rows_parallel, HardcallRowMeta, PgenWriter};
 use crate::vcfout::VcfOut;
 
 pub(crate) trait SiteRecord {
@@ -938,7 +938,7 @@ pub struct PgenStreamWriter {
     inner: Option<PgenWriter>,
     n_samples: usize,
     written_sites: usize,
-    row_buf: Vec<i8>,
+    flat_buf: Vec<i8>,
 }
 
 #[pymethods]
@@ -956,12 +956,13 @@ impl PgenStreamWriter {
             inner: Some(inner),
             n_samples,
             written_sites: 0,
-            row_buf: vec![0; n_samples],
+            flat_buf: Vec::new(),
         })
     }
 
     fn write_chunk(
         &mut self,
+        py: Python<'_>,
         geno_chunk: PyReadonlyArray2<i8>,
         sites: Vec<PySiteInfo>,
     ) -> PyResult<()> {
@@ -985,49 +986,79 @@ impl PgenStreamWriter {
                 sites.len()
             )));
         }
+        if m_chunk == 0 {
+            return Ok(());
+        }
 
-        let inner = self
-            .inner
-            .as_mut()
-            .ok_or_else(|| PyRuntimeError::new_err("writer is closed"))?;
-        let strides = arr.strides();
-        let s0 = strides[0];
-        let s1 = strides[1];
-        let base = arr.as_ptr();
-        for snp in 0..m_chunk {
-            let snp_off = (snp as isize) * s0;
-            for sample in 0..self.n_samples {
-                let off = snp_off + (sample as isize) * s1;
-                // SAFETY: the ndarray view guarantees that the computed
-                // stride offsets stay inside the source array.
-                self.row_buf[sample] = unsafe { *base.offset(off) };
-            }
-            let site = &sites[snp];
-            let fallback_id;
-            let id = if site.snp.trim().is_empty() || site.snp.trim() == "." {
-                fallback_id = format!("{}_{}", site.chrom, site.pos);
-                fallback_id.as_str()
-            } else {
-                site.snp.trim()
-            };
+        let n_samples = self.n_samples;
+        let fallback_ids: Vec<Option<String>> = sites
+            .iter()
+            .map(|site| {
+                let trimmed = site.snp.trim();
+                if trimmed.is_empty() || trimmed == "." {
+                    Some(format!("{}_{}", site.chrom, site.pos))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut metas: Vec<HardcallRowMeta<'_>> = Vec::with_capacity(m_chunk);
+        for (idx, site) in sites.iter().enumerate() {
             let pos = u64::try_from(site.pos).map_err(|_| {
                 PyValueError::new_err(format!(
                     "PGEN position {}:{} must be positive",
                     site.chrom, site.pos
                 ))
             })?;
-            inner
-                .write_hardcall_row(
-                    &site.chrom,
-                    pos,
-                    id,
-                    &site.ref_allele,
-                    &site.alt_allele,
-                    &self.row_buf,
-                )
-                .map_err(PyValueError::new_err)?;
-            self.written_sites = self.written_sites.saturating_add(1);
+            let id = fallback_ids[idx]
+                .as_deref()
+                .unwrap_or_else(|| site.snp.trim());
+            metas.push(HardcallRowMeta {
+                chrom: &site.chrom,
+                pos,
+                id,
+                ref_allele: &site.ref_allele,
+                alt_allele: &site.alt_allele,
+            });
         }
+
+        let flat_slice: &[i8] = if let Some(s) = arr.as_slice() {
+            s
+        } else {
+            let strides = arr.strides();
+            let s0 = strides[0];
+            let s1 = strides[1];
+            let base = arr.as_ptr();
+            self.flat_buf.resize(m_chunk * n_samples, 0);
+            for snp in 0..m_chunk {
+                let snp_off = (snp as isize) * s0;
+                let dst = &mut self.flat_buf[snp * n_samples..(snp + 1) * n_samples];
+                for sample in 0..n_samples {
+                    let off = snp_off + (sample as isize) * s1;
+                    // SAFETY: the ndarray view guarantees that the computed
+                    // stride offsets stay inside the source array.
+                    dst[sample] = unsafe { *base.offset(off) };
+                }
+            }
+            self.flat_buf.as_slice()
+        };
+
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or_else(|| PyRuntimeError::new_err("writer is closed"))?;
+        let start_variant_idx = inner.variant_count();
+        let chunks = py
+            .detach(|| {
+                encode_hardcall_rows_parallel(n_samples, start_variant_idx, m_chunk, |i| {
+                    &flat_slice[i * n_samples..(i + 1) * n_samples]
+                })
+            })
+            .map_err(PyValueError::new_err)?;
+        inner
+            .write_encoded_hardcall_chunks(&chunks, &metas)
+            .map_err(PyValueError::new_err)?;
+        self.written_sites = self.written_sites.saturating_add(m_chunk);
         Ok(())
     }
 

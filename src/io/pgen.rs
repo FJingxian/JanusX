@@ -3815,15 +3815,25 @@ mod tests {
 
         let mut disk_all = vec![0u8; records.len()];
         let mut mem_all = vec![0u8; records.len()];
-        assert_eq!(disk.read_source_block(0, records.len(), &mut disk_all).unwrap(), records.len());
-        assert_eq!(mem.read_source_block(0, records.len(), &mut mem_all).unwrap(), records.len());
+        assert_eq!(
+            disk.read_source_block(0, records.len(), &mut disk_all)
+                .unwrap(),
+            records.len()
+        );
+        assert_eq!(
+            mem.read_source_block(0, records.len(), &mut mem_all)
+                .unwrap(),
+            records.len()
+        );
         assert_eq!(mem_all, disk_all);
 
         let sparse_rows = [4usize, 1, 3, 0, 2];
         let mut disk_sparse = vec![0u8; sparse_rows.len()];
         let mut mem_sparse = vec![0u8; sparse_rows.len()];
-        disk.read_source_rows_sparse(&sparse_rows, &mut disk_sparse).unwrap();
-        mem.read_source_rows_sparse(&sparse_rows, &mut mem_sparse).unwrap();
+        disk.read_source_rows_sparse(&sparse_rows, &mut disk_sparse)
+            .unwrap();
+        mem.read_source_rows_sparse(&sparse_rows, &mut mem_sparse)
+            .unwrap();
         assert_eq!(mem_sparse, disk_sparse);
 
         let mut disk_stats = vec![GenotypeRowStats::default(); records.len()];

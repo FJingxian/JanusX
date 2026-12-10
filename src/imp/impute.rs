@@ -1874,7 +1874,8 @@ fn impute_window_with_output(
     let mut merged_cm = Vec::with_capacity(merged_indices.len());
     for (target_index, reference_index) in merged_indices {
         let reference_meta = reference_index.map(|index| reference.meta(index));
-        let (effective_target_index, swap, allele_override) = match (target_index, reference_index) {
+        let (effective_target_index, swap, allele_override) = match (target_index, reference_index)
+        {
             (Some(t_idx), Some(r_idx)) => {
                 if let Some(alignment) = precomputed_alignment {
                     if alignment.reference_row(t_idx) == Some(r_idx) {
@@ -4779,7 +4780,9 @@ pub(crate) fn classify_harmonization(
     reference: &VariantMeta,
 ) -> AlleleHarmonizationOutcome {
     if target.alt_alleles.len() != 1 || reference.alt_alleles.len() != 1 {
-        if target.ref_allele.eq_ignore_ascii_case(&reference.ref_allele)
+        if target
+            .ref_allele
+            .eq_ignore_ascii_case(&reference.ref_allele)
             && target.alt_alleles.len() == reference.alt_alleles.len()
             && target
                 .alt_alleles

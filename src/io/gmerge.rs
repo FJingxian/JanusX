@@ -7,16 +7,24 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, Read};
 use std::path::Path;
+use std::sync::{mpsc, Arc};
 
 use rayon::prelude::*;
 use rayon::ThreadPoolBuilder;
 
 use crate::gfcore::{
-    normalize_genotype_prefix, open_text_maybe_gz, process_snp_row, read_bim, HmpSnpIter, SiteInfo,
+    extract_vcf_sample_gt_code, find_vcf_gt_format_index, hmp_gt_bytes_to_code,
+    infer_hmp_ref_alt_from_bytes, normalize_genotype_prefix, open_text_maybe_gz,
+    parse_hmp_alleles_bytes, parse_i32_bytes_or_zero, process_snp_row, read_bim, trim_ascii_bytes,
+    trim_line_end_bytes, HmpSnpIter, RawTextChunkReader, SiteInfo,
 };
 use crate::gfreader::build_sample_selection;
 use crate::gload::read_file_exact_at;
 use crate::gwriter::{HmpWriter, PlinkBfileWriter, SampleRecord, VcfWriter};
+use crate::pgen::{
+    normalize_pgen_prefix, path_uses_pgen, read_psam_fid_iids, read_pvar_sites, PgenReader,
+};
+use crate::pgen_writer::{encode_hardcall_rows_parallel, HardcallRowMeta, PgenWriter};
 
 // ============================================================
 // Output format
@@ -27,6 +35,7 @@ enum OutFmt {
     Vcf,
     Hmp,
     Plink,
+    Pgen,
 }
 
 fn is_vcf_path(s: &str) -> bool {
@@ -58,6 +67,8 @@ fn infer_out_fmt(out: &str, out_fmt: &str) -> Result<OutFmt, String> {
             Ok(OutFmt::Vcf)
         } else if is_hmp_path(out) {
             Ok(OutFmt::Hmp)
+        } else if out.to_ascii_lowercase().ends_with(".pgen") {
+            Ok(OutFmt::Pgen)
         } else {
             Ok(OutFmt::Plink)
         }
@@ -67,9 +78,218 @@ fn infer_out_fmt(out: &str, out_fmt: &str) -> Result<OutFmt, String> {
         Ok(OutFmt::Hmp)
     } else if f == "plink" || f == "bfile" || f == "bed" {
         Ok(OutFmt::Plink)
+    } else if f == "pgen" || f == "pfile" {
+        Ok(OutFmt::Pgen)
     } else {
-        Err("out_fmt must be one of: auto, vcf, hmp, plink".to_string())
+        Err("out_fmt must be one of: auto, vcf, hmp, plink, pgen".to_string())
     }
+}
+
+fn write_pgen_site(
+    writer: &mut PgenWriter,
+    site: &SiteInfo,
+    gref: &str,
+    galt: &str,
+    row_i8: &[i8],
+) -> Result<(), String> {
+    let fallback_id;
+    let id = if site.snp.trim().is_empty() || site.snp.trim() == "." {
+        fallback_id = format!("{}_{}", site.chrom, site.pos);
+        fallback_id.as_str()
+    } else {
+        site.snp.trim()
+    };
+    let pos = u64::try_from(site.pos)
+        .map_err(|_| format!("PGEN position {}:{} must be positive", site.chrom, site.pos))?;
+    writer.write_hardcall_row(&site.chrom, pos, id, gref, galt, row_i8)
+}
+
+fn write_pgen_batch_parallel(
+    py: Python<'_>,
+    pool: &rayon::ThreadPool,
+    writer: &mut PgenWriter,
+    kept: &[(SiteInfo, String, String, Vec<i8>)],
+) -> Result<(), String> {
+    if kept.is_empty() {
+        return Ok(());
+    }
+    let n_samples = kept[0].3.len();
+    let fallback_ids: Vec<Option<String>> = kept
+        .iter()
+        .map(|(site, _, _, _)| {
+            let trimmed = site.snp.trim();
+            if trimmed.is_empty() || trimmed == "." {
+                Some(format!("{}_{}", site.chrom, site.pos))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut metas: Vec<HardcallRowMeta<'_>> = Vec::with_capacity(kept.len());
+    for (idx, (site, gref, galt, _)) in kept.iter().enumerate() {
+        let pos = u64::try_from(site.pos)
+            .map_err(|_| format!("PGEN position {}:{} must be positive", site.chrom, site.pos))?;
+        let id = fallback_ids[idx]
+            .as_deref()
+            .unwrap_or_else(|| site.snp.trim());
+        metas.push(HardcallRowMeta {
+            chrom: &site.chrom,
+            pos,
+            id,
+            ref_allele: gref.as_str(),
+            alt_allele: galt.as_str(),
+        });
+    }
+    let start_variant_idx = writer.variant_count();
+    let chunks = py.detach(|| {
+        pool.install(|| {
+            encode_hardcall_rows_parallel(n_samples, start_variant_idx, kept.len(), |i| {
+                kept[i].3.as_slice()
+            })
+        })
+    })?;
+    writer.write_encoded_hardcall_chunks(&chunks, &metas)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_bed_row_bytes_to_i8_qc(
+    snp_bytes: &[u8],
+    n_input_samples: usize,
+    selected_indices: &[usize],
+    full_sample_selection: bool,
+    gref: &mut String,
+    galt: &mut String,
+    maf_threshold: f32,
+    max_missing_rate: f32,
+    apply_het_filter: bool,
+    het_threshold: f32,
+) -> Option<Vec<i8>> {
+    let n_out = if full_sample_selection {
+        n_input_samples
+    } else {
+        selected_indices.len()
+    };
+    if n_out == 0 {
+        return None;
+    }
+    let mut row_i8 = Vec::with_capacity(n_out);
+    let mut non_missing: usize = 0;
+    let mut alt_sum: usize = 0;
+    let mut het_count: usize = 0;
+    if full_sample_selection {
+        let full_bytes = n_input_samples / 4;
+        let rem = n_input_samples % 4;
+        for &byte in &snp_bytes[..full_bytes] {
+            for within in 0..4 {
+                let code = (byte >> (within * 2)) & 0b11;
+                let g = match code {
+                    0b00 => {
+                        non_missing += 1;
+                        0i8
+                    }
+                    0b10 => {
+                        non_missing += 1;
+                        alt_sum += 1;
+                        het_count += 1;
+                        1i8
+                    }
+                    0b11 => {
+                        non_missing += 1;
+                        alt_sum += 2;
+                        2i8
+                    }
+                    _ => -9i8,
+                };
+                row_i8.push(g);
+            }
+        }
+        if rem > 0 {
+            let byte = snp_bytes[full_bytes];
+            for within in 0..rem {
+                let code = (byte >> (within * 2)) & 0b11;
+                let g = match code {
+                    0b00 => {
+                        non_missing += 1;
+                        0i8
+                    }
+                    0b10 => {
+                        non_missing += 1;
+                        alt_sum += 1;
+                        het_count += 1;
+                        1i8
+                    }
+                    0b11 => {
+                        non_missing += 1;
+                        alt_sum += 2;
+                        2i8
+                    }
+                    _ => -9i8,
+                };
+                row_i8.push(g);
+            }
+        }
+    } else {
+        for &samp_idx in selected_indices {
+            if samp_idx >= n_input_samples {
+                row_i8.push(-9i8);
+                continue;
+            }
+            let byte = snp_bytes[samp_idx >> 2];
+            let code = (byte >> ((samp_idx & 3) * 2)) & 0b11;
+            let g = match code {
+                0b00 => {
+                    non_missing += 1;
+                    0i8
+                }
+                0b10 => {
+                    non_missing += 1;
+                    alt_sum += 1;
+                    het_count += 1;
+                    1i8
+                }
+                0b11 => {
+                    non_missing += 1;
+                    alt_sum += 2;
+                    2i8
+                }
+                _ => -9i8,
+            };
+            row_i8.push(g);
+        }
+    }
+
+    let missing_rate = 1.0 - (non_missing as f64 / n_out as f64);
+    if !crate::gfreader::rate_within_threshold(missing_rate, max_missing_rate) {
+        return None;
+    }
+    if non_missing == 0 {
+        if maf_threshold > 0.0 {
+            return None;
+        }
+        return Some(row_i8);
+    }
+    if apply_het_filter {
+        let het_rate = het_count as f64 / non_missing as f64;
+        if !crate::gfreader::rate_within_threshold(het_rate, het_threshold) {
+            return None;
+        }
+    }
+    let alt_freq = alt_sum as f64 / (2.0 * non_missing as f64);
+    if alt_freq > 0.5 {
+        for g in row_i8.iter_mut() {
+            if *g == 0 {
+                *g = 2;
+            } else if *g == 2 {
+                *g = 0;
+            }
+        }
+        std::mem::swap(gref, galt);
+    }
+    let maf = alt_freq.min(1.0 - alt_freq);
+    if !crate::gfreader::maf_passes_threshold(maf, maf_threshold) {
+        return None;
+    }
+    Some(row_i8)
 }
 
 fn normalize_snp_name_template(template: Option<String>) -> Result<Option<String>, String> {
@@ -413,16 +633,6 @@ fn apply_map_dosage(g: f32, amap: AlleleMap) -> f32 {
     }
 }
 
-#[inline]
-fn gt_to_dosage(gt: &str) -> f32 {
-    match gt {
-        "0/0" | "0|0" => 0.0,
-        "0/1" | "1/0" | "0|1" | "1|0" => 1.0,
-        "1/1" | "1|1" => 2.0,
-        "./." | ".|." => -9.0,
-        _ => -9.0,
-    }
-}
 
 #[inline]
 fn dosage_to_i8_rounded(g: f32) -> i8 {
@@ -482,6 +692,72 @@ mod tests {
             infer_map("A", "C", "G", "T"),
             Some(AlleleMap::StrandSwap)
         ));
+    }
+
+    #[test]
+    fn fast_text_vcf_and_hmp_parsers_match_plink_and_pgen_with_allele_flip() {
+        // VCF line with alt_freq > 0.5 (1/1, 1/1, 0/1, ./., 0/0) -> alt_sum=5, non_missing=4 -> freq=0.625 -> flip!
+        let vcf_line = b"1\t100\trs1\tA\tG\t.\tPASS\t.\tDP:GT\t10:1/1\t20:1|1\t30:0/1\t40:./.\t50:0|0";
+        let plink_out = super::process_vcf_bytes_for_plink_output(
+            vcf_line, 5, &[], true, true, 0.0, 1.0, false, false, 1.0,
+        );
+        let pgen_out = super::process_vcf_bytes_for_pgen_output(
+            vcf_line, 5, &[], true, true, 0.0, 1.0, false, false, 1.0,
+        );
+        match (plink_out, pgen_out) {
+            (
+                super::PackedPlinkRowOutcome::Keep {
+                    gref: p_ref,
+                    galt: p_alt,
+                    row_bed,
+                    ..
+                },
+                super::TextI8RowOutcome::Keep {
+                    gref: g_ref,
+                    galt: g_alt,
+                    row_i8,
+                    ..
+                },
+            ) => {
+                assert_eq!((p_ref.as_str(), p_alt.as_str()), ("G", "A"));
+                assert_eq!((g_ref.as_str(), g_alt.as_str()), ("G", "A"));
+                assert_eq!(row_i8, vec![0, 0, 1, -9, 2]);
+                // Check packed BED bytes match flipped row_i8: [0(00), 0(00), 1(10), miss(01)] -> 0b01_10_00_00 = 0x60; [2(11), pad(01), pad(01), pad(01)] -> 0b01_01_01_11 = 0x57
+                assert_eq!(row_bed, vec![0x60, 0x57]);
+            }
+            _ => panic!("expected VCF Keep outcomes"),
+        }
+
+        // HMP line with identical genotypes (GG, GG, R, NN, AA)
+        let hmp_line = b"rs1\tA/G\t1\t100\t+\t.\t.\t.\t.\t.\t.\tGG\tGG\tR\tNN\tAA";
+        let hmp_plink = super::process_hmp_bytes_for_plink_output(
+            hmp_line, 5, &[], true, true, 0.0, 1.0, false, false, 1.0,
+        );
+        let hmp_pgen = super::process_hmp_bytes_for_pgen_output(
+            hmp_line, 5, &[], true, true, 0.0, 1.0, false, false, 1.0,
+        );
+        match (hmp_plink, hmp_pgen) {
+            (
+                super::PackedPlinkRowOutcome::Keep {
+                    gref: p_ref,
+                    galt: p_alt,
+                    row_bed,
+                    ..
+                },
+                super::TextI8RowOutcome::Keep {
+                    gref: g_ref,
+                    galt: g_alt,
+                    row_i8,
+                    ..
+                },
+            ) => {
+                assert_eq!((p_ref.as_str(), p_alt.as_str()), ("G", "A"));
+                assert_eq!((g_ref.as_str(), g_alt.as_str()), ("G", "A"));
+                assert_eq!(row_i8, vec![0, 0, 1, -9, 2]);
+                assert_eq!(row_bed, vec![0x60, 0x57]);
+            }
+            _ => panic!("expected HMP Keep outcomes"),
+        }
     }
 }
 
@@ -553,7 +829,9 @@ impl BedSnpIterRaw {
             return Err("BED too small".into());
         }
         let mut header = [0u8; 3];
-        bed_file.read_exact(&mut header).map_err(|e| e.to_string())?;
+        bed_file
+            .read_exact(&mut header)
+            .map_err(|e| e.to_string())?;
         if header != [0x6C, 0x1B, 0x01] {
             return Err("Only SNP-major BED supported".into());
         }
@@ -599,32 +877,6 @@ impl BedSnpIterRaw {
                     _ => -9.0,
                 };
             }
-        }
-        row
-    }
-
-    fn decode_row_selected(&self, snp_idx: usize, sample_indices: &[usize]) -> Vec<f32> {
-        if sample_indices.len() == self.n_samples {
-            return self.decode_row(snp_idx);
-        }
-        let offset = 3u64 + (snp_idx * self.bytes_per_snp) as u64;
-        let mut snp_bytes = vec![0u8; self.bytes_per_snp];
-        read_file_exact_at(&self.bed_file, &mut snp_bytes, offset)
-            .expect("BED row offset out of bounds during gmerge");
-        let mut row: Vec<f32> = vec![-9.0; sample_indices.len()];
-        for (out_i, &samp_idx) in sample_indices.iter().enumerate() {
-            if samp_idx >= self.n_samples {
-                continue;
-            }
-            let byte = snp_bytes[samp_idx >> 2];
-            let code = (byte >> ((samp_idx & 3) * 2)) & 0b11;
-            row[out_i] = match code {
-                0b00 => 0.0,
-                0b10 => 1.0,
-                0b11 => 2.0,
-                0b01 => -9.0,
-                _ => -9.0,
-            };
         }
         row
     }
@@ -728,45 +980,58 @@ impl VcfSnpIterRaw {
             return None;
         }
 
-        let mut line = String::new();
+        let mut line = Vec::with_capacity(self.samples.len().saturating_mul(4).max(256));
         loop {
             line.clear();
-            let n = self.reader.read_line(&mut line).ok()?;
+            let n = self.reader.read_until(b'\n', &mut line).ok()?;
             if n == 0 {
                 self.finished = true;
                 return None;
             }
-            if line.starts_with('#') || line.trim().is_empty() {
+            let trimmed = trim_line_end_bytes(&line);
+            if trimmed.is_empty() || trimmed[0] == b'#' {
                 continue;
             }
 
-            let parts: Vec<_> = line.trim_end().split('\t').collect();
-            if parts.len() < 10 {
+            let mut it = trimmed.split(|&b| b == b'\t');
+            let chrom_b = it.next()?;
+            let pos_b = it.next()?;
+            let id_b = it.next()?;
+            let ref_b = it.next()?;
+            let alt_b = it.next()?;
+            let _qual = it.next()?;
+            let _filt = it.next()?;
+            let _info = it.next()?;
+            let Some(format_b) = it.next() else {
                 continue;
-            }
-
-            // require GT
-            let format = parts[8];
-            if !format.split(':').any(|f| f == "GT") {
+            };
+            let Some(gt_idx) = find_vcf_gt_format_index(format_b) else {
                 continue;
-            }
+            };
 
+            let chrom = String::from_utf8_lossy(chrom_b).into_owned();
+            let pos = parse_i32_bytes_or_zero(pos_b);
+            let id_trimmed = trim_ascii_bytes(id_b);
+            let snp = if !id_trimmed.is_empty() && id_trimmed != b"." {
+                String::from_utf8_lossy(id_trimmed).into_owned()
+            } else {
+                format!("{}_{}", chrom, String::from_utf8_lossy(pos_b))
+            };
             let site = SiteInfo {
-                chrom: parts[0].to_string(),
-                pos: parts[1].parse().unwrap_or(0),
-                snp: if parts.len() > 2 && !parts[2].trim().is_empty() && parts[2] != "." {
-                    parts[2].to_string()
-                } else {
-                    format!("{}_{}", parts[0], parts[1])
-                },
-                ref_allele: parts[3].to_string(),
-                alt_allele: parts[4].to_string(),
+                chrom,
+                pos,
+                snp,
+                ref_allele: String::from_utf8_lossy(ref_b).into_owned(),
+                alt_allele: String::from_utf8_lossy(alt_b).into_owned(),
             };
 
             let mut row: Vec<f32> = Vec::with_capacity(self.samples.len());
-            for s in 9..parts.len() {
-                let gt = parts[s].split(':').next().unwrap_or(".");
-                row.push(gt_to_dosage(gt));
+            for sample_b in it {
+                let code = extract_vcf_sample_gt_code(sample_b, gt_idx);
+                row.push(if code < 0 { -9.0 } else { code as f32 });
+            }
+            if row.is_empty() {
+                continue;
             }
             return Some((row, site));
         }
@@ -798,310 +1063,260 @@ impl HmpSnpIterRaw {
     }
 }
 
-struct VcfLineBatchReader {
-    reader: Box<dyn BufRead + Send>,
-    finished: bool,
-}
-
-impl VcfLineBatchReader {
-    fn new(path: &str) -> Result<Self, String> {
-        let p = Path::new(path);
-        let mut reader = open_text_maybe_gz(p)?;
-
-        let mut header_line = String::new();
-        loop {
-            header_line.clear();
-            let n = reader
-                .read_line(&mut header_line)
-                .map_err(|e| e.to_string())?;
-            if n == 0 {
-                return Err("No #CHROM header found in VCF".into());
-            }
-            if header_line.starts_with("#CHROM") {
-                break;
-            }
+const fn build_bed_flip_lut() -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    let mut byte = 0usize;
+    while byte < 256 {
+        let mut out = 0u8;
+        let mut lane = 0usize;
+        while lane < 4 {
+            let shift = lane * 2;
+            let code = ((byte as u8) >> shift) & 0b11;
+            let flipped = match code {
+                0b00 => 0b11,
+                0b11 => 0b00,
+                other => other,
+            };
+            out |= flipped << shift;
+            lane += 1;
         }
-
-        Ok(Self {
-            reader,
-            finished: false,
-        })
+        lut[byte] = out;
+        byte += 1;
     }
+    lut
+}
 
-    fn next_batch(&mut self, batch_size: usize) -> Result<Vec<String>, String> {
-        if self.finished {
-            return Ok(Vec::new());
-        }
+const BED_FLIP_LUT: [u8; 256] = build_bed_flip_lut();
 
-        let mut batch: Vec<String> = Vec::with_capacity(batch_size.max(1));
-        let mut line = String::new();
-        while batch.len() < batch_size.max(1) {
-            line.clear();
-            let n = self
-                .reader
-                .read_line(&mut line)
-                .map_err(|e| e.to_string())?;
-            if n == 0 {
-                self.finished = true;
-                break;
+/// Open `RawTextChunkReader`, advance past the VCF `#CHROM` or HapMap header
+/// line, and push any remaining bytes of the first chunk back into the reader's
+/// carry buffer so variant streaming begins immediately after the header.
+fn open_raw_text_reader_skip_header(
+    path: &str,
+    is_vcf: bool,
+    pool: Option<&rayon::ThreadPool>,
+) -> Result<RawTextChunkReader, String> {
+    let mut reader = RawTextChunkReader::open(Path::new(path))?;
+    loop {
+        let Some(chunk) = reader.next_chunk(pool, 512 * 1024)? else {
+            return Err(if is_vcf {
+                "No #CHROM header found in VCF".to_string()
+            } else {
+                "No HapMap header found".to_string()
+            });
+        };
+        let mut pos = 0usize;
+        while pos < chunk.len() {
+            let rel_nl = chunk[pos..].iter().position(|&b| b == b'\n');
+            let line_end = match rel_nl {
+                Some(off) => pos + off,
+                None => chunk.len(),
+            };
+            let next_pos = match rel_nl {
+                Some(off) => pos + off + 1,
+                None => chunk.len(),
+            };
+            let line = trim_line_end_bytes(&chunk[pos..line_end]);
+            if is_vcf {
+                if line.starts_with(b"#CHROM") {
+                    reader.push_carry(&chunk[next_pos..]);
+                    return Ok(reader);
+                }
+            } else {
+                let trimmed = trim_ascii_bytes(line);
+                if !trimmed.is_empty() && trimmed[0] != b'#' {
+                    let tab_cols = trimmed.split(|&b| b == b'\t').count();
+                    let cols = if tab_cols >= 12 {
+                        tab_cols
+                    } else {
+                        trimmed
+                            .split(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                            .filter(|s| !s.is_empty())
+                            .count()
+                    };
+                    if cols < 12 {
+                        return Err("Malformed HapMap header: expected >=12 columns".to_string());
+                    }
+                    reader.push_carry(&chunk[next_pos..]);
+                    return Ok(reader);
+                }
             }
-            if line.starts_with('#') || line.trim().is_empty() {
-                continue;
-            }
-            batch.push(line.clone());
-        }
-        Ok(batch)
-    }
-}
-
-#[inline]
-fn hmp_is_dna_base(c: char) -> bool {
-    matches!(c, 'A' | 'C' | 'G' | 'T')
-}
-
-#[inline]
-fn hmp_default_alt_for_ref(r: char) -> char {
-    match r {
-        'A' => 'C',
-        'C' => 'A',
-        'G' => 'A',
-        'T' => 'A',
-        _ => 'A',
-    }
-}
-
-#[inline]
-fn hmp_iupac_to_pair(c: char) -> Option<(char, char)> {
-    match c {
-        'R' => Some(('A', 'G')),
-        'Y' => Some(('C', 'T')),
-        'S' => Some(('G', 'C')),
-        'W' => Some(('A', 'T')),
-        'K' => Some(('G', 'T')),
-        'M' => Some(('A', 'C')),
-        _ => None,
-    }
-}
-
-fn split_hmp_fields_local(line: &str) -> Vec<&str> {
-    let tab_cols: Vec<&str> = line.trim_end().split('\t').collect();
-    if tab_cols.len() >= 12 {
-        return tab_cols;
-    }
-    line.split_whitespace().collect()
-}
-
-fn parse_hmp_alleles_field_local(field: &str) -> Option<(char, char)> {
-    let up = field.trim().to_ascii_uppercase();
-    if up.is_empty() {
-        return None;
-    }
-    let mut bases: Vec<char> = Vec::new();
-    for part in up.split(|c: char| c == '/' || c == '|' || c == ',' || c == ';') {
-        if part.is_empty() {
-            continue;
-        }
-        let b = part.chars().find(|c| hmp_is_dna_base(*c));
-        if let Some(x) = b {
-            if !bases.contains(&x) {
-                bases.push(x);
-            }
+            pos = next_pos;
         }
     }
-    if bases.len() >= 2 {
-        return Some((bases[0], bases[1]));
-    }
-    let letters: Vec<char> = up.chars().filter(|c| c.is_ascii_alphabetic()).collect();
-    if letters.len() == 2 && hmp_is_dna_base(letters[0]) && hmp_is_dna_base(letters[1]) {
-        if letters[0] != letters[1] {
-            return Some((letters[0], letters[1]));
-        }
-        return Some((letters[0], hmp_default_alt_for_ref(letters[0])));
-    }
-    if letters.len() == 1 && hmp_is_dna_base(letters[0]) {
-        return Some((letters[0], hmp_default_alt_for_ref(letters[0])));
-    }
-    None
 }
 
-fn parse_hmp_gt_token_local(token: &str) -> Option<(char, char)> {
-    let up = token.trim().to_ascii_uppercase();
-    if up.is_empty() {
-        return None;
-    }
-    if matches!(
-        up.as_str(),
-        "." | "./." | ".|." | "-" | "--" | "N" | "NN" | "NA"
-    ) {
-        return None;
-    }
-
-    if up.contains('/') || up.contains('|') {
-        let mut alleles: Vec<char> = Vec::with_capacity(2);
-        for part in up.split(|c: char| c == '/' || c == '|') {
-            if part.is_empty() {
-                continue;
-            }
-            if let Some(c) = part.chars().find(|x| hmp_is_dna_base(*x)) {
-                alleles.push(c);
-                if alleles.len() >= 2 {
+fn spawn_text_chunk_producer(
+    mut reader: RawTextChunkReader,
+    pool: Option<Arc<rayon::ThreadPool>>,
+    target_chunk_bytes: usize,
+) -> (mpsc::Receiver<Result<Vec<u8>, String>>, std::thread::JoinHandle<()>) {
+    let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(3);
+    let handle = std::thread::spawn(move || loop {
+        match reader.next_chunk(pool.as_deref(), target_chunk_bytes) {
+            Ok(Some(chunk)) => {
+                if tx.send(Ok(chunk)).is_err() {
                     break;
                 }
             }
+            Ok(None) => break,
+            Err(err) => {
+                let _ = tx.send(Err(err));
+                break;
+            }
         }
-        if alleles.len() >= 2 {
-            return Some((alleles[0], alleles[1]));
-        }
-        return None;
-    }
-
-    let letters: Vec<char> = up.chars().filter(|c| c.is_ascii_alphabetic()).collect();
-    if letters.len() == 1 {
-        let c = letters[0];
-        if hmp_is_dna_base(c) {
-            return Some((c, c));
-        }
-        if let Some((a, b)) = hmp_iupac_to_pair(c) {
-            return Some((a, b));
-        }
-        return None;
-    }
-    if letters.len() >= 2 && hmp_is_dna_base(letters[0]) && hmp_is_dna_base(letters[1]) {
-        return Some((letters[0], letters[1]));
-    }
-    None
+    });
+    (rx, handle)
 }
 
-fn infer_hmp_ref_alt_from_samples_local(sample_fields: &[&str]) -> (char, char) {
-    let mut seen: Vec<char> = Vec::new();
-    for tok in sample_fields.iter() {
-        if let Some((a, b)) = parse_hmp_gt_token_local(tok) {
-            for x in [a, b] {
-                if hmp_is_dna_base(x) && !seen.contains(&x) {
-                    seen.push(x);
-                    if seen.len() >= 2 {
-                        return (seen[0], seen[1]);
-                    }
+#[inline]
+fn apply_hardcall_qc_stats(
+    n_out: usize,
+    non_missing: usize,
+    alt_sum: usize,
+    het_count: usize,
+    maf_f32: f32,
+    geno_f32: f32,
+    apply_het_filter: bool,
+    het_f32: f32,
+) -> Option<bool> {
+    if n_out == 0 {
+        return None;
+    }
+    let missing_rate = 1.0 - (non_missing as f64 / n_out as f64);
+    if !crate::gfreader::rate_within_threshold(missing_rate, geno_f32) {
+        return None;
+    }
+    if non_missing == 0 {
+        return if maf_f32 > 0.0 { None } else { Some(false) };
+    }
+    if apply_het_filter {
+        let het_rate = het_count as f64 / non_missing as f64;
+        if !crate::gfreader::rate_within_threshold(het_rate, het_f32) {
+            return None;
+        }
+    }
+    let alt_freq = alt_sum as f64 / (2.0 * non_missing as f64);
+    let maf = alt_freq.min(1.0 - alt_freq);
+    if !crate::gfreader::maf_passes_threshold(maf, maf_f32) {
+        return None;
+    }
+    Some(alt_freq > 0.5)
+}
+
+#[inline]
+fn hardcall_code_to_plink2bits(code: i8) -> u8 {
+    match code {
+        0 => 0b00,
+        1 => 0b10,
+        2 => 0b11,
+        _ => 0b01,
+    }
+}
+
+struct PgenSnpIterRaw {
+    samples: Vec<String>,
+    sample_metadata: Vec<FamSample>,
+    sites: Vec<SiteInfo>,
+    reader: PgenReader,
+    n_samples: usize,
+    cur: usize,
+    buf_start: usize,
+    buf_rows: usize,
+    buf_f32: Vec<f32>,
+}
+
+impl PgenSnpIterRaw {
+    fn new(path_or_prefix: &str) -> Result<Self, String> {
+        let prefix = normalize_pgen_prefix(path_or_prefix);
+        let fid_iids = read_psam_fid_iids(&prefix)?;
+        let mut sample_metadata = Vec::with_capacity(fid_iids.len());
+        let mut samples = Vec::with_capacity(fid_iids.len());
+        for (fid, iid) in fid_iids {
+            samples.push(iid.clone());
+            sample_metadata.push(FamSample {
+                fid,
+                iid,
+                father: "0".to_string(),
+                mother: "0".to_string(),
+                sex: "1".to_string(),
+                phenotype: "-9".to_string(),
+            });
+        }
+        let n_samples = samples.len();
+        let pgen_sites = read_pvar_sites(&prefix)?;
+        let sites = pgen_sites
+            .into_iter()
+            .map(|s| {
+                let snp = if s.id.trim().is_empty() || s.id.trim() == "." {
+                    format!("{}_{}", s.chrom, s.pos)
+                } else {
+                    s.id
+                };
+                SiteInfo {
+                    chrom: s.chrom,
+                    pos: s.pos,
+                    snp,
+                    ref_allele: s.ref_allele,
+                    alt_allele: s.alt_allele,
                 }
-            }
-        }
-    }
-    if seen.len() == 1 {
-        return (seen[0], hmp_default_alt_for_ref(seen[0]));
-    }
-    ('A', 'C')
-}
-
-fn hmp_gt_token_to_dosage(token: &str, ref_c: char, alt_c: char) -> f32 {
-    if let Some((a1, a2)) = parse_hmp_gt_token_local(token) {
-        if (a1 == ref_c || a1 == alt_c) && (a2 == ref_c || a2 == alt_c) {
-            let mut d = 0.0f32;
-            if a1 == alt_c {
-                d += 1.0;
-            }
-            if a2 == alt_c {
-                d += 1.0;
-            }
-            d
-        } else {
-            -9.0
-        }
-    } else {
-        -9.0
-    }
-}
-
-struct HmpLineBatchReader {
-    reader: Box<dyn BufRead + Send + Sync + 'static>,
-    finished: bool,
-}
-
-impl HmpLineBatchReader {
-    fn new(path: &str) -> Result<Self, String> {
-        let p = Path::new(path);
-        let mut reader = open_text_maybe_gz(p)?;
-        let mut header_line = String::new();
-
-        loop {
-            header_line.clear();
-            let n = reader
-                .read_line(&mut header_line)
-                .map_err(|e| e.to_string())?;
-            if n == 0 {
-                return Err("No HapMap header found".into());
-            }
-            let trimmed = header_line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let parts = split_hmp_fields_local(trimmed);
-            if parts.len() < 12 {
-                return Err("Malformed HapMap header: expected >=12 columns".into());
-            }
-            break;
-        }
-
+            })
+            .collect::<Vec<_>>();
+        let pgen_path = format!("{prefix}.pgen");
+        let reader = PgenReader::open(Path::new(&pgen_path), n_samples, sites.len())?;
         Ok(Self {
+            samples,
+            sample_metadata,
+            sites,
             reader,
-            finished: false,
+            n_samples,
+            cur: 0,
+            buf_start: 0,
+            buf_rows: 0,
+            buf_f32: Vec::new(),
         })
     }
 
-    fn next_batch(&mut self, batch_size: usize) -> Result<Vec<String>, String> {
-        if self.finished {
-            return Ok(Vec::new());
-        }
+    fn sample_ids(&self) -> &[String] {
+        &self.samples
+    }
 
-        let mut batch: Vec<String> = Vec::with_capacity(batch_size.max(1));
-        let mut line = String::new();
-        while batch.len() < batch_size.max(1) {
-            line.clear();
-            let n = self
+    fn n_samples(&self) -> usize {
+        self.n_samples
+    }
+
+    fn next_snp(&mut self) -> Option<(Vec<f32>, SiteInfo)> {
+        if self.cur >= self.sites.len() {
+            return None;
+        }
+        if self.cur >= self.buf_start + self.buf_rows {
+            let block_rows = ((16 * 1024 * 1024)
+                / (self.n_samples.max(1) * std::mem::size_of::<f32>()))
+            .clamp(1, 4096);
+            let want = block_rows.min(self.sites.len() - self.cur);
+            self.buf_f32.resize(want * self.n_samples, 0.0);
+            let got = self
                 .reader
-                .read_line(&mut line)
-                .map_err(|e| e.to_string())?;
-            if n == 0 {
-                self.finished = true;
-                break;
+                .read_source_block_f32(self.cur, want, &mut self.buf_f32)
+                .ok()?;
+            if got == 0 {
+                return None;
             }
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            batch.push(line.clone());
+            self.buf_start = self.cur;
+            self.buf_rows = got;
         }
-        Ok(batch)
-    }
-}
-
-enum TextLineBatchReader {
-    Vcf(VcfLineBatchReader),
-    Hmp(HmpLineBatchReader),
-}
-
-impl TextLineBatchReader {
-    fn new(path: &str) -> Result<Self, String> {
-        if is_vcf_path(path) {
-            Ok(Self::Vcf(VcfLineBatchReader::new(path)?))
-        } else if is_hmp_path(path) {
-            Ok(Self::Hmp(HmpLineBatchReader::new(path)?))
-        } else {
-            Err(format!(
-                "Unsupported text genotype input for batch reader: {path}"
-            ))
-        }
-    }
-
-    fn next_batch(&mut self, batch_size: usize) -> Result<Vec<String>, String> {
-        match self {
-            Self::Vcf(reader) => reader.next_batch(batch_size),
-            Self::Hmp(reader) => reader.next_batch(batch_size),
-        }
+        let local = self.cur - self.buf_start;
+        let start = local * self.n_samples;
+        let row = self.buf_f32[start..start + self.n_samples].to_vec();
+        let site = self.sites[self.cur].clone();
+        self.cur += 1;
+        Some((row, site))
     }
 }
 
 enum InputIter {
     Bed(BedSnpIterRaw),
+    Pgen(PgenSnpIterRaw),
     Vcf(VcfSnpIterRaw),
     Hmp(HmpSnpIterRaw),
 }
@@ -1112,6 +1327,8 @@ impl InputIter {
             Ok(InputIter::Vcf(VcfSnpIterRaw::new(path_or_prefix)?))
         } else if is_hmp_path(path_or_prefix) {
             Ok(InputIter::Hmp(HmpSnpIterRaw::new(path_or_prefix)?))
+        } else if path_uses_pgen(path_or_prefix) {
+            Ok(InputIter::Pgen(PgenSnpIterRaw::new(path_or_prefix)?))
         } else {
             // Treat input as a PLINK prefix (or canonical .bed/.bim/.fam path).
             // Normalizing only known PLINK suffixes preserves prefixes containing dots,
@@ -1132,6 +1349,7 @@ impl InputIter {
     fn sample_ids(&self) -> &[String] {
         match self {
             InputIter::Bed(it) => it.sample_ids(),
+            InputIter::Pgen(it) => it.sample_ids(),
             InputIter::Vcf(it) => it.sample_ids(),
             InputIter::Hmp(it) => it.sample_ids(),
         }
@@ -1140,6 +1358,7 @@ impl InputIter {
     fn sample_metadata(&self) -> Option<&[FamSample]> {
         match self {
             InputIter::Bed(it) => Some(&it.sample_metadata),
+            InputIter::Pgen(it) => Some(&it.sample_metadata),
             InputIter::Vcf(_) | InputIter::Hmp(_) => None,
         }
     }
@@ -1147,6 +1366,7 @@ impl InputIter {
     fn n_samples(&self) -> usize {
         match self {
             InputIter::Bed(it) => it.n_samples(),
+            InputIter::Pgen(it) => it.n_samples(),
             InputIter::Vcf(it) => it.n_samples(),
             InputIter::Hmp(it) => it.n_samples(),
         }
@@ -1155,6 +1375,7 @@ impl InputIter {
     fn n_sites_hint(&self) -> usize {
         match self {
             InputIter::Bed(it) => it.sites.len(),
+            InputIter::Pgen(it) => it.sites.len(),
             InputIter::Vcf(_) | InputIter::Hmp(_) => 0usize,
         }
     }
@@ -1162,6 +1383,7 @@ impl InputIter {
     fn next_snp(&mut self) -> Option<(Vec<f32>, SiteInfo)> {
         match self {
             InputIter::Bed(it) => it.next_snp(),
+            InputIter::Pgen(it) => it.next_snp(),
             InputIter::Vcf(it) => it.next_snp(),
             InputIter::Hmp(it) => it.next_snp(),
         }
@@ -1235,10 +1457,70 @@ fn select_row_by_indices(row: &[f32], sample_indices: &[usize]) -> Result<Vec<f3
     Ok(selected)
 }
 
+enum TextI8RowOutcome {
+    Keep {
+        site: SiteInfo,
+        gref: String,
+        galt: String,
+        row_i8: Vec<i8>,
+    },
+    SkipInput,
+    DropMulti,
+    DropNonSnp,
+    DropFiltered,
+    Error(String),
+}
+
+#[inline]
+fn parse_vcf_line_header_bytes(line: &[u8]) -> Option<(&[u8], &[u8], &[u8], &[u8], &[u8], usize, &[u8])> {
+    let mut tab_pos = [0usize; 9];
+    let mut found = 0usize;
+    for (idx, &b) in line.iter().enumerate() {
+        if b == b'\t' {
+            tab_pos[found] = idx;
+            found += 1;
+            if found == 9 {
+                break;
+            }
+        }
+    }
+    if found < 9 {
+        return None;
+    }
+    let chrom_b = &line[..tab_pos[0]];
+    let pos_b = &line[tab_pos[0] + 1..tab_pos[1]];
+    let id_b = &line[tab_pos[1] + 1..tab_pos[2]];
+    let ref_b = &line[tab_pos[2] + 1..tab_pos[3]];
+    let alt_b = &line[tab_pos[3] + 1..tab_pos[4]];
+    let format_b = &line[tab_pos[7] + 1..tab_pos[8]];
+    let gt_idx = find_vcf_gt_format_index(format_b)?;
+    let samples_tail = &line[tab_pos[8] + 1..];
+    Some((chrom_b, pos_b, id_b, ref_b, alt_b, gt_idx, samples_tail))
+}
+
+#[inline]
+fn build_vcf_site_info(chrom_b: &[u8], pos_b: &[u8], id_b: &[u8], ref_str: &str, alt_str: &str) -> SiteInfo {
+    let chrom = String::from_utf8_lossy(chrom_b).into_owned();
+    let pos = parse_i32_bytes_or_zero(pos_b);
+    let id_trimmed = trim_ascii_bytes(id_b);
+    let snp = if !id_trimmed.is_empty() && id_trimmed != b"." {
+        String::from_utf8_lossy(id_trimmed).into_owned()
+    } else {
+        format!("{}_{}", chrom, String::from_utf8_lossy(pos_b))
+    };
+    SiteInfo {
+        chrom,
+        pos,
+        snp,
+        ref_allele: ref_str.to_string(),
+        alt_allele: alt_str.to_string(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn process_row_for_plink_output(
-    row: Vec<f32>,
-    site: SiteInfo,
+fn process_vcf_bytes_for_plink_output(
+    raw_line: &[u8],
+    expected_input_samples: usize,
     selected_indices: &[usize],
     full_sample_selection: bool,
     snps_only: bool,
@@ -1248,28 +1530,139 @@ fn process_row_for_plink_output(
     apply_het_filter: bool,
     het_f32: f32,
 ) -> PackedPlinkRowOutcome {
-    let (mut gref, mut galt) =
-        match normalize_biallelic_variant(&site.ref_allele, &site.alt_allele, snps_only) {
-            Some(x) => x,
-            None => {
-                if site.ref_allele.contains(',') || site.alt_allele.contains(',') {
-                    return PackedPlinkRowOutcome::DropMulti;
-                }
-                return PackedPlinkRowOutcome::DropNonSnp;
+    let line = trim_line_end_bytes(raw_line);
+    if line.is_empty() || line[0] == b'#' {
+        return PackedPlinkRowOutcome::SkipInput;
+    }
+    let Some((chrom_b, pos_b, id_b, ref_b, alt_b, gt_idx, samples_tail)) =
+        parse_vcf_line_header_bytes(line)
+    else {
+        return PackedPlinkRowOutcome::SkipInput;
+    };
+    let ref_str = String::from_utf8_lossy(ref_b);
+    let alt_str = String::from_utf8_lossy(alt_b);
+    let (mut gref, mut galt) = match normalize_biallelic_variant(&ref_str, &alt_str, snps_only) {
+        Some(x) => x,
+        None => {
+            if ref_str.contains(',') || alt_str.contains(',') {
+                return PackedPlinkRowOutcome::DropMulti;
             }
-        };
-
-    let mut row_sel = if full_sample_selection {
-        row
-    } else {
-        match select_row_by_indices(&row, selected_indices) {
-            Ok(v) => v,
-            Err(msg) => return PackedPlinkRowOutcome::Error(msg),
+            return PackedPlinkRowOutcome::DropNonSnp;
         }
     };
 
+    if !impute && full_sample_selection {
+        let bytes_per_snp = expected_input_samples.div_ceil(4);
+        let mut row_bed = vec![0u8; bytes_per_snp];
+        let mut non_missing = 0usize;
+        let mut alt_sum = 0usize;
+        let mut het_count = 0usize;
+        let mut seen = 0usize;
+        let mut packed = 0u8;
+        for tok in samples_tail.split(|&b| b == b'\t') {
+            if seen >= expected_input_samples {
+                seen += 1;
+                continue;
+            }
+            let g = extract_vcf_sample_gt_code(tok, gt_idx);
+            match g {
+                0 => {
+                    non_missing += 1;
+                }
+                1 => {
+                    non_missing += 1;
+                    alt_sum += 1;
+                    het_count += 1;
+                }
+                2 => {
+                    non_missing += 1;
+                    alt_sum += 2;
+                }
+                _ => {}
+            }
+            let lane = seen & 3;
+            packed |= hardcall_code_to_plink2bits(g) << (lane * 2);
+            if lane == 3 {
+                row_bed[seen >> 2] = packed;
+                packed = 0;
+            }
+            seen += 1;
+        }
+        if seen != expected_input_samples {
+            return PackedPlinkRowOutcome::Error(format!(
+                "VCF sample column count mismatch: expected {expected_input_samples}, got {seen}"
+            ));
+        }
+        let rem = expected_input_samples & 3;
+        if rem > 0 {
+            for lane in rem..4 {
+                packed |= 0b01 << (lane * 2);
+            }
+            row_bed[expected_input_samples >> 2] = packed;
+        }
+        let Some(should_flip) = apply_hardcall_qc_stats(
+            expected_input_samples,
+            non_missing,
+            alt_sum,
+            het_count,
+            maf_f32,
+            geno_f32,
+            apply_het_filter,
+            het_f32,
+        ) else {
+            return PackedPlinkRowOutcome::DropFiltered;
+        };
+        if should_flip {
+            for b in row_bed.iter_mut() {
+                *b = BED_FLIP_LUT[*b as usize];
+            }
+            std::mem::swap(&mut gref, &mut galt);
+        }
+        let site = build_vcf_site_info(chrom_b, pos_b, id_b, &ref_str, &alt_str);
+        return PackedPlinkRowOutcome::Keep {
+            site,
+            gref,
+            galt,
+            row_bed,
+        };
+    }
+
+    let mut row_f32: Vec<f32> = if full_sample_selection {
+        let mut v = Vec::with_capacity(expected_input_samples);
+        for tok in samples_tail.split(|&b| b == b'\t') {
+            let g = extract_vcf_sample_gt_code(tok, gt_idx);
+            v.push(if g < 0 { -9.0 } else { g as f32 });
+        }
+        if v.len() != expected_input_samples {
+            return PackedPlinkRowOutcome::Error(format!(
+                "VCF sample column count mismatch: expected {expected_input_samples}, got {}",
+                v.len()
+            ));
+        }
+        v
+    } else {
+        let sample_slices: Vec<&[u8]> = samples_tail.split(|&b| b == b'\t').collect();
+        if sample_slices.len() != expected_input_samples {
+            return PackedPlinkRowOutcome::Error(format!(
+                "VCF sample column count mismatch: expected {expected_input_samples}, got {}",
+                sample_slices.len()
+            ));
+        }
+        let mut v = Vec::with_capacity(selected_indices.len());
+        for &idx in selected_indices {
+            if idx >= sample_slices.len() {
+                return PackedPlinkRowOutcome::Error(
+                    "sample index out of range while converting row".into(),
+                );
+            }
+            let g = extract_vcf_sample_gt_code(sample_slices[idx], gt_idx);
+            v.push(if g < 0 { -9.0 } else { g as f32 });
+        }
+        v
+    };
+
     let keep = process_snp_row(
-        &mut row_sel,
+        &mut row_f32,
         &mut gref,
         &mut galt,
         maf_f32,
@@ -1281,213 +1674,604 @@ fn process_row_for_plink_output(
     if !keep {
         return PackedPlinkRowOutcome::DropFiltered;
     }
-
+    let site = build_vcf_site_info(chrom_b, pos_b, id_b, &ref_str, &alt_str);
     PackedPlinkRowOutcome::Keep {
         site,
         gref,
         galt,
-        row_bed: encode_plink_row_from_f32(&row_sel),
+        row_bed: encode_plink_row_from_f32(&row_f32),
     }
 }
 
-fn parse_vcf_line_to_selected_row(
-    line: &str,
+#[allow(clippy::too_many_arguments)]
+fn process_vcf_bytes_for_pgen_output(
+    raw_line: &[u8],
     expected_input_samples: usize,
     selected_indices: &[usize],
     full_sample_selection: bool,
-) -> Result<Option<(Vec<f32>, SiteInfo)>, String> {
-    let parts: Vec<_> = line.trim_end().split('\t').collect();
-    if parts.len() < 10 {
-        return Ok(None);
+    snps_only: bool,
+    maf_f32: f32,
+    geno_f32: f32,
+    impute: bool,
+    apply_het_filter: bool,
+    het_f32: f32,
+) -> TextI8RowOutcome {
+    let line = trim_line_end_bytes(raw_line);
+    if line.is_empty() || line[0] == b'#' {
+        return TextI8RowOutcome::SkipInput;
     }
-
-    let format = parts[8];
-    if !format.split(':').any(|f| f == "GT") {
-        return Ok(None);
-    }
-
-    let sample_fields = &parts[9..];
-    if sample_fields.len() != expected_input_samples {
-        return Err(format!(
-            "VCF sample column count mismatch: expected {}, got {}",
-            expected_input_samples,
-            sample_fields.len()
-        ));
-    }
-
-    let site = SiteInfo {
-        chrom: parts[0].to_string(),
-        pos: parts[1].parse().unwrap_or(0),
-        snp: if parts.len() > 2 && !parts[2].trim().is_empty() && parts[2] != "." {
-            parts[2].to_string()
-        } else {
-            format!("{}_{}", parts[0], parts[1])
-        },
-        ref_allele: parts[3].to_string(),
-        alt_allele: parts[4].to_string(),
+    let Some((chrom_b, pos_b, id_b, ref_b, alt_b, gt_idx, samples_tail)) =
+        parse_vcf_line_header_bytes(line)
+    else {
+        return TextI8RowOutcome::SkipInput;
+    };
+    let ref_str = String::from_utf8_lossy(ref_b);
+    let alt_str = String::from_utf8_lossy(alt_b);
+    let (mut gref, mut galt) = match normalize_biallelic_variant(&ref_str, &alt_str, snps_only) {
+        Some(x) => x,
+        None => {
+            if ref_str.contains(',') || alt_str.contains(',') {
+                return TextI8RowOutcome::DropMulti;
+            }
+            return TextI8RowOutcome::DropNonSnp;
+        }
     };
 
-    let row = if full_sample_selection {
-        sample_fields
+    if !impute && full_sample_selection {
+        let mut row_i8 = Vec::with_capacity(expected_input_samples);
+        let mut non_missing = 0usize;
+        let mut alt_sum = 0usize;
+        let mut het_count = 0usize;
+        for tok in samples_tail.split(|&b| b == b'\t') {
+            let g = extract_vcf_sample_gt_code(tok, gt_idx);
+            match g {
+                0 => {
+                    non_missing += 1;
+                }
+                1 => {
+                    non_missing += 1;
+                    alt_sum += 1;
+                    het_count += 1;
+                }
+                2 => {
+                    non_missing += 1;
+                    alt_sum += 2;
+                }
+                _ => {}
+            }
+            row_i8.push(g);
+        }
+        if row_i8.len() != expected_input_samples {
+            return TextI8RowOutcome::Error(format!(
+                "VCF sample column count mismatch: expected {expected_input_samples}, got {}",
+                row_i8.len()
+            ));
+        }
+        let Some(should_flip) = apply_hardcall_qc_stats(
+            expected_input_samples,
+            non_missing,
+            alt_sum,
+            het_count,
+            maf_f32,
+            geno_f32,
+            apply_het_filter,
+            het_f32,
+        ) else {
+            return TextI8RowOutcome::DropFiltered;
+        };
+        if should_flip {
+            for g in row_i8.iter_mut() {
+                if *g == 0 {
+                    *g = 2;
+                } else if *g == 2 {
+                    *g = 0;
+                }
+            }
+            std::mem::swap(&mut gref, &mut galt);
+        }
+        let site = build_vcf_site_info(chrom_b, pos_b, id_b, &ref_str, &alt_str);
+        return TextI8RowOutcome::Keep {
+            site,
+            gref,
+            galt,
+            row_i8,
+        };
+    }
+
+    let mut row_f32: Vec<f32> = if full_sample_selection {
+        let mut v = Vec::with_capacity(expected_input_samples);
+        for tok in samples_tail.split(|&b| b == b'\t') {
+            let g = extract_vcf_sample_gt_code(tok, gt_idx);
+            v.push(if g < 0 { -9.0 } else { g as f32 });
+        }
+        if v.len() != expected_input_samples {
+            return TextI8RowOutcome::Error(format!(
+                "VCF sample column count mismatch: expected {expected_input_samples}, got {}",
+                v.len()
+            ));
+        }
+        v
+    } else {
+        let sample_slices: Vec<&[u8]> = samples_tail.split(|&b| b == b'\t').collect();
+        if sample_slices.len() != expected_input_samples {
+            return TextI8RowOutcome::Error(format!(
+                "VCF sample column count mismatch: expected {expected_input_samples}, got {}",
+                sample_slices.len()
+            ));
+        }
+        let mut v = Vec::with_capacity(selected_indices.len());
+        for &idx in selected_indices {
+            if idx >= sample_slices.len() {
+                return TextI8RowOutcome::Error(
+                    "sample index out of range while converting row".into(),
+                );
+            }
+            let g = extract_vcf_sample_gt_code(sample_slices[idx], gt_idx);
+            v.push(if g < 0 { -9.0 } else { g as f32 });
+        }
+        v
+    };
+
+    let keep = process_snp_row(
+        &mut row_f32,
+        &mut gref,
+        &mut galt,
+        maf_f32,
+        geno_f32,
+        impute,
+        apply_het_filter,
+        het_f32,
+    );
+    if !keep {
+        return TextI8RowOutcome::DropFiltered;
+    }
+    let mut row_i8 = Vec::with_capacity(row_f32.len());
+    row_i8.extend(row_f32.iter().map(|&g| dosage_to_i8_rounded(g)));
+    let site = build_vcf_site_info(chrom_b, pos_b, id_b, &ref_str, &alt_str);
+    TextI8RowOutcome::Keep {
+        site,
+        gref,
+        galt,
+        row_i8,
+    }
+}
+
+#[inline]
+fn split_hmp_tab_header_bytes(line: &[u8]) -> Option<(&[u8], &[u8], &[u8], &[u8], &[u8])> {
+    let mut tab_pos = [0usize; 11];
+    let mut found = 0usize;
+    for (idx, &b) in line.iter().enumerate() {
+        if b == b'\t' {
+            tab_pos[found] = idx;
+            found += 1;
+            if found == 11 {
+                break;
+            }
+        }
+    }
+    if found < 11 {
+        return None;
+    }
+    Some((
+        &line[..tab_pos[0]],
+        &line[tab_pos[0] + 1..tab_pos[1]],
+        &line[tab_pos[1] + 1..tab_pos[2]],
+        &line[tab_pos[2] + 1..tab_pos[3]],
+        &line[tab_pos[10] + 1..],
+    ))
+}
+
+#[inline]
+fn build_hmp_site_info(snp_b: &[u8], chrom_b: &[u8], pos_b: &[u8], ref_b: u8, alt_b: u8) -> SiteInfo {
+    let chrom = String::from_utf8_lossy(chrom_b).into_owned();
+    let pos = parse_i32_bytes_or_zero(pos_b);
+    let snp_trimmed = trim_ascii_bytes(snp_b);
+    let snp = if !snp_trimmed.is_empty() && snp_trimmed != b"." {
+        String::from_utf8_lossy(snp_trimmed).into_owned()
+    } else {
+        format!("{}_{}", chrom, pos)
+    };
+    SiteInfo {
+        chrom,
+        pos,
+        snp,
+        ref_allele: (ref_b as char).to_string(),
+        alt_allele: (alt_b as char).to_string(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_hmp_bytes_for_plink_output(
+    raw_line: &[u8],
+    expected_input_samples: usize,
+    selected_indices: &[usize],
+    full_sample_selection: bool,
+    snps_only: bool,
+    maf_f32: f32,
+    geno_f32: f32,
+    impute: bool,
+    apply_het_filter: bool,
+    het_f32: f32,
+) -> PackedPlinkRowOutcome {
+    let trimmed = trim_ascii_bytes(raw_line);
+    if trimmed.is_empty() || trimmed[0] == b'#' {
+        return PackedPlinkRowOutcome::SkipInput;
+    }
+
+    let (snp_b, alleles_b, chrom_b, pos_b, tab_samples_tail, ws_samples): (
+        &[u8],
+        &[u8],
+        &[u8],
+        &[u8],
+        Option<&[u8]>,
+        Vec<&[u8]>,
+    ) = if let Some((s, a, c, p, tail)) = split_hmp_tab_header_bytes(trimmed) {
+        (s, a, c, p, Some(tail), Vec::new())
+    } else {
+        let cols: Vec<&[u8]> = trimmed
+            .split(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cols.len() < 11 {
+            return PackedPlinkRowOutcome::SkipInput;
+        }
+        let samples = if cols.len() > 11 {
+            cols[11..].to_vec()
+        } else {
+            Vec::new()
+        };
+        (cols[0], cols[1], cols[2], cols[3], None, samples)
+    };
+
+    let (ref_b, alt_b) = if let Some((r, a)) = parse_hmp_alleles_bytes(alleles_b) {
+        if r != a {
+            (r, a)
+        } else if let Some(tail) = tab_samples_tail {
+            infer_hmp_ref_alt_from_bytes(tail.split(|&b| b == b'\t'))
+        } else {
+            infer_hmp_ref_alt_from_bytes(ws_samples.iter().copied())
+        }
+    } else if let Some(tail) = tab_samples_tail {
+        infer_hmp_ref_alt_from_bytes(tail.split(|&b| b == b'\t'))
+    } else {
+        infer_hmp_ref_alt_from_bytes(ws_samples.iter().copied())
+    };
+
+    let ref_arr = [ref_b];
+    let alt_arr = [alt_b];
+    let ref_str = std::str::from_utf8(&ref_arr).unwrap_or("A");
+    let alt_str = std::str::from_utf8(&alt_arr).unwrap_or("C");
+    let (mut gref, mut galt) = match normalize_biallelic_variant(ref_str, alt_str, snps_only) {
+        Some(x) => x,
+        None => return PackedPlinkRowOutcome::DropNonSnp,
+    };
+
+    if !impute && full_sample_selection {
+        let bytes_per_snp = expected_input_samples.div_ceil(4);
+        let mut row_bed = vec![0u8; bytes_per_snp];
+        let mut non_missing = 0usize;
+        let mut alt_sum = 0usize;
+        let mut het_count = 0usize;
+        let mut seen = 0usize;
+        let mut packed = 0u8;
+        let mut feed = |tok: &[u8]| {
+            if seen < expected_input_samples {
+                let g = hmp_gt_bytes_to_code(tok, ref_b, alt_b);
+                match g {
+                    0 => {
+                        non_missing += 1;
+                    }
+                    1 => {
+                        non_missing += 1;
+                        alt_sum += 1;
+                        het_count += 1;
+                    }
+                    2 => {
+                        non_missing += 1;
+                        alt_sum += 2;
+                    }
+                    _ => {}
+                }
+                let lane = seen & 3;
+                packed |= hardcall_code_to_plink2bits(g) << (lane * 2);
+                if lane == 3 {
+                    row_bed[seen >> 2] = packed;
+                    packed = 0;
+                }
+            }
+            seen += 1;
+        };
+        if let Some(tail) = tab_samples_tail {
+            for tok in tail.split(|&b| b == b'\t') {
+                feed(tok);
+            }
+        } else {
+            for &tok in &ws_samples {
+                feed(tok);
+            }
+        }
+        if seen != expected_input_samples {
+            return PackedPlinkRowOutcome::Error(format!(
+                "HMP sample column count mismatch: expected {expected_input_samples}, got {seen}"
+            ));
+        }
+        let rem = expected_input_samples & 3;
+        if rem > 0 {
+            for lane in rem..4 {
+                packed |= 0b01 << (lane * 2);
+            }
+            row_bed[expected_input_samples >> 2] = packed;
+        }
+        let Some(should_flip) = apply_hardcall_qc_stats(
+            expected_input_samples,
+            non_missing,
+            alt_sum,
+            het_count,
+            maf_f32,
+            geno_f32,
+            apply_het_filter,
+            het_f32,
+        ) else {
+            return PackedPlinkRowOutcome::DropFiltered;
+        };
+        if should_flip {
+            for b in row_bed.iter_mut() {
+                *b = BED_FLIP_LUT[*b as usize];
+            }
+            std::mem::swap(&mut gref, &mut galt);
+        }
+        let site = build_hmp_site_info(snp_b, chrom_b, pos_b, ref_b, alt_b);
+        return PackedPlinkRowOutcome::Keep {
+            site,
+            gref,
+            galt,
+            row_bed,
+        };
+    }
+
+    let sample_slices: Vec<&[u8]> = if let Some(tail) = tab_samples_tail {
+        tail.split(|&b| b == b'\t').collect()
+    } else {
+        ws_samples
+    };
+    if sample_slices.len() != expected_input_samples {
+        return PackedPlinkRowOutcome::Error(format!(
+            "HMP sample column count mismatch: expected {expected_input_samples}, got {}",
+            sample_slices.len()
+        ));
+    }
+    let mut row_f32: Vec<f32> = if full_sample_selection {
+        sample_slices
             .iter()
-            .map(|field| {
-                let gt = field.split(':').next().unwrap_or(".");
-                gt_to_dosage(gt)
+            .map(|&tok| {
+                let g = hmp_gt_bytes_to_code(tok, ref_b, alt_b);
+                if g < 0 { -9.0 } else { g as f32 }
             })
             .collect()
     } else {
-        let mut row: Vec<f32> = Vec::with_capacity(selected_indices.len());
-        for &idx in selected_indices.iter() {
-            if idx >= sample_fields.len() {
-                return Err("sample index out of range while converting row".into());
+        let mut v = Vec::with_capacity(selected_indices.len());
+        for &idx in selected_indices {
+            if idx >= sample_slices.len() {
+                return PackedPlinkRowOutcome::Error(
+                    "sample index out of range while converting row".into(),
+                );
             }
-            let gt = sample_fields[idx].split(':').next().unwrap_or(".");
-            row.push(gt_to_dosage(gt));
+            let g = hmp_gt_bytes_to_code(sample_slices[idx], ref_b, alt_b);
+            v.push(if g < 0 { -9.0 } else { g as f32 });
         }
-        row
+        v
     };
-
-    Ok(Some((row, site)))
+    let keep = process_snp_row(
+        &mut row_f32,
+        &mut gref,
+        &mut galt,
+        maf_f32,
+        geno_f32,
+        impute,
+        apply_het_filter,
+        het_f32,
+    );
+    if !keep {
+        return PackedPlinkRowOutcome::DropFiltered;
+    }
+    let site = build_hmp_site_info(snp_b, chrom_b, pos_b, ref_b, alt_b);
+    PackedPlinkRowOutcome::Keep {
+        site,
+        gref,
+        galt,
+        row_bed: encode_plink_row_from_f32(&row_f32),
+    }
 }
 
-fn parse_hmp_line_to_selected_row(
-    line: &str,
+#[allow(clippy::too_many_arguments)]
+fn process_hmp_bytes_for_pgen_output(
+    raw_line: &[u8],
     expected_input_samples: usize,
     selected_indices: &[usize],
     full_sample_selection: bool,
-) -> Result<Option<(Vec<f32>, SiteInfo)>, String> {
-    let trimmed = line.trim();
-    let parts = split_hmp_fields_local(trimmed);
-    if parts.len() < 11 {
-        return Ok(None);
+    snps_only: bool,
+    maf_f32: f32,
+    geno_f32: f32,
+    impute: bool,
+    apply_het_filter: bool,
+    het_f32: f32,
+) -> TextI8RowOutcome {
+    let trimmed = trim_ascii_bytes(raw_line);
+    if trimmed.is_empty() || trimmed[0] == b'#' {
+        return TextI8RowOutcome::SkipInput;
     }
 
-    let chrom = parts[2].to_string();
-    let pos: i32 = parts[3].parse().unwrap_or(0);
-    let sample_fields = if parts.len() > 11 {
-        &parts[11..]
+    let (snp_b, alleles_b, chrom_b, pos_b, tab_samples_tail, ws_samples): (
+        &[u8],
+        &[u8],
+        &[u8],
+        &[u8],
+        Option<&[u8]>,
+        Vec<&[u8]>,
+    ) = if let Some((s, a, c, p, tail)) = split_hmp_tab_header_bytes(trimmed) {
+        (s, a, c, p, Some(tail), Vec::new())
     } else {
-        &[][..]
+        let cols: Vec<&[u8]> = trimmed
+            .split(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cols.len() < 11 {
+            return TextI8RowOutcome::SkipInput;
+        }
+        let samples = if cols.len() > 11 {
+            cols[11..].to_vec()
+        } else {
+            Vec::new()
+        };
+        (cols[0], cols[1], cols[2], cols[3], None, samples)
     };
-    if sample_fields.len() != expected_input_samples {
-        return Err(format!(
-            "HMP sample column count mismatch: expected {}, got {}",
-            expected_input_samples,
-            sample_fields.len()
-        ));
-    }
 
-    let (ref_c, alt_c) = if let Some((r, a)) = parse_hmp_alleles_field_local(parts[1]) {
+    let (ref_b, alt_b) = if let Some((r, a)) = parse_hmp_alleles_bytes(alleles_b) {
         if r != a {
             (r, a)
+        } else if let Some(tail) = tab_samples_tail {
+            infer_hmp_ref_alt_from_bytes(tail.split(|&b| b == b'\t'))
         } else {
-            infer_hmp_ref_alt_from_samples_local(sample_fields)
+            infer_hmp_ref_alt_from_bytes(ws_samples.iter().copied())
         }
+    } else if let Some(tail) = tab_samples_tail {
+        infer_hmp_ref_alt_from_bytes(tail.split(|&b| b == b'\t'))
     } else {
-        infer_hmp_ref_alt_from_samples_local(sample_fields)
+        infer_hmp_ref_alt_from_bytes(ws_samples.iter().copied())
     };
 
-    let row = if full_sample_selection {
-        sample_fields
+    let ref_arr = [ref_b];
+    let alt_arr = [alt_b];
+    let ref_str = std::str::from_utf8(&ref_arr).unwrap_or("A");
+    let alt_str = std::str::from_utf8(&alt_arr).unwrap_or("C");
+    let (mut gref, mut galt) = match normalize_biallelic_variant(ref_str, alt_str, snps_only) {
+        Some(x) => x,
+        None => return TextI8RowOutcome::DropNonSnp,
+    };
+
+    if !impute && full_sample_selection {
+        let mut row_i8 = Vec::with_capacity(expected_input_samples);
+        let mut non_missing = 0usize;
+        let mut alt_sum = 0usize;
+        let mut het_count = 0usize;
+        let mut feed = |tok: &[u8]| {
+            let g = hmp_gt_bytes_to_code(tok, ref_b, alt_b);
+            match g {
+                0 => {
+                    non_missing += 1;
+                }
+                1 => {
+                    non_missing += 1;
+                    alt_sum += 1;
+                    het_count += 1;
+                }
+                2 => {
+                    non_missing += 1;
+                    alt_sum += 2;
+                }
+                _ => {}
+            }
+            row_i8.push(g);
+        };
+        if let Some(tail) = tab_samples_tail {
+            for tok in tail.split(|&b| b == b'\t') {
+                feed(tok);
+            }
+        } else {
+            for &tok in &ws_samples {
+                feed(tok);
+            }
+        }
+        if row_i8.len() != expected_input_samples {
+            return TextI8RowOutcome::Error(format!(
+                "HMP sample column count mismatch: expected {expected_input_samples}, got {}",
+                row_i8.len()
+            ));
+        }
+        let Some(should_flip) = apply_hardcall_qc_stats(
+            expected_input_samples,
+            non_missing,
+            alt_sum,
+            het_count,
+            maf_f32,
+            geno_f32,
+            apply_het_filter,
+            het_f32,
+        ) else {
+            return TextI8RowOutcome::DropFiltered;
+        };
+        if should_flip {
+            for g in row_i8.iter_mut() {
+                if *g == 0 {
+                    *g = 2;
+                } else if *g == 2 {
+                    *g = 0;
+                }
+            }
+            std::mem::swap(&mut gref, &mut galt);
+        }
+        let site = build_hmp_site_info(snp_b, chrom_b, pos_b, ref_b, alt_b);
+        return TextI8RowOutcome::Keep {
+            site,
+            gref,
+            galt,
+            row_i8,
+        };
+    }
+
+    let sample_slices: Vec<&[u8]> = if let Some(tail) = tab_samples_tail {
+        tail.split(|&b| b == b'\t').collect()
+    } else {
+        ws_samples
+    };
+    if sample_slices.len() != expected_input_samples {
+        return TextI8RowOutcome::Error(format!(
+            "HMP sample column count mismatch: expected {expected_input_samples}, got {}",
+            sample_slices.len()
+        ));
+    }
+    let mut row_f32: Vec<f32> = if full_sample_selection {
+        sample_slices
             .iter()
-            .map(|tok| hmp_gt_token_to_dosage(tok, ref_c, alt_c))
+            .map(|&tok| {
+                let g = hmp_gt_bytes_to_code(tok, ref_b, alt_b);
+                if g < 0 { -9.0 } else { g as f32 }
+            })
             .collect()
     } else {
-        let mut row: Vec<f32> = Vec::with_capacity(selected_indices.len());
-        for &idx in selected_indices.iter() {
-            if idx >= sample_fields.len() {
-                return Err("sample index out of range while converting row".into());
+        let mut v = Vec::with_capacity(selected_indices.len());
+        for &idx in selected_indices {
+            if idx >= sample_slices.len() {
+                return TextI8RowOutcome::Error(
+                    "sample index out of range while converting row".into(),
+                );
             }
-            row.push(hmp_gt_token_to_dosage(sample_fields[idx], ref_c, alt_c));
+            let g = hmp_gt_bytes_to_code(sample_slices[idx], ref_b, alt_b);
+            v.push(if g < 0 { -9.0 } else { g as f32 });
         }
-        row
+        v
     };
-
-    let site = SiteInfo {
-        chrom: chrom.clone(),
-        pos,
-        snp: parts
-            .first()
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty() && *value != ".")
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("{}_{}", chrom, pos)),
-        ref_allele: ref_c.to_string(),
-        alt_allele: alt_c.to_string(),
-    };
-
-    Ok(Some((row, site)))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn process_vcf_line_for_plink_output(
-    line: String,
-    expected_input_samples: usize,
-    selected_indices: &[usize],
-    full_sample_selection: bool,
-    snps_only: bool,
-    maf_f32: f32,
-    geno_f32: f32,
-    impute: bool,
-    apply_het_filter: bool,
-    het_f32: f32,
-) -> PackedPlinkRowOutcome {
-    match parse_vcf_line_to_selected_row(
-        &line,
-        expected_input_samples,
-        selected_indices,
-        full_sample_selection,
-    ) {
-        Ok(Some((row, site))) => process_row_for_plink_output(
-            row,
-            site,
-            &[],
-            true,
-            snps_only,
-            maf_f32,
-            geno_f32,
-            impute,
-            apply_het_filter,
-            het_f32,
-        ),
-        Ok(None) => PackedPlinkRowOutcome::SkipInput,
-        Err(msg) => PackedPlinkRowOutcome::Error(msg),
+    let keep = process_snp_row(
+        &mut row_f32,
+        &mut gref,
+        &mut galt,
+        maf_f32,
+        geno_f32,
+        impute,
+        apply_het_filter,
+        het_f32,
+    );
+    if !keep {
+        return TextI8RowOutcome::DropFiltered;
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn process_hmp_line_for_plink_output(
-    line: String,
-    expected_input_samples: usize,
-    selected_indices: &[usize],
-    full_sample_selection: bool,
-    snps_only: bool,
-    maf_f32: f32,
-    geno_f32: f32,
-    impute: bool,
-    apply_het_filter: bool,
-    het_f32: f32,
-) -> PackedPlinkRowOutcome {
-    match parse_hmp_line_to_selected_row(
-        &line,
-        expected_input_samples,
-        selected_indices,
-        full_sample_selection,
-    ) {
-        Ok(Some((row, site))) => process_row_for_plink_output(
-            row,
-            site,
-            &[],
-            true,
-            snps_only,
-            maf_f32,
-            geno_f32,
-            impute,
-            apply_het_filter,
-            het_f32,
-        ),
-        Ok(None) => PackedPlinkRowOutcome::SkipInput,
-        Err(msg) => PackedPlinkRowOutcome::Error(msg),
+    let mut row_i8 = Vec::with_capacity(row_f32.len());
+    row_i8.extend(row_f32.iter().map(|&g| dosage_to_i8_rounded(g)));
+    let site = build_hmp_site_info(snp_b, chrom_b, pos_b, ref_b, alt_b);
+    TextI8RowOutcome::Keep {
+        site,
+        gref,
+        galt,
+        row_i8,
     }
 }
 
@@ -1720,6 +2504,7 @@ pub fn merge_genotypes(
             OutFmt::Vcf => "vcf".into(),
             OutFmt::Hmp => "hmp".into(),
             OutFmt::Plink => "plink".into(),
+            OutFmt::Pgen => "pgen".into(),
         },
         out: out.clone(),
         sample_counts: sample_counts.clone(),
@@ -1744,6 +2529,7 @@ pub fn merge_genotypes(
     let mut vcf_w: Option<VcfWriter> = None;
     let mut hmp_w: Option<HmpWriter> = None;
     let mut plink_w: Option<PlinkBfileWriter> = None;
+    let mut pgen_w: Option<PgenWriter> = None;
     match fmt {
         OutFmt::Vcf => {
             vcf_w = Some(
@@ -1760,6 +2546,12 @@ pub fn merge_genotypes(
         OutFmt::Plink => {
             plink_w = Some(
                 PlinkBfileWriter::new(&out, &merged_samples, None)
+                    .map_err(pyo3::exceptions::PyRuntimeError::new_err)?,
+            );
+        }
+        OutFmt::Pgen => {
+            pgen_w = Some(
+                PgenWriter::create_overwrite(Path::new(&out), &merged_sample_names_vcf)
                     .map_err(pyo3::exceptions::PyRuntimeError::new_err)?,
             );
         }
@@ -2061,6 +2853,16 @@ pub fn merge_genotypes(
                     .write_site(&min_site, &gref, &galt, &merged_row)
                     .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
             }
+            OutFmt::Pgen => {
+                write_pgen_site(
+                    pgen_w.as_mut().unwrap(),
+                    &min_site,
+                    &gref,
+                    &galt,
+                    &merged_row,
+                )
+                .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+            }
         }
         written_allele_pairs.insert(allele_key);
 
@@ -2106,6 +2908,13 @@ pub fn merge_genotypes(
         }
         OutFmt::Plink => {
             plink_w
+                .take()
+                .unwrap()
+                .finish()
+                .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+        }
+        OutFmt::Pgen => {
+            pgen_w
                 .take()
                 .unwrap()
                 .finish()
@@ -2199,6 +3008,7 @@ pub fn convert_genotypes(
             OutFmt::Vcf => "vcf".into(),
             OutFmt::Hmp => "hmp".into(),
             OutFmt::Plink => "plink".into(),
+            OutFmt::Pgen => "pgen".into(),
         },
         out: out.clone(),
         n_samples,
@@ -2211,6 +3021,7 @@ pub fn convert_genotypes(
     let mut vcf_w: Option<VcfWriter> = None;
     let mut hmp_w: Option<HmpWriter> = None;
     let mut plink_w: Option<PlinkBfileWriter> = None;
+    let mut pgen_w: Option<PgenWriter> = None;
     match fmt {
         OutFmt::Vcf => {
             vcf_w = Some(
@@ -2241,12 +3052,19 @@ pub fn convert_genotypes(
                     .map_err(pyo3::exceptions::PyRuntimeError::new_err)?,
             );
         }
+        OutFmt::Pgen => {
+            pgen_w = Some(
+                PgenWriter::create_overwrite(Path::new(&out), &selected_sample_ids)
+                    .map_err(pyo3::exceptions::PyRuntimeError::new_err)?,
+            );
+        }
     }
 
     let report_progress = progress_callback.is_some() && progress_every > 0;
     let total_sites = if report_progress {
         match &it {
             InputIter::Bed(bed) => bed.sites.len() as u64,
+            InputIter::Pgen(pgen) => pgen.sites.len() as u64,
             _ => 0,
         }
     } else {
@@ -2254,14 +3072,24 @@ pub fn convert_genotypes(
     };
     let mut last_report: u64 = 0;
 
-    let use_parallel_bed = threads > 1 && matches!(&it, InputIter::Bed(_));
-    let use_parallel_text_to_plink = threads > 1
-        && matches!(fmt, OutFmt::Plink)
+    let eff_threads = if threads == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    } else {
+        threads
+    };
+
+    let use_parallel_bed = eff_threads > 1 && matches!(&it, InputIter::Bed(_));
+    let use_parallel_pgen = eff_threads > 1 && matches!(&it, InputIter::Pgen(_));
+    let use_fast_text_to_plink = matches!(fmt, OutFmt::Plink)
+        && matches!(&it, InputIter::Vcf(_) | InputIter::Hmp(_));
+    let use_fast_text_to_pgen = matches!(fmt, OutFmt::Pgen)
         && matches!(&it, InputIter::Vcf(_) | InputIter::Hmp(_));
 
     if use_parallel_bed {
         let pool = ThreadPoolBuilder::new()
-            .num_threads(threads)
+            .num_threads(eff_threads)
             .build()
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
 
@@ -2272,6 +3100,8 @@ pub fn convert_genotypes(
         };
         let n_sites = bed.sites.len();
         let sites = &bed.sites;
+        let bytes_per_snp = bed.bytes_per_snp;
+        let input_samples = bed.n_samples;
         let selected_indices_ref = &selected_indices;
         let target_bytes = 16usize * 1024 * 1024;
         let mut chunk_size = target_bytes / n_samples.max(1);
@@ -2281,14 +3111,24 @@ pub fn convert_genotypes(
         if chunk_size > 4096 {
             chunk_size = 4096;
         }
+        let mut raw_bed_chunk: Vec<u8> = Vec::new();
+        let mut pgen_kept: Vec<(SiteInfo, String, String, Vec<i8>)> = Vec::new();
 
         for start in (0..n_sites).step_by(chunk_size) {
             let end = (start + chunk_size).min(n_sites);
+            let want = end - start;
+            raw_bed_chunk.resize(want * bytes_per_snp, 0);
+            let offset = 3u64 + (start * bytes_per_snp) as u64;
+            read_file_exact_at(&bed.bed_file, &mut raw_bed_chunk, offset)
+                .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+            let raw_bed_ref = raw_bed_chunk.as_slice();
+
             let rows: Vec<RowOutcome> = py.detach(|| {
                 pool.install(|| {
-                    (start..end)
+                    (0..want)
                         .into_par_iter()
-                        .map(|idx| {
+                        .map(|local_idx| {
+                            let idx = start + local_idx;
                             let site = sites[idx].clone();
                             let (mut gref, mut galt) = match normalize_biallelic_variant(
                                 &site.ref_allele,
@@ -2306,10 +3146,65 @@ pub fn convert_genotypes(
                                 }
                             };
 
+                            let snp_bytes = &raw_bed_ref
+                                [local_idx * bytes_per_snp..(local_idx + 1) * bytes_per_snp];
+                            if !impute {
+                                let Some(row_i8) = decode_bed_row_bytes_to_i8_qc(
+                                    snp_bytes,
+                                    input_samples,
+                                    selected_indices_ref,
+                                    full_sample_selection,
+                                    &mut gref,
+                                    &mut galt,
+                                    maf_f32,
+                                    geno_f32,
+                                    apply_het_filter,
+                                    het_f32,
+                                ) else {
+                                    return RowOutcome::DropFiltered;
+                                };
+                                return RowOutcome::Keep {
+                                    site,
+                                    gref,
+                                    galt,
+                                    row_i8,
+                                };
+                            }
+
                             let mut row_f32 = if full_sample_selection {
-                                bed.decode_row(idx)
+                                let mut row = vec![-9.0f32; input_samples];
+                                for (byte_idx, &byte) in snp_bytes.iter().enumerate() {
+                                    for within in 0..4 {
+                                        let samp_idx = byte_idx * 4 + within;
+                                        if samp_idx >= input_samples {
+                                            break;
+                                        }
+                                        let code = (byte >> (within * 2)) & 0b11;
+                                        row[samp_idx] = match code {
+                                            0b00 => 0.0,
+                                            0b10 => 1.0,
+                                            0b11 => 2.0,
+                                            _ => -9.0,
+                                        };
+                                    }
+                                }
+                                row
                             } else {
-                                bed.decode_row_selected(idx, selected_indices_ref)
+                                let mut row = vec![-9.0f32; selected_indices_ref.len()];
+                                for (out_i, &samp_idx) in selected_indices_ref.iter().enumerate() {
+                                    if samp_idx >= input_samples {
+                                        continue;
+                                    }
+                                    let byte = snp_bytes[samp_idx >> 2];
+                                    let code = (byte >> ((samp_idx & 3) * 2)) & 0b11;
+                                    row[out_i] = match code {
+                                        0b00 => 0.0,
+                                        0b10 => 1.0,
+                                        0b11 => 2.0,
+                                        _ => -9.0,
+                                    };
+                                }
+                                row
                             };
                             let keep = process_snp_row(
                                 &mut row_f32,
@@ -2338,6 +3233,7 @@ pub fn convert_genotypes(
                 })
             });
 
+            pgen_kept.clear();
             for row in rows {
                 stats.n_sites_seen += 1;
                 if report_progress && stats.n_sites_seen - last_report >= progress_every as u64 {
@@ -2378,6 +3274,9 @@ pub fn convert_genotypes(
                                     .write_site(&site, &gref, &galt, &row_i8)
                                     .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
                             }
+                            OutFmt::Pgen => {
+                                pgen_kept.push((site, gref, galt, row_i8));
+                            }
                         }
                         stats.n_sites_written += 1;
                     }
@@ -2390,138 +3289,543 @@ pub fn convert_genotypes(
                     RowOutcome::DropFiltered => {}
                 }
             }
+            if matches!(fmt, OutFmt::Pgen) && !pgen_kept.is_empty() {
+                write_pgen_batch_parallel(py, &pool, pgen_w.as_mut().unwrap(), &pgen_kept)
+                    .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+            }
         }
-    } else if use_parallel_text_to_plink {
+    } else if use_parallel_pgen {
         let pool = ThreadPoolBuilder::new()
-            .num_threads(threads)
+            .num_threads(eff_threads)
             .build()
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
 
-        let input_samples = it.n_samples();
-        let text_is_vcf = matches!(&it, InputIter::Vcf(_));
-        let mut line_reader =
-            TextLineBatchReader::new(&input).map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+        let InputIter::Pgen(mut pgen) = it else {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "internal error: expected PGEN iterator",
+            ));
+        };
+        let n_sites = pgen.sites.len();
+        let input_samples = pgen.n_samples;
+        let selected_indices_ref = &selected_indices;
         let target_bytes = 16usize * 1024 * 1024;
-        let bytes_per_row = input_samples.max(1) * std::mem::size_of::<f32>();
-        let mut chunk_size = (target_bytes / bytes_per_row.max(1)).max(1);
-        if chunk_size > 1024 {
-            chunk_size = 1024;
+        let mut chunk_size = target_bytes / (input_samples.max(1) * std::mem::size_of::<f32>());
+        if chunk_size == 0 {
+            chunk_size = 1;
         }
+        if chunk_size > 4096 {
+            chunk_size = 4096;
+        }
+        let mut block_f32: Vec<f32> = Vec::new();
+        let mut pgen_kept: Vec<(SiteInfo, String, String, Vec<i8>)> = Vec::new();
 
-        loop {
-            let batch = line_reader
-                .next_batch(chunk_size)
+        for start in (0..n_sites).step_by(chunk_size) {
+            let end = (start + chunk_size).min(n_sites);
+            let want = end - start;
+            block_f32.resize(want * input_samples, 0.0);
+            let got = py
+                .detach(|| {
+                    pool.install(|| {
+                        pgen.reader
+                            .read_source_block_f32(start, want, &mut block_f32)
+                    })
+                })
                 .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
-            if batch.is_empty() {
-                break;
-            }
-
-            let selected_indices_ref = &selected_indices;
-            let rows: Vec<PackedPlinkRowOutcome> = py.detach(|| {
+            let sites_slice = &pgen.sites[start..start + got];
+            let rows: Vec<RowOutcome> = py.detach(|| {
                 pool.install(|| {
-                    batch
+                    (0..got)
                         .into_par_iter()
-                        .map(|line| {
-                            if text_is_vcf {
-                                process_vcf_line_for_plink_output(
-                                    line,
-                                    input_samples,
-                                    selected_indices_ref,
-                                    full_sample_selection,
-                                    snps_only,
-                                    maf_f32,
-                                    geno_f32,
-                                    impute,
-                                    apply_het_filter,
-                                    het_f32,
-                                )
+                        .map(|local_idx| {
+                            let site = sites_slice[local_idx].clone();
+                            let (mut gref, mut galt) = match normalize_biallelic_variant(
+                                &site.ref_allele,
+                                &site.alt_allele,
+                                snps_only,
+                            ) {
+                                Some(x) => x,
+                                None => {
+                                    if site.ref_allele.contains(',')
+                                        || site.alt_allele.contains(',')
+                                    {
+                                        return RowOutcome::DropMulti;
+                                    }
+                                    return RowOutcome::DropNonSnp;
+                                }
+                            };
+
+                            let raw_slice = &block_f32
+                                [local_idx * input_samples..(local_idx + 1) * input_samples];
+                            let mut row_f32 = if full_sample_selection {
+                                raw_slice.to_vec()
                             } else {
-                                process_hmp_line_for_plink_output(
-                                    line,
-                                    input_samples,
-                                    selected_indices_ref,
-                                    full_sample_selection,
-                                    snps_only,
-                                    maf_f32,
-                                    geno_f32,
-                                    impute,
-                                    apply_het_filter,
-                                    het_f32,
-                                )
+                                let mut v = Vec::with_capacity(selected_indices_ref.len());
+                                for &idx in selected_indices_ref {
+                                    v.push(raw_slice[idx]);
+                                }
+                                v
+                            };
+                            let keep = process_snp_row(
+                                &mut row_f32,
+                                &mut gref,
+                                &mut galt,
+                                maf_f32,
+                                geno_f32,
+                                impute,
+                                apply_het_filter,
+                                het_f32,
+                            );
+                            if !keep {
+                                return RowOutcome::DropFiltered;
+                            }
+
+                            let mut row_i8: Vec<i8> = Vec::with_capacity(row_f32.len());
+                            row_i8.extend(row_f32.iter().map(|&g| dosage_to_i8_rounded(g)));
+                            RowOutcome::Keep {
+                                site,
+                                gref,
+                                galt,
+                                row_i8,
                             }
                         })
                         .collect()
                 })
             });
 
+            pgen_kept.clear();
             for row in rows {
+                stats.n_sites_seen += 1;
+                if report_progress && stats.n_sites_seen - last_report >= progress_every as u64 {
+                    if let Some(cb) = progress_callback.as_ref() {
+                        cb.call1(py, (stats.n_sites_seen, total_sites))?;
+                    }
+                    last_report = stats.n_sites_seen;
+                }
+
                 match row {
-                    PackedPlinkRowOutcome::SkipInput => {}
-                    PackedPlinkRowOutcome::Keep {
+                    RowOutcome::Keep {
                         site,
                         gref,
                         galt,
-                        row_bed,
+                        row_i8,
                     } => {
                         let mut site = site;
                         apply_snp_name_template(&mut site, snp_name_template_ref);
-                        stats.n_sites_seen += 1;
-                        if report_progress
-                            && stats.n_sites_seen - last_report >= progress_every as u64
-                        {
-                            if let Some(cb) = progress_callback.as_ref() {
-                                cb.call1(py, (stats.n_sites_seen, total_sites))?;
+                        match fmt {
+                            OutFmt::Vcf => {
+                                vcf_w
+                                    .as_mut()
+                                    .unwrap()
+                                    .write_site(&site, &gref, &galt, &row_i8)
+                                    .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
                             }
-                            last_report = stats.n_sites_seen;
+                            OutFmt::Hmp => {
+                                hmp_w
+                                    .as_mut()
+                                    .unwrap()
+                                    .write_site(&site, &gref, &galt, &row_i8)
+                                    .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+                            }
+                            OutFmt::Plink => {
+                                plink_w
+                                    .as_mut()
+                                    .unwrap()
+                                    .write_site(&site, &gref, &galt, &row_i8)
+                                    .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+                            }
+                            OutFmt::Pgen => {
+                                pgen_kept.push((site, gref, galt, row_i8));
+                            }
                         }
-                        plink_w
-                            .as_mut()
-                            .unwrap()
-                            .write_site_encoded(&site, &gref, &galt, &row_bed)
-                            .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
                         stats.n_sites_written += 1;
                     }
-                    PackedPlinkRowOutcome::DropMulti => {
-                        stats.n_sites_seen += 1;
-                        if report_progress
-                            && stats.n_sites_seen - last_report >= progress_every as u64
-                        {
-                            if let Some(cb) = progress_callback.as_ref() {
-                                cb.call1(py, (stats.n_sites_seen, total_sites))?;
-                            }
-                            last_report = stats.n_sites_seen;
-                        }
+                    RowOutcome::DropMulti => {
                         stats.n_sites_dropped_multiallelic += 1;
                     }
-                    PackedPlinkRowOutcome::DropNonSnp => {
-                        stats.n_sites_seen += 1;
-                        if report_progress
-                            && stats.n_sites_seen - last_report >= progress_every as u64
-                        {
-                            if let Some(cb) = progress_callback.as_ref() {
-                                cb.call1(py, (stats.n_sites_seen, total_sites))?;
-                            }
-                            last_report = stats.n_sites_seen;
-                        }
+                    RowOutcome::DropNonSnp => {
                         stats.n_sites_dropped_non_snp += 1;
                     }
-                    PackedPlinkRowOutcome::DropFiltered => {
-                        stats.n_sites_seen += 1;
-                        if report_progress
-                            && stats.n_sites_seen - last_report >= progress_every as u64
-                        {
-                            if let Some(cb) = progress_callback.as_ref() {
-                                cb.call1(py, (stats.n_sites_seen, total_sites))?;
-                            }
-                            last_report = stats.n_sites_seen;
-                        }
+                    RowOutcome::DropFiltered => {}
+                }
+            }
+            if matches!(fmt, OutFmt::Pgen) && !pgen_kept.is_empty() {
+                write_pgen_batch_parallel(py, &pool, pgen_w.as_mut().unwrap(), &pgen_kept)
+                    .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+            }
+        }
+    } else if use_fast_text_to_plink {
+        let pool = Arc::new(
+            ThreadPoolBuilder::new()
+                .num_threads(eff_threads)
+                .build()
+                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?,
+        );
+
+        let input_samples = it.n_samples();
+        let text_is_vcf = matches!(&it, InputIter::Vcf(_));
+        drop(it);
+
+        let raw_reader = open_raw_text_reader_skip_header(&input, text_is_vcf, Some(pool.as_ref()))
+            .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+        let (rx, producer_handle) =
+            spawn_text_chunk_producer(raw_reader, Some(Arc::clone(&pool)), 8 * 1024 * 1024);
+        let rx = std::sync::Mutex::new(rx);
+
+        let loop_res: PyResult<()> = (|| {
+            let selected_indices_ref = &selected_indices;
+            loop {
+                let recv_res = py.detach(|| rx.lock().unwrap().recv());
+                let chunk = match recv_res {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(err)) => return Err(pyo3::exceptions::PyRuntimeError::new_err(err)),
+                    Err(_) => break,
+                };
+                if chunk.is_empty() {
+                    continue;
+                }
+
+                let rows: Vec<PackedPlinkRowOutcome> = py.detach(|| {
+                    let lines: Vec<&[u8]> = chunk
+                        .split(|&b| b == b'\n')
+                        .filter(|line| {
+                            let t = trim_line_end_bytes(line);
+                            !t.is_empty() && t[0] != b'#'
+                        })
+                        .collect();
+                    if eff_threads > 1 {
+                        pool.install(|| {
+                            lines
+                                .into_par_iter()
+                                .map(|line| {
+                                    if text_is_vcf {
+                                        process_vcf_bytes_for_plink_output(
+                                            line,
+                                            input_samples,
+                                            selected_indices_ref,
+                                            full_sample_selection,
+                                            snps_only,
+                                            maf_f32,
+                                            geno_f32,
+                                            impute,
+                                            apply_het_filter,
+                                            het_f32,
+                                        )
+                                    } else {
+                                        process_hmp_bytes_for_plink_output(
+                                            line,
+                                            input_samples,
+                                            selected_indices_ref,
+                                            full_sample_selection,
+                                            snps_only,
+                                            maf_f32,
+                                            geno_f32,
+                                            impute,
+                                            apply_het_filter,
+                                            het_f32,
+                                        )
+                                    }
+                                })
+                                .collect()
+                        })
+                    } else {
+                        lines
+                            .into_iter()
+                            .map(|line| {
+                                if text_is_vcf {
+                                    process_vcf_bytes_for_plink_output(
+                                        line,
+                                        input_samples,
+                                        selected_indices_ref,
+                                        full_sample_selection,
+                                        snps_only,
+                                        maf_f32,
+                                        geno_f32,
+                                        impute,
+                                        apply_het_filter,
+                                        het_f32,
+                                    )
+                                } else {
+                                    process_hmp_bytes_for_plink_output(
+                                        line,
+                                        input_samples,
+                                        selected_indices_ref,
+                                        full_sample_selection,
+                                        snps_only,
+                                        maf_f32,
+                                        geno_f32,
+                                        impute,
+                                        apply_het_filter,
+                                        het_f32,
+                                    )
+                                }
+                            })
+                            .collect()
                     }
-                    PackedPlinkRowOutcome::Error(msg) => {
-                        return Err(pyo3::exceptions::PyRuntimeError::new_err(msg));
+                });
+
+                for row in rows {
+                    match row {
+                        PackedPlinkRowOutcome::SkipInput => {}
+                        PackedPlinkRowOutcome::Keep {
+                            site,
+                            gref,
+                            galt,
+                            row_bed,
+                        } => {
+                            let mut site = site;
+                            apply_snp_name_template(&mut site, snp_name_template_ref);
+                            stats.n_sites_seen += 1;
+                            if report_progress
+                                && stats.n_sites_seen - last_report >= progress_every as u64
+                            {
+                                if let Some(cb) = progress_callback.as_ref() {
+                                    cb.call1(py, (stats.n_sites_seen, total_sites))?;
+                                }
+                                last_report = stats.n_sites_seen;
+                            }
+                            plink_w
+                                .as_mut()
+                                .unwrap()
+                                .write_site_encoded(&site, &gref, &galt, &row_bed)
+                                .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+                            stats.n_sites_written += 1;
+                        }
+                        PackedPlinkRowOutcome::DropMulti => {
+                            stats.n_sites_seen += 1;
+                            if report_progress
+                                && stats.n_sites_seen - last_report >= progress_every as u64
+                            {
+                                if let Some(cb) = progress_callback.as_ref() {
+                                    cb.call1(py, (stats.n_sites_seen, total_sites))?;
+                                }
+                                last_report = stats.n_sites_seen;
+                            }
+                            stats.n_sites_dropped_multiallelic += 1;
+                        }
+                        PackedPlinkRowOutcome::DropNonSnp => {
+                            stats.n_sites_seen += 1;
+                            if report_progress
+                                && stats.n_sites_seen - last_report >= progress_every as u64
+                            {
+                                if let Some(cb) = progress_callback.as_ref() {
+                                    cb.call1(py, (stats.n_sites_seen, total_sites))?;
+                                }
+                                last_report = stats.n_sites_seen;
+                            }
+                            stats.n_sites_dropped_non_snp += 1;
+                        }
+                        PackedPlinkRowOutcome::DropFiltered => {
+                            stats.n_sites_seen += 1;
+                            if report_progress
+                                && stats.n_sites_seen - last_report >= progress_every as u64
+                            {
+                                if let Some(cb) = progress_callback.as_ref() {
+                                    cb.call1(py, (stats.n_sites_seen, total_sites))?;
+                                }
+                                last_report = stats.n_sites_seen;
+                            }
+                        }
+                        PackedPlinkRowOutcome::Error(msg) => {
+                            return Err(pyo3::exceptions::PyRuntimeError::new_err(msg));
+                        }
                     }
                 }
             }
-        }
+            Ok(())
+        })();
+        drop(rx);
+        let _ = producer_handle.join();
+        loop_res?;
+    } else if use_fast_text_to_pgen {
+        let pool = Arc::new(
+            ThreadPoolBuilder::new()
+                .num_threads(eff_threads)
+                .build()
+                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?,
+        );
+
+        let input_samples = it.n_samples();
+        let text_is_vcf = matches!(&it, InputIter::Vcf(_));
+        drop(it);
+
+        let raw_reader = open_raw_text_reader_skip_header(&input, text_is_vcf, Some(pool.as_ref()))
+            .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+        let (rx, producer_handle) =
+            spawn_text_chunk_producer(raw_reader, Some(Arc::clone(&pool)), 8 * 1024 * 1024);
+        let rx = std::sync::Mutex::new(rx);
+
+        let loop_res: PyResult<()> = (|| {
+            let selected_indices_ref = &selected_indices;
+            let mut pgen_kept: Vec<(SiteInfo, String, String, Vec<i8>)> = Vec::new();
+            loop {
+                let recv_res = py.detach(|| rx.lock().unwrap().recv());
+                let chunk = match recv_res {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(err)) => return Err(pyo3::exceptions::PyRuntimeError::new_err(err)),
+                    Err(_) => break,
+                };
+                if chunk.is_empty() {
+                    continue;
+                }
+
+                let rows: Vec<TextI8RowOutcome> = py.detach(|| {
+                    let lines: Vec<&[u8]> = chunk
+                        .split(|&b| b == b'\n')
+                        .filter(|line| {
+                            let t = trim_line_end_bytes(line);
+                            !t.is_empty() && t[0] != b'#'
+                        })
+                        .collect();
+                    if eff_threads > 1 {
+                        pool.install(|| {
+                            lines
+                                .into_par_iter()
+                                .map(|line| {
+                                    if text_is_vcf {
+                                        process_vcf_bytes_for_pgen_output(
+                                            line,
+                                            input_samples,
+                                            selected_indices_ref,
+                                            full_sample_selection,
+                                            snps_only,
+                                            maf_f32,
+                                            geno_f32,
+                                            impute,
+                                            apply_het_filter,
+                                            het_f32,
+                                        )
+                                    } else {
+                                        process_hmp_bytes_for_pgen_output(
+                                            line,
+                                            input_samples,
+                                            selected_indices_ref,
+                                            full_sample_selection,
+                                            snps_only,
+                                            maf_f32,
+                                            geno_f32,
+                                            impute,
+                                            apply_het_filter,
+                                            het_f32,
+                                        )
+                                    }
+                                })
+                                .collect()
+                        })
+                    } else {
+                        lines
+                            .into_iter()
+                            .map(|line| {
+                                if text_is_vcf {
+                                    process_vcf_bytes_for_pgen_output(
+                                        line,
+                                        input_samples,
+                                        selected_indices_ref,
+                                        full_sample_selection,
+                                        snps_only,
+                                        maf_f32,
+                                        geno_f32,
+                                        impute,
+                                        apply_het_filter,
+                                        het_f32,
+                                    )
+                                } else {
+                                    process_hmp_bytes_for_pgen_output(
+                                        line,
+                                        input_samples,
+                                        selected_indices_ref,
+                                        full_sample_selection,
+                                        snps_only,
+                                        maf_f32,
+                                        geno_f32,
+                                        impute,
+                                        apply_het_filter,
+                                        het_f32,
+                                    )
+                                }
+                            })
+                            .collect()
+                    }
+                });
+
+                pgen_kept.clear();
+                for row in rows {
+                    match row {
+                        TextI8RowOutcome::SkipInput => {}
+                        TextI8RowOutcome::Keep {
+                            site,
+                            gref,
+                            galt,
+                            row_i8,
+                        } => {
+                            let mut site = site;
+                            apply_snp_name_template(&mut site, snp_name_template_ref);
+                            stats.n_sites_seen += 1;
+                            if report_progress
+                                && stats.n_sites_seen - last_report >= progress_every as u64
+                            {
+                                if let Some(cb) = progress_callback.as_ref() {
+                                    cb.call1(py, (stats.n_sites_seen, total_sites))?;
+                                }
+                                last_report = stats.n_sites_seen;
+                            }
+                            pgen_kept.push((site, gref, galt, row_i8));
+                            stats.n_sites_written += 1;
+                        }
+                        TextI8RowOutcome::DropMulti => {
+                            stats.n_sites_seen += 1;
+                            if report_progress
+                                && stats.n_sites_seen - last_report >= progress_every as u64
+                            {
+                                if let Some(cb) = progress_callback.as_ref() {
+                                    cb.call1(py, (stats.n_sites_seen, total_sites))?;
+                                }
+                                last_report = stats.n_sites_seen;
+                            }
+                            stats.n_sites_dropped_multiallelic += 1;
+                        }
+                        TextI8RowOutcome::DropNonSnp => {
+                            stats.n_sites_seen += 1;
+                            if report_progress
+                                && stats.n_sites_seen - last_report >= progress_every as u64
+                            {
+                                if let Some(cb) = progress_callback.as_ref() {
+                                    cb.call1(py, (stats.n_sites_seen, total_sites))?;
+                                }
+                                last_report = stats.n_sites_seen;
+                            }
+                            stats.n_sites_dropped_non_snp += 1;
+                        }
+                        TextI8RowOutcome::DropFiltered => {
+                            stats.n_sites_seen += 1;
+                            if report_progress
+                                && stats.n_sites_seen - last_report >= progress_every as u64
+                            {
+                                if let Some(cb) = progress_callback.as_ref() {
+                                    cb.call1(py, (stats.n_sites_seen, total_sites))?;
+                                }
+                                last_report = stats.n_sites_seen;
+                            }
+                        }
+                        TextI8RowOutcome::Error(msg) => {
+                            return Err(pyo3::exceptions::PyRuntimeError::new_err(msg));
+                        }
+                    }
+                }
+                if !pgen_kept.is_empty() {
+                    write_pgen_batch_parallel(
+                        py,
+                        pool.as_ref(),
+                        pgen_w.as_mut().unwrap(),
+                        &pgen_kept,
+                    )
+                    .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+                }
+            }
+            Ok(())
+        })();
+        drop(rx);
+        let _ = producer_handle.join();
+        loop_res?;
     } else {
         let mut row_i8: Vec<i8> = Vec::with_capacity(n_samples.max(1));
         while let Some((row, site)) = it.next_snp() {
@@ -2595,6 +3899,10 @@ pub fn convert_genotypes(
                         .write_site(&site, &gref, &galt, &row_i8)
                         .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
                 }
+                OutFmt::Pgen => {
+                    write_pgen_site(pgen_w.as_mut().unwrap(), &site, &gref, &galt, &row_i8)
+                        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+                }
             }
             stats.n_sites_written += 1;
         }
@@ -2623,6 +3931,13 @@ pub fn convert_genotypes(
         }
         OutFmt::Plink => {
             plink_w
+                .take()
+                .unwrap()
+                .finish()
+                .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+        }
+        OutFmt::Pgen => {
+            pgen_w
                 .take()
                 .unwrap()
                 .finish()

@@ -621,11 +621,7 @@ impl StreamingChunk {
         }
     }
 
-    pub(crate) fn new_gpu_fused(
-        capacity: usize,
-        out_cols: usize,
-        bytes_per_snp: usize,
-    ) -> Self {
+    pub(crate) fn new_gpu_fused(capacity: usize, out_cols: usize, bytes_per_snp: usize) -> Self {
         Self {
             packed_block: vec![0u8; capacity.saturating_mul(bytes_per_snp)],
             g_block: Vec::new(),

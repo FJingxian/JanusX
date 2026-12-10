@@ -1,7 +1,7 @@
 // src/gfcore.rs
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -12,8 +12,9 @@ use crate::binsidecar::{
     LEGACY_BSITE_VERSION,
 };
 use crate::gload::{load_file_owned, read_file_exact_at};
-use flate2::read::MultiGzDecoder;
+use flate2::read::{DeflateDecoder, MultiGzDecoder};
 use memmap2::Mmap;
+use rayon::prelude::*;
 
 #[cfg(test)]
 use crate::bincore::BIN01_MAGIC;
@@ -967,15 +968,370 @@ pub fn read_bim_columns(
 // ---------------------------
 // VCF open helper
 // ---------------------------
+const TEXT_IO_BUF_BYTES: usize = 1024 * 1024;
+
 pub fn open_text_maybe_gz(path: &Path) -> Result<Box<dyn BufRead + Send + Sync>, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
+    crate::gload::hint_file_sequential(&file);
     if path
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("gz"))
     {
-        Ok(Box::new(BufReader::new(MultiGzDecoder::new(file))))
+        let buffered_file = BufReader::with_capacity(TEXT_IO_BUF_BYTES, file);
+        Ok(Box::new(BufReader::with_capacity(
+            TEXT_IO_BUF_BYTES,
+            MultiGzDecoder::new(buffered_file),
+        )))
     } else {
-        Ok(Box::new(BufReader::new(file)))
+        Ok(Box::new(BufReader::with_capacity(TEXT_IO_BUF_BYTES, file)))
+    }
+}
+
+/// Parse a BGZF header's extra subfields to locate the `BC` subfield and
+/// return `(block_size_bytes)` (`BSIZE + 1`).
+#[inline]
+fn parse_bgzf_bsize_from_extra(extra: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    while i + 4 <= extra.len() {
+        let si1 = extra[i];
+        let si2 = extra[i + 1];
+        let slen = u16::from_le_bytes([extra[i + 2], extra[i + 3]]) as usize;
+        let payload_start = i + 4;
+        let payload_end = payload_start.checked_add(slen)?;
+        if payload_end > extra.len() {
+            return None;
+        }
+        if si1 == b'B' && si2 == b'C' && slen == 2 {
+            let bsize = u16::from_le_bytes([extra[payload_start], extra[payload_start + 1]]) as usize;
+            return Some(bsize + 1);
+        }
+        i = payload_end;
+    }
+    None
+}
+
+#[inline]
+fn inflate_bgzf_block(deflate_bytes: &[u8], dst: &mut [u8]) -> Result<(), String> {
+    let mut dec = DeflateDecoder::new(deflate_bytes);
+    dec.read_exact(dst)
+        .map_err(|e| format!("BGZF block decompression failed: {e}"))?;
+    Ok(())
+}
+
+fn read_exact_or_eof(file: &mut File, buf: &mut [u8]) -> Result<usize, String> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let n = file.read(&mut buf[filled..]).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
+
+enum RawChunkBackend {
+    Plain(File),
+    Gzip(MultiGzDecoder<BufReader<File>>),
+    Bgzf {
+        file: File,
+        file_pos: u64,
+        compressed_buf: Vec<u8>,
+    },
+    Eof,
+}
+
+/// High-throughput line-aligned raw byte chunk reader for `.vcf`/`.hmp` and
+/// `.vcf.gz`/`.hmp.gz` files.
+///
+/// Automatically detects BGZF blocks (`bgzip`/`bcftools`) and inflates batches
+/// of blocks in parallel on Rayon; seamlessly falls back to large-buffered
+/// `MultiGzDecoder` for standard gzip streams or direct `File` reads for plain text.
+pub(crate) struct RawTextChunkReader {
+    backend: RawChunkBackend,
+    carry: Vec<u8>,
+}
+
+impl RawTextChunkReader {
+    pub(crate) fn open(path: &Path) -> Result<Self, String> {
+        let mut file = File::open(path).map_err(|e| e.to_string())?;
+        crate::gload::hint_file_sequential(&file);
+
+        let mut header = [0u8; 12];
+        let n = read_exact_or_eof(&mut file, &mut header)?;
+        let backend = if n >= 2 && header[0] == 0x1f && header[1] == 0x8b {
+            let mut is_bgzf = false;
+            if n == 12 && header[2] == 8 && header[3] == 0x04 {
+                let xlen = u16::from_le_bytes([header[10], header[11]]) as usize;
+                if xlen >= 6 && xlen <= 4096 {
+                    let mut extra = vec![0u8; xlen];
+                    if read_exact_or_eof(&mut file, &mut extra)? == xlen {
+                        if let Some(bsize_plus_1) = parse_bgzf_bsize_from_extra(&extra) {
+                            if bsize_plus_1 >= 12 + xlen + 8 {
+                                is_bgzf = true;
+                            }
+                        }
+                    }
+                }
+            }
+            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            if is_bgzf {
+                RawChunkBackend::Bgzf {
+                    file,
+                    file_pos: 0,
+                    compressed_buf: Vec::with_capacity(2 * 1024 * 1024),
+                }
+            } else {
+                RawChunkBackend::Gzip(MultiGzDecoder::new(BufReader::with_capacity(
+                    TEXT_IO_BUF_BYTES,
+                    file,
+                )))
+            }
+        } else {
+            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            RawChunkBackend::Plain(file)
+        };
+
+        Ok(Self {
+            backend,
+            carry: Vec::new(),
+        })
+    }
+
+    /// Prepend unread bytes (e.g. remainder after header parsing) so they are
+    /// returned at the start of the next chunk.
+    pub(crate) fn push_carry(&mut self, tail: &[u8]) {
+        if tail.is_empty() {
+            return;
+        }
+        if self.carry.is_empty() {
+            self.carry.extend_from_slice(tail);
+        } else {
+            let mut merged = Vec::with_capacity(tail.len() + self.carry.len());
+            merged.extend_from_slice(tail);
+            merged.extend_from_slice(&self.carry);
+            self.carry = merged;
+        }
+    }
+
+    /// Read the next line-aligned raw byte chunk (roughly `target_bytes`).
+    /// Every returned chunk ends at a `\n` boundary except possibly the final
+    /// chunk at EOF if the input file lacks a trailing newline.
+    pub(crate) fn next_chunk(
+        &mut self,
+        pool: Option<&rayon::ThreadPool>,
+        target_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let target_bytes = target_bytes.max(256 * 1024);
+        loop {
+            match &mut self.backend {
+                RawChunkBackend::Eof => {
+                    if self.carry.is_empty() {
+                        return Ok(None);
+                    }
+                    return Ok(Some(std::mem::take(&mut self.carry)));
+                }
+                RawChunkBackend::Plain(_) | RawChunkBackend::Gzip(_) => {
+                    let mut buf = std::mem::take(&mut self.carry);
+                    let read_step = (target_bytes / 4).clamp(256 * 1024, 2 * 1024 * 1024);
+                    let mut hit_eof = false;
+                    while buf.len() < target_bytes {
+                        let old_len = buf.len();
+                        buf.resize(old_len + read_step, 0);
+                        let n = match &mut self.backend {
+                            RawChunkBackend::Plain(f) => {
+                                f.read(&mut buf[old_len..]).map_err(|e| e.to_string())?
+                            }
+                            RawChunkBackend::Gzip(gz) => {
+                                gz.read(&mut buf[old_len..]).map_err(|e| e.to_string())?
+                            }
+                            _ => unreachable!(),
+                        };
+                        buf.truncate(old_len + n);
+                        if n == 0 {
+                            hit_eof = true;
+                            self.backend = RawChunkBackend::Eof;
+                            break;
+                        }
+                    }
+                    if let Some(nl_pos) = buf.iter().rposition(|&b| b == b'\n') {
+                        self.carry.extend_from_slice(&buf[nl_pos + 1..]);
+                        buf.truncate(nl_pos + 1);
+                        return Ok(Some(buf));
+                    }
+                    if hit_eof {
+                        if buf.is_empty() {
+                            return Ok(None);
+                        }
+                        return Ok(Some(buf));
+                    }
+                    // Single line longer than target_bytes; accumulate in carry.
+                    self.carry = buf;
+                }
+                RawChunkBackend::Bgzf {
+                    file,
+                    file_pos,
+                    compressed_buf,
+                } => {
+                    const MAX_BGZF_BLOCKS_PER_BATCH: usize = 256;
+                    const MAX_BGZF_ISIZE: usize = 1024 * 1024;
+                    compressed_buf.clear();
+                    let mut blocks: Vec<(usize, usize, usize)> = Vec::with_capacity(128);
+                    let mut total_uncompressed = 0usize;
+                    let mut hit_eof = false;
+                    let mut fallback_to_gzip_pos: Option<u64> = None;
+
+                    while total_uncompressed < target_bytes
+                        && blocks.len() < MAX_BGZF_BLOCKS_PER_BATCH
+                    {
+                        let block_start_pos = *file_pos;
+                        let mut hdr = [0u8; 12];
+                        let n = read_exact_or_eof(file, &mut hdr)?;
+                        if n == 0 {
+                            hit_eof = true;
+                            break;
+                        }
+                        if n < 12 || hdr[0] != 0x1f || hdr[1] != 0x8b || hdr[2] != 8 || hdr[3] != 0x04
+                        {
+                            fallback_to_gzip_pos = Some(block_start_pos);
+                            break;
+                        }
+                        let xlen = u16::from_le_bytes([hdr[10], hdr[11]]) as usize;
+                        if xlen < 6 || xlen > 4096 {
+                            fallback_to_gzip_pos = Some(block_start_pos);
+                            break;
+                        }
+                        let mut extra = [0u8; 64];
+                        let block_size_opt = if xlen <= extra.len() {
+                            if read_exact_or_eof(file, &mut extra[..xlen])? != xlen {
+                                fallback_to_gzip_pos = Some(block_start_pos);
+                                break;
+                            }
+                            parse_bgzf_bsize_from_extra(&extra[..xlen])
+                        } else {
+                            let mut dyn_extra = vec![0u8; xlen];
+                            if read_exact_or_eof(file, &mut dyn_extra)? != xlen {
+                                fallback_to_gzip_pos = Some(block_start_pos);
+                                break;
+                            }
+                            parse_bgzf_bsize_from_extra(&dyn_extra)
+                        };
+                        let Some(block_size) = block_size_opt else {
+                            fallback_to_gzip_pos = Some(block_start_pos);
+                            break;
+                        };
+                        let header_len = 12 + xlen;
+                        if block_size < header_len + 8 {
+                            fallback_to_gzip_pos = Some(block_start_pos);
+                            break;
+                        }
+                        let rem_len = block_size - header_len;
+                        let deflate_start = compressed_buf.len();
+                        compressed_buf.resize(deflate_start + rem_len, 0);
+                        if read_exact_or_eof(file, &mut compressed_buf[deflate_start..])? != rem_len
+                        {
+                            compressed_buf.truncate(deflate_start);
+                            fallback_to_gzip_pos = Some(block_start_pos);
+                            break;
+                        }
+                        let footer_start = deflate_start + rem_len - 8;
+                        let expected_isize = u32::from_le_bytes([
+                            compressed_buf[footer_start + 4],
+                            compressed_buf[footer_start + 5],
+                            compressed_buf[footer_start + 6],
+                            compressed_buf[footer_start + 7],
+                        ]) as usize;
+                        if expected_isize > MAX_BGZF_ISIZE {
+                            compressed_buf.truncate(deflate_start);
+                            fallback_to_gzip_pos = Some(block_start_pos);
+                            break;
+                        }
+                        *file_pos = block_start_pos + block_size as u64;
+                        if expected_isize > 0 {
+                            blocks.push((deflate_start, footer_start, expected_isize));
+                            total_uncompressed = total_uncompressed.saturating_add(expected_isize);
+                        }
+                    }
+
+                    let mut out = Vec::new();
+                    if !blocks.is_empty() {
+                        let carry_len = self.carry.len();
+                        out.resize(carry_len + total_uncompressed, 0);
+                        if carry_len > 0 {
+                            out[..carry_len].copy_from_slice(&self.carry);
+                            self.carry.clear();
+                        }
+                        let comp_slice = compressed_buf.as_slice();
+                        if blocks.len() >= 2 {
+                            if let Some(p) = pool {
+                                let mut slices: Vec<(usize, usize, &mut [u8])> =
+                                    Vec::with_capacity(blocks.len());
+                                let mut rest = &mut out[carry_len..];
+                                for &(d_start, d_end, isize_val) in &blocks {
+                                    let (head, tail) = rest.split_at_mut(isize_val);
+                                    slices.push((d_start, d_end, head));
+                                    rest = tail;
+                                }
+                                p.install(|| {
+                                    slices.into_par_iter().try_for_each(
+                                        |(d_start, d_end, dst)| {
+                                            inflate_bgzf_block(&comp_slice[d_start..d_end], dst)
+                                        },
+                                    )
+                                })?;
+                            } else {
+                                let mut offset = carry_len;
+                                for &(d_start, d_end, isize_val) in &blocks {
+                                    inflate_bgzf_block(
+                                        &comp_slice[d_start..d_end],
+                                        &mut out[offset..offset + isize_val],
+                                    )?;
+                                    offset += isize_val;
+                                }
+                            }
+                        } else {
+                            let (d_start, d_end, isize_val) = blocks[0];
+                            inflate_bgzf_block(
+                                &comp_slice[d_start..d_end],
+                                &mut out[carry_len..carry_len + isize_val],
+                            )?;
+                        }
+                    } else if !self.carry.is_empty() && hit_eof {
+                        out = std::mem::take(&mut self.carry);
+                    }
+
+                    if let Some(seek_pos) = fallback_to_gzip_pos {
+                        let prev = std::mem::replace(&mut self.backend, RawChunkBackend::Eof);
+                        if let RawChunkBackend::Bgzf { mut file, .. } = prev {
+                            file.seek(SeekFrom::Start(seek_pos))
+                                .map_err(|e| e.to_string())?;
+                            self.backend = RawChunkBackend::Gzip(MultiGzDecoder::new(
+                                BufReader::with_capacity(TEXT_IO_BUF_BYTES, file),
+                            ));
+                        }
+                    } else if hit_eof {
+                        self.backend = RawChunkBackend::Eof;
+                    }
+
+                    if out.is_empty() {
+                        if hit_eof {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+
+                    if let Some(nl_pos) = out.iter().rposition(|&b| b == b'\n') {
+                        self.carry.extend_from_slice(&out[nl_pos + 1..]);
+                        out.truncate(nl_pos + 1);
+                        return Ok(Some(out));
+                    }
+                    if hit_eof {
+                        return Ok(Some(out));
+                    }
+                    self.carry = out;
+                }
+            }
+        }
     }
 }
 
@@ -3446,32 +3802,30 @@ impl BedSnpIter {
         }
         let n_snps = resident.n_snps;
         let bytes_per_snp = resident.bytes_per_snp;
-        let (bed_len, resident_field, pgen_source, pgen_window_max_rows) = if resident
-            .packed_bed_bytes()
-            .is_some()
-        {
-            (
-                BED_HEADER_LEN.saturating_add(resident.resident_bytes_len()),
-                Some(resident),
-                None,
-                0,
-            )
-        } else {
-            let reader = resident
-                .open_pgen_reader()?
-                .ok_or_else(|| "resident compressed PGEN reader unavailable".to_string())?;
-            let source = Arc::new(Mutex::new(PgenIterSource {
-                reader,
-                cached_source_row: None,
-                packed_row: vec![0; bytes_per_snp],
-            }));
-            (
-                0,
-                Some(resident),
-                Some(source),
-                pgen_iter_packed_window_rows(bytes_per_snp, n_snps),
-            )
-        };
+        let (bed_len, resident_field, pgen_source, pgen_window_max_rows) =
+            if resident.packed_bed_bytes().is_some() {
+                (
+                    BED_HEADER_LEN.saturating_add(resident.resident_bytes_len()),
+                    Some(resident),
+                    None,
+                    0,
+                )
+            } else {
+                let reader = resident
+                    .open_pgen_reader()?
+                    .ok_or_else(|| "resident compressed PGEN reader unavailable".to_string())?;
+                let source = Arc::new(Mutex::new(PgenIterSource {
+                    reader,
+                    cached_source_row: None,
+                    packed_row: vec![0; bytes_per_snp],
+                }));
+                (
+                    0,
+                    Some(resident),
+                    Some(source),
+                    pgen_iter_packed_window_rows(bytes_per_snp, n_snps),
+                )
+            };
         Ok(Some(Self {
             prefix: prefix.to_string(),
             samples: samples.to_vec(),
@@ -3905,7 +4259,6 @@ impl BedSnpIter {
         if snp_idx >= self.n_snps {
             return None;
         }
-
 
         let snp_bytes = self.snp_bytes(snp_idx)?;
 
@@ -4542,51 +4895,57 @@ impl VcfSnpIter {
             return None;
         }
 
-        let mut line = String::new();
+        let mut line = Vec::with_capacity(self.samples.len().saturating_mul(4).max(256));
         loop {
             line.clear();
-            let n = self.reader.read_line(&mut line).ok()?;
+            let n = self.reader.read_until(b'\n', &mut line).ok()?;
             if n == 0 {
                 self.finished = true;
                 return None;
             }
-            if line.starts_with('#') || line.trim().is_empty() {
+            let trimmed = trim_line_end_bytes(&line);
+            if trimmed.is_empty() || trimmed[0] == b'#' {
                 continue;
             }
-
-            let parts: Vec<_> = line.trim_end().split('\t').collect();
-            if parts.len() < 10 {
+            let mut it = trimmed.split(|&b| b == b'\t');
+            let chrom_b = it.next()?;
+            let pos_b = it.next()?;
+            let id_b = it.next()?;
+            let ref_b = it.next()?;
+            let alt_b = it.next()?;
+            let _qual = it.next()?;
+            let _filt = it.next()?;
+            let _info = it.next()?;
+            let Some(format_b) = it.next() else {
                 continue;
-            }
-
-            let format = parts[8];
-            if !format.split(':').any(|f| f == "GT") {
+            };
+            let Some(gt_idx) = find_vcf_gt_format_index(format_b) else {
                 continue;
-            }
+            };
 
+            let chrom = String::from_utf8_lossy(chrom_b).into_owned();
+            let pos = parse_i32_bytes_or_zero(pos_b);
+            let id_trimmed = trim_ascii_bytes(id_b);
+            let snp = if !id_trimmed.is_empty() && id_trimmed != b"." {
+                String::from_utf8_lossy(id_trimmed).into_owned()
+            } else {
+                format!("{}_{}", chrom, String::from_utf8_lossy(pos_b))
+            };
             let site = SiteInfo {
-                chrom: parts[0].to_string(),
-                pos: parts[1].parse().unwrap_or(0),
-                snp: if parts.len() > 2 && !parts[2].trim().is_empty() && parts[2] != "." {
-                    parts[2].to_string()
-                } else {
-                    format!("{}_{}", parts[0], parts[1])
-                },
-                ref_allele: parts[3].to_string(),
-                alt_allele: parts[4].to_string(),
+                chrom,
+                pos,
+                snp,
+                ref_allele: String::from_utf8_lossy(ref_b).into_owned(),
+                alt_allele: String::from_utf8_lossy(alt_b).into_owned(),
             };
 
             let mut row: Vec<f32> = Vec::with_capacity(self.samples.len());
-            for s in 9..parts.len() {
-                let gt = parts[s].split(':').next().unwrap_or(".");
-                let g = match gt {
-                    "0/0" | "0|0" => 0.0,
-                    "0/1" | "1/0" | "0|1" | "1|0" => 1.0,
-                    "1/1" | "1|1" => 2.0,
-                    "./." | ".|." => -9.0,
-                    _ => -9.0,
-                };
-                row.push(g);
+            for sample_b in it {
+                let code = extract_vcf_sample_gt_code(sample_b, gt_idx);
+                row.push(if code < 0 { -9.0 } else { code as f32 });
+            }
+            if row.is_empty() {
+                continue;
             }
             return Some((row, site));
         }
@@ -4614,35 +4973,135 @@ impl VcfSnpIter {
 }
 
 // ======================================================================
+// Zero-allocation byte-level VCF / HMP parsing helpers
+// ======================================================================
+
+#[inline]
+pub(crate) fn trim_line_end_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&last) = bytes.last() {
+        if matches!(last, b'\n' | b'\r') {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+#[inline]
+pub(crate) fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&first) = bytes.first() {
+        if matches!(first, b' ' | b'\t' | b'\r' | b'\n') {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = bytes.last() {
+        if matches!(last, b' ' | b'\t' | b'\r' | b'\n') {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+#[inline]
+pub(crate) fn parse_i32_bytes_or_zero(bytes: &[u8]) -> i32 {
+    let bytes = trim_ascii_bytes(bytes);
+    if bytes.is_empty() {
+        return 0;
+    }
+    let (neg, digits) = if bytes[0] == b'-' {
+        (true, &bytes[1..])
+    } else if bytes[0] == b'+' {
+        (false, &bytes[1..])
+    } else {
+        (false, bytes)
+    };
+    if digits.is_empty() || digits.len() > 9 {
+        return std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0);
+    }
+    let mut acc: i32 = 0;
+    for &b in digits {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return 0;
+        }
+        acc = acc * 10 + d as i32;
+    }
+    if neg { -acc } else { acc }
+}
+
+#[inline]
+pub(crate) fn find_vcf_gt_format_index(format_bytes: &[u8]) -> Option<usize> {
+    if format_bytes == b"GT" || format_bytes.starts_with(b"GT:") {
+        return Some(0);
+    }
+    format_bytes.split(|&b| b == b':').position(|f| f == b"GT")
+}
+
+#[inline]
+pub(crate) fn parse_vcf_gt_code(gt_bytes: &[u8]) -> i8 {
+    if gt_bytes.len() == 3 && (gt_bytes[1] == b'/' || gt_bytes[1] == b'|') {
+        match (gt_bytes[0], gt_bytes[2]) {
+            (b'0', b'0') => 0,
+            (b'0', b'1') | (b'1', b'0') => 1,
+            (b'1', b'1') => 2,
+            _ => -9,
+        }
+    } else {
+        -9
+    }
+}
+
+#[inline]
+pub(crate) fn extract_vcf_sample_gt_code(sample_bytes: &[u8], gt_idx: usize) -> i8 {
+    if gt_idx == 0 {
+        if sample_bytes.len() >= 3 && (sample_bytes.len() == 3 || sample_bytes[3] == b':') {
+            return parse_vcf_gt_code(&sample_bytes[..3]);
+        }
+        return -9;
+    }
+    sample_bytes
+        .split(|&b| b == b':')
+        .nth(gt_idx)
+        .map(parse_vcf_gt_code)
+        .unwrap_or(-9)
+}
+
+// ======================================================================
 // HMP SNP iterator (single SNP each time)
 // Supports HapMap text files (.hmp / .hmp.gz).
 // ======================================================================
 
 #[inline]
-fn is_dna_base(c: char) -> bool {
-    matches!(c, 'A' | 'C' | 'G' | 'T')
+pub(crate) fn is_dna_base_u8(b: u8) -> bool {
+    matches!(b, b'A' | b'C' | b'G' | b'T')
 }
 
 #[inline]
-fn default_alt_for_ref(r: char) -> char {
+pub(crate) fn default_alt_for_ref_u8(r: u8) -> u8 {
     match r {
-        'A' => 'C',
-        'C' => 'A',
-        'G' => 'A',
-        'T' => 'A',
-        _ => 'A',
+        b'A' => b'C',
+        b'C' | b'G' | b'T' => b'A',
+        _ => b'A',
     }
 }
 
 #[inline]
-fn iupac_to_pair(c: char) -> Option<(char, char)> {
-    match c {
-        'R' => Some(('A', 'G')),
-        'Y' => Some(('C', 'T')),
-        'S' => Some(('G', 'C')),
-        'W' => Some(('A', 'T')),
-        'K' => Some(('G', 'T')),
-        'M' => Some(('A', 'C')),
+pub(crate) fn iupac_to_pair_u8(b: u8) -> Option<(u8, u8)> {
+    match b {
+        b'R' => Some((b'A', b'G')),
+        b'Y' => Some((b'C', b'T')),
+        b'S' => Some((b'G', b'C')),
+        b'W' => Some((b'A', b'T')),
+        b'K' => Some((b'G', b'T')),
+        b'M' => Some((b'A', b'C')),
         _ => None,
     }
 }
@@ -4655,105 +5114,178 @@ fn split_hmp_fields(line: &str) -> Vec<&str> {
     line.split_whitespace().collect()
 }
 
-fn parse_hmp_alleles_field(field: &str) -> Option<(char, char)> {
-    let up = field.trim().to_ascii_uppercase();
-    if up.is_empty() {
+#[inline]
+pub(crate) fn parse_hmp_alleles_bytes(field: &[u8]) -> Option<(u8, u8)> {
+    let f = trim_ascii_bytes(field);
+    if f.is_empty() {
         return None;
     }
-    let mut bases: Vec<char> = Vec::new();
-    for part in up.split(|c: char| c == '/' || c == '|' || c == ',' || c == ';') {
+    // Ultra-fast path: "A/G", "C/T", etc.
+    if f.len() == 3 && matches!(f[1], b'/' | b'|' | b',' | b';') {
+        let a = f[0].to_ascii_uppercase();
+        let b = f[2].to_ascii_uppercase();
+        if is_dna_base_u8(a) && is_dna_base_u8(b) {
+            if a != b {
+                return Some((a, b));
+            }
+            return Some((a, default_alt_for_ref_u8(a)));
+        }
+    }
+    let mut bases = [0u8; 2];
+    let mut base_count = 0usize;
+    for part in f.split(|&b| matches!(b, b'/' | b'|' | b',' | b';')) {
         if part.is_empty() {
             continue;
         }
-        let b = part.chars().find(|c| is_dna_base(*c));
-        if let Some(x) = b {
-            if !bases.contains(&x) {
-                bases.push(x);
+        for &ch in part {
+            let up = ch.to_ascii_uppercase();
+            if is_dna_base_u8(up) {
+                if base_count == 0 {
+                    bases[0] = up;
+                    base_count = 1;
+                } else if bases[0] != up {
+                    bases[1] = up;
+                    return Some((bases[0], bases[1]));
+                }
+                break;
             }
         }
     }
-    if bases.len() >= 2 {
-        return Some((bases[0], bases[1]));
+    let mut letters = [0u8; 3];
+    let mut letter_count = 0usize;
+    for &ch in f {
+        if ch.is_ascii_alphabetic() {
+            if letter_count < 3 {
+                letters[letter_count] = ch.to_ascii_uppercase();
+            }
+            letter_count += 1;
+        }
     }
-    let letters: Vec<char> = up.chars().filter(|c| c.is_ascii_alphabetic()).collect();
-    if letters.len() == 2 && is_dna_base(letters[0]) && is_dna_base(letters[1]) {
+    if letter_count == 2 && is_dna_base_u8(letters[0]) && is_dna_base_u8(letters[1]) {
         if letters[0] != letters[1] {
             return Some((letters[0], letters[1]));
         }
-        return Some((letters[0], default_alt_for_ref(letters[0])));
+        return Some((letters[0], default_alt_for_ref_u8(letters[0])));
     }
-    if letters.len() == 1 && is_dna_base(letters[0]) {
-        return Some((letters[0], default_alt_for_ref(letters[0])));
+    if letter_count == 1 && is_dna_base_u8(letters[0]) {
+        return Some((letters[0], default_alt_for_ref_u8(letters[0])));
     }
     None
 }
 
-fn parse_hmp_gt_token(token: &str) -> Option<(char, char)> {
-    let up = token.trim().to_ascii_uppercase();
-    if up.is_empty() {
-        return None;
-    }
-    if matches!(
-        up.as_str(),
-        "." | "./." | ".|." | "-" | "--" | "N" | "NN" | "NA"
-    ) {
-        return None;
-    }
-
-    if up.contains('/') || up.contains('|') {
-        let mut alleles: Vec<char> = Vec::with_capacity(2);
-        for part in up.split(|c: char| c == '/' || c == '|') {
-            if part.is_empty() {
-                continue;
+#[inline]
+pub(crate) fn parse_hmp_gt_bytes(token: &[u8]) -> Option<(u8, u8)> {
+    let t = trim_ascii_bytes(token);
+    match t.len() {
+        0 => None,
+        1 => {
+            let c = t[0].to_ascii_uppercase();
+            if is_dna_base_u8(c) {
+                Some((c, c))
+            } else {
+                iupac_to_pair_u8(c)
             }
-            if let Some(c) = part.chars().find(|x| is_dna_base(*x)) {
-                alleles.push(c);
-                if alleles.len() >= 2 {
-                    break;
+        }
+        2 => {
+            let a = t[0].to_ascii_uppercase();
+            let b = t[1].to_ascii_uppercase();
+            if is_dna_base_u8(a) && is_dna_base_u8(b) {
+                Some((a, b))
+            } else {
+                None
+            }
+        }
+        3 if t[1] == b'/' || t[1] == b'|' => {
+            let a = t[0].to_ascii_uppercase();
+            let b = t[2].to_ascii_uppercase();
+            if is_dna_base_u8(a) && is_dna_base_u8(b) {
+                Some((a, b))
+            } else {
+                None
+            }
+        }
+        _ => {
+            if t.contains(&b'/') || t.contains(&b'|') {
+                let mut alleles = [0u8; 2];
+                let mut count = 0usize;
+                for part in t.split(|&b| b == b'/' || b == b'|') {
+                    if part.is_empty() {
+                        continue;
+                    }
+                    for &ch in part {
+                        let up = ch.to_ascii_uppercase();
+                        if is_dna_base_u8(up) {
+                            alleles[count] = up;
+                            count += 1;
+                            break;
+                        }
+                    }
+                    if count >= 2 {
+                        return Some((alleles[0], alleles[1]));
+                    }
+                }
+                return None;
+            }
+            let mut letters = [0u8; 2];
+            let mut count = 0usize;
+            for &ch in t {
+                if ch.is_ascii_alphabetic() {
+                    if count < 2 {
+                        letters[count] = ch.to_ascii_uppercase();
+                    }
+                    count += 1;
                 }
             }
+            if count == 1 {
+                let c = letters[0];
+                if is_dna_base_u8(c) {
+                    return Some((c, c));
+                }
+                return iupac_to_pair_u8(c);
+            }
+            if count >= 2 && is_dna_base_u8(letters[0]) && is_dna_base_u8(letters[1]) {
+                return Some((letters[0], letters[1]));
+            }
+            None
         }
-        if alleles.len() >= 2 {
-            return Some((alleles[0], alleles[1]));
-        }
-        return None;
     }
-
-    let letters: Vec<char> = up.chars().filter(|c| c.is_ascii_alphabetic()).collect();
-    if letters.len() == 1 {
-        let c = letters[0];
-        if is_dna_base(c) {
-            return Some((c, c));
-        }
-        if let Some((a, b)) = iupac_to_pair(c) {
-            return Some((a, b));
-        }
-        return None;
-    }
-    if letters.len() >= 2 && is_dna_base(letters[0]) && is_dna_base(letters[1]) {
-        return Some((letters[0], letters[1]));
-    }
-    None
 }
 
-fn infer_hmp_ref_alt_from_samples(sample_fields: &[&str]) -> (char, char) {
-    let mut seen: Vec<char> = Vec::new();
-    for tok in sample_fields.iter() {
-        if let Some((a, b)) = parse_hmp_gt_token(tok) {
+#[inline]
+pub(crate) fn hmp_gt_bytes_to_code(token: &[u8], ref_b: u8, alt_b: u8) -> i8 {
+    if let Some((a1, a2)) = parse_hmp_gt_bytes(token) {
+        if (a1 == ref_b || a1 == alt_b) && (a2 == ref_b || a2 == alt_b) {
+            ((a1 == alt_b) as i8) + ((a2 == alt_b) as i8)
+        } else {
+            -9
+        }
+    } else {
+        -9
+    }
+}
+
+pub(crate) fn infer_hmp_ref_alt_from_bytes<'a, I>(tokens: I) -> (u8, u8)
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let mut first = 0u8;
+    for tok in tokens {
+        if let Some((a, b)) = parse_hmp_gt_bytes(tok) {
             for x in [a, b] {
-                if is_dna_base(x) && !seen.contains(&x) {
-                    seen.push(x);
-                    if seen.len() >= 2 {
-                        return (seen[0], seen[1]);
+                if is_dna_base_u8(x) {
+                    if first == 0 {
+                        first = x;
+                    } else if first != x {
+                        return (first, x);
                     }
                 }
             }
         }
     }
-    if seen.len() == 1 {
-        return (seen[0], default_alt_for_ref(seen[0]));
+    if first != 0 {
+        return (first, default_alt_for_ref_u8(first));
     }
-    ('A', 'C')
+    (b'A', b'C')
 }
 
 pub struct HmpSnpIter {
@@ -4827,71 +5359,113 @@ impl HmpSnpIter {
             return None;
         }
 
-        let mut line = String::new();
+        let mut line = Vec::with_capacity(self.samples.len().saturating_mul(3).max(256));
         loop {
             line.clear();
-            let n = self.reader.read_line(&mut line).ok()?;
+            let n = self.reader.read_until(b'\n', &mut line).ok()?;
             if n == 0 {
                 self.finished = true;
                 return None;
             }
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let parts = split_hmp_fields(trimmed);
-            if parts.len() < 11 {
+            let trimmed = trim_ascii_bytes(&line);
+            if trimmed.is_empty() || trimmed[0] == b'#' {
                 continue;
             }
 
+            // Fast path for standard tab-delimited HapMap rows.
+            let tab_fields: Option<(&[u8], &[u8], &[u8], &[u8], &[u8])> = {
+                let mut tab_positions = [0usize; 11];
+                let mut found = 0usize;
+                for (idx, &b) in trimmed.iter().enumerate() {
+                    if b == b'\t' {
+                        tab_positions[found] = idx;
+                        found += 1;
+                        if found == 11 {
+                            break;
+                        }
+                    }
+                }
+                if found == 11 {
+                    Some((
+                        &trimmed[..tab_positions[0]],
+                        &trimmed[tab_positions[0] + 1..tab_positions[1]],
+                        &trimmed[tab_positions[1] + 1..tab_positions[2]],
+                        &trimmed[tab_positions[2] + 1..tab_positions[3]],
+                        &trimmed[tab_positions[10] + 1..],
+                    ))
+                } else {
+                    None
+                }
+            };
+
+            if let Some((snp_b, alleles_b, chrom_b, pos_b, samples_tail)) = tab_fields {
+                let chrom = String::from_utf8_lossy(chrom_b).into_owned();
+                let pos = parse_i32_bytes_or_zero(pos_b);
+                let (ref_b, alt_b) = if let Some((r, a)) = parse_hmp_alleles_bytes(alleles_b) {
+                    if r != a {
+                        (r, a)
+                    } else {
+                        infer_hmp_ref_alt_from_bytes(samples_tail.split(|&b| b == b'\t'))
+                    }
+                } else {
+                    infer_hmp_ref_alt_from_bytes(samples_tail.split(|&b| b == b'\t'))
+                };
+
+                let mut row: Vec<f32> = Vec::with_capacity(self.samples.len());
+                let mut sample_it = samples_tail.split(|&b| b == b'\t');
+                for _ in 0..self.samples.len() {
+                    let tok = sample_it.next().unwrap_or(b"N");
+                    let code = hmp_gt_bytes_to_code(tok, ref_b, alt_b);
+                    row.push(if code < 0 { -9.0 } else { code as f32 });
+                }
+                let snp_trimmed = trim_ascii_bytes(snp_b);
+                let snp = if !snp_trimmed.is_empty() && snp_trimmed != b"." {
+                    String::from_utf8_lossy(snp_trimmed).into_owned()
+                } else {
+                    format!("{}_{}", chrom, pos)
+                };
+                let site = SiteInfo {
+                    chrom,
+                    pos,
+                    snp,
+                    ref_allele: (ref_b as char).to_string(),
+                    alt_allele: (alt_b as char).to_string(),
+                };
+                return Some((row, site));
+            }
+
+            // Fallback for whitespace-delimited HapMap rows.
+            let line_str = String::from_utf8_lossy(trimmed);
+            let parts = split_hmp_fields(&line_str);
+            if parts.len() < 11 {
+                continue;
+            }
             let chrom = parts[2].to_string();
-            let pos: i32 = parts[3].parse().unwrap_or(0);
+            let pos = parse_i32_bytes_or_zero(parts[3].as_bytes());
             let sample_fields = if parts.len() > 11 {
                 &parts[11..]
             } else {
                 &[][..]
             };
-
-            let (ref_c, alt_c) = if let Some((r, a)) = parse_hmp_alleles_field(parts[1]) {
+            let (ref_b, alt_b) = if let Some((r, a)) = parse_hmp_alleles_bytes(parts[1].as_bytes()) {
                 if r != a {
                     (r, a)
                 } else {
-                    let (rr, aa) = infer_hmp_ref_alt_from_samples(sample_fields);
-                    (rr, aa)
+                    infer_hmp_ref_alt_from_bytes(sample_fields.iter().map(|s| s.as_bytes()))
                 }
             } else {
-                infer_hmp_ref_alt_from_samples(sample_fields)
+                infer_hmp_ref_alt_from_bytes(sample_fields.iter().map(|s| s.as_bytes()))
             };
-
-            let ref_a = ref_c.to_string();
-            let alt_a = alt_c.to_string();
-
             let mut row: Vec<f32> = Vec::with_capacity(self.samples.len());
             for i in 0..self.samples.len() {
                 let tok = if i < sample_fields.len() {
-                    sample_fields[i]
+                    sample_fields[i].as_bytes()
                 } else {
-                    "N"
+                    b"N"
                 };
-                let g = if let Some((a1, a2)) = parse_hmp_gt_token(tok) {
-                    if (a1 == ref_c || a1 == alt_c) && (a2 == ref_c || a2 == alt_c) {
-                        let mut d = 0.0f32;
-                        if a1 == alt_c {
-                            d += 1.0;
-                        }
-                        if a2 == alt_c {
-                            d += 1.0;
-                        }
-                        d
-                    } else {
-                        -9.0
-                    }
-                } else {
-                    -9.0
-                };
-                row.push(g);
+                let code = hmp_gt_bytes_to_code(tok, ref_b, alt_b);
+                row.push(if code < 0 { -9.0 } else { code as f32 });
             }
-
             let snp = parts
                 .first()
                 .map(|value| value.trim())
@@ -4902,8 +5476,8 @@ impl HmpSnpIter {
                 chrom,
                 pos,
                 snp,
-                ref_allele: ref_a,
-                alt_allele: alt_a,
+                ref_allele: (ref_b as char).to_string(),
+                alt_allele: (alt_b as char).to_string(),
             };
             return Some((row, site));
         }
@@ -5731,5 +6305,137 @@ mod tests {
 
         assert!(normalize_bimranges(Some(vec![("chr".to_string(), 1, 10)])).is_err());
         assert!(normalize_bimranges(Some(vec![("1".to_string(), -1, 10)])).is_err());
+    }
+
+    fn make_bgzf_block(payload: &[u8]) -> Vec<u8> {
+        use flate2::write::DeflateEncoder;
+        use flate2::Compression;
+        use std::io::Write as _;
+
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(payload).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let mut crc: u32 = 0xffff_ffff;
+        for &b in payload {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        crc = !crc;
+
+        // 10-byte GZIP header + 2-byte XLEN + 6-byte BC subfield + compressed + 8-byte trailer
+        let total_size = 18 + compressed.len() + 8;
+        let bsize = (total_size - 1) as u16;
+        let mut block = Vec::with_capacity(total_size);
+        block.extend_from_slice(&[
+            0x1f, 0x8b, // ID1, ID2
+            8,    // CM = deflate
+            0x04, // FLG = FEXTRA
+            0, 0, 0, 0, // MTIME
+            0, // XFL
+            255, // OS
+            6, 0, // XLEN = 6
+            b'B', b'C', 2, 0, // SI1, SI2, SLEN
+        ]);
+        block.extend_from_slice(&bsize.to_le_bytes());
+        block.extend_from_slice(&compressed);
+        block.extend_from_slice(&crc.to_le_bytes());
+        block.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        block
+    }
+
+    #[test]
+    fn raw_text_chunk_reader_handles_plain_gzip_and_parallel_bgzf() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write as _;
+
+        let dir = make_temp_dir("raw_text_chunk_reader");
+        let mut expected = Vec::new();
+        for i in 0..2000usize {
+            expected.extend_from_slice(format!("chr1\t{}\trs{}\tA\tG\t.\tPASS\t.\tGT\t0/0\t0/1\t1/1\n", i + 1, i).as_bytes());
+        }
+
+        // 1. Plain text
+        let plain_path = dir.join("test.vcf");
+        fs::write(&plain_path, &expected).unwrap();
+        let mut plain_reader = super::RawTextChunkReader::open(&plain_path).unwrap();
+        let mut plain_out = Vec::new();
+        while let Some(chunk) = plain_reader.next_chunk(None, 256 * 1024).unwrap() {
+            assert_eq!(chunk.last().copied(), Some(b'\n'));
+            plain_out.extend_from_slice(&chunk);
+        }
+        assert_eq!(plain_out, expected);
+
+        // 2. Standard GZIP
+        let gz_path = dir.join("test_std.vcf.gz");
+        {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(&expected).unwrap();
+            fs::write(&gz_path, enc.finish().unwrap()).unwrap();
+        }
+        let mut gz_reader = super::RawTextChunkReader::open(&gz_path).unwrap();
+        let mut gz_out = Vec::new();
+        while let Some(chunk) = gz_reader.next_chunk(None, 256 * 1024).unwrap() {
+            assert_eq!(chunk.last().copied(), Some(b'\n'));
+            gz_out.extend_from_slice(&chunk);
+        }
+        assert_eq!(gz_out, expected);
+
+        // 3. Multi-block BGZF inflated in parallel on a Rayon pool (including empty EOF block)
+        let bgzf_path = dir.join("test_bgzf.vcf.gz");
+        {
+            let mut bgzf_bytes = Vec::new();
+            for piece in expected.chunks(8192) {
+                bgzf_bytes.extend_from_slice(&make_bgzf_block(piece));
+            }
+            // Standard BGZF EOF empty block
+            bgzf_bytes.extend_from_slice(&make_bgzf_block(&[]));
+            fs::write(&bgzf_path, bgzf_bytes).unwrap();
+        }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let mut bgzf_reader = super::RawTextChunkReader::open(&bgzf_path).unwrap();
+        let mut bgzf_out = Vec::new();
+        while let Some(chunk) = bgzf_reader.next_chunk(Some(&pool), 256 * 1024).unwrap() {
+            assert_eq!(chunk.last().copied(), Some(b'\n'));
+            bgzf_out.extend_from_slice(&chunk);
+        }
+        assert_eq!(bgzf_out, expected);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn byte_level_vcf_and_hmp_parsers_handle_edge_cases() {
+        assert_eq!(super::find_vcf_gt_format_index(b"GT"), Some(0));
+        assert_eq!(super::find_vcf_gt_format_index(b"GT:DP:GQ"), Some(0));
+        assert_eq!(super::find_vcf_gt_format_index(b"DP:GT:GQ"), Some(1));
+        assert_eq!(super::find_vcf_gt_format_index(b"DP:GQ"), None);
+
+        assert_eq!(super::extract_vcf_sample_gt_code(b"0/0", 0), 0);
+        assert_eq!(super::extract_vcf_sample_gt_code(b"0|1:12:99", 0), 1);
+        assert_eq!(super::extract_vcf_sample_gt_code(b"1/0:12", 0), 1);
+        assert_eq!(super::extract_vcf_sample_gt_code(b"1|1:5", 0), 2);
+        assert_eq!(super::extract_vcf_sample_gt_code(b"./.:0", 0), -9);
+        assert_eq!(super::extract_vcf_sample_gt_code(b"15:1/1:40", 1), 2);
+        assert_eq!(super::extract_vcf_sample_gt_code(b"15:./.:40", 1), -9);
+
+        assert_eq!(super::parse_hmp_alleles_bytes(b"A/G"), Some((b'A', b'G')));
+        assert_eq!(super::parse_hmp_alleles_bytes(b"c|t"), Some((b'C', b'T')));
+        assert_eq!(super::hmp_gt_bytes_to_code(b"AA", b'A', b'G'), 0);
+        assert_eq!(super::hmp_gt_bytes_to_code(b"AG", b'A', b'G'), 1);
+        assert_eq!(super::hmp_gt_bytes_to_code(b"GA", b'A', b'G'), 1);
+        assert_eq!(super::hmp_gt_bytes_to_code(b"GG", b'A', b'G'), 2);
+        assert_eq!(super::hmp_gt_bytes_to_code(b"R", b'A', b'G'), 1);
+        assert_eq!(super::hmp_gt_bytes_to_code(b"A", b'A', b'G'), 0);
+        assert_eq!(super::hmp_gt_bytes_to_code(b"G", b'A', b'G'), 2);
+        assert_eq!(super::hmp_gt_bytes_to_code(b"NN", b'A', b'G'), -9);
+        assert_eq!(super::hmp_gt_bytes_to_code(b"CC", b'A', b'G'), -9);
     }
 }

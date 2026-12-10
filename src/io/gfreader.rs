@@ -2,7 +2,6 @@ use pyo3::exceptions::*;
 use pyo3::prelude::*;
 use pyo3::BoundObject;
 
-
 use numpy::ndarray::{Array1, Array2};
 use numpy::{PyArray1, PyArray2, PyReadonlyArray1};
 use rayon::prelude::*;
@@ -29,7 +28,10 @@ use crate::gfcore as core;
 use crate::gfcore::{BedSnpIter, HmpSnpIter, TxtSnpIter, VcfSnpIter};
 use crate::gload::{load_file_owned_range_exact, read_file_exact_at, WindowedBedMatrix};
 
-fn open_bed_file_and_validate(bed_path: &str, n_samples: usize) -> Result<(File, usize, usize, usize), String> {
+fn open_bed_file_and_validate(
+    bed_path: &str,
+    n_samples: usize,
+) -> Result<(File, usize, usize, usize), String> {
     let bed_file = File::open(bed_path).map_err(|e| format!("failed to open {bed_path}: {e}"))?;
     let file_len = usize::try_from(
         bed_file
@@ -10288,7 +10290,11 @@ impl BedMmapEngine {
         Ok((start_byte, end_byte, rows))
     }
 
-    fn get_rows_slice(&mut self, start_snp: usize, max_rows: usize) -> Result<(&[u8], usize), String> {
+    fn get_rows_slice(
+        &mut self,
+        start_snp: usize,
+        max_rows: usize,
+    ) -> Result<(&[u8], usize), String> {
         let (start_byte, end_byte, rows) = self.rows_range(start_snp, max_rows)?;
         if rows == 0 {
             return Ok((&[], 0usize));

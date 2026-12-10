@@ -1031,8 +1031,11 @@ mod tests {
             make_row(300, "u1", "A", "G", full.clone()),
             make_row(200, "u2", "C", "T", full),
         ];
-        let mut bad_cursor =
-            WindowCursor::new(unsorted.into_iter(), GeneticMap::default_1cm_per_mb(), &config);
+        let mut bad_cursor = WindowCursor::new(
+            unsorted.into_iter(),
+            GeneticMap::default_1cm_per_mb(),
+            &config,
+        );
         let err = bad_cursor.next_window().unwrap_err();
         assert!(err.contains("not sorted"));
     }

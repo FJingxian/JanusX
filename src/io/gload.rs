@@ -218,7 +218,6 @@ pub(crate) fn load_file_owned_range_exact(
     load_file_owned_range_from_file(&file, path, offset, expected_size)
 }
 
-
 #[cfg(unix)]
 pub(crate) fn read_file_exact_at(file: &File, buf: &mut [u8], offset: u64) -> Result<(), String> {
     use std::os::unix::fs::FileExt;
@@ -731,8 +730,8 @@ pub(crate) fn load_resident_packed_bed(
         // so unsupported or corrupt inputs fail fast without reading gigabytes.
         let mut pgen_magic = [0u8; 3];
         {
-            let mut probe = File::open(&pgen_path)
-                .map_err(|e| format!("open {}: {e}", pgen_path.display()))?;
+            let mut probe =
+                File::open(&pgen_path).map_err(|e| format!("open {}: {e}", pgen_path.display()))?;
             probe
                 .read_exact(&mut pgen_magic)
                 .map_err(|e| format!("read PGEN header {}: {e}", pgen_path.display()))?;
@@ -754,8 +753,8 @@ pub(crate) fn load_resident_packed_bed(
             let expected_size = BED_HEADER_LEN
                 .checked_add(expected_payload)
                 .ok_or_else(|| "resident packed PGEN size overflow".to_string())?;
-            let mut file = File::open(&pgen_path)
-                .map_err(|e| format!("open {}: {e}", pgen_path.display()))?;
+            let mut file =
+                File::open(&pgen_path).map_err(|e| format!("open {}: {e}", pgen_path.display()))?;
             let file_len = file
                 .metadata()
                 .map_err(|e| format!("stat {}: {e}", pgen_path.display()))?
@@ -1332,8 +1331,7 @@ impl PackedBedSourceReader {
                     .packed_bed_bytes()
                     .expect("PackedBedSource::Memory requires PackedBed");
                 let src_offset = source_start.saturating_mul(self.bytes_per_snp);
-                out_packed[..byte_len]
-                    .copy_from_slice(&packed[src_offset..src_offset + byte_len]);
+                out_packed[..byte_len].copy_from_slice(&packed[src_offset..src_offset + byte_len]);
                 for row_idx in 0..rows {
                     let row_start = row_idx * self.bytes_per_snp;
                     let row_end = row_start + self.bytes_per_snp;
@@ -2384,8 +2382,7 @@ impl WindowedBedMatrix {
             .ok_or_else(|| "internal error: missing BED file handle".to_string())?;
         let len = (end - start).saturating_mul(self.bytes_per_snp);
         self.pread_buffer.resize(len, 0);
-        let offset =
-            BED_HEADER_LEN.saturating_add(start.saturating_mul(self.bytes_per_snp)) as u64;
+        let offset = BED_HEADER_LEN.saturating_add(start.saturating_mul(self.bytes_per_snp)) as u64;
         read_file_exact_at(file, &mut self.pread_buffer, offset)?;
         Ok(&self.pread_buffer)
     }
@@ -2516,7 +2513,6 @@ impl GenotypeMatrix for WindowedBedMatrix {
         )
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // PackedBedMatrix
@@ -2698,7 +2694,6 @@ pub fn compute_global_stats_mmap(
         bytes_per_snp: meta.bytes_per_snp,
     })
 }
-
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -2995,12 +2990,16 @@ mod tests {
         assert_eq!(entry.resident_bytes_len(), pgen_file_len);
         let mut res_mat = WindowedBedMatrix::open(&prefix, 1).expect("open resident 0x10 PGEN");
         assert_eq!(
-            res_mat.read_source_range(0, n_snps).expect("read resident 0x10"),
+            res_mat
+                .read_source_range(0, n_snps)
+                .expect("read resident 0x10"),
             expected_bed.as_slice()
         );
         let mut res_dup = res_mat.duplicate().expect("duplicate resident 0x10 PGEN");
         assert_eq!(
-            res_dup.read_source_range(5, 15).expect("read resident dup 0x10"),
+            res_dup
+                .read_source_range(5, 15)
+                .expect("read resident dup 0x10"),
             &expected_bed[5 * bps..15 * bps]
         );
         let mut reader = PackedBedSourceReader::open(&prefix, n_samples).expect("open 0x10 reader");

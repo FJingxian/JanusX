@@ -769,14 +769,12 @@ impl GrmIntDenseContext {
         let ones_z_ones = z_ones.iter().sum::<f64>();
         let py_sum = projected_y.iter().sum::<f64>();
         let d_tot = metric_diag.iter().sum::<f64>();
-        let garfield_gpu_disabled = std::env::var("JX_GARFIELD_GPU")
-            .ok()
-            .is_some_and(|raw| {
-                matches!(
-                    raw.trim().to_ascii_lowercase().as_str(),
-                    "0" | "false" | "off" | "no"
-                )
-            });
+        let garfield_gpu_disabled = std::env::var("JX_GARFIELD_GPU").ok().is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        });
         let gpu_ctx = if !garfield_gpu_disabled && Bed2BitGpuMode::from_env() != Bed2BitGpuMode::Off
         {
             match Bed2BitGpuContext::global() {
@@ -6282,8 +6280,9 @@ mod tests {
             .flat_map(|r| (0..n).map(move |c| 0.4_f64.powi(r.abs_diff(c) as i32)))
             .collect::<Vec<_>>();
         let cov = (0..n).map(|s| (s as f64) * 0.03 - 1.5).collect::<Vec<_>>();
-        let p_c = build_exact_projection_from_grm_rust(&grm, n, Some(&cov), 1, 1, 0.85, true, false)
-            .unwrap();
+        let p_c =
+            build_exact_projection_from_grm_rust(&grm, n, Some(&cov), 1, 1, 0.85, true, false)
+                .unwrap();
         let y = (0..n)
             .map(|s| ((s as f64) * 0.11).sin() + 0.4 * x[s * m_total] * x[s * m_total + 1])
             .collect::<Vec<_>>();
@@ -6344,7 +6343,9 @@ mod tests {
         assert!(got.diagnostics.singular_endpoint_design >= 1);
         assert_eq!(
             got.diagnostics.negligible_residual_interaction_information,
-            expected.diagnostics.negligible_residual_interaction_information
+            expected
+                .diagnostics
+                .negligible_residual_interaction_information
         );
         assert_eq!(got.diagnostics.nonfinite, expected.diagnostics.nonfinite);
         for (idx, (&a, &b)) in got.chisq.iter().zip(expected.chisq.iter()).enumerate() {

@@ -9341,14 +9341,8 @@ mod tests {
         .unwrap();
         std::fs::write(prefix.with_extension("bed"), [0x6c, 0x1b, 0x01, 0x00]).unwrap();
 
-        let prepared = prepare_prefix_input(
-            &prefix.to_string_lossy(),
-            4,
-            None,
-            None,
-            Some(1),
-        )
-        .unwrap();
+        let prepared =
+            prepare_prefix_input(&prefix.to_string_lossy(), 4, None, None, Some(1)).unwrap();
         assert!(prepared.payload.is_none());
         assert_eq!(prepared.n_rows(), 1);
         assert_eq!(prepared.row_source_indices.as_deref(), Some(&[0usize][..]));

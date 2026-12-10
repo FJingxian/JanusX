@@ -378,7 +378,8 @@ fn decode_prepared_additive_matrix(
         let chunk_sites = bim_reader.read_selected_rows(source_rows_batch)?;
         sites.extend(chunk_sites);
 
-        let chunk_packed = bed_window.prepare_source_rows(source_rows_batch, &mut rel_row_indices)?;
+        let chunk_packed =
+            bed_window.prepare_source_rows(source_rows_batch, &mut rel_row_indices)?;
         let local_row_indices = rel_row_indices.as_slice();
 
         decode_mean_imputed_additive_packed_block_rows_f32(

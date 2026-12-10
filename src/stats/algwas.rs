@@ -3367,7 +3367,7 @@ fn solve_algwas_stage1_active_from_stats(
     let max_sweeps = if cfg.lasso.max_active_cd_sweeps > 0 {
         cfg.lasso.max_active_cd_sweeps
     } else {
-        cfg.lasso.max_pcg_iter.max(1)
+        cfg.lasso.max_pcg_iter.max(500)
     };
     let cd_tol = if cfg.lasso.active_cd_tol > 0.0_f32 {
         cfg.lasso.active_cd_tol
@@ -3611,8 +3611,10 @@ fn solve_algwas_stage1_active_from_stats(
             let g = last_grad[j] as f64;
             let pen = (lambda as f64) * (state.active_weights[k] as f64);
             let bj = state.active_beta[k];
+            let diag_k = state.active_diag[k] as f64;
             let tol = (kkt_tol as f64)
-                + 2e-6_f64 * (pen.abs() + (state.active_diag[k] as f64) * (bj.abs() as f64));
+                + diag_k * (cd_tol as f64)
+                + 2e-6_f64 * (pen.abs() + diag_k * (bj.abs() as f64));
             if bj != 0.0_f32 {
                 let target = pen * (bj.signum() as f64);
                 (g - target).abs() <= tol
@@ -4044,8 +4046,20 @@ fn fit_stage1_path_unified_with_pool_cap(
     }
 
     let y_t0 = stage1_timing.then(Instant::now);
-    let y_resid = proj.residualize_y(y)?;
-    let tau2 = algwas_stage1_tau2_from_residuals_f32(&y_resid);
+    let y_resid_raw = proj.residualize_y(y)?;
+    let tau2_raw = algwas_stage1_tau2_from_residuals_f32(&y_resid_raw);
+    let y_scale_f64 = {
+        let s = tau2_raw.sqrt();
+        if s.is_finite() && s > 1e-12_f64 {
+            s
+        } else {
+            1.0_f64
+        }
+    };
+    let y_scale_sq = y_scale_f64 * y_scale_f64;
+    let inv_y_scale = (1.0_f64 / y_scale_f64) as f32;
+    let y_resid: Vec<f32> = y_resid_raw.iter().map(|&v| v * inv_y_scale).collect();
+    let y_resid_f64: Vec<f64> = y_resid.iter().map(|&v| v as f64).collect();
     let y_secs = y_t0.map(|t0| t0.elapsed().as_secs_f64()).unwrap_or(0.0_f64);
 
     let scan_t0 = stage1_timing.then(Instant::now);
@@ -4134,8 +4148,8 @@ fn fit_stage1_path_unified_with_pool_cap(
             })
             .map_err(|e| e.to_string())?;
         }
-        let rss0 = dot_f32_f64(&y_resid, &y_resid, design.pool.as_ref());
-        let bic0 = algwas_bic_from_rss_df_tau2(n, rss0, 0.0_f64, tau2);
+        let rss0 = dot_f32_f64(&y_resid_raw, &y_resid_raw, design.pool.as_ref());
+        let bic0 = algwas_bic_from_rss_df_tau2(n, rss0, 0.0_f64, tau2_raw);
         let path = vec![AlgwasStage1PathPoint {
             lambda: 0.0_f32,
             bic: bic0,
@@ -4165,8 +4179,8 @@ fn fit_stage1_path_unified_with_pool_cap(
     };
 
     let mut path = Vec::<AlgwasStage1PathPoint>::with_capacity(lambda_steps + 1);
-    let rss0 = dot_f32_f64(&y_resid, &y_resid, design.pool.as_ref());
-    let bic0 = algwas_bic_from_rss_df_tau2(n, rss0, 0.0_f64, tau2);
+    let rss0 = dot_f32_f64(&y_resid_raw, &y_resid_raw, design.pool.as_ref());
+    let bic0 = algwas_bic_from_rss_df_tau2(n, rss0, 0.0_f64, tau2_raw);
     let ebic0 = algwas_ebic_from_bic(bic0, p, 0usize, ebic_gamma);
     path.push(AlgwasStage1PathPoint {
         lambda: 0.0_f32,
@@ -4199,7 +4213,7 @@ fn fit_stage1_path_unified_with_pool_cap(
         let lambda = lambda_max * lambda_span.powf(t);
         let use_seed_rows = warm_state.is_none();
         let solve_t0 = stage1_timing.then(Instant::now);
-        let (beta_std, rss, converged, _iters, next_warm_state) =
+        let (beta_std, rss_unit, converged, _iters, next_warm_state) =
             solve_algwas_stage1_active_from_stats(
                 design,
                 proj,
@@ -4222,13 +4236,86 @@ fn fit_stage1_path_unified_with_pool_cap(
         }
         let nnz = beta_std.iter().filter(|&&v| v != 0.0_f32).count();
         let df = nnz as f64;
-        let bic = algwas_bic_from_rss_df_tau2(n, rss, df, tau2);
+        let rss_for_bic_unit = if nnz > 0 && nnz < n {
+            let mut x_cols = Vec::<f64>::with_capacity(n.saturating_mul(nnz));
+            if let Some(dense) = next_warm_state.active_dense.as_ref() {
+                for (k_act, &bk) in next_warm_state.active_beta.iter().enumerate() {
+                    if bk != 0.0_f32 {
+                        x_cols.extend(
+                            dense[k_act * n..(k_act + 1) * n]
+                                .iter()
+                                .map(|&v| v as f64),
+                        );
+                    }
+                }
+            } else {
+                let nonzero_rows: Vec<usize> = beta_std
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(j, &v)| (v != 0.0_f32).then_some(j))
+                    .collect();
+                let mut dense_tmp = vec![0.0_f32; nonzero_rows.len().saturating_mul(n)];
+                decode_rows_resid_standardized_into_f32(
+                    design,
+                    proj,
+                    &nonzero_rows,
+                    &mut dense_tmp,
+                )?;
+                x_cols.extend(dense_tmp.iter().map(|&v| v as f64));
+            }
+            let q_ols = x_cols.len() / n;
+            if q_ols > 0 && q_ols < n {
+                let x_ols = DMatrix::<f64>::from_vec(n, q_ols, x_cols);
+                let xtx_ols = x_ols.transpose() * &x_ols;
+                let xty_ols = x_ols.transpose() * DVector::<f64>::from_column_slice(&y_resid_f64);
+                let beta_ols_opt = xtx_ols
+                    .clone()
+                    .cholesky()
+                    .map(|c| c.solve(&xty_ols))
+                    .or_else(|| {
+                        let mut xtx_rm = vec![0.0_f64; q_ols * q_ols];
+                        for r in 0..q_ols {
+                            for c in 0..q_ols {
+                                xtx_rm[r * q_ols + c] = xtx_ols[(r, c)];
+                            }
+                        }
+                        pinv_xtx(&xtx_rm, q_ols).ok().map(|ixx| {
+                            let mut b = vec![0.0_f64; q_ols];
+                            matvec_row_major(&ixx, q_ols, xty_ols.as_slice(), &mut b);
+                            DVector::<f64>::from_vec(b)
+                        })
+                    });
+                if let Some(beta_ols) = beta_ols_opt {
+                    let fitted = &x_ols * &beta_ols;
+                    let mut rss_ols = 0.0_f64;
+                    for i in 0..n {
+                        let d = y_resid_f64[i] - fitted[i];
+                        rss_ols += d * d;
+                    }
+                    if rss_ols.is_finite() {
+                        rss_ols.min(rss_unit).max(0.0_f64)
+                    } else {
+                        rss_unit
+                    }
+                } else {
+                    rss_unit
+                }
+            } else {
+                rss_unit
+            }
+        } else {
+            rss_unit
+        };
+        let lambda_orig = (lambda as f64 * y_scale_f64) as f32;
+        let rss_orig = rss_unit * y_scale_sq;
+        let rss_for_bic_orig = rss_for_bic_unit * y_scale_sq;
+        let bic = algwas_bic_from_rss_df_tau2(n, rss_for_bic_orig, df, tau2_raw);
         let ebic = algwas_ebic_from_bic(bic, p, nnz, ebic_gamma);
         path.push(AlgwasStage1PathPoint {
-            lambda,
+            lambda: lambda_orig,
             bic,
             ebic,
-            rss,
+            rss: rss_orig,
             nnz,
             df,
             converged,
@@ -4271,7 +4358,7 @@ fn fit_stage1_path_unified_with_pool_cap(
     let mut beta_best = vec![0.0_f32; p];
     let mut selected_indices = Vec::<usize>::new();
     for j in 0..p {
-        let bj = best_beta_std[j] * design.row_inv_sd[j];
+        let bj = ((best_beta_std[j] as f64) * (design.row_inv_sd[j] as f64) * y_scale_f64) as f32;
         beta_best[j] = bj;
         if bj != 0.0_f32 {
             selected_indices.push(j);
@@ -4298,11 +4385,11 @@ fn fit_stage1_path_unified_with_pool_cap(
         if let Some(greedy) = fit_stage1_greedy_screen_fallback(
             design,
             proj,
-            &y_resid,
+            &y_resid_raw,
             &initial_working_set,
             cfg,
             selection_criterion,
-            tau2,
+            tau2_raw,
             ebic_gamma,
         )? {
             let current_score = result

@@ -330,7 +330,22 @@ def _is_memory_budget_key(key: str) -> bool:
     return ("memory" in k) and ("gb" in k)
 
 
+def _format_sequence_config_value(key: str, value: object) -> Optional[str]:
+    if isinstance(value, (list, tuple)):
+        items = list(value)
+    elif isinstance(value, set):
+        items = sorted(value, key=lambda x: str(x))
+    else:
+        return None
+    if len(items) == 0:
+        return "None"
+    return ", ".join(format_config_value_for_display(key, item) for item in items)
+
+
 def format_config_value_for_display(key: str, value: object) -> str:
+    seq_text = _format_sequence_config_value(key, value)
+    if seq_text is not None:
+        return seq_text
     if _is_memory_budget_key(key) and isinstance(value, (int, float)) and not isinstance(value, bool):
         try:
             return f"{float(value):.2f}"

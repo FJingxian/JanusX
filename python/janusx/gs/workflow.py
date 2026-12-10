@@ -3938,7 +3938,13 @@ def _emit_report_kv(
     *,
     key_width: int = 16,
 ) -> None:
-    logger.info(f"  {str(key):<{int(key_width)}} : {str(value)}")
+    if isinstance(value, (list, tuple)):
+        val_text = ", ".join(str(x) for x in value) if len(value) > 0 else "None"
+    elif isinstance(value, set):
+        val_text = ", ".join(sorted(str(x) for x in value)) if len(value) > 0 else "None"
+    else:
+        val_text = str(value)
+    logger.info(f"  {str(key):<{int(key_width)}} : {val_text}")
 
 
 def _format_gs_models_executed(methods: typing.Sequence[str]) -> str:

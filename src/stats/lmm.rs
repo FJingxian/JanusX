@@ -1014,6 +1014,7 @@ where
         ) {
             Ok(rhs) => Some((Arc::clone(ctx), rhs)),
             Err(err) => {
+                crate::bed2bit_gpu::emit_gpu_fallback_warning("LMM", ctx.backend_tag(), &err);
                 if env_truthy("JX_LMM_UNIFIED_STAGE_TIMING")
                     || env_truthy("JX_LMM2_UNIFIED_STAGE_TIMING")
                     || env_truthy("JX_GWAS_TIMING")
@@ -3180,6 +3181,7 @@ pub fn lmm_reml_assoc_packed_f32<'py>(
             ) {
                 Ok(rhs) => Some((Arc::clone(ctx), rhs)),
                 Err(err) => {
+                    crate::bed2bit_gpu::emit_gpu_fallback_warning("LMM", ctx.backend_tag(), &err);
                     if stage_timing || env_truthy("JX_GWAS_TIMING") {
                         eprintln!(
                             "[lmm] bed2bit_gpu=cpu({}_fallback=1) prepare_ut failed: {}",
@@ -3630,6 +3632,7 @@ pub fn lmm_reml_assoc_packed_f32_to_tsv<'py>(
             ) {
                 Ok(rhs) => Some((Arc::clone(ctx), rhs)),
                 Err(err) => {
+                    crate::bed2bit_gpu::emit_gpu_fallback_warning("LMM", ctx.backend_tag(), &err);
                     if stage_timing || env_truthy("JX_GWAS_TIMING") {
                         eprintln!(
                             "[lmm] bed2bit_gpu=cpu({}_fallback=1) prepare_ut failed: {}",

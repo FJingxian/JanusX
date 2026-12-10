@@ -1482,15 +1482,19 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
         rhs_cols,
     )?
     .and_then(|ctx| {
-        ctx.prepare_rhs_with_sample_idx_f32(
+        match ctx.prepare_rhs_with_sample_idx_f32(
             rhs_f32.as_slice(),
             n_samples_full,
             rhs_cols,
             sample_identity,
             sample_indices,
-        )
-        .ok()
-        .map(|rhs| (ctx, rhs))
+        ) {
+            Ok(rhs) => Some((ctx, rhs)),
+            Err(reason) => {
+                crate::bed2bit_gpu::emit_gpu_fallback_warning("LM", ctx.backend_tag(), &reason);
+                None
+            }
+        }
     });
     let use_gpu_packed = gpu_state.is_some();
     let gpu_backend_tag = gpu_state

@@ -1658,11 +1658,11 @@ fn prepare_fvlmm_gpu_fused_state(
     sample_idx: &[usize],
     p: usize,
     cache: &FixedLambdaAssocCacheF32,
-) -> Option<(Arc<Bed2BitGpuContext>, Bed2BitRhsMatrix, Bed2BitRhsMatrix)> {
+) -> Result<(Arc<Bed2BitGpuContext>, Bed2BitRhsMatrix, Bed2BitRhsMatrix), String> {
     let n = sample_idx.len();
     if n < 2 || ut_flat.len() < n.saturating_mul(n) || cache.w.len() < n || cache.py_tilde.len() < n
     {
-        return None;
+        return Err("invalid FvLMM rotation matrix dimensions".to_string());
     }
     // 1) Scale row c of U^T (= column c of U) by sqrt(w[c]).
     let mut u_sqrtw_t = vec![0.0_f32; n.saturating_mul(n)];
@@ -1677,8 +1677,7 @@ fn prepare_fvlmm_gpu_fused_state(
             }
         });
     let rhs_u_sqrtw = ctx
-        .prepare_ut_with_sample_idx_f32(&u_sqrtw_t, n_samples_full, sample_identity, sample_idx)
-        .ok()?;
+        .prepare_ut_with_sample_idx_f32(&u_sqrtw_t, n_samples_full, sample_identity, sample_idx)?;
 
     // 2) Build R = [U * py_tilde, U * wx_tilde] of shape (n, 1 + p) row-major.
     let proj_cols = 1usize.saturating_add(p);
@@ -1702,16 +1701,14 @@ fn prepare_fvlmm_gpu_fused_state(
                 dst[1 + q] = acc_x as f32;
             }
         });
-    let rhs_proj = ctx
-        .prepare_rhs_with_sample_idx_f32(
-            &r_proj,
-            n_samples_full,
-            proj_cols,
-            sample_identity,
-            sample_idx,
-        )
-        .ok()?;
-    Some((ctx, rhs_u_sqrtw, rhs_proj))
+    let rhs_proj = ctx.prepare_rhs_with_sample_idx_f32(
+        &r_proj,
+        n_samples_full,
+        proj_cols,
+        sample_identity,
+        sample_idx,
+    )?;
+    Ok((ctx, rhs_u_sqrtw, rhs_proj))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2825,7 +2822,8 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                         sample_idx.len().max(1),
                     )?
                     .and_then(|ctx| {
-                        prepare_fvlmm_gpu_fused_state(
+                        let backend = ctx.backend_tag().to_string();
+                        match prepare_fvlmm_gpu_fused_state(
                             ctx,
                             &ut_flat,
                             n_samples_full,
@@ -2833,7 +2831,17 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                             &sample_idx,
                             p,
                             &cache,
-                        )
+                        ) {
+                            Ok(state) => Some(state),
+                            Err(reason) => {
+                                crate::bed2bit_gpu::emit_gpu_fallback_warning(
+                                    "FvLMM",
+                                    &backend,
+                                    &reason,
+                                );
+                                None
+                            }
+                        }
                     })
                 } else {
                     None
@@ -4650,14 +4658,22 @@ pub fn fvlmm_assoc_packed_f32_to_tsv<'py>(
                 Bed2BitGpuContext::maybe_for_workload(m, n_samples, n.max(1))
                     .map_err(PyRuntimeError::new_err)?
                     .and_then(|ctx| {
-                        ctx.prepare_ut_with_sample_idx_f32(
+                        match ctx.prepare_ut_with_sample_idx_f32(
                             &u_t_sub,
                             n_samples,
                             sample_identity,
                             &sample_idx,
-                        )
-                        .ok()
-                        .map(|rhs| (ctx, rhs))
+                        ) {
+                            Ok(rhs) => Some((ctx, rhs)),
+                            Err(reason) => {
+                                crate::bed2bit_gpu::emit_gpu_fallback_warning(
+                                    "FvLMM",
+                                    ctx.backend_tag(),
+                                    &reason,
+                                );
+                                None
+                            }
+                        }
                     })
             } else {
                 None

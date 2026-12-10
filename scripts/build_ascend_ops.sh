@@ -22,8 +22,17 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-KERNEL_SRC="${REPO_ROOT}/src/bed2bit_gpu/ascend_bed2bit_unpack.cpp"
-MAX6_KERNEL_SRC="${REPO_ROOT}/src/bed2bit_gpu/ascend_max6_bitset.cpp"
+if [ -f "${SCRIPT_DIR}/ascend_bed2bit_unpack.cpp" ] && [ -f "${SCRIPT_DIR}/ascend_max6_bitset.cpp" ]; then
+    SRC_DIR="${SCRIPT_DIR}"
+else
+    SRC_DIR="${REPO_ROOT}/src/bed2bit_gpu"
+fi
+KERNEL_SRC="${SRC_DIR}/ascend_bed2bit_unpack.cpp"
+MAX6_KERNEL_SRC="${SRC_DIR}/ascend_max6_bitset.cpp"
+if [ ! -f "${KERNEL_SRC}" ] || [ ! -f "${MAX6_KERNEL_SRC}" ]; then
+    echo "ERROR: Ascend C kernel sources not found under ${SRC_DIR}." >&2
+    exit 1
+fi
 OUT_DIR="${1:-${REPO_ROOT}/python/janusx}"
 
 ASCEND_HOME="${ASCEND_TOOLKIT_HOME:-${ASCEND_HOME_PATH:-}}"
@@ -87,7 +96,8 @@ SOC_VERSION="${SOC_VERSION:-Ascend910B3}"
 
 mkdir -p "${OUT_DIR}"
 BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/jx_ascend_ops.XXXXXX")"
-trap 'rm -rf "${BUILD_DIR}"' EXIT
+TMP_SO="${OUT_DIR}/.libjx_ascend_bed2bit_ops.so.tmp.$$"
+trap 'rm -rf "${BUILD_DIR}" "${TMP_SO}"' EXIT
 
 # Map SOC_VERSION -> CANN davinci vector core arch when compiling directly with bisheng/ccec.
 case "${SOC_VERSION}" in
@@ -143,7 +153,8 @@ EOF
         echo "ERROR: CMake build succeeded but libjx_ascend_bed2bit_ops.so was not produced." >&2
         exit 1
     fi
-    cp -f "${BUILT_SO}" "${OUT_DIR}/libjx_ascend_bed2bit_ops.so"
+    cp -f "${BUILT_SO}" "${TMP_SO}"
+    mv -f "${TMP_SO}" "${OUT_DIR}/libjx_ascend_bed2bit_ops.so"
 else
     COMPILER="$(command -v bisheng || command -v ccec || true)"
     if [ -z "${COMPILER}" ]; then
@@ -169,9 +180,12 @@ else
         -lruntime \
         "${KERNEL_SRC}" \
         "${MAX6_KERNEL_SRC}" \
-        -o "${OUT_DIR}/libjx_ascend_bed2bit_ops.so"
+        -o "${TMP_SO}"
+    mv -f "${TMP_SO}" "${OUT_DIR}/libjx_ascend_bed2bit_ops.so"
 fi
 
 echo "[build_ascend_ops] Built: ${OUT_DIR}/libjx_ascend_bed2bit_ops.so"
-echo "[build_ascend_ops] Verify symbols:"
-nm -D "${OUT_DIR}/libjx_ascend_bed2bit_ops.so" | grep -E 'jx_ascendc_(unpack_bed2bit_f32|unpack_max6_panel_f32|score_reduce_super_tile_f32|max6_bitset_blocks)' || true
+if command -v nm >/dev/null 2>&1; then
+    echo "[build_ascend_ops] Verify symbols:"
+    nm -D "${OUT_DIR}/libjx_ascend_bed2bit_ops.so" | grep -E 'jx_ascendc_(unpack_bed2bit_f32|unpack_max6_panel_f32|score_reduce_super_tile_f32|max6_bitset_blocks)' || true
+fi

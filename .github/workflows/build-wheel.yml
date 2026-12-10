@@ -445,7 +445,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/janusx-cuda-cache
-          key: cuda-redist-${{ matrix.label }}-12.4.1-${{ hashFiles('.ci-helpers/scripts/ci/install_cuda_redist.py') }}
+          key: cuda-redist-${{ matrix.label }}-12.8.1-${{ hashFiles('.ci-helpers/scripts/ci/install_cuda_redist.py') }}
 
       - name: Install minimal CUDA Toolkit (Linux)
         if: ${{ matrix.platform == 'linux' }}
@@ -457,7 +457,7 @@ jobs:
             CUDA_PLAT="linux-sbsa"
           fi
           python3 .ci-helpers/scripts/ci/install_cuda_redist.py \
-            --version 12.4.1 \
+            --version 12.8.1 \
             --platform "${CUDA_PLAT}" \
             --dest "${RUNNER_TEMP}/janusx-cuda-cache" \
             --verbose

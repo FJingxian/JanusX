@@ -949,6 +949,37 @@ def _collect_linux_ascend_ops() -> tuple[list[Path], tempfile.TemporaryDirectory
     return [built], td
 
 
+def _collect_linux_ascend_ops_sources() -> list[tuple[Path, Path]]:
+    """Bundle Ascend C kernel sources and build script into Linux wheels.
+
+    Allows runtime auto-compilation for the host's exact Ascend NPU SoC
+    (e.g. Ascend910B1/B2/B3/B4) on first use without requiring a git checkout.
+    """
+    if not sys.platform.startswith("linux"):
+        return []
+    if _env_flag("JANUSX_DISABLE_ASCEND_OPS") or _env_flag("JANUSX_DISABLE_ASCEND_BED2BIT"):
+        return []
+
+    root = _project_root()
+    candidates = [
+        (
+            root / "src" / "bed2bit_gpu" / "ascend_bed2bit_unpack.cpp",
+            Path("janusx") / "_ascend_ops_src" / "ascend_bed2bit_unpack.cpp",
+        ),
+        (
+            root / "src" / "bed2bit_gpu" / "ascend_max6_bitset.cpp",
+            Path("janusx") / "_ascend_ops_src" / "ascend_max6_bitset.cpp",
+        ),
+        (
+            root / "scripts" / "build_ascend_ops.sh",
+            Path("janusx") / "_ascend_ops_src" / "build_ascend_ops.sh",
+        ),
+    ]
+    if not all(src.is_file() for src, _rel in candidates):
+        return []
+    return candidates
+
+
 _CUDA_REDIST_BASE_URL = "https://developer.download.nvidia.com/compute/cuda/redist"
 _CUDA_REDIST_COMPONENTS = ("cuda_nvcc", "cuda_cudart", "cuda_cccl", "libcublas")
 _CUDA_REDIST_REQUIRED_HEADERS = ("cuda_runtime.h", "cuda_fp16.h", "cublas_v2.h")
@@ -1735,6 +1766,7 @@ def _inject_runtime_artifacts(
     win_dlls: list[Path],
     mac_dylibs: list[Path],
     linux_pkg_libs: list[Path] | None = None,
+    linux_extra_files: list[tuple[Path, Path]] | None = None,
     *,
     require_bundled_extension: bool,
 ) -> None:
@@ -1745,6 +1777,8 @@ def _inject_runtime_artifacts(
         artifacts.append((dylib, Path("janusx.libs") / dylib.name))
     for so_lib in (linux_pkg_libs or []):
         artifacts.append((so_lib, Path("janusx") / so_lib.name))
+    for src_path, rel_path in (linux_extra_files or []):
+        artifacts.append((src_path, rel_path))
 
     if len(artifacts) == 0:
         return
@@ -1764,6 +1798,9 @@ def _inject_runtime_artifacts(
     if linux_pkg_libs:
         joined = ", ".join(sorted(d.name for d in linux_pkg_libs))
         print(f"[build-backend] injected Linux package libs: {joined}", flush=True)
+    if linux_extra_files:
+        joined = ", ".join(sorted(rel.as_posix() for _src, rel in linux_extra_files))
+        print(f"[build-backend] injected Linux Ascend ops sources: {joined}", flush=True)
 
 
 def get_requires_for_build_wheel(config_settings: dict[str, Any] | None = None) -> list[str]:
@@ -1876,6 +1913,7 @@ def build_editable(
     win_dlls = _collect_windows_runtime_dlls()
     mac_dylibs = _collect_macos_openblas_dylibs()
     linux_ascend_ops, ascend_td = _collect_linux_ascend_ops()
+    linux_ascend_ops_sources = _collect_linux_ascend_ops_sources()
     prev_cuda_path = os.environ.get("CUDA_PATH")
     auto_cuda_root = _maybe_prepare_cuda_toolchain()
     try:
@@ -1899,6 +1937,7 @@ def build_editable(
             win_dlls,
             mac_dylibs,
             linux_ascend_ops,
+            linux_ascend_ops_sources,
             require_bundled_extension=False,
         )
         return wheel_name
@@ -1920,6 +1959,7 @@ def build_wheel(
     win_dlls = _collect_windows_runtime_dlls()
     mac_dylibs = _collect_macos_openblas_dylibs()
     linux_ascend_ops, ascend_td = _collect_linux_ascend_ops()
+    linux_ascend_ops_sources = _collect_linux_ascend_ops_sources()
     prev_cuda_path = os.environ.get("CUDA_PATH")
     auto_cuda_root = _maybe_prepare_cuda_toolchain()
     try:
@@ -1959,6 +1999,7 @@ def build_wheel(
             win_dlls,
             mac_dylibs,
             linux_ascend_ops,
+            linux_ascend_ops_sources,
             require_bundled_extension=True,
         )
         return wheel_name

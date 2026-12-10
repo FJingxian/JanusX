@@ -4,12 +4,14 @@ import base64
 import csv
 import ctypes
 import hashlib
+import http.client
 import importlib
 import json
 import os
 import platform
 import re
 import shutil
+import ssl
 import stat
 import sys
 import tarfile
@@ -1227,10 +1229,55 @@ def _cuda_safe_rel_after_strip_top(member_name: str) -> Path | None:
     return Path(*rel_parts)
 
 
-def _cuda_download_bytes(url: str, *, timeout: int = 20) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "JanusX-BuildBackend/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+_RETRYABLE_HTTP_STATUS = {408, 429, 500, 502, 503, 504}
+
+
+def _is_retryable_download_error(exc: BaseException) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return int(getattr(exc, "code", 0) or 0) in _RETRYABLE_HTTP_STATUS
+    return isinstance(
+        exc,
+        (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            ssl.SSLError,
+            TimeoutError,
+            ConnectionError,
+            OSError,
+        ),
+    )
+
+
+def _cuda_download_max_retries() -> int:
+    raw = str(os.environ.get("JANUSX_CUDA_DOWNLOAD_RETRIES", "")).strip()
+    if raw:
+        try:
+            return max(1, min(30, int(raw)))
+        except ValueError:
+            pass
+    return 8
+
+
+def _cuda_download_bytes(url: str, *, timeout: int = 20, max_attempts: int = 4) -> bytes:
+    last_exc: BaseException | None = None
+    for attempt in range(1, max(1, max_attempts) + 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "JanusX-BuildBackend/1.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= max_attempts or not _is_retryable_download_error(exc):
+                raise
+            delay = min(16, 2 ** (attempt - 1))
+            print(
+                f"[build-backend] transient error fetching {Path(url).name} ({exc}); "
+                f"retrying in {delay}s ({attempt}/{max_attempts})...",
+                flush=True,
+            )
+            time.sleep(delay)
+    assert last_exc is not None
+    raise last_exc
 
 
 def _cuda_file_sha256(path: Path) -> str:
@@ -1272,22 +1319,6 @@ def _cuda_download_file(
             pass
 
     part_path = out_path.with_name(out_path.name + ".part")
-    existing = 0
-    if part_path.is_file():
-        try:
-            existing = part_path.stat().st_size
-        except OSError:
-            existing = 0
-        if existing > 0 and expected_size and existing >= expected_size:
-            if expected_hash and _cuda_file_sha256(part_path) == expected_hash:
-                part_path.replace(out_path)
-                print(
-                    f"[build-backend]   {tag}: reusing completed partial archive ({existing / mib:.1f} MB)",
-                    flush=True,
-                )
-                return
-            part_path.unlink(missing_ok=True)
-            existing = 0
 
     def _open_stream(offset: int):
         headers = {"User-Agent": "JanusX-BuildBackend/1.0"}
@@ -1296,116 +1327,171 @@ def _cuda_download_file(
         req = urllib.request.Request(url, headers=headers)
         return urllib.request.urlopen(req, timeout=timeout)
 
-    try:
-        resp = _open_stream(existing)
-    except urllib.error.HTTPError as exc:
-        if exc.code == 416 and existing > 0 and part_path.is_file():
-            if expected_hash and _cuda_file_sha256(part_path) == expected_hash:
-                part_path.replace(out_path)
-                print(
-                    f"[build-backend]   {tag}: reusing completed partial archive ({existing / mib:.1f} MB)",
-                    flush=True,
-                )
-                return
-            part_path.unlink(missing_ok=True)
-            existing = 0
-            resp = _open_stream(0)
-        else:
-            raise
+    max_stalls = _cuda_download_max_retries()
+    max_total_attempts = max(max_stalls * 3, 24)
+    consecutive_stalls = 0
+    total_attempts = 0
 
-    t0 = time.monotonic()
-    last_report_t = t0
-    last_report_pct = -1
-    total_bytes: int | None = expected_size if (expected_size and expected_size > 0) else None
-    with resp:
-        status_code = getattr(resp, "status", None)
-        resuming = existing > 0 and status_code == 206
-        if resuming:
-            downloaded = existing
-            open_mode = "ab"
-            raw_cr = resp.headers.get("Content-Range", "")
-            if "/" in raw_cr:
-                try:
-                    cr_total = int(raw_cr.rsplit("/", 1)[1].strip())
-                    if cr_total > 0:
-                        total_bytes = cr_total
-                except ValueError:
-                    pass
-            elif resp.headers.get("Content-Length"):
-                try:
-                    cl_val = int(resp.headers["Content-Length"])
-                    if cl_val > 0:
-                        total_bytes = existing + cl_val
-                except ValueError:
-                    pass
-            print(
-                f"[build-backend]   {tag}: resuming from {existing / mib:.1f} MB",
-                flush=True,
-            )
-        else:
-            existing = 0
-            downloaded = 0
-            open_mode = "wb"
-            raw_cl = resp.headers.get("Content-Length")
-            if raw_cl:
-                try:
-                    cl_val = int(raw_cl)
-                    if cl_val > 0:
-                        total_bytes = cl_val
-                except ValueError:
-                    pass
+    while True:
+        total_attempts += 1
+        existing = 0
+        if part_path.is_file():
+            try:
+                existing = part_path.stat().st_size
+            except OSError:
+                existing = 0
+            if existing > 0 and expected_size and existing >= expected_size:
+                if expected_hash and _cuda_file_sha256(part_path) == expected_hash:
+                    part_path.replace(out_path)
+                    print(
+                        f"[build-backend]   {tag}: reusing completed partial archive ({existing / mib:.1f} MB)",
+                        flush=True,
+                    )
+                    return
+                part_path.unlink(missing_ok=True)
+                existing = 0
 
         session_bytes = 0
-        with part_path.open(open_mode) as fh:
-            while True:
-                chunk = resp.read(256 * 1024)
-                if not chunk:
-                    break
-                fh.write(chunk)
-                downloaded += len(chunk)
-                session_bytes += len(chunk)
-                now = time.monotonic()
-                elapsed = max(now - t0, 1e-6)
-                pct = int((downloaded * 100) // total_bytes) if total_bytes else -1
-                pct_step = total_bytes is not None and pct >= last_report_pct + 10 and pct < 100
-                if (now - last_report_t) >= 2.0 or pct_step:
-                    speed = (session_bytes / mib) / elapsed
-                    if total_bytes:
-                        pct_f = min(100.0, (downloaded * 100.0) / total_bytes)
+        try:
+            try:
+                resp = _open_stream(existing)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 416 and existing > 0 and part_path.is_file():
+                    if expected_hash and _cuda_file_sha256(part_path) == expected_hash:
+                        part_path.replace(out_path)
                         print(
-                            f"[build-backend]   {tag}: {downloaded / mib:.1f} / {total_bytes / mib:.1f} MB "
-                            f"({pct_f:.1f}%, {speed:.2f} MB/s)",
+                            f"[build-backend]   {tag}: reusing completed partial archive ({existing / mib:.1f} MB)",
                             flush=True,
                         )
-                        last_report_pct = pct
-                    else:
-                        print(
-                            f"[build-backend]   {tag}: {downloaded / mib:.1f} MB ({speed:.2f} MB/s)",
-                            flush=True,
-                        )
-                    last_report_t = now
+                        return
+                    part_path.unlink(missing_ok=True)
+                    existing = 0
+                    resp = _open_stream(0)
+                else:
+                    raise
 
-    elapsed = max(time.monotonic() - t0, 1e-6)
-    speed = (session_bytes / mib) / elapsed
-    if total_bytes:
-        pct_f = min(100.0, (downloaded * 100.0) / total_bytes)
-        print(
-            f"[build-backend]   {tag}: {downloaded / mib:.1f} / {total_bytes / mib:.1f} MB "
-            f"({pct_f:.1f}%, {speed:.2f} MB/s, {elapsed:.1f}s)",
-            flush=True,
-        )
-    else:
-        print(
-            f"[build-backend]   {tag}: {downloaded / mib:.1f} MB ({speed:.2f} MB/s, {elapsed:.1f}s)",
-            flush=True,
-        )
-    actual = _cuda_file_sha256(part_path)
-    if expected_hash and actual != expected_hash:
-        part_path.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"SHA-256 mismatch for {url}: expected {expected_sha256}, got {actual}"
-        )
-    part_path.replace(out_path)
+            t0 = time.monotonic()
+            last_report_t = t0
+            last_report_pct = -1
+            total_bytes: int | None = (
+                expected_size if (expected_size and expected_size > 0) else None
+            )
+            with resp:
+                status_code = getattr(resp, "status", None)
+                resuming = existing > 0 and status_code == 206
+                if resuming:
+                    downloaded = existing
+                    open_mode = "ab"
+                    raw_cr = resp.headers.get("Content-Range", "")
+                    if "/" in raw_cr:
+                        try:
+                            cr_total = int(raw_cr.rsplit("/", 1)[1].strip())
+                            if cr_total > 0:
+                                total_bytes = cr_total
+                        except ValueError:
+                            pass
+                    elif resp.headers.get("Content-Length"):
+                        try:
+                            cl_val = int(resp.headers["Content-Length"])
+                            if cl_val > 0:
+                                total_bytes = existing + cl_val
+                        except ValueError:
+                            pass
+                    print(
+                        f"[build-backend]   {tag}: resuming from {existing / mib:.1f} MB",
+                        flush=True,
+                    )
+                else:
+                    existing = 0
+                    downloaded = 0
+                    open_mode = "wb"
+                    raw_cl = resp.headers.get("Content-Length")
+                    if raw_cl:
+                        try:
+                            cl_val = int(raw_cl)
+                            if cl_val > 0:
+                                total_bytes = cl_val
+                        except ValueError:
+                            pass
+
+                with part_path.open(open_mode) as fh:
+                    while True:
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        downloaded += len(chunk)
+                        session_bytes += len(chunk)
+                        now = time.monotonic()
+                        elapsed = max(now - t0, 1e-6)
+                        pct = int((downloaded * 100) // total_bytes) if total_bytes else -1
+                        pct_step = (
+                            total_bytes is not None
+                            and pct >= last_report_pct + 10
+                            and pct < 100
+                        )
+                        if (now - last_report_t) >= 2.0 or pct_step:
+                            speed = (session_bytes / mib) / elapsed
+                            if total_bytes:
+                                pct_f = min(100.0, (downloaded * 100.0) / total_bytes)
+                                print(
+                                    f"[build-backend]   {tag}: {downloaded / mib:.1f} / {total_bytes / mib:.1f} MB "
+                                    f"({pct_f:.1f}%, {speed:.2f} MB/s)",
+                                    flush=True,
+                                )
+                                last_report_pct = pct
+                            else:
+                                print(
+                                    f"[build-backend]   {tag}: {downloaded / mib:.1f} MB ({speed:.2f} MB/s)",
+                                    flush=True,
+                                )
+                            last_report_t = now
+
+            elapsed = max(time.monotonic() - t0, 1e-6)
+            speed = (session_bytes / mib) / elapsed
+            if total_bytes:
+                pct_f = min(100.0, (downloaded * 100.0) / total_bytes)
+                print(
+                    f"[build-backend]   {tag}: {downloaded / mib:.1f} / {total_bytes / mib:.1f} MB "
+                    f"({pct_f:.1f}%, {speed:.2f} MB/s, {elapsed:.1f}s)",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[build-backend]   {tag}: {downloaded / mib:.1f} MB ({speed:.2f} MB/s, {elapsed:.1f}s)",
+                    flush=True,
+                )
+            if total_bytes and downloaded < total_bytes:
+                raise http.client.IncompleteRead(b"", total_bytes - downloaded)
+            actual = _cuda_file_sha256(part_path)
+            if expected_hash and actual != expected_hash:
+                part_path.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"SHA-256 mismatch for {url}: expected {expected_sha256}, got {actual}"
+                )
+            part_path.replace(out_path)
+            return
+        except Exception as exc:
+            if not _is_retryable_download_error(exc):
+                raise
+            if session_bytes > 0:
+                consecutive_stalls = 0
+                delay = 2
+            else:
+                consecutive_stalls += 1
+                delay = min(16, 2 ** (consecutive_stalls - 1))
+            if consecutive_stalls >= max_stalls or total_attempts >= max_total_attempts:
+                raise
+            cached_mb = (
+                (part_path.stat().st_size / mib) if part_path.is_file() else 0.0
+            )
+            print(
+                f"[build-backend]   {tag}: connection interrupted ({exc}); "
+                f"retrying in {delay}s (cached {cached_mb:.1f} MB, "
+                f"attempt {total_attempts + 1}/{max_total_attempts})...",
+                flush=True,
+            )
+            time.sleep(delay)
 
 
 def _cuda_extract_archive_strip_top(archive_path: Path, dest_root: Path) -> None:
@@ -1629,9 +1715,14 @@ def _maybe_prepare_cuda_toolchain() -> Path | None:
 
         return _ensure_cached_cuda_redist(version, plat)
     except Exception as exc:
+        if _env_flag("JANUSX_REQUIRE_CUDA_BED2BIT"):
+            raise RuntimeError(
+                f"JANUSX_REQUIRE_CUDA_BED2BIT=1 and automatic minimal CUDA toolkit setup failed: {exc}"
+            ) from exc
         print(
-            f"[build-backend] warning: automatic minimal CUDA toolkit setup failed ({exc}); "
-            "falling back to CPU build. Set JANUSX_AUTO_FETCH_CUDA=0 to disable auto-fetch.",
+            f"[build-backend] warning: automatic minimal CUDA toolkit setup failed after retries ({exc}); "
+            "falling back to CPU build (partial downloads are kept in cache for the next run). "
+            "Set JANUSX_REQUIRE_CUDA_BED2BIT=1 to fail instead of falling back, or JANUSX_AUTO_FETCH_CUDA=0 to disable auto-fetch.",
             file=sys.stderr,
             flush=True,
         )

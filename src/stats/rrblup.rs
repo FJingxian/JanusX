@@ -1874,7 +1874,6 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
                 let allow_full = max_res_override.map_or(true, |cap| cap >= m);
                 let max_res_rows = max_res_override.unwrap_or(m).min(m);
                 let tail_chunk = block_rows.min(m).max(1);
-                let is_metal = ctx.backend_tag() == "metal";
                 let cache_enabled = crate::bed2bit_gpu::resident_cache_enabled()
                     && crate::bed2bit_gpu::has_active_shared_gpu_resident_cache_scope();
                 let source_fp_owned = if cache_enabled {
@@ -1929,21 +1928,18 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
                         {
                             let cached_res_bytes = (cached_rows as u64)
                                 .saturating_mul((bytes_per_snp as u64).saturating_add(16));
-                            let accounted_res_bytes = if is_metal { cached_res_bytes } else { 0 };
+                            // All GPU backends (CUDA, Ascend, and Metal via `metal_live_budget_bytes`)
+                            // already reflect live free memory after this cached matrix's allocation,
+                            // so do not double-count `cached_res_bytes` when checking reuse.
                             // If an earlier stage (e.g. HE with larger K_pad) only cached a partial
                             // prefix, upgrade to full-resident when PCG itself fits all `m` rows.
                             let can_upgrade_partial_to_full = cached_rows < m && allow_full && {
                                 let (_, compact_ztz_gpu, _, _) =
                                     ctx.rsvd_resident_peaks(0, m, padded_n, 1, false);
-                                let need = if is_metal {
-                                    full_res_bytes.saturating_add(compact_ztz_gpu)
-                                } else {
-                                    full_res_bytes
-                                        .saturating_sub(cached_res_bytes)
-                                        .saturating_add(compact_ztz_gpu)
-                                };
+                                let need = full_res_bytes
+                                    .saturating_sub(cached_res_bytes)
+                                    .saturating_add(compact_ztz_gpu);
                                 ctx.can_hold_peak_bytes(need)
-                                    && (!is_metal || ctx.can_hold_resident(full_packed_bytes, m))
                             };
                             let fit_approve_dense = if cached_rows == m {
                                 let (_, dense_ztz_gpu, _, _) =
@@ -1951,16 +1947,10 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
                                 let (_, compact_ztz_gpu, _, _) =
                                     ctx.rsvd_resident_peaks(0, m, padded_n, 1, false);
                                 if ctx.can_materialize_dense_f32(m, padded_n)
-                                    && ctx.can_hold_peak_bytes(
-                                        accounted_res_bytes.saturating_add(dense_ztz_gpu),
-                                    )
+                                    && ctx.can_hold_peak_bytes(dense_ztz_gpu)
                                 {
                                     Some(true)
-                                } else if ctx.can_hold_peak_bytes(
-                                    accounted_res_bytes.saturating_add(compact_ztz_gpu),
-                                ) && (!is_metal
-                                    || ctx.can_hold_resident(full_packed_bytes, m))
-                                {
+                                } else if ctx.can_hold_peak_bytes(compact_ztz_gpu) {
                                     Some(false)
                                 } else {
                                     None
@@ -1975,9 +1965,7 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
                                     1,
                                     true,
                                 );
-                                if ctx.can_hold_peak_bytes(
-                                    accounted_res_bytes.saturating_add(ztz_gpu_peak),
-                                ) {
+                                if ctx.can_hold_peak_bytes(ztz_gpu_peak) {
                                     Some(false)
                                 } else {
                                     None
@@ -8138,7 +8126,6 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
         0
     };
     let tail_chunk = dual_row_step.min(m).max(1);
-    let is_metal = ctx.backend_tag() == "metal";
     let mut planned_k = 0usize;
     let mut target_rows = 0usize;
     let mut approve_dense = false;
@@ -8171,23 +8158,17 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
             {
                 let cached_res_bytes =
                     (cached_rows as u64).saturating_mul((bytes_per_snp as u64).saturating_add(16));
-                // On CUDA/Ascend `gpu_budget_bytes()` already reflects live free memory after
-                // this cached matrix's allocation, so only Metal's static ceiling needs
-                // `cached_res_bytes` added here.
-                let accounted_res_bytes = if is_metal { cached_res_bytes } else { 0u64 };
+                // All GPU backends (CUDA, Ascend, and Metal via `metal_live_budget_bytes`)
+                // already reflect live free memory after this cached matrix's allocation,
+                // so do not double-count `cached_res_bytes` when checking reuse.
                 // Do not keep a small partial prefix from HE if batch PCG itself fits all `m` rows.
                 let can_upgrade_partial_to_full = cached_rows < m && allow_full && {
                     let (_, compact_ztz_gpu, _, _) =
                         ctx.rsvd_resident_peaks(0, m, padded_n, tasks.len().min(32), false);
-                    let need = if is_metal {
-                        full_res_bytes.saturating_add(compact_ztz_gpu)
-                    } else {
-                        full_res_bytes
-                            .saturating_sub(cached_res_bytes)
-                            .saturating_add(compact_ztz_gpu)
-                    };
+                    let need = full_res_bytes
+                        .saturating_sub(cached_res_bytes)
+                        .saturating_add(compact_ztz_gpu);
                     ctx.can_hold_peak_bytes(need)
-                        && (!is_metal || ctx.can_hold_resident(full_packed_bytes, m))
                 };
                 let mut cand_k = if can_upgrade_partial_to_full {
                     0usize
@@ -8201,18 +8182,13 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
                         let (_, compact_ztz_gpu, _, _) =
                             ctx.rsvd_resident_peaks(0, m, padded_n, cand_k, false);
                         if ctx.can_materialize_dense_f32(m, padded_n)
-                            && ctx.can_hold_peak_bytes(
-                                accounted_res_bytes.saturating_add(dense_ztz_gpu),
-                            )
+                            && ctx.can_hold_peak_bytes(dense_ztz_gpu)
                         {
                             planned_k = cand_k;
                             target_rows = m;
                             approve_dense = true;
                             break;
-                        } else if ctx.can_hold_peak_bytes(
-                            accounted_res_bytes.saturating_add(compact_ztz_gpu),
-                        ) && (!is_metal || ctx.can_hold_resident(full_packed_bytes, m))
-                        {
+                        } else if ctx.can_hold_peak_bytes(compact_ztz_gpu) {
                             planned_k = cand_k;
                             target_rows = m;
                             approve_dense = false;
@@ -8226,8 +8202,7 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
                             cand_k,
                             true,
                         );
-                        if ctx.can_hold_peak_bytes(accounted_res_bytes.saturating_add(ztz_gpu_peak))
-                        {
+                        if ctx.can_hold_peak_bytes(ztz_gpu_peak) {
                             planned_k = cand_k;
                             target_rows = cached_rows;
                             approve_dense = false;

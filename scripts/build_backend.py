@@ -15,6 +15,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import zipfile
 import fnmatch
@@ -1232,6 +1233,17 @@ def _cuda_download_bytes(url: str, *, timeout: int = 20) -> bytes:
         return resp.read()
 
 
+def _cuda_file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
 def _cuda_download_file(
     url: str,
     out_path: Path,
@@ -1242,53 +1254,139 @@ def _cuda_download_file(
     expected_size: int | None = None,
 ) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    req = urllib.request.Request(url, headers={"User-Agent": "JanusX-BuildBackend/1.0"})
-    h = hashlib.sha256()
     tag = label or out_path.name
     mib = 1024.0 * 1024.0
+    expected_hash = expected_sha256.lower() if expected_sha256 else ""
+
+    if out_path.is_file():
+        try:
+            if expected_hash and _cuda_file_sha256(out_path) == expected_hash:
+                sz = out_path.stat().st_size
+                print(
+                    f"[build-backend]   {tag}: reusing cached archive ({sz / mib:.1f} MB)",
+                    flush=True,
+                )
+                return
+            out_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    part_path = out_path.with_name(out_path.name + ".part")
+    existing = 0
+    if part_path.is_file():
+        try:
+            existing = part_path.stat().st_size
+        except OSError:
+            existing = 0
+        if existing > 0 and expected_size and existing >= expected_size:
+            if expected_hash and _cuda_file_sha256(part_path) == expected_hash:
+                part_path.replace(out_path)
+                print(
+                    f"[build-backend]   {tag}: reusing completed partial archive ({existing / mib:.1f} MB)",
+                    flush=True,
+                )
+                return
+            part_path.unlink(missing_ok=True)
+            existing = 0
+
+    def _open_stream(offset: int):
+        headers = {"User-Agent": "JanusX-BuildBackend/1.0"}
+        if offset > 0:
+            headers["Range"] = f"bytes={offset}-"
+        req = urllib.request.Request(url, headers=headers)
+        return urllib.request.urlopen(req, timeout=timeout)
+
+    try:
+        resp = _open_stream(existing)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 416 and existing > 0 and part_path.is_file():
+            if expected_hash and _cuda_file_sha256(part_path) == expected_hash:
+                part_path.replace(out_path)
+                print(
+                    f"[build-backend]   {tag}: reusing completed partial archive ({existing / mib:.1f} MB)",
+                    flush=True,
+                )
+                return
+            part_path.unlink(missing_ok=True)
+            existing = 0
+            resp = _open_stream(0)
+        else:
+            raise
+
     t0 = time.monotonic()
     last_report_t = t0
     last_report_pct = -1
-    downloaded = 0
     total_bytes: int | None = expected_size if (expected_size and expected_size > 0) else None
-    with urllib.request.urlopen(req, timeout=timeout) as resp, out_path.open("wb") as fh:
-        raw_cl = resp.headers.get("Content-Length")
-        if raw_cl:
-            try:
-                cl_val = int(raw_cl)
-                if cl_val > 0:
-                    total_bytes = cl_val
-            except ValueError:
-                pass
-        while True:
-            chunk = resp.read(256 * 1024)
-            if not chunk:
-                break
-            fh.write(chunk)
-            h.update(chunk)
-            downloaded += len(chunk)
-            now = time.monotonic()
-            elapsed = max(now - t0, 1e-6)
-            pct = int((downloaded * 100) // total_bytes) if total_bytes else -1
-            pct_step = total_bytes is not None and pct >= last_report_pct + 10 and pct < 100
-            if (now - last_report_t) >= 2.0 or pct_step:
-                speed = (downloaded / mib) / elapsed
-                if total_bytes:
-                    pct_f = min(100.0, (downloaded * 100.0) / total_bytes)
-                    print(
-                        f"[build-backend]   {tag}: {downloaded / mib:.1f} / {total_bytes / mib:.1f} MB "
-                        f"({pct_f:.1f}%, {speed:.2f} MB/s)",
-                        flush=True,
-                    )
-                    last_report_pct = pct
-                else:
-                    print(
-                        f"[build-backend]   {tag}: {downloaded / mib:.1f} MB ({speed:.2f} MB/s)",
-                        flush=True,
-                    )
-                last_report_t = now
+    with resp:
+        status_code = getattr(resp, "status", None)
+        resuming = existing > 0 and status_code == 206
+        if resuming:
+            downloaded = existing
+            open_mode = "ab"
+            raw_cr = resp.headers.get("Content-Range", "")
+            if "/" in raw_cr:
+                try:
+                    cr_total = int(raw_cr.rsplit("/", 1)[1].strip())
+                    if cr_total > 0:
+                        total_bytes = cr_total
+                except ValueError:
+                    pass
+            elif resp.headers.get("Content-Length"):
+                try:
+                    cl_val = int(resp.headers["Content-Length"])
+                    if cl_val > 0:
+                        total_bytes = existing + cl_val
+                except ValueError:
+                    pass
+            print(
+                f"[build-backend]   {tag}: resuming from {existing / mib:.1f} MB",
+                flush=True,
+            )
+        else:
+            existing = 0
+            downloaded = 0
+            open_mode = "wb"
+            raw_cl = resp.headers.get("Content-Length")
+            if raw_cl:
+                try:
+                    cl_val = int(raw_cl)
+                    if cl_val > 0:
+                        total_bytes = cl_val
+                except ValueError:
+                    pass
+
+        session_bytes = 0
+        with part_path.open(open_mode) as fh:
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                downloaded += len(chunk)
+                session_bytes += len(chunk)
+                now = time.monotonic()
+                elapsed = max(now - t0, 1e-6)
+                pct = int((downloaded * 100) // total_bytes) if total_bytes else -1
+                pct_step = total_bytes is not None and pct >= last_report_pct + 10 and pct < 100
+                if (now - last_report_t) >= 2.0 or pct_step:
+                    speed = (session_bytes / mib) / elapsed
+                    if total_bytes:
+                        pct_f = min(100.0, (downloaded * 100.0) / total_bytes)
+                        print(
+                            f"[build-backend]   {tag}: {downloaded / mib:.1f} / {total_bytes / mib:.1f} MB "
+                            f"({pct_f:.1f}%, {speed:.2f} MB/s)",
+                            flush=True,
+                        )
+                        last_report_pct = pct
+                    else:
+                        print(
+                            f"[build-backend]   {tag}: {downloaded / mib:.1f} MB ({speed:.2f} MB/s)",
+                            flush=True,
+                        )
+                    last_report_t = now
+
     elapsed = max(time.monotonic() - t0, 1e-6)
-    speed = (downloaded / mib) / elapsed
+    speed = (session_bytes / mib) / elapsed
     if total_bytes:
         pct_f = min(100.0, (downloaded * 100.0) / total_bytes)
         print(
@@ -1301,11 +1399,13 @@ def _cuda_download_file(
             f"[build-backend]   {tag}: {downloaded / mib:.1f} MB ({speed:.2f} MB/s, {elapsed:.1f}s)",
             flush=True,
         )
-    actual = h.hexdigest().lower()
-    if expected_sha256 and actual != expected_sha256.lower():
+    actual = _cuda_file_sha256(part_path)
+    if expected_hash and actual != expected_hash:
+        part_path.unlink(missing_ok=True)
         raise RuntimeError(
             f"SHA-256 mismatch for {url}: expected {expected_sha256}, got {actual}"
         )
+    part_path.replace(out_path)
 
 
 def _cuda_extract_archive_strip_top(archive_path: Path, dest_root: Path) -> None:
@@ -1384,48 +1484,65 @@ def _ensure_cached_cuda_redist(version: str, plat: str) -> Path:
             pass
 
     cache_base.mkdir(parents=True, exist_ok=True)
+    dl_dir = cache_base / "archives" / f"{version}-{plat}"
+    dl_dir.mkdir(parents=True, exist_ok=True)
     manifest_url = f"{_CUDA_REDIST_BASE_URL}/redistrib_{version}.json"
-    print(
-        f"[build-backend] fetching minimal CUDA {version} ({plat}) redist manifest...",
-        flush=True,
-    )
-    manifest = json.loads(_cuda_download_bytes(manifest_url, timeout=20).decode("utf-8"))
+    manifest_cache = dl_dir / f"redistrib_{version}.json"
+    manifest = None
+    if manifest_cache.is_file():
+        try:
+            manifest = json.loads(manifest_cache.read_text(encoding="utf-8"))
+            print(
+                f"[build-backend] reusing cached CUDA {version} ({plat}) redist manifest",
+                flush=True,
+            )
+        except (OSError, ValueError):
+            manifest = None
+    if not isinstance(manifest, dict):
+        print(
+            f"[build-backend] fetching minimal CUDA {version} ({plat}) redist manifest...",
+            flush=True,
+        )
+        raw_manifest = _cuda_download_bytes(manifest_url, timeout=20)
+        manifest = json.loads(raw_manifest.decode("utf-8"))
+        try:
+            manifest_cache.write_bytes(raw_manifest)
+        except OSError:
+            pass
 
     staging_dir = Path(tempfile.mkdtemp(prefix=f".staging-{version}-{plat}-", dir=str(cache_base)))
     try:
-        with tempfile.TemporaryDirectory(prefix="janusx_cuda_dl_") as dl_td:
-            dl_dir = Path(dl_td)
-            for comp in _CUDA_REDIST_COMPONENTS:
-                comp_entry = manifest.get(comp)
-                if not isinstance(comp_entry, dict):
-                    raise RuntimeError(f"Component {comp!r} missing from {manifest_url}")
-                plat_entry = comp_entry.get(plat)
-                if not isinstance(plat_entry, dict):
-                    raise RuntimeError(
-                        f"Platform {plat!r} missing for {comp!r} in {manifest_url}"
-                    )
-                rel_path = str(plat_entry["relative_path"]).lstrip("/")
-                sha256 = str(plat_entry.get("sha256", ""))
-                raw_size = plat_entry.get("size")
-                try:
-                    expected_size = int(raw_size) if raw_size is not None else None
-                except (TypeError, ValueError):
-                    expected_size = None
-                url = f"{_CUDA_REDIST_BASE_URL}/{rel_path}"
-                out_file = dl_dir / Path(rel_path).name
-                print(
-                    f"[build-backend] downloading CUDA {version} component {comp}: {out_file.name}",
-                    flush=True,
+        for comp in _CUDA_REDIST_COMPONENTS:
+            comp_entry = manifest.get(comp)
+            if not isinstance(comp_entry, dict):
+                raise RuntimeError(f"Component {comp!r} missing from {manifest_url}")
+            plat_entry = comp_entry.get(plat)
+            if not isinstance(plat_entry, dict):
+                raise RuntimeError(
+                    f"Platform {plat!r} missing for {comp!r} in {manifest_url}"
                 )
-                _cuda_download_file(
-                    url,
-                    out_file,
-                    sha256,
-                    timeout=60,
-                    label=comp,
-                    expected_size=expected_size,
-                )
-                _cuda_extract_archive_strip_top(out_file, staging_dir)
+            rel_path = str(plat_entry["relative_path"]).lstrip("/")
+            sha256 = str(plat_entry.get("sha256", ""))
+            raw_size = plat_entry.get("size")
+            try:
+                expected_size = int(raw_size) if raw_size is not None else None
+            except (TypeError, ValueError):
+                expected_size = None
+            url = f"{_CUDA_REDIST_BASE_URL}/{rel_path}"
+            out_file = dl_dir / Path(rel_path).name
+            print(
+                f"[build-backend] downloading CUDA {version} component {comp}: {out_file.name}",
+                flush=True,
+            )
+            _cuda_download_file(
+                url,
+                out_file,
+                sha256,
+                timeout=60,
+                label=comp,
+                expected_size=expected_size,
+            )
+            _cuda_extract_archive_strip_top(out_file, staging_dir)
 
         if not _is_valid_cuda_root(staging_dir, plat, require_static_cudart=True):
             raise RuntimeError(
@@ -1436,6 +1553,7 @@ def _ensure_cached_cuda_redist(version: str, plat: str) -> Path:
         # Atomically promote staging_dir -> dest_root; tolerate a concurrent build finishing first.
         if marker_path.is_file() and _is_valid_cuda_root(dest_root, plat, require_static_cudart=True):
             shutil.rmtree(staging_dir, ignore_errors=True)
+            shutil.rmtree(dl_dir, ignore_errors=True)
             return dest_root
         if dest_root.exists():
             shutil.rmtree(dest_root, ignore_errors=True)
@@ -1444,8 +1562,10 @@ def _ensure_cached_cuda_redist(version: str, plat: str) -> Path:
         except OSError:
             if marker_path.is_file() and _is_valid_cuda_root(dest_root, plat, require_static_cudart=True):
                 shutil.rmtree(staging_dir, ignore_errors=True)
+                shutil.rmtree(dl_dir, ignore_errors=True)
                 return dest_root
             raise
+        shutil.rmtree(dl_dir, ignore_errors=True)
         print(
             f"[build-backend] cached minimal CUDA {version} ({plat}) at {dest_root}",
             flush=True,

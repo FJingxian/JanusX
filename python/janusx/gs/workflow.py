@@ -3972,7 +3972,7 @@ def _emit_gs_trait_header(
     _emit_report_kv(
         report_logger,
         "Trait Mode",
-        f"CV={cv_text} | TOP={'on' if bool(top_enabled) else 'off'}",
+        f"CV={cv_text}" + (" | TOP=on" if top_enabled else ""),
     )
     _emit_report_kv(report_logger, "Trait Models", _format_gs_models_executed(methods))
 
@@ -19480,18 +19480,6 @@ def parse_args(argv: typing.Optional[list[str]] = None):
             "and disk usage."
         ),
     )
-    # optional_group.add_argument(
-    #     "-select","--select",
-    #     type=str,
-    #     nargs="?",
-    #     const=_SELECT_INTERACTIVE_SENTINEL,
-    #     default=None,
-    #     help=(
-    #         "TOP target trait values for ranking. "
-    #         "Accepts a comma list (e.g. 180,200,121), or a target-value file "
-    #         "(phenotype-like table). If provided without a value, interactive input is used."
-    #     ),
-    # )
     optional_group.add_argument(
         "--model-select",
         type=str,
@@ -20018,14 +20006,6 @@ def parse_args(argv: typing.Optional[list[str]] = None):
             )
         if os.path.isfile(model_path) and not str(model_path).lower().endswith(".jxmodel"):
             parser.error(f"--model must point to a .jxmodel file (got: {model_path})")
-    # if args.select is not None:
-    #     if str(args.select).strip() == _SELECT_INTERACTIVE_SENTINEL:
-    #         args.select = _SELECT_INTERACTIVE_SENTINEL
-    #     else:
-    #         target = str(args.select).strip()
-    #         if target == "":
-    #             parser.error("--select must not be empty.")
-    #         args.select = target
     if int(args.top_exact_threshold) <= 0:
         parser.error("--top-exact-threshold must be > 0.")
     if int(args.top_max_iter) <= 0:
@@ -20709,18 +20689,6 @@ def _run_gs_pipeline_impl_body(
                 else "off"
             )
         )
-        ld_cfg = (
-            args.ldprune_spec.label()
-            if getattr(args, "ldprune_spec", None) is not None
-            else "off"
-        )
-        if args.hash_dim is None:
-            hash_cfg = "off"
-        else:
-            hash_cfg = (
-                f"k={int(args.hash_dim)}, seed={int(args.hash_seed)}, "
-                f"std={'on' if (not bool(args.hash_raw)) else 'off'}"
-            )
         model_rows: list[tuple[str, object]] = []
         for i, m in enumerate(methods, start=1):
             detail = ""
@@ -20757,81 +20725,63 @@ def _run_gs_pipeline_impl_body(
             auto_requested=bool(gs_memory_auto_requested),
             resolved=bool(args.memory is not None),
         )
-        route_tags: list[str] = []
-        if ibd_mode:
-            route_tags.append("IBD (.jhibd)")
-        elif gfile_is_plink:
-            route_tags.append("PLINK")
-        elif input_vcf_hmp_requested:
-            route_tags.append("VCF/HMP")
-        elif file_input_requested:
-            route_tags.append("FILE")
-        else:
-            route_tags.append("Generic")
-        if packed_preprocess_requested and (not gfile_is_plink):
-            route_tags.append("cache->PLINK")
-        elif file_memmap_preferred:
-            route_tags.append("memmap-preferred")
-        genotype_route_cfg = " | ".join(route_tags)
         top_cfg = (
             f"on ({str(args.model_select_metric).strip().lower()})"
             if top_enabled
-            else "off"
+            else None
         )
         if terminal_rich:
+            input_rows = [
+                ("Genotype", gfile),
+                ("Phenotype", args.pheno),
+                ("Trait/Pcol", ncol_cfg),
+            ]
+            if args.intrans:
+                input_rows.append(("Phenotype transform", "inverse-normal"))
+            filter_rows: list[tuple[str, object]] = [
+                ("MAF", float(args.maf)),
+                ("Missing", float(args.geno)),
+            ]
+            ldprune_config = getattr(args, "ldprune_spec", None)
+            if ldprune_config is not None:
+                filter_rows.append(("LD prune", ldprune_config.label()))
+            if args.hash_dim is not None:
+                filter_rows.append(
+                    (
+                        "Hash",
+                        f"k={int(args.hash_dim)}, seed={int(args.hash_seed)}, "
+                        f"std={'off' if args.hash_raw else 'on'}",
+                    )
+                )
+            runtime_rows = [
+                (
+                    "Threads",
+                    format_requested_thread_usage(
+                        requested_threads=int(requested_threads),
+                        using_threads=int(args.thread),
+                        detected_threads=int(detected_threads),
+                    ),
+                ),
+                ("Memory", memory_cfg),
+                ("CV", cv_cfg),
+                (
+                    "Train prediction",
+                    "All" if args.limit_predtrain is None else int(args.limit_predtrain),
+                ),
+            ]
+            if model_mode:
+                runtime_rows.append(("Model mode", "on"))
+            if top_cfg is not None:
+                runtime_rows.append(("TOP", top_cfg))
             emit_cli_configuration(
                 terminal_logger,
                 app_title="JanusX - GS",
                 config_title="GS CONFIG",
                 host=socket.gethostname(),
                 sections=[
-                    (
-                        "Input",
-                        [
-                            ("Genotype", gfile),
-                            ("Phenotype", args.pheno),
-                            ("Trait/Pcol", ncol_cfg),
-                            (
-                                "Phenotype transform",
-                                (
-                                    "inverse-normal"
-                                    if bool(getattr(args, "intrans", False))
-                                    else "none"
-                                ),
-                            ),
-                            ("Route", genotype_route_cfg),
-                        ],
-                    ),
-                    (
-                        "Data filters",
-                        [
-                            ("MAF", float(args.maf)),
-                            ("Missing", float(args.geno)),
-                            ("LD prune", ld_cfg),
-                            ("Hash", hash_cfg),
-                        ],
-                    ),
-                    (
-                        "Runtime",
-                        [
-                            (
-                                "Threads",
-                                format_requested_thread_usage(
-                                    requested_threads=int(requested_threads),
-                                    using_threads=int(args.thread),
-                                    detected_threads=int(detected_threads),
-                                ),
-                            ),
-                            ("Memory", memory_cfg),
-                            ("CV", cv_cfg),
-                            ("Model mode", ("on" if model_mode else "off")),
-                            ("TOP", top_cfg),
-                            (
-                                "Train prediction",
-                                ("All" if args.limit_predtrain is None else int(args.limit_predtrain)),
-                            ),
-                        ],
-                    ),
+                    ("Input", input_rows),
+                    ("Data filters", filter_rows),
+                    ("Runtime", runtime_rows),
                     ("Enabled models", model_rows),
                 ],
                 footer_rows=[("Output prefix", outprefix)],
@@ -20856,15 +20806,8 @@ def _run_gs_pipeline_impl_body(
         _emit_report_kv(report_logger, "Genotype File", format_config_value_for_display("Genotype File", gfile))
         _emit_report_kv(report_logger, "Phenotype File", format_config_value_for_display("Phenotype File", args.pheno))
         _emit_report_kv(report_logger, "Trait Cols", ncol_cfg)
-        _emit_report_kv(
-            report_logger,
-            "Phenotype Transform",
-            (
-                "Inverse-normal rank transform"
-                if bool(getattr(args, "intrans", False))
-                else "None"
-            ),
-        )
+        if args.intrans:
+            _emit_report_kv(report_logger, "Phenotype Transform", "Inverse-normal rank transform")
         _emit_report_kv(report_logger, "Models Executed", _format_gs_models_executed(methods))
         _emit_report_kv(
             report_logger,
@@ -20873,8 +20816,8 @@ def _run_gs_pipeline_impl_body(
         )
         _emit_report_kv(report_logger, "Decode Block", memory_cfg)
         _emit_report_kv(report_logger, "CV Mode", cv_cfg)
-        _emit_report_kv(report_logger, "TOP", top_cfg)
-        _emit_report_kv(report_logger, "Input Route", genotype_route_cfg)
+        if top_cfg is not None:
+            _emit_report_kv(report_logger, "TOP", top_cfg)
         if model_mode:
             _emit_report_kv(
                 report_logger,
@@ -24659,7 +24602,6 @@ def _run_gs_pipeline_impl_body(
                 std_vec = np.asarray(std_pack.get("std", []), dtype=np.float64).reshape(-1)
                 target_values, target_source = _resolve_top_target_values(
                     select_arg=None,
-                    # select_arg=(None if args.select is None else str(args.select)),
                     trait_names=top_traits,
                     trait_mean=mean_vec,
                     trait_std=std_vec,

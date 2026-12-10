@@ -140,7 +140,7 @@ from janusx.script._common.genoio import (
 )
 from janusx.script._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from janusx.script._common.outprefix import resolve_output_prefix
-from janusx.script._common.cli_ranges import normalize_chromosome_key, parse_cli_range
+from janusx.script._common.cli_ranges import normalize_chromosome_key, parse_cli_range, parse_cli_ranges
 from janusx.script._common.pathcheck import (
     ensure_all_true,
     ensure_file_exists,
@@ -2036,6 +2036,40 @@ def _display_path(path: str) -> str:
     return out
 
 
+def _display_filename(path: object) -> str:
+    """Return only the file/prefix basename without leading directory folders."""
+    text = str(path if path is not None else "").strip()
+    if text == "":
+        return text
+    norm = text.replace("\\", "/").rstrip("/")
+    if norm == "":
+        return text
+    return os.path.basename(norm) or norm
+
+
+def _format_gwas_covariates_display(
+    cov_items: object,
+    qcov_opt: object,
+) -> Optional[str]:
+    parts: list[str] = []
+    if cov_items:
+        for item in cov_items:
+            token = str(item).strip()
+            if token == "":
+                continue
+            try:
+                is_site_token = _parse_cov_site_token(token) is not None
+            except Exception:
+                is_site_token = False
+            parts.append(token if is_site_token else _display_filename(token))
+    qdim = _parse_qcov_dim(qcov_opt)
+    if qdim > 0:
+        parts.append(f"PC{qdim} from GRM")
+    if not parts:
+        return None
+    return "; ".join(parts)
+
+
 def latest_genotype_mtime(genofile: str) -> Union[float, None]:
     """
     Return the latest modification time of genotype input files.
@@ -2228,22 +2262,33 @@ def _validate_qcov_dim_for_n(qdim: int, n_samples: int) -> None:
         )
 
 
+_SCAN_BIMRANGE_WHOLE_CHROM_END_BP = 2_147_483_647
+
+
 def _normalize_bimrange_chr(value: object) -> str:
     return normalize_chromosome_key(value)
 
 
-def _parse_scan_bimrange(value: object) -> tuple[str, int, int]:
-    parsed = parse_cli_range(value, allow_chrom_only=False)
+def _normalized_range_to_scan_tuple(parsed) -> tuple[str, int, int]:
     if parsed.start is None or parsed.end is None:
-        raise ValueError(
-            f"Invalid -bimrange/--bimrange format: {value}. "
-            "Use chr:start-end (or chr:start:end)."
-        )
+        return parsed.chrom_original, 0, _SCAN_BIMRANGE_WHOLE_CHROM_END_BP
     return parsed.chrom_original, int(parsed.start), int(parsed.end)
+
+
+def _parse_scan_bimrange(value: object) -> tuple[str, int, int]:
+    parsed = parse_cli_range(value, allow_chrom_only=True)
+    return _normalized_range_to_scan_tuple(parsed)
+
+
+def _parse_scan_bimranges(values: object) -> list[tuple[str, int, int]]:
+    parsed_items = parse_cli_ranges(values, allow_chrom_only=True)
+    return [_normalized_range_to_scan_tuple(item) for item in parsed_items]
 
 
 def _format_scan_bimrange(item: tuple[str, int, int]) -> str:
     chrom, start, end = item
+    if int(start) == 0 and int(end) >= _SCAN_BIMRANGE_WHOLE_CHROM_END_BP:
+        return str(chrom)
     return f"{str(chrom)}:{int(start)}-{int(end)}"
 
 
@@ -7402,8 +7447,9 @@ def parse_args(argv: Optional[list[str]] = None):
         optional_group.add_argument(
             "-bimrange", "--bimrange", type=str, action="append", default=None,
             help=(
-                "DEV: restrict only the final GWAS scan to one or more BIM ranges "
-                "(chr:start-end or chr:start:end; Mb by default, large integers treated as bp). "
+                "DEV: restrict only the final GWAS scan to one or more chromosomes or BIM ranges "
+                "(chr, chr:start-end, or chr:start:end; comma-separated or repeatable; "
+                "Mb by default, large integers treated as bp). "
                 "GRM / PCA / covariate preparation still uses the full genotype."
             ),
         )
@@ -7603,9 +7649,8 @@ def parse_args(argv: Optional[list[str]] = None):
     except ValueError as e:
         parser.error(str(e))
     try:
-        args.bimrange_ranges = [
-            _parse_scan_bimrange(x) for x in list(getattr(args, "bimrange", None) or [])
-        ]
+        raw_bimranges = getattr(args, "bimrange", None)
+        args.bimrange_ranges = _parse_scan_bimranges(raw_bimranges) if raw_bimranges else []
     except ValueError as e:
         parser.error(str(e))
     if int(args.farmcpu_iter) < 1:
@@ -8380,57 +8425,30 @@ def _run_gwas_pipeline_impl(
         qcov_needs_grm = _gwas_qcov_prefers_grm_route(args.qcov, int(len(preinspect_ids)))
 
     if log:
-        lm_lmm_pread_requested = bool(
-            set(requested_stream_models) & {"lm", "lmm", "lmm2"}
-        )
-        packed_auto_mode = bool(fast_mode)
-        packed_route_status_preflight = _format_gwas_packed_route_status(
-            gfile=str(gfile),
-            args=args,
-            farmcpu_auto_fast=bool(farmcpu_auto_fast),
-            algwas_auto_fast=bool(algwas_auto_fast),
-            requested_stream_models=list(requested_stream_models),
-            qtn_input_requested=bool(qtn_input_requested),
-        )
         memory_cfg = _format_gwas_memory_cfg(
             args.memory,
             auto_requested=bool(getattr(args, "_memory_auto_requested", False)),
         )
-        if file_fast_rust_mode:
-            bed_backend_policy = (
-                "mixed (PREAD for sequential LM/LMM scans; packed for FarmCPU/ALGWAS; FILE->BED cache)"
-                if lm_lmm_pread_requested
-                else "mixed (memmap default; packed only for FarmCPU/ALGWAS; FILE->BED cache)"
-            )
-        else:
-            if packed_auto_mode:
-                bed_backend_policy = (
-                    "mixed (PREAD for sequential LM/LMM scans; packed for FarmCPU/ALGWAS)"
-                    if lm_lmm_pread_requested
-                    else "mixed (memmap default; packed only for FarmCPU/ALGWAS)"
-                )
-            else:
-                bed_backend_policy = (
-                    "PREAD for sequential LM/LMM scans; mmap for other BED paths"
-                    if lm_lmm_pread_requested
-                    else "memmap (default)"
-                )
+        covariates_cfg = _format_gwas_covariates_display(args.cov, args.qcov)
         cfg_rows: list[tuple[str, object]] = [
-            ("Genotype file", gfile),
-            ("Phenotype file", args.pheno),
+            ("Genotype file", _display_filename(gfile)),
+            ("Phenotype file", _display_filename(args.pheno)),
             ("Phenotype cols", args.ncol if args.ncol is not None else "All"),
-            ("BED backend", bed_backend_policy),
-            ("Packed route", packed_route_status_preflight),
             ("Models", _format_gwas_models_executed(args, show_device_candidate=True)),
-            ("GRM option", args.grm),
-            ("Q option", args.qcov),
-            ("MAF threshold", args.maf),
-            ("Miss threshold", args.geno),
-            ("Memory", memory_cfg),
+            ("GRM option", _display_filename(args.grm)),
         ]
+        if covariates_cfg:
+            cfg_rows.append(("Covariates", covariates_cfg))
+        cfg_rows.extend(
+            [
+                ("MAF threshold", args.maf),
+                ("Miss threshold", args.geno),
+                ("Memory", memory_cfg),
+            ]
+        )
         if qtn_input_requested and (args.farmcpu or args.algwas):
             _qtn_kind, _qtn_path, _ = _qtn_source_from_args(args) or ("", "", None)
-            cfg_rows.append(("QTN stage1 input", f"{_qtn_kind}:{_qtn_path}"))
+            cfg_rows.append(("QTN stage1 input", f"{_qtn_kind}:{_display_filename(_qtn_path)}"))
         if len(scan_bimranges) > 0:
             cfg_rows.append(("Scan bimrange", _format_scan_bimrange_summary(scan_bimranges)))
         if float(args.het) < 1.0:
@@ -8449,8 +8467,6 @@ def _run_gwas_pipeline_impl(
                     ),
                 ]
             )
-        if args.cov:
-            cfg_rows.append(("Covariates", "; ".join(str(x) for x in args.cov)))
         if _gwas_splmm_requested(args):
             cfg_rows.append(("SparseLMM sparse", True))
         footer_rows: list[tuple[str, object]] = [
@@ -8462,7 +8478,7 @@ def _run_gwas_pipeline_impl(
                     detected_threads=int(detected_threads),
                 ),
             ),
-            ("Output prefix", outprefix),
+            ("Output prefix", _display_filename(outprefix)),
         ]
         if terminal_rich:
             emit_cli_configuration(
@@ -8492,8 +8508,8 @@ def _run_gwas_pipeline_impl(
         )
         report_logger.info("")
         _emit_report_block(report_logger, "Configuration")
-        _emit_report_kv(report_logger, "Genotype File", _display_path(str(gfile)))
-        _emit_report_kv(report_logger, "Phenotype File", _display_path(str(args.pheno)))
+        _emit_report_kv(report_logger, "Genotype File", _display_filename(gfile))
+        _emit_report_kv(report_logger, "Phenotype File", _display_filename(args.pheno))
         _emit_report_kv(
             report_logger,
             "Phenotype Cols",
@@ -8509,34 +8525,30 @@ def _run_gwas_pipeline_impl(
             ),
         )
         _emit_report_kv(report_logger, "Models Executed", _format_gwas_models_executed(args))
-        # Keep the parsed PC/Q setting visible in the regular configuration
-        # block as well as the optional advanced block.  In non-interactive
-        # runs the rich terminal configuration is not rendered, so this is
-        # the only early confirmation that ``-q 10`` was accepted.
-        _emit_report_kv(report_logger, "Q Option", args.qcov)
+        if covariates_cfg:
+            _emit_report_kv(report_logger, "Covariates", covariates_cfg)
         _emit_report_kv(
             report_logger,
             "Thresholds",
             f"MAF={float(args.maf):g} | Miss={float(args.geno):g}",
         )
         _emit_report_kv(report_logger, "Decode Block", memory_cfg)
-        _emit_report_kv(report_logger, "Output Prefix", _display_path(str(outprefix)))
-        _emit_report_kv(
-            report_logger,
-            "Packed Route",
-            packed_route_status_preflight,
-        )
+        _emit_report_kv(report_logger, "Output Prefix", _display_filename(outprefix))
         report_logger.info("")
         _emit_report_block(report_logger, "Command")
         cmd_text = _gwas_invocation_command(argv)
         report_logger.info(f"  {cmd_text}")
         advanced_config_rows: list[tuple[str, object]] = [
-            ("BED Backend", bed_backend_policy),
-            ("GRM Option", args.grm),
-            ("Q Option", args.qcov),
-            ("Memory", memory_cfg),
-            ("Force Model", bool(args.force_model)),
+            ("GRM Option", _display_filename(args.grm)),
         ]
+        if covariates_cfg:
+            advanced_config_rows.append(("Covariates", covariates_cfg))
+        advanced_config_rows.extend(
+            [
+                ("Memory", memory_cfg),
+                ("Force Model", bool(args.force_model)),
+            ]
+        )
         if bool(getattr(args, "intrans", False)):
             advanced_config_rows.append(
                 ("Phenotype Transform", "inverse-normal rank transform")
@@ -8549,8 +8561,6 @@ def _run_gwas_pipeline_impl(
             advanced_config_rows.append(
                 ("Het Filter", f"het<={float(args.het):g}")
             )
-        if args.cov:
-            advanced_config_rows.append(("Covariates", "; ".join(str(x) for x in args.cov)))
         if _gwas_splmm_requested(args):
             splmm_run_desc = "; ".join(
                 (
@@ -8561,7 +8571,7 @@ def _run_gwas_pipeline_impl(
                 for cfg in _gwas_splmm_run_configs(args)
             )
             advanced_config_rows.append(("SparseLMM Runs", splmm_run_desc))
-            advanced_config_rows.append(("Sparse GRM Input", str(getattr(args, "grm_sparse", "1"))))
+            advanced_config_rows.append(("Sparse GRM Input", _display_filename(getattr(args, "grm_sparse", "1"))))
         if args.farmcpu:
             advanced_config_rows.extend(
                 [
@@ -9012,23 +9022,21 @@ def _run_gwas_pipeline_impl(
                             else f"{ml_prefix}.bed"
                         )
                         est_packed_bytes: Optional[int] = None
-                        if preinspect_ids is not None and preinspect_n_snps is not None:
-                            est_packed_bytes = ((int(len(preinspect_ids)) + 3) // 4) * int(preinspect_n_snps)
-                        elif ml_kind == "bfile" and os.path.isfile(memload_src):
-                            est_packed_bytes = max(0, int(os.path.getsize(memload_src)) - 3)
-                        elif ml_kind == "pfile" and os.path.isfile(memload_src):
+                        if ml_kind == "pfile" and os.path.isfile(memload_src):
                             try:
                                 with open(memload_src, "rb") as _pg_fh:
-                                    _pg_hdr = _pg_fh.read(11)
+                                    _pg_hdr = _pg_fh.read(3)
                                 if len(_pg_hdr) >= 3 and _pg_hdr[0:2] == b"\x6c\x1b":
                                     if _pg_hdr[2] == 0x01:
                                         est_packed_bytes = max(0, int(os.path.getsize(memload_src)) - 3)
-                                    elif len(_pg_hdr) >= 11 and _pg_hdr[2] in (0x02, 0x10):
-                                        _pg_m = int.from_bytes(_pg_hdr[3:7], "little")
-                                        _pg_n = int.from_bytes(_pg_hdr[7:11], "little")
-                                        est_packed_bytes = ((_pg_n + 3) // 4) * _pg_m
+                                    elif _pg_hdr[2] in (0x02, 0x10):
+                                        est_packed_bytes = int(os.path.getsize(memload_src))
                             except OSError:
                                 est_packed_bytes = None
+                        elif preinspect_ids is not None and preinspect_n_snps is not None:
+                            est_packed_bytes = ((int(len(preinspect_ids)) + 3) // 4) * int(preinspect_n_snps)
+                        elif ml_kind == "bfile" and os.path.isfile(memload_src):
+                            est_packed_bytes = max(0, int(os.path.getsize(memload_src)) - 3)
                         est_meta_bytes = 0
                         if ml_kind == "pfile":
                             for _meta_cand in (f"{ml_prefix}.pvar.zst", f"{ml_prefix}.pvar"):

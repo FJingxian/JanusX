@@ -786,8 +786,9 @@ fn lmm_gpu_enabled() -> bool {
 fn resolve_lmm_gpu_context(
     m_hint: usize,
     n: usize,
+    gm: PackedGeneticModel,
 ) -> PyResult<Option<Arc<crate::bed2bit_gpu::Bed2BitGpuContext>>> {
-    if !lmm_gpu_enabled() || m_hint == 0 || n == 0 {
+    if gm != PackedGeneticModel::Add || !lmm_gpu_enabled() || m_hint == 0 || n == 0 {
         return Ok(None);
     }
     crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(m_hint, n, n)
@@ -2527,7 +2528,7 @@ pub fn lmm_reml_assoc_bed_to_tsv_f32<'py>(
         .as_ref()
         .map(|pm| pm.row_indices.len())
         .unwrap_or_else(|| rotate_block_rows.max(512));
-    let gpu_ctx = resolve_lmm_gpu_context(m_hint, n)?;
+    let gpu_ctx = resolve_lmm_gpu_context(m_hint, n, gm)?;
     py.detach(move || -> Result<usize, String> {
         let assoc_threads = stage_assoc_threads_or(threads, threads);
         let assoc_pool = get_cached_pool(assoc_threads).map_err(|e| format!("{e}"))?;
@@ -2836,7 +2837,7 @@ pub fn lmm_reml_lmm2_assoc_bed_to_tsv_f32<'py>(
         .as_ref()
         .map(|pm| pm.row_indices.len())
         .unwrap_or_else(|| rotate_block_rows.max(512));
-    let gpu_ctx = resolve_lmm_gpu_context(m_hint, n)?;
+    let gpu_ctx = resolve_lmm_gpu_context(m_hint, n, gm)?;
     py.detach(move || -> Result<usize, String> {
         let null_opt_t0 = Instant::now();
         let nullml_val = if let Some(v) = nullml {
@@ -3160,7 +3161,7 @@ pub fn lmm_reml_assoc_packed_f32<'py>(
         progress_every.max(1)
     };
     let stage_timing = env_truthy("JX_LMM_PACKED_STAGE_TIMING");
-    let gpu_ctx = resolve_lmm_gpu_context(m, n)?;
+    let gpu_ctx = resolve_lmm_gpu_context(m, n, gm)?;
 
     py.detach(move || -> PyResult<()> {
         let total_t0 = Instant::now();
@@ -3609,7 +3610,7 @@ pub fn lmm_reml_assoc_packed_f32_to_tsv<'py>(
     };
     let stage_timing = env_truthy("JX_LMM_PACKED_STAGE_TIMING");
     let out_tsv_path = out_tsv.to_string();
-    let gpu_ctx = resolve_lmm_gpu_context(m, n)?;
+    let gpu_ctx = resolve_lmm_gpu_context(m, n, gm)?;
 
     py.detach(move || -> PyResult<()> {
         let total_t0 = Instant::now();

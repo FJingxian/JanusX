@@ -9,62 +9,74 @@
 # The resulting libjx_ascend_bed2bit_ops.so is loaded automatically via dlopen
 # by src/bed2bit_gpu/ascend_bridge.cpp (or explicitly via JX_ASCEND_OPS_LIB).
 
-set -euo pipefail
+# If invoked via `sh scripts/build_ascend_ops.sh` (e.g. dash on Ubuntu/Debian),
+# re-exec under bash so CANN's set_env.sh and pipefail work reliably.
+if [ -z "${BASH_VERSION:-}" ] && [ -f "$0" ] && command -v bash >/dev/null 2>&1; then
+    exec bash "$0" "$@"
+fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+set -eu
+if [ -n "${BASH_VERSION:-}" ]; then
+    set -o pipefail
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 KERNEL_SRC="${REPO_ROOT}/src/bed2bit_gpu/ascend_bed2bit_unpack.cpp"
 MAX6_KERNEL_SRC="${REPO_ROOT}/src/bed2bit_gpu/ascend_max6_bitset.cpp"
 OUT_DIR="${1:-${REPO_ROOT}/python/janusx}"
 
 ASCEND_HOME="${ASCEND_TOOLKIT_HOME:-${ASCEND_HOME_PATH:-}}"
-if [[ -z "${ASCEND_HOME}" || ! -d "${ASCEND_HOME}" ]]; then
-    CAND_DIRS=("/usr/local/Ascend/ascend-toolkit/latest" "/usr/local/Ascend/cann")
-    if [[ -n "${HOME:-}" ]]; then
-        CAND_DIRS+=("${HOME}/Ascend/ascend-toolkit/latest" "${HOME}/Ascend/cann")
-    fi
-    for cand in "${CAND_DIRS[@]}"; do
-        if [[ -d "${cand}" ]]; then
+if [ -z "${ASCEND_HOME}" ] || [ ! -d "${ASCEND_HOME}" ]; then
+    for cand in \
+        "/usr/local/Ascend/ascend-toolkit/latest" \
+        "/usr/local/Ascend/cann" \
+        "${HOME:+${HOME}/Ascend/ascend-toolkit/latest}" \
+        "${HOME:+${HOME}/Ascend/cann}"; do
+        if [ -n "${cand}" ] && [ -d "${cand}" ]; then
             ASCEND_HOME="${cand}"
             break
         fi
     done
 fi
-if [[ -z "${ASCEND_HOME}" || ! -d "${ASCEND_HOME}" ]]; then
+if [ -z "${ASCEND_HOME}" ] || [ ! -d "${ASCEND_HOME}" ]; then
     echo "ERROR: Ascend CANN toolkit not found (checked /usr/local/Ascend and \$HOME/Ascend). Source set_env.sh or set ASCEND_TOOLKIT_HOME." >&2
     exit 1
 fi
 
 # Auto-source CANN set_env.sh when running without a pre-initialized shell.
-if [[ -z "${ASCEND_OPP_PATH:-}" || -z "${ASCEND_AICPU_PATH:-}" ]]; then
+if [ -z "${ASCEND_OPP_PATH:-}" ] || [ -z "${ASCEND_AICPU_PATH:-}" ]; then
     for env_sh in \
         "$(dirname "${ASCEND_HOME}")/set_env.sh" \
         "${ASCEND_HOME}/set_env.sh"; do
-        if [[ -f "${env_sh}" ]]; then
+        if [ -f "${env_sh}" ]; then
             echo "[build_ascend_ops] Sourcing CANN environment: ${env_sh}"
             set +eu
             # shellcheck disable=SC1090
-            source "${env_sh}"
-            set -euo pipefail
+            . "${env_sh}"
+            set -eu
+            if [ -n "${BASH_VERSION:-}" ]; then
+                set -o pipefail
+            fi
             break
         fi
     done
 fi
 
-if [[ -d "${ASCEND_HOME}/compiler/ccec_compiler/bin" ]]; then
+if [ -d "${ASCEND_HOME}/compiler/ccec_compiler/bin" ]; then
     export PATH="${ASCEND_HOME}/compiler/ccec_compiler/bin:${PATH}"
 fi
 for lib_dir in "${ASCEND_HOME}/lib64" "${ASCEND_HOME}/runtime/lib64"; do
-    if [[ -d "${lib_dir}" ]]; then
+    if [ -d "${lib_dir}" ]; then
         export LD_LIBRARY_PATH="${lib_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
     fi
 done
 
 # Auto-detect local NPU SoC when SOC_VERSION is not explicitly provided.
-if [[ -z "${SOC_VERSION:-}" ]] && command -v npu-smi >/dev/null 2>&1; then
+if [ -z "${SOC_VERSION:-}" ] && command -v npu-smi >/dev/null 2>&1; then
     RAW_SOC="$(npu-smi info 2>/dev/null | awk -F'|' '/^\|[[:space:]]*[0-9]+[[:space:]]+/ { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); split($2, a, /[[:space:]]+/); if (a[2] != "") { print a[2]; exit } }' || true)"
-    if [[ -n "${RAW_SOC}" ]]; then
-        RAW_SOC="${RAW_SOC//-/_}"
+    if [ -n "${RAW_SOC}" ]; then
+        RAW_SOC="$(printf '%s' "${RAW_SOC}" | tr '-' '_')"
         case "${RAW_SOC}" in
             Ascend*) SOC_VERSION="${RAW_SOC}" ;;
             910*|310*) SOC_VERSION="Ascend${RAW_SOC}" ;;
@@ -97,13 +109,13 @@ for cand in \
     "${ASCEND_HOME}/compiler/tikcpp/ascendc_kernel_cmake" \
     "${ASCEND_HOME}/tools/tikcpp/ascendc_kernel_cmake" \
     "${ASCEND_HOME}/atc/tikcpp/ascendc_kernel_cmake"; do
-    if [[ -f "${cand}/ascendc.cmake" ]]; then
+    if [ -f "${cand}/ascendc.cmake" ]; then
         ASCENDC_CMAKE_DIR="${cand}"
         break
     fi
 done
 
-if [[ -n "${ASCENDC_CMAKE_DIR}" ]] && command -v cmake >/dev/null 2>&1; then
+if [ -n "${ASCENDC_CMAKE_DIR}" ] && command -v cmake >/dev/null 2>&1; then
     echo "[build_ascend_ops] Building with CANN ascendc_library CMake (${SOC_VERSION})..."
     cat > "${BUILD_DIR}/CMakeLists.txt" <<EOF
 cmake_minimum_required(VERSION 3.16)
@@ -127,20 +139,20 @@ EOF
     cmake -S "${BUILD_DIR}" -B "${BUILD_DIR}/build" -DCMAKE_BUILD_TYPE=Release
     cmake --build "${BUILD_DIR}/build" -j
     BUILT_SO="$(find "${BUILD_DIR}/build" -name 'libjx_ascend_bed2bit_ops.so' | head -n 1)"
-    if [[ -z "${BUILT_SO}" ]]; then
+    if [ -z "${BUILT_SO}" ]; then
         echo "ERROR: CMake build succeeded but libjx_ascend_bed2bit_ops.so was not produced." >&2
         exit 1
     fi
     cp -f "${BUILT_SO}" "${OUT_DIR}/libjx_ascend_bed2bit_ops.so"
 else
     COMPILER="$(command -v bisheng || command -v ccec || true)"
-    if [[ -z "${COMPILER}" ]]; then
+    if [ -z "${COMPILER}" ]; then
         echo "ERROR: Neither ascendc.cmake nor bisheng/ccec found in PATH. Source CANN set_env.sh." >&2
         exit 1
     fi
     echo "[build_ascend_ops] Building with ${COMPILER} (${CCE_ARCH})..."
     TIKCPP_INC="${ASCEND_HOME}/compiler/tikcpp/tikcfw"
-    [[ -d "${TIKCPP_INC}" ]] || TIKCPP_INC="${ASCEND_HOME}/tools/tikcpp/tikcfw"
+    [ -d "${TIKCPP_INC}" ] || TIKCPP_INC="${ASCEND_HOME}/tools/tikcpp/tikcfw"
     "${COMPILER}" \
         -xcce \
         -O3 \

@@ -530,6 +530,64 @@ pub(crate) fn compute_centered_additive_lut_f32(
     .0
 }
 
+/// Computes both the exact centered additive 4-entry LUT `[v00, v01, v10, v11]` and
+/// exact `f64` sum-of-squares `sum_j (g_j)^2` directly from precomputed genotype counts
+/// (`missing`, `het`, `hom_alt`) over `n` selected samples without rescanning the 2-bit row.
+#[inline]
+pub(crate) fn centered_additive_lut_and_sumsq_from_counts_f32(
+    n: usize,
+    missing: usize,
+    het: usize,
+    hom_alt: usize,
+    flip: bool,
+    row_maf: f32,
+) -> ([f32; 4], f64) {
+    if n == 0 {
+        return ([0.0; 4], 0.0);
+    }
+    let c1 = missing.min(n);
+    let c2 = het.min(n.saturating_sub(c1));
+    let c3 = hom_alt.min(n.saturating_sub(c1 + c2));
+    let c0 = n - c1 - c2 - c3;
+    let mean_g = ((2.0_f64 * (row_maf as f64)).max(0.0)) as f32;
+    let raw = if flip {
+        [2.0_f32, mean_g, 1.0_f32, 0.0_f32]
+    } else {
+        [0.0_f32, mean_g, 1.0_f32, 2.0_f32]
+    };
+    let sum_g = (c0 as f64) * (raw[0] as f64)
+        + (c1 as f64) * (raw[1] as f64)
+        + (c2 as f64) * (raw[2] as f64)
+        + (c3 as f64) * (raw[3] as f64);
+    let g_bar = (sum_g / (n as f64)) as f32;
+    let lut = [
+        raw[0] - g_bar,
+        raw[1] - g_bar,
+        raw[2] - g_bar,
+        raw[3] - g_bar,
+    ];
+    let sumsq = (c0 as f64) * (lut[0] as f64) * (lut[0] as f64)
+        + (c1 as f64) * (lut[1] as f64) * (lut[1] as f64)
+        + (c2 as f64) * (lut[2] as f64) * (lut[2] as f64)
+        + (c3 as f64) * (lut[3] as f64) * (lut[3] as f64);
+    (lut, sumsq)
+}
+
+/// Computes the exact centered additive 4-entry LUT `[v00, v01, v10, v11]` directly
+/// from precomputed genotype counts (`missing`, `het`, `hom_alt`) over `n` selected
+/// samples without rescanning the 2-bit packed row.
+#[inline]
+pub(crate) fn centered_additive_lut_from_counts_f32(
+    n: usize,
+    missing: usize,
+    het: usize,
+    hom_alt: usize,
+    flip: bool,
+    row_maf: f32,
+) -> [f32; 4] {
+    centered_additive_lut_and_sumsq_from_counts_f32(n, missing, het, hom_alt, flip, row_maf).0
+}
+
 /// Builds per-row centered additive LUTs (`rows * 4` floats) for a chunk of packed BED rows.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_centered_additive_luts_f32(
@@ -5317,6 +5375,28 @@ mod tests {
                 flip[r],
                 maf[r],
             );
+            let (lut_ref, sumsq_ref) = super::compute_centered_additive_lut_and_sumsq_f32(
+                row,
+                n,
+                true,
+                &identity_idx,
+                None,
+                flip[r],
+                maf[r],
+            );
+            let (missing, het, hom_alt) = crate::gfreader::count_packed_row_counts(row, n);
+            let (lut_from_counts, sumsq_from_counts) =
+                super::centered_additive_lut_and_sumsq_from_counts_f32(
+                    n,
+                    missing,
+                    het,
+                    hom_alt,
+                    flip[r],
+                    maf[r],
+                );
+            assert_eq!(lut_from_counts, lut, "row={r}: count-based LUT mismatch");
+            assert_eq!(lut_from_counts, lut_ref, "row={r}: ref LUT mismatch");
+            assert_eq!(sumsq_from_counts, sumsq_ref, "row={r}: count-based sumsq mismatch");
             for j in 0..n {
                 let code = ((row[j >> 2] >> ((j & 3) * 2)) & 0b11) as usize;
                 let got = lut[code];

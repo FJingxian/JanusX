@@ -732,6 +732,8 @@ fn lm_assoc_from_projection_raw_values(
 struct LmUnifiedSnpCounts {
     maf: f32,
     missing_count: usize,
+    lut4: [f32; 4],
+    sumsq: f64,
 }
 
 struct LmUnifiedStreamingChunk {
@@ -745,6 +747,7 @@ struct LmUnifiedStreamingChunk {
     indices: Vec<usize>,
     flip: Vec<bool>,
     maf: Vec<f32>,
+    lut4: Vec<f32>,
     chrom: Vec<String>,
     pos: Vec<i64>,
     snp: Vec<String>,
@@ -768,6 +771,31 @@ impl LmUnifiedStreamingChunk {
             indices: Vec::with_capacity(capacity),
             flip: Vec::with_capacity(capacity),
             maf: Vec::with_capacity(capacity),
+            lut4: Vec::new(),
+            chrom: Vec::with_capacity(capacity),
+            pos: Vec::with_capacity(capacity),
+            snp: Vec::with_capacity(capacity),
+            a0: Vec::with_capacity(capacity),
+            a1: Vec::with_capacity(capacity),
+            ctx_ids: Vec::with_capacity(capacity),
+            rows: 0usize,
+            scanned_to: 0usize,
+        }
+    }
+
+    fn new_gpu_packed(capacity: usize, q_rank: usize, bytes_per_snp: usize) -> Self {
+        Self {
+            g_block: Vec::new(),
+            packed_block: vec![0u8; capacity.saturating_mul(bytes_per_snp)],
+            qg_block: vec![0.0_f32; capacity.saturating_mul(q_rank.saturating_add(1).max(1))],
+            gy_block: vec![0.0_f64; capacity],
+            ss_block: vec![0.0_f64; capacity],
+            out_block: vec![0.0_f64; capacity.saturating_mul(5)],
+            miss_block: vec![0usize; capacity],
+            indices: Vec::with_capacity(capacity),
+            flip: Vec::with_capacity(capacity),
+            maf: Vec::with_capacity(capacity),
+            lut4: Vec::with_capacity(capacity.saturating_mul(4)),
             chrom: Vec::with_capacity(capacity),
             pos: Vec::with_capacity(capacity),
             snp: Vec::with_capacity(capacity),
@@ -783,6 +811,7 @@ impl LmUnifiedStreamingChunk {
         self.indices.clear();
         self.flip.clear();
         self.maf.clear();
+        self.lut4.clear();
         self.chrom.clear();
         self.pos.clear();
         self.snp.clear();
@@ -1569,9 +1598,23 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
                     return None;
                 }
 
+                let (lut4, sumsq) = if use_gpu_packed {
+                    crate::bed2bit_gpu::centered_additive_lut_and_sumsq_from_counts_f32(
+                        n,
+                        qc.missing_count,
+                        qc.het_count,
+                        qc.hom_alt_count,
+                        false,
+                        qc.alt_freq,
+                    )
+                } else {
+                    ([0.0; 4], 0.0)
+                };
                 Some(LmUnifiedSnpCounts {
                     maf: qc.alt_freq,
                     missing_count: qc.missing_count,
+                    lut4,
+                    sumsq,
                 })
             })
             .collect();
@@ -1595,6 +1638,10 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
                 .push(scan_offsets.get(offset).copied().unwrap_or(offset));
             chunk.flip.push(false);
             chunk.maf.push(cnts.maf);
+            if use_gpu_packed {
+                chunk.lut4.extend_from_slice(&cnts.lut4);
+                chunk.ss_block[chunk.rows] = cnts.sumsq;
+            }
             chunk.miss_block[chunk.rows] = cnts.missing_count;
             chunk.chrom.push(site.chrom);
             chunk.pos.push(site.pos as i64);
@@ -1649,29 +1696,40 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
             let mut used_gpu = false;
             if let Some((gpu_ctx, gpu_rhs)) = gpu_state.as_ref() {
                 let packed_slice = &chunk.packed_block[..rows * bytes_per_snp];
-                if crate::bed2bit_gpu::build_centered_additive_luts_and_sumsq_f32(
-                    packed_slice,
-                    bytes_per_snp,
-                    &chunk.flip[..rows],
-                    &chunk.maf[..rows],
-                    None,
-                    0,
-                    rows,
-                    n_samples_full,
-                    sample_identity,
-                    sample_indices,
-                    selected_excluded_sample_indices,
-                    &mut gpu_luts,
-                    &mut chunk.ss_block,
-                    &mut gpu_ridx_u32,
-                )
-                .is_ok()
+                let use_precomputed_lut = chunk.lut4.len() == rows.saturating_mul(4);
+                let lut_ok = if use_precomputed_lut {
+                    true
+                } else {
+                    crate::bed2bit_gpu::build_centered_additive_luts_and_sumsq_f32(
+                        packed_slice,
+                        bytes_per_snp,
+                        &chunk.flip[..rows],
+                        &chunk.maf[..rows],
+                        None,
+                        0,
+                        rows,
+                        n_samples_full,
+                        sample_identity,
+                        sample_indices,
+                        selected_excluded_sample_indices,
+                        &mut gpu_luts,
+                        &mut chunk.ss_block,
+                        &mut gpu_ridx_u32,
+                    )
+                    .is_ok()
+                };
+                let lut_slice: &[f32] = if use_precomputed_lut {
+                    &chunk.lut4[..rows * 4]
+                } else {
+                    &gpu_luts
+                };
+                if lut_ok
                     && gpu_ctx
                         .gemm_fwd_f32(
                             packed_slice,
                             bytes_per_snp,
                             None,
-                            &gpu_luts,
+                            lut_slice,
                             rows,
                             n_samples_full,
                             gpu_rhs,
@@ -1772,8 +1830,14 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
     };
 
     crate::pipeline::run_double_buffer(
-        2,
-        || LmUnifiedStreamingChunk::new(scan_chunk_snps, n, q_rank),
+        if use_gpu_packed { 3 } else { 2 },
+        || {
+            if use_gpu_packed {
+                LmUnifiedStreamingChunk::new_gpu_packed(scan_chunk_snps, q_rank, bytes_per_snp)
+            } else {
+                LmUnifiedStreamingChunk::new(scan_chunk_snps, n, q_rank)
+            }
+        },
         producer,
         consumer,
     )?;
@@ -2053,6 +2117,8 @@ fn lm_stream_bed_segments_compact_windowed_unified(
                         Some(LmUnifiedSnpCounts {
                             maf: 0.0_f32,
                             missing_count: missing,
+                            lut4: [0.0; 4],
+                            sumsq: 0.0,
                         })
                     };
                 }
@@ -2075,6 +2141,8 @@ fn lm_stream_bed_segments_compact_windowed_unified(
                 Some(LmUnifiedSnpCounts {
                     maf: alt_freq,
                     missing_count: missing,
+                    lut4: [0.0; 4],
+                    sumsq: 0.0,
                 })
             })
             .collect();
@@ -2878,15 +2946,25 @@ pub fn lm_pgen_to_tsv_f32<'py>(
         )));
     }
     let bytes_per_snp = n_samples_full.div_ceil(4);
-    let resident_bed = crate::gload::lookup_resident_packed_bed(&pgen_path_str)
+    let resident_entry = crate::gload::lookup_resident_packed_bed(&pgen_path_str)
         .filter(|res| res.n_samples_full == n_samples_full && res.bytes_per_snp == bytes_per_snp);
-    let n_snps = if let Some(res) = resident_bed.as_ref() {
+    let resident_bed = resident_entry
+        .as_ref()
+        .filter(|res| res.packed_bed_bytes().is_some())
+        .cloned();
+    let resident_pgen = resident_entry
+        .as_ref()
+        .filter(|res| res.packed_bed_bytes().is_none())
+        .cloned();
+    let n_snps = if let Some(res) = resident_entry.as_ref() {
         res.n_snps
     } else {
         crate::pgen::count_pgen_variants(&norm_prefix, n_samples_full)
             .map_err(PyRuntimeError::new_err)?
     };
-    let mut reader = if resident_bed.is_none() {
+    let mut reader = if let Some(res) = resident_pgen.as_ref() {
+        res.open_pgen_reader().map_err(PyRuntimeError::new_err)?
+    } else if resident_bed.is_none() {
         let pgen_path = std::path::PathBuf::from(&pgen_path_str);
         Some(
             crate::pgen::PgenReader::open(&pgen_path, n_samples_full, n_snps)
@@ -2969,6 +3047,26 @@ pub fn lm_pgen_to_tsv_f32<'py>(
         let writer = AsyncLmTsvWriter::with_config(&out_tsv_path, scan_chunk_snps, n)
             .map_err(PyRuntimeError::new_err)?;
 
+        let pgen_sample_selection = if sample_identity {
+            crate::pgen::GenotypeSampleSelection::all()
+        } else if let Some(excl) = selected_excluded_sample_indices {
+            crate::pgen::GenotypeSampleSelection::from_selected_and_excluded(
+                sample_indices.as_slice(),
+                excl,
+            )
+        } else {
+            crate::pgen::GenotypeSampleSelection::include(sample_indices.as_slice())
+        };
+        let mut pgen_stats: Vec<crate::pgen::GenotypeRowStats> = if resident_bed.is_some() {
+            Vec::new()
+        } else {
+            vec![crate::pgen::GenotypeRowStats::default(); scan_chunk_snps]
+        };
+        let mut pgen_keep: Vec<bool> = if resident_bed.is_some() {
+            Vec::new()
+        } else {
+            vec![false; scan_chunk_snps]
+        };
         let mut chunk_start = 0usize;
         let mut matched_range_rows = false;
         let mut pgen_packed = if resident_bed.is_some() {
@@ -2999,12 +3097,15 @@ pub fn lm_pgen_to_tsv_f32<'py>(
                 if pgen_packed.len() < byte_len {
                     pgen_packed.resize(byte_len, 0);
                 }
-                if let Some(res) = resident_bed.as_ref() {
+                if let Some(packed) = resident_bed
+                    .as_deref()
+                    .and_then(crate::gload::ResidentPackedBed::packed_bed_bytes)
+                {
                     for (offset, &src_row) in batch_rows.iter().enumerate() {
                         let src_start = src_row.saturating_mul(bytes_per_snp);
                         let dst_start = offset.saturating_mul(bytes_per_snp);
                         pgen_packed[dst_start..dst_start + bytes_per_snp]
-                            .copy_from_slice(&res.packed[src_start..src_start + bytes_per_snp]);
+                            .copy_from_slice(&packed[src_start..src_start + bytes_per_snp]);
                     }
                 } else {
                     let Some(pgen_reader) = reader.as_mut() else {
@@ -3096,16 +3197,57 @@ pub fn lm_pgen_to_tsv_f32<'py>(
             };
             let mut ranged_sites = ranged_sites;
             let mut sparse_ranged_sites: Option<Vec<gfcore::SiteInfo>> = None;
+            let mut used_fused_pgen_qc = false;
+            let eval_lm_counts = |missing: usize, het: usize, hom_alt: usize| -> Option<LmUnifiedSnpCounts> {
+                if n == 0 {
+                    return None;
+                }
+                let non_missing = n.saturating_sub(missing);
+                let missing_rate = 1.0_f64 - (non_missing as f64 / n as f64);
+                if !crate::gfreader::rate_within_threshold(missing_rate, max_missing_rate) {
+                    return None;
+                }
+                if non_missing == 0 {
+                    if maf_threshold > 0.0_f32 {
+                        return None;
+                    }
+                    return Some(LmUnifiedSnpCounts {
+                        maf: 0.0_f32,
+                        missing_count: n,
+                        lut4: [0.0; 4],
+                        sumsq: 0.0,
+                    });
+                }
+                let het_rate = het as f64 / non_missing as f64;
+                if !crate::gfreader::rate_within_threshold(het_rate, het_threshold) {
+                    return None;
+                }
+                let alt_sum = het.saturating_add(hom_alt.saturating_mul(2)) as f64;
+                let alt_freq = alt_sum / (2.0_f64 * non_missing as f64);
+                let maf = alt_freq.min(1.0_f64 - alt_freq);
+                if !crate::gfreader::maf_passes_threshold(maf, maf_threshold) {
+                    return None;
+                }
+                Some(LmUnifiedSnpCounts {
+                    maf: alt_freq as f32,
+                    missing_count: missing.min(n),
+                    lut4: [0.0; 4],
+                    sumsq: 0.0,
+                })
+            };
             let (source_start, source_end) = if let Some(sites) = ranged_sites.as_ref() {
                 (sites[0].0, sites[sites.len() - 1].0 + 1)
             } else {
                 (chunk_start, chunk_end)
             };
-            let chunk_packed: &[u8] = if let Some(res) = resident_bed.as_ref() {
+            let chunk_packed: &[u8] = if let Some(packed) = resident_bed
+                .as_deref()
+                .and_then(crate::gload::ResidentPackedBed::packed_bed_bytes)
+            {
                 let block_rows = source_end - source_start;
                 let byte_len = block_rows.saturating_mul(bytes_per_snp);
                 let byte_start = source_start.saturating_mul(bytes_per_snp);
-                &res.packed[byte_start..byte_start + byte_len]
+                &packed[byte_start..byte_start + byte_len]
             } else {
                 let Some(pgen_reader) = reader.as_mut() else {
                     let _ = producer_err_bg.set("internal error: missing PGEN reader".to_string());
@@ -3134,13 +3276,35 @@ pub fn lm_pgen_to_tsv_f32<'py>(
                     if pgen_packed.len() < byte_len {
                         pgen_packed.resize(byte_len, 0);
                     }
-                    if let Err(e) = pgen_reader.read_source_block(
+                    match pgen_reader.read_source_block_with_qc(
                         source_start,
                         block_rows,
+                        pgen_sample_selection,
                         &mut pgen_packed[..byte_len],
+                        &mut pgen_stats[..block_rows],
+                        &mut pgen_keep[..block_rows],
+                        &|_, stats| {
+                            eval_lm_counts(
+                                stats.missing_count,
+                                stats.heterozygote_count,
+                                stats.homozygous_alt_count,
+                            )
+                            .is_some()
+                        },
                     ) {
-                        let _ = producer_err_bg.set(e);
-                        return false;
+                        Ok(got) if got == block_rows => {
+                            used_fused_pgen_qc = true;
+                        }
+                        Ok(got) => {
+                            let _ = producer_err_bg.set(format!(
+                                "PGEN fused QC read returned {got} rows, expected {block_rows} at source row {source_start}"
+                            ));
+                            return false;
+                        }
+                        Err(e) => {
+                            let _ = producer_err_bg.set(e);
+                            return false;
+                        }
                     }
                     &pgen_packed[..byte_len]
                 }
@@ -3161,61 +3325,47 @@ pub fn lm_pgen_to_tsv_f32<'py>(
                     }
                 }
             };
-            let count_rows = || -> Vec<Option<LmUnifiedSnpCounts>> {
+            let counts = if used_fused_pgen_qc {
                 (0..chunk_sites.len())
-                    .into_par_iter()
                     .map(|offset| {
-                        let local_idx = scan_offsets.get(offset).copied().unwrap_or(offset);
-                        let row = &chunk_packed
-                            [local_idx * bytes_per_snp..(local_idx + 1) * bytes_per_snp];
-                        let (missing, het, hom_alt) = if use_selected {
-                            count_packed_row_counts_selected_with_excluded(
-                                row,
-                                n_samples_full,
-                                sample_indices.as_slice(),
-                                selected_excluded_sample_indices,
-                            )
-                        } else {
-                            count_packed_row_counts(row, n_samples_full)
-                        };
-                        if n == 0 {
+                        if !pgen_keep[offset] {
                             return None;
                         }
-                        let non_missing = n.saturating_sub(missing);
-                        let missing_rate = 1.0_f64 - (non_missing as f64 / n as f64);
-                        if !crate::gfreader::rate_within_threshold(missing_rate, max_missing_rate) {
-                            return None;
-                        }
-                        if non_missing == 0 {
-                            if maf_threshold > 0.0_f32 {
-                                return None;
-                            }
-                            return Some(LmUnifiedSnpCounts {
-                                maf: 0.0_f32,
-                                missing_count: n,
-                            });
-                        }
-                        let het_rate = het as f64 / non_missing as f64;
-                        if !crate::gfreader::rate_within_threshold(het_rate, het_threshold) {
-                            return None;
-                        }
-                        let alt_sum = het.saturating_add(hom_alt.saturating_mul(2)) as f64;
-                        let alt_freq = alt_sum / (2.0_f64 * non_missing as f64);
-                        let maf = alt_freq.min(1.0_f64 - alt_freq);
-                        if !crate::gfreader::maf_passes_threshold(maf, maf_threshold) {
-                            return None;
-                        }
-                        Some(LmUnifiedSnpCounts {
-                            maf: alt_freq as f32,
-                            missing_count: missing.min(n),
-                        })
+                        let stats = pgen_stats[offset];
+                        eval_lm_counts(
+                            stats.missing_count,
+                            stats.heterozygote_count,
+                            stats.homozygous_alt_count,
+                        )
                     })
                     .collect()
-            };
-            let counts = if let Some(p) = pool.as_ref() {
-                p.install(count_rows)
             } else {
-                count_rows()
+                let count_rows = || -> Vec<Option<LmUnifiedSnpCounts>> {
+                    (0..chunk_sites.len())
+                        .into_par_iter()
+                        .map(|offset| {
+                            let local_idx = scan_offsets.get(offset).copied().unwrap_or(offset);
+                            let row = &chunk_packed
+                                [local_idx * bytes_per_snp..(local_idx + 1) * bytes_per_snp];
+                            let (missing, het, hom_alt) = if use_selected {
+                                count_packed_row_counts_selected_with_excluded(
+                                    row,
+                                    n_samples_full,
+                                    sample_indices.as_slice(),
+                                    selected_excluded_sample_indices,
+                                )
+                            } else {
+                                count_packed_row_counts(row, n_samples_full)
+                            };
+                            eval_lm_counts(missing, het, hom_alt)
+                        })
+                        .collect()
+                };
+                if let Some(p) = pool.as_ref() {
+                    p.install(count_rows)
+                } else {
+                    count_rows()
+                }
             };
 
             for (offset, (cnts_opt, site)) in

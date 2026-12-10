@@ -15,7 +15,7 @@ use std::io::{BufReader, Read};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use memmap2::{Mmap, MmapOptions};
+use memmap2::Mmap;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use rayon::prelude::*;
@@ -218,22 +218,6 @@ pub(crate) fn load_file_owned_range_exact(
     load_file_owned_range_from_file(&file, path, offset, expected_size)
 }
 
-#[inline]
-fn system_page_size() -> usize {
-    #[cfg(unix)]
-    {
-        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if ps > 0 {
-            ps as usize
-        } else {
-            4096
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        4096
-    }
-}
 
 #[cfg(unix)]
 pub(crate) fn read_file_exact_at(file: &File, buf: &mut [u8], offset: u64) -> Result<(), String> {
@@ -399,15 +383,56 @@ fn next_resident_generation() -> u64 {
     NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+pub(crate) enum ResidentGenotypeData {
+    PackedBed(Vec<u8>),
+    CompressedPgen {
+        path: std::path::PathBuf,
+        bytes: Arc<Vec<u8>>,
+    },
+}
+
 pub(crate) struct ResidentPackedBed {
     pub(crate) key: String,
     pub(crate) generation: u64,
     pub(crate) n_samples_full: usize,
     pub(crate) n_snps: usize,
     pub(crate) bytes_per_snp: usize,
-    pub(crate) packed: Vec<u8>,
+    pub(crate) data: ResidentGenotypeData,
     pub(crate) meta_bytes: Option<Arc<Vec<u8>>>,
     pub(crate) meta_is_zst: bool,
+}
+
+impl ResidentPackedBed {
+    #[inline]
+    pub(crate) fn packed_bed_bytes(&self) -> Option<&[u8]> {
+        match &self.data {
+            ResidentGenotypeData::PackedBed(buf) => Some(buf.as_slice()),
+            ResidentGenotypeData::CompressedPgen { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn resident_bytes_len(&self) -> usize {
+        match &self.data {
+            ResidentGenotypeData::PackedBed(buf) => buf.len(),
+            ResidentGenotypeData::CompressedPgen { bytes, .. } => bytes.len(),
+        }
+    }
+
+    pub(crate) fn open_pgen_reader(&self) -> Result<Option<crate::pgen::PgenReader>, String> {
+        match &self.data {
+            ResidentGenotypeData::PackedBed(_) => Ok(None),
+            ResidentGenotypeData::CompressedPgen { path, bytes } => {
+                crate::pgen::PgenReader::open_from_memory(
+                    path,
+                    Arc::clone(bytes),
+                    self.n_samples_full,
+                    self.n_snps,
+                )
+                .map(Some)
+            }
+        }
+    }
 }
 
 struct ArcBytesCursor {
@@ -650,7 +675,7 @@ pub(crate) fn clear_resident_packed_bed(token: Option<u64>) {
 
 pub(crate) fn load_resident_packed_bed(
     prefix: &str,
-    threads: usize,
+    _threads: usize,
 ) -> Result<(Arc<ResidentPackedBed>, u64), String> {
     // Serialize concurrent registrations so two threads never allocate two full
     // packed buffers at the same time.
@@ -697,44 +722,96 @@ pub(crate) fn load_resident_packed_bed(
         }
     }
 
-    let (n_samples_full, n_snps, bytes_per_snp, packed) = if pgen_source {
+    let (n_samples_full, n_snps, bytes_per_snp, data) = if pgen_source {
         let n_samples_full = crate::pgen::count_psam_samples(&canon_prefix)?;
         let n_snps = crate::pgen::count_pgen_variants(&canon_prefix, n_samples_full)?;
         let bytes_per_snp = n_samples_full.div_ceil(4);
-        let total_bytes = n_snps
-            .checked_mul(bytes_per_snp)
-            .ok_or_else(|| "resident packed PGEN size overflow".to_string())?;
         let pgen_path = Path::new(&format!("{canon_prefix}.pgen")).to_path_buf();
-        let mut reader =
-            crate::pgen::PgenReader::open_for_preload(&pgen_path, n_samples_full, n_snps)?;
-        let mut packed = vec![0u8; total_bytes];
-        let pool = if threads > 0 {
-            crate::stats_common::get_cached_pool(threads).map_err(|e| e.to_string())?
-        } else {
-            None
-        };
-        const BLOCK_ROWS: usize = 1 << 16;
-        let mut start = 0usize;
-        while start < n_snps {
-            crate::stats_common::check_ctrlc()?;
-            let rows = (n_snps - start).min(BLOCK_ROWS);
-            let byte_start = start.saturating_mul(bytes_per_snp);
-            let byte_end = byte_start.saturating_add(rows.saturating_mul(bytes_per_snp));
-            let dst = &mut packed[byte_start..byte_end];
-            let got = if let Some(tp) = pool.as_ref() {
-                tp.install(|| reader.read_source_block(start, rows, dst))?
-            } else {
-                reader.read_source_block(start, rows, dst)?
-            };
-            if got != rows {
+        // Pre-validate PGEN header/mode before allocating the full file buffer
+        // so unsupported or corrupt inputs fail fast without reading gigabytes.
+        let mut pgen_magic = [0u8; 3];
+        {
+            let mut probe = File::open(&pgen_path)
+                .map_err(|e| format!("open {}: {e}", pgen_path.display()))?;
+            probe
+                .read_exact(&mut pgen_magic)
+                .map_err(|e| format!("read PGEN header {}: {e}", pgen_path.display()))?;
+        }
+        if pgen_magic[0..2] != [0x6c, 0x1b] {
+            return Err(format!("{}: invalid PGEN magic bytes", pgen_path.display()));
+        }
+        if !matches!(pgen_magic[2], 0x01 | 0x02 | 0x10) {
+            return Err(format!(
+                "{}: unsupported PGEN storage mode 0x{:02x} for resident preload",
+                pgen_path.display(),
+                pgen_magic[2]
+            ));
+        }
+        let data = if pgen_magic[2] == 0x01 {
+            let expected_payload = n_snps
+                .checked_mul(bytes_per_snp)
+                .ok_or_else(|| "resident packed PGEN size overflow".to_string())?;
+            let expected_size = BED_HEADER_LEN
+                .checked_add(expected_payload)
+                .ok_or_else(|| "resident packed PGEN size overflow".to_string())?;
+            let mut file = File::open(&pgen_path)
+                .map_err(|e| format!("open {}: {e}", pgen_path.display()))?;
+            let file_len = file
+                .metadata()
+                .map_err(|e| format!("stat {}: {e}", pgen_path.display()))?
+                .len() as usize;
+            if file_len != expected_size {
                 return Err(format!(
-                    "PGEN resident load returned {got} rows; expected {rows} at {start}"
+                    "{}: BED-compatible PGEN size mismatch; expected {expected_size}, got {file_len}",
+                    pgen_path.display()
                 ));
             }
-            start = start.saturating_add(rows);
-        }
-        reader.advise_preload_dontneed();
-        (n_samples_full, n_snps, bytes_per_snp, packed)
+            hint_file_nocache(&file);
+            let mut packed = vec![0u8; expected_payload];
+            const IO_CHUNK: usize = 4 * 1024 * 1024;
+            let mut aligned_buf = vec![0u8; IO_CHUNK.min(expected_size)];
+            let mut file_offset = 0usize;
+            let mut dst_offset = 0usize;
+            while file_offset < expected_size {
+                crate::stats_common::check_ctrlc()?;
+                let to_read = (expected_size - file_offset).min(aligned_buf.len());
+                file.read_exact(&mut aligned_buf[..to_read])
+                    .map_err(|e| format!("read PGEN payload {}: {e}", pgen_path.display()))?;
+                if file_offset == 0 {
+                    if to_read < BED_HEADER_LEN || aligned_buf[0..3] != [0x6c, 0x1b, 0x01] {
+                        return Err(format!(
+                            "{}: invalid BED-compatible PGEN header",
+                            pgen_path.display()
+                        ));
+                    }
+                    let copy_len = to_read - BED_HEADER_LEN;
+                    packed[..copy_len].copy_from_slice(&aligned_buf[BED_HEADER_LEN..to_read]);
+                    dst_offset = copy_len;
+                } else {
+                    packed[dst_offset..dst_offset + to_read]
+                        .copy_from_slice(&aligned_buf[..to_read]);
+                    dst_offset += to_read;
+                }
+                hint_file_dontneed(&file, file_offset as u64, to_read as u64);
+                file_offset += to_read;
+            }
+            ResidentGenotypeData::PackedBed(packed)
+        } else {
+            let raw_bytes = read_file_nocache_aligned(&pgen_path)?;
+            let bytes = Arc::new(raw_bytes);
+            // Validate PGEN header and block index immediately on preload.
+            let _ = crate::pgen::PgenReader::open_from_memory(
+                &pgen_path,
+                Arc::clone(&bytes),
+                n_samples_full,
+                n_snps,
+            )?;
+            ResidentGenotypeData::CompressedPgen {
+                path: pgen_path,
+                bytes,
+            }
+        };
+        (n_samples_full, n_snps, bytes_per_snp, data)
     } else {
         let n_samples_full = gfcore::read_fam(&canon_prefix)?.len();
         let bed_path = format!("{canon_prefix}.bed");
@@ -780,7 +857,7 @@ pub(crate) fn load_resident_packed_bed(
             n_samples_full,
             info.n_snps_total,
             info.bytes_per_snp,
-            packed,
+            ResidentGenotypeData::PackedBed(packed),
         )
     };
 
@@ -812,7 +889,7 @@ pub(crate) fn load_resident_packed_bed(
         n_samples_full,
         n_snps,
         bytes_per_snp,
-        packed,
+        data,
         meta_bytes,
         meta_is_zst,
     });
@@ -842,7 +919,7 @@ pub fn gwas_memload_register(
         Ok((
             entry.n_samples_full,
             entry.n_snps,
-            entry.packed.len(),
+            entry.resident_bytes_len(),
             token,
         ))
     })
@@ -857,6 +934,10 @@ pub fn gwas_memload_clear(token: Option<u64>) -> PyResult<()> {
 
 pub(crate) struct PackedBedSourceReader {
     source: PackedBedSource,
+    /// Keeps the parent `ResidentPackedBed` Arc alive while an in-memory
+    /// `PgenReader` borrows its compressed bytes, preserving single-slot
+    /// strong-count guards in `load_resident_packed_bed`.
+    _resident: Option<Arc<ResidentPackedBed>>,
     n_samples_full: usize,
     bytes_per_snp: usize,
     n_snps: usize,
@@ -875,8 +956,17 @@ impl PackedBedSourceReader {
             if resident.n_samples_full == n_samples_full {
                 let bytes_per_snp = resident.bytes_per_snp;
                 let n_snps = resident.n_snps;
+                let (source, resident_guard) = if resident.packed_bed_bytes().is_some() {
+                    (PackedBedSource::Memory(resident), None)
+                } else {
+                    let reader = resident
+                        .open_pgen_reader()?
+                        .ok_or_else(|| "resident compressed PGEN reader unavailable".to_string())?;
+                    (PackedBedSource::Pgen(reader), Some(resident))
+                };
                 return Ok(Self {
-                    source: PackedBedSource::Memory(resident),
+                    source,
+                    _resident: resident_guard,
                     n_samples_full,
                     bytes_per_snp,
                     n_snps,
@@ -903,6 +993,7 @@ impl PackedBedSourceReader {
             let reader = crate::pgen::PgenReader::open(&pgen_path, n_samples_full, n_snps)?;
             return Ok(Self {
                 source: PackedBedSource::Pgen(reader),
+                _resident: None,
                 n_samples_full,
                 bytes_per_snp: n_samples_full.div_ceil(4),
                 n_snps,
@@ -917,6 +1008,7 @@ impl PackedBedSourceReader {
         let file = File::open(&bed_path).map_err(|e| format!("open {bed_path}: {e}"))?;
         Ok(Self {
             source: PackedBedSource::Bed(file),
+            _resident: None,
             n_samples_full,
             bytes_per_snp: info.bytes_per_snp,
             n_snps: info.n_snps_total,
@@ -977,9 +1069,12 @@ impl PackedBedSourceReader {
                     }
                 }
                 PackedBedSource::Memory(resident) => {
+                    let packed = resident
+                        .packed_bed_bytes()
+                        .expect("PackedBedSource::Memory requires PackedBed");
                     let src_start = source_start.saturating_mul(self.bytes_per_snp);
                     let src_end = src_start.saturating_add(byte_len);
-                    out[..byte_len].copy_from_slice(&resident.packed[src_start..src_end]);
+                    out[..byte_len].copy_from_slice(&packed[src_start..src_end]);
                 }
             }
         }
@@ -1033,12 +1128,14 @@ impl PackedBedSourceReader {
                 reader.read_source_rows_sparse(source_rows, out)?;
             }
             PackedBedSource::Memory(resident) => {
+                let packed = resident
+                    .packed_bed_bytes()
+                    .expect("PackedBedSource::Memory requires PackedBed");
                 for (output_row, &source_row) in source_rows.iter().enumerate() {
                     let src_start = source_row.saturating_mul(self.bytes_per_snp);
                     let dst_start = output_row.saturating_mul(self.bytes_per_snp);
-                    out[dst_start..dst_start + self.bytes_per_snp].copy_from_slice(
-                        &resident.packed[src_start..src_start + self.bytes_per_snp],
-                    );
+                    out[dst_start..dst_start + self.bytes_per_snp]
+                        .copy_from_slice(&packed[src_start..src_start + self.bytes_per_snp]);
                 }
             }
         }
@@ -1097,7 +1194,9 @@ impl PackedBedSourceReader {
                 out,
             ),
             PackedBedSource::Memory(resident) => read_packed_slice_block_values(
-                &resident.packed,
+                resident
+                    .packed_bed_bytes()
+                    .expect("PackedBedSource::Memory requires PackedBed"),
                 self.n_samples_full,
                 self.bytes_per_snp,
                 self.n_snps,
@@ -1136,7 +1235,9 @@ impl PackedBedSourceReader {
                 out,
             ),
             PackedBedSource::Memory(resident) => read_packed_slice_block_values(
-                &resident.packed,
+                resident
+                    .packed_bed_bytes()
+                    .expect("PackedBedSource::Memory requires PackedBed"),
                 self.n_samples_full,
                 self.bytes_per_snp,
                 self.n_snps,
@@ -1227,9 +1328,12 @@ impl PackedBedSourceReader {
             }
             PackedBedSource::Memory(resident) => {
                 sample_selection.validate(self.n_samples_full)?;
+                let packed = resident
+                    .packed_bed_bytes()
+                    .expect("PackedBedSource::Memory requires PackedBed");
                 let src_offset = source_start.saturating_mul(self.bytes_per_snp);
                 out_packed[..byte_len]
-                    .copy_from_slice(&resident.packed[src_offset..src_offset + byte_len]);
+                    .copy_from_slice(&packed[src_offset..src_offset + byte_len]);
                 for row_idx in 0..rows {
                     let row_start = row_idx * self.bytes_per_snp;
                     let row_end = row_start + self.bytes_per_snp;
@@ -1318,7 +1422,9 @@ impl PackedBedSourceReader {
             }
             PackedBedSource::Memory(resident) => {
                 sample_selection.validate(self.n_samples_full)?;
-                let packed = resident.packed.as_slice();
+                let packed = resident
+                    .packed_bed_bytes()
+                    .expect("PackedBedSource::Memory requires PackedBed");
                 let bps = self.bytes_per_snp;
                 let n_samples = self.n_samples_full;
                 stats_out[..rows]
@@ -1852,8 +1958,9 @@ mod packed_source_tests {
 // WindowedBedMatrix — bounded mmap or positioned-read blocks for BED scans
 // ---------------------------------------------------------------------------
 
-/// Use positioned reads for sequential LM/LMM BED scans by default.
-/// Set `JX_LM_LMM_BED_PREAD=0` to retain the windowed mmap reader.
+/// Retained for unit-test compatibility; sequential BED scans always use
+/// positioned reads (`pread`).
+#[allow(dead_code)]
 pub(crate) fn choose_lm_lmm_bed_pread(value: Option<&str>) -> bool {
     !matches!(
         value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
@@ -1973,12 +2080,6 @@ pub struct WindowedBedMatrix {
     n_samples_full: usize,
     bytes_per_snp: usize,
     bed_len: usize,
-    mmap: Option<Mmap>,
-    mmap_offset: usize,
-    window_start_snp: usize,
-    window_len_snps: usize,
-    target_window_snps: usize,
-    pread: bool,
     scratch: Vec<u8>,
     pread_buffer: Vec<u8>,
 }
@@ -1986,22 +2087,18 @@ pub struct WindowedBedMatrix {
 #[allow(dead_code)]
 impl WindowedBedMatrix {
     pub fn open(prefix: &str, mmap_window_mb: usize) -> Result<Self, String> {
-        Self::open_inner(prefix, mmap_window_mb, false)
+        Self::open_inner(prefix, mmap_window_mb)
     }
 
     pub fn open_pread(prefix: &str, window_mb: usize) -> Result<Self, String> {
-        Self::open_inner(prefix, window_mb, true)
+        Self::open_inner(prefix, window_mb)
     }
 
     pub fn open_lm_lmm(prefix: &str, window_mb: usize) -> Result<Self, String> {
-        if choose_lm_lmm_bed_pread(std::env::var("JX_LM_LMM_BED_PREAD").ok().as_deref()) {
-            Self::open_pread(prefix, window_mb)
-        } else {
-            Self::open(prefix, window_mb)
-        }
+        Self::open_inner(prefix, window_mb)
     }
 
-    fn open_inner(prefix: &str, mmap_window_mb: usize, pread: bool) -> Result<Self, String> {
+    fn open_inner(prefix: &str, mmap_window_mb: usize) -> Result<Self, String> {
         if mmap_window_mb == 0 {
             return Err("mmap_window_mb must be > 0".to_string());
         }
@@ -2009,28 +2106,28 @@ impl WindowedBedMatrix {
             let n_samples_full = resident.n_samples_full;
             let bytes_per_snp = resident.bytes_per_snp;
             let n_snps = resident.n_snps;
-            let bed_len = BED_HEADER_LEN.saturating_add(resident.packed.len());
+            let payload_len = n_snps
+                .checked_mul(bytes_per_snp)
+                .ok_or_else(|| "resident packed length overflow".to_string())?;
+            let bed_len = BED_HEADER_LEN
+                .checked_add(payload_len)
+                .ok_or_else(|| "resident BED length overflow".to_string())?;
+            let pgen = resident.open_pgen_reader()?;
             let source_fingerprint = Some(format!(
                 "resident:{}|gen={}|len={}",
                 resident.key,
                 resident.generation,
-                resident.packed.len()
+                resident.resident_bytes_len()
             ));
             return Ok(Self {
                 file: None,
-                pgen: None,
+                pgen,
                 pgen_path: None,
                 resident: Some(resident),
                 source_fingerprint,
                 n_samples_full,
                 bytes_per_snp,
                 bed_len,
-                mmap: None,
-                mmap_offset: 0,
-                window_start_snp: 0,
-                window_len_snps: n_snps,
-                target_window_snps: n_snps.max(1),
-                pread: false,
                 scratch: Vec::new(),
                 pread_buffer: Vec::new(),
             });
@@ -2052,8 +2149,6 @@ impl WindowedBedMatrix {
             let bed_len = BED_HEADER_LEN
                 .checked_add(payload_len)
                 .ok_or_else(|| "PGEN packed length overflow".to_string())?;
-            let window_bytes = mmap_window_mb.saturating_mul(1024 * 1024);
-            let target_window_snps = std::cmp::max(1, window_bytes / bytes_per_snp);
             return Ok(Self {
                 file: None,
                 pgen: Some(reader),
@@ -2063,12 +2158,6 @@ impl WindowedBedMatrix {
                 n_samples_full,
                 bytes_per_snp,
                 bed_len,
-                mmap: None,
-                mmap_offset: 0,
-                window_start_snp: 0,
-                window_len_snps: 0,
-                target_window_snps,
-                pread: false,
                 scratch: Vec::new(),
                 pread_buffer: Vec::new(),
             });
@@ -2142,15 +2231,6 @@ impl WindowedBedMatrix {
                 "invalid BED payload length: data_len={payload_len}, bytes_per_snp={bytes_per_snp}"
             ));
         }
-        let window_bytes = mmap_window_mb.saturating_mul(1024 * 1024);
-        let target_window_snps = std::cmp::max(1, window_bytes / bytes_per_snp);
-        let (mmap, mmap_offset, window_len_snps) = if pread {
-            (None, 0, 0)
-        } else {
-            let (mmap, mmap_offset, window_len_snps) =
-                Self::map_window(&file, bed_len, 0, target_window_snps, bytes_per_snp)?;
-            (Some(mmap), mmap_offset, window_len_snps)
-        };
         Ok(Self {
             file: Some(file),
             pgen: None,
@@ -2160,12 +2240,6 @@ impl WindowedBedMatrix {
             n_samples_full,
             bytes_per_snp,
             bed_len,
-            mmap,
-            mmap_offset,
-            window_start_snp: 0,
-            window_len_snps,
-            target_window_snps,
-            pread,
             scratch: Vec::new(),
             pread_buffer: Vec::new(),
         })
@@ -2181,29 +2255,23 @@ impl WindowedBedMatrix {
         self.source_fingerprint = None;
     }
 
-    /// Create an independent mmap/window cursor over the same BED payload.
+    /// Create an independent positioned-read cursor over the same BED payload.
     ///
     /// The duplicate is used by streamed Bayesian double buffering: one
     /// cursor belongs to the decode worker while the caller consumes the
-    /// previously decoded block.  The file and mmap are independent, but the
-    /// underlying BED pages remain shared by the operating system.
+    /// previously decoded block.
     pub fn duplicate(&self) -> Result<Self, String> {
         if let Some(resident) = self.resident.as_ref() {
+            let pgen = resident.open_pgen_reader()?;
             return Ok(Self {
                 file: None,
-                pgen: None,
+                pgen,
                 pgen_path: None,
                 resident: Some(Arc::clone(resident)),
                 source_fingerprint: self.source_fingerprint.clone(),
                 n_samples_full: self.n_samples_full,
                 bytes_per_snp: self.bytes_per_snp,
                 bed_len: self.bed_len,
-                mmap: None,
-                mmap_offset: 0,
-                window_start_snp: 0,
-                window_len_snps: self.window_len_snps,
-                target_window_snps: self.target_window_snps,
-                pread: false,
                 scratch: Vec::new(),
                 pread_buffer: Vec::new(),
             });
@@ -2223,12 +2291,6 @@ impl WindowedBedMatrix {
                 n_samples_full: self.n_samples_full,
                 bytes_per_snp: self.bytes_per_snp,
                 bed_len: self.bed_len,
-                mmap: None,
-                mmap_offset: 0,
-                window_start_snp: 0,
-                window_len_snps: 0,
-                target_window_snps: self.target_window_snps,
-                pread: false,
                 scratch: Vec::new(),
                 pread_buffer: Vec::new(),
             });
@@ -2239,37 +2301,6 @@ impl WindowedBedMatrix {
             .ok_or_else(|| "internal error: missing BED file handle".to_string())?
             .try_clone()
             .map_err(|e| e.to_string())?;
-        if self.pread {
-            return Ok(Self {
-                file: Some(file),
-                pgen: None,
-                pgen_path: None,
-                resident: None,
-                source_fingerprint: self.source_fingerprint.clone(),
-                n_samples_full: self.n_samples_full,
-                bytes_per_snp: self.bytes_per_snp,
-                bed_len: self.bed_len,
-                mmap: None,
-                mmap_offset: 0,
-                window_start_snp: 0,
-                window_len_snps: 0,
-                target_window_snps: self.target_window_snps,
-                pread: true,
-                scratch: Vec::new(),
-                pread_buffer: Vec::new(),
-            });
-        }
-        // Every Bayesian scan starts at marker zero.  Do not inherit the
-        // caller's last window (which is usually near the end of the BED
-        // file), otherwise the worker would immediately remap before its
-        // first block.
-        let (mmap, mmap_offset, window_len_snps) = Self::map_window(
-            &file,
-            self.bed_len,
-            0,
-            self.target_window_snps,
-            self.bytes_per_snp,
-        )?;
         Ok(Self {
             file: Some(file),
             pgen: None,
@@ -2279,12 +2310,6 @@ impl WindowedBedMatrix {
             n_samples_full: self.n_samples_full,
             bytes_per_snp: self.bytes_per_snp,
             bed_len: self.bed_len,
-            mmap: Some(mmap),
-            mmap_offset,
-            window_start_snp: 0,
-            window_len_snps,
-            target_window_snps: self.target_window_snps,
-            pread: false,
             scratch: Vec::new(),
             pread_buffer: Vec::new(),
         })
@@ -2307,83 +2332,24 @@ impl WindowedBedMatrix {
             .saturating_div(self.bytes_per_snp.max(1))
     }
 
-    fn map_window(
-        file: &std::fs::File,
-        bed_len: usize,
-        start_snp: usize,
-        window_snps: usize,
-        bytes_per_snp: usize,
-    ) -> Result<(Mmap, usize, usize), String> {
-        let data_len = bed_len
-            .checked_sub(BED_HEADER_LEN)
-            .ok_or_else(|| "BED too small".to_string())?;
-        let max_snps = data_len / bytes_per_snp;
-        if start_snp >= max_snps {
-            return Err("window start SNP out of range".to_string());
-        }
-        let remaining_snps = max_snps - start_snp;
-        let map_snps = remaining_snps.min(window_snps.max(1));
-        let desired_offset = BED_HEADER_LEN + start_snp.saturating_mul(bytes_per_snp);
-        let page_size = system_page_size();
-        let aligned_offset = desired_offset / page_size * page_size;
-        let leading = desired_offset - aligned_offset;
-        let desired_len = leading + map_snps.saturating_mul(bytes_per_snp);
-        let max_len = bed_len - aligned_offset;
-        let map_len = desired_len.min(max_len);
-        let mmap = unsafe {
-            MmapOptions::new()
-                .offset(aligned_offset as u64)
-                .len(map_len)
-                .map(file)
-                .map_err(|e| e.to_string())?
-        };
-        Ok((mmap, aligned_offset, map_snps))
-    }
-
-    fn remap_window_for_range(&mut self, start_snp: usize, end_snp: usize) -> Result<(), String> {
-        if end_snp <= start_snp {
-            return Err("invalid BED window range".to_string());
-        }
-        let file = self
-            .file
-            .as_ref()
-            .ok_or_else(|| "internal error: missing BED file handle".to_string())?;
-        let span_snps = end_snp - start_snp;
-        let window_snps = self.target_window_snps.max(span_snps);
-        let (mmap, mmap_offset, window_len_snps) = Self::map_window(
-            file,
-            self.bed_len,
-            start_snp,
-            window_snps,
-            self.bytes_per_snp,
-        )?;
-        self.mmap = Some(mmap);
-        self.mmap_offset = mmap_offset;
-        self.window_start_snp = start_snp;
-        self.window_len_snps = window_len_snps;
-        Ok(())
-    }
-
     pub fn read_source_range(&mut self, start: usize, end: usize) -> Result<&[u8], String> {
         if end <= start {
             return Ok(&[]);
         }
-        if self.resident.is_none() && self.pgen.is_none() && !self.pread {
-            let window_end = self.window_start_snp + self.window_len_snps;
-            if start < self.window_start_snp || end > window_end {
-                self.remap_window_for_range(start, end)?;
-            }
-        }
-        if let Some(resident) = self.resident.as_ref() {
-            if end > resident.n_snps {
+        if let Some(packed) = self
+            .resident
+            .as_deref()
+            .and_then(ResidentPackedBed::packed_bed_bytes)
+        {
+            let n_snps = self.resident.as_ref().map_or(0, |r| r.n_snps);
+            if end > n_snps {
                 return Err(format!(
-                    "resident BED range out of bounds: start={start}, end={end}, n_snps={}",
-                    resident.n_snps
+                    "resident BED range out of bounds: start={start}, end={end}, n_snps={n_snps}"
                 ));
             }
             let byte_start = start.saturating_mul(self.bytes_per_snp);
             let byte_end = end.saturating_mul(self.bytes_per_snp);
-            return Ok(&resident.packed[byte_start..byte_end]);
+            return Ok(&packed[byte_start..byte_end]);
         }
         if let Some(pgen) = self.pgen.as_mut() {
             let n_snps = self
@@ -2406,41 +2372,22 @@ impl WindowedBedMatrix {
             }
             return Ok(&self.pread_buffer);
         }
-        if self.pread {
-            if end > self.n_source_snps() {
-                return Err(format!(
-                    "BED positioned-read range out of bounds: start={start}, end={end}, n_snps={}",
-                    self.n_source_snps()
-                ));
-            }
-            let file = self
-                .file
-                .as_ref()
-                .ok_or_else(|| "internal error: missing BED file handle".to_string())?;
-            let len = (end - start).saturating_mul(self.bytes_per_snp);
-            self.pread_buffer.resize(len, 0);
-            let offset =
-                BED_HEADER_LEN.saturating_add(start.saturating_mul(self.bytes_per_snp)) as u64;
-            read_file_exact_at(file, &mut self.pread_buffer, offset)?;
-            return Ok(&self.pread_buffer);
-        }
-        let desired_offset = BED_HEADER_LEN + start.saturating_mul(self.bytes_per_snp);
-        let local_offset = desired_offset
-            .checked_sub(self.mmap_offset)
-            .ok_or_else(|| "BED window local offset underflow".to_string())?;
-        let len = (end - start).saturating_mul(self.bytes_per_snp);
-        let end_offset = local_offset.saturating_add(len);
-        let mmap = self
-            .mmap
-            .as_ref()
-            .ok_or_else(|| "internal error: mmap BED window is unavailable".to_string())?;
-        if end_offset > mmap.len() {
+        if end > self.n_source_snps() {
             return Err(format!(
-                "BED window slice out of bounds: local_offset={local_offset}, len={len}, mmap_len={}",
-                mmap.len()
+                "BED positioned-read range out of bounds: start={start}, end={end}, n_snps={}",
+                self.n_source_snps()
             ));
         }
-        Ok(&mmap[local_offset..end_offset])
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| "internal error: missing BED file handle".to_string())?;
+        let len = (end - start).saturating_mul(self.bytes_per_snp);
+        self.pread_buffer.resize(len, 0);
+        let offset =
+            BED_HEADER_LEN.saturating_add(start.saturating_mul(self.bytes_per_snp)) as u64;
+        read_file_exact_at(file, &mut self.pread_buffer, offset)?;
+        Ok(&self.pread_buffer)
     }
 
     fn decode_sparse_rows_to_scratch(
@@ -2515,13 +2462,18 @@ impl GenotypeMatrix for WindowedBedMatrix {
     fn packed_flat(&self) -> &[u8] {
         self.resident
             .as_deref()
-            .map_or(&[], |res| res.packed.as_slice())
+            .and_then(ResidentPackedBed::packed_bed_bytes)
+            .unwrap_or(&[])
     }
     fn source_row_bytes(&self, source_idx: usize) -> &[u8] {
-        if let Some(res) = self.resident.as_deref() {
+        if let Some(packed) = self
+            .resident
+            .as_deref()
+            .and_then(ResidentPackedBed::packed_bed_bytes)
+        {
             let start = source_idx.saturating_mul(self.bytes_per_snp);
             let end = start.saturating_add(self.bytes_per_snp);
-            res.packed.get(start..end).unwrap_or(&[])
+            packed.get(start..end).unwrap_or(&[])
         } else {
             &[]
         }
@@ -2565,71 +2517,6 @@ impl GenotypeMatrix for WindowedBedMatrix {
     }
 }
 
-// ---------------------------------------------------------------------------
-// BedMmapMatrix
-// ---------------------------------------------------------------------------
-
-#[allow(dead_code)]
-pub struct BedMmapMatrix {
-    mmap: Arc<Mmap>,
-    n_samples_full: usize,
-    bytes_per_snp: usize,
-    bed_prefix: String,
-}
-
-#[allow(dead_code)]
-impl BedMmapMatrix {
-    pub fn open(prefix: &str) -> Result<Self, String> {
-        let bed_prefix = normalize_plink_prefix(prefix);
-        let n_samples_full = gfcore::read_fam(&bed_prefix)
-            .map_err(|e| e.to_string())?
-            .len();
-        if n_samples_full == 0 {
-            return Err("no samples found in BED".to_string());
-        }
-        let bytes_per_snp = n_samples_full.div_ceil(4);
-        let bed_path = format!("{bed_prefix}.bed");
-        let bed_file = File::open(&bed_path).map_err(|e| format!("open {bed_path}: {e}"))?;
-        let mmap = unsafe { Mmap::map(&bed_file) }.map_err(|e| format!("mmap {bed_path}: {e}"))?;
-        if mmap.len() < 3 || mmap[0] != 0x6C || mmap[1] != 0x1B || mmap[2] != 0x01 {
-            return Err("invalid or non-SNP-major BED".to_string());
-        }
-        Ok(Self {
-            mmap: Arc::new(mmap),
-            n_samples_full,
-            bytes_per_snp,
-            bed_prefix,
-        })
-    }
-
-    pub fn bed_prefix(&self) -> &str {
-        &self.bed_prefix
-    }
-
-    /// Number of total SNP rows in the mmap'd BED.
-    pub fn n_snps_total(&self) -> usize {
-        let payload = self.mmap.len().saturating_sub(3);
-        payload / self.bytes_per_snp
-    }
-}
-
-impl GenotypeMatrix for BedMmapMatrix {
-    fn n_samples_full(&self) -> usize {
-        self.n_samples_full
-    }
-    fn bytes_per_snp(&self) -> usize {
-        self.bytes_per_snp
-    }
-
-    fn packed_flat(&self) -> &[u8] {
-        &self.mmap[3..]
-    }
-
-    fn source_row_bytes(&self, source_idx: usize) -> &[u8] {
-        let offset = 3usize.saturating_add(source_idx.saturating_mul(self.bytes_per_snp));
-        &self.mmap[offset..][..self.bytes_per_snp]
-    }
-}
 
 // ---------------------------------------------------------------------------
 // PackedBedMatrix
@@ -2812,28 +2699,6 @@ pub fn compute_global_stats_mmap(
     })
 }
 
-#[allow(dead_code)]
-pub fn open_bed_mmap_unified(
-    prefix: &str,
-    maf_threshold: f32,
-    max_missing_rate: f32,
-    het_threshold: f32,
-    snps_only: bool,
-    sample_indices: Option<&[usize]>,
-    threads: usize,
-) -> Result<UnifiedInput<BedMmapMatrix>, String> {
-    let stats = compute_global_stats_mmap(
-        prefix,
-        maf_threshold,
-        max_missing_rate,
-        het_threshold,
-        snps_only,
-        sample_indices,
-        threads,
-    )?;
-    let matrix = BedMmapMatrix::open(prefix)?;
-    Ok(UnifiedInput { matrix, stats })
-}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -3038,12 +2903,21 @@ mod tests {
         drop(mat);
 
         let _resident_guard = RESIDENT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pgen_file_len = std::fs::metadata(format!("{prefix}.pgen"))
+            .expect("stat toy pgen")
+            .len() as usize;
         let (entry, token) = load_resident_packed_bed(&prefix, 2).expect("preload PGEN resident");
-        assert_eq!(entry.packed.as_slice(), expected_bed.as_slice());
+        assert!(entry.packed_bed_bytes().is_none());
+        assert_eq!(entry.resident_bytes_len(), pgen_file_len);
         let mut res_mat = WindowedBedMatrix::open(&prefix, 1).expect("open resident PGEN");
         assert_eq!(
             res_mat.read_source_range(0, n_snps).expect("read resident"),
             expected_bed.as_slice()
+        );
+        let mut res_dup = res_mat.duplicate().expect("duplicate resident PGEN");
+        assert_eq!(
+            res_dup.read_source_range(4, 12).expect("read resident dup"),
+            &expected_bed[4 * bps..12 * bps]
         );
         let mut reader = PackedBedSourceReader::open(&prefix, n_samples).expect("open reader");
         let mut stats = vec![crate::pgen::GenotypeRowStats::default(); n_snps];
@@ -3061,6 +2935,7 @@ mod tests {
         assert_eq!(got, n_snps);
         assert!(keep.iter().all(|&k| k));
         drop(reader);
+        drop(res_dup);
         drop(res_mat);
         drop(entry);
         clear_resident_packed_bed(Some(token));
@@ -3112,8 +2987,34 @@ mod tests {
         drop(mat);
 
         let _resident_guard = RESIDENT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pgen_file_len = std::fs::metadata(format!("{prefix}.pgen"))
+            .expect("stat toy var pgen")
+            .len() as usize;
         let (entry, token) = load_resident_packed_bed(&prefix, 2).expect("preload 0x10 resident");
-        assert_eq!(entry.packed.as_slice(), expected_bed.as_slice());
+        assert!(entry.packed_bed_bytes().is_none());
+        assert_eq!(entry.resident_bytes_len(), pgen_file_len);
+        let mut res_mat = WindowedBedMatrix::open(&prefix, 1).expect("open resident 0x10 PGEN");
+        assert_eq!(
+            res_mat.read_source_range(0, n_snps).expect("read resident 0x10"),
+            expected_bed.as_slice()
+        );
+        let mut res_dup = res_mat.duplicate().expect("duplicate resident 0x10 PGEN");
+        assert_eq!(
+            res_dup.read_source_range(5, 15).expect("read resident dup 0x10"),
+            &expected_bed[5 * bps..15 * bps]
+        );
+        let mut reader = PackedBedSourceReader::open(&prefix, n_samples).expect("open 0x10 reader");
+        let mut read_buf = vec![0u8; n_snps * bps];
+        assert_eq!(
+            reader
+                .read_source_block(0, n_snps, &mut read_buf)
+                .expect("read resident 0x10 block"),
+            n_snps
+        );
+        assert_eq!(read_buf, expected_bed);
+        drop(reader);
+        drop(res_dup);
+        drop(res_mat);
         drop(entry);
         clear_resident_packed_bed(Some(token));
 

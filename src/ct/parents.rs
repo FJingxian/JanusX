@@ -1,7 +1,7 @@
 use crate::ct::input::{GenotypeCall, PhaseSet, ScannedSite, Site, SiteSource};
 use crate::ct::packed::{PackedGenotypes, PackedGenotypesBuilder};
 use crate::gfcore::{read_bim, read_fam, SiteInfo};
-use crate::gload::{read_plink_bed_header_info, BedMmapMatrix, GenotypeMatrix};
+use crate::gload::{normalize_plink_prefix, read_plink_bed_header_info, WindowedBedMatrix};
 use csv::ReaderBuilder;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -56,8 +56,8 @@ pub(crate) struct ParentLink {
 }
 
 pub(crate) struct ParentBedSource {
-    father_bed: BedMmapMatrix,
-    mother_bed: BedMmapMatrix,
+    father_bed: WindowedBedMatrix,
+    mother_bed: WindowedBedMatrix,
     sample_ids: Vec<String>,
     father_parent_indices: Vec<ParentBedCodeIndex>,
     mother_parent_indices: Vec<ParentBedCodeIndex>,
@@ -222,10 +222,10 @@ impl ParentBedSource {
         cross_path: &str,
         selected_child_ids: &[String],
     ) -> Result<Self, String> {
-        let father_bed = BedMmapMatrix::open(father_prefix)?;
-        let mother_bed = BedMmapMatrix::open(mother_prefix)?;
-        let father_prefix = father_bed.bed_prefix().to_string();
-        let mother_prefix = mother_bed.bed_prefix().to_string();
+        let father_prefix = normalize_plink_prefix(father_prefix);
+        let mother_prefix = normalize_plink_prefix(mother_prefix);
+        let father_bed = WindowedBedMatrix::open(&father_prefix, 64)?;
+        let mother_bed = WindowedBedMatrix::open(&mother_prefix, 64)?;
         let father_ids = unique_fam_iids(&father_prefix)?;
         let mother_ids = unique_fam_iids(&mother_prefix)?;
         if father_ids.len() != father_bed.n_samples_full()
@@ -233,8 +233,8 @@ impl ParentBedSource {
         {
             return Err("FAM IDs do not match BED sample dimensions".to_string());
         }
-        validate_bed_bim_dimensions(&father_prefix, father_ids.len(), father_bed.n_snps_total())?;
-        validate_bed_bim_dimensions(&mother_prefix, mother_ids.len(), mother_bed.n_snps_total())?;
+        validate_bed_bim_dimensions(&father_prefix, father_ids.len(), father_bed.n_source_snps())?;
+        validate_bed_bim_dimensions(&mother_prefix, mother_ids.len(), mother_bed.n_source_snps())?;
 
         let father_sites = read_bim(&father_prefix)?;
         let mother_sites = read_bim(&mother_prefix)?;
@@ -368,22 +368,29 @@ impl ParentBedSource {
         &mut self,
         materialize_calls: bool,
     ) -> Result<Option<(Site, Option<crate::ct::packed::PackedGenotypes>)>, String> {
-        let Some(marker) = self.markers.get(self.next_marker) else {
-            return Ok(None);
+        let (father_source_index, mother_source_index) = {
+            let Some(marker) = self.markers.get(self.next_marker) else {
+                return Ok(None);
+            };
+            (marker.father.source_index, marker.mother.source_index)
         };
-        let source_index = marker.father.source_index;
-        let father_row = self.father_bed.source_row_bytes(source_index);
-        let mother_row = self.mother_bed.source_row_bytes(marker.mother.source_index);
+        let father_row = self
+            .father_bed
+            .read_source_range(father_source_index, father_source_index + 1)?;
         decode_parent_codes_into(
             father_row,
             &self.father_parent_indices,
             &mut self.father_codes,
         );
+        let mother_row = self
+            .mother_bed
+            .read_source_range(mother_source_index, mother_source_index + 1)?;
         decode_parent_codes_into(
             mother_row,
             &self.mother_parent_indices,
             &mut self.mother_codes,
         );
+        let marker = &self.markers[self.next_marker];
         let mut calls = Vec::new();
         let packed_calls;
         if materialize_calls {
@@ -432,7 +439,7 @@ impl ParentBedSource {
         }
 
         let site = Site {
-            index: source_index,
+            index: father_source_index,
             chrom: marker.father.info.chrom.clone(),
             pos: marker.father.info.pos as i64,
             id: marker.father.info.snp.clone(),

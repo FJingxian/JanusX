@@ -17,7 +17,6 @@ use pyo3::BoundObject;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::f64::consts::PI;
-use std::fs::File;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -30,9 +29,12 @@ use crate::brent::brent_minimize_with_init;
 use crate::decode::{
     decode_centered_block_packed_model_f32, AdditiveDecodePlan, PackedGeneticModel,
 };
+use crate::bed2bit_gpu::centered_additive_lut_from_counts_f32;
 use crate::gfcore;
 use crate::gfcore::BimChunkReader;
-use crate::gfreader::{evaluate_packed_bed_row_qc, is_simple_snp_allele};
+use crate::gfreader::{
+    evaluate_packed_bed_row_qc, evaluate_packed_snp_qc, is_simple_snp_allele,
+};
 use crate::gload::WindowedBedMatrix;
 use crate::linalg::{
     chi2_sf_df1, cholesky_gram_inplace, cholesky_solve_into, student_t_p_two_sided,
@@ -48,7 +50,6 @@ use crate::reml::{
     reml_brent_minimize_with_workspace, run_rotated_assoc_block_f32, MlWorkspace, RemlWorkspace,
 };
 use crate::stats_common::{env_truthy, get_cached_pool, parse_index_vec_i64, AsyncTsvWriter};
-use memmap2::Mmap;
 
 struct RotatedRemlAssocState {
     snp_vec: Vec<f64>,
@@ -914,49 +915,33 @@ where
     if bytes_per_snp == 0 {
         return Err("bytes_per_snp is zero".to_string());
     }
-    let resident_bed = crate::gload::lookup_resident_packed_bed(bed_prefix)
+    let resident_entry = crate::gload::lookup_resident_packed_bed(bed_prefix)
         .filter(|res| res.n_samples_full == n_samples_full && res.bytes_per_snp == bytes_per_snp);
-    let pgen_source = resident_bed.is_none() && crate::pgen::path_uses_pgen(bed_prefix);
+    let resident_bed = resident_entry
+        .as_ref()
+        .filter(|res| res.packed_bed_bytes().is_some())
+        .cloned();
+    let resident_pgen = resident_entry
+        .as_ref()
+        .filter(|res| res.packed_bed_bytes().is_none())
+        .cloned();
+    let pgen_source = resident_pgen.is_some()
+        || (resident_bed.is_none() && crate::pgen::path_uses_pgen(bed_prefix));
     let mut bed_window = None;
-    let mut full_mmap = None;
-    let n_snps = if let Some(res) = resident_bed.as_ref() {
+    let n_snps = if let Some(res) = resident_entry.as_ref() {
         res.n_snps
     } else if pgen_source {
         crate::pgen::count_pgen_variants(bed_prefix, n_samples_full)?
     } else {
-        let bed_path = format!("{bed_prefix}.bed");
-        bed_window = if let Some(window_mb) = mmap_window_mb.filter(|&v| v > 0) {
-            Some(WindowedBedMatrix::open_lm_lmm(bed_prefix, window_mb)?)
-        } else {
-            None
-        };
-        full_mmap = if bed_window.is_none() {
-            let bed_file = File::open(&bed_path).map_err(|e| format!("open {bed_path}: {e}"))?;
-            let mmap =
-                unsafe { Mmap::map(&bed_file) }.map_err(|e| format!("mmap {bed_path}: {e}"))?;
-            if mmap.len() < 3 || mmap[0] != 0x6C || mmap[1] != 0x1B || mmap[2] != 0x01 {
-                return Err("only SNP-major BED supported".to_string());
-            }
-            let data_len = mmap.len() - 3;
-            if data_len % bytes_per_snp != 0 {
-                return Err(format!(
-                    "BED payload length {data_len} not a multiple of {bytes_per_snp}"
-                ));
-            }
-            Some(mmap)
-        } else {
-            None
-        };
-        if let Some(window) = bed_window.as_ref() {
-            window.n_source_snps()
-        } else {
-            let mmap = full_mmap
-                .as_ref()
-                .ok_or_else(|| "internal error: missing BED source".to_string())?;
-            (mmap.len() - 3) / bytes_per_snp
-        }
+        let window_mb = mmap_window_mb.filter(|&v| v > 0).unwrap_or(64);
+        let window = WindowedBedMatrix::open_lm_lmm(bed_prefix, window_mb)?;
+        let count = window.n_source_snps();
+        bed_window = Some(window);
+        count
     };
-    let mut pgen_reader = if pgen_source {
+    let mut pgen_reader = if let Some(res) = resident_pgen.as_ref() {
+        res.open_pgen_reader()?
+    } else if pgen_source {
         let pgen_prefix = crate::pgen::normalize_pgen_prefix(bed_prefix);
         let pgen_path = std::path::PathBuf::from(format!("{pgen_prefix}.pgen"));
         Some(crate::pgen::PgenReader::open(
@@ -1076,6 +1061,26 @@ where
         } else {
             0
         });
+    let pgen_sample_selection = if sample_identity {
+        crate::pgen::GenotypeSampleSelection::all()
+    } else if let Some(excluded) = selected_excluded_sample_indices {
+        crate::pgen::GenotypeSampleSelection::from_selected_and_excluded(
+            sample_idx.as_slice(),
+            excluded,
+        )
+    } else {
+        crate::pgen::GenotypeSampleSelection::include(sample_idx.as_slice())
+    };
+    let mut pgen_stats: Vec<crate::pgen::GenotypeRowStats> = if pgen_source {
+        vec![crate::pgen::GenotypeRowStats::default(); scan_chunk_snps]
+    } else {
+        Vec::new()
+    };
+    let mut pgen_keep: Vec<bool> = if pgen_source {
+        vec![false; scan_chunk_snps]
+    } else {
+        Vec::new()
+    };
     let producer_err = Arc::new(OnceLock::<String>::new());
     let producer_err_bg = Arc::clone(&producer_err);
     let producer = |chunk: &mut StreamingChunk| -> bool {
@@ -1169,9 +1174,13 @@ where
         };
         let mut ranged_sites = ranged_sites;
         let mut sparse_ranged_sites: Option<Vec<gfcore::SiteInfo>> = None;
+        let mut used_fused_pgen_qc = false;
         let chunk_packed = if let Some((source_rows, _, _, _)) = prepared_batch.as_ref() {
-            if let Some(res) = resident_bed.as_ref() {
-                &res.packed[source_start * bytes_per_snp..source_end * bytes_per_snp]
+            if let Some(packed) = resident_bed
+                .as_deref()
+                .and_then(crate::gload::ResidentPackedBed::packed_bed_bytes)
+            {
+                &packed[source_start * bytes_per_snp..source_end * bytes_per_snp]
             } else if pgen_source {
                 let rows = source_end - source_start;
                 pgen_packed.resize(rows * bytes_per_snp, 0);
@@ -1191,32 +1200,23 @@ where
                 }
                 pgen_packed.as_slice()
             } else {
-                match bed_window.as_mut() {
-                    Some(window) => {
-                        match window.prepare_source_rows(source_rows, &mut rel_row_indices) {
-                            Ok(slice) => slice,
-                            Err(e) => {
-                                let _ = producer_err_bg.set(e);
-                                return false;
-                            }
-                        }
-                    }
-                    None => {
-                        let mmap = match full_mmap.as_ref() {
-                            Some(mmap) => mmap,
-                            None => {
-                                let _ = producer_err_bg
-                                    .set("internal error: missing full BED mmap".to_string());
-                                return false;
-                            }
-                        };
-                        let packed = &mmap[3..];
-                        &packed[source_start * bytes_per_snp..source_end * bytes_per_snp]
+                let Some(window) = bed_window.as_mut() else {
+                    let _ = producer_err_bg.set("internal error: missing BED window".to_string());
+                    return false;
+                };
+                match window.prepare_source_rows(source_rows, &mut rel_row_indices) {
+                    Ok(slice) => slice,
+                    Err(e) => {
+                        let _ = producer_err_bg.set(e);
+                        return false;
                     }
                 }
             }
-        } else if let Some(res) = resident_bed.as_ref() {
-            &res.packed[source_start * bytes_per_snp..source_end * bytes_per_snp]
+        } else if let Some(packed) = resident_bed
+            .as_deref()
+            .and_then(crate::gload::ResidentPackedBed::packed_bed_bytes)
+        {
+            &packed[source_start * bytes_per_snp..source_end * bytes_per_snp]
         } else if pgen_source {
             let reader = match pgen_reader.as_mut() {
                 Some(reader) => reader,
@@ -1247,34 +1247,58 @@ where
                 if pgen_packed.len() < byte_len {
                     pgen_packed.resize(byte_len, 0);
                 }
-                if let Err(e) =
-                    reader.read_source_block(source_start, rows, &mut pgen_packed[..byte_len])
-                {
-                    let _ = producer_err_bg.set(e);
-                    return false;
+                if pgen_stats.len() < rows {
+                    pgen_stats.resize(rows, crate::pgen::GenotypeRowStats::default());
                 }
-                &pgen_packed[..byte_len]
-            }
-        } else {
-            match bed_window.as_mut() {
-                Some(window) => match window.read_source_range(source_start, source_end) {
-                    Ok(slice) => slice,
+                if pgen_keep.len() < rows {
+                    pgen_keep.resize(rows, false);
+                }
+                match reader.read_source_block_with_qc(
+                    source_start,
+                    rows,
+                    pgen_sample_selection,
+                    &mut pgen_packed[..byte_len],
+                    &mut pgen_stats[..rows],
+                    &mut pgen_keep[..rows],
+                    &|_, stats| {
+                        evaluate_packed_snp_qc(
+                            stats.missing_count,
+                            stats.heterozygote_count,
+                            stats.homozygous_alt_count,
+                            n,
+                            maf_thr,
+                            miss_thr,
+                            het_thr,
+                        )
+                        .keep
+                    },
+                ) {
+                    Ok(got) if got == rows => {
+                        used_fused_pgen_qc = true;
+                    }
+                    Ok(got) => {
+                        let _ = producer_err_bg.set(format!(
+                            "PGEN fused QC read returned {got} rows, expected {rows} at source row {source_start}"
+                        ));
+                        return false;
+                    }
                     Err(e) => {
                         let _ = producer_err_bg.set(e);
                         return false;
                     }
-                },
-                None => {
-                    let mmap = match full_mmap.as_ref() {
-                        Some(mmap) => mmap,
-                        None => {
-                            let _ = producer_err_bg
-                                .set("internal error: missing full BED mmap".to_string());
-                            return false;
-                        }
-                    };
-                    let packed = &mmap[3..];
-                    &packed[source_start * bytes_per_snp..source_end * bytes_per_snp]
+                }
+                &pgen_packed[..byte_len]
+            }
+        } else {
+            let Some(window) = bed_window.as_mut() else {
+                let _ = producer_err_bg.set("internal error: missing BED window".to_string());
+                return false;
+            };
+            match window.read_source_range(source_start, source_end) {
+                Ok(slice) => slice,
+                Err(e) => {
+                    let _ = producer_err_bg.set(e);
+                    return false;
                 }
             }
         };
@@ -1328,41 +1352,96 @@ where
             }
         } else {
             let count_t0 = Instant::now();
-            let counts: Vec<Option<SnpCounts>> = (0..chunk_sites.len())
-                .into_par_iter()
-                .map(|offset| {
-                    let local_idx = scan_offsets.get(offset).copied().unwrap_or(offset);
-                    let row =
-                        &chunk_packed[local_idx * bytes_per_snp..(local_idx + 1) * bytes_per_snp];
-                    let qc = evaluate_packed_bed_row_qc(
-                        row,
-                        n_samples_full,
-                        if use_selected {
-                            Some(sample_idx.as_slice())
+            let counts: Vec<Option<SnpCounts>> = if used_fused_pgen_qc {
+                (0..chunk_sites.len())
+                    .map(|offset| {
+                        if !pgen_keep[offset] {
+                            return None;
+                        }
+                        let stats = pgen_stats[offset];
+                        let qc = evaluate_packed_snp_qc(
+                            stats.missing_count,
+                            stats.heterozygote_count,
+                            stats.homozygous_alt_count,
+                            n,
+                            maf_thr,
+                            miss_thr,
+                            het_thr,
+                        );
+                        if !qc.keep {
+                            return None;
+                        }
+                        let lut4 = if use_gpu_rot {
+                            centered_additive_lut_from_counts_f32(
+                                n,
+                                qc.missing_count,
+                                qc.het_count,
+                                qc.hom_alt_count,
+                                qc.row_flip,
+                                qc.alt_freq,
+                            )
                         } else {
-                            None
-                        },
-                        if use_selected {
-                            selected_excluded_sample_indices
-                        } else {
-                            None
-                        },
-                        n,
-                        maf_thr,
-                        miss_thr,
-                        het_thr,
-                    );
-                    if !qc.keep {
-                        return None;
-                    }
-                    Some(SnpCounts {
-                        flip: qc.row_flip,
-                        maf: qc.alt_freq,
-                        miss_rate: qc.missing_rate,
-                        missing_count: qc.missing_count,
+                            [0.0; 4]
+                        };
+                        Some(SnpCounts {
+                            flip: qc.row_flip,
+                            maf: qc.alt_freq,
+                            miss_rate: qc.missing_rate,
+                            missing_count: qc.missing_count,
+                            lut4,
+                        })
                     })
-                })
-                .collect();
+                    .collect()
+            } else {
+                (0..chunk_sites.len())
+                    .into_par_iter()
+                    .map(|offset| {
+                        let local_idx = scan_offsets.get(offset).copied().unwrap_or(offset);
+                        let row = &chunk_packed
+                            [local_idx * bytes_per_snp..(local_idx + 1) * bytes_per_snp];
+                        let qc = evaluate_packed_bed_row_qc(
+                            row,
+                            n_samples_full,
+                            if use_selected {
+                                Some(sample_idx.as_slice())
+                            } else {
+                                None
+                            },
+                            if use_selected {
+                                selected_excluded_sample_indices
+                            } else {
+                                None
+                            },
+                            n,
+                            maf_thr,
+                            miss_thr,
+                            het_thr,
+                        );
+                        if !qc.keep {
+                            return None;
+                        }
+                        let lut4 = if use_gpu_rot {
+                            centered_additive_lut_from_counts_f32(
+                                n,
+                                qc.missing_count,
+                                qc.het_count,
+                                qc.hom_alt_count,
+                                qc.row_flip,
+                                qc.alt_freq,
+                            )
+                        } else {
+                            [0.0; 4]
+                        };
+                        Some(SnpCounts {
+                            flip: qc.row_flip,
+                            maf: qc.alt_freq,
+                            miss_rate: qc.missing_rate,
+                            missing_count: qc.missing_count,
+                            lut4,
+                        })
+                    })
+                    .collect()
+            };
             record_elapsed_nanos(&count_nanos, count_t0);
 
             let meta_t0 = Instant::now();
@@ -1387,6 +1466,9 @@ where
                 chunk.maf.push(cnts.maf);
                 chunk.miss_rate.push(cnts.miss_rate);
                 chunk.miss_block[chunk.rows] = cnts.missing_count;
+                if use_gpu_rot {
+                    chunk.lut4.extend_from_slice(&cnts.lut4);
+                }
                 chunk.chrom.push(site.chrom);
                 chunk.pos.push(site.pos as i64);
                 chunk.snp.push(snp_name);
@@ -1441,34 +1523,40 @@ where
             let mut gpu_done = false;
             if let Some((ref ctx, ref rhs_ut)) = gpu_rot {
                 let packed_slice = &chunk.packed_block[..rows * bytes_per_snp];
-                if crate::bed2bit_gpu::build_centered_additive_luts_f32(
-                    packed_slice,
-                    bytes_per_snp,
-                    &chunk.flip,
-                    &chunk.maf,
-                    None,
-                    0,
-                    rows,
-                    n_samples_full,
-                    sample_identity,
-                    &sample_idx,
-                    excluded_sample_idx.as_deref(),
-                    &mut gpu_luts_buf,
-                    &mut gpu_ridx_buf,
-                )
-                .and_then(|()| {
-                    ctx.gemm_fwd_f32(
+                let lut_res: Result<&[f32], String> = if chunk.lut4.len() == rows.saturating_mul(4) {
+                    Ok(&chunk.lut4[..rows * 4])
+                } else {
+                    crate::bed2bit_gpu::build_centered_additive_luts_f32(
                         packed_slice,
                         bytes_per_snp,
+                        &chunk.flip,
+                        &chunk.maf,
                         None,
-                        &gpu_luts_buf,
+                        0,
                         rows,
                         n_samples_full,
-                        rhs_ut,
-                        &mut chunk.rot_block[..rows * n],
+                        sample_identity,
+                        &sample_idx,
+                        excluded_sample_idx.as_deref(),
+                        &mut gpu_luts_buf,
+                        &mut gpu_ridx_buf,
                     )
-                })
-                .is_ok()
+                    .map(|()| gpu_luts_buf.as_slice())
+                };
+                if lut_res
+                    .and_then(|luts| {
+                        ctx.gemm_fwd_f32(
+                            packed_slice,
+                            bytes_per_snp,
+                            None,
+                            luts,
+                            rows,
+                            n_samples_full,
+                            rhs_ut,
+                            &mut chunk.rot_block[..rows * n],
+                        )
+                    })
+                    .is_ok()
                 {
                     gpu_ok_chunks.fetch_add(1, Ordering::Relaxed);
                     gpu_done = true;
@@ -1546,7 +1634,7 @@ where
 
     let pipeline_t0 = Instant::now();
     crate::pipeline::run_double_buffer(
-        2,
+        if use_gpu_rot { 3 } else { 2 },
         || {
             if use_gpu_rot {
                 StreamingChunk::new_gpu_packed(scan_chunk_snps, n, out_cols, bytes_per_snp)

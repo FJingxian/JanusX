@@ -10,8 +10,6 @@ use crate::gload::PackedBedSourceReader;
 use crate::stats_common::{
     emit_progress_callback, get_cached_pool, map_err_string_to_py, progress_step,
 };
-#[cfg(test)]
-use memmap2::Mmap;
 use pyo3::prelude::*;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -107,7 +105,7 @@ struct FstOutput {
 
 #[cfg(test)]
 struct FstInput {
-    mmap: Mmap,
+    bed_bytes: Vec<u8>,
     n_samples: usize,
     n_sites: usize,
     bytes_per_snp: usize,
@@ -581,25 +579,28 @@ fn read_within_groups(
 }
 
 #[cfg(test)]
-fn open_bed(prefix: &str) -> Result<(Mmap, usize, usize, usize), String> {
+fn open_bed(prefix: &str) -> Result<(Vec<u8>, usize, usize, usize), String> {
     let fam_path = format!("{prefix}.fam");
     let n_samples = read_fam_keys(&fam_path)?.len();
     let path = format!("{prefix}.bed");
-    let file = File::open(&path).map_err(|e| format!("{path}: {e}"))?;
-    let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("{path}: {e}"))?;
-    if mmap.len() < BED_HEADER_LEN || mmap[0] != 0x6c || mmap[1] != 0x1b || mmap[2] != 0x01 {
+    let bed_bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+    if bed_bytes.len() < BED_HEADER_LEN
+        || bed_bytes[0] != 0x6c
+        || bed_bytes[1] != 0x1b
+        || bed_bytes[2] != 0x01
+    {
         return Err(format!(
             "{path}: expected SNP-major PLINK BED header 0x6c 0x1b 0x01"
         ));
     }
     let bytes_per_snp = (n_samples + 3) / 4;
-    let payload = mmap.len() - BED_HEADER_LEN;
+    let payload = bed_bytes.len() - BED_HEADER_LEN;
     if bytes_per_snp == 0 || payload == 0 || payload % bytes_per_snp != 0 {
         return Err(format!(
             "{path}: invalid payload length {payload} for {bytes_per_snp} bytes/SNP"
         ));
     }
-    Ok((mmap, n_samples, payload / bytes_per_snp, bytes_per_snp))
+    Ok((bed_bytes, n_samples, payload / bytes_per_snp, bytes_per_snp))
 }
 
 #[inline]
@@ -792,7 +793,7 @@ fn open_fst_input(prefix: &str, within_path: &str, method_name: &str) -> Result<
         }
     }
 
-    let (mmap, bed_n_samples, n_sites, bytes_per_snp) = open_bed(&bed_prefix)?;
+    let (bed_bytes, bed_n_samples, n_sites, bytes_per_snp) = open_bed(&bed_prefix)?;
     if bed_n_samples != n_samples {
         return Err(format!(
             "BED/FAM sample count mismatch: BED/FAM={bed_n_samples}, FAM metadata={n_samples}"
@@ -800,7 +801,7 @@ fn open_fst_input(prefix: &str, within_path: &str, method_name: &str) -> Result<
     }
     let pair_names = pair_names(&masks, method);
     Ok(FstInput {
-        mmap,
+        bed_bytes,
         n_samples,
         n_sites,
         bytes_per_snp,
@@ -829,7 +830,7 @@ fn compute_fst_block(
     let mut values = vec![f64::NAN; n_sites * pair_count];
     let mut nmiss_left = vec![0usize; n_sites * pair_count];
     let mut nmiss_right = vec![0usize; n_sites * pair_count];
-    let payload = &input.mmap[BED_HEADER_LEN..];
+    let payload = &input.bed_bytes[BED_HEADER_LEN..];
 
     let mut run = || {
         values

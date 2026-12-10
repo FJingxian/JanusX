@@ -61,7 +61,7 @@
 //!   filtered marker metadata are prepared first, after which BED payload blocks are fetched
 //!   through full mmap or windowed mmap and reused across sample-tile tasks within a batch.
 //!
-use memmap2::{Mmap, MmapMut, MmapOptions};
+use memmap2::{MmapMut, MmapOptions};
 use numpy::ndarray::Array2;
 use numpy::{PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::{PyRuntimeError, PyRuntimeWarning};
@@ -2507,7 +2507,6 @@ fn spgrm_decode_stream_batch_buffer(
     row_mean: &[f32],
     row_inv_sd: &[f32],
     bed_window: Option<&mut WindowedBedMatrix>,
-    full_mmap: Option<&Mmap>,
     source_reader: Option<&mut crate::gload::PackedBedSourceReader>,
     source_scratch: &mut Vec<u8>,
     rel_row_indices: &mut Vec<usize>,
@@ -2557,7 +2556,8 @@ fn spgrm_decode_stream_batch_buffer(
         row_flip_use = &meta.row_flip[row_start..row_start + cur_rows];
         row_mean_use = &row_mean[row_start..row_start + cur_rows];
         row_inv_sd_use = &row_inv_sd[row_start..row_start + cur_rows];
-    } else if let Some(window) = bed_window {
+    } else {
+        let window = bed_window.ok_or_else(|| "internal error: missing BED window".to_string())?;
         let row_end = row_start + cur_rows;
         packed_block = window.prepare_source_rows(
             &meta.row_source_indices[row_start..row_end],
@@ -2568,14 +2568,6 @@ fn spgrm_decode_stream_batch_buffer(
         row_flip_use = &meta.row_flip[row_start..row_end];
         row_mean_use = &row_mean[row_start..row_end];
         row_inv_sd_use = &row_inv_sd[row_start..row_end];
-    } else {
-        let mmap = full_mmap.ok_or_else(|| "internal error: missing full BED mmap".to_string())?;
-        packed_block = &mmap[3..];
-        packed_row_indices = Some(meta.row_source_indices.as_slice());
-        decode_row_start = row_start;
-        row_flip_use = meta.row_flip.as_slice();
-        row_mean_use = row_mean;
-        row_inv_sd_use = row_inv_sd;
     }
 
     for stripe in buf.stripe_scratch.iter_mut() {
@@ -2668,43 +2660,6 @@ fn spgrm_consume_stream_batch_buffer(
         last_notified,
         false,
     )
-}
-
-fn spgrm_open_bed_payload_mmap(
-    prefix: &str,
-    n_samples: usize,
-    n_snps_total: usize,
-    bytes_per_snp: usize,
-) -> Result<Mmap, String> {
-    let bed_path = format!("{prefix}.bed");
-    let bed_file = File::open(&bed_path).map_err(|e| format!("failed to open {bed_path}: {e}"))?;
-    let mmap =
-        unsafe { Mmap::map(&bed_file) }.map_err(|e| format!("failed to mmap {bed_path}: {e}"))?;
-    if mmap.len() < 3 {
-        return Err("BED too small".to_string());
-    }
-    if mmap[0] != 0x6C || mmap[1] != 0x1B || mmap[2] != 0x01 {
-        return Err("Only SNP-major BED supported".to_string());
-    }
-    let expected_bps = n_samples.div_ceil(4);
-    if bytes_per_snp != expected_bps {
-        return Err(format!(
-            "Sparse GRM bytes_per_snp mismatch: meta={bytes_per_snp}, expected={expected_bps}"
-        ));
-    }
-    let data_len = mmap.len() - 3;
-    if data_len % bytes_per_snp != 0 {
-        return Err(format!(
-            "invalid BED payload length: data_len={data_len}, bytes_per_snp={bytes_per_snp}"
-        ));
-    }
-    let n_snps_bed = data_len / bytes_per_snp;
-    if n_snps_bed != n_snps_total {
-        return Err(format!(
-            "BED/BIM SNP count mismatch: bed={n_snps_bed}, expected={n_snps_total}"
-        ));
-    }
-    Ok(mmap)
 }
 
 fn spgrm_row_mean_and_inv_sd(row_maf: &[f32], method: usize) -> (Vec<f32>, Vec<f32>) {
@@ -3885,7 +3840,6 @@ fn fill_spgrm_gpu_chunk(
     row_mean: &[f32],
     row_inv_sd: &[f32],
     bed_window: Option<&mut WindowedBedMatrix>,
-    full_mmap: Option<&Mmap>,
     source_reader: Option<&mut crate::gload::PackedBedSourceReader>,
     source_scratch: &mut Vec<u8>,
     rel_row_indices: &mut Vec<usize>,
@@ -3925,15 +3879,13 @@ fn fill_spgrm_gpu_chunk(
         rel_row_indices.clear();
         rel_row_indices.extend(0..cur_rows);
         (source_scratch.as_slice(), rel_row_indices.as_slice())
-    } else if let Some(window) = bed_window {
+    } else {
+        let window = bed_window.ok_or_else(|| "internal error: missing BED window".to_string())?;
         let slice = window.prepare_source_rows(
             &meta.row_source_indices[row_start..row_end],
             rel_row_indices,
         )?;
         (slice, rel_row_indices.as_slice())
-    } else {
-        let mmap = full_mmap.ok_or_else(|| "internal error: missing full BED mmap".to_string())?;
-        (&mmap[3..], &meta.row_source_indices[row_start..row_end])
     };
 
     let fill_row = |local_r: usize, dst_row: &mut [u8], lut_dst: &mut [f32]| {
@@ -4005,7 +3957,6 @@ fn spgrm_try_gpu_stream_gram_f64(
     row_inv_sd: &[f32],
     host_grm_budget_bytes: usize,
     mut bed_window: Option<&mut WindowedBedMatrix>,
-    full_mmap: Option<&Mmap>,
     mut source_reader: Option<&mut crate::gload::PackedBedSourceReader>,
     source_scratch: &mut Vec<u8>,
     progress_callback: Option<&Py<PyAny>>,
@@ -4124,7 +4075,6 @@ fn spgrm_try_gpu_stream_gram_f64(
         row_mean,
         row_inv_sd,
         bed_window.as_deref_mut(),
-        full_mmap,
         source_reader.as_deref_mut(),
         source_scratch,
         &mut rel_row_indices,
@@ -4174,7 +4124,6 @@ fn spgrm_try_gpu_stream_gram_f64(
                     row_mean,
                     row_inv_sd,
                     bed_window.as_deref_mut(),
-                    full_mmap,
                     source_reader.as_deref_mut(),
                     source_scratch,
                     &mut rel_row_indices,
@@ -4380,23 +4329,13 @@ fn spgrm_stream_bed_to_jxgrm_core(
     let mut pgen_scratch = Vec::<u8>::new();
     let mut bed_window = if pgen_source {
         None
-    } else if let Some(window_mb) = mmap_window_mb {
-        if window_mb == 0 {
-            return Err("Sparse GRM mmap_window_mb must be > 0".to_string());
-        }
+    } else {
+        let window_mb = match mmap_window_mb {
+            Some(0) => return Err("Sparse GRM mmap_window_mb must be > 0".to_string()),
+            Some(v) => v,
+            None => 64,
+        };
         Some(WindowedBedMatrix::open(bed_prefix, window_mb)?)
-    } else {
-        None
-    };
-    let full_mmap = if bed_window.is_none() && !pgen_source {
-        Some(spgrm_open_bed_payload_mmap(
-            bed_prefix,
-            meta.n_samples,
-            meta.n_snps_total,
-            meta.bytes_per_snp,
-        )?)
-    } else {
-        None
     };
     let code4_lut = &packed_byte_lut().code4;
     let pool = get_cached_pool(threads).map_err(|e| e.to_string())?;
@@ -4428,7 +4367,6 @@ fn spgrm_stream_bed_to_jxgrm_core(
                 row_inv_sd.as_slice(),
                 host_grm_budget_bytes,
                 bed_window.as_mut(),
-                full_mmap.as_ref(),
                 pgen_reader.as_mut(),
                 &mut pgen_scratch,
                 progress_callback,
@@ -4527,7 +4465,6 @@ fn spgrm_stream_bed_to_jxgrm_core(
                             row_mean.as_slice(),
                             row_inv_sd.as_slice(),
                             bed_window.as_mut(),
-                            full_mmap.as_ref(),
                             pgen_reader.as_mut(),
                             &mut pgen_scratch,
                             &mut rel_row_indices,
@@ -4597,7 +4534,6 @@ fn spgrm_stream_bed_to_jxgrm_core(
                             row_mean.as_slice(),
                             row_inv_sd.as_slice(),
                             bed_window.as_mut(),
-                            full_mmap.as_ref(),
                             pgen_reader.as_mut(),
                             &mut pgen_scratch,
                             &mut rel_row_indices,
@@ -4808,24 +4744,12 @@ fn grm_stream_bed_row_band_f32_fill_core(
         None
     };
     let (row_mean, row_inv_sd) = spgrm_row_mean_and_inv_sd(meta.maf.as_slice(), method);
-    let mut bed_window = if let Some(window_mb) = mmap_window_mb {
-        if window_mb == 0 {
-            return Err("Dense GRM part mmap_window_mb must be > 0".to_string());
-        }
-        Some(WindowedBedMatrix::open(bed_prefix, window_mb)?)
-    } else {
-        None
+    let window_mb = match mmap_window_mb {
+        Some(0) => return Err("Dense GRM part mmap_window_mb must be > 0".to_string()),
+        Some(v) => v,
+        None => 64,
     };
-    let full_mmap = if bed_window.is_none() {
-        Some(spgrm_open_bed_payload_mmap(
-            bed_prefix,
-            meta.n_samples,
-            meta.n_snps_total,
-            meta.bytes_per_snp,
-        )?)
-    } else {
-        None
-    };
+    let mut bed_window = Some(WindowedBedMatrix::open(bed_prefix, window_mb)?);
     let code4_lut = &packed_byte_lut().code4;
     let pool = get_cached_pool(threads).map_err(|e| e.to_string())?;
     let use_double_buffer = stream_double_buffer && m > row_step;
@@ -4891,7 +4815,6 @@ fn grm_stream_bed_row_band_f32_fill_core(
                     row_mean.as_slice(),
                     row_inv_sd.as_slice(),
                     bed_window.as_mut(),
-                    full_mmap.as_ref(),
                     None,
                     &mut Vec::new(),
                     &mut rel_row_indices,
@@ -4961,7 +4884,6 @@ fn grm_stream_bed_row_band_f32_fill_core(
                     row_mean.as_slice(),
                     row_inv_sd.as_slice(),
                     bed_window.as_mut(),
-                    full_mmap.as_ref(),
                     None,
                     &mut Vec::new(),
                     &mut rel_row_indices,
@@ -5192,24 +5114,12 @@ fn grm_stream_bed_full_f32_to_npy_core(
         None
     };
     let (row_mean, row_inv_sd) = spgrm_row_mean_and_inv_sd(meta.maf.as_slice(), method);
-    let mut bed_window = if let Some(window_mb) = mmap_window_mb {
-        if window_mb == 0 {
-            return Err("Dense GRM full writer mmap_window_mb must be > 0".to_string());
-        }
-        Some(WindowedBedMatrix::open(bed_prefix, window_mb)?)
-    } else {
-        None
+    let window_mb = match mmap_window_mb {
+        Some(0) => return Err("Dense GRM full writer mmap_window_mb must be > 0".to_string()),
+        Some(v) => v,
+        None => 64,
     };
-    let full_mmap = if bed_window.is_none() {
-        Some(spgrm_open_bed_payload_mmap(
-            bed_prefix,
-            meta.n_samples,
-            meta.n_snps_total,
-            meta.bytes_per_snp,
-        )?)
-    } else {
-        None
-    };
+    let mut bed_window = Some(WindowedBedMatrix::open(bed_prefix, window_mb)?);
     let code4_lut = &packed_byte_lut().code4;
     let pool = get_cached_pool(threads).map_err(|e| e.to_string())?;
     let use_double_buffer = stream_double_buffer && m > row_step;
@@ -5240,7 +5150,6 @@ fn grm_stream_bed_full_f32_to_npy_core(
                 row_inv_sd.as_slice(),
                 host_grm_budget_bytes,
                 bed_window.as_mut(),
-                full_mmap.as_ref(),
                 None,
                 &mut pgen_scratch,
                 progress_callback,
@@ -5319,7 +5228,6 @@ fn grm_stream_bed_full_f32_to_npy_core(
                             row_mean.as_slice(),
                             row_inv_sd.as_slice(),
                             bed_window.as_mut(),
-                            full_mmap.as_ref(),
                             None,
                             &mut Vec::new(),
                             &mut rel_row_indices,
@@ -5387,7 +5295,6 @@ fn grm_stream_bed_full_f32_to_npy_core(
                             row_mean.as_slice(),
                             row_inv_sd.as_slice(),
                             bed_window.as_mut(),
-                            full_mmap.as_ref(),
                             None,
                             &mut Vec::new(),
                             &mut rel_row_indices,

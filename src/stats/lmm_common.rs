@@ -533,6 +533,7 @@ pub(crate) struct SnpCounts {
     pub(crate) maf: f32,
     pub(crate) miss_rate: f32,
     pub(crate) missing_count: usize,
+    pub(crate) lut4: [f32; 4],
 }
 
 /// Double-buffer for the streaming BED -> TSV pipeline.
@@ -546,6 +547,7 @@ pub(crate) struct StreamingChunk {
     pub(crate) flip: Vec<bool>,
     pub(crate) maf: Vec<f32>,
     pub(crate) miss_rate: Vec<f32>,
+    pub(crate) lut4: Vec<f32>,
     pub(crate) chrom: Vec<String>,
     pub(crate) pos: Vec<i64>,
     pub(crate) snp: Vec<String>,
@@ -579,6 +581,7 @@ impl StreamingChunk {
             flip: Vec::with_capacity(capacity),
             maf: Vec::with_capacity(capacity),
             miss_rate: Vec::with_capacity(capacity),
+            lut4: Vec::new(),
             chrom: Vec::with_capacity(capacity),
             pos: Vec::with_capacity(capacity),
             snp: Vec::with_capacity(capacity),
@@ -605,12 +608,39 @@ impl StreamingChunk {
             flip: Vec::with_capacity(capacity),
             maf: Vec::with_capacity(capacity),
             miss_rate: Vec::with_capacity(capacity),
+            lut4: Vec::with_capacity(capacity.saturating_mul(4)),
             chrom: Vec::with_capacity(capacity),
             pos: Vec::with_capacity(capacity),
             snp: Vec::with_capacity(capacity),
             a0: Vec::with_capacity(capacity),
             a1: Vec::with_capacity(capacity),
             rot_block: vec![0.0_f32; capacity.saturating_mul(n)],
+            out_block: vec![0.0_f64; capacity.saturating_mul(out_cols)],
+            rows: 0,
+            scanned_to: 0,
+        }
+    }
+
+    pub(crate) fn new_gpu_fused(
+        capacity: usize,
+        out_cols: usize,
+        bytes_per_snp: usize,
+    ) -> Self {
+        Self {
+            packed_block: vec![0u8; capacity.saturating_mul(bytes_per_snp)],
+            g_block: Vec::new(),
+            miss_block: vec![0usize; capacity],
+            indices: Vec::with_capacity(capacity),
+            flip: Vec::with_capacity(capacity),
+            maf: Vec::with_capacity(capacity),
+            miss_rate: Vec::with_capacity(capacity),
+            lut4: Vec::with_capacity(capacity.saturating_mul(4)),
+            chrom: Vec::with_capacity(capacity),
+            pos: Vec::with_capacity(capacity),
+            snp: Vec::with_capacity(capacity),
+            a0: Vec::with_capacity(capacity),
+            a1: Vec::with_capacity(capacity),
+            rot_block: Vec::new(),
             out_block: vec![0.0_f64; capacity.saturating_mul(out_cols)],
             rows: 0,
             scanned_to: 0,
@@ -626,6 +656,7 @@ impl StreamingChunk {
         self.flip.clear();
         self.maf.clear();
         self.miss_rate.clear();
+        self.lut4.clear();
         self.chrom.clear();
         self.pos.clear();
         self.snp.clear();

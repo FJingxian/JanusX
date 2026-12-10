@@ -2,9 +2,7 @@ use pyo3::exceptions::*;
 use pyo3::prelude::*;
 use pyo3::BoundObject;
 
-#[cfg(unix)]
-use memmap2::Advice;
-use memmap2::Mmap;
+
 use numpy::ndarray::{Array1, Array2};
 use numpy::{PyArray1, PyArray2, PyReadonlyArray1};
 use rayon::prelude::*;
@@ -29,7 +27,36 @@ use crate::bitwise::and_popcount;
 use crate::decode::decode_prepared_additive_block_packed_f32;
 use crate::gfcore as core;
 use crate::gfcore::{BedSnpIter, HmpSnpIter, TxtSnpIter, VcfSnpIter};
-use crate::gload::{load_file_owned_range_exact, WindowedBedMatrix};
+use crate::gload::{load_file_owned_range_exact, read_file_exact_at, WindowedBedMatrix};
+
+fn open_bed_file_and_validate(bed_path: &str, n_samples: usize) -> Result<(File, usize, usize, usize), String> {
+    let bed_file = File::open(bed_path).map_err(|e| format!("failed to open {bed_path}: {e}"))?;
+    let file_len = usize::try_from(
+        bed_file
+            .metadata()
+            .map_err(|e| format!("failed to stat {bed_path}: {e}"))?
+            .len(),
+    )
+    .map_err(|_| format!("BED file too large: {bed_path}"))?;
+    if file_len < 3 {
+        return Err("BED too small".to_string());
+    }
+    let mut header = [0u8; 3];
+    read_file_exact_at(&bed_file, &mut header, 0)
+        .map_err(|e| format!("failed to read BED header {bed_path}: {e}"))?;
+    if header != [0x6C, 0x1B, 0x01] {
+        return Err("Only SNP-major BED supported".to_string());
+    }
+    let bytes_per_snp = (n_samples + 3) / 4;
+    let data_len = file_len - 3;
+    if bytes_per_snp == 0 || data_len % bytes_per_snp != 0 {
+        return Err(format!(
+            "invalid BED payload length: data_len={data_len}, bytes_per_snp={bytes_per_snp}"
+        ));
+    }
+    let n_snps = data_len / bytes_per_snp;
+    Ok((bed_file, bytes_per_snp, n_snps, data_len))
+}
 use crate::gwriter::write_fam_simple;
 use crate::stats_common::{arm_interrupt_trap, check_ctrlc, map_err_string_to_py};
 
@@ -1971,6 +1998,8 @@ pub(crate) struct PackedSnpQc {
     pub(crate) alt_freq: f32,
     pub(crate) row_flip: bool,
     pub(crate) missing_count: usize,
+    pub(crate) het_count: usize,
+    pub(crate) hom_alt_count: usize,
 }
 
 /// Apply the selected-cohort BED QC comparisons used by the metadata builder.
@@ -1993,6 +2022,8 @@ pub(crate) fn evaluate_packed_snp_qc(
             alt_freq: 0.0,
             row_flip: false,
             missing_count: 0,
+            het_count: 0,
+            hom_alt_count: 0,
         };
     }
     let non_missing = n_selected.saturating_sub(missing);
@@ -2023,6 +2054,8 @@ pub(crate) fn evaluate_packed_snp_qc(
         // flip the row; preserve that orientation for this route.
         row_flip: false,
         missing_count: missing.min(n_selected),
+        het_count: het,
+        hom_alt_count: hom_alt,
     }
 }
 
@@ -2805,7 +2838,7 @@ pub fn bed_mmap_filter_to_plink_rust(
 
     let outv = py
         .detach(move || -> Result<(usize, usize, usize, usize), String> {
-            let engine = BedMmapEngine::open(&src)?;
+            let mut engine = BedMmapEngine::open(&src)?;
             let sites = core::read_bim(&src)?;
             if sites.len() != engine.n_snps {
                 return Err(format!(
@@ -4797,31 +4830,14 @@ pub fn load_bed_2bit_packed<'py>(
             }
 
             let bed_path = format!("{bed_prefix}.bed");
-            let bed_file = File::open(&bed_path)
-                .map_err(|e| format!("failed to open {bed_path}: {e}"))?;
-            let mmap = unsafe { Mmap::map(&bed_file) }
-                .map_err(|e| format!("failed to mmap {bed_path}: {e}"))?;
-            if mmap.len() < 3 {
-                return Err("BED too small".to_string());
-            }
-            if mmap[0] != 0x6C || mmap[1] != 0x1B || mmap[2] != 0x01 {
-                return Err("Only SNP-major BED supported".to_string());
-            }
-
-            let bytes_per_snp = (n_samples + 3) / 4;
-            let data_len = mmap.len() - 3;
-            if bytes_per_snp == 0 || data_len % bytes_per_snp != 0 {
-                return Err(format!(
-                    "invalid BED payload length: data_len={data_len}, bytes_per_snp={bytes_per_snp}"
-                ));
-            }
-            let n_snps = data_len / bytes_per_snp;
-            let packed_src = &mmap[3..];
+            let (_bed_file, bytes_per_snp, n_snps, data_len) =
+                open_bed_file_and_validate(&bed_path, n_samples)?;
+            let packed = load_file_owned_range_exact(Path::new(&bed_path), 3, data_len)?;
             emit_gfreader_rss_debug(
-                "load_bed_2bit_packed/mmap_ready",
+                "load_bed_2bit_packed/owned_ready",
                 &format!(
                     "prefix={bed_prefix} n_samples={n_samples} n_snps={n_snps} bytes_per_snp={bytes_per_snp} payload={}",
-                    format_debug_bytes_local(packed_src.len() as u64),
+                    format_debug_bytes_local(packed.len() as u64),
                 ),
             );
 
@@ -4834,7 +4850,7 @@ pub fn load_bed_2bit_packed<'py>(
                 .zip(std_denom.par_iter_mut())
                 .enumerate()
                 .for_each(|(snp_idx, ((miss_dst, maf_dst), std_dst))| {
-                    let row = &packed_src[snp_idx * bytes_per_snp..(snp_idx + 1) * bytes_per_snp];
+                    let row = &packed[snp_idx * bytes_per_snp..(snp_idx + 1) * bytes_per_snp];
                     let (missing, het, hom_alt) = count_packed_row_counts(row, n_samples);
                     let non_missing = n_samples.saturating_sub(missing);
                     let alt_sum = het.saturating_add(hom_alt.saturating_mul(2));
@@ -4860,7 +4876,6 @@ pub fn load_bed_2bit_packed<'py>(
                     format_debug_bytes_local(stats_bytes),
                 ),
             );
-            let packed = load_file_owned_range_exact(Path::new(&bed_path), 3, packed_src.len())?;
             emit_gfreader_rss_debug(
                 "load_bed_2bit_packed/packed_copy_done",
                 &format!(
@@ -5875,23 +5890,8 @@ pub(crate) fn prepare_bed_logic_meta_owned_for_stats_samples_pure_line_intervals
         return Err("no samples found in PLINK input".to_string());
     }
     let bed_path = format!("{bed_prefix}.bed");
-    let bed_file = File::open(&bed_path).map_err(|e| format!("failed to open {bed_path}: {e}"))?;
-    let mmap =
-        unsafe { Mmap::map(&bed_file) }.map_err(|e| format!("failed to mmap {bed_path}: {e}"))?;
-    if mmap.len() < 3 {
-        return Err("BED too small".to_string());
-    }
-    if mmap[0] != 0x6C || mmap[1] != 0x1B || mmap[2] != 0x01 {
-        return Err("Only SNP-major BED supported".to_string());
-    }
-    let bytes_per_snp = (n_samples + 3) / 4;
-    let data_len = mmap.len() - 3;
-    if bytes_per_snp == 0 || data_len % bytes_per_snp != 0 {
-        return Err(format!(
-            "invalid BED payload length: data_len={data_len}, bytes_per_snp={bytes_per_snp}"
-        ));
-    }
-    let n_snps_total = data_len / bytes_per_snp;
+    let (_bed_file, _bytes_per_snp, n_snps_total, _data_len) =
+        open_bed_file_and_validate(&bed_path, n_samples)?;
 
     let (candidate_rows, candidate_sites) =
         collect_bed_interval_candidate_rows_local(&bed_prefix, interval_groups, n_snps_total)?;
@@ -6963,6 +6963,7 @@ pub(crate) fn prepare_bed_logic_meta_owned_for_stats_samples(
     )
 }
 
+#[allow(dead_code)]
 fn copy_packed_rows_and_map<T, F>(
     source: &[u8],
     bytes_per_row: usize,
@@ -7146,25 +7147,9 @@ fn prepare_bed_logic_meta_owned_for_stats_samples_with_mmap_window_internal(
 
     let mmap_t0 = Instant::now();
     let bed_path = format!("{bed_prefix}.bed");
-    let bed_file = File::open(&bed_path).map_err(|e| format!("failed to open {bed_path}: {e}"))?;
-    let mmap =
-        unsafe { Mmap::map(&bed_file) }.map_err(|e| format!("failed to mmap {bed_path}: {e}"))?;
+    let (bed_file, bytes_per_snp, n_snps_bed, data_len) =
+        open_bed_file_and_validate(&bed_path, n_samples)?;
     let mmap_secs = mmap_t0.elapsed().as_secs_f64();
-    if mmap.len() < 3 {
-        return Err("BED too small".to_string());
-    }
-    if mmap[0] != 0x6C || mmap[1] != 0x1B || mmap[2] != 0x01 {
-        return Err("Only SNP-major BED supported".to_string());
-    }
-
-    let bytes_per_snp = (n_samples + 3) / 4;
-    let data_len = mmap.len() - 3;
-    if bytes_per_snp == 0 || data_len % bytes_per_snp != 0 {
-        return Err(format!(
-            "invalid BED payload length: data_len={data_len}, bytes_per_snp={bytes_per_snp}"
-        ));
-    }
-    let n_snps_bed = data_len / bytes_per_snp;
     if n_snps_bed == 0 {
         return Err("no SNP sites found in PLINK BED input".to_string());
     }
@@ -7217,12 +7202,11 @@ fn prepare_bed_logic_meta_owned_for_stats_samples_with_mmap_window_internal(
     };
     let n_snps = n_snps_bed;
 
-    let packed_full = &mmap[3..];
     emit_gfreader_rss_debug(
-        "prepare_bed_logic_meta/mmap_ready",
+        "prepare_bed_logic_meta/stream_ready",
         &format!(
             "prefix={bed_prefix} n_samples={n_samples} n_snps={n_snps} bytes_per_snp={bytes_per_snp} payload={}",
-            format_debug_bytes_local(packed_full.len() as u64),
+            format_debug_bytes_local(data_len as u64),
         ),
     );
 
@@ -7275,14 +7259,31 @@ fn prepare_bed_logic_meta_owned_for_stats_samples_with_mmap_window_internal(
         (pass_num && pass_snp, missing_rate, alt_freq)
     };
     let (mut packed_all_rows, keep_flip_stats) = if materialize_packed_rows {
-        let (packed, stats) = copy_packed_rows_and_map(packed_full, bytes_per_snp, qc_for_row)?;
-        (Some(packed), stats)
-    } else {
-        let stats = packed_full
+        let packed = load_file_owned_range_exact(Path::new(&bed_path), 3, data_len)?;
+        let stats = packed
             .par_chunks(bytes_per_snp)
             .enumerate()
             .map(|(i, row)| qc_for_row(i, row))
             .collect();
+        (Some(packed), stats)
+    } else {
+        let block_rows = ((16usize * 1024 * 1024) / bytes_per_snp.max(1))
+            .clamp(1, 65_536)
+            .min(n_snps.max(1));
+        let mut buf = vec![0u8; block_rows.saturating_mul(bytes_per_snp)];
+        let mut stats = Vec::with_capacity(n_snps);
+        for row_start in (0..n_snps).step_by(block_rows) {
+            let rows_here = block_rows.min(n_snps - row_start);
+            let byte_len = rows_here.saturating_mul(bytes_per_snp);
+            let offset = 3u64 + (row_start as u64) * (bytes_per_snp as u64);
+            read_file_exact_at(&bed_file, &mut buf[..byte_len], offset)?;
+            let block_stats: Vec<(bool, f32, f32)> = buf[..byte_len]
+                .par_chunks(bytes_per_snp)
+                .enumerate()
+                .map(|(local_i, row)| qc_for_row(row_start + local_i, row))
+                .collect();
+            stats.extend(block_stats);
+        }
         (None, stats)
     };
     let row_stats_secs = row_stats_t0.elapsed().as_secs_f64();
@@ -7303,7 +7304,6 @@ fn prepare_bed_logic_meta_owned_for_stats_samples_with_mmap_window_internal(
         );
     }
     if materialize_packed_rows {
-        drop(mmap);
         let packed = packed_all_rows
             .as_mut()
             .ok_or_else(|| "fused packed BED load is missing genotype bytes".to_string())?;
@@ -7824,25 +7824,9 @@ pub(crate) fn prepare_bed_logic_meta_owned_for_stats_samples_pure_line_with_mmap
 
     let mmap_t0 = Instant::now();
     let bed_path = format!("{bed_prefix}.bed");
-    let bed_file = File::open(&bed_path).map_err(|e| format!("failed to open {bed_path}: {e}"))?;
-    let mmap =
-        unsafe { Mmap::map(&bed_file) }.map_err(|e| format!("failed to mmap {bed_path}: {e}"))?;
+    let (bed_file, bytes_per_snp, n_snps_bed, _data_len) =
+        open_bed_file_and_validate(&bed_path, n_samples)?;
     let mmap_secs = mmap_t0.elapsed().as_secs_f64();
-    if mmap.len() < 3 {
-        return Err("BED too small".to_string());
-    }
-    if mmap[0] != 0x6C || mmap[1] != 0x1B || mmap[2] != 0x01 {
-        return Err("Only SNP-major BED supported".to_string());
-    }
-
-    let bytes_per_snp = (n_samples + 3) / 4;
-    let data_len = mmap.len() - 3;
-    if bytes_per_snp == 0 || data_len % bytes_per_snp != 0 {
-        return Err(format!(
-            "invalid BED payload length: data_len={data_len}, bytes_per_snp={bytes_per_snp}"
-        ));
-    }
-    let n_snps_bed = data_len / bytes_per_snp;
     if n_snps_bed == 0 {
         return Err("no SNP sites found in PLINK BED input".to_string());
     }
@@ -7867,56 +7851,68 @@ pub(crate) fn prepare_bed_logic_meta_owned_for_stats_samples_pure_line_with_mmap
     };
     let n_snps = n_snps_bed;
 
-    let packed_full = &mmap[3..];
     let row_stats_t0 = Instant::now();
-    let keep_flip_stats: Vec<(u8, f32, f32)> = packed_full
-        .par_chunks(bytes_per_snp)
-        .enumerate()
-        .map(|(i, row)| {
-            let (mut status, missing_rate, alt_freq) = if stats_identity {
-                let (logic_missing, hom_alt, has_raw_missing, has_het) =
-                    count_packed_row_pure_line_counts_fast_with_presence(row, n_samples);
-                pure_line_filter_status_from_logic_counts(
-                    stats_n_samples,
-                    logic_missing,
-                    hom_alt,
-                    has_raw_missing,
-                    has_het,
-                    maf_threshold,
-                    max_missing_rate,
-                )
-            } else {
-                let (missing, het, hom_alt) = count_packed_row_counts_selected_with_excluded(
-                    row,
-                    n_samples,
-                    stats_sample_indices,
-                    stats_excluded_sample_indices.as_deref(),
-                );
-                pure_line_filter_status_from_counts(
-                    stats_n_samples,
-                    missing,
-                    het,
-                    hom_alt,
-                    maf_threshold,
-                    max_missing_rate,
-                    het_threshold,
-                )
-            };
-            if let Some(sites_all) = sites_all.as_ref() {
-                let site = &sites_all[i];
-                if pure_line_filter_status_reason(status) == PURE_LINE_FILTER_KEEP
-                    && (!is_simple_snp_allele(&site.ref_allele)
-                        || !is_simple_snp_allele(&site.alt_allele))
-                {
-                    status = pure_line_filter_status_replace_reason(
-                        status,
-                        PURE_LINE_FILTER_FAIL_NON_SIMPLE_SNP,
+    let block_rows = ((16usize * 1024 * 1024) / bytes_per_snp.max(1))
+        .clamp(1, 65_536)
+        .min(n_snps.max(1));
+    let mut buf = vec![0u8; block_rows.saturating_mul(bytes_per_snp)];
+    let mut keep_flip_stats: Vec<(u8, f32, f32)> = Vec::with_capacity(n_snps);
+    for row_start in (0..n_snps).step_by(block_rows) {
+        let rows_here = block_rows.min(n_snps - row_start);
+        let byte_len = rows_here.saturating_mul(bytes_per_snp);
+        let offset = 3u64 + (row_start as u64) * (bytes_per_snp as u64);
+        read_file_exact_at(&bed_file, &mut buf[..byte_len], offset)?;
+        let block_stats: Vec<(u8, f32, f32)> = buf[..byte_len]
+            .par_chunks(bytes_per_snp)
+            .enumerate()
+            .map(|(local_i, row)| {
+                let i = row_start + local_i;
+                let (mut status, missing_rate, alt_freq) = if stats_identity {
+                    let (logic_missing, hom_alt, has_raw_missing, has_het) =
+                        count_packed_row_pure_line_counts_fast_with_presence(row, n_samples);
+                    pure_line_filter_status_from_logic_counts(
+                        stats_n_samples,
+                        logic_missing,
+                        hom_alt,
+                        has_raw_missing,
+                        has_het,
+                        maf_threshold,
+                        max_missing_rate,
+                    )
+                } else {
+                    let (missing, het, hom_alt) = count_packed_row_counts_selected_with_excluded(
+                        row,
+                        n_samples,
+                        stats_sample_indices,
+                        stats_excluded_sample_indices.as_deref(),
                     );
+                    pure_line_filter_status_from_counts(
+                        stats_n_samples,
+                        missing,
+                        het,
+                        hom_alt,
+                        maf_threshold,
+                        max_missing_rate,
+                        het_threshold,
+                    )
+                };
+                if let Some(sites_all) = sites_all.as_ref() {
+                    let site = &sites_all[i];
+                    if pure_line_filter_status_reason(status) == PURE_LINE_FILTER_KEEP
+                        && (!is_simple_snp_allele(&site.ref_allele)
+                            || !is_simple_snp_allele(&site.alt_allele))
+                    {
+                        status = pure_line_filter_status_replace_reason(
+                            status,
+                            PURE_LINE_FILTER_FAIL_NON_SIMPLE_SNP,
+                        );
+                    }
                 }
-            }
-            (status, missing_rate, alt_freq)
-        })
-        .collect();
+                (status, missing_rate, alt_freq)
+            })
+            .collect();
+        keep_flip_stats.extend(block_stats);
+    }
     let row_stats_secs = row_stats_t0.elapsed().as_secs_f64();
 
     let site_keep_t0 = Instant::now();
@@ -8289,24 +8285,8 @@ pub(crate) fn load_bed_2bit_packed_subset_owned_for_stats_samples(
     }
 
     let bed_path = format!("{bed_prefix}.bed");
-    let bed_file = File::open(&bed_path).map_err(|e| format!("failed to open {bed_path}: {e}"))?;
-    let mmap =
-        unsafe { Mmap::map(&bed_file) }.map_err(|e| format!("failed to mmap {bed_path}: {e}"))?;
-    if mmap.len() < 3 {
-        return Err("BED too small".to_string());
-    }
-    if mmap[0] != 0x6C || mmap[1] != 0x1B || mmap[2] != 0x01 {
-        return Err("Only SNP-major BED supported".to_string());
-    }
-
-    let bytes_per_snp = (n_samples + 3) / 4;
-    let data_len = mmap.len() - 3;
-    if bytes_per_snp == 0 || data_len % bytes_per_snp != 0 {
-        return Err(format!(
-            "invalid BED payload length: data_len={data_len}, bytes_per_snp={bytes_per_snp}"
-        ));
-    }
-    let n_snps_total = data_len / bytes_per_snp;
+    let (bed_file, bytes_per_snp, n_snps_total, data_len) =
+        open_bed_file_and_validate(&bed_path, n_samples)?;
     if site_keep.len() != n_snps_total {
         return Err(format!(
             "site_keep length mismatch: got {}, expected {n_snps_total}",
@@ -8323,13 +8303,12 @@ pub(crate) fn load_bed_2bit_packed_subset_owned_for_stats_samples(
         return Err("No SNPs remained after applying site_keep mask.".to_string());
     }
 
-    let packed_src = &mmap[3..];
     emit_gfreader_rss_debug(
-        "load_bed_2bit_packed_subset_owned/mmap_ready",
+        "load_bed_2bit_packed_subset_owned/stream_ready",
         &format!(
             "prefix={bed_prefix} n_samples={n_samples} n_snps={n_snps_total} kept_n={} bytes_per_snp={bytes_per_snp} payload={}",
             keep_idx.len(),
-            format_debug_bytes_local(packed_src.len() as u64),
+            format_debug_bytes_local(data_len as u64),
         ),
     );
 
@@ -8341,7 +8320,7 @@ pub(crate) fn load_bed_2bit_packed_subset_owned_for_stats_samples(
     let mut row_flip_keep = vec![false; kept_n];
 
     if kept_n == n_snps_total {
-        packed_keep = load_file_owned_range_exact(Path::new(&bed_path), 3, packed_src.len())?;
+        packed_keep = load_file_owned_range_exact(Path::new(&bed_path), 3, data_len)?;
         packed_keep
             .par_chunks(bytes_per_snp)
             .zip(miss_keep.par_iter_mut())
@@ -8398,17 +8377,16 @@ pub(crate) fn load_bed_2bit_packed_subset_owned_for_stats_samples(
         .zip(std_keep.par_iter_mut())
         .zip(row_flip_keep.par_iter_mut())
         .zip(keep_idx.par_iter())
-        .for_each(
-            |(((((dst_row, miss_v), maf_v), std_v), row_flip_v), &src_row)| {
-                let src_off = src_row * bytes_per_snp;
-                let row = &packed_src[src_off..src_off + bytes_per_snp];
-                dst_row.copy_from_slice(row);
+        .try_for_each(
+            |(((((dst_row, miss_v), maf_v), std_v), row_flip_v), &src_row)| -> Result<(), String> {
+                let offset = 3u64 + (src_row as u64) * (bytes_per_snp as u64);
+                read_file_exact_at(&bed_file, dst_row, offset)?;
 
                 let (missing, het, hom_alt) = if stats_identity {
-                    count_packed_row_counts(row, n_samples)
+                    count_packed_row_counts(dst_row, n_samples)
                 } else {
                     count_packed_row_counts_selected_with_excluded(
-                        row,
+                        dst_row,
                         n_samples,
                         stats_sample_indices,
                         stats_excluded_sample_indices.as_deref(),
@@ -8427,8 +8405,9 @@ pub(crate) fn load_bed_2bit_packed_subset_owned_for_stats_samples(
                 *maf_v = af.clamp(0.0, 1.0);
                 *std_v = std;
                 *row_flip_v = false;
+                Ok(())
             },
-        );
+        )?;
 
     emit_gfreader_rss_debug(
         "load_bed_2bit_packed_subset_owned/subset_copy_done",
@@ -8602,31 +8581,14 @@ pub(crate) fn compute_bed_row_meta_owned_for_source_rows(
     }
 
     let bed_path = format!("{bed_prefix}.bed");
-    let bed_file = File::open(&bed_path).map_err(|e| format!("failed to open {bed_path}: {e}"))?;
-    let mmap =
-        unsafe { Mmap::map(&bed_file) }.map_err(|e| format!("failed to mmap {bed_path}: {e}"))?;
-    if mmap.len() < 3 {
-        return Err("BED too small".to_string());
-    }
-    if mmap[0] != 0x6C || mmap[1] != 0x1B || mmap[2] != 0x01 {
-        return Err("Only SNP-major BED supported".to_string());
-    }
-
-    let bytes_per_snp = (n_samples + 3) / 4;
-    let data_len = mmap.len() - 3;
-    if bytes_per_snp == 0 || data_len % bytes_per_snp != 0 {
-        return Err(format!(
-            "invalid BED payload length: data_len={data_len}, bytes_per_snp={bytes_per_snp}"
-        ));
-    }
-    let n_snps_total = data_len / bytes_per_snp;
+    let (bed_file, bytes_per_snp, n_snps_total, _data_len) =
+        open_bed_file_and_validate(&bed_path, n_samples)?;
     if let Some(&bad_idx) = row_source_indices.iter().find(|&&idx| idx >= n_snps_total) {
         return Err(format!(
             "row_source_indices contains out-of-range source row {bad_idx} for n_snps={n_snps_total}"
         ));
     }
 
-    let packed_src = &mmap[3..];
     let kept_n = row_source_indices.len();
     let mut maf_keep = vec![0.0_f32; kept_n];
     let mut row_flip_keep = vec![false; kept_n];
@@ -8634,27 +8596,32 @@ pub(crate) fn compute_bed_row_meta_owned_for_source_rows(
         .par_iter_mut()
         .zip(row_flip_keep.par_iter_mut())
         .zip(row_source_indices.par_iter())
-        .for_each(|((maf_v, row_flip_v), &src_row)| {
-            let src_off = src_row * bytes_per_snp;
-            let row = &packed_src[src_off..src_off + bytes_per_snp];
-            let (missing, het, hom_alt) = if stats_identity {
-                count_packed_row_counts(row, n_samples)
-            } else {
-                count_packed_row_counts_selected_with_excluded(
-                    row,
-                    n_samples,
-                    stats_sample_indices,
-                    stats_excluded_sample_indices.as_deref(),
-                )
-            };
-            let non_missing = stats_n_samples.saturating_sub(missing);
-            let alt_sum = het.saturating_add(hom_alt.saturating_mul(2));
-            let (_, maf, _) = packed_row_stats_from_counts(stats_n_samples, non_missing, alt_sum);
-            // BED bit 11 counts the second BIM allele, which need not be the
-            // minor allele. Rows flipped below must be centered at MAF.
-            *maf_v = maf;
-            *row_flip_v = alt_sum > non_missing;
-        });
+        .try_for_each_init(
+            || vec![0u8; bytes_per_snp],
+            |row, ((maf_v, row_flip_v), &src_row)| -> Result<(), String> {
+                let offset = 3u64 + (src_row as u64) * (bytes_per_snp as u64);
+                read_file_exact_at(&bed_file, row, offset)?;
+                let (missing, het, hom_alt) = if stats_identity {
+                    count_packed_row_counts(row, n_samples)
+                } else {
+                    count_packed_row_counts_selected_with_excluded(
+                        row,
+                        n_samples,
+                        stats_sample_indices,
+                        stats_excluded_sample_indices.as_deref(),
+                    )
+                };
+                let non_missing = stats_n_samples.saturating_sub(missing);
+                let alt_sum = het.saturating_add(hom_alt.saturating_mul(2));
+                let (_, maf, _) =
+                    packed_row_stats_from_counts(stats_n_samples, non_missing, alt_sum);
+                // BED bit 11 counts the second BIM allele, which need not be the
+                // minor allele. Rows flipped below must be centered at MAF.
+                *maf_v = maf;
+                *row_flip_v = alt_sum > non_missing;
+                Ok(())
+            },
+        )?;
 
     Ok(PackedBedRowMetaOwned {
         maf: maf_keep,
@@ -8703,24 +8670,8 @@ pub(crate) fn load_bed_2bit_packed_subset_owned_for_stats_samples_pure_line(
     }
 
     let bed_path = format!("{bed_prefix}.bed");
-    let bed_file = File::open(&bed_path).map_err(|e| format!("failed to open {bed_path}: {e}"))?;
-    let mmap =
-        unsafe { Mmap::map(&bed_file) }.map_err(|e| format!("failed to mmap {bed_path}: {e}"))?;
-    if mmap.len() < 3 {
-        return Err("BED too small".to_string());
-    }
-    if mmap[0] != 0x6C || mmap[1] != 0x1B || mmap[2] != 0x01 {
-        return Err("Only SNP-major BED supported".to_string());
-    }
-
-    let bytes_per_snp = (n_samples + 3) / 4;
-    let data_len = mmap.len() - 3;
-    if bytes_per_snp == 0 || data_len % bytes_per_snp != 0 {
-        return Err(format!(
-            "invalid BED payload length: data_len={data_len}, bytes_per_snp={bytes_per_snp}"
-        ));
-    }
-    let n_snps_total = data_len / bytes_per_snp;
+    let (bed_file, bytes_per_snp, n_snps_total, data_len) =
+        open_bed_file_and_validate(&bed_path, n_samples)?;
     if site_keep.len() != n_snps_total {
         return Err(format!(
             "site_keep length mismatch: got {}, expected {n_snps_total}",
@@ -8737,7 +8688,6 @@ pub(crate) fn load_bed_2bit_packed_subset_owned_for_stats_samples_pure_line(
         return Err("No SNPs remained after applying site_keep mask.".to_string());
     }
 
-    let packed_src = &mmap[3..];
     let kept_n = keep_idx.len();
     let mut packed_keep = vec![0u8; kept_n * bytes_per_snp];
     let mut miss_keep = vec![0.0_f32; kept_n];
@@ -8746,7 +8696,7 @@ pub(crate) fn load_bed_2bit_packed_subset_owned_for_stats_samples_pure_line(
     let mut row_flip_keep = vec![false; kept_n];
 
     if kept_n == n_snps_total {
-        packed_keep = load_file_owned_range_exact(Path::new(&bed_path), 3, packed_src.len())?;
+        packed_keep = load_file_owned_range_exact(Path::new(&bed_path), 3, data_len)?;
         packed_keep
             .par_chunks(bytes_per_snp)
             .zip(miss_keep.par_iter_mut())
@@ -8807,17 +8757,16 @@ pub(crate) fn load_bed_2bit_packed_subset_owned_for_stats_samples_pure_line(
         .zip(std_keep.par_iter_mut())
         .zip(row_flip_keep.par_iter_mut())
         .zip(keep_idx.par_iter())
-        .for_each(
-            |(((((dst_row, miss_v), maf_v), std_v), row_flip_v), &src_row)| {
-                let src_off = src_row * bytes_per_snp;
-                let row = &packed_src[src_off..src_off + bytes_per_snp];
-                dst_row.copy_from_slice(row);
+        .try_for_each(
+            |(((((dst_row, miss_v), maf_v), std_v), row_flip_v), &src_row)| -> Result<(), String> {
+                let offset = 3u64 + (src_row as u64) * (bytes_per_snp as u64);
+                read_file_exact_at(&bed_file, dst_row, offset)?;
 
                 let (logic_missing, hom_alt) = if stats_identity {
-                    count_packed_row_pure_line_counts(row, n_samples)
+                    count_packed_row_pure_line_counts(dst_row, n_samples)
                 } else {
                     count_packed_row_pure_line_counts_selected_with_excluded(
-                        row,
+                        dst_row,
                         n_samples,
                         stats_sample_indices,
                         stats_excluded_sample_indices.as_deref(),
@@ -8840,8 +8789,9 @@ pub(crate) fn load_bed_2bit_packed_subset_owned_for_stats_samples_pure_line(
                 *maf_v = af.clamp(0.0, 1.0);
                 *std_v = std;
                 *row_flip_v = false;
+                Ok(())
             },
-        );
+        )?;
 
     Ok(PackedBedSubsetOwned {
         packed: packed_keep,
@@ -9049,31 +8999,13 @@ pub fn scan_bed_2bit_packed_stats<'py>(
             }
 
             let bed_path = format!("{bed_prefix}.bed");
-            let bed_file = File::open(&bed_path)
-                .map_err(|e| format!("failed to open {bed_path}: {e}"))?;
-            let mmap = unsafe { Mmap::map(&bed_file) }
-                .map_err(|e| format!("failed to mmap {bed_path}: {e}"))?;
-            if mmap.len() < 3 {
-                return Err("BED too small".to_string());
-            }
-            if mmap[0] != 0x6C || mmap[1] != 0x1B || mmap[2] != 0x01 {
-                return Err("Only SNP-major BED supported".to_string());
-            }
-
-            let bytes_per_snp = (n_samples + 3) / 4;
-            let data_len = mmap.len() - 3;
-            if bytes_per_snp == 0 || data_len % bytes_per_snp != 0 {
-                return Err(format!(
-                    "invalid BED payload length: data_len={data_len}, bytes_per_snp={bytes_per_snp}"
-                ));
-            }
-            let n_snps = data_len / bytes_per_snp;
-            let packed_src = &mmap[3..];
+            let (bed_file, bytes_per_snp, n_snps, data_len) =
+                open_bed_file_and_validate(&bed_path, n_samples)?;
             emit_gfreader_rss_debug(
-                "scan_bed_2bit_packed_stats/mmap_ready",
+                "scan_bed_2bit_packed_stats/stream_ready",
                 &format!(
                     "prefix={bed_prefix} n_samples={n_samples} n_snps={n_snps} bytes_per_snp={bytes_per_snp} payload={}",
-                    format_debug_bytes_local(packed_src.len() as u64),
+                    format_debug_bytes_local(data_len as u64),
                 ),
             );
 
@@ -9083,38 +9015,49 @@ pub fn scan_bed_2bit_packed_stats<'py>(
             let mut row_flip: Vec<bool> = vec![false; n_snps];
             let mut het_rate: Vec<f32> = vec![0.0; n_snps];
 
-            missing_rate
-                .par_iter_mut()
-                .zip(maf.par_iter_mut())
-                .zip(std_denom.par_iter_mut())
-                .zip(row_flip.par_iter_mut())
-                .zip(het_rate.par_iter_mut())
-                .enumerate()
-                .for_each(
-                    |(snp_idx, ((((miss_dst, maf_dst), std_dst), row_flip_dst), het_dst))| {
-                        let row =
-                            &packed_src[snp_idx * bytes_per_snp..(snp_idx + 1) * bytes_per_snp];
-                        let (missing, het, hom_alt) = count_packed_row_counts(row, n_samples);
-                        let non_missing = n_samples.saturating_sub(missing);
-                        let alt_sum = het.saturating_add(hom_alt.saturating_mul(2));
+            let block_rows = ((16usize * 1024 * 1024) / bytes_per_snp.max(1))
+                .clamp(1, 65_536)
+                .min(n_snps.max(1));
+            let mut buf = vec![0u8; block_rows.saturating_mul(bytes_per_snp)];
+            for row_start in (0..n_snps).step_by(block_rows) {
+                let rows_here = block_rows.min(n_snps - row_start);
+                let byte_len = rows_here.saturating_mul(bytes_per_snp);
+                let offset = 3u64 + (row_start as u64) * (bytes_per_snp as u64);
+                read_file_exact_at(&bed_file, &mut buf[..byte_len], offset)?;
+                let row_end = row_start + rows_here;
+                missing_rate[row_start..row_end]
+                    .par_iter_mut()
+                    .zip(maf[row_start..row_end].par_iter_mut())
+                    .zip(std_denom[row_start..row_end].par_iter_mut())
+                    .zip(row_flip[row_start..row_end].par_iter_mut())
+                    .zip(het_rate[row_start..row_end].par_iter_mut())
+                    .enumerate()
+                    .for_each(
+                        |(local_i, ((((miss_dst, maf_dst), std_dst), row_flip_dst), het_dst))| {
+                            let row =
+                                &buf[local_i * bytes_per_snp..(local_i + 1) * bytes_per_snp];
+                            let (missing, het, hom_alt) = count_packed_row_counts(row, n_samples);
+                            let non_missing = n_samples.saturating_sub(missing);
+                            let alt_sum = het.saturating_add(hom_alt.saturating_mul(2));
 
-                        *miss_dst = (missing as f32) / (n_samples as f32);
-                        if non_missing > 0 {
-                            let p_alt = alt_sum as f32 / (2.0_f32 * non_missing as f32);
-                            let maf_v = p_alt.min(1.0_f32 - p_alt);
-                            *maf_dst = maf_v;
-                            let d = (2.0_f32 * p_alt * (1.0_f32 - p_alt)).sqrt();
-                            *std_dst = if d.is_finite() { d } else { 0.0_f32 };
-                            *row_flip_dst = p_alt > 0.5_f32;
-                            *het_dst = (het as f32) / (non_missing as f32);
-                        } else {
-                            *maf_dst = 0.0_f32;
-                            *std_dst = 0.0_f32;
-                            *row_flip_dst = false;
-                            *het_dst = 0.0_f32;
-                        }
-                    },
-                );
+                            *miss_dst = (missing as f32) / (n_samples as f32);
+                            if non_missing > 0 {
+                                let p_alt = alt_sum as f32 / (2.0_f32 * non_missing as f32);
+                                let maf_v = p_alt.min(1.0_f32 - p_alt);
+                                *maf_dst = maf_v;
+                                let d = (2.0_f32 * p_alt * (1.0_f32 - p_alt)).sqrt();
+                                *std_dst = if d.is_finite() { d } else { 0.0_f32 };
+                                *row_flip_dst = p_alt > 0.5_f32;
+                                *het_dst = (het as f32) / (non_missing as f32);
+                            } else {
+                                *maf_dst = 0.0_f32;
+                                *std_dst = 0.0_f32;
+                                *row_flip_dst = false;
+                                *het_dst = 0.0_f32;
+                            }
+                        },
+                    );
+            }
 
             let stats_bytes = ((missing_rate.len() + maf.len() + std_denom.len() + het_rate.len())
                 * std::mem::size_of::<f32>()
@@ -10262,10 +10205,12 @@ impl BedChunkReaderFromMeta {
 }
 
 struct BedMmapEngine {
-    mmap: Mmap,
+    bed_file: File,
+    file_len: usize,
     n_samples: usize,
     n_snps: usize,
     bytes_per_snp: usize,
+    buf: Vec<u8>,
 }
 
 impl BedMmapEngine {
@@ -10286,32 +10231,8 @@ impl BedMmapEngine {
             .len();
 
         let bed_path = format!("{bed_prefix}.bed");
-        let file = File::open(&bed_path).map_err(|e| format!("failed to open {bed_path}: {e}"))?;
-        let mmap =
-            unsafe { Mmap::map(&file) }.map_err(|e| format!("failed to mmap {bed_path}: {e}"))?;
-        #[cfg(unix)]
-        let _ = mmap.advise(Advice::Sequential);
-        if mmap.len() < 3 {
-            return Err(format!("{bed_path}: file too small for BED header"));
-        }
-        if mmap[0] != 0x6C || mmap[1] != 0x1B || mmap[2] != 0x01 {
-            return Err(format!(
-                "{bed_path}: only SNP-major BED (0x6C 0x1B 0x01) is supported"
-            ));
-        }
-
-        let bytes_per_snp = n_samples.div_ceil(4);
-        if bytes_per_snp == 0 {
-            return Err("invalid BED: bytes_per_snp is zero".to_string());
-        }
-        let payload = mmap.len() - 3;
-        if payload % bytes_per_snp != 0 {
-            return Err(format!(
-                "{bed_path}: invalid BED payload length {}, bytes_per_snp={}",
-                payload, bytes_per_snp
-            ));
-        }
-        let n_snps = payload / bytes_per_snp;
+        let (bed_file, bytes_per_snp, n_snps, data_len) =
+            open_bed_file_and_validate(&bed_path, n_samples)?;
         if n_snps != n_snps_bim {
             return Err(format!(
                 "{bed_path}: BED/BIM SNP count mismatch: bed={n_snps}, bim={n_snps_bim}"
@@ -10319,10 +10240,12 @@ impl BedMmapEngine {
         }
 
         Ok(Self {
-            mmap,
+            bed_file,
+            file_len: data_len + 3,
             n_samples,
             n_snps,
             bytes_per_snp,
+            buf: Vec::new(),
         })
     }
 
@@ -10356,23 +10279,26 @@ impl BedMmapEngine {
         let end_byte = start_byte
             .checked_add(span)
             .ok_or_else(|| "BED end byte overflow".to_string())?;
-        if end_byte > self.mmap.len() {
+        if end_byte > self.file_len {
             return Err(format!(
-                "BED slice exceeds mmap length: end_byte={}, mmap_len={}",
-                end_byte,
-                self.mmap.len()
+                "BED slice exceeds file length: end_byte={}, file_len={}",
+                end_byte, self.file_len
             ));
         }
         Ok((start_byte, end_byte, rows))
     }
 
-    /// Internal zero-copy slice API (engine-only).
-    fn get_rows_slice(&self, start_snp: usize, max_rows: usize) -> Result<(&[u8], usize), String> {
+    fn get_rows_slice(&mut self, start_snp: usize, max_rows: usize) -> Result<(&[u8], usize), String> {
         let (start_byte, end_byte, rows) = self.rows_range(start_snp, max_rows)?;
         if rows == 0 {
-            return Ok((&self.mmap[3..3], 0usize));
+            return Ok((&[], 0usize));
         }
-        Ok((&self.mmap[start_byte..end_byte], rows))
+        let span = end_byte - start_byte;
+        if self.buf.len() < span {
+            self.buf.resize(span, 0u8);
+        }
+        read_file_exact_at(&self.bed_file, &mut self.buf[..span], start_byte as u64)?;
+        Ok((&self.buf[..span], rows))
     }
 }
 

@@ -2376,7 +2376,7 @@ fn packed_bed_fast_enabled() -> bool {
 }
 
 fn try_build_packed_bed_backend(cfg: &StreamRsvdConfig) -> Result<Option<PackedBedRsvd>, String> {
-    if !packed_bed_fast_enabled() {
+    if !packed_bed_fast_enabled() || !packed_bed_compact_cache_enabled() {
         return Ok(None);
     }
     let Some(prefix) = detect_bed_prefix(&cfg.genotype_path) else {
@@ -2626,50 +2626,16 @@ fn try_build_packed_bed_backend(cfg: &StreamRsvdConfig) -> Result<Option<PackedB
                 );
             }
         }
-        let t_stage = Instant::now();
-        let mmap = mmap_readonly_file(&bed_path)?;
-        let mmap_s = t_stage.elapsed().as_secs_f64();
-        emit_rsvd_rss_debug(
-            "packed_backend/original_mmap_fallback",
-            &format!(
-                "prefix={} active_rows={} mapped_payload={}",
-                prefix,
-                row_freq.len(),
-                format_debug_bytes_local(expected_payload as u64),
-            ),
-        );
         emit_rsvd_time_debug(
-            "packed_backend/original_mmap_fallback",
+            "packed_backend/fallback_stream",
             &format!(
-                "elapsed={} active_rows={} mapped_payload={}",
-                fmt_stage_secs(mmap_s),
-                row_freq.len(),
-                format_debug_bytes_local(expected_payload as u64),
-            ),
-        );
-        emit_rsvd_time_debug(
-            "packed_backend/summary",
-            &format!(
-                "elapsed={} mode=meta_cache+original_mmap active_rows={} total_sites={}",
+                "elapsed={} reason=compact_cache_unavailable active_rows={} total_sites={}",
                 fmt_stage_secs(t_backend.elapsed().as_secs_f64()),
                 row_freq.len(),
                 n_snps_total,
             ),
         );
-        return Ok(Some(PackedBedRsvd {
-            storage: PackedBedStorage::Mmap(mmap),
-            payload_offset: 3,
-            compact_rows: false,
-            bytes_per_snp,
-            n_samples,
-            n_snps: row_freq.len(),
-            n_total_sites: n_snps_total,
-            active_row_idx,
-            row_freq,
-            row_flip,
-            total_variance,
-            block_target_mb: stream_rsvd_target_mb(cfg),
-        }));
+        return Ok(None);
     }
     emit_rsvd_time_debug(
         "packed_backend/meta_cache_miss",
@@ -2870,62 +2836,47 @@ fn try_build_packed_bed_backend(cfg: &StreamRsvdConfig) -> Result<Option<PackedB
     } else {
         false
     };
-    let storage;
-    let payload_offset;
-    let compact_rows;
+    if !compact_ready {
+        emit_rsvd_time_debug(
+            "packed_backend/fallback_stream",
+            &format!(
+                "elapsed={} reason=compact_cache_not_ready active_rows={} total_sites={}",
+                fmt_stage_secs(t_backend.elapsed().as_secs_f64()),
+                n_snps,
+                n_snps_total,
+            ),
+        );
+        return Ok(None);
+    }
     let expected_compact_payload = n_snps
         .checked_mul(bytes_per_snp)
         .ok_or_else(|| "compact BED payload size overflow".to_string())?;
     let t_stage = Instant::now();
-    if compact_ready {
-        storage = try_open_packed_bed_compact_cache_storage(&compact_path, n_snps, bytes_per_snp)
-            .ok_or_else(|| "failed to open compact BED row cache after build".to_string())?;
-        payload_offset = 0;
-        compact_rows = true;
-        let storage_ready_s = t_stage.elapsed().as_secs_f64();
-        emit_rsvd_rss_debug(
-            "packed_backend/compact_cache_ready",
-            &format!(
-                "prefix={} cache={} packed_payload={} storage={}",
-                prefix,
-                compact_path.display(),
-                format_debug_bytes_local(expected_compact_payload as u64),
-                storage.label(),
-            ),
-        );
-        emit_rsvd_time_debug(
-            "packed_backend/compact_cache_ready",
-            &format!(
-                "elapsed={} cache={} packed_payload={} storage={}",
-                fmt_stage_secs(storage_ready_s),
-                compact_path.display(),
-                format_debug_bytes_local(expected_compact_payload as u64),
-                storage.label(),
-            ),
-        );
-    } else {
-        let mmap = mmap_readonly_file(&bed_path)?;
-        storage = PackedBedStorage::Mmap(mmap);
-        payload_offset = 3;
-        compact_rows = false;
-        let storage_ready_s = t_stage.elapsed().as_secs_f64();
-        emit_rsvd_rss_debug(
-            "packed_backend/original_mmap_ready",
-            &format!(
-                "prefix={} mapped_payload={}",
-                prefix,
-                format_debug_bytes_local(expected_payload as u64),
-            ),
-        );
-        emit_rsvd_time_debug(
-            "packed_backend/original_mmap_ready",
-            &format!(
-                "elapsed={} mapped_payload={}",
-                fmt_stage_secs(storage_ready_s),
-                format_debug_bytes_local(expected_payload as u64),
-            ),
-        );
-    }
+    let storage = try_open_packed_bed_compact_cache_storage(&compact_path, n_snps, bytes_per_snp)
+        .ok_or_else(|| "failed to open compact BED row cache after build".to_string())?;
+    let payload_offset = 0usize;
+    let compact_rows = true;
+    let storage_ready_s = t_stage.elapsed().as_secs_f64();
+    emit_rsvd_rss_debug(
+        "packed_backend/compact_cache_ready",
+        &format!(
+            "prefix={} cache={} packed_payload={} storage={}",
+            prefix,
+            compact_path.display(),
+            format_debug_bytes_local(expected_compact_payload as u64),
+            storage.label(),
+        ),
+    );
+    emit_rsvd_time_debug(
+        "packed_backend/compact_cache_ready",
+        &format!(
+            "elapsed={} cache={} packed_payload={} storage={}",
+            fmt_stage_secs(storage_ready_s),
+            compact_path.display(),
+            format_debug_bytes_local(expected_compact_payload as u64),
+            storage.label(),
+        ),
+    );
     let backend = PackedBedRsvd {
         storage,
         payload_offset,

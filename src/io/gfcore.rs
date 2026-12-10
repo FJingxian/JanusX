@@ -13,29 +13,12 @@ use crate::binsidecar::{
 };
 use crate::gload::{load_file_owned, read_file_exact_at};
 use flate2::read::MultiGzDecoder;
-use memmap2::{Mmap, MmapOptions};
+use memmap2::Mmap;
 
 #[cfg(test)]
 use crate::bincore::BIN01_MAGIC;
 
 const BED_HEADER_LEN: usize = 3;
-
-#[inline]
-fn system_page_size() -> usize {
-    #[cfg(unix)]
-    {
-        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if ps > 0 {
-            ps as usize
-        } else {
-            4096
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        4096
-    }
-}
 
 #[inline]
 pub(crate) fn parse_positive_env_usize(keys: &[&str]) -> Option<usize> {
@@ -2999,12 +2982,10 @@ pub struct BedSnpIter {
     pub prefix: String,
     pub samples: Vec<String>,
     pub sites: Vec<SiteInfo>,
-    mmap: Option<Mmap>,
-    mmap_offset: usize,
+    window_offset: usize,
     window_snps: Option<usize>,
     window_start_snp: usize,
     window_len_snps: usize,
-    pread: bool,
     pread_buffer: Vec<u8>,
     bed_len: usize,
     bed_file: Option<File>,
@@ -3052,6 +3033,7 @@ pub(crate) struct PgenIterSource {
 
 pub(crate) enum PackedRowBytes<'a> {
     Bed(&'a [u8]),
+    BedOwned(Vec<u8>),
     PgenWindow(&'a [u8]),
     Pgen(MutexGuard<'a, PgenIterSource>),
 }
@@ -3062,6 +3044,7 @@ impl std::ops::Deref for PackedRowBytes<'_> {
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Bed(bytes) => bytes,
+            Self::BedOwned(bytes) => bytes.as_slice(),
             Self::PgenWindow(bytes) => bytes,
             Self::Pgen(source) => source.packed_row.as_slice(),
         }
@@ -3171,12 +3154,10 @@ impl BedSnpIter {
             prefix: normalize_genotype_prefix(prefix),
             samples: samples.to_vec(),
             sites: sites.to_vec(),
-            mmap: None,
-            mmap_offset: 0,
+            window_offset: 0,
             window_snps: None,
             window_start_snp: 0,
             window_len_snps: n_snps,
-            pread: false,
             pread_buffer: Vec::new(),
             bed_len: 0,
             bed_file: None,
@@ -3279,21 +3260,19 @@ impl BedSnpIter {
                 sites.len()
             ));
         }
-        let mmap = unsafe { Mmap::map(&file) }.map_err(|e| e.to_string())?;
+        let window_snps = std::cmp::max(1, (64 * 1024 * 1024) / bytes_per_snp);
 
         Ok(Self {
             prefix: prefix.to_string(),
             samples,
             sites,
-            mmap: Some(mmap),
-            mmap_offset: 0,
-            window_snps: None,
+            window_offset: BED_HEADER_LEN,
+            window_snps: Some(window_snps),
             window_start_snp: 0,
-            window_len_snps: n_snps,
-            pread: false,
+            window_len_snps: 0,
             pread_buffer: Vec::new(),
             bed_len,
-            bed_file: None,
+            bed_file: Some(file),
             resident: None,
             pgen_source: None,
             pgen_window: Vec::new(),
@@ -3321,79 +3300,15 @@ impl BedSnpIter {
         het_threshold: f32,
         mmap_window_mb: usize,
     ) -> Result<Self, String> {
-        if mmap_window_mb == 0 {
-            return Err("mmap_window_mb must be > 0".into());
-        }
-        let samples = read_fam(prefix)?;
-        let sites = read_bim(prefix)?;
-        let n_samples = samples.len();
-        if let Some(iter) = Self::try_new_resident(
+        Self::new_with_fill_pread_window(
             prefix,
-            &samples,
-            &sites,
-            n_samples,
             maf,
             miss,
             fill_missing,
             apply_het_filter,
             het_threshold,
-        )? {
-            return Ok(iter);
-        }
-        if let Some(iter) = Self::try_new_pgen(
-            prefix,
-            &samples,
-            &sites,
-            maf,
-            miss,
-            fill_missing,
-            apply_het_filter,
-            het_threshold,
-        )? {
-            return Ok(iter);
-        }
-        let (file, bed_len, bytes_per_snp, n_snps) =
-            Self::open_bed_and_infer_shape(prefix, n_samples)?;
-        if n_snps != sites.len() {
-            return Err(format!(
-                "BED/BIM SNP count mismatch: bed={n_snps}, bim={}",
-                sites.len()
-            ));
-        }
-        let window_bytes = mmap_window_mb.saturating_mul(1024 * 1024);
-        let window_snps = std::cmp::max(1, window_bytes / bytes_per_snp);
-        let (mmap, mmap_offset, window_len_snps) =
-            Self::map_window(&file, bed_len, 0, window_snps, bytes_per_snp)?;
-
-        Ok(Self {
-            prefix: prefix.to_string(),
-            samples,
-            sites,
-            mmap: Some(mmap),
-            mmap_offset,
-            window_snps: Some(window_snps),
-            window_start_snp: 0,
-            window_len_snps,
-            pread: false,
-            pread_buffer: Vec::new(),
-            bed_len,
-            bed_file: Some(file),
-            resident: None,
-            pgen_source: None,
-            pgen_window: Vec::new(),
-            pgen_window_start: 0,
-            pgen_window_rows: 0,
-            pgen_window_max_rows: 0,
-            n_samples,
-            n_snps,
-            bytes_per_snp,
-            cur: 0,
-            maf,
-            miss,
-            fill_missing,
-            apply_het_filter,
-            het_threshold,
-        })
+            mmap_window_mb,
+        )
     }
 
     /// Sequential BED iterator backed by reusable positioned-read buffers.
@@ -3452,12 +3367,10 @@ impl BedSnpIter {
             prefix: prefix.to_string(),
             samples,
             sites,
-            mmap: None,
-            mmap_offset: BED_HEADER_LEN,
+            window_offset: BED_HEADER_LEN,
             window_snps: Some(window_snps),
             window_start_snp: 0,
             window_len_snps: 0,
-            pread: true,
             pread_buffer: Vec::new(),
             bed_len,
             bed_file: Some(file),
@@ -3482,58 +3395,18 @@ impl BedSnpIter {
     /// Lightweight constructor for GRM streaming path:
     /// parses FAM count and BED shape, skips full BIM metadata parse.
     pub fn new_for_grm(prefix: &str) -> Result<Self, String> {
-        let n_samples = count_fam_samples(prefix)?;
-        if let Some(iter) =
-            Self::try_new_resident(prefix, &[], &[], n_samples, 0.0, 1.0, false, false, 0.02)?
-        {
-            return Ok(iter);
-        }
-        if let Some(iter) = Self::try_new_pgen(prefix, &[], &[], 0.0, 1.0, false, false, 0.02)? {
-            return Ok(iter);
-        }
-        let (file, bed_len, bytes_per_snp, n_snps) =
-            Self::open_bed_and_infer_shape(prefix, n_samples)?;
-        let mmap = unsafe { Mmap::map(&file) }.map_err(|e| e.to_string())?;
-        Ok(Self {
-            prefix: prefix.to_string(),
-            samples: Vec::new(),
-            sites: Vec::new(),
-            mmap: Some(mmap),
-            mmap_offset: 0,
-            window_snps: None,
-            window_start_snp: 0,
-            window_len_snps: n_snps,
-            pread: false,
-            pread_buffer: Vec::new(),
-            bed_len,
-            bed_file: None,
-            resident: None,
-            pgen_source: None,
-            pgen_window: Vec::new(),
-            pgen_window_start: 0,
-            pgen_window_rows: 0,
-            pgen_window_max_rows: 0,
-            n_samples,
-            n_snps,
-            bytes_per_snp,
-            cur: 0,
-            maf: 0.0_f32,
-            miss: 1.0_f32,
-            fill_missing: false,
-            apply_het_filter: false,
-            het_threshold: 0.02_f32,
-        })
+        Self::new_for_grm_window_count_mode(prefix, 64, false)
     }
 
-    /// Lightweight constructor with mmap windowing for GRM streaming path:
+    /// Lightweight constructor with pread windowing for GRM streaming path:
     /// parses FAM count and genotype shape, skips the full PVAR count pass.
     pub fn new_for_grm_window(prefix: &str, mmap_window_mb: usize) -> Result<Self, String> {
-        Self::new_for_grm_window_count_mode(prefix, mmap_window_mb, false, false)
+        Self::new_for_grm_window_count_mode(prefix, mmap_window_mb, false)
     }
 
     /// Lightweight constructor with pread windowing for BED metadata/GRM streaming.
     pub fn new_for_grm_pread_window(prefix: &str, window_mb: usize) -> Result<Self, String> {
-        Self::new_for_grm_window_count_mode(prefix, window_mb, false, true)
+        Self::new_for_grm_window_count_mode(prefix, window_mb, false)
     }
 
     /// GARFIELD's range-bounded preparation reads BIM/PVAR rows alongside the
@@ -3543,7 +3416,7 @@ impl BedSnpIter {
         prefix: &str,
         mmap_window_mb: usize,
     ) -> Result<Self, String> {
-        Self::new_for_grm_window_count_mode(prefix, mmap_window_mb, false, false)
+        Self::new_for_grm_window_count_mode(prefix, mmap_window_mb, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3573,26 +3446,49 @@ impl BedSnpIter {
         }
         let n_snps = resident.n_snps;
         let bytes_per_snp = resident.bytes_per_snp;
-        let bed_len = BED_HEADER_LEN.saturating_add(resident.packed.len());
+        let (bed_len, resident_field, pgen_source, pgen_window_max_rows) = if resident
+            .packed_bed_bytes()
+            .is_some()
+        {
+            (
+                BED_HEADER_LEN.saturating_add(resident.resident_bytes_len()),
+                Some(resident),
+                None,
+                0,
+            )
+        } else {
+            let reader = resident
+                .open_pgen_reader()?
+                .ok_or_else(|| "resident compressed PGEN reader unavailable".to_string())?;
+            let source = Arc::new(Mutex::new(PgenIterSource {
+                reader,
+                cached_source_row: None,
+                packed_row: vec![0; bytes_per_snp],
+            }));
+            (
+                0,
+                Some(resident),
+                Some(source),
+                pgen_iter_packed_window_rows(bytes_per_snp, n_snps),
+            )
+        };
         Ok(Some(Self {
             prefix: prefix.to_string(),
             samples: samples.to_vec(),
             sites: sites.to_vec(),
-            mmap: None,
-            mmap_offset: 0,
+            window_offset: 0,
             window_snps: None,
             window_start_snp: 0,
             window_len_snps: n_snps,
-            pread: false,
             pread_buffer: Vec::new(),
             bed_len,
             bed_file: None,
-            resident: Some(resident),
-            pgen_source: None,
+            resident: resident_field,
+            pgen_source,
             pgen_window: Vec::new(),
             pgen_window_start: 0,
             pgen_window_rows: 0,
-            pgen_window_max_rows: 0,
+            pgen_window_max_rows,
             n_samples,
             n_snps,
             bytes_per_snp,
@@ -3609,7 +3505,6 @@ impl BedSnpIter {
         prefix: &str,
         mmap_window_mb: usize,
         count_pvar_rows: bool,
-        use_pread: bool,
     ) -> Result<Self, String> {
         if mmap_window_mb == 0 {
             return Err("mmap_window_mb must be > 0".into());
@@ -3637,22 +3532,14 @@ impl BedSnpIter {
             Self::open_bed_and_infer_shape(prefix, n_samples)?;
         let window_bytes = mmap_window_mb.saturating_mul(1024 * 1024);
         let window_snps = std::cmp::max(1, window_bytes / bytes_per_snp);
-        let (mmap, mmap_offset, window_len_snps) = if use_pread {
-            (None, 0usize, 0usize)
-        } else {
-            let (m, off, len) = Self::map_window(&file, bed_len, 0, window_snps, bytes_per_snp)?;
-            (Some(m), off, len)
-        };
         Ok(Self {
             prefix: prefix.to_string(),
             samples: Vec::new(),
             sites: Vec::new(),
-            mmap,
-            mmap_offset,
+            window_offset: BED_HEADER_LEN,
             window_snps: Some(window_snps),
             window_start_snp: 0,
-            window_len_snps,
-            pread: use_pread,
+            window_len_snps: 0,
             pread_buffer: Vec::new(),
             bed_len,
             bed_file: Some(file),
@@ -3674,41 +3561,6 @@ impl BedSnpIter {
         })
     }
 
-    fn map_window(
-        file: &File,
-        bed_len: usize,
-        start_snp: usize,
-        window_snps: usize,
-        bytes_per_snp: usize,
-    ) -> Result<(Mmap, usize, usize), String> {
-        let data_len = bed_len
-            .checked_sub(BED_HEADER_LEN)
-            .ok_or_else(|| "BED too small".to_string())?;
-        let max_snps = data_len / bytes_per_snp;
-        if start_snp >= max_snps {
-            return Err("window start SNP out of range".into());
-        }
-        let remaining_snps = max_snps - start_snp;
-        let map_snps = remaining_snps.min(window_snps);
-
-        let desired_offset = BED_HEADER_LEN + start_snp * bytes_per_snp;
-        let page_size = system_page_size();
-        let aligned_offset = desired_offset / page_size * page_size;
-        let leading = desired_offset - aligned_offset;
-        let desired_len = leading + map_snps * bytes_per_snp;
-        let max_len = bed_len - aligned_offset;
-        let map_len = desired_len.min(max_len);
-
-        let mmap = unsafe {
-            MmapOptions::new()
-                .offset(aligned_offset as u64)
-                .len(map_len)
-                .map(file)
-                .map_err(|e| e.to_string())?
-        };
-        Ok((mmap, aligned_offset, map_snps))
-    }
-
     fn remap_window(&mut self, start_snp: usize) -> Result<(), String> {
         let window_snps = self
             .window_snps
@@ -3717,46 +3569,34 @@ impl BedSnpIter {
             .bed_file
             .as_ref()
             .ok_or_else(|| "bed_file not set".to_string())?;
-        if self.pread {
-            let data_len = self
-                .bed_len
-                .checked_sub(BED_HEADER_LEN)
-                .ok_or_else(|| "BED too small".to_string())?;
-            let max_snps = data_len / self.bytes_per_snp;
-            if start_snp >= max_snps {
-                return Err("window start SNP out of range".into());
-            }
-            let window_len_snps = (max_snps - start_snp).min(window_snps);
-            let len = window_len_snps.saturating_mul(self.bytes_per_snp);
-            let offset =
-                BED_HEADER_LEN.saturating_add(start_snp.saturating_mul(self.bytes_per_snp));
-            self.pread_buffer.resize(len, 0);
-            read_file_exact_at(file, &mut self.pread_buffer, offset as u64)?;
-            self.mmap = None;
-            self.mmap_offset = offset;
-            self.window_start_snp = start_snp;
-            self.window_len_snps = window_len_snps;
-            return Ok(());
+        let data_len = self
+            .bed_len
+            .checked_sub(BED_HEADER_LEN)
+            .ok_or_else(|| "BED too small".to_string())?;
+        let max_snps = data_len / self.bytes_per_snp;
+        if start_snp >= max_snps {
+            return Err("window start SNP out of range".into());
         }
-        let (mmap, mmap_offset, window_len_snps) = Self::map_window(
-            file,
-            self.bed_len,
-            start_snp,
-            window_snps,
-            self.bytes_per_snp,
-        )?;
-        self.mmap = Some(mmap);
-        self.mmap_offset = mmap_offset;
+        let window_len_snps = (max_snps - start_snp).min(window_snps);
+        let len = window_len_snps.saturating_mul(self.bytes_per_snp);
+        let offset = BED_HEADER_LEN.saturating_add(start_snp.saturating_mul(self.bytes_per_snp));
+        self.pread_buffer.resize(len, 0);
+        read_file_exact_at(file, &mut self.pread_buffer, offset as u64)?;
+        self.window_offset = offset;
         self.window_start_snp = start_snp;
         self.window_len_snps = window_len_snps;
         Ok(())
     }
 
     fn bed_snp_bytes(&self, snp_idx: usize) -> Option<&[u8]> {
-        if let Some(resident) = self.resident.as_ref() {
+        if let Some(packed) = self
+            .resident
+            .as_deref()
+            .and_then(crate::gload::ResidentPackedBed::packed_bed_bytes)
+        {
             let start = snp_idx.checked_mul(self.bytes_per_snp)?;
             let end = start.checked_add(self.bytes_per_snp)?;
-            return resident.packed.get(start..end);
+            return packed.get(start..end);
         }
         let offset = BED_HEADER_LEN + snp_idx * self.bytes_per_snp;
         if let Some(_window_snps) = self.window_snps {
@@ -3765,13 +3605,9 @@ impl BedSnpIter {
                 return None;
             }
         }
-        let rel = offset.checked_sub(self.mmap_offset)?;
+        let rel = offset.checked_sub(self.window_offset)?;
         let end = rel + self.bytes_per_snp;
-        let data = if self.pread {
-            self.pread_buffer.as_slice()
-        } else {
-            self.mmap.as_ref()?.as_ref()
-        };
+        let data = self.pread_buffer.as_slice();
         if end > data.len() {
             return None;
         }
@@ -3801,8 +3637,14 @@ impl BedSnpIter {
                 *cached_source_row = Some(snp_idx);
             }
             Some(PackedRowBytes::Pgen(source))
+        } else if let Some(slice) = self.bed_snp_bytes(snp_idx) {
+            Some(PackedRowBytes::Bed(slice))
         } else {
-            self.bed_snp_bytes(snp_idx).map(PackedRowBytes::Bed)
+            let file = self.bed_file.as_ref()?;
+            let offset = BED_HEADER_LEN.checked_add(snp_idx.checked_mul(self.bytes_per_snp)?)?;
+            let mut row = vec![0u8; self.bytes_per_snp];
+            read_file_exact_at(file, &mut row, offset as u64).ok()?;
+            Some(PackedRowBytes::BedOwned(row))
         }
     }
 
@@ -4063,9 +3905,7 @@ impl BedSnpIter {
         if snp_idx >= self.n_snps {
             return None;
         }
-        if self.window_snps.is_some() {
-            panic!("windowed mmap does not support random SNP access");
-        }
+
 
         let snp_bytes = self.snp_bytes(snp_idx)?;
 
@@ -4103,9 +3943,7 @@ impl BedSnpIter {
         if snp_idx >= self.n_snps {
             return None;
         }
-        if self.window_snps.is_some() {
-            panic!("windowed mmap does not support random SNP access");
-        }
+
         let snp_bytes = self.snp_bytes(snp_idx)?;
         let mut row: Vec<f32> = vec![-9.0; sample_indices.len()];
         for (out_i, &samp_idx) in sample_indices.iter().enumerate() {
@@ -4284,7 +4122,7 @@ impl BedSnpIter {
 
     /// Keep positioned-read storage bounded by the active scan chunk.
     pub fn set_pread_window_snps(&mut self, max_rows: usize) {
-        if !self.pread || max_rows == 0 {
+        if max_rows == 0 {
             return;
         }
         if let Some(window_snps) = self.window_snps.as_mut() {
@@ -5308,7 +5146,6 @@ mod tests {
         )
         .unwrap();
         pread.set_pread_window_snps(2);
-        assert!(pread.mmap.is_none());
 
         for _ in 0..4 {
             let expected = mmap.next_snp_raw().unwrap();

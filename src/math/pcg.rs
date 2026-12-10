@@ -1,7 +1,5 @@
-use memmap2::Mmap;
 use rayon::prelude::*;
 use std::borrow::Cow;
-use std::fs::File;
 use std::sync::Arc;
 
 use crate::bedmath::{adaptive_grm_block_rows, is_identity_indices, packed_byte_lut};
@@ -279,7 +277,6 @@ impl PcgGrmBedConfig {
 enum PcgBedPayload<'a> {
     Borrowed(&'a [u8]),
     Owned(Vec<u8>),
-    Mmap { mmap: Mmap, payload_offset: usize },
 }
 
 impl PcgBedPayload<'_> {
@@ -288,10 +285,6 @@ impl PcgBedPayload<'_> {
         match self {
             Self::Borrowed(bytes) => bytes,
             Self::Owned(bytes) => bytes.as_slice(),
-            Self::Mmap {
-                mmap,
-                payload_offset,
-            } => &mmap[*payload_offset..],
         }
     }
 }
@@ -363,22 +356,21 @@ impl<'a> PcgGrmBedOperator<'a> {
             .map_err(|e| format!("failed to read {bed_prefix}.bim: {e}"))?
             .len();
         let bed_path = format!("{bed_prefix}.bed");
-        let file = File::open(&bed_path).map_err(|e| format!("failed to open {bed_path}: {e}"))?;
-        let mmap =
-            unsafe { Mmap::map(&file) }.map_err(|e| format!("failed to mmap {bed_path}: {e}"))?;
-        if mmap.len() < 3 {
+        let mut bytes =
+            std::fs::read(&bed_path).map_err(|e| format!("failed to read {bed_path}: {e}"))?;
+        if bytes.len() < 3 {
             return Err(format!("{bed_path}: file too small for BED header"));
         }
-        if mmap[0] != 0x6C || mmap[1] != 0x1B || mmap[2] != 0x01 {
+        if bytes[0] != 0x6C || bytes[1] != 0x1B || bytes[2] != 0x01 {
             return Err(format!(
                 "{bed_path}: only SNP-major BED (0x6C 0x1B 0x01) is supported"
             ));
         }
         let bytes_per_snp = n_samples_full.div_ceil(4);
         if bytes_per_snp == 0 {
-            return Err("PCG BED mmap bytes_per_snp resolved to zero".to_string());
+            return Err("PCG BED bytes_per_snp resolved to zero".to_string());
         }
-        let payload_len = mmap.len() - 3;
+        let payload_len = bytes.len() - 3;
         if payload_len % bytes_per_snp != 0 {
             return Err(format!(
                 "{bed_path}: invalid BED payload length {}, bytes_per_snp={}",
@@ -391,11 +383,9 @@ impl<'a> PcgGrmBedOperator<'a> {
                 "{bed_path}: BED/BIM SNP count mismatch: bed={n_snps}, bim={n_snps_bim}"
             ));
         }
+        bytes.drain(..3);
         Self::from_payload_with_progress(
-            PcgBedPayload::Mmap {
-                mmap,
-                payload_offset: 3,
-            },
+            PcgBedPayload::Owned(bytes),
             n_samples_full,
             cfg,
             progress_callback,

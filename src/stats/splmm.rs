@@ -8,7 +8,6 @@
 // Exact SparseLMM keeps lambda, P_lambda, and sigma2 on one internal scale from null fit
 // through the per-SNP sparse solve, without a separate external variance rescaling chain.
 
-use memmap2::Mmap;
 use numpy::{PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -50,7 +49,7 @@ use crate::gfcore::{
 use crate::gfreader::{
     count_packed_row_counts, count_packed_row_counts_selected_prevalidated,
     count_packed_row_counts_selected_with_excluded, evaluate_packed_snp_qc, is_simple_snp_allele,
-    precompute_excluded_sample_indices, prepare_bed_logic_meta_owned_for_stats_samples,
+    precompute_excluded_sample_indices,
     prepare_bed_logic_meta_owned_for_stats_samples_with_mmap_window, sample_indices_are_identity,
 };
 use crate::gload::{
@@ -887,7 +886,6 @@ impl SplmmScanMode {
 #[derive(Clone)]
 enum SplmmPreparedPayload {
     Packed(Arc<[u8]>),
-    Mmap(Arc<Mmap>),
     Resident(Arc<crate::gload::ResidentPackedBed>),
 }
 
@@ -896,8 +894,9 @@ impl SplmmPreparedPayload {
     fn as_bytes(&self) -> &[u8] {
         match self {
             Self::Packed(bytes) => bytes.as_ref(),
-            Self::Mmap(mmap) => &mmap[3..],
-            Self::Resident(resident) => resident.packed.as_slice(),
+            Self::Resident(resident) => resident
+                .packed_bed_bytes()
+                .expect("SplmmPreparedPayload::Resident requires PackedBed"),
         }
     }
 }
@@ -2487,8 +2486,6 @@ fn prepare_prefix_input_from_external_meta<'py>(
     row_flip: Option<PyReadonlyArray1<'py, bool>>,
     row_missing: Option<PyReadonlyArray1<'py, f32>>,
     row_indices: Option<PyReadonlyArray1<'py, i64>>,
-    payload_mmap: Option<Arc<Mmap>>,
-    retain_payload: bool,
 ) -> PyResult<SplmmPreparedInput> {
     let bed_prefix = normalize_plink_prefix_local(prefix);
     if bed_prefix.is_empty() {
@@ -2527,24 +2524,9 @@ fn prepare_prefix_input_from_external_meta<'py>(
         inspect_plink_bed_shape_local(&bed_prefix, n_samples_full)
             .map_err(PyRuntimeError::new_err)?
     };
-    let payload = if let Some(resident) = resident_entry {
-        Some(SplmmPreparedPayload::Resident(resident))
-    } else if retain_payload && !pgen_source {
-        let mmap = if let Some(mmap) = payload_mmap {
-            mmap
-        } else {
-            let bed_path = format!("{bed_prefix}.bed");
-            let bed_file = File::open(&bed_path)
-                .map_err(|e| PyRuntimeError::new_err(format!("open {bed_path}: {e}")))?;
-            Arc::new(
-                unsafe { Mmap::map(&bed_file) }
-                    .map_err(|e| PyRuntimeError::new_err(format!("mmap {bed_path}: {e}")))?,
-            )
-        };
-        Some(SplmmPreparedPayload::Mmap(mmap))
-    } else {
-        None
-    };
+    let payload = resident_entry
+        .filter(|entry| entry.packed_bed_bytes().is_some())
+        .map(SplmmPreparedPayload::Resident);
     let row_source_indices =
         parse_index_vec_i64(row_indices_ro.as_slice()?, n_snps_bed, "row_indices")?;
     let m = row_source_indices.len();
@@ -2589,12 +2571,9 @@ fn prepare_prefix_input(
     n_samples_full: usize,
     site_keep: Option<&[bool]>,
     sample_idx_probe: Option<&[usize]>,
-    payload_mmap: Option<Arc<Mmap>>,
     mmap_window_mb: Option<usize>,
-    retain_payload: bool,
 ) -> Result<SplmmPreparedInput, String> {
     let bed_prefix = normalize_plink_prefix_local(prefix);
-    let pgen_source = crate::pgen::path_uses_pgen(&bed_prefix);
     if bed_prefix.is_empty() {
         return Err("BED-prefix mode requires a non-empty prefix".to_string());
     }
@@ -2603,51 +2582,22 @@ fn prepare_prefix_input(
     }
     let resident_entry = crate::gload::lookup_resident_packed_bed(&bed_prefix)
         .filter(|entry| entry.n_samples_full == n_samples_full);
-    let retain_payload = retain_payload && !pgen_source && resident_entry.is_none();
-    let meta = if !retain_payload {
-        let window_mb = mmap_window_mb
-            .filter(|&v| v > 0)
-            .or_else(|| (pgen_source || resident_entry.is_some()).then_some(64))
-            .ok_or_else(|| {
-                "SparseLMM non-resident BED preparation requires mmap_window_mb > 0.".to_string()
-            })?;
-        prepare_bed_logic_meta_owned_for_stats_samples_with_mmap_window(
-            &bed_prefix,
-            0.0_f32,
-            1.0_f32,
-            0.0_f32,
-            false,
-            sample_idx_probe,
-            true,
-            Some(window_mb),
-            rayon::current_num_threads().max(1),
-        )?
-    } else {
-        prepare_bed_logic_meta_owned_for_stats_samples(
-            &bed_prefix,
-            0.0_f32,
-            1.0_f32,
-            0.0_f32,
-            false,
-            sample_idx_probe,
-            false,
-        )?
-    };
+    let window_mb = mmap_window_mb.filter(|&v| v > 0).unwrap_or(64);
+    let meta = prepare_bed_logic_meta_owned_for_stats_samples_with_mmap_window(
+        &bed_prefix,
+        0.0_f32,
+        1.0_f32,
+        0.0_f32,
+        false,
+        sample_idx_probe,
+        true,
+        Some(window_mb),
+        rayon::current_num_threads().max(1),
+    )?;
     let meta = filter_meta_with_site_keep(meta, site_keep)?;
-    let payload = if let Some(resident) = resident_entry {
-        Some(SplmmPreparedPayload::Resident(resident))
-    } else if retain_payload {
-        let mmap = if let Some(mmap) = payload_mmap {
-            mmap
-        } else {
-            let bed_path = format!("{bed_prefix}.bed");
-            let bed_file = File::open(&bed_path).map_err(|e| format!("open {bed_path}: {e}"))?;
-            Arc::new(unsafe { Mmap::map(&bed_file) }.map_err(|e| format!("mmap {bed_path}: {e}"))?)
-        };
-        Some(SplmmPreparedPayload::Mmap(mmap))
-    } else {
-        None
-    };
+    let payload = resident_entry
+        .filter(|entry| entry.packed_bed_bytes().is_some())
+        .map(SplmmPreparedPayload::Resident);
     Ok(SplmmPreparedInput {
         bed_prefix: Some(bed_prefix),
         payload,
@@ -2755,29 +2705,6 @@ fn prepare_splmm_assoc_inputs<'py>(
         "operator_sample_indices",
     )?
     .or_else(|| scan_sample_probe.clone());
-    let windowed_requested = mmap_window_mb.filter(|&v| v > 0).is_some();
-    // A requested BED window must be authoritative even when callers do not
-    // provide precomputed row metadata.  Retaining the resident mmap in that
-    // case defeats the memory bound and also makes the r-hat path decode from
-    // the full BED payload.
-    let pgen_source = crate::pgen::path_uses_pgen(&bed_prefix);
-    let resident_memload = crate::gload::lookup_resident_packed_bed(&bed_prefix)
-        .is_some_and(|entry| entry.n_samples_full == n_samples_full);
-    let skip_resident_bed_payload =
-        !use_external_packed && (windowed_requested || pgen_source || resident_memload);
-    let shared_bed_mmap = if use_external_packed {
-        None
-    } else if skip_resident_bed_payload {
-        None
-    } else {
-        let bed_path = format!("{bed_prefix}.bed");
-        let bed_file = File::open(&bed_path)
-            .map_err(|e| PyRuntimeError::new_err(format!("open {bed_path}: {e}")))?;
-        Some(Arc::new(unsafe { Mmap::map(&bed_file) }.map_err(|e| {
-            PyRuntimeError::new_err(format!("mmap {bed_path}: {e}"))
-        })?))
-    };
-
     let scan_prepared = if use_external_packed {
         prepare_external_packed_input(
             packed,
@@ -2795,8 +2722,6 @@ fn prepare_splmm_assoc_inputs<'py>(
             row_flip,
             row_missing,
             row_indices,
-            shared_bed_mmap.as_ref().map(Arc::clone),
-            !skip_resident_bed_payload,
         )?
     } else {
         prepare_prefix_input(
@@ -2804,17 +2729,13 @@ fn prepare_splmm_assoc_inputs<'py>(
             n_samples_full,
             site_keep_full.as_deref(),
             scan_sample_probe.as_deref(),
-            shared_bed_mmap.as_ref().map(Arc::clone),
             mmap_window_mb,
-            !skip_resident_bed_payload,
         )
         .map_err(PyRuntimeError::new_err)?
     };
     let operator_prepared = if use_external_packed || use_external_mmap_meta {
         scan_prepared.clone()
-    } else if !use_external_packed
-        && operator_sample_probe.as_deref() == scan_sample_probe.as_deref()
-    {
+    } else if operator_sample_probe.as_deref() == scan_sample_probe.as_deref() {
         scan_prepared.clone()
     } else {
         prepare_prefix_input(
@@ -2822,9 +2743,7 @@ fn prepare_splmm_assoc_inputs<'py>(
             n_samples_full,
             site_keep_full.as_deref(),
             operator_sample_probe.as_deref(),
-            shared_bed_mmap.as_ref().map(Arc::clone),
             mmap_window_mb,
-            !skip_resident_bed_payload,
         )
         .map_err(PyRuntimeError::new_err)?
     };
@@ -2943,10 +2862,7 @@ pub(crate) fn decode_rhat_markers_col_major(
         let prefix = scan_prepared.bed_prefix.as_deref().ok_or_else(|| {
             "SparseLMM requires a PLINK input path for windowed row decode.".to_string()
         })?;
-        let window_mb = mmap_window_mb.filter(|&v| v > 0).ok_or_else(|| {
-            "SparseLMM windowed row decode requires mmap_window_mb when no resident BED payload is retained."
-                .to_string()
-        })?;
+        let window_mb = mmap_window_mb.filter(|&v| v > 0).unwrap_or(64);
         Some(PackedRowDecodeSource::Windowed(WindowedBedMatrix::open(
             prefix, window_mb,
         )?))
@@ -8489,11 +8405,10 @@ mod tests {
             false,
         )
         .unwrap();
-        let bed_file = File::open(prefix.with_extension("bed")).unwrap();
-        let bed_mmap = Arc::new(unsafe { Mmap::map(&bed_file) }.unwrap());
+        let bed_bytes = std::fs::read(prefix.with_extension("bed")).unwrap();
         let scan_prepared = SplmmPreparedInput {
             bed_prefix: Some(prefix_str.clone()),
-            payload: Some(SplmmPreparedPayload::Mmap(bed_mmap)),
+            payload: Some(SplmmPreparedPayload::Packed(Arc::from(&bed_bytes[3..]))),
             n_samples_full: sample_idx.len(),
             bytes_per_snp: meta.bytes_per_snp,
             row_flip: Arc::from(meta.row_flip),
@@ -9195,11 +9110,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(meta.row_source_indices, vec![0, 1, 2]);
-        let bed_file = File::open(prefix.with_extension("bed")).unwrap();
-        let bed_mmap = Arc::new(unsafe { Mmap::map(&bed_file) }.unwrap());
+        let bed_bytes = std::fs::read(prefix.with_extension("bed")).unwrap();
         let scan_prepared = SplmmPreparedInput {
             bed_prefix: Some(prefix_str.clone()),
-            payload: Some(SplmmPreparedPayload::Mmap(bed_mmap)),
+            payload: Some(SplmmPreparedPayload::Packed(Arc::from(&bed_bytes[3..]))),
             n_samples_full: 4,
             bytes_per_snp: meta.bytes_per_snp,
             row_flip: Arc::from(meta.row_flip),
@@ -9432,9 +9346,7 @@ mod tests {
             4,
             None,
             None,
-            None,
             Some(1),
-            false,
         )
         .unwrap();
         assert!(prepared.payload.is_none());
@@ -9483,7 +9395,7 @@ mod tests {
         .unwrap();
 
         let pgen_path = format!("{}.pgen", prefix.to_string_lossy());
-        let prepared = prepare_prefix_input(&pgen_path, 4, None, None, None, None, false).unwrap();
+        let prepared = prepare_prefix_input(&pgen_path, 4, None, None, None).unwrap();
         assert_eq!(
             crate::gfcore::read_fam(&pgen_path).unwrap(),
             vec!["I0", "I1", "I2", "I3"]
@@ -9508,9 +9420,7 @@ mod tests {
             4,
             None,
             None,
-            None,
             Some(1),
-            false,
         )
         .unwrap();
 

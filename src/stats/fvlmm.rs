@@ -27,7 +27,10 @@ use crate::assoc2tsv::{
     append_assoc_block_from_arrays, resolve_assoc_tsv_metadata, send_text_buf, AssocArraysBlock,
     AssocMissBlock, AssocResultCols, AssocResultLayout,
 };
-use crate::bed2bit_gpu::{build_centered_additive_luts_f32, Bed2BitGpuContext, Bed2BitRhsMatrix};
+use crate::bed2bit_gpu::{
+    build_centered_additive_luts_f32, centered_additive_lut_from_counts_f32, Bed2BitGpuContext,
+    Bed2BitRhsMatrix,
+};
 use crate::bedmath::SubsetDecodePlan;
 use crate::blas::{
     cblas_sgemm_dispatch, rust_sgemm_backend_tag, BlasThreadGuard, CblasInt, CBLAS_NO_TRANS,
@@ -39,7 +42,7 @@ use crate::decode::{
 };
 use crate::gfcore;
 use crate::gfcore::{BimChunkReader, BimRangeSelection};
-use crate::gfreader::{evaluate_packed_bed_row_qc, is_simple_snp_allele};
+use crate::gfreader::{evaluate_packed_bed_row_qc, evaluate_packed_snp_qc, is_simple_snp_allele};
 use crate::gload::{PackedBedSourceReader, WindowedBedMatrix};
 use crate::linalg::{
     chi2_sf_df1, cholesky_gram_inplace, cholesky_solve_into, student_t_p_two_sided,
@@ -476,18 +479,14 @@ struct FvLmmFormattedBatch {
 }
 
 #[inline]
-fn choose_fvlmm_tsv_format_threads(threads: usize, use_gpu_rot: bool) -> usize {
+fn choose_fvlmm_tsv_format_threads(threads: usize, _use_gpu_rot: bool) -> usize {
     let effective = if threads > 0 {
         threads
     } else {
         rayon::current_num_threads()
     }
     .max(1);
-    if use_gpu_rot {
-        (effective / 2).clamp(2, 6).min(effective)
-    } else {
-        FVLMM_TSV_FORMAT_THREADS_DEFAULT.min(effective)
-    }
+    FVLMM_TSV_FORMAT_THREADS_DEFAULT.min(effective)
 }
 
 impl AsyncFvLmmTsvWriter {
@@ -1016,9 +1015,9 @@ mod tests {
     fn fvlmm_tsv_format_threads_scale_with_gpu_mode() {
         assert_eq!(choose_fvlmm_tsv_format_threads(1, true), 1);
         assert_eq!(choose_fvlmm_tsv_format_threads(4, true), 2);
-        assert_eq!(choose_fvlmm_tsv_format_threads(8, true), 4);
-        assert_eq!(choose_fvlmm_tsv_format_threads(12, true), 6);
-        assert_eq!(choose_fvlmm_tsv_format_threads(32, true), 6);
+        assert_eq!(choose_fvlmm_tsv_format_threads(8, true), 2);
+        assert_eq!(choose_fvlmm_tsv_format_threads(12, true), 2);
+        assert_eq!(choose_fvlmm_tsv_format_threads(32, true), 2);
         assert_eq!(choose_fvlmm_tsv_format_threads(1, false), 1);
         assert_eq!(choose_fvlmm_tsv_format_threads(8, false), 2);
         assert_eq!(choose_fvlmm_tsv_format_threads(12, false), 2);
@@ -2890,6 +2889,23 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
             )> = Vec::new();
 
             // --- Producer: count (rayon) + filter + metadata + decode ---
+            let pgen_sample_selection = if sample_identity {
+                crate::pgen::GenotypeSampleSelection::all()
+            } else if let Some(excl) = selected_excluded_sample_indices {
+                crate::pgen::GenotypeSampleSelection::from_selected_and_excluded(&sample_idx, excl)
+            } else {
+                crate::pgen::GenotypeSampleSelection::include(&sample_idx)
+            };
+            let mut pgen_stats: Vec<crate::pgen::GenotypeRowStats> = if pgen_source {
+                vec![crate::pgen::GenotypeRowStats::default(); scan_chunk_snps]
+            } else {
+                Vec::new()
+            };
+            let mut pgen_keep: Vec<bool> = if pgen_source {
+                vec![false; scan_chunk_snps]
+            } else {
+                Vec::new()
+            };
             let mut chunk_start = 0usize;
             let mut matched_range_rows = false;
             let producer_err = Arc::new(OnceLock::<String>::new());
@@ -2984,6 +3000,7 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                 let mut ranged_sites = ranged_sites;
                 let mut sparse_ranged_sites: Option<Vec<gfcore::SiteInfo>> = None;
                 let mut pread_packed_len = 0usize;
+                let mut used_fused_pgen_qc = false;
                 let bed_io_t0 = stage_timing.then(Instant::now);
                 let window_packed: Option<&[u8]> = if use_pread_bed {
                     let reader = match packed_reader.as_mut() {
@@ -3014,6 +3031,48 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                             .map(|v| v.into_iter().map(|(_, s)| s).collect());
                         pread_packed_len = byte_len;
                         None
+                    } else if pgen_source && ranged_sites.is_none() && prepared_batch.is_none() {
+                        let rows = source_end.saturating_sub(source_start);
+                        let byte_len = rows.saturating_mul(bytes_per_snp);
+                        if chunk.packed_block.len() < byte_len {
+                            chunk.packed_block.resize(byte_len, 0);
+                        }
+                        match reader.read_source_block_with_qc(
+                            source_start,
+                            rows,
+                            pgen_sample_selection,
+                            &mut chunk.packed_block[..byte_len],
+                            &mut pgen_stats[..rows],
+                            &mut pgen_keep[..rows],
+                            &|_, stats| {
+                                evaluate_packed_snp_qc(
+                                    stats.missing_count,
+                                    stats.heterozygote_count,
+                                    stats.homozygous_alt_count,
+                                    n,
+                                    maf_thr,
+                                    miss_thr,
+                                    het_thr,
+                                )
+                                .keep
+                            },
+                        ) {
+                            Ok(got) if got == rows => {
+                                pread_packed_len = byte_len;
+                                used_fused_pgen_qc = true;
+                                None
+                            }
+                            Ok(got) => {
+                                let _ = producer_err_bg.set(format!(
+                                    "PGEN fused QC read returned {got} rows, expected {rows} at source row {source_start}"
+                                ));
+                                return false;
+                            }
+                            Err(e) => {
+                                let _ = producer_err_bg.set(e);
+                                return false;
+                            }
+                        }
                     } else {
                         match fvlmm_read_packed_source_block(
                             reader,
@@ -3069,42 +3128,87 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                     // bytes and materialize String metadata only for rows passing QC + snps_only.
                     let n_chunk_rows = chunk_end.saturating_sub(chunk_start);
                     let qc_t0 = stage_timing.then(Instant::now);
-                    let qc_packed: &[u8] =
-                        window_packed.unwrap_or(&chunk.packed_block[..pread_packed_len]);
-                    let counts: Vec<Option<SnpCounts>> = (0..n_chunk_rows)
-                        .into_par_iter()
-                        .map(|offset| {
-                            let row = &qc_packed
-                                [offset * bytes_per_snp..(offset + 1) * bytes_per_snp];
-                            let qc = evaluate_packed_bed_row_qc(
-                                row,
-                                n_samples_full,
-                                if use_selected {
-                                    Some(sample_idx.as_slice())
-                                } else {
-                                    None
-                                },
-                                if use_selected {
-                                    selected_excluded_sample_indices
-                                } else {
-                                    None
-                                },
-                                n,
-                                maf_thr,
-                                miss_thr,
-                                het_thr,
-                            );
-                            if !qc.keep {
-                                return None;
-                            }
-                            Some(SnpCounts {
-                                flip: qc.row_flip,
-                                maf: qc.alt_freq,
-                                miss_rate: qc.missing_rate,
-                                missing_count: qc.missing_count,
+                    let counts: Vec<Option<SnpCounts>> = if used_fused_pgen_qc {
+                        (0..n_chunk_rows)
+                            .map(|offset| {
+                                if !pgen_keep[offset] {
+                                    return None;
+                                }
+                                let stats = pgen_stats[offset];
+                                let qc = evaluate_packed_snp_qc(
+                                    stats.missing_count,
+                                    stats.heterozygote_count,
+                                    stats.homozygous_alt_count,
+                                    n,
+                                    maf_thr,
+                                    miss_thr,
+                                    het_thr,
+                                );
+                                if !qc.keep {
+                                    return None;
+                                }
+                                Some(SnpCounts {
+                                    flip: qc.row_flip,
+                                    maf: qc.alt_freq,
+                                    miss_rate: qc.missing_rate,
+                                    missing_count: qc.missing_count,
+                                    lut4: centered_additive_lut_from_counts_f32(
+                                        n,
+                                        qc.missing_count,
+                                        qc.het_count,
+                                        qc.hom_alt_count,
+                                        qc.row_flip,
+                                        qc.alt_freq,
+                                    ),
+                                })
                             })
-                        })
-                        .collect();
+                            .collect()
+                    } else {
+                        let qc_packed: &[u8] =
+                            window_packed.unwrap_or(&chunk.packed_block[..pread_packed_len]);
+                        (0..n_chunk_rows)
+                            .into_par_iter()
+                            .map(|offset| {
+                                let row = &qc_packed
+                                    [offset * bytes_per_snp..(offset + 1) * bytes_per_snp];
+                                let qc = evaluate_packed_bed_row_qc(
+                                    row,
+                                    n_samples_full,
+                                    if use_selected {
+                                        Some(sample_idx.as_slice())
+                                    } else {
+                                        None
+                                    },
+                                    if use_selected {
+                                        selected_excluded_sample_indices
+                                    } else {
+                                        None
+                                    },
+                                    n,
+                                    maf_thr,
+                                    miss_thr,
+                                    het_thr,
+                                );
+                                if !qc.keep {
+                                    return None;
+                                }
+                                Some(SnpCounts {
+                                    flip: qc.row_flip,
+                                    maf: qc.alt_freq,
+                                    miss_rate: qc.missing_rate,
+                                    missing_count: qc.missing_count,
+                                    lut4: centered_additive_lut_from_counts_f32(
+                                        n,
+                                        qc.missing_count,
+                                        qc.het_count,
+                                        qc.hom_alt_count,
+                                        qc.row_flip,
+                                        qc.alt_freq,
+                                    ),
+                                })
+                            })
+                            .collect()
+                    };
                     if let Some(t0) = qc_t0 {
                         record_elapsed_nanos(&stage_prod_qc_nanos, t0);
                     }
@@ -3182,6 +3286,9 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                                 chunk.flip.push(cnts.flip);
                                 chunk.maf.push(cnts.maf);
                                 chunk.miss_rate.push(cnts.miss_rate);
+                                if use_gpu_rot {
+                                    chunk.lut4.extend_from_slice(&cnts.lut4);
+                                }
                                 chunk.miss_block[chunk.rows] = cnts.missing_count;
                                 chunk.chrom.push(chrom.to_owned());
                                 chunk.pos.push(pos as i64);
@@ -3211,6 +3318,9 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                                 chunk.flip.push(cnts.flip);
                                 chunk.maf.push(cnts.maf);
                                 chunk.miss_rate.push(cnts.miss_rate);
+                                if use_gpu_rot {
+                                    chunk.lut4.extend_from_slice(&cnts.lut4);
+                                }
                                 chunk.miss_block[chunk.rows] = cnts.missing_count;
                                 chunk.chrom.push(chrom.to_owned());
                                 chunk.pos.push(pos as i64);
@@ -3313,6 +3423,14 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                                     maf: qc.alt_freq,
                                     miss_rate: qc.missing_rate,
                                     missing_count: qc.missing_count,
+                                    lut4: centered_additive_lut_from_counts_f32(
+                                        n,
+                                        qc.missing_count,
+                                        qc.het_count,
+                                        qc.hom_alt_count,
+                                        qc.row_flip,
+                                        qc.alt_freq,
+                                    ),
                                 })
                             })
                             .collect();
@@ -3343,6 +3461,9 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                             chunk.flip.push(cnts.flip);
                             chunk.maf.push(cnts.maf);
                             chunk.miss_rate.push(cnts.miss_rate);
+                            if use_gpu_rot {
+                                chunk.lut4.extend_from_slice(&cnts.lut4);
+                            }
                             chunk.miss_block[chunk.rows] = cnts.missing_count;
                             chunk.chrom.push(site.chrom);
                             chunk.pos.push(site.pos as i64);
@@ -3498,6 +3619,13 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                 } else {
                     *gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
                     let fallback_t0 = stage_timing.then(Instant::now);
+                    let need_cells = prev_rows.saturating_mul(n);
+                    if prev_chunk.g_block.len() < need_cells {
+                        prev_chunk.g_block.resize(need_cells, 0.0_f32);
+                    }
+                    if prev_chunk.rot_block.len() < need_cells {
+                        prev_chunk.rot_block.resize(need_cells, 0.0_f32);
+                    }
                     decode_centered_block_packed_model_f32(
                         &prev_chunk.packed_block,
                         bytes_per_snp,
@@ -3511,14 +3639,14 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                         sample_identity,
                         sample_subset_plan,
                         dense_subset_pos,
-                        &mut prev_chunk.g_block[..prev_rows * n],
+                        &mut prev_chunk.g_block[..need_cells],
                     );
                     rotate_snp_block_with_ut_blas(
-                        &prev_chunk.g_block[..prev_rows * n],
+                        &prev_chunk.g_block[..need_cells],
                         prev_rows,
                         n,
                         &ut_flat,
-                        &mut prev_chunk.rot_block[..prev_rows * n],
+                        &mut prev_chunk.rot_block[..need_cells],
                         proj_threads,
                         proj_pool.as_ref(),
                     );
@@ -3589,27 +3717,51 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                         {
                             let cur_slot = next_gpu_slot;
                             let lut_t0 = stage_timing.then(Instant::now);
-                            let lut_res = build_centered_additive_luts_f32(
-                                &chunk.packed_block,
-                                bytes_per_snp,
-                                &chunk.flip,
-                                &chunk.maf,
-                                Some(&chunk.indices),
-                                0,
-                                rows,
-                                n_samples_full,
-                                sample_identity,
-                                &sample_idx,
-                                selected_excluded_sample_indices,
-                                &mut gpu_luts,
-                                &mut gpu_row_indices,
-                            );
+                            let use_precomputed_lut = chunk.lut4.len() == rows.saturating_mul(4);
+                            let lut_res = if use_precomputed_lut {
+                                gpu_row_indices.resize(rows, 0u32);
+                                let mut idx_res = Ok(());
+                                for off in 0..rows {
+                                    let src = chunk.indices[off];
+                                    match u32::try_from(src) {
+                                        Ok(v) => gpu_row_indices[off] = v,
+                                        Err(_) => {
+                                            idx_res = Err(format!(
+                                                "row index {src} exceeds u32::MAX for GPU kernel"
+                                            ));
+                                            break;
+                                        }
+                                    }
+                                }
+                                idx_res
+                            } else {
+                                build_centered_additive_luts_f32(
+                                    &chunk.packed_block,
+                                    bytes_per_snp,
+                                    &chunk.flip,
+                                    &chunk.maf,
+                                    Some(&chunk.indices),
+                                    0,
+                                    rows,
+                                    n_samples_full,
+                                    sample_identity,
+                                    &sample_idx,
+                                    selected_excluded_sample_indices,
+                                    &mut gpu_luts,
+                                    &mut gpu_row_indices,
+                                )
+                            };
                             if let Some(t0) = lut_t0 {
                                 let ns = elapsed_nanos_since(t0);
                                 stage_proj_lut_nanos.fetch_add(ns, Ordering::Relaxed);
                                 stage_projection_nanos.fetch_add(ns, Ordering::Relaxed);
                             }
                             let submit_res = lut_res.and_then(|()| {
+                                let lut_slice: &[f32] = if use_precomputed_lut {
+                                    &chunk.lut4[..rows * 4]
+                                } else {
+                                    &gpu_luts[..rows * 4]
+                                };
                                 let submit_t0 = stage_timing.then(Instant::now);
                                 let res = async_st.submit(
                                     gpu_ctx,
@@ -3617,7 +3769,7 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                                     &chunk.packed_block,
                                     bytes_per_snp,
                                     Some(&gpu_row_indices[..rows]),
-                                    &gpu_luts[..rows * 4],
+                                    lut_slice,
                                     rows,
                                     n_samples_full,
                                     rhs_u_sqrtw,
@@ -3645,12 +3797,10 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                                         &mut next_progress_emit,
                                     )?
                                 } else {
-                                    StreamingChunk::new(
+                                    StreamingChunk::new_gpu_fused(
                                         scan_chunk_snps,
-                                        n,
                                         out_cols,
                                         bytes_per_snp,
-                                        use_pread_bed || use_gpu_rot,
                                     )
                                 };
                                 std::mem::swap(chunk, &mut recycled);
@@ -3673,6 +3823,13 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                             }
                             gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
                             let projection_t0 = stage_timing.then(Instant::now);
+                            let need_cells = rows.saturating_mul(n);
+                            if chunk.g_block.len() < need_cells {
+                                chunk.g_block.resize(need_cells, 0.0_f32);
+                            }
+                            if chunk.rot_block.len() < need_cells {
+                                chunk.rot_block.resize(need_cells, 0.0_f32);
+                            }
                             decode_centered_block_packed_model_f32(
                                 &chunk.packed_block,
                                 bytes_per_snp,
@@ -3686,14 +3843,14 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                                 sample_identity,
                                 sample_subset_plan,
                                 dense_subset_pos,
-                                &mut chunk.g_block[..rows * n],
+                                &mut chunk.g_block[..need_cells],
                             );
                             rotate_snp_block_with_ut_blas(
-                                &chunk.g_block[..rows * n],
+                                &chunk.g_block[..need_cells],
                                 rows,
                                 n,
                                 &ut_flat,
-                                &mut chunk.rot_block[..rows * n],
+                                &mut chunk.rot_block[..need_cells],
                                 proj_threads,
                                 proj_pool.as_ref(),
                             );
@@ -3729,33 +3886,58 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                                     gpu_proj_f32.resize(need_proj, 0.0_f32);
                                 }
                                 let lut_t0 = stage_timing.then(Instant::now);
-                                let lut_res = build_centered_additive_luts_f32(
-                                    &chunk.packed_block,
-                                    bytes_per_snp,
-                                    &chunk.flip,
-                                    &chunk.maf,
-                                    Some(&chunk.indices),
-                                    0,
-                                    rows,
-                                    n_samples_full,
-                                    sample_identity,
-                                    &sample_idx,
-                                    selected_excluded_sample_indices,
-                                    &mut gpu_luts,
-                                    &mut gpu_row_indices,
-                                );
+                                let use_precomputed_lut =
+                                    chunk.lut4.len() == rows.saturating_mul(4);
+                                let lut_res = if use_precomputed_lut {
+                                    gpu_row_indices.resize(rows, 0u32);
+                                    let mut idx_res = Ok(());
+                                    for off in 0..rows {
+                                        let src = chunk.indices[off];
+                                        match u32::try_from(src) {
+                                            Ok(v) => gpu_row_indices[off] = v,
+                                            Err(_) => {
+                                                idx_res = Err(format!(
+                                                    "row index {src} exceeds u32::MAX for GPU kernel"
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    idx_res
+                                } else {
+                                    build_centered_additive_luts_f32(
+                                        &chunk.packed_block,
+                                        bytes_per_snp,
+                                        &chunk.flip,
+                                        &chunk.maf,
+                                        Some(&chunk.indices),
+                                        0,
+                                        rows,
+                                        n_samples_full,
+                                        sample_identity,
+                                        &sample_idx,
+                                        selected_excluded_sample_indices,
+                                        &mut gpu_luts,
+                                        &mut gpu_row_indices,
+                                    )
+                                };
                                 if let Some(t0) = lut_t0 {
                                     let ns = elapsed_nanos_since(t0);
                                     stage_proj_lut_nanos.fetch_add(ns, Ordering::Relaxed);
                                     stage_projection_nanos.fetch_add(ns, Ordering::Relaxed);
                                 }
                                 let gpu_res = lut_res.and_then(|()| {
+                                    let lut_slice: &[f32] = if use_precomputed_lut {
+                                        &chunk.lut4[..rows * 4]
+                                    } else {
+                                        &gpu_luts[..rows * 4]
+                                    };
                                     let submit_t0 = stage_timing.then(Instant::now);
                                     let res = gpu_ctx.fvlmm_fused_stats_f32(
                                         &chunk.packed_block,
                                         bytes_per_snp,
                                         Some(&gpu_row_indices[..rows]),
-                                        &gpu_luts[..rows * 4],
+                                        lut_slice,
                                         rows,
                                         n_samples_full,
                                         rhs_u_sqrtw,
@@ -3776,6 +3958,10 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                                 } else {
                                     gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
                                     let fallback_t0 = stage_timing.then(Instant::now);
+                                    let need_cells = rows.saturating_mul(n);
+                                    if chunk.g_block.len() < need_cells {
+                                        chunk.g_block.resize(need_cells, 0.0_f32);
+                                    }
                                     decode_centered_block_packed_model_f32(
                                         &chunk.packed_block,
                                         bytes_per_snp,
@@ -3789,7 +3975,7 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                                         sample_identity,
                                         sample_subset_plan,
                                         dense_subset_pos,
-                                        &mut chunk.g_block[..rows * n],
+                                        &mut chunk.g_block[..need_cells],
                                     );
                                     if let Some(t0) = fallback_t0 {
                                         let ns = elapsed_nanos_since(t0);
@@ -3800,12 +3986,16 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                             }
                             if !fused_on_gpu {
                                 let fallback_t0 = stage_timing.then(Instant::now);
+                                let need_cells = rows.saturating_mul(n);
+                                if chunk.rot_block.len() < need_cells {
+                                    chunk.rot_block.resize(need_cells, 0.0_f32);
+                                }
                                 rotate_snp_block_with_ut_blas(
-                                    &chunk.g_block[..rows * n],
+                                    &chunk.g_block[..need_cells],
                                     rows,
                                     n,
                                     &ut_flat,
-                                    &mut chunk.rot_block[..rows * n],
+                                    &mut chunk.rot_block[..need_cells],
                                     proj_threads,
                                     proj_pool.as_ref(),
                                 );
@@ -3911,15 +4101,19 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                 };
 
                 crate::pipeline::run_double_buffer(
-                    2,
+                    if use_gpu_rot { 3 } else { 2 },
                     || {
-                        StreamingChunk::new(
-                            scan_chunk_snps,
-                            n,
-                            out_cols,
-                            bytes_per_snp,
-                            use_pread_bed || use_gpu_rot,
-                        )
+                        if use_gpu_rot {
+                            StreamingChunk::new_gpu_fused(scan_chunk_snps, out_cols, bytes_per_snp)
+                        } else {
+                            StreamingChunk::new(
+                                scan_chunk_snps,
+                                n,
+                                out_cols,
+                                bytes_per_snp,
+                                use_pread_bed,
+                            )
+                        }
                     },
                     producer,
                     consumer,

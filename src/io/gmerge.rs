@@ -5,10 +5,9 @@ use pyo3::{prelude::*, BoundObject};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 use std::path::Path;
 
-use memmap2::Mmap;
 use rayon::prelude::*;
 use rayon::ThreadPoolBuilder;
 
@@ -16,6 +15,7 @@ use crate::gfcore::{
     normalize_genotype_prefix, open_text_maybe_gz, process_snp_row, read_bim, HmpSnpIter, SiteInfo,
 };
 use crate::gfreader::build_sample_selection;
+use crate::gload::read_file_exact_at;
 use crate::gwriter::{HmpWriter, PlinkBfileWriter, SampleRecord, VcfWriter};
 
 // ============================================================
@@ -516,7 +516,7 @@ struct BedSnpIterRaw {
     samples: Vec<String>,
     sample_metadata: Vec<FamSample>,
     sites: Vec<SiteInfo>,
-    mmap: Mmap,
+    bed_file: File,
     n_samples: usize,
     bytes_per_snp: usize,
     cur: usize,
@@ -547,13 +547,14 @@ impl BedSnpIterRaw {
         let n_samples = samples.len();
 
         let bed_path = format!("{prefix}.bed");
-        let file = File::open(&bed_path).map_err(|e| e.to_string())?;
-        let mmap = unsafe { Mmap::map(&file) }.map_err(|e| e.to_string())?;
-
-        if mmap.len() < 3 {
+        let mut bed_file = File::open(&bed_path).map_err(|e| e.to_string())?;
+        let file_len = bed_file.metadata().map_err(|e| e.to_string())?.len();
+        if file_len < 3 {
             return Err("BED too small".into());
         }
-        if mmap[0] != 0x6C || mmap[1] != 0x1B || mmap[2] != 0x01 {
+        let mut header = [0u8; 3];
+        bed_file.read_exact(&mut header).map_err(|e| e.to_string())?;
+        if header != [0x6C, 0x1B, 0x01] {
             return Err("Only SNP-major BED supported".into());
         }
 
@@ -562,7 +563,7 @@ impl BedSnpIterRaw {
             samples,
             sample_metadata,
             sites,
-            mmap,
+            bed_file,
             n_samples,
             bytes_per_snp,
             cur: 0,
@@ -577,9 +578,10 @@ impl BedSnpIterRaw {
     }
 
     fn decode_row(&self, snp_idx: usize) -> Vec<f32> {
-        let data = &self.mmap[3..];
-        let offset = snp_idx * self.bytes_per_snp;
-        let snp_bytes = &data[offset..offset + self.bytes_per_snp];
+        let offset = 3u64 + (snp_idx * self.bytes_per_snp) as u64;
+        let mut snp_bytes = vec![0u8; self.bytes_per_snp];
+        read_file_exact_at(&self.bed_file, &mut snp_bytes, offset)
+            .expect("BED row offset out of bounds during gmerge");
 
         let mut row: Vec<f32> = vec![-9.0; self.n_samples];
         for (byte_idx, byte) in snp_bytes.iter().enumerate() {
@@ -605,9 +607,10 @@ impl BedSnpIterRaw {
         if sample_indices.len() == self.n_samples {
             return self.decode_row(snp_idx);
         }
-        let data = &self.mmap[3..];
-        let offset = snp_idx * self.bytes_per_snp;
-        let snp_bytes = &data[offset..offset + self.bytes_per_snp];
+        let offset = 3u64 + (snp_idx * self.bytes_per_snp) as u64;
+        let mut snp_bytes = vec![0u8; self.bytes_per_snp];
+        read_file_exact_at(&self.bed_file, &mut snp_bytes, offset)
+            .expect("BED row offset out of bounds during gmerge");
         let mut row: Vec<f32> = vec![-9.0; sample_indices.len()];
         for (out_i, &samp_idx) in sample_indices.iter().enumerate() {
             if samp_idx >= self.n_samples {

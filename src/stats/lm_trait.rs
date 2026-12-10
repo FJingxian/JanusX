@@ -1,4 +1,3 @@
-use memmap2::Mmap;
 use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -344,36 +343,9 @@ fn decode_prepared_additive_matrix(
     }
 
     let bytes_per_snp = n_samples_full.div_ceil(4);
-    let bed_path = format!("{norm_prefix}.bed");
-    let mut bed_window = if let Some(window_mb) = mmap_window_mb.filter(|&v| v > 0) {
-        Some(WindowedBedMatrix::open(norm_prefix, window_mb)?)
-    } else {
-        None
-    };
-    let full_mmap = if bed_window.is_none() {
-        let bed_file = File::open(&bed_path).map_err(|e| format!("open {bed_path}: {e}"))?;
-        let mmap = unsafe { Mmap::map(&bed_file) }.map_err(|e| format!("mmap {bed_path}: {e}"))?;
-        if mmap.len() < 3 || mmap[0] != 0x6C || mmap[1] != 0x1B || mmap[2] != 0x01 {
-            return Err("Only SNP-major BED supported".to_string());
-        }
-        let data_len = mmap.len() - 3;
-        if data_len % bytes_per_snp != 0 {
-            return Err(format!(
-                "BED payload length {data_len} not a multiple of {bytes_per_snp}"
-            ));
-        }
-        Some(mmap)
-    } else {
-        None
-    };
-    let n_snps = if let Some(window) = bed_window.as_ref() {
-        window.n_source_snps()
-    } else {
-        let mmap = full_mmap
-            .as_ref()
-            .ok_or_else(|| "internal error: missing BED source".to_string())?;
-        (mmap.len() - 3) / bytes_per_snp
-    };
+    let window_mb = mmap_window_mb.filter(|&v| v > 0).unwrap_or(64);
+    let mut bed_window = WindowedBedMatrix::open(norm_prefix, window_mb)?;
+    let n_snps = bed_window.n_source_snps();
     let source_rows =
         parse_index_vec_i64_result(prepared.row_indices.as_slice(), n_snps, "row_indices")?;
     let mut prev_src = None::<usize>;
@@ -397,7 +369,6 @@ fn decode_prepared_additive_matrix(
     let mut block = vec![0.0_f32; m.saturating_mul(n)];
     let mut sites = Vec::<SiteInfo>::with_capacity(m);
     let mut rel_row_indices = Vec::<usize>::with_capacity(row_block);
-    let mut contig_row_indices = Vec::<usize>::with_capacity(row_block);
 
     let mut row_start = 0usize;
     while row_start < m {
@@ -407,29 +378,8 @@ fn decode_prepared_additive_matrix(
         let chunk_sites = bim_reader.read_selected_rows(source_rows_batch)?;
         sites.extend(chunk_sites);
 
-        let (chunk_packed, local_row_indices): (&[u8], &[usize]) = match bed_window.as_mut() {
-            Some(window) => {
-                let slice = window.prepare_source_rows(source_rows_batch, &mut rel_row_indices)?;
-                (slice, rel_row_indices.as_slice())
-            }
-            None => {
-                let mmap = full_mmap
-                    .as_ref()
-                    .ok_or_else(|| "internal error: missing full BED mmap".to_string())?;
-                let packed = &mmap[3..];
-                let src_start = source_rows_batch[0];
-                let src_end = source_rows_batch[source_rows_batch.len() - 1] + 1;
-                let start_byte = src_start.saturating_mul(bytes_per_snp);
-                let end_byte = src_end.saturating_mul(bytes_per_snp);
-                contig_row_indices.clear();
-                contig_row_indices.extend(
-                    source_rows_batch
-                        .iter()
-                        .map(|&src_row| src_row.saturating_sub(src_start)),
-                );
-                (&packed[start_byte..end_byte], contig_row_indices.as_slice())
-            }
-        };
+        let chunk_packed = bed_window.prepare_source_rows(source_rows_batch, &mut rel_row_indices)?;
+        let local_row_indices = rel_row_indices.as_slice();
 
         decode_mean_imputed_additive_packed_block_rows_f32(
             chunk_packed,

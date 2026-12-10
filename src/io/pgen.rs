@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const PGEN_BLOCK_VARIANTS: usize = 1 << 16;
 const PGEN_PARALLEL_WORK_THRESHOLD: usize = 1 << 20;
@@ -162,11 +162,91 @@ struct BlockMeta {
     anchor_rows: Vec<usize>,
 }
 
+enum PgenSource {
+    File(BufReader<File>),
+    Memory { bytes: Arc<Vec<u8>>, pos: usize },
+}
+
+impl PgenSource {
+    #[inline]
+    fn memory_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Memory { bytes, .. } => Some(bytes.as_slice()),
+            Self::File(_) => None,
+        }
+    }
+
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<(), String> {
+        match self {
+            Self::File(file) => crate::gload::read_file_exact_at(file.get_ref(), buf, offset),
+            Self::Memory { bytes, .. } => {
+                let start = usize::try_from(offset)
+                    .map_err(|_| format!("in-memory PGEN offset overflow: {offset}"))?;
+                let end = start
+                    .checked_add(buf.len())
+                    .ok_or_else(|| "in-memory PGEN slice overflow".to_string())?;
+                if end > bytes.len() {
+                    return Err(format!(
+                        "in-memory PGEN read out of bounds: {start}..{end} > {}",
+                        bytes.len()
+                    ));
+                }
+                buf.copy_from_slice(&bytes[start..end]);
+                Ok(())
+            }
+        }
+    }
+
+    fn advise_dontneed(&self, offset: u64, len: u64) {
+        if let Self::File(file) = self {
+            crate::gload::hint_file_dontneed(file.get_ref(), offset, len);
+        }
+    }
+}
+
+impl Read for PgenSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::File(file) => file.read(buf),
+            Self::Memory { bytes, pos } => {
+                let avail = bytes.len().saturating_sub(*pos);
+                let n = buf.len().min(avail);
+                buf[..n].copy_from_slice(&bytes[*pos..*pos + n]);
+                *pos += n;
+                Ok(n)
+            }
+        }
+    }
+}
+
+impl Seek for PgenSource {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::File(file) => file.seek(pos),
+            Self::Memory { bytes, pos: cur } => {
+                let next: i128 = match pos {
+                    SeekFrom::Start(offset) => offset as i128,
+                    SeekFrom::End(delta) => bytes.len() as i128 + delta as i128,
+                    SeekFrom::Current(delta) => *cur as i128 + delta as i128,
+                };
+                if next < 0 || next > usize::MAX as i128 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "invalid seek to a negative or overflowing position",
+                    ));
+                }
+                *cur = next as usize;
+                Ok(next as u64)
+            }
+        }
+    }
+}
+
 /// PGEN decoder with a compact in-memory index, the active variable-record
 /// block, and reusable genotype scratch rows.
 pub(crate) struct PgenReader {
     path: PathBuf,
-    file: BufReader<File>,
+    source: PgenSource,
     file_pos: Option<u64>,
     file_size: u64,
     mode: StorageMode,
@@ -205,12 +285,30 @@ impl PgenReader {
         Self::open_with_options(path, n_samples, n_variants_expected, false)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn open_for_preload(
         path: &Path,
         n_samples: usize,
         n_variants_expected: usize,
     ) -> Result<Self, String> {
         Self::open_with_options(path, n_samples, n_variants_expected, true)
+    }
+
+    pub(crate) fn open_from_memory(
+        path: &Path,
+        bytes: Arc<Vec<u8>>,
+        n_samples: usize,
+        n_variants_expected: usize,
+    ) -> Result<Self, String> {
+        let file_size = bytes.len() as u64;
+        Self::open_from_source(
+            path,
+            PgenSource::Memory { bytes, pos: 0 },
+            file_size,
+            n_samples,
+            n_variants_expected,
+            false,
+        )
     }
 
     fn open_with_options(
@@ -234,7 +332,28 @@ impl PgenReader {
             .len();
         // PGEN's variable records are individually sized. An 8 MiB BufReader
         // batches sequential reads cleanly on both local SSD and NFS mounts.
-        let mut file = BufReader::with_capacity(8 << 20, raw_file);
+        let source = PgenSource::File(BufReader::with_capacity(8 << 20, raw_file));
+        Self::open_from_source(
+            path,
+            source,
+            file_size,
+            n_samples,
+            n_variants_expected,
+            preload_nocache,
+        )
+    }
+
+    fn open_from_source(
+        path: &Path,
+        mut file: PgenSource,
+        file_size: u64,
+        n_samples: usize,
+        n_variants_expected: usize,
+        preload_nocache: bool,
+    ) -> Result<Self, String> {
+        if n_samples == 0 || n_variants_expected == 0 {
+            return Err("PGEN input contains zero samples or variants".to_string());
+        }
         let mut magic = [0u8; 3];
         file.read_exact(&mut magic)
             .map_err(|e| format!("read PGEN header {}: {e}", path.display()))?;
@@ -417,7 +536,7 @@ impl PgenReader {
         };
         let mut out = Self {
             path: path.to_path_buf(),
-            file,
+            source: file,
             file_pos: None,
             file_size,
             mode,
@@ -449,7 +568,7 @@ impl PgenReader {
         match out.mode {
             StorageMode::BedCompat => {}
             StorageMode::FixedHardcall => {
-                out.file
+                out.source
                     .seek(SeekFrom::Start(out.fixed_data_offset))
                     .map_err(|e| format!("seek {} genotype data: {e}", out.path.display()))?;
             }
@@ -461,8 +580,9 @@ impl PgenReader {
         Ok(out)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn advise_preload_dontneed(&self) {
-        crate::gload::hint_file_dontneed(self.file.get_ref(), 0, 0);
+        self.source.advise_dontneed(0, 0);
     }
 
     pub(crate) fn read_source_block(
@@ -575,10 +695,10 @@ impl PgenReader {
                 .ok_or_else(|| "PGEN sparse row offset overflow".to_string())?;
             match self.mode {
                 StorageMode::BedCompat => {
-                    crate::gload::read_file_exact_at(self.file.get_ref(), output, source_offset)?;
+                    self.source.read_exact_at(output, source_offset)?;
                 }
                 StorageMode::FixedHardcall => {
-                    crate::gload::read_file_exact_at(self.file.get_ref(), &mut raw, source_offset)?;
+                    self.source.read_exact_at(&mut raw, source_offset)?;
                     decode_packed_record(
                         0,
                         &raw,
@@ -910,7 +1030,7 @@ impl PgenReader {
             self.load_block(block_idx)?;
             self.next_variant = block_idx * PGEN_BLOCK_VARIANTS;
         } else {
-            self.file
+            self.source
                 .seek(SeekFrom::Start(self.fixed_data_offset))
                 .map_err(|e| format!("seek {}: {e}", self.path.display()))?;
         }
@@ -924,8 +1044,15 @@ impl PgenReader {
 
     #[inline]
     fn block_records_payload(&self) -> &[u8] {
-        &self.block_records
-            [self.block_records_lead..self.block_records_lead + self.block_records_len]
+        match &self.source {
+            PgenSource::Memory { bytes, .. } => {
+                &bytes[self.block_records_lead..self.block_records_lead + self.block_records_len]
+            }
+            PgenSource::File(_) => {
+                &self.block_records
+                    [self.block_records_lead..self.block_records_lead + self.block_records_len]
+            }
+        }
     }
 
     fn load_block(&mut self, block_idx: usize) -> Result<(), String> {
@@ -939,7 +1066,22 @@ impl PgenReader {
             .record_offsets
             .last()
             .ok_or_else(|| "PGEN block has no record offsets".to_string())?;
-        if self.preload_nocache && block_bytes > 0 {
+        if let Some(mem) = self.source.memory_bytes() {
+            let start = usize::try_from(block_data_offset)
+                .map_err(|_| format!("{}: PGEN block offset overflow", self.path.display()))?;
+            let end = start
+                .checked_add(block_bytes)
+                .ok_or_else(|| format!("{}: PGEN block size overflow", self.path.display()))?;
+            if end > mem.len() {
+                return Err(format!(
+                    "{}: truncated in-memory PGEN block payload ({start}..{end} > {})",
+                    self.path.display(),
+                    mem.len()
+                ));
+            }
+            self.block_records_lead = start;
+            self.block_records_len = block_bytes;
+        } else if self.preload_nocache && block_bytes > 0 {
             const PAGE_ALIGN: u64 = 16 * 1024;
             let aligned_start = block_data_offset & !(PAGE_ALIGN - 1);
             let raw_end = block_data_offset.saturating_add(block_bytes as u64);
@@ -950,27 +1092,24 @@ impl PgenReader {
             let read_len = (aligned_end - aligned_start) as usize;
             let lead = (block_data_offset - aligned_start) as usize;
             self.block_records.resize(read_len, 0);
-            crate::gload::read_file_exact_at(
-                self.file.get_ref(),
-                &mut self.block_records[..read_len],
-                aligned_start,
-            )
-            .map_err(|e| format!("read {} variant block payload: {e}", self.path.display()))?;
+            self.source
+                .read_exact_at(&mut self.block_records[..read_len], aligned_start)
+                .map_err(|e| format!("read {} variant block payload: {e}", self.path.display()))?;
             self.block_records_lead = lead;
             self.block_records_len = block_bytes;
-            crate::gload::hint_file_dontneed(self.file.get_ref(), aligned_start, read_len as u64);
+            self.source.advise_dontneed(aligned_start, read_len as u64);
         } else {
             // On Windows FileExt::seek_read also changes the file cursor.
             // Positioned metadata or sparse reads can invalidate this offset.
             if !cfg!(unix) || self.file_pos != Some(block_data_offset) {
                 self.file_pos = None;
-                self.file
+                self.source
                     .seek(SeekFrom::Start(block_data_offset))
                     .map_err(|e| format!("seek {} variant block: {e}", self.path.display()))?;
             }
             self.block_records.resize(block_bytes, 0);
             self.file_pos = None;
-            self.file
+            self.source
                 .read_exact(&mut self.block_records)
                 .map_err(|e| format!("read {} variant block payload: {e}", self.path.display()))?;
             self.file_pos = block_data_offset.checked_add(block_bytes as u64);
@@ -1031,49 +1170,58 @@ impl PgenReader {
                 self.path.display()
             ));
         }
-        // Positioned reads preserve the sequential cursor on Unix.
-        // On sequential block scans, batch up to 4 MiB of contiguous metadata
-        // into `meta_cache` to avoid two small RPCs per block.
-        let cache_end = self
-            .meta_cache_start
-            .saturating_add(self.meta_cache.len() as u64);
-        if meta_start < self.meta_cache_start || meta_end > cache_end {
-            const META_PREFETCH_BYTES: usize = 4 << 20;
-            let sequential = self
-                .current_block
-                .map_or(block_idx == 0, |prev| block_idx == prev.saturating_add(1));
-            let meta_limit = self
-                .variant_block_offsets
-                .first()
-                .copied()
-                .unwrap_or(self.file_size)
-                .min(self.file_size);
-            let fetch_len = if sequential && meta_limit > meta_start {
-                let avail = (meta_limit - meta_start).min(usize::MAX as u64) as usize;
-                META_PREFETCH_BYTES
-                    .max(need_meta_bytes)
-                    .min(avail)
-                    .max(need_meta_bytes)
-            } else {
-                need_meta_bytes
-            };
-            self.meta_cache.resize(fetch_len, 0);
-            if let Err(err) = crate::gload::read_file_exact_at(
-                self.file.get_ref(),
-                &mut self.meta_cache[..fetch_len],
-                meta_start,
-            ) {
-                self.meta_cache.clear();
-                return Err(format!(
-                    "read {} block metadata: {err}",
-                    self.path.display()
-                ));
+        let (packed_types, packed_lengths) = if let Some(mem) = self.source.memory_bytes() {
+            let start = meta_start as usize;
+            (
+                &mem[start..start + type_bytes_len],
+                &mem[start + type_bytes_len..start + need_meta_bytes],
+            )
+        } else {
+            // Positioned reads preserve the sequential cursor on Unix.
+            // On sequential block scans, batch up to 4 MiB of contiguous metadata
+            // into `meta_cache` to avoid two small RPCs per block.
+            let cache_end = self
+                .meta_cache_start
+                .saturating_add(self.meta_cache.len() as u64);
+            if meta_start < self.meta_cache_start || meta_end > cache_end {
+                const META_PREFETCH_BYTES: usize = 4 << 20;
+                let sequential = self
+                    .current_block
+                    .map_or(block_idx == 0, |prev| block_idx == prev.saturating_add(1));
+                let meta_limit = self
+                    .variant_block_offsets
+                    .first()
+                    .copied()
+                    .unwrap_or(self.file_size)
+                    .min(self.file_size);
+                let fetch_len = if sequential && meta_limit > meta_start {
+                    let avail = (meta_limit - meta_start).min(usize::MAX as u64) as usize;
+                    META_PREFETCH_BYTES
+                        .max(need_meta_bytes)
+                        .min(avail)
+                        .max(need_meta_bytes)
+                } else {
+                    need_meta_bytes
+                };
+                self.meta_cache.resize(fetch_len, 0);
+                if let Err(err) = self
+                    .source
+                    .read_exact_at(&mut self.meta_cache[..fetch_len], meta_start)
+                {
+                    self.meta_cache.clear();
+                    return Err(format!(
+                        "read {} block metadata: {err}",
+                        self.path.display()
+                    ));
+                }
+                self.meta_cache_start = meta_start;
             }
-            self.meta_cache_start = meta_start;
-        }
-        let rel = (meta_start - self.meta_cache_start) as usize;
-        let packed_types = &self.meta_cache[rel..rel + type_bytes_len];
-        let packed_lengths = &self.meta_cache[rel + type_bytes_len..rel + need_meta_bytes];
+            let rel = (meta_start - self.meta_cache_start) as usize;
+            (
+                &self.meta_cache[rel..rel + type_bytes_len],
+                &self.meta_cache[rel + type_bytes_len..rel + need_meta_bytes],
+            )
+        };
         let mut record_types = Vec::with_capacity(rows);
         let mut record_lengths = Vec::with_capacity(rows);
         for idx in 0..rows {
@@ -1201,17 +1349,39 @@ impl PgenReader {
             let rec_start = self.block_meta.record_offsets[row];
             let rec_end = self.block_meta.record_offsets[row + 1];
             let rec_len = rec_end - rec_start;
+            if let Some(mem) = self.source.memory_bytes() {
+                let file_offset = self.variant_block_offsets[block_idx]
+                    .checked_add(rec_start as u64)
+                    .ok_or_else(|| "PGEN sparse row offset overflow".to_string())?;
+                let start = usize::try_from(file_offset)
+                    .map_err(|_| "PGEN sparse row offset overflow".to_string())?;
+                let end = start
+                    .checked_add(rec_len)
+                    .ok_or_else(|| "PGEN sparse row offset overflow".to_string())?;
+                if end > mem.len() {
+                    return Err(format!(
+                        "{}: sparse PGEN record exceeds in-memory buffer",
+                        self.path.display()
+                    ));
+                }
+                return decode_packed_record(
+                    self.block_meta.record_types[row],
+                    &mem[start..end],
+                    self.n_samples,
+                    block_start + row,
+                    &self.path,
+                    current,
+                    base,
+                );
+            }
             record_buf.clear();
             record_buf.resize(rec_len, 0);
             if rec_len > 0 {
                 let file_offset = self.variant_block_offsets[block_idx]
                     .checked_add(rec_start as u64)
                     .ok_or_else(|| "PGEN sparse row offset overflow".to_string())?;
-                crate::gload::read_file_exact_at(
-                    self.file.get_ref(),
-                    &mut record_buf[..rec_len],
-                    file_offset,
-                )?;
+                self.source
+                    .read_exact_at(&mut record_buf[..rec_len], file_offset)?;
             }
             decode_packed_record(
                 self.block_meta.record_types[row],
@@ -1761,7 +1931,7 @@ impl PgenReader {
         }
         match self.mode {
             StorageMode::BedCompat => {
-                self.file
+                self.source
                     .read_exact(&mut out[..self.bytes_per_variant])
                     .map_err(|e| {
                         format!("read {} BED-compatible PGEN row: {e}", self.path.display())
@@ -1774,7 +1944,7 @@ impl PgenReader {
             }
             StorageMode::FixedHardcall => {
                 self.record_buf.resize(self.bytes_per_variant, 0);
-                self.file.read_exact(&mut self.record_buf).map_err(|e| {
+                self.source.read_exact(&mut self.record_buf).map_err(|e| {
                     format!("read {} fixed-width PGEN row: {e}", self.path.display())
                 })?;
                 let record = std::mem::take(&mut self.record_buf);
@@ -1822,10 +1992,19 @@ impl PgenReader {
                 }
                 let record_start = self.block_record_cursor;
                 self.block_record_cursor = record_end;
+                let record_slice = match &self.source {
+                    PgenSource::Memory { bytes, .. } => {
+                        &bytes[self.block_records_lead + record_start
+                            ..self.block_records_lead + record_end]
+                    }
+                    PgenSource::File(_) => {
+                        &self.block_records[self.block_records_lead + record_start
+                            ..self.block_records_lead + record_end]
+                    }
+                };
                 let decoded = decode_packed_record(
                     record_type,
-                    &self.block_records[self.block_records_lead + record_start
-                        ..self.block_records_lead + record_end],
+                    record_slice,
                     self.n_samples,
                     self.next_variant,
                     &self.path,
@@ -2126,8 +2305,8 @@ fn clear_unused_output_lanes(packed: &mut [u8], n_samples: usize) {
     }
 }
 
-fn read_standard_dimensions(
-    file: &mut BufReader<File>,
+fn read_standard_dimensions<R: Read + Seek>(
+    file: &mut R,
     path: &Path,
 ) -> Result<(usize, usize, u8), String> {
     file.seek(SeekFrom::Start(3))
@@ -3615,5 +3794,66 @@ mod tests {
         );
         assert_eq!(present, [0b11]);
         assert_eq!(orientation, [0b01]);
+    }
+
+    #[test]
+    fn open_from_memory_matches_disk_reader_for_variable_pgen() {
+        let records = [
+            (0u8, vec![0b01_10_00_11]),
+            (2u8, vec![0b01, 0b00, 0x02]),
+            (3u8, vec![0b01, 0b01, 0x03]),
+            (0u8, vec![0b11_00_10_01]),
+            (2u8, vec![0b01, 0b10, 0x00]),
+        ];
+        let raw = variable_pgen(4, &records);
+        let file = TempPgen::new(&raw);
+
+        let mut disk = PgenReader::open(&file.0, 4, records.len()).unwrap();
+        let mut mem =
+            PgenReader::open_from_memory(&file.0, std::sync::Arc::new(raw), 4, records.len())
+                .unwrap();
+
+        let mut disk_all = vec![0u8; records.len()];
+        let mut mem_all = vec![0u8; records.len()];
+        assert_eq!(disk.read_source_block(0, records.len(), &mut disk_all).unwrap(), records.len());
+        assert_eq!(mem.read_source_block(0, records.len(), &mut mem_all).unwrap(), records.len());
+        assert_eq!(mem_all, disk_all);
+
+        let sparse_rows = [4usize, 1, 3, 0, 2];
+        let mut disk_sparse = vec![0u8; sparse_rows.len()];
+        let mut mem_sparse = vec![0u8; sparse_rows.len()];
+        disk.read_source_rows_sparse(&sparse_rows, &mut disk_sparse).unwrap();
+        mem.read_source_rows_sparse(&sparse_rows, &mut mem_sparse).unwrap();
+        assert_eq!(mem_sparse, disk_sparse);
+
+        let mut disk_stats = vec![GenotypeRowStats::default(); records.len()];
+        let mut mem_stats = vec![GenotypeRowStats::default(); records.len()];
+        let mut disk_keep = vec![false; records.len()];
+        let mut mem_keep = vec![false; records.len()];
+        disk.read_source_block_qc_only(
+            0,
+            records.len(),
+            GenotypeSampleSelection::all(),
+            &mut disk_stats,
+            &mut disk_keep,
+            &|_, _| true,
+        )
+        .unwrap();
+        mem.read_source_block_qc_only(
+            0,
+            records.len(),
+            GenotypeSampleSelection::all(),
+            &mut mem_stats,
+            &mut mem_keep,
+            &|_, _| true,
+        )
+        .unwrap();
+        assert_eq!(mem_keep, disk_keep);
+        for (m, d) in mem_stats.iter().zip(disk_stats.iter()) {
+            assert_eq!(m.sample_count, d.sample_count);
+            assert_eq!(m.missing_count, d.missing_count);
+            assert_eq!(m.heterozygote_count, d.heterozygote_count);
+            assert_eq!(m.homozygous_alt_count, d.homozygous_alt_count);
+        }
     }
 }

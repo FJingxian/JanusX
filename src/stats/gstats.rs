@@ -1,6 +1,3 @@
-#[cfg(unix)]
-use memmap2::Advice;
-use memmap2::Mmap;
 use numpy::ndarray::Array1;
 use numpy::PyArray1;
 use numpy::PyReadonlyArray1;
@@ -11,9 +8,7 @@ use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::io::{BufRead, BufReader};
 
 use crate::bedmath::{packed_byte_lut, packed_pair_lut};
 use crate::gfcore;
@@ -31,7 +26,6 @@ use crate::math_ld::{
 use crate::stats_common::{get_cached_pool, map_err_string_to_py};
 
 const LDSC_BITPLANE_MAX_MB_DEFAULT: u64 = 1024;
-static PGEN_LDSC_TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug)]
 enum LdscWindow {
@@ -124,40 +118,6 @@ fn is_simple_snp_allele(allele: &str) -> bool {
     matches!(allele, "A" | "C" | "G" | "T" | "a" | "c" | "g" | "t")
 }
 
-fn open_bed_mmap(prefix: &str) -> Result<(Mmap, usize, usize, usize), String> {
-    let samples = gfcore::read_fam(prefix)?;
-    let n_samples = samples.len();
-    if n_samples == 0 {
-        return Err("no samples found in PLINK input".to_string());
-    }
-
-    let bed_path = format!("{prefix}.bed");
-    let bed_file = File::open(&bed_path).map_err(|e| format!("{bed_path}: {e}"))?;
-    let mmap = unsafe { Mmap::map(&bed_file) }.map_err(|e| format!("{bed_path}: {e}"))?;
-    #[cfg(unix)]
-    let _ = mmap.advise(Advice::Sequential);
-    if mmap.len() < 3 {
-        return Err(format!("{bed_path}: BED too small"));
-    }
-    if mmap[0] != 0x6C || mmap[1] != 0x1B || mmap[2] != 0x01 {
-        return Err(format!(
-            "{bed_path}: unsupported BED header (expect SNP-major 0x6C 0x1B 0x01)"
-        ));
-    }
-
-    let bytes_per_snp = (n_samples + 3) / 4;
-    let data_len = mmap.len() - 3;
-    if bytes_per_snp == 0 || data_len % bytes_per_snp != 0 {
-        return Err(format!(
-            "{bed_path}: invalid payload length data_len={data_len}, bytes_per_snp={bytes_per_snp}"
-        ));
-    }
-    let n_snps = data_len / bytes_per_snp;
-    if n_snps == 0 {
-        return Err(format!("{bed_path}: no variant rows found"));
-    }
-    Ok((mmap, n_samples, n_snps, bytes_per_snp))
-}
 
 #[inline]
 fn packed_site_rates(
@@ -378,9 +338,6 @@ fn compute_bed_filter_meta_core(
         .map(|(keep, _, _, _, _)| *keep)
         .collect();
     let kept_n = site_keep.iter().filter(|&&keep| keep).count();
-    if kept_n == 0 {
-        return Err("No SNPs left after filtering".to_string());
-    }
 
     let mut maf = Vec::with_capacity(kept_n);
     let mut miss = Vec::with_capacity(kept_n);
@@ -421,26 +378,97 @@ pub(crate) fn compute_bed_filter_meta(
     threads: usize,
 ) -> Result<BedFilterMeta, String> {
     let bed_prefix = normalize_plink_prefix(prefix);
-    let (mmap, n_samples_full, n_markers_total, bytes_per_snp) = open_bed_mmap(&bed_prefix)?;
-    let packed_src = &mmap[3..];
+    let n_samples_full = gfcore::read_fam(&bed_prefix)?.len();
+    if n_samples_full == 0 {
+        return Err("no samples found in PLINK input".to_string());
+    }
+    let mut reader = PackedBedSourceReader::open(&bed_prefix, n_samples_full)?;
+    let n_markers_total = reader.n_snps();
+    if n_markers_total == 0 {
+        return Err(format!("{bed_prefix}.bed: no variant rows found"));
+    }
+    let bytes_per_snp = reader.bytes_per_snp();
     let sites_all = if snps_only {
         Some(gfcore::read_bim(&bed_prefix).map_err(|e| e.to_string())?)
     } else {
         None
     };
-    compute_bed_filter_meta_core(
-        packed_src,
+    let is_light_site_stats = matches!(mode, BedFilterMetaMode::SiteStatsOnly)
+        && !snps_only_for_light_mode(sites_all.as_deref())
+        && maf_threshold <= 0.0
+        && max_missing_rate >= 1.0
+        && het_threshold <= 0.0;
+
+    let block_rows = ((16usize * 1024 * 1024) / bytes_per_snp.max(1))
+        .clamp(1, 65_536)
+        .min(n_markers_total.max(1));
+    let mut packed_block = vec![0u8; block_rows.saturating_mul(bytes_per_snp)];
+    let mut maf = Vec::with_capacity(if is_light_site_stats { n_markers_total } else { 0 });
+    let mut miss = Vec::with_capacity(if is_light_site_stats { n_markers_total } else { 0 });
+    let mut het = Vec::with_capacity(if is_light_site_stats { n_markers_total } else { 0 });
+    let mut row_flip = Vec::new();
+    let mut row_source_indices = Vec::new();
+    let mut site_keep = if is_light_site_stats {
+        Vec::new()
+    } else {
+        Vec::with_capacity(n_markers_total)
+    };
+
+    for row_start in (0..n_markers_total).step_by(block_rows) {
+        let rows_here = block_rows.min(n_markers_total - row_start);
+        let byte_len = rows_here.saturating_mul(bytes_per_snp);
+        let got = reader.read_source_block(row_start, rows_here, &mut packed_block[..byte_len])?;
+        if got != rows_here {
+            return Err(format!(
+                "{bed_prefix}.bed: source block length mismatch at row {row_start}: got {got}, expected {rows_here}"
+            ));
+        }
+        let sites_slice = sites_all
+            .as_deref()
+            .map(|sites| &sites[row_start..row_start + rows_here]);
+        let block_meta = compute_bed_filter_meta_core(
+            &packed_block[..byte_len],
+            n_samples_full,
+            rows_here,
+            bytes_per_snp,
+            maf_threshold,
+            max_missing_rate,
+            het_threshold,
+            sites_slice,
+            sample_indices,
+            mode,
+            threads,
+        )?;
+        maf.extend(block_meta.maf);
+        miss.extend(block_meta.miss);
+        het.extend(block_meta.het);
+        if !is_light_site_stats {
+            row_flip.extend(block_meta.row_flip);
+            row_source_indices.extend(
+                block_meta
+                    .row_source_indices
+                    .into_iter()
+                    .map(|idx| row_start + idx),
+            );
+            site_keep.extend(block_meta.site_keep);
+        }
+    }
+
+    if !is_light_site_stats && row_source_indices.is_empty() {
+        return Err("No SNPs left after filtering".to_string());
+    }
+
+    Ok(BedFilterMeta {
+        maf,
+        miss,
+        het,
+        row_flip,
+        row_source_indices,
+        site_keep,
         n_samples_full,
         n_markers_total,
         bytes_per_snp,
-        maf_threshold,
-        max_missing_rate,
-        het_threshold,
-        sites_all.as_deref(),
-        sample_indices,
-        mode,
-        threads,
-    )
+    })
 }
 
 #[inline]
@@ -499,32 +527,6 @@ fn compute_joint_site_only_via_meta(
     ))
 }
 
-fn compute_individual_stats_core(
-    packed_src: &[u8],
-    n_samples: usize,
-    n_snps: usize,
-    bytes_per_snp: usize,
-    threads: usize,
-) -> Result<(Vec<f32>, Vec<f32>), String> {
-    let (miss_ct, nonmiss_ct, het_ct) = compute_individual_counts_core(
-        packed_src,
-        n_samples,
-        n_snps,
-        bytes_per_snp,
-        None,
-        threads,
-    )?;
-    let request = GstatsRequest {
-        individual_miss: true,
-        individual_het: true,
-        ..GstatsRequest::default()
-    };
-    let (miss_rate, het_rate) =
-        finalize_individual_rates(miss_ct, nonmiss_ct, het_ct, n_snps, request);
-    let miss_rate = miss_rate.unwrap_or_else(|| vec![0.0_f32; n_samples]);
-    let het_rate = het_rate.unwrap_or_else(|| vec![0.0_f32; n_samples]);
-    Ok((miss_rate, het_rate))
-}
 
 fn compute_individual_counts_core(
     packed_src: &[u8],
@@ -972,18 +974,23 @@ fn compute_joint_stats_selected_core(
     })
 }
 
-fn compute_pgen_stats_core(
+fn compute_packed_stats_core(
     prefix: &str,
     request: GstatsRequest,
     sample_indices: Option<&[usize]>,
     site_indices: Option<&[usize]>,
     threads: usize,
 ) -> Result<(GstatsCombinedOutput, usize, usize), String> {
-    let sample_count = gfcore::read_fam(prefix)?.len();
+    let norm_prefix = if crate::pgen::path_uses_pgen(prefix) {
+        prefix.to_string()
+    } else {
+        normalize_plink_prefix(prefix)
+    };
+    let sample_count = gfcore::read_fam(&norm_prefix)?.len();
     if sample_count == 0 {
-        return Err("no samples found in PGEN input".to_string());
+        return Err("no samples found in genotype input".to_string());
     }
-    let mut reader = PackedBedSourceReader::open(prefix, sample_count)?;
+    let mut reader = PackedBedSourceReader::open(&norm_prefix, sample_count)?;
     let n_snps_full = reader.n_snps();
     let sample_indices = validate_selection_indices(sample_indices, sample_count, "sample")?;
     let site_indices = validate_selection_indices(site_indices, n_snps_full, "site")?;
@@ -1325,158 +1332,114 @@ fn parse_pvar_ldsc_meta(
     Ok((chrom_codes, positions, cm_positions))
 }
 
-struct TemporaryPackedBed(PathBuf);
-
-impl Drop for TemporaryPackedBed {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn compute_pgen_ldscore(
+fn compute_packed_ldscore(
     prefix: &str,
     window: LdscWindow,
     sample_indices: Option<&[usize]>,
     site_indices: Option<&[usize]>,
     threads: usize,
 ) -> Result<(Vec<i64>, Vec<f64>, usize), String> {
-    let n_samples_full = gfcore::read_fam(prefix)?.len();
+    let use_pgen = crate::pgen::path_uses_pgen(prefix);
+    let norm_prefix = if use_pgen {
+        prefix.to_string()
+    } else {
+        normalize_plink_prefix(prefix)
+    };
+    let n_samples_full = gfcore::read_fam(&norm_prefix)?.len();
     if n_samples_full == 0 {
-        return Err("no samples found in PGEN input".to_string());
+        return Err("no samples found in genotype input".to_string());
     }
-    let mut source = PackedBedSourceReader::open(prefix, n_samples_full)?;
+    let mut source = PackedBedSourceReader::open(&norm_prefix, n_samples_full)?;
     let n_snps_full = source.n_snps();
     let bytes_per_snp_full = source.bytes_per_snp();
     let sample_indices = validate_selection_indices(sample_indices, n_samples_full, "sample")?;
     let site_indices = validate_selection_indices(site_indices, n_snps_full, "site")?;
-    let (chrom_codes_full, positions_full, cm_positions_full) =
-        parse_pvar_ldsc_meta(prefix, matches!(window, LdscWindow::Cm(_)))?;
-    if chrom_codes_full.len() != n_snps_full {
+    let (chrom_codes_full, positions_full, cm_positions_full) = if use_pgen {
+        parse_pvar_ldsc_meta(&norm_prefix, matches!(window, LdscWindow::Cm(_)))?
+    } else {
+        parse_bim_ldsc_meta(&norm_prefix)?
+    };
+    if chrom_codes_full.len() != n_snps_full
+        || positions_full.len() != n_snps_full
+        || cm_positions_full.len() != n_snps_full
+    {
         return Err(format!(
-            "PGEN/PVAR row mismatch: pgen={n_snps_full}, pvar={}",
+            "Genotype/variant row mismatch: source={n_snps_full}, meta={}",
             chrom_codes_full.len()
         ));
     }
 
-    let unique = PGEN_LDSC_TEMP_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
-    let temp_path = std::env::temp_dir().join(format!(
-        "janusx-gstats-ldsc-{}-{unique}.bed",
-        std::process::id()
-    ));
-    let temp_guard = TemporaryPackedBed(temp_path.clone());
-    let file = File::create(&temp_path).map_err(|e| {
-        format!(
-            "create temporary PGEN LD-score payload {}: {e}",
-            temp_path.display()
-        )
-    })?;
-    let mut writer = BufWriter::with_capacity(8 * 1024 * 1024, file);
-    writer
-        .write_all(&[0x6c, 0x1b, 0x01])
-        .map_err(|e| format!("write temporary PGEN LD-score header: {e}"))?;
-    let block_rows = ((16usize * 1024 * 1024) / bytes_per_snp_full.max(1))
-        .clamp(1, 65_536)
-        .min(n_snps_full.max(1));
-    let mut packed = vec![0u8; block_rows.saturating_mul(bytes_per_snp_full)];
-    for row_start in (0..n_snps_full).step_by(block_rows) {
-        let rows = block_rows.min(n_snps_full - row_start);
-        let byte_len = rows.saturating_mul(bytes_per_snp_full);
-        let got = source.read_source_block(row_start, rows, &mut packed[..byte_len])?;
-        if got != rows {
-            return Err(format!(
-                "PGEN source block length mismatch at row {row_start}: got {got}, expected {rows}"
-            ));
-        }
-        writer
-            .write_all(&packed[..byte_len])
-            .map_err(|e| format!("write temporary PGEN LD-score payload: {e}"))?;
-    }
-    writer
-        .flush()
-        .map_err(|e| format!("flush temporary PGEN LD-score payload: {e}"))?;
-    drop(writer);
-
-    let payload_file = File::open(&temp_path).map_err(|e| {
-        format!(
-            "open temporary PGEN LD-score payload {}: {e}",
-            temp_path.display()
-        )
-    })?;
-    let mmap = unsafe { Mmap::map(&payload_file) }
-        .map_err(|e| format!("mmap temporary PGEN LD-score payload: {e}"))?;
-    let packed_src = &mmap[3..];
     let n_samples = sample_indices.as_ref().map_or(n_samples_full, Vec::len);
     let n_snps = site_indices.as_ref().map_or(n_snps_full, Vec::len);
-    let select_i64 = |values: &[i64]| -> Vec<i64> {
-        site_indices.as_ref().map_or_else(
-            || values.to_vec(),
-            |indices| indices.iter().map(|&index| values[index]).collect(),
-        )
-    };
-    let chrom_i64 = chrom_codes_full
-        .iter()
-        .map(|&value| i64::from(value))
-        .collect::<Vec<_>>();
-    let chrom_codes = select_i64(&chrom_i64)
-        .into_iter()
-        .map(|value| value as i32)
-        .collect::<Vec<_>>();
-    let positions = select_i64(&positions_full);
-    let cm_positions = site_indices.as_ref().map_or_else(
-        || cm_positions_full.clone(),
-        |indices| {
-            indices
-                .iter()
-                .map(|&index| cm_positions_full[index])
-                .collect()
-        },
-    );
-    let run_core = |data: &[u8], row_bytes: usize| {
-        compute_ldscore_core(
-            data,
-            n_samples,
-            n_snps,
-            row_bytes,
-            &chrom_codes,
-            &positions,
-            &cm_positions,
-            window,
-            threads,
-        )
-    };
-    let (m_counts, ld_scores) = if sample_indices.is_none() {
-        if let Some(indices) = site_indices.as_ref() {
-            if let Some((start, end)) = contiguous_site_range(indices) {
-                run_core(
-                    &packed_src[start * bytes_per_snp_full..end * bytes_per_snp_full],
-                    bytes_per_snp_full,
-                )?
-            } else {
-                let compact = compact_bed_selection(
-                    packed_src,
-                    bytes_per_snp_full,
-                    n_snps_full,
-                    Some(indices),
-                    None,
-                );
-                run_core(&compact, bytes_per_snp_full)?
+    let mut by_chr = HashMap::<i32, Vec<usize>>::new();
+    for sel_i in 0..n_snps {
+        let src_i = site_indices.as_ref().map_or(sel_i, |indices| indices[sel_i]);
+        by_chr.entry(chrom_codes_full[src_i]).or_default().push(sel_i);
+    }
+
+    let mut m_counts = vec![0_i64; n_snps];
+    let mut ld_scores = vec![0.0_f64; n_snps];
+    for selected_idx_list in by_chr.into_values() {
+        let group_len = selected_idx_list.len();
+        let mut group_source_rows = Vec::with_capacity(group_len);
+        let mut chr_chroms = Vec::with_capacity(group_len);
+        let mut chr_positions = Vec::with_capacity(group_len);
+        let mut chr_cm = Vec::with_capacity(group_len);
+        for &sel_i in &selected_idx_list {
+            let src_i = site_indices.as_ref().map_or(sel_i, |indices| indices[sel_i]);
+            group_source_rows.push(src_i);
+            chr_chroms.push(chrom_codes_full[src_i]);
+            chr_positions.push(positions_full[src_i]);
+            chr_cm.push(cm_positions_full[src_i]);
+        }
+        let mut raw_chr = vec![0u8; group_len.saturating_mul(bytes_per_snp_full)];
+        if let Some((start, end)) = contiguous_site_range(&group_source_rows) {
+            let got = source.read_source_block(start, end - start, &mut raw_chr)?;
+            if got != group_len {
+                return Err(format!(
+                    "Genotype source block length mismatch at row {start}: got {got}, expected {group_len}"
+                ));
             }
         } else {
-            run_core(packed_src, bytes_per_snp_full)?
+            source.read_source_rows_sparse(&group_source_rows, &mut raw_chr)?;
         }
-    } else {
-        let compact = compact_bed_selection(
-            packed_src,
-            bytes_per_snp_full,
-            n_snps_full,
-            site_indices.as_deref(),
-            sample_indices.as_deref(),
-        );
-        run_core(&compact, n_samples.div_ceil(4))?
-    };
-    drop(mmap);
-    drop(payload_file);
-    drop(temp_guard);
+        let (chr_m, chr_ld) = if sample_indices.is_some() {
+            let compact = compact_bed_selection(
+                &raw_chr,
+                bytes_per_snp_full,
+                group_len,
+                None,
+                sample_indices.as_deref(),
+            );
+            compute_ldscore_core(
+                &compact,
+                n_samples,
+                group_len,
+                n_samples.div_ceil(4),
+                &chr_chroms,
+                &chr_positions,
+                &chr_cm,
+                window,
+                threads,
+            )?
+        } else {
+            compute_ldscore_core(
+                &raw_chr,
+                n_samples,
+                group_len,
+                bytes_per_snp_full,
+                &chr_chroms,
+                &chr_positions,
+                &chr_cm,
+                window,
+                threads,
+            )?
+        };
+        for (local_i, &sel_i) in selected_idx_list.iter().enumerate() {
+            m_counts[sel_i] = chr_m[local_i];
+            ld_scores[sel_i] = chr_ld[local_i];
+        }
+    }
     Ok((m_counts, ld_scores, n_samples))
 }
 
@@ -1848,52 +1811,27 @@ pub fn gstats_bed_site_stats<'py>(
     let (maf, miss, het, n_samples) = py
         .detach(
             move || -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, usize), String> {
-                if crate::pgen::path_uses_pgen(&prefix) {
-                    let request = GstatsRequest {
-                        site_maf: true,
-                        site_miss: true,
-                        site_het: true,
-                        ..GstatsRequest::default()
-                    };
-                    let (out, n_samples, _n_snps) = compute_pgen_stats_core(
-                        &prefix,
-                        request,
-                        sample_indices.as_deref(),
-                        site_indices.as_deref(),
-                        threads,
-                    )?;
-                    return Ok((
-                        out.site_maf.unwrap(),
-                        out.site_miss.unwrap(),
-                        out.site_het.unwrap(),
-                        n_samples,
-                    ));
-                }
-                if sample_indices.is_none() && site_indices.is_none() {
+                if !crate::pgen::path_uses_pgen(&prefix)
+                    && sample_indices.is_none()
+                    && site_indices.is_none()
+                {
                     let (maf, miss, het, n_samples, _n_snps) =
                         compute_site_stats_unified_from_prefix(&prefix, threads)?;
                     return Ok((maf, miss, het, n_samples));
                 }
-                let bed_prefix = normalize_plink_prefix(&prefix);
-                let (mmap, n_samples_full, n_snps_full, bytes_per_snp) =
-                    open_bed_mmap(&bed_prefix)?;
                 let request = GstatsRequest {
                     site_maf: true,
                     site_miss: true,
                     site_het: true,
                     ..GstatsRequest::default()
                 };
-                let out = compute_joint_stats_selected_core(
-                    &mmap[3..],
-                    n_samples_full,
-                    n_snps_full,
-                    bytes_per_snp,
+                let (out, n_samples, _n_snps) = compute_packed_stats_core(
+                    &prefix,
                     request,
                     sample_indices.as_deref(),
                     site_indices.as_deref(),
                     threads,
                 )?;
-                let n_samples = sample_indices.as_ref().map_or(n_samples_full, Vec::len);
                 Ok((
                     out.site_maf.unwrap(),
                     out.site_miss.unwrap(),
@@ -1955,35 +1893,20 @@ pub fn gstats_bed_joint_stats<'py>(
     let out = py
         .detach(
             move || -> Result<(GstatsCombinedOutput, usize, usize), String> {
-                if crate::pgen::path_uses_pgen(&prefix) {
-                    return compute_pgen_stats_core(
+                if !crate::pgen::path_uses_pgen(&prefix)
+                    && sample_indices.is_none()
+                    && site_indices.is_none()
+                    && !request.needs_individual()
+                {
+                    compute_joint_site_only_via_meta(&bed_prefix, request, threads)
+                } else {
+                    compute_packed_stats_core(
                         &prefix,
                         request,
                         sample_indices.as_deref(),
                         site_indices.as_deref(),
                         threads,
-                    );
-                }
-                if sample_indices.is_none() && site_indices.is_none() && !request.needs_individual()
-                {
-                    compute_joint_site_only_via_meta(&bed_prefix, request, threads)
-                } else {
-                    let (mmap, n_samples_full, n_snps_full, bytes_per_snp) =
-                        open_bed_mmap(&bed_prefix)?;
-                    let packed_src = &mmap[3..];
-                    let out = compute_joint_stats_selected_core(
-                        packed_src,
-                        n_samples_full,
-                        n_snps_full,
-                        bytes_per_snp,
-                        request,
-                        sample_indices.as_deref(),
-                        site_indices.as_deref(),
-                        threads,
-                    )?;
-                    let n_samples = sample_indices.as_ref().map_or(n_samples_full, Vec::len);
-                    let n_snps = site_indices.as_ref().map_or(n_snps_full, Vec::len);
-                    Ok((out, n_samples, n_snps))
+                    )
                 }
             },
         )
@@ -2021,60 +1944,24 @@ pub fn gstats_bed_individual_stats<'py>(
 ) -> PyResult<(Bound<'py, PyArray1<f32>>, Bound<'py, PyArray1<f32>>, usize)> {
     let sample_indices = readonly_indices_to_usize(sample_indices, "sample")?;
     let site_indices = readonly_indices_to_usize(site_indices, "site")?;
-    let bed_prefix = normalize_plink_prefix(&prefix);
     let (miss_rate, het_rate, n_snps) = py
         .detach(move || -> Result<(Vec<f32>, Vec<f32>, usize), String> {
-            if crate::pgen::path_uses_pgen(&prefix) {
-                let request = GstatsRequest {
-                    individual_miss: true,
-                    individual_het: true,
-                    ..GstatsRequest::default()
-                };
-                let (out, _n_samples, n_snps) = compute_pgen_stats_core(
-                    &prefix,
-                    request,
-                    sample_indices.as_deref(),
-                    site_indices.as_deref(),
-                    threads,
-                )?;
-                return Ok((
-                    out.individual_miss.unwrap(),
-                    out.individual_het.unwrap(),
-                    n_snps,
-                ));
-            }
-            let (mmap, n_samples, n_snps, bytes_per_snp) = open_bed_mmap(&bed_prefix)?;
-            let packed_src = &mmap[3..];
-            if sample_indices.is_none() && site_indices.is_none() {
-                let (miss_rate, het_rate) = compute_individual_stats_core(
-                    packed_src,
-                    n_samples,
-                    n_snps,
-                    bytes_per_snp,
-                    threads,
-                )?;
-                return Ok((miss_rate, het_rate, n_snps));
-            }
             let request = GstatsRequest {
                 individual_miss: true,
                 individual_het: true,
                 ..GstatsRequest::default()
             };
-            let out = compute_joint_stats_selected_core(
-                packed_src,
-                n_samples,
-                n_snps,
-                bytes_per_snp,
+            let (out, _n_samples, n_snps) = compute_packed_stats_core(
+                &prefix,
                 request,
                 sample_indices.as_deref(),
                 site_indices.as_deref(),
                 threads,
             )?;
-            let selected_n_snps = site_indices.as_ref().map_or(n_snps, Vec::len);
             Ok((
                 out.individual_miss.unwrap(),
                 out.individual_het.unwrap(),
-                selected_n_snps,
+                n_snps,
             ))
         })
         .map_err(map_err_string_to_py)?;
@@ -2107,115 +1994,13 @@ pub fn gstats_bed_ldscore<'py>(
     let window = parse_ldsc_window(&window_kind, window_value).map_err(map_err_string_to_py)?;
     let (m_counts, ld_scores, n_samples) = py
         .detach(move || -> Result<(Vec<i64>, Vec<f64>, usize), String> {
-            if crate::pgen::path_uses_pgen(&prefix) {
-                return compute_pgen_ldscore(
-                    &prefix,
-                    window,
-                    sample_indices.as_deref(),
-                    site_indices.as_deref(),
-                    threads,
-                );
-            }
-            let bed_prefix = normalize_plink_prefix(&prefix);
-            let (mmap, n_samples_full, n_snps_full, bytes_per_snp_full) =
-                open_bed_mmap(&bed_prefix)?;
-            let (chrom_codes_full, positions_full, cm_positions_full) =
-                parse_bim_ldsc_meta(&bed_prefix)?;
-            if chrom_codes_full.len() != n_snps_full
-                || positions_full.len() != n_snps_full
-                || cm_positions_full.len() != n_snps_full
-            {
-                return Err(format!(
-                    "BED/BIM row mismatch: bed={n_snps_full}, bim={}",
-                    chrom_codes_full.len()
-                ));
-            }
-            if sample_indices.is_none() && site_indices.is_none() {
-                let (m_counts, ld_scores) = compute_ldscore_core(
-                    &mmap[3..],
-                    n_samples_full,
-                    n_snps_full,
-                    bytes_per_snp_full,
-                    &chrom_codes_full,
-                    &positions_full,
-                    &cm_positions_full,
-                    window,
-                    threads,
-                )?;
-                return Ok((m_counts, ld_scores, n_samples_full));
-            }
-            let sample_indices =
-                validate_selection_indices(sample_indices.as_deref(), n_samples_full, "sample")?;
-            let site_indices =
-                validate_selection_indices(site_indices.as_deref(), n_snps_full, "site")?;
-            let n_samples = sample_indices.as_ref().map_or(n_samples_full, Vec::len);
-            let n_snps = site_indices.as_ref().map_or(n_snps_full, Vec::len);
-            let select_meta = |values: &[i64]| -> Vec<i64> {
-                site_indices.as_ref().map_or_else(
-                    || values.to_vec(),
-                    |indices| indices.iter().map(|&index| values[index]).collect(),
-                )
-            };
-            let chrom_as_i64: Vec<i64> = chrom_codes_full.iter().map(|&v| i64::from(v)).collect();
-            let chrom_codes: Vec<i32> = select_meta(&chrom_as_i64)
-                .into_iter()
-                .map(|v| v as i32)
-                .collect();
-            let positions = select_meta(&positions_full);
-            let cm_positions: Vec<f64> = site_indices.as_ref().map_or_else(
-                || cm_positions_full.clone(),
-                |indices| {
-                    indices
-                        .iter()
-                        .map(|&index| cm_positions_full[index])
-                        .collect()
-                },
-            );
-            let packed_src = &mmap[3..];
-            let run_core = |data: &[u8], bytes_per_snp: usize| {
-                compute_ldscore_core(
-                    data,
-                    n_samples,
-                    n_snps,
-                    bytes_per_snp,
-                    &chrom_codes,
-                    &positions,
-                    &cm_positions,
-                    window,
-                    threads,
-                )
-            };
-            let (m_counts, ld_scores) = if sample_indices.is_none() {
-                if let Some(indices) = site_indices.as_ref() {
-                    if let Some((start, end)) = contiguous_site_range(indices) {
-                        run_core(
-                            &packed_src[start * bytes_per_snp_full..end * bytes_per_snp_full],
-                            bytes_per_snp_full,
-                        )?
-                    } else {
-                        let compact = compact_bed_selection(
-                            packed_src,
-                            bytes_per_snp_full,
-                            n_snps_full,
-                            Some(indices),
-                            None,
-                        );
-                        run_core(&compact, bytes_per_snp_full)?
-                    }
-                } else {
-                    run_core(packed_src, bytes_per_snp_full)?
-                }
-            } else {
-                let compact = compact_bed_selection(
-                    packed_src,
-                    bytes_per_snp_full,
-                    n_snps_full,
-                    site_indices.as_deref(),
-                    sample_indices.as_deref(),
-                );
-                run_core(&compact, n_samples.div_ceil(4))?
-            };
-            Ok((m_counts, ld_scores, n_samples))
+            compute_packed_ldscore(
+                &prefix,
+                window,
+                sample_indices.as_deref(),
+                site_indices.as_deref(),
+                threads,
+            )
         })
         .map_err(map_err_string_to_py)?;
 
@@ -2227,6 +2012,7 @@ pub fn gstats_bed_ldscore<'py>(
 #[cfg(test)]
 mod selection_tests {
     use super::*;
+    use std::path::PathBuf;
 
     struct TempPgenDataset {
         dir: PathBuf,
@@ -2381,7 +2167,7 @@ mod selection_tests {
         };
         let sample_indices = [0usize, 2, 4];
         let site_indices = [0usize, 2, 3];
-        let (pgen, n_samples, n_sites) = compute_pgen_stats_core(
+        let (pgen, n_samples, n_sites) = compute_packed_stats_core(
             &dataset.pgen_path(),
             request,
             Some(&sample_indices),
@@ -2425,7 +2211,7 @@ mod selection_tests {
         let dataset = TempPgenDataset::new(bed_rows.clone(), 5, 4);
         let sample_indices = [0usize, 2, 4];
         let site_indices = [0usize, 2, 3];
-        let (pgen_m, pgen_ld, n_samples) = compute_pgen_ldscore(
+        let (pgen_m, pgen_ld, n_samples) = compute_packed_ldscore(
             &dataset.pgen_path(),
             LdscWindow::Bp(250),
             Some(&sample_indices),

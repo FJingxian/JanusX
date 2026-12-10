@@ -14,6 +14,7 @@ import stat
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.request
 import zipfile
 import fnmatch
@@ -1231,17 +1232,75 @@ def _cuda_download_bytes(url: str, *, timeout: int = 20) -> bytes:
         return resp.read()
 
 
-def _cuda_download_file(url: str, out_path: Path, expected_sha256: str, *, timeout: int = 60) -> None:
+def _cuda_download_file(
+    url: str,
+    out_path: Path,
+    expected_sha256: str,
+    *,
+    timeout: int = 60,
+    label: str = "",
+    expected_size: int | None = None,
+) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(url, headers={"User-Agent": "JanusX-BuildBackend/1.0"})
     h = hashlib.sha256()
+    tag = label or out_path.name
+    mib = 1024.0 * 1024.0
+    t0 = time.monotonic()
+    last_report_t = t0
+    last_report_pct = -1
+    downloaded = 0
+    total_bytes: int | None = expected_size if (expected_size and expected_size > 0) else None
     with urllib.request.urlopen(req, timeout=timeout) as resp, out_path.open("wb") as fh:
+        raw_cl = resp.headers.get("Content-Length")
+        if raw_cl:
+            try:
+                cl_val = int(raw_cl)
+                if cl_val > 0:
+                    total_bytes = cl_val
+            except ValueError:
+                pass
         while True:
-            chunk = resp.read(1 << 20)
+            chunk = resp.read(256 * 1024)
             if not chunk:
                 break
             fh.write(chunk)
             h.update(chunk)
+            downloaded += len(chunk)
+            now = time.monotonic()
+            elapsed = max(now - t0, 1e-6)
+            pct = int((downloaded * 100) // total_bytes) if total_bytes else -1
+            pct_step = total_bytes is not None and pct >= last_report_pct + 10 and pct < 100
+            if (now - last_report_t) >= 2.0 or pct_step:
+                speed = (downloaded / mib) / elapsed
+                if total_bytes:
+                    pct_f = min(100.0, (downloaded * 100.0) / total_bytes)
+                    print(
+                        f"[build-backend]   {tag}: {downloaded / mib:.1f} / {total_bytes / mib:.1f} MB "
+                        f"({pct_f:.1f}%, {speed:.2f} MB/s)",
+                        flush=True,
+                    )
+                    last_report_pct = pct
+                else:
+                    print(
+                        f"[build-backend]   {tag}: {downloaded / mib:.1f} MB ({speed:.2f} MB/s)",
+                        flush=True,
+                    )
+                last_report_t = now
+    elapsed = max(time.monotonic() - t0, 1e-6)
+    speed = (downloaded / mib) / elapsed
+    if total_bytes:
+        pct_f = min(100.0, (downloaded * 100.0) / total_bytes)
+        print(
+            f"[build-backend]   {tag}: {downloaded / mib:.1f} / {total_bytes / mib:.1f} MB "
+            f"({pct_f:.1f}%, {speed:.2f} MB/s, {elapsed:.1f}s)",
+            flush=True,
+        )
+    else:
+        print(
+            f"[build-backend]   {tag}: {downloaded / mib:.1f} MB ({speed:.2f} MB/s, {elapsed:.1f}s)",
+            flush=True,
+        )
     actual = h.hexdigest().lower()
     if expected_sha256 and actual != expected_sha256.lower():
         raise RuntimeError(
@@ -1347,13 +1406,25 @@ def _ensure_cached_cuda_redist(version: str, plat: str) -> Path:
                     )
                 rel_path = str(plat_entry["relative_path"]).lstrip("/")
                 sha256 = str(plat_entry.get("sha256", ""))
+                raw_size = plat_entry.get("size")
+                try:
+                    expected_size = int(raw_size) if raw_size is not None else None
+                except (TypeError, ValueError):
+                    expected_size = None
                 url = f"{_CUDA_REDIST_BASE_URL}/{rel_path}"
                 out_file = dl_dir / Path(rel_path).name
                 print(
                     f"[build-backend] downloading CUDA {version} component {comp}: {out_file.name}",
                     flush=True,
                 )
-                _cuda_download_file(url, out_file, sha256, timeout=60)
+                _cuda_download_file(
+                    url,
+                    out_file,
+                    sha256,
+                    timeout=60,
+                    label=comp,
+                    expected_size=expected_size,
+                )
                 _cuda_extract_archive_strip_top(out_file, staging_dir)
 
         if not _is_valid_cuda_root(staging_dir, plat, require_static_cudart=True):

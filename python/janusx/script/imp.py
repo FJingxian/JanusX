@@ -35,7 +35,10 @@ from ._common.cli_ranges import (
     parse_cli_range,
     parse_cli_ranges,
 )
-from ._common.config_render import emit_cli_configuration
+from ._common.config_render import (
+    emit_cli_configuration,
+    format_config_value_for_display,
+)
 from ._common.grmio import genotype_cache_prefix
 from ._common.log import get_log_path, setup_logging
 from ._common.pathcheck import safe_expanduser
@@ -1741,7 +1744,7 @@ def main() -> int:
     report_logger.info("")
     _report_block(report_logger, "Configuration")
     for key, value in config_rows:
-        _report_kv(report_logger, key, value)
+        _report_kv(report_logger, key, format_config_value_for_display(key, value))
     report_logger.info("")
     _report_block(report_logger, "Command")
     report_logger.info(f"  {_invocation_command()}")

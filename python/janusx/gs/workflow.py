@@ -144,7 +144,10 @@ from janusx.pyBLUP.bayes import (
     bayes_mcmc_defaults as _bayes_mcmc_defaults,
 )
 from janusx.script._common.log import setup_logging
-from janusx.script._common.config_render import emit_cli_configuration
+from janusx.script._common.config_render import (
+    emit_cli_configuration,
+    format_config_value_for_display,
+)
 from janusx.script._common.cli_args import (
     add_common_device_arg,
     add_common_genotype_source_args,
@@ -18043,10 +18046,8 @@ def _estimate_pgen_resident_bytes(pgen_prefix: str) -> int | None:
         if len(hdr) >= 3 and hdr[0:2] == b"\x6c\x1b":
             if hdr[2] == 0x01:
                 est_packed_bytes = max(0, int(os.path.getsize(pgen_path)) - 3)
-            elif len(hdr) >= 11 and hdr[2] in (0x02, 0x10):
-                n_snps = int.from_bytes(hdr[3:7], "little")
-                n_samples = int.from_bytes(hdr[7:11], "little")
-                est_packed_bytes = ((n_samples + 3) // 4) * n_snps
+            elif hdr[2] in (0x02, 0x10):
+                est_packed_bytes = int(os.path.getsize(pgen_path))
     except OSError:
         return None
     if est_packed_bytes is None:
@@ -18132,7 +18133,7 @@ def _maybe_preload_gs_pgen_resident(
     token = int(reg[3]) if len(reg) >= 4 else None
     if debug_mode:
         logger.info(
-            "[GS-DEBUG] Preloaded PGEN into resident 2-bit cache: n=%d nSNP=%d bytes=%s",
+            "[GS-DEBUG] Preloaded PGEN into resident cache: n=%d nSNP=%d bytes=%s",
             int(reg[0]),
             int(reg[1]),
             _format_debug_bytes(int(reg[2])),
@@ -20869,8 +20870,8 @@ def _run_gs_pipeline_impl_body(
         )
         report_logger.info("")
         _emit_report_block(report_logger, "Configuration")
-        _emit_report_kv(report_logger, "Genotype File", format_path_for_display(str(gfile)))
-        _emit_report_kv(report_logger, "Phenotype File", format_path_for_display(str(args.pheno)))
+        _emit_report_kv(report_logger, "Genotype File", format_config_value_for_display("Genotype File", gfile))
+        _emit_report_kv(report_logger, "Phenotype File", format_config_value_for_display("Phenotype File", args.pheno))
         _emit_report_kv(report_logger, "Trait Cols", ncol_cfg)
         _emit_report_kv(
             report_logger,
@@ -20895,9 +20896,9 @@ def _run_gs_pipeline_impl_body(
             _emit_report_kv(
                 report_logger,
                 "Loaded Model",
-                format_path_for_display(str(loaded_bundle_file or args.model)),
+                format_config_value_for_display("Loaded Model", loaded_bundle_file or args.model),
             )
-        _emit_report_kv(report_logger, "Output Prefix", format_path_for_display(str(outprefix)))
+        _emit_report_kv(report_logger, "Output Prefix", format_config_value_for_display("Output Prefix", outprefix))
         report_logger.info("")
         _emit_report_block(report_logger, "Command")
         report_logger.info(f"  {_gs_invocation_command(argv)}")
@@ -20947,7 +20948,7 @@ def _run_gs_pipeline_impl_body(
             _log_file_only(route_memory_msg)
         _emit_gs_configuration()
 
-    if log and (not gs_memory_auto_requested):
+    if log:
         _emit_gs_configuration()
 
     if packed_preprocess_requested and (not gfile_is_plink):
@@ -21028,10 +21029,9 @@ def _run_gs_pipeline_impl_body(
     # ------------------------------------------------------------------
     t_loading = time.time()
     psrc = os.path.basename(str(args.pheno).rstrip("/\\")) or str(args.pheno)
-    defer_pheno_load_status = not bool(gs_config_emitted)
     with CliStatus(
         f"Loading phenotype from {psrc}...",
-        enabled=(bool(use_spinner) and (not bool(defer_pheno_load_status))),
+        enabled=bool(use_spinner),
     ) as task:
         try:
             pheno = _load_phenotype_flexible(args.pheno)
@@ -21174,10 +21174,10 @@ def _run_gs_pipeline_impl_body(
     if ibd_mode:
         if _jxrs is None or not hasattr(_jxrs, "hgwas_inspect_jhibd"):
             raise RuntimeError("Rust extension with hgwas_inspect_jhibd is required for jx gs -ibd.")
-        defer_geno_load_status = not bool(gs_config_emitted)
         with CliStatus(
             genotype_load_status_open(gsrc),
-            enabled=(bool(use_spinner) and (not bool(defer_geno_load_status))),
+            enabled=bool(use_spinner),
+            use_process=True,
         ) as task:
             try:
                 ibd_meta = _jxrs.hgwas_inspect_jhibd(str(gfile))
@@ -21301,10 +21301,10 @@ def _run_gs_pipeline_impl_body(
                 model_file,
             )
     elif use_packed_lmm:
-        defer_geno_load_status = not bool(gs_config_emitted)
         with CliStatus(
             genotype_load_status_open(gsrc),
-            enabled=(bool(use_spinner) and (not bool(defer_geno_load_status))),
+            enabled=bool(use_spinner),
+            use_process=True,
         ) as task:
             try:
                 pgen_tok = _maybe_preload_gs_pgen_resident(
@@ -21575,10 +21575,10 @@ def _run_gs_pipeline_impl_body(
     elif gfile_is_plink and (args.hash_dim is not None):
         # Global hash path for non-packed-model sets:
         # load packed BED -> optional LD prune -> hash projection -> dense hashed matrix.
-        defer_geno_load_status = not bool(gs_config_emitted)
         with CliStatus(
             genotype_load_status_open(gsrc),
-            enabled=(bool(use_spinner) and (not bool(defer_geno_load_status))),
+            enabled=bool(use_spinner),
+            use_process=True,
         ) as task:
             try:
                 sample_ids, packed_lmm_ctx = _load_plink_packed_for_lmm(
@@ -21753,10 +21753,10 @@ def _run_gs_pipeline_impl_body(
     elif gfile_is_plink and (ldprune_spec is not None):
         # For non-GBLUP/rrBLUP model sets, allow global LD prune by
         # pruning on packed BED first, then decoding once to dense matrix.
-        defer_geno_load_status = not bool(gs_config_emitted)
         with CliStatus(
             genotype_load_status_open(gsrc),
-            enabled=(bool(use_spinner) and (not bool(defer_geno_load_status))),
+            enabled=bool(use_spinner),
+            use_process=True,
         ) as task:
             try:
                 sample_ids, packed_lmm_ctx = _load_plink_packed_for_lmm(
@@ -21874,10 +21874,10 @@ def _run_gs_pipeline_impl_body(
                 geno.std(axis=1, keepdims=True) + 1e-6
             )
     else:
-        defer_geno_load_status = not bool(gs_config_emitted)
         with CliStatus(
             genotype_load_status_open(gsrc),
-            enabled=(bool(use_spinner) and (not bool(defer_geno_load_status))),
+            enabled=bool(use_spinner),
+            use_process=True,
         ) as task:
             try:
                 if file_memmap_preferred and (not bool(args.save_model)):

@@ -985,7 +985,7 @@ def describe_compute_device_status(
     notes: list[str] = []
     if req_spec is not None:
         if req_spec == "auto":
-            notes.append("-device auto candidate")
+            notes.append("-device auto")
         else:
             notes.append(f"-device {req_spec}")
     else:
@@ -995,7 +995,7 @@ def describe_compute_device_status(
             if val and val.lower() != "auto":
                 env_mode = f"env {var}={val}"
                 break
-        notes.append(env_mode or "auto candidate")
+        notes.append(env_mode or "auto")
     if id_env_note:
         notes.append(f"env {id_env_note}")
     if garfield and str(os.environ.get("JX_GARFIELD_DISABLE_GRM_INT_GPU", "")).strip().lower() in _TRUTHY_ENV_TOKENS:
@@ -1031,12 +1031,12 @@ def resolve_active_gpu_device_tag(*, opt_in: bool = False) -> str | None:
 
 
 def format_gpu_device_tag(label: str, *, opt_in: bool = False, enabled: bool = True) -> str:
-    """Append the candidate GPU to a configuration label."""
+    """Append the selected GPU tag to a configuration label."""
     if not enabled:
         return str(label)
     dev = resolve_active_gpu_device_tag(opt_in=opt_in)
     if dev:
-        return f"{label} [{dev} candidate]"
+        return f"{label} [{dev}]"
     return str(label)
 
 

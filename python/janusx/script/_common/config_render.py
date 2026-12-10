@@ -4,7 +4,6 @@ import sys
 import textwrap
 from typing import Any, Optional, Sequence
 
-from .pathcheck import format_path_for_display
 from .progress import stdout_is_tty
 
 try:
@@ -174,6 +173,55 @@ def _wrap_config_value(value: object, *, width: int) -> list[str]:
 
 def _is_path_like_key(key: str) -> bool:
     k = str(key).strip().lower()
+    if k in {
+        "output format",
+        "input format",
+        "input type",
+        "output pcs",
+        "grm method",
+        "grm n",
+        "sparse grm cutoff",
+        "sparse grm n",
+        "keep tmp",
+        "files",
+        "input tables",
+        "background pve",
+        "background dist",
+        "background chr|pos|p",
+        "causal gff ext",
+        "causal gff mode",
+        "variant annotation",
+        "ancestry model",
+        "phenotype cols",
+        "phenotype transform",
+        "model mode",
+    }:
+        return False
+    exact_markers = (
+        "output",
+        "source",
+        "keep",
+        "extract",
+        "reference",
+        "reference map",
+        "genetic map",
+        "map",
+        "within",
+        "ancestry group",
+        "log",
+        "loaded model",
+        "population 1",
+        "population 2",
+        "qtn stage1 input",
+        "gwas background",
+        "annotation",
+        "annotation source",
+    )
+    if k in exact_markers:
+        return True
+    prefix_markers = ("vcf ", "hmp ", "bfile ", "pfile ", "file ")
+    if any(k.startswith(p) for p in prefix_markers):
+        return True
     markers = (
         "file",
         "path",
@@ -182,8 +230,93 @@ def _is_path_like_key(key: str) -> bool:
         "folder",
         "genotype",
         "phenotype",
+        "stem",
+        "archive",
+        "executable",
+        "covariate",
+        "grm",
+        "gff",
+        "ld-score",
+        "maf table",
     )
     return any(m in k for m in markers)
+
+
+def _looks_like_unambiguous_path(text: str) -> bool:
+    s = str(text).strip()
+    if s == "" or "://" in s or " / " in s:
+        return False
+    head = s
+    if head.endswith(")"):
+        idx = head.find(" (")
+        if idx > 0:
+            head = head[:idx].strip()
+    if head == "" or " " in head:
+        return False
+    norm = head.replace("\\", "/")
+    if norm.startswith(("/", "~/", "./", "../")):
+        return True
+    if len(norm) >= 3 and norm[0].isalpha() and norm[1] == ":" and norm[2] == "/":
+        return True
+    if norm.count("/") >= 2 and not norm.startswith("."):
+        return True
+    return False
+
+
+def _strip_single_path_dir(token: str) -> str:
+    s = str(token).strip()
+    if s == "" or "://" in s or " / " in s:
+        return s
+
+    suffix = ""
+    if s.endswith(")"):
+        idx = s.find(" (")
+        if idx > 0:
+            suffix = s[idx:]
+            s = s[:idx].strip()
+
+    prefix = ""
+    colon_idx = s.find(":")
+    if colon_idx > 0:
+        head = s[:colon_idx]
+        tail = s[colon_idx + 1 :]
+        if (
+            len(head) > 1
+            and "/" not in head
+            and "\\" not in head
+            and " " not in head
+            and ("/" in tail or "\\" in tail)
+        ):
+            prefix = head + ":"
+            s = tail
+
+    if "/" not in s and "\\" not in s:
+        return prefix + s + suffix
+
+    norm = s.replace("\\", "/").rstrip("/")
+    if norm == "":
+        return prefix + s + suffix
+    base = os.path.basename(norm) or norm
+    return prefix + base + suffix
+
+
+def _strip_path_dirs_in_value(value: str) -> str:
+    s = str(value).strip()
+    if s == "" or "://" in s or " / " in s:
+        return s
+    for sep in ("; ", ", "):
+        if sep in s:
+            parts = s.split(sep)
+            return sep.join(_strip_single_path_dir(p) for p in parts)
+    if " " in s and not s.endswith(")"):
+        tokens = s.split()
+        if len(tokens) > 1 and all(
+            t.replace("\\", "/").startswith(("/", "~/", "./", "../"))
+            or (len(t) >= 3 and t[0].isalpha() and t[1] == ":" and t[2] in ("/", "\\"))
+            for t in tokens[1:]
+        ):
+            return " ".join(_strip_single_path_dir(t) for t in tokens)
+    return _strip_single_path_dir(s)
 
 
 def _is_memory_budget_key(key: str) -> bool:
@@ -197,16 +330,20 @@ def _is_memory_budget_key(key: str) -> bool:
     return ("memory" in k) and ("gb" in k)
 
 
-def _format_config_value_for_display(key: str, value: object) -> str:
-    if _is_path_like_key(key):
-        return format_path_for_display(str(value))
+def format_config_value_for_display(key: str, value: object) -> str:
     if _is_memory_budget_key(key) and isinstance(value, (int, float)) and not isinstance(value, bool):
         try:
             return f"{float(value):.2f}"
         except Exception:
             pass
     s = str(value)
+    if _is_path_like_key(key) or _looks_like_unambiguous_path(s):
+        return _strip_path_dirs_in_value(s)
     return s
+
+
+def _format_config_value_for_display(key: str, value: object) -> str:
+    return format_config_value_for_display(key, value)
 
 
 def _render_rich_panel(

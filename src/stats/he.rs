@@ -1991,24 +1991,19 @@ fn apply_grm_to_mat_f32_fused_2bit_from_source_with_cap(
                     },
                 )
             {
-                let cached_res_bytes =
-                    (cached_rows as u64).saturating_mul((bps as u64).saturating_add(16));
-                let accounted_res_bytes = if is_metal { cached_res_bytes } else { 0u64 };
+                // All GPU backends (CUDA, Ascend, and Metal via `metal_live_budget_bytes`)
+                // already reflect live free memory after this cached matrix's allocation,
+                // so do not double-count `cached_res_bytes` when checking reuse.
                 let fit_approve_dense = if cached_rows == m {
-                    let full_packed_bytes = m.saturating_mul(bps);
                     let (_, dense_ztz_gpu, _, _) =
                         gpu_ctx.rsvd_resident_peaks(0, m, padded_n, n_rhs, true);
                     let (_, compact_ztz_gpu, _, _) =
                         gpu_ctx.rsvd_resident_peaks(0, m, padded_n, n_rhs, false);
                     if gpu_ctx.can_materialize_dense_f32(m, padded_n)
-                        && gpu_ctx
-                            .can_hold_peak_bytes(accounted_res_bytes.saturating_add(dense_ztz_gpu))
+                        && gpu_ctx.can_hold_peak_bytes(dense_ztz_gpu)
                     {
                         Some(true)
-                    } else if gpu_ctx
-                        .can_hold_peak_bytes(accounted_res_bytes.saturating_add(compact_ztz_gpu))
-                        && (!is_metal || gpu_ctx.can_hold_resident(full_packed_bytes, m))
-                    {
+                    } else if gpu_ctx.can_hold_peak_bytes(compact_ztz_gpu) {
                         Some(false)
                     } else {
                         None
@@ -2021,8 +2016,7 @@ fn apply_grm_to_mat_f32_fused_2bit_from_source_with_cap(
                         n_rhs,
                         true,
                     );
-                    if gpu_ctx.can_hold_peak_bytes(accounted_res_bytes.saturating_add(ztz_gpu_peak))
-                    {
+                    if gpu_ctx.can_hold_peak_bytes(ztz_gpu_peak) {
                         Some(false)
                     } else {
                         None

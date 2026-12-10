@@ -11,8 +11,10 @@
 #include <cstdio>
 #include <cstring>
 #include <dispatch/dispatch.h>
+#include <mach/mach.h>
 #include <mutex>
 #include <string>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -515,7 +517,7 @@ struct JxMetalBed2BitCtx {
     uint64_t max_working_set_bytes = 0;
 
     // Reusable shared-memory staging buffers (guarded by mutex).
-    std::mutex staging_mu;
+    mutable std::mutex staging_mu;
     id<MTLBuffer> buf_packed = nil;
     size_t cap_packed = 0;
     id<MTLBuffer> buf_luts = nil;
@@ -545,6 +547,93 @@ struct JxMetalBed2BitCtx {
     size_t cap_fvlmm_y_rot = 0;
     std::unordered_map<uint64_t, MPSMatrixMultiplication*> fvlmm_mm_cache;
 };
+
+static uint64_t metal_host_available_memory_bytes() {
+    long ps = sysconf(_SC_PAGESIZE);
+    uint64_t page_size = (ps > 0) ? static_cast<uint64_t>(ps) : 4096ull;
+    mach_port_t host_port = mach_host_self();
+    if (host_port == MACH_PORT_NULL) {
+        return 0u;
+    }
+    vm_statistics64_data_t vm_stat{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    kern_return_t kr = host_statistics64(
+        host_port,
+        HOST_VM_INFO64,
+        reinterpret_cast<host_info64_t>(&vm_stat),
+        &count
+    );
+    mach_port_deallocate(mach_task_self(), host_port);
+    if (kr != KERN_SUCCESS) {
+        return 0u;
+    }
+    uint64_t avail_pages = static_cast<uint64_t>(vm_stat.free_count)
+        + static_cast<uint64_t>(vm_stat.inactive_count);
+    return avail_pages * page_size;
+}
+
+static void metal_query_live_mem(
+    id<MTLDevice> dev,
+    uint64_t& out_total_bytes,
+    uint64_t& out_free_bytes
+) {
+    if (dev == nil) {
+        out_total_bytes = 0u;
+        out_free_bytes = 0u;
+        return;
+    }
+    uint64_t total = static_cast<uint64_t>([dev recommendedMaxWorkingSetSize]);
+    uint64_t alloc = static_cast<uint64_t>([dev currentAllocatedSize]);
+    uint64_t free_b = (total > alloc) ? (total - alloc) : 0u;
+    if ([dev hasUnifiedMemory]) {
+        uint64_t host_avail = metal_host_available_memory_bytes();
+        if (host_avail > 0u && host_avail < free_b) {
+            free_b = host_avail;
+        }
+    }
+    out_total_bytes = total;
+    out_free_bytes = free_b;
+}
+
+static inline uint64_t metal_usable_95pct_bytes(uint64_t avail_bytes) {
+    return (avail_bytes / 20u) * 19u + ((avail_bytes % 20u) * 19u) / 20u;
+}
+
+static uint64_t metal_retained_staging_bytes_locked(const JxMetalBed2BitCtx* ctx) {
+    if (!ctx) return 0u;
+    return static_cast<uint64_t>(ctx->cap_packed)
+        + static_cast<uint64_t>(ctx->cap_luts)
+        + static_cast<uint64_t>(ctx->cap_row_idx)
+        + static_cast<uint64_t>(ctx->cap_out)
+        + static_cast<uint64_t>(ctx->cap_v)
+        + static_cast<uint64_t>(ctx->cap_t)
+        + static_cast<uint64_t>(ctx->cap_partials)
+        + static_cast<uint64_t>(ctx->cap_y)
+        + static_cast<uint64_t>(ctx->cap_grm_panel)
+        + static_cast<uint64_t>(ctx->cap_grm_out)
+        + static_cast<uint64_t>(ctx->cap_fvlmm_panel_z)
+        + static_cast<uint64_t>(ctx->cap_fvlmm_y_rot);
+}
+
+static uint64_t metal_live_budget_bytes_locked(const JxMetalBed2BitCtx* ctx) {
+    if (!ctx || ctx->device == nil) return 0u;
+    uint64_t total = 0u;
+    uint64_t free_b = 0u;
+    metal_query_live_mem(ctx->device, total, free_b);
+    if (total == 0u) return 0u;
+    const uint64_t retained = metal_retained_staging_bytes_locked(ctx);
+    const uint64_t new_headroom = metal_usable_95pct_bytes(free_b);
+    const uint64_t usable = (retained > UINT64_MAX - new_headroom)
+        ? UINT64_MAX
+        : (retained + new_headroom);
+    return std::min<uint64_t>(usable, total);
+}
+
+static uint64_t metal_live_budget_bytes(const JxMetalBed2BitCtx* ctx) {
+    if (!ctx) return 0u;
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    return metal_live_budget_bytes_locked(ctx);
+}
 
 struct JxMetalRhsMatrix {
     id<MTLBuffer> buf = nil;
@@ -934,9 +1023,9 @@ int jx_metal_bed2bit_device_info(
             std::memcpy(name_buf, name.data(), n);
             name_buf[n] = '\0';
         }
-        uint64_t total = static_cast<uint64_t>([dev recommendedMaxWorkingSetSize]);
-        uint64_t alloc = static_cast<uint64_t>([dev currentAllocatedSize]);
-        uint64_t free_b = (total > alloc) ? (total - alloc) : 0u;
+        uint64_t total = 0u;
+        uint64_t free_b = 0u;
+        metal_query_live_mem(dev, total, free_b);
         if (out_total_bytes) *out_total_bytes = total;
         if (out_free_bytes) *out_free_bytes = free_b;
         return 0;
@@ -1091,7 +1180,7 @@ int jx_metal_bed2bit_device_name(
 }
 
 uint64_t jx_metal_bed2bit_max_working_set_bytes(const JxMetalBed2BitCtx* ctx) {
-    return ctx ? ctx->max_working_set_bytes : 0;
+    return metal_live_budget_bytes(ctx);
 }
 
 static void sim_shared_buffer_step(
@@ -1813,14 +1902,15 @@ static int run_metal_gemm_fwd_on_buffers(
         if (z_row_bytes > 0u && (z_row_bytes % sizeof(float)) == 0u &&
             y_row_bytes > 0u && (y_row_bytes % sizeof(float)) == 0u &&
             rhs_row_bytes >= min_rhs_row_bytes && (rhs_row_bytes % 16u) == 0u) {
-            const uint64_t budget_80 = (ctx->max_working_set_bytes > 0u)
-                ? (ctx->max_working_set_bytes * 4ull / 5ull)
+            const uint64_t live_budget = metal_live_budget_bytes_locked(ctx);
+            const uint64_t budget_use = (live_budget > 0u)
+                ? live_budget
                 : (512ull * 1024ull * 1024ull);
             const size_t per_row_scratch =
                 static_cast<size_t>(z_row_bytes) + static_cast<size_t>(y_row_bytes);
             const size_t max_scratch = std::min<size_t>(
                 64ull * 1024ull * 1024ull,
-                static_cast<size_t>(std::max<uint64_t>(per_row_scratch, budget_80 / 4ull))
+                static_cast<size_t>(std::max<uint64_t>(per_row_scratch, budget_use / 4ull))
             );
             uint32_t sub_m_cap = static_cast<uint32_t>(std::min<size_t>(
                 static_cast<size_t>(m_rows),
@@ -3771,14 +3861,14 @@ int jx_metal_bed2bit_ld_syrk_f32(
         }
         const size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
         const size_t panel_bytes = static_cast<size_t>(m_rows) * static_cast<size_t>(max_panel_row_bytes);
-        if (ctx->max_working_set_bytes > 0u) {
+        const uint64_t budget_live = metal_live_budget_bytes_locked(ctx);
+        if (budget_live > 0u) {
             const uint64_t total_need = static_cast<uint64_t>(need_packed)
                 + static_cast<uint64_t>(luts_bytes)
                 + static_cast<uint64_t>(panel_bytes)
                 + static_cast<uint64_t>(gram_bytes);
-            const uint64_t budget_80 = (ctx->max_working_set_bytes / 5u) * 4u;
-            if (total_need > budget_80) {
-                write_err(err_buf, err_cap, "LD SYRK working buffers exceed Metal 80% memory ceiling");
+            if (total_need > budget_live) {
+                write_err(err_buf, err_cap, "LD SYRK working buffers exceed Metal 95% available memory ceiling");
                 return -4;
             }
         }
@@ -4190,11 +4280,12 @@ static int metal_max6_pair_tile_impl(
             + static_cast<uint64_t>(meta_total)
             + static_cast<uint64_t>(lut4_bytes)
             + static_cast<uint64_t>(out_bytes);
-        const uint64_t budget_80 = (ctx->max_working_set_bytes > 0u)
-            ? (ctx->max_working_set_bytes * 4ull / 5ull)
+        const uint64_t live_budget = metal_live_budget_bytes(ctx);
+        const uint64_t budget_use = (live_budget > 0u)
+            ? live_budget
             : (512ull * 1024ull * 1024ull);
-        if (total_need > budget_80) {
-            write_err(err_buf, err_cap, "max6_pair_tile_f32 exceeds 80% Metal working set budget");
+        if (total_need > budget_use) {
+            write_err(err_buf, err_cap, "max6_pair_tile_f32 exceeds 95% available Metal memory budget");
             return -4;
         }
 
@@ -4441,11 +4532,12 @@ int jx_metal_bed2bit_max6_pair_blocks_f32(
             + static_cast<uint64_t>(meta_total)
             + static_cast<uint64_t>(lut4_bytes)
             + static_cast<uint64_t>(out_bytes);
-        const uint64_t budget_80 = (ctx->max_working_set_bytes > 0u)
-            ? (ctx->max_working_set_bytes * 4ull / 5ull)
+        const uint64_t live_budget = metal_live_budget_bytes(ctx);
+        const uint64_t budget_use = (live_budget > 0u)
+            ? live_budget
             : (512ull * 1024ull * 1024ull);
-        if (total_need > budget_80) {
-            write_err(err_buf, err_cap, "max6_pair_blocks_f32 exceeds 80% Metal working set budget");
+        if (total_need > budget_use) {
+            write_err(err_buf, err_cap, "max6_pair_blocks_f32 exceeds 95% available Metal memory budget");
             return -4;
         }
 
@@ -4636,11 +4728,12 @@ int jx_metal_bed2bit_max6_pair_blocks_reduce_f32(
             + static_cast<uint64_t>(meta_total)
             + static_cast<uint64_t>(lut4_bytes)
             + static_cast<uint64_t>(out_bytes);
-        const uint64_t budget_80 = (ctx->max_working_set_bytes > 0u)
-            ? (ctx->max_working_set_bytes * 4ull / 5ull)
+        const uint64_t live_budget = metal_live_budget_bytes(ctx);
+        const uint64_t budget_use = (live_budget > 0u)
+            ? live_budget
             : (512ull * 1024ull * 1024ull);
-        if (total_need > budget_80) {
-            write_err(err_buf, err_cap, "max6_pair_blocks_reduce_f32 exceeds 80% Metal working set budget");
+        if (total_need > budget_use) {
+            write_err(err_buf, err_cap, "max6_pair_blocks_reduce_f32 exceeds 95% available Metal memory budget");
             return -4;
         }
         const auto t_val = prof
@@ -5041,9 +5134,9 @@ void* jx_metal_bed2bit_grm_int_create(
         const size_t y_bytes = static_cast<size_t>(sub_cap) * y_row_bytes;
         const uint64_t base_gpu_bytes =
             static_cast<uint64_t>(p_bytes) + static_cast<uint64_t>(x_bytes) + static_cast<uint64_t>(y_bytes);
-        const uint64_t budget_bytes = (ctx->max_working_set_bytes * 4u) / 5u;
+        const uint64_t budget_bytes = metal_live_budget_bytes(ctx);
         if (budget_bytes > 0u && base_gpu_bytes > budget_bytes) {
-            write_err(err_buf, err_cap, "Metal grm_int Ozaki P_C buffers exceed 80% working set budget");
+            write_err(err_buf, err_cap, "Metal grm_int Ozaki P_C buffers exceed 95% available memory budget");
             return nullptr;
         }
 

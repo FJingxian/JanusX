@@ -2040,6 +2040,23 @@ impl Drop for Bed2BitPackedMatrix {
 
 static GLOBAL_GPU_CTX: OnceLock<Result<Arc<Bed2BitGpuContext>, String>> = OnceLock::new();
 
+/// Emit a one-time fallback warning (matching the macOS LAPACK fallback hint style)
+/// when an initialized GPU/NPU backend cannot run a stage and JanusX falls back to CPU.
+pub(crate) fn emit_gpu_fallback_warning(stage: &str, backend: &str, reason: &str) {
+    static WARNED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    let key = format!("{stage}:{backend}:{reason}");
+    let set = WARNED.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    if let Ok(mut guard) = set.lock() {
+        if !guard.insert(key) {
+            return;
+        }
+    }
+    eprintln!("  backend: CPU (fallback from {backend})");
+    eprintln!(
+        "Warning: {backend} acceleration in {stage} was unavailable or skipped ({reason}); JanusX used CPU instead.\n  Pass -device cpu or set JX_BED2BIT_GPU=off to silence this fallback."
+    );
+}
+
 impl Bed2BitGpuContext {
     /// Returns the process-wide cached GPU/NPU context, or an error if unavailable.
     pub(crate) fn global() -> Result<Arc<Self>, String> {
@@ -2561,34 +2578,29 @@ impl Bed2BitGpuContext {
         let _ = (mat, allow);
     }
 
-    /// Returns the usable GPU memory budget in bytes under the 80% device ceiling
-    /// (leaving 20% headroom for OS/driver/runtime overhead).
+    /// Returns the usable GPU memory budget in bytes under the 95% live available
+    /// memory ceiling (leaving 5% headroom for OS/driver/runtime overhead).
     ///
-    /// On CUDA and Ascend, `max_working_set_bytes` already returns the exact live
-    /// budget shared with the bridge allocation guard:
-    /// `retained_staging + free_mem.saturating_sub(total_mem / 5)` (or 0 on query failure).
-    /// On Metal, `max_working_set_bytes` returns `recommendedMaxWorkingSetSize`, so
-    /// 80% (`* 4 / 5`) is applied here.
+    /// On CUDA, Ascend, and Metal (including unified-memory Apple Silicon capped
+    /// by live host available memory), `max_working_set_bytes` returns the exact
+    /// live budget shared with the bridge allocation guard:
+    /// `retained_staging + floor(free_mem * 95%)` (or 0 on query failure).
     pub(crate) fn gpu_budget_bytes(&self) -> u64 {
         #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
         let max_ws = unsafe { (self.vtable.max_working_set_bytes)(self.raw) };
         #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit)))]
         let max_ws = 0u64;
-        if self.backend_tag == "metal" {
-            max_ws.saturating_mul(4) / 5
-        } else {
-            max_ws
-        }
+        max_ws
     }
 
-    /// Plans a chunk row count for 2-slot double-buffered GPU streaming within the 80%
-    /// working-set budget.
+    /// Plans a chunk row count for 2-slot double-buffered GPU streaming within the
+    /// 95% live available working-set budget.
     ///
-    /// Automatically accounts for `self.current_staging_bytes()` (which CUDA/Ascend
-    /// include in `max_working_set_bytes()`), subtracts `reserved_bytes`, divides the
-    /// remainder across 2 live ping-pong slots capped to `slot_cap_bytes`, and aligns
-    /// down to 32 rows when >= 32. Returns `None` if the remaining budget cannot
-    /// accommodate even `min_rows` per slot.
+    /// Automatically accounts for `self.current_staging_bytes()` (which all GPU
+    /// backends include in `max_working_set_bytes()`), subtracts `reserved_bytes`,
+    /// divides the remainder across 2 live ping-pong slots capped to
+    /// `slot_cap_bytes`, and aligns down to 32 rows when >= 32. Returns `None` if
+    /// the remaining budget cannot accommodate even `min_rows` per slot.
     pub(crate) fn plan_double_buffer_chunk_rows(
         &self,
         reserved_bytes: u64,
@@ -2610,22 +2622,22 @@ impl Bed2BitGpuContext {
         )
     }
 
-    /// Returns whether a total peak GPU memory footprint fits within 80% of the GPU's
-    /// current working set (leaving 20% headroom).
+    /// Returns whether a total peak GPU memory footprint fits within 95% of the
+    /// GPU's currently available working set (leaving 5% headroom).
     pub(crate) fn can_hold_peak_bytes(&self, peak_bytes: u64) -> bool {
         let budget = self.gpu_budget_bytes();
         budget > 0 && peak_bytes <= budget
     }
 
     /// Returns whether a resident packed matrix of `(packed_bytes + lut_bytes)` fits safely
-    /// within the GPU's 80% memory budget (leaving 20% headroom plus scratch space).
+    /// within the GPU's 95% live available memory budget (leaving 5% headroom plus scratch space).
     pub(crate) fn can_hold_resident(&self, packed_bytes: usize, m_rows: usize) -> bool {
         let scratch = self.current_staging_bytes().max(256 * 1024 * 1024);
         self.can_hold_resident_with_scratch(packed_bytes, m_rows, scratch)
     }
 
     /// Returns whether a resident packed matrix plus explicit `extra_scratch_bytes` fits
-    /// within 80% of the GPU's working set.
+    /// within 95% of the GPU's live available working set.
     pub(crate) fn can_hold_resident_with_scratch(
         &self,
         packed_bytes: usize,

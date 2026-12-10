@@ -319,7 +319,7 @@ def _format_nvidia_smi_table(payload: dict[str, Any]) -> str:
         lines.append(f"Note: {payload['note']}")
     if any(dev["backend"] == "metal" for dev in devices):
         lines.append(
-            "Note: Metal memory shows the recommended working set and current-process allocation (estimated free)."
+            "Note: Metal free memory is capped by live host available memory on unified-memory Apple Silicon."
         )
 
     env_overrides = payload.get("env_overrides") or {}

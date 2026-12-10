@@ -608,6 +608,10 @@ static bool ascend_query_device_mem(
     return false;
 }
 
+inline uint64_t ascend_usable_95pct_bytes(uint64_t avail_bytes) {
+    return (avail_bytes / 20u) * 19u + ((avail_bytes % 20u) * 19u) / 20u;
+}
+
 bool ascend_check_hbm_budget_delta(
     const AscendApi& api,
     size_t delta_bytes,
@@ -620,12 +624,12 @@ bool ascend_check_hbm_budget_delta(
     uint64_t free_mem = 0u;
     uint64_t total_mem = 0u;
     if (!ascend_query_device_mem(api, free_mem, total_mem)) {
-        write_err(err_buf, err_cap, "Failed to query Ascend device memory for 80% ceiling guard");
+        write_err(err_buf, err_cap, "Failed to query Ascend device memory for 95% available memory guard");
         return false;
     }
-    const uint64_t reserve_20pct = total_mem / 5u;
-    if (free_mem <= reserve_20pct || static_cast<uint64_t>(delta_bytes) > (free_mem - reserve_20pct)) {
-        write_err(err_buf, err_cap, "Ascend device allocation exceeds 80% memory ceiling");
+    const uint64_t usable_free = ascend_usable_95pct_bytes(free_mem);
+    if (usable_free == 0u || static_cast<uint64_t>(delta_bytes) > usable_free) {
+        write_err(err_buf, err_cap, "Ascend device allocation exceeds 95% available memory ceiling");
         return false;
     }
     return true;
@@ -1614,8 +1618,8 @@ static bool ascend_can_materialize_dense_f32(
     if (!query_live_hbm(api, ctx, free_mem, total_mem) || dense_bytes_u64 > (free_mem / 3u)) {
         return false;
     }
-    const uint64_t reserve_20pct = total_mem / 5u;
-    return free_mem > reserve_20pct && dense_bytes_u64 <= (free_mem - reserve_20pct);
+    const uint64_t usable_free = ascend_usable_95pct_bytes(free_mem);
+    return usable_free > 0u && dense_bytes_u64 <= usable_free;
 }
 
 static bool free_workspace_locked(
@@ -2732,10 +2736,9 @@ uint64_t jx_ascend_bed2bit_max_working_set_bytes(const JxAscendBed2BitCtx* ctx) 
     if (!query_live_hbm(api, ctx, free_mem, total_mem) || total_mem == 0u) {
         return 0u;
     }
-    // Exact 80% device ceiling shared with ascend_check_hbm_budget_delta:
-    // new allocations may use at most (free_mem - 20% * total_mem).
-    const uint64_t reserve_20pct = total_mem / 5u;
-    const uint64_t new_headroom = (free_mem > reserve_20pct) ? (free_mem - reserve_20pct) : 0u;
+    // 95% of currently available HBM shared with ascend_check_hbm_budget_delta:
+    // new allocations may use at most floor(free_mem * 95%).
+    const uint64_t new_headroom = ascend_usable_95pct_bytes(free_mem);
     const uint64_t usable = (retained > UINT64_MAX - new_headroom)
         ? UINT64_MAX
         : (retained + new_headroom);

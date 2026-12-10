@@ -487,6 +487,10 @@ static bool bind_cuda_device(int device_id, char* err_buf, size_t err_cap) {
     return check_cuda(cudaSetDevice(device_id), "cudaSetDevice", err_buf, err_cap);
 }
 
+inline uint64_t cuda_usable_95pct_bytes(uint64_t avail_bytes) {
+    return (avail_bytes / 20u) * 19u + ((avail_bytes % 20u) * 19u) / 20u;
+}
+
 bool cuda_check_vram_budget_delta(
     size_t delta_bytes,
     char* err_buf,
@@ -498,12 +502,12 @@ bool cuda_check_vram_budget_delta(
     size_t free_mem = 0u;
     size_t total_mem = 0u;
     if (cudaMemGetInfo(&free_mem, &total_mem) != cudaSuccess || total_mem == 0u) {
-        write_err(err_buf, err_cap, "Failed to query CUDA VRAM for 80% memory ceiling guard");
+        write_err(err_buf, err_cap, "Failed to query CUDA VRAM for 95% available memory guard");
         return false;
     }
-    const size_t reserve_20pct = total_mem / 5u;
-    if (free_mem <= reserve_20pct || delta_bytes > (free_mem - reserve_20pct)) {
-        write_err(err_buf, err_cap, "CUDA VRAM allocation exceeds 80% memory ceiling");
+    const uint64_t usable_free = cuda_usable_95pct_bytes(static_cast<uint64_t>(free_mem));
+    if (usable_free == 0u || static_cast<uint64_t>(delta_bytes) > usable_free) {
+        write_err(err_buf, err_cap, "CUDA VRAM allocation exceeds 95% available memory ceiling");
         return false;
     }
     return true;
@@ -3866,10 +3870,9 @@ uint64_t jx_cuda_bed2bit_max_working_set_bytes(const JxCudaBed2BitCtx* ctx) {
     if (!query_live_vram(ctx, free_mem, total_mem) || total_mem == 0u) {
         return 0u;
     }
-    // Exact 80% device ceiling shared with cuda_check_vram_budget_delta:
-    // new allocations may use at most (free_mem - 20% * total_mem).
-    const uint64_t reserve_20pct = total_mem / 5u;
-    const uint64_t new_headroom = (free_mem > reserve_20pct) ? (free_mem - reserve_20pct) : 0u;
+    // 95% of currently available VRAM shared with cuda_check_vram_budget_delta:
+    // new allocations may use at most floor(free_mem * 95%).
+    const uint64_t new_headroom = cuda_usable_95pct_bytes(free_mem);
     const uint64_t usable = (retained > UINT64_MAX - new_headroom)
         ? UINT64_MAX
         : (retained + new_headroom);

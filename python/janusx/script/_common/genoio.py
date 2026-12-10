@@ -524,6 +524,56 @@ def inspect_plink_bed_payload_layout(
     return bed_path, int(bytes_per_snp), int(expected_size)
 
 
+def _pread_exact_into(
+    fd: int,
+    fh: typing.BinaryIO,
+    dst_view: memoryview,
+    file_offset: int,
+    *,
+    chunk_bytes: int,
+    bed_path: str,
+) -> None:
+    total = int(dst_view.nbytes)
+    if total == 0:
+        return
+    use_pread = hasattr(os, "pread")
+    max_step = max(1, min(int(chunk_bytes), 16 * 1024 * 1024 if use_pread else int(chunk_bytes)))
+    written = 0
+    while written < total:
+        step = min(max_step, total - written)
+        pos = int(file_offset) + written
+        if use_pread:
+            chunk = os.pread(fd, step, pos)
+            n_read = len(chunk)
+            if n_read <= 0:
+                raise ValueError(
+                    f"Unexpected EOF while pread-ing BED payload from {bed_path}: "
+                    f"offset={pos}, read={written}, expected={total}"
+                )
+            dst_view[written : written + n_read] = chunk
+        else:
+            fh.seek(pos, os.SEEK_SET)
+            n_read_opt = fh.readinto(dst_view[written : written + step])
+            n_read = 0 if n_read_opt is None else int(n_read_opt)
+            if n_read <= 0:
+                raise ValueError(
+                    f"Unexpected EOF while reading BED payload from {bed_path}: "
+                    f"offset={pos}, read={written}, expected={total}"
+                )
+        written += n_read
+
+
+def _owned_bed_read_chunk_bytes() -> int:
+    chunk_mb_raw = os.environ.get("JX_PACKED_OWNED_READ_CHUNK_MB", "64").strip()
+    try:
+        chunk_mb = float(chunk_mb_raw)
+    except Exception:
+        chunk_mb = 64.0
+    if (not np.isfinite(chunk_mb)) or (chunk_mb <= 0.0):
+        chunk_mb = 64.0
+    return max(1, int(chunk_mb * 1024.0 * 1024.0))
+
+
 def load_plink_bed_payload_owned(
     prefix: str,
     *,
@@ -557,28 +607,81 @@ def load_plink_bed_payload_owned(
             f"BED payload byte mismatch: array={payload_bytes}, expected={expected_size - 3}"
         )
 
-    chunk_mb_raw = os.environ.get("JX_PACKED_OWNED_READ_CHUNK_MB", "64").strip()
-    try:
-        chunk_mb = float(chunk_mb_raw)
-    except Exception:
-        chunk_mb = 64.0
-    if (not np.isfinite(chunk_mb)) or (chunk_mb <= 0.0):
-        chunk_mb = 64.0
-    chunk_bytes = max(1, int(chunk_mb * 1024.0 * 1024.0))
+    chunk_bytes = _owned_bed_read_chunk_bytes()
+    with open(bed_path, "rb") as fh:
+        _pread_exact_into(
+            fh.fileno(),
+            fh,
+            payload_view,
+            3,
+            chunk_bytes=chunk_bytes,
+            bed_path=bed_path,
+        )
+    return payload
+
+
+def load_plink_bed_rows_pread(
+    prefix: str,
+    *,
+    n_samples: int,
+    n_snps: int,
+    row_indices: np.ndarray,
+) -> np.ndarray:
+    rows = np.ascontiguousarray(np.asarray(row_indices, dtype=np.int64).reshape(-1))
+    is_pgen = _is_pgen_prefix(prefix)
+    plink_prefix = normalize_plink_prefix(prefix)
+    if is_pgen:
+        full_payload = load_plink_bed_payload_owned(
+            prefix,
+            n_samples=n_samples,
+            n_snps=n_snps,
+        )
+        return np.ascontiguousarray(full_payload[rows], dtype=np.uint8)
+
+    bed_path, bytes_per_snp, _expected_size = inspect_plink_bed_payload_layout(
+        plink_prefix,
+        n_samples=n_samples,
+        n_snps=n_snps,
+    )
+    n_keep = int(rows.shape[0])
+    out = np.empty((n_keep, int(bytes_per_snp)), dtype=np.uint8, order="C")
+    if n_keep == 0 or bytes_per_snp == 0:
+        return out
+    if int(rows.min()) < 0 or int(rows.max()) >= int(n_snps):
+        raise ValueError(
+            f"BED row index out of range [0, {int(n_snps)}): "
+            f"min={int(rows.min())}, max={int(rows.max())}"
+        )
+
+    chunk_bytes = _owned_bed_read_chunk_bytes()
+    max_run_rows = max(1, chunk_bytes // int(bytes_per_snp))
+    out_view = memoryview(out).cast("B")
 
     with open(bed_path, "rb") as fh:
-        fh.seek(3, os.SEEK_SET)
-        offset = 0
-        while offset < payload_bytes:
-            end = min(payload_bytes, offset + chunk_bytes)
-            n_read = fh.readinto(payload_view[offset:end])
-            if n_read is None or int(n_read) <= 0:
-                raise ValueError(
-                    f"Unexpected EOF while reading BED payload from {bed_path}: "
-                    f"read={offset}, expected={payload_bytes}"
-                )
-            offset += int(n_read)
-    return payload
+        fd = fh.fileno()
+        pos = 0
+        while pos < n_keep:
+            start_row = int(rows[pos])
+            run_len = 1
+            while (
+                pos + run_len < n_keep
+                and run_len < max_run_rows
+                and int(rows[pos + run_len]) == start_row + run_len
+            ):
+                run_len += 1
+            dst_start = pos * int(bytes_per_snp)
+            dst_end = (pos + run_len) * int(bytes_per_snp)
+            file_offset = 3 + start_row * int(bytes_per_snp)
+            _pread_exact_into(
+                fd,
+                fh,
+                out_view[dst_start:dst_end],
+                file_offset,
+                chunk_bytes=chunk_bytes,
+                bed_path=bed_path,
+            )
+            pos += run_len
+    return out
 
 
 def _scan_bed_2bit_packed_stats_fallback(

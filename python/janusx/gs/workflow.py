@@ -239,8 +239,8 @@ from janusx.script._common.genoio import (
     genotype_load_status_fail,
     genotype_load_status_open,
     load_plink_bed_payload_owned,
+    load_plink_bed_rows_pread,
     normalize_packed_filter_mode,
-    open_plink_bed_payload_memmap,
     write_id_file,
 )
 from janusx.gs.blup import (
@@ -17954,22 +17954,11 @@ def _load_plink_packed_for_lmm(
         use_lazy = bool(keep_ratio >= lazy_keep_ratio)
 
     if use_lazy:
-        if filter_mode_key == "lazy_owned":
-            packed_payload = load_plink_bed_payload_owned(
-                str(genotype_prefix),
-                n_samples=n_samples,
-                n_snps=int(n_total_sites),
-            )
-            packed_storage = "owned"
-        else:
-            packed_payload = open_plink_bed_payload_memmap(
-                str(genotype_prefix),
-                n_samples=n_samples,
-                n_snps=int(n_total_sites),
-            )
-            packed_storage = (
-                "memmap" if isinstance(packed_payload, np.memmap) else "owned"
-            )
+        packed_payload = load_plink_bed_payload_owned(
+            str(genotype_prefix),
+            n_samples=n_samples,
+            n_snps=int(n_total_sites),
+        )
         packed_ctx: dict[str, typing.Any] = {
             "packed": packed_payload,
             "missing_rate": miss_arr,
@@ -17980,7 +17969,7 @@ def _load_plink_packed_for_lmm(
             "active_row_idx": row_idx,
             "row_indices": row_idx,
             "packed_filter_mode": "lazy_full",
-            "packed_storage": packed_storage,
+            "packed_storage": "owned",
             "n_samples": n_samples,
             "n_total_sites": int(n_total_sites),
             "n_active_sites": int(row_idx.shape[0]),
@@ -17992,24 +17981,18 @@ def _load_plink_packed_for_lmm(
         }
         return sample_ids_arr, packed_ctx
 
-    packed_memmap = open_plink_bed_payload_memmap(
-        str(genotype_prefix),
-        n_samples=n_samples,
-        n_snps=int(n_total_sites),
-    )
     if bool(np.all(site_keep)):
-        if isinstance(packed_memmap, np.memmap):
-            packed = load_plink_bed_payload_owned(
-                str(genotype_prefix),
-                n_samples=n_samples,
-                n_snps=int(n_total_sites),
-            )
-        else:
-            packed = packed_memmap
+        packed = load_plink_bed_payload_owned(
+            str(genotype_prefix),
+            n_samples=n_samples,
+            n_snps=int(n_total_sites),
+        )
     else:
-        packed = np.ascontiguousarray(
-            np.asarray(packed_memmap[site_keep], dtype=np.uint8),
-            dtype=np.uint8,
+        packed = load_plink_bed_rows_pread(
+            str(genotype_prefix),
+            n_samples=n_samples,
+            n_snps=int(n_total_sites),
+            row_indices=row_idx,
         )
     packed_ctx = {
         "packed": packed,

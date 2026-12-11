@@ -111,6 +111,16 @@ fn algwas_stage1_two_stage_enabled() -> bool {
 }
 
 #[inline]
+fn algwas_stage1_safe_kkt_enabled() -> bool {
+    env_var_truthy("JX_ALGWAS_STAGE1_SAFE_KKT")
+}
+
+#[inline]
+fn algwas_stage1_deferred_basil_enabled() -> bool {
+    env_var_truthy("JX_ALGWAS_STAGE1_DEFERRED_BASIL")
+}
+
+#[inline]
 fn algwas_stage1_path_patience() -> usize {
     std::env::var("JX_ALGWAS_STAGE1_PATIENCE")
         .ok()
@@ -2062,6 +2072,7 @@ fn run_two_stage_unweighted_basil_screen(
     let mut seen = vec![false; p];
     let mut max_abs_beta = vec![0.0_f32; p];
     let mut collected = Vec::<usize>::new();
+    let deferred_basil = algwas_stage1_deferred_basil_enabled();
     for step in 0..steps {
         let t = if steps <= 1 {
             0.0_f32
@@ -2070,27 +2081,49 @@ fn run_two_stage_unweighted_basil_screen(
         };
         let lambda = lambda_max * lambda_span.powf(t);
         let use_seed = warm_state.is_none();
-        let (beta_std, _rss, _conv, _iters, next_state) = solve_algwas_stage1_active_from_stats(
-            design,
-            proj,
-            y_resid,
-            xty,
-            diag_xtx,
-            &unit_weights,
-            lambda,
-            &pre_cfg,
-            None,
-            if use_seed {
-                Some(&initial_working_set)
-            } else {
-                None
-            },
-            warm_state.take(),
-        )?;
-        let mut nnz = 0usize;
+        let allow_deferred_kkt = deferred_basil && step + 1 < steps;
+        let (mut beta_std, _rss, _conv, _iters, mut next_state) =
+            solve_algwas_stage1_active_from_stats_with_mode(
+                design,
+                proj,
+                y_resid,
+                xty,
+                diag_xtx,
+                &unit_weights,
+                lambda,
+                &pre_cfg,
+                None,
+                if use_seed {
+                    Some(&initial_working_set)
+                } else {
+                    None
+                },
+                warm_state.take(),
+                allow_deferred_kkt,
+            )?;
+        let mut nnz = beta_std.iter().filter(|&&bj| bj != 0.0_f32).count();
+        if allow_deferred_kkt && nnz >= screen_nnz_cap {
+            let (verified_beta, _vrss, _vconv, _viters, verified_state) =
+                solve_algwas_stage1_active_from_stats_with_mode(
+                    design,
+                    proj,
+                    y_resid,
+                    xty,
+                    diag_xtx,
+                    &unit_weights,
+                    lambda,
+                    &pre_cfg,
+                    None,
+                    None,
+                    Some(next_state),
+                    false,
+                )?;
+            beta_std = verified_beta;
+            next_state = verified_state;
+            nnz = beta_std.iter().filter(|&&bj| bj != 0.0_f32).count();
+        }
         for (j, &bj) in beta_std.iter().enumerate() {
             if bj != 0.0_f32 {
-                nnz += 1;
                 let ab = bj.abs();
                 if ab > max_abs_beta[j] {
                     max_abs_beta[j] = ab;
@@ -2399,6 +2432,8 @@ pub struct AlgwasStage1Result {
 struct AlgwasStage1Aux {
     last_kkt_grad: Option<Vec<f32>>,
     last_lambda: Option<f32>,
+    ref_kkt_grad: Option<Vec<f32>>,
+    ref_kkt_residual: Option<Vec<f32>>,
 }
 
 type AlgwasStage1WarmState = ActivePathState<AlgwasStage1Aux>;
@@ -2815,6 +2850,12 @@ fn build_algwas_gpu_cache(
     })
 }
 
+struct Stage1PrefetchedDiagXty {
+    y_resid: Vec<f32>,
+    diag_xtx: Vec<f32>,
+    xty: Vec<f32>,
+}
+
 struct AlgwasPackedDesign<'a> {
     packed_backend: AlgwasPackedBackend<'a>,
     bytes_per_snp: usize,
@@ -2831,9 +2872,18 @@ struct AlgwasPackedDesign<'a> {
     block_rows: usize,
     pool: Option<Arc<rayon::ThreadPool>>,
     gpu_cache: Option<AlgwasGpuCache>,
+    prefetched_diag_xty: Option<Stage1PrefetchedDiagXty>,
 }
 
 impl<'a> AlgwasPackedDesign<'a> {
+    #[inline]
+    fn is_gpu_resident(&self) -> bool {
+        self.gpu_cache
+            .as_ref()
+            .and_then(|c| c.mat.as_ref())
+            .is_some()
+    }
+
     fn into_stage2_gpu_handoff(self) -> Option<(AlgwasGpuCache, Vec<f32>)> {
         self.gpu_cache.map(|cache| (cache, self.row_inv_sd))
     }
@@ -2953,78 +3003,110 @@ impl<'a> AlgwasPackedDesign<'a> {
             return Ok(true);
         }
 
-        let mut packed_buf = vec![0u8; slab_rows.saturating_mul(cache.bytes_per_snp)];
+        let packed_backend = &self.packed_backend;
+        let row_indices_ref = self.row_indices.as_deref();
+        let bps = cache.bytes_per_snp;
         let mut lut_buf = Vec::<f32>::with_capacity(slab_rows.saturating_mul(4));
-        let mut src_rows = Vec::<usize>::with_capacity(slab_rows);
-        let mut scan_reader = self.packed_backend.open_scan_reader()?;
         let mut out_row_ss = out_row_ss;
-        let mut row_start = 0usize;
-        while row_start < m {
-            let row_end = (row_start + slab_rows).min(m);
-            let cnt = row_end - row_start;
-            src_rows.clear();
-            if let Some(ridx) = self.row_indices.as_ref() {
-                src_rows.extend_from_slice(&ridx[row_start..row_end]);
-            } else {
-                src_rows.extend(row_start..row_end);
-            }
-            let need_bytes = cnt.saturating_mul(cache.bytes_per_snp);
-            self.packed_backend.read_rows_packed_into(
-                scan_reader.as_mut(),
-                &src_rows,
-                &mut packed_buf[..need_bytes],
-            )?;
-            build_standardized_luts_f32(
-                &self.row_flip[row_start..row_end],
-                &self.row_mean[row_start..row_end],
-                &self.row_inv_sd[row_start..row_end],
-                &mut lut_buf,
-            );
-            if cache
-                .ctx
-                .gemm_fwd_f32(
-                    &packed_buf[..need_bytes],
-                    cache.bytes_per_snp,
-                    None,
-                    &lut_buf[..cnt * 4],
-                    cnt,
-                    cache.n_samples_full,
-                    &rhs,
-                    &mut out[row_start * k..row_end * k],
-                )
-                .is_err()
-            {
-                return Ok(false);
-            }
-            if let Some(ss_dst) = out_row_ss.as_deref_mut() {
-                let Some(plan) = cache.count_plan.as_ref() else {
-                    return Ok(false);
+        let mut gpu_ok = true;
+        let stream_res: Result<(), String> = std::thread::scope(|s| {
+            let (tx, rx) =
+                std::sync::mpsc::sync_channel::<Result<(usize, usize, Vec<u8>), String>>(1);
+            s.spawn(move || {
+                let mut scan_reader = match packed_backend.open_scan_reader() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
                 };
-                let ss_slice = &mut ss_dst[row_start..row_end];
-                let packed_slice = &packed_buf[..need_bytes];
-                let lut_slice = &lut_buf[..cnt * 4];
-                let bps = cache.bytes_per_snp;
-                let mut compute_ss = || {
-                    ss_slice.par_iter_mut().enumerate().for_each(|(l, dst)| {
-                        let row = &packed_slice[l * bps..(l + 1) * bps];
-                        let (c0, c2, c3) = plan.count_c023(row);
-                        let l0 = lut_slice[l * 4] as f64;
-                        let l2 = lut_slice[l * 4 + 2] as f64;
-                        let l3 = lut_slice[l * 4 + 3] as f64;
-                        *dst = ((c0 as f64) * l0 * l0
-                            + (c2 as f64) * l2 * l2
-                            + (c3 as f64) * l3 * l3) as f32;
-                    });
-                };
-                if let Some(tp) = self.pool.as_ref() {
-                    tp.install(compute_ss);
-                } else {
-                    compute_ss();
+                let mut src_rows = Vec::<usize>::with_capacity(slab_rows);
+                let mut row_start = 0usize;
+                while row_start < m {
+                    let row_end = (row_start + slab_rows).min(m);
+                    let cnt = row_end - row_start;
+                    src_rows.clear();
+                    if let Some(ridx) = row_indices_ref {
+                        src_rows.extend_from_slice(&ridx[row_start..row_end]);
+                    } else {
+                        src_rows.extend(row_start..row_end);
+                    }
+                    let need_bytes = cnt.saturating_mul(bps);
+                    let mut slab_buf = vec![0u8; need_bytes];
+                    if let Err(e) = packed_backend.read_rows_packed_into(
+                        scan_reader.as_mut(),
+                        &src_rows,
+                        &mut slab_buf,
+                    ) {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                    if tx.send(Ok((row_start, row_end, slab_buf))).is_err() {
+                        return;
+                    }
+                    row_start = row_end;
+                }
+            });
+
+            for msg in rx {
+                let (row_start, row_end, slab_buf) = msg?;
+                let cnt = row_end - row_start;
+                let need_bytes = cnt.saturating_mul(bps);
+                build_standardized_luts_f32(
+                    &self.row_flip[row_start..row_end],
+                    &self.row_mean[row_start..row_end],
+                    &self.row_inv_sd[row_start..row_end],
+                    &mut lut_buf,
+                );
+                if cache
+                    .ctx
+                    .gemm_fwd_f32(
+                        &slab_buf[..need_bytes],
+                        bps,
+                        None,
+                        &lut_buf[..cnt * 4],
+                        cnt,
+                        cache.n_samples_full,
+                        &rhs,
+                        &mut out[row_start * k..row_end * k],
+                    )
+                    .is_err()
+                {
+                    gpu_ok = false;
+                    break;
+                }
+                if let Some(ss_dst) = out_row_ss.as_deref_mut() {
+                    let Some(plan) = cache.count_plan.as_ref() else {
+                        gpu_ok = false;
+                        break;
+                    };
+                    let ss_slice = &mut ss_dst[row_start..row_end];
+                    let packed_slice = &slab_buf[..need_bytes];
+                    let lut_slice = &lut_buf[..cnt * 4];
+                    let mut compute_ss = || {
+                        ss_slice.par_iter_mut().enumerate().for_each(|(l, dst)| {
+                            let row = &packed_slice[l * bps..(l + 1) * bps];
+                            let (c0, c2, c3) = plan.count_c023(row);
+                            let l0 = lut_slice[l * 4] as f64;
+                            let l2 = lut_slice[l * 4 + 2] as f64;
+                            let l3 = lut_slice[l * 4 + 3] as f64;
+                            *dst = ((c0 as f64) * l0 * l0
+                                + (c2 as f64) * l2 * l2
+                                + (c3 as f64) * l3 * l3)
+                                as f32;
+                        });
+                    };
+                    if let Some(tp) = self.pool.as_ref() {
+                        tp.install(compute_ss);
+                    } else {
+                        compute_ss();
+                    }
                 }
             }
-            row_start = row_end;
-        }
-        Ok(true)
+            Ok(())
+        });
+        stream_res?;
+        Ok(gpu_ok)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -3069,7 +3151,7 @@ impl<'a> AlgwasPackedDesign<'a> {
         row_indices: Option<Vec<usize>>,
         threads: usize,
     ) -> Result<Self, String> {
-        Self::from_backend(
+        Self::from_backend_with_initial_scan(
             AlgwasPackedBackend::Source(packed_source),
             n_samples_full,
             row_flip,
@@ -3077,6 +3159,29 @@ impl<'a> AlgwasPackedDesign<'a> {
             sample_idx,
             row_indices,
             threads,
+            None,
+        )
+    }
+
+    fn from_source_with_initial_scan(
+        packed_source: FarmcpuPackedSource<'a>,
+        n_samples_full: usize,
+        row_flip: Vec<bool>,
+        row_maf: Vec<f32>,
+        sample_idx: Vec<usize>,
+        row_indices: Option<Vec<usize>>,
+        threads: usize,
+        initial_scan: Option<(&CovariateProjection, &[f32])>,
+    ) -> Result<Self, String> {
+        Self::from_backend_with_initial_scan(
+            AlgwasPackedBackend::Source(packed_source),
+            n_samples_full,
+            row_flip,
+            row_maf,
+            sample_idx,
+            row_indices,
+            threads,
+            initial_scan,
         )
     }
 
@@ -3088,6 +3193,28 @@ impl<'a> AlgwasPackedDesign<'a> {
         sample_idx: Vec<usize>,
         row_indices: Option<Vec<usize>>,
         threads: usize,
+    ) -> Result<Self, String> {
+        Self::from_backend_with_initial_scan(
+            packed_backend,
+            n_samples_full,
+            row_flip,
+            row_maf,
+            sample_idx,
+            row_indices,
+            threads,
+            None,
+        )
+    }
+
+    fn from_backend_with_initial_scan(
+        packed_backend: AlgwasPackedBackend<'a>,
+        n_samples_full: usize,
+        row_flip: Vec<bool>,
+        row_maf: Vec<f32>,
+        sample_idx: Vec<usize>,
+        row_indices: Option<Vec<usize>>,
+        threads: usize,
+        initial_scan: Option<(&CovariateProjection, &[f32])>,
     ) -> Result<Self, String> {
         if n_samples_full == 0 {
             return Err("packed design requires n_samples_full > 0".to_string());
@@ -3117,8 +3244,11 @@ impl<'a> AlgwasPackedDesign<'a> {
         let mut stats_secs = 0.0_f64;
         let mut gpu_upload_secs = 0.0_f64;
         let mut ss_std_secs = 0.0_f64;
+        let mut fused_diag_xty_secs = 0.0_f64;
         let pool = get_cached_pool(threads).map_err(|e| e.to_string())?;
-        let (row_mean, row_inv_sd, gpu_cache) = if let Some(packed_slice) = packed_backend.as_slice() {
+        let (row_mean, row_inv_sd, gpu_cache, prefetched_diag_xty) = if let Some(packed_slice) =
+            packed_backend.as_slice()
+        {
             let st_t0 = timing_on.then(Instant::now);
             let row_stats = build_row_standardization_stats(
                 packed_slice,
@@ -3148,11 +3278,11 @@ impl<'a> AlgwasPackedDesign<'a> {
             if let Some(t0) = up_t0 {
                 gpu_upload_secs = t0.elapsed().as_secs_f64();
             }
-            (row_stats.row_mean, row_stats.row_inv_sd, gpu_cache)
+            (row_stats.row_mean, row_stats.row_inv_sd, gpu_cache, None)
         } else {
-            // Fused single-pass streaming scan: read each slab ONCE, compute
-            // standardization stats, build LUTs, upload to GPU VRAM, and compute
-            // row_ss_std while the slab is hot in cache.
+            // Fused pipelined single-pass streaming scan: overlap disk/PGEN slab reads with
+            // standardization stats, optional resident GPU upload, or (when resident=false)
+            // fused diag_xtx + xty computation on the hot slab.
             let n_used = sample_idx.len();
             let gpu_ctx = if algwas_gpu_enabled() && n_features >= 4096 && n_used > 0 {
                 Bed2BitGpuContext::maybe_for_workload(n_features, n_used, 1)
@@ -3170,8 +3300,13 @@ impl<'a> AlgwasPackedDesign<'a> {
                         .map(|pb| ctx.can_hold_resident(pb, n_features))
                         .unwrap_or(false);
                 if try_resident {
-                    ctx.create_packed_matrix_streaming(bytes_per_snp, &[], n_features, n_samples_full)
-                        .ok()
+                    ctx.create_packed_matrix_streaming(
+                        bytes_per_snp,
+                        &[],
+                        n_features,
+                        n_samples_full,
+                    )
+                    .ok()
                 } else {
                     None
                 }
@@ -3183,104 +3318,382 @@ impl<'a> AlgwasPackedDesign<'a> {
             } else {
                 None
             };
+            let fused_scan_target = if gpu_mat.is_none() {
+                initial_scan.filter(|&(_, y_r)| y_r.len() == n_used)
+            } else {
+                None
+            };
+            let mut fused_diag_out = fused_scan_target.map(|_| vec![0.0_f32; n_features]);
+            let mut fused_xty_out = fused_scan_target.map(|_| vec![0.0_f32; n_features]);
+            let mut fused_gpu_rhs = if let (Some((proj, y_r)), Some(ctx), Some(_)) =
+                (fused_scan_target, gpu_ctx.as_ref(), count_plan.as_ref())
+            {
+                let k_rhs = 1usize.saturating_add(proj.q);
+                let mut rhs_sub = vec![0.0_f32; n_used.saturating_mul(k_rhs)];
+                for i in 0..n_used {
+                    rhs_sub[i * k_rhs] = y_r[i];
+                    let zrow = &proj.z[i * proj.q..(i + 1) * proj.q];
+                    for a in 0..proj.q {
+                        rhs_sub[i * k_rhs + 1 + a] = zrow[a] as f32;
+                    }
+                }
+                ctx.prepare_rhs_with_sample_idx_f32(
+                    &rhs_sub,
+                    n_samples_full,
+                    k_rhs,
+                    sample_identity,
+                    &sample_idx,
+                )
+                .ok()
+                .map(|rhs| (rhs, k_rhs))
+            } else {
+                None
+            };
             let slab_rows = algwas_slab_rows(n_features, bytes_per_snp);
-            let mut lut_buf = if gpu_mat.is_some() {
+            let mut lut_buf = if gpu_mat.is_some() || fused_gpu_rhs.is_some() {
                 Vec::<f32>::with_capacity(slab_rows.saturating_mul(4))
+            } else {
+                Vec::new()
+            };
+            let mut xy_xz_slab = if let Some((_, k_rhs)) = fused_gpu_rhs.as_ref() {
+                vec![0.0_f32; slab_rows.saturating_mul(*k_rhs)]
             } else {
                 Vec::new()
             };
             let mut row_mean = vec![0.0_f32; n_features];
             let mut row_inv_sd = vec![0.0_f32; n_features];
-            let mut slab_buf = vec![0u8; slab_rows.saturating_mul(bytes_per_snp)];
-            let mut src_rows = Vec::<usize>::with_capacity(slab_rows);
-            let mut scan_reader = packed_backend.open_scan_reader()?;
-            let mut row_start = 0usize;
-            while row_start < n_features {
-                let row_end = (row_start + slab_rows).min(n_features);
-                let cnt = row_end - row_start;
-                src_rows.clear();
-                if let Some(ridx) = row_indices.as_ref() {
-                    src_rows.extend_from_slice(&ridx[row_start..row_end]);
-                } else {
-                    src_rows.extend(row_start..row_end);
-                }
-                let need_bytes = cnt.saturating_mul(bytes_per_snp);
-                let r_t0 = timing_on.then(Instant::now);
-                packed_backend.read_rows_packed_into(
-                    scan_reader.as_mut(),
-                    &src_rows,
-                    &mut slab_buf[..need_bytes],
-                )?;
-                if let Some(t0) = r_t0 {
-                    read_secs += t0.elapsed().as_secs_f64();
-                }
-                let s_t0 = timing_on.then(Instant::now);
-                let row_stats = build_row_standardization_stats(
-                    &slab_buf[..need_bytes],
-                    bytes_per_snp,
-                    &row_flip[row_start..row_end],
-                    &row_maf[row_start..row_end],
-                    &sample_idx,
-                    None,
-                    DEFAULT_STANDARDIZE_EPS32,
-                    false,
-                    pool.as_ref(),
-                )?;
-                row_mean[row_start..row_end].copy_from_slice(&row_stats.row_mean);
-                row_inv_sd[row_start..row_end].copy_from_slice(&row_stats.row_inv_sd);
-                if let Some(t0) = s_t0 {
-                    stats_secs += t0.elapsed().as_secs_f64();
-                }
-                if let Some(mat) = gpu_mat.as_mut() {
-                    let u_t0 = timing_on.then(Instant::now);
-                    build_standardized_luts_f32(
-                        &row_flip[row_start..row_end],
-                        &row_mean[row_start..row_end],
-                        &row_inv_sd[row_start..row_end],
-                        &mut lut_buf,
-                    );
-                    let upload_ok = mat
-                        .write_rows(row_start, cnt, &slab_buf[..need_bytes])
-                        .is_ok()
-                        && mat.write_luts(row_start, cnt, &lut_buf[..cnt * 4]).is_ok();
-                    if let Some(t0) = u_t0 {
-                        gpu_upload_secs += t0.elapsed().as_secs_f64();
-                    }
-                    if !upload_ok {
-                        gpu_mat = None;
-                        row_ss_std = None;
-                    } else if let (Some(plan), Some(ss_vec)) =
-                        (count_plan.as_ref(), row_ss_std.as_mut())
-                    {
-                        let ss_t0 = timing_on.then(Instant::now);
-                        let ss_slice = &mut ss_vec[row_start..row_end];
-                        let packed_slice = &slab_buf[..need_bytes];
-                        let lut_slice = &lut_buf[..cnt * 4];
-                        let mut compute_ss = || {
-                            ss_slice.par_iter_mut().enumerate().for_each(|(l, dst)| {
-                                let row = &packed_slice[l * bytes_per_snp..(l + 1) * bytes_per_snp];
-                                let (c0, c2, c3) = plan.count_c023(row);
-                                let l0 = lut_slice[l * 4] as f64;
-                                let l2 = lut_slice[l * 4 + 2] as f64;
-                                let l3 = lut_slice[l * 4 + 3] as f64;
-                                *dst = ((c0 as f64) * l0 * l0
-                                    + (c2 as f64) * l2 * l2
-                                    + (c3 as f64) * l3 * l3)
-                                    as f32;
-                            });
-                        };
-                        if let Some(tp) = pool.as_ref() {
-                            tp.install(compute_ss);
+            let packed_backend_ref = &packed_backend;
+            let row_indices_ref = row_indices.as_deref();
+            let code4_lut = &packed_byte_lut().code4;
+
+            let stream_res: Result<(), String> = std::thread::scope(|s| {
+                let (tx, rx) =
+                    std::sync::mpsc::sync_channel::<Result<(usize, usize, Vec<u8>), String>>(1);
+                s.spawn(move || {
+                    let mut scan_reader = match packed_backend_ref.open_scan_reader() {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    let mut src_rows = Vec::<usize>::with_capacity(slab_rows);
+                    let mut row_start = 0usize;
+                    while row_start < n_features {
+                        let row_end = (row_start + slab_rows).min(n_features);
+                        let cnt = row_end - row_start;
+                        src_rows.clear();
+                        if let Some(ridx) = row_indices_ref {
+                            src_rows.extend_from_slice(&ridx[row_start..row_end]);
                         } else {
-                            compute_ss();
+                            src_rows.extend(row_start..row_end);
                         }
-                        if let Some(t0) = ss_t0 {
-                            ss_std_secs += t0.elapsed().as_secs_f64();
+                        let need_bytes = cnt.saturating_mul(bytes_per_snp);
+                        let mut slab_buf = vec![0u8; need_bytes];
+                        if let Err(e) = packed_backend_ref.read_rows_packed_into(
+                            scan_reader.as_mut(),
+                            &src_rows,
+                            &mut slab_buf,
+                        ) {
+                            let _ = tx.send(Err(e));
+                            return;
+                        }
+                        if tx.send(Ok((row_start, row_end, slab_buf))).is_err() {
+                            return;
+                        }
+                        row_start = row_end;
+                    }
+                });
+
+                loop {
+                    let r_t0 = timing_on.then(Instant::now);
+                    let msg = match rx.recv() {
+                        Ok(m) => m,
+                        Err(_) => break,
+                    };
+                    if let Some(t0) = r_t0 {
+                        read_secs += t0.elapsed().as_secs_f64();
+                    }
+                    let (row_start, row_end, slab_buf) = msg?;
+                    let cnt = row_end - row_start;
+                    let need_bytes = cnt.saturating_mul(bytes_per_snp);
+                    let s_t0 = timing_on.then(Instant::now);
+                    let row_stats = build_row_standardization_stats(
+                        &slab_buf[..need_bytes],
+                        bytes_per_snp,
+                        &row_flip[row_start..row_end],
+                        &row_maf[row_start..row_end],
+                        &sample_idx,
+                        None,
+                        DEFAULT_STANDARDIZE_EPS32,
+                        false,
+                        pool.as_ref(),
+                    )?;
+                    row_mean[row_start..row_end].copy_from_slice(&row_stats.row_mean);
+                    row_inv_sd[row_start..row_end].copy_from_slice(&row_stats.row_inv_sd);
+                    if let Some(t0) = s_t0 {
+                        stats_secs += t0.elapsed().as_secs_f64();
+                    }
+                    if let Some(mat) = gpu_mat.as_mut() {
+                        let u_t0 = timing_on.then(Instant::now);
+                        build_standardized_luts_f32(
+                            &row_flip[row_start..row_end],
+                            &row_mean[row_start..row_end],
+                            &row_inv_sd[row_start..row_end],
+                            &mut lut_buf,
+                        );
+                        let upload_ok = mat
+                            .write_rows(row_start, cnt, &slab_buf[..need_bytes])
+                            .is_ok()
+                            && mat.write_luts(row_start, cnt, &lut_buf[..cnt * 4]).is_ok();
+                        if let Some(t0) = u_t0 {
+                            gpu_upload_secs += t0.elapsed().as_secs_f64();
+                        }
+                        if !upload_ok {
+                            gpu_mat = None;
+                            row_ss_std = None;
+                        } else if let (Some(plan), Some(ss_vec)) =
+                            (count_plan.as_ref(), row_ss_std.as_mut())
+                        {
+                            let ss_t0 = timing_on.then(Instant::now);
+                            let ss_slice = &mut ss_vec[row_start..row_end];
+                            let packed_slice = &slab_buf[..need_bytes];
+                            let lut_slice = &lut_buf[..cnt * 4];
+                            let mut compute_ss = || {
+                                ss_slice.par_iter_mut().enumerate().for_each(|(l, dst)| {
+                                    let row =
+                                        &packed_slice[l * bytes_per_snp..(l + 1) * bytes_per_snp];
+                                    let (c0, c2, c3) = plan.count_c023(row);
+                                    let l0 = lut_slice[l * 4] as f64;
+                                    let l2 = lut_slice[l * 4 + 2] as f64;
+                                    let l3 = lut_slice[l * 4 + 3] as f64;
+                                    *dst = ((c0 as f64) * l0 * l0
+                                        + (c2 as f64) * l2 * l2
+                                        + (c3 as f64) * l3 * l3)
+                                        as f32;
+                                });
+                            };
+                            if let Some(tp) = pool.as_ref() {
+                                tp.install(compute_ss);
+                            } else {
+                                compute_ss();
+                            }
+                            if let Some(t0) = ss_t0 {
+                                ss_std_secs += t0.elapsed().as_secs_f64();
+                            }
+                        }
+                    } else if let (Some((proj, y_r)), Some(diag_all), Some(xty_all)) = (
+                        fused_scan_target,
+                        fused_diag_out.as_mut(),
+                        fused_xty_out.as_mut(),
+                    ) {
+                        let fd_t0 = timing_on.then(Instant::now);
+                        let diag_slice = &mut diag_all[row_start..row_end];
+                        let xty_slice = &mut xty_all[row_start..row_end];
+                        let mut done_on_gpu = false;
+                        let mut disable_fused_gpu = false;
+                        if let (Some(ctx), Some((ref rhs, k_rhs)), Some(plan)) = (
+                            gpu_ctx.as_ref(),
+                            fused_gpu_rhs.as_ref(),
+                            count_plan.as_ref(),
+                        ) {
+                            let k_rhs = *k_rhs;
+                            let need_out = cnt.saturating_mul(k_rhs);
+                            if xy_xz_slab.len() < need_out {
+                                xy_xz_slab.resize(need_out, 0.0_f32);
+                            }
+                            build_standardized_luts_f32(
+                                &row_flip[row_start..row_end],
+                                &row_mean[row_start..row_end],
+                                &row_inv_sd[row_start..row_end],
+                                &mut lut_buf,
+                            );
+                            if ctx
+                                .gemm_fwd_f32(
+                                    &slab_buf[..need_bytes],
+                                    bytes_per_snp,
+                                    None,
+                                    &lut_buf[..cnt * 4],
+                                    cnt,
+                                    n_samples_full,
+                                    rhs,
+                                    &mut xy_xz_slab[..need_out],
+                                )
+                                .is_ok()
+                            {
+                                let packed_slice = &slab_buf[..need_bytes];
+                                let lut_slice = &lut_buf[..cnt * 4];
+                                let xy_xz_ro = &xy_xz_slab[..need_out];
+                                let mut finish = || {
+                                    diag_slice
+                                        .par_iter_mut()
+                                        .zip(xty_slice.par_iter_mut())
+                                        .enumerate()
+                                        .for_each_init(
+                                            || (vec![0.0_f64; proj.q], vec![0.0_f64; proj.q]),
+                                            |(ztrow, coeff), (l, (diag_dst, xty_dst))| {
+                                                let base = l * k_rhs;
+                                                *xty_dst = xy_xz_ro[base];
+                                                for a in 0..proj.q {
+                                                    ztrow[a] = xy_xz_ro[base + 1 + a] as f64;
+                                                }
+                                                proj.apply_inv(ztrow, coeff);
+                                                let mut proj_norm = 0.0_f64;
+                                                for a in 0..proj.q {
+                                                    proj_norm += ztrow[a] * coeff[a];
+                                                }
+                                                let row = &packed_slice
+                                                    [l * bytes_per_snp..(l + 1) * bytes_per_snp];
+                                                let (c0, c2, c3) = plan.count_c023(row);
+                                                let l0 = lut_slice[l * 4] as f64;
+                                                let l2 = lut_slice[l * 4 + 2] as f64;
+                                                let l3 = lut_slice[l * 4 + 3] as f64;
+                                                let ss_val_f32 = ((c0 as f64) * l0 * l0
+                                                    + (c2 as f64) * l2 * l2
+                                                    + (c3 as f64) * l3 * l3)
+                                                    as f32;
+                                                *diag_dst = (ss_val_f32 as f64 - proj_norm)
+                                                    .max(1e-12_f64)
+                                                    as f32;
+                                            },
+                                        );
+                                };
+                                if let Some(tp) = pool.as_ref() {
+                                    tp.install(finish);
+                                } else {
+                                    finish();
+                                }
+                                done_on_gpu = true;
+                            } else {
+                                disable_fused_gpu = true;
+                            }
+                        }
+                        if disable_fused_gpu {
+                            fused_gpu_rhs = None;
+                        }
+                        if !done_on_gpu {
+                            let packed_slice = &slab_buf[..need_bytes];
+                            let flip_slice = &row_flip[row_start..row_end];
+                            let mean_slice = &row_mean[row_start..row_end];
+                            let inv_sd_slice = &row_inv_sd[row_start..row_end];
+                            let sample_idx_ref = sample_idx.as_slice();
+                            if proj.is_intercept_only() {
+                                let mut run_cpu = || {
+                                    diag_slice
+                                        .par_iter_mut()
+                                        .zip(xty_slice.par_iter_mut())
+                                        .enumerate()
+                                        .for_each(|(l, (diag_dst, xty_dst))| {
+                                            let row = &packed_slice
+                                                [l * bytes_per_snp..(l + 1) * bytes_per_snp];
+                                            let value_lut = standardized_value_lut_algwas(
+                                                flip_slice[l],
+                                                mean_slice[l],
+                                                inv_sd_slice[l],
+                                            );
+                                            let (row_sum, row_ss, dot_y) = if sample_identity {
+                                                packed_row_standardized_sum_sumsq_dot_full_algwas(
+                                                    row, n_used, y_r, &value_lut, code4_lut,
+                                                )
+                                            } else {
+                                                packed_row_standardized_sum_sumsq_dot_selected_algwas(
+                                                    row,
+                                                    sample_idx_ref,
+                                                    y_r,
+                                                    &value_lut,
+                                                )
+                                            };
+                                            *diag_dst = (row_ss - row_sum * row_sum * proj.inv_n)
+                                                .max(1e-12_f64)
+                                                as f32;
+                                            *xty_dst = dot_y as f32;
+                                        });
+                                };
+                                if let Some(tp) = pool.as_ref() {
+                                    tp.install(run_cpu);
+                                } else {
+                                    run_cpu();
+                                }
+                            } else {
+                                let mut run_cpu_cov = || {
+                                    diag_slice
+                                        .par_iter_mut()
+                                        .zip(xty_slice.par_iter_mut())
+                                        .enumerate()
+                                        .for_each_init(
+                                            || {
+                                                (
+                                                    vec![0.0_f32; n_used],
+                                                    vec![0.0_f64; proj.q],
+                                                    vec![0.0_f64; proj.q],
+                                                )
+                                            },
+                                            |(row_buf, ztrow, coeff), (l, (diag_dst, xty_dst))| {
+                                                let row = &packed_slice
+                                                    [l * bytes_per_snp..(l + 1) * bytes_per_snp];
+                                                let value_lut = standardized_value_lut_algwas(
+                                                    flip_slice[l],
+                                                    mean_slice[l],
+                                                    inv_sd_slice[l],
+                                                );
+                                                if sample_identity {
+                                                    for s in 0..n_used {
+                                                        let code =
+                                                            (row[s >> 2] >> ((s & 3) * 2)) & 0b11;
+                                                        row_buf[s] = value_lut[code as usize];
+                                                    }
+                                                } else {
+                                                    for (s, &sidx) in
+                                                        sample_idx_ref.iter().enumerate()
+                                                    {
+                                                        let code = (row[sidx >> 2]
+                                                            >> ((sidx & 3) * 2))
+                                                            & 0b11;
+                                                        row_buf[s] = value_lut[code as usize];
+                                                    }
+                                                }
+                                                proj.ztv_f32(row_buf, ztrow);
+                                                proj.apply_inv(ztrow, coeff);
+                                                let mut proj_norm = 0.0_f64;
+                                                for a in 0..proj.q {
+                                                    proj_norm += ztrow[a] * coeff[a];
+                                                }
+                                                let mut ss = 0.0_f64;
+                                                let mut dot_y = 0.0_f64;
+                                                for (&gv, &yv) in row_buf.iter().zip(y_r.iter()) {
+                                                    let gf = gv as f64;
+                                                    ss += gf * gf;
+                                                    dot_y += gf * (yv as f64);
+                                                }
+                                                *diag_dst =
+                                                    (ss - proj_norm).max(1e-12_f64) as f32;
+                                                *xty_dst = dot_y as f32;
+                                            },
+                                        );
+                                };
+                                if let Some(tp) = pool.as_ref() {
+                                    tp.install(run_cpu_cov);
+                                } else {
+                                    run_cpu_cov();
+                                }
+                            }
+                        }
+                        if let Some(t0) = fd_t0 {
+                            fused_diag_xty_secs += t0.elapsed().as_secs_f64();
                         }
                     }
                 }
-                row_start = row_end;
-            }
+                Ok(())
+            });
+            stream_res?;
+            let prefetched = match (fused_scan_target, fused_diag_out, fused_xty_out) {
+                (Some((_, y_r)), Some(diag_xtx), Some(xty)) => Some(Stage1PrefetchedDiagXty {
+                    y_resid: y_r.to_vec(),
+                    diag_xtx,
+                    xty,
+                }),
+                _ => None,
+            };
             let gpu_cache = gpu_ctx.map(|ctx| AlgwasGpuCache {
                 ctx,
                 mat: gpu_mat,
@@ -3290,18 +3703,20 @@ impl<'a> AlgwasPackedDesign<'a> {
                 bytes_per_snp,
                 count_plan,
             });
-            (row_mean, row_inv_sd, gpu_cache)
+            (row_mean, row_inv_sd, gpu_cache, prefetched)
         };
         if let Some(t0) = fb_t0 {
             let resident = gpu_cache.as_ref().and_then(|c| c.mat.as_ref()).is_some();
             eprintln!(
-                "ALGWAS stage1 from_backend timing: read={:.3}s stats={:.3}s gpu_upload={:.3}s ss_std={:.3}s total={:.3}s resident={}",
+                "ALGWAS stage1 from_backend timing: read_wait={:.3}s stats={:.3}s gpu_upload={:.3}s ss_std={:.3}s fused_diag_xty={:.3}s total={:.3}s resident={} prefetched={}",
                 read_secs,
                 stats_secs,
                 gpu_upload_secs,
                 ss_std_secs,
+                fused_diag_xty_secs,
                 t0.elapsed().as_secs_f64(),
                 resident,
+                prefetched_diag_xty.is_some(),
             );
         }
         let n_samples_used = sample_idx.len();
@@ -3331,6 +3746,7 @@ impl<'a> AlgwasPackedDesign<'a> {
             .max(1),
             pool,
             gpu_cache,
+            prefetched_diag_xty,
         })
     }
 
@@ -4082,6 +4498,11 @@ impl<'a> AlgwasPackedDesign<'a> {
             return Err("residualized response length mismatch".to_string());
         }
         validate_finite_slice_f32("residualized response", y_resid)?;
+        if let Some(ref pre) = self.prefetched_diag_xty {
+            if pre.y_resid.len() == y_resid.len() && pre.y_resid == y_resid {
+                return Ok((pre.diag_xtx.clone(), pre.xty.clone()));
+            }
+        }
         let mut diag_out = vec![0.0_f32; self.n_features];
         let mut xty_out = vec![0.0_f32; self.n_features];
 
@@ -4478,6 +4899,129 @@ impl<'a> AlgwasPackedDesign<'a> {
         Ok((out, grad))
     }
 
+    fn compute_standardized_row_dots_subset(
+        &self,
+        rows: &[usize],
+        sample_vec: &[f32],
+    ) -> Result<Vec<f64>, String> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        if sample_vec.len() != self.n_samples_used {
+            return Err(format!(
+                "sample_vec length mismatch: got {}, expected {}",
+                sample_vec.len(),
+                self.n_samples_used
+            ));
+        }
+        let code4_lut = &packed_byte_lut().code4;
+        let bps = self.bytes_per_snp;
+        let row_indices = self.row_indices.as_deref();
+        let mut dots = vec![0.0_f64; rows.len()];
+
+        if let Some(packed_slice) = self.packed_backend.as_slice() {
+            let mut run_mem = || {
+                dots.par_iter_mut()
+                    .zip(rows.par_iter())
+                    .for_each(|(dst, &row_idx)| {
+                        let src_row = row_indices.map(|v| v[row_idx]).unwrap_or(row_idx);
+                        let row = &packed_slice[src_row * bps..(src_row + 1) * bps];
+                        *dst = self.standardized_row_dot_from_bytes(
+                            row, row_idx, sample_vec, code4_lut,
+                        );
+                    });
+            };
+            if let Some(tp) = self.pool.as_ref() {
+                tp.install(run_mem);
+            } else {
+                run_mem();
+            }
+        } else {
+            let mut order: Vec<(usize, usize, usize)> = rows
+                .iter()
+                .enumerate()
+                .map(|(out_pos, &row_idx)| {
+                    let src_row = row_indices.map(|v| v[row_idx]).unwrap_or(row_idx);
+                    (src_row, row_idx, out_pos)
+                })
+                .collect();
+            order.sort_unstable_by_key(|&(src_row, _, _)| src_row);
+            let slab_rows = algwas_slab_rows(order.len(), bps).min(order.len()).max(1);
+            let mut slab_buf = vec![0u8; slab_rows.saturating_mul(bps)];
+            let mut src_rows = Vec::<usize>::with_capacity(slab_rows);
+            let mut scan_reader = self.packed_backend.open_scan_reader()?;
+            for chunk in order.chunks(slab_rows) {
+                let cnt = chunk.len();
+                let need_bytes = cnt.saturating_mul(bps);
+                src_rows.clear();
+                src_rows.extend(chunk.iter().map(|&(src_row, _, _)| src_row));
+                self.packed_backend.read_rows_packed_into(
+                    scan_reader.as_mut(),
+                    &src_rows,
+                    &mut slab_buf[..need_bytes],
+                )?;
+                let packed_slab = &slab_buf[..need_bytes];
+                let mut run_chunk = || -> Vec<(usize, f64)> {
+                    chunk
+                        .par_iter()
+                        .enumerate()
+                        .map(|(l, &(_, row_idx, out_pos))| {
+                            let row = &packed_slab[l * bps..(l + 1) * bps];
+                            let g = self.standardized_row_dot_from_bytes(
+                                row, row_idx, sample_vec, code4_lut,
+                            );
+                            (out_pos, g)
+                        })
+                        .collect()
+                };
+                let chunk_dots = if let Some(tp) = self.pool.as_ref() {
+                    tp.install(run_chunk)
+                } else {
+                    run_chunk()
+                };
+                for (out_pos, g) in chunk_dots {
+                    dots[out_pos] = g;
+                }
+            }
+        }
+        Ok(dots)
+    }
+
+    fn scan_kkt_subset_bitwise_orthogonal(
+        &self,
+        rows: &[usize],
+        residual: &[f32],
+        penalty_weights: &[f32],
+        lambda: f32,
+        kkt_tol: f32,
+    ) -> Result<Vec<usize>, String> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dots = self.compute_standardized_row_dots_subset(rows, residual)?;
+        let mut scored: Vec<(usize, f32)> = rows
+            .iter()
+            .zip(dots.iter())
+            .filter_map(|(&row_idx, &g_f64)| {
+                let g = g_f64 as f32;
+                let thr = (lambda * penalty_weights[row_idx] + kkt_tol) as f64;
+                if (g as f64).abs() > thr {
+                    let score = g.abs() / penalty_weights[row_idx].max(1e-12_f32);
+                    Some((row_idx, score))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let batch_cap = algwas_stage1_basil_batch_add();
+        if scored.len() > batch_cap {
+            scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            scored.truncate(batch_cap);
+        }
+        Ok(scored.into_iter().map(|(idx, _)| idx).collect())
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     fn apply_xt_resid_into(
         &self,
@@ -4871,6 +5415,8 @@ fn initialize_algwas_stage1_warm_state(
         aux: AlgwasStage1Aux {
             last_kkt_grad: None,
             last_lambda: None,
+            ref_kkt_grad: Some(xty.to_vec()),
+            ref_kkt_residual: Some(y_resid.to_vec()),
         },
     })
 }
@@ -4888,7 +5434,39 @@ fn solve_algwas_stage1_active_from_stats(
     initial_working_set: Option<&[usize]>,
     warm_state: Option<AlgwasStage1WarmState>,
 ) -> Result<(Vec<f32>, f64, bool, usize, AlgwasStage1WarmState), String> {
+    solve_algwas_stage1_active_from_stats_with_mode(
+        design,
+        proj,
+        y_resid,
+        xty,
+        diag_xtx,
+        penalty_weights,
+        lambda,
+        cfg,
+        beta_init,
+        initial_working_set,
+        warm_state,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_algwas_stage1_active_from_stats_with_mode(
+    design: &AlgwasPackedDesign<'_>,
+    proj: &CovariateProjection,
+    y_resid: &[f32],
+    xty: &[f32],
+    diag_xtx: &[f32],
+    penalty_weights: &[f32],
+    lambda: f32,
+    cfg: &AlgwasConfig,
+    beta_init: Option<&[f32]>,
+    initial_working_set: Option<&[usize]>,
+    warm_state: Option<AlgwasStage1WarmState>,
+    allow_deferred_kkt: bool,
+) -> Result<(Vec<f32>, f64, bool, usize, AlgwasStage1WarmState), String> {
     let stage1_timing = algwas_stage1_timing_enabled();
+    let mut last_kkt_full_scan = false;
     let solve_t0 = stage1_timing.then(Instant::now);
     let mut init_secs = 0.0_f64;
     let mut dense_restore_secs = 0.0_f64;
@@ -5301,15 +5879,86 @@ fn solve_algwas_stage1_active_from_stats(
                     state.residual[i] = acc as f32;
                 }
             }
-            let (violators, last_grad) = design.scan_kkt_violators_bitwise_orthogonal(
-                &state.residual,
-                &state.active_mask,
-                penalty_weights,
-                lambda_now,
-                kkt_tol_now,
-            )?;
-            state.aux.last_kkt_grad = Some(last_grad);
-            state.aux.last_lambda = Some(lambda_now);
+
+            // Opt-in Cauchy-Schwarz safe screening using the same standardized raw column
+            // operator X_std as `scan_kkt_violators_bitwise_orthogonal`:
+            // |X_std,j^T r| <= |X_std,j^T r_ref| + ||X_std,j||_2 * ||r - r_ref||_2 + fp_margin,
+            // where ||X_std,j||_2 <= sqrt(n_samples) for standardized columns.
+            let mut safe_suspects: Option<Vec<usize>> = None;
+            if algwas_stage1_safe_kkt_enabled() {
+                if let (Some(ref_grad), Some(ref_res)) = (
+                    state.aux.ref_kkt_grad.as_ref(),
+                    state.aux.ref_kkt_residual.as_ref(),
+                ) {
+                    if ref_grad.len() == n_features && ref_res.len() == n_samples {
+                        let mut dr_sq = 0.0_f64;
+                        for i in 0..n_samples {
+                            let d = (state.residual[i] as f64) - (ref_res[i] as f64);
+                            dr_sq += d * d;
+                        }
+                        let delta_r = dr_sq.sqrt();
+                        let std_row_norm = (n_samples as f64).sqrt();
+                        let abs_fp_slack = (f32::EPSILON as f64) * (n_samples as f64) * 8.0_f64;
+                        let mut suspects = Vec::<usize>::new();
+                        let subset_cap = 4096usize.min(n_features / 16);
+                        let mut exceeded_subset_cap = false;
+                        for j in 0..n_features {
+                            if state.active_mask[j] {
+                                continue;
+                            }
+                            let thr = (lambda_now as f64) * (penalty_weights[j] as f64)
+                                + (kkt_tol_now as f64);
+                            let ref_abs = (ref_grad[j] as f64).abs();
+                            let upper = ref_abs + std_row_norm * delta_r;
+                            let fp_margin = 1e-4_f64 * upper + abs_fp_slack;
+                            if upper + fp_margin > thr {
+                                if suspects.len() >= subset_cap {
+                                    exceeded_subset_cap = true;
+                                    break;
+                                }
+                                suspects.push(j);
+                            }
+                        }
+                        if !exceeded_subset_cap {
+                            safe_suspects = Some(suspects);
+                        }
+                    }
+                }
+            }
+
+            let violators = if let Some(suspects) = safe_suspects {
+                last_kkt_full_scan = false;
+                state.aux.last_lambda = Some(lambda_now);
+                if suspects.is_empty() {
+                    Vec::new()
+                } else {
+                    design.scan_kkt_subset_bitwise_orthogonal(
+                        &suspects,
+                        &state.residual,
+                        penalty_weights,
+                        lambda_now,
+                        kkt_tol_now,
+                    )?
+                }
+            } else if allow_deferred_kkt && !design.is_gpu_resident() {
+                last_kkt_full_scan = false;
+                state.aux.last_lambda = Some(lambda_now);
+                Vec::new()
+            } else {
+                let (v, last_grad) = design.scan_kkt_violators_bitwise_orthogonal(
+                    &state.residual,
+                    &state.active_mask,
+                    penalty_weights,
+                    lambda_now,
+                    kkt_tol_now,
+                )?;
+                state.aux.ref_kkt_grad = Some(last_grad.clone());
+                state.aux.ref_kkt_residual = Some(state.residual.clone());
+                state.aux.last_kkt_grad = Some(last_grad);
+                state.aux.last_lambda = Some(lambda_now);
+                last_kkt_full_scan = true;
+                v
+            };
             if let Some(t0) = kkt_t0 {
                 kkt_secs += t0.elapsed().as_secs_f64();
             }
@@ -5333,9 +5982,30 @@ fn solve_algwas_stage1_active_from_stats(
         },
     )?;
 
-    let active_kkt_ok = if let Some(last_grad) = state.aux.last_kkt_grad.as_ref() {
-        state.active_rows.iter().enumerate().all(|(k, &j)| {
-            let g = last_grad[j] as f64;
+    let active_kkt_ok = if last_kkt_full_scan {
+        if let Some(last_grad) = state.aux.last_kkt_grad.as_ref() {
+            state.active_rows.iter().enumerate().all(|(k, &j)| {
+                let g = last_grad[j] as f64;
+                let pen = (lambda as f64) * (state.active_weights[k] as f64);
+                let bj = state.active_beta[k];
+                let diag_k = state.active_diag[k] as f64;
+                let tol = (kkt_tol as f64)
+                    + diag_k * (cd_tol as f64)
+                    + 2e-6_f64 * (pen.abs() + diag_k * (bj.abs() as f64));
+                if bj != 0.0_f32 {
+                    let target = pen * (bj.signum() as f64);
+                    (g - target).abs() <= tol
+                } else {
+                    g.abs() <= pen + tol
+                }
+            })
+        } else {
+            state.active_rows.is_empty()
+        }
+    } else if let Some(dense) = state.active_dense.as_ref() {
+        state.active_rows.iter().enumerate().all(|(k, _)| {
+            let row = &dense[k * n_samples..(k + 1) * n_samples];
+            let g = dot_f32_f64(row, &state.residual, design.pool.as_ref());
             let pen = (lambda as f64) * (state.active_weights[k] as f64);
             let bj = state.active_beta[k];
             let diag_k = state.active_diag[k] as f64;
@@ -5349,8 +6019,30 @@ fn solve_algwas_stage1_active_from_stats(
                 g.abs() <= pen + tol
             }
         })
+    } else if state.active_rows.is_empty() {
+        true
     } else {
-        state.active_rows.is_empty()
+        let active_dots =
+            design.compute_standardized_row_dots_subset(&state.active_rows, &state.residual)?;
+        state
+            .active_rows
+            .iter()
+            .enumerate()
+            .all(|(k, _)| {
+                let g = active_dots[k] as f32 as f64;
+                let pen = (lambda as f64) * (state.active_weights[k] as f64);
+                let bj = state.active_beta[k];
+                let diag_k = state.active_diag[k] as f64;
+                let tol = (kkt_tol as f64)
+                    + diag_k * (cd_tol as f64)
+                    + 2e-6_f64 * (pen.abs() + diag_k * (bj.abs() as f64));
+                if bj != 0.0_f32 {
+                    let target = pen * (bj.signum() as f64);
+                    (g - target).abs() <= tol
+                } else {
+                    g.abs() <= pen + tol
+                }
+            })
     };
     let converged = stats.converged && active_kkt_ok;
 
@@ -8072,8 +8764,25 @@ pub fn algwas_packed_to_tsv(
         }
     };
 
+    let cov_proj =
+        CovariateProjection::new(x_cov_flat.as_ref(), n, p_cov).map_err(PyRuntimeError::new_err)?;
+    let y_resid_raw_init = cov_proj.residualize_y(y).map_err(PyRuntimeError::new_err)?;
+    let tau2_raw_init = algwas_stage1_tau2_from_residuals_f32(&y_resid_raw_init);
+    let y_scale_init = {
+        let s = tau2_raw_init.sqrt();
+        if s.is_finite() && s > 1e-12_f64 {
+            s
+        } else {
+            1.0_f64
+        }
+    };
+    let inv_y_scale_init = (1.0_f64 / y_scale_init) as f32;
+    let y_resid_init: Vec<f32> = y_resid_raw_init
+        .iter()
+        .map(|&v| v * inv_y_scale_init)
+        .collect();
     let stage1_source = make_source().map_err(PyRuntimeError::new_err)?;
-    let design = AlgwasPackedDesign::from_source(
+    let design = AlgwasPackedDesign::from_source_with_initial_scan(
         stage1_source,
         n_samples,
         row_flip.to_vec(),
@@ -8081,10 +8790,9 @@ pub fn algwas_packed_to_tsv(
         sample_idx.clone(),
         row_idx.clone(),
         threads,
+        Some((&cov_proj, &y_resid_init)),
     )
     .map_err(PyRuntimeError::new_err)?;
-    let cov_proj =
-        CovariateProjection::new(x_cov_flat.as_ref(), n, p_cov).map_err(PyRuntimeError::new_err)?;
     let alg_cfg = AlgwasConfig {
         lambda_steps: lambda_steps.max(1),
         lambda_min_ratio: lambda_min_ratio.clamp(1e-6_f32, 1.0_f32),

@@ -1609,7 +1609,7 @@ impl SparseJxgrmCholesky {
         dense_cholesky_lower_col_major_inplace(&mut v_inv, n, pool, threads)?;
 
         let mut out = vec![0.0_f32; n_sq];
-        let pack = || {
+        let mut pack = || {
             use rayon::prelude::*;
             out.par_chunks_mut(n)
                 .enumerate()
@@ -1656,7 +1656,7 @@ fn dense_cholesky_lower_col_major_inplace(
         None
     };
 
-    let run = || -> Result<(), String> {
+    let mut run = || -> Result<(), String> {
         use rayon::prelude::*;
         let mut j = 0usize;
         while j < n {

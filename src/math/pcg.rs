@@ -3,6 +3,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::bedmath::{adaptive_grm_block_rows, is_identity_indices, packed_byte_lut};
+use crate::blas::{cblas_dgemm_dispatch, CblasInt, CBLAS_NO_TRANS, CBLAS_ROW_MAJOR, CBLAS_TRANS};
+use crate::eigh::symmetric_eigh_f64_row_major;
 use crate::gfcore::{read_bim, read_fam};
 use crate::he::{
     apply_grm_to_mat_f32_with_workspace, build_row_standardization_stats_with_options,
@@ -1400,4 +1402,598 @@ where
         apply_m_inv,
         on_column_iteration,
     )
+}
+
+/// Deterministic SplitMix64 PRNG for reproducible Nyström random test matrices.
+#[inline]
+fn nystrom_splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+#[inline]
+fn nystrom_uniform01(state: &mut u64) -> f64 {
+    let bits = nystrom_splitmix64(state) >> 11;
+    ((bits as f64) + 0.5) * (1.0 / ((1u64 << 53) as f64))
+}
+
+/// Generates a deterministic `r x n` row-major matrix `Omega^T` whose `r` rows
+/// are orthonormal (`Omega^T Omega = I_r`), suitable for randomized Nyström sketching.
+pub(crate) fn generate_orthonormal_omega_t(n: usize, r: usize, seed: u64) -> Vec<f64> {
+    let eff_r = r.min(n);
+    if n == 0 || eff_r == 0 {
+        return Vec::new();
+    }
+    let mut omega_t = vec![0.0_f64; eff_r * n];
+    let mut state = seed ^ 0x517c_c1b7_2722_0a95;
+    let two_pi = std::f64::consts::TAU;
+    for k in 0..eff_r {
+        let row = &mut omega_t[k * n..(k + 1) * n];
+        let mut i = 0usize;
+        while i < n {
+            let u1 = nystrom_uniform01(&mut state).max(1e-15);
+            let u2 = nystrom_uniform01(&mut state);
+            let mag = (-2.0 * u1.ln()).sqrt();
+            row[i] = mag * (two_pi * u2).cos();
+            if i + 1 < n {
+                row[i + 1] = mag * (two_pi * u2).sin();
+            }
+            i += 2;
+        }
+        // Two passes of Modified Gram-Schmidt for numerical orthogonality.
+        for _ in 0..2 {
+            for prev in 0..k {
+                let mut dot = 0.0_f64;
+                let prev_off = prev * n;
+                let cur_off = k * n;
+                for j in 0..n {
+                    dot += omega_t[prev_off + j] * omega_t[cur_off + j];
+                }
+                for j in 0..n {
+                    let v = omega_t[prev_off + j];
+                    omega_t[cur_off + j] -= dot * v;
+                }
+            }
+        }
+        let cur_off = k * n;
+        let mut norm_sq = 0.0_f64;
+        for j in 0..n {
+            let v = omega_t[cur_off + j];
+            norm_sq += v * v;
+        }
+        let norm = norm_sq.sqrt();
+        if norm > 1e-15 {
+            let inv = 1.0 / norm;
+            for j in 0..n {
+                omega_t[cur_off + j] *= inv;
+            }
+        }
+    }
+    omega_t
+}
+
+/// Computes a sub-linear adaptive Nyström sketch rank `min(n/6, 6*sqrt(n)).clamp(32, 512)`
+/// for sample size `n` and marker count `m` (returns `None` when `n < 128` or `m < 64`).
+#[inline]
+pub(crate) fn adaptive_nystrom_rank(n: usize, m: usize) -> Option<usize> {
+    if n < 128 || m < 64 {
+        return None;
+    }
+    let linear = n / 6;
+    let sublinear = (6.0 * (n as f64).sqrt()).round() as usize;
+    let r = linear
+        .min(sublinear)
+        .clamp(32, 512)
+        .min(n.saturating_sub(1));
+    if r == 0 {
+        None
+    } else {
+        Some(r)
+    }
+}
+
+/// Randomized Nyström spectral preconditioner for `A = K + lambda * I_n` (`K >= 0`, `lambda > 0`).
+///
+/// Approximates `K ~ U diag(mu) U^T` from a single sketch `Y = K Omega` and applies
+/// `(U diag(mu) U^T + lambda I)^{-1} v = (1/lambda) * (v - U diag(mu / (mu + lambda)) U^T v)`
+/// in `O(n * eff_r)` per PCG iteration.
+#[derive(Clone, Debug)]
+pub(crate) struct NystromPreconditioner {
+    n: usize,
+    eff_r: usize,
+    #[allow(dead_code)]
+    lambda: f64,
+    inv_lambda_f64: f64,
+    inv_lambda_f32: f32,
+    /// Descending Nyström eigenvalues `mu_k > 0`, length `eff_r`.
+    mu: Vec<f64>,
+    /// `mu_k / (mu_k + lambda)` in f64/f32, length `eff_r`.
+    weights_f64: Vec<f64>,
+    weights_f32: Vec<f32>,
+    /// Orthonormal eigenvectors stored row-major as `eff_r x n` (`U^T`).
+    u_t_f64: Vec<f64>,
+    u_t_f32: Vec<f32>,
+    /// Reusable scratch buffer of length `eff_r`.
+    work_f64: Vec<f64>,
+    work_f32: Vec<f32>,
+}
+
+impl NystromPreconditioner {
+    /// Builds a Nyström preconditioner from `omega_t` (`r x n`, orthonormal rows) and
+    /// `y_t` (`r x n`, where row `k` is `K * omega_k`), for `A = K + lambda * I_n`.
+    pub(crate) fn from_sketch(
+        omega_t: &[f64],
+        y_t: &[f64],
+        n: usize,
+        r: usize,
+        lambda: f64,
+    ) -> Result<Self, String> {
+        if n == 0 || r == 0 {
+            return Err("NystromPreconditioner::from_sketch requires n > 0 and r > 0".to_string());
+        }
+        if !lambda.is_finite() || lambda <= 0.0 {
+            return Err(format!(
+                "NystromPreconditioner::from_sketch requires finite lambda > 0, got {lambda}"
+            ));
+        }
+        let expected = r
+            .checked_mul(n)
+            .ok_or_else(|| "NystromPreconditioner::from_sketch dimension overflow".to_string())?;
+        if omega_t.len() != expected || y_t.len() != expected {
+            return Err(format!(
+                "NystromPreconditioner::from_sketch length mismatch: omega_t={}, y_t={}, expected={}",
+                omega_t.len(),
+                y_t.len(),
+                expected
+            ));
+        }
+
+        // Shift nu = 1e-10 * ||Y||_F for numerical stability on near-singular sketches.
+        let y_frob = y_t.iter().map(|&v| v * v).sum::<f64>().sqrt();
+        if !y_frob.is_finite() || y_frob <= 1e-30 {
+            return Ok(Self {
+                n,
+                eff_r: 0,
+                lambda,
+                inv_lambda_f64: 1.0 / lambda,
+                inv_lambda_f32: (1.0 / lambda) as f32,
+                mu: Vec::new(),
+                weights_f64: Vec::new(),
+                weights_f32: Vec::new(),
+                u_t_f64: Vec::new(),
+                u_t_f32: Vec::new(),
+                work_f64: Vec::new(),
+                work_f32: Vec::new(),
+            });
+        }
+        let nu = (1e-10 * y_frob).max(1e-15);
+        let mut y_nu_t = vec![0.0_f64; expected];
+        for i in 0..expected {
+            y_nu_t[i] = y_t[i] + nu * omega_t[i];
+        }
+
+        // B = Omega^T Y_nu (r x r) = omega_t (r x n) * y_nu_t^T (n x r)
+        let mut b_mat = vec![0.0_f64; r * r];
+        unsafe {
+            cblas_dgemm_dispatch(
+                CBLAS_ROW_MAJOR,
+                CBLAS_NO_TRANS,
+                CBLAS_TRANS,
+                r as CblasInt,
+                r as CblasInt,
+                n as CblasInt,
+                1.0,
+                omega_t.as_ptr(),
+                n as CblasInt,
+                y_nu_t.as_ptr(),
+                n as CblasInt,
+                0.0,
+                b_mat.as_mut_ptr(),
+                r as CblasInt,
+            );
+        }
+        for i in 0..r {
+            for j in (i + 1)..r {
+                let avg = 0.5 * (b_mat[i * r + j] + b_mat[j * r + i]);
+                b_mat[i * r + j] = avg;
+                b_mat[j * r + i] = avg;
+            }
+        }
+
+        // Eigendecompose B = V diag(d) V^T (evals ascending; evecs columns of v_mat).
+        let (b_evals, b_evecs, _) = symmetric_eigh_f64_row_major(&b_mat, r)?;
+        let d_max = b_evals.iter().copied().fold(0.0_f64, f64::max);
+        let d_thresh = (1e-12 * d_max).max(1e-15);
+        let kept_b: Vec<usize> = (0..r).filter(|&j| b_evals[j] > d_thresh).collect();
+        let r1 = kept_b.len();
+        if r1 == 0 {
+            return Ok(Self {
+                n,
+                eff_r: 0,
+                lambda,
+                inv_lambda_f64: 1.0 / lambda,
+                inv_lambda_f32: (1.0 / lambda) as f32,
+                mu: Vec::new(),
+                weights_f64: Vec::new(),
+                weights_f32: Vec::new(),
+                u_t_f64: Vec::new(),
+                u_t_f32: Vec::new(),
+                work_f64: Vec::new(),
+                work_f32: Vec::new(),
+            });
+        }
+
+        // Form S = D_1^{-1/2} V_1^T (r1 x r), then C^T = S * Y_nu^T (r1 x n).
+        let mut s_mat = vec![0.0_f64; r1 * r];
+        for (row_idx, &col_old) in kept_b.iter().enumerate() {
+            let inv_sqrt_d = 1.0 / b_evals[col_old].sqrt();
+            for j in 0..r {
+                s_mat[row_idx * r + j] = b_evecs[j * r + col_old] * inv_sqrt_d;
+            }
+        }
+        let mut c_t = vec![0.0_f64; r1 * n];
+        unsafe {
+            cblas_dgemm_dispatch(
+                CBLAS_ROW_MAJOR,
+                CBLAS_NO_TRANS,
+                CBLAS_NO_TRANS,
+                r1 as CblasInt,
+                n as CblasInt,
+                r as CblasInt,
+                1.0,
+                s_mat.as_ptr(),
+                r as CblasInt,
+                y_nu_t.as_ptr(),
+                n as CblasInt,
+                0.0,
+                c_t.as_mut_ptr(),
+                n as CblasInt,
+            );
+        }
+
+        // Gram matrix G = C^T C (r1 x r1) = c_t * c_t^T
+        let mut g_mat = vec![0.0_f64; r1 * r1];
+        unsafe {
+            cblas_dgemm_dispatch(
+                CBLAS_ROW_MAJOR,
+                CBLAS_NO_TRANS,
+                CBLAS_TRANS,
+                r1 as CblasInt,
+                r1 as CblasInt,
+                n as CblasInt,
+                1.0,
+                c_t.as_ptr(),
+                n as CblasInt,
+                c_t.as_ptr(),
+                n as CblasInt,
+                0.0,
+                g_mat.as_mut_ptr(),
+                r1 as CblasInt,
+            );
+        }
+        for i in 0..r1 {
+            for j in (i + 1)..r1 {
+                let avg = 0.5 * (g_mat[i * r1 + j] + g_mat[j * r1 + i]);
+                g_mat[i * r1 + j] = avg;
+                g_mat[j * r1 + i] = avg;
+            }
+        }
+
+        // Eigendecompose G = W diag(s) W^T; Nyström eigenvalues mu_k = max(s_k - nu, 0).
+        let (g_evals, g_evecs, _) = symmetric_eigh_f64_row_major(&g_mat, r1)?;
+        let mu_max = g_evals
+            .iter()
+            .map(|&s| (s - nu).max(0.0))
+            .fold(0.0_f64, f64::max);
+        let mu_thresh = (1e-12 * mu_max).max(0.0);
+
+        // Keep modes in descending order of mu_k.
+        let mut kept_g: Vec<(usize, f64, f64)> = Vec::with_capacity(r1);
+        for j in (0..r1).rev() {
+            let s_val = g_evals[j];
+            let mu_val = (s_val - nu).max(0.0);
+            if s_val > 1e-15 && mu_val > mu_thresh {
+                kept_g.push((j, s_val, mu_val));
+            }
+        }
+        let eff_r = kept_g.len();
+        if eff_r == 0 {
+            return Ok(Self {
+                n,
+                eff_r: 0,
+                lambda,
+                inv_lambda_f64: 1.0 / lambda,
+                inv_lambda_f32: (1.0 / lambda) as f32,
+                mu: Vec::new(),
+                weights_f64: Vec::new(),
+                weights_f32: Vec::new(),
+                u_t_f64: Vec::new(),
+                u_t_f32: Vec::new(),
+                work_f64: Vec::new(),
+                work_f32: Vec::new(),
+            });
+        }
+
+        // Form T = diag(s_k^{-1/2}) W_keep^T (eff_r x r1), then U^T = T * C^T (eff_r x n).
+        let mut t_mat = vec![0.0_f64; eff_r * r1];
+        let mut mu = Vec::with_capacity(eff_r);
+        for (row_idx, &(col_old, s_val, mu_val)) in kept_g.iter().enumerate() {
+            mu.push(mu_val);
+            let inv_sigma = 1.0 / s_val.sqrt();
+            for j in 0..r1 {
+                t_mat[row_idx * r1 + j] = g_evecs[j * r1 + col_old] * inv_sigma;
+            }
+        }
+        let mut u_t_f64 = vec![0.0_f64; eff_r * n];
+        unsafe {
+            cblas_dgemm_dispatch(
+                CBLAS_ROW_MAJOR,
+                CBLAS_NO_TRANS,
+                CBLAS_NO_TRANS,
+                eff_r as CblasInt,
+                n as CblasInt,
+                r1 as CblasInt,
+                1.0,
+                t_mat.as_ptr(),
+                r1 as CblasInt,
+                c_t.as_ptr(),
+                n as CblasInt,
+                0.0,
+                u_t_f64.as_mut_ptr(),
+                n as CblasInt,
+            );
+        }
+        let u_t_f32: Vec<f32> = u_t_f64.iter().map(|&v| v as f32).collect();
+        let weights_f64: Vec<f64> = mu.iter().map(|&m| m / (m + lambda)).collect();
+        let weights_f32: Vec<f32> = weights_f64.iter().map(|&w| w as f32).collect();
+
+        Ok(Self {
+            n,
+            eff_r,
+            lambda,
+            inv_lambda_f64: 1.0 / lambda,
+            inv_lambda_f32: (1.0 / lambda) as f32,
+            mu,
+            weights_f64,
+            weights_f32,
+            u_t_f64,
+            u_t_f32,
+            work_f64: vec![0.0_f64; eff_r],
+            work_f32: vec![0.0_f32; eff_r],
+        })
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn eff_rank(&self) -> usize {
+        self.eff_r
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn top_eigenvalue(&self) -> f64 {
+        self.mu.first().copied().unwrap_or(0.0)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn min_eigenvalue(&self) -> f64 {
+        self.mu.last().copied().unwrap_or(0.0)
+    }
+
+    /// Updates `lambda` in `O(eff_r)` without rebuilding the Nyström eigenspace.
+    #[allow(dead_code)]
+    pub(crate) fn update_lambda(&mut self, lambda: f64) -> Result<(), String> {
+        if !lambda.is_finite() || lambda <= 0.0 {
+            return Err(format!(
+                "NystromPreconditioner::update_lambda requires finite lambda > 0, got {lambda}"
+            ));
+        }
+        self.lambda = lambda;
+        self.inv_lambda_f64 = 1.0 / lambda;
+        self.inv_lambda_f32 = (1.0 / lambda) as f32;
+        for (k, &m) in self.mu.iter().enumerate() {
+            let w = m / (m + lambda);
+            self.weights_f64[k] = w;
+            self.weights_f32[k] = w as f32;
+        }
+        Ok(())
+    }
+}
+
+impl PcgPreconditioner<f64> for NystromPreconditioner {
+    fn apply(&mut self, rhs: &[f64], output: &mut [f64]) -> Result<(), String> {
+        if rhs.len() != self.n || output.len() != self.n {
+            return Err(format!(
+                "NystromPreconditioner<f64> length mismatch: rhs={}, out={}, n={}",
+                rhs.len(),
+                output.len(),
+                self.n
+            ));
+        }
+        let inv_lam = self.inv_lambda_f64;
+        if self.eff_r == 0 {
+            for i in 0..self.n {
+                output[i] = rhs[i] * inv_lam;
+            }
+            return Ok(());
+        }
+        let n = self.n;
+        let r = self.eff_r;
+        for k in 0..r {
+            let row = &self.u_t_f64[k * n..(k + 1) * n];
+            let mut dot = 0.0_f64;
+            for i in 0..n {
+                dot += row[i] * rhs[i];
+            }
+            self.work_f64[k] = dot * self.weights_f64[k];
+        }
+        output.copy_from_slice(rhs);
+        for k in 0..r {
+            let w = self.work_f64[k];
+            let row = &self.u_t_f64[k * n..(k + 1) * n];
+            for i in 0..n {
+                output[i] -= w * row[i];
+            }
+        }
+        for v in output.iter_mut() {
+            *v *= inv_lam;
+        }
+        Ok(())
+    }
+}
+
+impl PcgPreconditioner<f32> for NystromPreconditioner {
+    fn apply(&mut self, rhs: &[f32], output: &mut [f32]) -> Result<(), String> {
+        if rhs.len() != self.n || output.len() != self.n {
+            return Err(format!(
+                "NystromPreconditioner<f32> length mismatch: rhs={}, out={}, n={}",
+                rhs.len(),
+                output.len(),
+                self.n
+            ));
+        }
+        let inv_lam = self.inv_lambda_f32;
+        if self.eff_r == 0 {
+            for i in 0..self.n {
+                output[i] = rhs[i] * inv_lam;
+            }
+            return Ok(());
+        }
+        let n = self.n;
+        let r = self.eff_r;
+        for k in 0..r {
+            let row = &self.u_t_f32[k * n..(k + 1) * n];
+            let mut dot = 0.0_f64;
+            for i in 0..n {
+                dot += (row[i] as f64) * (rhs[i] as f64);
+            }
+            self.work_f32[k] = (dot * self.weights_f64[k]) as f32;
+        }
+        output.copy_from_slice(rhs);
+        for k in 0..r {
+            let w = self.work_f32[k];
+            let row = &self.u_t_f32[k * n..(k + 1) * n];
+            for i in 0..n {
+                output[i] -= w * row[i];
+            }
+        }
+        for v in output.iter_mut() {
+            *v *= inv_lam;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nystrom_preconditioner_accelerates_ill_conditioned_spd_pcg() {
+        // Construct a dense SPD kinship-like matrix K = Z Z^T / m with strong low-rank structure.
+        let n = 128usize;
+        let m = 256usize;
+        let lambda = 0.08_f64; // high heritability (h2 ~ 0.93)
+
+        // Generate synthetic structured genotype matrix Z (n x m) with 8 strong population factors.
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut z = vec![0.0_f64; n * m];
+        let mut factors = vec![0.0_f64; n * 8];
+        for v in factors.iter_mut() {
+            *v = nystrom_uniform01(&mut state) * 2.0 - 1.0;
+        }
+        for j in 0..m {
+            let f_idx = j % 8;
+            let strength = 2.5 / ((f_idx + 1) as f64).sqrt();
+            for i in 0..n {
+                let noise = (nystrom_uniform01(&mut state) - 0.5) * 0.8;
+                z[i * m + j] = strength * factors[i * 8 + f_idx] + noise;
+            }
+        }
+        // Build K = Z Z^T / m (n x n).
+        let mut k_mat = vec![0.0_f64; n * n];
+        let inv_m = 1.0 / (m as f64);
+        for i in 0..n {
+            for j in i..n {
+                let mut s = 0.0;
+                for col in 0..m {
+                    s += z[i * m + col] * z[j * m + col];
+                }
+                let val = s * inv_m;
+                k_mat[i * n + j] = val;
+                k_mat[j * n + i] = val;
+            }
+        }
+
+        // RHS vector b.
+        let mut b = vec![0.0_f64; n];
+        for v in b.iter_mut() {
+            *v = nystrom_uniform01(&mut state) * 2.0 - 1.0;
+        }
+
+        let make_op = || {
+            let k_ref = &k_mat;
+            pcg_operator_fn(move |x: &[f64], out: &mut [f64]| {
+                for i in 0..n {
+                    let mut s = lambda * x[i];
+                    let row = &k_ref[i * n..(i + 1) * n];
+                    for j in 0..n {
+                        s += row[j] * x[j];
+                    }
+                    out[i] = s;
+                }
+                Ok(())
+            })
+        };
+
+        let res_cg = pcg_solve(&b, None, 300, 1e-8, 1e-20, make_op(), IdentityPreconditioner, |_, _, _| Ok(()))
+            .expect("CG should succeed");
+        assert!(res_cg.converged, "CG should converge");
+
+        // Build Nyström sketch Y = K Omega (rank r = 24).
+        let r = 24usize;
+        let omega_t = generate_orthonormal_omega_t(n, r, 42);
+        let mut y_t = vec![0.0_f64; r * n];
+        for k in 0..r {
+            let om = &omega_t[k * n..(k + 1) * n];
+            let y_row = &mut y_t[k * n..(k + 1) * n];
+            for i in 0..n {
+                let mut s = 0.0;
+                let row = &k_mat[i * n..(i + 1) * n];
+                for j in 0..n {
+                    s += row[j] * om[j];
+                }
+                y_row[i] = s;
+            }
+        }
+        let mut precond =
+            NystromPreconditioner::from_sketch(&omega_t, &y_t, n, r, lambda).expect("Nystrom build");
+        assert!(precond.eff_rank() >= 8);
+
+        let res_pcg = pcg_solve(&b, None, 300, 1e-8, 1e-20, make_op(), &mut precond, |_, _, _| Ok(()))
+            .expect("Nystrom PCG should succeed");
+        assert!(res_pcg.converged, "Nystrom PCG should converge");
+        assert!(
+            res_pcg.iters * 2 <= res_cg.iters,
+            "Expected Nystrom PCG ({} iters) to cut iterations by >=2x vs CG ({} iters)",
+            res_pcg.iters,
+            res_cg.iters
+        );
+
+        // Solutions must match to high accuracy.
+        let max_diff = res_cg
+            .x
+            .iter()
+            .zip(res_pcg.x.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_diff < 1e-5,
+            "Solutions differ too much: max_diff={max_diff}"
+        );
+    }
 }

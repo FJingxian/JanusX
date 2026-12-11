@@ -50,7 +50,10 @@ use crate::decode::decode_prepared_additive_block_packed_f32;
 use crate::eigh::symmetric_eigh_f64_row_major;
 use crate::gload::WindowedBedMatrix;
 use crate::packed::bed_packed_row_flip_mask;
-use crate::pcg::{pcg_solve, DiagonalPreconditioner, IdentityPreconditioner, PcgOperator};
+use crate::pcg::{
+    adaptive_nystrom_rank, generate_orthonormal_omega_t, pcg_solve, DiagonalPreconditioner,
+    IdentityPreconditioner, NystromPreconditioner, PcgOperator, PcgPreconditioner,
+};
 use crate::pipeline::run_double_buffer;
 use crate::stats_common::{
     check_ctrlc, env_truthy, format_bytes, get_cached_pool, map_err_string_to_py,
@@ -3172,6 +3175,497 @@ impl PcgOperator<f32> for RrblupDualAnyPcgOperator<'_> {
         match self {
             Self::Block(inner) => inner.apply(input, output),
             Self::Fused(inner) => inner.apply(input, output),
+        }
+    }
+}
+
+/// Resolves the target Nyström sketch rank for CPU Dual PCG.
+///
+/// Environment overrides:
+/// - `JANUSX_BLUP_PCG_PRECOND=identity|none|off|0`: disables Nyström preconditioning.
+/// - `JANUSX_BLUP_NYSTROM_RANK=<r>`: overrides rank `r` (0 disables).
+fn rrblup_dual_nystrom_rank_from_env(n_train: usize, m: usize) -> Option<usize> {
+    if n_train < 8 || m < 16 {
+        return None;
+    }
+    if let Ok(mode) = std::env::var("JANUSX_BLUP_PCG_PRECOND") {
+        let lower = mode.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "identity" | "none" | "off" | "0" | "false") {
+            return None;
+        }
+    }
+    if let Ok(rank_str) = std::env::var("JANUSX_BLUP_NYSTROM_RANK") {
+        if let Ok(parsed) = rank_str.trim().parse::<usize>() {
+            if parsed == 0 {
+                return None;
+            }
+            return Some(parsed.min(n_train.saturating_sub(1)).max(1));
+        }
+    }
+    adaptive_nystrom_rank(n_train, m)
+}
+
+/// Builds a Randomized-Nyström spectral preconditioner for the Dual PCG operator
+/// `A = P_0 (G^T G) P_0 + lambda_use * I_n` using a single BLAS-3 pass over
+/// uniformly strided individual markers (up to `~16,384` independent genome-wide loci;
+/// zero `N x N` GRM allocation).
+#[allow(clippy::too_many_arguments)]
+fn build_rrblup_dual_nystrom_preconditioner(
+    source: &mut RrblupPcgSource<'_>,
+    n_samples: usize,
+    n_train: usize,
+    m: usize,
+    row_flip: &[bool],
+    row_mean: &[f32],
+    row_inv_sd: &[f32],
+    sample_idx: &[usize],
+    full_sample_fast: bool,
+    packed_row_indices: Option<&[usize]>,
+    lambda_use: f32,
+    rank: usize,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) -> Result<Option<NystromPreconditioner>, String> {
+    if n_train < 4 || m == 0 || rank == 0 || !lambda_use.is_finite() || lambda_use <= 0.0 {
+        return Ok(None);
+    }
+    let eff_r = rank.min(n_train.saturating_sub(1));
+    if eff_r == 0 {
+        return Ok(None);
+    }
+
+    let omega_t = generate_orthonormal_omega_t(n_train, eff_r, 0x4A41_4E55_5358_0001_u64);
+    // Center each row of Omega^T in f32: omega_c_t = (P_0 Omega)^T (eff_r x n_train).
+    let mut omega_c_t_f32 = vec![0.0_f32; eff_r * n_train];
+    let inv_n = 1.0_f64 / (n_train as f64);
+    for k in 0..eff_r {
+        let src = &omega_t[k * n_train..(k + 1) * n_train];
+        let dst = &mut omega_c_t_f32[k * n_train..(k + 1) * n_train];
+        let mean = src.iter().sum::<f64>() * inv_n;
+        for i in 0..n_train {
+            dst[i] = (src[i] - mean) as f32;
+        }
+    }
+
+    // Sample uniformly strided individual markers across the full genome so that
+    // high-density WGS panels (e.g. 8-12M SNPs) contribute ~16,384 LD-independent
+    // loci rather than a few dozen contiguous LD blocks.
+    const TARGET_SKETCH_SNPS: usize = 16_384;
+    const CHUNK_ROWS: usize = 512;
+    let stride = (m / TARGET_SKETCH_SNPS).max(1);
+    let sampled_active: Vec<usize> = (0..m).step_by(stride).collect();
+    let total_sampled = sampled_active.len();
+    if total_sampled == 0 {
+        return Ok(None);
+    }
+
+    let max_rows = CHUNK_ROWS.min(total_sampled);
+    let code4_lut = &packed_byte_lut().code4;
+    let mut blk_buf = vec![0.0_f32; max_rows * n_train];
+    let mut z_buf = vec![0.0_f32; max_rows * eff_r];
+    let mut y_blk_f32 = vec![0.0_f32; eff_r * n_train];
+    let mut y_t_f64 = vec![0.0_f64; eff_r * n_train];
+
+    let mut chunk_src_rows: Vec<usize> = Vec::with_capacity(max_rows);
+    let mut chunk_flip: Vec<bool> = Vec::with_capacity(max_rows);
+    let mut chunk_mean: Vec<f32> = Vec::with_capacity(max_rows);
+    let mut chunk_inv_sd: Vec<f32> = Vec::with_capacity(max_rows);
+    let mut rel_indices: Vec<usize> = Vec::with_capacity(max_rows);
+
+    for chunk in sampled_active.chunks(CHUNK_ROWS) {
+        let cur_rows = chunk.len();
+        chunk_src_rows.clear();
+        chunk_flip.clear();
+        chunk_mean.clear();
+        chunk_inv_sd.clear();
+        for &active_idx in chunk {
+            let src_idx = packed_row_indices
+                .map(|idx| idx[active_idx])
+                .unwrap_or(active_idx);
+            chunk_src_rows.push(src_idx);
+            chunk_flip.push(row_flip[active_idx]);
+            chunk_mean.push(row_mean[active_idx]);
+            chunk_inv_sd.push(row_inv_sd[active_idx]);
+        }
+
+        let blk_slice = &mut blk_buf[..cur_rows * n_train];
+        match source {
+            RrblupPcgSource::Resident {
+                packed_flat,
+                bytes_per_snp,
+            } => decode_standardized_packed_block_rows_f32(
+                packed_flat,
+                *bytes_per_snp,
+                n_samples,
+                &chunk_flip,
+                &chunk_mean,
+                &chunk_inv_sd,
+                sample_idx,
+                full_sample_fast,
+                Some(chunk_src_rows.as_slice()),
+                0usize,
+                blk_slice,
+                code4_lut,
+                pool,
+            )?,
+            RrblupPcgSource::Windowed {
+                matrix,
+                bytes_per_snp,
+            } => {
+                rel_indices.clear();
+                let packed_slice = matrix.prepare_source_rows(&chunk_src_rows, &mut rel_indices)?;
+                decode_prepared_additive_block_packed_f32(
+                    packed_slice,
+                    *bytes_per_snp,
+                    n_samples,
+                    &chunk_flip,
+                    &chunk_mean,
+                    &chunk_inv_sd,
+                    sample_idx,
+                    full_sample_fast,
+                    None,
+                    Some(rel_indices.as_slice()),
+                    0usize,
+                    cur_rows,
+                    blk_slice,
+                    pool,
+                )?;
+            }
+        }
+
+        let z_slice = &mut z_buf[..cur_rows * eff_r];
+        unsafe {
+            // Z (cur_rows x eff_r) = blk (cur_rows x n_train) * omega_c_t_f32^T (n_train x eff_r)
+            cblas_sgemm_dispatch(
+                CBLAS_ROW_MAJOR,
+                CBLAS_NO_TRANS,
+                CBLAS_TRANS,
+                cur_rows as CblasInt,
+                eff_r as CblasInt,
+                n_train as CblasInt,
+                1.0_f32,
+                blk_slice.as_ptr(),
+                n_train as CblasInt,
+                omega_c_t_f32.as_ptr(),
+                n_train as CblasInt,
+                0.0_f32,
+                z_slice.as_mut_ptr(),
+                eff_r as CblasInt,
+            );
+            // Y_blk^T (eff_r x n_train) = Z^T (eff_r x cur_rows) * blk (cur_rows x n_train)
+            cblas_sgemm_dispatch(
+                CBLAS_ROW_MAJOR,
+                CBLAS_TRANS,
+                CBLAS_NO_TRANS,
+                eff_r as CblasInt,
+                n_train as CblasInt,
+                cur_rows as CblasInt,
+                1.0_f32,
+                z_slice.as_ptr(),
+                eff_r as CblasInt,
+                blk_slice.as_ptr(),
+                n_train as CblasInt,
+                0.0_f32,
+                y_blk_f32.as_mut_ptr(),
+                n_train as CblasInt,
+            );
+        }
+        for (dst, &src) in y_t_f64.iter_mut().zip(y_blk_f32.iter()) {
+            *dst += src as f64;
+        }
+    }
+
+    // Scale to full marker count and apply left centering P_0 to each row of Y^T.
+    let scale = (m as f64) / (total_sampled as f64);
+    for k in 0..eff_r {
+        let row = &mut y_t_f64[k * n_train..(k + 1) * n_train];
+        let mean = row.iter().sum::<f64>() * inv_n;
+        for v in row.iter_mut() {
+            *v = (*v - mean) * scale;
+        }
+    }
+
+    let precond =
+        NystromPreconditioner::from_sketch(&omega_t, &y_t_f64, n_train, eff_r, lambda_use as f64)?;
+    if precond.eff_rank() == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(precond))
+    }
+}
+
+/// Builds per-task `NystromPreconditioner`s for a batch of Dual PCG tasks (e.g. CV folds)
+/// in a **single shared decode pass** over ~16,384 uniformly strided genome-wide SNPs.
+#[allow(clippy::too_many_arguments)]
+fn build_rrblup_dual_nystrom_preconditioners_batch(
+    matrix: &mut WindowedBedMatrix,
+    n_samples: usize,
+    bytes_per_snp: usize,
+    m: usize,
+    row_flip: &[bool],
+    row_mean: &[f32],
+    row_inv_sd: &[f32],
+    packed_row_indices: Option<&[usize]>,
+    tasks: &[BatchPcgTask],
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) -> Result<Vec<Option<NystromPreconditioner>>, String> {
+    let k_tasks = tasks.len();
+    if k_tasks == 0 || m == 0 || n_samples == 0 {
+        return Ok(vec![None; k_tasks]);
+    }
+    let ranks: Vec<Option<usize>> = tasks
+        .iter()
+        .map(|t| {
+            if !t.lambda_use.is_finite() || t.lambda_use <= 0.0 {
+                None
+            } else {
+                rrblup_dual_nystrom_rank_from_env(t.train_idx.len(), m)
+            }
+        })
+        .collect();
+    if ranks.iter().all(|r| r.is_none()) {
+        return Ok(vec![None; k_tasks]);
+    }
+
+    const TARGET_SKETCH_SNPS: usize = 16_384;
+    const CHUNK_ROWS: usize = 512;
+    let stride = (m / TARGET_SKETCH_SNPS).max(1);
+    let sampled_active: Vec<usize> = (0..m).step_by(stride).collect();
+    let total_sampled = sampled_active.len();
+    if total_sampled == 0 {
+        return Ok(vec![None; k_tasks]);
+    }
+
+    struct TaskSketch {
+        task_idx: usize,
+        n_train: usize,
+        eff_r: usize,
+        lambda_use: f64,
+        omega_t: Vec<f64>,
+        omega_full_t_f32: Vec<f32>,
+        y_t_f64: Vec<f64>,
+    }
+
+    let mut sketches: Vec<TaskSketch> = Vec::with_capacity(k_tasks);
+    let mut max_eff_r = 0usize;
+    for (c, task) in tasks.iter().enumerate() {
+        let Some(rank) = ranks[c] else {
+            continue;
+        };
+        let n_c = task.train_idx.len();
+        let eff_r = rank.min(n_c.saturating_sub(1));
+        if eff_r == 0 {
+            continue;
+        }
+        max_eff_r = max_eff_r.max(eff_r);
+        let omega_t =
+            generate_orthonormal_omega_t(n_c, eff_r, 0x4A41_4E55_5358_0001_u64 ^ (c as u64));
+        let mut omega_full_t_f32 = vec![0.0_f32; eff_r * n_samples];
+        let inv_n = 1.0_f64 / (n_c as f64);
+        for row_k in 0..eff_r {
+            let src = &omega_t[row_k * n_c..(row_k + 1) * n_c];
+            let mean = src.iter().sum::<f64>() * inv_n;
+            let dst = &mut omega_full_t_f32[row_k * n_samples..(row_k + 1) * n_samples];
+            for (i, &sid) in task.train_idx.iter().enumerate() {
+                dst[sid] += (src[i] - mean) as f32;
+            }
+        }
+        sketches.push(TaskSketch {
+            task_idx: c,
+            n_train: n_c,
+            eff_r,
+            lambda_use: task.lambda_use as f64,
+            omega_t,
+            omega_full_t_f32,
+            y_t_f64: vec![0.0_f64; eff_r * n_c],
+        });
+    }
+    if sketches.is_empty() {
+        return Ok(vec![None; k_tasks]);
+    }
+
+    let max_rows = CHUNK_ROWS.min(total_sampled);
+    let full_sample_idx: Vec<usize> = (0..n_samples).collect();
+    let mut blk_buf = vec![0.0_f32; max_rows * n_samples];
+    let mut z_buf = vec![0.0_f32; max_rows * max_eff_r];
+    let mut y_full_f32 = vec![0.0_f32; max_eff_r * n_samples];
+
+    let mut chunk_src_rows: Vec<usize> = Vec::with_capacity(max_rows);
+    let mut chunk_flip: Vec<bool> = Vec::with_capacity(max_rows);
+    let mut chunk_mean: Vec<f32> = Vec::with_capacity(max_rows);
+    let mut chunk_inv_sd: Vec<f32> = Vec::with_capacity(max_rows);
+    let mut rel_indices: Vec<usize> = Vec::with_capacity(max_rows);
+
+    for chunk in sampled_active.chunks(CHUNK_ROWS) {
+        let cur_rows = chunk.len();
+        chunk_src_rows.clear();
+        chunk_flip.clear();
+        chunk_mean.clear();
+        chunk_inv_sd.clear();
+        for &active_idx in chunk {
+            let src_idx = packed_row_indices
+                .map(|idx| idx[active_idx])
+                .unwrap_or(active_idx);
+            chunk_src_rows.push(src_idx);
+            chunk_flip.push(row_flip[active_idx]);
+            chunk_mean.push(row_mean[active_idx]);
+            chunk_inv_sd.push(row_inv_sd[active_idx]);
+        }
+
+        let blk_slice = &mut blk_buf[..cur_rows * n_samples];
+        rel_indices.clear();
+        let packed_slice = matrix.prepare_source_rows(&chunk_src_rows, &mut rel_indices)?;
+        decode_prepared_additive_block_packed_f32(
+            packed_slice,
+            bytes_per_snp,
+            n_samples,
+            &chunk_flip,
+            &chunk_mean,
+            &chunk_inv_sd,
+            &full_sample_idx,
+            true,
+            None,
+            Some(rel_indices.as_slice()),
+            0usize,
+            cur_rows,
+            blk_slice,
+            pool,
+        )?;
+
+        for sk in sketches.iter_mut() {
+            let eff_r = sk.eff_r;
+            let z_slice = &mut z_buf[..cur_rows * eff_r];
+            let y_slice = &mut y_full_f32[..eff_r * n_samples];
+            unsafe {
+                cblas_sgemm_dispatch(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_NO_TRANS,
+                    CBLAS_TRANS,
+                    cur_rows as CblasInt,
+                    eff_r as CblasInt,
+                    n_samples as CblasInt,
+                    1.0_f32,
+                    blk_slice.as_ptr(),
+                    n_samples as CblasInt,
+                    sk.omega_full_t_f32.as_ptr(),
+                    n_samples as CblasInt,
+                    0.0_f32,
+                    z_slice.as_mut_ptr(),
+                    eff_r as CblasInt,
+                );
+                cblas_sgemm_dispatch(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_TRANS,
+                    CBLAS_NO_TRANS,
+                    eff_r as CblasInt,
+                    n_samples as CblasInt,
+                    cur_rows as CblasInt,
+                    1.0_f32,
+                    z_slice.as_ptr(),
+                    eff_r as CblasInt,
+                    blk_slice.as_ptr(),
+                    n_samples as CblasInt,
+                    0.0_f32,
+                    y_slice.as_mut_ptr(),
+                    n_samples as CblasInt,
+                );
+            }
+            let train_idx = &tasks[sk.task_idx].train_idx;
+            let n_c = sk.n_train;
+            for row_k in 0..eff_r {
+                let src_row = &y_slice[row_k * n_samples..(row_k + 1) * n_samples];
+                let dst_row = &mut sk.y_t_f64[row_k * n_c..(row_k + 1) * n_c];
+                for (i, &sid) in train_idx.iter().enumerate() {
+                    dst_row[i] += src_row[sid] as f64;
+                }
+            }
+        }
+    }
+
+    let scale = (m as f64) / (total_sampled as f64);
+    let mut out: Vec<Option<NystromPreconditioner>> = vec![None; k_tasks];
+    for mut sk in sketches {
+        let inv_n = 1.0_f64 / (sk.n_train as f64);
+        for row_k in 0..sk.eff_r {
+            let row = &mut sk.y_t_f64[row_k * sk.n_train..(row_k + 1) * sk.n_train];
+            let mean = row.iter().sum::<f64>() * inv_n;
+            for v in row.iter_mut() {
+                *v = (*v - mean) * scale;
+            }
+        }
+        let precond = NystromPreconditioner::from_sketch(
+            &sk.omega_t,
+            &sk.y_t_f64,
+            sk.n_train,
+            sk.eff_r,
+            sk.lambda_use,
+        )?;
+        if precond.eff_rank() > 0 {
+            out[sk.task_idx] = Some(precond);
+        }
+    }
+    Ok(out)
+}
+
+impl RrblupDualFusedPcgOperator<'_> {
+    fn build_nystrom_preconditioner_with_rank(
+        &mut self,
+        rank: usize,
+    ) -> Result<Option<NystromPreconditioner>, String> {
+        let padded_n = self.bytes_per_snp.saturating_mul(4);
+        let full_sample_fast = is_identity_indices(self.sample_idx, padded_n);
+        build_rrblup_dual_nystrom_preconditioner(
+            &mut self.source,
+            padded_n,
+            self.n_train,
+            self.m,
+            self.row_flip,
+            self.row_mean,
+            self.row_inv_sd,
+            self.sample_idx,
+            full_sample_fast,
+            self.packed_row_indices,
+            self.lambda_use,
+            rank,
+            self.pool,
+        )
+    }
+
+    fn build_nystrom_preconditioner(&mut self) -> Result<Option<NystromPreconditioner>, String> {
+        let Some(rank) = rrblup_dual_nystrom_rank_from_env(self.n_train, self.m) else {
+            return Ok(None);
+        };
+        self.build_nystrom_preconditioner_with_rank(rank)
+    }
+}
+
+impl RrblupDualPcgOperator<'_> {
+    fn build_nystrom_preconditioner(&mut self) -> Result<Option<NystromPreconditioner>, String> {
+        let Some(rank) = rrblup_dual_nystrom_rank_from_env(self.n_train, self.m) else {
+            return Ok(None);
+        };
+        build_rrblup_dual_nystrom_preconditioner(
+            &mut self.source,
+            self.n_samples,
+            self.n_train,
+            self.m,
+            self.row_flip,
+            self.row_mean,
+            self.row_inv_sd,
+            self.sample_idx,
+            self.full_sample_fast,
+            self.packed_row_indices,
+            self.lambda_use,
+            rank,
+            self.pool,
+        )
+    }
+}
+
+impl RrblupDualAnyPcgOperator<'_> {
+    fn build_nystrom_preconditioner(&mut self) -> Result<Option<NystromPreconditioner>, String> {
+        match self {
+            Self::Block(inner) => inner.build_nystrom_preconditioner(),
+            Self::Fused(inner) => inner.build_nystrom_preconditioner(),
         }
     }
 }
@@ -6949,18 +7443,41 @@ fn rrblup_pcg_bed_impl<'py>(
                         ),
                         RrblupDualAnyPcgOperator::Block(_) => None,
                     };
+                    let mut precond_tag = "identity".to_string();
                     let pcg_res = match gpu_direct {
                         Some(res) => res?,
-                        None => pcg_solve(
-                            &y_center_f32,
-                            None,
-                            max_iter,
-                            tol_use,
-                            1e-20_f64,
-                            &mut dual_op,
-                            IdentityPreconditioner,
-                            on_dual_iter,
-                        )?,
+                        None => {
+                            let t_precond = Instant::now();
+                            let nystrom_precond = dual_op.build_nystrom_preconditioner()?;
+                            if let Some(mut precond) = nystrom_precond {
+                                precond_tag = format!(
+                                    "nystrom(r={},build={:.1}ms)",
+                                    precond.eff_rank(),
+                                    t_precond.elapsed().as_secs_f64() * 1000.0
+                                );
+                                pcg_solve(
+                                    &y_center_f32,
+                                    None,
+                                    max_iter,
+                                    tol_use,
+                                    1e-20_f64,
+                                    &mut dual_op,
+                                    &mut precond,
+                                    on_dual_iter,
+                                )?
+                            } else {
+                                pcg_solve(
+                                    &y_center_f32,
+                                    None,
+                                    max_iter,
+                                    tol_use,
+                                    1e-20_f64,
+                                    &mut dual_op,
+                                    IdentityPreconditioner,
+                                    on_dual_iter,
+                                )?
+                            }
+                        }
                     };
                     let converged = pcg_res.converged;
                     let iters_done = pcg_res.iters;
@@ -6988,7 +7505,7 @@ fn rrblup_pcg_bed_impl<'py>(
                                 acc.gpu_fallback_chunks,
                             );
                             eprintln!(
-                                "rrBLUP-PCG(dual) stage timing final iter={}/{} decode={:.3}s ({:.1}%) xmul={:.3}s ({:.1}%) xtmul={:.3}s ({:.1}%) update={:.3}s ({:.1}%) callback={:.3}s ({:.1}%) total={:.3}s bed2bit_gpu={}",
+                                "rrBLUP-PCG(dual) stage timing final iter={}/{} decode={:.3}s ({:.1}%) xmul={:.3}s ({:.1}%) xtmul={:.3}s ({:.1}%) update={:.3}s ({:.1}%) callback={:.3}s ({:.1}%) total={:.3}s precond={} bed2bit_gpu={}",
                                 iters_done,
                                 max_iter,
                                 decode_s,
@@ -7002,6 +7519,7 @@ fn rrblup_pcg_bed_impl<'py>(
                                 cb_s,
                                 pct(cb_s),
                                 elapsed,
+                                precond_tag,
                                 gpu_tag
                             );
                         }
@@ -7791,21 +8309,40 @@ fn solve_single_batch_task_fallback(
         &mut sum_ss_global,
         &mut sum_ss_captured,
     )?;
-    let pcg_res = pcg_solve(
-        &task.y_center_f32,
-        None,
-        max_iter,
-        tol_use,
-        1e-20_f64,
-        &mut op,
-        IdentityPreconditioner,
-        |iters_now, _iters_max, _rel_res_now| {
-            if (iters_now & 7) == 0 {
-                check_ctrlc()?;
-            }
-            Ok(())
-        },
-    )?;
+    let nystrom_precond = op.build_nystrom_preconditioner()?;
+    let pcg_res = if let Some(mut precond) = nystrom_precond {
+        pcg_solve(
+            &task.y_center_f32,
+            None,
+            max_iter,
+            tol_use,
+            1e-20_f64,
+            &mut op,
+            &mut precond,
+            |iters_now, _iters_max, _rel_res_now| {
+                if (iters_now & 7) == 0 {
+                    check_ctrlc()?;
+                }
+                Ok(())
+            },
+        )?
+    } else {
+        pcg_solve(
+            &task.y_center_f32,
+            None,
+            max_iter,
+            tol_use,
+            1e-20_f64,
+            &mut op,
+            IdentityPreconditioner,
+            |iters_now, _iters_max, _rel_res_now| {
+                if (iters_now & 7) == 0 {
+                    check_ctrlc()?;
+                }
+                Ok(())
+            },
+        )?
+    };
     let alpha_raw = pcg_res.x;
     let alpha_mean = if n_train > 0 {
         (alpha_raw.iter().map(|&v| v as f64).sum::<f64>() / (n_train as f64)) as f32
@@ -8437,6 +8974,9 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
     let mut q_full = vec![0.0_f32; padded_n.saturating_mul(planned_k)];
     let mut u_full_f64 = vec![0.0_f64; padded_n.saturating_mul(planned_k)];
     let mut iter0_ss_secs = 0.0_f64;
+    let mut precond_secs = 0.0_f64;
+    let mut precond_active_count = 0usize;
+    let mut max_iters_done = 0usize;
     let mut pcg_solve_secs = 0.0_f64;
     let mut recover_secs = 0.0_f64;
     let tiny_use = 1e-20_f64;
@@ -8510,10 +9050,27 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
             continue;
         }
 
-        // Independent per-column CG state matching `pcg_solve_into` step-for-step.
+        // Independent per-column PCG state matching `pcg_solve_into` step-for-step.
+        let t_precond = Instant::now();
+        let mut precond_list = build_rrblup_dual_nystrom_preconditioners_batch(
+            &mut matrix,
+            n_samples,
+            bytes_per_snp,
+            m,
+            row_flip,
+            row_mean,
+            row_inv_sd,
+            packed_row_indices,
+            chunk_tasks,
+            pool_ref,
+        )?;
+        precond_secs += t_precond.elapsed().as_secs_f64();
+        precond_active_count += precond_list.iter().filter(|p| p.is_some()).count();
+
         let t_cg = stage_timing.then(Instant::now);
         let mut x_list: Vec<Vec<f32>> = Vec::with_capacity(k);
         let mut r_list: Vec<Vec<f32>> = Vec::with_capacity(k);
+        let mut z_list: Vec<Vec<f32>> = Vec::with_capacity(k);
         let mut p_list: Vec<Vec<f32>> = Vec::with_capacity(k);
         let mut ap_list: Vec<Vec<f32>> = Vec::with_capacity(k);
         let mut denom_b_list: Vec<f64> = Vec::with_capacity(k);
@@ -8531,11 +9088,20 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
                 return Err("PCG invalid RHS norm.".to_string());
             }
             let denom_b = bnorm.max(1e-12_f64);
-            let rz_old = vec_dot_f32_f64(b, b);
-            let rel_res = (rz_old.sqrt() / denom_b).max(0.0_f64);
+            let rr0 = vec_dot_f32_f64(b, b);
+            let rel_res = (rr0.sqrt() / denom_b).max(0.0_f64);
+            let mut z = vec![0.0_f32; n_c];
+            let (p_init, rz_old) = if let Some(ref mut precond) = precond_list[c] {
+                precond.apply(b, &mut z)?;
+                let rz0 = vec_dot_f32_f64(b, &z);
+                (z.clone(), rz0)
+            } else {
+                (b.clone(), rr0)
+            };
             x_list.push(vec![0.0_f32; n_c]);
             r_list.push(b.clone());
-            p_list.push(b.clone());
+            z_list.push(z);
+            p_list.push(p_init);
             ap_list.push(vec![0.0_f32; n_c]);
             denom_b_list.push(denom_b);
             rz_old_list.push(rz_old);
@@ -8935,21 +9501,38 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
                     x[i] += alpha * p[i];
                     r[i] -= alpha * ap[i];
                 }
-                let rz_new = vec_dot_f32_f64(r, r);
-                let rel_res = (rz_new.sqrt() / denom_b_list[c]).max(0.0_f64);
+                let rr_new = vec_dot_f32_f64(r, r);
+                let rel_res = (rr_new.sqrt() / denom_b_list[c]).max(0.0_f64);
                 rel_res_list[c] = rel_res;
                 iters_list[c] = it + 1;
+                if it + 1 > max_iters_done {
+                    max_iters_done = it + 1;
+                }
                 if rel_res.is_finite() && rel_res <= tol_use {
                     converged_list[c] = true;
                     continue;
                 }
+                let (rz_new, use_z) = if let Some(ref mut precond) = precond_list[c] {
+                    let z = &mut z_list[c];
+                    precond.apply(r, z)?;
+                    (vec_dot_f32_f64(r, z), true)
+                } else {
+                    (rr_new, false)
+                };
                 if !rz_new.is_finite() || rz_new <= tiny_use {
                     continue;
                 }
                 let beta = (rz_new / rz_old_list[c].max(tiny_use)) as f32;
                 let p_mut = &mut p_list[c];
-                for i in 0..n_c {
-                    p_mut[i] = r[i] + beta * p_mut[i];
+                if use_z {
+                    let z = &z_list[c];
+                    for i in 0..n_c {
+                        p_mut[i] = z[i] + beta * p_mut[i];
+                    }
+                } else {
+                    for i in 0..n_c {
+                        p_mut[i] = r[i] + beta * p_mut[i];
+                    }
                 }
                 rz_old_list[c] = rz_new;
                 next_active.push(c);
@@ -9314,12 +9897,24 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
         } else {
             format!("{}_stream", ctx.backend_tag())
         };
+        let precond_tag = if precond_active_count > 0 {
+            format!(
+                "nystrom({}/{},build={:.1}ms)",
+                precond_active_count,
+                tasks.len(),
+                precond_secs * 1000.0
+            )
+        } else {
+            "identity".to_string()
+        };
         eprintln!(
-            "rrBLUP-PCG(dual-batch) api breakdown k={} chunk_k={} gpu_upload={:.3}s iter0_ss={:.3}s pcg_solve={:.3}s recover_beta={:.3}s api_total={:.3}s bed2bit_gpu={}",
+            "rrBLUP-PCG(dual-batch) api breakdown k={} chunk_k={} max_iter_done={} gpu_upload={:.3}s iter0_ss={:.3}s precond={} pcg_solve={:.3}s recover_beta={:.3}s api_total={:.3}s bed2bit_gpu={}",
             tasks.len(),
             planned_k,
+            max_iters_done,
             upload_secs,
             iter0_ss_secs,
+            precond_tag,
             pcg_solve_secs,
             recover_secs,
             api_total,
@@ -13513,5 +14108,178 @@ mod tests {
 
         clear_rrblup_gpu_resident_cache();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dual_fused_nystrom_preconditioner_matches_identity_and_reduces_iters() {
+        // Build a synthetic structured 2-bit packed genotype panel (N=160, M=512)
+        // with 6 strong population structure clusters so the dual system is ill-conditioned.
+        let n_samples = 160usize;
+        let m = 512usize;
+        let bytes_per_snp = n_samples.div_ceil(4);
+        let mut packed = vec![0u8; m * bytes_per_snp];
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next_u64 = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng
+        };
+
+        // 6 subpopulation allele frequencies per SNP.
+        let mut row_mean = vec![0.0_f32; m];
+        let mut row_inv_sd = vec![0.0_f32; m];
+        let row_flip = vec![false; m];
+        for snp in 0..m {
+            let mut pop_p = [0.5_f64; 6];
+            for p in pop_p.iter_mut() {
+                let u = ((next_u64() >> 11) as f64) / ((1u64 << 53) as f64);
+                *p = 0.08 + 0.84 * u;
+            }
+            let mut sum_g = 0.0_f64;
+            let mut sum_sq = 0.0_f64;
+            let row_off = snp * bytes_per_snp;
+            for i in 0..n_samples {
+                let pop = (i * 6) / n_samples;
+                let p = pop_p[pop];
+                let u1 = ((next_u64() >> 11) as f64) / ((1u64 << 53) as f64);
+                let u2 = ((next_u64() >> 11) as f64) / ((1u64 << 53) as f64);
+                let g = usize::from(u1 < p) + usize::from(u2 < p);
+                // PLINK BED encoding: 0 -> 0b11 (hom A2), 1 -> 0b10 (het), 2 -> 0b00 (hom A1)
+                let code: u8 = match g {
+                    0 => 0b11,
+                    1 => 0b10,
+                    _ => 0b00,
+                };
+                packed[row_off + (i / 4)] |= code << ((i % 4) * 2);
+                let gf = g as f64;
+                sum_g += gf;
+                sum_sq += gf * gf;
+            }
+            let mean = sum_g / (n_samples as f64);
+            let var = (sum_sq / (n_samples as f64) - mean * mean).max(0.0);
+            row_mean[snp] = mean as f32;
+            row_inv_sd[snp] = if var > 1e-6 {
+                (1.0 / var.sqrt()) as f32
+            } else {
+                0.0_f32
+            };
+        }
+
+        let train_idx: Vec<usize> = (0..n_samples).collect();
+        let mut y_center = vec![0.0_f32; n_samples];
+        let mut y_sum = 0.0_f64;
+        for (i, slot) in y_center.iter_mut().enumerate() {
+            let pop = ((i * 6) / n_samples) as f64;
+            let noise = (((next_u64() >> 11) as f64) / ((1u64 << 53) as f64) - 0.5) * 0.6;
+            let v = (pop - 2.5) * 1.2 + noise;
+            *slot = v as f32;
+            y_sum += v;
+        }
+        let y_mean = (y_sum / (n_samples as f64)) as f32;
+        for slot in y_center.iter_mut() {
+            *slot -= y_mean;
+        }
+
+        // High heritability (h2 ~ 0.92 => lambda ~ 0.087 * m).
+        let lambda_use = (0.087 * (m as f64)) as f32;
+        let stage_accum = Mutex::new(PcgStageTimingAccum::default());
+
+        let mut ss_id = 0.0_f64;
+        let mut cap_id = false;
+        let mut op_id = RrblupDualFusedPcgOperator::new(
+            RrblupPcgSource::Resident {
+                packed_flat: &packed,
+                bytes_per_snp,
+            },
+            bytes_per_snp,
+            n_samples,
+            m,
+            &row_flip,
+            &row_mean,
+            &row_inv_sd,
+            &train_idx,
+            None,
+            128,
+            None,
+            lambda_use,
+            false,
+            &stage_accum,
+            &mut ss_id,
+            &mut cap_id,
+        )
+        .expect("build identity fused op");
+        let res_id = pcg_solve(
+            &y_center,
+            None,
+            300,
+            1e-6_f64,
+            1e-20_f64,
+            &mut op_id,
+            IdentityPreconditioner,
+            |_, _, _| Ok(()),
+        )
+        .expect("identity dual pcg");
+        assert!(res_id.converged);
+
+        let mut ss_ny = 0.0_f64;
+        let mut cap_ny = false;
+        let mut op_ny = RrblupDualFusedPcgOperator::new(
+            RrblupPcgSource::Resident {
+                packed_flat: &packed,
+                bytes_per_snp,
+            },
+            bytes_per_snp,
+            n_samples,
+            m,
+            &row_flip,
+            &row_mean,
+            &row_inv_sd,
+            &train_idx,
+            None,
+            128,
+            None,
+            lambda_use,
+            false,
+            &stage_accum,
+            &mut ss_ny,
+            &mut cap_ny,
+        )
+        .expect("build nystrom fused op");
+        let mut precond = op_ny
+            .build_nystrom_preconditioner_with_rank(32)
+            .expect("build nystrom precond")
+            .expect("nystrom precond should be Some");
+        assert!(precond.eff_rank() >= 6);
+        let res_ny = pcg_solve(
+            &y_center,
+            None,
+            300,
+            1e-6_f64,
+            1e-20_f64,
+            &mut op_ny,
+            &mut precond,
+            |_, _, _| Ok(()),
+        )
+        .expect("nystrom dual pcg");
+        assert!(res_ny.converged);
+        assert!(
+            res_ny.iters < res_id.iters,
+            "expected Nystrom PCG ({} iters) < Identity PCG ({} iters)",
+            res_ny.iters,
+            res_id.iters
+        );
+
+        // Compare mean-centered alpha_c solutions.
+        let mean_id = res_id.x.iter().map(|&v| v as f64).sum::<f64>() / (n_samples as f64);
+        let mean_ny = res_ny.x.iter().map(|&v| v as f64).sum::<f64>() / (n_samples as f64);
+        let max_diff = res_id
+            .x
+            .iter()
+            .zip(res_ny.x.iter())
+            .map(|(&a, &b)| ((a as f64 - mean_id) - (b as f64 - mean_ny)).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_diff < 1e-4,
+            "Nystrom and Identity dual solutions differ: max_diff={max_diff}"
+        );
     }
 }

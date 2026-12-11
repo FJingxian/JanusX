@@ -2688,7 +2688,7 @@ def run_qtn_segmented_lm_stage2(
     trait_ids: np.ndarray,
     base_cov: np.ndarray,
     qtn_preloaded_packed: dict[str, object],
-    qtn_tsv: str,
+    qtn_tsv: Optional[str],
     tmp_tsv: str,
     maf_threshold: float,
     max_missing_rate: float,
@@ -2701,6 +2701,7 @@ def run_qtn_segmented_lm_stage2(
     logger: Optional[logging.Logger] = None,
     use_spinner: bool = False,
     status_prefix: Optional[str] = None,
+    allow_empty_qtn: bool = False,
 ) -> tuple[int, int, int]:
     if not hasattr(jxrs, "lm_stream_bed_segments_compact_to_tsv"):
         raise RuntimeError("Rust extension missing compact stage2 LM streaming function; rebuild JanusX.")
@@ -2735,30 +2736,42 @@ def run_qtn_segmented_lm_stage2(
     qtn_desc = f"Preparing {status_prefix} QTN covariates" if status_prefix else ""
     qtn_task = _status_begin(qtn_desc)
     try:
-        qtn_rows = _read_qtn_rows(qtn_tsv)
-        if qtn_rows.empty:
-            raise ValueError(f"{stage_label} requires at least one pseudo-QTN row, but {qtn_tsv} is empty.")
-        _qtn_packed, _qtn_n, qtn_active_row_idx, _qtn_maf, _qtn_miss, _qtn_flip = _packed_ctx_active_view_for_gwas(
-            qtn_preloaded_packed["packed_ctx"]  # type: ignore[arg-type]
-        )
-        qtn_active_sel, qtn_meta = _selected_qtn_active_indices(
-            qtn_prefix=str(qtn_preloaded_packed["prefix"]),
-            qtn_active_row_idx=qtn_active_row_idx,
-            qtn_rows=qtn_rows,
-        )
-        if int(qtn_active_sel.shape[0]) == 0:
-            raise ValueError(
-                f"{stage_label} could not map pseudo-QTN rows from {qtn_tsv} back to the packed genotype."
+        if qtn_tsv is None:
+            if not allow_empty_qtn:
+                raise ValueError(f"{stage_label} requires a pseudo-QTN file path, but qtn_tsv is None.")
+            qtn_cov = np.empty((int(y_vec.shape[0]), 0), dtype=np.float64)
+            qtn_meta = []
+        else:
+            if not os.path.exists(qtn_tsv):
+                raise FileNotFoundError(
+                    f"{stage_label} expected pseudo-QTN file {qtn_tsv}, but it does not exist."
+                )
+            qtn_rows = _read_qtn_rows(qtn_tsv)
+            if qtn_rows.empty:
+                raise ValueError(
+                    f"{stage_label} requires at least one pseudo-QTN row, but {qtn_tsv} is empty."
+                )
+            _qtn_packed, _qtn_n, qtn_active_row_idx, _qtn_maf, _qtn_miss, _qtn_flip = _packed_ctx_active_view_for_gwas(
+                qtn_preloaded_packed["packed_ctx"]  # type: ignore[arg-type]
             )
-        qtn_cov = _decode_qtn_covariates(
-            qtn_preloaded_packed=qtn_preloaded_packed,
-            qtn_active_indices=qtn_active_sel,
-            trait_ids=np.asarray(trait_ids, dtype=str),
-        )
-        if int(qtn_cov.shape[1]) != int(len(qtn_meta)):
-            raise ValueError(
-                f"{stage_label} decoded QTN covariates shape mismatch: qtn_cov={int(qtn_cov.shape[1])}, meta={len(qtn_meta)}"
+            qtn_active_sel, qtn_meta = _selected_qtn_active_indices(
+                qtn_prefix=str(qtn_preloaded_packed["prefix"]),
+                qtn_active_row_idx=qtn_active_row_idx,
+                qtn_rows=qtn_rows,
             )
+            if int(qtn_active_sel.shape[0]) == 0:
+                raise ValueError(
+                    f"{stage_label} could not map pseudo-QTN rows from {qtn_tsv} back to the packed genotype."
+                )
+            qtn_cov = _decode_qtn_covariates(
+                qtn_preloaded_packed=qtn_preloaded_packed,
+                qtn_active_indices=qtn_active_sel,
+                trait_ids=np.asarray(trait_ids, dtype=str),
+            )
+            if int(qtn_cov.shape[1]) != int(len(qtn_meta)):
+                raise ValueError(
+                    f"{stage_label} decoded QTN covariates shape mismatch: qtn_cov={int(qtn_cov.shape[1])}, meta={len(qtn_meta)}"
+                )
         base_design = np.ascontiguousarray(
             np.concatenate(
                 [
@@ -2769,7 +2782,11 @@ def run_qtn_segmented_lm_stage2(
             ),
             dtype=np.float64,
         )
-        windows = _qtn_windows_from_meta(qtn_meta, qtn_cov, _farmcpu_final_window_bp_from_args(args_obj))
+        windows = (
+            _qtn_windows_from_meta(qtn_meta, qtn_cov, _farmcpu_final_window_bp_from_args(args_obj))
+            if qtn_meta
+            else []
+        )
         context_exclude_qtn: list[list[int]] = [[]]
         for w in windows:
             qpos = sorted(set(int(x) for x in list(w.get("qtn_positions", []))))
@@ -5752,12 +5769,40 @@ def run_algwas_packed_fullrank(
             )
         sample_idx_trait = np.ascontiguousarray(sample_map[keep_idx], dtype=np.int64)
 
+        import uuid
+
         pname_tag = _safe_trait_file_label(pname)
         out_tsv = f"{outprefix}.{pname_tag}.algwas.tsv"
-        tmp_tsv = _gwas_result_tmp_path(out_tsv)
+        out_stem, out_suffix = os.path.splitext(str(out_tsv))
+        out_parent = os.path.dirname(str(out_tsv)) or os.curdir
+        os.makedirs(out_parent, mode=0o755, exist_ok=True)
+        tmp_tsv = ""
+        run_uid = ""
+        for _ in range(1000):
+            run_uid = f"{os.getpid()}.{uuid.uuid4().hex}"
+            candidate_tmp = f"{out_stem}.tmp.{run_uid}{out_suffix}"
+            try:
+                _fd = os.open(
+                    candidate_tmp,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0),
+                    0o644,
+                )
+            except FileExistsError:
+                continue
+            os.close(_fd)
+            tmp_tsv = candidate_tmp
+            break
+        if not tmp_tsv:
+            tmp_tsv = _gwas_result_tmp_path(out_tsv)
+            run_uid = f"{os.getpid()}.{uuid.uuid4().hex}"
         pseudo_tsv_hint = f"{outprefix}.{pname_tag}.algwas.qtn"
+        tmp_pseudo_tsv_hint = f"{tmp_tsv}.qtn"
+        _cleanup_gwas_result_tmp(tmp_pseudo_tsv_hint)
         stage1_tsv_hint = f"{os.path.splitext(out_tsv)[0]}.stage1"
-        tmp_stage1_tsv_hint = f"{tmp_tsv}.stage1.tsv"
+        tmp_stage1_tsv_hint = (
+            f"{tmp_tsv[:-4]}.stage1.tsv" if str(tmp_tsv).endswith(".tsv") else f"{tmp_tsv}.stage1.tsv"
+        )
+        _cleanup_gwas_result_tmp(tmp_stage1_tsv_hint)
 
         stage1_total = 256
         stage1_last_done = 0
@@ -5905,7 +5950,7 @@ def run_algwas_packed_fullrank(
                                         ),
                                     )
                                 ),
-                                "pseudo_tsv": str(pseudo_tsv_hint),
+                                "pseudo_tsv": str(tmp_pseudo_tsv_hint),
                             }
                         ]
                         _res = jxrs.gwas_packed_unified_to_tsv(
@@ -5963,7 +6008,7 @@ def run_algwas_packed_fullrank(
                         stage1_progress_callback=_algwas_stage1_progress,
                         threads=int(threads),
                         progress_callback=(None if qtn_stage_mode else _algwas_progress),
-                        pseudo_tsv=str(pseudo_tsv_hint),
+                        pseudo_tsv=str(tmp_pseudo_tsv_hint),
                         row_indices=packed_row_idx,
                         bed_prefix=str(prefix),
                         source_row_indices=source_row_idx_for_assoc,
@@ -5975,13 +6020,14 @@ def run_algwas_packed_fullrank(
                 stage1_secs = max(min(stage1_done_at, stage1_kernel_end) - stage_clock_t0, 0.0)
                 if qtn_stage_mode:
                     stage2_t0 = time.monotonic()
+                    stage2_qtn_tsv = str(tmp_pseudo_tsv_hint) if int(pseudo_rows) > 0 else None
                     kept_rows2, scan_rows2, qtn_used = run_qtn_segmented_lm_stage2(
                         main_prefix=str(main_prefix),
                         y_vec=y_vec,
                         trait_ids=trait_ids,
                         base_cov=x_cov,
                         qtn_preloaded_packed=qtn_preloaded_packed,  # type: ignore[arg-type]
-                        qtn_tsv=str(pseudo_tsv_hint),
+                        qtn_tsv=stage2_qtn_tsv,
                         tmp_tsv=str(tmp_tsv),
                         maf_threshold=float(maf_threshold),
                         max_missing_rate=float(max_missing_rate),
@@ -5994,6 +6040,7 @@ def run_algwas_packed_fullrank(
                         logger=logger,
                         use_spinner=False,
                         status_prefix="ALGWAS stage2",
+                        allow_empty_qtn=True,
                     )
                     stage2_secs = max(time.monotonic() - stage2_t0, 0.0)
                     pseudo_rows = int(max(pseudo_rows, qtn_used))
@@ -6026,14 +6073,93 @@ def run_algwas_packed_fullrank(
             if not gwas_ok:
                 _cleanup_gwas_result_tmp(tmp_tsv)
                 _cleanup_gwas_result_tmp(tmp_stage1_tsv_hint)
+                _cleanup_gwas_result_tmp(tmp_pseudo_tsv_hint)
 
+        if int(pseudo_rows) > 0:
+            try:
+                if not os.path.exists(tmp_pseudo_tsv_hint):
+                    raise FileNotFoundError(
+                        f"ALGWAS reported {int(pseudo_rows)} pseudo-QTNs, but temporary QTN file is missing: {tmp_pseudo_tsv_hint}"
+                    )
+                qtn_check_df = _read_qtn_rows(tmp_pseudo_tsv_hint)
+                if int(len(qtn_check_df)) != int(pseudo_rows):
+                    raise ValueError(
+                        f"ALGWAS reported {int(pseudo_rows)} pseudo-QTNs, but {tmp_pseudo_tsv_hint} has {int(len(qtn_check_df))} valid rows."
+                    )
+            except Exception:
+                _cleanup_gwas_result_tmp(tmp_tsv)
+                _cleanup_gwas_result_tmp(tmp_stage1_tsv_hint)
+                _cleanup_gwas_result_tmp(tmp_pseudo_tsv_hint)
+                raise
         gwas_secs = max(stage1_secs + stage2_secs, 0.0)
         if gwas_secs <= 0.0:
             gwas_secs = max(time.monotonic() - gwas_t0, 0.0)
-        _finalize_gwas_result_tsv(tmp_tsv, out_tsv, prefix, logger=logger)
+
+        from janusx.script._common.log import _process_file_lock
+
+        publish_lock_path = f"{out_tsv}.publish.lock"
+        with _process_file_lock(publish_lock_path):
+            has_stage1_tmp = os.path.exists(tmp_stage1_tsv_hint)
+            publish_targets: list[str] = [str(out_tsv), str(pseudo_tsv_hint)]
+            if has_stage1_tmp:
+                publish_targets.append(str(stage1_tsv_hint))
+            backup_run_tag = f"{os.getpid()}.{uuid.uuid4().hex}"
+            backups: list[tuple[str, str]] = []
+            published_targets: list[str] = []
+            try:
+                for idx, dst in enumerate(publish_targets):
+                    if os.path.exists(dst):
+                        bak = f"{tmp_tsv}.bak.{backup_run_tag}.{idx}"
+                        while os.path.exists(bak):
+                            bak = f"{tmp_tsv}.bak.{os.getpid()}.{uuid.uuid4().hex}.{idx}"
+                        os.replace(dst, bak)
+                        backups.append((dst, bak))
+                _finalize_gwas_result_tsv(tmp_tsv, out_tsv, prefix, logger=logger)
+                published_targets.append(str(out_tsv))
+                if has_stage1_tmp:
+                    _replace_file_with_retry(tmp_stage1_tsv_hint, stage1_tsv_hint)
+                    published_targets.append(str(stage1_tsv_hint))
+                if int(pseudo_rows) > 0:
+                    _replace_file_with_retry(tmp_pseudo_tsv_hint, pseudo_tsv_hint)
+                    published_targets.append(str(pseudo_tsv_hint))
+                else:
+                    _cleanup_gwas_result_tmp(tmp_pseudo_tsv_hint)
+            except Exception as publish_exc:
+                rollback_failures: list[str] = []
+                backed_up_dsts = {dst for dst, _ in backups}
+                for dst in reversed(published_targets):
+                    if dst not in backed_up_dsts and os.path.exists(dst):
+                        try:
+                            os.remove(dst)
+                        except OSError as rm_exc:
+                            rollback_failures.append(
+                                f"failed to remove partial output {os.path.abspath(dst)} ({rm_exc})"
+                            )
+                for dst, bak in reversed(backups):
+                    if os.path.exists(bak):
+                        try:
+                            os.replace(bak, dst)
+                        except OSError as restore_exc:
+                            rollback_failures.append(
+                                f"failed to restore {os.path.abspath(dst)} from preserved backup {os.path.abspath(bak)} ({restore_exc})"
+                            )
+                _cleanup_gwas_result_tmp(tmp_tsv)
+                _cleanup_gwas_result_tmp(tmp_stage1_tsv_hint)
+                _cleanup_gwas_result_tmp(tmp_pseudo_tsv_hint)
+                if rollback_failures:
+                    msg = (
+                        f"ALGWAS publish failed ({publish_exc}); rollback incomplete — "
+                        + "; ".join(rollback_failures)
+                    )
+                    if logger is not None:
+                        logger.error(msg)
+                    raise RuntimeError(msg) from publish_exc
+                raise
+            else:
+                for _, bak in backups:
+                    _cleanup_gwas_result_tmp(bak)
+
         saved_paths.append(str(out_tsv))
-        if os.path.exists(tmp_stage1_tsv_hint):
-            _replace_file_with_retry(tmp_stage1_tsv_hint, stage1_tsv_hint)
         if os.path.exists(stage1_tsv_hint):
             saved_paths.append(str(stage1_tsv_hint))
             _log_algwas_stage1_model_selection(logger, str(stage1_tsv_hint))

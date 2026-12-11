@@ -44,6 +44,7 @@ const DEFAULT_STAGE1_ACTIVE_TARGET_MB: usize = 1024usize;
 const DEFAULT_STAGE1_ACTIVE_MIN_ROWS: usize = 256usize;
 const DEFAULT_STAGE1_ALASSO_GAMMA: f32 = 1.0_f32;
 const DEFAULT_STAGE1_ALASSO_RIDGE_LAMBDA: f32 = 0.001_f32;
+const DEFAULT_STAGE1_ALASSO_RIDGE_TRACE_FRAC: f64 = 0.05_f64;
 const DEFAULT_STAGE1_ALASSO_WEIGHT_FLOOR: f32 = 1e-8_f32;
 const DEFAULT_STAGE1_ALASSO_WEIGHT_CAP: f32 = 1e8_f32;
 const DEFAULT_STAGE1_ALASSO_WEIGHT_SCREEN: usize = 20_000usize;
@@ -155,12 +156,28 @@ fn algwas_stage1_ebic_gamma() -> f64 {
 
 #[inline]
 fn algwas_stage1_site_cap(n: usize) -> usize {
-    let default_cap = ((n as f64).sqrt().floor() as usize).clamp(1usize, 50usize);
+    let default_cap = (((n as f64).sqrt() * 2.0_f64).floor() as usize).clamp(1usize, 100usize);
     std::env::var("JX_ALGWAS_STAGE1_SITE_CAP")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .filter(|&v| v > 0)
         .unwrap_or(default_cap)
+}
+
+#[inline]
+fn algwas_stage1_ridge_lambda(n_samples: usize, k_sel: usize, trace_xxt: f64) -> f64 {
+    let floor = DEFAULT_STAGE1_ALASSO_RIDGE_LAMBDA.max(1e-8_f32) as f64;
+    if let Some(override_lambda) = std::env::var("JX_ALGWAS_STAGE1_RIDGE_LAMBDA")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0_f64)
+    {
+        return override_lambda;
+    }
+    if k_sel <= n_samples || !trace_xxt.is_finite() || trace_xxt <= 0.0_f64 {
+        return floor;
+    }
+    (DEFAULT_STAGE1_ALASSO_RIDGE_TRACE_FRAC * trace_xxt).max(floor)
 }
 
 #[inline]
@@ -1023,9 +1040,9 @@ fn matvec_row_major(a: &[f64], dim: usize, rhs: &[f64], out: &mut [f64]) {
 }
 
 #[inline]
-fn pinv_xtx(xtx: &[f64], q: usize) -> Result<Vec<f64>, String> {
+fn pinv_xtx_with_rank(xtx: &[f64], q: usize) -> Result<(Vec<f64>, usize), String> {
     if q == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let a = DMatrix::<f64>::from_row_slice(q, q, xtx);
     let svd = a.svd(true, true);
@@ -1036,14 +1053,21 @@ fn pinv_xtx(xtx: &[f64], q: usize) -> Result<Vec<f64>, String> {
     let mut s_inv = DMatrix::<f64>::zeros(q, q);
     let smax = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
     let cutoff = 1e-12_f64 * smax.max(1.0_f64);
+    let mut rank = 0usize;
     for i in 0..q {
         let s = svd.singular_values[i];
         if s.is_finite() && s > cutoff {
             s_inv[(i, i)] = 1.0_f64 / s;
+            rank += 1;
         }
     }
     let v = vt.transpose();
-    Ok((v * s_inv * u.transpose()).as_slice().to_vec())
+    Ok(((v * s_inv * u.transpose()).as_slice().to_vec(), rank))
+}
+
+#[inline]
+fn pinv_xtx(xtx: &[f64], q: usize) -> Result<Vec<f64>, String> {
+    pinv_xtx_with_rank(xtx, q).map(|(inv, _)| inv)
 }
 
 #[inline]
@@ -1387,7 +1411,6 @@ fn compute_unified_alasso_init_with_pool_cap(
         });
     }
 
-    let ridge_lambda = DEFAULT_STAGE1_ALASSO_RIDGE_LAMBDA.max(1e-8_f32);
     let gamma = DEFAULT_STAGE1_ALASSO_GAMMA.max(1e-6_f32) as f64;
     let pool_cap = pool_cap_override
         .map(|cap| cap.clamp(1usize, n_features))
@@ -1446,11 +1469,13 @@ fn compute_unified_alasso_init_with_pool_cap(
         drop(chunk_f32);
         let mut x_sel = DMatrix::<f64>::from_vec(n_samples, k_sel, x64);
         residualize_dense_columns_in_place(&mut x_sel, proj, design.pool.as_ref())?;
+        let trace_xxt: f64 = x_sel.as_slice().iter().map(|&v| v * v).sum();
+        let ridge_lambda = algwas_stage1_ridge_lambda(n_samples, k_sel, trace_xxt);
         let y64: Vec<f64> = y_resid.iter().map(|&v| v as f64).collect();
         let beta_sel = msgps_alasso_weight_beta(
             &x_sel,
             &y64,
-            ridge_lambda as f64,
+            ridge_lambda,
             cfg.lasso
                 .max_pcg_iter
                 .max(DEFAULT_STAGE1_ALASSO_PCG_MAX_ITERS),
@@ -4519,11 +4544,6 @@ fn build_stage2_background_model(
     if n == 0 || q_sub == 0 {
         return Err("background model requires non-empty X".to_string());
     }
-    if n <= q_sub {
-        return Err(format!(
-            "n too small for background model: n={n}, q={q_sub}"
-        ));
-    }
     let mut xtx_sub = vec![0.0_f64; q_sub * q_sub];
     let mut xty_sub = vec![0.0_f64; q_sub];
     for (a, &col_a) in kept_cols.iter().enumerate() {
@@ -4532,7 +4552,15 @@ fn build_stage2_background_model(
             xtx_sub[a * q_sub + b] = xtx_full[col_a * q_total + col_b];
         }
     }
-    let ixx = pinv_xtx(&xtx_sub, q_sub)?;
+    let (ixx, eff_rank) = pinv_xtx_with_rank(&xtx_sub, q_sub)?;
+    if eff_rank == 0 {
+        return Err("background model has zero effective rank".to_string());
+    }
+    if n <= eff_rank {
+        return Err(format!(
+            "n too small for background model: n={n}, rank={eff_rank} (q={q_sub})"
+        ));
+    }
     let mut beta = vec![0.0_f64; q_sub];
     matvec_row_major(&ixx, q_sub, &xty_sub, &mut beta);
     let mut y_resid = vec![0.0_f64; n];
@@ -4552,7 +4580,7 @@ fn build_stage2_background_model(
         ixx,
         y_resid,
         rss,
-        df: (n as i32) - (q_sub as i32),
+        df: (n as i32) - (eff_rank as i32),
     })
 }
 
@@ -4945,6 +4973,9 @@ fn write_stage2_tsv_from_source(
                 4,
             )?)
         } else {
+            if std::path::Path::new(path).exists() {
+                let _ = std::fs::remove_file(path);
+            }
             None
         }
     } else {
@@ -6348,10 +6379,43 @@ mod tests {
 
     #[test]
     fn algwas_stage1_site_cap_default_matches_spec() {
-        assert_eq!(algwas_stage1_site_cap(1), 1);
-        assert_eq!(algwas_stage1_site_cap(12), 3);
-        assert_eq!(algwas_stage1_site_cap(144), 12);
-        assert_eq!(algwas_stage1_site_cap(10_000), 50);
+        assert_eq!(algwas_stage1_site_cap(0), 1);
+        assert_eq!(algwas_stage1_site_cap(1), 2);
+        assert_eq!(algwas_stage1_site_cap(12), 6);
+        assert_eq!(algwas_stage1_site_cap(144), 24);
+        assert_eq!(algwas_stage1_site_cap(1_400), 74);
+        assert_eq!(algwas_stage1_site_cap(10_000), 100);
+    }
+
+    #[test]
+    fn stage2_background_model_df_uses_effective_rank_for_collinear_covariates() {
+        let n = 10usize;
+        let y: Vec<f64> = (0..n)
+            .map(|i| 1.5_f64 + 0.7_f64 * (i as f64) + ((i % 3) as f64 - 1.0_f64) * 0.25_f64)
+            .collect();
+        let cov: Vec<f64> = (0..n).map(|i| (i as f64 - 4.5_f64) * 0.5_f64).collect();
+
+        let fit_with_dups = |dups: usize| -> Stage2BackgroundModel {
+            let q = 1 + dups;
+            let mut x_bg = vec![0.0_f64; n * q];
+            for i in 0..n {
+                x_bg[i * q] = 1.0_f64;
+                for d in 0..dups {
+                    x_bg[i * q + 1 + d] = cov[i];
+                }
+            }
+            let (xtx, xty) = compute_background_gram_and_rhs(&y, &x_bg, n, q).unwrap();
+            build_stage2_background_model(&y, &x_bg, &xtx, &xty, n, q, (0..q).collect()).unwrap()
+        };
+
+        let m1 = fit_with_dups(1);
+        let m2 = fit_with_dups(2);
+        let m4 = fit_with_dups(4);
+        assert_eq!(m1.df, (n as i32) - 2);
+        assert_eq!(m2.df, m1.df);
+        assert_eq!(m4.df, m1.df);
+        assert!((m2.rss - m1.rss).abs() < 1e-10);
+        assert!((m4.rss - m1.rss).abs() < 1e-10);
     }
 
     #[test]

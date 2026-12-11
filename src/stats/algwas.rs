@@ -58,7 +58,7 @@ const DEFAULT_STAGE1_ALASSO_PCG_TOL: f64 = 1e-5_f64;
 const DEFAULT_STAGE1_ALASSO_PCG_ACCEPT_REL_RES: f64 = 1e-2_f64;
 const DEFAULT_STAGE1_RIDGE_DIRECT_MAX_DIM: usize = 8192usize;
 const DEFAULT_STAGE1_BASIL_BATCH_ADD: usize = 1024usize;
-const DEFAULT_STAGE1_TWO_STAGE_STEPS: usize = 8usize;
+const DEFAULT_STAGE1_TWO_STAGE_STEPS: usize = 40usize;
 const DEFAULT_STAGE1_TWO_STAGE_MIN_NNZ_CAP: usize = 64usize;
 const DEFAULT_STAGE1_TWO_STAGE_MAX_NNZ_CAP: usize = 256usize;
 const DEFAULT_STAGE1_PATH_PATIENCE: usize = 6usize;
@@ -1917,8 +1917,18 @@ fn run_two_stage_unweighted_basil_screen(
     let initial_working_set = select_stage1_lm_screen_rows(xty, diag_xtx, initial_working_cap);
     let screen_nnz_cap = algwas_stage1_two_stage_nnz_cap(n, pool_cap, cfg.qtn_bound);
     let mut pre_cfg = cfg.clone();
-    pre_cfg.lasso.active_cd_tol = pre_cfg.lasso.active_cd_tol.max(1e-4_f32);
-    pre_cfg.lasso.active_kkt_tol = pre_cfg.lasso.active_kkt_tol.max(1e-3_f32);
+    pre_cfg.lasso.active_cd_tol = pre_cfg.lasso.active_cd_tol.max(1e-3_f32);
+    pre_cfg.lasso.active_kkt_tol = pre_cfg.lasso.active_kkt_tol.max(1e-2_f32);
+    pre_cfg.lasso.max_active_outer_iter = if pre_cfg.lasso.max_active_outer_iter > 0 {
+        pre_cfg.lasso.max_active_outer_iter.min(4)
+    } else {
+        4
+    };
+    pre_cfg.lasso.max_active_cd_sweeps = if pre_cfg.lasso.max_active_cd_sweeps > 0 {
+        pre_cfg.lasso.max_active_cd_sweeps.min(32)
+    } else {
+        32
+    };
 
     let mut warm_state: Option<AlgwasStage1WarmState> = None;
     let mut seen = vec![false; p];
@@ -4956,9 +4966,9 @@ fn solve_algwas_stage1_active_from_stats(
         },
         |state, lambda_now, active_cap_now| {
             let active_len = state.active_rows.len();
-            // Keep streaming chunk buffer <= 64 MB so chunks stay cache-friendly and
-            // clean chunks (no updates) can be screened in one parallel dot pass.
-            let max_chunk_by_mem = (64usize * 1024 * 1024)
+            // Keep streaming decode buffer <= 256 MB so PGEN/BED batch reads stay large
+            // while inner 64-row sub-chunks screen clean columns in parallel.
+            let max_chunk_by_mem = (256usize * 1024 * 1024)
                 / n_samples.saturating_mul(std::mem::size_of::<f32>()).max(1);
             let chunk_rows = design
                 .block_rows
@@ -4994,7 +5004,8 @@ fn solve_algwas_stage1_active_from_stats(
                     cd_stream_proj_secs += t0.elapsed().as_secs_f64();
                 }
             }
-            let mut corr_batch = Vec::<f64>::with_capacity(chunk_rows);
+            const SUB_CHUNK_ROWS: usize = 64;
+            let mut corr_batch = Vec::<f64>::with_capacity(SUB_CHUNK_ROWS);
             let mut nz_indices = Vec::<usize>::new();
             let mut max_update = 0.0_f32;
             for chunk_start in (0..active_len).step_by(chunk_rows) {
@@ -5010,71 +5021,77 @@ fn solve_algwas_stage1_active_from_stats(
                     cd_stream_decode_secs += t0.elapsed().as_secs_f64();
                 }
                 let proj_t0 = stage1_timing.then(Instant::now);
-                // Batch-compute x_k^T r for the entire chunk in one parallel pass.
-                corr_batch.resize(rows_len, 0.0_f64);
-                let block_ro = &stream_block[..rows_len * n_samples];
-                let resid_ro = &state.residual;
-                let mut compute_batch = || {
-                    corr_batch
-                        .par_iter_mut()
-                        .enumerate()
-                        .for_each(|(local_k, dst)| {
-                            let row = &block_ro[local_k * n_samples..(local_k + 1) * n_samples];
-                            *dst = dot_f32_f64(row, resid_ro, None);
-                        });
-                };
-                if let Some(tp) = design.pool.as_ref() {
-                    tp.install(compute_batch);
-                } else {
-                    compute_batch();
-                }
-                let mut chunk_residual_dirty = false;
-                for local_k in 0..rows_len {
-                    let k = chunk_start + local_k;
-                    let row = &mut stream_block[local_k * n_samples..(local_k + 1) * n_samples];
-                    let bj_old = state.active_beta[k];
-                    let diag_k = state.active_diag[k] as f64;
-                    let raw_dot = if !chunk_residual_dirty {
-                        corr_batch[local_k]
-                    } else {
-                        dot_f32_f64(row, &state.residual, design.pool.as_ref())
+                for sub_start in (0..rows_len).step_by(SUB_CHUNK_ROWS) {
+                    let sub_end = (sub_start + SUB_CHUNK_ROWS).min(rows_len);
+                    let sub_len = sub_end - sub_start;
+                    // Batch-compute x_k^T r for this sub-chunk in one parallel pass.
+                    corr_batch.resize(sub_len, 0.0_f64);
+                    let sub_block_ro = &stream_block[sub_start * n_samples..sub_end * n_samples];
+                    let resid_ro = &state.residual;
+                    let mut compute_batch = || {
+                        corr_batch
+                            .par_iter_mut()
+                            .enumerate()
+                            .for_each(|(si, dst)| {
+                                let row = &sub_block_ro[si * n_samples..(si + 1) * n_samples];
+                                *dst = dot_f32_f64(row, resid_ro, None);
+                            });
                     };
-                    let corr = raw_dot + diag_k * (bj_old as f64);
-                    let pen = (lambda_now as f64) * (state.active_weights[k] as f64);
-                    let shrunk = if corr > pen {
-                        corr - pen
-                    } else if corr < -pen {
-                        corr + pen
+                    if let Some(tp) = design.pool.as_ref() {
+                        tp.install(compute_batch);
                     } else {
-                        0.0_f64
-                    };
-                    let bj_new = (shrunk / diag_k) as f32;
-                    let delta = bj_new - bj_old;
-                    if delta != 0.0_f32 {
-                        // Only project `row` against covariates when beta actually changes.
-                        proj.ztv_f32(row, &mut ztrow);
-                        proj.apply_inv(&ztrow, &mut coeff);
-                        if proj.is_intercept_only() {
-                            let c0 = coeff[0] as f32;
-                            for i in 0..n_samples {
-                                state.residual[i] -= (row[i] - c0) * delta;
-                            }
-                        } else {
-                            for i in 0..n_samples {
-                                let zrow = &proj.z[i * proj.q..(i + 1) * proj.q];
-                                let mut projv = 0.0_f64;
-                                for a in 0..proj.q {
-                                    projv += zrow[a] * coeff[a];
-                                }
-                                state.residual[i] -= (row[i] - projv as f32) * delta;
-                            }
-                        }
-                        state.active_beta[k] = bj_new;
-                        max_update = max_update.max(delta.abs());
-                        chunk_residual_dirty = true;
+                        compute_batch();
                     }
-                    if bj_new != 0.0_f32 {
-                        nz_indices.push(k);
+                    let mut sub_residual_dirty = false;
+                    for si in 0..sub_len {
+                        let local_k = sub_start + si;
+                        let k = chunk_start + local_k;
+                        let row =
+                            &mut stream_block[local_k * n_samples..(local_k + 1) * n_samples];
+                        let bj_old = state.active_beta[k];
+                        let diag_k = state.active_diag[k] as f64;
+                        let raw_dot = if !sub_residual_dirty {
+                            corr_batch[si]
+                        } else {
+                            dot_f32_f64(row, &state.residual, design.pool.as_ref())
+                        };
+                        let corr = raw_dot + diag_k * (bj_old as f64);
+                        let pen = (lambda_now as f64) * (state.active_weights[k] as f64);
+                        let shrunk = if corr > pen {
+                            corr - pen
+                        } else if corr < -pen {
+                            corr + pen
+                        } else {
+                            0.0_f64
+                        };
+                        let bj_new = (shrunk / diag_k) as f32;
+                        let delta = bj_new - bj_old;
+                        if delta != 0.0_f32 {
+                            // Only project `row` against covariates when beta actually changes.
+                            proj.ztv_f32(row, &mut ztrow);
+                            proj.apply_inv(&ztrow, &mut coeff);
+                            if proj.is_intercept_only() {
+                                let c0 = coeff[0] as f32;
+                                for i in 0..n_samples {
+                                    state.residual[i] -= (row[i] - c0) * delta;
+                                }
+                            } else {
+                                for i in 0..n_samples {
+                                    let zrow = &proj.z[i * proj.q..(i + 1) * proj.q];
+                                    let mut projv = 0.0_f64;
+                                    for a in 0..proj.q {
+                                        projv += zrow[a] * coeff[a];
+                                    }
+                                    state.residual[i] -= (row[i] - projv as f32) * delta;
+                                }
+                            }
+                            state.active_beta[k] = bj_new;
+                            max_update = max_update.max(delta.abs());
+                            sub_residual_dirty = true;
+                        }
+                        if bj_new != 0.0_f32 {
+                            nz_indices.push(k);
+                        }
                     }
                 }
                 if let Some(t0) = proj_t0 {

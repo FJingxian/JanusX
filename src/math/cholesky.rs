@@ -1584,12 +1584,8 @@ impl SparseJxgrmCholesky {
             }
         }
 
-        let mat = nalgebra::DMatrix::from_vec(n, n, v_inv);
-        let chol = mat.cholesky().ok_or_else(|| {
-            "dense_inv_sqrt_row_major_f32: dense Cholesky of V^-1 failed (not SPD)".to_string()
-        })?;
-        let l = chol.l();
-        let l_slice = l.as_slice();
+        dense_cholesky_lower_col_major_inplace(&mut v_inv, n)?;
+
         let mut out = vec![0.0_f32; n_sq];
         let mut pack = || {
             use rayon::prelude::*;
@@ -1597,7 +1593,7 @@ impl SparseJxgrmCholesky {
                 .enumerate()
                 .for_each(|(row, out_row)| {
                     for col in 0..=row {
-                        out_row[col] = l_slice[col * n + row] as f32;
+                        out_row[col] = v_inv[col * n + row] as f32;
                     }
                 });
         };
@@ -1608,6 +1604,96 @@ impl SparseJxgrmCholesky {
         }
         Ok(out)
     }
+}
+
+/// In-place blocked right-looking lower Cholesky (`L * L^T = A`) on a
+/// column-major `n x n` symmetric positive-definite matrix `a`.
+/// Uses `cblas_dsyrk_dispatch` for the trailing rank-k updates so large `n`
+/// (e.g. `n = 10_000..16_384`) runs at multi-threaded BLAS-3 speed with zero
+/// extra `O(n^2)` host allocation.
+fn dense_cholesky_lower_col_major_inplace(a: &mut [f64], n: usize) -> Result<(), String> {
+    use crate::blas::{
+        cblas_dsyrk_dispatch, CblasInt, CBLAS_COL_MAJOR, CBLAS_LOWER, CBLAS_NO_TRANS,
+    };
+    const BLOCK: usize = 128;
+    if a.len() != n.saturating_mul(n) {
+        return Err("dense_cholesky_lower_col_major_inplace: length mismatch".to_string());
+    }
+    let mut j = 0usize;
+    while j < n {
+        let jb = (n - j).min(BLOCK);
+        // 1. Unblocked lower Cholesky on diagonal block A[j..j+jb, j..j+jb].
+        for k in 0..jb {
+            let col = j + k;
+            let mut diag = a[col * n + col];
+            for p in 0..k {
+                let l_cp = a[(j + p) * n + col];
+                diag -= l_cp * l_cp;
+            }
+            if !diag.is_finite() || diag <= 0.0 {
+                return Err(format!(
+                    "dense_inv_sqrt_row_major_f32: dense Cholesky of V^-1 failed (not SPD at col {col}: {diag})"
+                ));
+            }
+            let l_cc = diag.sqrt();
+            a[col * n + col] = l_cc;
+            let inv_l_cc = 1.0_f64 / l_cc;
+            for r in (k + 1)..jb {
+                let row = j + r;
+                let mut sum = a[col * n + row];
+                for p in 0..k {
+                    sum -= a[(j + p) * n + row] * a[(j + p) * n + col];
+                }
+                a[col * n + row] = sum * inv_l_cc;
+            }
+        }
+
+        let j_next = j + jb;
+        if j_next < n {
+            let rem = n - j_next;
+            // 2. Solve L21 * L11^T = A21 in-place for panel A[j_next..n, j..j+jb].
+            for k in 0..jb {
+                let col = j + k;
+                for p in 0..k {
+                    let l_kp = a[(j + p) * n + col];
+                    if l_kp == 0.0 {
+                        continue;
+                    }
+                    let src_base = (j + p) * n + j_next;
+                    let dst_base = col * n + j_next;
+                    for i in 0..rem {
+                        a[dst_base + i] -= l_kp * a[src_base + i];
+                    }
+                }
+                let inv_l_kk = 1.0_f64 / a[col * n + col];
+                let dst_base = col * n + j_next;
+                for i in 0..rem {
+                    a[dst_base + i] *= inv_l_kk;
+                }
+            }
+
+            // 3. Trailing rank-k update: A22 -= L21 * L21^T (lower triangle).
+            unsafe {
+                let l21_ptr = a.as_ptr().add(j * n + j_next);
+                let a22_ptr = a.as_mut_ptr().add(j_next * n + j_next);
+                cblas_dsyrk_dispatch(
+                    CBLAS_COL_MAJOR,
+                    CBLAS_LOWER,
+                    CBLAS_NO_TRANS,
+                    rem as CblasInt,
+                    jb as CblasInt,
+                    -1.0_f64,
+                    l21_ptr,
+                    n as CblasInt,
+                    1.0_f64,
+                    a22_ptr,
+                    n as CblasInt,
+                );
+            }
+        }
+        j = j_next;
+    }
+    Ok(())
 }
 
 pub(crate) fn sparse_cholesky_analyze_jxgrm_view<V: SparseGrmCscView + ?Sized>(

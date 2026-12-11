@@ -60,6 +60,7 @@ class AssociationConfig:
     model: str = "add"
     out: str = "."
     prefix: Optional[str] = None
+    noplot: bool = False
 
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -153,6 +154,8 @@ class AssociationConfig:
         argv.extend(["-q", str(int(self.qcov))])
         if bool(self.snps_only):
             argv.append("-snps-only")
+        if bool(self.noplot):
+            argv.append("-noplot")
 
         out_use = self.out if out_dir is None else out_dir
         pref_use = self.prefix if out_prefix is None else out_prefix

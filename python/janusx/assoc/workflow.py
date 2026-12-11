@@ -757,9 +757,6 @@ def _env_truthy(name: str, default: str = "0") -> bool:
     return raw in {"1", "true", "yes", "y", "on"}
 
 
-def _gwas_plot_enabled() -> bool:
-    return _env_truthy("JX_GWAS_PLOT", "1")
-
 
 def _gwas_logger_verbose(logger: Optional[logging.Logger]) -> bool:
     try:
@@ -2278,7 +2275,7 @@ def _read_cov_file_flexible(
     label: str = "Covariate",
     allow_missing: bool = False,
     allow_partial_samples: bool = False,
-    preserve_precision: bool = False,
+    preserve_precision: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Read covariate file.
@@ -2451,7 +2448,7 @@ def _load_covariates_for_models(
     snps_only: bool = True,
     allow_missing: bool = False,
     allow_partial_samples: bool = False,
-    preserve_precision: bool = False,
+    preserve_precision: bool = True,
 ) -> tuple[Union[np.ndarray, None], Union[np.ndarray, None]]:
     inputs = _normalize_cov_inputs(cov_inputs)
     if len(inputs) == 0:
@@ -4168,6 +4165,7 @@ def _load_covariate_for_streaming(
     logger,
     use_spinner: bool = False,
     snps_only: bool = True,
+    preserve_precision: bool = True,
 ) -> tuple[Union[np.ndarray , None], Union[np.ndarray, None]]:
     """
     Backward-compatible wrapper for streaming covariate loading.
@@ -4181,6 +4179,7 @@ def _load_covariate_for_streaming(
         context="streaming",
         use_spinner=use_spinner,
         snps_only=bool(snps_only),
+        preserve_precision=bool(preserve_precision),
     )
 
 
@@ -4859,7 +4858,7 @@ def _prepare_ibd_stream_context(
                 sample_indices = np.asarray([id_pos[sid] for sid in ids], dtype=np.int64)
             cov_all = np.asarray(
                 cov_all[[cov_pos[sid] for sid in ids]],
-                dtype=np.float32,
+                dtype=np.float64,
             )
 
     _set_pending_gwas_overlap_line(
@@ -4965,7 +4964,7 @@ def _prepare_ibd_stream_context(
         int(n_bins),
         grm,
         qmatrix,
-        (None if cov_all is None else np.asarray(cov_all, dtype=np.float32)),
+        (None if cov_all is None else np.asarray(cov_all, dtype=np.float64)),
         int(eff_m),
     )
 
@@ -7562,6 +7561,13 @@ def parse_args(argv: Optional[list[str]] = None):
         help=argparse.SUPPRESS,
     )
     optional_group.add_argument(
+        "-noplot", "--noplot", "--no-plot",
+        dest="noplot",
+        action="store_true",
+        default=False,
+        help="Disable Manhattan/QQ plot generation after GWAS (default: %(default)s).",
+    )
+    optional_group.add_argument(
         "-v", "--verbose", action="store_true", default=False,
         help="Show advanced diagnostics and configuration details at the end of the report.",
     )
@@ -7576,6 +7582,7 @@ def parse_args(argv: Optional[list[str]] = None):
         )
 
     args, extras = parser.parse_known_args(argv)
+    args.plot = not bool(getattr(args, "noplot", False))
     args._out_was_explicit = bool(getattr(args, "_out_was_explicit", False))
     args._prefix_was_explicit = bool(_option_present(raw_argv, "-prefix", "--prefix"))
     has_genotype = bool(
@@ -8004,9 +8011,8 @@ def _run_gwas_pipeline_impl(
     run_error = ""
     if args is None:
         args = parse_args(argv)
-    # Plotting is enabled by default for GWAS CLI, but benchmarks can disable
-    # it to keep visualization out of end-to-end runtime comparisons.
-    args.plot = _gwas_plot_enabled()
+    # Plotting is enabled by default for GWAS CLI; pass -noplot/--noplot to disable.
+    args.plot = not bool(getattr(args, "noplot", not bool(getattr(args, "plot", True))))
     args.cov = _normalize_cov_inputs(args.cov)
     thread_budget = detect_thread_budget_info()
     detected_threads = int(thread_budget["effective_threads"])
@@ -8920,7 +8926,7 @@ def _run_gwas_pipeline_impl(
                     outprefix=str(outprefix),
                     grm=grm,
                     qmatrix=np.asarray(qmatrix, dtype=np.float32),
-                    cov_all=(None if cov_all is None else np.asarray(cov_all, dtype=np.float32)),
+                    cov_all=(None if cov_all is None else np.asarray(cov_all, dtype=np.float64)),
                     threads=max(1, int(args.thread)),
                     logger=logger,
                     summary_rows=gwas_summary_rows,

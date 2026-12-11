@@ -452,6 +452,33 @@ public:
         AscendC::PipeBarrier<PIPE_V>();
     }
 
+    __aicore__ inline void EnqueueVTile(uint32_t tile_col_byte, uint32_t k0, uint32_t cur_k) {
+        const uint32_t tile_col_start = tile_col_byte * 4u;
+        uint32_t tile_elems = n_ - tile_col_start;
+        if (tile_elems > kFwdTileElems) {
+            tile_elems = kFwdTileElems;
+        }
+        AscendC::LocalTensor<float> v_in = v_queue_.AllocTensor<float>();
+        AscendC::DataCopyExtParams v_copy{
+            1,
+            static_cast<uint32_t>(tile_elems * sizeof(float)),
+            0, 0, 0
+        };
+        AscendC::DataCopyPadExtParams<float> v_pad{false, 0, 0, 0.0f};
+        for (uint32_t c = 0u; c < cur_k; ++c) {
+            const uint64_t v_off =
+                static_cast<uint64_t>(k0 + c) * static_cast<uint64_t>(n_) +
+                static_cast<uint64_t>(tile_col_start);
+            AscendC::DataCopyPad(
+                v_in[c * kFwdTileElems],
+                v_cm_gm_[v_off],
+                v_copy,
+                v_pad
+            );
+        }
+        v_queue_.EnQue(v_in);
+    }
+
     __aicore__ inline void Process() {
         if (row_begin_ >= row_end_) {
             return;
@@ -538,38 +565,12 @@ public:
                     );
                     AscendC::PipeBarrier<PIPE_V>();
 
-                    auto enqueue_v_tile = [&](uint32_t tile_col_byte) {
-                        const uint32_t tile_col_start = tile_col_byte * 4u;
-                        uint32_t tile_elems = n_ - tile_col_start;
-                        if (tile_elems > kFwdTileElems) {
-                            tile_elems = kFwdTileElems;
-                        }
-                        AscendC::LocalTensor<float> v_in = v_queue_.AllocTensor<float>();
-                        AscendC::DataCopyExtParams v_copy{
-                            1,
-                            static_cast<uint32_t>(tile_elems * sizeof(float)),
-                            0, 0, 0
-                        };
-                        AscendC::DataCopyPadExtParams<float> v_pad{false, 0, 0, 0.0f};
-                        for (uint32_t c = 0u; c < cur_k; ++c) {
-                            const uint64_t v_off =
-                                static_cast<uint64_t>(k0 + c) * static_cast<uint64_t>(n_) +
-                                static_cast<uint64_t>(tile_col_start);
-                            AscendC::DataCopyPad(
-                                v_in[c * kFwdTileElems],
-                                v_cm_gm_[v_off],
-                                v_copy,
-                                v_pad
-                            );
-                        }
-                        v_queue_.EnQue(v_in);
-                    };
                     if (bytes_per_snp_ > 0u) {
-                        enqueue_v_tile(0u);
+                        EnqueueVTile(0u, k0, cur_k);
                     }
                     for (uint32_t col_byte = 0u; col_byte < bytes_per_snp_; col_byte += kFwdTileBytes) {
                         if (col_byte + kFwdTileBytes < bytes_per_snp_) {
-                            enqueue_v_tile(col_byte + kFwdTileBytes);
+                            EnqueueVTile(col_byte + kFwdTileBytes, k0, cur_k);
                         }
                         uint32_t cur_bytes = bytes_per_snp_ - col_byte;
                         if (cur_bytes > kFwdTileBytes) {
@@ -829,6 +830,25 @@ public:
         AscendC::PipeBarrier<PIPE_V>();
     }
 
+    __aicore__ inline void EnqueueAdjRow(
+        uint32_t row_br,
+        uint32_t batch_abs_start,
+        uint32_t col_byte,
+        uint32_t cur_bytes,
+        const AscendC::LocalTensor<uint32_t>& ridx_batch
+    ) {
+        const uint32_t abs_r = batch_abs_start + row_br;
+        const uint32_t src_r = has_row_idx_ ? ridx_batch.GetValue(row_br) : abs_r;
+        const uint64_t packed_off =
+            static_cast<uint64_t>(src_r) * static_cast<uint64_t>(bytes_per_snp_) +
+            static_cast<uint64_t>(col_byte);
+        AscendC::LocalTensor<uint8_t> in_local = in_queue_.AllocTensor<uint8_t>();
+        AscendC::DataCopyExtParams copy_params{1, cur_bytes, 0, 0, 0};
+        AscendC::DataCopyPadExtParams<uint8_t> pad_params{false, 0, 0, 0};
+        AscendC::DataCopyPad(in_local, packed_gm_[packed_off], copy_params, pad_params);
+        in_queue_.EnQue(in_local);
+    }
+
     __aicore__ inline void Process() {
         if (byte_begin_ >= byte_end_) {
             return;
@@ -952,24 +972,12 @@ public:
                     AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
                     AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
 
-                    auto enqueue_adj_row = [&](uint32_t row_br) {
-                        const uint32_t abs_r = batch_abs_start + row_br;
-                        const uint32_t src_r = has_row_idx_ ? ridx_batch.GetValue(row_br) : abs_r;
-                        const uint64_t packed_off =
-                            static_cast<uint64_t>(src_r) * static_cast<uint64_t>(bytes_per_snp_) +
-                            static_cast<uint64_t>(col_byte);
-                        AscendC::LocalTensor<uint8_t> in_local = in_queue_.AllocTensor<uint8_t>();
-                        AscendC::DataCopyExtParams copy_params{1, cur_bytes, 0, 0, 0};
-                        AscendC::DataCopyPadExtParams<uint8_t> pad_params{false, 0, 0, 0};
-                        AscendC::DataCopyPad(in_local, packed_gm_[packed_off], copy_params, pad_params);
-                        in_queue_.EnQue(in_local);
-                    };
                     if (cur_batch > 0u) {
-                        enqueue_adj_row(0u);
+                        EnqueueAdjRow(0u, batch_abs_start, col_byte, cur_bytes, ridx_batch);
                     }
                     for (uint32_t br = 0u; br < cur_batch; ++br) {
                         if (br + 1u < cur_batch) {
-                            enqueue_adj_row(br + 1u);
+                            EnqueueAdjRow(br + 1u, batch_abs_start, col_byte, cur_bytes, ridx_batch);
                         }
                         const uint32_t lut_byte_base = br * static_cast<uint32_t>(4u * sizeof(float));
                         AscendC::LocalTensor<uint8_t> in_local = in_queue_.DeQue<uint8_t>();

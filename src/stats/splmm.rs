@@ -2153,10 +2153,67 @@ fn splmm_raw_eval_approx_gpu_chunk(
     }
 }
 
-/// Maximum sample size `n` for materializing the dense `n x n` `V^-1` Cholesky
-/// factor `W_inv` (`4 * n^2` bytes in `f32`; at `n = 6144`, ~150 MB) for the
-/// fused GPU exact SparseLMM scan.
-const EXACT_DENSE_GPU_MAX_N: usize = 6144;
+/// Fallback sample-size cap for materializing the dense `n x n` `V^-1`
+/// Cholesky factor `W_inv` (`4 * n^2` bytes in `f32`) when GPU memory budget
+/// cannot be queried.
+const EXACT_DENSE_GPU_FALLBACK_MAX_N: usize = 6_144;
+/// Upper bound on `n` for dense `W_inv` GPU exact scan on unified-memory
+/// backends (Metal) to bound one-time host Cholesky + `8 * n^2` `f64` setup.
+const EXACT_DENSE_GPU_METAL_CAP_N: usize = 12_288;
+/// Upper bound on `n` for dense `W_inv` GPU exact scan on discrete high-HBM
+/// backends (CUDA / Ascend; `n = 16384` -> ~1.0 GB `W_inv` in `f32`).
+const EXACT_DENSE_GPU_DISCRETE_CAP_N: usize = 16_384;
+
+/// Decide whether the fused GPU exact SparseLMM scan should materialize the
+/// dense `n x n` `W_inv` factor for this backend and live GPU memory budget.
+///
+/// Respects `JX_SPLMM_EXACT_GPU_MAX_N` when set (`0` disables GPU exact scan).
+fn exact_dense_gpu_eligible(
+    gpu_ctx: &crate::bed2bit_gpu::Bed2BitGpuContext,
+    n_snps: usize,
+    n_samples_full: usize,
+    n: usize,
+    p: usize,
+) -> bool {
+    if let Ok(raw) = std::env::var("JX_SPLMM_EXACT_GPU_MAX_N") {
+        if let Ok(val) = raw.trim().parse::<usize>() {
+            return n <= val;
+        }
+    }
+    // Building `V^-1` performs `n` sparse solves; for large `n` with fewer
+    // SNPs than samples, direct CPU sparse-solve does less total work.
+    if n > 4_096 && n_snps < n {
+        return false;
+    }
+    let backend = gpu_ctx.backend_tag();
+    let backend_cap = match backend {
+        "cuda" | "ascend" => EXACT_DENSE_GPU_DISCRETE_CAP_N,
+        "metal" => EXACT_DENSE_GPU_METAL_CAP_N,
+        _ => EXACT_DENSE_GPU_FALLBACK_MAX_N,
+    };
+    if n > backend_cap {
+        return false;
+    }
+    let budget = gpu_ctx.gpu_budget_bytes();
+    if budget == 0 {
+        return n <= EXACT_DENSE_GPU_FALLBACK_MAX_N;
+    }
+    // On unified memory (Metal), host `v_inv` (`8 * n^2`) + `W_inv` (`4 * n^2`)
+    // share the same pool as GPU buffers, so keep `rhs_u_sqrtw` within 25% of
+    // live budget; on discrete VRAM/HBM (CUDA/Ascend), allow up to 50% while
+    // reserving at least 512 MiB for GEMM tiles and runtime scratch.
+    let reserve_bytes: u64 = 512 * 1024 * 1024;
+    let frac_cap = if backend == "metal" {
+        budget / 4
+    } else {
+        budget / 2
+    };
+    let usable_for_rhs = budget.saturating_sub(reserve_bytes).min(frac_cap);
+    let bytes_per_col = (n_samples_full.max(1) as u64).saturating_mul(4);
+    let rhs_w_bytes = bytes_per_col.saturating_mul(n as u64);
+    let rhs_proj_bytes = bytes_per_col.saturating_mul((1 + p) as u64);
+    rhs_w_bytes.saturating_add(rhs_proj_bytes) <= usable_for_rhs
+}
 
 fn splmm_raw_assoc_from_exact_gpu_fused(
     d_f64: &[f64],
@@ -8162,10 +8219,10 @@ fn splmm_fused_exact_assoc_to_tsv(
     let mut gpu_ok_chunks: u64 = 0;
     let mut gpu_fallback_chunks: u64 = 0;
     let mut gpu_fallback_warned = false;
-    let gpu_state = if n <= EXACT_DENSE_GPU_MAX_N {
-        if let Some(gpu_ctx) =
-            crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(n_snps, n_samples_full, n)?
-        {
+    let gpu_state = if let Some(gpu_ctx) =
+        crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(n_snps, n_samples_full, n)?
+    {
+        if exact_dense_gpu_eligible(&gpu_ctx, n_snps, n_samples_full, n, p) {
             let w_inv_f32 =
                 factor.dense_inv_sqrt_row_major_f32(pool.as_ref().map(Arc::as_ref), threads)?;
             let rhs_u_sqrtw = gpu_ctx.prepare_rhs_with_sample_idx_f32(

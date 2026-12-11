@@ -635,6 +635,13 @@ static uint64_t metal_live_budget_bytes(const JxMetalBed2BitCtx* ctx) {
     return metal_live_budget_bytes_locked(ctx);
 }
 
+struct JxMetalRhsColStrip {
+    uint32_t col_start = 0;
+    uint32_t col_len = 0;
+    uint32_t row_start = 0; // aligned down to multiple of 4 (16-byte offset)
+    uint32_t row_len = 0;
+};
+
 struct JxMetalRhsMatrix {
     id<MTLBuffer> buf = nil;
     uint32_t n = 0;
@@ -642,6 +649,7 @@ struct JxMetalRhsMatrix {
     uint32_t k = 0;
     uint32_t k_tile = 1;
     uint32_t k_pad = 1;
+    std::vector<JxMetalRhsColStrip> mps_strips;
 };
 
 struct JxMetalPackedMatrix {
@@ -1341,7 +1349,9 @@ JxMetalRhsMatrix* jx_metal_bed2bit_prepare_rhs(
 
         size_t total_elems = static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad);
         size_t total_bytes = total_elems * sizeof(float);
-        id<MTLBuffer> buf = [ctx->device newBufferWithLength:std::max<size_t>(total_bytes, 64u)
+        // Reserve one extra row so column-offset submatrix descriptors stay in-bounds.
+        size_t alloc_bytes = std::max<size_t>(total_bytes + static_cast<size_t>(k_pad) * sizeof(float), 64u);
+        id<MTLBuffer> buf = [ctx->device newBufferWithLength:alloc_bytes
                                                      options:MTLResourceStorageModeShared];
         if (buf == nil) {
             write_err(err_buf, err_cap, "Metal failed to allocate RHS matrix buffer");
@@ -1349,7 +1359,7 @@ JxMetalRhsMatrix* jx_metal_bed2bit_prepare_rhs(
         }
 
         float* dst = static_cast<float*>([buf contents]);
-        std::memset(dst, 0, total_bytes);
+        std::memset(dst, 0, alloc_bytes);
 
         if (rhs_is_transposed != 0u) {
             // rhs_data is [k, n] row-major (e.g. U^T); store V[n, k_pad] row-major
@@ -1377,6 +1387,51 @@ JxMetalRhsMatrix* jx_metal_bed2bit_prepare_rhs(
         mat->k = k;
         mat->k_tile = k_tile;
         mat->k_pad = k_pad;
+
+        // Detect triangular / banded sparsity along columns so MPS GEMM can
+        // skip zero upper-triangle (and trailing zero) rows per column strip.
+        if (n >= 128u && k >= 128u) {
+            std::vector<uint32_t> col_min(k, n);
+            std::vector<uint32_t> col_max(k, 0u);
+            for (uint32_t row = 0; row < n; ++row) {
+                const float* rptr = dst + static_cast<size_t>(row) * static_cast<size_t>(k_pad);
+                for (uint32_t col = 0; col < k; ++col) {
+                    if (rptr[col] != 0.0f) {
+                        if (col_min[col] == n) {
+                            col_min[col] = row;
+                        }
+                        col_max[col] = row + 1u;
+                    }
+                }
+            }
+            const uint32_t strip_cols = round_up_u32(std::max<uint32_t>(64u, (k + 15u) / 16u), 32u);
+            std::vector<JxMetalRhsColStrip> strips;
+            strips.reserve((k + strip_cols - 1u) / strip_cols);
+            uint64_t strip_work = 0u;
+            bool has_empty_strip = false;
+            for (uint32_t c0 = 0; c0 < k; c0 += strip_cols) {
+                const uint32_t clen = std::min(strip_cols, k - c0);
+                uint32_t r_min = n;
+                uint32_t r_max = 0u;
+                for (uint32_t c = c0; c < c0 + clen; ++c) {
+                    if (col_min[c] < r_min) r_min = col_min[c];
+                    if (col_max[c] > r_max) r_max = col_max[c];
+                }
+                if (r_min >= r_max) {
+                    has_empty_strip = true;
+                    break;
+                }
+                const uint32_t r_start = r_min & ~3u; // 16-byte aligned float offset
+                const uint32_t r_len = r_max - r_start;
+                strips.push_back(JxMetalRhsColStrip{c0, clen, r_start, r_len});
+                strip_work += static_cast<uint64_t>(clen) * static_cast<uint64_t>(r_len);
+            }
+            const uint64_t full_work = static_cast<uint64_t>(n) * static_cast<uint64_t>(k);
+            if (!has_empty_strip && strips.size() > 1u && strip_work * 100u <= full_work * 80u) {
+                mat->mps_strips = std::move(strips);
+            }
+        }
+
         return mat;
     }
 }
@@ -2349,8 +2404,14 @@ static int encode_fvlmm_mps_gemm_on_cb(
     );
     sub_m_cap = std::min(sub_m_cap, m_rows);
 
-    const size_t panel_z_bytes = static_cast<size_t>(sub_m_cap) * static_cast<size_t>(z_row_bytes);
-    const size_t y_rot_bytes = static_cast<size_t>(sub_m_cap) * static_cast<size_t>(y_row_bytes);
+    const bool use_strips = !rhs_u_sqrtw->mps_strips.empty();
+    // Add 1 extra row when using column-offset submatrix descriptors so
+    // `offset + cur_m * rowBytes` always stays within buffer length.
+    const size_t extra_rows = use_strips ? 1u : 0u;
+    const size_t panel_z_bytes =
+        (static_cast<size_t>(sub_m_cap) + extra_rows) * static_cast<size_t>(z_row_bytes);
+    const size_t y_rot_bytes =
+        (static_cast<size_t>(sub_m_cap) + extra_rows) * static_cast<size_t>(y_row_bytes);
     if (!ensure_private_buffer(ctx->device, buf_panel_z, cap_panel_z, panel_z_bytes, err_buf, err_cap) ||
         !ensure_private_buffer(ctx->device, buf_y_rot, cap_y_rot, y_rot_bytes, err_buf, err_cap)) {
         return -4;
@@ -2359,15 +2420,18 @@ static int encode_fvlmm_mps_gemm_on_cb(
     const uint32_t z_stride = static_cast<uint32_t>(z_row_bytes / sizeof(float));
     const uint32_t y_stride = static_cast<uint32_t>(y_row_bytes / sizeof(float));
 
-    MPSMatrixDescriptor* rhs_desc =
-        [MPSMatrixDescriptor matrixDescriptorWithRows:n
-                                             columns:rhs_u_sqrtw->k
-                                            rowBytes:rhs_row_bytes
-                                            dataType:MPSDataTypeFloat32];
-    MPSMatrix* mat_rhs = [[MPSMatrix alloc] initWithBuffer:rhs_u_sqrtw->buf descriptor:rhs_desc];
-    if (mat_rhs == nil) {
-        write_err(err_buf, err_cap, "Metal failed to create MPSMatrix for FvLMM RHS");
-        return -6;
+    MPSMatrix* mat_rhs = nil;
+    if (!use_strips) {
+        MPSMatrixDescriptor* rhs_desc =
+            [MPSMatrixDescriptor matrixDescriptorWithRows:n
+                                                 columns:rhs_u_sqrtw->k
+                                                rowBytes:rhs_row_bytes
+                                                dataType:MPSDataTypeFloat32];
+        mat_rhs = [[MPSMatrix alloc] initWithBuffer:rhs_u_sqrtw->buf descriptor:rhs_desc];
+        if (mat_rhs == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create MPSMatrix for FvLMM RHS");
+            return -6;
+        }
     }
 
     for (uint32_t row_off = 0u; row_off < m_rows; row_off += sub_m_cap) {
@@ -2401,28 +2465,71 @@ static int encode_fvlmm_mps_gemm_on_cb(
         [enc_unpack endEncoding];
 
         // 2) Hardware MPS GEMM: Y_rot[cur_m, k] = panel_Z[cur_m, n] @ rhs_u_sqrtw[n, k]
-        MPSMatrixDescriptor* z_desc =
-            [MPSMatrixDescriptor matrixDescriptorWithRows:cur_m
-                                                 columns:n
-                                                rowBytes:z_row_bytes
-                                                dataType:MPSDataTypeFloat32];
-        MPSMatrixDescriptor* y_desc =
-            [MPSMatrixDescriptor matrixDescriptorWithRows:cur_m
-                                                 columns:rhs_u_sqrtw->k
-                                                rowBytes:y_row_bytes
-                                                dataType:MPSDataTypeFloat32];
-        MPSMatrix* mat_z = [[MPSMatrix alloc] initWithBuffer:buf_panel_z descriptor:z_desc];
-        MPSMatrix* mat_y = [[MPSMatrix alloc] initWithBuffer:buf_y_rot descriptor:y_desc];
-        MPSMatrixMultiplication* mm =
-            mps_get_cached_mm(ctx->device, mm_cache, cur_m, rhs_u_sqrtw->k, n);
-        if (mat_z == nil || mat_y == nil || mm == nil) {
-            write_err(err_buf, err_cap, "Metal failed to create MPSMatrixMultiplication for FvLMM");
-            return -6;
+        if (use_strips) {
+            for (const JxMetalRhsColStrip& st : rhs_u_sqrtw->mps_strips) {
+                const NSUInteger z_off =
+                    static_cast<NSUInteger>(st.row_start) * sizeof(float);
+                const NSUInteger rhs_off =
+                    static_cast<NSUInteger>(st.row_start) * rhs_row_bytes +
+                    static_cast<NSUInteger>(st.col_start) * sizeof(float);
+                const NSUInteger y_off =
+                    static_cast<NSUInteger>(st.col_start) * sizeof(float);
+                MPSMatrixDescriptor* z_sub_desc =
+                    [MPSMatrixDescriptor matrixDescriptorWithRows:cur_m
+                                                         columns:st.row_len
+                                                        rowBytes:z_row_bytes
+                                                        dataType:MPSDataTypeFloat32];
+                MPSMatrixDescriptor* rhs_sub_desc =
+                    [MPSMatrixDescriptor matrixDescriptorWithRows:st.row_len
+                                                         columns:st.col_len
+                                                        rowBytes:rhs_row_bytes
+                                                        dataType:MPSDataTypeFloat32];
+                MPSMatrixDescriptor* y_sub_desc =
+                    [MPSMatrixDescriptor matrixDescriptorWithRows:cur_m
+                                                         columns:st.col_len
+                                                        rowBytes:y_row_bytes
+                                                        dataType:MPSDataTypeFloat32];
+                MPSMatrix* mat_z_sub =
+                    [[MPSMatrix alloc] initWithBuffer:buf_panel_z offset:z_off descriptor:z_sub_desc];
+                MPSMatrix* mat_rhs_sub =
+                    [[MPSMatrix alloc] initWithBuffer:rhs_u_sqrtw->buf offset:rhs_off descriptor:rhs_sub_desc];
+                MPSMatrix* mat_y_sub =
+                    [[MPSMatrix alloc] initWithBuffer:buf_y_rot offset:y_off descriptor:y_sub_desc];
+                MPSMatrixMultiplication* mm =
+                    mps_get_cached_mm(ctx->device, mm_cache, cur_m, st.col_len, st.row_len);
+                if (mat_z_sub == nil || mat_rhs_sub == nil || mat_y_sub == nil || mm == nil) {
+                    write_err(err_buf, err_cap, "Metal failed to create striped MPSMatrixMultiplication for FvLMM");
+                    return -6;
+                }
+                [mm encodeToCommandBuffer:cb
+                               leftMatrix:mat_z_sub
+                              rightMatrix:mat_rhs_sub
+                             resultMatrix:mat_y_sub];
+            }
+        } else {
+            MPSMatrixDescriptor* z_desc =
+                [MPSMatrixDescriptor matrixDescriptorWithRows:cur_m
+                                                     columns:n
+                                                    rowBytes:z_row_bytes
+                                                    dataType:MPSDataTypeFloat32];
+            MPSMatrixDescriptor* y_desc =
+                [MPSMatrixDescriptor matrixDescriptorWithRows:cur_m
+                                                     columns:rhs_u_sqrtw->k
+                                                    rowBytes:y_row_bytes
+                                                    dataType:MPSDataTypeFloat32];
+            MPSMatrix* mat_z = [[MPSMatrix alloc] initWithBuffer:buf_panel_z descriptor:z_desc];
+            MPSMatrix* mat_y = [[MPSMatrix alloc] initWithBuffer:buf_y_rot descriptor:y_desc];
+            MPSMatrixMultiplication* mm =
+                mps_get_cached_mm(ctx->device, mm_cache, cur_m, rhs_u_sqrtw->k, n);
+            if (mat_z == nil || mat_y == nil || mm == nil) {
+                write_err(err_buf, err_cap, "Metal failed to create MPSMatrixMultiplication for FvLMM");
+                return -6;
+            }
+            [mm encodeToCommandBuffer:cb
+                           leftMatrix:mat_z
+                          rightMatrix:mat_rhs
+                         resultMatrix:mat_y];
         }
-        [mm encodeToCommandBuffer:cb
-                       leftMatrix:mat_z
-                      rightMatrix:mat_rhs
-                     resultMatrix:mat_y];
 
         // 3) GPU row sum-of-squares reduction: d_out[row_off + r] = sum_c Y_rot[r, c]^2
         id<MTLComputeCommandEncoder> enc_ss = [cb computeCommandEncoder];

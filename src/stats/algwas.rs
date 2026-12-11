@@ -56,7 +56,7 @@ const DEFAULT_STAGE1_ALASSO_STRONG_SET: usize = 16384usize;
 const DEFAULT_STAGE1_ALASSO_PCG_MAX_ITERS: usize = 512usize;
 const DEFAULT_STAGE1_ALASSO_PCG_TOL: f64 = 1e-5_f64;
 const DEFAULT_STAGE1_ALASSO_PCG_ACCEPT_REL_RES: f64 = 1e-2_f64;
-const DEFAULT_STAGE1_RIDGE_DIRECT_MAX_DIM: usize = 4096usize;
+const DEFAULT_STAGE1_RIDGE_DIRECT_MAX_DIM: usize = 8192usize;
 const DEFAULT_STAGE1_BASIL_BATCH_ADD: usize = 1024usize;
 const DEFAULT_STAGE1_TWO_STAGE_STEPS: usize = 8usize;
 const DEFAULT_STAGE1_TWO_STAGE_MIN_NNZ_CAP: usize = 64usize;
@@ -82,6 +82,18 @@ fn algwas_stage1_target_bytes() -> usize {
         })
         .unwrap_or(DEFAULT_STAGE1_ACTIVE_TARGET_MB);
     target_mb.saturating_mul(1024usize * 1024usize)
+}
+
+#[inline]
+fn algwas_stage1_ridge_direct_max_dim(total_budget: usize) -> usize {
+    let requested = std::env::var("JX_ALGWAS_STAGE1_RIDGE_DIRECT_MAX_DIM")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_STAGE1_RIDGE_DIRECT_MAX_DIM);
+    let gram_budget = (total_budget / 2).max(16 * 1024 * 1024);
+    let max_by_mem = ((gram_budget / std::mem::size_of::<f64>()) as f64).sqrt() as usize;
+    requested.min(max_by_mem.max(256))
 }
 
 #[inline]
@@ -973,11 +985,128 @@ fn blas_gram_xtx_colmajor(
     g_vec
 }
 
+/// Accumulate `gram += X^T X` where `x_data` is col-major (`n x p`, i.e. row-major `p x n`)
+/// and `gram` is symmetric (`p x p`). Uses Rayon-tiled upper-triangle DGEMM when large.
 #[inline]
-fn blas_xtv_colmajor(x_data: &[f64], n: usize, p: usize, v: &[f64], out: &mut [f64]) {
+fn blas_gram_xtx_colmajor_accum(
+    x_data: &[f64],
+    n: usize,
+    p: usize,
+    gram: &mut [f64],
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) {
+    if n == 0 || p == 0 {
+        return;
+    }
+    let threads = pool.map(|pl| pl.current_num_threads()).unwrap_or(1);
+    if p >= 512 && threads > 1 {
+        let tile = 256usize;
+        let n_tiles = p.div_ceil(tile);
+        let mut pairs = Vec::with_capacity(n_tiles * (n_tiles + 1) / 2);
+        for ti in 0..n_tiles {
+            for tj in ti..n_tiles {
+                pairs.push((ti, tj));
+            }
+        }
+        let compute_tiles = || {
+            let _blas_guard = BlasThreadGuard::enter(1);
+            pairs
+                .par_iter()
+                .map(|&(ti, tj)| {
+                    let r0 = ti * tile;
+                    let rn = (p - r0).min(tile);
+                    let c0 = tj * tile;
+                    let cn = (p - c0).min(tile);
+                    let mut buf = vec![0.0_f64; rn * cn];
+                    unsafe {
+                        cblas_dgemm_dispatch(
+                            CBLAS_ROW_MAJOR,
+                            CBLAS_NO_TRANS,
+                            CBLAS_TRANS,
+                            rn as CblasInt,
+                            cn as CblasInt,
+                            n as CblasInt,
+                            1.0_f64,
+                            x_data.as_ptr().add(r0 * n),
+                            n as CblasInt,
+                            x_data.as_ptr().add(c0 * n),
+                            n as CblasInt,
+                            0.0_f64,
+                            buf.as_mut_ptr(),
+                            cn as CblasInt,
+                        );
+                    }
+                    (ti, tj, r0, rn, c0, cn, buf)
+                })
+                .collect::<Vec<_>>()
+        };
+        let tiles = if let Some(pl) = pool {
+            pl.install(compute_tiles)
+        } else {
+            compute_tiles()
+        };
+        for (ti, tj, r0, rn, c0, cn, buf) in tiles {
+            for dr in 0..rn {
+                let src = &buf[dr * cn..(dr + 1) * cn];
+                let dst = &mut gram[(r0 + dr) * p + c0..(r0 + dr) * p + c0 + cn];
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d += s;
+                }
+                if ti != tj {
+                    for dc in 0..cn {
+                        gram[(c0 + dc) * p + (r0 + dr)] += src[dc];
+                    }
+                }
+            }
+        }
+        return;
+    }
+    unsafe {
+        cblas_dgemm_dispatch(
+            CBLAS_ROW_MAJOR,
+            CBLAS_NO_TRANS,
+            CBLAS_TRANS,
+            p as CblasInt,
+            p as CblasInt,
+            n as CblasInt,
+            1.0_f64,
+            x_data.as_ptr(),
+            n as CblasInt,
+            x_data.as_ptr(),
+            n as CblasInt,
+            1.0_f64,
+            gram.as_mut_ptr(),
+            p as CblasInt,
+        );
+    }
+}
+
+#[inline]
+fn blas_xtv_colmajor(
+    x_data: &[f64],
+    n: usize,
+    p: usize,
+    v: &[f64],
+    out: &mut [f64],
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) {
     // out = X^T v = A v, where A is row-major (p x n).
     if n == 0 || p == 0 {
         out.fill(0.0_f64);
+        return;
+    }
+    let threads = pool.map(|pl| pl.current_num_threads()).unwrap_or(1);
+    if n.saturating_mul(p) >= 262_144 && threads > 1 {
+        let mut run = || {
+            out.par_iter_mut().enumerate().for_each(|(j, dst)| {
+                *dst = dot_f64(&x_data[j * n..(j + 1) * n], v);
+            });
+        };
+        if let Some(pl) = pool {
+            pl.install(run);
+        } else {
+            run();
+        }
         return;
     }
     unsafe {
@@ -1001,10 +1130,45 @@ fn blas_xtv_colmajor(x_data: &[f64], n: usize, p: usize, v: &[f64], out: &mut [f
 }
 
 #[inline]
-fn blas_xv_colmajor(x_data: &[f64], n: usize, p: usize, v: &[f64], out: &mut [f64]) {
+fn blas_xv_colmajor(
+    x_data: &[f64],
+    n: usize,
+    p: usize,
+    v: &[f64],
+    out: &mut [f64],
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) {
     // out = X v = A^T v, where A is row-major (p x n).
     if n == 0 || p == 0 {
         out.fill(0.0_f64);
+        return;
+    }
+    let threads = pool.map(|pl| pl.current_num_threads()).unwrap_or(1);
+    if n.saturating_mul(p) >= 262_144 && threads > 1 {
+        const ROW_TILE: usize = 4096;
+        let mut run = || {
+            out.par_chunks_mut(ROW_TILE)
+                .enumerate()
+                .for_each(|(bi, out_chunk)| {
+                    out_chunk.fill(0.0_f64);
+                    let r0 = bi * ROW_TILE;
+                    let rn = out_chunk.len();
+                    for j in 0..p {
+                        let vj = v[j];
+                        if vj != 0.0_f64 {
+                            let src = &x_data[j * n + r0..j * n + r0 + rn];
+                            for (d, &s) in out_chunk.iter_mut().zip(src.iter()) {
+                                *d += s * vj;
+                            }
+                        }
+                    }
+                });
+        };
+        if let Some(pl) = pool {
+            pl.install(run);
+        } else {
+            run();
+        }
         return;
     }
     unsafe {
@@ -1085,12 +1249,12 @@ fn dual_ridge_beta(
 ) -> Result<Vec<f64>, String> {
     let alpha = dual_ridge_solve_alpha(x, y, ridge_lambda, max_iter, tol, pool)?;
     let mut beta = vec![0.0_f64; x.ncols()];
-    blas_xtv_colmajor(x.as_slice(), x.nrows(), x.ncols(), &alpha, &mut beta);
+    blas_xtv_colmajor(x.as_slice(), x.nrows(), x.ncols(), &alpha, &mut beta, pool);
     Ok(beta)
 }
 
 fn primal_beta_from_gram(
-    xtx: &[f64],
+    xtx: &mut [f64],
     dim: usize,
     xty: &[f64],
     pool: Option<&Arc<rayon::ThreadPool>>,
@@ -1102,9 +1266,11 @@ fn primal_beta_from_gram(
         return Ok(Vec::new());
     }
     let threads = pool.map(|pl| pl.current_num_threads()).unwrap_or(1);
-    let mut chol_buf = xtx.to_vec();
+    // Only keep an extra copy for LU fallback when dim is small (<= 32 MB);
+    // large SPD ridge systems (ridge_lambda > 0) solve in-place to save RAM.
+    let backup_opt = if dim <= 2048 { Some(xtx.to_vec()) } else { None };
     if let Ok(beta) = dense_cholesky_solve_col_major_vec(
-        &mut chol_buf,
+        xtx,
         dim,
         xty,
         pool.map(|pl| pl.as_ref()),
@@ -1112,11 +1278,13 @@ fn primal_beta_from_gram(
     ) {
         return Ok(beta);
     }
-    let xtx_mat = DMatrix::<f64>::from_column_slice(dim, dim, xtx);
-    let xty_vec = DVector::<f64>::from_column_slice(xty);
-    let lu = xtx_mat.lu();
-    if let Some(beta) = lu.solve(&xty_vec) {
-        return Ok(beta.as_slice().to_vec());
+    if let Some(backup) = backup_opt {
+        let xtx_mat = DMatrix::<f64>::from_vec(dim, dim, backup);
+        let xty_vec = DVector::<f64>::from_column_slice(xty);
+        let lu = xtx_mat.lu();
+        if let Some(beta) = lu.solve(&xty_vec) {
+            return Ok(beta.as_slice().to_vec());
+        }
     }
     Err("failed to solve primal normal equations".to_string())
 }
@@ -1127,6 +1295,7 @@ struct MemoryPrimalRidgeOp<'a> {
     p: usize,
     ridge_lambda: f64,
     scratch_n: Vec<f64>,
+    pool: Option<&'a Arc<rayon::ThreadPool>>,
 }
 
 impl PcgOperator<f64> for MemoryPrimalRidgeOp<'_> {
@@ -1134,8 +1303,22 @@ impl PcgOperator<f64> for MemoryPrimalRidgeOp<'_> {
         if input.len() != self.p || output.len() != self.p {
             return Err("primal ridge PCG operator length mismatch".to_string());
         }
-        blas_xv_colmajor(self.x_data, self.n, self.p, input, &mut self.scratch_n);
-        blas_xtv_colmajor(self.x_data, self.n, self.p, &self.scratch_n, output);
+        blas_xv_colmajor(
+            self.x_data,
+            self.n,
+            self.p,
+            input,
+            &mut self.scratch_n,
+            self.pool,
+        );
+        blas_xtv_colmajor(
+            self.x_data,
+            self.n,
+            self.p,
+            &self.scratch_n,
+            output,
+            self.pool,
+        );
         let ridge = self.ridge_lambda;
         if ridge != 0.0_f64 {
             for (dst, &vj) in output.iter_mut().zip(input.iter()) {
@@ -1152,6 +1335,7 @@ struct MemoryDualRidgeOp<'a> {
     p: usize,
     ridge_lambda: f64,
     scratch_p: Vec<f64>,
+    pool: Option<&'a Arc<rayon::ThreadPool>>,
 }
 
 impl PcgOperator<f64> for MemoryDualRidgeOp<'_> {
@@ -1159,8 +1343,22 @@ impl PcgOperator<f64> for MemoryDualRidgeOp<'_> {
         if input.len() != self.n || output.len() != self.n {
             return Err("dual ridge PCG operator length mismatch".to_string());
         }
-        blas_xtv_colmajor(self.x_data, self.n, self.p, input, &mut self.scratch_p);
-        blas_xv_colmajor(self.x_data, self.n, self.p, &self.scratch_p, output);
+        blas_xtv_colmajor(
+            self.x_data,
+            self.n,
+            self.p,
+            input,
+            &mut self.scratch_p,
+            self.pool,
+        );
+        blas_xv_colmajor(
+            self.x_data,
+            self.n,
+            self.p,
+            &self.scratch_p,
+            output,
+            self.pool,
+        );
         let ridge = self.ridge_lambda;
         if ridge != 0.0_f64 {
             for (dst, &vi) in output.iter_mut().zip(input.iter()) {
@@ -1185,7 +1383,8 @@ fn msgps_alasso_weight_beta(
         return Ok(vec![0.0_f64; p]);
     }
     let min_dim = n.min(p);
-    if min_dim > DEFAULT_STAGE1_RIDGE_DIRECT_MAX_DIM {
+    let direct_max_dim = algwas_stage1_ridge_direct_max_dim(algwas_stage1_target_bytes());
+    if min_dim > direct_max_dim {
         let max_iter_use = max_iter.max(algwas_stage1_pcg_max_iters()).min(min_dim);
         let tol_use = if tol.is_finite() && tol > 0.0_f64 {
             tol.min(DEFAULT_STAGE1_ALASSO_PCG_TOL)
@@ -1195,7 +1394,7 @@ fn msgps_alasso_weight_beta(
         let x_data = x.as_slice();
         if p < n {
             let mut rhs = vec![0.0_f64; p];
-            blas_xtv_colmajor(x_data, n, p, y, &mut rhs);
+            blas_xtv_colmajor(x_data, n, p, y, &mut rhs, pool);
             let mut inv_diag = vec![1.0_f64; p];
             let mut compute_diag = || {
                 inv_diag.par_iter_mut().enumerate().for_each(|(j, dst)| {
@@ -1219,6 +1418,7 @@ fn msgps_alasso_weight_beta(
                 p,
                 ridge_lambda,
                 scratch_n: vec![0.0_f64; n],
+                pool,
             };
             let pcg = pcg_solve(
                 &rhs,
@@ -1251,11 +1451,26 @@ fn msgps_alasso_weight_beta(
             return Ok(pcg.x);
         }
         let mut row_ss = vec![ridge_lambda; n];
-        for j in 0..p {
-            let col = &x_data[j * n..(j + 1) * n];
-            for (dst, &xij) in row_ss.iter_mut().zip(col.iter()) {
-                *dst += xij * xij;
-            }
+        let mut compute_row_ss = || {
+            const ROW_TILE: usize = 4096;
+            row_ss
+                .par_chunks_mut(ROW_TILE)
+                .enumerate()
+                .for_each(|(bi, chunk)| {
+                    let r0 = bi * ROW_TILE;
+                    let rn = chunk.len();
+                    for j in 0..p {
+                        let src = &x_data[j * n + r0..j * n + r0 + rn];
+                        for (dst, &xij) in chunk.iter_mut().zip(src.iter()) {
+                            *dst += xij * xij;
+                        }
+                    }
+                });
+        };
+        if let Some(tp) = pool {
+            tp.install(compute_row_ss);
+        } else {
+            compute_row_ss();
         }
         let inv_diag: Vec<f64> = row_ss
             .into_iter()
@@ -1273,6 +1488,7 @@ fn msgps_alasso_weight_beta(
             p,
             ridge_lambda,
             scratch_p: vec![0.0_f64; p],
+            pool,
         };
         let pcg = pcg_solve(
             y,
@@ -1302,7 +1518,7 @@ fn msgps_alasso_weight_beta(
             }
         }
         let mut beta = vec![0.0_f64; p];
-        blas_xtv_colmajor(x_data, n, p, &pcg.x, &mut beta);
+        blas_xtv_colmajor(x_data, n, p, &pcg.x, &mut beta, pool);
         return Ok(beta);
     }
     if p < n {
@@ -1311,8 +1527,8 @@ fn msgps_alasso_weight_beta(
             xtx[j * p + j] += ridge_lambda;
         }
         let mut xty_vec = vec![0.0_f64; p];
-        blas_xtv_colmajor(x.as_slice(), n, p, y, &mut xty_vec);
-        return primal_beta_from_gram(&xtx, p, &xty_vec, pool);
+        blas_xtv_colmajor(x.as_slice(), n, p, y, &mut xty_vec, pool);
+        return primal_beta_from_gram(&mut xtx, p, &xty_vec, pool);
     }
     dual_ridge_beta(x, y, ridge_lambda, max_iter, tol, pool)
 }
@@ -1633,21 +1849,30 @@ fn algwas_stage1_candidate_pool_cap(
         return 0usize;
     }
     let total_budget = algwas_stage1_target_bytes();
-    let direct_dim = n_samples
-        .min(n_features)
-        .min(DEFAULT_STAGE1_RIDGE_DIRECT_MAX_DIM);
+    let direct_max_dim = algwas_stage1_ridge_direct_max_dim(total_budget);
+    let screen_cap = algwas_stage1_weight_screen_cap(n_features, qtn_bound);
+    if n_samples > direct_max_dim {
+        // Biobank-scale streaming primal Gram path: candidate columns stay 2-bit packed
+        // (n_samples / 4 bytes each instead of 8 * n_samples bytes in f64) while Gram
+        // is bounded by direct_max_dim x direct_max_dim.
+        let packed_col_bytes = n_samples.div_ceil(4).max(1usize);
+        let packed_budget = (total_budget / 2).max(16 * 1024 * 1024);
+        let mem_cap = (packed_budget / packed_col_bytes)
+            .min(direct_max_dim)
+            .max(1usize);
+        return screen_cap.min(mem_cap).min(n_features).max(1usize);
+    }
+    let direct_dim = n_samples.min(n_features).min(direct_max_dim);
     let gram_reserve = direct_dim
         .saturating_mul(direct_dim)
         .saturating_mul(size_of::<f64>())
-        .saturating_mul(2)
-        .min(total_budget / 3);
+        .min(total_budget / 2);
     let x_sel_budget = total_budget
         .saturating_sub(gram_reserve)
         .min(total_budget / 2)
         .max(16 * 1024 * 1024);
     let col_bytes = n_samples.saturating_mul(size_of::<f64>()).max(1usize);
     let mem_cap = (x_sel_budget / col_bytes).max(1usize);
-    let screen_cap = algwas_stage1_weight_screen_cap(n_features, qtn_bound);
     screen_cap.min(mem_cap).min(n_features).max(1usize)
 }
 
@@ -1859,66 +2084,96 @@ fn compute_unified_alasso_init_with_pool_cap(
 
     if !selected_rows.is_empty() {
         let k_sel = selected_rows.len();
-        let decode_t0 = timing_on.then(Instant::now);
-        // Sort decode order by source row so PGEN/BED reads hit sequential blocks
-        // in parallel, then scatter columns back to their original `selected_rows` slots.
-        let mut decode_order: Vec<(usize, usize)> = selected_rows
-            .iter()
-            .enumerate()
-            .map(|(local, &feat_idx)| (feat_idx, local))
-            .collect();
-        decode_order.sort_unstable_by_key(|&(feat_idx, _)| {
-            design
-                .row_indices
-                .as_ref()
-                .map(|ridx| ridx[feat_idx])
-                .unwrap_or(feat_idx)
-        });
-        let chunk_rows = design.block_rows.max(4096).min(k_sel).max(1);
-        let mut chunk_f32 = vec![0.0_f32; chunk_rows.saturating_mul(n_samples)];
-        let mut chunk_feats = Vec::<usize>::with_capacity(chunk_rows);
-        let mut x64 = vec![0.0_f64; k_sel.saturating_mul(n_samples)];
-        for chunk in decode_order.chunks(chunk_rows) {
-            chunk_feats.clear();
-            chunk_feats.extend(chunk.iter().map(|&(feat_idx, _)| feat_idx));
-            let len = chunk.len().saturating_mul(n_samples);
-            design.decode_rows_standardized_into(&chunk_feats, &mut chunk_f32[..len])?;
-            for (ci, &(_, local)) in chunk.iter().enumerate() {
-                let src = &chunk_f32[ci * n_samples..(ci + 1) * n_samples];
-                let dst = &mut x64[local * n_samples..(local + 1) * n_samples];
-                for (d, &s) in dst.iter_mut().zip(src.iter()) {
-                    *d = s as f64;
+        let total_budget = algwas_stage1_target_bytes();
+        let direct_max_dim = algwas_stage1_ridge_direct_max_dim(total_budget);
+        let x64_bytes = k_sel
+            .saturating_mul(n_samples)
+            .saturating_mul(size_of::<f64>());
+        let use_streaming_primal = k_sel < n_samples
+            && k_sel <= direct_max_dim
+            && (x64_bytes > total_budget / 4 || n_samples >= 8192);
+        let y64: Vec<f64> = y_resid.iter().map(|&v| v as f64).collect();
+        let beta_sel = if use_streaming_primal {
+            let stream_t0 = timing_on.then(Instant::now);
+            let (mut xtx, xty_vec, trace_xxt, read_secs) =
+                design.compute_streaming_primal_gram_and_xty(&selected_rows, proj, &y64)?;
+            pool_decode_secs = read_secs;
+            if let Some(t0) = stream_t0 {
+                resid_secs = (t0.elapsed().as_secs_f64() - read_secs).max(0.0_f64);
+            }
+            let ridge_lambda = algwas_stage1_ridge_lambda(n_samples, k_sel, trace_xxt);
+            logged_ridge_lambda = ridge_lambda;
+            let ridge_t0 = timing_on.then(Instant::now);
+            for j in 0..k_sel {
+                xtx[j * k_sel + j] += ridge_lambda;
+            }
+            let beta = primal_beta_from_gram(&mut xtx, k_sel, &xty_vec, design.pool.as_ref())?;
+            if let Some(t0) = ridge_t0 {
+                ridge_secs = t0.elapsed().as_secs_f64();
+            }
+            beta
+        } else {
+            let decode_t0 = timing_on.then(Instant::now);
+            // Sort decode order by source row so PGEN/BED reads hit sequential blocks
+            // in parallel, then scatter columns back to their original `selected_rows` slots.
+            let mut decode_order: Vec<(usize, usize)> = selected_rows
+                .iter()
+                .enumerate()
+                .map(|(local, &feat_idx)| (feat_idx, local))
+                .collect();
+            decode_order.sort_unstable_by_key(|&(feat_idx, _)| {
+                design
+                    .row_indices
+                    .as_ref()
+                    .map(|ridx| ridx[feat_idx])
+                    .unwrap_or(feat_idx)
+            });
+            let chunk_rows = design.block_rows.max(4096).min(k_sel).max(1);
+            let mut chunk_f32 = vec![0.0_f32; chunk_rows.saturating_mul(n_samples)];
+            let mut chunk_feats = Vec::<usize>::with_capacity(chunk_rows);
+            let mut x64 = vec![0.0_f64; k_sel.saturating_mul(n_samples)];
+            for chunk in decode_order.chunks(chunk_rows) {
+                chunk_feats.clear();
+                chunk_feats.extend(chunk.iter().map(|&(feat_idx, _)| feat_idx));
+                let len = chunk.len().saturating_mul(n_samples);
+                design.decode_rows_standardized_into(&chunk_feats, &mut chunk_f32[..len])?;
+                for (ci, &(_, local)) in chunk.iter().enumerate() {
+                    let src = &chunk_f32[ci * n_samples..(ci + 1) * n_samples];
+                    let dst = &mut x64[local * n_samples..(local + 1) * n_samples];
+                    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                        *d = s as f64;
+                    }
                 }
             }
-        }
-        drop(chunk_f32);
-        if let Some(t0) = decode_t0 {
-            pool_decode_secs = t0.elapsed().as_secs_f64();
-        }
-        let resid_t0 = timing_on.then(Instant::now);
-        let mut x_sel = DMatrix::<f64>::from_vec(n_samples, k_sel, x64);
-        residualize_dense_columns_in_place(&mut x_sel, proj, design.pool.as_ref())?;
-        let trace_xxt: f64 = x_sel.as_slice().iter().map(|&v| v * v).sum();
-        let ridge_lambda = algwas_stage1_ridge_lambda(n_samples, k_sel, trace_xxt);
-        logged_ridge_lambda = ridge_lambda;
-        if let Some(t0) = resid_t0 {
-            resid_secs = t0.elapsed().as_secs_f64();
-        }
-        let ridge_t0 = timing_on.then(Instant::now);
-        let y64: Vec<f64> = y_resid.iter().map(|&v| v as f64).collect();
-        let beta_sel = msgps_alasso_weight_beta(
-            &x_sel,
-            &y64,
-            ridge_lambda,
-            cfg.lasso
-                .max_pcg_iter
-                .max(algwas_stage1_pcg_max_iters()),
-            cfg.lasso.pcg_tol.max(DEFAULT_STAGE1_ALASSO_PCG_TOL),
-            design.pool.as_ref(),
-        )?;
-        if let Some(t0) = ridge_t0 {
-            ridge_secs = t0.elapsed().as_secs_f64();
-        }
+            drop(chunk_f32);
+            if let Some(t0) = decode_t0 {
+                pool_decode_secs = t0.elapsed().as_secs_f64();
+            }
+            let resid_t0 = timing_on.then(Instant::now);
+            let mut x_sel = DMatrix::<f64>::from_vec(n_samples, k_sel, x64);
+            residualize_dense_columns_in_place(&mut x_sel, proj, design.pool.as_ref())?;
+            let trace_xxt: f64 = x_sel.as_slice().iter().map(|&v| v * v).sum();
+            let ridge_lambda = algwas_stage1_ridge_lambda(n_samples, k_sel, trace_xxt);
+            logged_ridge_lambda = ridge_lambda;
+            if let Some(t0) = resid_t0 {
+                resid_secs = t0.elapsed().as_secs_f64();
+            }
+            let ridge_t0 = timing_on.then(Instant::now);
+            let beta = msgps_alasso_weight_beta(
+                &x_sel,
+                &y64,
+                ridge_lambda,
+                cfg.lasso
+                    .max_pcg_iter
+                    .max(algwas_stage1_pcg_max_iters()),
+                cfg.lasso.pcg_tol.max(DEFAULT_STAGE1_ALASSO_PCG_TOL),
+                design.pool.as_ref(),
+            )?;
+            if let Some(t0) = ridge_t0 {
+                ridge_secs = t0.elapsed().as_secs_f64();
+            }
+            beta
+        };
         for (local, &idx) in selected_rows.iter().enumerate() {
             in_pool[idx] = true;
             let b_abs = beta_sel
@@ -3135,6 +3390,252 @@ impl<'a> AlgwasPackedDesign<'a> {
             )?;
         }
         Ok(())
+    }
+
+    /// Build residualized primal Gram `G = X^T X` (`k_sel x k_sel`), `xty = X^T y_resid`,
+    /// and `tr(X^T X)` by streaming sample blocks from 2-bit packed genotypes.
+    /// Avoids allocating an `n_samples x k_sel` `f64` matrix at biobank scale.
+    fn compute_streaming_primal_gram_and_xty(
+        &self,
+        selected_rows: &[usize],
+        proj: &CovariateProjection,
+        y_resid: &[f64],
+    ) -> Result<(Vec<f64>, Vec<f64>, f64, f64), String> {
+        let k_sel = selected_rows.len();
+        let n = self.n_samples_used;
+        if y_resid.len() != n {
+            return Err("streaming primal gram y_resid length mismatch".to_string());
+        }
+        if k_sel == 0 || n == 0 {
+            return Ok((Vec::new(), vec![0.0_f64; k_sel], 0.0_f64, 0.0_f64));
+        }
+        let read_t0 = Instant::now();
+        let bps = self.bytes_per_snp;
+        let mut luts = Vec::<[f64; 4]>::with_capacity(k_sel);
+        for &feat_idx in selected_rows {
+            if feat_idx >= self.n_features {
+                return Err(format!("selected row index out of range: {feat_idx}"));
+            }
+            let lut32 = self.standardized_row_value_lut(feat_idx);
+            luts.push([
+                lut32[0] as f64,
+                lut32[1] as f64,
+                lut32[2] as f64,
+                lut32[3] as f64,
+            ]);
+        }
+
+        // Either borrow the in-memory packed slice directly or read the `k_sel` rows
+        // once in sorted source-row order into a compact 2-bit packed buffer.
+        let mut owned_packed = Vec::<u8>::new();
+        let mut local_to_packed_pos = vec![0usize; k_sel];
+        let packed_ro: &[u8] = if let Some(slice) = self.packed_backend.as_slice() {
+            for (local, &feat_idx) in selected_rows.iter().enumerate() {
+                local_to_packed_pos[local] = self
+                    .row_indices
+                    .as_ref()
+                    .map(|v| v[feat_idx])
+                    .unwrap_or(feat_idx);
+            }
+            slice
+        } else {
+            let mut order: Vec<(usize, usize)> = selected_rows
+                .iter()
+                .enumerate()
+                .map(|(local, &feat_idx)| {
+                    let src_row = self
+                        .row_indices
+                        .as_ref()
+                        .map(|v| v[feat_idx])
+                        .unwrap_or(feat_idx);
+                    (src_row, local)
+                })
+                .collect();
+            order.sort_unstable_by_key(|&(src_row, _)| src_row);
+            let mut sorted_src_rows = Vec::<usize>::with_capacity(k_sel);
+            for (pos, &(src_row, local)) in order.iter().enumerate() {
+                sorted_src_rows.push(src_row);
+                local_to_packed_pos[local] = pos;
+            }
+            owned_packed.resize(k_sel.saturating_mul(bps), 0u8);
+            self.packed_backend.read_rows_packed_into(
+                None,
+                &sorted_src_rows,
+                &mut owned_packed,
+            )?;
+            owned_packed.as_slice()
+        };
+        let read_secs = read_t0.elapsed().as_secs_f64();
+
+        // Keep sample-block f64 decode buffer around 64 MB.
+        let target_blk_bytes = 64usize * 1024 * 1024;
+        let sample_block = (target_blk_bytes / k_sel.saturating_mul(size_of::<f64>()).max(1))
+            .clamp(256, 4096)
+            .min(n);
+        let mut x_blk = vec![0.0_f64; k_sel.saturating_mul(sample_block)];
+        let mut gram = vec![0.0_f64; k_sel.saturating_mul(k_sel)];
+        let mut xty = vec![0.0_f64; k_sel];
+        let q = proj.q;
+        let mut col_sums = if q == 1 { vec![0.0_f64; k_sel] } else { Vec::new() };
+        let mut utx = if q > 1 {
+            vec![0.0_f64; q.saturating_mul(k_sel)]
+        } else {
+            Vec::new()
+        };
+        let full_fast = self.full_sample_fast;
+        let sample_idx = &self.sample_idx;
+        let pool = self.pool.as_ref();
+
+        let mut s0 = 0usize;
+        while s0 < n {
+            let bs = (n - s0).min(sample_block);
+            let x_slice = &mut x_blk[..k_sel.saturating_mul(bs)];
+            let y_blk = &y_resid[s0..s0 + bs];
+            if q == 1 {
+                let mut decode_blk = || {
+                    x_slice
+                        .par_chunks_mut(bs)
+                        .zip(xty.par_iter_mut())
+                        .zip(col_sums.par_iter_mut())
+                        .enumerate()
+                        .for_each(|(local, ((dst, xty_dst), sum_dst))| {
+                            let pos = local_to_packed_pos[local];
+                            let row = &packed_ro[pos * bps..(pos + 1) * bps];
+                            let lut = luts[local];
+                            let mut sy = 0.0_f64;
+                            let mut cs = 0.0_f64;
+                            if full_fast {
+                                for ds in 0..bs {
+                                    let s = s0 + ds;
+                                    let code = (row[s >> 2] >> ((s & 3) * 2)) & 0b11;
+                                    let v = lut[code as usize];
+                                    dst[ds] = v;
+                                    sy += v * y_blk[ds];
+                                    cs += v;
+                                }
+                            } else {
+                                for ds in 0..bs {
+                                    let sidx = sample_idx[s0 + ds];
+                                    let code = (row[sidx >> 2] >> ((sidx & 3) * 2)) & 0b11;
+                                    let v = lut[code as usize];
+                                    dst[ds] = v;
+                                    sy += v * y_blk[ds];
+                                    cs += v;
+                                }
+                            }
+                            *xty_dst += sy;
+                            *sum_dst += cs;
+                        });
+                };
+                if let Some(pl) = pool {
+                    pl.install(decode_blk);
+                } else {
+                    decode_blk();
+                }
+            } else {
+                let mut decode_blk = || {
+                    x_slice
+                        .par_chunks_mut(bs)
+                        .zip(xty.par_iter_mut())
+                        .enumerate()
+                        .for_each(|(local, (dst, xty_dst))| {
+                            let pos = local_to_packed_pos[local];
+                            let row = &packed_ro[pos * bps..(pos + 1) * bps];
+                            let lut = luts[local];
+                            let mut sy = 0.0_f64;
+                            if full_fast {
+                                for ds in 0..bs {
+                                    let s = s0 + ds;
+                                    let code = (row[s >> 2] >> ((s & 3) * 2)) & 0b11;
+                                    let v = lut[code as usize];
+                                    dst[ds] = v;
+                                    sy += v * y_blk[ds];
+                                }
+                            } else {
+                                for ds in 0..bs {
+                                    let sidx = sample_idx[s0 + ds];
+                                    let code = (row[sidx >> 2] >> ((sidx & 3) * 2)) & 0b11;
+                                    let v = lut[code as usize];
+                                    dst[ds] = v;
+                                    sy += v * y_blk[ds];
+                                }
+                            }
+                            *xty_dst += sy;
+                        });
+                };
+                if let Some(pl) = pool {
+                    pl.install(decode_blk);
+                } else {
+                    decode_blk();
+                }
+                if q > 1 {
+                    let z_blk = &proj.z[s0 * q..(s0 + bs) * q];
+                    unsafe {
+                        cblas_dgemm_dispatch(
+                            CBLAS_ROW_MAJOR,
+                            CBLAS_TRANS,
+                            CBLAS_TRANS,
+                            q as CblasInt,
+                            k_sel as CblasInt,
+                            bs as CblasInt,
+                            1.0_f64,
+                            z_blk.as_ptr(),
+                            q as CblasInt,
+                            x_slice.as_ptr(),
+                            bs as CblasInt,
+                            1.0_f64,
+                            utx.as_mut_ptr(),
+                            k_sel as CblasInt,
+                        );
+                    }
+                }
+            }
+            blas_gram_xtx_colmajor_accum(x_slice, bs, k_sel, &mut gram, pool);
+            s0 += bs;
+        }
+
+        // Orthogonal covariate projection: G = X_raw^T (I - U_c U_c^T) X_raw.
+        if q == 1 {
+            let inv_n = proj.inv_n;
+            let mut sub_rank1 = || {
+                gram.par_chunks_mut(k_sel)
+                    .enumerate()
+                    .for_each(|(i, row)| {
+                        let scale = inv_n * col_sums[i];
+                        if scale != 0.0_f64 {
+                            for (dst, &cj) in row.iter_mut().zip(col_sums.iter()) {
+                                *dst -= scale * cj;
+                            }
+                        }
+                    });
+            };
+            if let Some(pl) = pool {
+                pl.install(sub_rank1);
+            } else {
+                sub_rank1();
+            }
+        } else if q > 1 {
+            unsafe {
+                cblas_dgemm_dispatch(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_TRANS,
+                    CBLAS_NO_TRANS,
+                    k_sel as CblasInt,
+                    k_sel as CblasInt,
+                    q as CblasInt,
+                    -1.0_f64,
+                    utx.as_ptr(),
+                    k_sel as CblasInt,
+                    utx.as_ptr(),
+                    k_sel as CblasInt,
+                    1.0_f64,
+                    gram.as_mut_ptr(),
+                    k_sel as CblasInt,
+                );
+            }
+        }
+        let trace_xxt: f64 = (0..k_sel).map(|j| gram[j * k_sel + j].max(0.0_f64)).sum();
+        Ok((gram, xty, trace_xxt, read_secs))
     }
 
     fn scan_diag_and_xty_residualized(

@@ -582,7 +582,7 @@ fn append_assoc_row_text(
 }
 
 #[inline]
-fn append_assoc_row_from_fields(
+pub(crate) fn append_assoc_row_from_fields(
     text_buf: &mut String,
     layout: AssocResultLayout,
     model_key: &str,

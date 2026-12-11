@@ -185,6 +185,32 @@ pub(crate) struct RawBimChunk {
     pub(crate) lines: Vec<(usize, usize, usize)>,
 }
 
+#[derive(Clone)]
+pub(crate) struct RawBimLineParser {
+    path: PathBuf,
+    pvar_columns: Option<PvarColumnIndices>,
+}
+
+impl RawBimLineParser {
+    #[inline]
+    pub(crate) fn parse_line_fields<'a>(
+        &self,
+        raw: &'a RawBimChunk,
+        idx: usize,
+    ) -> Result<(&'a str, i32, &'a str, &'a str, &'a str), String> {
+        let (start, end, line_no) = raw.lines[idx];
+        let line = std::str::from_utf8(&raw.data[start..end])
+            .map_err(|e| format!("{}:{}: {}", self.path.display(), line_no, e))?;
+        if let Some(columns) = self.pvar_columns {
+            let f = parse_pvar_fields(&self.path, line_no, line.trim_end(), columns)?;
+            Ok((f.chrom, f.pos, f.snp, f.ref_allele, f.alt_allele))
+        } else {
+            let f = parse_bim_fields(&self.path, line_no, line)?;
+            Ok((f.chrom, f.pos, f.snp, f.ref_allele, f.alt_allele))
+        }
+    }
+}
+
 pub struct BimChunkReader {
     path: PathBuf,
     reader: Box<dyn BufRead + Send>,
@@ -665,6 +691,84 @@ impl BimChunkReader {
             prev = Some(target);
         }
         Ok(sites)
+    }
+
+    /// Return a `Send + Sync` parser handle for decoding lines from a `RawBimChunk`
+    /// across worker threads without per-row `SiteInfo` / `String` allocations.
+    pub(crate) fn line_parser(&self) -> RawBimLineParser {
+        RawBimLineParser {
+            path: self.path.clone(),
+            pvar_columns: self.pvar_columns,
+        }
+    }
+
+    /// Read raw line bytes for strictly/monotonically increasing `row_indices`
+    /// into a reusable `RawBimChunk` without per-row `String` allocations.
+    pub(crate) fn read_selected_raw_rows(
+        &mut self,
+        row_indices: &[usize],
+        out: &mut RawBimChunk,
+    ) -> Result<(), String> {
+        out.data.clear();
+        out.lines.clear();
+        if row_indices.is_empty() {
+            return Ok(());
+        }
+        out.lines.reserve(row_indices.len());
+        let mut prev = None::<usize>;
+        let mut skip_buf = Vec::<u8>::new();
+        for &target in row_indices {
+            if let Some(prev_idx) = prev {
+                if target < prev_idx {
+                    return Err(format!(
+                        "BIM selected rows must be nondecreasing: requested {target} after {prev_idx}"
+                    ));
+                }
+            }
+            if target < self.next_row {
+                return Err(format!(
+                    "BIM selected rows must be read sequentially: requested row {target} < current {}",
+                    self.next_row
+                ));
+            }
+            while self.next_row < target {
+                skip_buf.clear();
+                let row_idx = self
+                    .read_next_raw_line_into(&mut skip_buf)?
+                    .ok_or_else(|| {
+                        format!(
+                            "BIM ended early: needed row {target} but only saw {} rows from {}",
+                            self.next_row,
+                            self.path.display()
+                        )
+                    })?;
+                let line = std::str::from_utf8(&skip_buf)
+                    .map_err(|e| format!("{}:{}: {}", self.path.display(), row_idx + 1, e))?
+                    .trim_end();
+                if let Some(columns) = self.pvar_columns {
+                    validate_pvar_line(&self.path, row_idx + 1, line, columns)?;
+                } else {
+                    validate_bim_line(&self.path, row_idx + 1, line)?;
+                }
+            }
+            let line_start = out.data.len();
+            let row_idx = self
+                .read_next_raw_line_into(&mut out.data)?
+                .ok_or_else(|| {
+                    format!(
+                        "BIM ended early: needed row {target} but only saw {} rows from {}",
+                        self.next_row,
+                        self.path.display()
+                    )
+                })?;
+            let mut line_end = out.data.len();
+            while line_end > line_start && matches!(out.data[line_end - 1], b'\n' | b'\r') {
+                line_end -= 1;
+            }
+            out.lines.push((line_start, line_end, row_idx + 1));
+            prev = Some(target);
+        }
+        Ok(())
     }
 
     pub fn ensure_exhausted(&mut self, expected_rows: usize) -> Result<(), String> {

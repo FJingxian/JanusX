@@ -86,6 +86,7 @@ const SPLMM_DEFAULT_SPARSE_CHOLESKY_MAX_L_NNZ: usize = 100_000_000;
 struct SplmmPackedScanTiming {
     qc_secs: f64,
     decode_secs: f64,
+    gpu_secs: f64,
     gpy_secs: f64,
     gx_secs: f64,
     assoc_secs: f64,
@@ -252,8 +253,23 @@ fn emit_splmm_packed_scan_timing(
     p: usize,
     threads: usize,
 ) {
+    emit_splmm_packed_scan_timing_with_gpu(mode, timing, total_secs, rows, n, p, threads, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_splmm_packed_scan_timing_with_gpu(
+    mode: &str,
+    timing: &SplmmPackedScanTiming,
+    total_secs: f64,
+    rows: usize,
+    n: usize,
+    p: usize,
+    threads: usize,
+    gpu_tag: Option<&str>,
+) {
     let accounted_secs = timing.qc_secs
         + timing.decode_secs
+        + timing.gpu_secs
         + timing.gpy_secs
         + timing.gx_secs
         + timing.assoc_secs
@@ -271,42 +287,78 @@ fn emit_splmm_packed_scan_timing(
             0.0
         }
     };
-    eprintln!(
-        "SparseLMM packed timing mode={mode}: qc={:.3}s ({:.1}%), decode={:.3}s ({:.1}%), gpy={:.3}s ({:.1}%), gx={:.3}s ({:.1}%), assoc={:.3}s ({:.1}%), row_sumsq={:.3}s ({:.1}%), repack={:.3}s ({:.1}%), solve={:.3}s ({:.1}%), xtz={:.3}s ({:.1}%), denom={:.3}s ({:.1}%), sink={:.3}s ({:.1}%), other={:.3}s ({:.1}%), total={:.3}s, rows={}, n={}, p={}, threads={}",
-        timing.qc_secs,
-        to_pct(timing.qc_secs),
-        timing.decode_secs,
-        to_pct(timing.decode_secs),
-        timing.gpy_secs,
-        to_pct(timing.gpy_secs),
-        timing.gx_secs,
-        to_pct(timing.gx_secs),
-        timing.assoc_secs,
-        to_pct(timing.assoc_secs),
-        timing.row_sumsq_secs,
-        to_pct(timing.row_sumsq_secs),
-        timing.repack_secs,
-        to_pct(timing.repack_secs),
-        timing.solve_secs,
-        to_pct(timing.solve_secs),
-        timing.xtz_secs,
-        to_pct(timing.xtz_secs),
-        timing.denom_secs,
-        to_pct(timing.denom_secs),
-        timing.sink_secs,
-        to_pct(timing.sink_secs),
-        other_secs,
-        to_pct(other_secs),
-        total_secs,
-        rows,
-        n,
-        p,
-        if threads > 0 {
-            threads
-        } else {
-            rayon::current_num_threads()
-        },
-    );
+    let eff_threads = if threads > 0 {
+        threads
+    } else {
+        rayon::current_num_threads()
+    };
+    if let Some(tag) = gpu_tag {
+        eprintln!(
+            "SparseLMM packed timing mode={mode}: qc={:.3}s ({:.1}%), decode={:.3}s ({:.1}%), gpu={:.3}s ({:.1}%), gpy={:.3}s ({:.1}%), gx={:.3}s ({:.1}%), assoc={:.3}s ({:.1}%), row_sumsq={:.3}s ({:.1}%), repack={:.3}s ({:.1}%), solve={:.3}s ({:.1}%), xtz={:.3}s ({:.1}%), denom={:.3}s ({:.1}%), sink={:.3}s ({:.1}%), other={:.3}s ({:.1}%), total={:.3}s, rows={}, n={}, p={}, bed2bit_gpu={tag}, threads={eff_threads}",
+            timing.qc_secs,
+            to_pct(timing.qc_secs),
+            timing.decode_secs,
+            to_pct(timing.decode_secs),
+            timing.gpu_secs,
+            to_pct(timing.gpu_secs),
+            timing.gpy_secs,
+            to_pct(timing.gpy_secs),
+            timing.gx_secs,
+            to_pct(timing.gx_secs),
+            timing.assoc_secs,
+            to_pct(timing.assoc_secs),
+            timing.row_sumsq_secs,
+            to_pct(timing.row_sumsq_secs),
+            timing.repack_secs,
+            to_pct(timing.repack_secs),
+            timing.solve_secs,
+            to_pct(timing.solve_secs),
+            timing.xtz_secs,
+            to_pct(timing.xtz_secs),
+            timing.denom_secs,
+            to_pct(timing.denom_secs),
+            timing.sink_secs,
+            to_pct(timing.sink_secs),
+            other_secs,
+            to_pct(other_secs),
+            total_secs,
+            rows,
+            n,
+            p,
+        );
+    } else {
+        eprintln!(
+            "SparseLMM packed timing mode={mode}: qc={:.3}s ({:.1}%), decode={:.3}s ({:.1}%), gpy={:.3}s ({:.1}%), gx={:.3}s ({:.1}%), assoc={:.3}s ({:.1}%), row_sumsq={:.3}s ({:.1}%), repack={:.3}s ({:.1}%), solve={:.3}s ({:.1}%), xtz={:.3}s ({:.1}%), denom={:.3}s ({:.1}%), sink={:.3}s ({:.1}%), other={:.3}s ({:.1}%), total={:.3}s, rows={}, n={}, p={}, threads={eff_threads}",
+            timing.qc_secs,
+            to_pct(timing.qc_secs),
+            timing.decode_secs,
+            to_pct(timing.decode_secs),
+            timing.gpy_secs,
+            to_pct(timing.gpy_secs),
+            timing.gx_secs,
+            to_pct(timing.gx_secs),
+            timing.assoc_secs,
+            to_pct(timing.assoc_secs),
+            timing.row_sumsq_secs,
+            to_pct(timing.row_sumsq_secs),
+            timing.repack_secs,
+            to_pct(timing.repack_secs),
+            timing.solve_secs,
+            to_pct(timing.solve_secs),
+            timing.xtz_secs,
+            to_pct(timing.xtz_secs),
+            timing.denom_secs,
+            to_pct(timing.denom_secs),
+            timing.sink_secs,
+            to_pct(timing.sink_secs),
+            other_secs,
+            to_pct(other_secs),
+            total_secs,
+            rows,
+            n,
+            p,
+        );
+    }
 }
 
 fn emit_splmm_prepare_timing(
@@ -1723,6 +1775,384 @@ fn splmm_raw_process_assoc_block_single_buffer(
     })
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SplmmRawQcGpuRow {
+    alt_freq: f32,
+    missing_rate: f32,
+    lut4: [f32; 4],
+    centered_ss: f64,
+    raw_ss: f64,
+}
+
+struct SplmmApproxGpuChunk {
+    source_start: usize,
+    rows_read: usize,
+    raw_scratch: Vec<u8>,
+    kept_local_rows: Vec<u32>,
+    source_rows: Vec<usize>,
+    alt_freq: Vec<f32>,
+    missing_rate: Vec<f32>,
+    lut4: Vec<f32>,
+    centered_ss: Vec<f64>,
+    raw_ss: Vec<f64>,
+    qc_secs: f64,
+    repack_secs: f64,
+}
+
+impl SplmmApproxGpuChunk {
+    fn with_capacity(max_rows: usize, bytes_per_snp: usize) -> Self {
+        let max_bytes = max_rows.max(1).saturating_mul(bytes_per_snp);
+        Self {
+            source_start: 0,
+            rows_read: 0,
+            raw_scratch: vec![0u8; max_bytes],
+            kept_local_rows: Vec::with_capacity(max_rows),
+            source_rows: Vec::with_capacity(max_rows),
+            alt_freq: Vec::with_capacity(max_rows),
+            missing_rate: Vec::with_capacity(max_rows),
+            lut4: Vec::with_capacity(max_rows.saturating_mul(4)),
+            centered_ss: Vec::with_capacity(max_rows),
+            raw_ss: Vec::with_capacity(max_rows),
+            qc_secs: 0.0,
+            repack_secs: 0.0,
+        }
+    }
+
+    fn clear_kept(&mut self) {
+        self.kept_local_rows.clear();
+        self.source_rows.clear();
+        self.alt_freq.clear();
+        self.missing_rate.clear();
+        self.lut4.clear();
+        self.centered_ss.clear();
+        self.raw_ss.clear();
+        self.qc_secs = 0.0;
+        self.repack_secs = 0.0;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn splmm_raw_qc_and_pack_for_gpu(
+    packed_block: &[u8],
+    source_start: usize,
+    rows_here: usize,
+    n_samples_full: usize,
+    sample_indices: &[usize],
+    sample_identity: bool,
+    excluded_sample_indices: Option<&[usize]>,
+    n_selected: usize,
+    maf_threshold: f32,
+    max_missing_rate: f32,
+    het_threshold: f32,
+    snps_only: bool,
+    ranges: &[SplmmRawBimRange],
+    block_sites: Option<&[crate::gfcore::SiteInfo]>,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+    stage_timing: bool,
+    chunk: &mut SplmmApproxGpuChunk,
+) -> Result<(), String> {
+    let bytes_per_snp = n_samples_full.div_ceil(4);
+    if packed_block.len() < rows_here.saturating_mul(bytes_per_snp) {
+        return Err("fused SparseLMM BED block is shorter than its row count".to_string());
+    }
+    if (snps_only || !ranges.is_empty())
+        && block_sites.map_or(true, |sites| sites.len() != rows_here)
+    {
+        return Err("fused SparseLMM BIM metadata block length mismatch".to_string());
+    }
+    chunk.clear_kept();
+    chunk.source_start = source_start;
+    chunk.rows_read = rows_here;
+    if rows_here == 0 {
+        return Ok(());
+    }
+
+    let qc_t0 = stage_timing.then(Instant::now);
+    let mut qc_rows: Vec<Option<SplmmRawQcGpuRow>> = vec![None; rows_here];
+    let mut run_qc = || {
+        qc_rows
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(local_row, output)| {
+                if let Some(sites) = block_sites {
+                    if !splmm_raw_bim_static_eligible(&sites[local_row], snps_only, ranges) {
+                        return;
+                    }
+                }
+                let row_start = local_row * bytes_per_snp;
+                let packed_row = &packed_block[row_start..row_start + bytes_per_snp];
+                let (missing, het, hom_alt) = count_packed_row_counts_selected_prevalidated(
+                    packed_row,
+                    n_samples_full,
+                    sample_indices,
+                    excluded_sample_indices,
+                    sample_identity,
+                );
+                let qc = evaluate_packed_snp_qc(
+                    missing,
+                    het,
+                    hom_alt,
+                    n_selected,
+                    maf_threshold,
+                    max_missing_rate,
+                    het_threshold,
+                );
+                if qc.keep {
+                    let (lut4, centered_ss) =
+                        crate::bed2bit_gpu::centered_additive_lut_and_sumsq_from_counts_f32(
+                            n_selected,
+                            missing,
+                            het,
+                            hom_alt,
+                            false,
+                            qc.alt_freq,
+                        );
+                    let miss_val = 2.0_f64 * (qc.alt_freq as f64);
+                    let raw_ss = (missing as f64) * miss_val * miss_val
+                        + (het as f64)
+                        + 4.0_f64 * (hom_alt as f64);
+                    *output = Some(SplmmRawQcGpuRow {
+                        alt_freq: qc.alt_freq,
+                        missing_rate: qc.missing_rate,
+                        lut4,
+                        centered_ss,
+                        raw_ss,
+                    });
+                }
+            });
+    };
+    if let Some(pool) = pool {
+        pool.install(run_qc);
+    } else {
+        run_qc();
+    }
+    if let Some(t0) = qc_t0 {
+        chunk.qc_secs = t0.elapsed().as_secs_f64();
+    }
+
+    let pack_t0 = stage_timing.then(Instant::now);
+    for (local_row, maybe_qc) in qc_rows.into_iter().enumerate() {
+        let Some(qc) = maybe_qc else {
+            continue;
+        };
+        chunk.kept_local_rows.push(local_row as u32);
+        chunk.source_rows.push(source_start + local_row);
+        chunk.alt_freq.push(qc.alt_freq);
+        chunk.missing_rate.push(qc.missing_rate);
+        chunk.lut4.extend_from_slice(&qc.lut4);
+        chunk.centered_ss.push(qc.centered_ss);
+        chunk.raw_ss.push(qc.raw_ss);
+    }
+    if let Some(t0) = pack_t0 {
+        chunk.repack_secs = t0.elapsed().as_secs_f64();
+    }
+    Ok(())
+}
+
+fn splmm_raw_assoc_from_gpu_dots(
+    dot_block: &[f32],
+    centered_ss: &[f64],
+    raw_ss: &[f64],
+    gamma: f64,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) -> Vec<f64> {
+    let kept_rows = centered_ss.len();
+    let mut results = vec![0.0_f64; kept_rows.saturating_mul(3)];
+    let mut run = || {
+        results
+            .par_chunks_mut(3)
+            .enumerate()
+            .for_each(|(idx, out)| {
+                let score = dot_block[idx] as f64;
+                let residual_sumsq = centered_ss[idx];
+                let sumsq = raw_ss[idx];
+                if splmm_residual_sumsq_is_effectively_zero(residual_sumsq, sumsq) {
+                    out[0] = f64::NAN;
+                    out[1] = f64::NAN;
+                    out[2] = 1.0_f64;
+                } else if let Some((beta, se, pwald)) =
+                    splmm_wald_from_score_denom(score, gamma * residual_sumsq, 1.0_f64)
+                {
+                    out[0] = beta;
+                    out[1] = se;
+                    out[2] = pwald;
+                } else {
+                    out[0] = f64::NAN;
+                    out[1] = f64::NAN;
+                    out[2] = 1.0_f64;
+                }
+            });
+    };
+    if let Some(pool) = pool {
+        pool.install(run);
+    } else {
+        run();
+    }
+    results
+}
+
+#[allow(clippy::too_many_arguments)]
+fn splmm_raw_assoc_cpu_fallback_from_packed_source(
+    packed_source: &[u8],
+    kept_local_rows: &[u32],
+    alt_freq: &[f32],
+    n_samples_full: usize,
+    sample_indices: &[usize],
+    sample_identity: bool,
+    model: &crate::splmm_approx::ResidualizedApproxScanModel,
+    score_f32: &[f32],
+    code4_lut: &[[u8; 4]; 256],
+    decode_plan: &AdditiveDecodePlan,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) -> Vec<f64> {
+    let bytes_per_snp = n_samples_full.div_ceil(4);
+    let kept_rows = kept_local_rows.len();
+    let n = sample_indices.len();
+    let xtx00_inv = 1.0_f64 / (n as f64);
+    let score_sum = model.score_vec().iter().copied().sum::<f64>();
+    let mut results = vec![0.0_f64; kept_rows.saturating_mul(3)];
+    let mut run = || {
+        results.par_chunks_mut(3).enumerate().for_each_init(
+            || (vec![0.0_f32; n], vec![0.0_f32; n_samples_full]),
+            |(genotype, full_scratch), (kept_idx, out)| {
+                let local_row = kept_local_rows[kept_idx] as usize;
+                let packed_row =
+                    &packed_source[local_row * bytes_per_snp..(local_row + 1) * bytes_per_snp];
+                decode_mean_imputed_additive_packed_row_f32(
+                    packed_row,
+                    n_samples_full,
+                    alt_freq[kept_idx],
+                    sample_indices,
+                    sample_identity,
+                    decode_plan.subset_decode_plan(),
+                    code4_lut,
+                    full_scratch,
+                    genotype,
+                )
+                .expect("prevalidated fused BED row must decode");
+                let (score_raw, sum_g, sumsq) =
+                    dot_sum_sumsq_intercept_f32_row(genotype, score_f32);
+                let score = score_raw as f64 - (sum_g as f64 / n as f64) * score_sum;
+                let residual_sumsq = residualized_sumsq_scalar(xtx00_inv, sum_g as f64, sumsq);
+                if splmm_residual_sumsq_is_effectively_zero(residual_sumsq, sumsq) {
+                    out[0] = f64::NAN;
+                    out[1] = f64::NAN;
+                    out[2] = 1.0_f64;
+                } else if let Some((beta, se, pwald)) =
+                    splmm_wald_from_score_denom(score, model.gamma() * residual_sumsq, 1.0_f64)
+                {
+                    out[0] = beta;
+                    out[1] = se;
+                    out[2] = pwald;
+                } else {
+                    out[0] = f64::NAN;
+                    out[1] = f64::NAN;
+                    out[2] = 1.0_f64;
+                }
+            },
+        );
+    };
+    if let Some(pool) = pool {
+        pool.install(run);
+    } else {
+        run();
+    }
+    results
+}
+
+#[allow(clippy::too_many_arguments)]
+fn splmm_raw_eval_approx_gpu_chunk(
+    gpu_ctx: &crate::bed2bit_gpu::Bed2BitGpuContext,
+    gpu_rhs: &crate::bed2bit_gpu::Bed2BitRhsMatrix,
+    packed_source: &[u8],
+    chunk: &SplmmApproxGpuChunk,
+    n_samples_full: usize,
+    bytes_per_snp: usize,
+    sample_indices: &[usize],
+    sample_identity: bool,
+    model: &crate::splmm_approx::ResidualizedApproxScanModel,
+    score_f32: &[f32],
+    code4_lut: &[[u8; 4]; 256],
+    decode_plan: &AdditiveDecodePlan,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+    dot_block: &mut Vec<f32>,
+    timing: &mut SplmmPackedScanTiming,
+    stage_timing: bool,
+    gpu_ok_chunks: &mut u64,
+    gpu_fallback_chunks: &mut u64,
+    gpu_fallback_warned: &mut bool,
+) -> Vec<f64> {
+    let kept_rows = chunk.source_rows.len();
+    if kept_rows == 0 {
+        return Vec::new();
+    }
+    if dot_block.len() < kept_rows {
+        dot_block.resize(kept_rows, 0.0_f32);
+    }
+    let source_bytes = chunk.rows_read.saturating_mul(bytes_per_snp);
+    let row_indices = (kept_rows != chunk.rows_read).then_some(chunk.kept_local_rows.as_slice());
+    let gpu_t0 = stage_timing.then(Instant::now);
+    let gpu_res = gpu_ctx.gemm_fwd_f32(
+        &packed_source[..source_bytes],
+        bytes_per_snp,
+        row_indices,
+        &chunk.lut4[..kept_rows * 4],
+        kept_rows,
+        n_samples_full,
+        gpu_rhs,
+        &mut dot_block[..kept_rows],
+    );
+    if let Some(t0) = gpu_t0 {
+        timing.gpu_secs += t0.elapsed().as_secs_f64();
+    }
+    match gpu_res {
+        Ok(()) => {
+            *gpu_ok_chunks = gpu_ok_chunks.saturating_add(1);
+            let assoc_t0 = stage_timing.then(Instant::now);
+            let results = splmm_raw_assoc_from_gpu_dots(
+                &dot_block[..kept_rows],
+                &chunk.centered_ss,
+                &chunk.raw_ss,
+                model.gamma(),
+                pool,
+            );
+            if let Some(t0) = assoc_t0 {
+                timing.assoc_secs += t0.elapsed().as_secs_f64();
+            }
+            results
+        }
+        Err(err) => {
+            if !*gpu_fallback_warned {
+                crate::bed2bit_gpu::emit_gpu_fallback_warning(
+                    "SPLMM-approx",
+                    gpu_ctx.backend_tag(),
+                    &err,
+                );
+                *gpu_fallback_warned = true;
+            }
+            *gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
+            let assoc_t0 = stage_timing.then(Instant::now);
+            let results = splmm_raw_assoc_cpu_fallback_from_packed_source(
+                &packed_source[..source_bytes],
+                &chunk.kept_local_rows,
+                &chunk.alt_freq,
+                n_samples_full,
+                sample_indices,
+                sample_identity,
+                model,
+                score_f32,
+                code4_lut,
+                decode_plan,
+                pool,
+            );
+            if let Some(t0) = assoc_t0 {
+                timing.assoc_secs += t0.elapsed().as_secs_f64();
+            }
+            results
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn splmm_raw_scan_exact_block_single_buffer(
     factor: &SparseJxgrmCholesky,
@@ -2148,6 +2578,90 @@ fn format_splmm_raw_tsv_block(
     })
 }
 
+struct SplmmFormattedTsvBatch {
+    parts: Vec<String>,
+    used_parts: usize,
+    rows: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_splmm_raw_tsv_block_into_parts(
+    raw_bim: &crate::gfcore::RawBimChunk,
+    parser: &crate::gfcore::RawBimLineParser,
+    alt_freq: &[f32],
+    missing_rate: &[f32],
+    results: &[f64],
+    model_key: &'static str,
+    format_threads: usize,
+    format_pool: Option<&rayon::ThreadPool>,
+    parts: &mut [String],
+) -> Result<usize, String> {
+    let rows = raw_bim.lines.len();
+    if alt_freq.len() != rows
+        || missing_rate.len() != rows
+        || results.len() != rows.saturating_mul(3)
+    {
+        return Err(format!(
+            "raw SparseLMM TSV formatting length mismatch: sites={rows}, af={}, miss={}, results={}",
+            alt_freq.len(),
+            missing_rate.len(),
+            results.len()
+        ));
+    }
+    if rows == 0 {
+        return Ok(0);
+    }
+    let layout = AssocResultLayout::ResultCols {
+        schema: AssocResultCols::Basic3,
+        row_stride: 3,
+    };
+    let format_range_into = |start: usize, end: usize, text: &mut String| -> Result<(), String> {
+        text.clear();
+        let need = (end - start).saturating_mul(96);
+        if text.capacity() < need {
+            text.reserve(need - text.capacity());
+        }
+        for row_idx in start..end {
+            let (chrom, pos, snp, allele0, allele1) = parser.parse_line_fields(raw_bim, row_idx)?;
+            let base = row_idx * 3;
+            crate::assoc2tsv::append_assoc_row_from_fields(
+                text,
+                layout,
+                model_key,
+                chrom,
+                pos as i64,
+                snp,
+                allele0,
+                allele1,
+                alt_freq[row_idx],
+                missing_rate[row_idx] as f64,
+                &results[base..base + 3],
+            );
+        }
+        Ok(())
+    };
+
+    let n_chunks = format_threads.max(1).min(parts.len()).min(rows);
+    if n_chunks <= 1 || rows < 1024 || format_pool.is_none() {
+        format_range_into(0, rows, &mut parts[0])?;
+        return Ok(1);
+    }
+    let rows_per_chunk = rows.div_ceil(n_chunks);
+    let active_chunks = rows.div_ceil(rows_per_chunk).min(parts.len());
+    let format_pool = format_pool.expect("checked format_pool.is_some()");
+    format_pool.install(|| {
+        parts[..active_chunks]
+            .par_iter_mut()
+            .enumerate()
+            .try_for_each(|(chunk_idx, text)| {
+                let start = chunk_idx * rows_per_chunk;
+                let end = (start + rows_per_chunk).min(rows);
+                format_range_into(start, end, text)
+            })
+    })?;
+    Ok(active_chunks)
+}
+
 #[cfg(test)]
 fn run_splmm_raw_bed_tsv_writer<R, F>(
     out_tsv: &str,
@@ -2184,7 +2698,9 @@ where
     F: FnOnce(&mut dyn FnMut(SplmmRawTsvBlockPayload) -> Result<(), String>) -> Result<R, String>,
 {
     const HEADER: &[u8] = b"chrom\tpos\tsnp\tallele0\tallele1\taf\tmiss\tbeta\tse\tchisq\tpwald\n";
-    const WRITER_CAPACITY: usize = 8 * 1024 * 1024;
+    const WRITER_CAPACITY: usize = 16 * 1024 * 1024;
+    const TEXT_POOL_DEPTH: usize = 3;
+    const MAX_RETAINED_PART_CAP: usize = 16 * 1024 * 1024;
     let start_t0 = Instant::now();
     let format_threads = format_threads.max(1).min(
         format_pool
@@ -2193,87 +2709,169 @@ where
     );
     let (scan_result, writer_result, producer_secs, send_secs, finish_secs) = std::thread::scope(
         |scope| {
-            let (tx, rx) = sync_channel::<SplmmRawTsvBlockPayload>(1);
+            let (tx, rx) = sync_channel::<SplmmRawTsvBlockPayload>(2);
+            let (text_free_tx, text_free_rx) = sync_channel::<SplmmFormattedTsvBatch>(TEXT_POOL_DEPTH);
+            let (write_tx, write_rx) = sync_channel::<SplmmFormattedTsvBatch>(2);
+            let init_part_cap = writer_block_rows
+                .max(1024)
+                .div_ceil(format_threads)
+                .saturating_mul(96);
+            for _ in 0..TEXT_POOL_DEPTH {
+                let parts = (0..format_threads)
+                    .map(|_| String::with_capacity(init_part_cap))
+                    .collect();
+                let _ = text_free_tx.send(SplmmFormattedTsvBatch {
+                    parts,
+                    used_parts: 0,
+                    rows: 0,
+                });
+            }
+
             let out_tsv = out_tsv.to_string();
             let bed_prefix = bed_prefix.to_string();
-            let writer = scope.spawn(move || -> Result<(usize, SplmmTsvTiming), String> {
-            let output = File::create(&out_tsv)
-                .map_err(|e| format!("create {out_tsv}: {e}"))?;
-            let mut writer = BufWriter::with_capacity(WRITER_CAPACITY, output);
-            let mut timing = SplmmTsvTiming {
-                format_threads,
-                ..SplmmTsvTiming::default()
-            };
-            let bim_t0 = Instant::now();
-            let mut bim = BimChunkReader::open(&bed_prefix)?;
-            timing.bim_secs += bim_t0.elapsed().as_secs_f64();
-            writer
-                .write_all(HEADER)
-                .map_err(|e| format!("write header {out_tsv}: {e}"))?;
-            let mut rows_written = 0usize;
-            let mut last_source_row = None::<usize>;
-            let model_key = splmm_model_key(gm);
-            for payload in rx {
-                let n_rows = payload.source_rows.len();
-                if n_rows == 0 {
-                    return Err("raw SparseLMM TSV payload must not be empty".to_string());
+            let text_free_tx_io = text_free_tx.clone();
+            drop(text_free_tx);
+
+            // Stage 2: Dedicated disk I/O writer thread decoupled from BIM read & formatting.
+            let io_writer = scope.spawn(move || -> Result<(usize, f64, usize, usize), String> {
+                let mut error: Option<String> = None;
+                let mut writer = match File::create(&out_tsv) {
+                    Ok(file) => Some(BufWriter::with_capacity(WRITER_CAPACITY, file)),
+                    Err(e) => {
+                        error = Some(format!("create {out_tsv}: {e}"));
+                        None
+                    }
+                };
+                let mut write_secs = 0.0_f64;
+                let mut total_bytes = 0usize;
+                let mut total_blocks = 0usize;
+                let mut rows_written = 0usize;
+                if let Some(output) = writer.as_mut() {
+                    if let Err(e) = output.write_all(HEADER) {
+                        error = Some(format!("write header {out_tsv}: {e}"));
+                    }
                 }
-                if payload.alt_freq.len() != n_rows
-                    || payload.missing_rate.len() != n_rows
-                    || payload.results.len() != n_rows.saturating_mul(3)
-                {
-                    return Err(format!(
-                        "raw SparseLMM TSV payload length mismatch: rows={n_rows}, af={}, miss={}, results={}",
-                        payload.alt_freq.len(),
-                        payload.missing_rate.len(),
-                        payload.results.len()
-                    ));
+                for mut batch in write_rx {
+                    if error.is_none() {
+                        if let Some(output) = writer.as_mut() {
+                            let write_t0 = Instant::now();
+                            let used = batch.used_parts.min(batch.parts.len());
+                            let mut bytes_now = 0usize;
+                            for text in &batch.parts[..used] {
+                                if !text.is_empty() {
+                                    if let Err(e) = output.write_all(text.as_bytes()) {
+                                        error = Some(format!("write {out_tsv}: {e}"));
+                                        break;
+                                    }
+                                    bytes_now = bytes_now.saturating_add(text.len());
+                                }
+                            }
+                            write_secs += write_t0.elapsed().as_secs_f64();
+                            if error.is_none() {
+                                total_bytes = total_bytes.saturating_add(bytes_now);
+                                total_blocks = total_blocks.saturating_add(1);
+                                rows_written = rows_written.saturating_add(batch.rows);
+                            }
+                        }
+                    }
+                    for text in &mut batch.parts {
+                        if text.capacity() > MAX_RETAINED_PART_CAP {
+                            *text = String::new();
+                        } else {
+                            text.clear();
+                        }
+                    }
+                    batch.used_parts = 0;
+                    batch.rows = 0;
+                    let _ = text_free_tx_io.send(batch);
                 }
-                if payload.source_rows.windows(2).any(|pair| pair[0] >= pair[1])
-                    || last_source_row.is_some_and(|last| payload.source_rows[0] <= last)
-                {
-                    return Err("raw SparseLMM TSV source rows must be strictly increasing".to_string());
+                if error.is_none() {
+                    if let Some(output) = writer.as_mut() {
+                        let write_t0 = Instant::now();
+                        if let Err(e) = output.flush() {
+                            error = Some(format!("flush {out_tsv}: {e}"));
+                        }
+                        write_secs += write_t0.elapsed().as_secs_f64();
+                    }
                 }
-                let bim_t0 = Instant::now();
-                let sites = bim.read_selected_rows(payload.source_rows.as_slice())?;
-                timing.bim_secs += bim_t0.elapsed().as_secs_f64();
-                if sites.len() != n_rows {
-                    return Err(format!(
-                        "BIM selected row count mismatch: got {}, expected {n_rows}",
-                        sites.len()
-                    ));
+                match error {
+                    Some(err) => Err(err),
+                    None => Ok((rows_written, write_secs, total_bytes, total_blocks)),
                 }
-                let format_t0 = Instant::now();
-                let formatted_blocks = format_splmm_raw_tsv_block(
-                    &sites,
-                    &payload.alt_freq,
-                    &payload.missing_rate,
-                    &payload.results,
-                    model_key,
+            });
+
+            // Stage 1: Zero-allocation raw BIM reader + parallel TSV formatter.
+            let format_worker = scope.spawn(move || -> Result<SplmmTsvTiming, String> {
+                let mut timing = SplmmTsvTiming {
                     format_threads,
-                    format_pool.as_deref(),
-                )?;
-                timing.format_secs += format_t0.elapsed().as_secs_f64();
-                let write_t0 = Instant::now();
-                let bytes_now = formatted_blocks.iter().try_fold(0usize, |bytes, text| {
-                    writer
-                        .write_all(text.as_bytes())
-                        .map_err(|e| format!("write {out_tsv}: {e}"))?;
-                    Ok::<usize, String>(bytes.saturating_add(text.len()))
-                })?;
-                timing.write_secs += write_t0.elapsed().as_secs_f64();
-                timing.bytes = timing.bytes.saturating_add(bytes_now);
-                timing.blocks = timing.blocks.saturating_add(1);
-                rows_written = rows_written.saturating_add(n_rows);
-                last_source_row = payload.source_rows.last().copied();
-            }
-            let write_t0 = Instant::now();
-            writer
-                .flush()
-                .map_err(|e| format!("flush {out_tsv}: {e}"))?;
-            timing.write_secs += write_t0.elapsed().as_secs_f64();
-            Ok((rows_written, timing))
-        });
+                    ..SplmmTsvTiming::default()
+                };
+                let bim_t0 = Instant::now();
+                let mut bim = BimChunkReader::open(&bed_prefix)?;
+                let parser = bim.line_parser();
+                let mut raw_bim = crate::gfcore::RawBimChunk::default();
+                timing.bim_secs += bim_t0.elapsed().as_secs_f64();
+                let mut last_source_row = None::<usize>;
+                let model_key = splmm_model_key(gm);
+                for payload in rx {
+                    let n_rows = payload.source_rows.len();
+                    if n_rows == 0 {
+                        return Err("raw SparseLMM TSV payload must not be empty".to_string());
+                    }
+                    if payload.alt_freq.len() != n_rows
+                        || payload.missing_rate.len() != n_rows
+                        || payload.results.len() != n_rows.saturating_mul(3)
+                    {
+                        return Err(format!(
+                            "raw SparseLMM TSV payload length mismatch: rows={n_rows}, af={}, miss={}, results={}",
+                            payload.alt_freq.len(),
+                            payload.missing_rate.len(),
+                            payload.results.len()
+                        ));
+                    }
+                    if payload.source_rows.windows(2).any(|pair| pair[0] >= pair[1])
+                        || last_source_row.is_some_and(|last| payload.source_rows[0] <= last)
+                    {
+                        return Err(
+                            "raw SparseLMM TSV source rows must be strictly increasing".to_string(),
+                        );
+                    }
+                    let bim_t0 = Instant::now();
+                    bim.read_selected_raw_rows(payload.source_rows.as_slice(), &mut raw_bim)?;
+                    timing.bim_secs += bim_t0.elapsed().as_secs_f64();
+                    if raw_bim.lines.len() != n_rows {
+                        return Err(format!(
+                            "BIM selected row count mismatch: got {}, expected {n_rows}",
+                            raw_bim.lines.len()
+                        ));
+                    }
+                    let Ok(mut batch) = text_free_rx.recv() else {
+                        return Err("raw SparseLMM TSV I/O writer exited early".to_string());
+                    };
+                    let format_t0 = Instant::now();
+                    let used_parts = format_splmm_raw_tsv_block_into_parts(
+                        &raw_bim,
+                        &parser,
+                        &payload.alt_freq,
+                        &payload.missing_rate,
+                        &payload.results,
+                        model_key,
+                        format_threads,
+                        format_pool.as_deref(),
+                        &mut batch.parts,
+                    )?;
+                    timing.format_secs += format_t0.elapsed().as_secs_f64();
+                    batch.used_parts = used_parts;
+                    batch.rows = n_rows;
+                    last_source_row = payload.source_rows.last().copied();
+                    if write_tx.send(batch).is_err() {
+                        return Err("raw SparseLMM TSV I/O writer channel closed".to_string());
+                    }
+                }
+                drop(write_tx);
+                Ok(timing)
+            });
+
             let mut send_secs = 0.0_f64;
             let mut payload_batcher = SplmmRawTsvPayloadBatcher {
                 tx: &tx,
@@ -2298,11 +2896,25 @@ where
             drop(payload_batcher);
             drop(tx);
             let finish_t0 = Instant::now();
-            let writer_result = match writer.join() {
+            let format_result = match format_worker.join() {
+                Ok(result) => result,
+                Err(_) => Err("raw SparseLMM TSV format thread panicked".to_string()),
+            };
+            let io_result = match io_writer.join() {
                 Ok(result) => result,
                 Err(_) => Err("raw SparseLMM TSV writer thread panicked".to_string()),
             };
             let finish_secs = finish_t0.elapsed().as_secs_f64();
+            let writer_result = match (format_result, io_result) {
+                (Ok(mut timing), Ok((rows_written, write_secs, bytes, blocks))) => {
+                    timing.write_secs = write_secs;
+                    timing.bytes = bytes;
+                    timing.blocks = blocks;
+                    Ok((rows_written, timing))
+                }
+                (Err(err), _) => Err(err),
+                (_, Err(err)) => Err(err),
+            };
             (
                 scan_result,
                 writer_result,
@@ -3864,7 +4476,7 @@ fn splmm_fused_block_plan(
             return Err("SparseLMM scan memory_mb must be finite and > 0".to_string());
         }
         const READ_BUFFER_TOTAL_TARGET_BYTES: usize = 64 * 1024 * 1024;
-        const WRITER_QUEUE_TARGET_BYTES: usize = 8 * 1024 * 1024;
+        const WRITER_QUEUE_TARGET_BYTES: usize = 24 * 1024 * 1024;
         const EXACT_READ_BUFFER_TOTAL_TARGET_BYTES: usize = 4 * 1024 * 1024;
         const EXACT_WRITER_QUEUE_TARGET_BYTES: usize = 4 * 1024 * 1024;
         const WRITER_BYTES_PER_ROW_IN_FLIGHT: usize = 3 * 160;
@@ -3895,10 +4507,11 @@ fn splmm_fused_block_plan(
 
         // A writer batch accounts for its payload, formatted strings, and a
         // second queued/in-progress payload. Keep the queue bounded by bytes.
-        let writer_bytes = (working_bytes / 8).min(writer_target_bytes);
+        let writer_bytes = (working_bytes / 4).min(writer_target_bytes);
+        let max_write_rows = if exact { 16_384 } else { APPROX_MAX_COMPUTE_ROWS };
         let write_rows = (writer_bytes / WRITER_BYTES_PER_ROW_IN_FLIGHT)
             .max(1)
-            .min(16_384)
+            .min(max_write_rows)
             .min(n_snps.max(1));
         let writer_working_bytes = write_rows.saturating_mul(WRITER_BYTES_PER_ROW_IN_FLIGHT);
         let max_compute_rows = if exact {
@@ -6634,6 +7247,33 @@ fn splmm_fused_approx_assoc_to_tsv(
     let n_samples_full = reader.n_samples_full();
     let packed_stage_timing = splmm_packed_stage_timing_enabled();
     let mut raw_scan_timing = SplmmPackedScanTiming::default();
+    let intercept_only_std_chol = p == 1
+        && model.xtx_chol().len() == 1
+        && (model.xtx_chol()[0] - (n as f64).sqrt()).abs() <= 1e-9 * (n as f64).sqrt().max(1.0);
+    let gpu_state = if intercept_only_std_chol {
+        match crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(n_snps, n_samples_full, 1)?
+        {
+            Some(ctx) => {
+                let rhs = ctx.prepare_rhs_with_sample_idx_f32(
+                    &score_f32,
+                    n_samples_full,
+                    1,
+                    sample_identity,
+                    &scan_sample_idx,
+                )?;
+                Some((ctx, rhs))
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    let gpu_backend_tag = gpu_state
+        .as_ref()
+        .map(|(ctx, _)| ctx.backend_tag().to_string());
+    let mut gpu_ok_chunks = 0u64;
+    let mut gpu_fallback_chunks = 0u64;
+    let mut gpu_fallback_warned = false;
     let mut source_bim = if snps_only || !bimranges.is_empty() {
         Some(BimChunkReader::open(&bed_prefix)?)
     } else {
@@ -6660,6 +7300,10 @@ fn splmm_fused_approx_assoc_to_tsv(
                     "internal error: missing BIM reader for bimranges".to_string()
                 })?;
                 let mut ranged_packed = Vec::<u8>::new();
+                let mut gpu_ranged_chunk = gpu_state
+                    .as_ref()
+                    .map(|_| SplmmApproxGpuChunk::with_capacity(compute_block_rows, bytes_per_snp));
+                let mut gpu_dot_block = Vec::<f32>::new();
                 let mut chunk_start = 0usize;
                 while chunk_start < n_snps {
                     let chunk_end = (chunk_start + compute_block_rows).min(n_snps);
@@ -6690,43 +7334,106 @@ fn splmm_fused_approx_assoc_to_tsv(
                             matched_rows.as_slice(),
                             &mut ranged_packed[..byte_len],
                         )?;
-                        let mut block = splmm_raw_process_assoc_block_single_buffer(
-                            &ranged_packed[..byte_len],
-                            0,
-                            matched_rows.len(),
-                            n_samples_full,
-                            &scan_sample_idx,
-                            sample_identity,
-                            excluded_sample_indices.as_deref(),
-                            n,
-                            maf_threshold,
-                            max_missing_rate,
-                            het_threshold,
-                            snps_only,
-                            &[],
-                            Some(matched_sites.as_slice()),
-                            &model,
-                            &score_f32,
-                            x_design_f32.as_deref(),
-                            &packed_byte_lut().code4,
-                            &decode_plan,
-                            pool.as_ref(),
-                            &mut raw_scan_timing,
-                            packed_stage_timing,
-                        )?;
-                        for r in &mut block.source_rows {
-                            *r = matched_rows[*r];
-                        }
-                        if !block.source_rows.is_empty() {
-                            let sink_t0 = packed_stage_timing.then(Instant::now);
-                            sink(SplmmRawTsvBlockPayload {
-                                source_rows: block.source_rows,
-                                alt_freq: block.alt_freq,
-                                missing_rate: block.missing_rate,
-                                results: block.results,
-                            })?;
-                            if let Some(t0) = sink_t0 {
-                                raw_scan_timing.sink_secs += t0.elapsed().as_secs_f64();
+                        if let (Some((gpu_ctx, gpu_rhs)), Some(chunk)) =
+                            (gpu_state.as_ref(), gpu_ranged_chunk.as_mut())
+                        {
+                            splmm_raw_qc_and_pack_for_gpu(
+                                &ranged_packed[..byte_len],
+                                0,
+                                matched_rows.len(),
+                                n_samples_full,
+                                &scan_sample_idx,
+                                sample_identity,
+                                excluded_sample_indices.as_deref(),
+                                n,
+                                maf_threshold,
+                                max_missing_rate,
+                                het_threshold,
+                                snps_only,
+                                &[],
+                                Some(matched_sites.as_slice()),
+                                pool.as_ref(),
+                                packed_stage_timing,
+                                chunk,
+                            )?;
+                            raw_scan_timing.qc_secs += chunk.qc_secs;
+                            raw_scan_timing.repack_secs += chunk.repack_secs;
+                            if !chunk.source_rows.is_empty() {
+                                let results = splmm_raw_eval_approx_gpu_chunk(
+                                    gpu_ctx,
+                                    gpu_rhs,
+                                    &ranged_packed[..byte_len],
+                                    chunk,
+                                    n_samples_full,
+                                    bytes_per_snp,
+                                    &scan_sample_idx,
+                                    sample_identity,
+                                    &model,
+                                    &score_f32,
+                                    &packed_byte_lut().code4,
+                                    &decode_plan,
+                                    pool.as_ref(),
+                                    &mut gpu_dot_block,
+                                    &mut raw_scan_timing,
+                                    packed_stage_timing,
+                                    &mut gpu_ok_chunks,
+                                    &mut gpu_fallback_chunks,
+                                    &mut gpu_fallback_warned,
+                                );
+                                let mut remapped_rows = std::mem::take(&mut chunk.source_rows);
+                                for r in &mut remapped_rows {
+                                    *r = matched_rows[*r];
+                                }
+                                let sink_t0 = packed_stage_timing.then(Instant::now);
+                                sink(SplmmRawTsvBlockPayload {
+                                    source_rows: remapped_rows,
+                                    alt_freq: std::mem::take(&mut chunk.alt_freq),
+                                    missing_rate: std::mem::take(&mut chunk.missing_rate),
+                                    results,
+                                })?;
+                                if let Some(t0) = sink_t0 {
+                                    raw_scan_timing.sink_secs += t0.elapsed().as_secs_f64();
+                                }
+                            }
+                        } else {
+                            let mut block = splmm_raw_process_assoc_block_single_buffer(
+                                &ranged_packed[..byte_len],
+                                0,
+                                matched_rows.len(),
+                                n_samples_full,
+                                &scan_sample_idx,
+                                sample_identity,
+                                excluded_sample_indices.as_deref(),
+                                n,
+                                maf_threshold,
+                                max_missing_rate,
+                                het_threshold,
+                                snps_only,
+                                &[],
+                                Some(matched_sites.as_slice()),
+                                &model,
+                                &score_f32,
+                                x_design_f32.as_deref(),
+                                &packed_byte_lut().code4,
+                                &decode_plan,
+                                pool.as_ref(),
+                                &mut raw_scan_timing,
+                                packed_stage_timing,
+                            )?;
+                            for r in &mut block.source_rows {
+                                *r = matched_rows[*r];
+                            }
+                            if !block.source_rows.is_empty() {
+                                let sink_t0 = packed_stage_timing.then(Instant::now);
+                                sink(SplmmRawTsvBlockPayload {
+                                    source_rows: block.source_rows,
+                                    alt_freq: block.alt_freq,
+                                    missing_rate: block.missing_rate,
+                                    results: block.results,
+                                })?;
+                                if let Some(t0) = sink_t0 {
+                                    raw_scan_timing.sink_secs += t0.elapsed().as_secs_f64();
+                                }
                             }
                         }
                     }
@@ -6749,6 +7456,169 @@ fn splmm_fused_approx_assoc_to_tsv(
                     chunk_start = chunk_end;
                 }
                 bim.ensure_exhausted(n_snps)?;
+            } else if let Some((gpu_ctx, gpu_rhs)) = gpu_state.as_ref() {
+                // 3-buffer packed GPU streaming pipeline (modeled on glm.rs):
+                // Producer overlaps BED/PGEN I/O + parallel QC + LUT4/sumsq +
+                // kept-row compaction while consumer runs GPU gemm_fwd_f32 +
+                // Wald assoc + bounded TSV writer handoff.
+                let producer_err = std::sync::OnceLock::<String>::new();
+                let mut next_source_start = 0usize;
+                let mut gpu_dot_block = Vec::<f32>::with_capacity(compute_block_rows);
+                let producer = |chunk: &mut SplmmApproxGpuChunk| -> bool {
+                    if producer_err.get().is_some() || next_source_start >= n_snps {
+                        chunk.rows_read = 0;
+                        chunk.clear_kept();
+                        return false;
+                    }
+                    let source_start = next_source_start;
+                    let rows_here = compute_block_rows.min(n_snps - source_start);
+                    let need_bytes = rows_here.saturating_mul(bytes_per_snp);
+                    if chunk.raw_scratch.len() < need_bytes {
+                        chunk.raw_scratch.resize(need_bytes, 0);
+                    }
+                    match reader.read_source_block(
+                        source_start,
+                        rows_here,
+                        &mut chunk.raw_scratch[..need_bytes],
+                    ) {
+                        Ok(got) if got == rows_here => {}
+                        Ok(got) => {
+                            let _ = producer_err.set(format!(
+                                "BED source block length mismatch: got {got}, expected {rows_here}"
+                            ));
+                            chunk.rows_read = 0;
+                            chunk.clear_kept();
+                            return false;
+                        }
+                        Err(err) => {
+                            let _ = producer_err.set(err);
+                            chunk.rows_read = 0;
+                            chunk.clear_kept();
+                            return false;
+                        }
+                    }
+                    let block_sites = match source_bim
+                        .as_mut()
+                        .map(|bim| bim.read_range(source_start, source_start + rows_here))
+                        .transpose()
+                    {
+                        Ok(sites) => sites,
+                        Err(err) => {
+                            let _ = producer_err.set(err);
+                            chunk.rows_read = 0;
+                            chunk.clear_kept();
+                            return false;
+                        }
+                    };
+                    // Split borrow: copy slice length via raw_scratch before mutating chunk fields.
+                    let raw_slice = std::mem::take(&mut chunk.raw_scratch);
+                    let pack_res = splmm_raw_qc_and_pack_for_gpu(
+                        &raw_slice[..need_bytes],
+                        source_start,
+                        rows_here,
+                        n_samples_full,
+                        &scan_sample_idx,
+                        sample_identity,
+                        excluded_sample_indices.as_deref(),
+                        n,
+                        maf_threshold,
+                        max_missing_rate,
+                        het_threshold,
+                        snps_only,
+                        &bimranges,
+                        block_sites.as_deref(),
+                        pool.as_ref(),
+                        packed_stage_timing,
+                        chunk,
+                    );
+                    chunk.raw_scratch = raw_slice;
+                    if let Err(err) = pack_res {
+                        let _ = producer_err.set(err);
+                        chunk.rows_read = 0;
+                        chunk.clear_kept();
+                        return false;
+                    }
+                    next_source_start = source_start + rows_here;
+                    if next_source_start >= n_snps {
+                        if let Some(bim) = source_bim.as_mut() {
+                            if let Err(err) = bim.ensure_exhausted(n_snps) {
+                                let _ = producer_err.set(err);
+                                return false;
+                            }
+                        }
+                    }
+                    next_source_start < n_snps
+                };
+                let consumer = |chunk: &mut SplmmApproxGpuChunk| -> Result<(), String> {
+                    if let Some(err) = producer_err.get() {
+                        return Err(err.clone());
+                    }
+                    if chunk.rows_read == 0 {
+                        return Ok(());
+                    }
+                    raw_scan_timing.qc_secs += chunk.qc_secs;
+                    raw_scan_timing.repack_secs += chunk.repack_secs;
+                    if !chunk.source_rows.is_empty() {
+                        let results = splmm_raw_eval_approx_gpu_chunk(
+                            gpu_ctx,
+                            gpu_rhs,
+                            &chunk.raw_scratch,
+                            chunk,
+                            n_samples_full,
+                            bytes_per_snp,
+                            &scan_sample_idx,
+                            sample_identity,
+                            &model,
+                            &score_f32,
+                            &packed_byte_lut().code4,
+                            &decode_plan,
+                            pool.as_ref(),
+                            &mut gpu_dot_block,
+                            &mut raw_scan_timing,
+                            packed_stage_timing,
+                            &mut gpu_ok_chunks,
+                            &mut gpu_fallback_chunks,
+                            &mut gpu_fallback_warned,
+                        );
+                        let sink_t0 = packed_stage_timing.then(Instant::now);
+                        sink(SplmmRawTsvBlockPayload {
+                            source_rows: std::mem::take(&mut chunk.source_rows),
+                            alt_freq: std::mem::take(&mut chunk.alt_freq),
+                            missing_rate: std::mem::take(&mut chunk.missing_rate),
+                            results,
+                        })?;
+                        if let Some(t0) = sink_t0 {
+                            raw_scan_timing.sink_secs += t0.elapsed().as_secs_f64();
+                        }
+                    }
+                    let compute_end = chunk.source_start + chunk.rows_read;
+                    if scan_progress_callback.is_some()
+                        && (compute_end == n_snps || compute_end >= next_progress)
+                    {
+                        emit_progress_callback(
+                            scan_progress_callback.as_ref(),
+                            9,
+                            compute_end,
+                            n_snps.max(1),
+                        )?;
+                        while next_progress <= compute_end {
+                            next_progress = next_progress.saturating_add(progress_step);
+                            if next_progress == usize::MAX {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+                crate::pipeline::run_double_buffer(
+                    3,
+                    || SplmmApproxGpuChunk::with_capacity(compute_block_rows, bytes_per_snp),
+                    producer,
+                    consumer,
+                )?;
+                if let Some(err) = producer_err.get() {
+                    return Err(err.clone());
+                }
             } else {
                 run_splmm_raw_bed_prefetch(
                     reader,
@@ -6833,7 +7703,12 @@ fn splmm_fused_approx_assoc_to_tsv(
     let scan_exec_secs = tsv_timing.scan_compute_secs();
     let writer_wait_secs = tsv_timing.writer_wait_secs();
     if packed_stage_timing {
-        emit_splmm_packed_scan_timing(
+        let gpu_tag = crate::bed2bit_gpu::format_gpu_exec_tag(
+            gpu_backend_tag.as_deref(),
+            gpu_ok_chunks,
+            gpu_fallback_chunks,
+        );
+        emit_splmm_packed_scan_timing_with_gpu(
             "approx-fused",
             &raw_scan_timing,
             scan_exec_secs,
@@ -6841,6 +7716,7 @@ fn splmm_fused_approx_assoc_to_tsv(
             n,
             p,
             threads.max(1),
+            Some(gpu_tag.as_str()),
         );
     }
     if splmm_top_level_timing_enabled() {
@@ -10488,6 +11364,192 @@ mod tests {
         }
         for target in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             assert!(splmm_fused_block_plan(Some(target), 4096, 10, 4, 4, 1, true).is_err());
+        }
+    }
+
+    #[test]
+    fn splmm_approx_gpu_packed_helper_matches_cpu_single_buffer() {
+        let codes = [
+            [0b00, 0b10, 0b11, 0b00, 0b01, 0b10],
+            [0b10, 0b10, 0b00, 0b11, 0b00, 0b11],
+            [0b01, 0b01, 0b11, 0b00, 0b01, 0b01],
+            [0b00, 0b11, 0b10, 0b00, 0b10, 0b00],
+            [0b00, 0b00, 0b00, 0b00, 0b00, 0b00],
+        ];
+        let packed_rows = codes.map(|row| pack_plink_codes(&row));
+        let packed_flat = packed_rows.concat();
+        let n_samples_full = 6usize;
+        let bytes_per_snp = n_samples_full.div_ceil(4);
+
+        let cases: Vec<(Vec<usize>, bool, Vec<f64>)> = vec![
+            (
+                vec![0, 1, 2, 3, 4, 5],
+                true,
+                vec![0.6, -0.4, 0.1, -0.3, 0.25, -0.25],
+            ),
+            (vec![0, 2, 3, 5], false, vec![0.7, -0.5, 0.2, -0.4]),
+        ];
+
+        for (sample_indices, sample_identity, a_vec) in cases {
+            let n = sample_indices.len();
+            let excluded = if sample_identity {
+                None
+            } else {
+                precompute_excluded_sample_indices(n_samples_full, &sample_indices)
+            };
+            let x_design = vec![1.0_f64; n];
+            let model =
+                ResidualizedApproxScanModel::from_fastgwa_a_vec(&x_design, &a_vec, 0.87).unwrap();
+            let score_f32 = cast_f64_slice_to_f32(model.score_vec()).unwrap();
+            let decode_plan =
+                AdditiveDecodePlan::from_sample_indices(n_samples_full, &sample_indices);
+
+            let cpu_block = splmm_raw_process_assoc_block_single_buffer(
+                &packed_flat,
+                10,
+                codes.len(),
+                n_samples_full,
+                &sample_indices,
+                sample_identity,
+                excluded.as_deref(),
+                n,
+                0.05,
+                0.4,
+                1.0,
+                false,
+                &[],
+                None,
+                &model,
+                &score_f32,
+                None,
+                &packed_byte_lut().code4,
+                &decode_plan,
+                None,
+                &mut SplmmPackedScanTiming::default(),
+                false,
+            )
+            .unwrap();
+
+            let mut chunk = SplmmApproxGpuChunk::with_capacity(codes.len(), bytes_per_snp);
+            splmm_raw_qc_and_pack_for_gpu(
+                &packed_flat,
+                10,
+                codes.len(),
+                n_samples_full,
+                &sample_indices,
+                sample_identity,
+                excluded.as_deref(),
+                n,
+                0.05,
+                0.4,
+                1.0,
+                false,
+                &[],
+                None,
+                None,
+                false,
+                &mut chunk,
+            )
+            .unwrap();
+
+            assert_eq!(chunk.source_rows, cpu_block.source_rows);
+            assert_eq!(chunk.alt_freq, cpu_block.alt_freq);
+            assert_eq!(chunk.missing_rate, cpu_block.missing_rate);
+
+            let kept_rows = chunk.source_rows.len();
+            // Reference 2-bit LUT dot product matching Bed2BitGpuContext::gemm_fwd_f32
+            let mut dots = vec![0.0_f32; kept_rows];
+            for row in 0..kept_rows {
+                let local_row = chunk.kept_local_rows[row] as usize;
+                let row_bytes =
+                    &packed_flat[local_row * bytes_per_snp..(local_row + 1) * bytes_per_snp];
+                let lut = &chunk.lut4[row * 4..(row + 1) * 4];
+                let mut acc = 0.0_f32;
+                for (sel_i, &full_i) in sample_indices.iter().enumerate() {
+                    let code = ((row_bytes[full_i >> 2] >> ((full_i & 3) << 1)) & 3) as usize;
+                    acc += lut[code] * score_f32[sel_i];
+                }
+                dots[row] = acc;
+            }
+            let gpu_sim_results = splmm_raw_assoc_from_gpu_dots(
+                &dots,
+                &chunk.centered_ss,
+                &chunk.raw_ss,
+                model.gamma(),
+                None,
+            );
+            for (got, expected) in gpu_sim_results.iter().zip(cpu_block.results.iter()) {
+                assert!(
+                    (got - expected).abs() <= 1e-5 * expected.abs().max(1.0),
+                    "gpu-sim mismatch: got={got}, expected={expected}"
+                );
+            }
+
+            let fallback_results = splmm_raw_assoc_cpu_fallback_from_packed_source(
+                &packed_flat,
+                &chunk.kept_local_rows,
+                &chunk.alt_freq,
+                n_samples_full,
+                &sample_indices,
+                sample_identity,
+                &model,
+                &score_f32,
+                &packed_byte_lut().code4,
+                &decode_plan,
+                None,
+            );
+            for (got, expected) in fallback_results.iter().zip(cpu_block.results.iter()) {
+                assert!(
+                    (got - expected).abs() <= 1e-12,
+                    "fallback mismatch: got={got}, expected={expected}"
+                );
+            }
+
+            if let Ok(gpu_ctx) = crate::bed2bit_gpu::Bed2BitGpuContext::global() {
+                let gpu_rhs = gpu_ctx
+                    .prepare_rhs_with_sample_idx_f32(
+                        &score_f32,
+                        n_samples_full,
+                        1,
+                        sample_identity,
+                        &sample_indices,
+                    )
+                    .unwrap();
+                let mut live_dots = Vec::new();
+                let mut timing = SplmmPackedScanTiming::default();
+                let mut ok_chunks = 0u64;
+                let mut fb_chunks = 0u64;
+                let mut fb_warned = false;
+                let live_results = splmm_raw_eval_approx_gpu_chunk(
+                    &gpu_ctx,
+                    &gpu_rhs,
+                    &packed_flat,
+                    &chunk,
+                    n_samples_full,
+                    bytes_per_snp,
+                    &sample_indices,
+                    sample_identity,
+                    &model,
+                    &score_f32,
+                    &packed_byte_lut().code4,
+                    &decode_plan,
+                    None,
+                    &mut live_dots,
+                    &mut timing,
+                    false,
+                    &mut ok_chunks,
+                    &mut fb_chunks,
+                    &mut fb_warned,
+                );
+                assert_eq!(ok_chunks, 1);
+                assert_eq!(fb_chunks, 0);
+                for (got, expected) in live_results.iter().zip(cpu_block.results.iter()) {
+                    assert!(
+                        (got - expected).abs() <= 1e-5 * expected.abs().max(1.0),
+                        "live-gpu mismatch: got={got}, expected={expected}"
+                    );
+                }
+            }
         }
     }
 }

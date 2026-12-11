@@ -3392,6 +3392,293 @@ impl<'a> AlgwasPackedDesign<'a> {
         Ok(())
     }
 
+    /// GPU/NPU-accelerated panel-by-panel lower-triangle primal Gram `G = X^T X` (`k_sel x k_sel`)
+    /// directly from 2-bit packed genotypes via `Bed2BitGpuContext::gemm_fwd_resident_slice_f32`.
+    /// Works across CUDA, Ascend NPU, and Metal; returns `None` to fall back to CPU streaming.
+    fn try_gpu_primal_gram_and_xty(
+        &self,
+        packed_ro: &[u8],
+        local_to_packed_pos: &[usize],
+        luts: &[[f64; 4]],
+        proj: &CovariateProjection,
+        y_resid: &[f64],
+    ) -> Option<(Vec<f64>, Vec<f64>, f64)> {
+        let k_sel = local_to_packed_pos.len();
+        let n = self.n_samples_used;
+        let bps = self.bytes_per_snp;
+        if k_sel == 0 || n == 0 || bps == 0 {
+            return None;
+        }
+        let ctx = if let Some(ref cache) = self.gpu_cache {
+            Arc::clone(&cache.ctx)
+        } else if algwas_gpu_enabled() && k_sel >= 512 {
+            Bed2BitGpuContext::maybe_for_workload(k_sel, n, 256)
+                .ok()
+                .flatten()?
+        } else {
+            return None;
+        };
+        let packed_bytes = k_sel.saturating_mul(bps);
+        if !ctx.can_hold_resident(packed_bytes, k_sel) {
+            return None;
+        }
+        let ridx_u32: Vec<u32> = local_to_packed_pos
+            .iter()
+            .map(|&p| u32::try_from(p).ok())
+            .collect::<Option<Vec<u32>>>()?;
+        let mut lut4_f32 = Vec::<f32>::with_capacity(k_sel.saturating_mul(4));
+        for lut in luts {
+            lut4_f32.push(lut[0] as f32);
+            lut4_f32.push(lut[1] as f32);
+            lut4_f32.push(lut[2] as f32);
+            lut4_f32.push(lut[3] as f32);
+        }
+        let mat = ctx
+            .create_packed_matrix(
+                packed_ro,
+                bps,
+                Some(&ridx_u32),
+                &lut4_f32,
+                k_sel,
+                self.n_samples_full,
+            )
+            .ok()?;
+
+        let sample_identity = is_identity_indices(&self.sample_idx, self.n_samples_full);
+        let q = proj.q;
+        let full_fast = self.full_sample_fast;
+        let sample_idx = &self.sample_idx;
+        let pool = self.pool.as_ref();
+
+        // Compute xty = X_raw^T y_resid (and col_sums when q == 1) in full f64 precision
+        // in parallel directly from 2-bit packed bytes.
+        let mut xty = vec![0.0_f64; k_sel];
+        let mut col_sums = if q == 1 { vec![0.0_f64; k_sel] } else { Vec::new() };
+        if q == 1 {
+            let mut run_xty = || {
+                xty.par_iter_mut()
+                    .zip(col_sums.par_iter_mut())
+                    .enumerate()
+                    .for_each(|(local, (xty_dst, sum_dst))| {
+                        let pos = local_to_packed_pos[local];
+                        let row = &packed_ro[pos * bps..(pos + 1) * bps];
+                        let lut = luts[local];
+                        let mut sy = 0.0_f64;
+                        let mut cs = 0.0_f64;
+                        if full_fast {
+                            for s in 0..n {
+                                let code = (row[s >> 2] >> ((s & 3) * 2)) & 0b11;
+                                let v = lut[code as usize];
+                                sy += v * y_resid[s];
+                                cs += v;
+                            }
+                        } else {
+                            for (s, &sidx) in sample_idx.iter().enumerate() {
+                                let code = (row[sidx >> 2] >> ((sidx & 3) * 2)) & 0b11;
+                                let v = lut[code as usize];
+                                sy += v * y_resid[s];
+                                cs += v;
+                            }
+                        }
+                        *xty_dst = sy;
+                        *sum_dst = cs;
+                    });
+            };
+            if let Some(pl) = pool {
+                pl.install(run_xty);
+            } else {
+                run_xty();
+            }
+        } else {
+            let mut run_xty = || {
+                xty.par_iter_mut().enumerate().for_each(|(local, xty_dst)| {
+                    let pos = local_to_packed_pos[local];
+                    let row = &packed_ro[pos * bps..(pos + 1) * bps];
+                    let lut = luts[local];
+                    let mut sy = 0.0_f64;
+                    if full_fast {
+                        for s in 0..n {
+                            let code = (row[s >> 2] >> ((s & 3) * 2)) & 0b11;
+                            sy += lut[code as usize] * y_resid[s];
+                        }
+                    } else {
+                        for (s, &sidx) in sample_idx.iter().enumerate() {
+                            let code = (row[sidx >> 2] >> ((sidx & 3) * 2)) & 0b11;
+                            sy += lut[code as usize] * y_resid[s];
+                        }
+                    }
+                    *xty_dst = sy;
+                });
+            };
+            if let Some(pl) = pool {
+                pl.install(run_xty);
+            } else {
+                run_xty();
+            }
+        }
+
+        // When q > 1, compute U_c^T X_raw (q x k_sel) in one fast GPU GEMM pass.
+        let utx = if q > 1 {
+            let z_f32: Vec<f32> = proj.z.iter().map(|&v| v as f32).collect();
+            let z_rhs = ctx
+                .prepare_rhs_with_sample_idx_f32(
+                    &z_f32,
+                    self.n_samples_full,
+                    q,
+                    sample_identity,
+                    sample_idx,
+                )
+                .ok()?;
+            let mut xtz_f32 = vec![0.0_f32; k_sel.saturating_mul(q)];
+            ctx.gemm_fwd_resident_slice_f32(&mat, 0, k_sel, &z_rhs, &mut xtz_f32)
+                .ok()?;
+            let mut out = vec![0.0_f64; q.saturating_mul(k_sel)];
+            for j in 0..k_sel {
+                let row = &xtz_f32[j * q..(j + 1) * q];
+                for r in 0..q {
+                    out[r * k_sel + j] = row[r] as f64;
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        };
+
+        // Choose RHS panel width so rhs_sub (n x k_panel f32) stays <= 128 MB.
+        let target_rhs_bytes = 128usize * 1024 * 1024;
+        let k_panel = (target_rhs_bytes / n.saturating_mul(size_of::<f32>()).max(1))
+            .clamp(32, 1024)
+            .min(k_sel);
+        let mut rhs_sub = vec![0.0_f32; n.saturating_mul(k_panel)];
+        let mut out_panel = vec![0.0_f32; k_sel.saturating_mul(k_panel)];
+        let mut gram = vec![0.0_f64; k_sel.saturating_mul(k_sel)];
+
+        let mut j0 = 0usize;
+        while j0 < k_sel {
+            let cur_k = (k_sel - j0).min(k_panel);
+            let rhs_slice = &mut rhs_sub[..n.saturating_mul(cur_k)];
+            const SAMPLE_CHUNK: usize = 256;
+            let mut build_rhs = || {
+                rhs_slice
+                    .par_chunks_mut(SAMPLE_CHUNK.saturating_mul(cur_k))
+                    .enumerate()
+                    .for_each(|(ci, dst_chunk)| {
+                        let s0 = ci * SAMPLE_CHUNK;
+                        let bs = dst_chunk.len() / cur_k;
+                        for c in 0..cur_k {
+                            let local = j0 + c;
+                            let pos = local_to_packed_pos[local];
+                            let row = &packed_ro[pos * bps..(pos + 1) * bps];
+                            let lut = [
+                                lut4_f32[local * 4],
+                                lut4_f32[local * 4 + 1],
+                                lut4_f32[local * 4 + 2],
+                                lut4_f32[local * 4 + 3],
+                            ];
+                            if full_fast {
+                                for ds in 0..bs {
+                                    let s = s0 + ds;
+                                    let code = (row[s >> 2] >> ((s & 3) * 2)) & 0b11;
+                                    dst_chunk[ds * cur_k + c] = lut[code as usize];
+                                }
+                            } else {
+                                for ds in 0..bs {
+                                    let sidx = sample_idx[s0 + ds];
+                                    let code = (row[sidx >> 2] >> ((sidx & 3) * 2)) & 0b11;
+                                    dst_chunk[ds * cur_k + c] = lut[code as usize];
+                                }
+                            }
+                        }
+                    });
+            };
+            if let Some(pl) = pool {
+                pl.install(build_rhs);
+            } else {
+                build_rhs();
+            }
+
+            let rhs = ctx
+                .prepare_rhs_with_sample_idx_f32(
+                    rhs_slice,
+                    self.n_samples_full,
+                    cur_k,
+                    sample_identity,
+                    sample_idx,
+                )
+                .ok()?;
+            let m_sub = k_sel - j0;
+            ctx.gemm_fwd_resident_slice_f32(
+                &mat,
+                j0,
+                m_sub,
+                &rhs,
+                &mut out_panel[..m_sub.saturating_mul(cur_k)],
+            )
+            .ok()?;
+
+            for di in 0..m_sub {
+                let i = j0 + di;
+                let src = &out_panel[di * cur_k..(di + 1) * cur_k];
+                let c_end = if di < cur_k { di + 1 } else { cur_k };
+                let dst_row = &mut gram[i * k_sel + j0..i * k_sel + j0 + c_end];
+                for c in 0..c_end {
+                    dst_row[c] = src[c] as f64;
+                }
+                for c in 0..c_end {
+                    let j = j0 + c;
+                    if i != j {
+                        gram[j * k_sel + i] = src[c] as f64;
+                    }
+                }
+            }
+            j0 += cur_k;
+        }
+        drop(mat);
+
+        // Orthogonal covariate projection: G = X_raw^T (I - U_c U_c^T) X_raw.
+        if q == 1 {
+            let inv_n = proj.inv_n;
+            let mut sub_rank1 = || {
+                gram.par_chunks_mut(k_sel)
+                    .enumerate()
+                    .for_each(|(i, row)| {
+                        let scale = inv_n * col_sums[i];
+                        if scale != 0.0_f64 {
+                            for (dst, &cj) in row.iter_mut().zip(col_sums.iter()) {
+                                *dst -= scale * cj;
+                            }
+                        }
+                    });
+            };
+            if let Some(pl) = pool {
+                pl.install(sub_rank1);
+            } else {
+                sub_rank1();
+            }
+        } else if q > 1 {
+            unsafe {
+                cblas_dgemm_dispatch(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_TRANS,
+                    CBLAS_NO_TRANS,
+                    k_sel as CblasInt,
+                    k_sel as CblasInt,
+                    q as CblasInt,
+                    -1.0_f64,
+                    utx.as_ptr(),
+                    k_sel as CblasInt,
+                    utx.as_ptr(),
+                    k_sel as CblasInt,
+                    1.0_f64,
+                    gram.as_mut_ptr(),
+                    k_sel as CblasInt,
+                );
+            }
+        }
+        let trace_xxt: f64 = (0..k_sel).map(|j| gram[j * k_sel + j].max(0.0_f64)).sum();
+        Some((gram, xty, trace_xxt))
+    }
+
     /// Build residualized primal Gram `G = X^T X` (`k_sel x k_sel`), `xty = X^T y_resid`,
     /// and `tr(X^T X)` by streaming sample blocks from 2-bit packed genotypes.
     /// Avoids allocating an `n_samples x k_sel` `f64` matrix at biobank scale.
@@ -3466,6 +3753,16 @@ impl<'a> AlgwasPackedDesign<'a> {
             owned_packed.as_slice()
         };
         let read_secs = read_t0.elapsed().as_secs_f64();
+
+        if let Some((gram, xty, trace_xxt)) = self.try_gpu_primal_gram_and_xty(
+            packed_ro,
+            &local_to_packed_pos,
+            &luts,
+            proj,
+            y_resid,
+        ) {
+            return Ok((gram, xty, trace_xxt, read_secs));
+        }
 
         // Keep sample-block f64 decode buffer around 64 MB.
         let target_blk_bytes = 64usize * 1024 * 1024;

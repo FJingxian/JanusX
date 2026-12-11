@@ -6672,7 +6672,6 @@ def run_splmm_windowed_fullrank(
             )
             null_fit = dict(null_fit_obj)
         null_secs = max(time.monotonic() - null_prepare_t0, 0.0)
-        _stop_prepare_handle(show_done=False)
         peak_rss = max(peak_rss, process.memory_info().rss)
         if fused_qc_raw_requested:
             n_scan_sites_hint = _plink_bed_n_snps_from_prefix(
@@ -6693,6 +6692,7 @@ def run_splmm_windowed_fullrank(
             and not fused_qc_raw_requested
             and int(n_scan_sites_hint) < int(_SPLMM_APPROX_RHAT_MARKERS_DEFAULT)
         ):
+            _stop_prepare_handle(show_done=False)
             _emit_warning_line(
                 logger,
                 (
@@ -6703,6 +6703,11 @@ def run_splmm_windowed_fullrank(
                 ),
                 use_spinner=bool(use_spinner),
             )
+            if bool(use_spinner):
+                prepare_handle = _start_indeterminate_progress_bar(
+                    f"Prepare for {model_label_norm}...",
+                    use_process=True,
+                )
             null_fit_obj, null_fit_secs = _run_sparse_null_fit_task(
                 residualized_approx=False,
             )
@@ -6843,7 +6848,13 @@ def run_splmm_windowed_fullrank(
             )
             if warn_key not in warn_cache:
                 warn_cache.add(warn_key)
+                _stop_prepare_handle(show_done=False)
                 logger.warning(warn_msg)
+                if bool(use_spinner):
+                    prepare_handle = _start_indeterminate_progress_bar(
+                        f"Prepare for {model_label_norm}...",
+                        use_process=True,
+                    )
             else:
                 _log_file_only(logger, logging.WARNING, warn_msg)
         if (

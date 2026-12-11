@@ -1575,19 +1575,41 @@ impl SparseJxgrmCholesky {
                     "dense_inv_sqrt_row_major_f32: non-positive diagonal at {col}: {diag}"
                 ));
             }
-            for row in (col + 1)..n {
-                let a = v_inv[col * n + row];
-                let b = v_inv[row * n + col];
-                let avg = 0.5_f64 * (a + b);
-                v_inv[col * n + row] = avg;
-                v_inv[row * n + col] = avg;
+        }
+        // Symmetrize only the lower triangle of `v_inv` (column-major), since
+        // `dense_cholesky_lower_col_major_inplace` only reads `row >= col`.
+        // Tiling keeps strided reads of the upper triangle cache-friendly.
+        const SYM_TILE: usize = 64;
+        let mut c0 = 0usize;
+        while c0 < n {
+            let c1 = (c0 + SYM_TILE).min(n);
+            for col in c0..c1 {
+                for row in (col + 1)..c1 {
+                    let lo = col * n + row;
+                    let hi = row * n + col;
+                    v_inv[lo] = 0.5_f64 * (v_inv[lo] + v_inv[hi]);
+                }
             }
+            let mut r0 = c1;
+            while r0 < n {
+                let r1 = (r0 + SYM_TILE).min(n);
+                for col in c0..c1 {
+                    let col_base = col * n;
+                    for row in r0..r1 {
+                        let lo = col_base + row;
+                        let hi = row * n + col;
+                        v_inv[lo] = 0.5_f64 * (v_inv[lo] + v_inv[hi]);
+                    }
+                }
+                r0 = r1;
+            }
+            c0 = c1;
         }
 
-        dense_cholesky_lower_col_major_inplace(&mut v_inv, n)?;
+        dense_cholesky_lower_col_major_inplace(&mut v_inv, n, pool, threads)?;
 
         let mut out = vec![0.0_f32; n_sq];
-        let mut pack = || {
+        let pack = || {
             use rayon::prelude::*;
             out.par_chunks_mut(n)
                 .enumerate()
@@ -1608,92 +1630,208 @@ impl SparseJxgrmCholesky {
 
 /// In-place blocked right-looking lower Cholesky (`L * L^T = A`) on a
 /// column-major `n x n` symmetric positive-definite matrix `a`.
-/// Uses `cblas_dsyrk_dispatch` for the trailing rank-k updates so large `n`
-/// (e.g. `n = 10_000..16_384`) runs at multi-threaded BLAS-3 speed with zero
-/// extra `O(n^2)` host allocation.
-fn dense_cholesky_lower_col_major_inplace(a: &mut [f64], n: usize) -> Result<(), String> {
+/// Parallelizes the panel solve and trailing rank-k updates (`dsyrk` + `dgemm`)
+/// across Rayon workers while guarding BLAS to 1 thread so OpenBLAS/Accelerate
+/// never oversubscribe or stall on a single thread when `OPENBLAS_NUM_THREADS=1`.
+fn dense_cholesky_lower_col_major_inplace(
+    a: &mut [f64],
+    n: usize,
+    pool: Option<&rayon::ThreadPool>,
+    threads: usize,
+) -> Result<(), String> {
     use crate::blas::{
-        cblas_dsyrk_dispatch, CblasInt, CBLAS_COL_MAJOR, CBLAS_LOWER, CBLAS_NO_TRANS,
+        cblas_dgemm_dispatch, cblas_dsyrk_dispatch, BlasThreadGuard, CblasInt, CBLAS_COL_MAJOR,
+        CBLAS_LOWER, CBLAS_NO_TRANS, CBLAS_TRANS,
     };
     const BLOCK: usize = 128;
+    const COL_TILE: usize = 64;
+    const ROW_TILE: usize = 256;
     if a.len() != n.saturating_mul(n) {
         return Err("dense_cholesky_lower_col_major_inplace: length mismatch".to_string());
     }
-    let mut j = 0usize;
-    while j < n {
-        let jb = (n - j).min(BLOCK);
-        // 1. Unblocked lower Cholesky on diagonal block A[j..j+jb, j..j+jb].
-        for k in 0..jb {
-            let col = j + k;
-            let mut diag = a[col * n + col];
-            for p in 0..k {
-                let l_cp = a[(j + p) * n + col];
-                diag -= l_cp * l_cp;
-            }
-            if !diag.is_finite() || diag <= 0.0 {
-                return Err(format!(
-                    "dense_inv_sqrt_row_major_f32: dense Cholesky of V^-1 failed (not SPD at col {col}: {diag})"
-                ));
-            }
-            let l_cc = diag.sqrt();
-            a[col * n + col] = l_cc;
-            let inv_l_cc = 1.0_f64 / l_cc;
-            for r in (k + 1)..jb {
-                let row = j + r;
-                let mut sum = a[col * n + row];
-                for p in 0..k {
-                    sum -= a[(j + p) * n + row] * a[(j + p) * n + col];
-                }
-                a[col * n + row] = sum * inv_l_cc;
-            }
-        }
+    let use_parallel = threads > 1 && n > BLOCK;
+    let _blas_guard = if use_parallel {
+        Some(BlasThreadGuard::enter(1))
+    } else {
+        None
+    };
 
-        let j_next = j + jb;
-        if j_next < n {
-            let rem = n - j_next;
-            // 2. Solve L21 * L11^T = A21 in-place for panel A[j_next..n, j..j+jb].
+    let run = || -> Result<(), String> {
+        use rayon::prelude::*;
+        let mut j = 0usize;
+        while j < n {
+            let jb = (n - j).min(BLOCK);
+            // 1. Unblocked lower Cholesky on diagonal block A[j..j+jb, j..j+jb].
             for k in 0..jb {
                 let col = j + k;
+                let mut diag = a[col * n + col];
                 for p in 0..k {
-                    let l_kp = a[(j + p) * n + col];
-                    if l_kp == 0.0 {
-                        continue;
-                    }
-                    let src_base = (j + p) * n + j_next;
-                    let dst_base = col * n + j_next;
-                    for i in 0..rem {
-                        a[dst_base + i] -= l_kp * a[src_base + i];
-                    }
+                    let l_cp = a[(j + p) * n + col];
+                    diag -= l_cp * l_cp;
                 }
-                let inv_l_kk = 1.0_f64 / a[col * n + col];
-                let dst_base = col * n + j_next;
-                for i in 0..rem {
-                    a[dst_base + i] *= inv_l_kk;
+                if !diag.is_finite() || diag <= 0.0 {
+                    return Err(format!(
+                        "dense_inv_sqrt_row_major_f32: dense Cholesky of V^-1 failed (not SPD at col {col}: {diag})"
+                    ));
+                }
+                let l_cc = diag.sqrt();
+                a[col * n + col] = l_cc;
+                let inv_l_cc = 1.0_f64 / l_cc;
+                for r in (k + 1)..jb {
+                    let row = j + r;
+                    let mut sum = a[col * n + row];
+                    for p in 0..k {
+                        sum -= a[(j + p) * n + row] * a[(j + p) * n + col];
+                    }
+                    a[col * n + row] = sum * inv_l_cc;
                 }
             }
 
-            // 3. Trailing rank-k update: A22 -= L21 * L21^T (lower triangle).
-            unsafe {
-                let l21_ptr = a.as_ptr().add(j * n + j_next);
-                let a22_ptr = a.as_mut_ptr().add(j_next * n + j_next);
-                cblas_dsyrk_dispatch(
-                    CBLAS_COL_MAJOR,
-                    CBLAS_LOWER,
-                    CBLAS_NO_TRANS,
-                    rem as CblasInt,
-                    jb as CblasInt,
-                    -1.0_f64,
-                    l21_ptr,
-                    n as CblasInt,
-                    1.0_f64,
-                    a22_ptr,
-                    n as CblasInt,
-                );
+            let j_next = j + jb;
+            if j_next < n {
+                let rem = n - j_next;
+                // 2. Solve L21 * L11^T = A21 in-place for panel A[j_next..n, j..j+jb].
+                if use_parallel && rem >= ROW_TILE * 2 {
+                    let n_row_tiles = rem.div_ceil(ROW_TILE);
+                    let a_addr = a.as_mut_ptr() as usize;
+                    (0..n_row_tiles).into_par_iter().for_each(|rt| {
+                        let r0 = rt * ROW_TILE;
+                        let r1 = (r0 + ROW_TILE).min(rem);
+                        let a_ptr = a_addr as *mut f64;
+                        // SAFETY: Each worker owns a disjoint row strip `r0..r1`
+                        // within `A[j_next..n, j..j_next]`, and only reads `L11`
+                        // in `A[j..j_next, j..j_next]` (strictly disjoint rows).
+                        unsafe {
+                            for k in 0..jb {
+                                let col = j + k;
+                                let dst_col = a_ptr.add(col * n + j_next);
+                                for p in 0..k {
+                                    let l_kp = *a_ptr.add((j + p) * n + col);
+                                    if l_kp == 0.0 {
+                                        continue;
+                                    }
+                                    let src_col = a_ptr.add((j + p) * n + j_next);
+                                    for i in r0..r1 {
+                                        *dst_col.add(i) -= l_kp * *src_col.add(i);
+                                    }
+                                }
+                                let inv_l_kk = 1.0_f64 / *a_ptr.add(col * n + col);
+                                for i in r0..r1 {
+                                    *dst_col.add(i) *= inv_l_kk;
+                                }
+                            }
+                        }
+                    });
+                } else {
+                    for k in 0..jb {
+                        let col = j + k;
+                        for p in 0..k {
+                            let l_kp = a[(j + p) * n + col];
+                            if l_kp == 0.0 {
+                                continue;
+                            }
+                            let src_base = (j + p) * n + j_next;
+                            let dst_base = col * n + j_next;
+                            for i in 0..rem {
+                                a[dst_base + i] -= l_kp * a[src_base + i];
+                            }
+                        }
+                        let inv_l_kk = 1.0_f64 / a[col * n + col];
+                        let dst_base = col * n + j_next;
+                        for i in 0..rem {
+                            a[dst_base + i] *= inv_l_kk;
+                        }
+                    }
+                }
+
+                // 3. Trailing rank-k update: A22 -= L21 * L21^T (lower triangle).
+                if use_parallel && rem > COL_TILE {
+                    let (left, right) = a.split_at_mut(j_next * n);
+                    let l21_base = left.as_ptr() as usize;
+                    right
+                        .par_chunks_mut(COL_TILE * n)
+                        .enumerate()
+                        .for_each(|(tile_idx, chunk)| {
+                            let c0 = tile_idx * COL_TILE;
+                            let cw = chunk.len() / n;
+                            if cw == 0 {
+                                return;
+                            }
+                            let c1 = c0 + cw;
+                            let left_ptr = l21_base as *const f64;
+                            unsafe {
+                                let l21_c0 = left_ptr.add(j * n + j_next + c0);
+                                let diag_ptr = chunk.as_mut_ptr().add(j_next + c0);
+                                cblas_dsyrk_dispatch(
+                                    CBLAS_COL_MAJOR,
+                                    CBLAS_LOWER,
+                                    CBLAS_NO_TRANS,
+                                    cw as CblasInt,
+                                    jb as CblasInt,
+                                    -1.0_f64,
+                                    l21_c0,
+                                    n as CblasInt,
+                                    1.0_f64,
+                                    diag_ptr,
+                                    n as CblasInt,
+                                );
+                                if c1 < rem {
+                                    let m_below = rem - c1;
+                                    let l21_c1 = left_ptr.add(j * n + j_next + c1);
+                                    let below_ptr = chunk.as_mut_ptr().add(j_next + c1);
+                                    cblas_dgemm_dispatch(
+                                        CBLAS_COL_MAJOR,
+                                        CBLAS_NO_TRANS,
+                                        CBLAS_TRANS,
+                                        m_below as CblasInt,
+                                        cw as CblasInt,
+                                        jb as CblasInt,
+                                        -1.0_f64,
+                                        l21_c1,
+                                        n as CblasInt,
+                                        l21_c0,
+                                        n as CblasInt,
+                                        1.0_f64,
+                                        below_ptr,
+                                        n as CblasInt,
+                                    );
+                                }
+                            }
+                        });
+                } else {
+                    unsafe {
+                        let l21_ptr = a.as_ptr().add(j * n + j_next);
+                        let a22_ptr = a.as_mut_ptr().add(j_next * n + j_next);
+                        cblas_dsyrk_dispatch(
+                            CBLAS_COL_MAJOR,
+                            CBLAS_LOWER,
+                            CBLAS_NO_TRANS,
+                            rem as CblasInt,
+                            jb as CblasInt,
+                            -1.0_f64,
+                            l21_ptr,
+                            n as CblasInt,
+                            1.0_f64,
+                            a22_ptr,
+                            n as CblasInt,
+                        );
+                    }
+                }
             }
+            j = j_next;
         }
-        j = j_next;
+        Ok(())
+    };
+
+    if use_parallel {
+        if let Some(tp) = pool {
+            tp.install(run)
+        } else {
+            run()
+        }
+    } else {
+        run()
     }
-    Ok(())
 }
 
 pub(crate) fn sparse_cholesky_analyze_jxgrm_view<V: SparseGrmCscView + ?Sized>(

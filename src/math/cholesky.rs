@@ -1834,6 +1834,51 @@ fn dense_cholesky_lower_col_major_inplace(
     }
 }
 
+/// Parallel blocked Cholesky solve `A x = rhs` for a column-major symmetric
+/// positive definite matrix `A` (`n x n`). Factorizes `A` in-place into lower
+/// triangular `L` and performs sequential cache-friendly triangular solves.
+pub(crate) fn dense_cholesky_solve_col_major_vec(
+    a: &mut [f64],
+    n: usize,
+    rhs: &[f64],
+    pool: Option<&rayon::ThreadPool>,
+    threads: usize,
+) -> Result<Vec<f64>, String> {
+    if rhs.len() != n {
+        return Err("dense_cholesky_solve_col_major_vec: rhs length mismatch".to_string());
+    }
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    dense_cholesky_lower_col_major_inplace(a, n, pool, threads)?;
+    let mut x = rhs.to_vec();
+    // Forward substitution: L z = rhs (column-oriented for contiguous access).
+    for j in 0..n {
+        let diag = a[j * n + j];
+        if !diag.is_finite() || diag <= 0.0_f64 {
+            return Err("dense_cholesky_solve_col_major_vec: non-positive diagonal".to_string());
+        }
+        let zj = x[j] / diag;
+        x[j] = zj;
+        let col = &a[j * n + j + 1..(j + 1) * n];
+        let dst = &mut x[j + 1..n];
+        for (d, &l_ij) in dst.iter_mut().zip(col.iter()) {
+            *d -= l_ij * zj;
+        }
+    }
+    // Backward substitution: L^T x = z (dot product along each column of L).
+    for j in (0..n).rev() {
+        let col = &a[j * n + j + 1..(j + 1) * n];
+        let tail = &x[j + 1..n];
+        let mut s = x[j];
+        for (&l_ij, &xi) in col.iter().zip(tail.iter()) {
+            s -= l_ij * xi;
+        }
+        x[j] = s / a[j * n + j];
+    }
+    Ok(x)
+}
+
 pub(crate) fn sparse_cholesky_analyze_jxgrm_view<V: SparseGrmCscView + ?Sized>(
     csc: &V,
 ) -> Result<SparseJxgrmCholeskyAnalysis, String> {

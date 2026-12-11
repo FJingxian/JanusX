@@ -1314,8 +1314,7 @@ impl<'a> FarmcpuPackedSource<'a> {
                 let contiguous = is_sorted && span == source_rows.len();
                 let dense_span = is_sorted
                     && !contiguous
-                    && span <= source_rows.len().saturating_mul(4).max(4096)
-                    && span.saturating_mul(bps) <= 128 * 1024 * 1024;
+                    && span <= source_rows.len().saturating_mul(6).max(4096);
                 let mut read_with = |r: &mut PackedBedSourceReader| -> Result<(), String> {
                     if contiguous {
                         let got = r.read_source_block(first, span, &mut out[..need])?;
@@ -1325,15 +1324,54 @@ impl<'a> FarmcpuPackedSource<'a> {
                             ));
                         }
                     } else if dense_span {
-                        let mut raw_buf = vec![0u8; span.saturating_mul(bps)];
-                        let got = r.read_source_block(first, span, &mut raw_buf)?;
-                        if got != span {
-                            return Err(format!("short BED span read: got {got}, expected {span}"));
-                        }
-                        for (i, &src_row) in source_rows.iter().enumerate() {
-                            let rel = src_row - first;
-                            out[i * bps..(i + 1) * bps]
-                                .copy_from_slice(&raw_buf[rel * bps..(rel + 1) * bps]);
+                        const MAX_DENSE_SPAN_BYTES: usize = 64 * 1024 * 1024;
+                        let max_span_rows = (MAX_DENSE_SPAN_BYTES / bps.max(1)).max(1);
+                        let mut raw_buf = Vec::<u8>::new();
+                        let mut sub_start = 0usize;
+                        while sub_start < source_rows.len() {
+                            let sub_first = source_rows[sub_start];
+                            let mut sub_end = sub_start + 1;
+                            while sub_end < source_rows.len()
+                                && source_rows[sub_end].saturating_sub(sub_first) < max_span_rows
+                            {
+                                sub_end += 1;
+                            }
+                            let sub_rows = &source_rows[sub_start..sub_end];
+                            let sub_last = sub_rows[sub_rows.len() - 1];
+                            let sub_span = sub_last.saturating_sub(sub_first).saturating_add(1);
+                            let sub_need = sub_span.saturating_mul(bps);
+                            if raw_buf.len() < sub_need {
+                                raw_buf.resize(sub_need, 0);
+                            }
+                            let got = r.read_source_block(
+                                sub_first,
+                                sub_span,
+                                &mut raw_buf[..sub_need],
+                            )?;
+                            if got != sub_span {
+                                return Err(format!(
+                                    "short BED span read: got {got}, expected {sub_span}"
+                                ));
+                            }
+                            let out_sub = &mut out[sub_start * bps..sub_end * bps];
+                            if sub_rows.len() >= 1024 && rayon::current_num_threads() > 1 {
+                                let raw_ref = &raw_buf[..sub_need];
+                                out_sub
+                                    .par_chunks_mut(bps)
+                                    .enumerate()
+                                    .for_each(|(i, dst)| {
+                                        let rel = sub_rows[i] - sub_first;
+                                        dst.copy_from_slice(&raw_ref[rel * bps..(rel + 1) * bps]);
+                                    });
+                            } else {
+                                for (i, &src_row) in sub_rows.iter().enumerate() {
+                                    let rel = src_row - sub_first;
+                                    out_sub[i * bps..(i + 1) * bps].copy_from_slice(
+                                        &raw_buf[rel * bps..(rel + 1) * bps],
+                                    );
+                                }
+                            }
+                            sub_start = sub_end;
                         }
                     } else {
                         r.read_source_rows_sparse(source_rows, &mut out[..need])?;

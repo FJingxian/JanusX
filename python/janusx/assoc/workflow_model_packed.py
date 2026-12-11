@@ -2606,6 +2606,55 @@ def _qtn_windows_from_meta(qtn_meta: list[dict[str, object]], qtn_cov: np.ndarra
     return merged
 
 
+def _algwas_stage2_window_bp() -> int:
+    raw = os.environ.get("JX_ALGWAS_STAGE2_WINDOW_BP", "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    return 5_000_000
+
+
+def _qtn_exact_windows_from_meta(
+    qtn_meta: list[dict[str, object]],
+    window_bp: int,
+) -> list[dict[str, object]]:
+    k = len(qtn_meta)
+    if k == 0:
+        return []
+    win = max(0, int(window_bp))
+    by_chrom: dict[str, list[tuple[int, int, int]]] = {}
+    for idx, meta in enumerate(qtn_meta):
+        chrom = str(meta["chrom"])
+        pos = int(meta["pos"])
+        by_chrom.setdefault(chrom, []).append((idx, pos - win, pos + win))
+    windows: list[dict[str, object]] = []
+    for chrom in sorted(by_chrom.keys()):
+        intervals = by_chrom[chrom]
+        points: set[int] = set()
+        for _idx, start, end in intervals:
+            points.add(start)
+            points.add(end + 1)
+        sorted_pts = sorted(points)
+        for t in range(len(sorted_pts) - 1):
+            seg_start = sorted_pts[t]
+            seg_end = sorted_pts[t + 1] - 1
+            if seg_start > seg_end:
+                continue
+            excl = [idx for idx, s, e in intervals if s <= seg_start and seg_end <= e]
+            if excl:
+                windows.append(
+                    {
+                        "chrom": chrom,
+                        "start": int(seg_start),
+                        "end": int(seg_end),
+                        "qtn_positions": sorted(excl),
+                    }
+                )
+    return windows
+
+
 def _active_segments_for_windows(
     *,
     main_prefix: str,
@@ -2681,6 +2730,54 @@ def _plink_bed_n_snps_from_prefix(prefix: str, n_samples: int) -> int:
     return int(payload // bytes_per_snp)
 
 
+def _build_stage2_orthonormal_base_design(
+    n_samples: int,
+    base_cov: np.ndarray,
+) -> np.ndarray:
+    """Build a well-conditioned float64 base design ``[1, Q_cov]`` for Stage 2.
+
+    Centers and unit-scales non-intercept covariates in float64 before thin SVD
+    so extreme constant shifts (e.g. ``+1e9``) or scale disparities cannot suffer
+    catastrophic cancellation in normal equations or collapse when projected to
+    float32 inside the streaming Stage 2 kernel.
+    """
+    n = int(n_samples)
+    ones = np.ones((n, 1), dtype=np.float64)
+    cov = np.asarray(base_cov, dtype=np.float64)
+    if cov.ndim == 1:
+        cov = cov.reshape(n, 1)
+    if cov.ndim != 2 or int(cov.shape[0]) != n:
+        raise ValueError(
+            f"Stage 2 base_cov shape mismatch: expected ({n}, k), got {cov.shape}"
+        )
+    if int(cov.shape[1]) == 0 or n == 0:
+        return np.ascontiguousarray(ones, dtype=np.float64)
+
+    cov_centered = cov - np.mean(cov, axis=0, keepdims=True)
+    raw_norms = np.linalg.norm(cov, axis=0)
+    centered_norms = np.linalg.norm(cov_centered, axis=0)
+    const_tol = 64.0 * float(np.finfo(np.float64).eps) * np.maximum(1.0, raw_norms)
+    keep_cols = np.isfinite(centered_norms) & (centered_norms > const_tol)
+    if not np.any(keep_cols):
+        return np.ascontiguousarray(ones, dtype=np.float64)
+
+    cov_scaled = cov_centered[:, keep_cols] / centered_norms[keep_cols]
+    u_mat, s_vals, _vt = np.linalg.svd(cov_scaled, full_matrices=False)
+    if s_vals.size == 0 or not np.isfinite(s_vals[0]) or s_vals[0] <= 0.0:
+        return np.ascontiguousarray(ones, dtype=np.float64)
+    sv_tol = max(1e-12, max(cov_scaled.shape) * float(np.finfo(np.float64).eps)) * float(s_vals[0])
+    rank = int(np.sum(s_vals > sv_tol))
+    if rank <= 0:
+        return np.ascontiguousarray(ones, dtype=np.float64)
+
+    # Match the intercept column's L2 norm (sqrt(n)) so all base columns have RMS 1.
+    cov_ortho = u_mat[:, :rank] * float(np.sqrt(float(n)))
+    return np.ascontiguousarray(
+        np.concatenate([ones, cov_ortho], axis=1),
+        dtype=np.float64,
+    )
+
+
 def run_qtn_segmented_lm_stage2(
     *,
     main_prefix: str,
@@ -2702,6 +2799,7 @@ def run_qtn_segmented_lm_stage2(
     use_spinner: bool = False,
     status_prefix: Optional[str] = None,
     allow_empty_qtn: bool = False,
+    exact_window_bp: Optional[int] = None,
 ) -> tuple[int, int, int]:
     if not hasattr(jxrs, "lm_stream_bed_segments_compact_to_tsv"):
         raise RuntimeError("Rust extension missing compact stage2 LM streaming function; rebuild JanusX.")
@@ -2772,25 +2870,28 @@ def run_qtn_segmented_lm_stage2(
                 raise ValueError(
                     f"{stage_label} decoded QTN covariates shape mismatch: qtn_cov={int(qtn_cov.shape[1])}, meta={len(qtn_meta)}"
                 )
-        base_design = np.ascontiguousarray(
-            np.concatenate(
-                [
-                    np.ones((int(y_vec.shape[0]), 1), dtype=np.float64),
-                    np.asarray(base_cov, dtype=np.float64),
-                ],
-                axis=1,
-            ),
-            dtype=np.float64,
+        base_design = _build_stage2_orthonormal_base_design(
+            int(y_vec.shape[0]),
+            base_cov,
         )
-        windows = (
-            _qtn_windows_from_meta(qtn_meta, qtn_cov, _farmcpu_final_window_bp_from_args(args_obj))
-            if qtn_meta
-            else []
-        )
+        if not qtn_meta:
+            windows = []
+        elif exact_window_bp is not None:
+            windows = _qtn_exact_windows_from_meta(qtn_meta, int(exact_window_bp))
+        else:
+            windows = _qtn_windows_from_meta(qtn_meta, qtn_cov, _farmcpu_final_window_bp_from_args(args_obj))
         context_exclude_qtn: list[list[int]] = [[]]
+        context_id_by_excl: dict[tuple[int, ...], int] = {(): 0}
+        window_ctx_ids: list[int] = []
         for w in windows:
             qpos = sorted(set(int(x) for x in list(w.get("qtn_positions", []))))
-            context_exclude_qtn.append(qpos)
+            key = tuple(qpos)
+            ctx_id = context_id_by_excl.get(key)
+            if ctx_id is None:
+                ctx_id = len(context_exclude_qtn)
+                context_id_by_excl[key] = ctx_id
+                context_exclude_qtn.append(qpos)
+            window_ctx_ids.append(ctx_id)
         base_context_count = 1
         exclude_qtn_context_count = int(max(0, len(context_exclude_qtn) - base_context_count))
         total_context_count = int(base_context_count + exclude_qtn_context_count)
@@ -2825,8 +2926,8 @@ def run_qtn_segmented_lm_stage2(
         )
         segments: list[tuple[int, int, int]] = []
         source_windows = [
-            (str(w["chrom"]), int(w["start"]), int(w["end"]), int(idx) + 1)
-            for idx, w in enumerate(windows)
+            (str(w["chrom"]), int(w["start"]), int(w["end"]), int(ctx_id))
+            for w, ctx_id in zip(windows, window_ctx_ids)
         ]
         segment_count = int(len(source_windows))
         progress_denominator = int(max(1, n_snps_total))
@@ -6041,6 +6142,7 @@ def run_algwas_packed_fullrank(
                         use_spinner=False,
                         status_prefix="ALGWAS stage2",
                         allow_empty_qtn=True,
+                        exact_window_bp=_algwas_stage2_window_bp(),
                     )
                     stage2_secs = max(time.monotonic() - stage2_t0, 0.0)
                     pseudo_rows = int(max(pseudo_rows, qtn_used))

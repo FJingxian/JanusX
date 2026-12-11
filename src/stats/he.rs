@@ -1952,7 +1952,6 @@ fn apply_grm_to_mat_f32_fused_2bit_from_source_with_cap(
             0
         };
         let tail_chunk = row_step.min(m).max(1);
-        let is_metal = gpu_ctx.backend_tag() == "metal";
         let source_fp_owned = if max_res_rows > 0 && m > 0 {
             match &*source {
                 HeGrmSource::Windowed { matrix, .. } => {

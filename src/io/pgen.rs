@@ -654,25 +654,101 @@ impl PgenReader {
         }
 
         if matches!(self.mode, StorageMode::Variable) {
-            let mut order = (0..source_rows.len()).collect::<Vec<_>>();
-            order.sort_unstable_by_key(|&output_row| source_rows[output_row]);
+            let is_sorted = source_rows.windows(2).all(|w| w[0] <= w[1]);
+            let order: Vec<usize> = if is_sorted {
+                Vec::new()
+            } else {
+                let mut ord = (0..source_rows.len()).collect::<Vec<_>>();
+                ord.sort_unstable_by_key(|&output_row| source_rows[output_row]);
+                ord
+            };
+            let bps = self.bytes_per_variant;
+            let n_rows = source_rows.len();
+            let mut scratch_rec = Vec::<u8>::new();
+            let mut scratch_cur = vec![0u8; bps];
+            let mut scratch_base = vec![0u8; bps];
+            let mut block_buf = Vec::<u8>::new();
             let mut start = 0usize;
-            while start < order.len() {
-                let block_idx = source_rows[order[start]] / PGEN_BLOCK_VARIANTS;
+            while start < n_rows {
+                let first_out = if is_sorted { start } else { order[start] };
+                let block_idx = source_rows[first_out] / PGEN_BLOCK_VARIANTS;
                 self.load_block_metadata(block_idx)?;
                 let mut end = start + 1;
-                while end < order.len()
-                    && source_rows[order[end]] / PGEN_BLOCK_VARIANTS == block_idx
-                {
+                while end < n_rows {
+                    let out_idx = if is_sorted { end } else { order[end] };
+                    if source_rows[out_idx] / PGEN_BLOCK_VARIANTS != block_idx {
+                        break;
+                    }
                     end += 1;
                 }
-                for &output_row in &order[start..end] {
-                    let source_row = source_rows[output_row];
-                    let output_start = output_row * self.bytes_per_variant;
-                    self.read_variable_sparse_row(
-                        source_row,
-                        &mut out[output_start..output_start + self.bytes_per_variant],
-                    )?;
+                let count = end - start;
+                let use_par = count >= 64 && rayon::current_num_threads() > 1;
+                if is_sorted {
+                    if use_par {
+                        let out_slice = &mut out[start * bps..end * bps];
+                        let src_slice = &source_rows[start..end];
+                        out_slice
+                            .par_chunks_mut(bps)
+                            .enumerate()
+                            .try_for_each_init(
+                                || (Vec::<u8>::new(), vec![0u8; bps], vec![0u8; bps]),
+                                |(rec, cur, base), (k, dst)| {
+                                    self.read_variable_sparse_row_with_scratch(
+                                        src_slice[k],
+                                        dst,
+                                        rec,
+                                        cur,
+                                        base,
+                                    )
+                                },
+                            )?;
+                    } else {
+                        for idx in start..end {
+                            self.read_variable_sparse_row_with_scratch(
+                                source_rows[idx],
+                                &mut out[idx * bps..(idx + 1) * bps],
+                                &mut scratch_rec,
+                                &mut scratch_cur,
+                                &mut scratch_base,
+                            )?;
+                        }
+                    }
+                } else if use_par {
+                    let ord_slice = &order[start..end];
+                    let need_bytes = count * bps;
+                    if block_buf.len() < need_bytes {
+                        block_buf.resize(need_bytes, 0);
+                    }
+                    block_buf[..need_bytes]
+                        .par_chunks_mut(bps)
+                        .enumerate()
+                        .try_for_each_init(
+                            || (Vec::<u8>::new(), vec![0u8; bps], vec![0u8; bps]),
+                            |(rec, cur, base), (k, dst)| {
+                                self.read_variable_sparse_row_with_scratch(
+                                    source_rows[ord_slice[k]],
+                                    dst,
+                                    rec,
+                                    cur,
+                                    base,
+                                )
+                            },
+                        )?;
+                    for (k, &output_row) in ord_slice.iter().enumerate() {
+                        out[output_row * bps..(output_row + 1) * bps]
+                            .copy_from_slice(&block_buf[k * bps..(k + 1) * bps]);
+                    }
+                } else {
+                    for &output_row in &order[start..end] {
+                        let source_row = source_rows[output_row];
+                        self.read_variable_sparse_row_with_scratch(
+                            source_row,
+                            &mut out[output_row * bps..(output_row + 1) * bps],
+                            &mut scratch_rec,
+                            &mut scratch_cur,
+                            &mut scratch_base,
+                        )?;
+                    }
                 }
                 start = end;
             }
@@ -1321,11 +1397,20 @@ impl PgenReader {
         Ok(())
     }
 
-    fn read_variable_sparse_row(&self, source_row: usize, out: &mut [u8]) -> Result<(), String> {
+    fn read_variable_sparse_row_with_scratch(
+        &self,
+        source_row: usize,
+        out: &mut [u8],
+        record_bytes: &mut Vec<u8>,
+        current: &mut [u8],
+        base: &mut [u8],
+    ) -> Result<(), String> {
         let block_idx = source_row / PGEN_BLOCK_VARIANTS;
         let block_start = block_idx * PGEN_BLOCK_VARIANTS;
         let local_row = source_row - block_start;
         if out.len() < self.bytes_per_variant
+            || current.len() < self.bytes_per_variant
+            || base.len() < self.bytes_per_variant
             || self.current_block != Some(block_idx)
             || local_row >= self.block_meta.record_types.len()
         {
@@ -1343,8 +1428,8 @@ impl PgenReader {
             .ok_or_else(|| format!("PGEN block {block_idx} has no preceding anchor"))?;
         let read_and_decode_row = |row: usize,
                                    record_buf: &mut Vec<u8>,
-                                   current: &mut [u8],
-                                   base: &mut [u8]|
+                                   cur: &mut [u8],
+                                   bas: &mut [u8]|
          -> Result<(), String> {
             let rec_start = self.block_meta.record_offsets[row];
             let rec_end = self.block_meta.record_offsets[row + 1];
@@ -1370,8 +1455,8 @@ impl PgenReader {
                     self.n_samples,
                     block_start + row,
                     &self.path,
-                    current,
-                    base,
+                    cur,
+                    bas,
                 );
             }
             record_buf.clear();
@@ -1389,22 +1474,21 @@ impl PgenReader {
                 self.n_samples,
                 block_start + row,
                 &self.path,
-                current,
-                base,
+                cur,
+                bas,
             )
         };
-        let mut record_bytes = Vec::<u8>::new();
-        let mut current = vec![0u8; self.bytes_per_variant];
-        let mut base = vec![0u8; self.bytes_per_variant];
+        let cur = &mut current[..self.bytes_per_variant];
+        let bas = &mut base[..self.bytes_per_variant];
         // Every record strictly between `anchor_row` and `local_row` is an LD
         // difflist (type 2 or 3) that reads `base` without modifying it.
         // Reading only the anchor record and (when distinct) the target record
         // avoids allocating or decoding long intermediate LD chains.
-        read_and_decode_row(anchor_row, &mut record_bytes, &mut current, &mut base)?;
+        read_and_decode_row(anchor_row, record_bytes, cur, bas)?;
         if local_row != anchor_row {
-            read_and_decode_row(local_row, &mut record_bytes, &mut current, &mut base)?;
+            read_and_decode_row(local_row, record_bytes, cur, bas)?;
         }
-        for (dst, &category_byte) in out[..self.bytes_per_variant].iter_mut().zip(&current) {
+        for (dst, &category_byte) in out[..self.bytes_per_variant].iter_mut().zip(cur.iter()) {
             *dst = pgen_category_byte_to_row_byte(category_byte);
         }
         clear_unused_output_lanes(&mut out[..self.bytes_per_variant], self.n_samples);

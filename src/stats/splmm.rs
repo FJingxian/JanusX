@@ -2153,6 +2153,242 @@ fn splmm_raw_eval_approx_gpu_chunk(
     }
 }
 
+/// Maximum sample size `n` for materializing the dense `n x n` `V^-1` Cholesky
+/// factor `W_inv` (`4 * n^2` bytes in `f32`; at `n = 6144`, ~150 MB) for the
+/// fused GPU exact SparseLMM scan.
+const EXACT_DENSE_GPU_MAX_N: usize = 6144;
+
+fn splmm_raw_assoc_from_exact_gpu_fused(
+    d_f64: &[f64],
+    proj_f32: &[f32],
+    p: usize,
+    sigma2: f64,
+    xt_w_x_chol: &[f64],
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) -> Vec<f64> {
+    let rows = d_f64.len();
+    if rows == 0 {
+        return Vec::new();
+    }
+    let proj_cols = 1 + p;
+    let mut out = vec![0.0_f64; rows.saturating_mul(3)];
+    let mut compute = || {
+        if p == 1 {
+            let l00 = xt_w_x_chol[0];
+            let xtden00_inv = if l00.is_finite() && l00 > 0.0 {
+                1.0 / (l00 * l00)
+            } else {
+                0.0
+            };
+            out.par_chunks_mut(3)
+                .enumerate()
+                .for_each(|(r, out_row)| {
+                    let base = r * 2;
+                    let score = proj_f32[base] as f64;
+                    let c0 = proj_f32[base + 1] as f64;
+                    let schur = (d_f64[r] - c0 * c0 * xtden00_inv).max(0.0);
+                    if let Some((beta, se, pwald)) =
+                        splmm_wald_from_score_denom(score, schur, sigma2)
+                    {
+                        out_row.copy_from_slice(&[beta, se, pwald]);
+                    } else {
+                        out_row.copy_from_slice(&[f64::NAN, f64::NAN, 1.0]);
+                    }
+                });
+        } else {
+            out.par_chunks_mut(3).enumerate().for_each_init(
+                || (vec![0.0_f64; p], vec![0.0_f64; p]),
+                |(c_buf, alpha_buf), (r, out_row)| {
+                    let base = r * proj_cols;
+                    let score = proj_f32[base] as f64;
+                    for j in 0..p {
+                        c_buf[j] = proj_f32[base + 1 + j] as f64;
+                    }
+                    cholesky_solve_into(xt_w_x_chol, p, c_buf, alpha_buf);
+                    let x_quad: f64 = c_buf.iter().zip(alpha_buf.iter()).map(|(a, b)| a * b).sum();
+                    let schur = (d_f64[r] - x_quad).max(0.0);
+                    if let Some((beta, se, pwald)) =
+                        splmm_wald_from_score_denom(score, schur, sigma2)
+                    {
+                        out_row.copy_from_slice(&[beta, se, pwald]);
+                    } else {
+                        out_row.copy_from_slice(&[f64::NAN, f64::NAN, 1.0]);
+                    }
+                },
+            );
+        }
+    };
+    if let Some(pool) = pool {
+        pool.install(compute);
+    } else {
+        compute();
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn splmm_raw_eval_exact_gpu_chunk(
+    gpu_ctx: &crate::bed2bit_gpu::Bed2BitGpuContext,
+    rhs_u_sqrtw: &crate::bed2bit_gpu::Bed2BitRhsMatrix,
+    rhs_proj: &crate::bed2bit_gpu::Bed2BitRhsMatrix,
+    packed_source: &[u8],
+    chunk: &SplmmApproxGpuChunk,
+    n_samples_full: usize,
+    bytes_per_snp: usize,
+    sample_indices: &[usize],
+    sample_identity: bool,
+    factor: &SparseJxgrmCholesky,
+    exact_workspace: &mut Option<ExactScanBlockWorkspace>,
+    exact_capacity: usize,
+    solve_workspace: &mut SparseJxgrmSolveWorkspace,
+    x_design: &[f64],
+    x_design_col_major: &[f64],
+    score_f32: &[f32],
+    sigma2: f64,
+    xt_w_x_chol: &[f64],
+    p: usize,
+    decode_plan: &AdditiveDecodePlan,
+    threads: usize,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+    d_block: &mut Vec<f64>,
+    proj_block: &mut Vec<f32>,
+    timing: &mut SplmmPackedScanTiming,
+    stage_timing: bool,
+    gpu_ok_chunks: &mut u64,
+    gpu_fallback_chunks: &mut u64,
+    gpu_fallback_warned: &mut bool,
+) -> Result<Vec<f64>, String> {
+    let kept_rows = chunk.source_rows.len();
+    if kept_rows == 0 {
+        return Ok(Vec::new());
+    }
+    let proj_cols = 1 + p;
+    if d_block.len() < kept_rows {
+        d_block.resize(kept_rows, 0.0_f64);
+    }
+    let need_proj = kept_rows.saturating_mul(proj_cols);
+    if proj_block.len() < need_proj {
+        proj_block.resize(need_proj, 0.0_f32);
+    }
+    let source_bytes = chunk.rows_read.saturating_mul(bytes_per_snp);
+    let row_indices = (kept_rows != chunk.rows_read).then_some(chunk.kept_local_rows.as_slice());
+    let gpu_t0 = stage_timing.then(Instant::now);
+    let gpu_res = gpu_ctx.fvlmm_fused_stats_f32(
+        &packed_source[..source_bytes],
+        bytes_per_snp,
+        row_indices,
+        &chunk.lut4[..kept_rows * 4],
+        kept_rows,
+        n_samples_full,
+        rhs_u_sqrtw,
+        rhs_proj,
+        &mut d_block[..kept_rows],
+        &mut proj_block[..need_proj],
+    );
+    if let Some(t0) = gpu_t0 {
+        timing.gpu_secs += t0.elapsed().as_secs_f64();
+    }
+    match gpu_res {
+        Ok(()) => {
+            *gpu_ok_chunks = gpu_ok_chunks.saturating_add(1);
+            let assoc_t0 = stage_timing.then(Instant::now);
+            let results = splmm_raw_assoc_from_exact_gpu_fused(
+                &d_block[..kept_rows],
+                &proj_block[..need_proj],
+                p,
+                sigma2,
+                xt_w_x_chol,
+                pool,
+            );
+            if let Some(t0) = assoc_t0 {
+                timing.assoc_secs += t0.elapsed().as_secs_f64();
+            }
+            Ok(results)
+        }
+        Err(err) => {
+            if !*gpu_fallback_warned {
+                crate::bed2bit_gpu::emit_gpu_fallback_warning(
+                    "SPLMM-exact",
+                    gpu_ctx.backend_tag(),
+                    &err,
+                );
+                *gpu_fallback_warned = true;
+            }
+            *gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
+            let n = sample_indices.len();
+            if exact_workspace.is_none() {
+                *exact_workspace = Some(ExactScanBlockWorkspace::new(
+                    factor,
+                    n,
+                    p,
+                    exact_capacity,
+                    threads,
+                    xt_w_x_chol,
+                )?);
+            }
+            let ws = exact_workspace.as_mut().unwrap();
+            let mut results = Vec::<f64>::with_capacity(kept_rows.saturating_mul(3));
+            let packed_slice = &packed_source[..source_bytes];
+            for batch_start in (0..kept_rows).step_by(ws.capacity_rows) {
+                let batch_end = (batch_start + ws.capacity_rows).min(kept_rows);
+                let batch_rows = batch_end - batch_start;
+                let batch_genotypes = &mut ws.block[..batch_rows * n];
+                let decode_t0 = stage_timing.then(Instant::now);
+                let mut run = || {
+                    batch_genotypes
+                        .par_chunks_mut(n)
+                        .enumerate()
+                        .for_each_init(
+                            || vec![0.0_f32; n_samples_full],
+                            |full_scratch, (batch_idx, genotype)| {
+                                let kept_idx = batch_start + batch_idx;
+                                let local_row = chunk.kept_local_rows[kept_idx] as usize;
+                                let packed_row = &packed_slice
+                                    [local_row * bytes_per_snp..(local_row + 1) * bytes_per_snp];
+                                decode_mean_imputed_additive_packed_row_f32(
+                                    packed_row,
+                                    n_samples_full,
+                                    chunk.alt_freq[kept_idx],
+                                    sample_indices,
+                                    sample_identity,
+                                    decode_plan.subset_decode_plan(),
+                                    &packed_byte_lut().code4,
+                                    full_scratch,
+                                    genotype,
+                                )
+                                .expect("QC-validated BED row must decode");
+                            },
+                        );
+                };
+                if let Some(pool) = pool {
+                    pool.install(run);
+                } else {
+                    run();
+                }
+                if let Some(t0) = decode_t0 {
+                    timing.decode_secs += t0.elapsed().as_secs_f64();
+                }
+                ws.scan_decoded_block(
+                    factor,
+                    x_design,
+                    x_design_col_major,
+                    score_f32,
+                    sigma2,
+                    xt_w_x_chol,
+                    batch_rows,
+                    solve_workspace,
+                    pool,
+                    threads,
+                    timing,
+                    stage_timing,
+                )?;
+                results.extend_from_slice(&ws.out_block[..batch_rows * 3]);
+            }
+            Ok(results)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn splmm_raw_scan_exact_block_single_buffer(
     factor: &SparseJxgrmCholesky,
@@ -5739,6 +5975,7 @@ struct SplmmPreparedScanState {
 
 struct SplmmBuiltNullState {
     x_design_col_major: Vec<f64>,
+    x_vinv_col: Vec<f64>,
     #[cfg(test)]
     py: Vec<f64>,
     #[cfg(test)]
@@ -5846,7 +6083,6 @@ fn build_sparse_splmm_null_state(
             py[i] -= vinvx_col[i] * beta;
         }
     }
-    drop(x_vinv_col);
     timing.beta_py_secs = beta_py_t0.elapsed().as_secs_f64();
 
     let scale_t0 = Instant::now();
@@ -5902,6 +6138,7 @@ fn build_sparse_splmm_null_state(
     };
     Ok(SplmmBuiltNullState {
         x_design_col_major,
+        x_vinv_col,
         #[cfg(test)]
         py,
         #[cfg(test)]
@@ -7919,24 +8156,79 @@ fn splmm_fused_exact_assoc_to_tsv(
         stage1_progress_callback.as_ref(),
     )?;
     let score_f32 = cast_f64_slice_to_f32(&null_state.null_model.py)?;
-    let mut exact_workspace = ExactScanBlockWorkspace::new(
-        &factor,
-        n,
-        p,
-        exact_capacity,
-        threads,
-        &null_state.null_model.xt_w_x_chol,
-    )?;
+    let sigma2 = null_state.null_model.ypy / null_state.null_model.df;
+    let pool = get_cached_pool(threads).map_err(|e| e.to_string())?;
+    let mut gpu_backend_tag: Option<String> = None;
+    let mut gpu_ok_chunks: u64 = 0;
+    let mut gpu_fallback_chunks: u64 = 0;
+    let mut gpu_fallback_warned = false;
+    let gpu_state = if n <= EXACT_DENSE_GPU_MAX_N {
+        if let Some(gpu_ctx) =
+            crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(n_snps, n_samples_full, n)?
+        {
+            let w_inv_f32 =
+                factor.dense_inv_sqrt_row_major_f32(pool.as_ref().map(Arc::as_ref), threads)?;
+            let rhs_u_sqrtw = gpu_ctx.prepare_rhs_with_sample_idx_f32(
+                &w_inv_f32,
+                n_samples_full,
+                n,
+                scan_sample_identity,
+                &scan_sample_idx,
+            )?;
+            drop(w_inv_f32);
+            let proj_cols = 1 + p;
+            let mut proj_sub = vec![0.0_f32; n.saturating_mul(proj_cols)];
+            for i in 0..n {
+                let row = &mut proj_sub[i * proj_cols..(i + 1) * proj_cols];
+                row[0] = score_f32[i];
+                for j in 0..p {
+                    row[1 + j] = null_state.x_vinv_col[j * n + i] as f32;
+                }
+            }
+            let rhs_proj = gpu_ctx.prepare_rhs_with_sample_idx_f32(
+                &proj_sub,
+                n_samples_full,
+                proj_cols,
+                scan_sample_identity,
+                &scan_sample_idx,
+            )?;
+            drop(proj_sub);
+            gpu_backend_tag = Some(gpu_ctx.backend_tag().to_string());
+            Some((gpu_ctx, rhs_u_sqrtw, rhs_proj))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    // Allocate CPU ExactScanBlockWorkspace lazily so GPU runs skip ~480 MB of
+    // dense decode + tiled sparse-solve scratch.
+    let mut exact_workspace: Option<ExactScanBlockWorkspace> = if gpu_state.is_none() {
+        Some(ExactScanBlockWorkspace::new(
+            &factor,
+            n,
+            p,
+            exact_capacity,
+            threads,
+            &null_state.null_model.xt_w_x_chol,
+        )?)
+    } else {
+        None
+    };
     let decode_plan = AdditiveDecodePlan::from_sample_indices(n_samples_full, &scan_sample_idx);
     let scan_prepare_secs =
         total_t0.elapsed().as_secs_f64() - input_prepare_secs - factor_load_secs;
     let read_block_rows = block_plan.read_rows;
+    let exact_gpu_block_rows = block_plan
+        .read_rows
+        .max(16_384)
+        .min(32_768)
+        .min(n_snps.max(1));
     let mut source_bim = if snps_only || !bimranges.is_empty() {
         Some(BimChunkReader::open(&bed_prefix)?)
     } else {
         None
     };
-    let pool = get_cached_pool(threads).map_err(|e| e.to_string())?;
     let packed_stage_timing = splmm_packed_stage_timing_enabled();
     let mut raw_scan_timing = SplmmPackedScanTiming::default();
     let (_n_scanned, written_rows, tsv_timing) = run_splmm_raw_bed_tsv_writer_bounded(
@@ -7944,7 +8236,7 @@ fn splmm_fused_exact_assoc_to_tsv(
         &bed_prefix,
         PackedGeneticModel::Add,
         pool.clone(),
-        1,
+        splmm_raw_tsv_format_threads(threads.max(1)),
         block_plan.write_rows,
         |sink| {
             let mut next_progress = progress_step.max(1);
@@ -7955,6 +8247,11 @@ fn splmm_fused_exact_assoc_to_tsv(
                     "internal error: missing BIM reader for bimranges".to_string()
                 })?;
                 let mut ranged_packed = Vec::<u8>::new();
+                let mut ranged_gpu_chunk = gpu_state
+                    .as_ref()
+                    .map(|_| SplmmApproxGpuChunk::with_capacity(exact_capacity, 0));
+                let mut gpu_d_block = Vec::<f64>::new();
+                let mut gpu_proj_block = Vec::<f32>::new();
                 let mut chunk_start = 0usize;
                 while chunk_start < n_snps {
                     let chunk_end = (chunk_start + exact_capacity).min(n_snps);
@@ -7985,44 +8282,119 @@ fn splmm_fused_exact_assoc_to_tsv(
                             matched_rows.as_slice(),
                             &mut ranged_packed[..byte_len],
                         )?;
-                        let mut mapped_sink =
-                            |mut payload: SplmmRawTsvBlockPayload| -> Result<(), String> {
-                                for r in &mut payload.source_rows {
-                                    *r = matched_rows[*r];
+                        if let (Some((gpu_ctx, rhs_u_sqrtw, rhs_proj)), Some(chunk)) =
+                            (gpu_state.as_ref(), ranged_gpu_chunk.as_mut())
+                        {
+                            splmm_raw_qc_and_pack_for_gpu(
+                                &ranged_packed[..byte_len],
+                                0,
+                                matched_rows.len(),
+                                n_samples_full,
+                                &scan_sample_idx,
+                                scan_sample_identity,
+                                excluded_sample_indices.as_deref(),
+                                n,
+                                maf_threshold,
+                                max_missing_rate,
+                                het_threshold,
+                                snps_only,
+                                &[],
+                                Some(matched_sites.as_slice()),
+                                pool.as_ref(),
+                                packed_stage_timing,
+                                chunk,
+                            )?;
+                            raw_scan_timing.qc_secs += chunk.qc_secs;
+                            raw_scan_timing.repack_secs += chunk.repack_secs;
+                            for r in &mut chunk.source_rows {
+                                *r = matched_rows[*r];
+                            }
+                            if !chunk.source_rows.is_empty() {
+                                let results = splmm_raw_eval_exact_gpu_chunk(
+                                    gpu_ctx,
+                                    rhs_u_sqrtw,
+                                    rhs_proj,
+                                    &ranged_packed[..byte_len],
+                                    chunk,
+                                    n_samples_full,
+                                    bytes_per_snp,
+                                    &scan_sample_idx,
+                                    scan_sample_identity,
+                                    &factor,
+                                    &mut exact_workspace,
+                                    exact_capacity,
+                                    &mut solve_workspace,
+                                    &x_design,
+                                    &null_state.x_design_col_major,
+                                    &score_f32,
+                                    sigma2,
+                                    &null_state.null_model.xt_w_x_chol,
+                                    p,
+                                    &decode_plan,
+                                    threads,
+                                    pool.as_ref(),
+                                    &mut gpu_d_block,
+                                    &mut gpu_proj_block,
+                                    &mut raw_scan_timing,
+                                    packed_stage_timing,
+                                    &mut gpu_ok_chunks,
+                                    &mut gpu_fallback_chunks,
+                                    &mut gpu_fallback_warned,
+                                )?;
+                                let sink_t0 = packed_stage_timing.then(Instant::now);
+                                sink(SplmmRawTsvBlockPayload {
+                                    source_rows: std::mem::take(&mut chunk.source_rows),
+                                    alt_freq: std::mem::take(&mut chunk.alt_freq),
+                                    missing_rate: std::mem::take(&mut chunk.missing_rate),
+                                    results,
+                                })?;
+                                if let Some(t0) = sink_t0 {
+                                    raw_scan_timing.sink_secs += t0.elapsed().as_secs_f64();
                                 }
-                                sink(payload)
-                            };
-                        splmm_raw_scan_exact_block_single_buffer(
-                            &factor,
-                            &mut exact_workspace,
-                            &mut solve_workspace,
-                            &x_design,
-                            &null_state.x_design_col_major,
-                            &null_state.null_model.py,
-                            &score_f32,
-                            null_state.null_model.ypy,
-                            null_state.null_model.df,
-                            &null_state.null_model.xt_w_x_chol,
-                            &ranged_packed[..byte_len],
-                            0,
-                            matched_rows.len(),
-                            n_samples_full,
-                            &scan_sample_idx,
-                            scan_sample_identity,
-                            excluded_sample_indices.as_deref(),
-                            maf_threshold,
-                            max_missing_rate,
-                            het_threshold,
-                            snps_only,
-                            &[],
-                            Some(matched_sites.as_slice()),
-                            &decode_plan,
-                            threads,
-                            pool.as_ref(),
-                            &mut raw_scan_timing,
-                            packed_stage_timing,
-                            &mut mapped_sink,
-                        )?;
+                            }
+                        } else {
+                            let ws = exact_workspace.as_mut().ok_or_else(|| {
+                                "internal error: missing exact scan workspace".to_string()
+                            })?;
+                            let mut mapped_sink =
+                                |mut payload: SplmmRawTsvBlockPayload| -> Result<(), String> {
+                                    for r in &mut payload.source_rows {
+                                        *r = matched_rows[*r];
+                                    }
+                                    sink(payload)
+                                };
+                            splmm_raw_scan_exact_block_single_buffer(
+                                &factor,
+                                ws,
+                                &mut solve_workspace,
+                                &x_design,
+                                &null_state.x_design_col_major,
+                                &null_state.null_model.py,
+                                &score_f32,
+                                null_state.null_model.ypy,
+                                null_state.null_model.df,
+                                &null_state.null_model.xt_w_x_chol,
+                                &ranged_packed[..byte_len],
+                                0,
+                                matched_rows.len(),
+                                n_samples_full,
+                                &scan_sample_idx,
+                                scan_sample_identity,
+                                excluded_sample_indices.as_deref(),
+                                maf_threshold,
+                                max_missing_rate,
+                                het_threshold,
+                                snps_only,
+                                &[],
+                                Some(matched_sites.as_slice()),
+                                &decode_plan,
+                                threads,
+                                pool.as_ref(),
+                                &mut raw_scan_timing,
+                                packed_stage_timing,
+                                &mut mapped_sink,
+                            )?;
+                        }
                     }
                     if scan_progress_callback.is_some()
                         && (chunk_end == n_snps || chunk_end >= next_progress)
@@ -8043,7 +8415,185 @@ fn splmm_fused_exact_assoc_to_tsv(
                     chunk_start = chunk_end;
                 }
                 bim.ensure_exhausted(n_snps)?;
+            } else if let Some((gpu_ctx, rhs_u_sqrtw, rhs_proj)) = gpu_state.as_ref() {
+                // 3-buffer packed GPU streaming pipeline for exact SparseLMM:
+                // Producer overlaps BED/PGEN I/O + parallel QC + centered LUT4 +
+                // kept-row compaction while consumer runs fused GPU
+                // `fvlmm_fused_stats_f32` (`W_inv` quadratic form + `[Py, V^-1 X]`
+                // projections) + parallel Schur Wald stats + bounded TSV handoff.
+                let producer_err = std::sync::OnceLock::<String>::new();
+                let mut next_source_start = 0usize;
+                let mut gpu_d_block = Vec::<f64>::with_capacity(exact_gpu_block_rows);
+                let mut gpu_proj_block =
+                    Vec::<f32>::with_capacity(exact_gpu_block_rows.saturating_mul(1 + p));
+                let producer = |chunk: &mut SplmmApproxGpuChunk| -> bool {
+                    if producer_err.get().is_some() || next_source_start >= n_snps {
+                        chunk.rows_read = 0;
+                        chunk.clear_kept();
+                        return false;
+                    }
+                    let source_start = next_source_start;
+                    let rows_here = exact_gpu_block_rows.min(n_snps - source_start);
+                    let need_bytes = rows_here.saturating_mul(bytes_per_snp);
+                    if chunk.raw_scratch.len() < need_bytes {
+                        chunk.raw_scratch.resize(need_bytes, 0);
+                    }
+                    match reader.read_source_block(
+                        source_start,
+                        rows_here,
+                        &mut chunk.raw_scratch[..need_bytes],
+                    ) {
+                        Ok(got) if got == rows_here => {}
+                        Ok(got) => {
+                            let _ = producer_err.set(format!(
+                                "BED source block length mismatch: got {got}, expected {rows_here}"
+                            ));
+                            chunk.rows_read = 0;
+                            chunk.clear_kept();
+                            return false;
+                        }
+                        Err(err) => {
+                            let _ = producer_err.set(err);
+                            chunk.rows_read = 0;
+                            chunk.clear_kept();
+                            return false;
+                        }
+                    }
+                    let block_sites = match source_bim
+                        .as_mut()
+                        .map(|bim| bim.read_range(source_start, source_start + rows_here))
+                        .transpose()
+                    {
+                        Ok(sites) => sites,
+                        Err(err) => {
+                            let _ = producer_err.set(err);
+                            chunk.rows_read = 0;
+                            chunk.clear_kept();
+                            return false;
+                        }
+                    };
+                    let raw_slice = std::mem::take(&mut chunk.raw_scratch);
+                    let pack_res = splmm_raw_qc_and_pack_for_gpu(
+                        &raw_slice[..need_bytes],
+                        source_start,
+                        rows_here,
+                        n_samples_full,
+                        &scan_sample_idx,
+                        scan_sample_identity,
+                        excluded_sample_indices.as_deref(),
+                        n,
+                        maf_threshold,
+                        max_missing_rate,
+                        het_threshold,
+                        snps_only,
+                        &bimranges,
+                        block_sites.as_deref(),
+                        pool.as_ref(),
+                        packed_stage_timing,
+                        chunk,
+                    );
+                    chunk.raw_scratch = raw_slice;
+                    if let Err(err) = pack_res {
+                        let _ = producer_err.set(err);
+                        chunk.rows_read = 0;
+                        chunk.clear_kept();
+                        return false;
+                    }
+                    next_source_start = source_start + rows_here;
+                    if next_source_start >= n_snps {
+                        if let Some(bim) = source_bim.as_mut() {
+                            if let Err(err) = bim.ensure_exhausted(n_snps) {
+                                let _ = producer_err.set(err);
+                                return false;
+                            }
+                        }
+                    }
+                    next_source_start < n_snps
+                };
+                let consumer = |chunk: &mut SplmmApproxGpuChunk| -> Result<(), String> {
+                    if let Some(err) = producer_err.get() {
+                        return Err(err.clone());
+                    }
+                    if chunk.rows_read == 0 {
+                        return Ok(());
+                    }
+                    raw_scan_timing.qc_secs += chunk.qc_secs;
+                    raw_scan_timing.repack_secs += chunk.repack_secs;
+                    if !chunk.source_rows.is_empty() {
+                        let results = splmm_raw_eval_exact_gpu_chunk(
+                            gpu_ctx,
+                            rhs_u_sqrtw,
+                            rhs_proj,
+                            &chunk.raw_scratch,
+                            chunk,
+                            n_samples_full,
+                            bytes_per_snp,
+                            &scan_sample_idx,
+                            scan_sample_identity,
+                            &factor,
+                            &mut exact_workspace,
+                            exact_capacity,
+                            &mut solve_workspace,
+                            &x_design,
+                            &null_state.x_design_col_major,
+                            &score_f32,
+                            sigma2,
+                            &null_state.null_model.xt_w_x_chol,
+                            p,
+                            &decode_plan,
+                            threads,
+                            pool.as_ref(),
+                            &mut gpu_d_block,
+                            &mut gpu_proj_block,
+                            &mut raw_scan_timing,
+                            packed_stage_timing,
+                            &mut gpu_ok_chunks,
+                            &mut gpu_fallback_chunks,
+                            &mut gpu_fallback_warned,
+                        )?;
+                        let sink_t0 = packed_stage_timing.then(Instant::now);
+                        sink(SplmmRawTsvBlockPayload {
+                            source_rows: std::mem::take(&mut chunk.source_rows),
+                            alt_freq: std::mem::take(&mut chunk.alt_freq),
+                            missing_rate: std::mem::take(&mut chunk.missing_rate),
+                            results,
+                        })?;
+                        if let Some(t0) = sink_t0 {
+                            raw_scan_timing.sink_secs += t0.elapsed().as_secs_f64();
+                        }
+                    }
+                    let compute_end = chunk.source_start + chunk.rows_read;
+                    if scan_progress_callback.is_some()
+                        && (compute_end == n_snps || compute_end >= next_progress)
+                    {
+                        emit_progress_callback(
+                            scan_progress_callback.as_ref(),
+                            9,
+                            compute_end,
+                            n_snps.max(1),
+                        )?;
+                        while next_progress <= compute_end {
+                            next_progress = next_progress.saturating_add(progress_step.max(1));
+                            if next_progress == usize::MAX {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+                crate::pipeline::run_double_buffer(
+                    3,
+                    || SplmmApproxGpuChunk::with_capacity(exact_gpu_block_rows, bytes_per_snp),
+                    producer,
+                    consumer,
+                )?;
+                if let Some(err) = producer_err.get() {
+                    return Err(err.clone());
+                }
             } else {
+                let ws = exact_workspace
+                    .as_mut()
+                    .ok_or_else(|| "internal error: missing exact scan workspace".to_string())?;
                 run_splmm_raw_bed_prefetch(
                     reader,
                     n_snps,
@@ -8063,7 +8613,7 @@ fn splmm_fused_exact_assoc_to_tsv(
                                 .transpose()?;
                             splmm_raw_scan_exact_block_single_buffer(
                                 &factor,
-                                &mut exact_workspace,
+                                ws,
                                 &mut solve_workspace,
                                 &x_design,
                                 &null_state.x_design_col_major,
@@ -8123,7 +8673,12 @@ fn splmm_fused_exact_assoc_to_tsv(
     let scan_exec_secs = tsv_timing.scan_compute_secs();
     let writer_wait_secs = tsv_timing.writer_wait_secs();
     if packed_stage_timing {
-        emit_splmm_packed_scan_timing(
+        let gpu_tag = crate::bed2bit_gpu::format_gpu_exec_tag(
+            gpu_backend_tag.as_deref(),
+            gpu_ok_chunks,
+            gpu_fallback_chunks,
+        );
+        emit_splmm_packed_scan_timing_with_gpu(
             "exact-fused",
             &raw_scan_timing,
             scan_exec_secs,
@@ -8131,6 +8686,7 @@ fn splmm_fused_exact_assoc_to_tsv(
             n,
             p,
             threads.max(1),
+            Some(gpu_tag.as_str()),
         );
     }
     if splmm_top_level_timing_enabled() {
@@ -11547,6 +12103,279 @@ mod tests {
                     assert!(
                         (got - expected).abs() <= 1e-5 * expected.abs().max(1.0),
                         "live-gpu mismatch: got={got}, expected={expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn splmm_raw_exact_gpu_fused_matches_cpu_exact_scan() {
+        let n_samples_full = 12usize;
+        let n_snps = 10usize;
+        let bytes_per_snp = n_samples_full.div_ceil(4);
+        let mut packed_flat = vec![0u8; n_snps * bytes_per_snp];
+        for r in 0..n_snps {
+            for s in 0..n_samples_full {
+                let code: u8 = if r == 2 {
+                    0b00 // monomorphic, filtered by MAF
+                } else {
+                    match (r * 7 + s * 5) % 11 {
+                        0 => 0b01, // missing
+                        1..=3 => 0b00,
+                        4..=7 => 0b10,
+                        _ => 0b11,
+                    }
+                };
+                packed_flat[r * bytes_per_snp + (s / 4)] |= code << ((s % 4) * 2);
+            }
+        }
+
+        for sample_identity in [true, false] {
+            let sample_indices: Vec<usize> = if sample_identity {
+                (0..n_samples_full).collect()
+            } else {
+                vec![11, 2, 7, 0, 9, 4, 1, 6, 8, 3]
+            };
+            let n = sample_indices.len();
+            let p_cov = 2usize;
+            let p = p_cov + 1;
+            let mut x_cov = vec![0.0_f64; n * p_cov];
+            let mut y = vec![0.0_f64; n];
+            for i in 0..n {
+                let f = (i as f64) + 1.0;
+                x_cov[i * p_cov] = (f * 0.37).sin();
+                x_cov[i * p_cov + 1] = (f * 0.61).cos();
+                y[i] = 1.5 + 0.4 * x_cov[i * p_cov] - 0.3 * x_cov[i * p_cov + 1] + (f * 0.91).sin();
+            }
+            let x_design = build_design_with_intercept(Some(&x_cov), n, p_cov);
+            // Build a non-diagonal SPD sparse GRM.
+            let mut col_ptr = Vec::with_capacity(n + 1);
+            let mut row_indices = Vec::new();
+            let mut values = Vec::new();
+            col_ptr.push(0u64);
+            for col in 0..n {
+                row_indices.push(col as u32);
+                values.push(1.2 + 0.05 * (col as f64));
+                if col + 1 < n {
+                    row_indices.push((col + 1) as u32);
+                    values.push(0.25 * if col % 2 == 0 { 1.0 } else { -0.5 });
+                }
+                col_ptr.push(row_indices.len() as u64);
+            }
+            let csc = crate::spgrm::SparseGrmCsc {
+                n_samples: n,
+                nnz: row_indices.len(),
+                col_ptr,
+                row_indices,
+                values,
+            };
+            let factor = crate::cholesky::sparse_cholesky_from_jxgrm_csc(&csc, 0.5).unwrap();
+            let mut solve_ws = factor.make_solve_workspace(p.max(1)).unwrap();
+            let null_state =
+                build_sparse_splmm_null_state(&factor, &x_design, &y, &mut solve_ws, None).unwrap();
+            let score_f32 = cast_f64_slice_to_f32(&null_state.null_model.py).unwrap();
+            let sigma2 = null_state.null_model.ypy / null_state.null_model.df;
+            let excluded = if sample_identity {
+                None
+            } else {
+                precompute_excluded_sample_indices(n_samples_full, &sample_indices)
+            };
+            let decode_plan = AdditiveDecodePlan::from_sample_indices(n_samples_full, &sample_indices);
+
+            let mut cpu_ws = ExactScanBlockWorkspace::new(
+                &factor,
+                n,
+                p,
+                n_snps,
+                1,
+                &null_state.null_model.xt_w_x_chol,
+            )
+            .unwrap();
+            let mut cpu_payloads = Vec::<SplmmRawTsvBlockPayload>::new();
+            let mut cpu_timing = SplmmPackedScanTiming::default();
+            let mut cpu_sink = |payload: SplmmRawTsvBlockPayload| -> Result<(), String> {
+                cpu_payloads.push(payload);
+                Ok(())
+            };
+            splmm_raw_scan_exact_block_single_buffer(
+                &factor,
+                &mut cpu_ws,
+                &mut solve_ws,
+                &x_design,
+                &null_state.x_design_col_major,
+                &null_state.null_model.py,
+                &score_f32,
+                null_state.null_model.ypy,
+                null_state.null_model.df,
+                &null_state.null_model.xt_w_x_chol,
+                &packed_flat,
+                0,
+                n_snps,
+                n_samples_full,
+                &sample_indices,
+                sample_identity,
+                excluded.as_deref(),
+                0.01,
+                0.5,
+                0.0,
+                false,
+                &[],
+                None,
+                &decode_plan,
+                1,
+                None,
+                &mut cpu_timing,
+                false,
+                &mut cpu_sink,
+            )
+            .unwrap();
+            assert_eq!(cpu_payloads.len(), 1);
+            let cpu_block = &cpu_payloads[0];
+            assert!(!cpu_block.source_rows.is_empty());
+
+            let mut chunk = SplmmApproxGpuChunk::with_capacity(n_snps, bytes_per_snp);
+            splmm_raw_qc_and_pack_for_gpu(
+                &packed_flat,
+                0,
+                n_snps,
+                n_samples_full,
+                &sample_indices,
+                sample_identity,
+                excluded.as_deref(),
+                n,
+                0.01,
+                0.5,
+                0.0,
+                false,
+                &[],
+                None,
+                None,
+                false,
+                &mut chunk,
+            )
+            .unwrap();
+            assert_eq!(chunk.source_rows, cpu_block.source_rows);
+
+            let w_inv_f32 = factor.dense_inv_sqrt_row_major_f32(None, 1).unwrap();
+            let proj_cols = 1 + p;
+            let mut proj_sub = vec![0.0_f32; n * proj_cols];
+            for i in 0..n {
+                proj_sub[i * proj_cols] = score_f32[i];
+                for j in 0..p {
+                    proj_sub[i * proj_cols + 1 + j] = null_state.x_vinv_col[j * n + i] as f32;
+                }
+            }
+            let kept = chunk.source_rows.len();
+            let mut sim_d = vec![0.0_f64; kept];
+            let mut sim_proj = vec![0.0_f32; kept * proj_cols];
+            for r in 0..kept {
+                let local_row = chunk.kept_local_rows[r] as usize;
+                let lut = &chunk.lut4[r * 4..(r + 1) * 4];
+                let mut g = vec![0.0_f32; n];
+                for (out_j, &sid) in sample_indices.iter().enumerate() {
+                    let b = packed_flat[local_row * bytes_per_snp + (sid / 4)];
+                    let code = ((b >> ((sid % 4) * 2)) & 0x03) as usize;
+                    g[out_j] = lut[code];
+                }
+                let mut d_acc = 0.0_f64;
+                for c in 0..n {
+                    let mut dot = 0.0_f32;
+                    for i in 0..n {
+                        dot += g[i] * w_inv_f32[i * n + c];
+                    }
+                    let df = dot as f64;
+                    d_acc += df * df;
+                }
+                sim_d[r] = d_acc;
+                for k in 0..proj_cols {
+                    let mut dot = 0.0_f32;
+                    for i in 0..n {
+                        dot += g[i] * proj_sub[i * proj_cols + k];
+                    }
+                    sim_proj[r * proj_cols + k] = dot;
+                }
+            }
+            let sim_results = splmm_raw_assoc_from_exact_gpu_fused(
+                &sim_d,
+                &sim_proj,
+                p,
+                sigma2,
+                &null_state.null_model.xt_w_x_chol,
+                None,
+            );
+            for (got, expected) in sim_results.iter().zip(cpu_block.results.iter()) {
+                assert!(
+                    (got - expected).abs() <= 1e-4 * expected.abs().max(1.0),
+                    "exact gpu-sim mismatch (identity={sample_identity}): got={got}, expected={expected}"
+                );
+            }
+
+            if let Ok(gpu_ctx) = crate::bed2bit_gpu::Bed2BitGpuContext::global() {
+                let rhs_u_sqrtw = gpu_ctx
+                    .prepare_rhs_with_sample_idx_f32(
+                        &w_inv_f32,
+                        n_samples_full,
+                        n,
+                        sample_identity,
+                        &sample_indices,
+                    )
+                    .unwrap();
+                let rhs_proj = gpu_ctx
+                    .prepare_rhs_with_sample_idx_f32(
+                        &proj_sub,
+                        n_samples_full,
+                        proj_cols,
+                        sample_identity,
+                        &sample_indices,
+                    )
+                    .unwrap();
+                let mut live_d = Vec::new();
+                let mut live_proj = Vec::new();
+                let mut live_ws: Option<ExactScanBlockWorkspace> = None;
+                let mut timing = SplmmPackedScanTiming::default();
+                let mut ok_chunks = 0u64;
+                let mut fb_chunks = 0u64;
+                let mut fb_warned = false;
+                let live_results = splmm_raw_eval_exact_gpu_chunk(
+                    &gpu_ctx,
+                    &rhs_u_sqrtw,
+                    &rhs_proj,
+                    &packed_flat,
+                    &chunk,
+                    n_samples_full,
+                    bytes_per_snp,
+                    &sample_indices,
+                    sample_identity,
+                    &factor,
+                    &mut live_ws,
+                    n_snps,
+                    &mut solve_ws,
+                    &x_design,
+                    &null_state.x_design_col_major,
+                    &score_f32,
+                    sigma2,
+                    &null_state.null_model.xt_w_x_chol,
+                    p,
+                    &decode_plan,
+                    1,
+                    None,
+                    &mut live_d,
+                    &mut live_proj,
+                    &mut timing,
+                    false,
+                    &mut ok_chunks,
+                    &mut fb_chunks,
+                    &mut fb_warned,
+                )
+                .unwrap();
+                assert_eq!(ok_chunks, 1);
+                assert_eq!(fb_chunks, 0);
+                assert!(live_ws.is_none());
+                for (got, expected) in live_results.iter().zip(cpu_block.results.iter()) {
+                    assert!(
+                        (got - expected).abs() <= 1e-4 * expected.abs().max(1.0),
+                        "exact live-gpu mismatch (identity={sample_identity}): got={got}, expected={expected}"
                     );
                 }
             }

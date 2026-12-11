@@ -1535,6 +1535,79 @@ impl SparseJxgrmCholesky {
         self.solve_in_place(&mut out, 1)?;
         Ok(out)
     }
+
+    /// Compute a dense row-major `f32` factor `W_inv` (`n x n`) such that
+    /// `W_inv * W_inv^T = V^-1`, so for any row vector `g`,
+    /// `||g * W_inv||_2^2 = g^T V^-1 g`.
+    ///
+    /// Built once per null model by solving `V * V_inv = I_n` via the sparse
+    /// Cholesky factor, symmetrizing `V_inv`, and taking its dense lower
+    /// Cholesky factor `L_inv` (`L_inv * L_inv^T = V^-1`).
+    pub fn dense_inv_sqrt_row_major_f32(
+        &self,
+        pool: Option<&rayon::ThreadPool>,
+        threads: usize,
+    ) -> Result<Vec<f32>, String> {
+        let n = self.n;
+        if n == 0 {
+            return Err("dense_inv_sqrt_row_major_f32 requires n > 0".to_string());
+        }
+        let n_sq = n
+            .checked_mul(n)
+            .ok_or_else(|| "dense_inv_sqrt_row_major_f32 dimension overflow".to_string())?;
+        let mut v_inv = vec![0.0_f64; n_sq];
+        for i in 0..n {
+            v_inv[i * n + i] = 1.0_f64;
+        }
+        let n_tiles = threads.max(1).min(n.div_ceil(32)).max(1);
+        let tile_cols = n.div_ceil(n_tiles).max(1);
+        let mut workspaces = Vec::with_capacity(n_tiles);
+        for _ in 0..n_tiles {
+            workspaces.push(self.make_solve_workspace(tile_cols)?);
+        }
+        self.solve_in_place_tiled(&mut v_inv, n, &mut workspaces, pool)?;
+        drop(workspaces);
+
+        for col in 0..n {
+            let diag = v_inv[col * n + col];
+            if !diag.is_finite() || diag <= 0.0 {
+                return Err(format!(
+                    "dense_inv_sqrt_row_major_f32: non-positive diagonal at {col}: {diag}"
+                ));
+            }
+            for row in (col + 1)..n {
+                let a = v_inv[col * n + row];
+                let b = v_inv[row * n + col];
+                let avg = 0.5_f64 * (a + b);
+                v_inv[col * n + row] = avg;
+                v_inv[row * n + col] = avg;
+            }
+        }
+
+        let mat = nalgebra::DMatrix::from_vec(n, n, v_inv);
+        let chol = mat.cholesky().ok_or_else(|| {
+            "dense_inv_sqrt_row_major_f32: dense Cholesky of V^-1 failed (not SPD)".to_string()
+        })?;
+        let l = chol.l();
+        let l_slice = l.as_slice();
+        let mut out = vec![0.0_f32; n_sq];
+        let mut pack = || {
+            use rayon::prelude::*;
+            out.par_chunks_mut(n)
+                .enumerate()
+                .for_each(|(row, out_row)| {
+                    for col in 0..=row {
+                        out_row[col] = l_slice[col * n + row] as f32;
+                    }
+                });
+        };
+        if let Some(tp) = pool {
+            tp.install(pack);
+        } else {
+            pack();
+        }
+        Ok(out)
+    }
 }
 
 pub(crate) fn sparse_cholesky_analyze_jxgrm_view<V: SparseGrmCscView + ?Sized>(
@@ -1790,6 +1863,35 @@ mod tests {
         assert!(
             analysis.is_ok(),
             "large two-factor CSC analysis failed: {analysis:?}"
+        );
+    }
+
+    #[test]
+    fn sparse_jxgrm_dense_inv_sqrt_matches_quadratic_form() {
+        let csc = SparseGrmCsc {
+            n_samples: 4,
+            nnz: 7,
+            col_ptr: vec![0, 2, 4, 6, 7],
+            row_indices: vec![0, 1, 1, 2, 2, 3, 3],
+            values: vec![4.0, 0.8, 3.5, -0.5, 2.5, 0.4, 3.0],
+        };
+        let chol = sparse_cholesky_from_jxgrm_csc(&csc, 0.25).unwrap();
+        let w_inv = chol.dense_inv_sqrt_row_major_f32(None, 2).unwrap();
+        assert_eq!(w_inv.len(), 16);
+        let g = [1.25_f64, -0.5, 2.0, 0.75];
+        let vinv_g = chol.solve_vec(&g).unwrap();
+        let exact_quad: f64 = g.iter().zip(vinv_g.iter()).map(|(a, b)| a * b).sum();
+        let mut w_quad = 0.0_f64;
+        for c in 0..4 {
+            let mut acc = 0.0_f64;
+            for i in 0..4 {
+                acc += g[i] * (w_inv[i * 4 + c] as f64);
+            }
+            w_quad += acc * acc;
+        }
+        assert!(
+            (w_quad - exact_quad).abs() <= 1e-5 * exact_quad.abs().max(1.0),
+            "quadratic form mismatch: w_quad={w_quad}, exact_quad={exact_quad}"
         );
     }
 }

@@ -64,7 +64,7 @@ const DEFAULT_STAGE1_TWO_STAGE_MAX_NNZ_CAP: usize = 256usize;
 const DEFAULT_STAGE1_PATH_PATIENCE: usize = 6usize;
 const DEFAULT_STAGE1_EBIC_GAMMA: f64 = 0.5_f64;
 const DEFAULT_STAGE1_QTN_PMAX: usize = 300usize;
-const ALG_LASSO_PAR_THRESHOLD: usize = 16_384usize;
+const ALG_LASSO_PAR_THRESHOLD: usize = 262_144usize;
 const ALGWAS_GPU_SLAB_ROWS: usize = 65_536usize;
 const ALG_ROW_CHUNK: usize = 64usize;
 
@@ -4956,11 +4956,46 @@ fn solve_algwas_stage1_active_from_stats(
         },
         |state, lambda_now, active_cap_now| {
             let active_len = state.active_rows.len();
-            let chunk_rows = design.block_rows.min(active_cap_now.max(1)).max(1);
+            // Keep streaming chunk buffer <= 64 MB so chunks stay cache-friendly and
+            // clean chunks (no updates) can be screened in one parallel dot pass.
+            let max_chunk_by_mem = (64usize * 1024 * 1024)
+                / n_samples.saturating_mul(std::mem::size_of::<f32>()).max(1);
+            let chunk_rows = design
+                .block_rows
+                .min(active_cap_now.max(1))
+                .min(max_chunk_by_mem.max(16))
+                .max(1);
             let needed = chunk_rows.saturating_mul(n_samples);
             if stream_block.len() < needed {
                 stream_block.resize(needed, 0.0_f32);
             }
+            // Re-orthogonalize `state.residual` once per sweep so ((I - P_Z) x_k)^T r == x_k^T r
+            // holds without f32 drift, allowing us to skip projecting zero-update columns.
+            {
+                let proj_t0 = stage1_timing.then(Instant::now);
+                proj.ztv_f32(&state.residual, &mut ztrow);
+                proj.apply_inv(&ztrow, &mut coeff);
+                if proj.is_intercept_only() {
+                    let c0 = coeff[0] as f32;
+                    for v in &mut state.residual {
+                        *v -= c0;
+                    }
+                } else {
+                    for i in 0..n_samples {
+                        let zrow = &proj.z[i * proj.q..(i + 1) * proj.q];
+                        let mut projv = 0.0_f64;
+                        for a in 0..proj.q {
+                            projv += zrow[a] * coeff[a];
+                        }
+                        state.residual[i] -= projv as f32;
+                    }
+                }
+                if let Some(t0) = proj_t0 {
+                    cd_stream_proj_secs += t0.elapsed().as_secs_f64();
+                }
+            }
+            let mut corr_batch = Vec::<f64>::with_capacity(chunk_rows);
+            let mut nz_indices = Vec::<usize>::new();
             let mut max_update = 0.0_f32;
             for chunk_start in (0..active_len).step_by(chunk_rows) {
                 let chunk_end = (chunk_start + chunk_rows).min(active_len);
@@ -4974,24 +5009,37 @@ fn solve_algwas_stage1_active_from_stats(
                 if let Some(t0) = decode_t0 {
                     cd_stream_decode_secs += t0.elapsed().as_secs_f64();
                 }
+                let proj_t0 = stage1_timing.then(Instant::now);
+                // Batch-compute x_k^T r for the entire chunk in one parallel pass.
+                corr_batch.resize(rows_len, 0.0_f64);
+                let block_ro = &stream_block[..rows_len * n_samples];
+                let resid_ro = &state.residual;
+                let mut compute_batch = || {
+                    corr_batch
+                        .par_iter_mut()
+                        .enumerate()
+                        .for_each(|(local_k, dst)| {
+                            let row = &block_ro[local_k * n_samples..(local_k + 1) * n_samples];
+                            *dst = dot_f32_f64(row, resid_ro, None);
+                        });
+                };
+                if let Some(tp) = design.pool.as_ref() {
+                    tp.install(compute_batch);
+                } else {
+                    compute_batch();
+                }
+                let mut chunk_residual_dirty = false;
                 for local_k in 0..rows_len {
                     let k = chunk_start + local_k;
                     let row = &mut stream_block[local_k * n_samples..(local_k + 1) * n_samples];
-                    let proj_t0 = stage1_timing.then(Instant::now);
-                    proj.ztv_f32(row, &mut ztrow);
-                    proj.apply_inv(&ztrow, &mut coeff);
-                    for i in 0..n_samples {
-                        let zrow = &proj.z[i * proj.q..(i + 1) * proj.q];
-                        let mut projv = 0.0_f64;
-                        for a in 0..proj.q {
-                            projv += zrow[a] * coeff[a];
-                        }
-                        row[i] -= projv as f32;
-                    }
                     let bj_old = state.active_beta[k];
                     let diag_k = state.active_diag[k] as f64;
-                    let corr = dot_f32_f64(row, &state.residual, design.pool.as_ref())
-                        + diag_k * (bj_old as f64);
+                    let raw_dot = if !chunk_residual_dirty {
+                        corr_batch[local_k]
+                    } else {
+                        dot_f32_f64(row, &state.residual, design.pool.as_ref())
+                    };
+                    let corr = raw_dot + diag_k * (bj_old as f64);
                     let pen = (lambda_now as f64) * (state.active_weights[k] as f64);
                     let shrunk = if corr > pen {
                         corr - pen
@@ -5003,15 +5051,92 @@ fn solve_algwas_stage1_active_from_stats(
                     let bj_new = (shrunk / diag_k) as f32;
                     let delta = bj_new - bj_old;
                     if delta != 0.0_f32 {
-                        for i in 0..n_samples {
-                            state.residual[i] -= row[i] * delta;
+                        // Only project `row` against covariates when beta actually changes.
+                        proj.ztv_f32(row, &mut ztrow);
+                        proj.apply_inv(&ztrow, &mut coeff);
+                        if proj.is_intercept_only() {
+                            let c0 = coeff[0] as f32;
+                            for i in 0..n_samples {
+                                state.residual[i] -= (row[i] - c0) * delta;
+                            }
+                        } else {
+                            for i in 0..n_samples {
+                                let zrow = &proj.z[i * proj.q..(i + 1) * proj.q];
+                                let mut projv = 0.0_f64;
+                                for a in 0..proj.q {
+                                    projv += zrow[a] * coeff[a];
+                                }
+                                state.residual[i] -= (row[i] - projv as f32) * delta;
+                            }
                         }
                         state.active_beta[k] = bj_new;
                         max_update = max_update.max(delta.abs());
+                        chunk_residual_dirty = true;
                     }
-                    if let Some(t0) = proj_t0 {
-                        cd_stream_proj_secs += t0.elapsed().as_secs_f64();
+                    if bj_new != 0.0_f32 {
+                        nz_indices.push(k);
                     }
+                }
+                if let Some(t0) = proj_t0 {
+                    cd_stream_proj_secs += t0.elapsed().as_secs_f64();
+                }
+            }
+            // Active-set inner cycling (matching dense CD): cache only the small nonzero
+            // support in memory and converge it to `cd_tol` before the next full sweep.
+            let nz_budget = (algwas_stage1_target_bytes() / 2).max(64 * 1024 * 1024);
+            let nz_bytes = nz_indices
+                .len()
+                .saturating_mul(n_samples)
+                .saturating_mul(std::mem::size_of::<f32>());
+            if max_update > cd_tol
+                && !nz_indices.is_empty()
+                && nz_indices.len().saturating_mul(2) < active_len
+                && nz_bytes <= nz_budget
+            {
+                let decode_t0 = stage1_timing.then(Instant::now);
+                let nz_rows: Vec<usize> = nz_indices
+                    .iter()
+                    .map(|&k| state.active_rows[k])
+                    .collect();
+                let mut nz_dense = vec![0.0_f32; nz_rows.len().saturating_mul(n_samples)];
+                decode_rows_resid_standardized_into_f32(design, proj, &nz_rows, &mut nz_dense)?;
+                if let Some(t0) = decode_t0 {
+                    cd_stream_decode_secs += t0.elapsed().as_secs_f64();
+                }
+                let proj_t0 = stage1_timing.then(Instant::now);
+                let max_inner = max_sweeps.min(256);
+                for _ in 0..max_inner {
+                    let mut inner_max = 0.0_f32;
+                    for (local_nz, &k) in nz_indices.iter().enumerate() {
+                        let row = &nz_dense[local_nz * n_samples..(local_nz + 1) * n_samples];
+                        let bj_old = state.active_beta[k];
+                        let diag_k = state.active_diag[k] as f64;
+                        let corr = dot_f32_f64(row, &state.residual, design.pool.as_ref())
+                            + diag_k * (bj_old as f64);
+                        let pen = (lambda_now as f64) * (state.active_weights[k] as f64);
+                        let shrunk = if corr > pen {
+                            corr - pen
+                        } else if corr < -pen {
+                            corr + pen
+                        } else {
+                            0.0_f64
+                        };
+                        let bj_new = (shrunk / diag_k) as f32;
+                        let delta = bj_new - bj_old;
+                        if delta != 0.0_f32 {
+                            for i in 0..n_samples {
+                                state.residual[i] -= row[i] * delta;
+                            }
+                            state.active_beta[k] = bj_new;
+                            inner_max = inner_max.max(delta.abs());
+                        }
+                    }
+                    if inner_max <= cd_tol {
+                        break;
+                    }
+                }
+                if let Some(t0) = proj_t0 {
+                    cd_stream_proj_secs += t0.elapsed().as_secs_f64();
                 }
             }
             Ok(max_update)

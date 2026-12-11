@@ -112,7 +112,7 @@ fn algwas_stage1_two_stage_enabled() -> bool {
 
 #[inline]
 fn algwas_stage1_safe_kkt_enabled() -> bool {
-    env_var_truthy("JX_ALGWAS_STAGE1_SAFE_KKT")
+    env_var_enabled_default("JX_ALGWAS_STAGE1_SAFE_KKT", true)
 }
 
 #[inline]
@@ -3142,6 +3142,7 @@ impl<'a> AlgwasPackedDesign<'a> {
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn from_source(
         packed_source: FarmcpuPackedSource<'a>,
         n_samples_full: usize,
@@ -3185,6 +3186,7 @@ impl<'a> AlgwasPackedDesign<'a> {
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn from_backend(
         packed_backend: AlgwasPackedBackend<'a>,
         n_samples_full: usize,
@@ -4892,7 +4894,7 @@ impl<'a> AlgwasPackedDesign<'a> {
             out.sort_unstable_by(|&a, &b| {
                 let sa = grad[a].abs() / penalty_weights[a].max(1e-12_f32);
                 let sb = grad[b].abs() / penalty_weights[b].max(1e-12_f32);
-                sb.total_cmp(&sa)
+                sb.total_cmp(&sa).then_with(|| a.cmp(&b))
             });
             out.truncate(batch_cap);
         }
@@ -4961,7 +4963,7 @@ impl<'a> AlgwasPackedDesign<'a> {
                     &mut slab_buf[..need_bytes],
                 )?;
                 let packed_slab = &slab_buf[..need_bytes];
-                let mut run_chunk = || -> Vec<(usize, f64)> {
+                let run_chunk = || -> Vec<(usize, f64)> {
                     chunk
                         .par_iter()
                         .enumerate()
@@ -5900,7 +5902,7 @@ fn solve_algwas_stage1_active_from_stats_with_mode(
                         let std_row_norm = (n_samples as f64).sqrt();
                         let abs_fp_slack = (f32::EPSILON as f64) * (n_samples as f64) * 8.0_f64;
                         let mut suspects = Vec::<usize>::new();
-                        let subset_cap = 4096usize.min(n_features / 16);
+                        let subset_cap = 32768usize.min(n_features / 16);
                         let mut exceeded_subset_cap = false;
                         for j in 0..n_features {
                             if state.active_mask[j] {

@@ -1648,48 +1648,6 @@ def _trait_values_and_mask(
     return y_full, keep
 
 
-def _trait_single_column_frame(
-    pheno_aligned: pd.DataFrame,
-    trait_name: object,
-    *,
-    row_indexer: Optional[np.ndarray] = None,
-) -> pd.DataFrame:
-    trait_ref = _trait_ref_from_selector(pheno_aligned, trait_name)
-    if trait_ref is not None:
-        series = pheno_aligned.iloc[:, int(trait_ref.col_idx)]
-    else:
-        col_key: object
-        if trait_name in pheno_aligned.columns:
-            col_key = trait_name
-        else:
-            tkey = str(trait_name)
-            if tkey in pheno_aligned.columns:
-                col_key = tkey
-            else:
-                matched = [c for c in pheno_aligned.columns if str(c) == tkey]
-                if len(matched) == 1:
-                    col_key = matched[0]
-                elif len(matched) > 1:
-                    raise KeyError(
-                        f"Ambiguous trait selector '{tkey}': multiple columns share this string form."
-                    )
-                else:
-                    raise KeyError(
-                        f"Trait '{tkey}' not found in phenotype columns: "
-                        + ", ".join(str(c) for c in list(pheno_aligned.columns)[:10])
-                        + (" ..." if len(pheno_aligned.columns) > 10 else "")
-                    )
-        series = pheno_aligned[col_key]
-        if isinstance(series, pd.DataFrame):
-            raise KeyError(
-                f"Ambiguous trait selector '{str(trait_name)}': matched duplicate phenotype columns. "
-                "Rename phenotype columns to unique labels."
-            )
-    if row_indexer is not None:
-        series = series.iloc[np.asarray(row_indexer, dtype=np.int64)]
-    return series.to_frame().copy()
-
-
 def _resolve_trait_iter(
     pheno_aligned: pd.DataFrame,
     trait_names: Optional[list[object]],
@@ -7568,13 +7526,6 @@ def parse_args(argv: Optional[list[str]] = None):
         ),
     )
     optional_group.add_argument(
-        "-force-model", "--force-model", action="store_true", default=False,
-        help=(
-            "Force the requested GWAS model(s) and disable automatic "
-            "fixed-variance/mixed-model fallback switching."
-        ),
-    )
-    optional_group.add_argument(
         "-int", "--intrans",
         dest="intrans",
         action="store_true",
@@ -8549,12 +8500,7 @@ def _run_gwas_pipeline_impl(
         ]
         if covariates_cfg:
             advanced_config_rows.append(("Covariates", covariates_cfg))
-        advanced_config_rows.extend(
-            [
-                ("Memory", memory_cfg),
-                ("Force Model", bool(args.force_model)),
-            ]
-        )
+        advanced_config_rows.append(("Memory", memory_cfg))
         if bool(getattr(args, "intrans", False)):
             advanced_config_rows.append(
                 ("Phenotype Transform", "inverse-normal rank transform")
@@ -9536,7 +9482,6 @@ def _run_gwas_pipeline_impl(
                             emit_trait_header=bool(emit_trait_header_model),
                             preloaded_packed=preloaded_packed,
                             trait_prepared_meta=trait_prepared_meta,
-                            force_model=bool(args.force_model),
                             scan_mode=str(run_cfg.get("scan_mode", "exact") or "exact"),
                             null_objective_mode=str(
                                 run_cfg.get("null_objective_mode", "fastgwa") or "fastgwa"
@@ -9583,7 +9528,6 @@ def _run_gwas_pipeline_impl(
                             chunk_size_user_set=bool(
                                 getattr(args, "_chunksize_user_set", True)
                             ),
-                            force_model=bool(args.force_model),
                             trait_prepared_meta=trait_prepared_meta,
                             bimranges=scan_bimranges,
                             fused_qc=fused_qc,
@@ -9625,7 +9569,6 @@ def _run_gwas_pipeline_impl(
                             chunk_size_user_set=bool(
                                 getattr(args, "_chunksize_user_set", True)
                             ),
-                            force_model=bool(args.force_model),
                             trait_prepared_meta=trait_prepared_meta,
                             fused_qc=bool(fused_qc),
                             bimranges=scan_bimranges,
@@ -9667,7 +9610,6 @@ def _run_gwas_pipeline_impl(
                             chunk_size_user_set=bool(
                                 getattr(args, "_chunksize_user_set", True)
                             ),
-                            force_model=bool(args.force_model),
                             trait_prepared_meta=trait_prepared_meta,
                             bimranges=scan_bimranges,
                             fused_qc=bool(fused_qc),
@@ -9709,7 +9651,6 @@ def _run_gwas_pipeline_impl(
                             chunk_size_user_set=bool(
                                 getattr(args, "_chunksize_user_set", True)
                             ),
-                            force_model=bool(args.force_model),
                             trait_prepared_meta=trait_prepared_meta,
                             bimranges=scan_bimranges,
                             fused_qc=bool(fused_qc),

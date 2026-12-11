@@ -1372,32 +1372,6 @@ def run_gwas_suite(paths: dict[str, Path], outdir: Path, logdir: Path, *, thread
             str(sim_prefix),
         ]
     )
-    # `-force-model` only changes SPLMM now: LMM/LMM2 no longer fall back to
-    # LM on a null-model LRT. Keep this rerun focused so the suite does not
-    # repeat the expensive dense mixed-model scans just to exercise the flag.
-    run(
-        [
-            "jx",
-            "gwas",
-            "-bfile",
-            str(sim_prefix),
-            "-p",
-            str(pheno_txt),
-            "-splmm",
-            "-splmm-exact",
-            "-k",
-            str(grm_k),
-            "-c",
-            str(sim_prefix.with_suffix(".eigenvec")),
-            "-n",
-            TRAIT_NAME,
-            "-t",
-            str(threads),
-            "-o",
-            str(sim_prefix),
-            "-force-model",
-        ]
-    )
     gwas_files = find_gwas_tsv_files(outdir, SIM_PREFIX_NAME)
     run(
         [

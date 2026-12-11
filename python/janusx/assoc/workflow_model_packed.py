@@ -90,7 +90,6 @@ from .workflow import (
     _filter_trait_prepared_meta_by_bimranges,
     _site_tuple_parts,
     _subset_square_matrix_identity_aware,
-    _trait_single_column_frame,
     _trait_values_and_mask,
     detect_effective_threads,
     format_elapsed,
@@ -3988,7 +3987,6 @@ def run_fvlmm_packed_fullrank(
     trait_names: Union[list[str], None] = None,
     emit_trait_header: bool = True,
     preloaded_packed: Union[dict[str, object], None] = None,
-    force_model: bool = False,
 ) -> None:
     if str(genetic_model).strip().lower() != "add":
         raise ValueError("GWAS currently supports only additive coding (model='add').")
@@ -4463,7 +4461,6 @@ def run_lm_packed_fullrank(
     trait_names: Union[list[str], None] = None,
     emit_trait_header: bool = True,
     preloaded_packed: Union[dict[str, object], None] = None,
-    force_model: bool = False,
 ) -> None:
     if not hasattr(jxrs, "lm_block_assoc_packed_to_tsv"):
         raise RuntimeError(
@@ -5176,7 +5173,6 @@ def run_lmm_packed_fullrank(
     trait_names: Union[list[str], None] = None,
     emit_trait_header: bool = True,
     preloaded_packed: Union[dict[str, object], None] = None,
-    force_model: bool = False,
 ) -> None:
     if not hasattr(jxrs, "lmm_reml_assoc_packed_f32_to_tsv"):
         raise RuntimeError(
@@ -6136,7 +6132,6 @@ def run_splmm_windowed_fullrank(
     emit_trait_header: bool = True,
     preloaded_packed: Union[dict[str, object], None] = None,
     trait_prepared_meta: Union[dict[str, object], None] = None,
-    force_model: bool = False,
     scan_mode: str = "exact",
     null_objective_mode: Optional[str] = None,
     result_stem: str = "splmm",
@@ -6736,81 +6731,9 @@ def run_splmm_windowed_fullrank(
                 logging.WARNING,
                 f"SparseLMM sparse GRM for trait {pname} is nearly diagonal "
                 f"(nnz={null_nnz_k}, offdiag_density={float(null_offdiag_density_k):.4g}). "
-                "Under this sparse positive-kinship model, h2 may be understated and, in more extreme cases, "
-                "LM switch can occur; this is not directly comparable to dense fixed-lambda spectral h2."
+                "Under this sparse positive-kinship model, h2 may be understated. "
+                "Compare h2 estimates using the same kinship model."
             )
-        pheno_trait_subset = _trait_single_column_frame(
-            pheno_aligned,
-            pname,
-            row_indexer=keep_idx,
-        )
-        ids_trait_subset = np.asarray(ids[keep_idx], dtype=str)
-        if (
-            (not bool(force_model))
-            and
-            str(null_strategy).endswith("exact_spectral")
-            and np.isfinite(null_pve)
-            and float(null_pve) > 0.995
-        ):
-            prev_pve = float(null_pve) if np.isfinite(null_pve) else float("nan")
-            logger.warning(
-                f"Warning: {model_label_norm} switch to LMM for trait {pname}: "
-                f"null PVE={prev_pve:.4f} (>0.995)."
-            )
-            _log_model_line(
-                logger,
-                "LMM",
-                (
-                    f"switched from {model_label_norm} null to LMM: "
-                    f"PVE(null)={prev_pve:.4f} (>0.995) "
-                    f"[{format_elapsed(null_secs)}]"
-                ),
-                use_spinner=bool(use_spinner),
-            )
-            _stop_prepare_handle()
-            from janusx.assoc.workflow_model_stream import run_chunked_gwas_lmm_lm
-
-            run_chunked_gwas_lmm_lm(
-                model_name="lmm",
-                genofile=genofile,
-                pheno=pheno_trait_subset,
-                ids=ids_trait_subset,
-                n_snps=int(n_scan_sites_hint),
-                outprefix=outprefix,
-                maf_threshold=maf_threshold,
-                max_missing_rate=max_missing_rate,
-                genetic_model=genetic_model,
-                het_threshold=het_threshold,
-                chunk_size=chunk_size,
-                mmap_limit=True,
-                grm=np.ascontiguousarray(np.asarray(null_fit["grm"], dtype=np.float64), dtype=np.float64),
-                qmatrix=qmatrix[keep_idx],
-                cov_all=(None if cov_all is None else np.ascontiguousarray(cov_all[keep_idx], dtype=np.float64)),
-                eff_m=int(n_scan_sites_hint),
-                plot=plot,
-                threads=threads,
-                logger=logger,
-                use_spinner=use_spinner,
-                snps_only=bool(snps_only),
-                eff_snp_by_trait=eff_snp_by_trait,
-                summary_rows=summary_rows,
-                saved_paths=saved_paths,
-                trait_names=None,
-                emit_trait_header=False,
-                chunk_size_user_set=True,
-                force_model=bool(force_model),
-                bimranges=bimranges,
-            )
-            if multi_trait_mode:
-                logger.info("")
-            scan_meta = None
-            null_fit = None
-            _stop_prepare_handle()
-            continue
-
-        for _buf_key in ("grm", "eigvals", "eigvecs"):
-            null_fit.pop(_buf_key, None)
-
         def _make_splmm_gamma_progress():
             state: dict[str, object] = {
                 "started": None,

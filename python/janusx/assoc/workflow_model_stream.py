@@ -844,7 +844,6 @@ def run_chunked_gwas_lmm_lm(
     emit_trait_header: bool = True,
     chunk_size_user_set: bool = True,
     prefer_packed_fullrust: bool = False,
-    force_model: bool = False,
     trait_prepared_meta: Optional[dict[str, object]] = None,
     fused_qc: bool = False,
     bimranges: Optional[list[tuple[str, int, int]]] = None,

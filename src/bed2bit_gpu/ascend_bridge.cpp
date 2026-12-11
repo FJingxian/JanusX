@@ -1748,6 +1748,13 @@ struct JxAscendBed2BitCtx {
     }
 };
 
+struct JxAscendRhsColStrip {
+    uint32_t col_start = 0;
+    uint32_t col_len = 0;
+    uint32_t row_start = 0; // aligned down to multiple of 16 for Cube alignment
+    uint32_t row_len = 0;
+};
+
 struct JxAscendRhsMatrix {
     JxAscendBed2BitCtx* ctx = nullptr;
     void* buf = nullptr;
@@ -1755,6 +1762,7 @@ struct JxAscendRhsMatrix {
     uint32_t n = 0;
     uint32_t k = 0;
     std::vector<float> host_data;
+    std::vector<JxAscendRhsColStrip> mm_strips;
 };
 
 struct JxAscendPackedMatrix {
@@ -3046,10 +3054,55 @@ static bool run_fvlmm_slab_on_stream(
         if (!ok) {
             write_err(err_buf, err_cap, "Ascend aclCreateTensor/aclCreateIntArray failed in fvlmm merged");
         }
-        // 1. Single aligned MM: Y[cur_m_use, k_merged_pad] = Z[cur_m_use, n_use] @ RHS_merged[n_use, k_merged_pad]
+        // 1. Aligned MM: Y[cur_m_use, k_merged_pad] = Z[cur_m_use, n_use] @ RHS_merged[n_use, k_merged_pad]
+        //    When rhs_u_sqrtw is triangular/banded, execute striped strided aclnnMm to skip zero rows.
         if (ok) {
-            ok = run_mm_op(api, device_id, stream, stream_poisoned, buf_ws, cap_ws,
-                           ten_z, ten_rhs, ten_y_full, false, cube_math_type, err_buf, err_cap);
+            if (!rhs_u_sqrtw->mm_strips.empty()) {
+                for (const JxAscendRhsColStrip& st : rhs_u_sqrtw->mm_strips) {
+                    const uint32_t r_len_use =
+                        std::min(round_up_u32(st.row_len, 16u), n_use - st.row_start);
+                    const int64_t rhs_off =
+                        static_cast<int64_t>(st.row_start) * static_cast<int64_t>(k_merged_pad) +
+                        static_cast<int64_t>(st.col_start);
+                    aclTensor* ten_z_sub = make_2d_strided_tensor(
+                        api, buf_panel, cur_m_use, r_len_use, n_use, cur_m_use, st.row_start, ACL_FLOAT);
+                    aclTensor* ten_rhs_sub = make_2d_strided_tensor(
+                        api, const_cast<void*>(merged_rhs_buf), r_len_use, st.col_len,
+                        k_merged_pad, n_use, rhs_off, ACL_FLOAT);
+                    aclTensor* ten_y_sub = make_2d_strided_tensor(
+                        api, buf_t, cur_m_use, st.col_len, k_merged_pad, cur_m_use, st.col_start, ACL_FLOAT);
+                    if (!ten_z_sub || !ten_rhs_sub || !ten_y_sub) {
+                        write_err(err_buf, err_cap, "Ascend aclCreateTensor failed in striped fvlmm");
+                        ok = false;
+                    } else {
+                        ok = run_mm_op(api, device_id, stream, stream_poisoned, buf_ws, cap_ws,
+                                       ten_z_sub, ten_rhs_sub, ten_y_sub, false, cube_math_type, err_buf, err_cap);
+                    }
+                    if (ten_z_sub) api.destroyTensor(ten_z_sub);
+                    if (ten_rhs_sub) api.destroyTensor(ten_rhs_sub);
+                    if (ten_y_sub) api.destroyTensor(ten_y_sub);
+                    if (!ok) break;
+                }
+                if (ok && rhs_proj->k > 0u) {
+                    aclTensor* ten_rhs_proj = make_2d_strided_tensor(
+                        api, const_cast<void*>(merged_rhs_buf), n_use, rhs_proj->k,
+                        k_merged_pad, n_use, rhs_u_sqrtw->k, ACL_FLOAT);
+                    aclTensor* ten_y_proj = make_2d_strided_tensor(
+                        api, buf_t, cur_m_use, rhs_proj->k, k_merged_pad, cur_m_use, rhs_u_sqrtw->k, ACL_FLOAT);
+                    if (!ten_rhs_proj || !ten_y_proj) {
+                        write_err(err_buf, err_cap, "Ascend aclCreateTensor failed in striped fvlmm proj");
+                        ok = false;
+                    } else {
+                        ok = run_mm_op(api, device_id, stream, stream_poisoned, buf_ws, cap_ws,
+                                       ten_z, ten_rhs_proj, ten_y_proj, false, cube_math_type, err_buf, err_cap);
+                    }
+                    if (ten_rhs_proj) api.destroyTensor(ten_rhs_proj);
+                    if (ten_y_proj) api.destroyTensor(ten_y_proj);
+                }
+            } else {
+                ok = run_mm_op(api, device_id, stream, stream_poisoned, buf_ws, cap_ws,
+                               ten_z, ten_rhs, ten_y_full, false, cube_math_type, err_buf, err_cap);
+            }
         }
         if (ok && ev_mm && api.rtRecordEvent) {
             (void)api.rtRecordEvent(ev_mm, stream);
@@ -3131,8 +3184,35 @@ static bool run_fvlmm_slab_on_stream(
 
     // 1. T = Z @ U_sqrtw
     if (ok) {
-        ok = run_mm_op(api, device_id, stream, stream_poisoned, buf_ws, cap_ws,
-                       ten_z, ten_u, ten_t, false, cube_math_type, err_buf, err_cap);
+        if (!rhs_u_sqrtw->mm_strips.empty()) {
+            for (const JxAscendRhsColStrip& st : rhs_u_sqrtw->mm_strips) {
+                const uint32_t r_len_use = std::min(st.row_len, n_use - st.row_start);
+                const int64_t u_off =
+                    static_cast<int64_t>(st.row_start) * static_cast<int64_t>(rhs_u_sqrtw->k) +
+                    static_cast<int64_t>(st.col_start);
+                aclTensor* ten_z_sub = make_2d_strided_tensor(
+                    api, buf_panel, cur_m, r_len_use, n_use, cur_m, st.row_start, ACL_FLOAT);
+                aclTensor* ten_u_sub = make_2d_strided_tensor(
+                    api, rhs_u_sqrtw->buf, r_len_use, st.col_len,
+                    rhs_u_sqrtw->k, n_use, u_off, ACL_FLOAT);
+                aclTensor* ten_t_sub = make_2d_strided_tensor(
+                    api, buf_t, cur_m, st.col_len, rhs_u_sqrtw->k, cur_m, st.col_start, ACL_FLOAT);
+                if (!ten_z_sub || !ten_u_sub || !ten_t_sub) {
+                    write_err(err_buf, err_cap, "Ascend aclCreateTensor failed in striped fvlmm fallback");
+                    ok = false;
+                } else {
+                    ok = run_mm_op(api, device_id, stream, stream_poisoned, buf_ws, cap_ws,
+                                   ten_z_sub, ten_u_sub, ten_t_sub, false, cube_math_type, err_buf, err_cap);
+                }
+                if (ten_z_sub) api.destroyTensor(ten_z_sub);
+                if (ten_u_sub) api.destroyTensor(ten_u_sub);
+                if (ten_t_sub) api.destroyTensor(ten_t_sub);
+                if (!ok) break;
+            }
+        } else {
+            ok = run_mm_op(api, device_id, stream, stream_poisoned, buf_ws, cap_ws,
+                           ten_z, ten_u, ten_t, false, cube_math_type, err_buf, err_cap);
+        }
     }
     if (ok && ev_mm && api.rtRecordEvent) {
         (void)api.rtRecordEvent(ev_mm, stream);
@@ -3772,6 +3852,50 @@ JxAscendRhsMatrix* jx_ascend_bed2bit_prepare_rhs(
     mat->version_id = next_rhs_version.fetch_add(1u, std::memory_order_relaxed);
     mat->n = n;
     mat->k = k;
+
+    // Detect triangular / banded sparsity along columns with coarser strips
+    // (~8 strips, 16-aligned for Ascend Cube) so aclnnMm skips zero rows.
+    if (n >= 256u && k >= 256u) {
+        std::vector<uint32_t> col_min(k, n);
+        std::vector<uint32_t> col_max(k, 0u);
+        for (uint32_t row = 0u; row < n; ++row) {
+            const float* rptr = host_buf.data() + static_cast<size_t>(row) * static_cast<size_t>(k);
+            for (uint32_t col = 0u; col < k; ++col) {
+                if (rptr[col] != 0.0f) {
+                    if (col_min[col] == n) {
+                        col_min[col] = row;
+                    }
+                    col_max[col] = row + 1u;
+                }
+            }
+        }
+        const uint32_t strip_cols = round_up_u32(std::max<uint32_t>(128u, (k + 7u) / 8u), 16u);
+        std::vector<JxAscendRhsColStrip> strips;
+        strips.reserve((k + strip_cols - 1u) / strip_cols);
+        uint64_t strip_work = 0u;
+        bool has_empty_strip = false;
+        for (uint32_t c0 = 0u; c0 < k; c0 += strip_cols) {
+            const uint32_t clen = std::min(strip_cols, k - c0);
+            uint32_t r_min = n;
+            uint32_t r_max = 0u;
+            for (uint32_t c = c0; c < c0 + clen; ++c) {
+                if (col_min[c] < r_min) r_min = col_min[c];
+                if (col_max[c] > r_max) r_max = col_max[c];
+            }
+            if (r_min >= r_max) {
+                has_empty_strip = true;
+                break;
+            }
+            const uint32_t r_start = r_min & ~15u;
+            const uint32_t r_len = r_max - r_start;
+            strips.push_back(JxAscendRhsColStrip{c0, clen, r_start, r_len});
+            strip_work += static_cast<uint64_t>(clen) * static_cast<uint64_t>(r_len);
+        }
+        const uint64_t full_work = static_cast<uint64_t>(n) * static_cast<uint64_t>(k);
+        if (!has_empty_strip && strips.size() > 1u && strip_work * 100u <= full_work * 80u) {
+            mat->mm_strips = std::move(strips);
+        }
+    }
     mat->host_data = std::move(host_buf);
     return mat;
 }

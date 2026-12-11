@@ -3136,6 +3136,13 @@ struct JxCudaBed2BitCtx {
     }
 };
 
+struct JxCudaRhsColStrip {
+    uint32_t col_start = 0;
+    uint32_t col_len = 0;
+    uint32_t row_start = 0; // aligned down to multiple of 8 for Tensor Core alignment
+    uint32_t row_len = 0;
+};
+
 struct JxCudaRhsMatrix {
     void* buf = nullptr;
     uint64_t version_id = 0;
@@ -3144,6 +3151,7 @@ struct JxCudaRhsMatrix {
     uint32_t k = 0;
     uint32_t k_tile = 1;
     uint32_t k_pad = 1;
+    std::vector<JxCudaRhsColStrip> gemm_strips;
 };
 
 struct JxCudaPackedMatrix {
@@ -4044,6 +4052,50 @@ JxCudaRhsMatrix* jx_cuda_bed2bit_prepare_rhs(
     mat->k = k;
     mat->k_tile = k_tile;
     mat->k_pad = k_pad;
+
+    // Detect triangular / banded sparsity along columns so cuBLAS GEMM can
+    // skip zero upper-triangle (and trailing zero) rows per column strip.
+    if (n >= 128u && k >= 128u) {
+        std::vector<uint32_t> col_min(k, n);
+        std::vector<uint32_t> col_max(k, 0u);
+        for (uint32_t row = 0u; row < n; ++row) {
+            const float* rptr = host_buf.data() + static_cast<size_t>(row) * static_cast<size_t>(k_pad);
+            for (uint32_t col = 0u; col < k; ++col) {
+                if (rptr[col] != 0.0f) {
+                    if (col_min[col] == n) {
+                        col_min[col] = row;
+                    }
+                    col_max[col] = row + 1u;
+                }
+            }
+        }
+        const uint32_t strip_cols = round_up_u32(std::max<uint32_t>(64u, (k + 15u) / 16u), 32u);
+        std::vector<JxCudaRhsColStrip> strips;
+        strips.reserve((k + strip_cols - 1u) / strip_cols);
+        uint64_t strip_work = 0u;
+        bool has_empty_strip = false;
+        for (uint32_t c0 = 0u; c0 < k; c0 += strip_cols) {
+            const uint32_t clen = std::min(strip_cols, k - c0);
+            uint32_t r_min = n;
+            uint32_t r_max = 0u;
+            for (uint32_t c = c0; c < c0 + clen; ++c) {
+                if (col_min[c] < r_min) r_min = col_min[c];
+                if (col_max[c] > r_max) r_max = col_max[c];
+            }
+            if (r_min >= r_max) {
+                has_empty_strip = true;
+                break;
+            }
+            const uint32_t r_start = r_min & ~7u;
+            const uint32_t r_len = r_max - r_start;
+            strips.push_back(JxCudaRhsColStrip{c0, clen, r_start, r_len});
+            strip_work += static_cast<uint64_t>(clen) * static_cast<uint64_t>(r_len);
+        }
+        const uint64_t full_work = static_cast<uint64_t>(n) * static_cast<uint64_t>(k);
+        if (!has_empty_strip && strips.size() > 1u && strip_work * 100u <= full_work * 80u) {
+            mat->gemm_strips = std::move(strips);
+        }
+    }
     return mat;
 }
 
@@ -4895,6 +4947,7 @@ static int launch_fvlmm_cublas_gemm_on_stream(
     uint32_t n,
     uint32_t k_rot,
     uint32_t k_proj,
+    const std::vector<JxCudaRhsColStrip>* rhs_strips,
     char* err_buf,
     size_t err_cap,
     cudaEvent_t ev_unpack = nullptr,
@@ -4905,6 +4958,7 @@ static int launch_fvlmm_cublas_gemm_on_stream(
     const float alpha = 1.0f;
     const float beta = 0.0f;
     const bool record_single_panel = (plan.sub_m_cap >= m_rows);
+    const bool use_strips = (rhs_strips != nullptr && !rhs_strips->empty());
     for (uint32_t row_off = 0u; row_off < m_rows; row_off += plan.sub_m_cap) {
         const uint32_t cur_m = std::min(plan.sub_m_cap, m_rows - row_off);
         const uint32_t cur_m_aligned = round_up_u32(cur_m, 8u);
@@ -4931,26 +4985,78 @@ static int launch_fvlmm_cublas_gemm_on_stream(
 
         // Row-major Y_merged[cur_m_aligned, y_stride] = panel_Z[cur_m_aligned, z_stride] @ rhs_merged[z_stride, y_stride]
         // Viewed in col-major: Y_cm[y_stride, cur_m_aligned] = rhs_cm[y_stride, z_stride] @ panel_Z_cm[z_stride, cur_m_aligned]
-        // All three GEMM dimensions (m=y_stride, n=cur_m_aligned, k=z_stride) are 8/16-aligned.
-        if (!check_cublas(
-                cublas.sgemm(
-                    cublas_handle,
-                    CUBLAS_OP_N,
-                    CUBLAS_OP_N,
-                    static_cast<int>(plan.y_stride),
-                    static_cast<int>(cur_m_aligned),
-                    static_cast<int>(plan.z_stride),
-                    &alpha,
-                    buf_rhs_merged,
-                    static_cast<int>(plan.y_stride),
-                    buf_panel_z,
-                    static_cast<int>(plan.z_stride),
-                    &beta,
-                    buf_y_rot,
-                    static_cast<int>(plan.y_stride)
-                ),
-                "cublasSgemm FvLMM", err_buf, err_cap)) {
-            return -6;
+        if (use_strips) {
+            for (const JxCudaRhsColStrip& st : *rhs_strips) {
+                const uint32_t r_len_aligned =
+                    std::min(round_up_u32(st.row_len, 8u), plan.z_stride - st.row_start);
+                const float* a_ptr =
+                    buf_rhs_merged + static_cast<size_t>(st.row_start) * static_cast<size_t>(plan.y_stride) + st.col_start;
+                const float* b_ptr = buf_panel_z + st.row_start;
+                float* c_ptr = buf_y_rot + st.col_start;
+                if (!check_cublas(
+                        cublas.sgemm(
+                            cublas_handle,
+                            CUBLAS_OP_N,
+                            CUBLAS_OP_N,
+                            static_cast<int>(st.col_len),
+                            static_cast<int>(cur_m_aligned),
+                            static_cast<int>(r_len_aligned),
+                            &alpha,
+                            a_ptr,
+                            static_cast<int>(plan.y_stride),
+                            b_ptr,
+                            static_cast<int>(plan.z_stride),
+                            &beta,
+                            c_ptr,
+                            static_cast<int>(plan.y_stride)
+                        ),
+                        "cublasSgemm FvLMM strip", err_buf, err_cap)) {
+                    return -6;
+                }
+            }
+            if (k_proj > 0u) {
+                if (!check_cublas(
+                        cublas.sgemm(
+                            cublas_handle,
+                            CUBLAS_OP_N,
+                            CUBLAS_OP_N,
+                            static_cast<int>(k_proj),
+                            static_cast<int>(cur_m_aligned),
+                            static_cast<int>(plan.z_stride),
+                            &alpha,
+                            buf_rhs_merged + k_rot,
+                            static_cast<int>(plan.y_stride),
+                            buf_panel_z,
+                            static_cast<int>(plan.z_stride),
+                            &beta,
+                            buf_y_rot + k_rot,
+                            static_cast<int>(plan.y_stride)
+                        ),
+                        "cublasSgemm FvLMM proj", err_buf, err_cap)) {
+                    return -6;
+                }
+            }
+        } else {
+            if (!check_cublas(
+                    cublas.sgemm(
+                        cublas_handle,
+                        CUBLAS_OP_N,
+                        CUBLAS_OP_N,
+                        static_cast<int>(plan.y_stride),
+                        static_cast<int>(cur_m_aligned),
+                        static_cast<int>(plan.z_stride),
+                        &alpha,
+                        buf_rhs_merged,
+                        static_cast<int>(plan.y_stride),
+                        buf_panel_z,
+                        static_cast<int>(plan.z_stride),
+                        &beta,
+                        buf_y_rot,
+                        static_cast<int>(plan.y_stride)
+                    ),
+                    "cublasSgemm FvLMM", err_buf, err_cap)) {
+                return -6;
+            }
         }
         if (record_single_panel && ev_sgemm != nullptr) {
             (void)cudaEventRecord(ev_sgemm, stream);
@@ -5090,6 +5196,7 @@ int jx_cuda_bed2bit_fvlmm_fused_stats(
             n,
             rhs_u_sqrtw->k,
             rhs_proj->k,
+            &rhs_u_sqrtw->gemm_strips,
             err_buf,
             err_cap
         );
@@ -5445,6 +5552,7 @@ int jx_cuda_bed2bit_fvlmm_async_submit(
             n,
             rhs_u_sqrtw->k,
             rhs_proj->k,
+            &rhs_u_sqrtw->gemm_strips,
             err_buf,
             err_cap,
             recorded_gemm_events ? slot.ev_unpack : nullptr,

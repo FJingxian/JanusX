@@ -1943,11 +1943,12 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
         ));
     }
     let df = (n - c_eff) as f64;
-    let y_mean = y.iter().sum::<f64>() / (n as f64);
+    let y0 = y[0];
+    let y_shift_mean = y.iter().map(|&v| v - y0).sum::<f64>() / (n as f64);
     let y_centered_norm = y
         .iter()
         .map(|&v| {
-            let d = v - y_mean;
+            let d = (v - y0) - y_shift_mean;
             d * d
         })
         .sum::<f64>()

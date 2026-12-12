@@ -317,6 +317,11 @@ def run_mflmm_bed_route(
         gwas_secs = max(time.monotonic() - t0, 0.0)
         scan_secs = float(stats.get("scan_secs", 0.0))
         fit_secs = max(0.0, gwas_secs - scan_secs)
+        refine_req = int(stats.get("refine_requested", 0))
+        refine_ok = int(stats.get("refine_succeeded", 0))
+        refine_fail = int(stats.get("refine_failed", 0))
+        refine_avg_it = float(stats.get("refine_avg_iters", 0.0))
+        refine_secs = float(stats.get("refine_secs", 0.0))
 
         _log_file_only(
             logger,
@@ -328,10 +333,16 @@ def run_mflmm_bed_route(
                 f"h2={float(stats['h2_hat']):.3f}, nystrom_r={int(stats['nystrom_rank'])} "
                 f"({float(stats['nystrom_build_ms']):.1f}ms), "
                 f"pcg_avg={float(stats['pcg_avg_iters']):.1f} it ({float(stats['pcg_solve_secs']):.2f}s), "
+                f"refine={refine_ok}/{refine_req} (fail={refine_fail}, {refine_avg_it:.1f}it, {refine_secs:.2f}s), "
                 f"cal_trim={float(stats['cal_trim']):.3f} "
                 f"(lam_GC={float(stats['lambda_gc_raw']):.3f} -> {float(stats['lambda_gc_cal']):.3f})"
             ),
         )
+        if refine_fail > 0:
+            logger.warning(
+                f"[MFLMM] Trait {trait}: {refine_fail}/{refine_req} significant candidates "
+                f"failed exact PCG refinement and retained spectral approximations."
+            )
 
         if saved_paths is not None:
             saved_paths.append(out_tsv)
@@ -367,6 +378,11 @@ def run_mflmm_bed_route(
                     "peak_rss_gb": peak_rss_gb,
                     "gwas_time_s": float(gwas_secs),
                     "viz_time_s": float(viz_secs),
+                    "refine_requested": refine_req,
+                    "refine_succeeded": refine_ok,
+                    "refine_failed": refine_fail,
+                    "refine_avg_iters": refine_avg_it,
+                    "refine_secs": refine_secs,
                     "result_file": str(out_tsv),
                 }
             )
@@ -375,6 +391,11 @@ def run_mflmm_bed_route(
             f"Fit {format_elapsed(fit_secs)}",
             f"Scan {format_elapsed(scan_secs)}",
         ]
+        if refine_req > 0:
+            ref_tag = f"Refine {refine_ok}/{refine_req}"
+            if refine_fail > 0:
+                ref_tag += f" (fail={refine_fail})"
+            done_times.append(ref_tag)
         if plot:
             done_times.append(f"Plot {format_elapsed(viz_secs)}")
         _rich_success(

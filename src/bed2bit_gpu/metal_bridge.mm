@@ -145,7 +145,7 @@ bool ensure_shared_buffer(
     size_t err_cap
 ) {
     size_t alloc_bytes = std::max<size_t>(need_bytes, 64u);
-    if (buf != nil && cap_bytes >= alloc_bytes) {
+    if (buf != nil && cap_bytes >= alloc_bytes && [buf storageMode] == MTLStorageModeShared) {
         return true;
     }
     // Grow with slight headroom to avoid churn across variable-sized chunks.
@@ -169,7 +169,7 @@ bool ensure_private_buffer(
     size_t err_cap
 ) {
     size_t alloc_bytes = std::max<size_t>(need_bytes, 64u);
-    if (buf != nil && cap_bytes >= alloc_bytes) {
+    if (buf != nil && cap_bytes >= alloc_bytes && [buf storageMode] == MTLStorageModePrivate) {
         return true;
     }
     size_t grown = std::max(alloc_bytes, cap_bytes + (cap_bytes >> 2));
@@ -1975,8 +1975,8 @@ static int run_metal_gemm_fwd_on_buffers(
             const size_t panel_bytes = static_cast<size_t>(sub_m_cap) * static_cast<size_t>(z_row_bytes);
             const size_t y_scratch_bytes = static_cast<size_t>(sub_m_cap) * static_cast<size_t>(y_row_bytes);
             if (sub_m_cap >= 1u &&
-                ensure_shared_buffer(ctx->device, ctx->buf_fvlmm_panel_z, ctx->cap_fvlmm_panel_z, panel_bytes, err_buf, err_cap) &&
-                ensure_shared_buffer(ctx->device, ctx->buf_fvlmm_y_rot, ctx->cap_fvlmm_y_rot, y_scratch_bytes, err_buf, err_cap)) {
+                ensure_private_buffer(ctx->device, ctx->buf_fvlmm_panel_z, ctx->cap_fvlmm_panel_z, panel_bytes, err_buf, err_cap) &&
+                ensure_shared_buffer(ctx->device, ctx->buf_out, ctx->cap_out, y_scratch_bytes, err_buf, err_cap)) {
                 MPSMatrixDescriptor* rhs_desc =
                     [MPSMatrixDescriptor matrixDescriptorWithRows:n
                                                          columns:rhs->k
@@ -2032,7 +2032,7 @@ static int run_metal_gemm_fwd_on_buffers(
                                                                 rowBytes:y_row_bytes
                                                                 dataType:MPSDataTypeFloat32];
                         MPSMatrix* mat_z = [[MPSMatrix alloc] initWithBuffer:ctx->buf_fvlmm_panel_z descriptor:z_desc];
-                        MPSMatrix* mat_y = [[MPSMatrix alloc] initWithBuffer:ctx->buf_fvlmm_y_rot descriptor:y_desc];
+                        MPSMatrix* mat_y = [[MPSMatrix alloc] initWithBuffer:ctx->buf_out descriptor:y_desc];
                         MPSMatrixMultiplication* mm =
                             mps_get_cached_mm(ctx->device, ctx->fvlmm_mm_cache, cur_m, rhs->k, n);
                         if (mat_z == nil || mat_y == nil || mm == nil) {
@@ -2052,7 +2052,11 @@ static int run_metal_gemm_fwd_on_buffers(
                             write_err(err_buf, err_cap, msg);
                             return -7;
                         }
-                        const float* y_src = static_cast<const float*>([ctx->buf_fvlmm_y_rot contents]);
+                        const float* y_src = static_cast<const float*>([ctx->buf_out contents]);
+                        if (y_src == nullptr) {
+                            write_err(err_buf, err_cap, std::string(err_prefix) + " MPS output buffer is not CPU-accessible");
+                            return -7;
+                        }
                         float* y_dst = out_y + static_cast<size_t>(row_off) * static_cast<size_t>(rhs->k);
                         if (y_packed) {
                             std::memcpy(y_dst, y_src, static_cast<size_t>(cur_m) * static_cast<size_t>(rhs->k) * sizeof(float));

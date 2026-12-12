@@ -5915,72 +5915,34 @@ def run_algwas_packed_fullrank(
         )
         _cleanup_gwas_result_tmp(tmp_stage1_tsv_hint)
 
-        stage1_total = 256
-        stage1_last_done = 0
-        stage1_pbar: Optional[_ProgressAdapter] = None
         stage1_spin_handle = _start_indeterminate_progress_bar("ALGWAS stage1")
         gwas_total = int(n_sites_active)
         gwas_last_done = 0
         gwas_pbar: Optional[_ProgressAdapter] = None
 
         def _algwas_stage1_progress(done: int, total: int) -> None:
-            nonlocal stage1_last_done, stage1_pbar, stage1_spin_handle, peak_rss, stage1_done_at
+            nonlocal stage1_spin_handle, peak_rss, stage1_done_at
             try:
                 d = int(done)
                 t = int(total)
             except Exception:
                 return
-            if t > 0 and stage1_spin_handle is not None:
-                try:
-                    _stop_indeterminate_progress_bar(stage1_spin_handle)
-                except Exception:
-                    pass
-                stage1_spin_handle = None
-            if stage1_pbar is None:
-                if t <= 0:
-                    try:
-                        peak_rss = max(peak_rss, process.memory_info().rss)
-                    except Exception:
-                        pass
-                    return
-                if t > 0:
-                    total_use = int(max(1, t))
-                elif d > 0:
-                    total_use = int(max(stage1_total, d + max(32, d // 4)))
-                else:
-                    total_use = int(max(1, stage1_total))
-                stage1_pbar = _ProgressAdapter(
-                    total=total_use,
-                    desc="ALGWAS stage1",
-                    force_animate=True,
-                    logger=logger,
-                )
-            total_use = int(max(1, stage1_pbar.total if stage1_pbar is not None else stage1_total))
-            if t > 0:
-                target_total = int(max(1, t))
-            else:
-                target_total = int(max(total_use, d + max(32, d // 4)))
-            if stage1_pbar is not None and target_total != total_use:
-                stage1_pbar.set_total(target_total)
-                total_use = int(max(1, stage1_pbar.total))
-            d = int(max(0, min(d, total_use)))
-            stepv = int(max(0, d - stage1_last_done))
-            if stepv > 0 and stage1_pbar is not None:
-                stage1_pbar.update(stepv)
-                stage1_last_done = d
-            if stage1_pbar is not None and t > 0 and d >= t:
+            if t > 0 and d >= t:
                 if stage1_done_at is None:
                     stage1_done_at = time.monotonic()
-                stage1_pbar.finish()
-                stage1_pbar.close(show_done=False)
-                stage1_pbar = None
+                if stage1_spin_handle is not None:
+                    try:
+                        _stop_indeterminate_progress_bar(stage1_spin_handle)
+                    except Exception:
+                        pass
+                    stage1_spin_handle = None
             try:
                 peak_rss = max(peak_rss, process.memory_info().rss)
             except Exception:
                 pass
 
         def _algwas_progress(done: int, total: int) -> None:
-            nonlocal gwas_last_done, gwas_total, gwas_pbar, peak_rss, stage1_pbar, stage1_spin_handle, stage1_done_at
+            nonlocal gwas_last_done, gwas_total, gwas_pbar, peak_rss, stage1_spin_handle, stage1_done_at
             try:
                 d = int(done)
                 t = int(total)
@@ -5994,24 +5956,18 @@ def run_algwas_packed_fullrank(
                 except Exception:
                     pass
                 stage1_spin_handle = None
-            if stage1_pbar is not None:
-                try:
-                    stage1_pbar.finish()
-                except Exception:
-                    pass
-                try:
-                    stage1_pbar.close(show_done=False)
-                except Exception:
-                    pass
-                stage1_pbar = None
             if gwas_pbar is None:
                 total_use = int(max(1, t if t > 0 else gwas_total))
+                gwas_total = total_use
                 gwas_pbar = _ProgressAdapter(
                     total=total_use,
                     desc="ALGWAS scan",
                     force_animate=True,
                     logger=logger,
                 )
+            elif t > 0 and int(gwas_pbar.total) != t:
+                gwas_pbar.set_total(int(t))
+                gwas_total = int(t)
             total_use = int(max(1, gwas_pbar.total if gwas_pbar is not None else gwas_total))
             d = int(max(0, min(d, total_use)))
             stepv = int(max(0, d - gwas_last_done))
@@ -6167,12 +6123,6 @@ def run_algwas_packed_fullrank(
                     _stop_indeterminate_progress_bar(stage1_spin_handle)
                 except Exception:
                     pass
-            if stage1_pbar is not None:
-                try:
-                    stage1_pbar.finish()
-                except Exception:
-                    pass
-                stage1_pbar.close(show_done=False)
             if gwas_pbar is not None:
                 try:
                     if gwas_ok:

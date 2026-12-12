@@ -71,6 +71,11 @@ pub(crate) struct MflmmSummary {
     pub cal_trim: f64,
     pub lambda_gc_raw: f64,
     pub lambda_gc_cal: f64,
+    pub refine_requested: usize,
+    pub refine_succeeded: usize,
+    pub refine_failed: usize,
+    pub refine_avg_iters: f64,
+    pub refine_secs: f64,
     pub scan_secs: f64,
     pub total_secs: f64,
 }
@@ -285,9 +290,9 @@ fn splitmix64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Adaptive CPU tile buffer budget for BLAS-3 SGEMM (Nyström & CPU scan).
-/// Defaults to 256 MiB (giving fat `M=128` SGEMM tiles at biobank N=500k to avoid
-/// DRAM-bandwidth throttling on `U^T`), overridable via `JANUSX_MFLMM_CPU_TILE_MB`.
+/// Adaptive CPU tile buffer budget for BLAS-3 SGEMM (shared by Nyström, large-batch
+/// PCG, Schur complement tiles, and CPU scan). Defaults to 256 MiB (`M=134` rows at
+/// N=500k; 512 MiB dual-buffer in CPU scan), overridable via `JANUSX_MFLMM_CPU_TILE_MB`.
 #[inline]
 fn mflmm_cpu_tile_budget_bytes() -> usize {
     std::env::var("JANUSX_MFLMM_CPU_TILE_MB")
@@ -1396,8 +1401,8 @@ fn apply_loro_operator_batch(
                 pool,
             );
         } else {
-            // Stream 2-bit PackedPanel in <= 32 MiB tiles (reusing `gpu_v_rm` as tile buffer).
-            // Each tile is decoded ONCE to compute both the full Gram product and LORO exclusions.
+            // Stream 2-bit PackedPanel in adaptive CPU tiles (`mflmm_cpu_tile_budget_bytes()`,
+            // default 256 MiB; reusing `gpu_v_rm`). Each tile is decoded ONCE for Gram + LORO.
             let tile_rows = panel.tile_rows_for_width(n);
             if gpu_v_rm.len() < tile_rows * n {
                 gpu_v_rm.resize(tile_rows * n, 0.0_f32);
@@ -1938,11 +1943,35 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
         ));
     }
     let df = (n - c_eff) as f64;
+    let y_mean = y.iter().sum::<f64>() / (n as f64);
+    let y_centered_norm = y
+        .iter()
+        .map(|&v| {
+            let d = v - y_mean;
+            d * d
+        })
+        .sum::<f64>()
+        .sqrt();
+    let y_total_norm = y.iter().map(|&v| v * v).sum::<f64>().sqrt();
+    let y_ref_norm = if y_centered_norm > 0.0 {
+        y_centered_norm
+    } else {
+        y_total_norm
+    };
     let mut y_perp = y.to_vec();
-    project_out_f64(&q_t_f64, c_eff, n, &mut y_perp);
+    if c_eff > 0 {
+        // Two-pass f64 Gram-Schmidt projection prevents floating-point leakage when
+        // y lies in the covariate span (e.g. y = 3 + 2*X1 - 0.5*X2).
+        project_out_f64(&q_t_f64, c_eff, n, &mut y_perp);
+        project_out_f64(&q_t_f64, c_eff, n, &mut y_perp);
+    }
     let y_norm2: f64 = y_perp.iter().map(|&v| v * v).sum();
     let y_raw_norm = y_norm2.sqrt();
-    if !y_raw_norm.is_finite() || y_raw_norm <= 0.0 {
+    if !y_raw_norm.is_finite()
+        || !y_ref_norm.is_finite()
+        || y_raw_norm <= 0.0
+        || y_raw_norm <= 1e-10 * y_ref_norm
+    {
         return Err("mflmm phenotype has zero variance after covariate projection".to_string());
     }
     // RMS-standardize y_perp so REML, PCG, score/Wald tests, and numerical floors
@@ -2257,7 +2286,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
 
         // Sketch using GPU resident panel (all m1 rows) if available, otherwise streaming
         // 2-bit CPU tiles over ALL m1 rows so CPU and GPU share identical K_full covariance
-        // with bounded <= 32 MiB decode scratch.
+        // with bounded adaptive decode scratch (`mflmm_cpu_tile_budget_bytes()`).
         let mut gpu_v_rm = Vec::new();
         let mut gpu_y_buf = Vec::new();
 
@@ -3015,7 +3044,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
             }
             // Compute exact block-Schur leakage Gram matrices R_q^T R_q where
             // R_q = (I - U U^T) K_{-q} U = K_{-q} U - U H_q, streaming in sample blocks
-            // (<= 64 MiB temporary RAM even at N=500k, r=512).
+            // (32 MiB sample slices + adaptive 2-bit panel tile budget).
             let mut rtr_regions: Vec<Vec<f32>> = if !is_global_mode && has_loro_reg {
                 regions
                     .iter()
@@ -3032,7 +3061,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
                 Vec::new()
             };
             if !rtr_regions.is_empty() {
-                // Stream sample slices [s0..s1) with bounded 2-bit tiles (<= 32 MiB) and
+                // Stream 32 MiB sample slices [s0..s1) with adaptive 2-bit tiles and
                 // apply exact covariate projection via R_q^T R_q = R_raw^T R_raw - (Q^T R_raw)^T (Q^T R_raw).
                 let n_blk = ((32 * 1024 * 1024) / (denom_r * 4).max(1)).clamp(1, n.max(1));
                 let mut w_full_blk = vec![0.0_f32; n_blk * denom_r];
@@ -3600,7 +3629,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
                     refine_line_buf.clear();
                     let _ = write!(
                         refine_line_buf,
-                        "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4e}\t{:.4e}\n",
+                        "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.8e}\t{:.8e}\t{:.4e}\t{:.4e}\n",
                         site.chrom,
                         site.pos,
                         snp_name,
@@ -4032,7 +4061,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
                                     let line_start = buf.len();
                                     let _ = write!(
                                         buf,
-                                        "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4e}\t{:.4e}\n",
+                                        "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.8e}\t{:.8e}\t{:.4e}\t{:.4e}\n",
                                         site.chrom,
                                         site.pos,
                                         snp_name,
@@ -4179,8 +4208,8 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
 
     // CPU fallback (or LORO mode) streaming scan from `row_start..m_total`.
     if row_start < m_total {
-        // Adaptive CPU scan working buffer (decode_buf + g_block, default 512 MiB total)
-        // so BLAS-3 SGEMM gets fat tiles (`M=128` at N=500k) instead of re-reading U^T.
+        // Adaptive CPU scan working buffer (decode_buf + g_block, default 512 MiB total;
+        // `M=134` rows at N=500k) so BLAS-3 SGEMM gets fat tiles instead of re-reading U^T.
         let scan_budget = mflmm_cpu_tile_budget_bytes().saturating_mul(2);
         let scan_block = (scan_budget / (n * 8).max(1)).clamp(1, 4096);
         let mut decode_buf = vec![0.0_f32; scan_block * n];
@@ -4393,7 +4422,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
                             let line_start = buf.len();
                             let _ = write!(
                                 buf,
-                                "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4e}\t{:.4e}\n",
+                                "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.8e}\t{:.8e}\t{:.4e}\t{:.4e}\n",
                                 site.chrom,
                                 site.pos,
                                 snp_name,
@@ -4628,6 +4657,11 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
         cal_trim,
         lambda_gc_raw,
         lambda_gc_cal,
+        refine_requested: refine_stats.requested,
+        refine_succeeded: refine_stats.succeeded,
+        refine_failed: refine_stats.failed,
+        refine_avg_iters,
+        refine_secs: refine_stats.secs,
         scan_secs,
         total_secs,
     })
@@ -4750,6 +4784,11 @@ pub fn mflmm_assoc_bed_to_tsv<'py>(
     d.set_item("cal_trim", summary.cal_trim)?;
     d.set_item("lambda_gc_raw", summary.lambda_gc_raw)?;
     d.set_item("lambda_gc_cal", summary.lambda_gc_cal)?;
+    d.set_item("refine_requested", summary.refine_requested)?;
+    d.set_item("refine_succeeded", summary.refine_succeeded)?;
+    d.set_item("refine_failed", summary.refine_failed)?;
+    d.set_item("refine_avg_iters", summary.refine_avg_iters)?;
+    d.set_item("refine_secs", summary.refine_secs)?;
     d.set_item("scan_secs", summary.scan_secs)?;
     d.set_item("total_secs", summary.total_secs)?;
     Ok(d.unbind())

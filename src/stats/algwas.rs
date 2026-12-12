@@ -267,12 +267,20 @@ fn algwas_stage1_select_criterion() -> AlgwasStage1SelectCriterion {
         Ok(v) => {
             let raw = v.trim().to_ascii_lowercase();
             match raw.as_str() {
-                "" | "bic" => AlgwasStage1SelectCriterion::Bic,
-                "ebic" => AlgwasStage1SelectCriterion::Ebic,
-                _ => AlgwasStage1SelectCriterion::Bic,
+                "bic" => AlgwasStage1SelectCriterion::Bic,
+                "" | "ebic" => AlgwasStage1SelectCriterion::Ebic,
+                _ => AlgwasStage1SelectCriterion::Ebic,
             }
         }
-        Err(_) => AlgwasStage1SelectCriterion::Bic,
+        Err(_) => AlgwasStage1SelectCriterion::Ebic,
+    }
+}
+
+#[inline]
+fn algwas_stage1_select_criterion_name(criterion: AlgwasStage1SelectCriterion) -> &'static str {
+    match criterion {
+        AlgwasStage1SelectCriterion::Ebic => "ebic",
+        AlgwasStage1SelectCriterion::Bic => "bic",
     }
 }
 
@@ -406,7 +414,7 @@ fn best_stage1_path_index(
 ) -> usize {
     path.iter()
         .enumerate()
-        .filter(|(_, p)| p.converged)
+        .filter(|(_, p)| p.converged && p.ols_refit_ok && algwas_stage1_path_score(p, criterion).is_finite())
         .min_by(|a, b| {
             algwas_stage1_path_score(a.1, criterion)
                 .total_cmp(&algwas_stage1_path_score(b.1, criterion))
@@ -1803,10 +1811,6 @@ fn pinv_xtx_with_rank(xtx: &[f64], q: usize) -> Result<(Vec<f64>, usize), String
     Ok((out, rank))
 }
 
-#[inline]
-fn pinv_xtx(xtx: &[f64], q: usize) -> Result<Vec<f64>, String> {
-    pinv_xtx_with_rank(xtx, q).map(|(inv, _)| inv)
-}
 
 #[inline]
 fn weighted_lambda_max(xty: &[f32], weights: &[f32]) -> f32 {
@@ -2411,6 +2415,8 @@ pub struct AlgwasStage1PathPoint {
     pub bic: f64,
     pub ebic: f64,
     pub rss: f64,
+    pub rss_ols: f64,
+    pub ols_refit_ok: bool,
     pub nnz: usize,
     pub df: f64,
     pub converged: bool,
@@ -2426,6 +2432,10 @@ pub struct AlgwasStage1Result {
     pub best_step: usize,
     pub path: Vec<AlgwasStage1PathPoint>,
     pub converged: bool,
+    pub alasso_selected_count: usize,
+    pub greedy_fallback_triggered: bool,
+    pub greedy_rescued_count: usize,
+    pub selection_criterion: &'static str,
 }
 
 #[derive(Clone, Debug)]
@@ -6247,6 +6257,8 @@ fn fit_stage1_greedy_screen_fallback(
         bic: bic0,
         ebic: ebic0,
         rss: rss0,
+        rss_ols: rss0,
+        ols_refit_ok: true,
         nnz: 0usize,
         df: 0.0_f64,
         converged: true,
@@ -6416,6 +6428,8 @@ fn fit_stage1_greedy_screen_fallback(
             bic,
             ebic,
             rss,
+            rss_ols: rss,
+            ols_refit_ok: true,
             nnz: q,
             df: q as f64,
             converged: true,
@@ -6463,6 +6477,7 @@ fn fit_stage1_greedy_screen_fallback(
             path.get(best_ebic_idx).map(|p| p.ebic).unwrap_or(f64::NAN),
         );
     }
+    let greedy_rescued_count = selected_indices.len();
     Ok(Some(AlgwasStage1Result {
         selected_indices,
         beta: beta_full,
@@ -6478,6 +6493,10 @@ fn fit_stage1_greedy_screen_fallback(
         best_step,
         path,
         converged: true,
+        alasso_selected_count: 0usize,
+        greedy_fallback_triggered: true,
+        greedy_rescued_count,
+        selection_criterion: algwas_stage1_select_criterion_name(selection_criterion),
     }))
 }
 
@@ -6523,6 +6542,24 @@ fn algwas_stage1_ld_prune_selected(
     beta: &[f32],
     selected_indices: &[usize],
 ) -> Result<Vec<usize>, String> {
+    algwas_stage1_ld_prune_selected_with_budget(
+        design,
+        chrom,
+        pos,
+        beta,
+        selected_indices,
+        64 * 1024 * 1024,
+    )
+}
+
+fn algwas_stage1_ld_prune_selected_with_budget(
+    design: &AlgwasPackedDesign<'_>,
+    chrom: &[String],
+    pos: &[i64],
+    beta: &[f32],
+    selected_indices: &[usize],
+    cache_budget_bytes: usize,
+) -> Result<Vec<usize>, String> {
     let k = selected_indices.len();
     if k <= 1 {
         return Ok(selected_indices.to_vec());
@@ -6532,63 +6569,109 @@ fn algwas_stage1_ld_prune_selected(
         return Ok(selected_indices.to_vec());
     }
     let n = design.n_samples();
-    let mut decoded = vec![0.0_f64; k * n];
-    design.decode_rows_raw_into_f64(selected_indices, &mut decoded)?;
-    let mut row_mean = vec![0.0_f64; k];
-    let mut row_ss = vec![0.0_f64; k];
-    for local in 0..k {
-        let row = &decoded[local * n..(local + 1) * n];
-        let mean = row.iter().sum::<f64>() / (n as f64);
-        let mut ss = 0.0_f64;
-        for &v in row {
-            let d = v - mean;
-            ss += d * d;
-        }
-        row_mean[local] = mean;
-        row_ss[local] = ss;
+    if n == 0 {
+        return Ok(selected_indices.to_vec());
     }
 
-    let mut order: Vec<usize> = (0..k).collect();
-    order.sort_by(|&a, &b| {
-        let ga = selected_indices[a];
-        let gb = selected_indices[b];
-        beta[gb]
-            .abs()
-            .total_cmp(&beta[ga].abs())
-            .then_with(|| chrom[ga].cmp(&chrom[gb]))
-            .then_with(|| pos[ga].cmp(&pos[gb]))
-            .then_with(|| ga.cmp(&gb))
-    });
+    let mut by_chrom: HashMap<&str, Vec<usize>> = HashMap::new();
+    for &gidx in selected_indices {
+        by_chrom.entry(chrom[gidx].as_str()).or_default().push(gidx);
+    }
+    let row_bytes = n.saturating_mul(std::mem::size_of::<f64>()).max(1);
+    let max_cached_rows = (cache_budget_bytes / row_bytes).max(1);
+    let mut cand_buf = vec![0.0_f64; n];
+    let mut cache_buf = Vec::<f64>::new();
+    let mut overflow_buf = Vec::<f64>::new();
+    let mut kept = Vec::<usize>::with_capacity(k);
 
-    let mut kept_local = Vec::<usize>::with_capacity(k);
-    'candidate: for &li in &order {
-        let global_i = selected_indices[li];
-        let row_i = &decoded[li * n..(li + 1) * n];
-        for &lj in &kept_local {
-            let global_j = selected_indices[lj];
-            if chrom[global_i] != chrom[global_j] {
-                continue;
-            }
-            let row_j = &decoded[lj * n..(lj + 1) * n];
-            let r2 = algwas_pair_r2_from_rows(
-                row_i,
-                row_mean[li],
-                row_ss[li],
-                row_j,
-                row_mean[lj],
-                row_ss[lj],
-            );
-            if r2 >= r2_threshold {
-                continue 'candidate;
-            }
+    for (_, mut chr_candidates) in by_chrom {
+        if chr_candidates.len() <= 1 {
+            kept.extend_from_slice(&chr_candidates);
+            continue;
         }
-        kept_local.push(li);
+        chr_candidates.sort_by(|&ga, &gb| {
+            beta[gb]
+                .abs()
+                .total_cmp(&beta[ga].abs())
+                .then_with(|| chrom[ga].cmp(&chrom[gb]))
+                .then_with(|| pos[ga].cmp(&pos[gb]))
+                .then_with(|| ga.cmp(&gb))
+        });
+        let cache_cap = max_cached_rows.min(chr_candidates.len());
+        let need_cache = cache_cap.saturating_mul(n);
+        if cache_buf.len() < need_cache {
+            cache_buf.resize(need_cache, 0.0_f64);
+        }
+        let mut kept_chr_idx = Vec::<usize>::with_capacity(chr_candidates.len());
+        let mut kept_chr_mean = Vec::<f64>::with_capacity(chr_candidates.len());
+        let mut kept_chr_ss = Vec::<f64>::with_capacity(chr_candidates.len());
+
+        'candidate: for &global_i in &chr_candidates {
+            design.decode_rows_raw_into_f64(&[global_i], &mut cand_buf)?;
+            let mean_i = cand_buf.iter().sum::<f64>() / (n as f64);
+            let mut ss_i = 0.0_f64;
+            for &v in &cand_buf {
+                let d = v - mean_i;
+                ss_i += d * d;
+            }
+            let cached_cnt = kept_chr_idx.len().min(cache_cap);
+            for c in 0..cached_cnt {
+                let row_j = &cache_buf[c * n..(c + 1) * n];
+                let r2 = algwas_pair_r2_from_rows(
+                    &cand_buf,
+                    mean_i,
+                    ss_i,
+                    row_j,
+                    kept_chr_mean[c],
+                    kept_chr_ss[c],
+                );
+                if r2 >= r2_threshold {
+                    continue 'candidate;
+                }
+            }
+            if kept_chr_idx.len() > cached_cnt {
+                let chunk_rows = max_cached_rows;
+                let mut start = cached_cnt;
+                while start < kept_chr_idx.len() {
+                    let end = (start + chunk_rows).min(kept_chr_idx.len());
+                    let cnt = end - start;
+                    let need_ov = cnt.saturating_mul(n);
+                    if overflow_buf.len() < need_ov {
+                        overflow_buf.resize(need_ov, 0.0_f64);
+                    }
+                    design.decode_rows_raw_into_f64(
+                        &kept_chr_idx[start..end],
+                        &mut overflow_buf[..need_ov],
+                    )?;
+                    for local_j in 0..cnt {
+                        let pos_j = start + local_j;
+                        let row_j = &overflow_buf[local_j * n..(local_j + 1) * n];
+                        let r2 = algwas_pair_r2_from_rows(
+                            &cand_buf,
+                            mean_i,
+                            ss_i,
+                            row_j,
+                            kept_chr_mean[pos_j],
+                            kept_chr_ss[pos_j],
+                        );
+                        if r2 >= r2_threshold {
+                            continue 'candidate;
+                        }
+                    }
+                    start = end;
+                }
+            }
+            let slot = kept_chr_idx.len();
+            if slot < cache_cap {
+                cache_buf[slot * n..(slot + 1) * n].copy_from_slice(&cand_buf);
+            }
+            kept_chr_idx.push(global_i);
+            kept_chr_mean.push(mean_i);
+            kept_chr_ss.push(ss_i);
+        }
+        kept.extend_from_slice(&kept_chr_idx);
     }
 
-    let mut kept = kept_local
-        .into_iter()
-        .map(|local| selected_indices[local])
-        .collect::<Vec<_>>();
     kept.sort_unstable();
     Ok(kept)
 }
@@ -6619,6 +6702,8 @@ fn fit_stage1_path_unified_with_pool_cap(
     let p = design.n_features();
     let lambda_steps = cfg.lambda_steps.max(1);
     let progress_total = lambda_steps + 2;
+    let selection_criterion = algwas_stage1_select_criterion();
+    let selection_criterion_name = algwas_stage1_select_criterion_name(selection_criterion);
     if n == 0 || p == 0 {
         return Ok(AlgwasStage1Result {
             selected_indices: Vec::new(),
@@ -6629,6 +6714,10 @@ fn fit_stage1_path_unified_with_pool_cap(
             best_step: 0usize,
             path: Vec::new(),
             converged: true,
+            alasso_selected_count: 0usize,
+            greedy_fallback_triggered: false,
+            greedy_rescued_count: 0usize,
+            selection_criterion: selection_criterion_name,
         });
     }
 
@@ -6751,6 +6840,8 @@ fn fit_stage1_path_unified_with_pool_cap(
             bic: bic0,
             ebic: bic0,
             rss: rss0,
+            rss_ols: rss0,
+            ols_refit_ok: true,
             nnz: 0,
             df: 0.0_f64,
             converged: true,
@@ -6764,6 +6855,10 @@ fn fit_stage1_path_unified_with_pool_cap(
             best_step: 0usize,
             path,
             converged: true,
+            alasso_selected_count: 0usize,
+            greedy_fallback_triggered: false,
+            greedy_rescued_count: 0usize,
+            selection_criterion: selection_criterion_name,
         });
     }
 
@@ -6783,13 +6878,15 @@ fn fit_stage1_path_unified_with_pool_cap(
         bic: bic0,
         ebic: ebic0,
         rss: rss0,
+        rss_ols: rss0,
+        ols_refit_ok: true,
         nnz: 0,
         df: 0.0_f64,
         converged: true,
     });
 
-    let selection_criterion = algwas_stage1_select_criterion();
     let early_stop_cap = algwas_stage1_site_cap(n);
+    let hard_model_cap = cfg.qtn_bound.unwrap_or(early_stop_cap).min(early_stop_cap);
     let path_patience = algwas_stage1_path_patience();
     let mut warm_state: Option<AlgwasStage1WarmState> = None;
     let mut best_idx = 0usize;
@@ -6831,8 +6928,10 @@ fn fit_stage1_path_unified_with_pool_cap(
             path_solve_secs += t0.elapsed().as_secs_f64();
         }
         let nnz = beta_std.iter().filter(|&&v| v != 0.0_f32).count();
-        let df = nnz as f64;
-        let rss_for_bic_unit = if nnz > 0 && nnz < n && nnz <= early_stop_cap {
+        let within_model_cap = nnz <= hard_model_cap && nnz <= early_stop_cap;
+        let ols_refit = if nnz == 0 {
+            Some((rss_unit, 0usize))
+        } else if within_model_cap && nnz < n {
             compute_stage1_bic_ols_rss_blocked(
                 design,
                 proj,
@@ -6844,18 +6943,26 @@ fn fit_stage1_path_unified_with_pool_cap(
                 64 * 1024 * 1024,
             )?
         } else {
-            rss_unit
+            None
         };
         let lambda_orig = (lambda as f64 * y_scale_f64) as f32;
         let rss_orig = rss_unit * y_scale_sq;
-        let rss_for_bic_orig = rss_for_bic_unit * y_scale_sq;
-        let bic = algwas_bic_from_rss_df_tau2(n, rss_for_bic_orig, df, tau2_raw);
-        let ebic = algwas_ebic_from_bic(bic, p, nnz, ebic_gamma);
+        let (rss_ols_orig, df, bic, ebic, ols_refit_ok) = if let Some((rss_ols_unit, eff_rank)) = ols_refit {
+            let r_ols = rss_ols_unit * y_scale_sq;
+            let eff_df = eff_rank as f64;
+            let b = algwas_bic_from_rss_df_tau2(n, r_ols, eff_df, tau2_raw);
+            let eb = algwas_ebic_from_bic(b, p, nnz, ebic_gamma);
+            (r_ols, eff_df, b, eb, true)
+        } else {
+            (f64::NAN, nnz as f64, f64::INFINITY, f64::INFINITY, false)
+        };
         path.push(AlgwasStage1PathPoint {
             lambda: lambda_orig,
             bic,
             ebic,
             rss: rss_orig,
+            rss_ols: rss_ols_orig,
+            ols_refit_ok,
             nnz,
             df,
             converged,
@@ -6865,7 +6972,12 @@ fn fit_stage1_path_unified_with_pool_cap(
             .ok_or_else(|| "ALGWAS stage1 path unexpectedly empty after push".to_string())?;
         let selected_score = algwas_stage1_path_score(point_ref, selection_criterion);
         let improve_tol = 1e-9_f64 * best_selected_score.abs().max(1.0_f64);
-        if converged && selected_score + improve_tol < best_selected_score {
+        if converged
+            && ols_refit_ok
+            && within_model_cap
+            && selected_score.is_finite()
+            && selected_score + improve_tol < best_selected_score
+        {
             best_selected_score = selected_score;
             best_idx = step + 1;
             best_beta_std.clone_from(&beta_std);
@@ -6911,6 +7023,7 @@ fn fit_stage1_path_unified_with_pool_cap(
             selected_indices.sort_unstable();
         }
     }
+    let alasso_selected_count = selected_indices.len();
     let mut result = AlgwasStage1Result {
         selected_indices,
         beta: beta_best,
@@ -6920,8 +7033,13 @@ fn fit_stage1_path_unified_with_pool_cap(
         best_step: best_idx,
         path,
         converged: best_converged,
+        alasso_selected_count,
+        greedy_fallback_triggered: false,
+        greedy_rescued_count: 0usize,
+        selection_criterion: selection_criterion_name,
     };
     if result.selected_indices.is_empty() && algwas_stage1_greedy_fallback_enabled() {
+        result.greedy_fallback_triggered = true;
         if let Some(greedy) = fit_stage1_greedy_screen_fallback(
             design,
             proj,
@@ -6996,10 +7114,10 @@ fn compute_stage1_bic_ols_rss_blocked(
     y_resid_f64: &[f64],
     rss_unit: f64,
     block_budget_bytes: usize,
-) -> Result<f64, String> {
+) -> Result<Option<(f64, usize)>, String> {
     let n = y_resid_f64.len();
     if n == 0 {
-        return Ok(rss_unit);
+        return Ok(None);
     }
     let nz_active_cols: Vec<usize>;
     let nonzero_rows: Vec<usize>;
@@ -7021,7 +7139,7 @@ fn compute_stage1_bic_ols_rss_blocked(
         nonzero_rows.len()
     };
     if q_ols == 0 || q_ols >= n {
-        return Ok(rss_unit);
+        return Ok(None);
     }
     let budget = block_budget_bytes.max(n.saturating_mul(std::mem::size_of::<f64>()));
     if q_ols
@@ -7029,7 +7147,7 @@ fn compute_stage1_bic_ols_rss_blocked(
         .saturating_mul(std::mem::size_of::<f64>())
         > budget
     {
-        return Ok(rss_unit);
+        return Ok(None);
     }
     let block_cols = (budget / n.saturating_mul(std::mem::size_of::<f64>()).max(1)).clamp(1, q_ols);
 
@@ -7158,18 +7276,38 @@ fn compute_stage1_bic_ols_rss_blocked(
 
     let xtx_ols = DMatrix::<f64>::from_vec(q_ols, q_ols, xtx_buf.clone());
     let xty_ols = DVector::<f64>::from_column_slice(&xty_buf);
-    let beta_ols_opt = xtx_ols
+    let beta_and_rank_opt = xtx_ols
         .cholesky()
-        .map(|c| c.solve(&xty_ols))
+        .and_then(|c| {
+            let l = c.l();
+            let mut d_min = f64::INFINITY;
+            let mut d_max = 0.0_f64;
+            for k in 0..q_ols {
+                let v = l[(k, k)].abs();
+                if !v.is_finite() {
+                    return None;
+                }
+                d_min = d_min.min(v);
+                d_max = d_max.max(v);
+            }
+            if d_max > 0.0_f64 && d_min > 1e-6_f64 * d_max {
+                Some((c.solve(&xty_ols), q_ols))
+            } else {
+                None
+            }
+        })
         .or_else(|| {
-            pinv_xtx(&xtx_buf, q_ols).ok().map(|ixx| {
+            pinv_xtx_with_rank(&xtx_buf, q_ols).ok().and_then(|(ixx, rank)| {
+                if rank == 0 {
+                    return None;
+                }
                 let mut b = vec![0.0_f64; q_ols];
                 matvec_row_major(&ixx, q_ols, xty_ols.as_slice(), &mut b);
-                DVector::<f64>::from_vec(b)
+                Some((DVector::<f64>::from_vec(b), rank.min(q_ols)))
             })
         });
-    let Some(beta_ols) = beta_ols_opt else {
-        return Ok(rss_unit);
+    let Some((beta_ols, eff_rank)) = beta_and_rank_opt else {
+        return Ok(None);
     };
 
     let mut fitted = vec![0.0_f64; n];
@@ -7224,10 +7362,11 @@ fn compute_stage1_bic_ols_rss_blocked(
         let d = y_resid_f64[i] - fitted[i];
         rss_ols += d * d;
     }
-    if rss_ols.is_finite() {
-        Ok(rss_ols.min(rss_unit).max(0.0_f64))
+    let rss_tol = 1e-4_f64 * rss_unit.max(1.0_f64) + 1e-8_f64;
+    if rss_ols.is_finite() && rss_ols <= rss_unit + rss_tol {
+        Ok(Some((rss_ols.max(0.0_f64), eff_rank)))
     } else {
-        Ok(rss_unit)
+        Ok(None)
     }
 }
 
@@ -9018,7 +9157,7 @@ fn write_algwas_stage1_summary_tsv(
     let mut writer = BufWriter::with_capacity(256 * 1024, file);
     writer
         .write_all(
-            b"step\tlambda\trss\tnnz\tdf\tbic\tebic\tconverged\tselected_by_bic\tselected_by_ebic\tselected_by_model\n",
+            b"step\tlambda\trss_lasso\trss_ols\tols_refit_ok\tnnz\tdf\tbic\tebic\tconverged\tselected_by_bic\tselected_by_ebic\tselected_by_model\n",
         )
         .map_err(|e| format!("write header {}: {e}", summary_path))?;
     let best_bic_idx = best_stage1_path_index(&stage1.path, AlgwasStage1SelectCriterion::Bic);
@@ -9026,9 +9165,11 @@ fn write_algwas_stage1_summary_tsv(
     for (step, point) in stage1.path.iter().enumerate() {
         writeln!(
             writer,
-            "{step}\t{:.8e}\t{:.8e}\t{}\t{:.8e}\t{:.8e}\t{:.8e}\t{}\t{}\t{}\t{}",
+            "{step}\t{:.8e}\t{:.8e}\t{:.8e}\t{}\t{}\t{:.8e}\t{:.8e}\t{:.8e}\t{}\t{}\t{}\t{}",
             point.lambda as f64,
             point.rss,
+            point.rss_ols,
+            if point.ols_refit_ok { 1 } else { 0 },
             point.nnz,
             point.df,
             point.bic,
@@ -9320,6 +9461,17 @@ pub fn algwas_packed_to_tsv(
                     &stage1.beta,
                     &selected_indices,
                 )?;
+            }
+            if algwas_stage1_timing_enabled() || std::env::var_os("JX_ALGWAS_DEBUG").is_some() {
+                eprintln!(
+                    "ALGWAS stage1 selection summary: criterion={} best_step={} alasso_qtn={} greedy_triggered={} greedy_rescued={} final_qtn={}",
+                    stage1.selection_criterion,
+                    stage1.best_step,
+                    stage1.alasso_selected_count,
+                    stage1.greedy_fallback_triggered,
+                    stage1.greedy_rescued_count,
+                    selected_indices.len(),
+                );
             }
             let stage2_gpu_handoff = design.into_stage2_gpu_handoff();
 
@@ -10564,7 +10716,7 @@ mod tests {
         let active_beta = vec![1.0_f32; nz_rows.len()];
 
         // Full single-block reference vs multi-block (block_cols = 2) in both dense and streaming modes.
-        let rss_single = compute_stage1_bic_ols_rss_blocked(
+        let (rss_single, rank_single) = compute_stage1_bic_ols_rss_blocked(
             &design,
             &proj,
             Some(&dense_active),
@@ -10574,9 +10726,10 @@ mod tests {
             rss_unit,
             64 * 1024 * 1024,
         )
+        .unwrap()
         .unwrap();
         let tiny_block_budget = 2 * n * std::mem::size_of::<f64>();
-        let rss_blocked_dense = compute_stage1_bic_ols_rss_blocked(
+        let (rss_blocked_dense, rank_dense) = compute_stage1_bic_ols_rss_blocked(
             &design,
             &proj,
             Some(&dense_active),
@@ -10586,8 +10739,9 @@ mod tests {
             rss_unit,
             tiny_block_budget,
         )
+        .unwrap()
         .unwrap();
-        let rss_blocked_stream = compute_stage1_bic_ols_rss_blocked(
+        let (rss_blocked_stream, rank_stream) = compute_stage1_bic_ols_rss_blocked(
             &design,
             &proj,
             None,
@@ -10597,7 +10751,12 @@ mod tests {
             rss_unit,
             tiny_block_budget,
         )
+        .unwrap()
         .unwrap();
+        // Col 0 and col 7 are identical under mod-7 generator, so 6 nonzeros have true rank 5.
+        assert_eq!(rank_single, 5);
+        assert_eq!(rank_dense, rank_single);
+        assert_eq!(rank_stream, rank_single);
         assert!(rss_single < rss_unit);
         assert!(
             (rss_blocked_dense - rss_single).abs() < 1e-10,
@@ -10607,5 +10766,142 @@ mod tests {
             (rss_blocked_stream - rss_single).abs() < 1e-10,
             "blocked stream RSS mismatch: {rss_blocked_stream} vs {rss_single}"
         );
+
+        // Full-rank control: drop duplicate col 7 -> 5 linearly independent columns, rank == 5.
+        let beta_full_rank = vec![1.0_f32, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0];
+        let (rss_full_rank, rank_full_rank) = compute_stage1_bic_ols_rss_blocked(
+            &design,
+            &proj,
+            None,
+            &[],
+            &beta_full_rank,
+            &y_resid_f64,
+            rss_unit,
+            tiny_block_budget,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rank_full_rank, 5);
+        assert!((rss_full_rank - rss_single).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_algwas_stage1_ld_prune_blocked_matches_full_cache() {
+        let n = 128usize;
+        // 5 SNPs on chr1 (pairs with high LD) + 1 SNP on chr2.
+        let mut r0 = vec![0u8; n];
+        let mut r1 = vec![0u8; n];
+        let mut r2 = vec![0u8; n];
+        let mut r3 = vec![0u8; n];
+        let mut r4 = vec![0u8; n];
+        let mut r5 = vec![0u8; n];
+        for i in 0..n {
+            r0[i] = match i % 4 {
+                0 => 0b00,
+                1 | 2 => 0b10,
+                _ => 0b11,
+            };
+            // r1 is identical to r0 (r2 = 1.0 -> pruned)
+            r1[i] = r0[i];
+            r2[i] = match (i * 3 + 1) % 4 {
+                0 => 0b00,
+                1 | 2 => 0b10,
+                _ => 0b11,
+            };
+            r3[i] = match (i / 4) % 4 {
+                0 => 0b00,
+                1 | 2 => 0b10,
+                _ => 0b11,
+            };
+            // r4 is identical to r3 (pruned even when r3 is evicted from 1-row cache)
+            r4[i] = r3[i];
+            // r5 on chr2 is identical to r0 (different chrom -> kept)
+            r5[i] = r0[i];
+        }
+        let packed = pack_bed_codes_for_test(&[r0, r1, r2, r3, r4, r5], n);
+        let design = AlgwasPackedDesign::from_parts(
+            Cow::Borrowed(&packed),
+            n,
+            vec![false; 6],
+            vec![0.5_f32; 6],
+            (0..n).collect(),
+            None,
+            1,
+        )
+        .unwrap();
+        let chrom = vec![
+            "1".to_string(),
+            "1".to_string(),
+            "1".to_string(),
+            "1".to_string(),
+            "1".to_string(),
+            "2".to_string(),
+        ];
+        let pos = vec![100, 200, 300, 400, 500, 100];
+        let beta = vec![5.0_f32, 4.0, 3.0, 2.0, 1.0, 0.5];
+        let selected = vec![0usize, 1, 2, 3, 4, 5];
+
+        let full = algwas_stage1_ld_prune_selected_with_budget(
+            &design,
+            &chrom,
+            &pos,
+            &beta,
+            &selected,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        // Force 1-row cache so overflow streaming path is exercised.
+        let tiny = algwas_stage1_ld_prune_selected_with_budget(
+            &design,
+            &chrom,
+            &pos,
+            &beta,
+            &selected,
+            n * std::mem::size_of::<f64>(),
+        )
+        .unwrap();
+        assert_eq!(full, vec![0, 2, 3, 5]);
+        assert_eq!(tiny, full);
+    }
+
+    #[test]
+    fn test_algwas_stage1_best_index_rejects_failed_ols_refit() {
+        let path = vec![
+            AlgwasStage1PathPoint {
+                lambda: 0.0,
+                bic: 100.0,
+                ebic: 100.0,
+                rss: 100.0,
+                rss_ols: 100.0,
+                ols_refit_ok: true,
+                nnz: 0,
+                df: 0.0,
+                converged: true,
+            },
+            AlgwasStage1PathPoint {
+                lambda: 1.0,
+                bic: 50.0,
+                ebic: 60.0,
+                rss: 40.0,
+                rss_ols: f64::NAN,
+                ols_refit_ok: false,
+                nnz: 101,
+                df: 101.0,
+                converged: true,
+            },
+            AlgwasStage1PathPoint {
+                lambda: 2.0,
+                bic: 80.0,
+                ebic: 85.0,
+                rss: 75.0,
+                rss_ols: 70.0,
+                ols_refit_ok: true,
+                nnz: 3,
+                df: 3.0,
+                converged: true,
+            },
+        ];
+        assert_eq!(best_stage1_path_index(&path, AlgwasStage1SelectCriterion::Bic), 2);
+        assert_eq!(best_stage1_path_index(&path, AlgwasStage1SelectCriterion::Ebic), 2);
     }
 }

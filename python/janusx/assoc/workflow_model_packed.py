@@ -192,7 +192,7 @@ def _algwas_stage1_ebic_gamma() -> float:
 
 def _algwas_stage1_select_criterion_label() -> str:
     raw = str(os.environ.get("JX_ALGWAS_STAGE1_SELECT", "")).strip().lower()
-    return "EBIC" if raw == "ebic" else "BIC"
+    return "BIC" if raw == "bic" else "EBIC"
 
 
 def _log_algwas_stage1_model_selection(
@@ -208,7 +208,6 @@ def _log_algwas_stage1_model_selection(
         for col in (
             "step",
             "lambda",
-            "rss",
             "nnz",
             "bic",
             "ebic",
@@ -218,15 +217,26 @@ def _log_algwas_stage1_model_selection(
         ):
             if col not in tab.columns:
                 return
+        rss_col = (
+            "rss_ols"
+            if "rss_ols" in tab.columns
+            else ("rss_lasso" if "rss_lasso" in tab.columns else ("rss" if "rss" in tab.columns else None))
+        )
+        if rss_col is None:
+            return
 
+        criterion = _algwas_stage1_select_criterion_label()
+        fallback_col = "bic" if criterion == "BIC" else "ebic"
         model_rows = tab.loc[pd.to_numeric(tab["selected_by_model"], errors="coerce").fillna(0).astype(int) == 1]
         bic_rows = tab.loc[pd.to_numeric(tab["selected_by_bic"], errors="coerce").fillna(0).astype(int) == 1]
         ebic_rows = tab.loc[pd.to_numeric(tab["selected_by_ebic"], errors="coerce").fillna(0).astype(int) == 1]
-        best_row = model_rows.iloc[0] if int(model_rows.shape[0]) > 0 else tab.iloc[int(pd.to_numeric(tab["bic"], errors="coerce").astype(float).idxmin())]
+        best_row = model_rows.iloc[0] if int(model_rows.shape[0]) > 0 else tab.iloc[int(pd.to_numeric(tab[fallback_col], errors="coerce").astype(float).idxmin())]
         best_bic_row = bic_rows.iloc[0] if int(bic_rows.shape[0]) > 0 else tab.iloc[int(pd.to_numeric(tab["bic"], errors="coerce").astype(float).idxmin())]
         best_ebic_row = ebic_rows.iloc[0] if int(ebic_rows.shape[0]) > 0 else tab.iloc[int(pd.to_numeric(tab["ebic"], errors="coerce").astype(float).idxmin())]
 
-        criterion = _algwas_stage1_select_criterion_label()
+        rss_val = float(best_row[rss_col])
+        if (not np.isfinite(rss_val)) and "rss_lasso" in tab.columns:
+            rss_val = float(best_row["rss_lasso"])
         ebic_gamma = _algwas_stage1_ebic_gamma()
         msg = (
             "ALGWAS stage1 model selection: "
@@ -234,7 +244,7 @@ def _log_algwas_stage1_model_selection(
             f"best_step={int(best_row['step'])}, "
             f"lambda={float(best_row['lambda']):.6e}, "
             f"qtn={int(best_row['nnz'])}, "
-            f"rss={float(best_row['rss']):.6e}, "
+            f"{rss_col}={rss_val:.6e}, "
             f"bic={float(best_row['bic']):.6e}, "
             f"ebic(gamma={ebic_gamma:.2f})={float(best_row['ebic']):.6e}; "
             f"bic_best_step={int(best_bic_row['step'])}, "

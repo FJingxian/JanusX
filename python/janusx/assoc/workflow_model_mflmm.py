@@ -11,42 +11,41 @@ import numpy as np
 import pandas as pd
 
 import janusx.janusx as jxrs
+from janusx.gfreader.gfreader import (
+    _read_plink_fam_sample_ids,
+    detect_existing_plink_kind,
+    inspect_genotype_file,
+)
 from janusx.script._common import sysinfo as psutil
 
 
-def _resolve_bed_prefix(genofile: str) -> str:
+def _resolve_plink_input(genofile: str) -> str:
+    """Normalize PLINK1 BED/BIM/FAM or PLINK2 PGEN/PVAR/PSAM path while preserving format."""
     path = str(genofile).strip()
     low = path.lower()
+    for ext in (".pgen", ".pvar.zst", ".pvar", ".psam"):
+        if low.endswith(ext):
+            return f"{path[: -len(ext)]}.pgen"
     for ext in (".bed", ".bim", ".fam"):
         if low.endswith(ext):
-            return path[: -len(ext)]
+            return f"{path[: -len(ext)]}.bed"
     return path
 
 
-def _read_fam_ids(bed_prefix: str) -> list[str]:
-    fam_path = f"{bed_prefix}.fam"
-    if not os.path.exists(fam_path):
-        raise FileNotFoundError(f"MFLMM requires PLINK BED/BIM/FAM input; missing '{fam_path}'.")
-    fam_ids: list[str] = []
-    with open(fam_path, "r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            parts = line.strip().split()
-            if len(parts) >= 2:
-                fam_ids.append(parts[1])
-            elif len(parts) == 1:
-                fam_ids.append(parts[0])
-    return fam_ids
-
-
-def _count_bim_snps(bed_prefix: str) -> int:
-    bim_path = f"{bed_prefix}.bim"
-    if not os.path.exists(bim_path):
-        return 0
-    count = 0
-    with open(bim_path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            count += chunk.count(b"\n")
-    return count
+def _read_plink_meta(geno_input: str) -> tuple[list[str], int]:
+    """Read sample IDs and total variant count from PLINK1 (.fam/.bim) or PLINK2 (.psam/.pgen)."""
+    resolved = detect_existing_plink_kind(geno_input)
+    if resolved is None:
+        raise FileNotFoundError(
+            f"MFLMM requires PLINK BED/BIM/FAM or PLINK2 PGEN/PVAR/PSAM input; "
+            f"could not resolve files for '{geno_input}'."
+        )
+    try:
+        sample_ids, n_snps = inspect_genotype_file(geno_input, snps_only=False)
+        return [str(s) for s in sample_ids], int(n_snps)
+    except Exception:
+        sample_ids = _read_plink_fam_sample_ids(geno_input)
+        return [str(s) for s in sample_ids], 0
 
 
 def _prepare_trait_samples_and_covariates(
@@ -179,10 +178,9 @@ def run_mflmm_bed_route(
         format_elapsed,
     )
 
-    bed_prefix = _resolve_bed_prefix(genofile)
-    fam_ids = _read_fam_ids(bed_prefix)
+    geno_input = _resolve_plink_input(genofile)
+    fam_ids, n_bim_snps = _read_plink_meta(geno_input)
     fam_id_to_idx = {sid: idx for idx, sid in enumerate(fam_ids)}
-    n_bim_snps = _count_bim_snps(bed_prefix)
     mflmm_mode_label = (
         "Global"
         if int(regions_per_chr) == 0
@@ -278,7 +276,7 @@ def run_mflmm_bed_route(
 
         try:
             stats = jxrs.mflmm_assoc_bed_to_tsv(
-                bed_prefix,
+                geno_input,
                 sample_indices,
                 y_valid,
                 x_cov,
@@ -314,7 +312,7 @@ def run_mflmm_bed_route(
             if not gwas_ok:
                 _cleanup_gwas_result_tmp(tmp_tsv)
 
-        _finalize_gwas_result_tsv(tmp_tsv, out_tsv, bed_prefix, logger=logger)
+        _finalize_gwas_result_tsv(tmp_tsv, out_tsv, geno_input, logger=logger)
 
         gwas_secs = max(time.monotonic() - t0, 0.0)
         scan_secs = float(stats.get("scan_secs", 0.0))

@@ -1,0 +1,392 @@
+# -*- coding: utf-8 -*-
+"""Matrix-Free Full-Rank LORO-LMM (`-mflmm`) GWAS workflow adapter."""
+from __future__ import annotations
+
+import logging
+import os
+import time
+from typing import Any, Optional, Sequence
+
+import numpy as np
+import pandas as pd
+
+import janusx.janusx as jxrs
+from janusx.script._common import sysinfo as psutil
+
+
+def _resolve_bed_prefix(genofile: str) -> str:
+    path = str(genofile).strip()
+    low = path.lower()
+    for ext in (".bed", ".bim", ".fam"):
+        if low.endswith(ext):
+            return path[: -len(ext)]
+    return path
+
+
+def _read_fam_ids(bed_prefix: str) -> list[str]:
+    fam_path = f"{bed_prefix}.fam"
+    if not os.path.exists(fam_path):
+        raise FileNotFoundError(f"MFLMM requires PLINK BED/BIM/FAM input; missing '{fam_path}'.")
+    fam_ids: list[str] = []
+    with open(fam_path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            parts = line.strip().split()
+            if len(parts) >= 2:
+                fam_ids.append(parts[1])
+            elif len(parts) == 1:
+                fam_ids.append(parts[0])
+    return fam_ids
+
+
+def _count_bim_snps(bed_prefix: str) -> int:
+    bim_path = f"{bed_prefix}.bim"
+    if not os.path.exists(bim_path):
+        return 0
+    count = 0
+    with open(bim_path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            count += chunk.count(b"\n")
+    return count
+
+
+def _prepare_trait_samples_and_covariates(
+    *,
+    trait: str,
+    base_valid_mask: np.ndarray,
+    qmatrix: Optional[np.ndarray],
+    cov_all: Optional[np.ndarray],
+    logger: logging.Logger,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Validate Q/covariate shapes, filter samples with missing/non-finite covariates
+    (with explicit warning), and raise ValueError on mismatched dimensions or all-NA columns."""
+    n_total = int(base_valid_mask.shape[0])
+    extra_blocks: list[tuple[str, np.ndarray]] = []
+    for label, raw in (("Q matrix", qmatrix), ("covariates", cov_all)):
+        if raw is None:
+            continue
+        arr = np.asarray(raw, dtype=np.float64)
+        if arr.ndim == 1:
+            arr = arr.reshape(-1, 1)
+        if arr.ndim != 2 or arr.shape[0] != n_total:
+            raise ValueError(
+                f"[MFLMM] Trait {trait}: {label} shape {arr.shape} does not match sample count {n_total}."
+            )
+        if arr.shape[1] > 0:
+            extra_blocks.append((label, arr))
+
+    valid_mask = np.array(base_valid_mask, dtype=np.bool_, copy=True)
+    if extra_blocks:
+        # Fail fast if any covariate column is completely non-finite on the trait's valid samples.
+        for label, arr in extra_blocks:
+            sub = arr[valid_mask, :]
+            if sub.shape[0] > 0:
+                all_bad_cols = np.where(~np.any(np.isfinite(sub), axis=0))[0]
+                if all_bad_cols.size > 0:
+                    raise ValueError(
+                        f"[MFLMM] Trait {trait}: {label} has all-non-finite column(s) "
+                        f"{all_bad_cols.tolist()} on valid samples."
+                    )
+        # Complete-case sample filtering across all covariates (never silently drop a column).
+        cov_row_ok = np.ones(n_total, dtype=np.bool_)
+        for _, arr in extra_blocks:
+            cov_row_ok &= np.all(np.isfinite(arr), axis=1)
+        n_before = int(np.count_nonzero(valid_mask))
+        valid_mask &= cov_row_ok
+        n_dropped = n_before - int(np.count_nonzero(valid_mask))
+        if n_dropped > 0:
+            logger.warning(
+                f"[MFLMM] Trait {trait}: dropped {n_dropped} sample(s) with non-finite Q/covariates."
+            )
+
+    n_valid = int(np.count_nonzero(valid_mask))
+    cols: list[np.ndarray] = [np.ones((n_valid, 1), dtype=np.float64)]
+    for _, arr in extra_blocks:
+        cols.append(arr[valid_mask, :])
+    x = np.hstack(cols) if n_valid > 0 else np.empty((0, 1), dtype=np.float64)
+    if n_valid > 0 and not np.all(np.isfinite(x)):
+        raise ValueError(f"[MFLMM] Trait {trait}: non-finite values remain in covariate design matrix.")
+    return valid_mask, np.ascontiguousarray(x, dtype=np.float64)
+
+
+def run_mflmm_bed_route(
+    *,
+    genofile: str,
+    pheno: pd.DataFrame,
+    ids: Sequence[str],
+    outprefix: str,
+    maf_threshold: float,
+    max_missing_rate: float,
+    het_threshold: float,
+    qmatrix: Optional[np.ndarray],
+    cov_all: Optional[np.ndarray],
+    threads: int,
+    logger: logging.Logger,
+    max_panel_snps: int = 50000,
+    regions_per_chr: int = 0,
+    pcg_tol: float = 1e-5,
+    pcg_max_iter: int = 200,
+    genetic_model: str = "add",
+    bimranges: Optional[Sequence[tuple[str, int, int]]] = None,
+    snps_only: bool = False,
+    plot: bool = True,
+    use_spinner: bool = False,
+    summary_rows: Optional[list[dict[str, Any]]] = None,
+    saved_paths: Optional[list[str]] = None,
+    trait_names: Optional[Sequence[str]] = None,
+    emit_trait_header: bool = True,
+) -> None:
+    """Runs Matrix-Free Full-Rank LMM (`-mflmm`) per trait on each trait's
+    exact non-missing sample subset without allocating an N x N GRM."""
+    if not hasattr(jxrs, "mflmm_assoc_bed_to_tsv"):
+        raise RuntimeError(
+            "Rust extension is missing `mflmm_assoc_bed_to_tsv`; rebuild with `maturin develop --release`."
+        )
+
+    gm_norm = str(genetic_model or "add").strip().lower()
+    if gm_norm not in {"add", "additive"}:
+        raise ValueError(
+            f"MFLMM currently supports additive genetic model ('add') only; got '{genetic_model}'."
+        )
+    if bimranges:
+        raise ValueError(
+            "MFLMM does not yet support -bimrange region filtering; omit -bimrange or use -fvlmm/-lmm."
+        )
+    if bool(snps_only):
+        raise ValueError(
+            "MFLMM does not yet support --snps-only filtering; omit --snps-only or use -fvlmm/-lmm."
+        )
+    if int(pcg_max_iter) < 1:
+        raise ValueError(f"MFLMM requires pcg_max_iter >= 1, got {pcg_max_iter}.")
+    if not np.isfinite(float(pcg_tol)) or float(pcg_tol) <= 0.0 or float(pcg_tol) >= 1.0:
+        raise ValueError(f"MFLMM requires finite 0 < pcg_tol < 1, got {pcg_tol}.")
+
+    from janusx.assoc.workflow import (
+        _ProgressAdapter,
+        _align_pheno_to_sample_order,
+        _cleanup_gwas_result_tmp,
+        _emit_trait_header,
+        _finalize_gwas_result_tsv,
+        _gwas_result_tmp_path,
+        _log_file_only,
+        _progress_callback_step,
+        _resolve_trait_iter,
+        _rich_success,
+        _run_fastplot_from_tsv_with_status,
+        _safe_trait_file_label,
+        _start_indeterminate_progress_bar,
+        _stop_indeterminate_progress_bar,
+        _trait_values_and_mask,
+        format_elapsed,
+    )
+
+    bed_prefix = _resolve_bed_prefix(genofile)
+    fam_ids = _read_fam_ids(bed_prefix)
+    fam_id_to_idx = {sid: idx for idx, sid in enumerate(fam_ids)}
+    n_bim_snps = _count_bim_snps(bed_prefix)
+    mflmm_mode_label = (
+        "Global"
+        if int(regions_per_chr) == 0
+        else ("LOCO" if int(regions_per_chr) == 1 else f"LORO({int(regions_per_chr)}/chr)")
+    )
+
+    pheno_aligned, ids_aligned = _align_pheno_to_sample_order(pheno, ids)
+    ids_arr = [str(s) for s in ids_aligned]
+    aligned_fam_idx = np.full(len(ids_arr), -1, dtype=np.int64)
+    for i, sid in enumerate(ids_arr):
+        pos = fam_id_to_idx.get(sid)
+        if pos is not None:
+            aligned_fam_idx[i] = pos
+
+    trait_iter = _resolve_trait_iter(
+        pheno_aligned,
+        list(trait_names) if trait_names is not None else None,
+    )
+    multi_trait_mode = len(trait_iter) > 1
+    process = psutil.Process(os.getpid())
+    n_cores = max(1, int(os.cpu_count() or 1))
+
+    for pname in trait_iter:
+        trait = str(pname)
+        t0 = time.monotonic()
+        cpu_t0 = process.cpu_times()
+        peak_rss = process.memory_info().rss
+
+        y_raw, sameidx = _trait_values_and_mask(pheno_aligned, pname)
+        base_valid_mask = np.asarray(sameidx, dtype=np.bool_) & np.isfinite(y_raw) & (aligned_fam_idx >= 0)
+        valid_mask, x_cov = _prepare_trait_samples_and_covariates(
+            trait=trait,
+            base_valid_mask=base_valid_mask,
+            qmatrix=qmatrix,
+            cov_all=cov_all,
+            logger=logger,
+        )
+        n_valid = int(np.count_nonzero(valid_mask))
+        if n_valid < 4:
+            logger.warning(f"[MFLMM] Trait {trait}: skipped (only {n_valid} valid samples).")
+            continue
+
+        sample_indices = np.ascontiguousarray(aligned_fam_idx[valid_mask], dtype=np.int64)
+        y_valid = np.ascontiguousarray(y_raw[valid_mask], dtype=np.float64)
+
+        pname_tag = _safe_trait_file_label(trait)
+        out_tsv = f"{outprefix}.{pname_tag}.mflmm.tsv"
+        tmp_tsv = _gwas_result_tmp_path(out_tsv)
+        if emit_trait_header:
+            _emit_trait_header(
+                logger,
+                trait,
+                int(n_valid),
+                pve=None,
+                use_spinner=bool(use_spinner),
+                width=60,
+            )
+
+        gwas_total = max(1, int(n_bim_snps))
+        progress_every = int(max(1, _progress_callback_step(gwas_total)))
+        spin_handle = (
+            _start_indeterminate_progress_bar("MFLMM")
+            if bool(use_spinner)
+            else None
+        )
+        gwas_pbar: Optional[_ProgressAdapter] = None
+        gwas_last_done = 0
+        gwas_ok = False
+
+        def _scan_progress(done: int, total: int) -> None:
+            nonlocal spin_handle, gwas_pbar, gwas_last_done, gwas_total
+            if total > 0:
+                gwas_total = int(total)
+            if spin_handle is not None:
+                try:
+                    _stop_indeterminate_progress_bar(spin_handle)
+                except Exception:
+                    pass
+                spin_handle = None
+            if gwas_pbar is None:
+                gwas_pbar = _ProgressAdapter(
+                    total=max(1, gwas_total),
+                    desc="MFLMM",
+                    force_animate=True,
+                    logger=logger,
+                )
+                gwas_last_done = 0
+            d = int(max(0, min(int(done), max(1, gwas_total))))
+            step = int(max(0, d - gwas_last_done))
+            if step > 0 and gwas_pbar is not None:
+                gwas_pbar.update(step)
+                gwas_last_done = d
+
+        try:
+            stats = jxrs.mflmm_assoc_bed_to_tsv(
+                bed_prefix,
+                sample_indices,
+                y_valid,
+                x_cov,
+                tmp_tsv,
+                float(maf_threshold),
+                float(max_missing_rate),
+                float(het_threshold),
+                int(max_panel_snps),
+                int(regions_per_chr),
+                float(pcg_tol),
+                int(pcg_max_iter),
+                int(threads),
+                progress_callback=_scan_progress,
+                progress_every=progress_every,
+            )
+            gwas_ok = True
+        finally:
+            if spin_handle is not None:
+                try:
+                    _stop_indeterminate_progress_bar(spin_handle)
+                except Exception:
+                    pass
+                spin_handle = None
+            if gwas_pbar is not None:
+                try:
+                    if gwas_ok and int(gwas_last_done) < int(max(1, gwas_total)):
+                        gwas_pbar.update(int(max(1, gwas_total)) - int(gwas_last_done))
+                    if gwas_ok:
+                        gwas_pbar.finish()
+                except Exception:
+                    pass
+                gwas_pbar.close(show_done=False)
+            if not gwas_ok:
+                _cleanup_gwas_result_tmp(tmp_tsv)
+
+        _finalize_gwas_result_tsv(tmp_tsv, out_tsv, bed_prefix, logger=logger)
+
+        gwas_secs = max(time.monotonic() - t0, 0.0)
+        scan_secs = float(stats.get("scan_secs", 0.0))
+        fit_secs = max(0.0, gwas_secs - scan_secs)
+
+        _log_file_only(
+            logger,
+            logging.INFO,
+            (
+                f"MFLMM[{trait}] ({mflmm_mode_label}) done in {gwas_secs:.2f}s | "
+                f"N={int(stats['n_samples'])}, SNPs={int(stats['n_snps_tested'])}, "
+                f"panel={int(stats['n_panel_snps'])}, regions={int(stats['n_regions'])}, "
+                f"h2={float(stats['h2_hat']):.3f}, nystrom_r={int(stats['nystrom_rank'])} "
+                f"({float(stats['nystrom_build_ms']):.1f}ms), "
+                f"pcg_avg={float(stats['pcg_avg_iters']):.1f} it ({float(stats['pcg_solve_secs']):.2f}s), "
+                f"cal_trim={float(stats['cal_trim']):.3f} "
+                f"(lam_GC={float(stats['lambda_gc_raw']):.3f} -> {float(stats['lambda_gc_cal']):.3f})"
+            ),
+        )
+
+        if saved_paths is not None:
+            saved_paths.append(out_tsv)
+
+        viz_secs = 0.0
+        if plot:
+            viz_secs = _run_fastplot_from_tsv_with_status(
+                out_tsv,
+                y_valid,
+                xlabel=trait,
+                outpdf=f"{os.path.splitext(out_tsv)[0]}.svg",
+                use_spinner=bool(use_spinner),
+                emit_done_line=False,
+            )
+
+        peak_rss = max(peak_rss, process.memory_info().rss)
+        cpu_t1 = process.cpu_times()
+        wall = max(time.monotonic() - t0, 1e-12)
+        cpu_used = (cpu_t1.user - cpu_t0.user) + (cpu_t1.system - cpu_t0.system)
+        avg_cpu = 100.0 * cpu_used / (wall * n_cores)
+        peak_rss_gb = float(peak_rss) / (1024.0**3)
+        h2_hat = float(stats["h2_hat"])
+
+        if summary_rows is not None:
+            summary_rows.append(
+                {
+                    "phenotype": trait,
+                    "model": "MFLMM",
+                    "nidv": int(stats["n_samples"]),
+                    "eff_snp": int(stats["n_snps_tested"]),
+                    "pve": h2_hat,
+                    "avg_cpu": float(avg_cpu),
+                    "peak_rss_gb": peak_rss_gb,
+                    "gwas_time_s": float(gwas_secs),
+                    "viz_time_s": float(viz_secs),
+                    "result_file": str(out_tsv),
+                }
+            )
+
+        done_times: list[str] = [
+            f"Fit {format_elapsed(fit_secs)}",
+            f"Scan {format_elapsed(scan_secs)}",
+        ]
+        if plot:
+            done_times.append(f"Plot {format_elapsed(viz_secs)}")
+        _rich_success(
+            logger,
+            (
+                f"MFLMM ...pve {h2_hat:.3f} [{'/'.join(done_times)}]"
+                if np.isfinite(h2_hat)
+                else f"MFLMM ...Finished [{'/'.join(done_times)}]"
+            ),
+            use_spinner=bool(use_spinner),
+        )
+        if multi_trait_mode:
+            logger.info("")

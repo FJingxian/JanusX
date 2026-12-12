@@ -121,6 +121,7 @@ pub fn gwas_trait_model_dispatch_v2<'py>(
             "fvlmm" => Some("fvlmm"),
             "algwas" => Some("algwas"),
             "splmm" => Some("splmm"),
+            "mflmm" => Some("mflmm"),
             _ => None,
         };
         if let Some(v) = norm {
@@ -147,6 +148,7 @@ pub fn gwas_trait_model_dispatch_v2<'py>(
                 "farmcpu" => "farmcpu",
                 "algwas" => "algwas",
                 "splmm" => "splmm",
+                "mflmm" => "mflmm",
                 _ => "unknown",
             };
             let item = PyDict::new(py);

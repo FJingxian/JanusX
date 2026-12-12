@@ -1531,6 +1531,18 @@ impl NystromPreconditioner {
         r: usize,
         lambda: f64,
     ) -> Result<Self, String> {
+        Self::from_sketch_owned(omega_t.to_vec(), y_t.to_vec(), n, r, lambda)
+    }
+
+    /// Owned variant of [`Self::from_sketch`] that reuses `omega_t` and `y_t` in-place
+    /// so peak memory stays at 2 `r x n` f64 buffers instead of 5.
+    pub(crate) fn from_sketch_owned(
+        mut omega_t: Vec<f64>,
+        mut y_t: Vec<f64>,
+        n: usize,
+        r: usize,
+        lambda: f64,
+    ) -> Result<Self, String> {
         if n == 0 || r == 0 {
             return Err("NystromPreconditioner::from_sketch requires n > 0 and r > 0".to_string());
         }
@@ -1570,9 +1582,9 @@ impl NystromPreconditioner {
             });
         }
         let nu = (1e-10 * y_frob).max(1e-15);
-        let mut y_nu_t = vec![0.0_f64; expected];
+        // Compute Y_nu = Y + nu * Omega in-place inside `y_t`.
         for i in 0..expected {
-            y_nu_t[i] = y_t[i] + nu * omega_t[i];
+            y_t[i] += nu * omega_t[i];
         }
 
         // B = Omega^T Y_nu (r x r) = omega_t (r x n) * y_nu_t^T (n x r)
@@ -1588,7 +1600,7 @@ impl NystromPreconditioner {
                 1.0,
                 omega_t.as_ptr(),
                 n as CblasInt,
-                y_nu_t.as_ptr(),
+                y_t.as_ptr(),
                 n as CblasInt,
                 0.0,
                 b_mat.as_mut_ptr(),
@@ -1626,7 +1638,7 @@ impl NystromPreconditioner {
             });
         }
 
-        // Form S = D_1^{-1/2} V_1^T (r1 x r), then C^T = S * Y_nu^T (r1 x n).
+        // Form S = D_1^{-1/2} V_1^T (r1 x r), then reuse `omega_t` to store C^T = S * Y_nu^T (r1 x n).
         let mut s_mat = vec![0.0_f64; r1 * r];
         for (row_idx, &col_old) in kept_b.iter().enumerate() {
             let inv_sqrt_d = 1.0 / b_evals[col_old].sqrt();
@@ -1634,7 +1646,6 @@ impl NystromPreconditioner {
                 s_mat[row_idx * r + j] = b_evecs[j * r + col_old] * inv_sqrt_d;
             }
         }
-        let mut c_t = vec![0.0_f64; r1 * n];
         unsafe {
             cblas_dgemm_dispatch(
                 CBLAS_ROW_MAJOR,
@@ -1646,13 +1657,15 @@ impl NystromPreconditioner {
                 1.0,
                 s_mat.as_ptr(),
                 r as CblasInt,
-                y_nu_t.as_ptr(),
+                y_t.as_ptr(),
                 n as CblasInt,
                 0.0,
-                c_t.as_mut_ptr(),
+                omega_t.as_mut_ptr(),
                 n as CblasInt,
             );
         }
+        omega_t.truncate(r1 * n);
+        let c_t = omega_t;
 
         // Gram matrix G = C^T C (r1 x r1) = c_t * c_t^T
         let mut g_mat = vec![0.0_f64; r1 * r1];
@@ -1717,7 +1730,7 @@ impl NystromPreconditioner {
             });
         }
 
-        // Form T = diag(s_k^{-1/2}) W_keep^T (eff_r x r1), then U^T = T * C^T (eff_r x n).
+        // Form T = diag(s_k^{-1/2}) W_keep^T (eff_r x r1), then reuse `y_t` to store U^T = T * C^T (eff_r x n).
         let mut t_mat = vec![0.0_f64; eff_r * r1];
         let mut mu = Vec::with_capacity(eff_r);
         for (row_idx, &(col_old, s_val, mu_val)) in kept_g.iter().enumerate() {
@@ -1727,7 +1740,6 @@ impl NystromPreconditioner {
                 t_mat[row_idx * r1 + j] = g_evecs[j * r1 + col_old] * inv_sigma;
             }
         }
-        let mut u_t_f64 = vec![0.0_f64; eff_r * n];
         unsafe {
             cblas_dgemm_dispatch(
                 CBLAS_ROW_MAJOR,
@@ -1742,10 +1754,14 @@ impl NystromPreconditioner {
                 c_t.as_ptr(),
                 n as CblasInt,
                 0.0,
-                u_t_f64.as_mut_ptr(),
+                y_t.as_mut_ptr(),
                 n as CblasInt,
             );
         }
+        drop(c_t);
+        y_t.truncate(eff_r * n);
+        y_t.shrink_to_fit();
+        let u_t_f64 = y_t;
         let u_t_f32: Vec<f32> = u_t_f64.iter().map(|&v| v as f32).collect();
         let weights_f64: Vec<f64> = mu.iter().map(|&m| m / (m + lambda)).collect();
         let weights_f32: Vec<f32> = weights_f64.iter().map(|&w| w as f32).collect();
@@ -1782,6 +1798,18 @@ impl NystromPreconditioner {
     #[allow(dead_code)]
     pub(crate) fn min_eigenvalue(&self) -> f64 {
         self.mu.last().copied().unwrap_or(0.0)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn eigenvalues(&self) -> &[f64] {
+        &self.mu
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn eigenvectors_t_f32(&self) -> &[f32] {
+        &self.u_t_f32
     }
 
     /// Updates `lambda` in `O(eff_r)` without rebuilding the Nyström eigenspace.

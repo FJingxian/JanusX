@@ -908,6 +908,8 @@ def _format_gwas_models_executed(args, *, show_device_candidate: bool = False) -
         models.append(format_gpu_device_tag("FarmCPU", opt_in=False, enabled=gpu_eligible))
     if bool(args.algwas):
         models.append(format_gpu_device_tag("ALGWAS", opt_in=False, enabled=gpu_eligible))
+    if bool(getattr(args, "mflmm", False)):
+        models.append("MFLMM")
     return ", ".join(models) if len(models) > 0 else "None"
 
 
@@ -1869,6 +1871,7 @@ def _gwas_model_sort_key(model_name: object) -> tuple[int, str]:
         "Farm": 5,
         "FarmCPU": 5,
         "ALGWAS": 6,
+        "MFLMM": 7,
     }
     return (order.get(model, 99), model.lower())
 
@@ -7385,6 +7388,27 @@ def parse_args(argv: Optional[list[str]] = None):
         help="Run FarmCPU (classic FEM/REM/SUPER route; default: %(default)s).",
     )
     models_group.add_argument(
+        "-mflmm", "--mflmm",
+        dest="mflmm",
+        action="store_true",
+        default=False,
+        help="Run Matrix-Free Full-Rank LMM (zero N x N GRM, Nystrom-PCG; default global panel via --mflmm-regions 0, LOCO via 1, LORO via >=2; default: %(default)s).",
+    )
+    models_group.add_argument(
+        "-mflmm-panel", "--mflmm-panel",
+        dest="mflmm_panel",
+        type=int,
+        default=50000,
+        help=argparse.SUPPRESS,
+    )
+    models_group.add_argument(
+        "-mflmm-regions", "--mflmm-regions",
+        dest="mflmm_regions",
+        type=int,
+        default=0,
+        help=argparse.SUPPRESS,
+    )
+    models_group.add_argument(
         "-algwas", "--algwas", action="store_true", default=False,
         help=argparse.SUPPRESS,
     )
@@ -8204,6 +8228,8 @@ def _run_gwas_pipeline_impl(
             requested_stream_models.append(model_token)
     if args.algwas:
         requested_stream_models.append("algwas")
+    if bool(getattr(args, "mflmm", False)):
+        requested_stream_models.append("mflmm")
     requested_memory_models = list(requested_stream_models)
     if bool(args.farmcpu):
         requested_memory_models.append("farmcpu")
@@ -8261,11 +8287,12 @@ def _run_gwas_pipeline_impl(
         or getattr(args, "lmm2", False)
         or args.fvlmm
         or _gwas_splmm_requested(args)
+        or getattr(args, "mflmm", False)
         or args.algwas
         or args.farmcpu
     ):
         logger.error(
-            "No model selected. Use -lm, -lmm, -lmm2, -fvlmm, -splmm, -splmm-exact, -farmcpu, and/or -algwas."
+            "No model selected. Use -lm, -lmm, -lmm2, -fvlmm, -splmm, -splmm-exact, -mflmm, -farmcpu, and/or -algwas."
         )
         raise SystemExit(1)
     if args.memory is None:
@@ -9695,9 +9722,44 @@ def _run_gwas_pipeline_impl(
                         )
                         farmcpu_handled_in_trait_loop = True
 
+                    def _run_route_mflmm(
+                        trait_one: list[str],
+                        emit_trait_header_model: bool,
+                        trait_prepared_meta: Union[dict[str, object], None] = None,
+                        fused_qc_load: bool = False,
+                        fused_qc_sample_indices: Union[np.ndarray, None] = None,
+                    ) -> None:
+                        from janusx.assoc.workflow_model_mflmm import run_mflmm_bed_route
+
+                        run_mflmm_bed_route(
+                            genofile=str(genofile_stream),
+                            pheno=pheno,
+                            ids=ids,
+                            outprefix=outprefix,
+                            maf_threshold=maf_threshold_scan,
+                            max_missing_rate=max_missing_rate_scan,
+                            het_threshold=het_threshold_scan,
+                            qmatrix=qmatrix,
+                            cov_all=cov_all,
+                            threads=args.thread,
+                            logger=logger,
+                            max_panel_snps=int(getattr(args, "mflmm_panel", 50000)),
+                            regions_per_chr=int(getattr(args, "mflmm_regions", 0)),
+                            genetic_model=str(getattr(args, "model", "add")),
+                            bimranges=scan_bimranges,
+                            snps_only=bool(getattr(args, "snps_only", False)),
+                            plot=bool(args.plot),
+                            use_spinner=bool(use_spinner),
+                            summary_rows=gwas_summary_rows,
+                            saved_paths=saved_result_paths,
+                            trait_names=trait_one,
+                            emit_trait_header=bool(emit_trait_header_model),
+                        )
+
                     route_handlers = {
                         "splmm": _run_route_splmm_windowed,
                         "algwas": _run_route_algwas_packed,
+                        "mflmm": _run_route_mflmm,
                         "lm_stream": _run_route_lm_stream,
                         "lmm_stream": _run_route_lmm_stream,
                         "lmm2_stream": _run_route_lmm2_stream,
@@ -9717,6 +9779,7 @@ def _run_gwas_pipeline_impl(
                         "fvlmm_memmap": "fvlmm_stream",
                         "fvlmm_rust": "fvlmm_stream",
                         "farm": "farmcpu",
+                        "mflmm": "mflmm",
                     }
                     stream_model_routes = {"lm_stream", "lmm_stream", "lmm2_stream", "fvlmm_stream"}
                     meta_capable_routes = stream_model_routes | {"splmm", "algwas", "farmcpu"}
@@ -9742,6 +9805,8 @@ def _run_gwas_pipeline_impl(
                                 route = "splmm"
                             elif mk == "algwas":
                                 route = "algwas"
+                            elif mk == "mflmm":
+                                route = "mflmm"
                             elif mk == "farmcpu":
                                 route = "farmcpu"
                             else:

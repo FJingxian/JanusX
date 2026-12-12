@@ -51,6 +51,8 @@ mod lm_trait;
 mod lmm;
 #[path = "stats/lmm_common.rs"]
 mod lmm_common;
+#[path = "stats/mflmm.rs"]
+mod mflmm;
 #[path = "stats/mixed_ld.rs"]
 mod mixed_ld;
 #[path = "stats/packed.rs"]
@@ -302,6 +304,7 @@ use spgrm::{
     grm_bed_f32_tiled_from_meta_to_npy, spgrm_bed_to_jxgrm, spgrm_bed_to_jxgrm_from_meta,
     spgrm_dense_f32_to_jxgrm, spgrm_dense_npy_to_jxgrm,
 };
+use mflmm::mflmm_assoc_bed_to_tsv;
 use splmm::{
     splmm_assoc_pcg_bed, splmm_assoc_pcg_bed_to_tsv, splmm_assoc_pcg_bed_to_tsv_fused_approx,
     splmm_assoc_pcg_bed_to_tsv_fused_exact, splmm_assoc_pcg_dense_f32,
@@ -809,6 +812,7 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     )?)?;
     m.add_function(wrap_pyfunction!(splmm_assoc_pcg_bed_to_tsv_fused_exact, m)?)?;
     m.add_function(wrap_pyfunction!(splmm_assoc_pcg_dense_f32, m)?)?;
+    m.add_function(wrap_pyfunction!(mflmm_assoc_bed_to_tsv, m)?)?;
     m.add_function(wrap_pyfunction!(splmm_load_sparse_grm_subset_dense, m)?)?;
     m.add_function(wrap_pyfunction!(splmm_sparse_grm_diag_stats, m)?)?;
     m.add_function(wrap_pyfunction!(

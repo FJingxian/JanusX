@@ -1,0 +1,5333 @@
+//! Matrix-Free Full-Rank LORO-LMM (`-mflmm`) GWAS solver.
+//!
+//! Solves full-rank linear mixed model GWAS **without ever allocating an `N x N` GRM**:
+//!
+//! 1. Builds a genome-wide uniformly strided panel `G_1` (`M_1 <= 50,000` QC-passing SNPs,
+//!    standardized and covariate-projected `P_X`) and partitions the genome into contiguous
+//!    Leave-One-Region-Out (LORO) regions `q = 0..R`.
+//! 2. Estimates variance components `(sigma_g^2, sigma_e^2)` and `h^2` matrix-free via
+//!    Randomized Haseman-Elston regression (RHE-reg, 32 Rademacher probes, exact `tr(K)`).
+//! 3. Builds **one** shared Randomized-Nyström spectral preconditioner (`NystromPreconditioner`,
+//!    adaptive rank `min(N/6, 6*sqrt(N)).clamp(32, 512)`) on `K_full + delta * I_N`.
+//! 4. Solves all `R` full-rank LORO linear systems `(K_{-q} + delta * I_N) u_q = y_perp`
+//!    **simultaneously** via Batched BLAS-3 LORO-PCG: one `SGEMM` computes `G_1^T (G_1 P_act)`
+//!    across all active regions, then each region subtracts its local `1/R` slice `G_q^T (G_q p_q)`.
+//! 5. Calibrates the GRAMMAR-Gamma score statistics using the `[20%, 80%]` trimmed-chi2 mean
+//!    on the genome-wide panel SNPs (`E_trim[chi2_1] = 0.576562028`), eliminating proximal
+//!    contamination while holding `lambda_GC ~ 1.00`.
+//! 6. Streams all `M_total` SNPs from PLINK `.bed` in a single pass directly to `.mflmm.tsv`.
+
+use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use pyo3::prelude::*;
+use pyo3::types::PyDict;
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::fmt::Write as FmtWrite;
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::bed2bit_gpu::{
+    Bed2BitGpuContext, Bed2BitPackedMatrix, Bed2BitRhsMatrix, Bit2SubsetCountPlan,
+};
+use crate::blas::{cblas_sgemm_dispatch, CblasInt, CBLAS_NO_TRANS, CBLAS_ROW_MAJOR, CBLAS_TRANS};
+use crate::eigh::symmetric_eigh_f64_row_major;
+use crate::gfcore::{read_bim, read_fam, SiteInfo};
+use crate::gload::WindowedBedMatrix;
+use crate::linalg::chi2_sf_df1;
+use crate::lmm_common::resolve_snp_name;
+use crate::pcg::{generate_orthonormal_omega_t, NystromPreconditioner, PcgPreconditioner};
+use crate::stats_common::{
+    check_ctrlc, env_truthy, get_cached_pool, map_err_string_to_py, parse_index_vec_i64,
+    AsyncTsvWriter,
+};
+
+/// Exact median of `chi2_1` for genomic inflation factor `lambda_GC`.
+const CHI2_DF1_MEDIAN: f64 = 0.454_936_423_119_572;
+
+#[derive(Clone, Debug)]
+struct LoroRegion {
+    chrom: String,
+    pos_end: i32,
+    panel_start: usize,
+    panel_end: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MflmmSummary {
+    pub n_samples: usize,
+    pub n_snps_total: usize,
+    pub n_snps_tested: usize,
+    pub n_panel_snps: usize,
+    pub n_regions: usize,
+    pub h2_hat: f64,
+    pub delta: f64,
+    pub sigma_g2: f64,
+    pub sigma_e2: f64,
+    pub nystrom_rank: usize,
+    pub nystrom_build_ms: f64,
+    pub pcg_max_iters: usize,
+    pub pcg_avg_iters: f64,
+    pub pcg_solve_secs: f64,
+    pub cal_trim: f64,
+    pub lambda_gc_raw: f64,
+    pub lambda_gc_cal: f64,
+    pub scan_secs: f64,
+    pub total_secs: f64,
+}
+
+/// Builds an orthonormal basis `Q^T` (`c_eff x n`, row-major) for the column space of `x_cov`
+/// (`n x c`, row-major) using two-pass Modified Gram-Schmidt.
+fn build_orthonormal_cov_basis(x_cov: &[f64], n: usize, c: usize) -> (Vec<f64>, Vec<f32>, usize) {
+    if n == 0 || c == 0 {
+        // Always include an intercept column if no covariates were provided.
+        if n == 0 {
+            return (Vec::new(), Vec::new(), 0);
+        }
+        let inv = 1.0 / (n as f64).sqrt();
+        let q64 = vec![inv; n];
+        let q32 = vec![inv as f32; n];
+        return (q64, q32, 1);
+    }
+    let mut q_rows: Vec<Vec<f64>> = Vec::with_capacity(c);
+    let inv_sqrt_n = 1.0 / (n as f64).sqrt();
+    let mut intercept_residual = vec![inv_sqrt_n; n];
+    let mut has_intercept = false;
+    for col in 0..c {
+        let mut v = vec![0.0_f64; n];
+        let mut raw_ss = 0.0_f64;
+        for i in 0..n {
+            let val = x_cov[i * c + col];
+            v[i] = val;
+            raw_ss += val * val;
+        }
+        let raw_norm = raw_ss.sqrt();
+        if !raw_norm.is_finite() || raw_norm <= 0.0 {
+            continue;
+        }
+        let col_norm = if has_intercept {
+            let origin = v[0];
+            let mean_delta = v.iter().map(|&x| x - origin).sum::<f64>() / n as f64;
+            let mut c_ss = 0.0_f64;
+            for x in v.iter_mut() {
+                *x = (*x - origin) - mean_delta;
+                c_ss += (*x) * (*x);
+            }
+            let cn = c_ss.sqrt();
+            if !cn.is_finite() || cn == 0.0 {
+                continue;
+            }
+            cn
+        } else {
+            raw_norm
+        };
+        let inv_col = 1.0 / col_norm;
+        for x in v.iter_mut() {
+            *x *= inv_col;
+        }
+        for _ in 0..2 {
+            for q in q_rows.iter() {
+                let mut dot = 0.0_f64;
+                for i in 0..n {
+                    dot += q[i] * v[i];
+                }
+                for i in 0..n {
+                    v[i] -= dot * q[i];
+                }
+            }
+        }
+        let norm = v.iter().map(|&x| x * x).sum::<f64>().sqrt();
+        if norm.is_finite() && norm > 1e-10 {
+            let inv = 1.0 / norm;
+            for x in v.iter_mut() {
+                *x *= inv;
+            }
+            if !has_intercept {
+                // Measure the residual directly to avoid cancellation near zero.
+                let dot = v.iter().zip(&intercept_residual).map(|(a, b)| a * b).sum::<f64>();
+                for (r, &q) in intercept_residual.iter_mut().zip(&v) {
+                    *r -= dot * q;
+                }
+                has_intercept = intercept_residual.iter().map(|r| r * r).sum::<f64>() < 1e-20;
+            }
+            q_rows.push(v);
+        }
+    }
+    if q_rows.is_empty() {
+        let inv = 1.0 / (n as f64).sqrt();
+        q_rows.push(vec![inv; n]);
+    }
+    let c_eff = q_rows.len();
+    let mut q_t_f64 = Vec::with_capacity(c_eff * n);
+    let mut q_t_f32 = Vec::with_capacity(c_eff * n);
+    for row in q_rows {
+        for &val in row.iter() {
+            q_t_f64.push(val);
+            q_t_f32.push(val as f32);
+        }
+    }
+    (q_t_f64, q_t_f32, c_eff)
+}
+
+#[inline]
+fn project_out_f64(q_t: &[f64], c_eff: usize, n: usize, v: &mut [f64]) {
+    for k in 0..c_eff {
+        let q = &q_t[k * n..(k + 1) * n];
+        let mut dot = 0.0_f64;
+        for i in 0..n {
+            dot += q[i] * v[i];
+        }
+        for i in 0..n {
+            v[i] -= dot * q[i];
+        }
+    }
+}
+
+#[inline]
+fn project_out_f32(q_t: &[f32], c_eff: usize, n: usize, v: &mut [f32]) {
+    for k in 0..c_eff {
+        let q = &q_t[k * n..(k + 1) * n];
+        let mut dot = 0.0_f64;
+        for i in 0..n {
+            dot += (q[i] as f64) * (v[i] as f64);
+        }
+        let d32 = dot as f32;
+        for i in 0..n {
+            v[i] -= d32 * q[i];
+        }
+    }
+}
+
+/// Decodes one packed PLINK BED row over `sample_idx` into centered+standardized `out`
+/// (missing genotypes imputed to mean -> 0.0 after centering), returning `(af, miss, het, var)`.
+#[inline]
+fn decode_and_qc_snp_row(
+    packed_row: &[u8],
+    sample_idx: &[usize],
+    maf_min: f64,
+    miss_max: f64,
+    het_max: f64,
+    out_centered: &mut [f32],
+) -> Option<(f64, f64, f64, f64)> {
+    let n = sample_idx.len();
+    if n == 0 {
+        return None;
+    }
+    let mut sum_g = 0.0_f64;
+    let mut sum_sq = 0.0_f64;
+    let mut n_obs = 0usize;
+    let mut n_het = 0usize;
+
+    // First pass: decode raw dosages into out_centered (using -1.0 sentinel for missing).
+    for (i, &sid) in sample_idx.iter().enumerate() {
+        let byte = packed_row[sid >> 2];
+        let code = (byte >> ((sid & 3) << 1)) & 0b11;
+        match code {
+            0b00 => {
+                out_centered[i] = 2.0_f32;
+                sum_g += 2.0;
+                sum_sq += 4.0;
+                n_obs += 1;
+            }
+            0b10 => {
+                out_centered[i] = 1.0_f32;
+                sum_g += 1.0;
+                sum_sq += 1.0;
+                n_obs += 1;
+                n_het += 1;
+            }
+            0b11 => {
+                out_centered[i] = 0.0_f32;
+                n_obs += 1;
+            }
+            _ => {
+                out_centered[i] = -1.0_f32;
+            }
+        }
+    }
+    if n_obs == 0 {
+        return None;
+    }
+    let miss = ((n - n_obs) as f64) / (n as f64);
+    if miss > miss_max {
+        return None;
+    }
+    let af = sum_g / (2.0 * (n_obs as f64));
+    let maf = af.min(1.0 - af);
+    if maf < maf_min {
+        return None;
+    }
+    let het = (n_het as f64) / (n_obs as f64);
+    if het > het_max {
+        return None;
+    }
+    let mean = sum_g / (n_obs as f64);
+    let var = (sum_sq / (n_obs as f64) - mean * mean).max(0.0);
+    if !var.is_finite() || var <= 1e-8 {
+        return None;
+    }
+    let mean32 = mean as f32;
+    for v in out_centered.iter_mut() {
+        if *v < 0.0_f32 {
+            *v = 0.0_f32;
+        } else {
+            *v -= mean32;
+        }
+    }
+    Some((af, miss, het, var))
+}
+
+#[inline]
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Matrix-free Randomized Haseman-Elston (RHE-reg) variance component estimation
+/// on the covariate-projected panel `G_1` (`m1 x n`, row-major f32).
+/// 2-bit compressed panel matrix (16x smaller than dense f32 `G_1`), supporting
+/// bounded-memory tiled decoding (`<= 32 MiB` scratch even at biobank N=500k).
+struct PackedPanel {
+    packed: Vec<u8>,
+    luts: Vec<f32>,
+    row_ss: Vec<f64>,
+    m1: usize,
+    n: usize,
+    bytes_per_snp: usize,
+    sample_idx: Vec<usize>,
+    sample_identity: bool,
+}
+
+impl PackedPanel {
+    #[inline]
+    fn frob2(&self) -> f64 {
+        self.row_ss.iter().sum()
+    }
+
+    #[inline]
+    fn region_frob2(&self, r_st: usize, r_ed: usize) -> f64 {
+        self.row_ss[r_st..r_ed].iter().sum()
+    }
+
+    #[inline]
+    fn tile_rows_for_width(&self, width: usize) -> usize {
+        ((32 * 1024 * 1024) / (width * 4).max(1))
+            .clamp(1, 1024)
+            .min(self.m1.max(1))
+    }
+
+    #[inline]
+    fn decode_row_raw(&self, row_i: usize, out: &mut [f32]) {
+        let packed_row = &self.packed[row_i * self.bytes_per_snp..(row_i + 1) * self.bytes_per_snp];
+        let lut = &self.luts[row_i * 4..(row_i + 1) * 4];
+        if self.sample_identity {
+            let full_bytes = self.n >> 2;
+            for b_i in 0..full_bytes {
+                let byte = packed_row[b_i];
+                let base = b_i << 2;
+                out[base] = lut[(byte & 3) as usize];
+                out[base + 1] = lut[((byte >> 2) & 3) as usize];
+                out[base + 2] = lut[((byte >> 4) & 3) as usize];
+                out[base + 3] = lut[((byte >> 6) & 3) as usize];
+            }
+            let rem_start = full_bytes << 2;
+            if rem_start < self.n {
+                let byte = packed_row[full_bytes];
+                for k in 0..(self.n - rem_start) {
+                    out[rem_start + k] = lut[((byte >> (k << 1)) & 3) as usize];
+                }
+            }
+        } else {
+            for (i, &s) in self.sample_idx.iter().enumerate() {
+                let code = (packed_row[s >> 2] >> ((s & 3) << 1)) & 3;
+                out[i] = lut[code as usize];
+            }
+        }
+    }
+
+    #[inline]
+    fn decode_row_sample_slice(&self, row_i: usize, s0: usize, s1: usize, out: &mut [f32]) {
+        let packed_row = &self.packed[row_i * self.bytes_per_snp..(row_i + 1) * self.bytes_per_snp];
+        let lut = &self.luts[row_i * 4..(row_i + 1) * 4];
+        if self.sample_identity {
+            for (i, s) in (s0..s1).enumerate() {
+                let code = (packed_row[s >> 2] >> ((s & 3) << 1)) & 3;
+                out[i] = lut[code as usize];
+            }
+        } else {
+            for (i, &s) in self.sample_idx[s0..s1].iter().enumerate() {
+                let code = (packed_row[s >> 2] >> ((s & 3) << 1)) & 3;
+                out[i] = lut[code as usize];
+            }
+        }
+    }
+
+    fn decode_block_into(
+        &self,
+        blk_st: usize,
+        blk_ed: usize,
+        out: &mut [f32],
+        pool: &Option<Arc<rayon::ThreadPool>>,
+    ) {
+        let blk_rows = blk_ed - blk_st;
+        let n = self.n;
+        let dst = &mut out[..blk_rows * n];
+        let mut run = || {
+            dst.par_chunks_mut(n)
+                .enumerate()
+                .for_each(|(loc, row)| self.decode_row_raw(blk_st + loc, row));
+        };
+        if let Some(ref tp) = pool {
+            tp.install(run);
+        } else {
+            run();
+        }
+    }
+
+    fn decode_block_sample_slice(
+        &self,
+        blk_st: usize,
+        blk_ed: usize,
+        s0: usize,
+        s1: usize,
+        out: &mut [f32],
+        pool: &Option<Arc<rayon::ThreadPool>>,
+    ) {
+        let blk_rows = blk_ed - blk_st;
+        let nb = s1 - s0;
+        let dst = &mut out[..blk_rows * nb];
+        let mut run = || {
+            dst.par_chunks_mut(nb)
+                .enumerate()
+                .for_each(|(loc, row)| self.decode_row_sample_slice(blk_st + loc, s0, s1, row));
+        };
+        if let Some(ref tp) = pool {
+            tp.install(run);
+        } else {
+            run();
+        }
+    }
+
+    /// Computes `out_z (m1 x k) = G_raw * X_t^T` using bounded-memory 2-bit tiles.
+    /// Algebraically equal to `G_1 * X_t^T` whenever rows of `X_t` are orthogonal to `Q`.
+    fn mul_rhs_t(
+        &self,
+        x_t: &[f32],
+        k: usize,
+        out_z: &mut [f32],
+        pool: &Option<Arc<rayon::ThreadPool>>,
+    ) {
+        let tile_rows = self.tile_rows_for_width(self.n);
+        let mut tile_buf = vec![0.0_f32; tile_rows * self.n];
+        let mut blk_st = 0usize;
+        while blk_st < self.m1 {
+            let blk_ed = (blk_st + tile_rows).min(self.m1);
+            let blk = blk_ed - blk_st;
+            self.decode_block_into(blk_st, blk_ed, &mut tile_buf, pool);
+            unsafe {
+                cblas_sgemm_dispatch(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_NO_TRANS,
+                    CBLAS_TRANS,
+                    blk as CblasInt,
+                    k as CblasInt,
+                    self.n as CblasInt,
+                    1.0_f32,
+                    tile_buf.as_ptr(),
+                    self.n as CblasInt,
+                    x_t.as_ptr(),
+                    self.n as CblasInt,
+                    0.0_f32,
+                    out_z.as_mut_ptr().add(blk_st * k),
+                    k as CblasInt,
+                );
+            }
+            blk_st = blk_ed;
+        }
+    }
+
+    /// Computes `out_y_t (k x n) = (G_raw^T * G_raw) * X_t^T` in one tiled pass.
+    fn gram_mul_t(
+        &self,
+        x_t: &[f32],
+        k: usize,
+        out_y_t: &mut [f32],
+        pool: &Option<Arc<rayon::ThreadPool>>,
+    ) {
+        let tile_rows = self.tile_rows_for_width(self.n);
+        let mut tile_buf = vec![0.0_f32; tile_rows * self.n];
+        let mut z_blk = vec![0.0_f32; tile_rows * k];
+        let mut blk_st = 0usize;
+        while blk_st < self.m1 {
+            let blk_ed = (blk_st + tile_rows).min(self.m1);
+            let blk = blk_ed - blk_st;
+            self.decode_block_into(blk_st, blk_ed, &mut tile_buf, pool);
+            let beta_acc = if blk_st == 0 { 0.0_f32 } else { 1.0_f32 };
+            unsafe {
+                cblas_sgemm_dispatch(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_NO_TRANS,
+                    CBLAS_TRANS,
+                    blk as CblasInt,
+                    k as CblasInt,
+                    self.n as CblasInt,
+                    1.0_f32,
+                    tile_buf.as_ptr(),
+                    self.n as CblasInt,
+                    x_t.as_ptr(),
+                    self.n as CblasInt,
+                    0.0_f32,
+                    z_blk.as_mut_ptr(),
+                    k as CblasInt,
+                );
+                cblas_sgemm_dispatch(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_TRANS,
+                    CBLAS_NO_TRANS,
+                    k as CblasInt,
+                    self.n as CblasInt,
+                    blk as CblasInt,
+                    1.0_f32,
+                    z_blk.as_ptr(),
+                    k as CblasInt,
+                    tile_buf.as_ptr(),
+                    self.n as CblasInt,
+                    beta_acc,
+                    out_y_t.as_mut_ptr(),
+                    self.n as CblasInt,
+                );
+            }
+            blk_st = blk_ed;
+        }
+    }
+}
+
+fn estimate_h2_rhe_reg(
+    panel: &PackedPanel,
+    m1: usize,
+    n: usize,
+    y_perp: &[f64],
+    q_t_f32: &[f32],
+    c_eff: usize,
+    pool: &Option<Arc<rayon::ThreadPool>>,
+) -> (f64, f64, f64, f64, f64) {
+    let df = (n.saturating_sub(c_eff)).max(1) as f64;
+    let y_norm2: f64 = y_perp.iter().map(|&v| v * v).sum();
+    if m1 == 0 || n <= c_eff || !y_norm2.is_finite() || y_norm2 <= 1e-20 {
+        return (0.5, 1.0, 0.5, 0.5, df);
+    }
+
+    // Exact tr(K_perp) = (1/m1) * ||G_1||_F^2.
+    let tr_k = panel.frob2() / (m1 as f64);
+
+    // Exact y^T K_perp y = (1/m1) * ||G_1 y_perp||_2^2.
+    let y_f32: Vec<f32> = y_perp.iter().map(|&v| v as f32).collect();
+    let mut g1_y = vec![0.0_f32; m1];
+    panel.mul_rhs_t(&y_f32, 1, &mut g1_y, pool);
+    let y_k_y: f64 = g1_y.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (m1 as f64);
+
+    // Randomized Hutchinson trace of K_perp^2 using B=32 projected Rademacher probes.
+    const B_PROBES: usize = 32;
+    let mut state = 0x4D46_4C4D_4D5F_5248_u64;
+    let mut z_t = vec![0.0_f32; B_PROBES * n];
+    for b in 0..B_PROBES {
+        let row = &mut z_t[b * n..(b + 1) * n];
+        for v in row.iter_mut() {
+            *v = if (splitmix64(&mut state) & 1) == 0 {
+                1.0_f32
+            } else {
+                -1.0_f32
+            };
+        }
+        project_out_f32(q_t_f32, c_eff, n, row);
+    }
+
+    let mut kw_t = vec![0.0_f32; B_PROBES * n];
+    panel.gram_mul_t(&z_t, B_PROBES, &mut kw_t, pool);
+    for b in 0..B_PROBES {
+        project_out_f32(q_t_f32, c_eff, n, &mut kw_t[b * n..(b + 1) * n]);
+    }
+    let kw_frob2: f64 = kw_t.iter().map(|&v| (v as f64) * (v as f64)).sum();
+    let tr_k2 = kw_frob2 / ((B_PROBES as f64) * (m1 as f64) * (m1 as f64));
+
+    // Solve 2x2 RHE-reg normal equations:
+    // [ tr_k2  tr_k ] [ sigma_g2 ] = [ y_k_y   ]
+    // [ tr_k   df   ] [ sigma_e2 ]   [ y_norm2 ]
+    let det = tr_k2 * df - tr_k * tr_k;
+    let (mut sigma_g2, mut sigma_e2) = if det.is_finite() && det > 1e-12 {
+        let sg = (df * y_k_y - tr_k * y_norm2) / det;
+        let se = (tr_k2 * y_norm2 - tr_k * y_k_y) / det;
+        (sg, se)
+    } else {
+        (0.5 * y_norm2 / df, 0.5 * y_norm2 / df)
+    };
+
+    let total_var = (y_norm2 / df).max(1e-12);
+    if !sigma_g2.is_finite() || !sigma_e2.is_finite() {
+        sigma_g2 = 0.5 * total_var;
+        sigma_e2 = 0.5 * total_var;
+    }
+    let h2_raw = if sigma_g2 <= 0.0 {
+        0.01
+    } else if sigma_e2 <= 0.0 {
+        0.99
+    } else {
+        sigma_g2 / (sigma_g2 + sigma_e2)
+    };
+    let h2 = h2_raw.clamp(0.01, 0.99);
+    let delta = (1.0 - h2) / h2;
+    sigma_g2 = h2 * total_var;
+    sigma_e2 = (1.0 - h2) * total_var;
+    (h2, delta, sigma_g2, sigma_e2, tr_k)
+}
+
+/// Fast 1D Spectral REML variance-component estimation using the Nyström eigenbasis `(U_r, mu_r)`
+/// and exact residual tail mean `lambda_tail`.
+fn estimate_h2_spectral_reml(
+    u_t_f32: &[f32],
+    mu: &[f64],
+    tr_k: f64,
+    y_perp: &[f64],
+    n: usize,
+    c_eff: usize,
+) -> (f64, f64, f64, f64) {
+    let r = mu.len();
+    let df = (n.saturating_sub(c_eff)).max(1) as f64;
+    let y_norm2: f64 = y_perp.iter().map(|&v| v * v).sum();
+    if r == 0 || !y_norm2.is_finite() || y_norm2 <= 1e-20 {
+        let total_var = (y_norm2 / df).max(1e-12);
+        return (0.5, 1.0, 0.5 * total_var, 0.5 * total_var);
+    }
+
+    let sum_mu: f64 = mu.iter().sum();
+    let rem_df = (n.saturating_sub(c_eff + r)) as f64;
+    let mu_min = mu.last().copied().unwrap_or(0.0).max(0.0);
+    let lambda_tail = if rem_df > 0.0 {
+        ((tr_k - sum_mu).max(0.0) / rem_df).min(mu_min)
+    } else {
+        0.0
+    };
+
+    let mut y_tilde_sq = Vec::with_capacity(r);
+    let mut proj_norm2 = 0.0_f64;
+    for k in 0..r {
+        let u_row = &u_t_f32[k * n..(k + 1) * n];
+        let mut dot = 0.0_f64;
+        for i in 0..n {
+            dot += (u_row[i] as f64) * y_perp[i];
+        }
+        let sq = dot * dot;
+        y_tilde_sq.push(sq);
+        proj_norm2 += sq;
+    }
+    let y_rem_sq = (y_norm2 - proj_norm2).max(0.0);
+
+    let eval_nll = |log_delta: f64| -> (f64, f64) {
+        let delta = log_delta.exp();
+        let mut log_det = 0.0_f64;
+        let mut quad = 0.0_f64;
+        for k in 0..r {
+            let denom = (mu[k] + delta).max(1e-15);
+            log_det += denom.ln();
+            quad += y_tilde_sq[k] / denom;
+        }
+        if rem_df > 0.0 {
+            let denom_t = (lambda_tail + delta).max(1e-15);
+            log_det += rem_df * denom_t.ln();
+            quad += y_rem_sq / denom_t;
+        }
+        let quad_safe = quad.max(1e-30);
+        (log_det + df * quad_safe.ln(), quad_safe)
+    };
+
+    // 41-point global grid over log(delta) in [ln(1e-3), ln(1e3)] + 40 golden-section steps.
+    let lo_bound = (1e-3_f64).ln();
+    let hi_bound = (1e3_f64).ln();
+    const N_GRID: usize = 41;
+    let step = (hi_bound - lo_bound) / ((N_GRID - 1) as f64);
+    let mut best_idx = 0usize;
+    let mut best_val = f64::INFINITY;
+    for i in 0..N_GRID {
+        let ld = lo_bound + (i as f64) * step;
+        let (val, _) = eval_nll(ld);
+        if val.is_finite() && val < best_val {
+            best_val = val;
+            best_idx = i;
+        }
+    }
+    let mut a = if best_idx == 0 {
+        lo_bound
+    } else {
+        lo_bound + ((best_idx - 1) as f64) * step
+    };
+    let mut b = if best_idx + 1 >= N_GRID {
+        hi_bound
+    } else {
+        lo_bound + ((best_idx + 1) as f64) * step
+    };
+    const INV_PHI: f64 = 0.618_033_988_749_894_9;
+    let mut c = b - INV_PHI * (b - a);
+    let mut d = a + INV_PHI * (b - a);
+    let mut fc = eval_nll(c).0;
+    let mut fd = eval_nll(d).0;
+    for _ in 0..40 {
+        if fc < fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - INV_PHI * (b - a);
+            fc = eval_nll(c).0;
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + INV_PHI * (b - a);
+            fd = eval_nll(d).0;
+        }
+    }
+    let delta_raw = (0.5 * (a + b)).exp();
+    let h2 = (1.0 / (1.0 + delta_raw)).clamp(0.01, 0.99);
+    let delta = (1.0 - h2) / h2;
+    let (_, quad_opt) = eval_nll(delta.ln());
+    let sigma_g2 = (quad_opt / df).max(1e-12);
+    let sigma_e2 = (delta * sigma_g2).max(1e-12);
+    (h2, delta, sigma_g2, sigma_e2)
+}
+
+/// Partitions panel SNPs into contiguous LORO regions (up to `regions_per_chr` per chromosome).
+/// Also returns a fast lookup map `chrom -> Vec<(pos_end, region_id)>` for full-genome scanning.
+fn build_loro_regions(
+    panel_sites: &[(String, i32)],
+    regions_per_chr: usize,
+) -> Result<(Vec<LoroRegion>, HashMap<String, Vec<(i32, usize)>>, usize), String> {
+    let m1 = panel_sites.len();
+    if regions_per_chr == 0 {
+        // Global non-LORO full-rank LMM mode (single region leaving out 0 SNPs).
+        let regions = vec![LoroRegion {
+            chrom: String::new(),
+            pos_end: i32::MAX,
+            panel_start: 0,
+            panel_end: 0,
+        }];
+        return Ok((regions, HashMap::new(), 0));
+    }
+    let rpc = regions_per_chr;
+
+    // Group contiguous chromosome runs and strictly validate that chromosomes are not interleaved
+    // (and positions are non-decreasing within each chromosome when splitting into LORO regions).
+    let mut chr_runs: Vec<(String, usize, usize)> = Vec::new();
+    let mut seen_chrs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut idx = 0usize;
+    while idx < m1 {
+        let chr = panel_sites[idx].0.clone();
+        if !seen_chrs.insert(chr.clone()) {
+            return Err(format!(
+                "mflmm LOCO/LORO requires BIM/panel SNPs to be grouped contiguously by chromosome (chromosome '{chr}' appears in multiple non-contiguous blocks); sort the PLINK fileset by chromosome and position first"
+            ));
+        }
+        let st = idx;
+        idx += 1;
+        while idx < m1 && panel_sites[idx].0 == chr {
+            if rpc >= 2 && panel_sites[idx].1 < panel_sites[idx - 1].1 {
+                return Err(format!(
+                    "mflmm LORO requires non-decreasing physical positions within chromosome '{chr}' (saw {} before {})",
+                    panel_sites[idx - 1].1,
+                    panel_sites[idx].1
+                ));
+            }
+            idx += 1;
+        }
+        chr_runs.push((chr, st, idx));
+    }
+
+    // In strict LOCO mode (regions_per_chr == 1), a single-chromosome panel has an empty
+    // leave-one-chromosome-out complement; reject instead of silently splitting the chromosome.
+    if rpc == 1 && chr_runs.len() < 2 {
+        return Err(
+            "mflmm LOCO mode (regions_per_chr=1) requires at least 2 distinct chromosomes in the panel so the leave-one-chromosome-out complement is non-empty; use Global mode (regions_per_chr=0) or LORO (regions_per_chr>=2)"
+                .to_string(),
+        );
+    }
+
+    let mut regions: Vec<LoroRegion> = Vec::new();
+    for (chr, st, ed) in chr_runs {
+        let len = ed - st;
+        let k_reg = if rpc == 1 {
+            1
+        } else if len >= rpc * 2 {
+            rpc
+        } else if len >= 4 {
+            2
+        } else {
+            1
+        };
+        for r in 0..k_reg {
+            let r_st = st + (r * len) / k_reg;
+            let r_ed = st + ((r + 1) * len) / k_reg;
+            if r_ed > r_st {
+                let pos_end = if r + 1 == k_reg {
+                    i32::MAX
+                } else {
+                    panel_sites[r_ed - 1].1
+                };
+                regions.push(LoroRegion {
+                    chrom: chr.clone(),
+                    pos_end,
+                    panel_start: r_st,
+                    panel_end: r_ed,
+                });
+            }
+        }
+    }
+
+    if regions.iter().any(|reg| reg.panel_end.saturating_sub(reg.panel_start) >= m1) {
+        return Err(
+            "mflmm LOCO/LORO produced a region covering the entire panel (empty complement); use Global mode (regions_per_chr=0) or more panel SNPs"
+                .to_string(),
+        );
+    }
+
+    let mut lookup: HashMap<String, Vec<(i32, usize)>> = HashMap::new();
+    for (rid, reg) in regions.iter().enumerate() {
+        lookup
+            .entry(reg.chrom.clone())
+            .or_default()
+            .push((reg.pos_end, rid));
+    }
+    // Dedicated full-background fallback region for chromosomes without any panel coverage,
+    // so unmapped chromosomes never drop an unrelated chromosome's panel block.
+    let fallback_region_id = regions.len();
+    regions.push(LoroRegion {
+        chrom: String::new(),
+        pos_end: i32::MAX,
+        panel_start: 0,
+        panel_end: 0,
+    });
+    Ok((regions, lookup, fallback_region_id))
+}
+
+#[inline]
+fn resolve_loro_region(
+    lookup: &HashMap<String, Vec<(i32, usize)>>,
+    chrom: &str,
+    pos: i32,
+    fallback_region_id: usize,
+) -> usize {
+    if let Some(entries) = lookup.get(chrom) {
+        for &(pos_end, rid) in entries.iter() {
+            if pos <= pos_end {
+                return rid;
+            }
+        }
+        if let Some(&(_, last_rid)) = entries.last() {
+            return last_rid;
+        }
+    }
+    fallback_region_id
+}
+
+/// Computes `out_ap_t(k, n) = Z_panel^T * (Z_panel * p_act_t(k, n)^T)` on GPU using the
+/// resident 2-bit panel matrix (scatter/gather over `sample_idx` into `n_fam`).
+/// Because `P_X` is symmetric idempotent and callers satisfy `P_X p = p` and project `out_ap_t`,
+/// `(Z_panel P_X)^T (Z_panel P_X p) = P_X Z_panel^T (Z_panel p)` identically.
+#[allow(clippy::too_many_arguments)]
+fn gpu_panel_ztz_f32(
+    ctx: &Bed2BitGpuContext,
+    mat: &Bed2BitPackedMatrix,
+    n_fam: usize,
+    sample_idx: &[usize],
+    p_act_t: &[f32],
+    k: usize,
+    v_rm_buf: &mut Vec<f32>,
+    y_f64_buf: &mut Vec<f64>,
+    out_ap_t: &mut [f32],
+) -> Result<(), String> {
+    let n = sample_idx.len();
+    let need = n_fam.saturating_mul(k);
+    if v_rm_buf.len() < need {
+        v_rm_buf.resize(need, 0.0_f32);
+    } else {
+        v_rm_buf[..need].fill(0.0_f32);
+    }
+    if y_f64_buf.len() < need {
+        y_f64_buf.resize(need, 0.0_f64);
+    }
+    for (i, &sid) in sample_idx.iter().enumerate() {
+        let dst = &mut v_rm_buf[sid * k..(sid + 1) * k];
+        for col in 0..k {
+            dst[col] = p_act_t[col * n + i];
+        }
+    }
+    ctx.ztz_resident_f64(mat, &v_rm_buf[..need], k, &mut y_f64_buf[..need], false)?;
+    for col in 0..k {
+        let dst = &mut out_ap_t[col * n..(col + 1) * n];
+        for (i, &sid) in sample_idx.iter().enumerate() {
+            dst[i] = y_f64_buf[sid * k + col] as f32;
+        }
+    }
+    Ok(())
+}
+
+/// Batched BLAS-3 (or GPU 2-bit resident) PCG solver returning exact quadratic forms
+/// `b_j^T (K_{-q_j} + delta * I)^{-1} b_j` for a batch of covariate-projected RHS vectors
+/// Applies the exact LORO/Global LMM covariance operator
+/// `A_q v = P_X ( (1 / M_{-q}) G_{-q}^T G_{-q} v + delta * v )`
+/// to `k_act` vectors packed row-major in `v_act_t` (`k_act x n`), writing `ap_slice` (`k_act x n`).
+#[allow(clippy::too_many_arguments)]
+fn apply_loro_operator_batch(
+    panel: &PackedPanel,
+    m1: usize,
+    n: usize,
+    regions: &[LoroRegion],
+    col_regions: &[usize],
+    q_t_f32: &[f32],
+    c_eff: usize,
+    delta_f32: f32,
+    v_act_t: &[f32],
+    can_use_gpu: bool,
+    gpu_panel: Option<(&Bed2BitGpuContext, &Bed2BitPackedMatrix, usize, &[usize])>,
+    pool: &Option<Arc<rayon::ThreadPool>>,
+    w_all: &mut Vec<f32>,
+    gpu_v_rm: &mut Vec<f32>,
+    gpu_y_f64: &mut Vec<f64>,
+    ap_slice: &mut [f32],
+) {
+    let k_act = col_regions.len();
+    if k_act == 0 {
+        return;
+    }
+    let mut used_gpu = false;
+    if can_use_gpu {
+        if let Some((ctx, mat, n_fam, sample_idx)) = gpu_panel {
+            if gpu_panel_ztz_f32(
+                ctx,
+                mat,
+                n_fam,
+                sample_idx,
+                &v_act_t[..k_act * n],
+                k_act,
+                gpu_v_rm,
+                gpu_y_f64,
+                ap_slice,
+            )
+            .is_ok()
+            {
+                used_gpu = true;
+            }
+        }
+    }
+    if !used_gpu {
+        // Stream 2-bit PackedPanel in <= 32 MiB tiles (reusing `gpu_v_rm` as tile buffer).
+        // Each tile is decoded ONCE to compute both the full Gram product and LORO exclusions.
+        let tile_rows = panel.tile_rows_for_width(n);
+        if gpu_v_rm.len() < tile_rows * n {
+            gpu_v_rm.resize(tile_rows * n, 0.0_f32);
+        }
+        if w_all.len() < tile_rows * k_act {
+            w_all.resize(tile_rows * k_act, 0.0_f32);
+        }
+        let has_exclusions = col_regions
+            .iter()
+            .any(|&q| regions[q].panel_end > regions[q].panel_start);
+        let mut blk_st = 0usize;
+        while blk_st < m1 {
+            let blk_ed = (blk_st + tile_rows).min(m1);
+            let blk = blk_ed - blk_st;
+            panel.decode_block_into(blk_st, blk_ed, gpu_v_rm, pool);
+            let beta_acc = if blk_st == 0 { 0.0_f32 } else { 1.0_f32 };
+            unsafe {
+                cblas_sgemm_dispatch(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_NO_TRANS,
+                    CBLAS_TRANS,
+                    blk as CblasInt,
+                    k_act as CblasInt,
+                    n as CblasInt,
+                    1.0_f32,
+                    gpu_v_rm.as_ptr(),
+                    n as CblasInt,
+                    v_act_t.as_ptr(),
+                    n as CblasInt,
+                    0.0_f32,
+                    w_all.as_mut_ptr(),
+                    k_act as CblasInt,
+                );
+                cblas_sgemm_dispatch(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_TRANS,
+                    CBLAS_NO_TRANS,
+                    k_act as CblasInt,
+                    n as CblasInt,
+                    blk as CblasInt,
+                    1.0_f32,
+                    w_all.as_ptr(),
+                    k_act as CblasInt,
+                    gpu_v_rm.as_ptr(),
+                    n as CblasInt,
+                    beta_acc,
+                    ap_slice.as_mut_ptr(),
+                    n as CblasInt,
+                );
+            }
+            if has_exclusions {
+                let tile_ref = &gpu_v_rm[..blk * n];
+                let z_ref = &w_all[..blk * k_act];
+                let mut sub_excl = || {
+                    ap_slice
+                        .par_chunks_mut(n)
+                        .enumerate()
+                        .for_each(|(col, ap_row)| {
+                            let reg = &regions[col_regions[col]];
+                            let ov_st = blk_st.max(reg.panel_start);
+                            let ov_ed = blk_ed.min(reg.panel_end);
+                            if ov_st < ov_ed {
+                                for row_i in ov_st..ov_ed {
+                                    let loc = row_i - blk_st;
+                                    let w_val = z_ref[loc * k_act + col];
+                                    if w_val != 0.0_f32 {
+                                        let g_row = &tile_ref[loc * n..(loc + 1) * n];
+                                        for ii in 0..n {
+                                            ap_row[ii] -= w_val * g_row[ii];
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                };
+                if let Some(ref tp) = pool {
+                    tp.install(sub_excl);
+                } else {
+                    sub_excl();
+                }
+            }
+            blk_st = blk_ed;
+        }
+    }
+    let mut finish_ap = || {
+        ap_slice
+            .par_chunks_mut(n)
+            .enumerate()
+            .for_each(|(col, ap_row)| {
+                let q = col_regions[col];
+                let reg = &regions[q];
+                let m_q = reg.panel_end - reg.panel_start;
+                let m_minus = (m1 - m_q).max(1) as f32;
+                let inv_m = 1.0_f32 / m_minus;
+                let v_row = &v_act_t[col * n..(col + 1) * n];
+                for ii in 0..n {
+                    ap_row[ii] = ap_row[ii] * inv_m + delta_f32 * v_row[ii];
+                }
+                project_out_f32(q_t_f32, c_eff, n, ap_row);
+            });
+    };
+    if let Some(ref tp) = pool {
+        tp.install(finish_ap);
+    } else {
+        finish_ap();
+    }
+}
+
+/// `rhs_t` (`k_total x n`, row-major f32).
+#[allow(clippy::too_many_arguments)]
+fn batched_loro_pcg_quad_forms(
+    panel: &PackedPanel,
+    m1: usize,
+    n: usize,
+    regions: &[LoroRegion],
+    q_t_f32: &[f32],
+    c_eff: usize,
+    delta: f64,
+    precond: &mut Option<NystromPreconditioner>,
+    rhs_t: &[f32],
+    rhs_regions: &[usize],
+    tol: f64,
+    max_iter: usize,
+    pool: &Option<Arc<rayon::ThreadPool>>,
+    gpu_panel: Option<(&Bed2BitGpuContext, &Bed2BitPackedMatrix, usize, &[usize])>,
+) -> Result<(Vec<f64>, f64), String> {
+    if max_iter == 0 {
+        return Err("mflmm PCG quadratic-form solver requires max_iter >= 1".to_string());
+    }
+    if !tol.is_finite() || tol <= 0.0 || tol >= 1.0 {
+        return Err(format!(
+            "mflmm PCG quadratic-form solver requires 0 < tol < 1, got {tol}"
+        ));
+    }
+    let k_total = rhs_regions.len();
+    if k_total == 0 {
+        return Ok((Vec::new(), 0.0));
+    }
+    // Keep PCG workspace + GPU temp buffers within 48 MiB so that combined with
+    // pending_cand_g_t (<= 48 MiB) and PackedPanel decode tile (<= 32 MiB),
+    // total refinement peak stays within 128 MiB at biobank scale.
+    const PCG_WORK_BUDGET_BYTES: usize = 48 * 1024 * 1024;
+    const MAX_RESIDUAL_RESTARTS: usize = 2;
+    let delta_f32 = delta as f32;
+    let tiny = 1e-20_f64;
+    let mut quad_out = vec![f64::NAN; k_total];
+    let mut total_iters = 0usize;
+    let can_use_gpu = regions.len() == 1 && regions[0].panel_end == 0 && gpu_panel.is_some();
+    let gpu_n_fam = gpu_panel.map(|g| g.2).unwrap_or(n);
+    // Account for all 6 simultaneous length-n f32 vectors per active RHS (x, r, z, p, p_act, ap_all)
+    // plus either GPU temp buffers (gpu_v_rm f32 + gpu_y_f64 f64 = 3 * n_fam f32 equiv) or CPU `w_all` (m1 f32).
+    let bytes_per_rhs = 6usize
+        .saturating_mul(n)
+        .saturating_add(if can_use_gpu {
+            3usize.saturating_mul(gpu_n_fam)
+        } else {
+            m1
+        })
+        .saturating_mul(std::mem::size_of::<f32>())
+        .max(1);
+    let batch_k = (PCG_WORK_BUDGET_BYTES / bytes_per_rhs).clamp(1, 256);
+
+    let batch_cap = k_total.min(batch_k);
+    let mut p_act_t = vec![0.0_f32; batch_cap * n];
+    let mut col_regs: Vec<usize> = Vec::with_capacity(batch_cap);
+    let mut w_all = if can_use_gpu {
+        Vec::new()
+    } else {
+        vec![0.0_f32; m1 * batch_cap]
+    };
+    let mut ap_all_t = vec![0.0_f32; batch_cap * n];
+    let mut gpu_v_rm: Vec<f32> = Vec::new();
+    let mut gpu_y_f64: Vec<f64> = Vec::new();
+
+    let mut start = 0usize;
+    while start < k_total {
+        check_ctrlc()?;
+        let end = (start + batch_k).min(k_total);
+        let k = end - start;
+
+        let mut x_batch: Vec<Vec<f32>> = (0..k).map(|_| vec![0.0_f32; n]).collect();
+        let mut r_batch: Vec<Vec<f32>> = (0..k)
+            .map(|j| rhs_t[(start + j) * n..(start + j + 1) * n].to_vec())
+            .collect();
+        let mut z_batch: Vec<Vec<f32>> = (0..k).map(|_| vec![0.0_f32; n]).collect();
+        let mut p_batch: Vec<Vec<f32>> = (0..k).map(|_| vec![0.0_f32; n]).collect();
+        let mut rz_old = vec![0.0_f64; k];
+        let mut b_norm = vec![0.0_f64; k];
+        let mut iters_batch = vec![0usize; k];
+        let mut rec_converged = vec![false; k];
+        let mut true_converged = vec![false; k];
+        let mut active: Vec<usize> = Vec::with_capacity(k);
+
+        for j in 0..k {
+            let r_j = &r_batch[j];
+            let bn = r_j
+                .iter()
+                .map(|&v| (v as f64) * (v as f64))
+                .sum::<f64>()
+                .sqrt();
+            b_norm[j] = bn;
+            if !bn.is_finite() {
+                continue;
+            }
+            if bn <= 1e-12 {
+                rec_converged[j] = true;
+                true_converged[j] = true;
+                continue;
+            }
+            let rz = if let Some(ref mut pr) = precond {
+                pr.apply(r_j, &mut z_batch[j])?;
+                project_out_f32(q_t_f32, c_eff, n, &mut z_batch[j]);
+                r_j.iter()
+                    .zip(z_batch[j].iter())
+                    .map(|(&a, &b)| (a as f64) * (b as f64))
+                    .sum::<f64>()
+            } else {
+                z_batch[j].copy_from_slice(r_j);
+                bn * bn
+            };
+            if !rz.is_finite() || rz <= tiny {
+                continue;
+            }
+            p_batch[j].copy_from_slice(&z_batch[j]);
+            rz_old[j] = rz;
+            active.push(j);
+        }
+
+        let mut step = 0usize;
+        for restart in 0..=MAX_RESIDUAL_RESTARTS {
+            while !active.is_empty() && step < max_iter {
+                if (step & 3) == 0 {
+                    check_ctrlc()?;
+                }
+                step += 1;
+                let k_act = active.len();
+                col_regs.clear();
+                for (col, &j) in active.iter().enumerate() {
+                    p_act_t[col * n..(col + 1) * n].copy_from_slice(&p_batch[j]);
+                    col_regs.push(rhs_regions[start + j]);
+                }
+                let ap_slice = &mut ap_all_t[..k_act * n];
+                apply_loro_operator_batch(
+                    panel,
+                    m1,
+                    n,
+                    regions,
+                    &col_regs,
+                    q_t_f32,
+                    c_eff,
+                    delta_f32,
+                    &p_act_t[..k_act * n],
+                    can_use_gpu,
+                    gpu_panel,
+                    pool,
+                    &mut w_all,
+                    &mut gpu_v_rm,
+                    &mut gpu_y_f64,
+                    ap_slice,
+                );
+
+                let mut next_active = Vec::with_capacity(k_act);
+                for (col, &j) in active.iter().enumerate() {
+                    let ap = &ap_slice[col * n..(col + 1) * n];
+                    let p_j = &p_batch[j];
+                    let denom: f64 = p_j
+                        .iter()
+                        .zip(ap.iter())
+                        .map(|(&a, &b)| (a as f64) * (b as f64))
+                        .sum();
+                    if !denom.is_finite() || denom <= tiny {
+                        continue;
+                    }
+                    let alpha = (rz_old[j] / denom) as f32;
+                    let x_j = &mut x_batch[j];
+                    let r_j = &mut r_batch[j];
+                    let mut rr_new = 0.0_f64;
+                    for ii in 0..n {
+                        x_j[ii] += alpha * p_j[ii];
+                        let ri = r_j[ii] - alpha * ap[ii];
+                        r_j[ii] = ri;
+                        rr_new += (ri as f64) * (ri as f64);
+                    }
+                    iters_batch[j] += 1;
+                    let rel_res = rr_new.sqrt() / b_norm[j];
+                    if rel_res.is_finite() && rel_res <= tol {
+                        rec_converged[j] = true;
+                        continue;
+                    }
+                    if iters_batch[j] >= max_iter {
+                        continue;
+                    }
+                    let rz_new = if let Some(ref mut pr) = precond {
+                        let z_j = &mut z_batch[j];
+                        pr.apply(r_j, z_j)?;
+                        project_out_f32(q_t_f32, c_eff, n, z_j);
+                        r_j.iter()
+                            .zip(z_j.iter())
+                            .map(|(&a, &b)| (a as f64) * (b as f64))
+                            .sum::<f64>()
+                    } else {
+                        z_batch[j].copy_from_slice(r_j);
+                        rr_new
+                    };
+                    if !rz_new.is_finite() || rz_new <= tiny {
+                        continue;
+                    }
+                    let beta = (rz_new / rz_old[j].max(tiny)) as f32;
+                    let z_j = &z_batch[j];
+                    let p_mut = &mut p_batch[j];
+                    for ii in 0..n {
+                        p_mut[ii] = z_j[ii] + beta * p_mut[ii];
+                    }
+                    rz_old[j] = rz_new;
+                    next_active.push(j);
+                }
+                active = next_active;
+            }
+
+            // Verify true residual ||b - A x|| / ||b|| on all recursively-converged RHS entries.
+            let verify_idx: Vec<usize> = (0..k)
+                .filter(|&j| rec_converged[j] && !true_converged[j])
+                .collect();
+            if verify_idx.is_empty() {
+                break;
+            }
+            let k_ver = verify_idx.len();
+            col_regs.clear();
+            for (col, &j) in verify_idx.iter().enumerate() {
+                project_out_f32(q_t_f32, c_eff, n, &mut x_batch[j]);
+                p_act_t[col * n..(col + 1) * n].copy_from_slice(&x_batch[j]);
+                col_regs.push(rhs_regions[start + j]);
+            }
+            let ax_slice = &mut ap_all_t[..k_ver * n];
+            apply_loro_operator_batch(
+                panel,
+                m1,
+                n,
+                regions,
+                &col_regs,
+                q_t_f32,
+                c_eff,
+                delta_f32,
+                &p_act_t[..k_ver * n],
+                can_use_gpu,
+                gpu_panel,
+                pool,
+                &mut w_all,
+                &mut gpu_v_rm,
+                &mut gpu_y_f64,
+                ax_slice,
+            );
+
+            let mut restart_active = Vec::new();
+            for (col, &j) in verify_idx.iter().enumerate() {
+                let rhs_j = &rhs_t[(start + j) * n..(start + j + 1) * n];
+                let ax_j = &ax_slice[col * n..(col + 1) * n];
+                let r_j = &mut r_batch[j];
+                let mut true_rr = 0.0_f64;
+                for ii in 0..n {
+                    let diff = (rhs_j[ii] as f64) - (ax_j[ii] as f64);
+                    r_j[ii] = diff as f32;
+                    true_rr += diff * diff;
+                }
+                let true_rel_res = true_rr.sqrt() / b_norm[j];
+                if true_rel_res.is_finite() && true_rel_res <= tol {
+                    true_converged[j] = true;
+                } else if restart < MAX_RESIDUAL_RESTARTS && iters_batch[j] < max_iter {
+                    rec_converged[j] = false;
+                    let rz_new = if let Some(ref mut pr) = precond {
+                        let z_j = &mut z_batch[j];
+                        pr.apply(r_j, z_j)?;
+                        project_out_f32(q_t_f32, c_eff, n, z_j);
+                        r_j.iter()
+                            .zip(z_j.iter())
+                            .map(|(&a, &b)| (a as f64) * (b as f64))
+                            .sum::<f64>()
+                    } else {
+                        z_batch[j].copy_from_slice(r_j);
+                        true_rr
+                    };
+                    if rz_new.is_finite() && rz_new > tiny {
+                        p_batch[j].copy_from_slice(&z_batch[j]);
+                        rz_old[j] = rz_new;
+                        restart_active.push(j);
+                    }
+                }
+            }
+            if restart_active.is_empty() {
+                break;
+            }
+            active = restart_active;
+        }
+
+        for j in 0..k {
+            if !true_converged[j] {
+                quad_out[start + j] = f64::NAN;
+            } else {
+                let rhs_j = &rhs_t[(start + j) * n..(start + j + 1) * n];
+                let x_j = &x_batch[j];
+                let dot: f64 = rhs_j
+                    .iter()
+                    .zip(x_j.iter())
+                    .map(|(&a, &b)| (a as f64) * (b as f64))
+                    .sum();
+                quad_out[start + j] = if dot.is_finite() && dot >= 0.0 {
+                    dot
+                } else {
+                    f64::NAN
+                };
+            }
+            total_iters += iters_batch[j];
+        }
+        start = end;
+    }
+    Ok((quad_out, (total_iters as f64) / (k_total.max(1) as f64)))
+}
+
+/// Core matrix-free full-rank LORO-LMM driver (callable from Rust tests and PyO3).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_mflmm_bed_to_tsv(
+    bed_prefix: &str,
+    sample_idx: &[usize],
+    y: &[f64],
+    x_cov: &[f64],
+    n_cov: usize,
+    out_tsv: &str,
+    maf_min: f64,
+    miss_max: f64,
+    het_max: f64,
+    max_panel_snps: usize,
+    regions_per_chr: usize,
+    pcg_tol: f64,
+    pcg_max_iter: usize,
+    threads: usize,
+) -> Result<MflmmSummary, String> {
+    run_mflmm_bed_to_tsv_with_progress(
+        bed_prefix,
+        sample_idx,
+        y,
+        x_cov,
+        n_cov,
+        out_tsv,
+        maf_min,
+        miss_max,
+        het_max,
+        max_panel_snps,
+        regions_per_chr,
+        pcg_tol,
+        pcg_max_iter,
+        threads,
+        None,
+        0,
+    )
+}
+
+/// Core matrix-free full-rank LORO-LMM driver with optional scan progress callback.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
+    bed_prefix: &str,
+    sample_idx: &[usize],
+    y: &[f64],
+    x_cov: &[f64],
+    n_cov: usize,
+    out_tsv: &str,
+    maf_min: f64,
+    miss_max: f64,
+    het_max: f64,
+    max_panel_snps: usize,
+    regions_per_chr: usize,
+    pcg_tol: f64,
+    pcg_max_iter: usize,
+    threads: usize,
+    progress_cb: Option<&(dyn Fn(usize, usize) -> Result<(), String> + Sync)>,
+    progress_every: usize,
+) -> Result<MflmmSummary, String> {
+    let t_total = Instant::now();
+    let stage_timing = env_truthy("JANUSX_MFLMM_STAGE_TIMING");
+    let n = sample_idx.len();
+    if n < 4 {
+        return Err(format!("mflmm requires at least 4 non-missing samples, got {n}"));
+    }
+    if y.len() != n {
+        return Err(format!("mflmm y length ({}) != sample_idx length ({n})", y.len()));
+    }
+    if n_cov > 0 && x_cov.len() != n * n_cov {
+        return Err(format!(
+            "mflmm x_cov length ({}) != n * n_cov ({} * {})",
+            x_cov.len(),
+            n,
+            n_cov
+        ));
+    }
+    if pcg_max_iter == 0 {
+        return Err("mflmm requires pcg_max_iter >= 1".to_string());
+    }
+    if !pcg_tol.is_finite() || pcg_tol <= 0.0 || pcg_tol >= 1.0 {
+        return Err(format!("mflmm requires 0 < pcg_tol < 1, got {pcg_tol}"));
+    }
+
+    let pool = if threads > 0 {
+        get_cached_pool(threads).map_err(|e| e.to_string())?
+    } else {
+        None
+    };
+
+    let fam = read_fam(bed_prefix)?;
+    let n_fam = fam.len();
+    let bytes_per_snp = n_fam.div_ceil(4);
+    for &sid in sample_idx {
+        if sid >= n_fam {
+            return Err(format!("mflmm sample index {sid} out of bounds for .fam (n={n_fam})"));
+        }
+    }
+    let bim: Vec<SiteInfo> = read_bim(bed_prefix)?;
+    let m_total = bim.len();
+    if m_total == 0 {
+        return Err("mflmm found 0 SNPs in .bim".to_string());
+    }
+
+    let mut matrix = WindowedBedMatrix::open_pread(bed_prefix, 64)?;
+
+    // Build covariate orthonormal basis Q (c_eff x n) and project y.
+    let (q_t_f64, q_t_f32, c_eff) = build_orthonormal_cov_basis(x_cov, n, n_cov);
+    let mut y_perp = y.to_vec();
+    project_out_f64(&q_t_f64, c_eff, n, &mut y_perp);
+    let y_perp_f32: Vec<f32> = y_perp.iter().map(|&v| v as f32).collect();
+    let y_norm = y_perp.iter().map(|&v| v * v).sum::<f64>().sqrt();
+    if !y_norm.is_finite() || y_norm <= 1e-12 {
+        return Err("mflmm phenotype has zero variance after covariate projection".to_string());
+    }
+    let df = (n.saturating_sub(c_eff)).max(1) as f64;
+
+    let gpu_ctx = Bed2BitGpuContext::maybe_for_workload(m_total, n_fam, n.min(256))
+        .ok()
+        .flatten();
+    let sample_identity =
+        sample_idx.len() == n_fam && sample_idx.iter().enumerate().all(|(i, &s)| i == s);
+    let count_plan = Bit2SubsetCountPlan::new(bytes_per_snp, sample_idx);
+    let want_gpu_panel = gpu_ctx.is_some() && count_plan.is_some();
+
+    // Step 1: Build uniformly strided full-genome QC-passing panel G_1 (m1 x n)
+    // spanning ALL chromosomes without early truncation.
+    let t_panel = Instant::now();
+    let panel_cap = max_panel_snps.clamp(64, 100_000);
+    let stride = m_total.div_ceil(panel_cap).max(1);
+    let cand_indices: Vec<usize> = (0..m_total).step_by(stride).take(panel_cap).collect();
+    let max_panel_gb: f64 = std::env::var("JANUSX_MFLMM_MAX_PANEL_GB")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(16.0);
+    let est_panel_bytes = cand_indices
+        .len()
+        .saturating_mul(bytes_per_snp)
+        .saturating_add(
+            cand_indices
+                .len()
+                .saturating_mul(4 * std::mem::size_of::<f32>() + std::mem::size_of::<f64>()),
+        );
+    let est_panel_gb = (est_panel_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+    if est_panel_gb > max_panel_gb {
+        return Err(format!(
+            "mflmm 2-bit panel requires ~{est_panel_gb:.2} GiB (panel_cands={}, n_fam={n_fam}), exceeding limit {max_panel_gb:.2} GiB; lower --mflmm-panel or raise JANUSX_MFLMM_MAX_PANEL_GB",
+            cand_indices.len()
+        ));
+    }
+    let mut panel_sites: Vec<(String, i32)> = Vec::with_capacity(cand_indices.len());
+    let mut panel_packed: Vec<u8> = Vec::with_capacity(cand_indices.len() * bytes_per_snp);
+    let mut panel_luts: Vec<f32> = Vec::with_capacity(cand_indices.len() * 4);
+    let mut panel_row_ss: Vec<f64> = Vec::with_capacity(cand_indices.len());
+    let mut rel_indices: Vec<usize> = Vec::with_capacity(512);
+    let mut row_scratch = vec![0.0_f32; n];
+    // Align panel kinship matrix K with JanusX default centered GRM (`-grm 1`, cGRM):
+    // K = (1 / sum_j var_j) G_c^T G_c = (1 / m1) (G_c / sqrt(mean_var))^T (G_c / sqrt(mean_var)).
+    let mut sum_panel_var = 0.0_f64;
+
+    for chunk in cand_indices.chunks(512) {
+        check_ctrlc()?;
+        rel_indices.clear();
+        let packed_slice = matrix.prepare_source_rows(chunk, &mut rel_indices)?;
+        for (local_i, &bim_idx) in chunk.iter().enumerate() {
+            let rel_row = rel_indices[local_i];
+            let packed_row =
+                &packed_slice[rel_row * bytes_per_snp..(rel_row + 1) * bytes_per_snp];
+            if let Some((af, _miss, _het, var)) = decode_and_qc_snp_row(
+                packed_row,
+                sample_idx,
+                maf_min,
+                miss_max,
+                het_max,
+                &mut row_scratch,
+            ) {
+                sum_panel_var += var;
+                project_out_f32(&q_t_f32, c_eff, n, &mut row_scratch);
+                let row_ss: f64 = row_scratch.iter().map(|&v| (v as f64) * (v as f64)).sum();
+                panel_row_ss.push(row_ss);
+                panel_sites.push((bim[bim_idx].chrom.clone(), bim[bim_idx].pos));
+                let mean = 2.0 * af;
+                panel_packed.extend_from_slice(packed_row);
+                panel_luts.extend_from_slice(&[
+                    (2.0 - mean) as f32,
+                    0.0_f32,
+                    (1.0 - mean) as f32,
+                    (-mean) as f32,
+                ]);
+            }
+        }
+    }
+    let m1 = panel_sites.len();
+    if m1 < 4 {
+        return Err(format!(
+            "mflmm panel has too few QC-passing SNPs (m1={m1}); check MAF/missing filters"
+        ));
+    }
+    let inv_rms_f64 = 1.0 / (sum_panel_var / (m1 as f64)).max(1e-12).sqrt();
+    let inv_rms = inv_rms_f64 as f32;
+    let inv_rms_sq = inv_rms_f64 * inv_rms_f64;
+    for v in panel_luts.iter_mut() {
+        *v *= inv_rms;
+    }
+    for ss in panel_row_ss.iter_mut() {
+        *ss *= inv_rms_sq;
+    }
+    let gpu_panel: Option<Bed2BitPackedMatrix> = if let Some(ref ctx) = gpu_ctx {
+        if want_gpu_panel && ctx.can_hold_resident(panel_packed.len(), m1) {
+            ctx.create_packed_matrix(&panel_packed, bytes_per_snp, None, &panel_luts, m1, n_fam)
+                .ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let panel = PackedPanel {
+        packed: panel_packed,
+        luts: panel_luts,
+        row_ss: panel_row_ss,
+        m1,
+        n,
+        bytes_per_snp,
+        sample_idx: sample_idx.to_vec(),
+        sample_identity,
+    };
+    let gpu_panel_arg = match (gpu_ctx.as_deref(), gpu_panel.as_ref()) {
+        (Some(ctx), Some(mat)) => Some((ctx, mat, n_fam, sample_idx)),
+        _ => None,
+    };
+    let panel_secs = t_panel.elapsed().as_secs_f64();
+
+    // Build LORO regions.
+    let (regions, region_lookup, fallback_region_id) =
+        build_loro_regions(&panel_sites, regions_per_chr)?;
+    let n_regions = regions.len();
+
+    // Step 2: Build ONE shared Randomized-Nyström spectral basis (U_r, mu_r) on K_perp.
+    // The eigenbasis is independent of delta, so we build it once and reuse it for:
+    //   (a) 1D Spectral REML variance-component estimation,
+    //   (b) Batched LORO-PCG preconditioning, and
+    //   (c) BLAS-3 SNP-specific spectral denominators.
+    let t_ny = Instant::now();
+    let g1_frob2 = panel.frob2();
+    let tr_k = g1_frob2 / (m1 as f64);
+    let max_safe_rank = (n.saturating_sub(c_eff) / 2).min(m1 / 2).min(512);
+    let nystrom_rank_req = if max_safe_rank < 16 {
+        0
+    } else if let Some(req) = std::env::var("JANUSX_MFLMM_NYSTROM_RANK")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+    {
+        if req == 0 {
+            0
+        } else {
+            req.clamp(16, max_safe_rank)
+        }
+    } else {
+        let target = (((n as f64).sqrt() * 12.0).round() as usize).div_ceil(16) * 16;
+        target.clamp(64, 512).min(max_safe_rank)
+    };
+    let mut precond: Option<NystromPreconditioner> = if nystrom_rank_req > 0 {
+        // Randomized subspace iteration (q = 2 power iterations + final Nyström sketch)
+        // on K_perp = P_perp K P_perp. Power iterations eliminate single-pass spectral
+        // leakage into trailing eigenmodes so both 1D Spectral REML (h2) and the
+        // Nyström spectral denominator stay accurate even at high rank (r up to 512).
+        const NYSTROM_POWER_ITERS: usize = 2;
+        let omega_t = generate_orthonormal_omega_t(n, nystrom_rank_req, 0x4D46_4C4D_4D5F_4E59_u64);
+        let mut q_mat_f32 = vec![0.0_f32; nystrom_rank_req * n];
+        for k in 0..nystrom_rank_req {
+            let src = &omega_t[k * n..(k + 1) * n];
+            let dst = &mut q_mat_f32[k * n..(k + 1) * n];
+            for i in 0..n {
+                dst[i] = src[i] as f32;
+            }
+            project_out_f32(&q_t_f32, c_eff, n, dst);
+        }
+        drop(omega_t);
+        let mut y_f32 = vec![0.0_f32; nystrom_rank_req * n];
+        let mut gram_f32 = vec![0.0_f32; nystrom_rank_req * nystrom_rank_req];
+        let mut gram_f64 = vec![0.0_f64; nystrom_rank_req * nystrom_rank_req];
+        let mut t_mat_f32 = vec![0.0_f32; nystrom_rank_req * nystrom_rank_req];
+        let orthonormalize_into = |src_t: &[f32],
+                                   dst_t: &mut [f32],
+                                   gram_f32: &mut [f32],
+                                   gram_f64: &mut [f64],
+                                   t_mat_f32: &mut [f32]|
+         -> Result<(), String> {
+            unsafe {
+                cblas_sgemm_dispatch(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_NO_TRANS,
+                    CBLAS_TRANS,
+                    nystrom_rank_req as CblasInt,
+                    nystrom_rank_req as CblasInt,
+                    n as CblasInt,
+                    1.0_f32,
+                    src_t.as_ptr(),
+                    n as CblasInt,
+                    src_t.as_ptr(),
+                    n as CblasInt,
+                    0.0_f32,
+                    gram_f32.as_mut_ptr(),
+                    nystrom_rank_req as CblasInt,
+                );
+            }
+            for i in 0..nystrom_rank_req {
+                for j in i..nystrom_rank_req {
+                    let avg = 0.5
+                        * ((gram_f32[i * nystrom_rank_req + j] as f64)
+                            + (gram_f32[j * nystrom_rank_req + i] as f64));
+                    gram_f64[i * nystrom_rank_req + j] = avg;
+                    gram_f64[j * nystrom_rank_req + i] = avg;
+                }
+            }
+            let (evals, evecs, _) = symmetric_eigh_f64_row_major(gram_f64, nystrom_rank_req)?;
+            let max_ev = evals.last().copied().unwrap_or(0.0).max(0.0);
+            let ev_cut = (max_ev * 1e-12).max(1e-24);
+            for j in 0..nystrom_rank_req {
+                let ev = evals[j];
+                let inv_sq = if ev > ev_cut { 1.0 / ev.sqrt() } else { 0.0 };
+                let row_off = j * nystrom_rank_req;
+                for i in 0..nystrom_rank_req {
+                    t_mat_f32[row_off + i] = (inv_sq * evecs[i * nystrom_rank_req + j]) as f32;
+                }
+            }
+            unsafe {
+                cblas_sgemm_dispatch(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_NO_TRANS,
+                    CBLAS_NO_TRANS,
+                    nystrom_rank_req as CblasInt,
+                    n as CblasInt,
+                    nystrom_rank_req as CblasInt,
+                    1.0_f32,
+                    t_mat_f32.as_ptr(),
+                    nystrom_rank_req as CblasInt,
+                    src_t.as_ptr(),
+                    n as CblasInt,
+                    0.0_f32,
+                    dst_t.as_mut_ptr(),
+                    n as CblasInt,
+                );
+            }
+            for k in 0..nystrom_rank_req {
+                project_out_f32(&q_t_f32, c_eff, n, &mut dst_t[k * n..(k + 1) * n]);
+            }
+            Ok(())
+        };
+
+        // Orthonormalize initial projected probe basis so Q^T Q = I and Q^T X = 0.
+        y_f32.copy_from_slice(&q_mat_f32);
+        orthonormalize_into(
+            &y_f32,
+            &mut q_mat_f32,
+            &mut gram_f32,
+            &mut gram_f64,
+            &mut t_mat_f32,
+        )?;
+
+        // Sketch using GPU resident panel (all m1 rows) if available, otherwise streaming
+        // 2-bit CPU tiles over ALL m1 rows so CPU and GPU share identical K_full covariance
+        // with bounded <= 32 MiB decode scratch.
+        let mut gpu_v_rm = Vec::new();
+        let mut gpu_y_buf = Vec::new();
+
+        for p_it in 0..=NYSTROM_POWER_ITERS {
+            let mut sk_count = 0usize;
+            if let Some((ctx, mat, n_fam_g, sidx)) = gpu_panel_arg {
+                if gpu_panel_ztz_f32(
+                    ctx,
+                    mat,
+                    n_fam_g,
+                    sidx,
+                    &q_mat_f32,
+                    nystrom_rank_req,
+                    &mut gpu_v_rm,
+                    &mut gpu_y_buf,
+                    &mut y_f32,
+                )
+                .is_ok()
+                {
+                    sk_count = m1;
+                }
+            }
+            if sk_count == 0 {
+                panel.gram_mul_t(&q_mat_f32, nystrom_rank_req, &mut y_f32, &pool);
+                sk_count = m1;
+            }
+            let inv_sk_f32 = (1.0 / (sk_count.max(1) as f64)) as f32;
+            for k in 0..nystrom_rank_req {
+                let row = &mut y_f32[k * n..(k + 1) * n];
+                for v in row.iter_mut() {
+                    *v *= inv_sk_f32;
+                }
+                project_out_f32(&q_t_f32, c_eff, n, row);
+            }
+            if p_it < NYSTROM_POWER_ITERS {
+                orthonormalize_into(
+                    &y_f32,
+                    &mut q_mat_f32,
+                    &mut gram_f32,
+                    &mut gram_f64,
+                    &mut t_mat_f32,
+                )?;
+            }
+        }
+        drop(gpu_v_rm);
+        drop(gpu_y_buf);
+        let mut q_basis_f64: Vec<f64> = q_mat_f32.into_iter().map(|v| v as f64).collect();
+        let mut y_t_f64: Vec<f64> = y_f32.into_iter().map(|v| v as f64).collect();
+        for k in 0..nystrom_rank_req {
+            project_out_f64(&q_t_f64, c_eff, n, &mut q_basis_f64[k * n..(k + 1) * n]);
+            project_out_f64(&q_t_f64, c_eff, n, &mut y_t_f64[k * n..(k + 1) * n]);
+        }
+        let p = NystromPreconditioner::from_sketch_owned(
+            q_basis_f64,
+            y_t_f64,
+            n,
+            nystrom_rank_req,
+            1.0,
+        )?;
+        if p.eff_rank() > 0 {
+            Some(p)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let nystrom_rank = precond.as_ref().map(|p| p.eff_rank()).unwrap_or(0);
+    let nystrom_build_ms = t_ny.elapsed().as_secs_f64() * 1000.0;
+
+    // Step 3: 1D Spectral REML variance-component estimation (falls back to RHE-reg when n < 128).
+    let t_vc = Instant::now();
+    let (h2_hat, delta, sigma_g2, sigma_e2) = if let Some(ref mut p) = precond {
+        let (h2, d, sg, se) = estimate_h2_spectral_reml(
+            p.eigenvectors_t_f32(),
+            p.eigenvalues(),
+            tr_k,
+            &y_perp,
+            n,
+            c_eff,
+        );
+        p.update_lambda(d)?;
+        (h2, d, sg, se)
+    } else {
+        let (h2, d, sg, se, _) =
+            estimate_h2_rhe_reg(&panel, m1, n, &y_perp, &q_t_f32, c_eff, &pool);
+        (h2, d, sg, se)
+    };
+    let vc_secs = t_vc.elapsed().as_secs_f64();
+
+    // Step 4: Batched Full-Rank LORO-PCG across ALL R regions simultaneously (BLAS-3 SGEMM).
+    let t_pcg = Instant::now();
+    let delta_f32 = delta as f32;
+    let tiny = 1e-20_f64;
+
+    let mut x_reg: Vec<Vec<f32>> = (0..n_regions).map(|_| vec![0.0_f32; n]).collect();
+    let mut r_reg: Vec<Vec<f32>> = (0..n_regions).map(|_| y_perp_f32.clone()).collect();
+    let mut z_reg: Vec<Vec<f32>> = (0..n_regions).map(|_| vec![0.0_f32; n]).collect();
+    let mut p_reg: Vec<Vec<f32>> = Vec::with_capacity(n_regions);
+    let mut rz_old: Vec<f64> = vec![0.0_f64; n_regions];
+    let mut iters_reg: Vec<usize> = vec![0usize; n_regions];
+    let mut rec_converged: Vec<bool> = vec![false; n_regions];
+    let mut true_converged: Vec<bool> = vec![false; n_regions];
+    let mut last_rel_res: Vec<f64> = vec![f64::INFINITY; n_regions];
+
+    let mut z0 = vec![0.0_f32; n];
+    let rz0 = if let Some(ref mut p) = precond {
+        p.apply(&y_perp_f32, &mut z0)?;
+        project_out_f32(&q_t_f32, c_eff, n, &mut z0);
+        y_perp_f32
+            .iter()
+            .zip(z0.iter())
+            .map(|(&a, &b)| (a as f64) * (b as f64))
+            .sum::<f64>()
+    } else {
+        z0.copy_from_slice(&y_perp_f32);
+        y_norm * y_norm
+    };
+    if !rz0.is_finite() || rz0 <= tiny {
+        return Err(format!(
+            "mflmm phenotype PCG failed to initialize (rz0={rz0:.3e})"
+        ));
+    }
+    for q in 0..n_regions {
+        z_reg[q].copy_from_slice(&z0);
+        p_reg.push(z0.clone());
+        rz_old[q] = rz0;
+    }
+
+    const MAX_RESIDUAL_RESTARTS: usize = 2;
+    let mut active: Vec<usize> = (0..n_regions).collect();
+    let can_gpu_pcg_step4 = regions_per_chr == 0 && gpu_panel_arg.is_some();
+    let mut p_act_t = vec![0.0_f32; n_regions * n];
+    let mut w_all = if can_gpu_pcg_step4 {
+        Vec::new()
+    } else {
+        vec![0.0_f32; m1 * n_regions]
+    };
+    let mut ap_all_t = vec![0.0_f32; n_regions * n];
+    let mut gpu_v_rm_step4: Vec<f32> = Vec::new();
+    let mut gpu_y_f64_step4: Vec<f64> = Vec::new();
+
+    let mut step = 0usize;
+    for restart in 0..=MAX_RESIDUAL_RESTARTS {
+        while !active.is_empty() && step < pcg_max_iter {
+            if (step & 3) == 0 {
+                check_ctrlc()?;
+            }
+            step += 1;
+            let k_act = active.len();
+            for (col, &q) in active.iter().enumerate() {
+                let dst = &mut p_act_t[col * n..(col + 1) * n];
+                dst.copy_from_slice(&p_reg[q]);
+            }
+            let ap_slice = &mut ap_all_t[..k_act * n];
+            apply_loro_operator_batch(
+                &panel,
+                m1,
+                n,
+                &regions,
+                &active,
+                &q_t_f32,
+                c_eff,
+                delta_f32,
+                &p_act_t[..k_act * n],
+                can_gpu_pcg_step4,
+                gpu_panel_arg,
+                &pool,
+                &mut w_all,
+                &mut gpu_v_rm_step4,
+                &mut gpu_y_f64_step4,
+                ap_slice,
+            );
+
+            let mut next_active = Vec::with_capacity(k_act);
+            for (col, &q) in active.iter().enumerate() {
+                let ap = &ap_slice[col * n..(col + 1) * n];
+                let p_q = &p_reg[q];
+                let denom: f64 = p_q
+                    .iter()
+                    .zip(ap.iter())
+                    .map(|(&a, &b)| (a as f64) * (b as f64))
+                    .sum();
+                if !denom.is_finite() || denom <= tiny {
+                    continue;
+                }
+                let alpha = (rz_old[q] / denom) as f32;
+                let x_q = &mut x_reg[q];
+                let r_q = &mut r_reg[q];
+                let mut rr_new = 0.0_f64;
+                for i in 0..n {
+                    x_q[i] += alpha * p_q[i];
+                    let ri = r_q[i] - alpha * ap[i];
+                    r_q[i] = ri;
+                    rr_new += (ri as f64) * (ri as f64);
+                }
+                iters_reg[q] += 1;
+                let rel_res = rr_new.sqrt() / y_norm;
+                last_rel_res[q] = rel_res;
+                if rel_res.is_finite() && rel_res <= pcg_tol {
+                    rec_converged[q] = true;
+                    continue;
+                }
+                if iters_reg[q] >= pcg_max_iter {
+                    continue;
+                }
+                let rz_new = if let Some(ref mut pr) = precond {
+                    let z_q = &mut z_reg[q];
+                    pr.apply(r_q, z_q)?;
+                    project_out_f32(&q_t_f32, c_eff, n, z_q);
+                    r_q.iter()
+                        .zip(z_q.iter())
+                        .map(|(&a, &b)| (a as f64) * (b as f64))
+                        .sum::<f64>()
+                } else {
+                    z_reg[q].copy_from_slice(r_q);
+                    rr_new
+                };
+                if !rz_new.is_finite() || rz_new <= tiny {
+                    continue;
+                }
+                let beta = (rz_new / rz_old[q].max(tiny)) as f32;
+                let z_q = &z_reg[q];
+                let p_mut = &mut p_reg[q];
+                for i in 0..n {
+                    p_mut[i] = z_q[i] + beta * p_mut[i];
+                }
+                rz_old[q] = rz_new;
+                next_active.push(q);
+            }
+            active = next_active;
+        }
+
+        // Verify true residual ||y_perp - A_q x_q||_2 / ||y_perp||_2 using the exact same operator.
+        let verify_regs: Vec<usize> = (0..n_regions)
+            .filter(|&q| rec_converged[q] && !true_converged[q])
+            .collect();
+        if verify_regs.is_empty() {
+            break;
+        }
+        let k_ver = verify_regs.len();
+        for (col, &q) in verify_regs.iter().enumerate() {
+            project_out_f32(&q_t_f32, c_eff, n, &mut x_reg[q]);
+            p_act_t[col * n..(col + 1) * n].copy_from_slice(&x_reg[q]);
+        }
+        let ax_slice = &mut ap_all_t[..k_ver * n];
+        apply_loro_operator_batch(
+            &panel,
+            m1,
+            n,
+            &regions,
+            &verify_regs,
+            &q_t_f32,
+            c_eff,
+            delta_f32,
+            &p_act_t[..k_ver * n],
+            can_gpu_pcg_step4,
+            gpu_panel_arg,
+            &pool,
+            &mut w_all,
+            &mut gpu_v_rm_step4,
+            &mut gpu_y_f64_step4,
+            ax_slice,
+        );
+
+        let mut restart_active = Vec::new();
+        for (col, &q) in verify_regs.iter().enumerate() {
+            let ax_q = &ax_slice[col * n..(col + 1) * n];
+            let r_q = &mut r_reg[q];
+            let mut true_rr = 0.0_f64;
+            for i in 0..n {
+                let diff = y_perp[i] - (ax_q[i] as f64);
+                r_q[i] = diff as f32;
+                true_rr += diff * diff;
+            }
+            let true_rel_res = true_rr.sqrt() / y_norm;
+            last_rel_res[q] = true_rel_res;
+            if true_rel_res.is_finite() && true_rel_res <= pcg_tol {
+                true_converged[q] = true;
+            } else if restart < MAX_RESIDUAL_RESTARTS && iters_reg[q] < pcg_max_iter {
+                rec_converged[q] = false;
+                let rz_new = if let Some(ref mut pr) = precond {
+                    let z_q = &mut z_reg[q];
+                    pr.apply(r_q, z_q)?;
+                    project_out_f32(&q_t_f32, c_eff, n, z_q);
+                    r_q.iter()
+                        .zip(z_q.iter())
+                        .map(|(&a, &b)| (a as f64) * (b as f64))
+                        .sum::<f64>()
+                } else {
+                    z_reg[q].copy_from_slice(r_q);
+                    true_rr
+                };
+                if rz_new.is_finite() && rz_new > tiny {
+                    p_reg[q].copy_from_slice(&z_reg[q]);
+                    rz_old[q] = rz_new;
+                    restart_active.push(q);
+                }
+            }
+        }
+        if restart_active.is_empty() {
+            break;
+        }
+        active = restart_active;
+    }
+    for q in 0..n_regions {
+        if !true_converged[q] {
+            return Err(format!(
+                "mflmm phenotype PCG failed true-residual verification for region {q} (iters={}/{pcg_max_iter}, true_rel_res={:.3e}, tol={pcg_tol:.3e}); increase pcg_max_iter or relax pcg_tol",
+                iters_reg[q],
+                last_rel_res[q]
+            ));
+        }
+    }
+    let pcg_solve_secs = t_pcg.elapsed().as_secs_f64();
+    let pcg_max_iters = iters_reg.iter().copied().max().unwrap_or(0);
+    let pcg_avg_iters =
+        (iters_reg.iter().sum::<usize>() as f64) / (n_regions.max(1) as f64);
+
+    // Free batched LORO-PCG scratch before Step 5.
+    drop(w_all);
+    drop(ap_all_t);
+
+    // Finalize per-region u_q (enforcing P_X u_q = u_q), y^T u_q, and scale sigma2_q = y^T u_q / df.
+    let mut u_regions_f64: Vec<Vec<f64>> = Vec::with_capacity(n_regions);
+    let mut y_dot_u_regions: Vec<f64> = Vec::with_capacity(n_regions);
+    let mut sigma2_regions: Vec<f64> = Vec::with_capacity(n_regions);
+    for q in 0..n_regions {
+        let mut u64: Vec<f64> = x_reg[q].iter().map(|&v| v as f64).collect();
+        project_out_f64(&q_t_f64, c_eff, n, &mut u64);
+        let y_dot_u: f64 = y_perp
+            .iter()
+            .zip(u64.iter())
+            .map(|(&a, &b)| a * b)
+            .sum();
+        if !y_dot_u.is_finite() || y_dot_u <= 0.0 {
+            return Err(format!(
+                "mflmm phenotype PCG produced non-positive quadratic form for region {q} (y^T u = {y_dot_u:.3e})"
+            ));
+        }
+        let s2 = (y_dot_u / df).max(1e-12);
+        u_regions_f64.push(u64);
+        y_dot_u_regions.push(y_dot_u);
+        sigma2_regions.push(s2);
+    }
+
+    // Step 5a: Empirical non-panel real-SNP tail weight calibration (~0.05s).
+    // Real LD-structured SNPs project differently onto tail eigenvalues than isotropic
+    // Rademacher noise; solving 32 strided non-panel SNPs with exact PCG aligns background
+    // lambda_GC with Exact LMM / FvLMM. Falls back to Rademacher probes on tiny panels.
+    let denom_r = precond.as_ref().map(|p| p.eff_rank()).unwrap_or(0);
+    let is_global_mode = regions_per_chr == 0;
+    let w_tail_exact_opt: Option<f64> = if denom_r > 0 && n > c_eff + denom_r {
+        let global_reg = [LoroRegion {
+            chrom: String::new(),
+            pos_end: i32::MAX,
+            panel_start: 0,
+            panel_end: 0,
+        }];
+        const N_EMP_TARGET: usize = 32;
+        const N_EMP_CAND: usize = 96;
+        let emp_offset = (stride / 2).max(1);
+        let emp_step = (m_total / N_EMP_CAND).max(1);
+        let mut emp_cands: Vec<usize> = Vec::with_capacity(N_EMP_CAND);
+        let mut c_idx = emp_offset % m_total;
+        while emp_cands.len() < N_EMP_CAND && c_idx < m_total {
+            if stride <= 1 || (c_idx % stride) != 0 {
+                emp_cands.push(c_idx);
+            }
+            c_idx += emp_step;
+        }
+
+        let mut emp_g_t: Vec<f32> = Vec::with_capacity(N_EMP_TARGET * n);
+        let mut k_emp = 0usize;
+        if !emp_cands.is_empty() {
+            rel_indices.clear();
+            if let Ok(packed_emp) = matrix.prepare_source_rows(&emp_cands, &mut rel_indices) {
+                for local_i in 0..emp_cands.len() {
+                    if k_emp >= N_EMP_TARGET {
+                        break;
+                    }
+                    let rel_row = rel_indices[local_i];
+                    let packed_row =
+                        &packed_emp[rel_row * bytes_per_snp..(rel_row + 1) * bytes_per_snp];
+                    if decode_and_qc_snp_row(
+                        packed_row,
+                        sample_idx,
+                        maf_min,
+                        miss_max,
+                        het_max,
+                        &mut row_scratch,
+                    )
+                    .is_some()
+                    {
+                        project_out_f32(&q_t_f32, c_eff, n, &mut row_scratch);
+                        let nrm = row_scratch
+                            .iter()
+                            .map(|&v| (v as f64) * (v as f64))
+                            .sum::<f64>()
+                            .sqrt();
+                        if nrm.is_finite() && nrm > 1e-10 {
+                            let inv = (1.0 / nrm) as f32;
+                            for v in row_scratch.iter_mut() {
+                                *v *= inv;
+                            }
+                            emp_g_t.extend_from_slice(&row_scratch);
+                            k_emp += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut emp_w_opt: Option<f64> = None;
+        if k_emp >= 4 {
+            let mut d_top_vec = vec![0.0_f64; k_emp];
+            let mut tail_norm2_vec = vec![0.0_f64; k_emp];
+            if let Some(ref p) = precond {
+                let u_t = p.eigenvectors_t_f32();
+                let mu = p.eigenvalues();
+                let mut z_emp = vec![0.0_f32; k_emp * denom_r];
+                unsafe {
+                    cblas_sgemm_dispatch(
+                        CBLAS_ROW_MAJOR,
+                        CBLAS_NO_TRANS,
+                        CBLAS_TRANS,
+                        k_emp as CblasInt,
+                        denom_r as CblasInt,
+                        n as CblasInt,
+                        1.0_f32,
+                        emp_g_t.as_ptr(),
+                        n as CblasInt,
+                        u_t.as_ptr(),
+                        n as CblasInt,
+                        0.0_f32,
+                        z_emp.as_mut_ptr(),
+                        denom_r as CblasInt,
+                    );
+                }
+                for j in 0..k_emp {
+                    let z_row = &z_emp[j * denom_r..(j + 1) * denom_r];
+                    let mut top_ss = 0.0_f64;
+                    let mut d_top = 0.0_f64;
+                    for k in 0..denom_r {
+                        let z2 = (z_row[k] as f64) * (z_row[k] as f64);
+                        top_ss += z2;
+                        d_top += z2 / (mu[k] + delta).max(1e-12);
+                    }
+                    d_top_vec[j] = d_top;
+                    tail_norm2_vec[j] = (1.0 - top_ss).max(0.0);
+                }
+            }
+            let emp_regs = vec![0usize; k_emp];
+            let (d_exact_emp, _) = batched_loro_pcg_quad_forms(
+                &panel,
+                m1,
+                n,
+                &global_reg,
+                &q_t_f32,
+                c_eff,
+                delta,
+                &mut precond,
+                &emp_g_t,
+                &emp_regs,
+                1e-3,
+                40,
+                &pool,
+                gpu_panel_arg,
+            )?;
+            let mut w_ratios: Vec<f64> = Vec::with_capacity(k_emp);
+            for j in 0..k_emp {
+                let tn2 = tail_norm2_vec[j];
+                let de = d_exact_emp[j];
+                let dt = d_top_vec[j];
+                if tn2 > 0.05 && de.is_finite() && de > dt {
+                    let w = (de - dt) / tn2;
+                    if w.is_finite() && w > 0.0 {
+                        w_ratios.push(w);
+                    }
+                }
+            }
+            if w_ratios.len() >= 4 {
+                w_ratios.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                emp_w_opt = Some(w_ratios[w_ratios.len() / 2]);
+            }
+        }
+
+        if emp_w_opt.is_some() {
+            emp_w_opt
+        } else {
+            // Fallback: 16-probe Rademacher Hutchinson trace on tail subspace.
+            const B_TAIL: usize = 16;
+            let mut probe_state = 0x4D46_4C4D_5441_494C_u64;
+            let mut probes_t = vec![0.0_f32; B_TAIL * n];
+            if let Some(ref p) = precond {
+                let u_t = p.eigenvectors_t_f32();
+                let mut coef = vec![0.0_f64; denom_r];
+                for b in 0..B_TAIL {
+                    let row = &mut probes_t[b * n..(b + 1) * n];
+                    for v in row.iter_mut() {
+                        *v = if (splitmix64(&mut probe_state) & 1) == 0 {
+                            1.0_f32
+                        } else {
+                            -1.0_f32
+                        };
+                    }
+                    for _ in 0..2 {
+                        project_out_f32(&q_t_f32, c_eff, n, row);
+                        for k in 0..denom_r {
+                            let u_row = &u_t[k * n..(k + 1) * n];
+                            let mut d = 0.0_f64;
+                            for i in 0..n {
+                                d += (u_row[i] as f64) * (row[i] as f64);
+                            }
+                            coef[k] = d;
+                        }
+                        for k in 0..denom_r {
+                            let c32 = coef[k] as f32;
+                            if c32 != 0.0_f32 {
+                                let u_row = &u_t[k * n..(k + 1) * n];
+                                for i in 0..n {
+                                    row[i] -= c32 * u_row[i];
+                                }
+                            }
+                        }
+                    }
+                    project_out_f32(&q_t_f32, c_eff, n, row);
+                    let nrm = row
+                        .iter()
+                        .map(|&v| (v as f64) * (v as f64))
+                        .sum::<f64>()
+                        .sqrt();
+                    if nrm.is_finite() && nrm > 1e-10 {
+                        let inv = (1.0 / nrm) as f32;
+                        for v in row.iter_mut() {
+                            *v *= inv;
+                        }
+                    }
+                }
+            }
+            let probe_regs = [0usize; B_TAIL];
+            let (probe_quads, _) = batched_loro_pcg_quad_forms(
+                &panel,
+                m1,
+                n,
+                &global_reg,
+                &q_t_f32,
+                c_eff,
+                delta,
+                &mut precond,
+                &probes_t,
+                &probe_regs,
+                1e-3,
+                40,
+                &pool,
+                gpu_panel_arg,
+            )?;
+            let valid_sum: f64 = probe_quads.iter().filter(|v| v.is_finite() && **v > 0.0).sum();
+            let valid_cnt = probe_quads.iter().filter(|v| v.is_finite() && **v > 0.0).count();
+            if valid_cnt > 0 {
+                Some(valid_sum / (valid_cnt as f64))
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Step 5b: Per-region matched Nyström spectral denominator d_{ny,-q}(g) =
+    // w_tail * ||g_perp||^2 - sum_k (w_tail - 1/(mu_k + delta)) * z_k^2.
+    struct RegionDenom {
+        v_mat_f32: Vec<f32>,
+        tail_minus_eig_w: Vec<f64>,
+        w_tail: f64,
+        min_denom_scale: f64,
+    }
+
+    let mut region_denoms: Vec<RegionDenom> = Vec::with_capacity(n_regions);
+    let mut lambda_gc_raw = 1.0_f64;
+    let mut cal_trim = 1.0_f64;
+    let mut lambda_gc_cal = 1.0_f64;
+    let mut loco_cal_g_t: Vec<f32> = Vec::new();
+    let mut loco_cal_regs: Vec<usize> = Vec::new();
+    let mut loco_cal_d_ny: Vec<f64> = Vec::new();
+    let mut loco_cal_d_top: Vec<f64> = Vec::new();
+    let mut loco_cal_d_tail: Vec<f64> = Vec::new();
+    let mut n_snps_tested = 0usize;
+    let mut scan_chi2_sub: Vec<(usize, f64)> = Vec::new();
+    let mut refined_chi2_map: std::collections::HashMap<usize, f64> = std::collections::HashMap::new();
+    let sub_chi2_stride: usize = (m_total / 65_536).max(1);
+    // Per-batch refinement candidate buffer cap (<= 48 MiB, exact preallocation; never a genome-wide cap).
+    const REFINE_CAND_BUDGET_BYTES: usize = 48 * 1024 * 1024;
+    let refine_cand_batch = (REFINE_CAND_BUDGET_BYTES / (n * std::mem::size_of::<f32>()).max(1))
+        .clamp(1, 256);
+    // Default: pure smooth Nyström spectral denominator (no hard-threshold refinement cliff).
+    // Optional opt-in via JANUSX_MFLMM_REFINE_THRESH (e.g. 19.5).
+    let refine_chisq_thresh: f64 = std::env::var("JANUSX_MFLMM_REFINE_THRESH")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(f64::INFINITY);
+    let mut gpu_scan_used = false;
+    let gpu_panel_used = gpu_panel.is_some();
+    let mut denom_u_t_owned: Vec<f32> = Vec::new();
+
+    let t_scan = Instant::now();
+
+    // Scoped immutable borrow of `precond` covering Step 5b and GPU/CPU scan RHS preparation.
+    {
+        let (denom_u_t_f32, mu_global) = if let Some(ref p) = precond {
+            (p.eigenvectors_t_f32(), p.eigenvalues())
+        } else {
+            (&[][..], &[][..])
+        };
+
+        // Project panel SNPs onto U_r only when needed (LORO mode).
+        // Since U_r = P U_r, G_raw * U_r == G_1 * U_r exactly.
+        let mut z_panel = if denom_r > 0 && !is_global_mode {
+            let mut zp = vec![0.0_f32; m1 * denom_r];
+            panel.mul_rhs_t(denom_u_t_f32, denom_r, &mut zp, &pool);
+            zp
+        } else {
+            Vec::new()
+        };
+
+        if denom_r > 0 {
+            let rem_df = (n.saturating_sub(c_eff + denom_r)).max(1) as f64;
+            let sum_mu_g: f64 = mu_global.iter().sum();
+            let mu_min_g = mu_global.last().copied().unwrap_or(0.0).max(0.0);
+            let mu_max_g = mu_global.first().copied().unwrap_or(0.0).max(0.0);
+            let lambda_tail_g = ((tr_k - sum_mu_g).max(0.0) / rem_df).min(mu_min_g);
+            let inv_t_g_fallback = 1.0 / (lambda_tail_g + delta).max(1e-12);
+            let w_tail_global = w_tail_exact_opt.unwrap_or(inv_t_g_fallback);
+
+            // Compute exact full-panel projection Z_full^T Z_full = m1 * U^T K_full U on U_r
+            // so LORO subtraction computes the algebraically exact PSD complement Gram matrix
+            // H_q = (Z_full^T Z_full - Z_q^T Z_q) / (m1 - m_q) = (1 / (m1 - m_q)) Z_{-q}^T Z_{-q}.
+            let z_full_tz_full = if !is_global_mode {
+                let mut zftz = vec![0.0_f32; denom_r * denom_r];
+                unsafe {
+                    cblas_sgemm_dispatch(
+                        CBLAS_ROW_MAJOR,
+                        CBLAS_TRANS,
+                        CBLAS_NO_TRANS,
+                        denom_r as CblasInt,
+                        denom_r as CblasInt,
+                        m1 as CblasInt,
+                        1.0_f32,
+                        z_panel.as_ptr(),
+                        denom_r as CblasInt,
+                        z_panel.as_ptr(),
+                        denom_r as CblasInt,
+                        0.0_f32,
+                        zftz.as_mut_ptr(),
+                        denom_r as CblasInt,
+                    );
+                }
+                zftz
+            } else {
+                Vec::new()
+            };
+            let mut zq_tzq = if !is_global_mode {
+                vec![0.0_f32; denom_r * denom_r]
+            } else {
+                Vec::new()
+            };
+            // First pass per region: form H_q = U^T K_{-q} U and w_tail_q.
+            let mut h_mats_f64: Vec<Vec<f64>> = Vec::with_capacity(n_regions);
+            let mut h_mats_f32: Vec<Vec<f32>> = Vec::with_capacity(n_regions);
+            let mut w_tails_q: Vec<f64> = Vec::with_capacity(n_regions);
+            let mut has_loro_reg = false;
+            for reg in regions.iter() {
+                let m_q = reg.panel_end.saturating_sub(reg.panel_start);
+                if m_q == 0 || m_q >= m1 {
+                    h_mats_f64.push(Vec::new());
+                    h_mats_f32.push(Vec::new());
+                    w_tails_q.push(w_tail_global);
+                } else {
+                    has_loro_reg = true;
+                    let z_q_ptr = unsafe { z_panel.as_ptr().add(reg.panel_start * denom_r) };
+                    unsafe {
+                        cblas_sgemm_dispatch(
+                            CBLAS_ROW_MAJOR,
+                            CBLAS_TRANS,
+                            CBLAS_NO_TRANS,
+                            denom_r as CblasInt,
+                            denom_r as CblasInt,
+                            m_q as CblasInt,
+                            1.0_f32,
+                            z_q_ptr,
+                            denom_r as CblasInt,
+                            z_q_ptr,
+                            denom_r as CblasInt,
+                            0.0_f32,
+                            zq_tzq.as_mut_ptr(),
+                            denom_r as CblasInt,
+                        );
+                    }
+                    let inv_m_minus = 1.0 / ((m1 - m_q) as f64);
+                    let mut h_mat = vec![0.0_f64; denom_r * denom_r];
+                    let mut h_mat_f32 = vec![0.0_f32; denom_r * denom_r];
+                    for i in 0..denom_r {
+                        for j in i..denom_r {
+                            let off_ij = i * denom_r + j;
+                            let off_ji = j * denom_r + i;
+                            let zf_avg = 0.5
+                                * ((z_full_tz_full[off_ij] as f64)
+                                    + (z_full_tz_full[off_ji] as f64));
+                            let zq_avg = 0.5 * ((zq_tzq[off_ij] as f64) + (zq_tzq[off_ji] as f64));
+                            let val = (zf_avg - zq_avg) * inv_m_minus;
+                            h_mat[off_ij] = val;
+                            h_mat[off_ji] = val;
+                            h_mat_f32[off_ij] = val as f32;
+                            h_mat_f32[off_ji] = val as f32;
+                        }
+                    }
+                    let (evals_q, _, _) = symmetric_eigh_f64_row_major(&h_mat, denom_r)?;
+                    let g_q_frob2 = panel.region_frob2(reg.panel_start, reg.panel_end);
+                    let tr_k_q = (g1_frob2 - g_q_frob2).max(0.0) * inv_m_minus;
+                    let sum_mu_q: f64 = evals_q.iter().map(|&e| e.max(0.0)).sum();
+                    let mu_min_q = evals_q.first().copied().unwrap_or(0.0).max(0.0);
+                    let lambda_tail_q = ((tr_k_q - sum_mu_q).max(0.0) / rem_df).min(mu_min_q);
+                    let w_tail_q = w_tail_global
+                        * ((lambda_tail_g + delta).max(1e-12) / (lambda_tail_q + delta).max(1e-12));
+                    h_mats_f64.push(h_mat);
+                    h_mats_f32.push(h_mat_f32);
+                    w_tails_q.push(w_tail_q);
+                }
+            }
+            // Compute exact block-Schur leakage Gram matrices R_q^T R_q where
+            // R_q = (I - U U^T) K_{-q} U = K_{-q} U - U H_q, streaming in sample blocks
+            // (<= 64 MiB temporary RAM even at N=500k, r=512).
+            let mut rtr_regions: Vec<Vec<f32>> = if !is_global_mode && has_loro_reg {
+                regions
+                    .iter()
+                    .map(|reg| {
+                        let m_q = reg.panel_end.saturating_sub(reg.panel_start);
+                        if m_q == 0 || m_q >= m1 {
+                            Vec::new()
+                        } else {
+                            vec![0.0_f32; denom_r * denom_r]
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !rtr_regions.is_empty() {
+                // Stream sample slices [s0..s1) with bounded 2-bit tiles (<= 32 MiB) and
+                // apply exact covariate projection via R_q^T R_q = R_raw^T R_raw - (Q^T R_raw)^T (Q^T R_raw).
+                let n_blk = ((32 * 1024 * 1024) / (denom_r * 4).max(1)).clamp(1, n.max(1));
+                let mut w_full_blk = vec![0.0_f32; n_blk * denom_r];
+                let mut r_blk = vec![0.0_f32; n_blk * denom_r];
+                let mut qtr_regions: Vec<Vec<f32>> = if c_eff > 0 {
+                    rtr_regions
+                        .iter()
+                        .map(|rtr| {
+                            if rtr.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![0.0_f32; c_eff * denom_r]
+                            }
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let mut tile_buf: Vec<f32> = Vec::new();
+                let mut s0 = 0usize;
+                while s0 < n {
+                    let nb = (n - s0).min(n_blk);
+                    let s1 = s0 + nb;
+                    let tile_rows = panel.tile_rows_for_width(nb);
+                    if tile_buf.len() < tile_rows * nb {
+                        tile_buf.resize(tile_rows * nb, 0.0_f32);
+                    }
+                    let mut blk_st = 0usize;
+                    while blk_st < m1 {
+                        let blk_ed = (blk_st + tile_rows).min(m1);
+                        let blk = blk_ed - blk_st;
+                        panel.decode_block_sample_slice(blk_st, blk_ed, s0, s1, &mut tile_buf, &pool);
+                        let beta_acc = if blk_st == 0 { 0.0_f32 } else { 1.0_f32 };
+                        unsafe {
+                            cblas_sgemm_dispatch(
+                                CBLAS_ROW_MAJOR,
+                                CBLAS_TRANS,
+                                CBLAS_NO_TRANS,
+                                nb as CblasInt,
+                                denom_r as CblasInt,
+                                blk as CblasInt,
+                                1.0_f32,
+                                tile_buf.as_ptr(),
+                                nb as CblasInt,
+                                z_panel.as_ptr().add(blk_st * denom_r),
+                                denom_r as CblasInt,
+                                beta_acc,
+                                w_full_blk.as_mut_ptr(),
+                                denom_r as CblasInt,
+                            );
+                        }
+                        blk_st = blk_ed;
+                    }
+                    for (q, reg) in regions.iter().enumerate() {
+                        if rtr_regions[q].is_empty() {
+                            continue;
+                        }
+                        let m_q = reg.panel_end - reg.panel_start;
+                        let inv_m_minus_f32 = 1.0_f32 / ((m1 - m_q) as f32);
+                        let mut r_st_b = reg.panel_start;
+                        while r_st_b < reg.panel_end {
+                            let r_ed_b = (r_st_b + tile_rows).min(reg.panel_end);
+                            let blk = r_ed_b - r_st_b;
+                            panel.decode_block_sample_slice(
+                                r_st_b,
+                                r_ed_b,
+                                s0,
+                                s1,
+                                &mut tile_buf,
+                                &pool,
+                            );
+                            let beta_acc = if r_st_b == reg.panel_start {
+                                0.0_f32
+                            } else {
+                                1.0_f32
+                            };
+                            unsafe {
+                                cblas_sgemm_dispatch(
+                                    CBLAS_ROW_MAJOR,
+                                    CBLAS_TRANS,
+                                    CBLAS_NO_TRANS,
+                                    nb as CblasInt,
+                                    denom_r as CblasInt,
+                                    blk as CblasInt,
+                                    1.0_f32,
+                                    tile_buf.as_ptr(),
+                                    nb as CblasInt,
+                                    z_panel.as_ptr().add(r_st_b * denom_r),
+                                    denom_r as CblasInt,
+                                    beta_acc,
+                                    r_blk.as_mut_ptr(),
+                                    denom_r as CblasInt,
+                                );
+                            }
+                            r_st_b = r_ed_b;
+                        }
+                        let blk_elems = nb * denom_r;
+                        for idx in 0..blk_elems {
+                            r_blk[idx] = (w_full_blk[idx] - r_blk[idx]) * inv_m_minus_f32;
+                        }
+                        unsafe {
+                            cblas_sgemm_dispatch(
+                                CBLAS_ROW_MAJOR,
+                                CBLAS_TRANS,
+                                CBLAS_NO_TRANS,
+                                nb as CblasInt,
+                                denom_r as CblasInt,
+                                denom_r as CblasInt,
+                                -1.0_f32,
+                                denom_u_t_f32.as_ptr().add(s0),
+                                n as CblasInt,
+                                h_mats_f32[q].as_ptr(),
+                                denom_r as CblasInt,
+                                1.0_f32,
+                                r_blk.as_mut_ptr(),
+                                denom_r as CblasInt,
+                            );
+                            cblas_sgemm_dispatch(
+                                CBLAS_ROW_MAJOR,
+                                CBLAS_TRANS,
+                                CBLAS_NO_TRANS,
+                                denom_r as CblasInt,
+                                denom_r as CblasInt,
+                                nb as CblasInt,
+                                1.0_f32,
+                                r_blk.as_ptr(),
+                                denom_r as CblasInt,
+                                r_blk.as_ptr(),
+                                denom_r as CblasInt,
+                                1.0_f32,
+                                rtr_regions[q].as_mut_ptr(),
+                                denom_r as CblasInt,
+                            );
+                            if c_eff > 0 {
+                                cblas_sgemm_dispatch(
+                                    CBLAS_ROW_MAJOR,
+                                    CBLAS_NO_TRANS,
+                                    CBLAS_NO_TRANS,
+                                    c_eff as CblasInt,
+                                    denom_r as CblasInt,
+                                    nb as CblasInt,
+                                    1.0_f32,
+                                    q_t_f32.as_ptr().add(s0),
+                                    n as CblasInt,
+                                    r_blk.as_ptr(),
+                                    denom_r as CblasInt,
+                                    1.0_f32,
+                                    qtr_regions[q].as_mut_ptr(),
+                                    denom_r as CblasInt,
+                                );
+                            }
+                        }
+                    }
+                    s0 = s1;
+                }
+                if c_eff > 0 {
+                    for q in 0..regions.len() {
+                        if rtr_regions[q].is_empty() {
+                            continue;
+                        }
+                        unsafe {
+                            cblas_sgemm_dispatch(
+                                CBLAS_ROW_MAJOR,
+                                CBLAS_TRANS,
+                                CBLAS_NO_TRANS,
+                                denom_r as CblasInt,
+                                denom_r as CblasInt,
+                                c_eff as CblasInt,
+                                -1.0_f32,
+                                qtr_regions[q].as_ptr(),
+                                denom_r as CblasInt,
+                                qtr_regions[q].as_ptr(),
+                                denom_r as CblasInt,
+                                1.0_f32,
+                                rtr_regions[q].as_mut_ptr(),
+                                denom_r as CblasInt,
+                            );
+                        }
+                    }
+                }
+            }
+            let mut s_mat = if !is_global_mode && has_loro_reg {
+                vec![0.0_f64; denom_r * denom_r]
+            } else {
+                Vec::new()
+            };
+            for (q, reg) in regions.iter().enumerate() {
+                let m_q = reg.panel_end.saturating_sub(reg.panel_start);
+                if m_q == 0 || m_q >= m1 {
+                    let tail_minus_eig_w: Vec<f64> = mu_global
+                        .iter()
+                        .map(|&mk| w_tail_global - 1.0 / (mk + delta).max(1e-12))
+                        .collect();
+                    let min_scale = 1.0 / (mu_max_g + delta).max(1e-12);
+                    region_denoms.push(RegionDenom {
+                        v_mat_f32: Vec::new(),
+                        tail_minus_eig_w,
+                        w_tail: w_tail_global,
+                        min_denom_scale: min_scale,
+                    });
+                } else {
+                    let w_tail_q = w_tails_q[q];
+                    let h_mat = &h_mats_f64[q];
+                    let rtr = &rtr_regions[q];
+                    for i in 0..denom_r {
+                        for j in i..denom_r {
+                            let off_ij = i * denom_r + j;
+                            let off_ji = j * denom_r + i;
+                            let rtr_avg = 0.5 * ((rtr[off_ij] as f64) + (rtr[off_ji] as f64));
+                            let diag_add = if i == j { delta } else { 0.0 };
+                            let val = h_mat[off_ij] + diag_add - w_tail_q * rtr_avg;
+                            s_mat[off_ij] = val;
+                            s_mat[off_ji] = val;
+                        }
+                    }
+                    let (s_evals, s_evecs, _) = symmetric_eigh_f64_row_major(&s_mat, denom_r)?;
+                    let delta_floor = delta.max(1e-12);
+                    let tail_minus_eig_w: Vec<f64> = s_evals
+                        .iter()
+                        .map(|&e| w_tail_q - 1.0 / e.max(delta_floor))
+                        .collect();
+                    let s_max = s_evals.last().copied().unwrap_or(delta_floor).max(delta_floor);
+                    let min_scale_q = 1.0 / s_max;
+                    let v_mat_f32: Vec<f32> = s_evecs.iter().map(|&v| v as f32).collect();
+                    region_denoms.push(RegionDenom {
+                        v_mat_f32,
+                        tail_minus_eig_w,
+                        w_tail: w_tail_q,
+                        min_denom_scale: min_scale_q,
+                    });
+                }
+            }
+        } else {
+            let gamma_fallback = (1.0 / (1.0 + delta)).max(1e-6);
+            for _ in 0..n_regions {
+                region_denoms.push(RegionDenom {
+                    v_mat_f32: Vec::new(),
+                    tail_minus_eig_w: Vec::new(),
+                    w_tail: gamma_fallback,
+                    min_denom_scale: gamma_fallback,
+                });
+            }
+        }
+
+        // In LORO/LOCO mode, collect out-of-region panel SNPs for purely genotype-based
+        // Schur-complement denominator calibration (d_exact / d_ny_raw) and diagnostic lambda_GC.
+        // Never apply phenotype-based genomic control (cal_trim stays 1.0 in all modes).
+        if !is_global_mode {
+            const N_LOCO_CAL_TARGET: usize = 32;
+            let mut panel_chi2_raw: Vec<f64> = Vec::with_capacity(m1);
+            let mut z_rot_panel: Vec<f32> = Vec::new();
+            for (q, reg) in regions.iter().enumerate() {
+                if reg.panel_end <= reg.panel_start {
+                    continue;
+                }
+                let u_q = &u_regions_f64[q];
+                let s2_q = sigma2_regions[q];
+                let rd = &region_denoms[q];
+                let (r_st, r_ed) = (reg.panel_start, reg.panel_end);
+                let len_q = r_ed - r_st;
+                let quota_q = ((((len_q as f64) * (N_LOCO_CAL_TARGET as f64)) / (m1.max(1) as f64))
+                    .round()
+                    .max(1.0) as usize)
+                    .min(len_q);
+                let mut picked_q = 0usize;
+                let mut next_cal_idx = if quota_q > 0 {
+                    (len_q / 2) / quota_q
+                } else {
+                    usize::MAX
+                };
+                let use_rot = denom_r > 0 && !rd.v_mat_f32.is_empty();
+                if use_rot {
+                    z_rot_panel.resize(len_q * denom_r, 0.0_f32);
+                    unsafe {
+                        let z_src = z_panel.as_ptr().add(r_st * denom_r);
+                        cblas_sgemm_dispatch(
+                            CBLAS_ROW_MAJOR,
+                            CBLAS_NO_TRANS,
+                            CBLAS_NO_TRANS,
+                            len_q as CblasInt,
+                            denom_r as CblasInt,
+                            denom_r as CblasInt,
+                            1.0_f32,
+                            z_src,
+                            denom_r as CblasInt,
+                            rd.v_mat_f32.as_ptr(),
+                            denom_r as CblasInt,
+                            0.0_f32,
+                            z_rot_panel.as_mut_ptr(),
+                            denom_r as CblasInt,
+                        );
+                    }
+                }
+                for (local_i, row_i) in (r_st..r_ed).enumerate() {
+                    let g_ss = panel.row_ss[row_i];
+                    if g_ss > 1e-10 {
+                        // u_q is orthogonal to Q, so g_raw^T u_q == (P g_raw)^T u_q.
+                        panel.decode_row_raw(row_i, &mut row_scratch);
+                        let mut dot = 0.0_f64;
+                        for i in 0..n {
+                            dot += (row_scratch[i] as f64) * u_q[i];
+                        }
+                        let (d_ny, d_top_val, d_tail_val) = if denom_r > 0 {
+                            let z_row = if use_rot {
+                                &z_rot_panel[local_i * denom_r..(local_i + 1) * denom_r]
+                            } else {
+                                &z_panel[row_i * denom_r..(row_i + 1) * denom_r]
+                            };
+                            let mut quad = 0.0_f64;
+                            let mut top_ss = 0.0_f64;
+                            for k in 0..denom_r {
+                                let zv = z_row[k] as f64;
+                                let zv2 = zv * zv;
+                                top_ss += zv2;
+                                quad += rd.tail_minus_eig_w[k] * zv2;
+                            }
+                            let d_ny = (rd.w_tail * g_ss - quad).max(rd.min_denom_scale * g_ss);
+                            let d_top = (rd.w_tail * top_ss - quad).max(0.0);
+                            let d_tail = rd.w_tail * (g_ss - top_ss).max(0.0);
+                            (d_ny, d_top, d_tail)
+                        } else {
+                            (rd.w_tail * g_ss, 0.0, rd.w_tail * g_ss)
+                        };
+                        if local_i >= next_cal_idx
+                            && picked_q < quota_q
+                            && loco_cal_regs.len() < N_LOCO_CAL_TARGET
+                        {
+                            project_out_f32(&q_t_f32, c_eff, n, &mut row_scratch);
+                            loco_cal_g_t.extend_from_slice(&row_scratch);
+                            loco_cal_regs.push(q);
+                            loco_cal_d_ny.push(d_ny);
+                            loco_cal_d_top.push(d_top_val);
+                            loco_cal_d_tail.push(d_tail_val);
+                            picked_q += 1;
+                            next_cal_idx = if picked_q < quota_q {
+                                (picked_q * len_q + len_q / 2) / quota_q
+                            } else {
+                                usize::MAX
+                            };
+                        }
+                        let c2 = (dot * dot) / (s2_q * d_ny);
+                        if c2.is_finite() && c2 >= 0.0 {
+                            panel_chi2_raw.push(c2);
+                        }
+                    }
+                }
+            }
+            z_panel.clear();
+            z_panel.shrink_to_fit();
+            z_rot_panel.clear();
+            z_rot_panel.shrink_to_fit();
+
+            panel_chi2_raw
+                .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let n_p = panel_chi2_raw.len();
+            if n_p >= 10 {
+                let med_raw = panel_chi2_raw[n_p / 2];
+                lambda_gc_raw = med_raw / CHI2_DF1_MEDIAN;
+                lambda_gc_cal = lambda_gc_raw;
+            }
+        } else {
+            z_panel.clear();
+            z_panel.shrink_to_fit();
+        }
+
+        // Clone U_r^T for CPU scan only when GPU 2-bit fused scan is unavailable.
+        if denom_r > 0 && (gpu_ctx.is_none() || count_plan.is_none()) {
+            denom_u_t_owned = denom_u_t_f32.to_vec();
+        }
+    }
+
+    // Purely genotype-based out-of-region Schur-complement calibration for LORO/LOCO
+    // spectral denominators: removes the systematic downward bias of block-diagonal
+    // H_q = U^T K_{-q} U without using phenotype y.
+    if !is_global_mode && loco_cal_regs.len() >= 4 {
+        if let Ok((d_exact_cal, _)) = batched_loro_pcg_quad_forms(
+            &panel,
+            m1,
+            n,
+            &regions,
+            &q_t_f32,
+            c_eff,
+            delta,
+            &mut precond,
+            &loco_cal_g_t,
+            &loco_cal_regs,
+            1e-3,
+            60,
+            &pool,
+            gpu_panel_arg,
+        ) {
+            let mut ratios: Vec<f64> = Vec::with_capacity(loco_cal_regs.len());
+            let mut s11 = 0.0_f64;
+            let mut s12 = 0.0_f64;
+            let mut s22 = 0.0_f64;
+            let mut b1 = 0.0_f64;
+            let mut b2 = 0.0_f64;
+            for i in 0..loco_cal_regs.len() {
+                let de = d_exact_cal[i];
+                let dny = loco_cal_d_ny[i];
+                if de.is_finite() && de > 1e-12 && dny.is_finite() && dny > 1e-12 {
+                    let r_val = de / dny;
+                    if r_val.is_finite() && r_val > 0.25 && r_val < 4.0 {
+                        ratios.push(r_val);
+                        let f_top = (loco_cal_d_top[i] / dny).clamp(0.0, 1.5);
+                        let f_tail = (loco_cal_d_tail[i] / dny).clamp(0.0, 1.5);
+                        s11 += f_top * f_top;
+                        s12 += f_top * f_tail;
+                        s22 += f_tail * f_tail;
+                        b1 += f_top * r_val;
+                        b2 += f_tail * r_val;
+                    }
+                }
+            }
+            if ratios.len() >= 4 {
+                ratios.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let g_scale = ratios[ratios.len() / 2];
+                let has_top_basis = region_denoms
+                    .first()
+                    .map(|rd| !rd.tail_minus_eig_w.is_empty())
+                    .unwrap_or(false);
+                let mut a_top_g = g_scale;
+                let mut a_tail_g = g_scale;
+                let det = s11 * s22 - s12 * s12;
+                if has_top_basis && ratios.len() >= 6 && det > 1e-10 {
+                    let at = (s22 * b1 - s12 * b2) / det;
+                    let al = (-s12 * b1 + s11 * b2) / det;
+                    if at.is_finite()
+                        && al.is_finite()
+                        && at > 0.25
+                        && at < 4.0
+                        && al > 0.25
+                        && al < 4.0
+                    {
+                        a_top_g = at;
+                        a_tail_g = al;
+                    }
+                }
+                for rd in region_denoms.iter_mut() {
+                    let old_w_tail = rd.w_tail;
+                    let new_w_tail = old_w_tail * a_tail_g;
+                    for w in rd.tail_minus_eig_w.iter_mut() {
+                        let inv_eig = old_w_tail - *w;
+                        *w = new_w_tail - a_top_g * inv_eig;
+                    }
+                    rd.w_tail = new_w_tail;
+                    rd.min_denom_scale *= a_top_g.min(a_tail_g);
+                }
+                cal_trim = g_scale;
+                lambda_gc_cal = lambda_gc_raw / g_scale;
+            }
+        }
+    }
+    drop(loco_cal_g_t);
+    drop(loco_cal_regs);
+    drop(loco_cal_d_ny);
+    drop(loco_cal_d_top);
+    drop(loco_cal_d_tail);
+
+    // Step 6 + 7 (Single-Pass Direct Write): Stream all M_total SNPs to AsyncTsvWriter with
+    // inline windowed GPU/BLAS-3 PCG Wald refinement (zero temp file, zero 2nd TSV rewrite).
+    struct PendingCand {
+        byte_start: usize,
+        byte_end: usize,
+        bim_idx: usize,
+        q: usize,
+        af: f64,
+        miss: f64,
+        g_dot_u: f64,
+    }
+
+    const FMT_CHUNK: usize = 128;
+    const FLUSH_TEXT_BYTES: usize = 48 * 1024 * 1024;
+
+    let writer = AsyncTsvWriter::with_config(
+        out_tsv,
+        b"chrom\tpos\tsnp\tallele0\tallele1\taf\tmiss\tbeta\tse\tchisq\tpwald\n",
+        32 * 1024 * 1024,
+        8,
+    )?;
+    let mut pending_text: Vec<u8> = Vec::new();
+    let mut pending_cands: Vec<PendingCand> = Vec::new();
+    let mut pending_cand_g_t: Vec<f32> = Vec::new();
+    let mut refine_line_buf = String::with_capacity(160);
+    let mut n_refined = 0usize;
+    let mut refine_iter_sum = 0.0_f64;
+    let mut refine_secs = 0.0_f64;
+
+    let flush_pending = |pending_text: &mut Vec<u8>,
+                             pending_cands: &mut Vec<PendingCand>,
+                             pending_cand_g_t: &mut Vec<f32>,
+                             precond: &mut Option<NystromPreconditioner>,
+                             n_refined: &mut usize,
+                             refine_iter_sum: &mut f64,
+                             refine_secs: &mut f64,
+                             refine_line_buf: &mut String,
+                             refined_chi2_map: &mut std::collections::HashMap<usize, f64>|
+     -> Result<(), String> {
+        if pending_text.is_empty() && pending_cands.is_empty() {
+            return Ok(());
+        }
+        if pending_cands.is_empty() {
+            writer.send(std::mem::take(pending_text))?;
+            return Ok(());
+        }
+        let t_ref = Instant::now();
+        let cand_regions: Vec<usize> = pending_cands.iter().map(|c| c.q).collect();
+        let (d_exact_vec, avg_it) = batched_loro_pcg_quad_forms(
+            &panel,
+            m1,
+            n,
+            &regions,
+            &q_t_f32,
+            c_eff,
+            delta,
+            precond,
+            pending_cand_g_t,
+            &cand_regions,
+            1e-3,
+            60,
+            &pool,
+            gpu_panel_arg,
+        )?;
+        *refine_secs += t_ref.elapsed().as_secs_f64();
+        *n_refined += pending_cands.len();
+        *refine_iter_sum += avg_it * (pending_cands.len() as f64);
+
+        let mut out_buf = Vec::with_capacity(pending_text.len() + pending_cands.len() * 16);
+        let mut cursor = 0usize;
+        for (i, c) in pending_cands.iter().enumerate() {
+            if c.byte_start > cursor {
+                out_buf.extend_from_slice(&pending_text[cursor..c.byte_start]);
+            }
+            let d_exact = d_exact_vec[i];
+            let mut wrote_refined = false;
+            if d_exact.is_finite() && d_exact > 1e-12 {
+                let beta = c.g_dot_u / d_exact;
+                let rss_alt = (y_dot_u_regions[c.q] - c.g_dot_u * beta).max(1e-12);
+                let s2_alt = rss_alt / (df - 1.0).max(1.0);
+                let se = (s2_alt / d_exact).sqrt();
+                let chisq = (c.g_dot_u * c.g_dot_u) / (s2_alt * d_exact);
+                if chisq.is_finite() && chisq >= 0.0 {
+                    let pwald = chi2_sf_df1(chisq);
+                    let site = &bim[c.bim_idx];
+                    let snp_name = resolve_snp_name(&site.snp, &site.chrom, site.pos);
+                    refine_line_buf.clear();
+                    let _ = write!(
+                        refine_line_buf,
+                        "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4e}\t{:.4e}\n",
+                        site.chrom,
+                        site.pos,
+                        snp_name,
+                        site.ref_allele,
+                        site.alt_allele,
+                        c.af,
+                        c.miss,
+                        beta,
+                        se,
+                        chisq,
+                        pwald
+                    );
+                    out_buf.extend_from_slice(refine_line_buf.as_bytes());
+                    if (c.bim_idx % sub_chi2_stride) == 0 {
+                        refined_chi2_map.insert(c.bim_idx, chisq);
+                    }
+                    wrote_refined = true;
+                }
+            }
+            if !wrote_refined {
+                out_buf.extend_from_slice(&pending_text[c.byte_start..c.byte_end]);
+            }
+            cursor = c.byte_end;
+        }
+        if cursor < pending_text.len() {
+            out_buf.extend_from_slice(&pending_text[cursor..]);
+        }
+        writer.send(out_buf)?;
+        pending_text.clear();
+        pending_cands.clear();
+        pending_cand_g_t.clear();
+        Ok(())
+    };
+
+    let mut row_start = 0usize;
+    let mut next_progress_emit = if progress_every > 0 {
+        progress_every
+    } else {
+        usize::MAX
+    };
+    if let Some(cb) = progress_cb {
+        cb(0, m_total)?;
+    }
+    let mut emit_progress = |done: usize| -> Result<(), String> {
+        if progress_every > 0 && done >= next_progress_emit {
+            if let Some(cb) = progress_cb {
+                cb(done.min(m_total), m_total)?;
+            }
+            while next_progress_emit <= done {
+                next_progress_emit = next_progress_emit.saturating_add(progress_every);
+            }
+        }
+        Ok(())
+    };
+
+    // Fast 2-bit GPU fused scan path for Global, LOCO, and LORO modes
+    // (zero f32 genotype decode for 99.99% of SNPs; 1-region active RHS cache keeps GPU RAM flat).
+    if denom_r > 0 {
+        if let (Some(ctx), Some(cplan)) = (gpu_ctx.as_deref(), count_plan.as_ref()) {
+            let gpu_scan_block = ((16 * 1024 * 1024) / bytes_per_snp.max(1)).clamp(2048, 16_384);
+            let mut kept_gpu_meta: Vec<(u32, usize, usize, f64, f64, f64)> =
+                Vec::with_capacity(gpu_scan_block);
+            let mut kept_row_idx_u32: Vec<u32> = Vec::with_capacity(gpu_scan_block);
+            let mut kept_luts: Vec<f32> = Vec::with_capacity(gpu_scan_block * 4);
+            let mut gpu_d_f64 = vec![0.0_f64; gpu_scan_block];
+            let mut gpu_proj_f32: Vec<f32> = Vec::new();
+            let mut u_rot_scratch: Vec<f32> = Vec::new();
+            let mut cand_scratch = vec![0.0_f32; n];
+            let mut active_gpu_reg: Option<(usize, Bed2BitRhsMatrix, Bed2BitRhsMatrix, usize)> =
+                None;
+            let n_f64 = n as f64;
+            let mut gpu_failed = false;
+
+            while row_start < m_total && !gpu_failed {
+                check_ctrlc()?;
+                let row_end = (row_start + gpu_scan_block).min(m_total);
+                let cur_rows = row_end - row_start;
+                let packed_block = matrix.read_source_range(row_start, row_end)?;
+
+                let qc_chunk = || -> Vec<Option<(u32, usize, usize, f64, f64, f64, [f32; 4])>> {
+                    (0..cur_rows)
+                        .into_par_iter()
+                        .map(|local_i| {
+                            let packed_row = &packed_block
+                                [local_i * bytes_per_snp..(local_i + 1) * bytes_per_snp];
+                            let (c0, c2, c3) = cplan.count_c023(packed_row);
+                            let n_obs = (c0 + c2 + c3) as usize;
+                            if n_obs == 0 {
+                                return None;
+                            }
+                            let miss = ((n - n_obs) as f64) / n_f64;
+                            if miss > miss_max {
+                                return None;
+                            }
+                            let n_obs_f = n_obs as f64;
+                            let sum_g = 2.0 * (c0 as f64) + (c2 as f64);
+                            let af = sum_g / (2.0 * n_obs_f);
+                            let maf = af.min(1.0 - af);
+                            if maf < maf_min {
+                                return None;
+                            }
+                            let het = (c2 as f64) / n_obs_f;
+                            if het > het_max {
+                                return None;
+                            }
+                            let mean = sum_g / n_obs_f;
+                            let sum_sq = 4.0 * (c0 as f64) + (c2 as f64);
+                            let var = (sum_sq / n_obs_f - mean * mean).max(0.0);
+                            if !var.is_finite() || var <= 1e-8 {
+                                return None;
+                            }
+                            let g_ss = var * n_obs_f;
+                            let lut4 = [
+                                (2.0 - mean) as f32,
+                                0.0_f32,
+                                (1.0 - mean) as f32,
+                                (-mean) as f32,
+                            ];
+                            let bim_idx = row_start + local_i;
+                            let q = if is_global_mode {
+                                0
+                            } else {
+                                let site = &bim[bim_idx];
+                                resolve_loro_region(
+                                    &region_lookup,
+                                    &site.chrom,
+                                    site.pos,
+                                    fallback_region_id,
+                                )
+                            };
+                            Some((local_i as u32, bim_idx, q, af, miss, g_ss, lut4))
+                        })
+                        .collect()
+                };
+                let qc_res = if let Some(ref tp) = pool {
+                    tp.install(qc_chunk)
+                } else {
+                    qc_chunk()
+                };
+
+                kept_gpu_meta.clear();
+                kept_row_idx_u32.clear();
+                kept_luts.clear();
+                for item in qc_res.into_iter().flatten() {
+                    let (local_u32, bim_idx, q, af, miss, g_ss, lut4) = item;
+                    kept_gpu_meta.push((local_u32, bim_idx, q, af, miss, g_ss));
+                    kept_row_idx_u32.push(local_u32);
+                    kept_luts.extend_from_slice(&lut4);
+                }
+                let n_kept = kept_gpu_meta.len();
+                if n_kept == 0 {
+                    row_start = row_end;
+                    emit_progress(row_start)?;
+                    continue;
+                }
+
+                let mut run_st = 0usize;
+                while run_st < n_kept {
+                    let q = kept_gpu_meta[run_st].2;
+                    let mut run_ed = run_st + 1;
+                    while run_ed < n_kept && kept_gpu_meta[run_ed].2 == q {
+                        run_ed += 1;
+                    }
+                    let run_len = run_ed - run_st;
+                    let rd = &region_denoms[q];
+                    let s2_q = sigma2_regions[q];
+                    let w_tail = rd.w_tail;
+                    let min_scale = rd.min_denom_scale;
+
+                    if active_gpu_reg.as_ref().map(|x| x.0) != Some(q) {
+                        let denom_u_t = precond
+                            .as_ref()
+                            .map(|p| p.eigenvectors_t_f32())
+                            .unwrap_or(&[]);
+                        let use_rot = !rd.v_mat_f32.is_empty();
+                        if use_rot {
+                            if u_rot_scratch.len() != n * denom_r {
+                                u_rot_scratch.resize(n * denom_r, 0.0_f32);
+                            }
+                            unsafe {
+                                cblas_sgemm_dispatch(
+                                    CBLAS_ROW_MAJOR,
+                                    CBLAS_TRANS,
+                                    CBLAS_NO_TRANS,
+                                    n as CblasInt,
+                                    denom_r as CblasInt,
+                                    denom_r as CblasInt,
+                                    1.0_f32,
+                                    denom_u_t.as_ptr(),
+                                    n as CblasInt,
+                                    rd.v_mat_f32.as_ptr(),
+                                    denom_r as CblasInt,
+                                    0.0_f32,
+                                    u_rot_scratch.as_mut_ptr(),
+                                    denom_r as CblasInt,
+                                );
+                            }
+                        }
+                        let u_q = &u_regions_f64[q];
+                        let mut pos_terms: Vec<(usize, f64)> = Vec::with_capacity(denom_r);
+                        let mut neg_terms: Vec<(usize, f64)> = Vec::new();
+                        for (k, &alpha_k) in rd.tail_minus_eig_w.iter().enumerate() {
+                            if alpha_k > 0.0 {
+                                pos_terms.push((k, alpha_k.sqrt()));
+                            } else if alpha_k < 0.0 {
+                                neg_terms.push((k, (-alpha_k).sqrt()));
+                            }
+                        }
+                        let k_pos_pad = pos_terms.len().max(2);
+                        let k_neg = neg_terms.len();
+                        let proj_cols = 1 + c_eff + k_neg;
+                        let mut u_pos_sub = vec![0.0_f32; n * k_pos_pad];
+                        let mut proj_sub = vec![0.0_f32; n * proj_cols];
+                        if use_rot {
+                            for i in 0..n {
+                                let u_row = &u_rot_scratch[i * denom_r..(i + 1) * denom_r];
+                                let dst_pos =
+                                    &mut u_pos_sub[i * k_pos_pad..(i + 1) * k_pos_pad];
+                                for (c, &(k, sqrt_a)) in pos_terms.iter().enumerate() {
+                                    dst_pos[c] = ((u_row[k] as f64) * sqrt_a) as f32;
+                                }
+                                let dst_proj =
+                                    &mut proj_sub[i * proj_cols..(i + 1) * proj_cols];
+                                dst_proj[0] = u_q[i] as f32;
+                                for c in 0..c_eff {
+                                    dst_proj[1 + c] = q_t_f32[c * n + i];
+                                }
+                                for (c, &(k, sqrt_neg)) in neg_terms.iter().enumerate() {
+                                    dst_proj[1 + c_eff + c] =
+                                        ((u_row[k] as f64) * sqrt_neg) as f32;
+                                }
+                            }
+                        } else {
+                            for i in 0..n {
+                                let dst_pos =
+                                    &mut u_pos_sub[i * k_pos_pad..(i + 1) * k_pos_pad];
+                                for (c, &(k, sqrt_a)) in pos_terms.iter().enumerate() {
+                                    dst_pos[c] =
+                                        ((denom_u_t[k * n + i] as f64) * sqrt_a) as f32;
+                                }
+                                let dst_proj =
+                                    &mut proj_sub[i * proj_cols..(i + 1) * proj_cols];
+                                dst_proj[0] = u_q[i] as f32;
+                                for c in 0..c_eff {
+                                    dst_proj[1 + c] = q_t_f32[c * n + i];
+                                }
+                                for (c, &(k, sqrt_neg)) in neg_terms.iter().enumerate() {
+                                    dst_proj[1 + c_eff + c] =
+                                        ((denom_u_t[k * n + i] as f64) * sqrt_neg) as f32;
+                                }
+                            }
+                        }
+                        match (
+                            ctx.prepare_rhs_with_sample_idx_f32(
+                                &u_pos_sub,
+                                n_fam,
+                                k_pos_pad,
+                                sample_identity,
+                                sample_idx,
+                            ),
+                            ctx.prepare_rhs_with_sample_idx_f32(
+                                &proj_sub,
+                                n_fam,
+                                proj_cols,
+                                sample_identity,
+                                sample_idx,
+                            ),
+                        ) {
+                            (Ok(rhs_u_sqrtw), Ok(rhs_proj)) => {
+                                active_gpu_reg = Some((q, rhs_u_sqrtw, rhs_proj, k_neg));
+                            }
+                            _ => {
+                                if run_st > 0 {
+                                    row_start = kept_gpu_meta[run_st].1;
+                                }
+                                gpu_failed = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    let (_, ref rhs_u_sqrtw, ref rhs_proj, k_neg) =
+                        *active_gpu_reg.as_ref().unwrap();
+                    let proj_cols = 1 + c_eff + k_neg;
+                    if gpu_proj_f32.len() < run_len * proj_cols {
+                        gpu_proj_f32.resize(run_len * proj_cols, 0.0_f32);
+                    }
+                    if ctx
+                        .fvlmm_fused_stats_f32(
+                            packed_block,
+                            bytes_per_snp,
+                            Some(&kept_row_idx_u32[run_st..run_ed]),
+                            &kept_luts[run_st * 4..run_ed * 4],
+                            run_len,
+                            n_fam,
+                            rhs_u_sqrtw,
+                            rhs_proj,
+                            &mut gpu_d_f64[run_st..run_ed],
+                            &mut gpu_proj_f32[..run_len * proj_cols],
+                        )
+                        .is_err()
+                    {
+                        if run_st > 0 {
+                            row_start = kept_gpu_meta[run_st].1;
+                        }
+                        gpu_failed = true;
+                        break;
+                    }
+                    gpu_scan_used = true;
+
+                    let n_fmt_chunks = run_len.div_ceil(FMT_CHUNK);
+                    let format_gpu_chunks = || -> Vec<(
+                        String,
+                        usize,
+                        Vec<(usize, f64)>,
+                        Vec<(usize, usize, usize, f64)>,
+                    )> {
+                        (0..n_fmt_chunks)
+                            .into_par_iter()
+                            .map(|c_i| {
+                                let st = c_i * FMT_CHUNK;
+                                let ed = (st + FMT_CHUNK).min(run_len);
+                                let mut buf = String::with_capacity((ed - st) * 96);
+                                let mut sub_chi2 =
+                                    Vec::with_capacity((ed - st) / sub_chi2_stride + 1);
+                                let mut cands: Vec<(usize, usize, usize, f64)> = Vec::new();
+                                let mut local_tested = 0usize;
+                                for loc in st..ed {
+                                    let idx = run_st + loc;
+                                    let (_local_u32, bim_idx, _q_i, af, miss, g_ss) =
+                                        kept_gpu_meta[idx];
+                                    let proj_row =
+                                        &gpu_proj_f32[loc * proj_cols..(loc + 1) * proj_cols];
+                                    let g_dot_u = proj_row[0] as f64;
+                                    let mut proj_ss = 0.0_f64;
+                                    for c in 0..c_eff {
+                                        let v = proj_row[1 + c] as f64;
+                                        proj_ss += v * v;
+                                    }
+                                    let g_perp_ss = (g_ss - proj_ss).max(0.0);
+                                    if g_perp_ss <= 1e-10 {
+                                        continue;
+                                    }
+                                    let mut d_neg = 0.0_f64;
+                                    for c in 0..k_neg {
+                                        let v = proj_row[1 + c_eff + c] as f64;
+                                        d_neg += v * v;
+                                    }
+                                    let d_ny = (w_tail * g_perp_ss - gpu_d_f64[idx] + d_neg)
+                                        .max(min_scale * g_perp_ss);
+                                    let eff_denom = d_ny;
+                                    let chisq = (g_dot_u * g_dot_u) / (s2_q * eff_denom);
+                                    if !chisq.is_finite() || chisq < 0.0 {
+                                        continue;
+                                    }
+                                    let beta = g_dot_u / eff_denom;
+                                    let se = (s2_q / eff_denom).sqrt();
+                                    let pwald = chi2_sf_df1(chisq);
+                                    let site = &bim[bim_idx];
+                                    let snp_name =
+                                        resolve_snp_name(&site.snp, &site.chrom, site.pos);
+                                    let line_start = buf.len();
+                                    let _ = write!(
+                                        buf,
+                                        "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4e}\t{:.4e}\n",
+                                        site.chrom,
+                                        site.pos,
+                                        snp_name,
+                                        site.ref_allele,
+                                        site.alt_allele,
+                                        af,
+                                        miss,
+                                        beta,
+                                        se,
+                                        chisq,
+                                        pwald
+                                    );
+                                    let line_end = buf.len();
+                                    if (bim_idx % sub_chi2_stride) == 0 {
+                                        sub_chi2.push((bim_idx, chisq));
+                                    }
+                                    if chisq >= refine_chisq_thresh {
+                                        cands.push((line_start, line_end, idx, g_dot_u));
+                                    }
+                                    local_tested += 1;
+                                }
+                                (buf, local_tested, sub_chi2, cands)
+                            })
+                            .collect()
+                    };
+                    let formatted = if let Some(ref tp) = pool {
+                        tp.install(format_gpu_chunks)
+                    } else {
+                        format_gpu_chunks()
+                    };
+                    let block_has_cands = formatted.iter().any(|(_, _, _, c)| !c.is_empty());
+                    if pending_cands.is_empty() && !block_has_cands {
+                        let total_bytes: usize = formatted.iter().map(|(b, _, _, _)| b.len()).sum();
+                        let mut direct_buf = Vec::with_capacity(total_bytes);
+                        for (buf, chunk_tested, sub_chi2, _) in formatted {
+                            scan_chi2_sub.extend_from_slice(&sub_chi2);
+                            direct_buf.extend_from_slice(buf.as_bytes());
+                            n_snps_tested += chunk_tested;
+                        }
+                        writer.send(direct_buf)?;
+                    } else {
+                        for (buf, chunk_tested, sub_chi2, cands) in formatted {
+                            scan_chi2_sub.extend_from_slice(&sub_chi2);
+                            let buf_bytes = buf.as_bytes();
+                            let mut buf_cursor = 0usize;
+                            for (line_start, line_end, idx, g_dot_u) in cands {
+                                if line_start > buf_cursor {
+                                    pending_text
+                                        .extend_from_slice(&buf_bytes[buf_cursor..line_start]);
+                                }
+                                if pending_cands.len() >= refine_cand_batch {
+                                    flush_pending(
+                                        &mut pending_text,
+                                        &mut pending_cands,
+                                        &mut pending_cand_g_t,
+                                        &mut precond,
+                                        &mut n_refined,
+                                        &mut refine_iter_sum,
+                                        &mut refine_secs,
+                                        &mut refine_line_buf,
+                                        &mut refined_chi2_map,
+                                    )?;
+                                }
+                                let cand_start = pending_text.len();
+                                pending_text.extend_from_slice(&buf_bytes[line_start..line_end]);
+                                let cand_end = pending_text.len();
+                                buf_cursor = line_end;
+                                let (local_u32, bim_idx, q_i, af, miss, _g_ss) =
+                                    kept_gpu_meta[idx];
+                                let li = local_u32 as usize;
+                                let packed_row =
+                                    &packed_block[li * bytes_per_snp..(li + 1) * bytes_per_snp];
+                                if decode_and_qc_snp_row(
+                                    packed_row,
+                                    sample_idx,
+                                    maf_min,
+                                    miss_max,
+                                    het_max,
+                                    &mut cand_scratch,
+                                )
+                                .is_some()
+                                {
+                                    if pending_cand_g_t.capacity() == 0 {
+                                        pending_cand_g_t.reserve_exact(refine_cand_batch * n);
+                                        pending_cands.reserve_exact(refine_cand_batch);
+                                    }
+                                    project_out_f32(&q_t_f32, c_eff, n, &mut cand_scratch);
+                                    pending_cands.push(PendingCand {
+                                        byte_start: cand_start,
+                                        byte_end: cand_end,
+                                        bim_idx,
+                                        q: q_i,
+                                        af,
+                                        miss,
+                                        g_dot_u,
+                                    });
+                                    pending_cand_g_t.extend_from_slice(&cand_scratch);
+                                }
+                                if pending_cands.len() >= refine_cand_batch
+                                    || pending_text.len() >= FLUSH_TEXT_BYTES
+                                {
+                                    flush_pending(
+                                        &mut pending_text,
+                                        &mut pending_cands,
+                                        &mut pending_cand_g_t,
+                                        &mut precond,
+                                        &mut n_refined,
+                                        &mut refine_iter_sum,
+                                        &mut refine_secs,
+                                        &mut refine_line_buf,
+                                        &mut refined_chi2_map,
+                                    )?;
+                                }
+                            }
+                            if buf_cursor < buf_bytes.len() {
+                                pending_text.extend_from_slice(&buf_bytes[buf_cursor..]);
+                            }
+                            n_snps_tested += chunk_tested;
+                        }
+                        if pending_cands.len() >= refine_cand_batch
+                            || pending_text.len() >= FLUSH_TEXT_BYTES
+                        {
+                            flush_pending(
+                                &mut pending_text,
+                                &mut pending_cands,
+                                &mut pending_cand_g_t,
+                                &mut precond,
+                                &mut n_refined,
+                                &mut refine_iter_sum,
+                                &mut refine_secs,
+                                &mut refine_line_buf,
+                                &mut refined_chi2_map,
+                            )?;
+                        }
+                    }
+                    run_st = run_ed;
+                }
+                if !gpu_failed {
+                    row_start = row_end;
+                    emit_progress(row_start)?;
+                }
+            }
+            if gpu_failed && denom_u_t_owned.is_empty() {
+                if let Some(ref p) = precond {
+                    denom_u_t_owned = p.eigenvectors_t_f32().to_vec();
+                }
+            }
+        }
+    }
+
+    // CPU fallback (or LORO mode) streaming scan from `row_start..m_total`.
+    if row_start < m_total {
+        // Cap CPU scan working buffers (decode_buf + g_block) at <= 64 MiB even at biobank N.
+        let scan_block = ((64 * 1024 * 1024) / (n * 8).max(1)).clamp(1, 4096);
+        let mut decode_buf = vec![0.0_f32; scan_block * n];
+        let mut g_block = vec![0.0_f32; scan_block * n];
+        let mut z_block = vec![0.0_f32; scan_block * denom_r.max(1)];
+        let mut z_rot_block = vec![0.0_f32; scan_block * denom_r.max(1)];
+        let mut kept_meta: Vec<(usize, usize, f64, f64, f64, f64)> = Vec::with_capacity(scan_block);
+        let mut kept_local_idx: Vec<usize> = Vec::with_capacity(scan_block);
+        while row_start < m_total {
+            check_ctrlc()?;
+            let row_end = (row_start + scan_block).min(m_total);
+            let cur_rows = row_end - row_start;
+            let packed_block = matrix.read_source_range(row_start, row_end)?;
+
+            // Zero-allocation parallel decode directly into pre-allocated decode_buf.
+            let decode_slice = &mut decode_buf[..cur_rows * n];
+            let mut decode_chunk = || -> Vec<Option<(usize, usize, usize, f64, f64, f64, f64)>> {
+                decode_slice
+                    .par_chunks_mut(n)
+                    .enumerate()
+                    .map(|(local_i, g_buf)| {
+                        let bim_idx = row_start + local_i;
+                        let site = &bim[bim_idx];
+                        let packed_row =
+                            &packed_block[local_i * bytes_per_snp..(local_i + 1) * bytes_per_snp];
+                        let (af, miss, _het, _var) = decode_and_qc_snp_row(
+                            packed_row,
+                            sample_idx,
+                            maf_min,
+                            miss_max,
+                            het_max,
+                            g_buf,
+                        )?;
+                        let q = resolve_loro_region(
+                            &region_lookup,
+                            &site.chrom,
+                            site.pos,
+                            fallback_region_id,
+                        );
+                        let u_q = &u_regions_f64[q];
+                        let mut g_dot_u = 0.0_f64;
+                        let mut g_ss = 0.0_f64;
+                        for i in 0..n {
+                            let gv = g_buf[i] as f64;
+                            g_dot_u += gv * u_q[i];
+                            g_ss += gv * gv;
+                        }
+                        let mut proj_ss = 0.0_f64;
+                        for k in 0..c_eff {
+                            let q_row = &q_t_f64[k * n..(k + 1) * n];
+                            let mut qg = 0.0_f64;
+                            for i in 0..n {
+                                qg += q_row[i] * (g_buf[i] as f64);
+                            }
+                            proj_ss += qg * qg;
+                        }
+                        let g_perp_ss = (g_ss - proj_ss).max(0.0);
+                        if g_perp_ss <= 1e-10 {
+                            return None;
+                        }
+                        Some((local_i, bim_idx, q, af, miss, g_perp_ss, g_dot_u))
+                    })
+                    .collect()
+            };
+            let decoded = if let Some(ref tp) = pool {
+                tp.install(decode_chunk)
+            } else {
+                decode_chunk()
+            };
+
+            kept_meta.clear();
+            kept_local_idx.clear();
+            for item in decoded.into_iter().flatten() {
+                let (local_i, bim_idx, q, af, miss, g_perp_ss, g_dot_u) = item;
+                kept_local_idx.push(local_i);
+                kept_meta.push((bim_idx, q, af, miss, g_perp_ss, g_dot_u));
+            }
+            let n_kept = kept_meta.len();
+            if n_kept == 0 {
+                row_start = row_end;
+                emit_progress(row_start)?;
+                continue;
+            }
+
+            // Zero-copy when all rows pass QC; parallel compaction across threads otherwise.
+            let g_src: &[f32] = if n_kept == cur_rows {
+                &decode_buf[..n_kept * n]
+            } else {
+                let compact_slice = &mut g_block[..n_kept * n];
+                let mut compact_chunk = || {
+                    compact_slice
+                        .par_chunks_mut(n)
+                        .enumerate()
+                        .for_each(|(idx, dst)| {
+                            let src_i = kept_local_idx[idx];
+                            dst.copy_from_slice(&decode_buf[src_i * n..(src_i + 1) * n]);
+                        });
+                };
+                if let Some(ref tp) = pool {
+                    tp.install(compact_chunk);
+                } else {
+                    compact_chunk();
+                }
+                &g_block[..n_kept * n]
+            };
+
+            if denom_r > 0 {
+                unsafe {
+                    cblas_sgemm_dispatch(
+                        CBLAS_ROW_MAJOR,
+                        CBLAS_NO_TRANS,
+                        CBLAS_TRANS,
+                        n_kept as CblasInt,
+                        denom_r as CblasInt,
+                        n as CblasInt,
+                        1.0_f32,
+                        g_src.as_ptr(),
+                        n as CblasInt,
+                        denom_u_t_owned.as_ptr(),
+                        n as CblasInt,
+                        0.0_f32,
+                        z_block.as_mut_ptr(),
+                        denom_r as CblasInt,
+                    );
+                }
+                let mut run_st = 0usize;
+                while run_st < n_kept {
+                    let q = kept_meta[run_st].1;
+                    let mut run_ed = run_st + 1;
+                    while run_ed < n_kept && kept_meta[run_ed].1 == q {
+                        run_ed += 1;
+                    }
+                    let run_len = run_ed - run_st;
+                    let rd = &region_denoms[q];
+                    if !rd.v_mat_f32.is_empty() {
+                        unsafe {
+                            let z_src = z_block.as_ptr().add(run_st * denom_r);
+                            let z_dst = z_rot_block.as_mut_ptr().add(run_st * denom_r);
+                            cblas_sgemm_dispatch(
+                                CBLAS_ROW_MAJOR,
+                                CBLAS_NO_TRANS,
+                                CBLAS_NO_TRANS,
+                                run_len as CblasInt,
+                                denom_r as CblasInt,
+                                denom_r as CblasInt,
+                                1.0_f32,
+                                z_src,
+                                denom_r as CblasInt,
+                                rd.v_mat_f32.as_ptr(),
+                                denom_r as CblasInt,
+                                0.0_f32,
+                                z_dst,
+                                denom_r as CblasInt,
+                            );
+                        }
+                    } else {
+                        let off_st = run_st * denom_r;
+                        let off_ed = run_ed * denom_r;
+                        z_rot_block[off_st..off_ed].copy_from_slice(&z_block[off_st..off_ed]);
+                    }
+                    run_st = run_ed;
+                }
+            }
+
+            // Batched parallel formatting (1 String per 128 SNPs instead of 1 per SNP).
+            let n_fmt_chunks = n_kept.div_ceil(FMT_CHUNK);
+            let format_chunks =
+                || -> Vec<(String, usize, Vec<(usize, f64)>, Vec<(usize, usize, usize)>)> {
+                (0..n_fmt_chunks)
+                    .into_par_iter()
+                    .map(|c_i| {
+                        let st = c_i * FMT_CHUNK;
+                        let ed = (st + FMT_CHUNK).min(n_kept);
+                        let mut buf = String::with_capacity((ed - st) * 96);
+                        let mut sub_chi2 = Vec::with_capacity((ed - st) / sub_chi2_stride + 1);
+                        let mut cands: Vec<(usize, usize, usize)> = Vec::new();
+                        let mut local_tested = 0usize;
+                        for idx in st..ed {
+                            let (bim_idx, q, af, miss, g_perp_ss, g_dot_u) = kept_meta[idx];
+                            let site = &bim[bim_idx];
+                            let s2_q = sigma2_regions[q];
+                            let rd = &region_denoms[q];
+                            let d_ny = if denom_r > 0 {
+                                let z_row = &z_rot_block[idx * denom_r..(idx + 1) * denom_r];
+                                let mut quad = 0.0_f64;
+                                for k in 0..denom_r {
+                                    let zv = z_row[k] as f64;
+                                    quad += rd.tail_minus_eig_w[k] * zv * zv;
+                                }
+                                (rd.w_tail * g_perp_ss - quad).max(rd.min_denom_scale * g_perp_ss)
+                            } else {
+                                rd.w_tail * g_perp_ss
+                            };
+                            let eff_denom = d_ny;
+                            let chisq = (g_dot_u * g_dot_u) / (s2_q * eff_denom);
+                            if !chisq.is_finite() || chisq < 0.0 {
+                                continue;
+                            }
+                            let beta = g_dot_u / eff_denom;
+                            let se = (s2_q / eff_denom).sqrt();
+                            let pwald = chi2_sf_df1(chisq);
+                            let snp_name = resolve_snp_name(&site.snp, &site.chrom, site.pos);
+                            let line_start = buf.len();
+                            let _ = write!(
+                                buf,
+                                "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4e}\t{:.4e}\n",
+                                site.chrom,
+                                site.pos,
+                                snp_name,
+                                site.ref_allele,
+                                site.alt_allele,
+                                af,
+                                miss,
+                                beta,
+                                se,
+                                chisq,
+                                pwald
+                            );
+                            let line_end = buf.len();
+                            if (bim_idx % sub_chi2_stride) == 0 {
+                                sub_chi2.push((bim_idx, chisq));
+                            }
+                            if chisq >= refine_chisq_thresh {
+                                cands.push((line_start, line_end, idx));
+                            }
+                            local_tested += 1;
+                        }
+                        (buf, local_tested, sub_chi2, cands)
+                    })
+                    .collect()
+            };
+            let formatted = if let Some(ref tp) = pool {
+                tp.install(format_chunks)
+            } else {
+                format_chunks()
+            };
+            let block_has_cands = formatted.iter().any(|(_, _, _, c)| !c.is_empty());
+            if pending_cands.is_empty() && !block_has_cands {
+                let total_bytes: usize = formatted.iter().map(|(b, _, _, _)| b.len()).sum();
+                let mut direct_buf = Vec::with_capacity(total_bytes);
+                for (buf, chunk_tested, sub_chi2, _) in formatted {
+                    scan_chi2_sub.extend_from_slice(&sub_chi2);
+                    direct_buf.extend_from_slice(buf.as_bytes());
+                    n_snps_tested += chunk_tested;
+                }
+                writer.send(direct_buf)?;
+            } else {
+                let mut cpu_cand_scratch: Vec<f32> = Vec::new();
+                for (buf, chunk_tested, sub_chi2, cands) in formatted {
+                    scan_chi2_sub.extend_from_slice(&sub_chi2);
+                    let buf_bytes = buf.as_bytes();
+                    let mut buf_cursor = 0usize;
+                    for (line_start, line_end, idx) in cands {
+                        if line_start > buf_cursor {
+                            pending_text.extend_from_slice(&buf_bytes[buf_cursor..line_start]);
+                        }
+                        if pending_cands.len() >= refine_cand_batch {
+                            flush_pending(
+                                &mut pending_text,
+                                &mut pending_cands,
+                                &mut pending_cand_g_t,
+                                &mut precond,
+                                &mut n_refined,
+                                &mut refine_iter_sum,
+                                &mut refine_secs,
+                                &mut refine_line_buf,
+                                &mut refined_chi2_map,
+                            )?;
+                        }
+                        let cand_start = pending_text.len();
+                        pending_text.extend_from_slice(&buf_bytes[line_start..line_end]);
+                        let cand_end = pending_text.len();
+                        buf_cursor = line_end;
+                        if pending_cand_g_t.capacity() == 0 {
+                            pending_cand_g_t.reserve_exact(refine_cand_batch * n);
+                            pending_cands.reserve_exact(refine_cand_batch);
+                        }
+                        if cpu_cand_scratch.len() != n {
+                            cpu_cand_scratch.resize(n, 0.0_f32);
+                        }
+                        let (bim_idx, q, af, miss, _g_perp_ss, g_dot_u) = kept_meta[idx];
+                        cpu_cand_scratch.copy_from_slice(&g_src[idx * n..(idx + 1) * n]);
+                        project_out_f32(&q_t_f32, c_eff, n, &mut cpu_cand_scratch);
+                        pending_cands.push(PendingCand {
+                            byte_start: cand_start,
+                            byte_end: cand_end,
+                            bim_idx,
+                            q,
+                            af,
+                            miss,
+                            g_dot_u,
+                        });
+                        pending_cand_g_t.extend_from_slice(&cpu_cand_scratch);
+                        if pending_cands.len() >= refine_cand_batch
+                            || pending_text.len() >= FLUSH_TEXT_BYTES
+                        {
+                            flush_pending(
+                                &mut pending_text,
+                                &mut pending_cands,
+                                &mut pending_cand_g_t,
+                                &mut precond,
+                                &mut n_refined,
+                                &mut refine_iter_sum,
+                                &mut refine_secs,
+                                &mut refine_line_buf,
+                                &mut refined_chi2_map,
+                            )?;
+                        }
+                    }
+                    if buf_cursor < buf_bytes.len() {
+                        pending_text.extend_from_slice(&buf_bytes[buf_cursor..]);
+                    }
+                    n_snps_tested += chunk_tested;
+                }
+                if pending_cands.len() >= refine_cand_batch
+                    || pending_text.len() >= FLUSH_TEXT_BYTES
+                {
+                    flush_pending(
+                        &mut pending_text,
+                        &mut pending_cands,
+                        &mut pending_cand_g_t,
+                        &mut precond,
+                        &mut n_refined,
+                        &mut refine_iter_sum,
+                        &mut refine_secs,
+                        &mut refine_line_buf,
+                        &mut refined_chi2_map,
+                    )?;
+                }
+            }
+            row_start = row_end;
+            emit_progress(row_start)?;
+        }
+    }
+
+    flush_pending(
+        &mut pending_text,
+        &mut pending_cands,
+        &mut pending_cand_g_t,
+        &mut precond,
+        &mut n_refined,
+        &mut refine_iter_sum,
+        &mut refine_secs,
+        &mut refine_line_buf,
+        &mut refined_chi2_map,
+    )?;
+    drop(gpu_panel);
+    drop(panel);
+    drop(pending_cand_g_t);
+    writer.finish()?;
+    if let Some(cb) = progress_cb {
+        cb(m_total, m_total)?;
+    }
+    let refine_avg_iters = if n_refined > 0 {
+        refine_iter_sum / (n_refined as f64)
+    } else {
+        0.0
+    };
+
+    if scan_chi2_sub.len() >= 10 {
+        let mut vals: Vec<f64> = scan_chi2_sub
+            .iter()
+            .map(|&(bim_idx, c)| refined_chi2_map.get(&bim_idx).copied().unwrap_or(c))
+            .collect();
+        vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let med = vals[vals.len() / 2];
+        let lam_scan = med / CHI2_DF1_MEDIAN;
+        if is_global_mode {
+            lambda_gc_raw = lam_scan;
+        }
+        lambda_gc_cal = lam_scan;
+    }
+
+    let scan_secs = t_scan.elapsed().as_secs_f64();
+    let total_secs = t_total.elapsed().as_secs_f64();
+
+    if stage_timing {
+        let gpu_tag = if gpu_scan_used {
+            gpu_ctx.as_deref().map(|c| c.backend_tag()).unwrap_or("gpu")
+        } else if gpu_panel_used {
+            "panel-gpu"
+        } else {
+            "cpu"
+        };
+        eprintln!(
+            "mflmm stage timing gpu={} n={} m_total={} m_tested={} m1={} regions={} h2={:.3} delta={:.3} nystrom_r={} (build={:.1}ms) pcg_iters=avg:{:.1}/max:{} ({:.2}s) w_tail={:.3} cal_trim={:.3} (lam_raw={:.3}->lam_cal={:.3}) refine={} ({:.1}it, {:.2}s) panel={:.2}s vc={:.2}s scan={:.2}s total={:.2}s",
+            gpu_tag,
+            n,
+            m_total,
+            n_snps_tested,
+            m1,
+            n_regions,
+            h2_hat,
+            delta,
+            nystrom_rank,
+            nystrom_build_ms,
+            pcg_avg_iters,
+            pcg_max_iters,
+            pcg_solve_secs,
+            w_tail_exact_opt.unwrap_or(0.0),
+            cal_trim,
+            lambda_gc_raw,
+            lambda_gc_cal,
+            n_refined,
+            refine_avg_iters,
+            refine_secs,
+            panel_secs,
+            vc_secs,
+            scan_secs,
+            total_secs
+        );
+    }
+
+    let reported_regions = if regions_per_chr == 0 {
+        1
+    } else {
+        regions.len().saturating_sub(1)
+    };
+    Ok(MflmmSummary {
+        n_samples: n,
+        n_snps_total: m_total,
+        n_snps_tested,
+        n_panel_snps: m1,
+        n_regions: reported_regions,
+        h2_hat,
+        delta,
+        sigma_g2,
+        sigma_e2,
+        nystrom_rank,
+        nystrom_build_ms,
+        pcg_max_iters,
+        pcg_avg_iters,
+        pcg_solve_secs,
+        cal_trim,
+        lambda_gc_raw,
+        lambda_gc_cal,
+        scan_secs,
+        total_secs,
+    })
+}
+
+/// Matrix-Free Full-Rank LORO-LMM GWAS (`-mflmm`) over PLINK `.bed/.bim/.fam`.
+#[pyfunction]
+#[pyo3(signature = (
+    bed_prefix,
+    sample_indices,
+    y,
+    x_cov,
+    out_tsv,
+    maf_min=0.02,
+    miss_max=0.05,
+    het_max=1.0,
+    max_panel_snps=50000,
+    regions_per_chr=0,
+    pcg_tol=1e-5,
+    pcg_max_iter=200,
+    threads=0,
+    progress_callback=None,
+    progress_every=0
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn mflmm_assoc_bed_to_tsv<'py>(
+    py: Python<'py>,
+    bed_prefix: String,
+    sample_indices: PyReadonlyArray1<'py, i64>,
+    y: PyReadonlyArray1<'py, f64>,
+    x_cov: PyReadonlyArray2<'py, f64>,
+    out_tsv: String,
+    maf_min: f64,
+    miss_max: f64,
+    het_max: f64,
+    max_panel_snps: usize,
+    regions_per_chr: usize,
+    pcg_tol: f64,
+    pcg_max_iter: usize,
+    threads: usize,
+    progress_callback: Option<Py<PyAny>>,
+    progress_every: usize,
+) -> PyResult<Py<PyDict>> {
+    let idx_slice = sample_indices.as_slice().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("mflmm sample_indices must be contiguous int64")
+    })?;
+    let y_slice = y.as_slice().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("mflmm y must be contiguous float64")
+    })?;
+    let x_shape = x_cov.shape();
+    let n_cov = if x_shape.len() == 2 { x_shape[1] } else { 0 };
+    let x_vec: Vec<f64> = if let Ok(sl) = x_cov.as_slice() {
+        sl.to_vec()
+    } else {
+        x_cov.as_array().iter().copied().collect()
+    };
+    let y_vec = y_slice.to_vec();
+    let sample_idx = parse_index_vec_i64(idx_slice, usize::MAX, "mflmm sample_indices")?;
+
+    let summary = py
+        .detach(|| {
+            let cb_bridge = |done: usize, total: usize| -> Result<(), String> {
+                if let Some(ref cb) = progress_callback {
+                    Python::attach(|py2| -> PyResult<()> {
+                        py2.check_signals()?;
+                        cb.call1(py2, (done, total))?;
+                        Ok(())
+                    })
+                    .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            };
+            let cb_opt: Option<&(dyn Fn(usize, usize) -> Result<(), String> + Sync)> =
+                if progress_callback.is_some() {
+                    Some(&cb_bridge)
+                } else {
+                    None
+                };
+            run_mflmm_bed_to_tsv_with_progress(
+                &bed_prefix,
+                &sample_idx,
+                &y_vec,
+                &x_vec,
+                n_cov,
+                &out_tsv,
+                maf_min,
+                miss_max,
+                het_max,
+                max_panel_snps,
+                regions_per_chr,
+                pcg_tol,
+                pcg_max_iter,
+                threads,
+                cb_opt,
+                progress_every,
+            )
+        })
+        .map_err(map_err_string_to_py)?;
+
+    let d = PyDict::new(py);
+    d.set_item("n_samples", summary.n_samples)?;
+    d.set_item("n_snps_total", summary.n_snps_total)?;
+    d.set_item("n_snps_tested", summary.n_snps_tested)?;
+    d.set_item("n_panel_snps", summary.n_panel_snps)?;
+    d.set_item("n_regions", summary.n_regions)?;
+    d.set_item("h2_hat", summary.h2_hat)?;
+    d.set_item("delta", summary.delta)?;
+    d.set_item("sigma_g2", summary.sigma_g2)?;
+    d.set_item("sigma_e2", summary.sigma_e2)?;
+    d.set_item("nystrom_rank", summary.nystrom_rank)?;
+    d.set_item("nystrom_build_ms", summary.nystrom_build_ms)?;
+    d.set_item("pcg_max_iters", summary.pcg_max_iters)?;
+    d.set_item("pcg_avg_iters", summary.pcg_avg_iters)?;
+    d.set_item("pcg_solve_secs", summary.pcg_solve_secs)?;
+    d.set_item("cal_trim", summary.cal_trim)?;
+    d.set_item("lambda_gc_raw", summary.lambda_gc_raw)?;
+    d.set_item("lambda_gc_cal", summary.lambda_gc_cal)?;
+    d.set_item("scan_secs", summary.scan_secs)?;
+    d.set_item("total_secs", summary.total_secs)?;
+    Ok(d.unbind())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, File};
+    use std::io::Write as IoWrite;
+    use std::sync::Mutex;
+
+    static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn mflmm_recovers_causal_peak_with_controlled_lambda_gc() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Generate a synthetic structured PLINK BED dataset (N=200, M=600 across 4 chromosomes)
+        // with strong population structure + 1 true causal SNP on chr2.
+        let n = 200usize;
+        let m = 600usize;
+        let bytes_per_snp = n.div_ceil(4);
+        let causal_snp = 225usize; // middle of chr2
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "janusx_mflmm_test_{}_{}",
+            std::process::id(),
+            0x5A17_u32
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let prefix = tmp_dir.join("sim");
+        let prefix_str = prefix.to_str().unwrap().to_string();
+
+        // Write .fam
+        {
+            let mut fam = File::create(format!("{prefix_str}.fam")).unwrap();
+            for i in 0..n {
+                writeln!(fam, "F{i} I{i} 0 0 0 -9").unwrap();
+            }
+        }
+        // Write .bim
+        {
+            let mut bim = File::create(format!("{prefix_str}.bim")).unwrap();
+            for j in 0..m {
+                let chr = (j / 150) + 1;
+                let pos = ((j % 150) + 1) * 1000;
+                writeln!(bim, "{chr}\tsnp_{j}\t0\t{pos}\tA\tG").unwrap();
+            }
+        }
+        // Write .bed and simulate phenotype y = pop_effect + causal_effect + noise
+        let mut state = 0x1234_5678_abcd_ef01_u64;
+        let mut next_u01 = || -> f64 { ((splitmix64(&mut state) >> 11) as f64) / ((1u64 << 53) as f64) };
+        let mut causal_g = vec![0.0_f64; n];
+        {
+            let mut bed = File::create(format!("{prefix_str}.bed")).unwrap();
+            bed.write_all(&[0x6c, 0x1b, 0x01]).unwrap();
+            for j in 0..m {
+                let mut pop_p = [0.5_f64; 4];
+                for p in pop_p.iter_mut() {
+                    *p = 0.15 + 0.70 * next_u01();
+                }
+                let mut row_bytes = vec![0u8; bytes_per_snp];
+                for i in 0..n {
+                    let pop = (i * 4) / n;
+                    let p = if j == causal_snp { 0.45 } else { pop_p[pop] };
+                    let g = usize::from(next_u01() < p) + usize::from(next_u01() < p);
+                    if j == causal_snp {
+                        causal_g[i] = g as f64;
+                    }
+                    let code: u8 = match g {
+                        0 => 0b11,
+                        1 => 0b10,
+                        _ => 0b00,
+                    };
+                    row_bytes[i / 4] |= code << ((i % 4) * 2);
+                }
+                bed.write_all(&row_bytes).unwrap();
+            }
+        }
+
+        let mut y = vec![0.0_f64; n];
+        for i in 0..n {
+            let pop = ((i * 4) / n) as f64;
+            let noise = (next_u01() - 0.5) * 1.6;
+            y[i] = (pop - 1.5) * 1.5 + 1.4 * causal_g[i] + noise;
+        }
+        let sample_idx: Vec<usize> = (0..n).collect();
+        let x_cov = vec![1.0_f64; n];
+        let out_tsv = tmp_dir.join("sim.mflmm.tsv");
+        let out_tsv_str = out_tsv.to_str().unwrap().to_string();
+
+        let summary = run_mflmm_bed_to_tsv(
+            &prefix_str,
+            &sample_idx,
+            &y,
+            &x_cov,
+            1,
+            &out_tsv_str,
+            0.02,
+            0.05,
+            1.0,
+            600,
+            2,
+            1e-5,
+            200,
+            2,
+        )
+        .expect("run_mflmm_bed_to_tsv should succeed");
+
+        assert!(summary.n_snps_tested >= 500);
+        assert!(summary.n_regions >= 4);
+        assert!(summary.h2_hat > 0.2);
+        assert!(summary.lambda_gc_cal > 0.6 && summary.lambda_gc_cal < 1.5);
+
+        // Verify the causal SNP is the top hit and beta^2/se^2 == chisq.
+        let content = fs::read_to_string(&out_tsv_str).unwrap();
+        let mut best_snp = String::new();
+        let mut best_p = 1.0_f64;
+        for line in content.lines().skip(1) {
+            let cols: Vec<&str> = line.split('\t').collect();
+            assert_eq!(cols.len(), 11);
+            let beta: f64 = cols[7].parse().unwrap();
+            let se: f64 = cols[8].parse().unwrap();
+            let chisq: f64 = cols[9].parse().unwrap();
+            let pval: f64 = cols[10].parse().unwrap();
+            let ratio = (beta / se).powi(2);
+            assert!(
+                (ratio - chisq).abs() <= 1e-2 * chisq.max(1.0),
+                "beta^2/se^2 ({ratio}) != chisq ({chisq})"
+            );
+            if pval < best_p {
+                best_p = pval;
+                best_snp = cols[2].to_string();
+            }
+        }
+        assert_eq!(
+            best_snp,
+            format!("snp_{causal_snp}"),
+            "expected causal SNP to be top hit, got {best_snp} (p={best_p:.3e})"
+        );
+        assert!(best_p < 1e-6, "causal SNP p-value too weak: {best_p:.3e}");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn mflmm_global_mode_subset_recovers_causal_peak_and_matches_gpu_cpu() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let n_fam = 200usize;
+        let m = 600usize;
+        let bytes_per_snp = n_fam.div_ceil(4);
+        let causal_snp = 225usize;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "janusx_mflmm_global_test_{}_{}",
+            std::process::id(),
+            0x9B23_u32
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let prefix = tmp_dir.join("sim");
+        let prefix_str = prefix.to_str().unwrap().to_string();
+
+        {
+            let mut fam = File::create(format!("{prefix_str}.fam")).unwrap();
+            for i in 0..n_fam {
+                writeln!(fam, "F{i} I{i} 0 0 0 -9").unwrap();
+            }
+        }
+        {
+            let mut bim = File::create(format!("{prefix_str}.bim")).unwrap();
+            for j in 0..m {
+                let chr = (j / 150) + 1;
+                let pos = ((j % 150) + 1) * 1000;
+                writeln!(bim, "{chr}\tsnp_{j}\t0\t{pos}\tA\tG").unwrap();
+            }
+        }
+        let mut state = 0x5678_1234_ef01_abcd_u64;
+        let mut next_u01 =
+            || -> f64 { ((splitmix64(&mut state) >> 11) as f64) / ((1u64 << 53) as f64) };
+        let mut causal_g = vec![0.0_f64; n_fam];
+        {
+            let mut bed = File::create(format!("{prefix_str}.bed")).unwrap();
+            bed.write_all(&[0x6c, 0x1b, 0x01]).unwrap();
+            for j in 0..m {
+                let mut pop_p = [0.5_f64; 4];
+                for p in pop_p.iter_mut() {
+                    *p = 0.15 + 0.70 * next_u01();
+                }
+                let mut row_bytes = vec![0u8; bytes_per_snp];
+                for i in 0..n_fam {
+                    let pop = (i * 4) / n_fam;
+                    let p = if j == causal_snp { 0.45 } else { pop_p[pop] };
+                    let g = usize::from(next_u01() < p) + usize::from(next_u01() < p);
+                    if j == causal_snp {
+                        causal_g[i] = g as f64;
+                    }
+                    let code: u8 = match g {
+                        0 => 0b11,
+                        1 => 0b10,
+                        _ => 0b00,
+                    };
+                    row_bytes[i / 4] |= code << ((i % 4) * 2);
+                }
+                bed.write_all(&row_bytes).unwrap();
+            }
+        }
+
+        // Non-identity sample subset (180 of 200 samples) to exercise subset scatter/gather & Bit2SubsetCountPlan.
+        let sample_idx: Vec<usize> = (0..n_fam).filter(|i| i % 10 != 3).collect();
+        let n = sample_idx.len();
+        let mut y = vec![0.0_f64; n];
+        for (idx, &sid) in sample_idx.iter().enumerate() {
+            let pop = ((sid * 4) / n_fam) as f64;
+            let noise = (next_u01() - 0.5) * 1.4;
+            y[idx] = (pop - 1.5) * 1.4 + 1.5 * causal_g[sid] + noise;
+        }
+        let x_cov = vec![1.0_f64; n];
+        let out_cpu = tmp_dir.join("sim_cpu.mflmm.tsv");
+        let out_gpu = tmp_dir.join("sim_gpu.mflmm.tsv");
+
+        let prev_env = std::env::var("JX_BED2BIT_GPU").ok();
+        std::env::set_var("JX_BED2BIT_GPU", "off");
+        let sum_cpu = run_mflmm_bed_to_tsv(
+            &prefix_str,
+            &sample_idx,
+            &y,
+            &x_cov,
+            1,
+            out_cpu.to_str().unwrap(),
+            0.02,
+            0.05,
+            1.0,
+            600,
+            0,
+            1e-5,
+            200,
+            2,
+        )
+        .expect("CPU global mflmm should succeed");
+
+        std::env::set_var("JX_BED2BIT_GPU", "force");
+        let gpu_res = run_mflmm_bed_to_tsv(
+            &prefix_str,
+            &sample_idx,
+            &y,
+            &x_cov,
+            1,
+            out_gpu.to_str().unwrap(),
+            0.02,
+            0.05,
+            1.0,
+            600,
+            0,
+            1e-5,
+            200,
+            2,
+        );
+        if let Some(v) = prev_env {
+            std::env::set_var("JX_BED2BIT_GPU", v);
+        } else {
+            std::env::remove_var("JX_BED2BIT_GPU");
+        }
+
+        assert_eq!(sum_cpu.n_regions, 1);
+        assert!(sum_cpu.n_snps_tested >= 500);
+
+        let parse_tsv = |path: &std::path::Path| -> (String, f64, Vec<(String, f64)>) {
+            let content = fs::read_to_string(path).unwrap();
+            let mut best_snp = String::new();
+            let mut best_p = 1.0_f64;
+            let mut rows = Vec::new();
+            for line in content.lines().skip(1) {
+                let cols: Vec<&str> = line.split('\t').collect();
+                let snp = cols[2].to_string();
+                let chisq: f64 = cols[9].parse().unwrap();
+                let pval: f64 = cols[10].parse().unwrap();
+                if pval < best_p {
+                    best_p = pval;
+                    best_snp = snp.clone();
+                }
+                rows.push((snp, chisq));
+            }
+            (best_snp, best_p, rows)
+        };
+
+        let (best_cpu, best_p_cpu, rows_cpu) = parse_tsv(&out_cpu);
+        assert_eq!(best_cpu, format!("snp_{causal_snp}"));
+        assert!(best_p_cpu < 1e-6);
+
+        if let Ok(sum_gpu) = gpu_res {
+            assert_eq!(sum_gpu.n_snps_tested, sum_cpu.n_snps_tested);
+            let (best_gpu, best_p_gpu, rows_gpu) = parse_tsv(&out_gpu);
+            assert_eq!(best_gpu, format!("snp_{causal_snp}"));
+            assert!(best_p_gpu < 1e-6);
+            assert_eq!(rows_gpu.len(), rows_cpu.len());
+            let mut max_rel = 0.0_f64;
+            for ((s_c, c_c), (s_g, c_g)) in rows_cpu.iter().zip(rows_gpu.iter()) {
+                assert_eq!(s_c, s_g);
+                let rel = (c_c - c_g).abs() / c_c.abs().max(1.0);
+                if rel > max_rel {
+                    max_rel = rel;
+                }
+            }
+            assert!(
+                max_rel < 5e-2,
+                "GPU vs CPU chisq drift too large: max_rel={max_rel:.3e}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn mflmm_cov_basis_is_scale_invariant() {
+        let n = 32usize;
+        let mut x_raw = Vec::with_capacity(n * 2);
+        let mut x_tiny = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let cov = (i as f64) - 15.5;
+            x_raw.push(1.0);
+            x_raw.push(cov);
+            x_tiny.push(1.0);
+            x_tiny.push(cov * 1e-13);
+        }
+        let (_q64_a, _q32_a, c_a) = build_orthonormal_cov_basis(&x_raw, n, 2);
+        let (_q64_b, _q32_b, c_b) = build_orthonormal_cov_basis(&x_tiny, n, 2);
+        assert_eq!(c_a, 2);
+        assert_eq!(c_b, 2, "scaling covariate by 1e-13 must not drop effective rank");
+    }
+
+    #[test]
+    fn mflmm_loro_unmapped_chr_uses_full_background_fallback() {
+        let mut panel_sites: Vec<(String, i32)> = Vec::new();
+        for i in 0..10 {
+            panel_sites.push(("1".to_string(), (i + 1) * 1000));
+        }
+        for i in 0..10 {
+            panel_sites.push(("2".to_string(), (i + 1) * 1000));
+        }
+        let (regions, lookup, fallback_id) = build_loro_regions(&panel_sites, 2).unwrap();
+        assert_eq!(regions[fallback_id].panel_start, 0);
+        assert_eq!(regions[fallback_id].panel_end, 0);
+
+        let r_chr1 = resolve_loro_region(&lookup, "1", 2000, fallback_id);
+        let r_chr2 = resolve_loro_region(&lookup, "2", 2000, fallback_id);
+        let r_chr3 = resolve_loro_region(&lookup, "3", 2000, fallback_id);
+        assert_eq!(regions[r_chr1].chrom, "1");
+        assert_eq!(regions[r_chr2].chrom, "2");
+        assert_eq!(
+            r_chr3, fallback_id,
+            "chromosome absent from panel must map to full-background fallback region"
+        );
+        assert_ne!(r_chr3, r_chr1);
+    }
+
+    #[test]
+    fn mflmm_pcg_rejects_zero_iter_and_nonconvergence() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "janusx_mflmm_pcg_err_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let prefix = tmp_dir.join("pcg_err");
+        let n = 36usize;
+        let m = 48usize;
+        let bytes_per_snp = (n + 3) / 4;
+
+        let mut fam = File::create(format!("{}.fam", prefix.display())).unwrap();
+        for i in 0..n {
+            writeln!(fam, "F{i} I{i} 0 0 1 -9").unwrap();
+        }
+        let mut bim = File::create(format!("{}.bim", prefix.display())).unwrap();
+        let mut bed = File::create(format!("{}.bed", prefix.display())).unwrap();
+        bed.write_all(&[0x6c, 0x1b, 0x01]).unwrap();
+        let mut rng = 0x51A7_BEEF_1234_5678_u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut g_mat = vec![0.0_f64; m * n];
+        for j in 0..m {
+            let chr = if j < m / 2 { 1 } else { 2 };
+            writeln!(bim, "{chr}\tsnp_{j}\t0\t{}\tA\tG", (j + 1) * 1000).unwrap();
+            let mut row = vec![0u8; bytes_per_snp];
+            for i in 0..n {
+                let code = match (next_u64() % 4) as u8 {
+                    0 => 0b00,
+                    1 | 2 => 0b10,
+                    _ => 0b11,
+                };
+                row[i / 4] |= code << (2 * (i % 4));
+                g_mat[j * n + i] = match code {
+                    0b00 => 2.0,
+                    0b10 => 1.0,
+                    _ => 0.0,
+                };
+            }
+            bed.write_all(&row).unwrap();
+        }
+        let mut y = vec![0.0_f64; n];
+        for i in 0..n {
+            let u = ((next_u64() % 10_000) as f64) / 10_000.0 - 0.5;
+            y[i] = 0.8 * g_mat[5 * n + i] + 0.5 * g_mat[20 * n + i] + u;
+        }
+        let sample_idx: Vec<usize> = (0..n).collect();
+        let x_cov = vec![1.0_f64; n];
+        let out_tsv = tmp_dir.join("out.tsv");
+
+        // 1) pcg_max_iter == 0 must fail immediately.
+        let err_zero = run_mflmm_bed_to_tsv(
+            prefix.to_str().unwrap(),
+            &sample_idx,
+            &y,
+            &x_cov,
+            1,
+            out_tsv.to_str().unwrap(),
+            0.01,
+            0.1,
+            1.0,
+            64,
+            0,
+            1e-4,
+            0,
+            1,
+        );
+        assert!(err_zero.is_err(), "pcg_max_iter=0 must return Err");
+
+        // 2) Unconverged phenotype PCG (1 iter with ultra-tight tol and no Nyström) must fail.
+        let err_nonconv = run_mflmm_bed_to_tsv(
+            prefix.to_str().unwrap(),
+            &sample_idx,
+            &y,
+            &x_cov,
+            1,
+            out_tsv.to_str().unwrap(),
+            0.01,
+            0.1,
+            1.0,
+            64,
+            0,
+            1e-12,
+            1,
+            1,
+        );
+        assert!(err_nonconv.is_err(), "unconverged PCG must return Err");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn mflmm_small_panel_matches_dense_gls_and_loro_exclusion() {
+        // Pure-Rust Cholesky / Gauss-Jordan solver for small N x N SPD matrix V = K + delta I.
+        fn solve_dense_linear(a_in: &[f64], b_in: &[f64], n: usize) -> Vec<f64> {
+            let mut a = a_in.to_vec();
+            let mut b = b_in.to_vec();
+            for col in 0..n {
+                let mut piv = col;
+                let mut best = a[col * n + col].abs();
+                for r in (col + 1)..n {
+                    let v = a[r * n + col].abs();
+                    if v > best {
+                        best = v;
+                        piv = r;
+                    }
+                }
+                if piv != col {
+                    for c in col..n {
+                        a.swap(col * n + c, piv * n + c);
+                    }
+                    b.swap(col, piv);
+                }
+                let diag = a[col * n + col];
+                for r in (col + 1)..n {
+                    let f = a[r * n + col] / diag;
+                    if f != 0.0 {
+                        for c in col..n {
+                            a[r * n + c] -= f * a[col * n + c];
+                        }
+                        b[r] -= f * b[col];
+                    }
+                }
+            }
+            let mut x = vec![0.0_f64; n];
+            for r in (0..n).rev() {
+                let mut s = b[r];
+                for c in (r + 1)..n {
+                    s -= a[r * n + c] * x[c];
+                }
+                x[r] = s / a[r * n + r];
+            }
+            x
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "janusx_mflmm_dense_gls_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let prefix = tmp_dir.join("dense_gls");
+        let n = 48usize;
+        let m = 80usize;
+        let bytes_per_snp = (n + 3) / 4;
+
+        let mut fam = File::create(format!("{}.fam", prefix.display())).unwrap();
+        for i in 0..n {
+            writeln!(fam, "F{i} I{i} 0 0 1 -9").unwrap();
+        }
+        let mut bim = File::create(format!("{}.bim", prefix.display())).unwrap();
+        let mut bed = File::create(format!("{}.bed", prefix.display())).unwrap();
+        bed.write_all(&[0x6c, 0x1b, 0x01]).unwrap();
+
+        let mut rng = 0xCAFE_BABE_9876_5432_u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut raw_g = vec![0.0_f64; m * n];
+        let mut chr_of_snp = vec![1usize; m];
+        for j in 0..m {
+            let chr = if j < m / 2 { 1 } else { 2 };
+            chr_of_snp[j] = chr;
+            writeln!(bim, "{chr}\tsnp_{j}\t0\t{}\tA\tG", (j + 1) * 1000).unwrap();
+            let mut row = vec![0u8; bytes_per_snp];
+            let p_alt = 0.2 + 0.5 * ((next_u64() % 1000) as f64 / 1000.0);
+            for i in 0..n {
+                let u1 = (next_u64() % 10_000) as f64 / 10_000.0;
+                let u2 = (next_u64() % 10_000) as f64 / 10_000.0;
+                let g_cnt = (if u1 < p_alt { 1 } else { 0 }) + (if u2 < p_alt { 1 } else { 0 });
+                let code = match g_cnt {
+                    2 => 0b00,
+                    1 => 0b10,
+                    _ => 0b11,
+                };
+                row[i / 4] |= code << (2 * (i % 4));
+                raw_g[j * n + i] = g_cnt as f64;
+            }
+            bed.write_all(&row).unwrap();
+        }
+
+        // Phenotype with polygenic background + causal SNP on chr1 (snp_10) + covariate.
+        let mut x_cov = Vec::with_capacity(n * 2);
+        let mut y = vec![0.0_f64; n];
+        for i in 0..n {
+            let c1 = ((i as f64) - 23.5) / 10.0;
+            x_cov.push(1.0);
+            x_cov.push(c1);
+            let mut poly = 0.0_f64;
+            for j in (0..m).step_by(4) {
+                poly += 0.12 * raw_g[j * n + i];
+            }
+            let eps = ((next_u64() % 10_000) as f64 / 10_000.0) - 0.5;
+            y[i] = 1.0 + 0.4 * c1 + poly + 1.5 * raw_g[10 * n + i] + eps;
+        }
+        let sample_idx: Vec<usize> = (0..n).collect();
+
+        // Build exact cGRM-scaled centered panel rows identical to MFLMM Step 1.
+        let mut centered_g = vec![0.0_f64; m * n];
+        let mut sum_var = 0.0_f64;
+        for j in 0..m {
+            let mean = raw_g[j * n..(j + 1) * n].iter().sum::<f64>() / (n as f64);
+            let mut var = 0.0_f64;
+            for i in 0..n {
+                let d = raw_g[j * n + i] - mean;
+                centered_g[j * n + i] = d;
+                var += d * d;
+            }
+            sum_var += var / (n as f64);
+        }
+        let inv_scale = 1.0 / (sum_var / (m as f64)).sqrt();
+        let (q_t_f64, _q_t_f32, c_eff) = build_orthonormal_cov_basis(&x_cov, n, 2);
+        let mut panel_g = vec![0.0_f64; m * n];
+        for j in 0..m {
+            let mut row: Vec<f64> = centered_g[j * n..(j + 1) * n]
+                .iter()
+                .map(|&v| v * inv_scale)
+                .collect();
+            project_out_f64(&q_t_f64, c_eff, n, &mut row);
+            panel_g[j * n..(j + 1) * n].copy_from_slice(&row);
+        }
+        let mut y_perp = y.clone();
+        project_out_f64(&q_t_f64, c_eff, n, &mut y_perp);
+        let df = (n - c_eff) as f64;
+
+        // Helper to compute exact dense GLS (beta, se, chisq, pwald) for a given delta and excluded chr.
+        let dense_gls_for_chr = |delta: f64, excl_chr: Option<usize>| -> Vec<(f64, f64, f64, f64)> {
+            let kept_panel: Vec<usize> = (0..m)
+                .filter(|&j| excl_chr.map_or(true, |ec| chr_of_snp[j] != ec))
+                .collect();
+            let m_used = kept_panel.len() as f64;
+            let mut v_mat = vec![0.0_f64; n * n];
+            for i in 0..n {
+                v_mat[i * n + i] = delta;
+            }
+            for &j in kept_panel.iter() {
+                let row = &panel_g[j * n..(j + 1) * n];
+                for a in 0..n {
+                    for b in 0..n {
+                        v_mat[a * n + b] += (row[a] * row[b]) / m_used;
+                    }
+                }
+            }
+            // Solve V u = y_perp (note P_perp K P_perp + delta I preserves P_perp subspace).
+            let mut u = solve_dense_linear(&v_mat, &y_perp, n);
+            project_out_f64(&q_t_f64, c_eff, n, &mut u);
+            let y_dot_u: f64 = y_perp.iter().zip(u.iter()).map(|(&a, &b)| a * b).sum();
+            let mut out = Vec::with_capacity(m);
+            for j in 0..m {
+                let mut g_perp = centered_g[j * n..(j + 1) * n].to_vec();
+                project_out_f64(&q_t_f64, c_eff, n, &mut g_perp);
+                let mut vg = solve_dense_linear(&v_mat, &g_perp, n);
+                project_out_f64(&q_t_f64, c_eff, n, &mut vg);
+                let g_dot_u: f64 = g_perp.iter().zip(u.iter()).map(|(&a, &b)| a * b).sum();
+                let d_exact: f64 = g_perp.iter().zip(vg.iter()).map(|(&a, &b)| a * b).sum();
+                let beta = g_dot_u / d_exact;
+                let rss_alt = (y_dot_u - g_dot_u * beta).max(1e-12);
+                let s2_alt = rss_alt / (df - 1.0);
+                let se = (s2_alt / d_exact).sqrt();
+                let chisq = (g_dot_u * g_dot_u) / (s2_alt * d_exact);
+                let pwald = chi2_sf_df1(chisq);
+                out.push((beta, se, chisq, pwald));
+            }
+            out
+        };
+
+        let parse_full_tsv = |path: &std::path::Path| -> Vec<(String, f64, f64, f64, f64)> {
+            let content = fs::read_to_string(path).unwrap();
+            let mut rows = Vec::new();
+            for line in content.lines().skip(1) {
+                let cols: Vec<&str> = line.split('\t').collect();
+                rows.push((
+                    cols[2].to_string(),
+                    cols[7].parse::<f64>().unwrap(),
+                    cols[8].parse::<f64>().unwrap(),
+                    cols[9].parse::<f64>().unwrap(),
+                    cols[10].parse::<f64>().unwrap(),
+                ));
+            }
+            rows
+        };
+
+        // Enable exact PCG denominator refinement on all SNPs for exact dense-GLS parity check.
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let prev_ref = std::env::var("JANUSX_MFLMM_REFINE_THRESH").ok();
+        let prev_gpu = std::env::var("JANUSX_DISABLE_GPU").ok();
+        std::env::set_var("JANUSX_MFLMM_REFINE_THRESH", "1e-9");
+        std::env::set_var("JANUSX_DISABLE_GPU", "1");
+
+        let out_global = tmp_dir.join("global.tsv");
+        let sum_global = run_mflmm_bed_to_tsv(
+            prefix.to_str().unwrap(),
+            &sample_idx,
+            &y,
+            &x_cov,
+            2,
+            out_global.to_str().unwrap(),
+            0.01,
+            0.1,
+            1.0,
+            100,
+            0,
+            1e-5,
+            200,
+            1,
+        )
+        .expect("global MFLMM failed");
+
+        let out_loco = tmp_dir.join("loco.tsv");
+        let sum_loco = run_mflmm_bed_to_tsv(
+            prefix.to_str().unwrap(),
+            &sample_idx,
+            &y,
+            &x_cov,
+            2,
+            out_loco.to_str().unwrap(),
+            0.01,
+            0.1,
+            1.0,
+            100,
+            1,
+            1e-5,
+            200,
+            1,
+        )
+        .expect("LOCO MFLMM failed");
+
+        // Restore env vars immediately.
+        match prev_ref {
+            Some(v) => std::env::set_var("JANUSX_MFLMM_REFINE_THRESH", v),
+            None => std::env::remove_var("JANUSX_MFLMM_REFINE_THRESH"),
+        }
+        match prev_gpu {
+            Some(v) => std::env::set_var("JANUSX_DISABLE_GPU", v),
+            None => std::env::remove_var("JANUSX_DISABLE_GPU"),
+        }
+
+        assert_eq!(sum_global.n_panel_snps, m);
+        assert_eq!(sum_global.n_regions, 1);
+        assert_eq!(sum_loco.n_regions, 2);
+
+        // 1) Verify Global mode matches exact dense GLS on all SNPs.
+        let ref_global = dense_gls_for_chr(sum_global.delta, None);
+        let rows_global = parse_full_tsv(&out_global);
+        assert_eq!(rows_global.len(), m);
+        for j in 0..m {
+            let (_snp, beta, se, chisq, pwald) = &rows_global[j];
+            let (rb, rse, rc, rp) = ref_global[j];
+            assert!(
+                (beta - rb).abs() < 2e-2 * rb.abs().max(1.0),
+                "global beta mismatch at snp_{j}: got={beta}, ref={rb}"
+            );
+            assert!(
+                (se - rse).abs() < 2e-2 * rse.abs().max(1.0),
+                "global se mismatch at snp_{j}: got={se}, ref={rse}"
+            );
+            assert!(
+                (chisq - rc).abs() < 3e-2 * rc.abs().max(1.0),
+                "global chisq mismatch at snp_{j}: got={chisq}, ref={rc}"
+            );
+            assert!(
+                (pwald - rp).abs() < 2e-2,
+                "global pwald mismatch at snp_{j}: got={pwald}, ref={rp}"
+            );
+        }
+
+        // 2) Verify LOCO mode matches exact dense LOCO-GLS (excluding each SNP's own chromosome).
+        let ref_loco_chr1 = dense_gls_for_chr(sum_loco.delta, Some(1));
+        let ref_loco_chr2 = dense_gls_for_chr(sum_loco.delta, Some(2));
+        let rows_loco = parse_full_tsv(&out_loco);
+        assert_eq!(rows_loco.len(), m);
+        for j in 0..m {
+            let (_snp, beta, se, chisq, pwald) = &rows_loco[j];
+            let (rb, rse, rc, rp) = if chr_of_snp[j] == 1 {
+                ref_loco_chr1[j]
+            } else {
+                ref_loco_chr2[j]
+            };
+            assert!(
+                (beta - rb).abs() < 2e-2 * rb.abs().max(1.0),
+                "LOCO beta mismatch at snp_{j} (chr{}): got={beta}, ref={rb}",
+                chr_of_snp[j]
+            );
+            assert!(
+                (se - rse).abs() < 2e-2 * rse.abs().max(1.0),
+                "LOCO se mismatch at snp_{j}: got={se}, ref={rse}"
+            );
+            assert!(
+                (chisq - rc).abs() < 3e-2 * rc.abs().max(1.0),
+                "LOCO chisq mismatch at snp_{j}: got={chisq}, ref={rc}"
+            );
+            assert!(
+                (pwald - rp).abs() < 2e-2,
+                "LOCO pwald mismatch at snp_{j}: got={pwald}, ref={rp}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn mflmm_cov_basis_is_translation_invariant() {
+        let n = 32usize;
+        let mut x_shifted = Vec::with_capacity(n * 2);
+        let mut x_const_dup = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let bit = if (i & 1) == 0 { 0.0 } else { 1.0 };
+            x_shifted.push(1.0);
+            x_shifted.push(bit + 1e12);
+            x_const_dup.push(1.0);
+            x_const_dup.push(5.0);
+        }
+        let (_q64_s, _q32_s, c_s) = build_orthonormal_cov_basis(&x_shifted, n, 2);
+        let (_q64_d, _q32_d, c_d) = build_orthonormal_cov_basis(&x_const_dup, n, 2);
+        assert_eq!(
+            c_s, 2,
+            "0/1 covariate shifted by +1e12 with intercept must retain rank 2"
+        );
+        assert_eq!(c_d, 1, "duplicate constant column must drop to rank 1");
+    }
+
+    #[test]
+    fn mflmm_loco_rejects_single_chr_and_interleaved_bim() {
+        // 1) Single-chromosome LOCO (regions_per_chr=1) must fail instead of splitting in half.
+        let single_chr: Vec<(String, i32)> = (0..12)
+            .map(|i| ("1".to_string(), (i + 1) * 1000))
+            .collect();
+        assert!(
+            build_loro_regions(&single_chr, 1).is_err(),
+            "single-chromosome LOCO must return Err"
+        );
+        // Single-chromosome LORO (regions_per_chr=2) is valid with non-empty complements.
+        let (loro_regs, _, fb_id) = build_loro_regions(&single_chr, 2).unwrap();
+        assert_eq!(loro_regs.len() - 1, 2);
+        assert_eq!(loro_regs[fb_id].panel_end, 0);
+
+        // 2) Interleaved chromosomes (chr1, chr2, chr1, chr2) must fail in LOCO and LORO.
+        let interleaved = vec![
+            ("1".to_string(), 1000),
+            ("2".to_string(), 1000),
+            ("1".to_string(), 2000),
+            ("2".to_string(), 2000),
+        ];
+        assert!(
+            build_loro_regions(&interleaved, 1).is_err(),
+            "interleaved BIM must return Err in LOCO"
+        );
+        assert!(
+            build_loro_regions(&interleaved, 2).is_err(),
+            "interleaved BIM must return Err in LORO"
+        );
+
+        // 3) Unsorted positions within a chromosome must fail in LORO (regions_per_chr >= 2).
+        let unsorted_pos = vec![
+            ("1".to_string(), 3000),
+            ("1".to_string(), 1000),
+            ("2".to_string(), 1000),
+            ("2".to_string(), 2000),
+        ];
+        assert!(
+            build_loro_regions(&unsorted_pos, 2).is_err(),
+            "unsorted physical positions within a chromosome must return Err in LORO"
+        );
+    }
+
+    #[test]
+    fn mflmm_default_approx_path_matches_dense_gls_and_tails() {
+        fn solve_dense_linear(a_in: &[f64], b_in: &[f64], n: usize) -> Vec<f64> {
+            let mut a = a_in.to_vec();
+            let mut b = b_in.to_vec();
+            for col in 0..n {
+                let mut piv = col;
+                let mut best = a[col * n + col].abs();
+                for r in (col + 1)..n {
+                    let v = a[r * n + col].abs();
+                    if v > best {
+                        best = v;
+                        piv = r;
+                    }
+                }
+                if piv != col {
+                    for c in col..n {
+                        a.swap(col * n + c, piv * n + c);
+                    }
+                    b.swap(col, piv);
+                }
+                let diag = a[col * n + col];
+                for r in (col + 1)..n {
+                    let f = a[r * n + col] / diag;
+                    if f != 0.0 {
+                        for c in col..n {
+                            a[r * n + c] -= f * a[col * n + c];
+                        }
+                        b[r] -= f * b[col];
+                    }
+                }
+            }
+            let mut x = vec![0.0_f64; n];
+            for r in (0..n).rev() {
+                let mut s = b[r];
+                for c in (r + 1)..n {
+                    s -= a[r * n + c] * x[c];
+                }
+                x[r] = s / a[r * n + r];
+            }
+            x
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "janusx_mflmm_approx_gls_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let prefix = tmp_dir.join("approx_gls");
+        let n = 64usize;
+        let m = 120usize;
+        let causal_snp = 15usize;
+        let bytes_per_snp = (n + 3) / 4;
+
+        let mut fam = File::create(format!("{}.fam", prefix.display())).unwrap();
+        for i in 0..n {
+            writeln!(fam, "F{i} I{i} 0 0 1 -9").unwrap();
+        }
+        let mut bim = File::create(format!("{}.bim", prefix.display())).unwrap();
+        let mut bed = File::create(format!("{}.bed", prefix.display())).unwrap();
+        bed.write_all(&[0x6c, 0x1b, 0x01]).unwrap();
+
+        let mut rng = 0x1357_9BDF_2468_ACE0_u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut raw_g = vec![0.0_f64; m * n];
+        let mut chr_of_snp = vec![1usize; m];
+        for j in 0..m {
+            let chr = if j < m / 2 { 1 } else { 2 };
+            chr_of_snp[j] = chr;
+            writeln!(bim, "{chr}\tsnp_{j}\t0\t{}\tA\tG", (j + 1) * 1000).unwrap();
+            let mut row = vec![0u8; bytes_per_snp];
+            let p_alt = 0.2 + 0.5 * ((next_u64() % 1000) as f64 / 1000.0);
+            for i in 0..n {
+                let u1 = (next_u64() % 10_000) as f64 / 10_000.0;
+                let u2 = (next_u64() % 10_000) as f64 / 10_000.0;
+                let g_cnt = (if u1 < p_alt { 1 } else { 0 }) + (if u2 < p_alt { 1 } else { 0 });
+                let code = match g_cnt {
+                    2 => 0b00,
+                    1 => 0b10,
+                    _ => 0b11,
+                };
+                row[i / 4] |= code << (2 * (i % 4));
+                raw_g[j * n + i] = g_cnt as f64;
+            }
+            bed.write_all(&row).unwrap();
+        }
+
+        let mut x_cov = Vec::with_capacity(n * 2);
+        let mut y = vec![0.0_f64; n];
+        for i in 0..n {
+            let c1 = ((i as f64) - 31.5) / 16.0;
+            x_cov.push(1.0);
+            x_cov.push(c1);
+            let mut poly = 0.0_f64;
+            for j in (0..m).step_by(5) {
+                poly += 0.10 * raw_g[j * n + i];
+            }
+            let eps = ((next_u64() % 10_000) as f64 / 10_000.0) - 0.5;
+            y[i] = 1.0 + 0.3 * c1 + poly + 1.8 * raw_g[causal_snp * n + i] + eps;
+        }
+        let sample_idx: Vec<usize> = (0..n).collect();
+
+        let mut centered_g = vec![0.0_f64; m * n];
+        let mut sum_var = 0.0_f64;
+        for j in 0..m {
+            let mean = raw_g[j * n..(j + 1) * n].iter().sum::<f64>() / (n as f64);
+            let mut var = 0.0_f64;
+            for i in 0..n {
+                let d = raw_g[j * n + i] - mean;
+                centered_g[j * n + i] = d;
+                var += d * d;
+            }
+            sum_var += var / (n as f64);
+        }
+        let inv_scale = 1.0 / (sum_var / (m as f64)).sqrt();
+        let (q_t_f64, _q_t_f32, c_eff) = build_orthonormal_cov_basis(&x_cov, n, 2);
+        let mut panel_g = vec![0.0_f64; m * n];
+        for j in 0..m {
+            let mut row: Vec<f64> = centered_g[j * n..(j + 1) * n]
+                .iter()
+                .map(|&v| v * inv_scale)
+                .collect();
+            project_out_f64(&q_t_f64, c_eff, n, &mut row);
+            panel_g[j * n..(j + 1) * n].copy_from_slice(&row);
+        }
+        let mut y_perp = y.clone();
+        project_out_f64(&q_t_f64, c_eff, n, &mut y_perp);
+        let df = (n - c_eff) as f64;
+
+        let dense_gls_for_chr = |delta: f64, excl_chr: Option<usize>| -> Vec<(f64, f64, f64, f64)> {
+            let kept_panel: Vec<usize> = (0..m)
+                .filter(|&j| excl_chr.map_or(true, |ec| chr_of_snp[j] != ec))
+                .collect();
+            let m_used = kept_panel.len() as f64;
+            let mut v_mat = vec![0.0_f64; n * n];
+            for i in 0..n {
+                v_mat[i * n + i] = delta;
+            }
+            for &j in kept_panel.iter() {
+                let row = &panel_g[j * n..(j + 1) * n];
+                for a in 0..n {
+                    for b in 0..n {
+                        v_mat[a * n + b] += (row[a] * row[b]) / m_used;
+                    }
+                }
+            }
+            let mut u = solve_dense_linear(&v_mat, &y_perp, n);
+            project_out_f64(&q_t_f64, c_eff, n, &mut u);
+            let y_dot_u: f64 = y_perp.iter().zip(u.iter()).map(|(&a, &b)| a * b).sum();
+            let mut out = Vec::with_capacity(m);
+            for j in 0..m {
+                let mut g_perp = centered_g[j * n..(j + 1) * n].to_vec();
+                project_out_f64(&q_t_f64, c_eff, n, &mut g_perp);
+                let mut vg = solve_dense_linear(&v_mat, &g_perp, n);
+                project_out_f64(&q_t_f64, c_eff, n, &mut vg);
+                let g_dot_u: f64 = g_perp.iter().zip(u.iter()).map(|(&a, &b)| a * b).sum();
+                let d_exact: f64 = g_perp.iter().zip(vg.iter()).map(|(&a, &b)| a * b).sum();
+                let beta = g_dot_u / d_exact;
+                // The default path reports a score test with the null variance.
+                // The opt-in refinement above is the separate alternative-model Wald test.
+                let s2_null = (y_dot_u / df).max(1e-12);
+                let se = (s2_null / d_exact).sqrt();
+                let chisq = (g_dot_u * g_dot_u) / (s2_null * d_exact);
+                let pwald = chi2_sf_df1(chisq);
+                out.push((beta, se, chisq, pwald));
+            }
+            out
+        };
+
+        let parse_full_tsv = |path: &std::path::Path| -> Vec<(String, f64, f64, f64, f64)> {
+            let content = fs::read_to_string(path).unwrap();
+            let mut rows = Vec::new();
+            for line in content.lines().skip(1) {
+                let cols: Vec<&str> = line.split('\t').collect();
+                rows.push((
+                    cols[2].to_string(),
+                    cols[7].parse::<f64>().unwrap(),
+                    cols[8].parse::<f64>().unwrap(),
+                    cols[9].parse::<f64>().unwrap(),
+                    cols[10].parse::<f64>().unwrap(),
+                ));
+            }
+            rows
+        };
+
+        // Run DEFAULT approximate spectral denominator path (NO refinement).
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let prev_ref = std::env::var("JANUSX_MFLMM_REFINE_THRESH").ok();
+        let prev_gpu = std::env::var("JANUSX_DISABLE_GPU").ok();
+        std::env::remove_var("JANUSX_MFLMM_REFINE_THRESH");
+        std::env::set_var("JANUSX_DISABLE_GPU", "1");
+
+        let out_loco = tmp_dir.join("loco_approx.tsv");
+        let sum_loco = run_mflmm_bed_to_tsv(
+            prefix.to_str().unwrap(),
+            &sample_idx,
+            &y,
+            &x_cov,
+            2,
+            out_loco.to_str().unwrap(),
+            0.01,
+            0.1,
+            1.0,
+            200,
+            1,
+            1e-5,
+            200,
+            1,
+        )
+        .expect("default approx LOCO MFLMM failed");
+
+        match prev_ref {
+            Some(v) => std::env::set_var("JANUSX_MFLMM_REFINE_THRESH", v),
+            None => std::env::remove_var("JANUSX_MFLMM_REFINE_THRESH"),
+        }
+        match prev_gpu {
+            Some(v) => std::env::set_var("JANUSX_DISABLE_GPU", v),
+            None => std::env::remove_var("JANUSX_DISABLE_GPU"),
+        }
+        drop(_env_guard);
+
+        let ref_chr1 = dense_gls_for_chr(sum_loco.delta, Some(1));
+        let ref_chr2 = dense_gls_for_chr(sum_loco.delta, Some(2));
+        let rows_loco = parse_full_tsv(&out_loco);
+        assert_eq!(rows_loco.len(), m);
+
+        let mut best_j = 0usize;
+        let mut best_p = 1.0_f64;
+        let mut thresh_mismatches = 0usize;
+        for j in 0..m {
+            let (_, _, _, chisq, pwald) = rows_loco[j];
+            let (_rb, _rse, rc, rp) = if chr_of_snp[j] == 1 {
+                ref_chr1[j]
+            } else {
+                ref_chr2[j]
+            };
+            if pwald < best_p {
+                best_p = pwald;
+                best_j = j;
+            }
+            assert!(
+                (chisq - rc).abs() < 0.25 * rc.abs().max(2.0),
+                "approx LOCO chisq drift too large at snp_{j}: got={chisq:.3}, ref={rc:.3}"
+            );
+            if (pwald < 1e-3) != (rp < 1e-3) {
+                thresh_mismatches += 1;
+            }
+        }
+        assert_eq!(best_j, causal_snp, "default approx LOCO must recover causal peak");
+        let (_rb, _rse, _rc, rp_causal) = ref_chr1[causal_snp];
+        let logp_got = -best_p.max(1e-300).log10();
+        let logp_ref = -rp_causal.max(1e-300).log10();
+        assert!(
+            (logp_got - logp_ref).abs() < 0.8,
+            "causal -log10(p) tail drift: got={logp_got:.2}, ref={logp_ref:.2}"
+        );
+        assert!(
+            thresh_mismatches <= 1,
+            "too many p<1e-3 threshold crossings vs dense LOCO-GLS: {thresh_mismatches}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn mflmm_null_phenotype_tail_calibration_with_kinship() {
+        // Multi-replicate null-phenotype test preserving kinship structure:
+        // y ~ N(0, h2 * K_{-chr1} + (1 - h2) * I), verifying chr1 SNPs have well-calibrated
+        // lambda_GC and p < 0.05 / p < 0.01 tails on the default approximate LOCO path.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "janusx_mflmm_null_tail_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let prefix = tmp_dir.join("null_tail");
+        let n = 64usize;
+        let n_chrs = 4usize;
+        let m_per_chr = 40usize;
+        let m = n_chrs * m_per_chr;
+        let bytes_per_snp = (n + 3) / 4;
+
+        let mut fam = File::create(format!("{}.fam", prefix.display())).unwrap();
+        for i in 0..n {
+            writeln!(fam, "F{i} I{i} 0 0 1 -9").unwrap();
+        }
+        let mut bim = File::create(format!("{}.bim", prefix.display())).unwrap();
+        let mut bed = File::create(format!("{}.bed", prefix.display())).unwrap();
+        bed.write_all(&[0x6c, 0x1b, 0x01]).unwrap();
+
+        let mut rng = 0x2468_ACE0_1357_9BDF_u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut raw_g = vec![0.0_f64; m * n];
+        for j in 0..m {
+            let chr = (j / m_per_chr) + 1;
+            writeln!(bim, "{chr}\tsnp_{j}\t0\t{}\tA\tG", (j % m_per_chr + 1) * 1000).unwrap();
+            let mut row = vec![0u8; bytes_per_snp];
+            let p_alt = 0.2 + 0.5 * ((next_u64() % 1000) as f64 / 1000.0);
+            for i in 0..n {
+                let u1 = (next_u64() % 10_000) as f64 / 10_000.0;
+                let u2 = (next_u64() % 10_000) as f64 / 10_000.0;
+                let g_cnt = (if u1 < p_alt { 1 } else { 0 }) + (if u2 < p_alt { 1 } else { 0 });
+                let code = match g_cnt {
+                    2 => 0b00,
+                    1 => 0b10,
+                    _ => 0b11,
+                };
+                row[i / 4] |= code << (2 * (i % 4));
+                raw_g[j * n + i] = g_cnt as f64;
+            }
+            bed.write_all(&row).unwrap();
+        }
+
+        let mut next_normal = || -> f64 {
+            let u1 = (((next_u64() % 999_999) + 1) as f64) / 1_000_000.0;
+            let u2 = ((next_u64() % 1_000_000) as f64) / 1_000_000.0;
+            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        };
+
+        // Pre-center background SNPs on chr2..chr4 (leave out chr1 completely from phenotype).
+        let mut bg_rows: Vec<Vec<f64>> = Vec::with_capacity(m - m_per_chr);
+        for j in m_per_chr..m {
+            let mean = raw_g[j * n..(j + 1) * n].iter().sum::<f64>() / (n as f64);
+            let std = (raw_g[j * n..(j + 1) * n]
+                .iter()
+                .map(|&v| (v - mean) * (v - mean))
+                .sum::<f64>()
+                / (n as f64))
+                .sqrt()
+                .max(1e-6);
+            bg_rows.push(
+                raw_g[j * n..(j + 1) * n]
+                    .iter()
+                    .map(|&v| (v - mean) / std)
+                    .collect(),
+            );
+        }
+        let m_bg = bg_rows.len() as f64;
+        let h2_true = 0.7_f64;
+        let g_scale_sim = (h2_true / m_bg).sqrt();
+        let e_scale_sim = (1.0 - h2_true).sqrt();
+        let sample_idx: Vec<usize> = (0..n).collect();
+        let x_cov = vec![1.0_f64; n];
+
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let prev_ref = std::env::var("JANUSX_MFLMM_REFINE_THRESH").ok();
+        let prev_gpu = std::env::var("JANUSX_DISABLE_GPU").ok();
+        std::env::remove_var("JANUSX_MFLMM_REFINE_THRESH");
+        std::env::set_var("JANUSX_DISABLE_GPU", "1");
+
+        let n_reps = 20usize;
+        let mut null_chr1_chi2: Vec<f64> = Vec::with_capacity(n_reps * m_per_chr);
+        let out_tsv = tmp_dir.join("null_rep.tsv");
+        for _rep in 0..n_reps {
+            let mut y = vec![0.0_f64; n];
+            for bg in bg_rows.iter() {
+                let b_j = next_normal() * g_scale_sim;
+                for i in 0..n {
+                    y[i] += b_j * bg[i];
+                }
+            }
+            for i in 0..n {
+                y[i] += next_normal() * e_scale_sim;
+            }
+            run_mflmm_bed_to_tsv(
+                prefix.to_str().unwrap(),
+                &sample_idx,
+                &y,
+                &x_cov,
+                1,
+                out_tsv.to_str().unwrap(),
+                0.01,
+                0.1,
+                1.0,
+                256,
+                1,
+                1e-5,
+                200,
+                1,
+            )
+            .expect("null LOCO replicate failed");
+            let content = fs::read_to_string(&out_tsv).unwrap();
+            for line in content.lines().skip(1) {
+                let cols: Vec<&str> = line.split('\t').collect();
+                if cols[0] == "1" {
+                    null_chr1_chi2.push(cols[9].parse::<f64>().unwrap());
+                }
+            }
+        }
+
+        match prev_ref {
+            Some(v) => std::env::set_var("JANUSX_MFLMM_REFINE_THRESH", v),
+            None => std::env::remove_var("JANUSX_MFLMM_REFINE_THRESH"),
+        }
+        match prev_gpu {
+            Some(v) => std::env::set_var("JANUSX_DISABLE_GPU", v),
+            None => std::env::remove_var("JANUSX_DISABLE_GPU"),
+        }
+        drop(_env_guard);
+
+        null_chr1_chi2.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let k = null_chr1_chi2.len();
+        let lam_gc = null_chr1_chi2[k / 2] / CHI2_DF1_MEDIAN;
+        let rate_05 = (null_chr1_chi2.iter().filter(|&&c| c > 3.841459).count() as f64) / (k as f64);
+        let rate_01 = (null_chr1_chi2.iter().filter(|&&c| c > 6.634897).count() as f64) / (k as f64);
+        assert!(
+            lam_gc > 0.75 && lam_gc < 1.25,
+            "null kinship LOCO lambda_GC out of range: {lam_gc:.3}"
+        );
+        assert!(
+            rate_05 < 0.085,
+            "null kinship LOCO p<0.05 tail inflated: {rate_05:.4}"
+        );
+        assert!(
+            rate_01 < 0.025,
+            "null kinship LOCO p<0.01 tail inflated: {rate_01:.4}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}

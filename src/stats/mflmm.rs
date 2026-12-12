@@ -1653,6 +1653,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
         Some(ctx) if want_gpu_panel => Some((ctx, gpu_panel.as_ref(), n_fam, sample_idx)),
         _ => None,
     };
+    let gpu_panel_stream_enabled = gpu_panel_arg.is_some();
     let panel_secs = t_panel.elapsed().as_secs_f64();
 
     // Build LORO regions.
@@ -4040,7 +4041,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
         };
         let panel_gpu_tag = if gpu_panel_used {
             "resident"
-        } else if gpu_panel_arg.is_some() {
+        } else if gpu_panel_stream_enabled {
             "stream"
         } else {
             "cpu"

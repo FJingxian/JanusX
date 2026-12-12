@@ -31,7 +31,7 @@ use crate::blas::{
 };
 use crate::cholesky::dense_cholesky_solve_col_major_vec;
 use crate::farmcpu::{
-    decode_packed_rows_to_sample_major, resolve_assoc_chrom_pos_metadata, BimSelectedFieldStream,
+    resolve_assoc_chrom_pos_metadata, BimSelectedFieldStream,
     FarmcpuPackedSource,
 };
 use crate::he::build_row_standardization_stats;
@@ -2856,6 +2856,48 @@ struct Stage1PrefetchedDiagXty {
     xty: Vec<f32>,
 }
 
+fn compute_row_std_norms_from_packed(
+    packed_slice: &[u8],
+    bytes_per_snp: usize,
+    row_flip: &[bool],
+    row_mean: &[f32],
+    row_inv_sd: &[f32],
+    row_indices: Option<&[usize]>,
+    sample_idx: &[usize],
+    count_plan: Option<&Bit2SubsetCountPlan>,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+    out_norms: &mut [f32],
+) {
+    let mut compute = || {
+        out_norms.par_iter_mut().enumerate().for_each(|(l, dst)| {
+            let src_row = row_indices.map(|r| r[l]).unwrap_or(l);
+            let row = &packed_slice[src_row * bytes_per_snp..(src_row + 1) * bytes_per_snp];
+            let lut = standardized_value_lut_algwas(row_flip[l], row_mean[l], row_inv_sd[l]);
+            let ss = if let Some(plan) = count_plan {
+                let (c0, c2, c3) = plan.count_c023(row);
+                let l0 = lut[0] as f64;
+                let l2 = lut[2] as f64;
+                let l3 = lut[3] as f64;
+                (c0 as f64) * l0 * l0 + (c2 as f64) * l2 * l2 + (c3 as f64) * l3 * l3
+            } else {
+                let mut acc = 0.0_f64;
+                for &sid in sample_idx {
+                    let code = (row[sid >> 2] >> ((sid & 3) * 2)) & 0b11;
+                    let v = lut[code as usize] as f64;
+                    acc += v * v;
+                }
+                acc
+            };
+            *dst = ss.max(0.0_f64).sqrt() as f32;
+        });
+    };
+    if let Some(tp) = pool {
+        tp.install(compute);
+    } else {
+        compute();
+    }
+}
+
 struct AlgwasPackedDesign<'a> {
     packed_backend: AlgwasPackedBackend<'a>,
     bytes_per_snp: usize,
@@ -2868,6 +2910,7 @@ struct AlgwasPackedDesign<'a> {
     row_maf: Vec<f32>,
     row_mean: Vec<f32>,
     row_inv_sd: Vec<f32>,
+    row_std_norm: Vec<f32>,
     row_indices: Option<Vec<usize>>,
     block_rows: usize,
     pool: Option<Arc<rayon::ThreadPool>>,
@@ -3142,28 +3185,6 @@ impl<'a> AlgwasPackedDesign<'a> {
         )
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn from_source(
-        packed_source: FarmcpuPackedSource<'a>,
-        n_samples_full: usize,
-        row_flip: Vec<bool>,
-        row_maf: Vec<f32>,
-        sample_idx: Vec<usize>,
-        row_indices: Option<Vec<usize>>,
-        threads: usize,
-    ) -> Result<Self, String> {
-        Self::from_backend_with_initial_scan(
-            AlgwasPackedBackend::Source(packed_source),
-            n_samples_full,
-            row_flip,
-            row_maf,
-            sample_idx,
-            row_indices,
-            threads,
-            None,
-        )
-    }
-
     fn from_source_with_initial_scan(
         packed_source: FarmcpuPackedSource<'a>,
         n_samples_full: usize,
@@ -3248,8 +3269,9 @@ impl<'a> AlgwasPackedDesign<'a> {
         let mut ss_std_secs = 0.0_f64;
         let mut fused_diag_xty_secs = 0.0_f64;
         let pool = get_cached_pool(threads).map_err(|e| e.to_string())?;
-        let (row_mean, row_inv_sd, gpu_cache, prefetched_diag_xty) = if let Some(packed_slice) =
-            packed_backend.as_slice()
+        let (row_mean, row_inv_sd, row_std_norm, gpu_cache, prefetched_diag_xty) = if let Some(
+            packed_slice,
+        ) = packed_backend.as_slice()
         {
             let st_t0 = timing_on.then(Instant::now);
             let row_stats = build_row_standardization_stats(
@@ -3280,7 +3302,33 @@ impl<'a> AlgwasPackedDesign<'a> {
             if let Some(t0) = up_t0 {
                 gpu_upload_secs = t0.elapsed().as_secs_f64();
             }
-            (row_stats.row_mean, row_stats.row_inv_sd, gpu_cache, None)
+            let mut row_std_norm = vec![0.0_f32; n_features];
+            if let Some(ss_all) = gpu_cache.as_ref().and_then(|c| c.row_ss_std.as_ref()) {
+                for j in 0..n_features {
+                    row_std_norm[j] = (ss_all[j] as f64).max(0.0_f64).sqrt() as f32;
+                }
+            } else {
+                let plan = Bit2SubsetCountPlan::new(bytes_per_snp, &sample_idx);
+                compute_row_std_norms_from_packed(
+                    packed_slice,
+                    bytes_per_snp,
+                    &row_flip,
+                    &row_stats.row_mean,
+                    &row_stats.row_inv_sd,
+                    row_indices.as_deref(),
+                    &sample_idx,
+                    plan.as_ref(),
+                    pool.as_ref(),
+                    &mut row_std_norm,
+                );
+            }
+            (
+                row_stats.row_mean,
+                row_stats.row_inv_sd,
+                row_std_norm,
+                gpu_cache,
+                None,
+            )
         } else {
             // Fused pipelined single-pass streaming scan: overlap disk/PGEN slab reads with
             // standardization stats, optional resident GPU upload, or (when resident=false)
@@ -3364,6 +3412,7 @@ impl<'a> AlgwasPackedDesign<'a> {
             };
             let mut row_mean = vec![0.0_f32; n_features];
             let mut row_inv_sd = vec![0.0_f32; n_features];
+            let mut row_std_norm = vec![0.0_f32; n_features];
             let packed_backend_ref = &packed_backend;
             let row_indices_ref = row_indices.as_deref();
             let code4_lut = &packed_byte_lut().code4;
@@ -3436,6 +3485,7 @@ impl<'a> AlgwasPackedDesign<'a> {
                     if let Some(t0) = s_t0 {
                         stats_secs += t0.elapsed().as_secs_f64();
                     }
+                    let mut norms_filled = false;
                     if let Some(mat) = gpu_mat.as_mut() {
                         let u_t0 = timing_on.then(Instant::now);
                         build_standardized_luts_f32(
@@ -3459,27 +3509,34 @@ impl<'a> AlgwasPackedDesign<'a> {
                         {
                             let ss_t0 = timing_on.then(Instant::now);
                             let ss_slice = &mut ss_vec[row_start..row_end];
+                            let norm_slice = &mut row_std_norm[row_start..row_end];
                             let packed_slice = &slab_buf[..need_bytes];
                             let lut_slice = &lut_buf[..cnt * 4];
                             let mut compute_ss = || {
-                                ss_slice.par_iter_mut().enumerate().for_each(|(l, dst)| {
-                                    let row =
-                                        &packed_slice[l * bytes_per_snp..(l + 1) * bytes_per_snp];
-                                    let (c0, c2, c3) = plan.count_c023(row);
-                                    let l0 = lut_slice[l * 4] as f64;
-                                    let l2 = lut_slice[l * 4 + 2] as f64;
-                                    let l3 = lut_slice[l * 4 + 3] as f64;
-                                    *dst = ((c0 as f64) * l0 * l0
-                                        + (c2 as f64) * l2 * l2
-                                        + (c3 as f64) * l3 * l3)
-                                        as f32;
-                                });
+                                ss_slice
+                                    .par_iter_mut()
+                                    .zip(norm_slice.par_iter_mut())
+                                    .enumerate()
+                                    .for_each(|(l, (dst, norm_dst))| {
+                                        let row = &packed_slice
+                                            [l * bytes_per_snp..(l + 1) * bytes_per_snp];
+                                        let (c0, c2, c3) = plan.count_c023(row);
+                                        let l0 = lut_slice[l * 4] as f64;
+                                        let l2 = lut_slice[l * 4 + 2] as f64;
+                                        let l3 = lut_slice[l * 4 + 3] as f64;
+                                        let ss_f64 = (c0 as f64) * l0 * l0
+                                            + (c2 as f64) * l2 * l2
+                                            + (c3 as f64) * l3 * l3;
+                                        *dst = ss_f64 as f32;
+                                        *norm_dst = ss_f64.max(0.0_f64).sqrt() as f32;
+                                    });
                             };
                             if let Some(tp) = pool.as_ref() {
                                 tp.install(compute_ss);
                             } else {
                                 compute_ss();
                             }
+                            norms_filled = true;
                             if let Some(t0) = ss_t0 {
                                 ss_std_secs += t0.elapsed().as_secs_f64();
                             }
@@ -3492,6 +3549,7 @@ impl<'a> AlgwasPackedDesign<'a> {
                         let fd_t0 = timing_on.then(Instant::now);
                         let diag_slice = &mut diag_all[row_start..row_end];
                         let xty_slice = &mut xty_all[row_start..row_end];
+                        let norm_slice = &mut row_std_norm[row_start..row_end];
                         let mut done_on_gpu = false;
                         let mut disable_fused_gpu = false;
                         if let (Some(ctx), Some((ref rhs, k_rhs)), Some(plan)) = (
@@ -3530,10 +3588,11 @@ impl<'a> AlgwasPackedDesign<'a> {
                                     diag_slice
                                         .par_iter_mut()
                                         .zip(xty_slice.par_iter_mut())
+                                        .zip(norm_slice.par_iter_mut())
                                         .enumerate()
                                         .for_each_init(
                                             || (vec![0.0_f64; proj.q], vec![0.0_f64; proj.q]),
-                                            |(ztrow, coeff), (l, (diag_dst, xty_dst))| {
+                                            |(ztrow, coeff), (l, ((diag_dst, xty_dst), norm_dst))| {
                                                 let base = l * k_rhs;
                                                 *xty_dst = xy_xz_ro[base];
                                                 for a in 0..proj.q {
@@ -3550,13 +3609,14 @@ impl<'a> AlgwasPackedDesign<'a> {
                                                 let l0 = lut_slice[l * 4] as f64;
                                                 let l2 = lut_slice[l * 4 + 2] as f64;
                                                 let l3 = lut_slice[l * 4 + 3] as f64;
-                                                let ss_val_f32 = ((c0 as f64) * l0 * l0
+                                                let ss_f64 = (c0 as f64) * l0 * l0
                                                     + (c2 as f64) * l2 * l2
-                                                    + (c3 as f64) * l3 * l3)
-                                                    as f32;
+                                                    + (c3 as f64) * l3 * l3;
+                                                let ss_val_f32 = ss_f64 as f32;
                                                 *diag_dst = (ss_val_f32 as f64 - proj_norm)
                                                     .max(1e-12_f64)
                                                     as f32;
+                                                *norm_dst = ss_f64.max(0.0_f64).sqrt() as f32;
                                             },
                                         );
                                 };
@@ -3566,6 +3626,7 @@ impl<'a> AlgwasPackedDesign<'a> {
                                     finish();
                                 }
                                 done_on_gpu = true;
+                                norms_filled = true;
                             } else {
                                 disable_fused_gpu = true;
                             }
@@ -3584,8 +3645,9 @@ impl<'a> AlgwasPackedDesign<'a> {
                                     diag_slice
                                         .par_iter_mut()
                                         .zip(xty_slice.par_iter_mut())
+                                        .zip(norm_slice.par_iter_mut())
                                         .enumerate()
-                                        .for_each(|(l, (diag_dst, xty_dst))| {
+                                        .for_each(|(l, ((diag_dst, xty_dst), norm_dst))| {
                                             let row = &packed_slice
                                                 [l * bytes_per_snp..(l + 1) * bytes_per_snp];
                                             let value_lut = standardized_value_lut_algwas(
@@ -3609,6 +3671,7 @@ impl<'a> AlgwasPackedDesign<'a> {
                                                 .max(1e-12_f64)
                                                 as f32;
                                             *xty_dst = dot_y as f32;
+                                            *norm_dst = row_ss.max(0.0_f64).sqrt() as f32;
                                         });
                                 };
                                 if let Some(tp) = pool.as_ref() {
@@ -3621,6 +3684,7 @@ impl<'a> AlgwasPackedDesign<'a> {
                                     diag_slice
                                         .par_iter_mut()
                                         .zip(xty_slice.par_iter_mut())
+                                        .zip(norm_slice.par_iter_mut())
                                         .enumerate()
                                         .for_each_init(
                                             || {
@@ -3630,7 +3694,7 @@ impl<'a> AlgwasPackedDesign<'a> {
                                                     vec![0.0_f64; proj.q],
                                                 )
                                             },
-                                            |(row_buf, ztrow, coeff), (l, (diag_dst, xty_dst))| {
+                                            |(row_buf, ztrow, coeff), (l, ((diag_dst, xty_dst), norm_dst))| {
                                                 let row = &packed_slice
                                                     [l * bytes_per_snp..(l + 1) * bytes_per_snp];
                                                 let value_lut = standardized_value_lut_algwas(
@@ -3670,6 +3734,7 @@ impl<'a> AlgwasPackedDesign<'a> {
                                                 *diag_dst =
                                                     (ss - proj_norm).max(1e-12_f64) as f32;
                                                 *xty_dst = dot_y as f32;
+                                                *norm_dst = ss.max(0.0_f64).sqrt() as f32;
                                             },
                                         );
                                 };
@@ -3679,10 +3744,25 @@ impl<'a> AlgwasPackedDesign<'a> {
                                     run_cpu_cov();
                                 }
                             }
+                            norms_filled = true;
                         }
                         if let Some(t0) = fd_t0 {
                             fused_diag_xty_secs += t0.elapsed().as_secs_f64();
                         }
+                    }
+                    if !norms_filled {
+                        compute_row_std_norms_from_packed(
+                            &slab_buf[..need_bytes],
+                            bytes_per_snp,
+                            &row_flip[row_start..row_end],
+                            &row_mean[row_start..row_end],
+                            &row_inv_sd[row_start..row_end],
+                            None,
+                            &sample_idx,
+                            count_plan.as_ref(),
+                            pool.as_ref(),
+                            &mut row_std_norm[row_start..row_end],
+                        );
                     }
                 }
                 Ok(())
@@ -3705,7 +3785,7 @@ impl<'a> AlgwasPackedDesign<'a> {
                 bytes_per_snp,
                 count_plan,
             });
-            (row_mean, row_inv_sd, gpu_cache, prefetched)
+            (row_mean, row_inv_sd, row_std_norm, gpu_cache, prefetched)
         };
         if let Some(t0) = fb_t0 {
             let resident = gpu_cache.as_ref().and_then(|c| c.mat.as_ref()).is_some();
@@ -3737,6 +3817,7 @@ impl<'a> AlgwasPackedDesign<'a> {
             row_maf,
             row_mean,
             row_inv_sd,
+            row_std_norm,
             row_indices,
             block_rows: adaptive_grm_block_rows(
                 base_rows,
@@ -5882,10 +5963,11 @@ fn solve_algwas_stage1_active_from_stats_with_mode(
                 }
             }
 
-            // Opt-in Cauchy-Schwarz safe screening using the same standardized raw column
+            // Cauchy-Schwarz safe screening using the same standardized raw column
             // operator X_std as `scan_kkt_violators_bitwise_orthogonal`:
             // |X_std,j^T r| <= |X_std,j^T r_ref| + ||X_std,j||_2 * ||r - r_ref||_2 + fp_margin,
-            // where ||X_std,j||_2 <= sqrt(n_samples) for standardized columns.
+            // using the exact per-SNP column norm ||X_std,j||_2 computed from the same LUT
+            // and sample subset (handles HWE deviations where ||X_std,j||_2 can exceed sqrt(n)).
             let mut safe_suspects: Option<Vec<usize>> = None;
             if algwas_stage1_safe_kkt_enabled() {
                 if let (Some(ref_grad), Some(ref_res)) = (
@@ -5899,7 +5981,6 @@ fn solve_algwas_stage1_active_from_stats_with_mode(
                             dr_sq += d * d;
                         }
                         let delta_r = dr_sq.sqrt();
-                        let std_row_norm = (n_samples as f64).sqrt();
                         let abs_fp_slack = (f32::EPSILON as f64) * (n_samples as f64) * 8.0_f64;
                         let mut suspects = Vec::<usize>::new();
                         let subset_cap = 32768usize.min(n_features / 16);
@@ -5911,6 +5992,7 @@ fn solve_algwas_stage1_active_from_stats_with_mode(
                             let thr = (lambda_now as f64) * (penalty_weights[j] as f64)
                                 + (kkt_tol_now as f64);
                             let ref_abs = (ref_grad[j] as f64).abs();
+                            let std_row_norm = design.row_std_norm[j] as f64;
                             let upper = ref_abs + std_row_norm * delta_r;
                             let fp_margin = 1e-4_f64 * upper + abs_fp_slack;
                             if upper + fp_margin > thr {
@@ -6750,73 +6832,17 @@ fn fit_stage1_path_unified_with_pool_cap(
         }
         let nnz = beta_std.iter().filter(|&&v| v != 0.0_f32).count();
         let df = nnz as f64;
-        let rss_for_bic_unit = if nnz > 0 && nnz < n {
-            let mut x_cols = Vec::<f64>::with_capacity(n.saturating_mul(nnz));
-            if let Some(dense) = next_warm_state.active_dense.as_ref() {
-                for (k_act, &bk) in next_warm_state.active_beta.iter().enumerate() {
-                    if bk != 0.0_f32 {
-                        x_cols.extend(
-                            dense[k_act * n..(k_act + 1) * n]
-                                .iter()
-                                .map(|&v| v as f64),
-                        );
-                    }
-                }
-            } else {
-                let nonzero_rows: Vec<usize> = beta_std
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(j, &v)| (v != 0.0_f32).then_some(j))
-                    .collect();
-                let mut dense_tmp = vec![0.0_f32; nonzero_rows.len().saturating_mul(n)];
-                decode_rows_resid_standardized_into_f32(
-                    design,
-                    proj,
-                    &nonzero_rows,
-                    &mut dense_tmp,
-                )?;
-                x_cols.extend(dense_tmp.iter().map(|&v| v as f64));
-            }
-            let q_ols = x_cols.len() / n;
-            if q_ols > 0 && q_ols < n {
-                let x_ols = DMatrix::<f64>::from_vec(n, q_ols, x_cols);
-                let xtx_ols = x_ols.transpose() * &x_ols;
-                let xty_ols = x_ols.transpose() * DVector::<f64>::from_column_slice(&y_resid_f64);
-                let beta_ols_opt = xtx_ols
-                    .clone()
-                    .cholesky()
-                    .map(|c| c.solve(&xty_ols))
-                    .or_else(|| {
-                        let mut xtx_rm = vec![0.0_f64; q_ols * q_ols];
-                        for r in 0..q_ols {
-                            for c in 0..q_ols {
-                                xtx_rm[r * q_ols + c] = xtx_ols[(r, c)];
-                            }
-                        }
-                        pinv_xtx(&xtx_rm, q_ols).ok().map(|ixx| {
-                            let mut b = vec![0.0_f64; q_ols];
-                            matvec_row_major(&ixx, q_ols, xty_ols.as_slice(), &mut b);
-                            DVector::<f64>::from_vec(b)
-                        })
-                    });
-                if let Some(beta_ols) = beta_ols_opt {
-                    let fitted = &x_ols * &beta_ols;
-                    let mut rss_ols = 0.0_f64;
-                    for i in 0..n {
-                        let d = y_resid_f64[i] - fitted[i];
-                        rss_ols += d * d;
-                    }
-                    if rss_ols.is_finite() {
-                        rss_ols.min(rss_unit).max(0.0_f64)
-                    } else {
-                        rss_unit
-                    }
-                } else {
-                    rss_unit
-                }
-            } else {
-                rss_unit
-            }
+        let rss_for_bic_unit = if nnz > 0 && nnz < n && nnz <= early_stop_cap {
+            compute_stage1_bic_ols_rss_blocked(
+                design,
+                proj,
+                next_warm_state.active_dense.as_deref(),
+                &next_warm_state.active_beta,
+                &beta_std,
+                &y_resid_f64,
+                rss_unit,
+                64 * 1024 * 1024,
+            )?
         } else {
             rss_unit
         };
@@ -6959,6 +6985,250 @@ fn algwas_stage2_window_bp() -> i64 {
         .and_then(|s| s.trim().parse::<i64>().ok())
         .map(|v| v.max(0))
         .unwrap_or(ALGWAS_DEFAULT_STAGE2_WINDOW_BP)
+}
+
+fn compute_stage1_bic_ols_rss_blocked(
+    design: &AlgwasPackedDesign<'_>,
+    proj: &CovariateProjection,
+    active_dense: Option<&[f32]>,
+    active_beta: &[f32],
+    beta_std: &[f32],
+    y_resid_f64: &[f64],
+    rss_unit: f64,
+    block_budget_bytes: usize,
+) -> Result<f64, String> {
+    let n = y_resid_f64.len();
+    if n == 0 {
+        return Ok(rss_unit);
+    }
+    let nz_active_cols: Vec<usize>;
+    let nonzero_rows: Vec<usize>;
+    let q_ols = if active_dense.is_some() {
+        nz_active_cols = active_beta
+            .iter()
+            .enumerate()
+            .filter_map(|(k_act, &bk)| (bk != 0.0_f32).then_some(k_act))
+            .collect();
+        nonzero_rows = Vec::new();
+        nz_active_cols.len()
+    } else {
+        nz_active_cols = Vec::new();
+        nonzero_rows = beta_std
+            .iter()
+            .enumerate()
+            .filter_map(|(j, &v)| (v != 0.0_f32).then_some(j))
+            .collect();
+        nonzero_rows.len()
+    };
+    if q_ols == 0 || q_ols >= n {
+        return Ok(rss_unit);
+    }
+    let budget = block_budget_bytes.max(n.saturating_mul(std::mem::size_of::<f64>()));
+    if q_ols
+        .saturating_mul(q_ols)
+        .saturating_mul(std::mem::size_of::<f64>())
+        > budget
+    {
+        return Ok(rss_unit);
+    }
+    let block_cols = (budget / n.saturating_mul(std::mem::size_of::<f64>()).max(1)).clamp(1, q_ols);
+
+    let mut block_a = vec![0.0_f64; block_cols.saturating_mul(n)];
+    let mut block_b = if q_ols > block_cols {
+        vec![0.0_f64; block_cols.saturating_mul(n)]
+    } else {
+        Vec::new()
+    };
+    let mut tmp_f32 = if active_dense.is_none() {
+        vec![0.0_f32; block_cols.saturating_mul(n)]
+    } else {
+        Vec::new()
+    };
+    let mut block_gram = vec![0.0_f64; block_cols.saturating_mul(block_cols)];
+    let mut xtx_buf = vec![0.0_f64; q_ols.saturating_mul(q_ols)];
+    let mut xty_buf = vec![0.0_f64; q_ols];
+
+    let load_block = |col_start: usize,
+                      col_end: usize,
+                      dst: &mut [f64],
+                      tmp_f32: &mut [f32]| -> Result<(), String> {
+        let cnt = col_end - col_start;
+        if let Some(dense) = active_dense {
+            for l in 0..cnt {
+                let k_act = nz_active_cols[col_start + l];
+                let src = &dense[k_act * n..(k_act + 1) * n];
+                let out = &mut dst[l * n..(l + 1) * n];
+                for i in 0..n {
+                    out[i] = src[i] as f64;
+                }
+            }
+        } else {
+            let slice_f32 = &mut tmp_f32[..cnt * n];
+            decode_rows_resid_standardized_into_f32(
+                design,
+                proj,
+                &nonzero_rows[col_start..col_end],
+                slice_f32,
+            )?;
+            for i in 0..cnt * n {
+                dst[i] = slice_f32[i] as f64;
+            }
+        }
+        Ok(())
+    };
+
+    let mut i0 = 0usize;
+    while i0 < q_ols {
+        let i1 = (i0 + block_cols).min(q_ols);
+        let ci = i1 - i0;
+        load_block(i0, i1, &mut block_a, &mut tmp_f32)?;
+        unsafe {
+            cblas_dgemm_dispatch(
+                CBLAS_ROW_MAJOR,
+                CBLAS_NO_TRANS,
+                CBLAS_NO_TRANS,
+                ci as CblasInt,
+                1 as CblasInt,
+                n as CblasInt,
+                1.0_f64,
+                block_a.as_ptr(),
+                n as CblasInt,
+                y_resid_f64.as_ptr(),
+                1 as CblasInt,
+                0.0_f64,
+                xty_buf[i0..i1].as_mut_ptr(),
+                1 as CblasInt,
+            );
+            cblas_dgemm_dispatch(
+                CBLAS_ROW_MAJOR,
+                CBLAS_NO_TRANS,
+                CBLAS_TRANS,
+                ci as CblasInt,
+                ci as CblasInt,
+                n as CblasInt,
+                1.0_f64,
+                block_a.as_ptr(),
+                n as CblasInt,
+                block_a.as_ptr(),
+                n as CblasInt,
+                0.0_f64,
+                block_gram.as_mut_ptr(),
+                ci as CblasInt,
+            );
+        }
+        for r in 0..ci {
+            for c in 0..ci {
+                xtx_buf[(i0 + r) * q_ols + (i0 + c)] = block_gram[r * ci + c];
+            }
+        }
+        let mut j0 = i1;
+        while j0 < q_ols {
+            let j1 = (j0 + block_cols).min(q_ols);
+            let cj = j1 - j0;
+            load_block(j0, j1, &mut block_b, &mut tmp_f32)?;
+            unsafe {
+                cblas_dgemm_dispatch(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_NO_TRANS,
+                    CBLAS_TRANS,
+                    ci as CblasInt,
+                    cj as CblasInt,
+                    n as CblasInt,
+                    1.0_f64,
+                    block_a.as_ptr(),
+                    n as CblasInt,
+                    block_b.as_ptr(),
+                    n as CblasInt,
+                    0.0_f64,
+                    block_gram.as_mut_ptr(),
+                    cj as CblasInt,
+                );
+            }
+            for r in 0..ci {
+                for c in 0..cj {
+                    let v = block_gram[r * cj + c];
+                    xtx_buf[(i0 + r) * q_ols + (j0 + c)] = v;
+                    xtx_buf[(j0 + c) * q_ols + (i0 + r)] = v;
+                }
+            }
+            j0 = j1;
+        }
+        i0 = i1;
+    }
+
+    let xtx_ols = DMatrix::<f64>::from_vec(q_ols, q_ols, xtx_buf.clone());
+    let xty_ols = DVector::<f64>::from_column_slice(&xty_buf);
+    let beta_ols_opt = xtx_ols
+        .cholesky()
+        .map(|c| c.solve(&xty_ols))
+        .or_else(|| {
+            pinv_xtx(&xtx_buf, q_ols).ok().map(|ixx| {
+                let mut b = vec![0.0_f64; q_ols];
+                matvec_row_major(&ixx, q_ols, xty_ols.as_slice(), &mut b);
+                DVector::<f64>::from_vec(b)
+            })
+        });
+    let Some(beta_ols) = beta_ols_opt else {
+        return Ok(rss_unit);
+    };
+
+    let mut fitted = vec![0.0_f64; n];
+    if q_ols <= block_cols {
+        unsafe {
+            cblas_dgemm_dispatch(
+                CBLAS_ROW_MAJOR,
+                CBLAS_TRANS,
+                CBLAS_NO_TRANS,
+                n as CblasInt,
+                1 as CblasInt,
+                q_ols as CblasInt,
+                1.0_f64,
+                block_a.as_ptr(),
+                n as CblasInt,
+                beta_ols.as_slice().as_ptr(),
+                1 as CblasInt,
+                0.0_f64,
+                fitted.as_mut_ptr(),
+                1 as CblasInt,
+            );
+        }
+    } else {
+        let mut b0 = 0usize;
+        while b0 < q_ols {
+            let b1 = (b0 + block_cols).min(q_ols);
+            let cb = b1 - b0;
+            load_block(b0, b1, &mut block_a, &mut tmp_f32)?;
+            unsafe {
+                cblas_dgemm_dispatch(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_TRANS,
+                    CBLAS_NO_TRANS,
+                    n as CblasInt,
+                    1 as CblasInt,
+                    cb as CblasInt,
+                    1.0_f64,
+                    block_a.as_ptr(),
+                    n as CblasInt,
+                    beta_ols.as_slice()[b0..b1].as_ptr(),
+                    1 as CblasInt,
+                    1.0_f64,
+                    fitted.as_mut_ptr(),
+                    1 as CblasInt,
+                );
+            }
+            b0 = b1;
+        }
+    }
+    let mut rss_ols = 0.0_f64;
+    for i in 0..n {
+        let d = y_resid_f64[i] - fitted[i];
+        rss_ols += d * d;
+    }
+    if rss_ols.is_finite() {
+        Ok(rss_ols.min(rss_unit).max(0.0_f64))
+    } else {
+        Ok(rss_unit)
+    }
 }
 
 struct Stage2BackgroundModel {
@@ -7121,6 +7391,147 @@ struct Stage2SubspaceModel {
     delta_y: Vec<f64>,
     rss: f64,
     df: i32,
+}
+
+fn decode_packed_rows_to_sample_major_mean_imputed(
+    packed_flat: &[u8],
+    bytes_per_snp: usize,
+    sample_idx: &[usize],
+    row_flip: &[bool],
+    row_maf: &[f32],
+) -> Result<Vec<f64>, String> {
+    if bytes_per_snp == 0 {
+        return Err("invalid bytes_per_snp=0 in mean-imputed packed decode".to_string());
+    }
+    if packed_flat.len() % bytes_per_snp != 0 {
+        return Err("packed length is not divisible by bytes_per_snp".to_string());
+    }
+    let k = row_flip.len();
+    if row_maf.len() != k {
+        return Err("row_maf length mismatch in mean-imputed packed decode".to_string());
+    }
+    if packed_flat.len() / bytes_per_snp < k {
+        return Err("packed buffer shorter than requested row count".to_string());
+    }
+    let n = sample_idx.len();
+    let mut out = vec![0.0_f64; n.saturating_mul(k)];
+    for col in 0..k {
+        let row = &packed_flat[col * bytes_per_snp..(col + 1) * bytes_per_snp];
+        let flip = row_flip[col];
+        let mean_g = (2.0_f64 * row_maf[col] as f64).max(0.0_f64);
+        for (i, &sidx) in sample_idx.iter().enumerate() {
+            let b = row[sidx >> 2];
+            let code = (b >> ((sidx & 3) * 2)) & 0b11;
+            let mut gv = match decode_plink_bed_hardcall(code) {
+                Some(v) => v,
+                None => mean_g,
+            };
+            if flip && code != 0b01 {
+                gv = 2.0_f64 - gv;
+            }
+            out[i * k + col] = gv;
+        }
+    }
+    Ok(out)
+}
+
+#[inline]
+fn stage2_gpu_needs_f64_recheck(ss_val: f64, b22_raw: f64) -> bool {
+    !b22_raw.is_finite()
+        || b22_raw <= 1e-2_f64
+        || (ss_val.is_finite() && ss_val > 0.0_f64 && b22_raw <= ss_val * 1e-4_f64)
+}
+
+fn compute_stage2_single_row_f64(
+    packed_row: &[u8],
+    flip: bool,
+    maf: f32,
+    sample_indices: &[usize],
+    mask_id: usize,
+    full_bg: &Stage2BackgroundModel,
+    subspace_models: &[Stage2SubspaceModel],
+) -> [f64; 5] {
+    let n = sample_indices.len();
+    let bg0_rank = full_bg.rank;
+    let bg0_u = &full_bg.u_basis;
+    let y_resid = &full_bg.y_resid;
+    let mean_g = (2.0_f64 * maf as f64).max(0.0_f64);
+    let mut geno_row = vec![0.0_f64; n];
+    let mut sy_resid_0 = 0.0_f64;
+    let mut ug_row = vec![0.0_f64; bg0_rank];
+    for (sample_local, &sidx) in sample_indices.iter().enumerate() {
+        let b = packed_row[sidx >> 2];
+        let code = (b >> ((sidx & 3) * 2)) & 0b11;
+        let mut gv = match decode_plink_bed_hardcall(code) {
+            Some(v) => v,
+            None => mean_g,
+        };
+        if flip && code != 0b01 {
+            gv = 2.0_f64 - gv;
+        }
+        geno_row[sample_local] = gv;
+        sy_resid_0 += gv * y_resid[sample_local];
+        if bg0_rank > 0 {
+            let u_row = &bg0_u[sample_local * bg0_rank..(sample_local + 1) * bg0_rank];
+            for r in 0..bg0_rank {
+                ug_row[r] += gv * u_row[r];
+            }
+        }
+    }
+    let mut s_resid = 0.0_f64;
+    for s in 0..n {
+        let mut proj = 0.0_f64;
+        if bg0_rank > 0 {
+            let u_row = &bg0_u[s * bg0_rank..(s + 1) * bg0_rank];
+            for r in 0..bg0_rank {
+                proj += u_row[r] * ug_row[r];
+            }
+        }
+        let d = geno_row[s] - proj;
+        s_resid += d * d;
+    }
+    let (b22_raw, sy_resid, bg_rss, df) = if mask_id == 0 {
+        (s_resid, sy_resid_0, full_bg.rss, full_bg.df - 1)
+    } else {
+        let sub = &subspace_models[mask_id];
+        let r_sub = sub.rank;
+        let mut sy_sub = sy_resid_0;
+        for c in 0..bg0_rank {
+            sy_sub += ug_row[c] * sub.delta_y[c];
+        }
+        let mut delta_g = ug_row;
+        for a in 0..r_sub {
+            let q_row = &sub.q_sub_to_full[a * bg0_rank..(a + 1) * bg0_rank];
+            let mut coeff = 0.0_f64;
+            for c in 0..bg0_rank {
+                coeff += q_row[c] * delta_g[c];
+            }
+            for c in 0..bg0_rank {
+                delta_g[c] -= q_row[c] * coeff;
+            }
+        }
+        for &dg in &delta_g {
+            s_resid += dg * dg;
+        }
+        (s_resid, sy_sub, sub.rss, sub.df - 1)
+    };
+    if !b22_raw.is_finite() || b22_raw <= 1e-8_f64 || df <= 0 {
+        return [f64::NAN; 5];
+    }
+    let beta_snp = sy_resid / b22_raw;
+    let rss_full = (bg_rss - (sy_resid * beta_snp)).max(0.0_f64);
+    let ve = rss_full / (df as f64);
+    if !ve.is_finite() {
+        return [f64::NAN; 5];
+    }
+    let se_snp = (ve / b22_raw).sqrt();
+    if !beta_snp.is_finite() || !se_snp.is_finite() || se_snp <= 0.0 {
+        return [f64::NAN; 5];
+    }
+    let t = beta_snp / se_snp;
+    let pwald = student_t_p_two_sided(t, df);
+    let stat = chi2_stat_df1_from_sf(pwald);
+    [beta_snp, se_snp, stat, pwald, f64::NAN]
 }
 
 fn build_stage2_subspace_model(
@@ -7355,12 +7766,9 @@ fn write_stage2_tsv_from_source(
         }
         let mut qtn_packed = vec![0u8; k.saturating_mul(bytes_per_snp)];
         packed_source.read_rows_packed_into(None, &qtn_src_rows, &mut qtn_packed)?;
-        let qtn_local: Vec<usize> = (0..k).collect();
-        let qtn_rows = decode_packed_rows_to_sample_major(
+        let qtn_rows = decode_packed_rows_to_sample_major_mean_imputed(
             &qtn_packed,
             bytes_per_snp,
-            &qtn_local,
-            None,
             sample_indices,
             &qtn_flip,
             &qtn_maf,
@@ -7909,7 +8317,9 @@ fn write_stage2_tsv_from_source(
                                   sub_resident_ss_std: Option<&[f32]>,
                                   sub_geno_slice_opt: Option<&[f64]>,
                                   sub_ug_slice_opt: Option<&[f64]>,
-                                  sub_gpu_ortho_info: Option<(usize, usize)>| {
+                                  sub_gpu_ortho_info: Option<(usize, usize)>,
+                                  sub_packed_opt: Option<&[u8]>| -> Vec<usize> {
+                let deferred_recheck = std::sync::Mutex::new(Vec::<usize>::new());
                 let mut stat_runner = || {
                     chunk_out
                         .par_chunks_mut(row_stride)
@@ -7925,7 +8335,7 @@ fn write_stage2_tsv_from_source(
                             let (b22_raw, sy_resid, bg_rss, df) =
                                 if let Some((r_bg, rhs_cols)) = sub_gpu_ortho_info {
                                     let gx_row = &sub_gx_f32_ro[l * rhs_cols..(l + 1) * rhs_cols];
-                                    if mask_id == 0 {
+                                    let gpu_vals = if mask_id == 0 {
                                         let mut t2 = 0.0_f64;
                                         for c in 0..r_bg {
                                             let v = gx_row[c] as f64;
@@ -7955,7 +8365,27 @@ fn write_stage2_tsv_from_source(
                                             t2 += acc * acc;
                                         }
                                         (ss_val - t2, sy_sub, sub.rss, sub.df - 1)
+                                    };
+                                    if stage2_gpu_needs_f64_recheck(ss_val, gpu_vals.0) {
+                                        if let Some(packed_block) = sub_packed_opt {
+                                            let packed_row = &packed_block
+                                                [l * bytes_per_snp..(l + 1) * bytes_per_snp];
+                                            let exact = compute_stage2_single_row_f64(
+                                                packed_row,
+                                                row_flip[idx],
+                                                row_maf[idx],
+                                                sample_indices,
+                                                mask_id,
+                                                &full_bg,
+                                                &subspace_models,
+                                            );
+                                            row_out.copy_from_slice(&exact);
+                                        } else if let Ok(mut guard) = deferred_recheck.lock() {
+                                            guard.push(l);
+                                        }
+                                        return;
                                     }
+                                    gpu_vals
                                 } else if mask_id == 0 {
                                     let geno_slice = sub_geno_slice_opt.unwrap();
                                     let geno_row = &geno_slice[l * n..(l + 1) * n];
@@ -8065,6 +8495,7 @@ fn write_stage2_tsv_from_source(
                 } else {
                     stat_runner();
                 }
+                deferred_recheck.into_inner().unwrap_or_default()
             };
 
             let mut i = 0usize;
@@ -8099,7 +8530,7 @@ fn write_stage2_tsv_from_source(
                         ) {
                             Ok(()) => {
                                 used_gpu_block = true;
-                                run_stat_chunk(
+                                let mut recheck_local = run_stat_chunk(
                                     i,
                                     block_slice,
                                     &sy_block[..cnt],
@@ -8110,7 +8541,49 @@ fn write_stage2_tsv_from_source(
                                     None,
                                     None,
                                     Some((r_bg, rhs_cols)),
+                                    None,
                                 );
+                                if !recheck_local.is_empty() {
+                                    recheck_local.sort_unstable();
+                                    let recheck_chunk_rows =
+                                        algwas_slab_rows(recheck_local.len(), bytes_per_snp).max(1);
+                                    let mut recheck_src = Vec::with_capacity(recheck_chunk_rows);
+                                    let mut recheck_packed = vec![
+                                        0u8;
+                                        recheck_chunk_rows.saturating_mul(bytes_per_snp)
+                                    ];
+                                    for chunk in recheck_local.chunks(recheck_chunk_rows) {
+                                        recheck_src.clear();
+                                        for &l in chunk {
+                                            let idx = i + l;
+                                            recheck_src
+                                                .push(row_indices.map(|v| v[idx]).unwrap_or(idx));
+                                        }
+                                        let need_recheck_bytes =
+                                            chunk.len().saturating_mul(bytes_per_snp);
+                                        packed_source.read_rows_packed_into(
+                                            None,
+                                            &recheck_src,
+                                            &mut recheck_packed[..need_recheck_bytes],
+                                        )?;
+                                        for (pos, &l) in chunk.iter().enumerate() {
+                                            let idx = i + l;
+                                            let packed_row = &recheck_packed
+                                                [pos * bytes_per_snp..(pos + 1) * bytes_per_snp];
+                                            let exact = compute_stage2_single_row_f64(
+                                                packed_row,
+                                                row_flip[idx],
+                                                row_maf[idx],
+                                                sample_indices,
+                                                row_mask_id[idx] as usize,
+                                                &full_bg,
+                                                &subspace_models,
+                                            );
+                                            block_slice[l * row_stride..(l + 1) * row_stride]
+                                                .copy_from_slice(&exact);
+                                        }
+                                    }
+                                }
                             }
                             Err(err) => {
                                 resident_failed_msg = Some(format!(
@@ -8215,7 +8688,7 @@ fn write_stage2_tsv_from_source(
                     }
 
                     if used_gpu_block {
-                        run_stat_chunk(
+                        let _ = run_stat_chunk(
                             i,
                             block_slice,
                             &sy_block[..cnt],
@@ -8226,6 +8699,7 @@ fn write_stage2_tsv_from_source(
                             None,
                             None,
                             gpu_ortho_info,
+                            Some(&packed_slab[..cnt.saturating_mul(bytes_per_snp)]),
                         );
                     } else {
                         for sub_start in (0..cnt).step_by(cpu_stage2_rows) {
@@ -8328,7 +8802,7 @@ fn write_stage2_tsv_from_source(
                                 }
                             }
 
-                            run_stat_chunk(
+                            let _ = run_stat_chunk(
                                 row_base,
                                 &mut block_slice[sub_start * row_stride..sub_end * row_stride],
                                 &sy_block[sub_start..sub_end],
@@ -8338,6 +8812,7 @@ fn write_stage2_tsv_from_source(
                                 None,
                                 Some(&geno_block[..sub_cnt * n]),
                                 Some(&ug_block[..sub_cnt * bg0_rank]),
+                                None,
                                 None,
                             );
                         }
@@ -9844,5 +10319,293 @@ mod tests {
                 "idx={idx} pwald mismatch: got={got_p:.4e} want={want_p:.4e} rel={p_rel}"
             );
         }
+    }
+
+    fn pack_bed_codes_for_test(rows: &[Vec<u8>], n_samples: usize) -> Vec<u8> {
+        let bytes_per_snp = n_samples.div_ceil(4);
+        let mut packed = vec![0u8; rows.len() * bytes_per_snp];
+        for (r, codes) in rows.iter().enumerate() {
+            assert_eq!(codes.len(), n_samples);
+            for (s, &c) in codes.iter().enumerate() {
+                packed[r * bytes_per_snp + (s >> 2)] |= (c & 0b11) << ((s & 3) * 2);
+            }
+        }
+        packed
+    }
+
+    #[test]
+    fn test_algwas_safe_kkt_row_std_norm_handles_hwe_excess_homozygosity() {
+        // Equal 0/0 (0b00) and 1/1 (0b11), zero heterozygotes -> p = 0.5, HWE var = 0.5,
+        // so standardized entries are +/-sqrt(2) and ||X_std,j||_2 = sqrt(2n) > sqrt(n).
+        let n = 400usize;
+        let mut hom_only = vec![0u8; n];
+        for i in 0..n {
+            hom_only[i] = if i < n / 2 { 0b00 } else { 0b11 };
+        }
+        let mut hwe_row = vec![0u8; n];
+        for i in 0..n {
+            hwe_row[i] = match i % 4 {
+                0 => 0b00,
+                1 | 2 => 0b10,
+                _ => 0b11,
+            };
+        }
+        let packed = pack_bed_codes_for_test(&[hom_only, hwe_row], n);
+        let sample_idx: Vec<usize> = (0..n).collect();
+        let design = AlgwasPackedDesign::from_parts(
+            Cow::Borrowed(&packed),
+            n,
+            vec![false, false],
+            vec![0.5_f32, 0.5_f32],
+            sample_idx,
+            None,
+            1,
+        )
+        .unwrap();
+
+        let sqrt_n = (n as f64).sqrt();
+        let sqrt_2n = (2.0_f64 * n as f64).sqrt();
+        assert!(
+            ((design.row_std_norm[0] as f64) - sqrt_2n).abs() < 1e-3,
+            "expected sqrt(2n)={sqrt_2n:.4}, got {}",
+            design.row_std_norm[0]
+        );
+        assert!(
+            ((design.row_std_norm[1] as f64) - sqrt_n).abs() < 1e-3,
+            "expected sqrt(n)={sqrt_n:.4}, got {}",
+            design.row_std_norm[1]
+        );
+
+        // Construct a residual aligned with row 0 (||r||_2 = 1.0, ref_grad = 0):
+        // old sqrt(n) bound would give 20.0 < threshold 24.0 and miss the violator;
+        // exact per-SNP norm gives sqrt(2n) ~= 28.28 >= actual gradient ~= 28.28 > 24.0.
+        let mut r = vec![0.0_f32; n];
+        let val = (1.0_f64 / (n as f64).sqrt()) as f32;
+        for i in 0..n {
+            r[i] = if i < n / 2 { -val } else { val };
+        }
+        let penalty_weights = vec![1.0_f32; 2];
+        let active_mask = vec![false; 2];
+        let (violators, grad) = design
+            .scan_kkt_violators_bitwise_orthogonal(&r, &active_mask, &penalty_weights, 24.0_f32, 1e-4)
+            .unwrap();
+        assert_eq!(violators, vec![0]);
+        let true_grad = (grad[0] as f64).abs();
+        let old_upper = sqrt_n * 1.0_f64;
+        let new_upper = (design.row_std_norm[0] as f64) * 1.0_f64;
+        assert!(old_upper < 24.0 && true_grad > 24.0);
+        assert!(
+            new_upper + 1e-4 * new_upper >= true_grad,
+            "exact norm bound {new_upper} must upper-bound true gradient {true_grad}"
+        );
+    }
+
+    #[test]
+    fn test_algwas_stage2_qtn_mean_imputation_prevents_missingness_spurious_assoc() {
+        // Tested SNP has identical genotypes and missing mask as a retained background QTN,
+        // and phenotype depends ONLY on missingness. Use AF = 0.25 (50% 0/0 + 50% 0/1 among
+        // non-missing) so mean imputation gives 0.5 while legacy major-allele imputation gave 0.0.
+        // With unified mean imputation, the tested SNP is strictly collinear with the QTN (NaN).
+        let n = 400usize;
+        let mut snp_codes = vec![0u8; n];
+        let mut y = vec![0.0_f64; n];
+        for i in 0..n {
+            if i < 16 {
+                snp_codes[i] = 0b01; // missing (4%)
+                y[i] = 10.0;
+            } else {
+                snp_codes[i] = if i % 2 == 0 { 0b00 } else { 0b10 };
+                y[i] = 0.0;
+            }
+        }
+        let packed = pack_bed_codes_for_test(&[snp_codes.clone()], n);
+        let bytes_per_snp = n.div_ceil(4);
+        let sample_idx: Vec<usize> = (0..n).collect();
+        let qtn_rows = decode_packed_rows_to_sample_major_mean_imputed(
+            &packed,
+            bytes_per_snp,
+            &sample_idx,
+            &[false],
+            &[0.25_f32],
+        )
+        .unwrap();
+        assert!(
+            (qtn_rows[0] - 0.5_f64).abs() < 1e-12,
+            "missing QTN entry must be mean-imputed to 0.5 at AF=0.25, got {}",
+            qtn_rows[0]
+        );
+
+        let q_total = 2usize; // intercept + 1 QTN
+        let mut x_bg = vec![0.0_f64; n * q_total];
+        for i in 0..n {
+            x_bg[i * q_total] = 1.0;
+            x_bg[i * q_total + 1] = qtn_rows[i];
+        }
+        let full_bg =
+            build_stage2_background_model(&y, &x_bg, &[], &[], n, q_total, vec![0, 1]).unwrap();
+        let stats = compute_stage2_single_row_f64(
+            &packed[..bytes_per_snp],
+            false,
+            0.25_f32,
+            &sample_idx,
+            0,
+            &full_bg,
+            &[],
+        );
+        assert!(
+            stats.iter().all(|v| v.is_nan()),
+            "collinear SNP with identical missing mask must be unestimable (NaN), got {:?}",
+            stats
+        );
+    }
+
+    #[test]
+    fn test_algwas_stage2_gpu_cancellation_triggers_f64_recheck() {
+        // Reproduces large-n f32 cancellation where ss_val - t2 ~= 0.0146 > 1e-8 on a duplicate
+        // column. The gate must trigger CPU f64 recheck, while normal non-collinear SNPs bypass it.
+        assert!(stage2_gpu_needs_f64_recheck(480_000.0, 0.0146));
+        assert!(stage2_gpu_needs_f64_recheck(100.0, 1e-3));
+        assert!(stage2_gpu_needs_f64_recheck(480_000.0, -0.5));
+        assert!(stage2_gpu_needs_f64_recheck(480_000.0, f64::NAN));
+        assert!(!stage2_gpu_needs_f64_recheck(480_000.0, 240_000.0));
+        assert!(!stage2_gpu_needs_f64_recheck(1_000.0, 250.0));
+
+        // Verify CPU f64 recheck marks an exact background-duplicate column as NaN.
+        let n = 256usize;
+        let mut codes = vec![0u8; n];
+        let mut y = vec![0.0_f64; n];
+        for i in 0..n {
+            codes[i] = match i % 3 {
+                0 => 0b00,
+                1 => 0b10,
+                _ => 0b11,
+            };
+            y[i] = (i as f64 * 0.13).sin();
+        }
+        let packed = pack_bed_codes_for_test(&[codes], n);
+        let bytes_per_snp = n.div_ceil(4);
+        let sample_idx: Vec<usize> = (0..n).collect();
+        let qtn_col = decode_packed_rows_to_sample_major_mean_imputed(
+            &packed,
+            bytes_per_snp,
+            &sample_idx,
+            &[false],
+            &[0.5_f32],
+        )
+        .unwrap();
+        let mut x_bg = vec![0.0_f64; n * 2];
+        for i in 0..n {
+            x_bg[i * 2] = 1.0;
+            x_bg[i * 2 + 1] = qtn_col[i];
+        }
+        let full_bg =
+            build_stage2_background_model(&y, &x_bg, &[], &[], n, 2, vec![0, 1]).unwrap();
+        let exact = compute_stage2_single_row_f64(
+            &packed[..bytes_per_snp],
+            false,
+            0.5_f32,
+            &sample_idx,
+            0,
+            &full_bg,
+            &[],
+        );
+        assert!(exact.iter().all(|v| v.is_nan()));
+    }
+
+    #[test]
+    fn test_algwas_stage1_bic_ols_rss_blocked_matches_dense_and_respects_budget() {
+        let n = 128usize;
+        let p = 8usize;
+        let mut rows = Vec::with_capacity(p);
+        for j in 0..p {
+            let mut r = vec![0u8; n];
+            for i in 0..n {
+                let v = (i.wrapping_mul(j + 3) + j * 11) % 7;
+                r[i] = match v {
+                    0 | 1 => 0b00,
+                    2 | 3 | 4 => 0b10,
+                    _ => 0b11,
+                };
+            }
+            rows.push(r);
+        }
+        let packed = pack_bed_codes_for_test(&rows, n);
+        let sample_idx: Vec<usize> = (0..n).collect();
+        let design = AlgwasPackedDesign::from_parts(
+            Cow::Borrowed(&packed),
+            n,
+            vec![false; p],
+            vec![0.5_f32; p],
+            sample_idx,
+            None,
+            1,
+        )
+        .unwrap();
+        let proj = CovariateProjection::new(&[], n, 0).unwrap();
+        let mut y_resid_f64 = vec![0.0_f64; n];
+        for i in 0..n {
+            y_resid_f64[i] = (i as f64 * 0.21).cos() + 0.3 * (i as f64 * 0.07).sin();
+        }
+        let mean_y = y_resid_f64.iter().sum::<f64>() / (n as f64);
+        for v in &mut y_resid_f64 {
+            *v -= mean_y;
+        }
+        let rss_unit = y_resid_f64.iter().map(|v| v * v).sum::<f64>();
+
+        let beta_std = vec![1.0_f32, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0]; // 6 nonzeros
+        let nz_rows: Vec<usize> = beta_std
+            .iter()
+            .enumerate()
+            .filter_map(|(j, &v)| (v != 0.0_f32).then_some(j))
+            .collect();
+        let mut dense_active = vec![0.0_f32; nz_rows.len() * n];
+        decode_rows_resid_standardized_into_f32(&design, &proj, &nz_rows, &mut dense_active)
+            .unwrap();
+        let active_beta = vec![1.0_f32; nz_rows.len()];
+
+        // Full single-block reference vs multi-block (block_cols = 2) in both dense and streaming modes.
+        let rss_single = compute_stage1_bic_ols_rss_blocked(
+            &design,
+            &proj,
+            Some(&dense_active),
+            &active_beta,
+            &beta_std,
+            &y_resid_f64,
+            rss_unit,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let tiny_block_budget = 2 * n * std::mem::size_of::<f64>();
+        let rss_blocked_dense = compute_stage1_bic_ols_rss_blocked(
+            &design,
+            &proj,
+            Some(&dense_active),
+            &active_beta,
+            &beta_std,
+            &y_resid_f64,
+            rss_unit,
+            tiny_block_budget,
+        )
+        .unwrap();
+        let rss_blocked_stream = compute_stage1_bic_ols_rss_blocked(
+            &design,
+            &proj,
+            None,
+            &[],
+            &beta_std,
+            &y_resid_f64,
+            rss_unit,
+            tiny_block_budget,
+        )
+        .unwrap();
+        assert!(rss_single < rss_unit);
+        assert!(
+            (rss_blocked_dense - rss_single).abs() < 1e-10,
+            "blocked dense RSS mismatch: {rss_blocked_dense} vs {rss_single}"
+        );
+        assert!(
+            (rss_blocked_stream - rss_single).abs() < 1e-10,
+            "blocked stream RSS mismatch: {rss_blocked_stream} vs {rss_single}"
+        );
     }
 }

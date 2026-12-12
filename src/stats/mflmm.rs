@@ -448,7 +448,278 @@ impl PackedPanel {
         }
     }
 
-    /// Computes `out_y_t (k x n) = (G_raw^T * G_raw) * X_t^T` in one tiled pass.
+    const FUSED_2BIT_MAX_K: usize = 32;
+
+    /// Fused 2-bit Gram-vector product `out_y_t (k x n) = (G_raw^T * G_raw) * X_t^T`,
+    /// reading packed 2-bit bytes directly without materializing `f32` genotype tiles.
+    /// When `regions_opt` is `Some((regions, col_regions))`, panel rows in
+    /// `[reg.panel_start, reg.panel_end)` are excluded for each column (exact LORO/LOCO).
+    fn gram_mul_t_fused_2bit(
+        &self,
+        x_t: &[f32],
+        k: usize,
+        regions_opt: Option<(&[LoroRegion], &[usize])>,
+        out_y_t: &mut [f32],
+        pool: &Option<Arc<rayon::ThreadPool>>,
+    ) {
+        const BLK_SAMPLES: usize = 1024;
+        let n = self.n;
+        let m1 = self.m1;
+        if k == 0 || n == 0 {
+            return;
+        }
+        if m1 == 0 {
+            out_y_t[..k * n].fill(0.0_f32);
+            return;
+        }
+        debug_assert!(k <= Self::FUSED_2BIT_MAX_K);
+        debug_assert!(x_t.len() >= k * n);
+        assert!(out_y_t.len() >= k * n);
+
+        let bps = self.bytes_per_snp;
+        let mut z = vec![0.0_f32; m1 * k];
+
+        // Phase 1: z[r, col] = G_raw[r, :] . X_t[col, :] directly from 2-bit packed bytes.
+        let mut phase1 = || {
+            z.par_chunks_mut(k).enumerate().for_each(|(r, z_row)| {
+                let packed_row = &self.packed[r * bps..(r + 1) * bps];
+                let lut = &self.luts[r * 4..(r + 1) * 4];
+                if k == 1 {
+                    if let Some((regions, col_regions)) = regions_opt {
+                        let reg = &regions[col_regions[0]];
+                        if r >= reg.panel_start && r < reg.panel_end {
+                            return;
+                        }
+                    }
+                    let x0 = &x_t[..n];
+                    let sum = if self.sample_identity {
+                        let full_bytes = n >> 2;
+                        let mut s0 = 0.0_f32;
+                        let mut s1 = 0.0_f32;
+                        let mut s2 = 0.0_f32;
+                        let mut s3 = 0.0_f32;
+                        for b_i in 0..full_bytes {
+                            let byte = packed_row[b_i];
+                            let base = b_i << 2;
+                            s0 += lut[(byte & 3) as usize] * x0[base];
+                            s1 += lut[((byte >> 2) & 3) as usize] * x0[base + 1];
+                            s2 += lut[((byte >> 4) & 3) as usize] * x0[base + 2];
+                            s3 += lut[((byte >> 6) & 3) as usize] * x0[base + 3];
+                        }
+                        let mut acc = (s0 + s1) + (s2 + s3);
+                        let rem_start = full_bytes << 2;
+                        if rem_start < n {
+                            let byte = packed_row[full_bytes];
+                            for rem_k in 0..(n - rem_start) {
+                                acc += lut[((byte >> (rem_k << 1)) & 3) as usize]
+                                    * x0[rem_start + rem_k];
+                            }
+                        }
+                        acc
+                    } else {
+                        let mut acc = 0.0_f32;
+                        for (i, &s) in self.sample_idx.iter().enumerate() {
+                            let code = (packed_row[s >> 2] >> ((s & 3) << 1)) & 3;
+                            acc += lut[code as usize] * x0[i];
+                        }
+                        acc
+                    };
+                    z_row[0] = sum;
+                    return;
+                }
+
+                let mut active_cols = [0usize; Self::FUSED_2BIT_MAX_K];
+                let mut n_act = 0usize;
+                if let Some((regions, col_regions)) = regions_opt {
+                    for col in 0..k {
+                        let reg = &regions[col_regions[col]];
+                        if r < reg.panel_start || r >= reg.panel_end {
+                            active_cols[n_act] = col;
+                            n_act += 1;
+                        }
+                    }
+                    if n_act == 0 {
+                        return;
+                    }
+                } else {
+                    for col in 0..k {
+                        active_cols[col] = col;
+                    }
+                    n_act = k;
+                }
+
+                let mut g_blk = [0.0_f32; BLK_SAMPLES];
+                let mut s0 = 0usize;
+                while s0 < n {
+                    let s1 = (s0 + BLK_SAMPLES).min(n);
+                    let nb = s1 - s0;
+                    if self.sample_identity {
+                        let b_start = s0 >> 2;
+                        let full_bytes = nb >> 2;
+                        for b_off in 0..full_bytes {
+                            let byte = packed_row[b_start + b_off];
+                            let base = b_off << 2;
+                            g_blk[base] = lut[(byte & 3) as usize];
+                            g_blk[base + 1] = lut[((byte >> 2) & 3) as usize];
+                            g_blk[base + 2] = lut[((byte >> 4) & 3) as usize];
+                            g_blk[base + 3] = lut[((byte >> 6) & 3) as usize];
+                        }
+                        let rem_start = full_bytes << 2;
+                        if rem_start < nb {
+                            let byte = packed_row[b_start + full_bytes];
+                            for rem_k in 0..(nb - rem_start) {
+                                g_blk[rem_start + rem_k] =
+                                    lut[((byte >> (rem_k << 1)) & 3) as usize];
+                            }
+                        }
+                    } else {
+                        for (j, &s) in self.sample_idx[s0..s1].iter().enumerate() {
+                            let code = (packed_row[s >> 2] >> ((s & 3) << 1)) & 3;
+                            g_blk[j] = lut[code as usize];
+                        }
+                    }
+                    let g_slice = &g_blk[..nb];
+                    for &col in &active_cols[..n_act] {
+                        let x_slice = &x_t[col * n + s0..col * n + s1];
+                        let mut dot = 0.0_f32;
+                        for j in 0..nb {
+                            dot += g_slice[j] * x_slice[j];
+                        }
+                        z_row[col] += dot;
+                    }
+                    s0 = s1;
+                }
+            });
+        };
+        if let Some(ref tp) = pool {
+            tp.install(phase1);
+        } else {
+            phase1();
+        }
+
+        // Phase 2: out_y_t[col, s] = sum_r z[r, col] * G_raw[r, s], parallel over disjoint
+        // sample blocks of BLK_SAMPLES (1024) so accumulators stay in L1/L2 cache.
+        #[derive(Clone, Copy)]
+        struct MutF32Ptr(*mut f32);
+        unsafe impl Send for MutF32Ptr {}
+        unsafe impl Sync for MutF32Ptr {}
+
+        let out_ptr = MutF32Ptr(out_y_t.as_mut_ptr());
+        let n_blocks = (n + BLK_SAMPLES - 1) / BLK_SAMPLES;
+        let phase2 = || {
+            (0..n_blocks).into_par_iter().for_each(|blk_i| {
+                let s0 = blk_i * BLK_SAMPLES;
+                let s1 = (s0 + BLK_SAMPLES).min(n);
+                let nb = s1 - s0;
+                let base_ptr = out_ptr;
+
+                if k == 1 {
+                    let mut acc = [0.0_f32; BLK_SAMPLES];
+                    for r in 0..m1 {
+                        let zr = z[r];
+                        if zr == 0.0_f32 {
+                            continue;
+                        }
+                        let lut = &self.luts[r * 4..(r + 1) * 4];
+                        let s_lut = [lut[0] * zr, lut[1] * zr, lut[2] * zr, lut[3] * zr];
+                        let packed_row = &self.packed[r * bps..(r + 1) * bps];
+                        if self.sample_identity {
+                            let b_start = s0 >> 2;
+                            let full_bytes = nb >> 2;
+                            for b_off in 0..full_bytes {
+                                let byte = packed_row[b_start + b_off];
+                                let base = b_off << 2;
+                                acc[base] += s_lut[(byte & 3) as usize];
+                                acc[base + 1] += s_lut[((byte >> 2) & 3) as usize];
+                                acc[base + 2] += s_lut[((byte >> 4) & 3) as usize];
+                                acc[base + 3] += s_lut[((byte >> 6) & 3) as usize];
+                            }
+                            let rem_start = full_bytes << 2;
+                            if rem_start < nb {
+                                let byte = packed_row[b_start + full_bytes];
+                                for rem_k in 0..(nb - rem_start) {
+                                    acc[rem_start + rem_k] +=
+                                        s_lut[((byte >> (rem_k << 1)) & 3) as usize];
+                                }
+                            }
+                        } else {
+                            for (j, &s) in self.sample_idx[s0..s1].iter().enumerate() {
+                                let code = (packed_row[s >> 2] >> ((s & 3) << 1)) & 3;
+                                acc[j] += s_lut[code as usize];
+                            }
+                        }
+                    }
+                    unsafe {
+                        let dst = std::slice::from_raw_parts_mut(base_ptr.0.add(s0), nb);
+                        dst.copy_from_slice(&acc[..nb]);
+                    }
+                    return;
+                }
+
+                let mut acc = vec![0.0_f32; k * nb];
+                let mut g_blk = [0.0_f32; BLK_SAMPLES];
+                for r in 0..m1 {
+                    let z_row = &z[r * k..(r + 1) * k];
+                    if !z_row.iter().any(|&v| v != 0.0_f32) {
+                        continue;
+                    }
+                    let lut = &self.luts[r * 4..(r + 1) * 4];
+                    let packed_row = &self.packed[r * bps..(r + 1) * bps];
+                    if self.sample_identity {
+                        let b_start = s0 >> 2;
+                        let full_bytes = nb >> 2;
+                        for b_off in 0..full_bytes {
+                            let byte = packed_row[b_start + b_off];
+                            let base = b_off << 2;
+                            g_blk[base] = lut[(byte & 3) as usize];
+                            g_blk[base + 1] = lut[((byte >> 2) & 3) as usize];
+                            g_blk[base + 2] = lut[((byte >> 4) & 3) as usize];
+                            g_blk[base + 3] = lut[((byte >> 6) & 3) as usize];
+                        }
+                        let rem_start = full_bytes << 2;
+                        if rem_start < nb {
+                            let byte = packed_row[b_start + full_bytes];
+                            for rem_k in 0..(nb - rem_start) {
+                                g_blk[rem_start + rem_k] =
+                                    lut[((byte >> (rem_k << 1)) & 3) as usize];
+                            }
+                        }
+                    } else {
+                        for (j, &s) in self.sample_idx[s0..s1].iter().enumerate() {
+                            let code = (packed_row[s >> 2] >> ((s & 3) << 1)) & 3;
+                            g_blk[j] = lut[code as usize];
+                        }
+                    }
+                    let g_slice = &g_blk[..nb];
+                    for col in 0..k {
+                        let zr = z_row[col];
+                        if zr != 0.0_f32 {
+                            let dst = &mut acc[col * nb..(col + 1) * nb];
+                            for j in 0..nb {
+                                dst[j] += zr * g_slice[j];
+                            }
+                        }
+                    }
+                }
+                for col in 0..k {
+                    unsafe {
+                        let dst =
+                            std::slice::from_raw_parts_mut(base_ptr.0.add(col * n + s0), nb);
+                        dst.copy_from_slice(&acc[col * nb..(col + 1) * nb]);
+                    }
+                }
+            });
+        };
+        if let Some(ref tp) = pool {
+            tp.install(phase2);
+        } else {
+            phase2();
+        }
+    }
+
+    /// Computes `out_y_t (k x n) = (G_raw^T * G_raw) * X_t^T` in one pass.
+    /// Uses the fused 2-bit kernel for small batches (`k <= 32`) to avoid materializing
+    /// `f32` genotype tiles, and tiled BLAS-3 SGEMM for large batches (e.g. Nyström `k = 512`).
     fn gram_mul_t(
         &self,
         x_t: &[f32],
@@ -456,6 +727,17 @@ impl PackedPanel {
         out_y_t: &mut [f32],
         pool: &Option<Arc<rayon::ThreadPool>>,
     ) {
+        if k == 0 || self.n == 0 {
+            return;
+        }
+        if self.m1 == 0 {
+            out_y_t[..k * self.n].fill(0.0_f32);
+            return;
+        }
+        if k <= Self::FUSED_2BIT_MAX_K {
+            self.gram_mul_t_fused_2bit(x_t, k, None, out_y_t, pool);
+            return;
+        }
         let tile_rows = self.tile_rows_for_width(self.n);
         let mut tile_buf = vec![0.0_f32; tile_rows * self.n];
         let mut z_blk = vec![0.0_f32; tile_rows * k];
@@ -844,35 +1126,71 @@ fn gpu_panel_ztz_f32(
     v_rm_buf: &mut Vec<f32>,
     y_f64_buf: &mut Vec<f64>,
     out_ap_t: &mut [f32],
+    pool: &Option<Arc<rayon::ThreadPool>>,
 ) -> Result<(), String> {
-    if k == 0 || panel.m1 == 0 {
+    let n = sample_idx.len();
+    if k == 0 || n == 0 || panel.m1 == 0 {
         return Ok(());
     }
-    let n = sample_idx.len();
-    // Tile columns so GPU staging (buf_v + buf_y_f64 + buf_partials) never OOMs VRAM
-    // at biobank scale (e.g. N=500k, k=512 or k=16). Automatically halves k_blk on error.
-    let mut k_blk = ((32 * 1024 * 1024) / (n_fam.saturating_mul(16)).max(1))
-        .clamp(1, 16)
-        .min(k);
+    // Size column tiles dynamically from live GPU VRAM budget so high-VRAM GPUs
+    // process large batches (e.g. Nyström k=512, tail_cal k=16) in minimal passes
+    // while low-VRAM GPUs safely tile without OOM. Automatically halves k_blk on error.
+    let reserve: u64 = if mat_opt.is_some() {
+        512 * 1024 * 1024
+    } else {
+        640 * 1024 * 1024
+    };
+    let usable = ctx.gpu_budget_bytes().saturating_sub(reserve);
+    let per_col = (n_fam.saturating_mul(16)).max(1) as u64;
+    let raw_k = ((usable / 2) / per_col).max(1) as usize;
+    let aligned_k = if raw_k >= 32 {
+        (raw_k / 32) * 32
+    } else if raw_k >= 16 {
+        (raw_k / 16) * 16
+    } else {
+        raw_k
+    };
+    let mut k_blk = aligned_k.clamp(1, k);
     let stream_rows = ((128 * 1024 * 1024) / panel.bytes_per_snp.max(1))
         .clamp(64, panel.m1.max(1))
         .min(panel.m1);
+    let identity_full = panel.sample_identity && n == n_fam;
     let mut col_st = 0usize;
     while col_st < k {
         let kc = (k - col_st).min(k_blk);
         let need = n_fam.saturating_mul(kc);
         if v_rm_buf.len() < need {
             v_rm_buf.resize(need, 0.0_f32);
-        } else {
+        } else if !identity_full {
             v_rm_buf[..need].fill(0.0_f32);
         }
         if y_f64_buf.len() < need {
             y_f64_buf.resize(need, 0.0_f64);
         }
-        for (i, &sid) in sample_idx.iter().enumerate() {
-            let dst = &mut v_rm_buf[sid * kc..(sid + 1) * kc];
-            for c in 0..kc {
-                dst[c] = p_act_t[(col_st + c) * n + i];
+        if panel.sample_identity {
+            if kc == 1 {
+                v_rm_buf[..n].copy_from_slice(&p_act_t[col_st * n..(col_st + 1) * n]);
+            } else {
+                let v_slice = &mut v_rm_buf[..n * kc];
+                let mut scatter = || {
+                    v_slice.par_chunks_mut(kc).enumerate().for_each(|(i, dst)| {
+                        for c in 0..kc {
+                            dst[c] = p_act_t[(col_st + c) * n + i];
+                        }
+                    });
+                };
+                if let Some(ref tp) = pool {
+                    tp.install(scatter);
+                } else {
+                    scatter();
+                }
+            }
+        } else {
+            for (i, &sid) in sample_idx.iter().enumerate() {
+                let dst = &mut v_rm_buf[sid * kc..(sid + 1) * kc];
+                for c in 0..kc {
+                    dst[c] = p_act_t[(col_st + c) * n + i];
+                }
             }
         }
         let gpu_res = if let Some(mat) = mat_opt {
@@ -909,10 +1227,39 @@ fn gpu_panel_ztz_f32(
             }
             return Err(err);
         }
-        for c in 0..kc {
-            let dst = &mut out_ap_t[(col_st + c) * n..(col_st + c + 1) * n];
-            for (i, &sid) in sample_idx.iter().enumerate() {
-                dst[i] = y_f64_buf[sid * kc + c] as f32;
+        let y_slice = &y_f64_buf[..need];
+        let out_slice = &mut out_ap_t[col_st * n..(col_st + kc) * n];
+        if panel.sample_identity {
+            let mut gather = || {
+                out_slice
+                    .par_chunks_mut(n)
+                    .enumerate()
+                    .for_each(|(c, dst)| {
+                        for i in 0..n {
+                            dst[i] = y_slice[i * kc + c] as f32;
+                        }
+                    });
+            };
+            if let Some(ref tp) = pool {
+                tp.install(gather);
+            } else {
+                gather();
+            }
+        } else {
+            let mut gather = || {
+                out_slice
+                    .par_chunks_mut(n)
+                    .enumerate()
+                    .for_each(|(c, dst)| {
+                        for (i, &sid) in sample_idx.iter().enumerate() {
+                            dst[i] = y_slice[sid * kc + c] as f32;
+                        }
+                    });
+            };
+            if let Some(ref tp) = pool {
+                tp.install(gather);
+            } else {
+                gather();
             }
         }
         col_st += kc;
@@ -962,6 +1309,7 @@ fn apply_loro_operator_batch(
                 gpu_v_rm,
                 gpu_y_f64,
                 ap_slice,
+                pool,
             )
             .is_ok()
             {
@@ -970,90 +1318,100 @@ fn apply_loro_operator_batch(
         }
     }
     if !used_gpu {
-        // Stream 2-bit PackedPanel in <= 32 MiB tiles (reusing `gpu_v_rm` as tile buffer).
-        // Each tile is decoded ONCE to compute both the full Gram product and LORO exclusions.
-        let tile_rows = panel.tile_rows_for_width(n);
-        if gpu_v_rm.len() < tile_rows * n {
-            gpu_v_rm.resize(tile_rows * n, 0.0_f32);
-        }
-        if w_all.len() < tile_rows * k_act {
-            w_all.resize(tile_rows * k_act, 0.0_f32);
-        }
-        let has_exclusions = col_regions
-            .iter()
-            .any(|&q| regions[q].panel_end > regions[q].panel_start);
-        let mut blk_st = 0usize;
-        while blk_st < m1 {
-            let blk_ed = (blk_st + tile_rows).min(m1);
-            let blk = blk_ed - blk_st;
-            panel.decode_block_into(blk_st, blk_ed, gpu_v_rm, pool);
-            let beta_acc = if blk_st == 0 { 0.0_f32 } else { 1.0_f32 };
-            unsafe {
-                cblas_sgemm_dispatch(
-                    CBLAS_ROW_MAJOR,
-                    CBLAS_NO_TRANS,
-                    CBLAS_TRANS,
-                    blk as CblasInt,
-                    k_act as CblasInt,
-                    n as CblasInt,
-                    1.0_f32,
-                    gpu_v_rm.as_ptr(),
-                    n as CblasInt,
-                    v_act_t.as_ptr(),
-                    n as CblasInt,
-                    0.0_f32,
-                    w_all.as_mut_ptr(),
-                    k_act as CblasInt,
-                );
-                cblas_sgemm_dispatch(
-                    CBLAS_ROW_MAJOR,
-                    CBLAS_TRANS,
-                    CBLAS_NO_TRANS,
-                    k_act as CblasInt,
-                    n as CblasInt,
-                    blk as CblasInt,
-                    1.0_f32,
-                    w_all.as_ptr(),
-                    k_act as CblasInt,
-                    gpu_v_rm.as_ptr(),
-                    n as CblasInt,
-                    beta_acc,
-                    ap_slice.as_mut_ptr(),
-                    n as CblasInt,
-                );
+        if k_act <= PackedPanel::FUSED_2BIT_MAX_K {
+            panel.gram_mul_t_fused_2bit(
+                &v_act_t[..k_act * n],
+                k_act,
+                Some((regions, col_regions)),
+                ap_slice,
+                pool,
+            );
+        } else {
+            // Stream 2-bit PackedPanel in <= 32 MiB tiles (reusing `gpu_v_rm` as tile buffer).
+            // Each tile is decoded ONCE to compute both the full Gram product and LORO exclusions.
+            let tile_rows = panel.tile_rows_for_width(n);
+            if gpu_v_rm.len() < tile_rows * n {
+                gpu_v_rm.resize(tile_rows * n, 0.0_f32);
             }
-            if has_exclusions {
-                let tile_ref = &gpu_v_rm[..blk * n];
-                let z_ref = &w_all[..blk * k_act];
-                let mut sub_excl = || {
-                    ap_slice
-                        .par_chunks_mut(n)
-                        .enumerate()
-                        .for_each(|(col, ap_row)| {
-                            let reg = &regions[col_regions[col]];
-                            let ov_st = blk_st.max(reg.panel_start);
-                            let ov_ed = blk_ed.min(reg.panel_end);
-                            if ov_st < ov_ed {
-                                for row_i in ov_st..ov_ed {
-                                    let loc = row_i - blk_st;
-                                    let w_val = z_ref[loc * k_act + col];
-                                    if w_val != 0.0_f32 {
-                                        let g_row = &tile_ref[loc * n..(loc + 1) * n];
-                                        for ii in 0..n {
-                                            ap_row[ii] -= w_val * g_row[ii];
+            if w_all.len() < tile_rows * k_act {
+                w_all.resize(tile_rows * k_act, 0.0_f32);
+            }
+            let has_exclusions = col_regions
+                .iter()
+                .any(|&q| regions[q].panel_end > regions[q].panel_start);
+            let mut blk_st = 0usize;
+            while blk_st < m1 {
+                let blk_ed = (blk_st + tile_rows).min(m1);
+                let blk = blk_ed - blk_st;
+                panel.decode_block_into(blk_st, blk_ed, gpu_v_rm, pool);
+                let beta_acc = if blk_st == 0 { 0.0_f32 } else { 1.0_f32 };
+                unsafe {
+                    cblas_sgemm_dispatch(
+                        CBLAS_ROW_MAJOR,
+                        CBLAS_NO_TRANS,
+                        CBLAS_TRANS,
+                        blk as CblasInt,
+                        k_act as CblasInt,
+                        n as CblasInt,
+                        1.0_f32,
+                        gpu_v_rm.as_ptr(),
+                        n as CblasInt,
+                        v_act_t.as_ptr(),
+                        n as CblasInt,
+                        0.0_f32,
+                        w_all.as_mut_ptr(),
+                        k_act as CblasInt,
+                    );
+                    cblas_sgemm_dispatch(
+                        CBLAS_ROW_MAJOR,
+                        CBLAS_TRANS,
+                        CBLAS_NO_TRANS,
+                        k_act as CblasInt,
+                        n as CblasInt,
+                        blk as CblasInt,
+                        1.0_f32,
+                        w_all.as_ptr(),
+                        k_act as CblasInt,
+                        gpu_v_rm.as_ptr(),
+                        n as CblasInt,
+                        beta_acc,
+                        ap_slice.as_mut_ptr(),
+                        n as CblasInt,
+                    );
+                }
+                if has_exclusions {
+                    let tile_ref = &gpu_v_rm[..blk * n];
+                    let z_ref = &w_all[..blk * k_act];
+                    let mut sub_excl = || {
+                        ap_slice
+                            .par_chunks_mut(n)
+                            .enumerate()
+                            .for_each(|(col, ap_row)| {
+                                let reg = &regions[col_regions[col]];
+                                let ov_st = blk_st.max(reg.panel_start);
+                                let ov_ed = blk_ed.min(reg.panel_end);
+                                if ov_st < ov_ed {
+                                    for row_i in ov_st..ov_ed {
+                                        let loc = row_i - blk_st;
+                                        let w_val = z_ref[loc * k_act + col];
+                                        if w_val != 0.0_f32 {
+                                            let g_row = &tile_ref[loc * n..(loc + 1) * n];
+                                            for ii in 0..n {
+                                                ap_row[ii] -= w_val * g_row[ii];
+                                            }
                                         }
                                     }
                                 }
-                            }
-                        });
-                };
-                if let Some(ref tp) = pool {
-                    tp.install(sub_excl);
-                } else {
-                    sub_excl();
+                            });
+                    };
+                    if let Some(ref tp) = pool {
+                        tp.install(sub_excl);
+                    } else {
+                        sub_excl();
+                    }
                 }
+                blk_st = blk_ed;
             }
-            blk_st = blk_ed;
         }
     }
     let mut finish_ap = || {
@@ -1831,6 +2189,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
                     &mut gpu_v_rm,
                     &mut gpu_y_buf,
                     &mut y_f32,
+                    &pool,
                 )
                 .is_ok()
                 {

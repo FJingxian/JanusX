@@ -35,7 +35,7 @@ use crate::gfcore::{read_bim, read_fam, SiteInfo};
 use crate::gload::WindowedBedMatrix;
 use crate::linalg::chi2_sf_df1;
 use crate::lmm_common::resolve_snp_name;
-use crate::pcg::{generate_orthonormal_omega_t, NystromPreconditioner, PcgPreconditioner};
+use crate::pcg::{NystromPreconditioner, PcgPreconditioner};
 use crate::stats_common::{
     check_ctrlc, env_truthy, get_cached_pool, map_err_string_to_py, parse_index_vec_i64,
     AsyncTsvWriter,
@@ -1502,31 +1502,58 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
         check_ctrlc()?;
         rel_indices.clear();
         let packed_slice = matrix.prepare_source_rows(chunk, &mut rel_indices)?;
-        for (local_i, &bim_idx) in chunk.iter().enumerate() {
-            let rel_row = rel_indices[local_i];
-            let packed_row =
-                &packed_slice[rel_row * bytes_per_snp..(rel_row + 1) * bytes_per_snp];
-            if let Some((af, _miss, _het, var)) = decode_and_qc_snp_row(
-                packed_row,
-                sample_idx,
-                maf_min,
-                miss_max,
-                het_max,
-                &mut row_scratch,
-            ) {
+        let rel_ref = &rel_indices[..chunk.len()];
+        let q_ref = &q_t_f32;
+        let qc_chunk = || -> Vec<Option<(f64, f64, [f32; 4])>> {
+            chunk
+                .par_iter()
+                .enumerate()
+                .map_init(
+                    || vec![0.0_f32; n],
+                    |scratch, (local_i, _)| {
+                        let rel_row = rel_ref[local_i];
+                        let packed_row =
+                            &packed_slice[rel_row * bytes_per_snp..(rel_row + 1) * bytes_per_snp];
+                        decode_and_qc_snp_row(
+                            packed_row,
+                            sample_idx,
+                            maf_min,
+                            miss_max,
+                            het_max,
+                            scratch,
+                        )
+                        .map(|(af, _miss, _het, var)| {
+                            project_out_f32(q_ref, c_eff, n, scratch);
+                            let row_ss: f64 =
+                                scratch.iter().map(|&v| (v as f64) * (v as f64)).sum();
+                            let mean = 2.0 * af;
+                            let lut = [
+                                (2.0 - mean) as f32,
+                                0.0_f32,
+                                (1.0 - mean) as f32,
+                                (-mean) as f32,
+                            ];
+                            (var, row_ss, lut)
+                        })
+                    },
+                )
+                .collect()
+        };
+        let qc_res = if let Some(ref tp) = pool {
+            tp.install(qc_chunk)
+        } else {
+            qc_chunk()
+        };
+        for (local_i, (&bim_idx, res)) in chunk.iter().zip(qc_res.into_iter()).enumerate() {
+            if let Some((var, row_ss, lut)) = res {
+                let rel_row = rel_indices[local_i];
+                let packed_row =
+                    &packed_slice[rel_row * bytes_per_snp..(rel_row + 1) * bytes_per_snp];
                 sum_panel_var += var;
-                project_out_f32(&q_t_f32, c_eff, n, &mut row_scratch);
-                let row_ss: f64 = row_scratch.iter().map(|&v| (v as f64) * (v as f64)).sum();
                 panel_row_ss.push(row_ss);
                 panel_sites.push((bim[bim_idx].chrom.clone(), bim[bim_idx].pos));
-                let mean = 2.0 * af;
                 panel_packed.extend_from_slice(packed_row);
-                panel_luts.extend_from_slice(&[
-                    (2.0 - mean) as f32,
-                    0.0_f32,
-                    (1.0 - mean) as f32,
-                    (-mean) as f32,
-                ]);
+                panel_luts.extend_from_slice(&lut);
             }
         }
     }
@@ -1606,17 +1633,37 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
         // leakage into trailing eigenmodes so both 1D Spectral REML (h2) and the
         // Nyström spectral denominator stay accurate even at high rank (r up to 512).
         const NYSTROM_POWER_ITERS: usize = 2;
-        let omega_t = generate_orthonormal_omega_t(n, nystrom_rank_req, 0x4D46_4C4D_4D5F_4E59_u64);
+        // Generate deterministic Gaussian probe directly in f32 in parallel (avoiding 1.91 GiB
+        // f64 omega_t and single-threaded MGS; BLAS-3 `orthonormalize_into` below handles Q^T Q = I).
         let mut q_mat_f32 = vec![0.0_f32; nystrom_rank_req * n];
-        for k in 0..nystrom_rank_req {
-            let src = &omega_t[k * n..(k + 1) * n];
-            let dst = &mut q_mat_f32[k * n..(k + 1) * n];
-            for i in 0..n {
-                dst[i] = src[i] as f32;
-            }
-            project_out_f32(&q_t_f32, c_eff, n, dst);
+        let mut init_probe = || {
+            let two_pi = std::f64::consts::TAU;
+            let scale = 1.0 / ((1u64 << 53) as f64);
+            q_mat_f32
+                .par_chunks_mut(n)
+                .enumerate()
+                .for_each(|(k, dst)| {
+                    let mut st = 0x4D46_4C4D_4D5F_4E59_u64
+                        ^ (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    let mut i = 0usize;
+                    while i < n {
+                        let u1 = ((((splitmix64(&mut st) >> 11) as f64) + 0.5) * scale).max(1e-15);
+                        let u2 = (((splitmix64(&mut st) >> 11) as f64) + 0.5) * scale;
+                        let mag = (-2.0 * u1.ln()).sqrt();
+                        dst[i] = (mag * (two_pi * u2).cos()) as f32;
+                        if i + 1 < n {
+                            dst[i + 1] = (mag * (two_pi * u2).sin()) as f32;
+                        }
+                        i += 2;
+                    }
+                    project_out_f32(&q_t_f32, c_eff, n, dst);
+                });
+        };
+        if let Some(ref tp) = pool {
+            tp.install(init_probe);
+        } else {
+            init_probe();
         }
-        drop(omega_t);
         let mut y_f32 = vec![0.0_f32; nystrom_rank_req * n];
         let mut gram_f32 = vec![0.0_f32; nystrom_rank_req * nystrom_rank_req];
         let mut gram_f64 = vec![0.0_f64; nystrom_rank_req * nystrom_rank_req];
@@ -1683,8 +1730,15 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
                     n as CblasInt,
                 );
             }
-            for k in 0..nystrom_rank_req {
-                project_out_f32(&q_t_f32, c_eff, n, &mut dst_t[k * n..(k + 1) * n]);
+            let mut proj_dst = || {
+                dst_t
+                    .par_chunks_mut(n)
+                    .for_each(|row| project_out_f32(&q_t_f32, c_eff, n, row));
+            };
+            if let Some(ref tp) = pool {
+                tp.install(proj_dst);
+            } else {
+                proj_dst();
             }
             Ok(())
         };
@@ -1729,12 +1783,18 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
                 sk_count = m1;
             }
             let inv_sk_f32 = (1.0 / (sk_count.max(1) as f64)) as f32;
-            for k in 0..nystrom_rank_req {
-                let row = &mut y_f32[k * n..(k + 1) * n];
-                for v in row.iter_mut() {
-                    *v *= inv_sk_f32;
-                }
-                project_out_f32(&q_t_f32, c_eff, n, row);
+            let mut scale_proj = || {
+                y_f32.par_chunks_mut(n).for_each(|row| {
+                    for v in row.iter_mut() {
+                        *v *= inv_sk_f32;
+                    }
+                    project_out_f32(&q_t_f32, c_eff, n, row);
+                });
+            };
+            if let Some(ref tp) = pool {
+                tp.install(scale_proj);
+            } else {
+                scale_proj();
             }
             if p_it < NYSTROM_POWER_ITERS {
                 orthonormalize_into(
@@ -1750,9 +1810,18 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
         drop(gpu_y_buf);
         let mut q_basis_f64: Vec<f64> = q_mat_f32.into_iter().map(|v| v as f64).collect();
         let mut y_t_f64: Vec<f64> = y_f32.into_iter().map(|v| v as f64).collect();
-        for k in 0..nystrom_rank_req {
-            project_out_f64(&q_t_f64, c_eff, n, &mut q_basis_f64[k * n..(k + 1) * n]);
-            project_out_f64(&q_t_f64, c_eff, n, &mut y_t_f64[k * n..(k + 1) * n]);
+        let mut proj_f64 = || {
+            q_basis_f64
+                .par_chunks_mut(n)
+                .for_each(|row| project_out_f64(&q_t_f64, c_eff, n, row));
+            y_t_f64
+                .par_chunks_mut(n)
+                .for_each(|row| project_out_f64(&q_t_f64, c_eff, n, row));
+        };
+        if let Some(ref tp) = pool {
+            tp.install(proj_f64);
+        } else {
+            proj_f64();
         }
         let p = NystromPreconditioner::from_sketch_owned(
             q_basis_f64,

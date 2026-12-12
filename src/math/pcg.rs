@@ -1443,34 +1443,68 @@ pub(crate) fn generate_orthonormal_omega_t(n: usize, r: usize, seed: u64) -> Vec
             }
             i += 2;
         }
-        // Two passes of Modified Gram-Schmidt for numerical orthogonality.
-        for _ in 0..2 {
-            for prev in 0..k {
-                let mut dot = 0.0_f64;
-                let prev_off = prev * n;
-                let cur_off = k * n;
-                for j in 0..n {
-                    dot += omega_t[prev_off + j] * omega_t[cur_off + j];
-                }
-                for j in 0..n {
-                    let v = omega_t[prev_off + j];
-                    omega_t[cur_off + j] -= dot * v;
-                }
+    }
+    // BLAS-3 Gram orthonormalization: G = Omega^T Omega = V diag(d) V^T,
+    // Q^T = diag(d^{-1/2}) V^T Omega^T (O(n * r^2) via multi-threaded DGEMM instead of
+    // single-threaded scalar MGS which stalls for minutes at N=500k, r=512).
+    let mut gram = vec![0.0_f64; eff_r * eff_r];
+    unsafe {
+        cblas_dgemm_dispatch(
+            CBLAS_ROW_MAJOR,
+            CBLAS_NO_TRANS,
+            CBLAS_TRANS,
+            eff_r as CblasInt,
+            eff_r as CblasInt,
+            n as CblasInt,
+            1.0,
+            omega_t.as_ptr(),
+            n as CblasInt,
+            omega_t.as_ptr(),
+            n as CblasInt,
+            0.0,
+            gram.as_mut_ptr(),
+            eff_r as CblasInt,
+        );
+    }
+    for i in 0..eff_r {
+        for j in (i + 1)..eff_r {
+            let avg = 0.5 * (gram[i * eff_r + j] + gram[j * eff_r + i]);
+            gram[i * eff_r + j] = avg;
+            gram[j * eff_r + i] = avg;
+        }
+    }
+    if let Ok((evals, evecs, _)) = symmetric_eigh_f64_row_major(&gram, eff_r) {
+        let max_ev = evals.last().copied().unwrap_or(0.0).max(0.0);
+        let ev_cut = (max_ev * 1e-12).max(1e-24);
+        let mut t_mat = vec![0.0_f64; eff_r * eff_r];
+        for j in 0..eff_r {
+            let ev = evals[j];
+            let inv_sq = if ev > ev_cut { 1.0 / ev.sqrt() } else { 0.0 };
+            let row_off = j * eff_r;
+            for i in 0..eff_r {
+                t_mat[row_off + i] = inv_sq * evecs[i * eff_r + j];
             }
         }
-        let cur_off = k * n;
-        let mut norm_sq = 0.0_f64;
-        for j in 0..n {
-            let v = omega_t[cur_off + j];
-            norm_sq += v * v;
+        let mut out = vec![0.0_f64; eff_r * n];
+        unsafe {
+            cblas_dgemm_dispatch(
+                CBLAS_ROW_MAJOR,
+                CBLAS_NO_TRANS,
+                CBLAS_NO_TRANS,
+                eff_r as CblasInt,
+                n as CblasInt,
+                eff_r as CblasInt,
+                1.0,
+                t_mat.as_ptr(),
+                eff_r as CblasInt,
+                omega_t.as_ptr(),
+                n as CblasInt,
+                0.0,
+                out.as_mut_ptr(),
+                n as CblasInt,
+            );
         }
-        let norm = norm_sq.sqrt();
-        if norm > 1e-15 {
-            let inv = 1.0 / norm;
-            for j in 0..n {
-                omega_t[cur_off + j] *= inv;
-            }
-        }
+        return out;
     }
     omega_t
 }

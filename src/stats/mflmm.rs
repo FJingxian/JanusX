@@ -19,7 +19,7 @@
 
 use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyType};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fmt::Write as FmtWrite;
@@ -1871,127 +1871,142 @@ pub(crate) fn run_mflmm_bed_to_tsv(
 
 /// Core matrix-free full-rank LORO-LMM driver with optional scan progress callback.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
-    bed_prefix: &str,
-    sample_idx: &[usize],
-    y: &[f64],
-    x_cov: &[f64],
-    n_cov: usize,
-    out_tsv: &str,
+/// Lightweight spectral basis transferred across missingness groups to warm-start
+/// Nyström subspace iteration without keeping two resident GPU panels alive.
+pub(crate) struct MflmmWarmBasis {
+    sample_idx: Vec<usize>,
+    u_t_f32: Vec<f32>,
+    eff_r: usize,
+}
+
+/// Precomputed genotype-panel + covariate + Nyström spectral state shared across all
+/// traits that have an identical non-missing sample subset and covariate matrix.
+pub(crate) struct MflmmPreparedState {
+    bed_prefix: String,
+    sample_idx: Vec<usize>,
+    n: usize,
+    n_fam: usize,
+    bytes_per_snp: usize,
+    bim: Vec<SiteInfo>,
+    m_total: usize,
+    q_t_f64: Vec<f64>,
+    q_t_f32: Vec<f32>,
+    c_eff: usize,
+    df: f64,
     maf_min: f64,
     miss_max: f64,
     het_max: f64,
-    max_panel_snps: usize,
     regions_per_chr: usize,
-    pcg_tol: f64,
-    pcg_max_iter: usize,
-    threads: usize,
-    progress_cb: Option<&(dyn Fn(usize, usize) -> Result<(), String> + Sync)>,
-    progress_every: usize,
-) -> Result<MflmmSummary, String> {
-    let t_total = Instant::now();
-    let stage_timing = env_truthy("JANUSX_MFLMM_STAGE_TIMING");
-    let n = sample_idx.len();
-    if n < 4 {
-        return Err(format!("mflmm requires at least 4 non-missing samples, got {n}"));
-    }
-    if y.len() != n {
-        return Err(format!("mflmm y length ({}) != sample_idx length ({n})", y.len()));
-    }
-    if n_cov > 0 && x_cov.len() != n * n_cov {
-        return Err(format!(
-            "mflmm x_cov length ({}) != n * n_cov ({} * {})",
-            x_cov.len(),
-            n,
-            n_cov
-        ));
-    }
-    if pcg_max_iter == 0 {
-        return Err("mflmm requires pcg_max_iter >= 1".to_string());
-    }
-    if !pcg_tol.is_finite() || pcg_tol <= 0.0 || pcg_tol >= 1.0 {
-        return Err(format!("mflmm requires 0 < pcg_tol < 1, got {pcg_tol}"));
-    }
+    pool: Option<Arc<rayon::ThreadPool>>,
+    gpu_ctx: Option<Arc<Bed2BitGpuContext>>,
+    sample_identity: bool,
+    count_plan: Option<Bit2SubsetCountPlan>,
+    want_gpu_panel: bool,
+    stride: usize,
+    panel: PackedPanel,
+    gpu_panel: Option<Bed2BitPackedMatrix>,
+    regions: Vec<LoroRegion>,
+    region_lookup: HashMap<String, Vec<(i32, usize)>>,
+    fallback_region_id: usize,
+    g1_frob2: f64,
+    tr_k: f64,
+    precond: Option<NystromPreconditioner>,
+    denom_u_t_owned: Vec<f32>,
+    panel_secs: f64,
+    nystrom_build_ms: f64,
+    prepare_secs: f64,
+    warm_started: bool,
+    traits_solved: usize,
+}
 
-    let pool = if threads > 0 {
-        get_cached_pool(threads).map_err(|e| e.to_string())?
-    } else {
-        None
-    };
-
-    let fam = read_fam(bed_prefix)?;
-    let n_fam = fam.len();
-    let bytes_per_snp = n_fam.div_ceil(4);
-    for &sid in sample_idx {
-        if sid >= n_fam {
-            return Err(format!("mflmm sample index {sid} out of bounds for .fam (n={n_fam})"));
+impl MflmmPreparedState {
+    /// Release the heavy GPU/CPU genotype panels and extract only the lightweight
+    /// `(sample_idx, U_r^T)` basis for warm-starting the next missingness group.
+    pub(crate) fn take_warm_basis(mut self) -> Option<MflmmWarmBasis> {
+        self.gpu_panel.take();
+        let p = self.precond.take()?;
+        let eff_r = p.eff_rank();
+        if eff_r == 0 {
+            return None;
         }
-    }
-    let bim: Vec<SiteInfo> = read_bim(bed_prefix)?;
-    let m_total = bim.len();
-    if m_total == 0 {
-        return Err("mflmm found 0 SNPs in .bim".to_string());
-    }
-
-    let mut matrix = WindowedBedMatrix::open_pread(bed_prefix, 64)?;
-
-    // Build covariate orthonormal basis Q (c_eff x n) and project y.
-    let (q_t_f64, q_t_f32, c_eff) = build_orthonormal_cov_basis(x_cov, n, n_cov);
-    if n <= c_eff + 1 {
-        return Err(format!(
-            "mflmm requires residual degrees of freedom > 1 after covariates (n={n}, effective covariates c_eff={c_eff})"
-        ));
-    }
-    let df = (n - c_eff) as f64;
-    let y0 = y[0];
-    let y_shift_mean = y.iter().map(|&v| v - y0).sum::<f64>() / (n as f64);
-    let y_centered_norm = y
-        .iter()
-        .map(|&v| {
-            let d = (v - y0) - y_shift_mean;
-            d * d
+        Some(MflmmWarmBasis {
+            sample_idx: self.sample_idx,
+            u_t_f32: p.eigenvectors_t_f32().to_vec(),
+            eff_r,
         })
-        .sum::<f64>()
-        .sqrt();
-    let y_total_norm = y.iter().map(|&v| v * v).sum::<f64>().sqrt();
-    let y_ref_norm = if y_centered_norm > 0.0 {
-        y_centered_norm
-    } else {
-        y_total_norm
-    };
-    let mut y_perp = y.to_vec();
-    if c_eff > 0 {
-        // Two-pass f64 Gram-Schmidt projection prevents floating-point leakage when
-        // y lies in the covariate span (e.g. y = 3 + 2*X1 - 0.5*X2).
-        project_out_f64(&q_t_f64, c_eff, n, &mut y_perp);
-        project_out_f64(&q_t_f64, c_eff, n, &mut y_perp);
     }
-    let y_norm2: f64 = y_perp.iter().map(|&v| v * v).sum();
-    let y_raw_norm = y_norm2.sqrt();
-    if !y_raw_norm.is_finite()
-        || !y_ref_norm.is_finite()
-        || y_raw_norm <= 0.0
-        || y_raw_norm <= 1e-10 * y_ref_norm
-    {
-        return Err("mflmm phenotype has zero variance after covariate projection".to_string());
-    }
-    // RMS-standardize y_perp so REML, PCG, score/Wald tests, and numerical floors
-    // are strictly invariant under arbitrary phenotype rescaling y -> c * y.
-    let y_scale = (y_norm2 / df).sqrt();
-    let inv_y_scale = 1.0 / y_scale;
-    for v in y_perp.iter_mut() {
-        *v *= inv_y_scale;
-    }
-    let y_perp_f32: Vec<f32> = y_perp.iter().map(|&v| v as f32).collect();
-    let y_norm = y_perp.iter().map(|&v| v * v).sum::<f64>().sqrt();
 
-    let gpu_ctx = Bed2BitGpuContext::maybe_for_workload(m_total, n_fam, n.min(256))
-        .ok()
-        .flatten();
-    let sample_identity =
-        sample_idx.len() == n_fam && sample_idx.iter().enumerate().all(|(i, &s)| i == s);
-    let count_plan = Bit2SubsetCountPlan::new(bytes_per_snp, sample_idx);
-    let want_gpu_panel = gpu_ctx.is_some() && count_plan.is_some();
+    /// Phase A (phenotype-independent): build covariate orthonormal basis Q, full-genome
+    /// 2-bit panel G_1 (plus resident GPU panel when it fits), LORO regions, and shared
+    /// Randomized-Nyström spectral basis (U_r, mu_r) on K_perp.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build(
+        bed_prefix: &str,
+        sample_idx: &[usize],
+        x_cov: &[f64],
+        n_cov: usize,
+        maf_min: f64,
+        miss_max: f64,
+        het_max: f64,
+        max_panel_snps: usize,
+        regions_per_chr: usize,
+        threads: usize,
+        warm_basis: Option<MflmmWarmBasis>,
+    ) -> Result<Self, String> {
+        let t_prepare = Instant::now();
+        let n = sample_idx.len();
+        if n < 4 {
+            return Err(format!("mflmm requires at least 4 non-missing samples, got {n}"));
+        }
+        if n_cov > 0 && x_cov.len() != n * n_cov {
+            return Err(format!(
+                "mflmm x_cov length ({}) != n * n_cov ({} * {})",
+                x_cov.len(),
+                n,
+                n_cov
+            ));
+        }
+
+        let pool = if threads > 0 {
+            get_cached_pool(threads).map_err(|e| e.to_string())?
+        } else {
+            None
+        };
+
+        let fam = read_fam(bed_prefix)?;
+        let n_fam = fam.len();
+        let bytes_per_snp = n_fam.div_ceil(4);
+        for &sid in sample_idx {
+            if sid >= n_fam {
+                return Err(format!(
+                    "mflmm sample index {sid} out of bounds for .fam (n={n_fam})"
+                ));
+            }
+        }
+        let bim: Vec<SiteInfo> = read_bim(bed_prefix)?;
+        let m_total = bim.len();
+        if m_total == 0 {
+            return Err("mflmm found 0 SNPs in .bim".to_string());
+        }
+
+        let mut matrix = WindowedBedMatrix::open_pread(bed_prefix, 64)?;
+
+        // Build covariate orthonormal basis Q (c_eff x n).
+        let (q_t_f64, q_t_f32, c_eff) = build_orthonormal_cov_basis(x_cov, n, n_cov);
+        if n <= c_eff + 1 {
+            return Err(format!(
+                "mflmm requires residual degrees of freedom > 1 after covariates (n={n}, effective covariates c_eff={c_eff})"
+            ));
+        }
+        let df = (n - c_eff) as f64;
+
+        let gpu_ctx = Bed2BitGpuContext::maybe_for_workload(m_total, n_fam, n.min(256))
+            .ok()
+            .flatten();
+        let sample_identity =
+            sample_idx.len() == n_fam && sample_idx.iter().enumerate().all(|(i, &s)| i == s);
+        let count_plan = Bit2SubsetCountPlan::new(bytes_per_snp, sample_idx);
+        let want_gpu_panel = gpu_ctx.is_some() && count_plan.is_some();
 
     // Step 1: Build uniformly strided full-genome QC-passing panel G_1 (m1 x n)
     // spanning ALL chromosomes without early truncation.
@@ -2127,13 +2142,14 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
         Some(ctx) if want_gpu_panel => Some((ctx, gpu_panel.as_ref(), n_fam, sample_idx)),
         _ => None,
     };
-    let gpu_panel_stream_enabled = gpu_panel_arg.is_some();
     let panel_secs = t_panel.elapsed().as_secs_f64();
 
     // Build LORO regions.
     let (regions, region_lookup, fallback_region_id) =
         build_loro_regions(&panel_sites, regions_per_chr)?;
-    let n_regions = regions.len();
+    drop(matrix);
+    drop(rel_indices);
+    drop(row_scratch);
 
     // Step 2: Build ONE shared Randomized-Nyström spectral basis (U_r, mu_r) on K_perp.
     // The eigenbasis is independent of delta, so we build it once and reuse it for:
@@ -2159,42 +2175,104 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
         let target = (((n as f64).sqrt() * 12.0).round() as usize).div_ceil(16) * 16;
         target.clamp(64, 512).min(max_safe_rank)
     };
-    let mut precond: Option<NystromPreconditioner> = if nystrom_rank_req > 0 {
-        // Randomized subspace iteration (q = 2 power iterations + final Nyström sketch)
-        // on K_perp = P_perp K P_perp. Power iterations eliminate single-pass spectral
-        // leakage into trailing eigenmodes so both 1D Spectral REML (h2) and the
-        // Nyström spectral denominator stay accurate even at high rank (r up to 512).
-        const NYSTROM_POWER_ITERS: usize = 2;
-        // Generate deterministic Gaussian probe directly in f32 in parallel (avoiding 1.91 GiB
-        // f64 omega_t and single-threaded MGS; BLAS-3 `orthonormalize_into` below handles Q^T Q = I).
+    let mut warm_started = false;
+    let precond: Option<NystromPreconditioner> = if nystrom_rank_req > 0 {
+        // Randomized subspace iteration on K_perp = P_perp K P_perp.
+        // Cold start uses q = 2 power iterations (3 passes) to eliminate spectral leakage.
+        // When warm-starting from an overlapping missingness group (overlap >= 50%),
+        // restricting the previous eigenbasis U_r to the current sample subset and
+        // orthonormalizing provides an accurate initial subspace Q_0 so 1 exact pass
+        // (power_iters = 0) yields an exact Nyström sketch on K_{O_t} (~3x faster).
+        let mut nystrom_power_iters: usize = 2;
         let mut q_mat_f32 = vec![0.0_f32; nystrom_rank_req * n];
-        let mut init_probe = || {
-            let two_pi = std::f64::consts::TAU;
-            let scale = 1.0 / ((1u64 << 53) as f64);
-            q_mat_f32
-                .par_chunks_mut(n)
-                .enumerate()
-                .for_each(|(k, dst)| {
-                    let mut st = 0x4D46_4C4D_4D5F_4E59_u64
-                        ^ (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                    let mut i = 0usize;
-                    while i < n {
-                        let u1 = ((((splitmix64(&mut st) >> 11) as f64) + 0.5) * scale).max(1e-15);
-                        let u2 = (((splitmix64(&mut st) >> 11) as f64) + 0.5) * scale;
-                        let mag = (-2.0 * u1.ln()).sqrt();
-                        dst[i] = (mag * (two_pi * u2).cos()) as f32;
-                        if i + 1 < n {
-                            dst[i + 1] = (mag * (two_pi * u2).sin()) as f32;
-                        }
-                        i += 2;
+        if let Some(wb) = warm_basis {
+            if wb.eff_r >= nystrom_rank_req {
+                let prev_n = wb.sample_idx.len();
+                let mut prev_pos: HashMap<usize, usize> = HashMap::with_capacity(prev_n);
+                for (pos, &sid) in wb.sample_idx.iter().enumerate() {
+                    prev_pos.insert(sid, pos);
+                }
+                let mut map_pos: Vec<Option<usize>> = Vec::with_capacity(n);
+                let mut overlap = 0usize;
+                for &sid in sample_idx {
+                    if let Some(&p) = prev_pos.get(&sid) {
+                        map_pos.push(Some(p));
+                        overlap += 1;
+                    } else {
+                        map_pos.push(None);
                     }
-                    project_out_f32(&q_t_f32, c_eff, n, dst);
-                });
-        };
-        if let Some(ref tp) = pool {
-            tp.install(init_probe);
-        } else {
-            init_probe();
+                }
+                if overlap * 2 >= n {
+                    let u_prev = &wb.u_t_f32;
+                    let mut init_warm = || {
+                        let two_pi = std::f64::consts::TAU;
+                        let scale = 1.0 / ((1u64 << 53) as f64);
+                        q_mat_f32
+                            .par_chunks_mut(n)
+                            .enumerate()
+                            .for_each(|(k, dst)| {
+                                let src_row = &u_prev[k * prev_n..(k + 1) * prev_n];
+                                let mut st = 0x5741_524D_4D46_4C4D_u64
+                                    ^ (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                                for i in 0..n {
+                                    if let Some(prev_i) = map_pos[i] {
+                                        dst[i] = src_row[prev_i];
+                                    } else {
+                                        let u1 = ((((splitmix64(&mut st) >> 11) as f64) + 0.5)
+                                            * scale)
+                                            .max(1e-15);
+                                        let u2 =
+                                            (((splitmix64(&mut st) >> 11) as f64) + 0.5) * scale;
+                                        dst[i] = ((-2.0 * u1.ln()).sqrt()
+                                            * (two_pi * u2).cos())
+                                            as f32;
+                                    }
+                                }
+                                project_out_f32(&q_t_f32, c_eff, n, dst);
+                            });
+                    };
+                    if let Some(ref tp) = pool {
+                        tp.install(init_warm);
+                    } else {
+                        init_warm();
+                    }
+                    warm_started = true;
+                    nystrom_power_iters = 0;
+                }
+            }
+        }
+        if !warm_started {
+            // Generate deterministic Gaussian probe directly in f32 in parallel (avoiding 1.91 GiB
+            // f64 omega_t and single-threaded MGS; BLAS-3 `orthonormalize_into` below handles Q^T Q = I).
+            let mut init_probe = || {
+                let two_pi = std::f64::consts::TAU;
+                let scale = 1.0 / ((1u64 << 53) as f64);
+                q_mat_f32
+                    .par_chunks_mut(n)
+                    .enumerate()
+                    .for_each(|(k, dst)| {
+                        let mut st = 0x4D46_4C4D_4D5F_4E59_u64
+                            ^ (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                        let mut i = 0usize;
+                        while i < n {
+                            let u1 =
+                                ((((splitmix64(&mut st) >> 11) as f64) + 0.5) * scale).max(1e-15);
+                            let u2 = (((splitmix64(&mut st) >> 11) as f64) + 0.5) * scale;
+                            let mag = (-2.0 * u1.ln()).sqrt();
+                            dst[i] = (mag * (two_pi * u2).cos()) as f32;
+                            if i + 1 < n {
+                                dst[i + 1] = (mag * (two_pi * u2).sin()) as f32;
+                            }
+                            i += 2;
+                        }
+                        project_out_f32(&q_t_f32, c_eff, n, dst);
+                    });
+            };
+            if let Some(ref tp) = pool {
+                tp.install(init_probe);
+            } else {
+                init_probe();
+            }
         }
         let mut y_f32 = vec![0.0_f32; nystrom_rank_req * n];
         let mut gram_f32 = vec![0.0_f32; nystrom_rank_req * nystrom_rank_req];
@@ -2291,7 +2369,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
         let mut gpu_v_rm = Vec::new();
         let mut gpu_y_buf = Vec::new();
 
-        for p_it in 0..=NYSTROM_POWER_ITERS {
+        for p_it in 0..=nystrom_power_iters {
             let mut sk_count = 0usize;
             if let Some((ctx, mat_opt, n_fam_g, sidx)) = gpu_panel_arg {
                 if gpu_panel_ztz_f32(
@@ -2330,7 +2408,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
             } else {
                 scale_proj();
             }
-            if p_it < NYSTROM_POWER_ITERS {
+            if p_it < nystrom_power_iters {
                 orthonormalize_into(
                     &y_f32,
                     &mut q_mat_f32,
@@ -2372,8 +2450,185 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
     } else {
         None
     };
-    let nystrom_rank = precond.as_ref().map(|p| p.eff_rank()).unwrap_or(0);
     let nystrom_build_ms = t_ny.elapsed().as_secs_f64() * 1000.0;
+    let denom_u_t_owned: Vec<f32> = if let Some(ref p) = precond {
+        if p.eff_rank() > 0 && (gpu_ctx.is_none() || count_plan.is_none()) {
+            p.eigenvectors_t_f32().to_vec()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let prepare_secs = t_prepare.elapsed().as_secs_f64();
+
+    Ok(Self {
+        bed_prefix: bed_prefix.to_string(),
+        sample_idx: sample_idx.to_vec(),
+        n,
+        n_fam,
+        bytes_per_snp,
+        bim,
+        m_total,
+        q_t_f64,
+        q_t_f32,
+        c_eff,
+        df,
+        maf_min,
+        miss_max,
+        het_max,
+        regions_per_chr,
+        pool,
+        gpu_ctx,
+        sample_identity,
+        count_plan,
+        want_gpu_panel,
+        stride,
+        panel,
+        gpu_panel,
+        regions,
+        region_lookup,
+        fallback_region_id,
+        g1_frob2,
+        tr_k,
+        precond,
+        denom_u_t_owned,
+        panel_secs,
+        nystrom_build_ms,
+        prepare_secs,
+        warm_started,
+        traits_solved: 0,
+    })
+    }
+
+    /// Phase B (per-trait): project phenotype y onto Q_perp, run 1D Spectral REML,
+    /// update Nyström lambda, solve LORO-PCG, calibrate denominators, and stream
+    /// all M_total SNPs from PLINK .bed to `out_tsv`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn solve_trait(
+        &mut self,
+        y: &[f64],
+        out_tsv: &str,
+        pcg_tol: f64,
+        pcg_max_iter: usize,
+        progress_cb: Option<&(dyn Fn(usize, usize) -> Result<(), String> + Sync)>,
+        progress_every: usize,
+    ) -> Result<MflmmSummary, String> {
+        let t_total = Instant::now();
+        let stage_timing = env_truthy("JANUSX_MFLMM_STAGE_TIMING");
+        let n = self.n;
+        if y.len() != n {
+            return Err(format!(
+                "mflmm y length ({}) != sample_idx length ({n})",
+                y.len()
+            ));
+        }
+        if pcg_max_iter == 0 {
+            return Err("mflmm requires pcg_max_iter >= 1".to_string());
+        }
+        if !pcg_tol.is_finite() || pcg_tol <= 0.0 || pcg_tol >= 1.0 {
+            return Err(format!("mflmm requires 0 < pcg_tol < 1, got {pcg_tol}"));
+        }
+
+        let mut precond = self.precond.take();
+        let mut denom_u_t_owned = std::mem::take(&mut self.denom_u_t_owned);
+        let res = (|| -> Result<MflmmSummary, String> {
+            let sample_idx = self.sample_idx.as_slice();
+            let n_fam = self.n_fam;
+            let bytes_per_snp = self.bytes_per_snp;
+            let bim = self.bim.as_slice();
+            let m_total = self.m_total;
+            let q_t_f64 = self.q_t_f64.as_slice();
+            let q_t_f32 = self.q_t_f32.as_slice();
+            let c_eff = self.c_eff;
+            let df = self.df;
+            let maf_min = self.maf_min;
+            let miss_max = self.miss_max;
+            let het_max = self.het_max;
+            let regions_per_chr = self.regions_per_chr;
+            let pool = &self.pool;
+            let gpu_ctx = &self.gpu_ctx;
+            let sample_identity = self.sample_identity;
+            let count_plan = &self.count_plan;
+            let want_gpu_panel = self.want_gpu_panel;
+            let stride = self.stride;
+            let panel = &self.panel;
+            let gpu_panel = &self.gpu_panel;
+            let regions = self.regions.as_slice();
+            let region_lookup = &self.region_lookup;
+            let fallback_region_id = self.fallback_region_id;
+            let g1_frob2 = self.g1_frob2;
+            let tr_k = self.tr_k;
+            let m1 = panel.m1;
+            let n_regions = regions.len();
+            let nystrom_rank = precond.as_ref().map(|p| p.eff_rank()).unwrap_or(0);
+            let panel_secs = if self.traits_solved == 0 {
+                self.panel_secs
+            } else {
+                0.0
+            };
+            let nystrom_build_ms = if self.traits_solved == 0 {
+                self.nystrom_build_ms
+            } else {
+                0.0
+            };
+            let prepare_secs_for_total = if self.traits_solved == 0 {
+                self.prepare_secs
+            } else {
+                0.0
+            };
+            let gpu_panel_arg = match gpu_ctx.as_deref() {
+                Some(ctx) if want_gpu_panel => Some((ctx, gpu_panel.as_ref(), n_fam, sample_idx)),
+                _ => None,
+            };
+            let gpu_panel_stream_enabled = gpu_panel_arg.is_some();
+
+            let mut matrix = WindowedBedMatrix::open_pread(&self.bed_prefix, 64)?;
+            let mut rel_indices: Vec<usize> = Vec::with_capacity(512);
+            let mut row_scratch = vec![0.0_f32; n];
+
+            // Project phenotype y onto Q_perp and RMS-standardize.
+            let y0 = y[0];
+            let y_shift_mean = y.iter().map(|&v| v - y0).sum::<f64>() / (n as f64);
+            let y_centered_norm = y
+                .iter()
+                .map(|&v| {
+                    let d = (v - y0) - y_shift_mean;
+                    d * d
+                })
+                .sum::<f64>()
+                .sqrt();
+            let y_total_norm = y.iter().map(|&v| v * v).sum::<f64>().sqrt();
+            let y_ref_norm = if y_centered_norm > 0.0 {
+                y_centered_norm
+            } else {
+                y_total_norm
+            };
+            let mut y_perp = y.to_vec();
+            if c_eff > 0 {
+                // Two-pass f64 Gram-Schmidt projection prevents floating-point leakage when
+                // y lies in the covariate span (e.g. y = 3 + 2*X1 - 0.5*X2).
+                project_out_f64(q_t_f64, c_eff, n, &mut y_perp);
+                project_out_f64(q_t_f64, c_eff, n, &mut y_perp);
+            }
+            let y_norm2: f64 = y_perp.iter().map(|&v| v * v).sum();
+            let y_raw_norm = y_norm2.sqrt();
+            if !y_raw_norm.is_finite()
+                || !y_ref_norm.is_finite()
+                || y_raw_norm <= 0.0
+                || y_raw_norm <= 1e-10 * y_ref_norm
+            {
+                return Err("mflmm phenotype has zero variance after covariate projection".to_string());
+            }
+            // RMS-standardize y_perp so REML, PCG, score/Wald tests, and numerical floors
+            // are strictly invariant under arbitrary phenotype rescaling y -> c * y.
+            let y_scale = (y_norm2 / df).sqrt();
+            let inv_y_scale = 1.0 / y_scale;
+            for v in y_perp.iter_mut() {
+                *v *= inv_y_scale;
+            }
+            let y_perp_f32: Vec<f32> = y_perp.iter().map(|&v| v as f32).collect();
+            let y_norm = y_perp.iter().map(|&v| v * v).sum::<f64>().sqrt();
 
     // Step 3: 1D Spectral REML variance-component estimation (falls back to RHE-reg when n < 128).
     let t_vc = Instant::now();
@@ -2917,7 +3172,6 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
         .unwrap_or(f64::INFINITY);
     let mut gpu_scan_used = false;
     let gpu_panel_used = gpu_panel.is_some();
-    let mut denom_u_t_owned: Vec<f32> = Vec::new();
 
     let t_schur_cal = Instant::now();
 
@@ -3428,8 +3682,8 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
             z_panel.shrink_to_fit();
         }
 
-        // Clone U_r^T for CPU scan only when GPU 2-bit fused scan is unavailable.
-        if denom_r > 0 && (gpu_ctx.is_none() || count_plan.is_none()) {
+        // Clone U_r^T for CPU scan only when GPU 2-bit fused scan is unavailable and not yet cached.
+        if denom_r > 0 && denom_u_t_owned.is_empty() && (gpu_ctx.is_none() || count_plan.is_none()) {
             denom_u_t_owned = denom_u_t_f32.to_vec();
         }
     }
@@ -4556,8 +4810,6 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
         &mut refine_line_buf,
         &mut refined_chi2_map,
     )?;
-    drop(gpu_panel);
-    drop(panel);
     drop(pending_cand_g_t);
     writer.finish()?;
     if let Some(cb) = progress_cb {
@@ -4584,7 +4836,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
     }
 
     let scan_secs = t_scan.elapsed().as_secs_f64();
-    let total_secs = t_total.elapsed().as_secs_f64();
+    let total_secs = t_total.elapsed().as_secs_f64() + prepare_secs_for_total;
 
     if stage_timing {
         let gpu_tag = if gpu_scan_used {
@@ -4666,6 +4918,275 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
         scan_secs,
         total_secs,
     })
+        })();
+        self.precond = precond;
+        self.denom_u_t_owned = denom_u_t_owned;
+        if res.is_ok() {
+            self.traits_solved += 1;
+        }
+        res
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
+    bed_prefix: &str,
+    sample_idx: &[usize],
+    y: &[f64],
+    x_cov: &[f64],
+    n_cov: usize,
+    out_tsv: &str,
+    maf_min: f64,
+    miss_max: f64,
+    het_max: f64,
+    max_panel_snps: usize,
+    regions_per_chr: usize,
+    pcg_tol: f64,
+    pcg_max_iter: usize,
+    threads: usize,
+    progress_cb: Option<&(dyn Fn(usize, usize) -> Result<(), String> + Sync)>,
+    progress_every: usize,
+) -> Result<MflmmSummary, String> {
+    let n = sample_idx.len();
+    if n < 4 {
+        return Err(format!("mflmm requires at least 4 non-missing samples, got {n}"));
+    }
+    if y.len() != n {
+        return Err(format!("mflmm y length ({}) != sample_idx length ({n})", y.len()));
+    }
+    if pcg_max_iter == 0 {
+        return Err("mflmm requires pcg_max_iter >= 1".to_string());
+    }
+    if !pcg_tol.is_finite() || pcg_tol <= 0.0 || pcg_tol >= 1.0 {
+        return Err(format!("mflmm requires 0 < pcg_tol < 1, got {pcg_tol}"));
+    }
+    let mut state = MflmmPreparedState::build(
+        bed_prefix,
+        sample_idx,
+        x_cov,
+        n_cov,
+        maf_min,
+        miss_max,
+        het_max,
+        max_panel_snps,
+        regions_per_chr,
+        threads,
+        None,
+    )?;
+    state.solve_trait(y, out_tsv, pcg_tol, pcg_max_iter, progress_cb, progress_every)
+}
+
+fn mflmm_summary_to_pydict<'py>(py: Python<'py>, summary: &MflmmSummary) -> PyResult<Py<PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("n_samples", summary.n_samples)?;
+    d.set_item("n_snps_total", summary.n_snps_total)?;
+    d.set_item("n_snps_tested", summary.n_snps_tested)?;
+    d.set_item("n_panel_snps", summary.n_panel_snps)?;
+    d.set_item("n_regions", summary.n_regions)?;
+    d.set_item("h2_hat", summary.h2_hat)?;
+    d.set_item("delta", summary.delta)?;
+    d.set_item("sigma_g2", summary.sigma_g2)?;
+    d.set_item("sigma_e2", summary.sigma_e2)?;
+    d.set_item("nystrom_rank", summary.nystrom_rank)?;
+    d.set_item("nystrom_build_ms", summary.nystrom_build_ms)?;
+    d.set_item("pcg_max_iters", summary.pcg_max_iters)?;
+    d.set_item("pcg_avg_iters", summary.pcg_avg_iters)?;
+    d.set_item("pcg_solve_secs", summary.pcg_solve_secs)?;
+    d.set_item("cal_trim", summary.cal_trim)?;
+    d.set_item("lambda_gc_raw", summary.lambda_gc_raw)?;
+    d.set_item("lambda_gc_cal", summary.lambda_gc_cal)?;
+    d.set_item("refine_requested", summary.refine_requested)?;
+    d.set_item("refine_succeeded", summary.refine_succeeded)?;
+    d.set_item("refine_failed", summary.refine_failed)?;
+    d.set_item("refine_avg_iters", summary.refine_avg_iters)?;
+    d.set_item("refine_secs", summary.refine_secs)?;
+    d.set_item("scan_secs", summary.scan_secs)?;
+    d.set_item("total_secs", summary.total_secs)?;
+    Ok(d.unbind())
+}
+
+/// Reusable multi-trait MFLMM state holding the genotype panel (CPU + optional resident GPU),
+/// covariate basis, LORO regions, and shared Randomized-Nyström spectral basis `(U_r, mu_r)`.
+///
+/// Traits with identical non-missing sample subsets and covariates reuse the prepared model
+/// with zero panel/Nyström rebuild; traits with different missingness patterns can warm-start
+/// Nyström from the previous group (`warm_from`) while immediately releasing the old GPU panel.
+#[pyclass]
+pub struct MflmmSharedModel {
+    inner: Option<MflmmPreparedState>,
+}
+
+#[pymethods]
+impl MflmmSharedModel {
+    #[classmethod]
+    #[pyo3(signature = (
+        bed_prefix,
+        sample_indices,
+        x_cov,
+        maf_min=0.02,
+        miss_max=0.05,
+        het_max=1.0,
+        max_panel_snps=50000,
+        regions_per_chr=0,
+        threads=0,
+        warm_from=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn prepare<'py>(
+        _cls: &Bound<'py, PyType>,
+        py: Python<'py>,
+        bed_prefix: String,
+        sample_indices: PyReadonlyArray1<'py, i64>,
+        x_cov: PyReadonlyArray2<'py, f64>,
+        maf_min: f64,
+        miss_max: f64,
+        het_max: f64,
+        max_panel_snps: usize,
+        regions_per_chr: usize,
+        threads: usize,
+        warm_from: Option<&Bound<'py, MflmmSharedModel>>,
+    ) -> PyResult<Self> {
+        let idx_slice = sample_indices.as_slice().map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err(
+                "mflmm sample_indices must be contiguous int64",
+            )
+        })?;
+        let x_shape = x_cov.shape();
+        let n_cov = if x_shape.len() == 2 { x_shape[1] } else { 0 };
+        let x_arr = x_cov.as_array();
+        let x_vec: Vec<f64> = if x_arr.is_standard_layout() {
+            if let Some(sl) = x_arr.as_slice() {
+                sl.to_vec()
+            } else {
+                x_arr.iter().copied().collect()
+            }
+        } else {
+            x_arr.iter().copied().collect()
+        };
+        let sample_idx = parse_index_vec_i64(idx_slice, usize::MAX, "mflmm sample_indices")?;
+
+        // Release previous group's GPU/CPU panels and extract only (sample_idx, U_r^T)
+        // before allocating the new group's panel so peak VRAM never doubles.
+        let warm_basis = warm_from.and_then(|prev| {
+            prev.borrow_mut()
+                .inner
+                .take()
+                .and_then(|s| s.take_warm_basis())
+        });
+
+        let state = py
+            .detach(move || {
+                MflmmPreparedState::build(
+                    &bed_prefix,
+                    &sample_idx,
+                    &x_vec,
+                    n_cov,
+                    maf_min,
+                    miss_max,
+                    het_max,
+                    max_panel_snps,
+                    regions_per_chr,
+                    threads,
+                    warm_basis,
+                )
+            })
+            .map_err(map_err_string_to_py)?;
+
+        Ok(Self { inner: Some(state) })
+    }
+
+    #[pyo3(signature = (
+        y,
+        out_tsv,
+        pcg_tol=1e-5,
+        pcg_max_iter=200,
+        progress_callback=None,
+        progress_every=0
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn run_trait<'py>(
+        &mut self,
+        py: Python<'py>,
+        y: PyReadonlyArray1<'py, f64>,
+        out_tsv: String,
+        pcg_tol: f64,
+        pcg_max_iter: usize,
+        progress_callback: Option<Py<PyAny>>,
+        progress_every: usize,
+    ) -> PyResult<Py<PyDict>> {
+        let y_slice = y.as_slice().map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("mflmm y must be contiguous float64")
+        })?;
+        let y_vec = y_slice.to_vec();
+        let mut state = self.inner.take().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("MflmmSharedModel has been closed")
+        })?;
+
+        let (state, res) = py.detach(move || {
+            let cb_bridge = |done: usize, total: usize| -> Result<(), String> {
+                if let Some(ref cb) = progress_callback {
+                    Python::attach(|py2| -> PyResult<()> {
+                        py2.check_signals()?;
+                        cb.call1(py2, (done, total))?;
+                        Ok(())
+                    })
+                    .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            };
+            let cb_opt: Option<&(dyn Fn(usize, usize) -> Result<(), String> + Sync)> =
+                if progress_callback.is_some() {
+                    Some(&cb_bridge)
+                } else {
+                    None
+                };
+            let r = state.solve_trait(
+                &y_vec,
+                &out_tsv,
+                pcg_tol,
+                pcg_max_iter,
+                cb_opt,
+                progress_every,
+            );
+            (state, r)
+        });
+        // Always restore state before propagating errors so one bad trait cannot
+        // poison the shared model for remaining traits in the same group.
+        self.inner = Some(state);
+        let summary = res.map_err(map_err_string_to_py)?;
+        mflmm_summary_to_pydict(py, &summary)
+    }
+
+    fn close(&mut self) {
+        self.inner.take();
+    }
+
+    #[getter]
+    fn n_samples(&self) -> usize {
+        self.inner.as_ref().map(|s| s.n).unwrap_or(0)
+    }
+
+    #[getter]
+    fn nystrom_rank(&self) -> usize {
+        self.inner
+            .as_ref()
+            .and_then(|s| s.precond.as_ref())
+            .map(|p| p.eff_rank())
+            .unwrap_or(0)
+    }
+
+    #[getter]
+    fn warm_started(&self) -> bool {
+        self.inner.as_ref().map(|s| s.warm_started).unwrap_or(false)
+    }
+
+    #[getter]
+    fn nystrom_build_ms(&self) -> f64 {
+        self.inner
+            .as_ref()
+            .map(|s| s.nystrom_build_ms)
+            .unwrap_or(0.0)
+    }
 }
 
 /// Matrix-Free Full-Rank LORO-LMM GWAS (`-mflmm`) over PLINK `.bed/.bim/.fam`.
@@ -4767,32 +5288,7 @@ pub fn mflmm_assoc_bed_to_tsv<'py>(
         })
         .map_err(map_err_string_to_py)?;
 
-    let d = PyDict::new(py);
-    d.set_item("n_samples", summary.n_samples)?;
-    d.set_item("n_snps_total", summary.n_snps_total)?;
-    d.set_item("n_snps_tested", summary.n_snps_tested)?;
-    d.set_item("n_panel_snps", summary.n_panel_snps)?;
-    d.set_item("n_regions", summary.n_regions)?;
-    d.set_item("h2_hat", summary.h2_hat)?;
-    d.set_item("delta", summary.delta)?;
-    d.set_item("sigma_g2", summary.sigma_g2)?;
-    d.set_item("sigma_e2", summary.sigma_e2)?;
-    d.set_item("nystrom_rank", summary.nystrom_rank)?;
-    d.set_item("nystrom_build_ms", summary.nystrom_build_ms)?;
-    d.set_item("pcg_max_iters", summary.pcg_max_iters)?;
-    d.set_item("pcg_avg_iters", summary.pcg_avg_iters)?;
-    d.set_item("pcg_solve_secs", summary.pcg_solve_secs)?;
-    d.set_item("cal_trim", summary.cal_trim)?;
-    d.set_item("lambda_gc_raw", summary.lambda_gc_raw)?;
-    d.set_item("lambda_gc_cal", summary.lambda_gc_cal)?;
-    d.set_item("refine_requested", summary.refine_requested)?;
-    d.set_item("refine_succeeded", summary.refine_succeeded)?;
-    d.set_item("refine_failed", summary.refine_failed)?;
-    d.set_item("refine_avg_iters", summary.refine_avg_iters)?;
-    d.set_item("refine_secs", summary.refine_secs)?;
-    d.set_item("scan_secs", summary.scan_secs)?;
-    d.set_item("total_secs", summary.total_secs)?;
-    Ok(d.unbind())
+    mflmm_summary_to_pydict(py, &summary)
 }
 
 #[cfg(test)]

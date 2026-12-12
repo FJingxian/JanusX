@@ -304,7 +304,7 @@ use spgrm::{
     grm_bed_f32_tiled_from_meta_to_npy, spgrm_bed_to_jxgrm, spgrm_bed_to_jxgrm_from_meta,
     spgrm_dense_f32_to_jxgrm, spgrm_dense_npy_to_jxgrm,
 };
-use mflmm::mflmm_assoc_bed_to_tsv;
+use mflmm::{mflmm_assoc_bed_to_tsv, MflmmSharedModel};
 use splmm::{
     splmm_assoc_pcg_bed, splmm_assoc_pcg_bed_to_tsv, splmm_assoc_pcg_bed_to_tsv_fused_approx,
     splmm_assoc_pcg_bed_to_tsv_fused_exact, splmm_assoc_pcg_dense_f32,
@@ -718,6 +718,7 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sysinfo_terminate_descendants, m)?)?;
     m.add_class::<GffAnnotationIndex>()?;
     m.add_class::<FvLmmAssocCache>()?;
+    m.add_class::<MflmmSharedModel>()?;
     m.add_class::<RrblupExactSnpCache>()?;
     m.add_class::<RrblupCenteredExactSnpCache>()?;
     m.add_class::<RrblupExactSnpRawCache>()?;

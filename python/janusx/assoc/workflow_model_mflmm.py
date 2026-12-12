@@ -2,6 +2,7 @@
 """Matrix-Free Full-Rank LORO-LMM (`-mflmm`) GWAS workflow adapter."""
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import time
@@ -55,6 +56,7 @@ def _prepare_trait_samples_and_covariates(
     qmatrix: Optional[np.ndarray],
     cov_all: Optional[np.ndarray],
     logger: logging.Logger,
+    warn_dropped: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Validate Q/covariate shapes, filter samples with missing/non-finite covariates
     (with explicit warning), and raise ValueError on mismatched dimensions or all-NA columns."""
@@ -92,7 +94,7 @@ def _prepare_trait_samples_and_covariates(
         n_before = int(np.count_nonzero(valid_mask))
         valid_mask &= cov_row_ok
         n_dropped = n_before - int(np.count_nonzero(valid_mask))
-        if n_dropped > 0:
+        if n_dropped > 0 and warn_dropped:
             logger.warning(
                 f"[MFLMM] Trait {trait}: dropped {n_dropped} sample(s) with non-finite Q/covariates."
             )
@@ -203,28 +205,19 @@ def run_mflmm_bed_route(
     process = psutil.Process(os.getpid())
     n_cores = max(1, int(os.cpu_count() or 1))
 
-    for pname in trait_iter:
-        trait = str(pname)
+    def _run_one_trait(
+        *,
+        trait: str,
+        n_valid: int,
+        sample_indices: np.ndarray,
+        y_valid: np.ndarray,
+        x_cov: np.ndarray,
+        shared_model: Any = None,
+        amortized_prep_secs: float = 0.0,
+    ) -> None:
         t0 = time.monotonic()
         cpu_t0 = process.cpu_times()
         peak_rss = process.memory_info().rss
-
-        y_raw, sameidx = _trait_values_and_mask(pheno_aligned, pname)
-        base_valid_mask = np.asarray(sameidx, dtype=np.bool_) & np.isfinite(y_raw) & (aligned_fam_idx >= 0)
-        valid_mask, x_cov = _prepare_trait_samples_and_covariates(
-            trait=trait,
-            base_valid_mask=base_valid_mask,
-            qmatrix=qmatrix,
-            cov_all=cov_all,
-            logger=logger,
-        )
-        n_valid = int(np.count_nonzero(valid_mask))
-        if n_valid < 4:
-            logger.warning(f"[MFLMM] Trait {trait}: skipped (only {n_valid} valid samples).")
-            continue
-
-        sample_indices = np.ascontiguousarray(aligned_fam_idx[valid_mask], dtype=np.int64)
-        y_valid = np.ascontiguousarray(y_raw[valid_mask], dtype=np.float64)
 
         pname_tag = _safe_trait_file_label(trait)
         out_tsv = f"{outprefix}.{pname_tag}.mflmm.tsv"
@@ -275,23 +268,33 @@ def run_mflmm_bed_route(
                 gwas_last_done = d
 
         try:
-            stats = jxrs.mflmm_assoc_bed_to_tsv(
-                geno_input,
-                sample_indices,
-                y_valid,
-                x_cov,
-                tmp_tsv,
-                float(maf_threshold),
-                float(max_missing_rate),
-                float(het_threshold),
-                int(max_panel_snps),
-                int(regions_per_chr),
-                float(pcg_tol),
-                int(pcg_max_iter),
-                int(threads),
-                progress_callback=_scan_progress,
-                progress_every=progress_every,
-            )
+            if shared_model is not None:
+                stats = shared_model.run_trait(
+                    y_valid,
+                    tmp_tsv,
+                    float(pcg_tol),
+                    int(pcg_max_iter),
+                    progress_callback=_scan_progress,
+                    progress_every=progress_every,
+                )
+            else:
+                stats = jxrs.mflmm_assoc_bed_to_tsv(
+                    geno_input,
+                    sample_indices,
+                    y_valid,
+                    x_cov,
+                    tmp_tsv,
+                    float(maf_threshold),
+                    float(max_missing_rate),
+                    float(het_threshold),
+                    int(max_panel_snps),
+                    int(regions_per_chr),
+                    float(pcg_tol),
+                    int(pcg_max_iter),
+                    int(threads),
+                    progress_callback=_scan_progress,
+                    progress_every=progress_every,
+                )
             gwas_ok = True
         finally:
             if spin_handle is not None:
@@ -314,7 +317,7 @@ def run_mflmm_bed_route(
 
         _finalize_gwas_result_tsv(tmp_tsv, out_tsv, geno_input, logger=logger)
 
-        gwas_secs = max(time.monotonic() - t0, 0.0)
+        gwas_secs = max(time.monotonic() - t0, 0.0) + max(0.0, float(amortized_prep_secs))
         scan_secs = float(stats.get("scan_secs", 0.0))
         fit_secs = max(0.0, gwas_secs - scan_secs)
         refine_req = int(stats.get("refine_requested", 0))
@@ -409,3 +412,179 @@ def run_mflmm_bed_route(
         )
         if multi_trait_mode:
             logger.info("")
+
+    use_shared_multi = multi_trait_mode and hasattr(jxrs, "MflmmSharedModel")
+    if not use_shared_multi:
+        for pname in trait_iter:
+            trait = str(pname)
+            y_raw, sameidx = _trait_values_and_mask(pheno_aligned, pname)
+            base_valid_mask = (
+                np.asarray(sameidx, dtype=np.bool_)
+                & np.isfinite(y_raw)
+                & (aligned_fam_idx >= 0)
+            )
+            valid_mask, x_cov = _prepare_trait_samples_and_covariates(
+                trait=trait,
+                base_valid_mask=base_valid_mask,
+                qmatrix=qmatrix,
+                cov_all=cov_all,
+                logger=logger,
+            )
+            n_valid = int(np.count_nonzero(valid_mask))
+            if n_valid < 4:
+                logger.warning(
+                    f"[MFLMM] Trait {trait}: skipped (only {n_valid} valid samples)."
+                )
+                continue
+            sample_indices = np.ascontiguousarray(
+                aligned_fam_idx[valid_mask], dtype=np.int64
+            )
+            y_valid = np.ascontiguousarray(y_raw[valid_mask], dtype=np.float64)
+            _run_one_trait(
+                trait=trait,
+                n_valid=n_valid,
+                sample_indices=sample_indices,
+                y_valid=y_valid,
+                x_cov=x_cov,
+            )
+        return
+
+    # Multi-trait zero-imputation scheduler: group traits by identical non-missing sample
+    # mask + covariate matrix so each group shares one genotype panel and Nyström basis,
+    # ordered by descending N so subsequent groups warm-start from the largest subset.
+    groups: dict[tuple[bytes, bytes], dict[str, Any]] = {}
+    n_valid_traits = 0
+    for order_idx, pname in enumerate(trait_iter):
+        trait = str(pname)
+        y_raw, sameidx = _trait_values_and_mask(pheno_aligned, pname)
+        base_valid_mask = (
+            np.asarray(sameidx, dtype=np.bool_)
+            & np.isfinite(y_raw)
+            & (aligned_fam_idx >= 0)
+        )
+        valid_mask, x_cov = _prepare_trait_samples_and_covariates(
+            trait=trait,
+            base_valid_mask=base_valid_mask,
+            qmatrix=qmatrix,
+            cov_all=cov_all,
+            logger=logger,
+            warn_dropped=True,
+        )
+        n_valid = int(np.count_nonzero(valid_mask))
+        if n_valid < 4:
+            logger.warning(
+                f"[MFLMM] Trait {trait}: skipped (only {n_valid} valid samples)."
+            )
+            continue
+        n_valid_traits += 1
+        sample_indices = np.ascontiguousarray(
+            aligned_fam_idx[valid_mask], dtype=np.int64
+        )
+        mask_hasher = hashlib.blake2b(digest_size=16)
+        mask_hasher.update(sample_indices.tobytes())
+        mask_hasher.update(np.packbits(valid_mask).tobytes())
+        cov_digest = hashlib.blake2b(x_cov.tobytes(), digest_size=16).digest()
+        gkey = (mask_hasher.digest(), cov_digest)
+        grp = groups.get(gkey)
+        if grp is None:
+            groups[gkey] = {
+                "order": order_idx,
+                "n_valid": n_valid,
+                "traits": [pname],
+            }
+        else:
+            grp["traits"].append(pname)
+
+    if not groups:
+        return
+
+    ordered_groups = sorted(
+        groups.values(),
+        key=lambda g: (-int(g["n_valid"]), int(g["order"])),
+    )
+    _log_file_only(
+        logger,
+        logging.INFO,
+        (
+            f"MFLMM multi-trait scheduler: {n_valid_traits} trait(s) grouped into "
+            f"{len(ordered_groups)} missingness/covariate group(s) "
+            f"(zero phenotype imputation)."
+        ),
+    )
+
+    shared_model: Any = None
+    try:
+        for grp_idx, grp in enumerate(ordered_groups):
+            first_pname = grp["traits"][0]
+            y0_raw, s0_mask = _trait_values_and_mask(pheno_aligned, first_pname)
+            base0 = (
+                np.asarray(s0_mask, dtype=np.bool_)
+                & np.isfinite(y0_raw)
+                & (aligned_fam_idx >= 0)
+            )
+            valid0, x_cov0 = _prepare_trait_samples_and_covariates(
+                trait=str(first_pname),
+                base_valid_mask=base0,
+                qmatrix=qmatrix,
+                cov_all=cov_all,
+                logger=logger,
+                warn_dropped=False,
+            )
+            sample_indices0 = np.ascontiguousarray(
+                aligned_fam_idx[valid0], dtype=np.int64
+            )
+            t_prep0 = time.monotonic()
+            prep_spin = (
+                _start_indeterminate_progress_bar("MFLMM")
+                if bool(use_spinner)
+                else None
+            )
+            try:
+                shared_model = jxrs.MflmmSharedModel.prepare(
+                    geno_input,
+                    sample_indices0,
+                    x_cov0,
+                    float(maf_threshold),
+                    float(max_missing_rate),
+                    float(het_threshold),
+                    int(max_panel_snps),
+                    int(regions_per_chr),
+                    int(threads),
+                    warm_from=shared_model,
+                )
+            finally:
+                if prep_spin is not None:
+                    try:
+                        _stop_indeterminate_progress_bar(prep_spin)
+                    except Exception:
+                        pass
+            prep_secs = max(time.monotonic() - t_prep0, 0.0)
+            _log_file_only(
+                logger,
+                logging.INFO,
+                (
+                    f"MFLMM group {grp_idx + 1}/{len(ordered_groups)} prepared in {prep_secs:.2f}s | "
+                    f"traits={len(grp['traits'])}, N={int(shared_model.n_samples)}, "
+                    f"nystrom_r={int(shared_model.nystrom_rank)} "
+                    f"({float(shared_model.nystrom_build_ms):.1f}ms, "
+                    f"warm_start={bool(shared_model.warm_started)})"
+                ),
+            )
+            for local_idx, pname in enumerate(grp["traits"]):
+                y_raw, _ = _trait_values_and_mask(pheno_aligned, pname)
+                y_valid = np.ascontiguousarray(y_raw[valid0], dtype=np.float64)
+                _run_one_trait(
+                    trait=str(pname),
+                    n_valid=int(grp["n_valid"]),
+                    sample_indices=sample_indices0,
+                    y_valid=y_valid,
+                    x_cov=x_cov0,
+                    shared_model=shared_model,
+                    amortized_prep_secs=(prep_secs if local_idx == 0 else 0.0),
+                )
+    finally:
+        if shared_model is not None:
+            try:
+                shared_model.close()
+            except Exception:
+                pass

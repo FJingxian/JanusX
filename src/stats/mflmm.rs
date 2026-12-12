@@ -285,10 +285,57 @@ fn splitmix64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// Adaptive CPU tile buffer budget for BLAS-3 SGEMM (Nyström & CPU scan).
+/// Defaults to 256 MiB (giving fat `M=128` SGEMM tiles at biobank N=500k to avoid
+/// DRAM-bandwidth throttling on `U^T`), overridable via `JANUSX_MFLMM_CPU_TILE_MB`.
+#[inline]
+fn mflmm_cpu_tile_budget_bytes() -> usize {
+    std::env::var("JANUSX_MFLMM_CPU_TILE_MB")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&mb| mb > 0)
+        .map(|mb| mb.clamp(16, 2048).saturating_mul(1024 * 1024))
+        .unwrap_or(256 * 1024 * 1024)
+}
+
+/// Exact double-precision covariate-residual recheck for collinear or near-collinear SNPs.
+/// Performs two-pass Gram-Schmidt projection `g_perp = g - Q (Q^T g)` in `f64` to eliminate
+/// catastrophic cancellation in `||g||^2 - ||Q^T g||^2`. Returns `None` if the SNP is
+/// numerically collinear with the covariates, or `Some((||g_perp||_2^2, g_perp . u_q))`.
+fn recheck_collinear_f64(
+    g_f64: &mut [f64],
+    q_t_f64: &[f64],
+    c_eff: usize,
+    u_q: &[f64],
+) -> Option<(f64, f64)> {
+    let n = g_f64.len();
+    let g_ss: f64 = g_f64.iter().map(|&v| v * v).sum();
+    if !g_ss.is_finite() || g_ss <= 0.0 {
+        return None;
+    }
+    if c_eff > 0 {
+        project_out_f64(q_t_f64, c_eff, n, g_f64);
+        project_out_f64(q_t_f64, c_eff, n, g_f64);
+    }
+    let g_perp_ss: f64 = g_f64.iter().map(|&v| v * v).sum();
+    if !g_perp_ss.is_finite() || g_perp_ss <= (1e-10 * g_ss).max(1e-10) {
+        return None;
+    }
+    let g_dot_u: f64 = g_f64
+        .iter()
+        .zip(u_q.iter())
+        .map(|(&a, &b)| a * b)
+        .sum();
+    if !g_dot_u.is_finite() {
+        return None;
+    }
+    Some((g_perp_ss, g_dot_u))
+}
+
 /// Matrix-free Randomized Haseman-Elston (RHE-reg) variance component estimation
 /// on the covariate-projected panel `G_1` (`m1 x n`, row-major f32).
 /// 2-bit compressed panel matrix (16x smaller than dense f32 `G_1`), supporting
-/// bounded-memory tiled decoding (`<= 32 MiB` scratch even at biobank N=500k).
+/// bounded-memory adaptive tiled decoding.
 struct PackedPanel {
     packed: Vec<u8>,
     luts: Vec<f32>,
@@ -313,7 +360,7 @@ impl PackedPanel {
 
     #[inline]
     fn tile_rows_for_width(&self, width: usize) -> usize {
-        ((32 * 1024 * 1024) / (width * 4).max(1))
+        (mflmm_cpu_tile_budget_bytes() / (width * 4).max(1))
             .clamp(1, 1024)
             .min(self.m1.max(1))
     }
@@ -1045,21 +1092,44 @@ fn build_loro_regions(
         } else {
             1
         };
+        let chr_first_idx = regions.len();
+        let mut cur_st = st;
         for r in 0..k_reg {
-            let r_st = st + (r * len) / k_reg;
-            let r_ed = st + ((r + 1) * len) / k_reg;
-            if r_ed > r_st {
-                let pos_end = if r + 1 == k_reg {
+            if cur_st >= ed {
+                break;
+            }
+            let mut cur_ed = if r + 1 == k_reg {
+                ed
+            } else {
+                let raw_ed = (st + ((r + 1) * len) / k_reg).max(cur_st + 1).min(ed);
+                let mut adj = raw_ed;
+                // Never split identical (chrom, pos) records across two adjacent LORO regions.
+                while adj < ed && panel_sites[adj].1 == panel_sites[adj - 1].1 {
+                    adj += 1;
+                }
+                adj
+            };
+            if cur_ed > ed {
+                cur_ed = ed;
+            }
+            if cur_ed > cur_st {
+                let pos_end = if cur_ed >= ed {
                     i32::MAX
                 } else {
-                    panel_sites[r_ed - 1].1
+                    panel_sites[cur_ed - 1].1
                 };
                 regions.push(LoroRegion {
                     chrom: chr.clone(),
                     pos_end,
-                    panel_start: r_st,
-                    panel_end: r_ed,
+                    panel_start: cur_st,
+                    panel_end: cur_ed,
                 });
+                cur_st = cur_ed;
+            }
+        }
+        if regions.len() > chr_first_idx {
+            if let Some(last) = regions.last_mut() {
+                last.pos_end = i32::MAX;
             }
         }
     }
@@ -1152,8 +1222,7 @@ fn gpu_panel_ztz_f32(
     };
     let mut k_blk = aligned_k.clamp(1, k);
     let stream_rows = ((128 * 1024 * 1024) / panel.bytes_per_snp.max(1))
-        .clamp(64, panel.m1.max(1))
-        .min(panel.m1);
+        .clamp(1, panel.m1.max(1));
     let identity_full = panel.sample_identity && n == n_fam;
     let mut col_st = 0usize;
     while col_st < k {
@@ -1480,7 +1549,6 @@ fn batched_loro_pcg_quad_forms(
         .unwrap_or(work_budget_bytes.max(1));
     const MAX_RESIDUAL_RESTARTS: usize = 2;
     let delta_f32 = delta as f32;
-    let tiny = 1e-20_f64;
     let mut quad_out = vec![f64::NAN; k_total];
     let mut total_iters = 0usize;
     let can_use_gpu = regions.len() == 1 && regions[0].panel_end == 0 && gpu_panel.is_some();
@@ -1524,6 +1592,7 @@ fn batched_loro_pcg_quad_forms(
         let mut p_batch: Vec<Vec<f32>> = (0..k).map(|_| vec![0.0_f32; n]).collect();
         let mut rz_old = vec![0.0_f64; k];
         let mut b_norm = vec![0.0_f64; k];
+        let mut tiny_rhs = vec![1e-30_f64; k];
         let mut iters_batch = vec![0usize; k];
         let mut rec_converged = vec![false; k];
         let mut true_converged = vec![false; k];
@@ -1540,11 +1609,13 @@ fn batched_loro_pcg_quad_forms(
             if !bn.is_finite() {
                 continue;
             }
-            if bn <= 1e-12 {
+            if bn <= 1e-15 {
                 rec_converged[j] = true;
                 true_converged[j] = true;
                 continue;
             }
+            let tiny_j = (1e-20_f64 * bn * bn).max(1e-300_f64);
+            tiny_rhs[j] = tiny_j;
             let rz = if let Some(ref mut pr) = precond {
                 pr.apply(r_j, &mut z_batch[j])?;
                 project_out_f32(q_t_f32, c_eff, n, &mut z_batch[j]);
@@ -1556,7 +1627,7 @@ fn batched_loro_pcg_quad_forms(
                 z_batch[j].copy_from_slice(r_j);
                 bn * bn
             };
-            if !rz.is_finite() || rz <= tiny {
+            if !rz.is_finite() || rz <= tiny_j {
                 continue;
             }
             p_batch[j].copy_from_slice(&z_batch[j]);
@@ -1606,7 +1677,8 @@ fn batched_loro_pcg_quad_forms(
                         .zip(ap.iter())
                         .map(|(&a, &b)| (a as f64) * (b as f64))
                         .sum();
-                    if !denom.is_finite() || denom <= tiny {
+                    let tiny_j = tiny_rhs[j];
+                    if !denom.is_finite() || denom <= tiny_j {
                         continue;
                     }
                     let alpha = (rz_old[j] / denom) as f32;
@@ -1640,10 +1712,10 @@ fn batched_loro_pcg_quad_forms(
                         z_batch[j].copy_from_slice(r_j);
                         rr_new
                     };
-                    if !rz_new.is_finite() || rz_new <= tiny {
+                    if !rz_new.is_finite() || rz_new <= tiny_j {
                         continue;
                     }
-                    let beta = (rz_new / rz_old[j].max(tiny)) as f32;
+                    let beta = (rz_new / rz_old[j].max(tiny_j)) as f32;
                     let z_j = &z_batch[j];
                     let p_mut = &mut p_batch[j];
                     for ii in 0..n {
@@ -1717,7 +1789,7 @@ fn batched_loro_pcg_quad_forms(
                         z_batch[j].copy_from_slice(r_j);
                         true_rr
                     };
-                    if rz_new.is_finite() && rz_new > tiny {
+                    if rz_new.is_finite() && rz_new > tiny_rhs[j] {
                         p_batch[j].copy_from_slice(&z_batch[j]);
                         rz_old[j] = rz_new;
                         restart_active.push(j);
@@ -1860,14 +1932,28 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
 
     // Build covariate orthonormal basis Q (c_eff x n) and project y.
     let (q_t_f64, q_t_f32, c_eff) = build_orthonormal_cov_basis(x_cov, n, n_cov);
+    if n <= c_eff + 1 {
+        return Err(format!(
+            "mflmm requires residual degrees of freedom > 1 after covariates (n={n}, effective covariates c_eff={c_eff})"
+        ));
+    }
+    let df = (n - c_eff) as f64;
     let mut y_perp = y.to_vec();
     project_out_f64(&q_t_f64, c_eff, n, &mut y_perp);
-    let y_perp_f32: Vec<f32> = y_perp.iter().map(|&v| v as f32).collect();
-    let y_norm = y_perp.iter().map(|&v| v * v).sum::<f64>().sqrt();
-    if !y_norm.is_finite() || y_norm <= 1e-12 {
+    let y_norm2: f64 = y_perp.iter().map(|&v| v * v).sum();
+    let y_raw_norm = y_norm2.sqrt();
+    if !y_raw_norm.is_finite() || y_raw_norm <= 0.0 {
         return Err("mflmm phenotype has zero variance after covariate projection".to_string());
     }
-    let df = (n.saturating_sub(c_eff)).max(1) as f64;
+    // RMS-standardize y_perp so REML, PCG, score/Wald tests, and numerical floors
+    // are strictly invariant under arbitrary phenotype rescaling y -> c * y.
+    let y_scale = (y_norm2 / df).sqrt();
+    let inv_y_scale = 1.0 / y_scale;
+    for v in y_perp.iter_mut() {
+        *v *= inv_y_scale;
+    }
+    let y_perp_f32: Vec<f32> = y_perp.iter().map(|&v| v as f32).collect();
+    let y_norm = y_perp.iter().map(|&v| v * v).sum::<f64>().sqrt();
 
     let gpu_ctx = Bed2BitGpuContext::maybe_for_workload(m_total, n_fam, n.min(256))
         .ok()
@@ -2261,7 +2347,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
 
     // Step 3: 1D Spectral REML variance-component estimation (falls back to RHE-reg when n < 128).
     let t_vc = Instant::now();
-    let (h2_hat, delta, sigma_g2, sigma_e2) = if let Some(ref mut p) = precond {
+    let (h2_hat, delta, sigma_g2_std, sigma_e2_std) = if let Some(ref mut p) = precond {
         let (h2, d, sg, se) = estimate_h2_spectral_reml(
             p.eigenvectors_t_f32(),
             p.eigenvalues(),
@@ -2277,6 +2363,9 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
             estimate_h2_rhe_reg(&panel, m1, n, &y_perp, &q_t_f32, c_eff, &pool);
         (h2, d, sg, se)
     };
+    let y_scale2 = y_scale * y_scale;
+    let sigma_g2 = sigma_g2_std * y_scale2;
+    let sigma_e2 = sigma_e2_std * y_scale2;
     let vc_secs = t_vc.elapsed().as_secs_f64();
 
     // Step 4: Batched Full-Rank LORO-PCG across ALL R regions simultaneously (BLAS-3 SGEMM).
@@ -3430,18 +3519,31 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
     let mut pending_text: Vec<u8> = Vec::new();
     let mut pending_cands: Vec<PendingCand> = Vec::new();
     let mut pending_cand_g_t: Vec<f32> = Vec::new();
+    struct RefineStats {
+        requested: usize,
+        succeeded: usize,
+        failed: usize,
+        iter_sum: f64,
+        secs: f64,
+    }
+    let refine_strict = std::env::var("JANUSX_MFLMM_REFINE_STRICT")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
     let mut refine_line_buf = String::with_capacity(160);
-    let mut n_refined = 0usize;
-    let mut refine_iter_sum = 0.0_f64;
-    let mut refine_secs = 0.0_f64;
+    let mut refine_stats = RefineStats {
+        requested: 0,
+        succeeded: 0,
+        failed: 0,
+        iter_sum: 0.0,
+        secs: 0.0,
+    };
 
     let flush_pending = |pending_text: &mut Vec<u8>,
                              pending_cands: &mut Vec<PendingCand>,
                              pending_cand_g_t: &mut Vec<f32>,
                              precond: &mut Option<NystromPreconditioner>,
-                             n_refined: &mut usize,
-                             refine_iter_sum: &mut f64,
-                             refine_secs: &mut f64,
+                             refine_stats: &mut RefineStats,
                              refine_line_buf: &mut String,
                              refined_chi2_map: &mut std::collections::HashMap<usize, f64>|
      -> Result<(), String> {
@@ -3471,9 +3573,9 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
             gpu_panel_arg,
             48 * 1024 * 1024,
         )?;
-        *refine_secs += t_ref.elapsed().as_secs_f64();
-        *n_refined += pending_cands.len();
-        *refine_iter_sum += avg_it * (pending_cands.len() as f64);
+        refine_stats.secs += t_ref.elapsed().as_secs_f64();
+        refine_stats.requested += pending_cands.len();
+        refine_stats.iter_sum += avg_it * (pending_cands.len() as f64);
 
         let mut out_buf = Vec::with_capacity(pending_text.len() + pending_cands.len() * 16);
         let mut cursor = 0usize;
@@ -3484,10 +3586,12 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
             let d_exact = d_exact_vec[i];
             let mut wrote_refined = false;
             if d_exact.is_finite() && d_exact > 1e-12 {
-                let beta = c.g_dot_u / d_exact;
-                let rss_alt = (y_dot_u_regions[c.q] - c.g_dot_u * beta).max(1e-12);
-                let s2_alt = rss_alt / (df - 1.0).max(1.0);
-                let se = (s2_alt / d_exact).sqrt();
+                let beta_std = c.g_dot_u / d_exact;
+                let y_u_q = y_dot_u_regions[c.q];
+                let rss_alt = (y_u_q - c.g_dot_u * beta_std).max(1e-12 * y_u_q.max(1e-30));
+                let s2_alt = rss_alt / (df - 1.0);
+                let beta = beta_std * y_scale;
+                let se = (s2_alt / d_exact).sqrt() * y_scale;
                 let chisq = (c.g_dot_u * c.g_dot_u) / (s2_alt * d_exact);
                 if chisq.is_finite() && chisq >= 0.0 {
                     let pwald = chi2_sf_df1(chisq);
@@ -3516,7 +3620,17 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
                     wrote_refined = true;
                 }
             }
-            if !wrote_refined {
+            if wrote_refined {
+                refine_stats.succeeded += 1;
+            } else {
+                refine_stats.failed += 1;
+                if refine_strict {
+                    let site = &bim[c.bim_idx];
+                    return Err(format!(
+                        "mflmm strict refinement failed for {}:{}" ,
+                        site.chrom, site.pos
+                    ));
+                }
                 out_buf.extend_from_slice(&pending_text[c.byte_start..c.byte_end]);
             }
             cursor = c.byte_end;
@@ -3826,34 +3940,91 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
                                 let mut local_tested = 0usize;
                                 for loc in st..ed {
                                     let idx = run_st + loc;
-                                    let (_local_u32, bim_idx, _q_i, af, miss, g_ss) =
+                                    let (local_u32, bim_idx, q_i, af, miss, g_ss) =
                                         kept_gpu_meta[idx];
                                     let proj_row =
                                         &gpu_proj_f32[loc * proj_cols..(loc + 1) * proj_cols];
-                                    let g_dot_u = proj_row[0] as f64;
+                                    let mut g_dot_u = proj_row[0] as f64;
                                     let mut proj_ss = 0.0_f64;
                                     for c in 0..c_eff {
                                         let v = proj_row[1 + c] as f64;
                                         proj_ss += v * v;
                                     }
-                                    let g_perp_ss = (g_ss - proj_ss).max(0.0);
-                                    if g_perp_ss <= 1e-10 {
-                                        continue;
-                                    }
-                                    let mut d_neg = 0.0_f64;
-                                    for c in 0..k_neg {
-                                        let v = proj_row[1 + c_eff + c] as f64;
-                                        d_neg += v * v;
-                                    }
-                                    let d_ny = (w_tail * g_perp_ss - gpu_d_f64[idx] + d_neg)
-                                        .max(min_scale * g_perp_ss);
+                                    let mut g_perp_ss = (g_ss - proj_ss).max(0.0);
+                                    let d_ny = if g_perp_ss <= (1e-4 * g_ss).max(1e-2) {
+                                        // Exact f64 recheck for collinear / near-collinear SNPs
+                                        // to prevent catastrophic cancellation in g_ss - proj_ss.
+                                        let li = local_u32 as usize;
+                                        let packed_row = &packed_block
+                                            [li * bytes_per_snp..(li + 1) * bytes_per_snp];
+                                        let lut = &kept_luts[idx * 4..(idx + 1) * 4];
+                                        let mut g_f64 = vec![0.0_f64; n];
+                                        for (i, &s) in sample_idx.iter().enumerate() {
+                                            let code =
+                                                (packed_row[s >> 2] >> ((s & 3) << 1)) & 3;
+                                            g_f64[i] = lut[code as usize] as f64;
+                                        }
+                                        let Some((exact_ss, exact_dot)) = recheck_collinear_f64(
+                                            &mut g_f64,
+                                            &q_t_f64,
+                                            c_eff,
+                                            &u_regions_f64[q_i],
+                                        ) else {
+                                            continue;
+                                        };
+                                        g_perp_ss = exact_ss;
+                                        g_dot_u = exact_dot;
+                                        if let Some(ref p) = precond {
+                                            let u_t = p.eigenvectors_t_f32();
+                                            let mut z_raw = vec![0.0_f64; denom_r];
+                                            for k_i in 0..denom_r {
+                                                let u_row = &u_t[k_i * n..(k_i + 1) * n];
+                                                let mut d = 0.0_f64;
+                                                for i in 0..n {
+                                                    d += g_f64[i] * (u_row[i] as f64);
+                                                }
+                                                z_raw[k_i] = d;
+                                            }
+                                            let rd = &region_denoms[q_i];
+                                            let mut quad = 0.0_f64;
+                                            if !rd.v_mat_f32.is_empty() {
+                                                for k_j in 0..denom_r {
+                                                    let mut z_rot = 0.0_f64;
+                                                    for k_i in 0..denom_r {
+                                                        z_rot += z_raw[k_i]
+                                                            * (rd.v_mat_f32[k_i * denom_r + k_j]
+                                                                as f64);
+                                                    }
+                                                    quad += rd.tail_minus_eig_w[k_j] * z_rot * z_rot;
+                                                }
+                                            } else {
+                                                for k_j in 0..denom_r {
+                                                    quad += rd.tail_minus_eig_w[k_j]
+                                                        * z_raw[k_j]
+                                                        * z_raw[k_j];
+                                                }
+                                            }
+                                            (w_tail * g_perp_ss - quad)
+                                                .max(min_scale * g_perp_ss)
+                                        } else {
+                                            w_tail * g_perp_ss
+                                        }
+                                    } else {
+                                        let mut d_neg = 0.0_f64;
+                                        for c in 0..k_neg {
+                                            let v = proj_row[1 + c_eff + c] as f64;
+                                            d_neg += v * v;
+                                        }
+                                        (w_tail * g_perp_ss - gpu_d_f64[idx] + d_neg)
+                                            .max(min_scale * g_perp_ss)
+                                    };
                                     let eff_denom = d_ny;
                                     let chisq = (g_dot_u * g_dot_u) / (s2_q * eff_denom);
                                     if !chisq.is_finite() || chisq < 0.0 {
                                         continue;
                                     }
-                                    let beta = g_dot_u / eff_denom;
-                                    let se = (s2_q / eff_denom).sqrt();
+                                    let beta = (g_dot_u / eff_denom) * y_scale;
+                                    let se = (s2_q / eff_denom).sqrt() * y_scale;
                                     let pwald = chi2_sf_df1(chisq);
                                     let site = &bim[bim_idx];
                                     let snp_name =
@@ -3918,9 +4089,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
                                         &mut pending_cands,
                                         &mut pending_cand_g_t,
                                         &mut precond,
-                                        &mut n_refined,
-                                        &mut refine_iter_sum,
-                                        &mut refine_secs,
+                                        &mut refine_stats,
                                         &mut refine_line_buf,
                                         &mut refined_chi2_map,
                                     )?;
@@ -3968,9 +4137,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
                                         &mut pending_cands,
                                         &mut pending_cand_g_t,
                                         &mut precond,
-                                        &mut n_refined,
-                                        &mut refine_iter_sum,
-                                        &mut refine_secs,
+                                        &mut refine_stats,
                                         &mut refine_line_buf,
                                         &mut refined_chi2_map,
                                     )?;
@@ -3989,9 +4156,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
                                 &mut pending_cands,
                                 &mut pending_cand_g_t,
                                 &mut precond,
-                                &mut n_refined,
-                                &mut refine_iter_sum,
-                                &mut refine_secs,
+                                &mut refine_stats,
                                 &mut refine_line_buf,
                                 &mut refined_chi2_map,
                             )?;
@@ -4014,8 +4179,10 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
 
     // CPU fallback (or LORO mode) streaming scan from `row_start..m_total`.
     if row_start < m_total {
-        // Cap CPU scan working buffers (decode_buf + g_block) at <= 64 MiB even at biobank N.
-        let scan_block = ((64 * 1024 * 1024) / (n * 8).max(1)).clamp(1, 4096);
+        // Adaptive CPU scan working buffer (decode_buf + g_block, default 512 MiB total)
+        // so BLAS-3 SGEMM gets fat tiles (`M=128` at N=500k) instead of re-reading U^T.
+        let scan_budget = mflmm_cpu_tile_budget_bytes().saturating_mul(2);
+        let scan_block = (scan_budget / (n * 8).max(1)).clamp(1, 4096);
         let mut decode_buf = vec![0.0_f32; scan_block * n];
         let mut g_block = vec![0.0_f32; scan_block * n];
         let mut z_block = vec![0.0_f32; scan_block * denom_r.max(1)];
@@ -4070,9 +4237,16 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
                             }
                             proj_ss += qg * qg;
                         }
-                        let g_perp_ss = (g_ss - proj_ss).max(0.0);
-                        if g_perp_ss <= 1e-10 {
-                            return None;
+                        let mut g_perp_ss = (g_ss - proj_ss).max(0.0);
+                        if g_perp_ss <= (1e-4 * g_ss).max(1e-2) {
+                            let mut g_f64: Vec<f64> = g_buf.iter().map(|&v| v as f64).collect();
+                            let (exact_ss, exact_dot) =
+                                recheck_collinear_f64(&mut g_f64, &q_t_f64, c_eff, u_q)?;
+                            for i in 0..n {
+                                g_buf[i] = g_f64[i] as f32;
+                            }
+                            g_perp_ss = exact_ss;
+                            g_dot_u = exact_dot;
                         }
                         Some((local_i, bim_idx, q, af, miss, g_perp_ss, g_dot_u))
                     })
@@ -4212,8 +4386,8 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
                             if !chisq.is_finite() || chisq < 0.0 {
                                 continue;
                             }
-                            let beta = g_dot_u / eff_denom;
-                            let se = (s2_q / eff_denom).sqrt();
+                            let beta = (g_dot_u / eff_denom) * y_scale;
+                            let se = (s2_q / eff_denom).sqrt() * y_scale;
                             let pwald = chi2_sf_df1(chisq);
                             let snp_name = resolve_snp_name(&site.snp, &site.chrom, site.pos);
                             let line_start = buf.len();
@@ -4276,9 +4450,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
                                 &mut pending_cands,
                                 &mut pending_cand_g_t,
                                 &mut precond,
-                                &mut n_refined,
-                                &mut refine_iter_sum,
-                                &mut refine_secs,
+                                &mut refine_stats,
                                 &mut refine_line_buf,
                                 &mut refined_chi2_map,
                             )?;
@@ -4315,9 +4487,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
                                 &mut pending_cands,
                                 &mut pending_cand_g_t,
                                 &mut precond,
-                                &mut n_refined,
-                                &mut refine_iter_sum,
-                                &mut refine_secs,
+                                &mut refine_stats,
                                 &mut refine_line_buf,
                                 &mut refined_chi2_map,
                             )?;
@@ -4336,9 +4506,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
                         &mut pending_cands,
                         &mut pending_cand_g_t,
                         &mut precond,
-                        &mut n_refined,
-                        &mut refine_iter_sum,
-                        &mut refine_secs,
+                        &mut refine_stats,
                         &mut refine_line_buf,
                         &mut refined_chi2_map,
                     )?;
@@ -4354,9 +4522,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
         &mut pending_cands,
         &mut pending_cand_g_t,
         &mut precond,
-        &mut n_refined,
-        &mut refine_iter_sum,
-        &mut refine_secs,
+        &mut refine_stats,
         &mut refine_line_buf,
         &mut refined_chi2_map,
     )?;
@@ -4367,8 +4533,8 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
     if let Some(cb) = progress_cb {
         cb(m_total, m_total)?;
     }
-    let refine_avg_iters = if n_refined > 0 {
-        refine_iter_sum / (n_refined as f64)
+    let refine_avg_iters = if refine_stats.requested > 0 {
+        refine_stats.iter_sum / (refine_stats.requested as f64)
     } else {
         0.0
     };
@@ -4406,7 +4572,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
             "cpu"
         };
         eprintln!(
-            "mflmm stage timing gpu={} panel_gpu={} n={} m_total={} m_tested={} m1={} regions={} h2={:.3} delta={:.3} nystrom_r={} (build={:.1}ms) pcg_iters=avg:{:.1}/max:{} ({:.2}s) w_tail={:.3} cal_trim={:.3} (lam_raw={:.3}->lam_cal={:.3}) refine={} ({:.1}it, {:.2}s) panel={:.2}s vc={:.2}s tail_cal={:.2}s schur_cal={:.2}s scan={:.2}s total={:.2}s",
+            "mflmm stage timing gpu={} panel_gpu={} n={} m_total={} m_tested={} m1={} regions={} h2={:.3} delta={:.3} nystrom_r={} (build={:.1}ms) pcg_iters=avg:{:.1}/max:{} ({:.2}s) w_tail={:.3} cal_trim={:.3} (lam_raw={:.3}->lam_cal={:.3}) refine={}/{} (fail={}, {:.1}it, {:.2}s) panel={:.2}s vc={:.2}s tail_cal={:.2}s schur_cal={:.2}s scan={:.2}s total={:.2}s",
             gpu_tag,
             panel_gpu_tag,
             n,
@@ -4425,9 +4591,11 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
             cal_trim,
             lambda_gc_raw,
             lambda_gc_cal,
-            n_refined,
+            refine_stats.succeeded,
+            refine_stats.requested,
+            refine_stats.failed,
             refine_avg_iters,
-            refine_secs,
+            refine_stats.secs,
             panel_secs,
             vc_secs,
             tail_cal_secs,
@@ -4511,10 +4679,15 @@ pub fn mflmm_assoc_bed_to_tsv<'py>(
     })?;
     let x_shape = x_cov.shape();
     let n_cov = if x_shape.len() == 2 { x_shape[1] } else { 0 };
-    let x_vec: Vec<f64> = if let Ok(sl) = x_cov.as_slice() {
-        sl.to_vec()
+    let x_arr = x_cov.as_array();
+    let x_vec: Vec<f64> = if x_arr.is_standard_layout() {
+        if let Some(sl) = x_arr.as_slice() {
+            sl.to_vec()
+        } else {
+            x_arr.iter().copied().collect()
+        }
     } else {
-        x_cov.as_array().iter().copied().collect()
+        x_arr.iter().copied().collect()
     };
     let y_vec = y_slice.to_vec();
     let sample_idx = parse_index_vec_i64(idx_slice, usize::MAX, "mflmm sample_indices")?;

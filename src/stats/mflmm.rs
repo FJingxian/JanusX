@@ -835,7 +835,8 @@ fn resolve_loro_region(
 #[allow(clippy::too_many_arguments)]
 fn gpu_panel_ztz_f32(
     ctx: &Bed2BitGpuContext,
-    mat: &Bed2BitPackedMatrix,
+    mat_opt: Option<&Bed2BitPackedMatrix>,
+    panel: &PackedPanel,
     n_fam: usize,
     sample_idx: &[usize],
     p_act_t: &[f32],
@@ -844,33 +845,82 @@ fn gpu_panel_ztz_f32(
     y_f64_buf: &mut Vec<f64>,
     out_ap_t: &mut [f32],
 ) -> Result<(), String> {
+    if k == 0 || panel.m1 == 0 {
+        return Ok(());
+    }
     let n = sample_idx.len();
-    let need = n_fam.saturating_mul(k);
-    if v_rm_buf.len() < need {
-        v_rm_buf.resize(need, 0.0_f32);
-    } else {
-        v_rm_buf[..need].fill(0.0_f32);
-    }
-    if y_f64_buf.len() < need {
-        y_f64_buf.resize(need, 0.0_f64);
-    }
-    for (i, &sid) in sample_idx.iter().enumerate() {
-        let dst = &mut v_rm_buf[sid * k..(sid + 1) * k];
-        for col in 0..k {
-            dst[col] = p_act_t[col * n + i];
+    // Tile columns so GPU staging (buf_v + buf_y_f64 + buf_partials) never OOMs VRAM
+    // at biobank scale (e.g. N=500k, k=512 or k=16). Automatically halves k_blk on error.
+    let mut k_blk = ((32 * 1024 * 1024) / (n_fam.saturating_mul(16)).max(1))
+        .clamp(1, 16)
+        .min(k);
+    let stream_rows = ((128 * 1024 * 1024) / panel.bytes_per_snp.max(1))
+        .clamp(64, panel.m1.max(1))
+        .min(panel.m1);
+    let mut col_st = 0usize;
+    while col_st < k {
+        let kc = (k - col_st).min(k_blk);
+        let need = n_fam.saturating_mul(kc);
+        if v_rm_buf.len() < need {
+            v_rm_buf.resize(need, 0.0_f32);
+        } else {
+            v_rm_buf[..need].fill(0.0_f32);
         }
-    }
-    ctx.ztz_resident_f64(mat, &v_rm_buf[..need], k, &mut y_f64_buf[..need], false)?;
-    for col in 0..k {
-        let dst = &mut out_ap_t[col * n..(col + 1) * n];
+        if y_f64_buf.len() < need {
+            y_f64_buf.resize(need, 0.0_f64);
+        }
         for (i, &sid) in sample_idx.iter().enumerate() {
-            dst[i] = y_f64_buf[sid * k + col] as f32;
+            let dst = &mut v_rm_buf[sid * kc..(sid + 1) * kc];
+            for c in 0..kc {
+                dst[c] = p_act_t[(col_st + c) * n + i];
+            }
         }
+        let gpu_res = if let Some(mat) = mat_opt {
+            ctx.ztz_resident_f64(mat, &v_rm_buf[..need], kc, &mut y_f64_buf[..need], false)
+        } else {
+            let mut res = Ok(());
+            let mut blk_st = 0usize;
+            while blk_st < panel.m1 {
+                let blk_ed = (blk_st + stream_rows).min(panel.m1);
+                let bps = panel.bytes_per_snp;
+                res = ctx.ztz_chunk_f64(
+                    &panel.packed[blk_st * bps..blk_ed * bps],
+                    bps,
+                    None,
+                    &panel.luts[blk_st * 4..blk_ed * 4],
+                    blk_ed - blk_st,
+                    n_fam,
+                    &v_rm_buf[..need],
+                    kc,
+                    &mut y_f64_buf[..need],
+                    blk_st > 0,
+                );
+                if res.is_err() {
+                    break;
+                }
+                blk_st = blk_ed;
+            }
+            res
+        };
+        if let Err(err) = gpu_res {
+            if kc > 1 {
+                k_blk = (kc / 2).max(1);
+                continue;
+            }
+            return Err(err);
+        }
+        for c in 0..kc {
+            let dst = &mut out_ap_t[(col_st + c) * n..(col_st + c + 1) * n];
+            for (i, &sid) in sample_idx.iter().enumerate() {
+                dst[i] = y_f64_buf[sid * kc + c] as f32;
+            }
+        }
+        col_st += kc;
     }
     Ok(())
 }
 
-/// Batched BLAS-3 (or GPU 2-bit resident) PCG solver returning exact quadratic forms
+/// Batched BLAS-3 (or GPU 2-bit resident/streaming) PCG solver returning exact quadratic forms
 /// `b_j^T (K_{-q_j} + delta * I)^{-1} b_j` for a batch of covariate-projected RHS vectors
 /// Applies the exact LORO/Global LMM covariance operator
 /// `A_q v = P_X ( (1 / M_{-q}) G_{-q}^T G_{-q} v + delta * v )`
@@ -887,7 +937,7 @@ fn apply_loro_operator_batch(
     delta_f32: f32,
     v_act_t: &[f32],
     can_use_gpu: bool,
-    gpu_panel: Option<(&Bed2BitGpuContext, &Bed2BitPackedMatrix, usize, &[usize])>,
+    gpu_panel: Option<(&Bed2BitGpuContext, Option<&Bed2BitPackedMatrix>, usize, &[usize])>,
     pool: &Option<Arc<rayon::ThreadPool>>,
     w_all: &mut Vec<f32>,
     gpu_v_rm: &mut Vec<f32>,
@@ -900,10 +950,11 @@ fn apply_loro_operator_batch(
     }
     let mut used_gpu = false;
     if can_use_gpu {
-        if let Some((ctx, mat, n_fam, sample_idx)) = gpu_panel {
+        if let Some((ctx, mat_opt, n_fam, sample_idx)) = gpu_panel {
             if gpu_panel_ztz_f32(
                 ctx,
-                mat,
+                mat_opt,
+                panel,
                 n_fam,
                 sample_idx,
                 &v_act_t[..k_act * n],
@@ -1045,7 +1096,7 @@ fn batched_loro_pcg_quad_forms(
     tol: f64,
     max_iter: usize,
     pool: &Option<Arc<rayon::ThreadPool>>,
-    gpu_panel: Option<(&Bed2BitGpuContext, &Bed2BitPackedMatrix, usize, &[usize])>,
+    gpu_panel: Option<(&Bed2BitGpuContext, Option<&Bed2BitPackedMatrix>, usize, &[usize])>,
     work_budget_bytes: usize,
 ) -> Result<(Vec<f64>, f64), String> {
     if max_iter == 0 {
@@ -1598,8 +1649,8 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
         sample_idx: sample_idx.to_vec(),
         sample_identity,
     };
-    let gpu_panel_arg = match (gpu_ctx.as_deref(), gpu_panel.as_ref()) {
-        (Some(ctx), Some(mat)) => Some((ctx, mat, n_fam, sample_idx)),
+    let gpu_panel_arg = match gpu_ctx.as_deref() {
+        Some(ctx) if want_gpu_panel => Some((ctx, gpu_panel.as_ref(), n_fam, sample_idx)),
         _ => None,
     };
     let panel_secs = t_panel.elapsed().as_secs_f64();
@@ -1767,10 +1818,11 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
 
         for p_it in 0..=NYSTROM_POWER_ITERS {
             let mut sk_count = 0usize;
-            if let Some((ctx, mat, n_fam_g, sidx)) = gpu_panel_arg {
+            if let Some((ctx, mat_opt, n_fam_g, sidx)) = gpu_panel_arg {
                 if gpu_panel_ztz_f32(
                     ctx,
-                    mat,
+                    mat_opt,
+                    &panel,
                     n_fam_g,
                     sidx,
                     &q_mat_f32,
@@ -3986,9 +4038,17 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
         } else {
             "cpu"
         };
+        let panel_gpu_tag = if gpu_panel_used {
+            "resident"
+        } else if gpu_panel_arg.is_some() {
+            "stream"
+        } else {
+            "cpu"
+        };
         eprintln!(
-            "mflmm stage timing gpu={} n={} m_total={} m_tested={} m1={} regions={} h2={:.3} delta={:.3} nystrom_r={} (build={:.1}ms) pcg_iters=avg:{:.1}/max:{} ({:.2}s) w_tail={:.3} cal_trim={:.3} (lam_raw={:.3}->lam_cal={:.3}) refine={} ({:.1}it, {:.2}s) panel={:.2}s vc={:.2}s tail_cal={:.2}s schur_cal={:.2}s scan={:.2}s total={:.2}s",
+            "mflmm stage timing gpu={} panel_gpu={} n={} m_total={} m_tested={} m1={} regions={} h2={:.3} delta={:.3} nystrom_r={} (build={:.1}ms) pcg_iters=avg:{:.1}/max:{} ({:.2}s) w_tail={:.3} cal_trim={:.3} (lam_raw={:.3}->lam_cal={:.3}) refine={} ({:.1}it, {:.2}s) panel={:.2}s vc={:.2}s tail_cal={:.2}s schur_cal={:.2}s scan={:.2}s total={:.2}s",
             gpu_tag,
+            panel_gpu_tag,
             n,
             m_total,
             n_snps_tested,

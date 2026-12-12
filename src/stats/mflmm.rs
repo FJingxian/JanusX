@@ -1046,6 +1046,7 @@ fn batched_loro_pcg_quad_forms(
     max_iter: usize,
     pool: &Option<Arc<rayon::ThreadPool>>,
     gpu_panel: Option<(&Bed2BitGpuContext, &Bed2BitPackedMatrix, usize, &[usize])>,
+    work_budget_bytes: usize,
 ) -> Result<(Vec<f64>, f64), String> {
     if max_iter == 0 {
         return Err("mflmm PCG quadratic-form solver requires max_iter >= 1".to_string());
@@ -1059,10 +1060,15 @@ fn batched_loro_pcg_quad_forms(
     if k_total == 0 {
         return Ok((Vec::new(), 0.0));
     }
-    // Keep PCG workspace + GPU temp buffers within 48 MiB so that combined with
-    // pending_cand_g_t (<= 48 MiB) and PackedPanel decode tile (<= 32 MiB),
-    // total refinement peak stays within 128 MiB at biobank scale.
-    const PCG_WORK_BUDGET_BYTES: usize = 48 * 1024 * 1024;
+    // Allow overriding PCG workspace budget via JANUSX_MFLMM_PCG_WORK_MB.
+    // Calibration calls pass a larger budget (e.g. 512 MiB) so GPU solves all 16-32 RHS in 1 batch
+    // instead of repeating panel reads; refinement keeps a tight 48 MiB budget.
+    let budget_bytes = std::env::var("JANUSX_MFLMM_PCG_WORK_MB")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&mb| mb > 0)
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+        .unwrap_or(work_budget_bytes.max(1));
     const MAX_RESIDUAL_RESTARTS: usize = 2;
     let delta_f32 = delta as f32;
     let tiny = 1e-20_f64;
@@ -1081,7 +1087,7 @@ fn batched_loro_pcg_quad_forms(
         })
         .saturating_mul(std::mem::size_of::<f32>())
         .max(1);
-    let batch_k = (PCG_WORK_BUDGET_BYTES / bytes_per_rhs).clamp(1, 256);
+    let batch_k = (budget_bytes / bytes_per_rhs).clamp(1, 256);
 
     let batch_cap = k_total.min(batch_k);
     let mut p_act_t = vec![0.0_f32; batch_cap * n];
@@ -2121,6 +2127,8 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
     // Real LD-structured SNPs project differently onto tail eigenvalues than isotropic
     // Rademacher noise; solving 32 strided non-panel SNPs with exact PCG aligns background
     // lambda_GC with Exact LMM / FvLMM. Falls back to Rademacher probes on tiny panels.
+    let t_tail_cal = Instant::now();
+    const CAL_PCG_WORK_BUDGET_BYTES: usize = 512 * 1024 * 1024;
     let denom_r = precond.as_ref().map(|p| p.eff_rank()).unwrap_or(0);
     let is_global_mode = regions_per_chr == 0;
     let w_tail_exact_opt: Option<f64> = if denom_r > 0 && n > c_eff + denom_r {
@@ -2130,8 +2138,8 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
             panel_start: 0,
             panel_end: 0,
         }];
-        const N_EMP_TARGET: usize = 32;
-        const N_EMP_CAND: usize = 96;
+        const N_EMP_TARGET: usize = 16;
+        const N_EMP_CAND: usize = 64;
         let emp_offset = (stride / 2).max(1);
         let emp_step = (m_total / N_EMP_CAND).max(1);
         let mut emp_cands: Vec<usize> = Vec::with_capacity(N_EMP_CAND);
@@ -2239,6 +2247,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
                 40,
                 &pool,
                 gpu_panel_arg,
+                CAL_PCG_WORK_BUDGET_BYTES,
             )?;
             let mut w_ratios: Vec<f64> = Vec::with_capacity(k_emp);
             for j in 0..k_emp {
@@ -2327,6 +2336,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
                 40,
                 &pool,
                 gpu_panel_arg,
+                CAL_PCG_WORK_BUDGET_BYTES,
             )?;
             let valid_sum: f64 = probe_quads.iter().filter(|v| v.is_finite() && **v > 0.0).sum();
             let valid_cnt = probe_quads.iter().filter(|v| v.is_finite() && **v > 0.0).count();
@@ -2339,6 +2349,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
     } else {
         None
     };
+    let tail_cal_secs = t_tail_cal.elapsed().as_secs_f64();
 
     // Step 5b: Per-region matched Nyström spectral denominator d_{ny,-q}(g) =
     // w_tail * ||g_perp||^2 - sum_k (w_tail - 1/(mu_k + delta)) * z_k^2.
@@ -2377,7 +2388,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
     let gpu_panel_used = gpu_panel.is_some();
     let mut denom_u_t_owned: Vec<f32> = Vec::new();
 
-    let t_scan = Instant::now();
+    let t_schur_cal = Instant::now();
 
     // Scoped immutable borrow of `precond` covering Step 5b and GPU/CPU scan RHS preparation.
     {
@@ -2911,6 +2922,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
             60,
             &pool,
             gpu_panel_arg,
+            CAL_PCG_WORK_BUDGET_BYTES,
         ) {
             let mut ratios: Vec<f64> = Vec::with_capacity(loco_cal_regs.len());
             let mut s11 = 0.0_f64;
@@ -2979,8 +2991,10 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
     drop(loco_cal_d_ny);
     drop(loco_cal_d_top);
     drop(loco_cal_d_tail);
+    let schur_cal_secs = t_schur_cal.elapsed().as_secs_f64();
 
     // Step 6 + 7 (Single-Pass Direct Write): Stream all M_total SNPs to AsyncTsvWriter with
+    let t_scan = Instant::now();
     // inline windowed GPU/BLAS-3 PCG Wald refinement (zero temp file, zero 2nd TSV rewrite).
     struct PendingCand {
         byte_start: usize,
@@ -3043,6 +3057,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
             60,
             &pool,
             gpu_panel_arg,
+            48 * 1024 * 1024,
         )?;
         *refine_secs += t_ref.elapsed().as_secs_f64();
         *n_refined += pending_cands.len();
@@ -3972,7 +3987,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
             "cpu"
         };
         eprintln!(
-            "mflmm stage timing gpu={} n={} m_total={} m_tested={} m1={} regions={} h2={:.3} delta={:.3} nystrom_r={} (build={:.1}ms) pcg_iters=avg:{:.1}/max:{} ({:.2}s) w_tail={:.3} cal_trim={:.3} (lam_raw={:.3}->lam_cal={:.3}) refine={} ({:.1}it, {:.2}s) panel={:.2}s vc={:.2}s scan={:.2}s total={:.2}s",
+            "mflmm stage timing gpu={} n={} m_total={} m_tested={} m1={} regions={} h2={:.3} delta={:.3} nystrom_r={} (build={:.1}ms) pcg_iters=avg:{:.1}/max:{} ({:.2}s) w_tail={:.3} cal_trim={:.3} (lam_raw={:.3}->lam_cal={:.3}) refine={} ({:.1}it, {:.2}s) panel={:.2}s vc={:.2}s tail_cal={:.2}s schur_cal={:.2}s scan={:.2}s total={:.2}s",
             gpu_tag,
             n,
             m_total,
@@ -3995,6 +4010,8 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
             refine_secs,
             panel_secs,
             vc_secs,
+            tail_cal_secs,
+            schur_cal_secs,
             scan_secs,
             total_secs
         );

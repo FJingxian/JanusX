@@ -84,6 +84,17 @@ def _fallback_process_memory(pid: int) -> tuple[int, int]:
                 return int(parts[1]) * page_size, int(parts[0]) * page_size
         except Exception:
             pass
+    if int(pid) == os.getpid():
+        try:
+            import resource
+            import sys
+
+            raw = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+            if raw > 0:
+                rss = raw if sys.platform == "darwin" else raw * 1024
+                return rss, 0
+        except Exception:
+            pass
     return 0, 0
 
 
@@ -151,6 +162,82 @@ def virtual_memory() -> VirtualMemory:
             pass
     total, avail = _fallback_virtual_memory()
     return VirtualMemory(int(total), int(avail))
+
+
+def _fallback_cgroup_memory_bytes() -> tuple[int, int]:
+    """Pure-Python fallback matching ``src/io/sysinfo.rs::sysinfo_cgroup_memory_bytes``."""
+    if not os.path.isfile("/proc/self/cgroup"):
+        return 0, 0
+    v2_rel: Optional[str] = None
+    v1_rel: Optional[str] = None
+    try:
+        with open("/proc/self/cgroup", "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                parts = line.rstrip("\n").split(":", 2)
+                if len(parts) != 3:
+                    continue
+                hier, controllers, rel = parts
+                if hier == "0" and controllers == "":
+                    v2_rel = rel.strip()
+                elif "memory" in controllers.split(","):
+                    v1_rel = rel.strip()
+    except OSError:
+        return 0, 0
+
+    def _read_u64(path: str) -> Optional[int]:
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                raw = fh.read().strip()
+            if not raw or raw.lower() == "max":
+                return None
+            val = int(raw)
+            return val if 0 < val < (1 << 58) else None
+        except Exception:
+            return None
+
+    def _walk_pair(root: str, rel: Optional[str], lim_name: str, cur_name: str) -> tuple[int, int]:
+        if rel is None:
+            return 0, 0
+        rel_clean = rel.strip("/")
+        parts = [p for p in rel_clean.split("/") if p] if rel_clean else []
+        best_lim = 0
+        best_cur = 0
+        best_rem: Optional[int] = None
+        for depth in range(len(parts), -1, -1):
+            cur_dir = os.path.join(root, *parts[:depth]) if depth > 0 else root
+            lim = _read_u64(os.path.join(cur_dir, lim_name))
+            if lim is None:
+                continue
+            cur = int(_read_u64(os.path.join(cur_dir, cur_name)) or 0)
+            rem = max(0, lim - cur)
+            if best_rem is None or rem < best_rem or (rem == best_rem and lim < best_lim):
+                best_rem = rem
+                best_lim = lim
+                best_cur = cur
+        return best_lim, best_cur
+
+    lim, cur = _walk_pair("/sys/fs/cgroup", v2_rel, "memory.max", "memory.current")
+    if lim > 0:
+        return lim, cur
+    lim, cur = _walk_pair(
+        "/sys/fs/cgroup/memory",
+        v1_rel,
+        "memory.limit_in_bytes",
+        "memory.usage_in_bytes",
+    )
+    return lim, cur
+
+
+def cgroup_memory_bytes() -> tuple[int, int]:
+    """Return ``(limit_bytes, current_bytes)`` for the current process cgroup (0 if unlimited)."""
+    fn = getattr(_jxrs, "sysinfo_cgroup_memory_bytes", None) if _jxrs is not None else None
+    if callable(fn):
+        try:
+            lim, cur = fn()
+            return int(lim), int(cur)
+        except Exception:
+            pass
+    return _fallback_cgroup_memory_bytes()
 
 
 def path_is_remote_fs(path: str) -> bool:
@@ -251,6 +338,7 @@ __all__ = [
     "MemoryInfo",
     "Process",
     "VirtualMemory",
+    "cgroup_memory_bytes",
     "path_is_remote_fs",
     "pid_exists",
     "terminate_descendants",

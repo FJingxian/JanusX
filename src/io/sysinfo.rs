@@ -1096,6 +1096,111 @@ pub fn sysinfo_virtual_memory_bytes() -> (u64, u64) {
     platform::virtual_memory_bytes()
 }
 
+/// Parse a finite positive byte limit from a cgroup file (ignoring `"max"` or sentinel values).
+#[cfg(target_os = "linux")]
+fn parse_cgroup_u64(path: &std::path::Path) -> Option<u64> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("max") {
+        return None;
+    }
+    let val = trimmed.parse::<u64>().ok()?;
+    if val == 0 || val >= (1u64 << 60) {
+        return None;
+    }
+    Some(val)
+}
+
+/// Return `(cgroup_limit_bytes, cgroup_current_bytes)` for the current process's nested cgroup.
+///
+/// Inspects `/proc/self/cgroup` on Linux to locate the process's actual nested cgroup v2 or v1
+/// memory hierarchy (falling back to `/sys/fs/cgroup`), returning `(0, 0)` when no finite
+/// cgroup memory limit is active or on non-Linux platforms.
+#[pyfunction]
+pub fn sysinfo_cgroup_memory_bytes() -> (u64, u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::path::PathBuf;
+        let mut v2_dirs: Vec<PathBuf> = Vec::new();
+        let mut v1_dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(content) = std::fs::read_to_string("/proc/self/cgroup") {
+            for line in content.lines() {
+                let mut parts = line.splitn(3, ':');
+                let Some(hid) = parts.next() else { continue };
+                let Some(subsys) = parts.next() else { continue };
+                let Some(rel) = parts.next() else { continue };
+                let rel_trimmed = rel.trim().trim_start_matches('/');
+                if hid == "0" && subsys.is_empty() {
+                    let mut p = PathBuf::from("/sys/fs/cgroup");
+                    if !rel_trimmed.is_empty() {
+                        p.push(rel_trimmed);
+                    }
+                    v2_dirs.push(p);
+                } else if subsys.split(',').any(|s| s == "memory") {
+                    let mut p = PathBuf::from("/sys/fs/cgroup/memory");
+                    if !rel_trimmed.is_empty() {
+                        p.push(rel_trimmed);
+                    }
+                    v1_dirs.push(p);
+                }
+            }
+        }
+        v2_dirs.push(PathBuf::from("/sys/fs/cgroup"));
+        v1_dirs.push(PathBuf::from("/sys/fs/cgroup/memory"));
+
+        // Walk from the process's nested cgroup up to the mount root and pick the tightest
+        // finite limit with its paired usage so both nested job cgroups and parent slices apply.
+        let mut best: Option<(u64, u64)> = None;
+        let mut consider = |limit: u64, current: u64| {
+            let rem = limit.saturating_sub(current);
+            best = match best {
+                None => Some((limit, current)),
+                Some((b_lim, b_cur)) if rem < b_lim.saturating_sub(b_cur) => Some((limit, current)),
+                Some(prev) => Some(prev),
+            };
+        };
+
+        for dir in v2_dirs {
+            let mut cur = dir.as_path();
+            loop {
+                if let Some(lim) = parse_cgroup_u64(&cur.join("memory.max")) {
+                    let used = parse_cgroup_u64(&cur.join("memory.current")).unwrap_or(0);
+                    consider(lim, used);
+                }
+                if cur == std::path::Path::new("/sys/fs/cgroup") {
+                    break;
+                }
+                match cur.parent() {
+                    Some(parent) if parent.starts_with("/sys/fs/cgroup") => cur = parent,
+                    _ => break,
+                }
+            }
+        }
+
+        for dir in v1_dirs {
+            let mut cur = dir.as_path();
+            loop {
+                if let Some(lim) = parse_cgroup_u64(&cur.join("memory.limit_in_bytes")) {
+                    let used = parse_cgroup_u64(&cur.join("memory.usage_in_bytes")).unwrap_or(0);
+                    consider(lim, used);
+                }
+                if cur == std::path::Path::new("/sys/fs/cgroup/memory") {
+                    break;
+                }
+                match cur.parent() {
+                    Some(parent) if parent.starts_with("/sys/fs/cgroup/memory") => cur = parent,
+                    _ => break,
+                }
+            }
+        }
+
+        if let Some((lim, used)) = best {
+            return (lim, used);
+        }
+    }
+    (0, 0)
+}
+
 /// Return whether a process with `pid` currently exists.
 #[pyfunction]
 pub fn sysinfo_pid_exists(pid: u32) -> bool {

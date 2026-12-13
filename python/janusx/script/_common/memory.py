@@ -12,7 +12,6 @@ from typing import Optional
 from typing import Union
 
 from . import sysinfo as psutil
-from janusx.gfreader import auto_mmap_window_mb, calc_decode_block_rows_from_memory_mb
 
 try:
     import resource
@@ -145,11 +144,341 @@ def finalize_peak_memory_metrics(
     }
 
 
+import re
+
+_MEM_LIMIT_TOKEN_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]*)\s*$")
+_MEM_UNIT_FACTORS: dict[str, int] = {
+    "b": 1,
+    "byte": 1,
+    "bytes": 1,
+    "k": 1024,
+    "kb": 1024,
+    "ki": 1024,
+    "kib": 1024,
+    "m": 1024**2,
+    "mb": 1024**2,
+    "mi": 1024**2,
+    "mib": 1024**2,
+    "g": 1024**3,
+    "gb": 1024**3,
+    "gi": 1024**3,
+    "gib": 1024**3,
+    "t": 1024**4,
+    "tb": 1024**4,
+    "ti": 1024**4,
+    "tib": 1024**4,
+}
+_MEM_LIMIT_ENV_KEY = "JX_MEM_LIMIT_BYTES"
+_VRAM_LIMIT_ENV_KEY = "JX_VRAM_LIMIT_BYTES"
+
+
+def parse_memory_limit_bytes(
+    raw: Union[str, int, float, None],
+    *,
+    default_unit: str = "gb",
+    arg_name: str = "-mem-limit",
+) -> Optional[int]:
+    """Parse a memory/VRAM limit string (e.g. ``auto``, ``16``, ``16G``, ``8192M``) into bytes.
+
+    Returns ``None`` when ``raw`` is ``None``, empty, or ``auto`` (case-insensitive).
+    Raises ``ValueError`` for invalid or non-positive values.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if (not math.isfinite(val)) or val <= 0.0:
+            raise ValueError(f"{arg_name} must be 'auto' or a positive size (got {raw!r}).")
+        factor = _MEM_UNIT_FACTORS.get(str(default_unit).strip().lower(), 1024**3)
+        parsed = int(val * float(factor))
+        if parsed <= 0 or parsed >= (1 << 60):
+            raise ValueError(f"{arg_name} is out of valid range (got {raw!r}).")
+        return parsed
+
+    text = str(raw).strip()
+    if text == "" or text.lower() in {"auto", "default"}:
+        return None
+    m = _MEM_LIMIT_TOKEN_RE.match(text)
+    if m is None:
+        raise ValueError(
+            f"Invalid {arg_name} value {raw!r}. Expected 'auto' or a positive size "
+            "(e.g. 16, 16G, 16GB, 8192M)."
+        )
+    val = float(m.group(1))
+    suffix = m.group(2).strip().lower()
+    if (not math.isfinite(val)) or val <= 0.0:
+        raise ValueError(f"{arg_name} must be > 0 (got {raw!r}).")
+    if suffix:
+        factor = _MEM_UNIT_FACTORS.get(suffix)
+        if factor is None:
+            raise ValueError(
+                f"Unknown unit {m.group(2)!r} in {arg_name}={raw!r}. "
+                "Supported units: B, K/KB/KiB, M/MB/MiB, G/GB/GiB, T/TB/TiB."
+            )
+    else:
+        factor = _MEM_UNIT_FACTORS.get(str(default_unit).strip().lower(), 1024**3)
+    parsed = int(val * float(factor))
+    if parsed <= 0 or parsed >= (1 << 60):
+        raise ValueError(f"{arg_name} is out of valid range (got {raw!r}).")
+    return parsed
+
+
+def _parse_optional_env_bytes(raw: Optional[str], *, default_unit: str = "bytes") -> Optional[int]:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if text == "" or text.lower() in {"max", "unlimited", "none", "auto"}:
+        return None
+    try:
+        return parse_memory_limit_bytes(text, default_unit=default_unit)
+    except ValueError:
+        return None
+
+
+_MANAGED_ENV_UNSET = object()
+_MANAGED_MEM_LIMIT_ORIG: object = _MANAGED_ENV_UNSET
+_MANAGED_VRAM_LIMIT_ORIG: object = _MANAGED_ENV_UNSET
+
+
+def _restore_or_set_managed_env(key: str, new_value: Optional[str], is_vram: bool) -> None:
+    global _MANAGED_MEM_LIMIT_ORIG, _MANAGED_VRAM_LIMIT_ORIG
+    if is_vram:
+        if _MANAGED_VRAM_LIMIT_ORIG is _MANAGED_ENV_UNSET:
+            _MANAGED_VRAM_LIMIT_ORIG = os.environ.get(key)
+        orig = _MANAGED_VRAM_LIMIT_ORIG
+    else:
+        if _MANAGED_MEM_LIMIT_ORIG is _MANAGED_ENV_UNSET:
+            _MANAGED_MEM_LIMIT_ORIG = os.environ.get(key)
+        orig = _MANAGED_MEM_LIMIT_ORIG
+
+    if new_value is not None:
+        os.environ[key] = str(new_value)
+    elif orig is None:
+        os.environ.pop(key, None)
+    else:
+        os.environ[key] = str(orig)
+
+
+def _detect_cgroup_limit_and_usage_bytes() -> tuple[Optional[int], Optional[int]]:
+    """Return ``(cgroup_limit_bytes, cgroup_current_bytes)`` via shared Rust/nested cgroup helper."""
+    try:
+        lim, cur = psutil.cgroup_memory_bytes()
+    except Exception:
+        return None, None
+    if int(lim) > 0:
+        return int(lim), max(0, int(cur))
+    return None, None
+
+
+def _detect_scheduler_and_cgroup_limit_bytes() -> Optional[int]:
+    """Return the tightest scheduler (SLURM/LSF/PBS) or cgroup memory limit in bytes."""
+    candidates: list[int] = []
+    for name in (
+        "SLURM_MEM_PER_NODE",
+        "SBATCH_MEM_PER_NODE",
+        "LSB_MAX_MEM",
+        "MEMORY_LIMIT_IN_MB",
+        "PBS_RESOURCE_LIST_MEM",
+        "PBS_RESOURCE_LIST_PMEM",
+        "PBS_RESOURCE_LIST_VMEM",
+    ):
+        parsed = _parse_optional_env_bytes(os.environ.get(name), default_unit="mb")
+        if parsed is not None:
+            candidates.append(int(parsed))
+
+    mem_per_cpu = _parse_optional_env_bytes(os.environ.get("SLURM_MEM_PER_CPU"), default_unit="mb")
+    if mem_per_cpu is not None:
+        raw_cpus = (
+            os.environ.get("SLURM_CPUS_PER_TASK", "").strip()
+            or os.environ.get("OMP_NUM_THREADS", "").strip()
+            or os.environ.get("SLURM_CPUS_ON_NODE", "").strip()
+        )
+        try:
+            cpu_count = max(1, int(raw_cpus))
+        except Exception:
+            cpu_count = 1
+        candidates.append(int(mem_per_cpu) * int(cpu_count))
+
+    cg_limit, _cg_cur = _detect_cgroup_limit_and_usage_bytes()
+    if cg_limit is not None:
+        candidates.append(int(cg_limit))
+
+    return min(candidates) if candidates else None
+
+
+def apply_memory_limit_env(
+    mem_limit: Union[str, int, float, None] = None,
+    vram_limit: Union[str, int, float, None] = None,
+) -> tuple[Optional[int], Optional[int]]:
+    """Validate and export ``-mem-limit`` / ``-vram-limit`` to ``JX_MEM_LIMIT_BYTES`` / ``JX_VRAM_LIMIT_BYTES``.
+
+    - Explicit values write the limit into the environment.
+    - ``auto`` / ``None`` restores any pre-existing external environment value (clearing
+      previous in-process overrides so repeated runs do not pollute each other) and,
+      when a scheduler/cgroup host limit is detected, exports that tightest limit to
+      ``JX_MEM_LIMIT_BYTES`` so Rust kernels honor container/scheduler ceilings too.
+    """
+    mem_bytes = parse_memory_limit_bytes(
+        mem_limit,
+        default_unit="gb",
+        arg_name="-mem-limit/--mem-limit",
+    )
+    vram_bytes = parse_memory_limit_bytes(
+        vram_limit,
+        default_unit="gb",
+        arg_name="-vram-limit/--vram-limit",
+    )
+
+    if mem_bytes is not None:
+        sched_limit = _detect_scheduler_and_cgroup_limit_bytes()
+        effective_mem = min(mem_bytes, sched_limit) if sched_limit is not None else mem_bytes
+        _restore_or_set_managed_env(_MEM_LIMIT_ENV_KEY, str(int(effective_mem)), is_vram=False)
+    else:
+        _restore_or_set_managed_env(_MEM_LIMIT_ENV_KEY, None, is_vram=False)
+        # Propagate detected scheduler/cgroup limit to Rust when no tighter env override exists.
+        sched_limit = _detect_scheduler_and_cgroup_limit_bytes()
+        if sched_limit is not None:
+            existing = _parse_optional_env_bytes(os.environ.get(_MEM_LIMIT_ENV_KEY), default_unit="bytes")
+            if existing is None or sched_limit < existing:
+                os.environ[_MEM_LIMIT_ENV_KEY] = str(int(sched_limit))
+
+    if vram_bytes is not None:
+        _restore_or_set_managed_env(_VRAM_LIMIT_ENV_KEY, str(int(vram_bytes)), is_vram=True)
+    else:
+        _restore_or_set_managed_env(_VRAM_LIMIT_ENV_KEY, None, is_vram=True)
+
+    return mem_bytes, vram_bytes
+
+
+@contextmanager
+def memory_limit_scope(
+    mem_limit: Union[str, int, float, None] = None,
+    vram_limit: Union[str, int, float, None] = None,
+):
+    """Context manager applying ``-mem-limit`` / ``-vram-limit`` and restoring prior env on exit."""
+    prev_mem = os.environ.get(_MEM_LIMIT_ENV_KEY)
+    prev_vram = os.environ.get(_VRAM_LIMIT_ENV_KEY)
+    try:
+        yield apply_memory_limit_env(mem_limit=mem_limit, vram_limit=vram_limit)
+    finally:
+        if prev_mem is None:
+            os.environ.pop(_MEM_LIMIT_ENV_KEY, None)
+        else:
+            os.environ[_MEM_LIMIT_ENV_KEY] = prev_mem
+        if prev_vram is None:
+            os.environ.pop(_VRAM_LIMIT_ENV_KEY, None)
+        else:
+            os.environ[_VRAM_LIMIT_ENV_KEY] = prev_vram
+
+
+def detect_host_memory_limit_bytes() -> Optional[int]:
+    """Return the tightest explicit/scheduler/container host memory limit in bytes."""
+    candidates: list[int] = []
+
+    explicit = _parse_optional_env_bytes(os.environ.get(_MEM_LIMIT_ENV_KEY), default_unit="bytes")
+    if explicit is not None:
+        candidates.append(int(explicit))
+
+    sched_cg = _detect_scheduler_and_cgroup_limit_bytes()
+    if sched_cg is not None:
+        candidates.append(int(sched_cg))
+
+    return min(candidates) if candidates else None
+
+
+def detect_vram_limit_bytes() -> Optional[int]:
+    """Return the explicit VRAM limit in bytes from ``JX_VRAM_LIMIT_BYTES`` if set."""
+    return _parse_optional_env_bytes(os.environ.get(_VRAM_LIMIT_ENV_KEY), default_unit="bytes")
+
+
+def detect_available_host_memory_bytes() -> tuple[Optional[int], Optional[int], Optional[int]]:
+    """Return ``(available_bytes, effective_limit_bytes, current_rss_bytes)``.
+
+    Strictly distinguishes ``None`` (undetectable) from ``0`` (explicitly exhausted).
+    Accounts for cgroup ``memory.current`` / ``memory.usage_in_bytes`` when present.
+    """
+    try:
+        raw_avail = int(psutil.virtual_memory().available)
+        available: Optional[int] = raw_avail if raw_avail > 0 else None
+    except Exception:
+        available = None
+
+    limit = detect_host_memory_limit_bytes()
+    rss, _ = process_memory_info_bytes()
+
+    if limit is not None:
+        limit_available = max(0, int(limit) - int(rss or 0))
+        available = (
+            limit_available
+            if available is None
+            else min(int(available), int(limit_available))
+        )
+
+    cg_limit, cg_current = _detect_cgroup_limit_and_usage_bytes()
+    if cg_limit is not None and cg_current is not None:
+        cg_available = max(0, int(cg_limit) - int(cg_current))
+        available = (
+            cg_available
+            if available is None
+            else min(int(available), int(cg_available))
+        )
+
+    return available, limit, rss
+
+
+def cap_working_budget_gb(
+    requested_gb: float,
+    *,
+    available_bytes: Optional[int] = None,
+    fraction: float = 0.85,
+) -> tuple[float, bool]:
+    """Cap a requested working/spill/decode budget (GB) to the effective host budget.
+
+    Returns ``(effective_gb, was_capped)``.
+    """
+    if available_bytes is None:
+        avail, _limit, _rss = detect_available_host_memory_bytes()
+    else:
+        avail = int(available_bytes)
+    if avail is None:
+        return float(requested_gb), False
+    avail_gb = max(0.0, (float(avail) * float(fraction)) / float(1024**3))
+    if float(requested_gb) > avail_gb:
+        return avail_gb, True
+    return float(requested_gb), False
+
+
+def format_memory_limit_display(
+    raw_limit: Union[str, int, float, None],
+    *,
+    kind: str = "ram",
+) -> str:
+    """Format a concise config-table display string for ``-mem-limit`` / ``-vram-limit``."""
+    arg_name = "-vram-limit" if kind == "vram" else "-mem-limit"
+    try:
+        explicit_bytes = parse_memory_limit_bytes(raw_limit, default_unit="gb", arg_name=arg_name)
+    except ValueError:
+        return str(raw_limit)
+    if explicit_bytes is not None:
+        return f"{explicit_bytes / (1024.0 ** 3):.2f} GiB (explicit {arg_name})"
+    if kind == "vram":
+        env_vram = detect_vram_limit_bytes()
+        if env_vram is not None:
+            return f"{env_vram / (1024.0 ** 3):.2f} GiB (env JX_VRAM_LIMIT_BYTES)"
+        return "auto (detected device memory)"
+    avail, limit, _rss = detect_available_host_memory_bytes()
+    if limit is not None and avail is not None:
+        return f"auto ({avail / (1024.0 ** 3):.2f} GiB avail; limit {limit / (1024.0 ** 3):.2f} GiB)"
+    if avail is not None:
+        return f"auto ({avail / (1024.0 ** 3):.2f} GiB avail)"
+    return "auto (detected system memory)"
+
+
 def normalize_decode_memory_gb(
     memory_gb: Union[int, float, None],
     *,
     default_gb: float = DEFAULT_DECODE_MEMORY_GB,
-    arg_name: str = "--memory",
+    arg_name: str = "--mem-decode",
 ) -> float:
     if memory_gb is None:
         return float(default_gb)
@@ -163,7 +492,7 @@ def decode_memory_gb_to_mb(
     memory_gb: Union[int, float, None],
     *,
     default_gb: float = DEFAULT_DECODE_MEMORY_GB,
-    arg_name: str = "--memory",
+    arg_name: str = "--mem-decode",
 ) -> float:
     return float(
         normalize_decode_memory_gb(
@@ -226,6 +555,8 @@ def resolve_decode_block_rows(
     buffers: int = 1,
     min_rows: int = 1,
 ) -> int:
+    from janusx.gfreader import calc_decode_block_rows_from_memory_mb
+
     working_buffers = resolve_decode_working_buffers(
         buffers=int(max(1, int(buffers))),
         needs_copy=bool(needs_copy),
@@ -254,6 +585,8 @@ def resolve_decode_mmap_window_mb(
     max_rows: Union[int, None] = None,
     min_chunks: int = 2,
 ) -> Optional[int]:
+    from janusx.gfreader import auto_mmap_window_mb
+
     working_buffers = resolve_decode_working_buffers(
         buffers=int(max(1, int(buffers))),
         needs_copy=bool(needs_copy),

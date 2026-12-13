@@ -31,35 +31,59 @@ option aliases without reimplementing parser boilerplate.
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import re
+import sys
 from typing import Sequence
+
+from .memory import (
+    apply_memory_limit_env,
+    cap_working_budget_gb,
+    detect_available_host_memory_bytes,
+    format_memory_limit_display,
+    memory_limit_scope,
+    parse_memory_limit_bytes,
+)
 
 _TRAIT_RANGE_RE = re.compile(r"^\s*(\d+)\s*([:-])\s*(\d+)\s*$")
 
 __all__ = [
+    "CommonRuntimeConfig",
     "add_common_covariate_file_arg",
     "add_common_covariate_file_or_site_arg",
+    "add_common_device_arg",
     "add_common_geno_arg",
     "add_common_genotype_source_args",
     "add_common_grm_file_arg",
     "add_common_grm_option_arg",
     "add_common_het_arg",
+    "add_common_input_args",
     "add_common_maf_arg",
+    "add_common_mem_decode_arg",
+    "add_common_mem_limit_arg",
     "add_common_memory_arg",
     "add_common_out_arg",
     "add_common_pheno_arg",
     "add_common_prefix_arg",
-    "add_common_device_arg",
+    "add_common_runtime_args",
     "add_common_snps_only_arg",
     "add_common_thread_arg",
     "add_common_trait_selector_args",
     "add_common_variant_filter_args",
+    "add_common_verbose_arg",
+    "add_common_vram_limit_arg",
     "apply_device_env",
+    "apply_memory_limit_env",
+    "cap_working_budget_gb",
     "collect_device_env_overrides",
     "describe_compute_device_status",
+    "dev_help_requested",
     "format_gpu_device_tag",
+    "memory_limit_scope",
     "normalize_device_spec",
+    "parse_memory_limit_bytes",
     "resolve_active_gpu_device_tag",
+    "resolve_common_runtime",
     "covariate_file_help_text",
     "covariate_file_or_site_help_text",
     "grm_option_help_text",
@@ -71,6 +95,12 @@ __all__ = [
     "snps_only_help_text",
     "trait_selector_help_text",
 ]
+
+
+def dev_help_requested(argv: Sequence[str] | None = None) -> bool:
+    """Return True when ``-dev`` or ``--dev`` is present in CLI arguments."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    return any(str(token).strip() in {"-dev", "--dev"} for token in tokens)
 
 
 # ---------------------------------------------------------------------------
@@ -513,6 +543,38 @@ def add_common_snps_only_arg(
     )
 
 
+def add_common_mem_decode_arg(
+    group: argparse._ArgumentGroup,
+    *,
+    default: float | None,
+    help_profile: str | None = None,
+    help_text: str | None = None,
+    dest: str = "memory",
+    metavar: str | None = None,
+    show_dev_help: bool | None = None,
+    include_hidden_legacy_single_dash_alias: bool = False,
+) -> None:
+    """Register ``-mem-decode`` / ``--mem-decode`` as an advanced (dev-help) option."""
+    del include_hidden_legacy_single_dash_alias  # retained in signature for caller compatibility
+    show = dev_help_requested() if show_dev_help is None else bool(show_dev_help)
+    resolved_help = (
+        str(help_text)
+        if help_text is not None
+        else _resolve_memory_help(
+            "gwas_decode" if help_profile is None else str(help_profile)
+        )
+    )
+    group.add_argument(
+        "-mem-decode",
+        "--mem-decode",
+        type=float,
+        default=(None if default is None else float(default)),
+        dest=str(dest),
+        metavar=metavar,
+        help=(resolved_help if show else argparse.SUPPRESS),
+    )
+
+
 def add_common_memory_arg(
     group: argparse._ArgumentGroup,
     *,
@@ -521,30 +583,72 @@ def add_common_memory_arg(
     help_text: str | None = None,
     dest: str = "memory",
     metavar: str | None = None,
+    show_dev_help: bool | None = None,
     include_hidden_legacy_single_dash_alias: bool = False,
 ) -> None:
-    group.add_argument(
-        "-mem",
-        "--memory",
-        type=float,
-        default=(None if default is None else float(default)),
-        dest=str(dest),
+    """Alias for :func:`add_common_mem_decode_arg`."""
+    add_common_mem_decode_arg(
+        group,
+        default=default,
+        help_profile=help_profile,
+        help_text=help_text,
+        dest=dest,
         metavar=metavar,
+        show_dev_help=show_dev_help,
+        include_hidden_legacy_single_dash_alias=include_hidden_legacy_single_dash_alias,
+    )
+
+
+def add_common_mem_limit_arg(
+    group: argparse._ArgumentGroup,
+    *,
+    default: str = "auto",
+    dest: str = "mem_limit",
+    help_text: str | None = None,
+) -> None:
+    """Register ``-mem-limit`` / ``--mem-limit`` (host RAM cap; default: ``auto``)."""
+    group.add_argument(
+        "-mem-limit",
+        "--mem-limit",
+        type=str,
+        default=str(default),
+        dest=str(dest),
+        metavar="{auto,GB}",
         help=(
             str(help_text)
             if help_text is not None
-            else _resolve_memory_help(
-                "gwas_decode" if help_profile is None else str(help_profile)
+            else (
+                "Host memory limit in GB (e.g. 16, 16G, 8192M) or 'auto' to use "
+                "detected available system/container memory (default: %(default)s)."
             )
         ),
     )
-    if bool(include_hidden_legacy_single_dash_alias):
-        group.add_argument(
-            "-memory",
-            type=float,
-            dest=str(dest),
-            help=argparse.SUPPRESS,
-        )
+
+
+def add_common_vram_limit_arg(
+    group: argparse._ArgumentGroup,
+    *,
+    default: str = "auto",
+    dest: str = "vram_limit",
+    help_text: str | None = None,
+) -> None:
+    """Register ``-vram-limit`` / ``--vram-limit`` (GPU/NPU VRAM cap; default: ``auto``)."""
+    group.add_argument(
+        "-vram-limit",
+        "--vram-limit",
+        type=str,
+        default=str(default),
+        dest=str(dest),
+        metavar="{auto,GB}",
+        help=(
+            str(help_text)
+            if help_text is not None
+            else (
+                "GPU/NPU VRAM limit in GB (e.g. 8, 8G, 4096M) or 'auto' to use "
+                "detected available device memory (default: %(default)s)."
+            )
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1130,6 +1234,171 @@ def add_common_prefix_arg(
             )
         ),
     )
+
+
+def add_common_verbose_arg(
+    group: argparse._ArgumentGroup,
+    *,
+    default: bool = False,
+    dest: str = "verbose",
+    help_text: str | None = None,
+) -> None:
+    """Register ``-v`` / ``--verbose`` diagnostics toggle."""
+    group.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        default=bool(default),
+        dest=str(dest),
+        help=(
+            str(help_text)
+            if help_text is not None
+            else "Show advanced backend, memory, and thread diagnostics."
+        ),
+    )
+
+
+def add_common_input_args(
+    group: argparse._MutuallyExclusiveGroup | argparse._ArgumentGroup,
+    *,
+    vcf: bool = True,
+    hmp: bool = True,
+    file: bool = True,
+    bfile: bool = True,
+    pfile: bool = True,
+    pfile_dest: str | None = None,
+    help_profile: str = "default",
+) -> None:
+    """Register shared genotype input source flags (``-vcf/-hmp/-file/-bfile/-pfile``)."""
+    add_common_genotype_source_args(
+        group,
+        include_vcf=vcf,
+        include_hmp=hmp,
+        include_file=file,
+        include_bfile=bfile,
+        include_pfile=pfile,
+        pfile_dest=pfile_dest,
+        help_profile=help_profile,
+    )
+
+
+def add_common_runtime_args(
+    group: argparse._ArgumentGroup,
+    *,
+    out: bool = False,
+    out_default: str = ".",
+    thread: bool = False,
+    default_threads: int = 1,
+    device: bool = False,
+    memory: bool = True,
+    vram: bool = False,
+    decode: bool = False,
+    decode_default: float | None = None,
+    decode_dest: str = "memory",
+    decode_metavar: str | None = None,
+    decode_help_profile: str | None = None,
+    decode_help_text: str | None = None,
+    verbose: bool = False,
+    show_dev_help: bool | None = None,
+) -> None:
+    """Register shared runtime execution and memory-control CLI flags."""
+    if bool(out):
+        add_common_out_arg(group, default=out_default)
+    if bool(thread):
+        add_common_thread_arg(group, default_threads=default_threads)
+    if bool(device):
+        add_common_device_arg(group)
+    if bool(memory):
+        add_common_mem_limit_arg(group)
+    if bool(vram):
+        add_common_vram_limit_arg(group)
+    if bool(decode):
+        add_common_mem_decode_arg(
+            group,
+            default=decode_default,
+            help_profile=decode_help_profile,
+            help_text=decode_help_text,
+            dest=decode_dest,
+            metavar=decode_metavar,
+            show_dev_help=show_dev_help,
+        )
+    if bool(verbose):
+        add_common_verbose_arg(group)
+
+
+@dataclass(frozen=True)
+class CommonRuntimeConfig:
+    """Resolved runtime device and memory/VRAM budget settings for a CLI invocation."""
+
+    device_spec: str
+    mem_limit_bytes: int | None
+    vram_limit_bytes: int | None
+    available_host_bytes: int | None
+    effective_host_limit_bytes: int | None
+    current_rss_bytes: int | None
+    ram_limit_display: str
+    vram_limit_display: str
+
+
+def resolve_common_runtime(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser | None = None,
+    *,
+    apply_device: bool = True,
+    apply_memory: bool = True,
+    validate_device: bool = True,
+) -> CommonRuntimeConfig:
+    """Validate and apply shared ``-device``, ``-mem-limit``, and ``-vram-limit`` settings.
+
+    Raises ``ValueError`` (or calls ``parser.error(...)`` when ``parser`` is provided)
+    on invalid values, synchronizes ``JX_BED2BIT_GPU`` / ``JX_MEM_LIMIT_BYTES`` /
+    ``JX_VRAM_LIMIT_BYTES``, and returns a :class:`CommonRuntimeConfig` snapshot.
+    """
+    raw_device = getattr(args, "device", None)
+    raw_mem = getattr(args, "mem_limit", None)
+    raw_vram = getattr(args, "vram_limit", None)
+    try:
+        device_spec = (
+            apply_device_env(raw_device, validate=validate_device)
+            if bool(apply_device)
+            else normalize_device_spec(raw_device)
+        )
+        if bool(apply_memory):
+            mem_bytes, vram_bytes = apply_memory_limit_env(raw_mem, raw_vram)
+        else:
+            mem_bytes = parse_memory_limit_bytes(
+                raw_mem, default_unit="gb", arg_name="-mem-limit/--mem-limit"
+            )
+            vram_bytes = parse_memory_limit_bytes(
+                raw_vram, default_unit="gb", arg_name="-vram-limit/--vram-limit"
+            )
+    except ValueError as exc:
+        if parser is not None:
+            parser.error(str(exc))
+        raise
+
+    avail_bytes, eff_limit_bytes, rss_bytes = detect_available_host_memory_bytes()
+    if bool(apply_memory) and avail_bytes is not None and int(avail_bytes) <= 0:
+        msg = (
+            "Host memory budget exhausted before computation "
+            f"(limit={format_memory_limit_display(raw_mem, kind='ram')}, "
+            f"rss={(rss_bytes or 0) / (1024.0 ** 3):.2f} GiB)."
+        )
+        if parser is not None:
+            parser.error(msg)
+        raise MemoryError(msg)
+    cfg = CommonRuntimeConfig(
+        device_spec=device_spec,
+        mem_limit_bytes=mem_bytes,
+        vram_limit_bytes=vram_bytes,
+        available_host_bytes=avail_bytes,
+        effective_host_limit_bytes=eff_limit_bytes,
+        current_rss_bytes=rss_bytes,
+        ram_limit_display=format_memory_limit_display(raw_mem, kind="ram"),
+        vram_limit_display=format_memory_limit_display(raw_vram, kind="vram"),
+    )
+    setattr(args, "_common_runtime", cfg)
+    return cfg
 
 
 def parse_trait_selector_specs(

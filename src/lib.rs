@@ -127,9 +127,9 @@ mod pgen_writer;
 #[path = "io/sysinfo.rs"]
 mod sysinfo;
 use sysinfo::{
-    sysinfo_path_is_remote_fs, sysinfo_pid_exists, sysinfo_process_cpu_times,
-    sysinfo_process_create_time, sysinfo_process_memory_bytes, sysinfo_terminate_descendants,
-    sysinfo_virtual_memory_bytes,
+    sysinfo_cgroup_memory_bytes, sysinfo_path_is_remote_fs, sysinfo_pid_exists,
+    sysinfo_process_cpu_times, sysinfo_process_create_time, sysinfo_process_memory_bytes,
+    sysinfo_terminate_descendants, sysinfo_virtual_memory_bytes,
 };
 #[path = "io/zstd_reader.rs"]
 mod zstd_reader;
@@ -712,6 +712,7 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sysinfo_process_memory_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(sysinfo_process_cpu_times, m)?)?;
     m.add_function(wrap_pyfunction!(sysinfo_virtual_memory_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(sysinfo_cgroup_memory_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(sysinfo_pid_exists, m)?)?;
     m.add_function(wrap_pyfunction!(sysinfo_process_create_time, m)?)?;
     m.add_function(wrap_pyfunction!(sysinfo_path_is_remote_fs, m)?)?;

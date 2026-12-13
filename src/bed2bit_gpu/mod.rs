@@ -1933,6 +1933,9 @@ impl Drop for Bed2BitRhsMatrix {
 
 /// Persistent 2-bit packed PLINK BED matrix + per-SNP LUTs residing in GPU/NPU memory.
 /// Amortizes upload cost across repeated `Z^T(Z V)` calls (e.g. 20–100+ PCG iterations).
+static LIVE_GPU_RESIDENT_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) struct Bed2BitPackedMatrix {
     #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
     raw: *mut std::ffi::c_void,
@@ -1940,6 +1943,7 @@ pub(crate) struct Bed2BitPackedMatrix {
     vtable: &'static gpu_ffi::BackendVtable,
     m_rows: usize,
     n: usize,
+    resident_bytes: u64,
 }
 
 #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
@@ -2028,6 +2032,14 @@ impl Bed2BitPackedMatrix {
 
 impl Drop for Bed2BitPackedMatrix {
     fn drop(&mut self) {
+        if self.resident_bytes > 0 {
+            let _ = LIVE_GPU_RESIDENT_BYTES.fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |cur| Some(cur.saturating_sub(self.resident_bytes)),
+            );
+            self.resident_bytes = 0;
+        }
         #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
         unsafe {
             if !self.raw.is_null() {
@@ -2085,6 +2097,19 @@ impl Bed2BitGpuContext {
             if work < AUTO_MIN_WORK_ELEMENTS {
                 return Ok(None);
             }
+        }
+        if mode == Bed2BitGpuMode::Force {
+            return Self::maybe_for_opt_in_workload();
+        }
+        Ok(Self::global().ok())
+    }
+
+    /// Returns a GPU/NPU context bypassing `AUTO_MIN_WORK_ELEMENTS` (used by explicit
+    /// `force_enable` callers and unit tests), while still honoring `JX_BED2BIT_GPU=off`.
+    pub(crate) fn maybe_for_forced_workload() -> Result<Option<Arc<Self>>, String> {
+        let mode = Bed2BitGpuMode::from_env();
+        if mode == Bed2BitGpuMode::Off {
+            return Ok(None);
         }
         if mode == Bed2BitGpuMode::Force {
             return Self::maybe_for_opt_in_workload();
@@ -2578,19 +2603,51 @@ impl Bed2BitGpuContext {
         let _ = (mat, allow);
     }
 
-    /// Returns the usable GPU memory budget in bytes under the 95% live available
-    /// memory ceiling (leaving 5% headroom for OS/driver/runtime overhead).
-    ///
-    /// On CUDA, Ascend, and Metal (including unified-memory Apple Silicon capped
-    /// by live host available memory), `max_working_set_bytes` returns the exact
-    /// live budget shared with the bridge allocation guard:
-    /// `retained_staging + floor(free_mem * 95%)` (or 0 on query failure).
+    /// Returns the live GPU-resident packed matrix footprint tracked by JanusX.
+    pub(crate) fn current_resident_bytes(&self) -> u64 {
+        LIVE_GPU_RESIDENT_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Returns the usable remaining GPU memory budget in bytes (including reusable
+    /// staging buffers) under the 95% live available memory ceiling, subtracting
+    /// already-allocated JanusX resident matrices from explicit `JX_VRAM_LIMIT_BYTES`
+    /// (`-vram-limit`) and, on unified-memory Metal devices, accounting for live
+    /// host RSS against `JX_MEM_LIMIT_BYTES` (`-mem-limit`) without double-counting
+    /// shared resident buffers.
     pub(crate) fn gpu_budget_bytes(&self) -> u64 {
         #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
         let max_ws = unsafe { (self.vtable.max_working_set_bytes)(self.raw) };
         #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit)))]
         let max_ws = 0u64;
-        max_ws
+        if max_ws == 0 {
+            return 0;
+        }
+        let resident_now = self.current_resident_bytes();
+        let mut budget = max_ws;
+        if let Some(vram_lim) = std::env::var("JX_VRAM_LIMIT_BYTES")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+        {
+            let vram_remaining = vram_lim.saturating_sub(resident_now);
+            budget = budget.min(vram_remaining);
+        }
+        if self.backend_tag().eq_ignore_ascii_case("metal") {
+            if let Some(host_lim) = std::env::var("JX_MEM_LIMIT_BYTES")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|&v| v > 0)
+            {
+                let (rss, _vms) = crate::sysinfo::sysinfo_process_memory_bytes(None);
+                // On Apple Silicon unified memory, shared Metal buffers are reflected in
+                // process footprint/RSS; taking `rss.max(resident_now)` avoids both
+                // under-counting CPU RAM and double-counting shared GPU buffers.
+                let unified_used = rss.max(resident_now);
+                let host_remaining = host_lim.saturating_sub(unified_used);
+                budget = budget.min(host_remaining);
+            }
+        }
+        budget
     }
 
     /// Plans a chunk row count for 2-slot double-buffered GPU streaming within the
@@ -2830,11 +2887,17 @@ impl Bed2BitGpuContext {
             if raw.is_null() {
                 return Err(gpu_ffi::c_err_to_string(&err_buf));
             }
+            let resident_bytes = (m_rows as u64)
+                .saturating_mul(bytes_per_snp as u64)
+                .saturating_add((m_rows as u64).saturating_mul(16));
+            LIVE_GPU_RESIDENT_BYTES
+                .fetch_add(resident_bytes, std::sync::atomic::Ordering::Relaxed);
             Ok(Bed2BitPackedMatrix {
                 raw,
                 vtable: self.vtable,
                 m_rows,
                 n,
+                resident_bytes,
             })
         }
         #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit)))]
@@ -2886,11 +2949,17 @@ impl Bed2BitGpuContext {
             if raw.is_null() {
                 return Err(gpu_ffi::c_err_to_string(&err_buf));
             }
+            let resident_bytes = (m_rows as u64)
+                .saturating_mul(bytes_per_snp as u64)
+                .saturating_add((m_rows as u64).saturating_mul(16));
+            LIVE_GPU_RESIDENT_BYTES
+                .fetch_add(resident_bytes, std::sync::atomic::Ordering::Relaxed);
             Ok(Bed2BitPackedMatrix {
                 raw,
                 vtable: self.vtable,
                 m_rows,
                 n,
+                resident_bytes,
             })
         }
         #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit)))]

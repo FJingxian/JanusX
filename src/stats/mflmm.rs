@@ -4276,12 +4276,25 @@ impl MflmmPreparedState {
                         .map(|&mk| w_tail_global - 1.0 / (mk + delta).max(1e-12))
                         .collect();
                     let min_scale = 1.0 / (mu_max_g + delta).max(1e-12);
+                    let exact_denom_thresh = if delta < 0.05
+                        || mu_min_g > 0.10 * delta.max(1e-12)
+                    {
+                        if m_total <= 2048 {
+                            0.0
+                        } else if delta < 0.05 {
+                            6.63
+                        } else {
+                            10.83
+                        }
+                    } else {
+                        f64::INFINITY
+                    };
                     region_denoms.push(RegionDenom {
                         v_mat_f32: Vec::new(),
                         tail_minus_eig_w,
                         w_tail: w_tail_global,
                         min_denom_scale: min_scale,
-                        exact_denom_thresh: f64::INFINITY,
+                        exact_denom_thresh,
                     });
                 } else {
                     let w_tail_q = w_tails_q[q];
@@ -4401,13 +4414,16 @@ impl MflmmPreparedState {
                     let v_mat_f32: Vec<f32> = s_evecs.iter().map(|&v| v as f32).collect();
                     // Low-delta, high-condition-number LOCO regions enable exact score-test
                     // denominator verification to prevent tail-spectrum approximation drift.
-                    let exact_denom_thresh = if !is_global_mode
-                        && (delta < 0.05 || (delta < 0.1 && schur_damped))
+                    let exact_denom_thresh = if delta < 0.05
+                        || (delta < 0.1 && schur_damped)
+                        || mu_min_g > 0.10 * delta.max(1e-12)
                     {
                         if m_total <= 2048 {
                             0.0
-                        } else {
+                        } else if delta < 0.05 || (delta < 0.1 && schur_damped) {
                             6.63
+                        } else {
+                            10.83
                         }
                     } else {
                         f64::INFINITY
@@ -4423,7 +4439,7 @@ impl MflmmPreparedState {
             }
         } else {
             let gamma_fallback = (1.0 / (1.0 + delta)).max(1e-6);
-            let exact_denom_thresh = if !is_global_mode && delta < 0.05 {
+            let exact_denom_thresh = if delta < 0.05 || m_total <= 2048 {
                 if m_total <= 2048 {
                     0.0
                 } else {
@@ -4724,8 +4740,8 @@ impl MflmmPreparedState {
         }
         let t_ref = Instant::now();
         let cand_regions: Vec<usize> = pending_cands.iter().map(|c| c.q).collect();
-        let ref_tol = if delta < 0.1 { 5e-4 } else { 1e-3 };
-        let ref_max_iter = if delta < 0.1 { 160 } else { 60 };
+        let ref_tol = if m_total <= 2048 || delta < 0.1 { 1e-4 } else { 5e-4 };
+        let ref_max_iter = if delta < 0.1 { 160 } else { 80 };
         let (d_exact_vec, avg_it) = batched_loro_pcg_quad_forms(
             &panel,
             m1,

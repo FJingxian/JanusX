@@ -641,9 +641,113 @@ impl Drop for AsyncTsvWriter {
     }
 }
 
+#[inline]
+fn env_var_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Returns `true` when either the unified `JX_GWAS_STAGE_TIMING` toggle or a
+/// legacy engine-specific timing env var is enabled.
+#[inline]
+pub(crate) fn gwas_stage_timing_enabled(legacy_envs: &[&str]) -> bool {
+    if env_var_truthy("JX_GWAS_STAGE_TIMING") || env_var_truthy("JX_GWAS_TIMING") {
+        return true;
+    }
+    legacy_envs.iter().any(|name| env_var_truthy(name))
+}
+
+/// Formats the canonical GWAS GPU residency mode label (`resident`, `hybrid(R/M)`,
+/// `stream`, or `cpu`).
+pub(crate) fn format_gwas_gpu_mode(
+    gpu_active: bool,
+    resident_rows: usize,
+    total_rows: usize,
+) -> String {
+    if !gpu_active {
+        return "cpu".to_string();
+    }
+    if total_rows > 0 && resident_rows >= total_rows {
+        "resident".to_string()
+    } else if resident_rows > 0 {
+        format!("hybrid({resident_rows}/{total_rows})")
+    } else {
+        "stream".to_string()
+    }
+}
+
+#[inline]
+fn format_opt_secs(val: Option<f64>) -> String {
+    match val {
+        Some(v) if v.is_finite() => format!("{v:.3}s"),
+        _ => "NA".to_string(),
+    }
+}
+
+/// Unified per-engine GWAS stage timing summary emitted under `JX_GWAS_STAGE_TIMING=1`
+/// (or any engine's legacy stage-timing flag).
+pub(crate) struct GwasStageTimingReport<'a> {
+    pub engine: &'a str,
+    pub path: &'a str,
+    pub gpu_tag: &'a str,
+    pub gpu_mode: &'a str,
+    /// Optional separate panel residency mode (used by MFLMM so logs emit
+    /// `panel_mode=<...> scan_mode=<...>` instead of a single ambiguous `mode=`).
+    pub panel_mode: Option<&'a str>,
+    pub io_async: bool,
+    pub gpu_async: bool,
+    pub n: usize,
+    pub m_scanned: usize,
+    pub m_written: usize,
+    pub gpu_ok_chunks: u64,
+    pub gpu_fallback_chunks: u64,
+    pub decode_secs: Option<f64>,
+    pub gpu_submit_secs: Option<f64>,
+    pub gpu_wait_secs: Option<f64>,
+    pub proj_secs: Option<f64>,
+    pub assoc_secs: Option<f64>,
+    pub tsv_secs: Option<f64>,
+    pub total_secs: f64,
+}
+
+pub(crate) fn emit_gwas_stage_timing(r: &GwasStageTimingReport<'_>) {
+    let mode_field = match r.panel_mode {
+        Some(pm) => format!("panel_mode={} scan_mode={}", pm, r.gpu_mode),
+        None => format!("mode={}", r.gpu_mode),
+    };
+    eprintln!(
+        "[GWAS-TIMING] engine={} path={} gpu={} {} io_async={} gpu_async={} n={} m={} written={} ok_chunks={} fb_chunks={} decode={} gpu_submit={} gpu_wait={} proj={} assoc={} tsv={} total={:.3}s",
+        r.engine,
+        r.path,
+        r.gpu_tag,
+        mode_field,
+        if r.io_async { 1 } else { 0 },
+        if r.gpu_async { 1 } else { 0 },
+        r.n,
+        r.m_scanned,
+        r.m_written,
+        r.gpu_ok_chunks,
+        r.gpu_fallback_chunks,
+        format_opt_secs(r.decode_secs),
+        format_opt_secs(r.gpu_submit_secs),
+        format_opt_secs(r.gpu_wait_secs),
+        format_opt_secs(r.proj_secs),
+        format_opt_secs(r.assoc_secs),
+        format_opt_secs(r.tsv_secs),
+        r.total_secs,
+    );
+}
+
 #[cfg(test)]
 mod tests {
-    use super::progress_step;
+    use super::{format_gwas_gpu_mode, format_opt_secs, progress_step};
 
     #[test]
     fn progress_step_is_bounded_to_about_two_hundred_updates() {
@@ -653,5 +757,15 @@ mod tests {
         assert_eq!(progress_step(201, 0), 2);
         assert_eq!(progress_step(1_604_281, 0), 8_022);
         assert_eq!(progress_step(1_604_281, 17), 17);
+    }
+
+    #[test]
+    fn gwas_gpu_mode_formats_all_four_states() {
+        assert_eq!(format_gwas_gpu_mode(false, 0, 1000), "cpu");
+        assert_eq!(format_gwas_gpu_mode(true, 1000, 1000), "resident");
+        assert_eq!(format_gwas_gpu_mode(true, 400, 1000), "hybrid(400/1000)");
+        assert_eq!(format_gwas_gpu_mode(true, 0, 1000), "stream");
+        assert_eq!(format_opt_secs(None), "NA");
+        assert_eq!(format_opt_secs(Some(0.1234)), "0.123s");
     }
 }

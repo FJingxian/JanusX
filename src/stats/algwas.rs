@@ -37,7 +37,10 @@ use crate::farmcpu::{
 use crate::he::build_row_standardization_stats;
 use crate::linalg::{chi2_stat_df1_from_sf, format_chisq_value, sanitize_assoc_pvalue};
 use crate::pcg::{pcg_solve, DiagonalPreconditioner, PcgOperator};
-use crate::stats_common::{get_cached_pool, parse_index_vec_i64, AsyncTsvWriter};
+use crate::stats_common::{
+    emit_gwas_stage_timing, format_gwas_gpu_mode, get_cached_pool, gwas_stage_timing_enabled,
+    parse_index_vec_i64, AsyncTsvWriter, GwasStageTimingReport,
+};
 
 const DEFAULT_STANDARDIZE_EPS32: f32 = 1e-12_f32;
 const DEFAULT_STAGE1_PATH_STEPS: usize = 64;
@@ -177,7 +180,7 @@ fn algwas_stage1_greedy_fallback_patience() -> usize {
 
 #[inline]
 fn algwas_stage2_timing_enabled() -> bool {
-    env_var_truthy("JX_ALGWAS_STAGE2_TIMING")
+    gwas_stage_timing_enabled(&["JX_ALGWAS_STAGE2_TIMING"])
 }
 
 #[inline]
@@ -267,12 +270,12 @@ fn algwas_stage1_select_criterion() -> AlgwasStage1SelectCriterion {
         Ok(v) => {
             let raw = v.trim().to_ascii_lowercase();
             match raw.as_str() {
-                "bic" => AlgwasStage1SelectCriterion::Bic,
-                "" | "ebic" => AlgwasStage1SelectCriterion::Ebic,
-                _ => AlgwasStage1SelectCriterion::Ebic,
+                "ebic" => AlgwasStage1SelectCriterion::Ebic,
+                "" | "bic" => AlgwasStage1SelectCriterion::Bic,
+                _ => AlgwasStage1SelectCriterion::Bic,
             }
         }
-        Err(_) => AlgwasStage1SelectCriterion::Ebic,
+        Err(_) => AlgwasStage1SelectCriterion::Bic,
     }
 }
 
@@ -2727,6 +2730,7 @@ impl<'a> AlgwasPackedBackend<'a> {
 struct AlgwasGpuCache {
     ctx: Arc<Bed2BitGpuContext>,
     mat: Option<Bed2BitPackedMatrix>,
+    resident_rows: usize,
     row_ss_std: Option<Vec<f32>>,
     n_samples_full: usize,
     sample_identity: bool,
@@ -2759,92 +2763,110 @@ fn build_algwas_gpu_cache(
         .flatten()?;
     let sample_identity = is_identity_indices(sample_idx, n_samples_full);
     let count_plan = Bit2SubsetCountPlan::new(bytes_per_snp, sample_idx);
-    let try_resident = !algwas_gpu_stream_forced()
-        && m.checked_mul(bytes_per_snp)
-            .map(|pb| ctx.can_hold_resident(pb, m))
-            .unwrap_or(false);
+    let target_rows = if algwas_gpu_stream_forced() {
+        0
+    } else if m
+        .checked_mul(bytes_per_snp)
+        .map(|pb| ctx.can_hold_resident(pb, m))
+        .unwrap_or(false)
+    {
+        m
+    } else if crate::bed2bit_gpu::partial_resident_enabled() {
+        crate::bed2bit_gpu::plan_partial_resident_rows(m, 512, 512, None, |cand_rows| {
+            cand_rows
+                .checked_mul(bytes_per_snp)
+                .map(|pb| ctx.can_hold_resident(pb, cand_rows))
+                .unwrap_or(false)
+        })
+        .unwrap_or(0)
+    } else {
+        0
+    };
 
-    if try_resident {
+    if target_rows > 0 {
         if let Ok(mut mat) =
-            ctx.create_packed_matrix_streaming(bytes_per_snp, &[], m, n_samples_full)
+            ctx.create_packed_matrix_streaming(bytes_per_snp, &[], target_rows, n_samples_full)
         {
-            let slab_rows = algwas_slab_rows(m, bytes_per_snp);
-            let mut packed_buf = vec![0u8; slab_rows.saturating_mul(bytes_per_snp)];
-            let mut lut_buf = Vec::<f32>::with_capacity(slab_rows.saturating_mul(4));
-            let mut src_rows = Vec::<usize>::with_capacity(slab_rows);
-            let mut scan_reader = packed_backend.open_scan_reader().ok().flatten();
-            let mut row_ss_std = count_plan.as_ref().map(|_| vec![0.0_f32; m]);
-            let mut ok = true;
-            let mut row_start = 0usize;
-            while row_start < m {
-                let row_end = (row_start + slab_rows).min(m);
-                let cnt = row_end - row_start;
-                src_rows.clear();
-                if let Some(ridx) = row_indices {
-                    src_rows.extend_from_slice(&ridx[row_start..row_end]);
-                } else {
-                    src_rows.extend(row_start..row_end);
-                }
-                let need_bytes = cnt.saturating_mul(bytes_per_snp);
-                if packed_backend
-                    .read_rows_packed_into(
-                        scan_reader.as_mut(),
-                        &src_rows,
-                        &mut packed_buf[..need_bytes],
-                    )
-                    .is_err()
-                {
-                    ok = false;
-                    break;
-                }
-                build_standardized_luts_f32(
-                    &row_flip[row_start..row_end],
-                    &row_mean[row_start..row_end],
-                    &row_inv_sd[row_start..row_end],
-                    &mut lut_buf,
-                );
-                if mat
-                    .write_rows(row_start, cnt, &packed_buf[..need_bytes])
-                    .is_err()
-                    || mat.write_luts(row_start, cnt, &lut_buf[..cnt * 4]).is_err()
-                {
-                    ok = false;
-                    break;
-                }
-                if let (Some(plan), Some(ss_vec)) = (count_plan.as_ref(), row_ss_std.as_mut()) {
-                    let ss_slice = &mut ss_vec[row_start..row_end];
-                    let packed_slice = &packed_buf[..need_bytes];
-                    let lut_slice = &lut_buf[..cnt * 4];
-                    let mut compute_ss = || {
-                        ss_slice.par_iter_mut().enumerate().for_each(|(l, dst)| {
-                            let row = &packed_slice[l * bytes_per_snp..(l + 1) * bytes_per_snp];
-                            let (c0, c2, c3) = plan.count_c023(row);
-                            let l0 = lut_slice[l * 4] as f64;
-                            let l2 = lut_slice[l * 4 + 2] as f64;
-                            let l3 = lut_slice[l * 4 + 3] as f64;
-                            *dst = ((c0 as f64) * l0 * l0
-                                + (c2 as f64) * l2 * l2
-                                + (c3 as f64) * l3 * l3) as f32;
-                        });
-                    };
-                    if let Some(tp) = pool {
-                        tp.install(compute_ss);
+            if ctx.packed_matrix_is_device_resident(&mat) {
+                let slab_rows = algwas_slab_rows(target_rows, bytes_per_snp);
+                let mut packed_buf = vec![0u8; slab_rows.saturating_mul(bytes_per_snp)];
+                let mut lut_buf = Vec::<f32>::with_capacity(slab_rows.saturating_mul(4));
+                let mut src_rows = Vec::<usize>::with_capacity(slab_rows);
+                let mut scan_reader = packed_backend.open_scan_reader().ok().flatten();
+                let mut row_ss_std = count_plan.as_ref().map(|_| vec![0.0_f32; target_rows]);
+                let mut ok = true;
+                let mut row_start = 0usize;
+                while row_start < target_rows {
+                    let row_end = (row_start + slab_rows).min(target_rows);
+                    let cnt = row_end - row_start;
+                    src_rows.clear();
+                    if let Some(ridx) = row_indices {
+                        src_rows.extend_from_slice(&ridx[row_start..row_end]);
                     } else {
-                        compute_ss();
+                        src_rows.extend(row_start..row_end);
                     }
+                    let need_bytes = cnt.saturating_mul(bytes_per_snp);
+                    if packed_backend
+                        .read_rows_packed_into(
+                            scan_reader.as_mut(),
+                            &src_rows,
+                            &mut packed_buf[..need_bytes],
+                        )
+                        .is_err()
+                    {
+                        ok = false;
+                        break;
+                    }
+                    build_standardized_luts_f32(
+                        &row_flip[row_start..row_end],
+                        &row_mean[row_start..row_end],
+                        &row_inv_sd[row_start..row_end],
+                        &mut lut_buf,
+                    );
+                    if mat
+                        .write_rows(row_start, cnt, &packed_buf[..need_bytes])
+                        .is_err()
+                        || mat.write_luts(row_start, cnt, &lut_buf[..cnt * 4]).is_err()
+                    {
+                        ok = false;
+                        break;
+                    }
+                    if let (Some(plan), Some(ss_vec)) = (count_plan.as_ref(), row_ss_std.as_mut()) {
+                        let ss_slice = &mut ss_vec[row_start..row_end];
+                        let packed_slice = &packed_buf[..need_bytes];
+                        let lut_slice = &lut_buf[..cnt * 4];
+                        let mut compute_ss = || {
+                            ss_slice.par_iter_mut().enumerate().for_each(|(l, dst)| {
+                                let row = &packed_slice[l * bytes_per_snp..(l + 1) * bytes_per_snp];
+                                let (c0, c2, c3) = plan.count_c023(row);
+                                let l0 = lut_slice[l * 4] as f64;
+                                let l2 = lut_slice[l * 4 + 2] as f64;
+                                let l3 = lut_slice[l * 4 + 3] as f64;
+                                *dst = ((c0 as f64) * l0 * l0
+                                    + (c2 as f64) * l2 * l2
+                                    + (c3 as f64) * l3 * l3) as f32;
+                            });
+                        };
+                        if let Some(tp) = pool {
+                            tp.install(compute_ss);
+                        } else {
+                            compute_ss();
+                        }
+                    }
+                    row_start = row_end;
                 }
-                row_start = row_end;
-            }
-            if ok {
-                return Some(AlgwasGpuCache {
-                    ctx,
-                    mat: Some(mat),
-                    row_ss_std,
-                    n_samples_full,
-                    sample_identity,
-                    bytes_per_snp,
-                    count_plan,
-                });
+                if ok {
+                    return Some(AlgwasGpuCache {
+                        ctx,
+                        mat: Some(mat),
+                        resident_rows: target_rows,
+                        row_ss_std,
+                        n_samples_full,
+                        sample_identity,
+                        bytes_per_snp,
+                        count_plan,
+                    });
+                }
             }
         }
     }
@@ -2852,6 +2874,7 @@ fn build_algwas_gpu_cache(
     Some(AlgwasGpuCache {
         ctx,
         mat: None,
+        resident_rows: 0,
         row_ss_std: None,
         n_samples_full,
         sample_identity,
@@ -3026,45 +3049,56 @@ impl<'a> AlgwasPackedDesign<'a> {
         };
         let m = self.n_features;
         let slab_rows = algwas_slab_rows(m, self.bytes_per_snp);
+        let mut out_row_ss = out_row_ss;
+        let mut stream_start_row = 0usize;
         if let Some(ref mat) = cache.mat {
-            let mut row_start = 0usize;
-            while row_start < m {
-                let row_end = (row_start + slab_rows).min(m);
-                let cnt = row_end - row_start;
-                if cache
-                    .ctx
-                    .gemm_fwd_resident_slice_f32(
-                        mat,
-                        row_start,
-                        cnt,
-                        &rhs,
-                        &mut out[row_start * k..row_end * k],
-                    )
-                    .is_err()
-                {
-                    return Ok(false);
+            let res_m = cache.resident_rows.min(m);
+            if res_m > 0 {
+                let mut row_start = 0usize;
+                while row_start < res_m {
+                    let row_end = (row_start + slab_rows).min(res_m);
+                    let cnt = row_end - row_start;
+                    if cache
+                        .ctx
+                        .gemm_fwd_resident_slice_f32(
+                            mat,
+                            row_start,
+                            cnt,
+                            &rhs,
+                            &mut out[row_start * k..row_end * k],
+                        )
+                        .is_err()
+                    {
+                        return Ok(false);
+                    }
+                    row_start = row_end;
                 }
-                row_start = row_end;
-            }
-            if let Some(ss_dst) = out_row_ss {
-                if let Some(ref ss_cached) = cache.row_ss_std {
-                    ss_dst.copy_from_slice(ss_cached);
-                } else {
-                    return Ok(false);
+                if let Some(ss_dst) = out_row_ss.as_deref_mut() {
+                    if let Some(ref ss_cached) = cache.row_ss_std {
+                        if ss_cached.len() >= res_m {
+                            ss_dst[..res_m].copy_from_slice(&ss_cached[..res_m]);
+                        } else {
+                            return Ok(false);
+                        }
+                    } else {
+                        return Ok(false);
+                    }
+                }
+                stream_start_row = res_m;
+                if stream_start_row >= m {
+                    return Ok(true);
                 }
             }
-            return Ok(true);
         }
 
         let packed_backend = &self.packed_backend;
         let row_indices_ref = self.row_indices.as_deref();
         let bps = cache.bytes_per_snp;
         let mut lut_buf = Vec::<f32>::with_capacity(slab_rows.saturating_mul(4));
-        let mut out_row_ss = out_row_ss;
         let mut gpu_ok = true;
         let stream_res: Result<(), String> = std::thread::scope(|s| {
             let (tx, rx) =
-                std::sync::mpsc::sync_channel::<Result<(usize, usize, Vec<u8>), String>>(1);
+                std::sync::mpsc::sync_channel::<Result<(usize, usize, Vec<u8>), String>>(2);
             s.spawn(move || {
                 let mut scan_reader = match packed_backend.open_scan_reader() {
                     Ok(r) => r,
@@ -3074,7 +3108,7 @@ impl<'a> AlgwasPackedDesign<'a> {
                     }
                 };
                 let mut src_rows = Vec::<usize>::with_capacity(slab_rows);
-                let mut row_start = 0usize;
+                let mut row_start = stream_start_row;
                 while row_start < m {
                     let row_end = (row_start + slab_rows).min(m);
                     let cnt = row_end - row_start;
@@ -3313,7 +3347,11 @@ impl<'a> AlgwasPackedDesign<'a> {
                 gpu_upload_secs = t0.elapsed().as_secs_f64();
             }
             let mut row_std_norm = vec![0.0_f32; n_features];
-            if let Some(ss_all) = gpu_cache.as_ref().and_then(|c| c.row_ss_std.as_ref()) {
+            if let Some(ss_all) = gpu_cache
+                .as_ref()
+                .and_then(|c| c.row_ss_std.as_ref())
+                .filter(|v| v.len() == n_features)
+            {
                 for j in 0..n_features {
                     row_std_norm[j] = (ss_all[j] as f64).max(0.0_f64).sqrt() as f32;
                 }
@@ -3353,28 +3391,46 @@ impl<'a> AlgwasPackedDesign<'a> {
             };
             let sample_identity = is_identity_indices(&sample_idx, n_samples_full);
             let count_plan = Bit2SubsetCountPlan::new(bytes_per_snp, &sample_idx);
-            let mut gpu_mat = if let Some(ctx) = gpu_ctx.as_ref() {
-                let try_resident = !algwas_gpu_stream_forced()
-                    && n_features
-                        .checked_mul(bytes_per_snp)
-                        .map(|pb| ctx.can_hold_resident(pb, n_features))
-                        .unwrap_or(false);
-                if try_resident {
-                    ctx.create_packed_matrix_streaming(
+            let (mut gpu_mat, mut gpu_resident_rows) = if let Some(ctx) = gpu_ctx.as_ref() {
+                let target_rows = if algwas_gpu_stream_forced() {
+                    0
+                } else if n_features
+                    .checked_mul(bytes_per_snp)
+                    .map(|pb| ctx.can_hold_resident(pb, n_features))
+                    .unwrap_or(false)
+                {
+                    n_features
+                } else if crate::bed2bit_gpu::partial_resident_enabled() {
+                    crate::bed2bit_gpu::plan_partial_resident_rows(n_features, 512, 512, None, |cand_rows| {
+                        cand_rows
+                            .checked_mul(bytes_per_snp)
+                            .map(|pb| ctx.can_hold_resident(pb, cand_rows))
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(0)
+                } else {
+                    0
+                };
+                if target_rows > 0 {
+                    match ctx.create_packed_matrix_streaming(
                         bytes_per_snp,
                         &[],
-                        n_features,
+                        target_rows,
                         n_samples_full,
-                    )
-                    .ok()
+                    ) {
+                        Ok(mat) if ctx.packed_matrix_is_device_resident(&mat) => {
+                            (Some(mat), target_rows)
+                        }
+                        _ => (None, 0),
+                    }
                 } else {
-                    None
+                    (None, 0)
                 }
             } else {
-                None
+                (None, 0)
             };
-            let mut row_ss_std = if gpu_mat.is_some() {
-                count_plan.as_ref().map(|_| vec![0.0_f32; n_features])
+            let mut row_ss_std = if gpu_mat.is_some() && gpu_resident_rows > 0 {
+                count_plan.as_ref().map(|_| vec![0.0_f32; gpu_resident_rows])
             } else {
                 None
             };
@@ -3497,58 +3553,68 @@ impl<'a> AlgwasPackedDesign<'a> {
                     }
                     let mut norms_filled = false;
                     if let Some(mat) = gpu_mat.as_mut() {
-                        let u_t0 = timing_on.then(Instant::now);
-                        build_standardized_luts_f32(
-                            &row_flip[row_start..row_end],
-                            &row_mean[row_start..row_end],
-                            &row_inv_sd[row_start..row_end],
-                            &mut lut_buf,
-                        );
-                        let upload_ok = mat
-                            .write_rows(row_start, cnt, &slab_buf[..need_bytes])
-                            .is_ok()
-                            && mat.write_luts(row_start, cnt, &lut_buf[..cnt * 4]).is_ok();
-                        if let Some(t0) = u_t0 {
-                            gpu_upload_secs += t0.elapsed().as_secs_f64();
-                        }
-                        if !upload_ok {
-                            gpu_mat = None;
-                            row_ss_std = None;
-                        } else if let (Some(plan), Some(ss_vec)) =
-                            (count_plan.as_ref(), row_ss_std.as_mut())
-                        {
-                            let ss_t0 = timing_on.then(Instant::now);
-                            let ss_slice = &mut ss_vec[row_start..row_end];
-                            let norm_slice = &mut row_std_norm[row_start..row_end];
-                            let packed_slice = &slab_buf[..need_bytes];
-                            let lut_slice = &lut_buf[..cnt * 4];
-                            let mut compute_ss = || {
-                                ss_slice
-                                    .par_iter_mut()
-                                    .zip(norm_slice.par_iter_mut())
-                                    .enumerate()
-                                    .for_each(|(l, (dst, norm_dst))| {
-                                        let row = &packed_slice
-                                            [l * bytes_per_snp..(l + 1) * bytes_per_snp];
-                                        let (c0, c2, c3) = plan.count_c023(row);
-                                        let l0 = lut_slice[l * 4] as f64;
-                                        let l2 = lut_slice[l * 4 + 2] as f64;
-                                        let l3 = lut_slice[l * 4 + 3] as f64;
-                                        let ss_f64 = (c0 as f64) * l0 * l0
-                                            + (c2 as f64) * l2 * l2
-                                            + (c3 as f64) * l3 * l3;
-                                        *dst = ss_f64 as f32;
-                                        *norm_dst = ss_f64.max(0.0_f64).sqrt() as f32;
-                                    });
-                            };
-                            if let Some(tp) = pool.as_ref() {
-                                tp.install(compute_ss);
-                            } else {
-                                compute_ss();
+                        let upload_cnt = gpu_resident_rows.saturating_sub(row_start).min(cnt);
+                        if upload_cnt > 0 {
+                            let upload_end = row_start + upload_cnt;
+                            let upload_bytes = upload_cnt.saturating_mul(bytes_per_snp);
+                            let u_t0 = timing_on.then(Instant::now);
+                            build_standardized_luts_f32(
+                                &row_flip[row_start..upload_end],
+                                &row_mean[row_start..upload_end],
+                                &row_inv_sd[row_start..upload_end],
+                                &mut lut_buf,
+                            );
+                            let upload_ok = mat
+                                .write_rows(row_start, upload_cnt, &slab_buf[..upload_bytes])
+                                .is_ok()
+                                && mat
+                                    .write_luts(row_start, upload_cnt, &lut_buf[..upload_cnt * 4])
+                                    .is_ok();
+                            if let Some(t0) = u_t0 {
+                                gpu_upload_secs += t0.elapsed().as_secs_f64();
                             }
-                            norms_filled = true;
-                            if let Some(t0) = ss_t0 {
-                                ss_std_secs += t0.elapsed().as_secs_f64();
+                            if !upload_ok {
+                                gpu_mat = None;
+                                gpu_resident_rows = 0;
+                                row_ss_std = None;
+                            } else if let (Some(plan), Some(ss_vec)) =
+                                (count_plan.as_ref(), row_ss_std.as_mut())
+                            {
+                                let ss_t0 = timing_on.then(Instant::now);
+                                let ss_slice = &mut ss_vec[row_start..upload_end];
+                                let norm_slice = &mut row_std_norm[row_start..upload_end];
+                                let packed_slice = &slab_buf[..upload_bytes];
+                                let lut_slice = &lut_buf[..upload_cnt * 4];
+                                let mut compute_ss = || {
+                                    ss_slice
+                                        .par_iter_mut()
+                                        .zip(norm_slice.par_iter_mut())
+                                        .enumerate()
+                                        .for_each(|(l, (dst, norm_dst))| {
+                                            let row = &packed_slice
+                                                [l * bytes_per_snp..(l + 1) * bytes_per_snp];
+                                            let (c0, c2, c3) = plan.count_c023(row);
+                                            let l0 = lut_slice[l * 4] as f64;
+                                            let l2 = lut_slice[l * 4 + 2] as f64;
+                                            let l3 = lut_slice[l * 4 + 3] as f64;
+                                            let ss_f64 = (c0 as f64) * l0 * l0
+                                                + (c2 as f64) * l2 * l2
+                                                + (c3 as f64) * l3 * l3;
+                                            *dst = ss_f64 as f32;
+                                            *norm_dst = ss_f64.max(0.0_f64).sqrt() as f32;
+                                        });
+                                };
+                                if let Some(tp) = pool.as_ref() {
+                                    tp.install(compute_ss);
+                                } else {
+                                    compute_ss();
+                                }
+                                if upload_cnt == cnt {
+                                    norms_filled = true;
+                                }
+                                if let Some(t0) = ss_t0 {
+                                    ss_std_secs += t0.elapsed().as_secs_f64();
+                                }
                             }
                         }
                     } else if let (Some((proj, y_r)), Some(diag_all), Some(xty_all)) = (
@@ -3788,6 +3854,7 @@ impl<'a> AlgwasPackedDesign<'a> {
             };
             let gpu_cache = gpu_ctx.map(|ctx| AlgwasGpuCache {
                 ctx,
+                resident_rows: if gpu_mat.is_some() { gpu_resident_rows } else { 0 },
                 mat: gpu_mat,
                 row_ss_std,
                 n_samples_full,
@@ -8133,7 +8200,12 @@ fn write_stage2_tsv_from_source(
                 sample_indices,
             ) {
                 if cache.mat.is_some()
-                    && cache.row_ss_std.is_some()
+                    && cache.resident_rows > 0
+                    && cache
+                        .row_ss_std
+                        .as_ref()
+                        .map(|v| v.len() >= cache.resident_rows)
+                        .unwrap_or(false)
                     && row_inv_sd.len() == m
                     && cache.n_samples_full == n_samples
                 {
@@ -8240,7 +8312,26 @@ fn write_stage2_tsv_from_source(
     let mut gx_f32_block = Vec::<f32>::new();
     let mut gpu_luts = Vec::<f32>::new();
     let mut gpu_ridx_u32 = Vec::<u32>::new();
-    let mut packed_slab = if matches!(gpu_stage2, Some(AlgwasStage2Gpu::Resident { .. })) {
+    let initial_gpu_active = gpu_stage2.is_some();
+    let initial_gpu_tag: String = match gpu_stage2.as_ref() {
+        Some(AlgwasStage2Gpu::Resident { cache, .. }) => cache.ctx.backend_tag().to_string(),
+        Some(AlgwasStage2Gpu::Stream { ctx, .. }) => ctx.backend_tag().to_string(),
+        None => "cpu".to_string(),
+    };
+    let initial_resident_rows = match gpu_stage2.as_ref() {
+        Some(AlgwasStage2Gpu::Resident { cache, .. }) => cache.resident_rows.min(m),
+        _ => 0,
+    };
+    let mut stage2_async_used = false;
+    let mut gpu_ok_chunks: u64 = 0;
+    let mut gpu_fallback_chunks: u64 = 0;
+    let mut stage2_decode_secs = 0.0_f64;
+    let mut stage2_proj_secs = 0.0_f64;
+    let mut stage2_assoc_secs = 0.0_f64;
+    let mut stage2_tsv_secs = 0.0_f64;
+    let mut packed_slab = if matches!(gpu_stage2, Some(AlgwasStage2Gpu::Resident { .. }))
+        && initial_resident_rows >= m
+    {
         Vec::new()
     } else {
         vec![0u8; stage2_rows.saturating_mul(bytes_per_snp)]
@@ -8270,6 +8361,13 @@ fn write_stage2_tsv_from_source(
 
     let has_pseudo_writer = pseudo_writer.is_some();
     let pool_for_out = pool.clone();
+    let next_stage2_chunk_len = move |pos: usize| -> usize {
+        let mut c = std::cmp::min(stage2_rows, m - pos);
+        if initial_resident_rows > 0 && pos < initial_resident_rows && pos + c > initial_resident_rows {
+            c = initial_resident_rows - pos;
+        }
+        c
+    };
     let pseudo_rows: usize = std::thread::scope(|s| -> Result<usize, String> {
         let bim_rx = if let Some((mut stream, meta_row_indices)) = stream_meta {
             let (tx, rx) = std::sync::mpsc::sync_channel::<
@@ -8279,7 +8377,7 @@ fn write_stage2_tsv_from_source(
                 let mut meta_rows_block = Vec::<usize>::with_capacity(stage2_rows);
                 let mut i_meta = 0usize;
                 while i_meta < m {
-                    let cnt = std::cmp::min(stage2_rows, m - i_meta);
+                    let cnt = next_stage2_chunk_len(i_meta);
                     meta_rows_block.clear();
                     if let Some(meta_idx) = meta_row_indices {
                         meta_rows_block.extend_from_slice(&meta_idx[i_meta..i_meta + cnt]);
@@ -8300,6 +8398,48 @@ fn write_stage2_tsv_from_source(
                         }
                     }
                     i_meta += cnt;
+                }
+            });
+            Some(rx)
+        } else {
+            None
+        };
+
+        let packed_rx = if initial_gpu_active && initial_resident_rows < m {
+            let (tx, rx) =
+                std::sync::mpsc::sync_channel::<Result<(usize, usize, Vec<u8>), String>>(2);
+            s.spawn(move || {
+                let mut pf_reader = match packed_source.open_scan_reader() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                };
+                let mut pf_src_rows = Vec::<usize>::with_capacity(stage2_rows);
+                let mut pos = initial_resident_rows;
+                while pos < m {
+                    let cnt = next_stage2_chunk_len(pos);
+                    pf_src_rows.clear();
+                    if let Some(ridx) = row_indices {
+                        pf_src_rows.extend_from_slice(&ridx[pos..pos + cnt]);
+                    } else {
+                        pf_src_rows.extend(pos..pos + cnt);
+                    }
+                    let need_bytes = cnt.saturating_mul(bytes_per_snp);
+                    let mut buf = vec![0u8; need_bytes];
+                    if let Err(e) = packed_source.read_rows_packed_into(
+                        pf_reader.as_mut(),
+                        &pf_src_rows,
+                        &mut buf,
+                    ) {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                    if tx.send(Ok((pos, cnt, buf))).is_err() {
+                        return;
+                    }
+                    pos += cnt;
                 }
             });
             Some(rx)
@@ -8445,7 +8585,7 @@ fn write_stage2_tsv_from_source(
         });
 
         let scan_res: Result<(), String> = (|| {
-            let log_stage2_fallback = std::env::var_os("JX_ALGWAS_STAGE2_TIMING").is_some()
+            let log_stage2_fallback = stage2_timing
                 || std::env::var_os("JX_ALGWAS_DEBUG").is_some();
             let run_stat_chunk = |row_offset: usize,
                                   chunk_out: &mut [f64],
@@ -8639,8 +8779,32 @@ fn write_stage2_tsv_from_source(
 
             let mut i = 0usize;
             while i < m {
-                let cnt = std::cmp::min(stage2_rows, m - i);
+                let cnt = next_stage2_chunk_len(i);
                 let block_slice = &mut out_block[..cnt * row_stride];
+
+                // Transition seamlessly from Resident to Stream once we pass the resident prefix
+                // in Hybrid mode.
+                let switch_to_stream = matches!(
+                    gpu_stage2.as_ref(),
+                    Some(AlgwasStage2Gpu::Resident { cache, .. }) if i >= cache.resident_rows
+                );
+                if switch_to_stream {
+                    if let Some(AlgwasStage2Gpu::Resident {
+                        cache,
+                        rhs,
+                        r_bg,
+                        rhs_cols,
+                        ..
+                    }) = gpu_stage2.take()
+                    {
+                        gpu_stage2 = Some(AlgwasStage2Gpu::Stream {
+                            ctx: cache.ctx,
+                            rhs,
+                            r_bg,
+                            rhs_cols,
+                        });
+                    }
+                }
 
                 let mut used_gpu_block = false;
                 let mut gpu_ortho_info: Option<(usize, usize)> = None;
@@ -8660,15 +8824,22 @@ fn write_stage2_tsv_from_source(
                     if let (Some(mat), Some(ss_std_all)) =
                         (cache.mat.as_ref(), cache.row_ss_std.as_ref())
                     {
-                        match cache.ctx.gemm_fwd_resident_slice_f32(
+                        let t_proj = stage2_timing.then(Instant::now);
+                        let res_gemm = cache.ctx.gemm_fwd_resident_slice_f32(
                             mat,
                             i,
                             cnt,
                             rhs,
                             &mut gx_f32_block[..need_gx],
-                        ) {
+                        );
+                        if let Some(t0) = t_proj {
+                            stage2_proj_secs += t0.elapsed().as_secs_f64();
+                        }
+                        match res_gemm {
                             Ok(()) => {
                                 used_gpu_block = true;
+                                gpu_ok_chunks = gpu_ok_chunks.saturating_add(1);
+                                let t_assoc = stage2_timing.then(Instant::now);
                                 let mut recheck_local = run_stat_chunk(
                                     i,
                                     block_slice,
@@ -8723,8 +8894,12 @@ fn write_stage2_tsv_from_source(
                                         }
                                     }
                                 }
+                                if let Some(t0) = t_assoc {
+                                    stage2_assoc_secs += t0.elapsed().as_secs_f64();
+                                }
                             }
                             Err(err) => {
+                                gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
                                 resident_failed_msg = Some(format!(
                                     "ALGWAS stage2 resident GPU GEMM failed at row {}: {}; falling back to CPU for remaining variants",
                                     i, err
@@ -8732,6 +8907,7 @@ fn write_stage2_tsv_from_source(
                             }
                         }
                     } else {
+                        gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
                         resident_failed_msg = Some(format!(
                             "ALGWAS stage2 resident GPU cache incomplete at row {}; falling back to CPU for remaining variants",
                             i
@@ -8750,6 +8926,26 @@ fn write_stage2_tsv_from_source(
 
                 if !used_gpu_block {
                     let mut stream_packed_ready = false;
+                    if i >= initial_resident_rows {
+                        if let Some(rx) = packed_rx.as_ref() {
+                            let t_dec = stage2_timing.then(Instant::now);
+                            let (pf_i, pf_cnt, pf_buf) = rx.recv().map_err(|_| {
+                                "ALGWAS Stage 2 packed prefetch thread terminated unexpectedly"
+                                    .to_string()
+                            })??;
+                            if let Some(t0) = t_dec {
+                                stage2_decode_secs += t0.elapsed().as_secs_f64();
+                            }
+                            if pf_i != i || pf_cnt != cnt {
+                                return Err(format!(
+                                    "ALGWAS Stage 2 packed prefetch misaligned: expected ({i}, {cnt}), got ({pf_i}, {pf_cnt})"
+                                ));
+                            }
+                            packed_slab = pf_buf;
+                            stream_packed_ready = true;
+                            stage2_async_used = true;
+                        }
+                    }
                     if let Some(AlgwasStage2Gpu::Stream {
                         ctx: ref gpu_ctx,
                         rhs: ref gpu_rhs,
@@ -8758,27 +8954,30 @@ fn write_stage2_tsv_from_source(
                     }) = gpu_stage2
                     {
                         let need_bytes = cnt.saturating_mul(bytes_per_snp);
-                        src_rows_block.clear();
-                        if let Some(ridx) = row_indices {
-                            src_rows_block.extend_from_slice(&ridx[i..i + cnt]);
-                        } else {
-                            src_rows_block.extend(i..i + cnt);
+                        let t_dec = stage2_timing.then(Instant::now);
+                        if !stream_packed_ready {
+                            src_rows_block.clear();
+                            if let Some(ridx) = row_indices {
+                                src_rows_block.extend_from_slice(&ridx[i..i + cnt]);
+                            } else {
+                                src_rows_block.extend(i..i + cnt);
+                            }
+                            if packed_slab.len() < need_bytes {
+                                packed_slab.resize(need_bytes, 0u8);
+                            }
+                            packed_source.read_rows_packed_into(
+                                scan_reader.as_mut(),
+                                &src_rows_block,
+                                &mut packed_slab[..need_bytes],
+                            )?;
+                            stream_packed_ready = true;
                         }
-                        if packed_slab.len() < need_bytes {
-                            packed_slab.resize(need_bytes, 0u8);
-                        }
-                        packed_source.read_rows_packed_into(
-                            scan_reader.as_mut(),
-                            &src_rows_block,
-                            &mut packed_slab[..need_bytes],
-                        )?;
-                        stream_packed_ready = true;
                         let packed_block = &packed_slab[..need_bytes];
                         let need_gx = cnt.saturating_mul(rhs_cols);
                         if gx_f32_block.len() < need_gx {
                             gx_f32_block.resize(need_gx, 0.0_f32);
                         }
-                        let stream_res = build_centered_additive_luts_and_sumsq_f32(
+                        let lut_res = build_centered_additive_luts_and_sumsq_f32(
                             packed_block,
                             bytes_per_snp,
                             &row_flip[i..i + cnt],
@@ -8793,8 +8992,12 @@ fn write_stage2_tsv_from_source(
                             &mut gpu_luts,
                             &mut ss_block,
                             &mut gpu_ridx_u32,
-                        )
-                        .and_then(|()| {
+                        );
+                        if let Some(t0) = t_dec {
+                            stage2_decode_secs += t0.elapsed().as_secs_f64();
+                        }
+                        let t_proj = stage2_timing.then(Instant::now);
+                        let stream_res = lut_res.and_then(|()| {
                             gpu_ctx.gemm_fwd_f32(
                                 packed_block,
                                 bytes_per_snp,
@@ -8806,12 +9009,17 @@ fn write_stage2_tsv_from_source(
                                 &mut gx_f32_block[..need_gx],
                             )
                         });
+                        if let Some(t0) = t_proj {
+                            stage2_proj_secs += t0.elapsed().as_secs_f64();
+                        }
                         match stream_res {
                             Ok(()) => {
                                 used_gpu_block = true;
+                                gpu_ok_chunks = gpu_ok_chunks.saturating_add(1);
                                 gpu_ortho_info = Some((r_bg, rhs_cols));
                             }
                             Err(err) => {
+                                gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
                                 if log_stage2_fallback {
                                     eprintln!(
                                         "ALGWAS stage2 stream GPU failed at row {}: {}; falling back to CPU for remaining variants",
@@ -8827,6 +9035,7 @@ fn write_stage2_tsv_from_source(
                     }
 
                     if used_gpu_block {
+                        let t_assoc = stage2_timing.then(Instant::now);
                         let _ = run_stat_chunk(
                             i,
                             block_slice,
@@ -8840,11 +9049,15 @@ fn write_stage2_tsv_from_source(
                             gpu_ortho_info,
                             Some(&packed_slab[..cnt.saturating_mul(bytes_per_snp)]),
                         );
+                        if let Some(t0) = t_assoc {
+                            stage2_assoc_secs += t0.elapsed().as_secs_f64();
+                        }
                     } else {
                         for sub_start in (0..cnt).step_by(cpu_stage2_rows) {
                             let sub_end = (sub_start + cpu_stage2_rows).min(cnt);
                             let sub_cnt = sub_end - sub_start;
                             let sub_need_bytes = sub_cnt.saturating_mul(bytes_per_snp);
+                            let t_dec = stage2_timing.then(Instant::now);
                             if !stream_packed_ready {
                                 src_rows_block.clear();
                                 if let Some(ridx) = row_indices {
@@ -8919,8 +9132,12 @@ fn write_stage2_tsv_from_source(
                             } else {
                                 decode_runner();
                             }
+                            if let Some(t0) = t_dec {
+                                stage2_decode_secs += t0.elapsed().as_secs_f64();
+                            }
 
                             if bg0_rank > 0 {
+                                let t_proj = stage2_timing.then(Instant::now);
                                 unsafe {
                                     cblas_dgemm_dispatch(
                                         CBLAS_ROW_MAJOR,
@@ -8939,8 +9156,12 @@ fn write_stage2_tsv_from_source(
                                         bg0_rank as CblasInt,
                                     );
                                 }
+                                if let Some(t0) = t_proj {
+                                    stage2_proj_secs += t0.elapsed().as_secs_f64();
+                                }
                             }
 
+                            let t_assoc = stage2_timing.then(Instant::now);
                             let _ = run_stat_chunk(
                                 row_base,
                                 &mut block_slice[sub_start * row_stride..sub_end * row_stride],
@@ -8954,6 +9175,9 @@ fn write_stage2_tsv_from_source(
                                 None,
                                 None,
                             );
+                            if let Some(t0) = t_assoc {
+                                stage2_assoc_secs += t0.elapsed().as_secs_f64();
+                            }
                         }
                         if stream_packed_ready {
                             let max_cpu_bytes = cpu_stage2_rows.saturating_mul(bytes_per_snp);
@@ -8980,6 +9204,7 @@ fn write_stage2_tsv_from_source(
                         None
                     };
 
+                let t_tsv = stage2_timing.then(Instant::now);
                 out_tx
                     .send(AlgwasStage2OutputBlock {
                         row_start: i,
@@ -8990,6 +9215,9 @@ fn write_stage2_tsv_from_source(
                     .map_err(|_| {
                         "ALGWAS Stage 2 output writer thread terminated unexpectedly".to_string()
                     })?;
+                if let Some(t0) = t_tsv {
+                    stage2_tsv_secs += t0.elapsed().as_secs_f64();
+                }
 
                 written_rows += cnt;
                 if let Some(cb) = progress_callback.as_ref() {
@@ -9018,8 +9246,9 @@ fn write_stage2_tsv_from_source(
     if let Some(t0) = stage2_t0 {
         let total_secs = t0.elapsed().as_secs_f64();
         let scan_secs = (total_secs - bg_init_secs - masks_secs).max(0.0);
+        let gpu_mode_str = format_gwas_gpu_mode(initial_gpu_active, initial_resident_rows, m);
         eprintln!(
-            "ALGWAS stage2 timing: total={:.3}s bg_init={:.3}s masks={:.3}s scan={:.3}s unique_masks={} rows={} q_bg={} selected_qtn={} block_rows={} gpu={} block_mb={}",
+            "ALGWAS stage2 timing: total={:.3}s bg_init={:.3}s masks={:.3}s scan={:.3}s unique_masks={} rows={} q_bg={} selected_qtn={} block_rows={} gpu={} mode={} block_mb={}",
             total_secs,
             bg_init_secs,
             masks_secs,
@@ -9030,8 +9259,30 @@ fn write_stage2_tsv_from_source(
             k,
             stage2_rows,
             gpu_stage2.is_some(),
+            gpu_mode_str,
             std::env::var("JX_ALGWAS_STAGE2_BLOCK_MB").unwrap_or_else(|_| "128".to_string())
         );
+        emit_gwas_stage_timing(&GwasStageTimingReport {
+            engine: "algwas",
+            path: "stage2_packed",
+            gpu_tag: &initial_gpu_tag,
+            gpu_mode: &gpu_mode_str,
+            panel_mode: None,
+            io_async: stage2_async_used,
+            gpu_async: false,
+            n,
+            m_scanned: m,
+            m_written: written_rows,
+            gpu_ok_chunks,
+            gpu_fallback_chunks,
+            decode_secs: Some(stage2_decode_secs),
+            gpu_submit_secs: None,
+            gpu_wait_secs: None,
+            proj_secs: Some(stage2_proj_secs),
+            assoc_secs: Some(stage2_assoc_secs),
+            tsv_secs: Some(stage2_tsv_secs),
+            total_secs,
+        });
     }
     Ok((k, pseudo_rows, written_rows))
 }

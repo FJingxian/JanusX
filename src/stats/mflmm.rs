@@ -37,8 +37,9 @@ use crate::linalg::chi2_sf_df1;
 use crate::lmm_common::resolve_snp_name;
 use crate::pcg::{NystromPreconditioner, PcgPreconditioner};
 use crate::stats_common::{
-    check_ctrlc, env_truthy, get_cached_pool, map_err_string_to_py, parse_index_vec_i64,
-    AsyncTsvWriter,
+    check_ctrlc, emit_gwas_stage_timing, format_gwas_gpu_mode, get_cached_pool,
+    gwas_stage_timing_enabled, map_err_string_to_py, parse_index_vec_i64, AsyncTsvWriter,
+    GwasStageTimingReport,
 };
 
 /// Exact median of `chi2_1` for genomic inflation factor `lambda_GC`.
@@ -1192,7 +1193,7 @@ fn resolve_loro_region(
 #[allow(clippy::too_many_arguments)]
 fn gpu_panel_ztz_f32(
     ctx: &Bed2BitGpuContext,
-    mat_opt: Option<&Bed2BitPackedMatrix>,
+    mat_opt: Option<(&Bed2BitPackedMatrix, usize)>,
     panel: &PackedPanel,
     n_fam: usize,
     sample_idx: &[usize],
@@ -1267,8 +1268,38 @@ fn gpu_panel_ztz_f32(
                 }
             }
         }
-        let gpu_res = if let Some(mat) = mat_opt {
-            ctx.ztz_resident_f64(mat, &v_rm_buf[..need], kc, &mut y_f64_buf[..need], false)
+        let gpu_res = if let Some((mat, res_rows)) = mat_opt {
+            let mut res = ctx.ztz_resident_f64(
+                mat,
+                &v_rm_buf[..need],
+                kc,
+                &mut y_f64_buf[..need],
+                false,
+            );
+            if res.is_ok() && res_rows < panel.m1 {
+                let mut blk_st = res_rows;
+                while blk_st < panel.m1 {
+                    let blk_ed = (blk_st + stream_rows).min(panel.m1);
+                    let bps = panel.bytes_per_snp;
+                    res = ctx.ztz_chunk_f64(
+                        &panel.packed[blk_st * bps..blk_ed * bps],
+                        bps,
+                        None,
+                        &panel.luts[blk_st * 4..blk_ed * 4],
+                        blk_ed - blk_st,
+                        n_fam,
+                        &v_rm_buf[..need],
+                        kc,
+                        &mut y_f64_buf[..need],
+                        true,
+                    );
+                    if res.is_err() {
+                        break;
+                    }
+                    blk_st = blk_ed;
+                }
+            }
+            res
         } else {
             let mut res = Ok(());
             let mut blk_st = 0usize;
@@ -1358,7 +1389,12 @@ fn apply_loro_operator_batch(
     delta_f32: f32,
     v_act_t: &[f32],
     can_use_gpu: bool,
-    gpu_panel: Option<(&Bed2BitGpuContext, Option<&Bed2BitPackedMatrix>, usize, &[usize])>,
+    gpu_panel: Option<(
+        &Bed2BitGpuContext,
+        Option<(&Bed2BitPackedMatrix, usize)>,
+        usize,
+        &[usize],
+    )>,
     pool: &Option<Arc<rayon::ThreadPool>>,
     w_all: &mut Vec<f32>,
     gpu_v_rm: &mut Vec<f32>,
@@ -1528,7 +1564,12 @@ fn batched_loro_pcg_quad_forms(
     tol: f64,
     max_iter: usize,
     pool: &Option<Arc<rayon::ThreadPool>>,
-    gpu_panel: Option<(&Bed2BitGpuContext, Option<&Bed2BitPackedMatrix>, usize, &[usize])>,
+    gpu_panel: Option<(
+        &Bed2BitGpuContext,
+        Option<(&Bed2BitPackedMatrix, usize)>,
+        usize,
+        &[usize],
+    )>,
     work_budget_bytes: usize,
 ) -> Result<(Vec<f64>, f64), String> {
     if max_iter == 0 {
@@ -1905,6 +1946,7 @@ pub(crate) struct MflmmPreparedState {
     stride: usize,
     panel: PackedPanel,
     gpu_panel: Option<Bed2BitPackedMatrix>,
+    gpu_panel_resident_rows: usize,
     regions: Vec<LoroRegion>,
     region_lookup: HashMap<String, Vec<(i32, usize)>>,
     fallback_region_id: usize,
@@ -2039,7 +2081,7 @@ impl MflmmPreparedState {
     let mut panel_luts: Vec<f32> = Vec::with_capacity(cand_indices.len() * 4);
     let mut panel_row_ss: Vec<f64> = Vec::with_capacity(cand_indices.len());
     let mut rel_indices: Vec<usize> = Vec::with_capacity(512);
-    let mut row_scratch = vec![0.0_f32; n];
+    let row_scratch = vec![0.0_f32; n];
     // Align panel kinship matrix K with JanusX default centered GRM (`-grm 1`, cGRM):
     // K = (1 / sum_j var_j) G_c^T G_c = (1 / m1) (G_c / sqrt(mean_var))^T (G_c / sqrt(mean_var)).
     let mut sum_panel_var = 0.0_f64;
@@ -2118,16 +2160,45 @@ impl MflmmPreparedState {
     for ss in panel_row_ss.iter_mut() {
         *ss *= inv_rms_sq;
     }
-    let gpu_panel: Option<Bed2BitPackedMatrix> = if let Some(ref ctx) = gpu_ctx {
-        if want_gpu_panel && ctx.can_hold_resident(panel_packed.len(), m1) {
-            ctx.create_packed_matrix(&panel_packed, bytes_per_snp, None, &panel_luts, m1, n_fam)
-                .ok()
+    let (gpu_panel, gpu_panel_resident_rows): (Option<Bed2BitPackedMatrix>, usize) =
+        if let Some(ref ctx) = gpu_ctx {
+            if want_gpu_panel {
+                let target_rows = if ctx.can_hold_resident(panel_packed.len(), m1) {
+                    m1
+                } else if crate::bed2bit_gpu::partial_resident_enabled() {
+                    crate::bed2bit_gpu::plan_partial_resident_rows(m1, 512, 512, None, |cand_rows| {
+                        cand_rows
+                            .checked_mul(bytes_per_snp)
+                            .map(|pb| ctx.can_hold_resident(pb, cand_rows))
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(0)
+                } else {
+                    0
+                };
+                if target_rows > 0 {
+                    match ctx.create_packed_matrix(
+                        &panel_packed[..target_rows * bytes_per_snp],
+                        bytes_per_snp,
+                        None,
+                        &panel_luts[..target_rows * 4],
+                        target_rows,
+                        n_fam,
+                    ) {
+                        Ok(mat) if ctx.packed_matrix_is_device_resident(&mat) => {
+                            (Some(mat), target_rows)
+                        }
+                        _ => (None, 0),
+                    }
+                } else {
+                    (None, 0)
+                }
+            } else {
+                (None, 0)
+            }
         } else {
-            None
-        }
-    } else {
-        None
-    };
+            (None, 0)
+        };
     let panel = PackedPanel {
         packed: panel_packed,
         luts: panel_luts,
@@ -2139,7 +2210,12 @@ impl MflmmPreparedState {
         sample_identity,
     };
     let gpu_panel_arg = match gpu_ctx.as_deref() {
-        Some(ctx) if want_gpu_panel => Some((ctx, gpu_panel.as_ref(), n_fam, sample_idx)),
+        Some(ctx) if want_gpu_panel => Some((
+            ctx,
+            gpu_panel.as_ref().map(|m| (m, gpu_panel_resident_rows)),
+            n_fam,
+            sample_idx,
+        )),
         _ => None,
     };
     let panel_secs = t_panel.elapsed().as_secs_f64();
@@ -2486,6 +2562,7 @@ impl MflmmPreparedState {
         stride,
         panel,
         gpu_panel,
+        gpu_panel_resident_rows,
         regions,
         region_lookup,
         fallback_region_id,
@@ -2515,7 +2592,7 @@ impl MflmmPreparedState {
         progress_every: usize,
     ) -> Result<MflmmSummary, String> {
         let t_total = Instant::now();
-        let stage_timing = env_truthy("JANUSX_MFLMM_STAGE_TIMING");
+        let stage_timing = gwas_stage_timing_enabled(&["JANUSX_MFLMM_STAGE_TIMING"]);
         let n = self.n;
         if y.len() != n {
             return Err(format!(
@@ -2554,6 +2631,7 @@ impl MflmmPreparedState {
             let stride = self.stride;
             let panel = &self.panel;
             let gpu_panel = &self.gpu_panel;
+            let gpu_panel_resident_rows = self.gpu_panel_resident_rows;
             let regions = self.regions.as_slice();
             let region_lookup = &self.region_lookup;
             let fallback_region_id = self.fallback_region_id;
@@ -2578,7 +2656,12 @@ impl MflmmPreparedState {
                 0.0
             };
             let gpu_panel_arg = match gpu_ctx.as_deref() {
-                Some(ctx) if want_gpu_panel => Some((ctx, gpu_panel.as_ref(), n_fam, sample_idx)),
+                Some(ctx) if want_gpu_panel => Some((
+                    ctx,
+                    gpu_panel.as_ref().map(|m| (m, gpu_panel_resident_rows)),
+                    n_fam,
+                    sample_idx,
+                )),
                 _ => None,
             };
             let gpu_panel_stream_enabled = gpu_panel_arg.is_some();
@@ -3171,6 +3254,15 @@ impl MflmmPreparedState {
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(f64::INFINITY);
     let mut gpu_scan_used = false;
+    let mut gpu_async_used = false;
+    let mut gpu_ok_chunks: u64 = 0;
+    let mut gpu_fallback_chunks: u64 = 0;
+    let mut scan_decode_secs = 0.0_f64;
+    let mut scan_gpu_submit_secs = 0.0_f64;
+    let mut scan_gpu_wait_secs = 0.0_f64;
+    let mut scan_cpu_proj_secs = 0.0_f64;
+    let mut scan_assoc_secs = 0.0_f64;
+    let mut scan_tsv_secs = 0.0_f64;
     let gpu_panel_used = gpu_panel.is_some();
 
     let t_schur_cal = Instant::now();
@@ -3954,31 +4046,311 @@ impl MflmmPreparedState {
     // (zero f32 genotype decode for 99.99% of SNPs; 1-region active RHS cache keeps GPU RAM flat).
     if denom_r > 0 {
         if let (Some(ctx), Some(cplan)) = (gpu_ctx.as_deref(), count_plan.as_ref()) {
+            struct PendingMflmmGpuRun {
+                slot: usize,
+                q: usize,
+                k_neg: usize,
+                proj_cols: usize,
+                run_st: usize,
+                run_ed: usize,
+                first_bim_idx: usize,
+                block_row_end: Option<usize>,
+                packed_block: Arc<Vec<u8>>,
+                kept_gpu_meta: Arc<Vec<(u32, usize, usize, f64, f64, f64)>>,
+                kept_luts: Arc<Vec<f32>>,
+            }
+
             let gpu_scan_block = ((16 * 1024 * 1024) / bytes_per_snp.max(1)).clamp(2048, 16_384);
-            let mut kept_gpu_meta: Vec<(u32, usize, usize, f64, f64, f64)> =
-                Vec::with_capacity(gpu_scan_block);
             let mut kept_row_idx_u32: Vec<u32> = Vec::with_capacity(gpu_scan_block);
-            let mut kept_luts: Vec<f32> = Vec::with_capacity(gpu_scan_block * 4);
             let mut gpu_d_f64 = vec![0.0_f64; gpu_scan_block];
             let mut gpu_proj_f32: Vec<f32> = Vec::new();
             let mut u_rot_scratch: Vec<f32> = Vec::new();
             let mut cand_scratch = vec![0.0_f32; n];
             let mut active_gpu_reg: Option<(usize, Bed2BitRhsMatrix, Bed2BitRhsMatrix, usize)> =
                 None;
+            let mut gpu_async = ctx.create_fvlmm_async().ok();
+            let mut pending_gpu: Option<PendingMflmmGpuRun> = None;
+            let mut next_gpu_slot: usize = 0;
             let n_f64 = n as f64;
             let mut gpu_failed = false;
+
+            let mut consume_gpu_run = |q: usize,
+                                       k_neg: usize,
+                                       proj_cols: usize,
+                                       run_st: usize,
+                                       run_ed: usize,
+                                       packed_block: &[u8],
+                                       kept_gpu_meta: &[(u32, usize, usize, f64, f64, f64)],
+                                       kept_luts: &[f32],
+                                       gpu_d_run: &[f64],
+                                       gpu_proj_run: &[f32],
+                                       precond: &mut Option<NystromPreconditioner>| -> Result<(), String> {
+                let run_len = run_ed - run_st;
+                let rd = &region_denoms[q];
+                let s2_q = sigma2_regions[q];
+                let w_tail = rd.w_tail;
+                let min_scale = rd.min_denom_scale;
+
+                let t_assoc = stage_timing.then(Instant::now);
+                let n_fmt_chunks = run_len.div_ceil(FMT_CHUNK);
+                let precond_ref = precond.as_ref();
+                let format_gpu_chunks = || -> Vec<(
+                    String,
+                    usize,
+                    Vec<(usize, f64)>,
+                    Vec<(usize, usize, usize, f64)>,
+                )> {
+                    (0..n_fmt_chunks)
+                        .into_par_iter()
+                        .map(|c_i| {
+                            let st = c_i * FMT_CHUNK;
+                            let ed = (st + FMT_CHUNK).min(run_len);
+                            let mut buf = String::with_capacity((ed - st) * 96);
+                            let mut sub_chi2 =
+                                Vec::with_capacity((ed - st) / sub_chi2_stride + 1);
+                            let mut cands: Vec<(usize, usize, usize, f64)> = Vec::new();
+                            let mut local_tested = 0usize;
+                            for loc in st..ed {
+                                let idx = run_st + loc;
+                                let (local_u32, bim_idx, q_i, af, miss, g_ss) = kept_gpu_meta[idx];
+                                let proj_row =
+                                    &gpu_proj_run[loc * proj_cols..(loc + 1) * proj_cols];
+                                let mut g_dot_u = proj_row[0] as f64;
+                                let mut proj_ss = 0.0_f64;
+                                for c in 0..c_eff {
+                                    let v = proj_row[1 + c] as f64;
+                                    proj_ss += v * v;
+                                }
+                                let mut g_perp_ss = (g_ss - proj_ss).max(0.0);
+                                let d_ny = if g_perp_ss <= (1e-4 * g_ss).max(1e-2) {
+                                    // Exact f64 recheck for collinear / near-collinear SNPs
+                                    // to prevent catastrophic cancellation in g_ss - proj_ss.
+                                    let li = local_u32 as usize;
+                                    let packed_row = &packed_block
+                                        [li * bytes_per_snp..(li + 1) * bytes_per_snp];
+                                    let lut = &kept_luts[idx * 4..(idx + 1) * 4];
+                                    let mut g_f64 = vec![0.0_f64; n];
+                                    for (i, &s) in sample_idx.iter().enumerate() {
+                                        let code = (packed_row[s >> 2] >> ((s & 3) << 1)) & 3;
+                                        g_f64[i] = lut[code as usize] as f64;
+                                    }
+                                    let Some((exact_ss, exact_dot)) = recheck_collinear_f64(
+                                        &mut g_f64,
+                                        &q_t_f64,
+                                        c_eff,
+                                        &u_regions_f64[q_i],
+                                    ) else {
+                                        continue;
+                                    };
+                                    g_perp_ss = exact_ss;
+                                    g_dot_u = exact_dot;
+                                    if let Some(p) = precond_ref {
+                                        let u_t = p.eigenvectors_t_f32();
+                                        let mut z_raw = vec![0.0_f64; denom_r];
+                                        for k_i in 0..denom_r {
+                                            let u_row = &u_t[k_i * n..(k_i + 1) * n];
+                                            let mut d = 0.0_f64;
+                                            for i in 0..n {
+                                                d += g_f64[i] * (u_row[i] as f64);
+                                            }
+                                            z_raw[k_i] = d;
+                                        }
+                                        let rd = &region_denoms[q_i];
+                                        let mut quad = 0.0_f64;
+                                        if !rd.v_mat_f32.is_empty() {
+                                            for k_j in 0..denom_r {
+                                                let mut z_rot = 0.0_f64;
+                                                for k_i in 0..denom_r {
+                                                    z_rot += z_raw[k_i]
+                                                        * (rd.v_mat_f32[k_i * denom_r + k_j]
+                                                            as f64);
+                                                }
+                                                quad += rd.tail_minus_eig_w[k_j] * z_rot * z_rot;
+                                            }
+                                        } else {
+                                            for k_j in 0..denom_r {
+                                                quad += rd.tail_minus_eig_w[k_j]
+                                                    * z_raw[k_j]
+                                                    * z_raw[k_j];
+                                            }
+                                        }
+                                        (w_tail * g_perp_ss - quad).max(min_scale * g_perp_ss)
+                                    } else {
+                                        w_tail * g_perp_ss
+                                    }
+                                } else {
+                                    let mut d_neg = 0.0_f64;
+                                    for c in 0..k_neg {
+                                        let v = proj_row[1 + c_eff + c] as f64;
+                                        d_neg += v * v;
+                                    }
+                                    (w_tail * g_perp_ss - gpu_d_run[loc] + d_neg)
+                                        .max(min_scale * g_perp_ss)
+                                };
+                                let eff_denom = d_ny;
+                                let chisq = (g_dot_u * g_dot_u) / (s2_q * eff_denom);
+                                if !chisq.is_finite() || chisq < 0.0 {
+                                    continue;
+                                }
+                                let beta = (g_dot_u / eff_denom) * y_scale;
+                                let se = (s2_q / eff_denom).sqrt() * y_scale;
+                                let pwald = chi2_sf_df1(chisq);
+                                let site = &bim[bim_idx];
+                                let snp_name = resolve_snp_name(&site.snp, &site.chrom, site.pos);
+                                let line_start = buf.len();
+                                let _ = write!(
+                                    buf,
+                                    "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.8e}\t{:.8e}\t{:.4e}\t{:.4e}\n",
+                                    site.chrom,
+                                    site.pos,
+                                    snp_name,
+                                    site.ref_allele,
+                                    site.alt_allele,
+                                    af,
+                                    miss,
+                                    beta,
+                                    se,
+                                    chisq,
+                                    pwald
+                                );
+                                let line_end = buf.len();
+                                if (bim_idx % sub_chi2_stride) == 0 {
+                                    sub_chi2.push((bim_idx, chisq));
+                                }
+                                if chisq >= refine_chisq_thresh {
+                                    cands.push((line_start, line_end, idx, g_dot_u));
+                                }
+                                local_tested += 1;
+                            }
+                            (buf, local_tested, sub_chi2, cands)
+                        })
+                        .collect()
+                };
+                let formatted = if let Some(ref tp) = pool {
+                    tp.install(format_gpu_chunks)
+                } else {
+                    format_gpu_chunks()
+                };
+                if let Some(t0) = t_assoc {
+                    scan_assoc_secs += t0.elapsed().as_secs_f64();
+                }
+                let t_tsv = stage_timing.then(Instant::now);
+                let block_has_cands = formatted.iter().any(|(_, _, _, c)| !c.is_empty());
+                if pending_cands.is_empty() && !block_has_cands {
+                    let total_bytes: usize = formatted.iter().map(|(b, _, _, _)| b.len()).sum();
+                    let mut direct_buf = Vec::with_capacity(total_bytes);
+                    for (buf, chunk_tested, sub_chi2, _) in formatted {
+                        scan_chi2_sub.extend_from_slice(&sub_chi2);
+                        direct_buf.extend_from_slice(buf.as_bytes());
+                        n_snps_tested += chunk_tested;
+                    }
+                    writer.send(direct_buf)?;
+                } else {
+                    for (buf, chunk_tested, sub_chi2, cands) in formatted {
+                        scan_chi2_sub.extend_from_slice(&sub_chi2);
+                        let buf_bytes = buf.as_bytes();
+                        let mut buf_cursor = 0usize;
+                        for (line_start, line_end, idx, g_dot_u) in cands {
+                            if line_start > buf_cursor {
+                                pending_text
+                                    .extend_from_slice(&buf_bytes[buf_cursor..line_start]);
+                            }
+                            if pending_cands.len() >= refine_cand_batch {
+                                flush_pending(
+                                    &mut pending_text,
+                                    &mut pending_cands,
+                                    &mut pending_cand_g_t,
+                                    precond,
+                                    &mut refine_stats,
+                                    &mut refine_line_buf,
+                                    &mut refined_chi2_map,
+                                )?;
+                            }
+                            let cand_start = pending_text.len();
+                            pending_text.extend_from_slice(&buf_bytes[line_start..line_end]);
+                            let cand_end = pending_text.len();
+                            buf_cursor = line_end;
+                            let (local_u32, bim_idx, q_i, af, miss, _g_ss) = kept_gpu_meta[idx];
+                            let li = local_u32 as usize;
+                            let packed_row =
+                                &packed_block[li * bytes_per_snp..(li + 1) * bytes_per_snp];
+                            if decode_and_qc_snp_row(
+                                packed_row,
+                                sample_idx,
+                                maf_min,
+                                miss_max,
+                                het_max,
+                                &mut cand_scratch,
+                            )
+                            .is_some()
+                            {
+                                if pending_cand_g_t.capacity() == 0 {
+                                    pending_cand_g_t.reserve_exact(refine_cand_batch * n);
+                                    pending_cands.reserve_exact(refine_cand_batch);
+                                }
+                                project_out_f32(&q_t_f32, c_eff, n, &mut cand_scratch);
+                                pending_cands.push(PendingCand {
+                                    byte_start: cand_start,
+                                    byte_end: cand_end,
+                                    bim_idx,
+                                    q: q_i,
+                                    af,
+                                    miss,
+                                    g_dot_u,
+                                });
+                                pending_cand_g_t.extend_from_slice(&cand_scratch);
+                            }
+                            if pending_cands.len() >= refine_cand_batch
+                                || pending_text.len() >= FLUSH_TEXT_BYTES
+                            {
+                                flush_pending(
+                                    &mut pending_text,
+                                    &mut pending_cands,
+                                    &mut pending_cand_g_t,
+                                    precond,
+                                    &mut refine_stats,
+                                    &mut refine_line_buf,
+                                    &mut refined_chi2_map,
+                                )?;
+                            }
+                        }
+                        if buf_cursor < buf_bytes.len() {
+                            pending_text.extend_from_slice(&buf_bytes[buf_cursor..]);
+                        }
+                        n_snps_tested += chunk_tested;
+                    }
+                    if pending_cands.len() >= refine_cand_batch
+                        || pending_text.len() >= FLUSH_TEXT_BYTES
+                    {
+                        flush_pending(
+                            &mut pending_text,
+                            &mut pending_cands,
+                            &mut pending_cand_g_t,
+                            precond,
+                            &mut refine_stats,
+                            &mut refine_line_buf,
+                            &mut refined_chi2_map,
+                        )?;
+                    }
+                }
+                if let Some(t0) = t_tsv {
+                    scan_tsv_secs += t0.elapsed().as_secs_f64();
+                }
+                Ok(())
+            };
 
             while row_start < m_total && !gpu_failed {
                 check_ctrlc()?;
                 let row_end = (row_start + gpu_scan_block).min(m_total);
                 let cur_rows = row_end - row_start;
-                let packed_block = matrix.read_source_range(row_start, row_end)?;
+                let t_dec = stage_timing.then(Instant::now);
+                let packed_block_ref = matrix.read_source_range(row_start, row_end)?;
 
                 let qc_chunk = || -> Vec<Option<(u32, usize, usize, f64, f64, f64, [f32; 4])>> {
                     (0..cur_rows)
                         .into_par_iter()
                         .map(|local_i| {
-                            let packed_row = &packed_block
+                            let packed_row = &packed_block_ref
                                 [local_i * bytes_per_snp..(local_i + 1) * bytes_per_snp];
                             let (c0, c2, c3) = cplan.count_c023(packed_row);
                             let n_obs = (c0 + c2 + c3) as usize;
@@ -4035,36 +4407,98 @@ impl MflmmPreparedState {
                     qc_chunk()
                 };
 
-                kept_gpu_meta.clear();
+                let mut kept_gpu_meta_vec: Vec<(u32, usize, usize, f64, f64, f64)> =
+                    Vec::with_capacity(cur_rows);
                 kept_row_idx_u32.clear();
-                kept_luts.clear();
+                let mut kept_luts_vec: Vec<f32> = Vec::with_capacity(cur_rows * 4);
                 for item in qc_res.into_iter().flatten() {
                     let (local_u32, bim_idx, q, af, miss, g_ss, lut4) = item;
-                    kept_gpu_meta.push((local_u32, bim_idx, q, af, miss, g_ss));
+                    kept_gpu_meta_vec.push((local_u32, bim_idx, q, af, miss, g_ss));
                     kept_row_idx_u32.push(local_u32);
-                    kept_luts.extend_from_slice(&lut4);
+                    kept_luts_vec.extend_from_slice(&lut4);
                 }
-                let n_kept = kept_gpu_meta.len();
+                if let Some(t0) = t_dec {
+                    scan_decode_secs += t0.elapsed().as_secs_f64();
+                }
+                let n_kept = kept_gpu_meta_vec.len();
                 if n_kept == 0 {
                     row_start = row_end;
-                    emit_progress(row_start)?;
+                    if pending_gpu.is_none() {
+                        emit_progress(row_start)?;
+                    }
                     continue;
                 }
 
+                let packed_block_arc = if gpu_async.is_some() {
+                    Some(Arc::new(packed_block_ref.to_vec()))
+                } else {
+                    None
+                };
+                let kept_gpu_meta_arc = Arc::new(kept_gpu_meta_vec);
+                let kept_luts_arc = Arc::new(kept_luts_vec);
+
                 let mut run_st = 0usize;
                 while run_st < n_kept {
-                    let q = kept_gpu_meta[run_st].2;
+                    let q = kept_gpu_meta_arc[run_st].2;
                     let mut run_ed = run_st + 1;
-                    while run_ed < n_kept && kept_gpu_meta[run_ed].2 == q {
+                    while run_ed < n_kept && kept_gpu_meta_arc[run_ed].2 == q {
                         run_ed += 1;
                     }
                     let run_len = run_ed - run_st;
+                    let first_bim_idx = kept_gpu_meta_arc[run_st].1;
+                    let block_row_end = if run_ed == n_kept { Some(row_end) } else { None };
                     let rd = &region_denoms[q];
-                    let s2_q = sigma2_regions[q];
-                    let w_tail = rd.w_tail;
-                    let min_scale = rd.min_denom_scale;
 
                     if active_gpu_reg.as_ref().map(|x| x.0) != Some(q) {
+                        // Flush any in-flight GPU run before replacing active region RHS buffers.
+                        if let (Some(prev), Some(ref mut async_st)) =
+                            (pending_gpu.take(), gpu_async.as_mut())
+                        {
+                            let prev_len = prev.run_ed - prev.run_st;
+                            let prev_need_proj = prev_len * prev.proj_cols;
+                            if gpu_d_f64.len() < prev_len {
+                                gpu_d_f64.resize(prev_len, 0.0_f64);
+                            }
+                            if gpu_proj_f32.len() < prev_need_proj {
+                                gpu_proj_f32.resize(prev_need_proj, 0.0_f32);
+                            }
+                            let t_wait = stage_timing.then(Instant::now);
+                            let wait_res = async_st.wait(
+                                prev.slot,
+                                prev_len,
+                                prev.proj_cols,
+                                &mut gpu_d_f64[..prev_len],
+                                &mut gpu_proj_f32[..prev_need_proj],
+                            );
+                            if let Some(t0) = t_wait {
+                                scan_gpu_wait_secs += t0.elapsed().as_secs_f64();
+                            }
+                            if wait_res.is_err() {
+                                gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
+                                row_start = prev.first_bim_idx;
+                                gpu_failed = true;
+                                break;
+                            }
+                            gpu_ok_chunks = gpu_ok_chunks.saturating_add(1);
+                            gpu_scan_used = true;
+                            consume_gpu_run(
+                                prev.q,
+                                prev.k_neg,
+                                prev.proj_cols,
+                                prev.run_st,
+                                prev.run_ed,
+                                prev.packed_block.as_slice(),
+                                prev.kept_gpu_meta.as_slice(),
+                                prev.kept_luts.as_slice(),
+                                &gpu_d_f64[..prev_len],
+                                &gpu_proj_f32[..prev_need_proj],
+                                &mut precond,
+                            )?;
+                            if let Some(done_end) = prev.block_row_end {
+                                emit_progress(done_end)?;
+                            }
+                        }
+
                         let denom_u_t = precond
                             .as_ref()
                             .map(|p| p.eigenvectors_t_f32())
@@ -4167,9 +4601,8 @@ impl MflmmPreparedState {
                                 active_gpu_reg = Some((q, rhs_u_sqrtw, rhs_proj, k_neg));
                             }
                             _ => {
-                                if run_st > 0 {
-                                    row_start = kept_gpu_meta[run_st].1;
-                                }
+                                gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
+                                row_start = first_bim_idx;
                                 gpu_failed = true;
                                 break;
                             }
@@ -4179,278 +4612,240 @@ impl MflmmPreparedState {
                     let (_, ref rhs_u_sqrtw, ref rhs_proj, k_neg) =
                         *active_gpu_reg.as_ref().unwrap();
                     let proj_cols = 1 + c_eff + k_neg;
-                    if gpu_proj_f32.len() < run_len * proj_cols {
-                        gpu_proj_f32.resize(run_len * proj_cols, 0.0_f32);
-                    }
-                    if ctx
-                        .fvlmm_fused_stats_f32(
-                            packed_block,
+                    if let Some(ref mut async_st) = gpu_async {
+                        let cur_slot = next_gpu_slot;
+                        let packed_arc = packed_block_arc.as_ref().unwrap();
+                        let t_sub = stage_timing.then(Instant::now);
+                        let sub_res = async_st.submit(
+                            ctx,
+                            cur_slot,
+                            packed_arc.as_slice(),
                             bytes_per_snp,
                             Some(&kept_row_idx_u32[run_st..run_ed]),
-                            &kept_luts[run_st * 4..run_ed * 4],
+                            &kept_luts_arc[run_st * 4..run_ed * 4],
                             run_len,
                             n_fam,
                             rhs_u_sqrtw,
                             rhs_proj,
-                            &mut gpu_d_f64[run_st..run_ed],
+                        );
+                        if let Some(t0) = t_sub {
+                            scan_gpu_submit_secs += t0.elapsed().as_secs_f64();
+                        }
+                        if sub_res.is_ok() {
+                            gpu_async_used = true;
+                            next_gpu_slot ^= 1;
+                            if let Some(prev) = pending_gpu.take() {
+                                let prev_len = prev.run_ed - prev.run_st;
+                                let prev_need_proj = prev_len * prev.proj_cols;
+                                if gpu_d_f64.len() < prev_len {
+                                    gpu_d_f64.resize(prev_len, 0.0_f64);
+                                }
+                                if gpu_proj_f32.len() < prev_need_proj {
+                                    gpu_proj_f32.resize(prev_need_proj, 0.0_f32);
+                                }
+                                let t_wait = stage_timing.then(Instant::now);
+                                let wait_res = async_st.wait(
+                                    prev.slot,
+                                    prev_len,
+                                    prev.proj_cols,
+                                    &mut gpu_d_f64[..prev_len],
+                                    &mut gpu_proj_f32[..prev_need_proj],
+                                );
+                                if let Some(t0) = t_wait {
+                                    scan_gpu_wait_secs += t0.elapsed().as_secs_f64();
+                                }
+                                if wait_res.is_err() {
+                                    gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
+                                    row_start = prev.first_bim_idx;
+                                    gpu_failed = true;
+                                    break;
+                                }
+                                gpu_ok_chunks = gpu_ok_chunks.saturating_add(1);
+                                gpu_scan_used = true;
+                                consume_gpu_run(
+                                    prev.q,
+                                    prev.k_neg,
+                                    prev.proj_cols,
+                                    prev.run_st,
+                                    prev.run_ed,
+                                    prev.packed_block.as_slice(),
+                                    prev.kept_gpu_meta.as_slice(),
+                                    prev.kept_luts.as_slice(),
+                                    &gpu_d_f64[..prev_len],
+                                    &gpu_proj_f32[..prev_need_proj],
+                                    &mut precond,
+                                )?;
+                                if let Some(done_end) = prev.block_row_end {
+                                    emit_progress(done_end)?;
+                                }
+                            }
+                            pending_gpu = Some(PendingMflmmGpuRun {
+                                slot: cur_slot,
+                                q,
+                                k_neg,
+                                proj_cols,
+                                run_st,
+                                run_ed,
+                                first_bim_idx,
+                                block_row_end,
+                                packed_block: Arc::clone(packed_arc),
+                                kept_gpu_meta: Arc::clone(&kept_gpu_meta_arc),
+                                kept_luts: Arc::clone(&kept_luts_arc),
+                            });
+                        } else {
+                            // Flush any prior in-flight run before falling back to CPU.
+                            if let Some(prev) = pending_gpu.take() {
+                                let prev_len = prev.run_ed - prev.run_st;
+                                let prev_need_proj = prev_len * prev.proj_cols;
+                                if gpu_d_f64.len() < prev_len {
+                                    gpu_d_f64.resize(prev_len, 0.0_f64);
+                                }
+                                if gpu_proj_f32.len() < prev_need_proj {
+                                    gpu_proj_f32.resize(prev_need_proj, 0.0_f32);
+                                }
+                                let t_wait = stage_timing.then(Instant::now);
+                                let wait_res = async_st.wait(
+                                    prev.slot,
+                                    prev_len,
+                                    prev.proj_cols,
+                                    &mut gpu_d_f64[..prev_len],
+                                    &mut gpu_proj_f32[..prev_need_proj],
+                                );
+                                if let Some(t0) = t_wait {
+                                    scan_gpu_wait_secs += t0.elapsed().as_secs_f64();
+                                }
+                                if wait_res.is_ok() {
+                                    gpu_ok_chunks = gpu_ok_chunks.saturating_add(1);
+                                    gpu_scan_used = true;
+                                    consume_gpu_run(
+                                        prev.q,
+                                        prev.k_neg,
+                                        prev.proj_cols,
+                                        prev.run_st,
+                                        prev.run_ed,
+                                        prev.packed_block.as_slice(),
+                                        prev.kept_gpu_meta.as_slice(),
+                                        prev.kept_luts.as_slice(),
+                                        &gpu_d_f64[..prev_len],
+                                        &gpu_proj_f32[..prev_need_proj],
+                                        &mut precond,
+                                    )?;
+                                    if let Some(done_end) = prev.block_row_end {
+                                        emit_progress(done_end)?;
+                                    }
+                                    row_start = first_bim_idx;
+                                } else {
+                                    gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
+                                    row_start = prev.first_bim_idx;
+                                }
+                            } else {
+                                row_start = first_bim_idx;
+                            }
+                            gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
+                            gpu_failed = true;
+                            break;
+                        }
+                    } else {
+                        if gpu_d_f64.len() < run_len {
+                            gpu_d_f64.resize(run_len, 0.0_f64);
+                        }
+                        if gpu_proj_f32.len() < run_len * proj_cols {
+                            gpu_proj_f32.resize(run_len * proj_cols, 0.0_f32);
+                        }
+                        let t_wait = stage_timing.then(Instant::now);
+                        let sync_res = ctx.fvlmm_fused_stats_f32(
+                            packed_block_ref,
+                            bytes_per_snp,
+                            Some(&kept_row_idx_u32[run_st..run_ed]),
+                            &kept_luts_arc[run_st * 4..run_ed * 4],
+                            run_len,
+                            n_fam,
+                            rhs_u_sqrtw,
+                            rhs_proj,
+                            &mut gpu_d_f64[..run_len],
                             &mut gpu_proj_f32[..run_len * proj_cols],
-                        )
-                        .is_err()
-                    {
-                        if run_st > 0 {
-                            row_start = kept_gpu_meta[run_st].1;
+                        );
+                        if let Some(t0) = t_wait {
+                            scan_gpu_wait_secs += t0.elapsed().as_secs_f64();
                         }
-                        gpu_failed = true;
-                        break;
-                    }
-                    gpu_scan_used = true;
-
-                    let n_fmt_chunks = run_len.div_ceil(FMT_CHUNK);
-                    let format_gpu_chunks = || -> Vec<(
-                        String,
-                        usize,
-                        Vec<(usize, f64)>,
-                        Vec<(usize, usize, usize, f64)>,
-                    )> {
-                        (0..n_fmt_chunks)
-                            .into_par_iter()
-                            .map(|c_i| {
-                                let st = c_i * FMT_CHUNK;
-                                let ed = (st + FMT_CHUNK).min(run_len);
-                                let mut buf = String::with_capacity((ed - st) * 96);
-                                let mut sub_chi2 =
-                                    Vec::with_capacity((ed - st) / sub_chi2_stride + 1);
-                                let mut cands: Vec<(usize, usize, usize, f64)> = Vec::new();
-                                let mut local_tested = 0usize;
-                                for loc in st..ed {
-                                    let idx = run_st + loc;
-                                    let (local_u32, bim_idx, q_i, af, miss, g_ss) =
-                                        kept_gpu_meta[idx];
-                                    let proj_row =
-                                        &gpu_proj_f32[loc * proj_cols..(loc + 1) * proj_cols];
-                                    let mut g_dot_u = proj_row[0] as f64;
-                                    let mut proj_ss = 0.0_f64;
-                                    for c in 0..c_eff {
-                                        let v = proj_row[1 + c] as f64;
-                                        proj_ss += v * v;
-                                    }
-                                    let mut g_perp_ss = (g_ss - proj_ss).max(0.0);
-                                    let d_ny = if g_perp_ss <= (1e-4 * g_ss).max(1e-2) {
-                                        // Exact f64 recheck for collinear / near-collinear SNPs
-                                        // to prevent catastrophic cancellation in g_ss - proj_ss.
-                                        let li = local_u32 as usize;
-                                        let packed_row = &packed_block
-                                            [li * bytes_per_snp..(li + 1) * bytes_per_snp];
-                                        let lut = &kept_luts[idx * 4..(idx + 1) * 4];
-                                        let mut g_f64 = vec![0.0_f64; n];
-                                        for (i, &s) in sample_idx.iter().enumerate() {
-                                            let code =
-                                                (packed_row[s >> 2] >> ((s & 3) << 1)) & 3;
-                                            g_f64[i] = lut[code as usize] as f64;
-                                        }
-                                        let Some((exact_ss, exact_dot)) = recheck_collinear_f64(
-                                            &mut g_f64,
-                                            &q_t_f64,
-                                            c_eff,
-                                            &u_regions_f64[q_i],
-                                        ) else {
-                                            continue;
-                                        };
-                                        g_perp_ss = exact_ss;
-                                        g_dot_u = exact_dot;
-                                        if let Some(ref p) = precond {
-                                            let u_t = p.eigenvectors_t_f32();
-                                            let mut z_raw = vec![0.0_f64; denom_r];
-                                            for k_i in 0..denom_r {
-                                                let u_row = &u_t[k_i * n..(k_i + 1) * n];
-                                                let mut d = 0.0_f64;
-                                                for i in 0..n {
-                                                    d += g_f64[i] * (u_row[i] as f64);
-                                                }
-                                                z_raw[k_i] = d;
-                                            }
-                                            let rd = &region_denoms[q_i];
-                                            let mut quad = 0.0_f64;
-                                            if !rd.v_mat_f32.is_empty() {
-                                                for k_j in 0..denom_r {
-                                                    let mut z_rot = 0.0_f64;
-                                                    for k_i in 0..denom_r {
-                                                        z_rot += z_raw[k_i]
-                                                            * (rd.v_mat_f32[k_i * denom_r + k_j]
-                                                                as f64);
-                                                    }
-                                                    quad += rd.tail_minus_eig_w[k_j] * z_rot * z_rot;
-                                                }
-                                            } else {
-                                                for k_j in 0..denom_r {
-                                                    quad += rd.tail_minus_eig_w[k_j]
-                                                        * z_raw[k_j]
-                                                        * z_raw[k_j];
-                                                }
-                                            }
-                                            (w_tail * g_perp_ss - quad)
-                                                .max(min_scale * g_perp_ss)
-                                        } else {
-                                            w_tail * g_perp_ss
-                                        }
-                                    } else {
-                                        let mut d_neg = 0.0_f64;
-                                        for c in 0..k_neg {
-                                            let v = proj_row[1 + c_eff + c] as f64;
-                                            d_neg += v * v;
-                                        }
-                                        (w_tail * g_perp_ss - gpu_d_f64[idx] + d_neg)
-                                            .max(min_scale * g_perp_ss)
-                                    };
-                                    let eff_denom = d_ny;
-                                    let chisq = (g_dot_u * g_dot_u) / (s2_q * eff_denom);
-                                    if !chisq.is_finite() || chisq < 0.0 {
-                                        continue;
-                                    }
-                                    let beta = (g_dot_u / eff_denom) * y_scale;
-                                    let se = (s2_q / eff_denom).sqrt() * y_scale;
-                                    let pwald = chi2_sf_df1(chisq);
-                                    let site = &bim[bim_idx];
-                                    let snp_name =
-                                        resolve_snp_name(&site.snp, &site.chrom, site.pos);
-                                    let line_start = buf.len();
-                                    let _ = write!(
-                                        buf,
-                                        "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.8e}\t{:.8e}\t{:.4e}\t{:.4e}\n",
-                                        site.chrom,
-                                        site.pos,
-                                        snp_name,
-                                        site.ref_allele,
-                                        site.alt_allele,
-                                        af,
-                                        miss,
-                                        beta,
-                                        se,
-                                        chisq,
-                                        pwald
-                                    );
-                                    let line_end = buf.len();
-                                    if (bim_idx % sub_chi2_stride) == 0 {
-                                        sub_chi2.push((bim_idx, chisq));
-                                    }
-                                    if chisq >= refine_chisq_thresh {
-                                        cands.push((line_start, line_end, idx, g_dot_u));
-                                    }
-                                    local_tested += 1;
-                                }
-                                (buf, local_tested, sub_chi2, cands)
-                            })
-                            .collect()
-                    };
-                    let formatted = if let Some(ref tp) = pool {
-                        tp.install(format_gpu_chunks)
-                    } else {
-                        format_gpu_chunks()
-                    };
-                    let block_has_cands = formatted.iter().any(|(_, _, _, c)| !c.is_empty());
-                    if pending_cands.is_empty() && !block_has_cands {
-                        let total_bytes: usize = formatted.iter().map(|(b, _, _, _)| b.len()).sum();
-                        let mut direct_buf = Vec::with_capacity(total_bytes);
-                        for (buf, chunk_tested, sub_chi2, _) in formatted {
-                            scan_chi2_sub.extend_from_slice(&sub_chi2);
-                            direct_buf.extend_from_slice(buf.as_bytes());
-                            n_snps_tested += chunk_tested;
+                        if sync_res.is_err() {
+                            gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
+                            row_start = first_bim_idx;
+                            gpu_failed = true;
+                            break;
                         }
-                        writer.send(direct_buf)?;
-                    } else {
-                        for (buf, chunk_tested, sub_chi2, cands) in formatted {
-                            scan_chi2_sub.extend_from_slice(&sub_chi2);
-                            let buf_bytes = buf.as_bytes();
-                            let mut buf_cursor = 0usize;
-                            for (line_start, line_end, idx, g_dot_u) in cands {
-                                if line_start > buf_cursor {
-                                    pending_text
-                                        .extend_from_slice(&buf_bytes[buf_cursor..line_start]);
-                                }
-                                if pending_cands.len() >= refine_cand_batch {
-                                    flush_pending(
-                                        &mut pending_text,
-                                        &mut pending_cands,
-                                        &mut pending_cand_g_t,
-                                        &mut precond,
-                                        &mut refine_stats,
-                                        &mut refine_line_buf,
-                                        &mut refined_chi2_map,
-                                    )?;
-                                }
-                                let cand_start = pending_text.len();
-                                pending_text.extend_from_slice(&buf_bytes[line_start..line_end]);
-                                let cand_end = pending_text.len();
-                                buf_cursor = line_end;
-                                let (local_u32, bim_idx, q_i, af, miss, _g_ss) =
-                                    kept_gpu_meta[idx];
-                                let li = local_u32 as usize;
-                                let packed_row =
-                                    &packed_block[li * bytes_per_snp..(li + 1) * bytes_per_snp];
-                                if decode_and_qc_snp_row(
-                                    packed_row,
-                                    sample_idx,
-                                    maf_min,
-                                    miss_max,
-                                    het_max,
-                                    &mut cand_scratch,
-                                )
-                                .is_some()
-                                {
-                                    if pending_cand_g_t.capacity() == 0 {
-                                        pending_cand_g_t.reserve_exact(refine_cand_batch * n);
-                                        pending_cands.reserve_exact(refine_cand_batch);
-                                    }
-                                    project_out_f32(&q_t_f32, c_eff, n, &mut cand_scratch);
-                                    pending_cands.push(PendingCand {
-                                        byte_start: cand_start,
-                                        byte_end: cand_end,
-                                        bim_idx,
-                                        q: q_i,
-                                        af,
-                                        miss,
-                                        g_dot_u,
-                                    });
-                                    pending_cand_g_t.extend_from_slice(&cand_scratch);
-                                }
-                                if pending_cands.len() >= refine_cand_batch
-                                    || pending_text.len() >= FLUSH_TEXT_BYTES
-                                {
-                                    flush_pending(
-                                        &mut pending_text,
-                                        &mut pending_cands,
-                                        &mut pending_cand_g_t,
-                                        &mut precond,
-                                        &mut refine_stats,
-                                        &mut refine_line_buf,
-                                        &mut refined_chi2_map,
-                                    )?;
-                                }
-                            }
-                            if buf_cursor < buf_bytes.len() {
-                                pending_text.extend_from_slice(&buf_bytes[buf_cursor..]);
-                            }
-                            n_snps_tested += chunk_tested;
-                        }
-                        if pending_cands.len() >= refine_cand_batch
-                            || pending_text.len() >= FLUSH_TEXT_BYTES
-                        {
-                            flush_pending(
-                                &mut pending_text,
-                                &mut pending_cands,
-                                &mut pending_cand_g_t,
-                                &mut precond,
-                                &mut refine_stats,
-                                &mut refine_line_buf,
-                                &mut refined_chi2_map,
-                            )?;
-                        }
+                        gpu_ok_chunks = gpu_ok_chunks.saturating_add(1);
+                        gpu_scan_used = true;
+                        consume_gpu_run(
+                            q,
+                            k_neg,
+                            proj_cols,
+                            run_st,
+                            run_ed,
+                            packed_block_ref,
+                            kept_gpu_meta_arc.as_slice(),
+                            kept_luts_arc.as_slice(),
+                            &gpu_d_f64[..run_len],
+                            &gpu_proj_f32[..run_len * proj_cols],
+                            &mut precond,
+                        )?;
                     }
                     run_st = run_ed;
                 }
                 if !gpu_failed {
                     row_start = row_end;
-                    emit_progress(row_start)?;
+                    if pending_gpu.is_none() {
+                        emit_progress(row_start)?;
+                    }
+                }
+            }
+            if !gpu_failed {
+                if let (Some(prev), Some(ref mut async_st)) =
+                    (pending_gpu.take(), gpu_async.as_mut())
+                {
+                    let prev_len = prev.run_ed - prev.run_st;
+                    let prev_need_proj = prev_len * prev.proj_cols;
+                    if gpu_d_f64.len() < prev_len {
+                        gpu_d_f64.resize(prev_len, 0.0_f64);
+                    }
+                    if gpu_proj_f32.len() < prev_need_proj {
+                        gpu_proj_f32.resize(prev_need_proj, 0.0_f32);
+                    }
+                    let t_wait = stage_timing.then(Instant::now);
+                    let wait_res = async_st.wait(
+                        prev.slot,
+                        prev_len,
+                        prev.proj_cols,
+                        &mut gpu_d_f64[..prev_len],
+                        &mut gpu_proj_f32[..prev_need_proj],
+                    );
+                    if let Some(t0) = t_wait {
+                        scan_gpu_wait_secs += t0.elapsed().as_secs_f64();
+                    }
+                    if wait_res.is_err() {
+                        gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
+                        row_start = prev.first_bim_idx;
+                        gpu_failed = true;
+                    } else {
+                        gpu_ok_chunks = gpu_ok_chunks.saturating_add(1);
+                        gpu_scan_used = true;
+                        consume_gpu_run(
+                            prev.q,
+                            prev.k_neg,
+                            prev.proj_cols,
+                            prev.run_st,
+                            prev.run_ed,
+                            prev.packed_block.as_slice(),
+                            prev.kept_gpu_meta.as_slice(),
+                            prev.kept_luts.as_slice(),
+                            &gpu_d_f64[..prev_len],
+                            &gpu_proj_f32[..prev_need_proj],
+                            &mut precond,
+                        )?;
+                        if let Some(done_end) = prev.block_row_end {
+                            emit_progress(done_end)?;
+                        }
+                    }
                 }
             }
             if gpu_failed && denom_u_t_owned.is_empty() {
@@ -4477,6 +4872,7 @@ impl MflmmPreparedState {
             check_ctrlc()?;
             let row_end = (row_start + scan_block).min(m_total);
             let cur_rows = row_end - row_start;
+            let t_dec = stage_timing.then(Instant::now);
             let packed_block = matrix.read_source_range(row_start, row_end)?;
 
             // Zero-allocation parallel decode directly into pre-allocated decode_buf.
@@ -4551,6 +4947,9 @@ impl MflmmPreparedState {
             }
             let n_kept = kept_meta.len();
             if n_kept == 0 {
+                if let Some(t0) = t_dec {
+                    scan_decode_secs += t0.elapsed().as_secs_f64();
+                }
                 row_start = row_end;
                 emit_progress(row_start)?;
                 continue;
@@ -4577,8 +4976,12 @@ impl MflmmPreparedState {
                 }
                 &g_block[..n_kept * n]
             };
+            if let Some(t0) = t_dec {
+                scan_decode_secs += t0.elapsed().as_secs_f64();
+            }
 
             if denom_r > 0 {
+                let t_proj = stage_timing.then(Instant::now);
                 unsafe {
                     cblas_sgemm_dispatch(
                         CBLAS_ROW_MAJOR,
@@ -4634,9 +5037,13 @@ impl MflmmPreparedState {
                     }
                     run_st = run_ed;
                 }
+                if let Some(t0) = t_proj {
+                    scan_cpu_proj_secs += t0.elapsed().as_secs_f64();
+                }
             }
 
             // Batched parallel formatting (1 String per 128 SNPs instead of 1 per SNP).
+            let t_assoc = stage_timing.then(Instant::now);
             let n_fmt_chunks = n_kept.div_ceil(FMT_CHUNK);
             let format_chunks =
                 || -> Vec<(String, usize, Vec<(usize, f64)>, Vec<(usize, usize, usize)>)> {
@@ -4708,6 +5115,10 @@ impl MflmmPreparedState {
             } else {
                 format_chunks()
             };
+            if let Some(t0) = t_assoc {
+                scan_assoc_secs += t0.elapsed().as_secs_f64();
+            }
+            let t_tsv = stage_timing.then(Instant::now);
             let block_has_cands = formatted.iter().any(|(_, _, _, c)| !c.is_empty());
             if pending_cands.is_empty() && !block_has_cands {
                 let total_bytes: usize = formatted.iter().map(|(b, _, _, _)| b.len()).sum();
@@ -4796,6 +5207,9 @@ impl MflmmPreparedState {
                     )?;
                 }
             }
+            if let Some(t0) = t_tsv {
+                scan_tsv_secs += t0.elapsed().as_secs_f64();
+            }
             row_start = row_end;
             emit_progress(row_start)?;
         }
@@ -4846,13 +5260,11 @@ impl MflmmPreparedState {
         } else {
             "cpu"
         };
-        let panel_gpu_tag = if gpu_panel_used {
-            "resident"
-        } else if gpu_panel_stream_enabled {
-            "stream"
-        } else {
-            "cpu"
-        };
+        let panel_gpu_tag = format_gwas_gpu_mode(
+            gpu_panel_stream_enabled,
+            gpu_panel_resident_rows,
+            m1,
+        );
         eprintln!(
             "mflmm stage timing gpu={} panel_gpu={} n={} m_total={} m_tested={} m1={} regions={} h2={:.3} delta={:.3} nystrom_r={} (build={:.1}ms) pcg_iters=avg:{:.1}/max:{} ({:.2}s) w_tail={:.3} cal_trim={:.3} (lam_raw={:.3}->lam_cal={:.3}) refine={}/{} (fail={}, {:.1}it, {:.2}s) panel={:.2}s vc={:.2}s tail_cal={:.2}s schur_cal={:.2}s scan={:.2}s total={:.2}s",
             gpu_tag,
@@ -4885,6 +5297,32 @@ impl MflmmPreparedState {
             scan_secs,
             total_secs
         );
+        let scan_mode = if gpu_scan_used { "stream" } else { "cpu" };
+        emit_gwas_stage_timing(&GwasStageTimingReport {
+            engine: "mflmm",
+            path: if is_global_mode {
+                "bed_global"
+            } else {
+                "bed_loro"
+            },
+            gpu_tag,
+            gpu_mode: scan_mode,
+            panel_mode: Some(panel_gpu_tag.as_str()),
+            io_async: false,
+            gpu_async: gpu_async_used,
+            n,
+            m_scanned: m_total,
+            m_written: n_snps_tested,
+            gpu_ok_chunks,
+            gpu_fallback_chunks,
+            decode_secs: Some(scan_decode_secs),
+            gpu_submit_secs: gpu_async_used.then_some(scan_gpu_submit_secs),
+            gpu_wait_secs: gpu_scan_used.then_some(scan_gpu_wait_secs),
+            proj_secs: Some(scan_gpu_submit_secs + scan_gpu_wait_secs + scan_cpu_proj_secs),
+            assoc_secs: Some(scan_assoc_secs),
+            tsv_secs: Some(scan_tsv_secs),
+            total_secs,
+        });
     }
 
     let reported_regions = if regions_per_chr == 0 {

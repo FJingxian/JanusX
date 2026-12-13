@@ -695,23 +695,82 @@ def collect_effective_env_overrides(
     return out
 
 
+def _detect_git_short_commit() -> Optional[str]:
+    """Best-effort short git SHA when running from a source checkout (no subprocess)."""
+    try:
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
+        git_entry = os.path.join(repo_root, ".git")
+        if os.path.isfile(git_entry):
+            with open(git_entry, "r", encoding="utf-8", errors="ignore") as f:
+                line = f.readline().strip()
+            if line.startswith("gitdir:"):
+                git_dir = line.split(":", 1)[1].strip()
+                if not os.path.isabs(git_dir):
+                    git_dir = os.path.normpath(os.path.join(repo_root, git_dir))
+            else:
+                return None
+        elif os.path.isdir(git_entry):
+            git_dir = git_entry
+        else:
+            return None
+        head_path = os.path.join(git_dir, "HEAD")
+        if not os.path.isfile(head_path):
+            return None
+        with open(head_path, "r", encoding="utf-8", errors="ignore") as f:
+            head = f.readline().strip()
+        sha = ""
+        if head.startswith("ref:"):
+            ref_name = head.split(":", 1)[1].strip()
+            ref_file = os.path.join(git_dir, ref_name)
+            if os.path.isfile(ref_file):
+                with open(ref_file, "r", encoding="utf-8", errors="ignore") as f:
+                    sha = f.readline().strip()
+            else:
+                packed = os.path.join(git_dir, "packed-refs")
+                if os.path.isfile(packed):
+                    with open(packed, "r", encoding="utf-8", errors="ignore") as f:
+                        for pline in f:
+                            pline = pline.strip()
+                            if not pline or pline.startswith(("#", "^")):
+                                continue
+                            parts = pline.split()
+                            if len(parts) >= 2 and parts[1] == ref_name:
+                                sha = parts[0]
+                                break
+        else:
+            sha = head
+        if len(sha) >= 7 and all(c in "0123456789abcdefABCDEF" for c in sha[:7]):
+            return sha[:8].lower()
+    except Exception:
+        pass
+    return None
+
+
 def detect_janusx_version() -> str:
-    """Return installed JanusX version string."""
+    """Return installed JanusX version string (with short git SHA in source checkouts)."""
+    ver_str = "unknown"
     try:
         import janusx  # type: ignore
 
         ver = getattr(janusx, "__version__", None)
         if ver is not None and str(ver).strip() != "":
-            return str(ver).strip()
+            ver_str = str(ver).strip()
     except Exception:
         pass
-    try:
-        ver = importlib.metadata.version("janusx")
-        if ver and str(ver).strip() != "":
-            return str(ver).strip()
-    except Exception:
-        pass
-    return "unknown"
+    if ver_str == "unknown":
+        try:
+            ver = importlib.metadata.version("janusx")
+            if ver and str(ver).strip() != "":
+                ver_str = str(ver).strip()
+        except Exception:
+            pass
+    sha = _detect_git_short_commit()
+    if sha:
+        if ver_str == "unknown":
+            return sha
+        if sha not in ver_str:
+            return f"{ver_str} ({sha})"
+    return ver_str
 
 
 def detect_platform_label() -> str:
@@ -764,6 +823,12 @@ def build_repro_log_rows(
         ("Platform", detect_platform_label()),
         ("BLAS Backend", detect_blas_backend()),
     ]
+    try:
+        cwd = os.getcwd()
+        if cwd:
+            rows.append(("Working Dir", cwd))
+    except Exception:
+        pass
     overrides = collect_effective_env_overrides(env=env)
     if len(overrides) > 0:
         rows.append(("Env Overrides", ", ".join(f"{k}={v}" for k, v in overrides)))

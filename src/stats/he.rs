@@ -4430,6 +4430,838 @@ pub fn he_pcg_bed<'py>(
     ))
 }
 
+/// Multi-trait shared Haseman-Elston variance component estimator.
+///
+/// All traits in `y_traits` MUST share the exact same `sample_idx`, genotype standardization,
+/// covariates, and kernel definition. Random probes (`Tr(PKP)` and `Tr((PKP)^2)`) and genotype
+/// streaming passes are shared across all traits, while each trait solves its own 2x2 HE system.
+#[allow(clippy::too_many_arguments)]
+fn he_variance_components_batch_with_source_mode(
+    source: &mut HeGrmSource<'_>,
+    n_samples: usize,
+    row_flip: &[bool],
+    row_maf: &[f32],
+    sample_idx: &[usize],
+    row_source_indices: Option<&[usize]>,
+    y_traits: &[&[f64]],
+    x_cov: Option<&[f64]>,
+    p_cov: usize,
+    trace_samples: usize,
+    trace_probe_batch: usize,
+    block_rows: usize,
+    std_eps: f64,
+    use_train_maf: bool,
+    max_iter: usize,
+    tol: f64,
+    seed: u64,
+    exact_trace_debug: bool,
+    exact_trace_max_n: usize,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+    row_mean_override: Option<&[f32]>,
+    row_inv_sd_override: Option<&[f32]>,
+    grm_scale_override: Option<f64>,
+    use_fused_2bit: bool,
+) -> Result<Vec<HePcgResult>, String> {
+    if y_traits.is_empty() {
+        return Ok(Vec::new());
+    }
+    if y_traits.len() == 1 {
+        return Ok(vec![he_variance_components_with_source_mode(
+            source,
+            n_samples,
+            row_flip,
+            row_maf,
+            sample_idx,
+            row_source_indices,
+            y_traits[0],
+            x_cov,
+            p_cov,
+            trace_samples,
+            trace_probe_batch,
+            block_rows,
+            std_eps,
+            use_train_maf,
+            max_iter,
+            tol,
+            seed,
+            exact_trace_debug,
+            exact_trace_max_n,
+            pool,
+            row_mean_override,
+            row_inv_sd_override,
+            grm_scale_override,
+            use_fused_2bit,
+        )?]);
+    }
+    let _he_cache_scope = crate::bed2bit_gpu::SharedGpuResidentCacheScope::enter_if_none();
+    if n_samples == 0 {
+        return Err("n_samples must be > 0".to_string());
+    }
+    let m = row_flip.len();
+    if m == 0 {
+        return Err("SNP row count must be > 0".to_string());
+    }
+    if row_maf.len() != m {
+        return Err(format!(
+            "row_maf length mismatch: got {}, expected {m}",
+            row_maf.len()
+        ));
+    }
+    if let Some(row_idx) = row_source_indices {
+        if row_idx.len() != m {
+            return Err(format!(
+                "row source index length mismatch: got {}, expected {m}",
+                row_idx.len()
+            ));
+        }
+        if row_idx.iter().any(|&idx| idx >= source.total_rows()) {
+            return Err("row source index out of bounds".to_string());
+        }
+    } else if source.total_rows() < m {
+        return Err("source row count mismatch".to_string());
+    } else if matches!(source, HeGrmSource::Resident { .. }) && source.total_rows() != m {
+        return Err("resident packed payload size mismatch".to_string());
+    }
+    if sample_idx.is_empty() {
+        return Err("sample_idx must not be empty".to_string());
+    }
+    let n = sample_idx.len();
+    let n_traits = y_traits.len();
+    for (ti, y) in y_traits.iter().enumerate() {
+        if y.len() != n {
+            return Err(format!(
+                "y_traits[{ti}] length mismatch: got {}, expected {n}",
+                y.len()
+            ));
+        }
+        if y.iter().any(|v| !v.is_finite()) {
+            return Err(format!("y_traits[{ti}] contains non-finite values"));
+        }
+    }
+    if x_cov.is_none() && p_cov != 0 {
+        return Err("p_cov > 0 but x_cov is None".to_string());
+    }
+    if x_cov.is_some() && p_cov == 0 {
+        return Err("x_cov provided but p_cov == 0".to_string());
+    }
+    if trace_samples == 0 {
+        return Err("trace_samples must be > 0".to_string());
+    }
+    if trace_probe_batch == 0 {
+        return Err("trace_probe_batch must be > 0".to_string());
+    }
+    if !(std_eps.is_finite() && std_eps > 0.0_f64) {
+        return Err("std_eps must be finite and > 0".to_string());
+    }
+    if row_mean_override.is_some() != row_inv_sd_override.is_some() {
+        return Err("row_mean and row_inv_sd overrides must be provided together".to_string());
+    }
+    if let Some(scale) = grm_scale_override {
+        if !(scale.is_finite() && scale > 0.0) {
+            return Err("grm_scale override must be finite and > 0".to_string());
+        }
+        if row_mean_override.is_none() {
+            return Err("grm_scale override requires row_mean/row_inv_sd overrides".to_string());
+        }
+    }
+    if max_iter == 0 {
+        return Err("max_iter must be > 0".to_string());
+    }
+    if !(tol.is_finite() && tol > 0.0_f64) {
+        return Err("tol must be finite and > 0".to_string());
+    }
+
+    let std_eps32 = std_eps.max(1e-12_f64) as f32;
+    let row_stats = if let (Some(mean), Some(inv_sd)) = (row_mean_override, row_inv_sd_override) {
+        if mean.len() != m || inv_sd.len() != m {
+            return Err(format!(
+                "external row stats length mismatch: row_mean={}, row_inv_sd={}, expected={m}",
+                mean.len(),
+                inv_sd.len()
+            ));
+        }
+        if mean.iter().any(|value| !value.is_finite())
+            || inv_sd
+                .iter()
+                .any(|value| !value.is_finite() || *value < 0.0_f32)
+        {
+            return Err(
+                "external row stats must be finite and row_inv_sd non-negative".to_string(),
+            );
+        }
+        RowStdStats {
+            row_mean: mean.to_vec(),
+            row_inv_sd: inv_sd.to_vec(),
+            m_effective: inv_sd.iter().filter(|&&value| value > 0.0_f32).count(),
+            sample_diag_sum: None,
+        }
+    } else {
+        build_row_standardization_stats_from_source(
+            source,
+            row_flip,
+            row_maf,
+            sample_idx,
+            row_source_indices,
+            block_rows,
+            std_eps32,
+            use_train_maf,
+            false,
+            pool,
+        )?
+    };
+    let m_effective = row_stats.m_effective;
+    if m_effective == 0 {
+        return Err("No effective SNPs after std_eps filtering".to_string());
+    }
+
+    let full_sample_fast = is_identity_indices(sample_idx, n_samples);
+    let m_scale = grm_scale_override.unwrap_or(m_effective as f64) as f32;
+    let projector = CovariateProjector::from_optional_covariates(n, x_cov, p_cov)?;
+    let mut proj_ws = ProjectionWorkspace::new(projector.p);
+    let mut y_f32_list: Vec<Vec<f32>> = Vec::with_capacity(n_traits);
+    let mut y_y_list: Vec<f64> = Vec::with_capacity(n_traits);
+    for y in y_traits {
+        let mut y_proj = y.to_vec();
+        projector.project_vec_f64_in_place(&mut y_proj, &mut proj_ws)?;
+        let y_f32: Vec<f32> = y_proj.iter().map(|v| *v as f32).collect();
+        let y_y = dot_f32_f64(&y_f32, &y_f32);
+        y_f32_list.push(y_f32);
+        y_y_list.push(y_y);
+    }
+
+    let code4_lut = &packed_byte_lut().code4;
+    let mut grm_ws = GrmApplyWorkspace::new();
+    let mut k_diag_sum_squares = 0.0_f64;
+    let mut k_diag_computed = false;
+    let exact_trace_used = exact_trace_debug && n <= exact_trace_max_n.max(1);
+    let batch_cols = trace_probe_batch.max(1);
+    let mut probe_batch = vec![0.0_f32; n.saturating_mul(batch_cols)];
+    let mut kv_batch = vec![0.0_f32; n.saturating_mul(batch_cols)];
+    let mut y_ky_list = vec![0.0_f64; n_traits];
+    let mut tr_k_acc = 0.0_f64;
+    let mut tr_k2_acc = 0.0_f64;
+
+    if use_fused_2bit && !exact_trace_used {
+        // Unified streaming queue: pack trait phenotypes + random probes into `<= batch_cols`
+        // column batches so phenotypes and Hutchinson probes share the exact same BED passes.
+        let mut y_cursor = 0usize;
+        let mut p_cursor = 0usize;
+        while y_cursor < n_traits || p_cursor < trace_samples {
+            let y_take = (n_traits - y_cursor).min(batch_cols);
+            let p_take = (trace_samples - p_cursor).min(batch_cols.saturating_sub(y_take));
+            let cols_use = y_take + p_take;
+            let probe_slice = &mut probe_batch[..n * cols_use];
+            let kv_slice = &mut kv_batch[..n * cols_use];
+            probe_slice.fill(0.0_f32);
+            for yt in 0..y_take {
+                let src = &y_f32_list[y_cursor + yt];
+                for i in 0..n {
+                    probe_slice[i * cols_use + yt] = src[i];
+                }
+            }
+            for pt in 0..p_take {
+                let probe_idx = p_cursor + pt;
+                let mut state =
+                    splitmix64(seed ^ ((probe_idx as u64).wrapping_mul(0x517CC1B727220A95)));
+                for i in 0..n {
+                    state = splitmix64(state);
+                    probe_slice[i * cols_use + (y_take + pt)] =
+                        if (state & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
+                }
+            }
+            projector.project_mat_f32_in_place(probe_slice, cols_use, &mut proj_ws)?;
+            kv_slice.fill(0.0_f32);
+            let diag_target = if !k_diag_computed {
+                k_diag_computed = true;
+                Some(&mut k_diag_sum_squares)
+            } else {
+                None
+            };
+            apply_grm_to_mat_f32_fused_2bit_from_source(
+                source,
+                row_flip,
+                &row_stats.row_mean,
+                &row_stats.row_inv_sd,
+                sample_idx,
+                row_source_indices,
+                block_rows,
+                probe_slice,
+                cols_use,
+                m_scale,
+                pool,
+                None,
+                diag_target,
+                kv_slice,
+            )?;
+            for yt in 0..y_take {
+                let src = &y_f32_list[y_cursor + yt];
+                let mut acc = 0.0_f64;
+                for i in 0..n {
+                    acc += (src[i] as f64) * (kv_slice[i * cols_use + yt] as f64);
+                }
+                y_ky_list[y_cursor + yt] = acc;
+            }
+            if p_take > 0 {
+                projector.project_mat_f32_in_place(kv_slice, cols_use, &mut proj_ws)?;
+                for pt in 0..p_take {
+                    let col = y_take + pt;
+                    let mut trk_one = 0.0_f64;
+                    let mut trk2_one = 0.0_f64;
+                    for i in 0..n {
+                        let z = probe_slice[i * cols_use + col] as f64;
+                        let v = kv_slice[i * cols_use + col] as f64;
+                        trk_one += z * v;
+                        trk2_one += v * v;
+                    }
+                    tr_k_acc += trk_one;
+                    tr_k2_acc += trk2_one;
+                }
+            }
+            y_cursor += y_take;
+            p_cursor += p_take;
+        }
+    } else {
+        // Step A: batch-apply K to all trait phenotypes.
+        let mut y_cursor = 0usize;
+        while y_cursor < n_traits {
+            let y_take = (n_traits - y_cursor).min(batch_cols);
+            let cols_use = if use_fused_2bit { y_take } else { batch_cols };
+            let probe_slice = &mut probe_batch[..n * cols_use];
+            let kv_slice = &mut kv_batch[..n * cols_use];
+            probe_slice.fill(0.0_f32);
+            for yt in 0..y_take {
+                let src = &y_f32_list[y_cursor + yt];
+                for i in 0..n {
+                    probe_slice[i * cols_use + yt] = src[i];
+                }
+            }
+            kv_slice.fill(0.0_f32);
+            let diag_target = if !k_diag_computed {
+                k_diag_computed = true;
+                Some(&mut k_diag_sum_squares)
+            } else {
+                None
+            };
+            if use_fused_2bit {
+                apply_grm_to_mat_f32_fused_2bit_from_source(
+                    source,
+                    row_flip,
+                    &row_stats.row_mean,
+                    &row_stats.row_inv_sd,
+                    sample_idx,
+                    row_source_indices,
+                    block_rows,
+                    probe_slice,
+                    cols_use,
+                    m_scale,
+                    pool,
+                    None,
+                    diag_target,
+                    kv_slice,
+                )?;
+            } else {
+                apply_grm_to_mat_f32_with_workspace_from_source(
+                    source,
+                    n_samples,
+                    row_flip,
+                    &row_stats.row_mean,
+                    &row_stats.row_inv_sd,
+                    sample_idx,
+                    full_sample_fast,
+                    row_source_indices,
+                    block_rows,
+                    probe_slice,
+                    cols_use,
+                    m_scale,
+                    code4_lut,
+                    pool,
+                    &mut grm_ws,
+                    None,
+                    diag_target,
+                    kv_slice,
+                )?;
+            }
+            for yt in 0..y_take {
+                let src = &y_f32_list[y_cursor + yt];
+                let mut acc = 0.0_f64;
+                for i in 0..n {
+                    acc += (src[i] as f64) * (kv_slice[i * cols_use + yt] as f64);
+                }
+                y_ky_list[y_cursor + yt] = acc;
+            }
+            y_cursor += y_take;
+        }
+        // Step B: shared trace estimation (exact or random probes).
+        if exact_trace_used {
+            let mut col_start = 0usize;
+            while col_start < n {
+                let cur = (n - col_start).min(batch_cols);
+                probe_batch.fill(0.0_f32);
+                for t in 0..cur {
+                    probe_batch[(col_start + t) * batch_cols + t] = 1.0_f32;
+                }
+                projector.project_mat_f32_in_place(&mut probe_batch, batch_cols, &mut proj_ws)?;
+                kv_batch.fill(0.0_f32);
+                if use_fused_2bit {
+                    apply_grm_to_mat_f32_fused_2bit_from_source(
+                        source,
+                        row_flip,
+                        &row_stats.row_mean,
+                        &row_stats.row_inv_sd,
+                        sample_idx,
+                        row_source_indices,
+                        block_rows,
+                        &probe_batch,
+                        batch_cols,
+                        m_scale,
+                        pool,
+                        None,
+                        None,
+                        &mut kv_batch,
+                    )?;
+                } else {
+                    apply_grm_to_mat_f32_with_workspace_from_source(
+                        source,
+                        n_samples,
+                        row_flip,
+                        &row_stats.row_mean,
+                        &row_stats.row_inv_sd,
+                        sample_idx,
+                        full_sample_fast,
+                        row_source_indices,
+                        block_rows,
+                        &probe_batch,
+                        batch_cols,
+                        m_scale,
+                        code4_lut,
+                        pool,
+                        &mut grm_ws,
+                        None,
+                        None,
+                        &mut kv_batch,
+                    )?;
+                }
+                projector.project_mat_f32_in_place(&mut kv_batch, batch_cols, &mut proj_ws)?;
+                for t in 0..cur {
+                    let mut trk_one = 0.0_f64;
+                    let mut trk2_one = 0.0_f64;
+                    for i in 0..n {
+                        let z = probe_batch[i * batch_cols + t] as f64;
+                        let v = kv_batch[i * batch_cols + t] as f64;
+                        trk_one += z * v;
+                        trk2_one += v * v;
+                    }
+                    tr_k_acc += trk_one;
+                    tr_k2_acc += trk2_one;
+                }
+                col_start += cur;
+            }
+        } else {
+            let mut b_start = 0usize;
+            while b_start < trace_samples {
+                let cur = (trace_samples - b_start).min(batch_cols);
+                probe_batch.fill(0.0_f32);
+                for t in 0..cur {
+                    let probe_idx = b_start + t;
+                    let mut state =
+                        splitmix64(seed ^ ((probe_idx as u64).wrapping_mul(0x517CC1B727220A95)));
+                    for i in 0..n {
+                        state = splitmix64(state);
+                        probe_batch[i * batch_cols + t] =
+                            if (state & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
+                    }
+                }
+                projector.project_mat_f32_in_place(&mut probe_batch, batch_cols, &mut proj_ws)?;
+                kv_batch.fill(0.0_f32);
+                apply_grm_to_mat_f32_with_workspace_from_source(
+                    source,
+                    n_samples,
+                    row_flip,
+                    &row_stats.row_mean,
+                    &row_stats.row_inv_sd,
+                    sample_idx,
+                    full_sample_fast,
+                    row_source_indices,
+                    block_rows,
+                    &probe_batch,
+                    batch_cols,
+                    m_scale,
+                    code4_lut,
+                    pool,
+                    &mut grm_ws,
+                    None,
+                    None,
+                    &mut kv_batch,
+                )?;
+                projector.project_mat_f32_in_place(&mut kv_batch, batch_cols, &mut proj_ws)?;
+                for t in 0..cur {
+                    let mut trk_one = 0.0_f64;
+                    let mut trk2_one = 0.0_f64;
+                    for i in 0..n {
+                        let z = probe_batch[i * batch_cols + t] as f64;
+                        let v = kv_batch[i * batch_cols + t] as f64;
+                        trk_one += z * v;
+                        trk2_one += v * v;
+                    }
+                    tr_k_acc += trk_one;
+                    tr_k2_acc += trk2_one;
+                }
+                b_start += cur;
+            }
+        }
+    }
+
+    let tr_k = if exact_trace_used {
+        tr_k_acc
+    } else {
+        tr_k_acc / (trace_samples as f64)
+    };
+    let tr_k2 = if exact_trace_used {
+        tr_k2_acc
+    } else {
+        tr_k2_acc / (trace_samples as f64)
+    };
+    if !(tr_k.is_finite() && tr_k > 0.0_f64) {
+        return Err(format!(
+            "estimated Tr(PKP) is invalid: {tr_k}. Try increasing trace_samples."
+        ));
+    }
+    if !(tr_k2.is_finite() && tr_k2 > 0.0_f64) {
+        return Err(format!(
+            "estimated Tr((PKP)^2) is invalid: {tr_k2}. Try increasing trace_samples."
+        ));
+    }
+    let tr_p = projector.tr_p();
+    let tr_k2_floor = (tr_k * tr_k) / tr_p + tr_p * 1e-6_f64;
+    let tr_k2_solve = tr_k2.max(tr_k2_floor);
+    if tr_k2_solve > tr_k2 * 1.05_f64 {
+        return Err(format!(
+            "Tr((PKP)^2) stochastic estimate violates PSD bound too much: raw={tr_k2}, adjusted={tr_k2_solve}. Increase trace_samples."
+        ));
+    }
+    let a00 = tr_k2_solve;
+    let a01 = tr_k;
+    let a11 = tr_p;
+    let mean_k_diag = if m_scale.is_finite() && m_scale > 0.0_f32 && n > 0 {
+        k_diag_sum_squares / (m_scale as f64 * n as f64)
+    } else {
+        f64::NAN
+    };
+
+    let mut results = Vec::with_capacity(n_traits);
+    for ti in 0..n_traits {
+        let b0 = y_ky_list[ti];
+        let b1 = y_y_list[ti];
+        let (sigma_unconstrained_g2, sigma_unconstrained_e2) = he_solve_2x2(a00, a01, a11, b0, b1)?;
+        let (sigma_g2, sigma_e2, nnls_projected, boundary_status) = he_project_nnls_2x2(
+            a00,
+            a01,
+            a11,
+            b0,
+            b1,
+            sigma_unconstrained_g2,
+            sigma_unconstrained_e2,
+        );
+        let rel_res = {
+            let res0 = a00.mul_add(sigma_g2, a01 * sigma_e2) - b0;
+            let res1 = a01.mul_add(sigma_g2, a11 * sigma_e2) - b1;
+            let rhs_norm = (b0 * b0 + b1 * b1).sqrt().max(1e-20_f64);
+            ((res0 * res0 + res1 * res1).sqrt()) / rhs_norm
+        };
+        let converged = rel_res.is_finite() && rel_res <= tol.max(1e-12_f64);
+        let h2 = {
+            let var_g_pheno = sigma_g2 * mean_k_diag;
+            let denom = var_g_pheno + sigma_e2;
+            if var_g_pheno.is_finite()
+                && var_g_pheno >= 0.0_f64
+                && denom.is_finite()
+                && denom > 0.0_f64
+            {
+                var_g_pheno / denom
+            } else {
+                f64::NAN
+            }
+        };
+        let lambda = if sigma_g2.is_finite() && sigma_g2 > 0.0_f64 {
+            sigma_e2 / sigma_g2
+        } else {
+            f64::INFINITY
+        };
+        results.push(HePcgResult {
+            tr_k,
+            tr_p,
+            exact_trace_used,
+            sigma_g2,
+            sigma_e2,
+            h2,
+            converged,
+            iters: 1,
+            rel_res,
+            m_effective,
+            tr_k2,
+            y_ky: b0,
+            y_y: b1,
+            lambda,
+            tr_k2_solve,
+            nnls_projected,
+            boundary_status,
+        });
+    }
+    Ok(results)
+}
+
+
+#[pyfunction]
+#[pyo3(signature = (
+    prefix,
+    train_sample_indices,
+    y_trains,
+    trace_samples=32,
+    trace_probe_batch=64,
+    tol=1e-6_f64,
+    max_iter=32,
+    block_rows=4096,
+    std_eps=1e-12_f64,
+    use_train_maf=true,
+    exact_trace_debug=false,
+    exact_trace_max_n=256,
+    threads=0,
+    seed=20260512_u64,
+    maf=None,
+    row_flip=None,
+    row_source_indices=None,
+    row_mean=None,
+    row_inv_sd=None,
+    grm_scale=None,
+    x_cov=None,
+    blas_threads=0,
+    mmap_window_mb=None
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn he_pcg_bed_batch<'py>(
+    py: Python<'py>,
+    prefix: String,
+    train_sample_indices: PyReadonlyArray1<'py, i64>,
+    y_trains: PyReadonlyArray2<'py, f64>,
+    trace_samples: usize,
+    trace_probe_batch: usize,
+    tol: f64,
+    max_iter: usize,
+    block_rows: usize,
+    std_eps: f64,
+    use_train_maf: bool,
+    exact_trace_debug: bool,
+    exact_trace_max_n: usize,
+    threads: usize,
+    seed: u64,
+    maf: Option<PyReadonlyArray1<'py, f32>>,
+    row_flip: Option<PyReadonlyArray1<'py, bool>>,
+    row_source_indices: Option<PyReadonlyArray1<'py, i64>>,
+    row_mean: Option<PyReadonlyArray1<'py, f32>>,
+    row_inv_sd: Option<PyReadonlyArray1<'py, f32>>,
+    grm_scale: Option<f64>,
+    x_cov: Option<PyReadonlyArray2<'py, f64>>,
+    blas_threads: usize,
+    mmap_window_mb: Option<usize>,
+) -> PyResult<Vec<(
+    f64,
+    f64,
+    f64,
+    bool,
+    usize,
+    f64,
+    usize,
+    f64,
+    f64,
+    f64,
+    f64,
+    f64,
+)>> {
+    let y_view = y_trains.as_array();
+    let (n_traits, n_y_cols) = (y_view.nrows(), y_view.ncols());
+    if n_traits == 0 {
+        return Ok(Vec::new());
+    }
+    let train_idx_i64: Vec<i64> = match crate::stats_common::array_standard_slice(&train_sample_indices) {
+        Ok(s) => s.to_vec(),
+        Err(_) => crate::stats_common::copy_array_standard_layout(&train_sample_indices.as_array()),
+    };
+    if train_idx_i64.len() != n_y_cols {
+        return Err(PyRuntimeError::new_err(format!(
+            "he_pcg_bed_batch: y_trains ncols={} does not match train_sample_indices len={}",
+            n_y_cols,
+            train_idx_i64.len()
+        )));
+    }
+    let n_samples = crate::gfcore::read_fam(&prefix)
+        .map_err(map_err_string_to_py)?
+        .len();
+    if n_samples == 0 {
+        return Err(PyRuntimeError::new_err("No samples found in BED input."));
+    }
+    let mut train_idx = Vec::<usize>::with_capacity(train_idx_i64.len());
+    for &sid in &train_idx_i64 {
+        if sid < 0 || (sid as usize) >= n_samples {
+            return Err(PyRuntimeError::new_err(format!(
+                "he_pcg_bed_batch: train_sample_indices out of range: {sid} (n_samples={n_samples})"
+            )));
+        }
+        train_idx.push(sid as usize);
+    }
+    let row_source_ro = row_source_indices.as_ref().ok_or_else(|| {
+        PyRuntimeError::new_err("he_pcg_bed_batch requires row_source_indices.")
+    })?;
+    let row_source_i64: Vec<i64> = match crate::stats_common::array_standard_slice(row_source_ro) {
+        Ok(s) => s.to_vec(),
+        Err(_) => crate::stats_common::copy_array_standard_layout(&row_source_ro.as_array()),
+    };
+    let mut row_source_vec = Vec::<usize>::with_capacity(row_source_i64.len());
+    for &idx in &row_source_i64 {
+        if idx < 0 {
+            return Err(PyRuntimeError::new_err("row_source_indices must be non-negative."));
+        }
+        row_source_vec.push(idx as usize);
+    }
+    let eff_m = row_source_vec.len();
+    let maf_ro = maf.as_ref().ok_or_else(|| PyRuntimeError::new_err("he_pcg_bed_batch requires maf."))?;
+    let row_flip_ro = row_flip.as_ref().ok_or_else(|| PyRuntimeError::new_err("he_pcg_bed_batch requires row_flip."))?;
+    let maf_vec: Vec<f32> = match crate::stats_common::array_standard_slice(maf_ro) {
+        Ok(s) => s.to_vec(),
+        Err(_) => crate::stats_common::copy_array_standard_layout(&maf_ro.as_array()),
+    };
+    let row_flip_vec: Vec<bool> = match crate::stats_common::array_standard_slice(row_flip_ro) {
+        Ok(s) => s.to_vec(),
+        Err(_) => crate::stats_common::copy_array_standard_layout(&row_flip_ro.as_array()),
+    };
+    let (row_mean_override, row_inv_sd_override): (Option<Vec<f32>>, Option<Vec<f32>>) =
+        match (row_mean.as_ref(), row_inv_sd.as_ref()) {
+            (Some(mean), Some(inv_sd)) => (
+                Some(match crate::stats_common::array_standard_slice(mean) {
+                    Ok(v) => v.to_vec(),
+                    Err(_) => crate::stats_common::copy_array_standard_layout(&mean.as_array()),
+                }),
+                Some(match crate::stats_common::array_standard_slice(inv_sd) {
+                    Ok(v) => v.to_vec(),
+                    Err(_) => crate::stats_common::copy_array_standard_layout(&inv_sd.as_array()),
+                }),
+            ),
+            (None, None) => (None, None),
+            _ => {
+                return Err(PyRuntimeError::new_err(
+                    "he_pcg_bed_batch: row_mean and row_inv_sd must be provided together.",
+                ));
+            }
+        };
+    let y_flat: Vec<f64> = match crate::stats_common::array_standard_slice(&y_trains) {
+        Ok(s) => s.to_vec(),
+        Err(_) => crate::stats_common::copy_array_standard_layout(&y_view),
+    };
+    let (x_cov_train, p_cov): (Option<Vec<f64>>, usize) = if let Some(x_ro) = x_cov {
+        let xv = x_ro.as_array();
+        let (rows, p) = (xv.nrows(), xv.ncols());
+        let xf: Cow<[f64]> = match crate::stats_common::array_standard_slice(&x_ro) {
+            Ok(s) => Cow::Borrowed(s),
+            Err(_) => Cow::Owned(crate::stats_common::copy_array_standard_layout(&xv)),
+        };
+        if rows == n_samples {
+            let mut out = vec![0.0_f64; train_idx.len() * p];
+            for (ri, &sid) in train_idx.iter().enumerate() {
+                out[ri * p..(ri + 1) * p].copy_from_slice(&xf[sid * p..(sid + 1) * p]);
+            }
+            (Some(out), p)
+        } else if rows == train_idx.len() {
+            (Some(xf.as_ref().to_vec()), p)
+        } else {
+            return Err(PyRuntimeError::new_err(format!(
+                "x_cov rows mismatch: got {rows}, expected n_samples={n_samples} or n_train={}",
+                train_idx.len()
+            )));
+        }
+    } else {
+        (None, 0usize)
+    };
+
+    let pool_owned = get_cached_pool(threads)?;
+    let pool_ref = pool_owned.as_ref();
+    let he_results = py
+        .detach(move || {
+            let blas_threads_effective = if blas_threads > 0 {
+                blas_threads.max(1)
+            } else if threads > 0 {
+                threads.max(1)
+            } else {
+                0
+            };
+            let _blas_guard = if blas_threads_effective > 0 {
+                Some(OpenBlasThreadGuard::enter(blas_threads_effective))
+            } else {
+                None
+            };
+            let bytes_per_snp = n_samples.div_ceil(4);
+            let window_rows = if he_fused_2bit_enabled() {
+                he_fused_2bit_packed_row_step(block_rows, bytes_per_snp, row_source_vec.len())
+            } else {
+                block_rows
+            };
+            let window_mb = he_stream_window_mb(window_rows, bytes_per_snp, mmap_window_mb);
+            let matrix = WindowedBedMatrix::open_pread(&prefix, window_mb)?;
+            let mut source = HeGrmSource::Windowed {
+                matrix,
+                bytes_per_snp,
+            };
+            let y_slices: Vec<&[f64]> = (0..n_traits)
+                .map(|t| &y_flat[t * n_y_cols..(t + 1) * n_y_cols])
+                .collect();
+            he_variance_components_batch_with_source_mode(
+                &mut source,
+                n_samples,
+                row_flip_vec.as_slice(),
+                maf_vec.as_slice(),
+                &train_idx,
+                Some(row_source_vec.as_slice()),
+                &y_slices,
+                x_cov_train.as_deref(),
+                p_cov,
+                trace_samples,
+                trace_probe_batch,
+                block_rows,
+                std_eps,
+                use_train_maf,
+                max_iter,
+                tol,
+                seed,
+                exact_trace_debug,
+                exact_trace_max_n,
+                pool_ref,
+                row_mean_override.as_deref(),
+                row_inv_sd_override.as_deref(),
+                grm_scale,
+                he_fused_2bit_enabled(),
+            )
+        })
+        .map_err(map_err_string_to_py)?;
+
+    Ok(he_results
+        .into_iter()
+        .map(|he_res| {
+            (
+                he_res.sigma_g2,
+                he_res.sigma_e2,
+                he_res.h2,
+                he_res.converged,
+                he_res.iters,
+                he_res.rel_res,
+                he_res.m_effective.min(eff_m),
+                he_res.tr_k2,
+                he_res.y_ky,
+                he_res.y_y,
+                he_res.lambda,
+                he_res.tr_k2_solve,
+            )
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5339,5 +6171,115 @@ mod tests {
         drop(src_hyb1);
         drop(src_hyb2);
         std::fs::remove_dir_all(dir).expect("remove temp BED dir");
+    }
+
+    #[test]
+    fn he_variance_components_batch_matches_single_trait_per_trait() {
+        let n_samples = 64usize;
+        let m_total = 128usize;
+        let (packed, bps) = make_synthetic_packed_bed(n_samples, m_total);
+        let row_flip: Vec<bool> = (0..m_total).map(|i| (i % 5) == 0).collect();
+        let row_maf: Vec<f32> = (0..m_total)
+            .map(|i| 0.08 + 0.35 * ((i % 7) as f32 / 6.0))
+            .collect();
+        let sample_idx: Vec<usize> = (0..n_samples).step_by(2).collect();
+        let n_tr = sample_idx.len();
+        let y0: Vec<f64> = (0..n_tr).map(|i| ((i as f64) * 0.21).sin() + 0.1).collect();
+        let y1: Vec<f64> = (0..n_tr).map(|i| ((i as f64) * 0.37).cos() - 0.2).collect();
+        let y2: Vec<f64> = (0..n_tr)
+            .map(|i| ((i as f64) * 0.13).sin() * 2.0 + ((i as f64) * 0.5).cos())
+            .collect();
+        let ys: [&[f64]; 3] = [&y0, &y1, &y2];
+
+        let mut src_batch = HeGrmSource::Resident {
+            packed_flat: &packed,
+            bytes_per_snp: bps,
+        };
+        let batch_out = he_variance_components_batch_with_source_mode(
+            &mut src_batch,
+            n_samples,
+            &row_flip,
+            &row_maf,
+            &sample_idx,
+            None,
+            &ys,
+            None,
+            0,
+            16,
+            16,
+            64,
+            1e-12,
+            true,
+            32,
+            1e-6,
+            20260512,
+            false,
+            256,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .expect("batch HE should succeed");
+        assert_eq!(batch_out.len(), 3);
+
+        for (ti, &y) in ys.iter().enumerate() {
+            let mut src_single = HeGrmSource::Resident {
+                packed_flat: &packed,
+                bytes_per_snp: bps,
+            };
+            let single_out = he_variance_components_with_source_mode(
+                &mut src_single,
+                n_samples,
+                &row_flip,
+                &row_maf,
+                &sample_idx,
+                None,
+                y,
+                None,
+                0,
+                16,
+                16,
+                64,
+                1e-12,
+                true,
+                32,
+                1e-6,
+                20260512,
+                false,
+                256,
+                None,
+                None,
+                None,
+                None,
+                true,
+            )
+            .expect("single HE should succeed");
+            assert!(
+                (batch_out[ti].tr_k2 - single_out.tr_k2).abs() <= 1e-4,
+                "trait {ti} tr_k2 mismatch: batch={} single={}",
+                batch_out[ti].tr_k2,
+                single_out.tr_k2
+            );
+            assert!(
+                (batch_out[ti].y_ky - single_out.y_ky).abs() <= 1e-4,
+                "trait {ti} y_ky mismatch: batch={} single={}",
+                batch_out[ti].y_ky,
+                single_out.y_ky
+            );
+            assert!(
+                (batch_out[ti].sigma_g2 - single_out.sigma_g2).abs() <= 1e-4,
+                "trait {ti} sigma_g2 mismatch: batch={} single={}",
+                batch_out[ti].sigma_g2,
+                single_out.sigma_g2
+            );
+            assert!(
+                (batch_out[ti].sigma_e2 - single_out.sigma_e2).abs() <= 1e-4,
+                "trait {ti} sigma_e2 mismatch: batch={} single={}",
+                batch_out[ti].sigma_e2,
+                single_out.sigma_e2
+            );
+        }
     }
 }

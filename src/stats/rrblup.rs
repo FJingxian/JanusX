@@ -1852,6 +1852,11 @@ fn cpu_2bit_ztz_chunk_multi_rhs(
             6 => dispatch_const_k!(6),
             7 => dispatch_const_k!(7),
             8 => dispatch_const_k!(8),
+            12 => dispatch_const_k!(12),
+            16 => dispatch_const_k!(16),
+            18 => dispatch_const_k!(18),
+            24 => dispatch_const_k!(24),
+            32 => dispatch_const_k!(32),
             _ => {
                 let mut t_buf = vec![0.0_f32; k_act];
                 let mut tv_buf = vec![0.0_f32; 4 * k_act];
@@ -4272,7 +4277,19 @@ fn build_rrblup_dual_nystrom_preconditioners_batch(
     if k_tasks == 0 || m == 0 || n_samples == 0 {
         return Ok(vec![None; k_tasks]);
     }
-    let mut eligible: Vec<(usize, usize, usize)> = Vec::with_capacity(k_tasks);
+    // Group eligible tasks by exact `(train_idx, eff_r)`: all tasks in this batch share the
+    // exact same `row_flip`, `row_mean`, `row_inv_sd`, `packed_row_indices`, and kernel, so
+    // identical `train_idx` yields an identical Nyström eigenspace `(U, mu)` that can be
+    // shared via `Arc` while applying each trait's `lambda_use` independently.
+    struct BasisGroup {
+        rep_task_idx: usize,
+        n_train: usize,
+        eff_r: usize,
+        member_task_indices: Vec<usize>,
+    }
+    let mut basis_groups: Vec<BasisGroup> = Vec::with_capacity(k_tasks);
+    let mut group_map: std::collections::HashMap<(&[usize], usize), usize> =
+        std::collections::HashMap::with_capacity(k_tasks);
     for (c, task) in tasks.iter().enumerate() {
         if !task.lambda_use.is_finite() || task.lambda_use <= 0.0 {
             continue;
@@ -4283,10 +4300,22 @@ fn build_rrblup_dual_nystrom_preconditioners_batch(
         let n_c = task.train_idx.len();
         let eff_r = rank.min(n_c.saturating_sub(1));
         if eff_r > 0 {
-            eligible.push((c, n_c, eff_r));
+            let key = (task.train_idx.as_slice(), eff_r);
+            if let Some(&g_idx) = group_map.get(&key) {
+                basis_groups[g_idx].member_task_indices.push(c);
+            } else {
+                let g_idx = basis_groups.len();
+                group_map.insert(key, g_idx);
+                basis_groups.push(BasisGroup {
+                    rep_task_idx: c,
+                    n_train: n_c,
+                    eff_r,
+                    member_task_indices: vec![c],
+                });
+            }
         }
     }
-    if eligible.is_empty() {
+    if basis_groups.is_empty() {
         return Ok(vec![None; k_tasks]);
     }
 
@@ -4303,6 +4332,7 @@ fn build_rrblup_dual_nystrom_preconditioners_batch(
     }
 
     struct TaskSketch {
+        group_idx: usize,
         task_idx: usize,
         n_train: usize,
         eff_r: usize,
@@ -4323,12 +4353,12 @@ fn build_rrblup_dual_nystrom_preconditioners_batch(
     let mut out: Vec<Option<NystromPreconditioner>> = vec![None; k_tasks];
 
     let mut pos = 0usize;
-    while pos < eligible.len() {
+    while pos < basis_groups.len() {
         let mut sub_bytes = 0usize;
         let mut end = pos;
-        while end < eligible.len() {
-            let (_, n_c, eff_r) = eligible[end];
-            let task_bytes = eff_r.saturating_mul(n_c).saturating_mul(8); // omega_f32 + y_f32
+        while end < basis_groups.len() {
+            let g = &basis_groups[end];
+            let task_bytes = g.eff_r.saturating_mul(g.n_train).saturating_mul(8); // omega_f32 + y_f32
             if end > pos && sub_bytes.saturating_add(task_bytes) > BATCH_SKETCH_BUDGET_BYTES {
                 break;
             }
@@ -4338,22 +4368,27 @@ fn build_rrblup_dual_nystrom_preconditioners_batch(
 
         let mut sketches: Vec<TaskSketch> = Vec::with_capacity(end - pos);
         let mut max_eff_r = 0usize;
-        for &(c, n_c, eff_r) in &eligible[pos..end] {
-            max_eff_r = max_eff_r.max(eff_r);
+        for (offset, g) in basis_groups[pos..end].iter().enumerate() {
+            let g_idx = pos + offset;
+            let c = g.rep_task_idx;
+            max_eff_r = max_eff_r.max(g.eff_r);
             let omega_c_t_f32 = generate_centered_orthonormal_probe_f32(
-                n_c,
-                eff_r,
-                0x4A41_4E55_5358_0001_u64 ^ (c as u64),
+                g.n_train,
+                g.eff_r,
+                // Match the single-task probe. Batch ordering and memory-driven
+                // chunk boundaries must not change the basis for a training set.
+                0x4A41_4E55_5358_0001_u64,
                 pool,
             )?;
             sketches.push(TaskSketch {
+                group_idx: g_idx,
                 task_idx: c,
-                n_train: n_c,
-                eff_r,
+                n_train: g.n_train,
+                eff_r: g.eff_r,
                 lambda_use: tasks[c].lambda_use as f64,
                 omega_c_t_f32,
                 omega_full_t_f32: Vec::new(),
-                y_t_f32: vec![0.0_f32; eff_r * n_c],
+                y_t_f32: vec![0.0_f32; g.eff_r * g.n_train],
             });
         }
         pos = end;
@@ -4701,6 +4736,11 @@ fn build_rrblup_dual_nystrom_preconditioners_batch(
                 sk.lambda_use,
             )?;
             if precond.eff_rank() > 0 {
+                let members = &basis_groups[sk.group_idx].member_task_indices;
+                for &member_idx in &members[1..] {
+                    let member_lam = tasks[member_idx].lambda_use as f64;
+                    out[member_idx] = Some(precond.with_lambda(member_lam)?);
+                }
                 out[sk.task_idx] = Some(precond);
             }
         }
@@ -9371,6 +9411,25 @@ struct BatchPcgTask {
     return_beta: bool,
 }
 
+/// Largest width safe at every chunk offset, including after GPU width reduction.
+/// A global mean reuse factor can undercharge a chunk containing distinct folds.
+fn nystrom_chunk_width(tasks: &[BatchPcgTask], cap_bases: usize) -> usize {
+    let mut width = tasks.len().min(32);
+    if cap_bases >= width {
+        return width;
+    }
+    let mut last = std::collections::HashMap::<&[usize], usize>::new();
+    for (i, task) in tasks.iter().enumerate() {
+        last.insert(task.train_idx.as_slice(), i);
+        if last.len() > cap_bases {
+            let earliest = *last.values().min().unwrap();
+            width = width.min(i - earliest);
+            last.retain(|_, pos| *pos > earliest);
+        }
+    }
+    width
+}
+
 struct BatchPcgSolveOut {
     pred_train: Vec<f64>,
     pred_test: Vec<f64>,
@@ -9736,11 +9795,18 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve(
         .saturating_mul(per_thread_u_col)
         .saturating_add(base_col_bytes)
         .max(1);
+    let cpu_max_k_env = std::env::var("JX_RRBLUP_CPU_BATCH_MAX_K")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(8)
+        .clamp(1, 32);
+    let planned_k = u_cap_k.min(cpu_max_k_env).clamp(1, max_k_hard);
     let host_nystrom_cap_k = if use_batch_nystrom && nystrom_per_task_bytes > 0 {
-        let pcg_vec_reserve = (u_cap_k as u64)
+        let pcg_vec_reserve = (planned_k as u64)
             .saturating_mul(max_task_n_train as u64)
             .saturating_mul(32)
-            .saturating_add(per_col_u_bytes.saturating_mul(u_cap_k as u64));
+            .saturating_add(per_col_u_bytes.saturating_mul(planned_k as u64));
         let max_host_precond_bytes: u64 = match host_budget_avail {
             Some(0) => 0,
             Some(avail) => avail
@@ -9750,17 +9816,17 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve(
             None => 2 * 1024 * 1024 * 1024,
         }
         .min(4 * 1024 * 1024 * 1024);
-        let cap_k = (max_host_precond_bytes / nystrom_per_task_bytes) as usize;
-        if cap_k == 0 {
+        let cap_bases = (max_host_precond_bytes / nystrom_per_task_bytes) as usize;
+        if cap_bases == 0 {
             use_batch_nystrom = false;
-            max_k_hard
+            tasks.len().max(1)
         } else {
-            cap_k
+            nystrom_chunk_width(tasks, cap_bases)
         }
     } else {
-        max_k_hard
+        tasks.len().max(1)
     };
-    let planned_k = u_cap_k.min(host_nystrom_cap_k).clamp(1, max_k_hard);
+    let nystrom_wave_k = host_nystrom_cap_k.clamp(1, tasks.len().max(1));
 
     let mut all_results = Vec::with_capacity(tasks.len());
     let mut q_full = vec![0.0_f32; padded_n.saturating_mul(planned_k)];
@@ -9777,8 +9843,44 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve(
     let mut stream_rel_buf = Vec::<usize>::new();
     let mut stream_compact_buf = Vec::<u8>::new();
 
-    for chunk_tasks in tasks.chunks(planned_k) {
+    for wave_tasks in tasks.chunks(nystrom_wave_k) {
+        let wave_needs_precond = use_batch_nystrom
+            && max_iter > 0
+            && wave_tasks.iter().any(|t| {
+                !t.train_idx.is_empty()
+                    && vec_dot_f32_f64(&t.y_center_f32, &t.y_center_f32) > 0.0
+            });
+        let mut wave_preconds: Vec<Option<NystromPreconditioner>> = if wave_needs_precond {
+            let t_precond = Instant::now();
+            let built = build_rrblup_dual_nystrom_preconditioners_batch(
+                &mut matrix,
+                n_samples,
+                bytes_per_snp,
+                m,
+                row_flip,
+                row_mean,
+                row_inv_sd,
+                packed_row_indices,
+                wave_tasks,
+                pool_ref,
+                None,
+            )?;
+            precond_secs += t_precond.elapsed().as_secs_f64();
+            precond_active_count += built.iter().filter(|p| p.is_some()).count();
+            built
+        } else {
+            vec![None; wave_tasks.len()]
+        };
+        let mut wave_offset = 0usize;
+
+        for chunk_tasks in wave_tasks.chunks(planned_k) {
         let k = chunk_tasks.len();
+        let mut precond_list: Vec<Option<NystromPreconditioner>> =
+            wave_preconds[wave_offset..wave_offset + k]
+                .iter_mut()
+                .map(|p| p.take())
+                .collect();
+        wave_offset += k;
         let mut train_mults: Vec<Vec<u32>> = Vec::with_capacity(k);
         let mut ss_plans: Vec<Option<crate::bed2bit_gpu::Bit2SubsetCountPlan>> =
             Vec::with_capacity(k);
@@ -9795,7 +9897,6 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve(
         let mut ss_captured = false;
 
         let t_cg = stage_timing.then(Instant::now);
-        let mut precond_list: Vec<Option<NystromPreconditioner>> = vec![None; k];
         let mut x_list: Vec<Vec<f32>> = Vec::with_capacity(k);
         let mut r_list: Vec<Vec<f32>> = Vec::with_capacity(k);
         let mut z_list: Vec<Vec<f32>> = Vec::with_capacity(k);
@@ -9867,22 +9968,6 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve(
             };
 
         if !active.is_empty() && use_batch_nystrom {
-            let t_precond = Instant::now();
-            precond_list = build_rrblup_dual_nystrom_preconditioners_batch(
-                &mut matrix,
-                n_samples,
-                bytes_per_snp,
-                m,
-                row_flip,
-                row_mean,
-                row_inv_sd,
-                packed_row_indices,
-                chunk_tasks,
-                pool_ref,
-                None,
-            )?;
-            precond_secs += t_precond.elapsed().as_secs_f64();
-            precond_active_count += precond_list.iter().filter(|p| p.is_some()).count();
             for &c in &active {
                 if let Some(ref mut precond) = precond_list[c] {
                     let b = &r_list[c];
@@ -10616,6 +10701,7 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve(
                 beta: if task.return_beta { beta } else { Vec::new() },
             });
         }
+        }
     }
 
     if stage_timing {
@@ -10631,9 +10717,10 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve(
             "identity".to_string()
         };
         eprintln!(
-            "rrBLUP-PCG(dual-batch) api breakdown k={} chunk_k={} max_iter_done={} gpu_upload=0.000s iter0_ss={:.3}s precond={} pcg_solve={:.3}s recover_beta={:.3}s api_total={:.3}s bed2bit_gpu=cpu_multi_rhs",
+            "rrBLUP-PCG(dual-batch) api breakdown k={} chunk_k={} nystrom_wave_k={} max_iter_done={} gpu_upload=0.000s iter0_ss={:.3}s precond={} pcg_solve={:.3}s recover_beta={:.3}s api_total={:.3}s bed2bit_gpu=cpu_multi_rhs",
             tasks.len(),
             planned_k,
+            nystrom_wave_k,
             max_iters_done,
             iter0_ss_secs,
             precond_tag,
@@ -10865,20 +10952,21 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
             None => 2 * 1024 * 1024 * 1024,
         }
         .min(4 * 1024 * 1024 * 1024);
-        let cap_k = (max_host_precond_bytes / nystrom_per_task_bytes) as usize;
-        if cap_k == 0 {
+        let cap_bases = (max_host_precond_bytes / nystrom_per_task_bytes) as usize;
+        if cap_bases == 0 {
             use_batch_nystrom = false;
             32usize
         } else {
-            cap_k
+            nystrom_chunk_width(tasks, cap_bases)
         }
     } else {
         32usize
     };
     let nystrom_unified_overhead = |cand_k: usize| -> u64 {
         if use_batch_nystrom && is_unified_mem_gpu && nystrom_per_task_bytes > 0 {
+            let est_bases = cand_k.min(tasks.len()).max(1);
             nystrom_per_task_bytes
-                .saturating_mul(cand_k as u64)
+                .saturating_mul(est_bases as u64)
                 .saturating_add(nystrom_sketch_peak_bytes)
         } else {
             0

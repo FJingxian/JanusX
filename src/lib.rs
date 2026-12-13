@@ -250,7 +250,7 @@ use gwas_unified::{
 };
 
 use gwriter::{HmpStreamWriter, PgenStreamWriter, PlinkStreamWriter, VcfStreamWriter};
-use he::he_pcg_bed;
+use he::{he_pcg_bed, he_pcg_bed_batch};
 use heritability::{prepare_sparse_onehot_blup_cache, SparseOneHotBlupCache};
 use hgwas::{
     grm_jhibd_f32, grm_jhibd_f32_to_npy, hgwas_grm_from_jhibd_f64, hgwas_inspect_jhibd,
@@ -805,6 +805,7 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cross_grm_times_alpha_packed_f64, m)?)?;
     m.add_function(wrap_pyfunction!(packed_malpha_f64, m)?)?;
     m.add_function(wrap_pyfunction!(he_pcg_bed, m)?)?;
+    m.add_function(wrap_pyfunction!(he_pcg_bed_batch, m)?)?;
     m.add_function(wrap_pyfunction!(prepare_sparse_onehot_blup_cache, m)?)?;
     m.add_function(wrap_pyfunction!(splmm_assoc_pcg_bed, m)?)?;
     m.add_function(wrap_pyfunction!(splmm_assoc_pcg_bed_to_tsv, m)?)?;

@@ -1542,14 +1542,14 @@ pub(crate) struct NystromPreconditioner {
     lambda: f64,
     inv_lambda_f64: f64,
     inv_lambda_f32: f32,
-    /// Descending Nyström eigenvalues `mu_k > 0`, length `eff_r`.
-    mu: Vec<f64>,
+    /// Descending Nyström eigenvalues `mu_k > 0`, length `eff_r` (shared across traits with same basis).
+    mu: std::sync::Arc<Vec<f64>>,
     /// `mu_k / (mu_k + lambda)` in f64/f32, length `eff_r`.
     weights_f64: Vec<f64>,
     weights_f32: Vec<f32>,
-    /// Orthonormal eigenvectors stored row-major as `eff_r x n` (`U^T`).
-    u_t_f64: Vec<f64>,
-    u_t_f32: Vec<f32>,
+    /// Orthonormal eigenvectors stored row-major as `eff_r x n` (`U^T`), shared via `Arc`.
+    u_t_f64: std::sync::Arc<Vec<f64>>,
+    u_t_f32: std::sync::Arc<Vec<f32>>,
     /// Reusable scratch buffer of length `eff_r`.
     work_f64: Vec<f64>,
     work_f32: Vec<f32>,
@@ -1606,11 +1606,11 @@ impl NystromPreconditioner {
                 lambda,
                 inv_lambda_f64: 1.0 / lambda,
                 inv_lambda_f32: (1.0 / lambda) as f32,
-                mu: Vec::new(),
+                mu: std::sync::Arc::new(Vec::new()),
                 weights_f64: Vec::new(),
                 weights_f32: Vec::new(),
-                u_t_f64: Vec::new(),
-                u_t_f32: Vec::new(),
+                u_t_f64: std::sync::Arc::new(Vec::new()),
+                u_t_f32: std::sync::Arc::new(Vec::new()),
                 work_f64: Vec::new(),
                 work_f32: Vec::new(),
             });
@@ -1662,11 +1662,11 @@ impl NystromPreconditioner {
                 lambda,
                 inv_lambda_f64: 1.0 / lambda,
                 inv_lambda_f32: (1.0 / lambda) as f32,
-                mu: Vec::new(),
+                mu: std::sync::Arc::new(Vec::new()),
                 weights_f64: Vec::new(),
                 weights_f32: Vec::new(),
-                u_t_f64: Vec::new(),
-                u_t_f32: Vec::new(),
+                u_t_f64: std::sync::Arc::new(Vec::new()),
+                u_t_f32: std::sync::Arc::new(Vec::new()),
                 work_f64: Vec::new(),
                 work_f32: Vec::new(),
             });
@@ -1754,11 +1754,11 @@ impl NystromPreconditioner {
                 lambda,
                 inv_lambda_f64: 1.0 / lambda,
                 inv_lambda_f32: (1.0 / lambda) as f32,
-                mu: Vec::new(),
+                mu: std::sync::Arc::new(Vec::new()),
                 weights_f64: Vec::new(),
                 weights_f32: Vec::new(),
-                u_t_f64: Vec::new(),
-                u_t_f32: Vec::new(),
+                u_t_f64: std::sync::Arc::new(Vec::new()),
+                u_t_f32: std::sync::Arc::new(Vec::new()),
                 work_f64: Vec::new(),
                 work_f32: Vec::new(),
             });
@@ -1806,11 +1806,11 @@ impl NystromPreconditioner {
             lambda,
             inv_lambda_f64: 1.0 / lambda,
             inv_lambda_f32: (1.0 / lambda) as f32,
-            mu,
+            mu: std::sync::Arc::new(mu),
             weights_f64,
             weights_f32,
-            u_t_f64,
-            u_t_f32,
+            u_t_f64: std::sync::Arc::new(u_t_f64),
+            u_t_f32: std::sync::Arc::new(u_t_f32),
             work_f64: vec![0.0_f64; eff_r],
             work_f32: vec![0.0_f32; eff_r],
         })
@@ -1827,8 +1827,40 @@ impl NystromPreconditioner {
         lambda: f64,
     ) -> Result<Self, String> {
         let mut precond = Self::from_sketch_owned(omega_t, y_t, n, r, lambda)?;
-        precond.u_t_f64 = Vec::new();
+        precond.u_t_f64 = std::sync::Arc::new(Vec::new());
         Ok(precond)
+    }
+
+    /// Creates a lightweight sibling preconditioner sharing the exact same `Arc` eigenvector
+    /// basis (`U^T` and `mu`) with a different `lambda` in `O(eff_r)` time and zero basis copy.
+    pub(crate) fn with_lambda(&self, lambda: f64) -> Result<Self, String> {
+        if !lambda.is_finite() || lambda <= 0.0 {
+            return Err(format!(
+                "NystromPreconditioner::with_lambda requires finite lambda > 0, got {lambda}"
+            ));
+        }
+        let weights_f64: Vec<f64> = self.mu.iter().map(|&m| m / (m + lambda)).collect();
+        let weights_f32: Vec<f32> = weights_f64.iter().map(|&w| w as f32).collect();
+        Ok(Self {
+            n: self.n,
+            eff_r: self.eff_r,
+            lambda,
+            inv_lambda_f64: 1.0 / lambda,
+            inv_lambda_f32: (1.0 / lambda) as f32,
+            mu: std::sync::Arc::clone(&self.mu),
+            weights_f64,
+            weights_f32,
+            u_t_f64: std::sync::Arc::clone(&self.u_t_f64),
+            u_t_f32: std::sync::Arc::clone(&self.u_t_f32),
+            work_f64: vec![0.0_f64; self.eff_r],
+            work_f32: vec![0.0_f32; self.eff_r],
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_basis_with(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.u_t_f32, &other.u_t_f32)
+            && std::sync::Arc::ptr_eq(&self.mu, &other.mu)
     }
 
     #[inline]
@@ -2092,5 +2124,64 @@ mod tests {
             max_diff < 1e-5,
             "Solutions differ too much: max_diff={max_diff}"
         );
+    }
+
+    #[test]
+    fn nystrom_with_lambda_shares_arc_basis_and_matches_fresh_build() {
+        let n = 48usize;
+        let rank_k = 8usize;
+        let r = 12usize;
+        let mut a = vec![0.0_f64; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                let mut s = 0.0_f64;
+                for c in 0..rank_k {
+                    let wi = (((i + 1) * (c + 3)) as f64 * 0.23).sin();
+                    let wj = (((j + 1) * (c + 3)) as f64 * 0.23).sin();
+                    s += ((rank_k - c) as f64 * 10.0) * wi * wj;
+                }
+                a[i * n + j] = s;
+            }
+        }
+        let mut omega_t = vec![0.0_f64; r * n];
+        let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+        for v in omega_t.iter_mut() {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *v = (((state >> 11) as f64) / ((1u64 << 53) as f64)) * 2.0 - 1.0;
+        }
+        let mut y_t = vec![0.0_f64; r * n];
+        for k in 0..r {
+            for i in 0..n {
+                let mut acc = 0.0_f64;
+                for j in 0..n {
+                    acc += a[i * n + j] * omega_t[k * n + j];
+                }
+                y_t[k * n + i] = acc;
+            }
+        }
+        let base = NystromPreconditioner::from_sketch_owned_f32_only(
+            omega_t.clone(),
+            y_t.clone(),
+            n,
+            r,
+            0.25,
+        )
+        .expect("base build");
+        let mut sibling = base.with_lambda(3.5).expect("sibling with_lambda");
+        assert!(base.shares_basis_with(&sibling), "sibling must share Arc basis");
+        let mut fresh = NystromPreconditioner::from_sketch_owned_f32_only(omega_t, y_t, n, r, 3.5)
+            .expect("fresh build");
+
+        let rhs: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.37).cos()).collect();
+        let mut out_sib = vec![0.0_f32; n];
+        let mut out_fresh = vec![0.0_f32; n];
+        sibling.apply(&rhs, &mut out_sib).expect("sibling apply");
+        fresh.apply(&rhs, &mut out_fresh).expect("fresh apply");
+        let max_diff = out_sib
+            .iter()
+            .zip(out_fresh.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_diff < 1e-6, "with_lambda mismatch: max_diff={max_diff}");
     }
 }

@@ -6335,6 +6335,7 @@ def _estimate_rrblup_lambda_subsample_reml(
     n_jobs: int,
     cfg: dict[str, typing.Any] | None,
     progress_hook: typing.Callable[[str, dict[str, typing.Any]], None] | None = None,
+    precomputed_he_out: tuple[typing.Any, ...] | None = None,
 ) -> dict[str, typing.Any]:
     cfg_use = cfg or {}
     y_vec = np.asarray(y_train, dtype=np.float64).reshape(-1)
@@ -6719,49 +6720,43 @@ def _estimate_rrblup_lambda_subsample_reml(
                 he_threads=int(he_thread_spec["he_threads"]),
             )
             try:
-                with runtime_thread_stage(
-                    blas_threads=int(he_thread_spec["blas_threads"]),
-                    rayon_threads=int(he_thread_spec["rayon_threads"]),
-                ):
-                    he_row_mean, he_row_inv_sd = _ensure_packed_rrblup_operator_stats_cached(
-                        packed_ctx,
-                        operator_mode,
-                        std_eps=float(std_eps),
-                        sample_indices=train_abs,
-                        std_mode=rr_std_mode,
+                if precomputed_he_out is not None:
+                    he_out = tuple(precomputed_he_out)
+                    _emit_he_call_path(
+                        "metadata_stream_batch",
+                        "he_pcg_bed_batch",
                     )
-                    he_call_kwargs = dict(
-                        trace_samples=int(he_trace_samples),
-                        trace_probe_batch=int(he_trace_probe_batch),
-                        tol=float(he_tol),
-                        max_iter=int(he_max_iter),
-                        block_rows=int(he_block_rows),
-                        std_eps=float(std_eps),
-                        use_train_maf=bool(he_use_train_maf),
-                        threads=int(he_thread_spec["he_threads"]),
+                else:
+                    with runtime_thread_stage(
                         blas_threads=int(he_thread_spec["blas_threads"]),
-                        seed=int(he_seed),
-                        maf=maf_arg,
-                        row_flip=row_flip_arg,
-                        row_mean=he_row_mean,
-                        row_inv_sd=he_row_inv_sd,
-                        grm_scale=float(m_scale),
-                    )
-                    he_call_kwargs["row_source_indices"] = row_source_indices_arg
-                    he_call_kwargs["mmap_window_mb"] = int(he_mmap_window_mb)
-                    try:
-                        he_out = _jxrs.he_pcg_bed(  # type: ignore[union-attr]
-                            source_prefix,
-                            train_abs,
-                            y_vec,
-                            **he_call_kwargs,
+                        rayon_threads=int(he_thread_spec["rayon_threads"]),
+                    ):
+                        he_row_mean, he_row_inv_sd = _ensure_packed_rrblup_operator_stats_cached(
+                            packed_ctx,
+                            operator_mode,
+                            std_eps=float(std_eps),
+                            sample_indices=train_abs,
+                            std_mode=rr_std_mode,
                         )
-                        _emit_he_call_path(
-                            str(he_call_path),
-                            str(he_call_api),
+                        he_call_kwargs = dict(
+                            trace_samples=int(he_trace_samples),
+                            trace_probe_batch=int(he_trace_probe_batch),
+                            tol=float(he_tol),
+                            max_iter=int(he_max_iter),
+                            block_rows=int(he_block_rows),
+                            std_eps=float(std_eps),
+                            use_train_maf=bool(he_use_train_maf),
+                            threads=int(he_thread_spec["he_threads"]),
+                            blas_threads=int(he_thread_spec["blas_threads"]),
+                            seed=int(he_seed),
+                            maf=maf_arg,
+                            row_flip=row_flip_arg,
+                            row_mean=he_row_mean,
+                            row_inv_sd=he_row_inv_sd,
+                            grm_scale=float(m_scale),
                         )
-                    except TypeError:
-                        he_call_kwargs.pop("blas_threads", None)
+                        he_call_kwargs["row_source_indices"] = row_source_indices_arg
+                        he_call_kwargs["mmap_window_mb"] = int(he_mmap_window_mb)
                         try:
                             he_out = _jxrs.he_pcg_bed(  # type: ignore[union-attr]
                                 source_prefix,
@@ -6771,20 +6766,33 @@ def _estimate_rrblup_lambda_subsample_reml(
                             )
                             _emit_he_call_path(
                                 str(he_call_path),
-                                "kwargs_no_blas_threads",
-                                note="extension_missing_he_blas_threads_kw",
+                                str(he_call_api),
                             )
-                        except TypeError as ex:
-                            _emit_he_call_path(
-                                "metadata_stream",
-                                "kwargs_missing_stream_signature",
-                                note="extension_missing_stream_he_signature",
-                            )
-                            raise RuntimeError(
-                                "The installed JanusX extension lacks the metadata row-map "
-                                "HE signature; rebuild/reinstall JanusX. Legacy prefix reload "
-                                "is disabled because it can load the full BED payload."
-                            ) from ex
+                        except TypeError:
+                            he_call_kwargs.pop("blas_threads", None)
+                            try:
+                                he_out = _jxrs.he_pcg_bed(  # type: ignore[union-attr]
+                                    source_prefix,
+                                    train_abs,
+                                    y_vec,
+                                    **he_call_kwargs,
+                                )
+                                _emit_he_call_path(
+                                    str(he_call_path),
+                                    "kwargs_no_blas_threads",
+                                    note="extension_missing_he_blas_threads_kw",
+                                )
+                            except TypeError as ex:
+                                _emit_he_call_path(
+                                    "metadata_stream",
+                                    "kwargs_missing_stream_signature",
+                                    note="extension_missing_stream_he_signature",
+                                )
+                                raise RuntimeError(
+                                    "The installed JanusX extension lacks the metadata row-map "
+                                    "HE signature; rebuild/reinstall JanusX. Legacy prefix reload "
+                                    "is disabled because it can load the full BED payload."
+                                ) from ex
             finally:
                 if he_debug_mode:
                     he_rss_after = _get_process_rss_bytes()
@@ -11962,6 +11970,24 @@ def _run_method_task(
                 dtype=np.int64,
             )
     rrblup_batch_precomputed: dict[tuple[str, int], tuple] = {}
+    fold1_lambda_auto_precomputed: dict[str, typing.Any] | None = None
+    final_lambda_auto_precomputed: dict[str, typing.Any] | None = None
+    if method == "rrBLUP" and isinstance(packed_method_ctx, dict):
+        _mt_pre = packed_method_ctx.get("__rrblup_multi_trait_precomputed__", None)
+        if isinstance(_mt_pre, dict):
+            _mt_batch_map = _mt_pre.get("batch_precomputed", None)
+            if isinstance(_mt_batch_map, dict) and len(_mt_batch_map) > 0:
+                rrblup_batch_precomputed.update(_mt_batch_map)
+            _mt_lam_info = _mt_pre.get("lambda_auto_info", None)
+            _mt_sel_lam = _mt_pre.get("selected_lambda_raw", None)
+            if cv_splits is not None:
+                if isinstance(_mt_lam_info, dict):
+                    fold1_lambda_auto_precomputed = dict(_mt_lam_info)
+                if _mt_sel_lam is not None and np.isfinite(float(_mt_sel_lam)):
+                    rrblup_cv_selected = {"lambda_value": float(_mt_sel_lam)}
+            else:
+                if isinstance(_mt_lam_info, dict):
+                    final_lambda_auto_precomputed = dict(_mt_lam_info)
 
     class _PcgBatchFailure(RuntimeError):
         """A solver failure must not silently retry through a different memory plan."""
@@ -12199,7 +12225,6 @@ def _run_method_task(
                     flush=True,
                 )
 
-    fold1_lambda_auto_precomputed: dict[str, typing.Any] | None = None
     if cv_splits is not None:
         cv_total = int(max(1, len(cv_splits)))
         if (
@@ -13231,6 +13256,7 @@ def _run_method_task(
             bayes_posterior=bayes_posterior,
             model_state=model_state_call,
             _rrblup_pcg_precomputed_out=rrblup_batch_precomputed.get(("final", 0)),
+            _rrblup_lambda_auto_precomputed=final_lambda_auto_precomputed,
         )
         _emit_stage("fit_end", method=str(method), elapsed=float(max(0.0, time.time() - _t_fit_stage)))
         _emit_stage("predict_start", method=str(method))
@@ -20029,6 +20055,599 @@ def _resolve_gs_pipeline_paths(
     return gfile, outprefix, gs_model_dir, log_path
 
 
+def _resolve_rrblup_multi_trait_wave_size(
+    *,
+    n_samples: int,
+    n_markers: int,
+    cv_enabled: bool,
+    cv_n_splits: int,
+    save_model_artifact: bool,
+    total_traits: int,
+) -> int:
+    """Compute bounded trait wave size so Python/Rust multi-trait queues stay memory-capped."""
+    if total_traits < 2:
+        return 0
+    if os.getenv("JX_RRBLUP_MULTI_TRAIT_BATCH", "1").strip().lower() in {"0", "false", "off", "no"}:
+        return 0
+    # An override may narrow the wave, never bypass the queue or RHS limits.
+    raw_override = os.getenv("JX_RRBLUP_MULTI_TRAIT_WAVE_SIZE", "").strip()
+    if raw_override != "":
+        try:
+            override_n = int(raw_override)
+            if override_n < 2:
+                return 0
+            total_traits = min(total_traits, override_n)
+        except ValueError:
+            pass
+
+    tasks_per_trait = (int(max(1, cv_n_splits)) if cv_enabled else 0) + 1
+    # Retained per-trait queue + output footprint (train/test indices + y + predictions + optional beta).
+    per_trait_bytes = max(
+        1 * 1024 * 1024,
+        int(tasks_per_trait) * int(max(1, n_samples)) * 48
+        + (int(max(0, n_markers)) * 8 if save_model_artifact else 0),
+    )
+    try:
+        from janusx.script._common.memory import detect_available_host_memory_bytes
+        avail_bytes, _limit_bytes, _rss_bytes = detect_available_host_memory_bytes()
+    except Exception:
+        avail_bytes = None
+    if avail_bytes is None:
+        wave_budget_bytes = 512 * 1024 * 1024
+    elif avail_bytes <= 0:
+        return 0
+    else:
+        ten_pct = int(avail_bytes) // 10
+        if int(avail_bytes) < 64 * 1024 * 1024:
+            wave_budget_bytes = ten_pct
+        else:
+            wave_budget_bytes = min(1024 * 1024 * 1024, max(64 * 1024 * 1024, ten_pct))
+    if wave_budget_bytes < per_trait_bytes:
+        return 0
+    max_by_mem = max(1, int(wave_budget_bytes // per_trait_bytes))
+    max_by_rhs = 64 // tasks_per_trait
+    wave_size = min(int(total_traits), int(max_by_mem), int(max_by_rhs))
+    return int(wave_size) if wave_size >= 2 else 0
+
+
+def _precompute_rrblup_multi_trait_batch(
+    *,
+    pheno: pd.DataFrame,
+    samples: np.ndarray,
+    methods: list[str],
+    packed_lmm_ctx: dict[str, typing.Any] | None,
+    use_packed_lmm: bool,
+    model_mode: bool,
+    hash_gblup_only_mode: bool,
+    ibd_mode: bool,
+    cv_enabled: bool,
+    cv_n_splits: int,
+    seed: int,
+    n_jobs: int,
+    rrblup_solver: str,
+    rrblup_cfg: dict[str, typing.Any],
+    limit_predtrain: int | None,
+    save_model_artifact: bool,
+    logger: logging.Logger | None = None,
+    trait_names: typing.Sequence[typing.Any] | None = None,
+) -> dict[str, dict[str, typing.Any]]:
+    """Jointly precompute HE variance components and multi-RHS PCG across eligible rrBLUP traits.
+
+    Strictly preserves zero phenotype imputation: traits share HE random probes and BED
+    streaming passes only when their exact training sample indices, operator mode, and
+    standardization mode match. All eligible traits in the current wave x CV folds (+ final fits)
+    are dispatched in a single joint PCG batch call so Rust shares BED I/O and Nyström
+    eigenspaces across identical training masks while bounding queue memory and RHS width.
+    """
+    if os.getenv("JX_RRBLUP_MULTI_TRAIT_BATCH", "1").strip().lower() in {"0", "false", "off", "no"}:
+        return {}
+    if os.getenv("JX_RRBLUP_PCG_BATCH", "1").strip().lower() in {"0", "false", "off", "no"}:
+        return {}
+    if os.getenv("JX_RRBLUP_PCG_SPACE", "dual").strip().lower() != "dual":
+        return {}
+    if os.getenv("JX_RRBLUP_PCG_DUAL_FUSED", "1").strip().lower() in {"0", "false", "off", "no"}:
+        return {}
+    target_traits = list(pheno.columns) if trait_names is None else list(trait_names)
+    if (
+        (not use_packed_lmm)
+        or (packed_lmm_ctx is None)
+        or model_mode
+        or hash_gblup_only_mode
+        or ibd_mode
+        or (_jxrs is None)
+        or (len(target_traits) < 2)
+    ):
+        return {}
+    if not any((str(m) == "rrBLUP") or _is_blup_method(str(m)) for m in methods):
+        return {}
+    if _resolve_rrblup_standardized_mode(rrblup_cfg) == "strict_train":
+        return {}
+
+    n_snp_active = int(_packed_ctx_active_rows(packed_lmm_ctx))
+    if n_snp_active <= 0:
+        return {}
+    packed_n_samples = int(packed_lmm_ctx.get("n_samples", 0) or 0)
+    if packed_n_samples <= 0:
+        return {}
+    source_prefix = str(packed_lmm_ctx.get("source_prefix", "") or "").strip()
+    if source_prefix == "":
+        return {}
+
+    want_export = bool(
+        bool(save_model_artifact) and _is_binary_jxmodel_artifact_supported("rrBLUP")
+    )
+    has_direct_rrblup = any(str(m) == "rrBLUP" for m in methods)
+
+    eligible_traits: list[dict[str, typing.Any]] = []
+    for trait_name in target_traits:
+        p = pd.to_numeric(pheno[trait_name], errors="coerce")
+        p_values = np.asarray(p.to_numpy(dtype=float), dtype=float)
+        namark = ~np.isfinite(p_values)
+        train_id_set = set(p.index[~namark])
+        trainmask = np.fromiter(
+            (x in train_id_set for x in samples), dtype=bool, count=len(samples)
+        )
+        testmask = ~trainmask
+        train_sample_idx = np.ascontiguousarray(
+            np.flatnonzero(trainmask).astype(np.int64, copy=False), dtype=np.int64
+        )
+        test_sample_idx = np.ascontiguousarray(
+            np.flatnonzero(testmask).astype(np.int64, copy=False), dtype=np.int64
+        )
+        if int(train_sample_idx.shape[0]) <= 1:
+            continue
+        y_all = np.ascontiguousarray(
+            p.loc[samples[trainmask]].to_numpy(dtype=np.float64).reshape(-1),
+            dtype=np.float64,
+        )
+        if int(y_all.shape[0]) != int(train_sample_idx.shape[0]):
+            continue
+
+        eff_rr_solver = str(rrblup_solver)
+        eff_rr_cfg = dict(rrblup_cfg)
+        if not has_direct_rrblup:
+            dispatch = resolve_blup_dispatch(
+                n_samples=int(train_sample_idx.shape[0]),
+                n_markers=int(n_snp_active),
+            )
+            if str(dispatch.effective_method) != "rrBLUP":
+                continue
+            eff_rr_solver = str(dispatch.rrblup_solver or eff_rr_solver)
+            if dispatch.rrblup_exact_backend is not None:
+                eff_rr_cfg["exact_backend"] = str(dispatch.rrblup_exact_backend)
+
+        cv_splits_t = None
+        if cv_enabled:
+            cv_splits_t = build_cv_splits(
+                n_samples=int(train_sample_idx.shape[0]),
+                n_splits=int(cv_n_splits),
+                seed=int(seed),
+            )
+        has_ext_test = bool(int(test_sample_idx.shape[0]) > 0)
+        solver_n_train_list: list[int] = []
+        if cv_splits_t is not None:
+            solver_n_train_list.extend(
+                int(np.asarray(tr_idx, dtype=np.int64).reshape(-1).shape[0])
+                for _, tr_idx in cv_splits_t
+            )
+        if has_ext_test or want_export:
+            solver_n_train_list.append(int(train_sample_idx.shape[0]))
+        if len(solver_n_train_list) == 0:
+            continue
+        resolved_solvers = {
+            _resolve_rrblup_solver(
+                solver=eff_rr_solver,
+                n_train=int(n_tr),
+                n_snp=int(n_snp_active),
+                cfg=eff_rr_cfg,
+            )
+            for n_tr in solver_n_train_list
+        }
+        if resolved_solvers != {"pcg"}:
+            continue
+
+        op_mode = _resolve_rrblup_operator_mode(eff_rr_cfg)
+        std_mode = _resolve_rrblup_standardized_mode(eff_rr_cfg)
+        if std_mode == "strict_train":
+            continue
+        batch_fn_name = "rrblupc_pcg_bed_batch" if op_mode == "centered" else "rrblup_pcg_bed_batch"
+        if getattr(_jxrs, batch_fn_name, None) is None:
+            continue
+
+        lam_auto = _cfg_truthy(eff_rr_cfg.get("lambda_auto", "on"), default=True)
+        if cv_splits_t is not None:
+            f1_tr_local = np.asarray(cv_splits_t[0][1], dtype=np.int64).reshape(-1)
+            he_train_abs = np.ascontiguousarray(train_sample_idx[f1_tr_local], dtype=np.int64)
+            he_y = np.ascontiguousarray(y_all[f1_tr_local], dtype=np.float64)
+        else:
+            he_train_abs = train_sample_idx
+            he_y = y_all
+
+        eligible_traits.append(
+            {
+                "trait_name": str(trait_name),
+                "train_sample_idx": train_sample_idx,
+                "test_sample_idx": test_sample_idx,
+                "y_all": y_all,
+                "cv_splits": cv_splits_t,
+                "eff_rr_cfg": eff_rr_cfg,
+                "operator_mode": op_mode,
+                "std_mode": std_mode,
+                "lam_auto": bool(lam_auto),
+                "has_ext_test": bool(has_ext_test),
+                "he_train_abs": he_train_abs,
+                "he_y": he_y,
+                "he_group_key": (he_train_abs.tobytes(), str(op_mode), str(std_mode)),
+                "lambda_auto_info": None,
+                "selected_lambda_raw": None,
+            }
+        )
+
+    if len(eligible_traits) < 2:
+        return {}
+
+    # Step B: Shared HE variance component estimation per exact (train_idx, op_mode, std_mode) group.
+    he_groups: dict[tuple[bytes, str, str], list[dict[str, typing.Any]]] = {}
+    for item in eligible_traits:
+        if item["lam_auto"]:
+            he_groups.setdefault(item["he_group_key"], []).append(item)
+        else:
+            item["selected_lambda_raw"] = float(item["eff_rr_cfg"].get("lambda_value", 1.0))
+
+    he_batch_fn = getattr(_jxrs, "he_pcg_bed_batch", None)
+    shared_he_groups_used = 0
+    for group_items in he_groups.values():
+        rep = group_items[0]
+        cfg_he = dict(rep["eff_rr_cfg"])
+        rr_strat = str(cfg_he.get("lambda_auto_strategy", "he_first")).strip().lower()
+        if rr_strat not in {"he_first", "he_only", "reml_first"}:
+            rr_strat = "he_first"
+        cfg_he["he_enable"] = "on" if rr_strat in {"he_first", "he_only"} else "off"
+        he_train_abs = rep["he_train_abs"]
+        n_he_train = int(he_train_abs.shape[0])
+        large_cutoff = int(max(2, int(cfg_he.get("lambda_large_cutoff", 15_000))))
+        small_sample_force_grm_reml = bool(n_he_train < large_cutoff)
+        can_use_he_batch = bool(
+            len(group_items) >= 2
+            and he_batch_fn is not None
+            and rr_strat in {"he_first", "he_only"}
+            and not (rr_strat == "he_first" and small_sample_force_grm_reml)
+        )
+        precomputed_he_outs: list[tuple[typing.Any, ...] | None] = [None] * len(group_items)
+        if can_use_he_batch:
+            try:
+                std_eps_he = float(max(np.finfo(np.float32).eps, float(cfg_he.get("pcg_std_eps", 1e-12))))
+                op_mode_he = str(rep["operator_mode"])
+                std_mode_he = str(rep["std_mode"])
+                maf_all = np.asarray(
+                    packed_lmm_ctx.get("maf", np.asarray([], dtype=np.float32)), dtype=np.float64
+                ).reshape(-1)
+                site_keep_raw = packed_lmm_ctx.get("site_keep", None)
+                if site_keep_raw is not None and int(maf_all.size) > 0:
+                    site_keep_arr = np.asarray(site_keep_raw, dtype=bool).reshape(-1)
+                    maf_use = maf_all[site_keep_arr] if int(site_keep_arr.size) == int(maf_all.size) else maf_all
+                else:
+                    maf_use = maf_all
+                _m_eff_he, m_scale_he = _rrblup_operator_maf_stats(maf_use, float(std_eps_he), op_mode_he)
+                he_trace_samples = int(
+                    max(8, int(cfg_he.get("he_trace_samples", cfg_he.get("pcg_he_trace_samples", 64))))
+                )
+                he_trace_probe_batch = int(
+                    min(
+                        max(1, int(cfg_he.get("he_trace_probe_batch", cfg_he.get("pcg_he_trace_probe_batch", min(64, he_trace_samples))))),
+                        max(1, he_trace_samples),
+                    )
+                )
+                he_block_rows = int(
+                    max(1, int(cfg_he.get("he_block_rows", cfg_he.get("pcg_block_rows", cfg_he.get("snp_block_size", 4096)))))
+                )
+                he_tol = float(max(np.finfo(np.float64).eps, float(cfg_he.get("he_tol", cfg_he.get("pcg_tol", 1e-6)))))
+                he_max_iter = int(max(1, int(cfg_he.get("he_max_iter", cfg_he.get("pcg_max_iter", 32)))))
+                he_seed = int(cfg_he.get("he_seed", int(cfg_he.get("lambda_subsample_seed", 42))))
+                he_use_train_maf = _cfg_truthy(cfg_he.get("he_use_train_maf", "off"), default=False)
+                he_thread_policy_raw = cfg_he.get(
+                    "he_thread_policy",
+                    cfg_he.get(
+                        "pcg_he_thread_policy",
+                        os.getenv(
+                            "JX_GS_HE_THREAD_POLICY",
+                            os.getenv("JX_RRBLUP_HE_THREAD_POLICY", _RRBLUP_HE_THREAD_POLICY_DEFAULT),
+                        ),
+                    ),
+                )
+                he_thread_spec = _resolve_he_thread_policy_spec(he_thread_policy_raw, int(max(1, int(n_jobs))))
+                (
+                    he_src_prefix,
+                    _sk_he,
+                    he_row_src_idx,
+                    he_row_flip,
+                    he_maf_arg,
+                    he_mmap_window_mb,
+                ) = _packed_gblup_stream_metadata(packed_lmm_ctx, block_rows=int(he_block_rows))
+                y_mat = np.ascontiguousarray(
+                    np.vstack([np.asarray(it["he_y"], dtype=np.float64).reshape(1, -1) for it in group_items]),
+                    dtype=np.float64,
+                )
+                with runtime_thread_stage(
+                    blas_threads=int(he_thread_spec["blas_threads"]),
+                    rayon_threads=int(he_thread_spec["rayon_threads"]),
+                ):
+                    he_row_mean, he_row_inv_sd = _ensure_packed_rrblup_operator_stats_cached(
+                        packed_lmm_ctx,
+                        op_mode_he,
+                        std_eps=float(std_eps_he),
+                        sample_indices=he_train_abs,
+                        std_mode=std_mode_he,
+                    )
+                    he_batch_outs = he_batch_fn(
+                        str(he_src_prefix),
+                        he_train_abs,
+                        y_mat,
+                        trace_samples=int(he_trace_samples),
+                        trace_probe_batch=int(he_trace_probe_batch),
+                        tol=float(he_tol),
+                        max_iter=int(he_max_iter),
+                        block_rows=int(he_block_rows),
+                        std_eps=float(std_eps_he),
+                        use_train_maf=bool(he_use_train_maf),
+                        threads=int(he_thread_spec["he_threads"]),
+                        blas_threads=int(he_thread_spec["blas_threads"]),
+                        seed=int(he_seed),
+                        maf=he_maf_arg,
+                        row_flip=he_row_flip,
+                        row_source_indices=he_row_src_idx,
+                        row_mean=he_row_mean,
+                        row_inv_sd=he_row_inv_sd,
+                        grm_scale=float(m_scale_he),
+                        mmap_window_mb=int(he_mmap_window_mb),
+                    )
+                if len(he_batch_outs) == len(group_items):
+                    precomputed_he_outs = [tuple(x) for x in he_batch_outs]
+                    shared_he_groups_used += 1
+            except Exception as ex:
+                if _GS_DEBUG_STAGE:
+                    print(f"[GS-DEBUG] multi-trait HE batch fallback: {ex}", flush=True)
+                precomputed_he_outs = [None] * len(group_items)
+
+        for item, he_out_t in zip(group_items, precomputed_he_outs):
+            try:
+                cfg_item = dict(item["eff_rr_cfg"])
+                strat_i = str(cfg_item.get("lambda_auto_strategy", "he_first")).strip().lower()
+                cfg_item["he_enable"] = "on" if strat_i in {"he_first", "he_only"} else "off"
+                lam_info_i = _estimate_rrblup_lambda_subsample_reml(
+                    y_train=item["he_y"],
+                    packed_ctx=packed_lmm_ctx,
+                    train_sample_indices=item["he_train_abs"],
+                    n_jobs=max(1, int(n_jobs)),
+                    cfg=cfg_item,
+                    precomputed_he_out=he_out_t,
+                )
+                lam_auto_val = float(lam_info_i.get("lambda_equation", np.nan))
+                if np.isfinite(lam_auto_val) and lam_auto_val >= 0.0:
+                    lam_eq_i = float(max(lam_auto_val, 1e-8))
+                    lam_scale_i = str(cfg_item.get("lambda_scale", "equation")).strip().lower()
+                    sel_lam_i = float(
+                        _rrblup_lambda_equation_to_raw(
+                            lambda_equation=lam_eq_i,
+                            lambda_scale=lam_scale_i,
+                            n_train=int(item["he_y"].shape[0]),
+                        )
+                    )
+                    item["lambda_auto_info"] = dict(lam_info_i)
+                    item["selected_lambda_raw"] = float(sel_lam_i)
+            except Exception as ex:
+                if _GS_DEBUG_STAGE:
+                    print(
+                        f"[GS-DEBUG] multi-trait lambda-auto skip trait={item['trait_name']}: {ex}",
+                        flush=True,
+                    )
+
+    ready_traits = [
+        it for it in eligible_traits
+        if (it["selected_lambda_raw"] is not None) and np.isfinite(float(it["selected_lambda_raw"]))
+    ]
+    if len(ready_traits) < 2:
+        return {}
+
+    # Step C: Joint multi-trait x multi-fold (+ final) PCG grouped by (operator_mode, std_mode).
+    pcg_groups: dict[tuple[str, str], list[dict[str, typing.Any]]] = {}
+    for it in ready_traits:
+        pcg_groups.setdefault((str(it["operator_mode"]), str(it["std_mode"])), []).append(it)
+
+    multi_trait_cache: dict[str, dict[str, typing.Any]] = {}
+    total_rhs_solved = 0
+    for (op_mode_g, std_mode_g), group_traits in pcg_groups.items():
+        if len(group_traits) < 2:
+            continue
+        batch_fn = getattr(
+            _jxrs,
+            "rrblupc_pcg_bed_batch" if op_mode_g == "centered" else "rrblup_pcg_bed_batch",
+            None,
+        )
+        if batch_fn is None:
+            continue
+        rep_cfg = group_traits[0]["eff_rr_cfg"]
+        pcg_block_rows_b = int(
+            max(1, int(rep_cfg.get("pcg_block_rows", rep_cfg.get("snp_block_size", 4096))))
+        )
+        (
+            src_prefix_b,
+            _sk_b,
+            row_src_idx_b,
+            row_flip_b,
+            maf_b,
+            _win_b,
+        ) = _packed_gblup_stream_metadata(
+            packed_lmm_ctx,
+            mode="a",
+            block_rows=pcg_block_rows_b,
+        )
+        if str(src_prefix_b).strip() == "":
+            continue
+        pcg_tol_b = float(rep_cfg.get("pcg_tol", 1e-4))
+        pcg_max_iter_b = int(max(1, int(rep_cfg.get("pcg_max_iter", 300))))
+        pcg_std_eps_b = float(
+            max(float(np.finfo(np.float32).eps), float(rep_cfg.get("pcg_std_eps", 1e-12)))
+        )
+        pve_mode_b = str(rep_cfg.get("pve_mode", "lambda")).strip().lower()
+        pcg_compute_trainvar_b = bool(pve_mode_b == "trainvar")
+        pcg_thread_spec_b = _resolve_pcg_thread_policy_spec(
+            rep_cfg.get(
+                "pcg_thread_policy",
+                os.getenv(
+                    "JX_GS_PCG_THREAD_POLICY",
+                    os.getenv("JX_RRBLUP_PCG_THREAD_POLICY", _RRBLUP_PCG_THREAD_POLICY_DEFAULT),
+                ),
+            ),
+            int(max(1, int(n_jobs))),
+        )
+
+        task_meta: list[tuple[str, str, int]] = []
+        tr_list: list[np.ndarray] = []
+        y_list: list[np.ndarray] = []
+        te_list: list[np.ndarray | None] = []
+        tp_list: list[np.ndarray | None] = []
+        lam_list: list[float] = []
+        ret_beta_list: list[bool] = []
+
+        for it in group_traits:
+            tname = str(it["trait_name"])
+            train_abs_all = it["train_sample_idx"]
+            test_abs_all = it["test_sample_idx"]
+            y_all = it["y_all"]
+            cv_splits_t = it["cv_splits"]
+            lam_scale_t = str(it["eff_rr_cfg"].get("lambda_scale", "equation")).strip().lower()
+            sel_lam_t = float(it["selected_lambda_raw"])
+            if cv_splits_t is not None:
+                for fid_b, (te_idx_f, tr_idx_f) in enumerate(cv_splits_t, start=1):
+                    f_tr = np.asarray(tr_idx_f, dtype=np.int64).reshape(-1)
+                    f_te = np.asarray(te_idx_f, dtype=np.int64).reshape(-1)
+                    tp_local = _resolve_train_pred_local_indices(
+                        n_train_fold=int(f_tr.shape[0]),
+                        limit_predtrain=limit_predtrain,
+                        fold_id=int(fid_b),
+                    )
+                    need_tp = bool((tp_local is None) or (int(tp_local.size) > 0))
+                    tp_arg = (
+                        (None if tp_local is None else np.ascontiguousarray(tp_local, dtype=np.int64))
+                        if need_tp
+                        else np.zeros((0,), dtype=np.int64)
+                    )
+                    lam_eq = float(
+                        max(
+                            1e-8,
+                            _rrblup_lambda_raw_to_equation(
+                                lambda_raw=sel_lam_t,
+                                lambda_scale=lam_scale_t,
+                                n_train=int(f_tr.shape[0]),
+                            ),
+                        )
+                    )
+                    task_meta.append((tname, "fold", int(fid_b)))
+                    tr_list.append(np.ascontiguousarray(train_abs_all[f_tr], dtype=np.int64))
+                    y_list.append(np.ascontiguousarray(y_all[f_tr], dtype=np.float64))
+                    te_list.append(np.ascontiguousarray(train_abs_all[f_te], dtype=np.int64))
+                    tp_list.append(tp_arg)
+                    lam_list.append(lam_eq)
+                    ret_beta_list.append(False)
+            if it["has_ext_test"] or want_export:
+                fin_te_abs = None if not it["has_ext_test"] else test_abs_all
+                fin_lam_eq = float(
+                    max(
+                        1e-8,
+                        _rrblup_lambda_raw_to_equation(
+                            lambda_raw=sel_lam_t,
+                            lambda_scale=lam_scale_t,
+                            n_train=int(train_abs_all.shape[0]),
+                        ),
+                    )
+                )
+                task_meta.append((tname, "final", 0))
+                tr_list.append(train_abs_all)
+                y_list.append(y_all)
+                te_list.append(fin_te_abs)
+                tp_list.append(np.zeros((0,), dtype=np.int64))
+                lam_list.append(fin_lam_eq)
+                ret_beta_list.append(bool(want_export))
+
+        if len(task_meta) < 2:
+            continue
+
+        batch_kwargs: dict[str, typing.Any] = dict(
+            tol=float(pcg_tol_b),
+            max_iter=int(pcg_max_iter_b),
+            block_rows=int(pcg_block_rows_b),
+            std_eps=float(pcg_std_eps_b),
+            threads=int(pcg_thread_spec_b["pcg_threads"]),
+            progress_callback=None,
+            progress_every=0,
+            compute_trainvar=bool(pcg_compute_trainvar_b),
+            packed_n_samples=int(packed_n_samples),
+            maf=maf_b,
+            row_flip=row_flip_b,
+            row_source_indices=row_src_idx_b,
+            blas_threads=int(pcg_thread_spec_b["blas_threads"]),
+            return_beta_flags=ret_beta_list,
+        )
+        if op_mode_g != "centered":
+            rm_b, ri_b = _ensure_packed_rrblup_operator_stats_cached(
+                packed_lmm_ctx,
+                op_mode_g,
+                std_eps=float(pcg_std_eps_b),
+                sample_indices=group_traits[0]["train_sample_idx"],
+                std_mode=std_mode_g,
+            )
+            batch_kwargs["row_mean"] = rm_b
+            batch_kwargs["row_inv_sd"] = ri_b
+
+        try:
+            with runtime_thread_stage(
+                blas_threads=int(pcg_thread_spec_b["blas_threads"]),
+                rayon_threads=int(pcg_thread_spec_b["rayon_threads"]),
+            ):
+                batch_outs = batch_fn(
+                    str(src_prefix_b),
+                    tr_list,
+                    y_list,
+                    te_list,
+                    tp_list,
+                    lam_list,
+                    **batch_kwargs,
+                )
+            if len(batch_outs) == len(task_meta):
+                by_trait_map: dict[str, dict[tuple[str, int], tuple]] = {}
+                for (tname, kind, fid), out_item in zip(task_meta, batch_outs):
+                    by_trait_map.setdefault(tname, {})[(kind, fid)] = tuple(out_item)
+                for it in group_traits:
+                    tname = str(it["trait_name"])
+                    if tname in by_trait_map:
+                        multi_trait_cache[tname] = {
+                            "batch_precomputed": by_trait_map[tname],
+                            "lambda_auto_info": it["lambda_auto_info"],
+                            "selected_lambda_raw": it["selected_lambda_raw"],
+                            "cv_enabled": bool(it["cv_splits"] is not None),
+                        }
+                total_rhs_solved += len(task_meta)
+        except (MemoryError, RuntimeError):
+            # Propagate native budget and numerical failures just like single-trait PCG.
+            raise
+        except Exception as ex:
+            if _GS_DEBUG_STAGE:
+                print(f"[GS-DEBUG] multi-trait PCG batch fallback: {ex}", flush=True)
+
+    if len(multi_trait_cache) > 0 and (_GS_DEBUG_STAGE or logger is not None):
+        msg = (
+            f"[GS-DEBUG] multi-trait rrBLUP batch precomputed: "
+            f"traits={len(multi_trait_cache)}, rhs={total_rhs_solved}, "
+            f"he_groups={len(he_groups)} (shared={shared_he_groups_used})"
+        )
+        if _GS_DEBUG_STAGE:
+            print(msg, flush=True)
+        if logger is not None and _GS_DEBUG_STAGE:
+            logger.info(msg)
+    return multi_trait_cache
+
+
 def _run_gs_pipeline_impl(
     args=None,
     *,
@@ -22297,7 +22916,48 @@ def _run_gs_pipeline_impl_body(
             for tk, tv in raw_trait_models.items():
                 if isinstance(tv, dict):
                     top_bundle_trait_models[str(tk)] = dict(tv)
-    for trait_name in pheno.columns:
+    all_trait_cols = list(pheno.columns)
+    multi_trait_wave_size = (
+        _resolve_rrblup_multi_trait_wave_size(
+            n_samples=int(packed_lmm_ctx.get("n_samples", len(samples)) or len(samples)),
+            n_markers=int(_packed_ctx_active_rows(packed_lmm_ctx)),
+            cv_enabled=bool(cv_enabled),
+            cv_n_splits=int(args.cv) if cv_enabled else 0,
+            save_model_artifact=bool(args.save_model),
+            total_traits=len(all_trait_cols),
+        )
+        if (use_packed_lmm and packed_lmm_ctx is not None)
+        else 0
+    )
+    multi_trait_rrblup_cache: dict[str, dict[str, typing.Any]] = {}
+    multi_trait_wave_cursor = 0
+    for trait_idx, trait_name in enumerate(all_trait_cols):
+        if multi_trait_wave_size >= 2 and trait_idx >= multi_trait_wave_cursor:
+            wave_end = min(len(all_trait_cols), trait_idx + multi_trait_wave_size)
+            wave_cols = all_trait_cols[trait_idx:wave_end]
+            multi_trait_wave_cursor = wave_end
+            multi_trait_rrblup_cache.clear()
+            if len(wave_cols) >= 2:
+                multi_trait_rrblup_cache = _precompute_rrblup_multi_trait_batch(
+                    pheno=pheno,
+                    samples=samples,
+                    methods=methods,
+                    packed_lmm_ctx=packed_lmm_ctx,
+                    use_packed_lmm=bool(use_packed_lmm),
+                    model_mode=bool(model_mode),
+                    hash_gblup_only_mode=bool(hash_gblup_only_mode),
+                    ibd_mode=bool(ibd_mode),
+                    cv_enabled=bool(cv_enabled),
+                    cv_n_splits=int(args.cv) if cv_enabled else 0,
+                    seed=int(args.seed),
+                    n_jobs=int(max(1, args.thread)),
+                    rrblup_solver=rrblup_solver,
+                    rrblup_cfg=rrblup_cfg,
+                    limit_predtrain=args.limit_predtrain,
+                    save_model_artifact=bool(args.save_model),
+                    logger=logger,
+                    trait_names=wave_cols,
+                )
         t_trait = time.time()
         if _GS_DEBUG_STAGE:
             logger.info(f"[GS-DEBUG][{trait_name}] stage=trait_start")
@@ -22335,6 +22995,14 @@ def _run_gs_pipeline_impl_body(
         test_snp_ml = None
         trait_use_packed_lmm = bool(use_packed_lmm)
         trait_packed_ctx: dict[str, typing.Any] | None = packed_lmm_ctx
+        if (
+            trait_packed_ctx is not None
+            and str(trait_name) in multi_trait_rrblup_cache
+        ):
+            trait_packed_ctx = dict(trait_packed_ctx)
+            trait_packed_ctx["__rrblup_multi_trait_precomputed__"] = (
+                multi_trait_rrblup_cache.pop(str(trait_name))
+            )
         trait_packed_index_map: np.ndarray | None = None
         gblup_backend_label: str | None = None
         gblup_backend_n: int | None = None

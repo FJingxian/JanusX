@@ -66,7 +66,7 @@ from ._common.progress import (
 from ._common.progress import build_rich_progress, rich_progress_available
 from ._common.genocache import configure_genotype_cache_from_out
 from ._common.outprefix import apply_output_prefix_compat
-from ._common.config_render import emit_cli_config_and_log
+from ._common.config_render import emit_cli_config_and_log, emit_cli_finished_footer
 from ._common.threads import (
     apply_blas_thread_env,
     detect_effective_threads,
@@ -17617,14 +17617,11 @@ def main(argv: Optional[list[str]] = None):
     # ------------------------------------------------------------------
     # Final logging
     # ------------------------------------------------------------------
-    lt = time.localtime()
-    endinfo = (
-        f"\nFinished. Total wall time: "
-        f"{round(time.time() - t_start, 2)} seconds\n"
-        f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
-        f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}"
+    emit_cli_finished_footer(
+        logger,
+        elapsed_sec=max(time.time() - t_start, 0.0),
+        emit_to_stdout=True,
     )
-    log_success(logger, endinfo)
 
 
 if __name__ == "__main__":

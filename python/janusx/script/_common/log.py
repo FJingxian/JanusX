@@ -881,12 +881,19 @@ class NfsSafeFileHandler(logging.FileHandler):
         self._last_publish = 0.0
         self._inside_emit = False
         self._finalizing = False
+        self._started_at = time.time()
+        self._janusx_footer_emitted = False
         super().__init__(self.spool_path, mode="a", encoding="utf-8", delay=False)
         self._janusx_managed = self.managed
 
     def emit(self, record: logging.LogRecord) -> None:
         if self.janusx_io_failed:
             return
+        try:
+            if "Total Wall Time" in record.getMessage():
+                self._janusx_footer_emitted = True
+        except Exception:
+            pass
         try:
             with _process_file_lock(self.process_lock_path):
                 self._inside_emit = True
@@ -981,6 +988,25 @@ class NfsSafeFileHandler(logging.FileHandler):
         self._finalizing = True
         published_path = self.spool_path
         log_published = False
+        if (
+            self.managed
+            and not self._janusx_footer_emitted
+            and not self.janusx_io_failed
+            and self.stream is not None
+        ):
+            try:
+                from .config_render import format_cli_finished_footer
+
+                footer_lines = format_cli_finished_footer(
+                    elapsed_sec=max(time.time() - float(self._started_at), 0.0),
+                    finished_unix=time.time(),
+                )
+                with _process_file_lock(self.process_lock_path):
+                    self.stream.write("\n".join(footer_lines) + "\n")
+                    self.stream.flush()
+                self._janusx_footer_emitted = True
+            except Exception:
+                pass
         try:
             super().close()
         except Exception as exc:

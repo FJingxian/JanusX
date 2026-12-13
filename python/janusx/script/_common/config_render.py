@@ -6,10 +6,11 @@ import shlex
 import socket
 import sys
 import textwrap
+import time
 from typing import Any, Optional, Sequence
 
 from .memory import format_memory_limit_display
-from .progress import stdout_is_tty
+from .progress import format_elapsed, print_success, stdout_is_tty
 from .threads import format_requested_thread_usage
 
 try:
@@ -1070,3 +1071,59 @@ def emit_cli_config_and_log(
             default_prog=prog_name,
             argv=command_argv,
         )
+
+
+def format_cli_finished_footer(
+    *,
+    elapsed_sec: float,
+    finished_unix: Optional[float] = None,
+) -> list[str]:
+    """Format the standard end-of-run wall time and finish timestamp footer."""
+    elapsed = max(float(elapsed_sec), 0.0)
+    ts = time.time() if finished_unix is None else float(finished_unix)
+    ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+    return [
+        "",
+        f"  {'Total Wall Time':<16} : {format_elapsed(elapsed)} ({elapsed:.2f}s)",
+        f"  {'Finished At':<16} : {ts_str}",
+        REPORT_RULE,
+    ]
+
+
+def emit_cli_finished_footer(
+    logger: logging.Logger,
+    *,
+    elapsed_sec: float,
+    finished_unix: Optional[float] = None,
+    emit_to_stdout: bool = True,
+) -> list[str]:
+    """Write the standard wall-time/timestamp footer to log file (and optional stdout)."""
+    lines = format_cli_finished_footer(
+        elapsed_sec=elapsed_sec,
+        finished_unix=finished_unix,
+    )
+    for line in lines:
+        _emit_info_to_file_handlers(logger, line)
+    if emit_to_stdout:
+        elapsed = max(float(elapsed_sec), 0.0)
+        ts = time.time() if finished_unix is None else float(finished_unix)
+        ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+        if stdout_is_tty():
+            print_success(
+                f"\nFinished. Total wall time: {format_elapsed(elapsed)} ({elapsed:.2f}s)\n{ts_str}",
+                force_color=True,
+            )
+        else:
+            for line in (
+                "",
+                f"Finished. Total wall time: {format_elapsed(elapsed)} ({elapsed:.2f}s)",
+                ts_str,
+            ):
+                _emit_info_to_stream_handlers(logger, line)
+    for handler in getattr(logger, "handlers", []):
+        if hasattr(handler, "_janusx_footer_emitted"):
+            try:
+                setattr(handler, "_janusx_footer_emitted", True)
+            except Exception:
+                pass
+    return lines

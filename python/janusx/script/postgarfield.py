@@ -43,7 +43,10 @@ from janusx.script._common.cli_core import (
     cli_help_formatter,
     minimal_help_epilog,
 )
-from janusx.script._common.config_render import emit_cli_config_and_log
+from janusx.script._common.config_render import (
+    emit_cli_config_and_log,
+    emit_cli_finished_footer,
+)
 from janusx.script._common.log import setup_logging
 from janusx.script._common.outprefix import apply_output_prefix_compat
 from janusx.script._common.pathcheck import (
@@ -221,16 +224,11 @@ def _postgarfield_emit_finished_lines(
     elapsed_sec: float,
     finished_unix: float | None = None,
 ) -> None:
-    _rich_success(
+    emit_cli_finished_footer(
         logger,
-        "\n".join(
-            [
-                "",
-                f"Finished. Total wall time: {float(max(elapsed_sec, 0.0)):.2f} seconds",
-                _format_cli_finished_timestamp(finished_unix),
-            ]
-        ),
-        use_spinner=False,
+        elapsed_sec=float(max(elapsed_sec, 0.0)),
+        finished_unix=finished_unix,
+        emit_to_stdout=True,
     )
 
 

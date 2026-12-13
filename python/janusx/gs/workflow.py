@@ -143,9 +143,10 @@ from janusx.pyBLUP.bayes import (
     _resolve_bayes_chain_count,
     bayes_mcmc_defaults as _bayes_mcmc_defaults,
 )
-from janusx.script._common.log import setup_logging
+from janusx.script._common.log import get_log_path, setup_logging
 from janusx.script._common.config_render import (
     emit_cli_config_and_log,
+    emit_cli_finished_footer as _common_emit_cli_finished_footer,
     emit_command_to_log,
     emit_report_banner as _common_emit_report_banner,
     emit_report_block as _common_emit_report_block,
@@ -2573,47 +2574,53 @@ def _attach_effect_export_hints_to_model_state(
                 # the oriented training AF gives the same mean-imputation
                 # convention used by the packed decoder.
                 n_active = int(active_row_idx.size)
-                state_mean_raw = model_state.get("row_mean", None)
-                state_mean = (
-                    np.asarray(state_mean_raw, dtype=np.float32).reshape(-1)
-                    if state_mean_raw is not None
-                    else np.asarray([], dtype=np.float32)
-                )
-                if int(state_mean.size) != n_active:
-                    marker_mean_raw = model_state.get("marker_means", None)
-                    marker_mean = (
-                        np.asarray(marker_mean_raw, dtype=np.float32).reshape(-1)
-                        if marker_mean_raw is not None
+                model_kind_lower = str(model_state.get("kind", "")).strip().lower()
+                if model_kind_lower == "gblup_kernel_projection" and bool(model_state.get("packed", False)):
+                    # Rust packed GBLUP decodes missing genotypes as 2*maf across
+                    # GRM construction, effect back-projection, and prediction.
+                    state_mean = np.asarray(2.0 * training_maf, dtype=np.float32)
+                else:
+                    state_mean_raw = model_state.get("row_mean", None)
+                    state_mean = (
+                        np.asarray(state_mean_raw, dtype=np.float32).reshape(-1)
+                        if state_mean_raw is not None
                         else np.asarray([], dtype=np.float32)
                     )
-                    state_mean = marker_mean if int(marker_mean.size) == n_active else np.asarray([], dtype=np.float32)
-                if int(state_mean.size) != n_active and training_sample_indices is not None:
-                    train_idx = np.ascontiguousarray(
-                        np.asarray(training_sample_indices, dtype=np.int64).reshape(-1),
-                        dtype=np.int64,
-                    )
-                    if int(train_idx.size) > 0:
-                        try:
-                            training_mean, _training_inv_sd = _ensure_packed_standard_stats_cached(
-                                packed_local,
-                                sample_indices=train_idx,
-                                std_mode="strict_train",
-                            )
-                            training_mean = _packed_ctx_select_active_metadata(
-                                training_mean,
-                                active_row_idx,
-                                dtype=np.float32,
-                                name="training_row_mean",
-                            )
-                        except Exception:
-                            # Optional export metadata must not make a fitted
-                            # model unsaveable; the oriented AF fallback below
-                            # remains safe when exact subset statistics are unavailable.
-                            training_mean = None
-                        if training_mean is not None:
-                            state_mean = training_mean
-                if int(state_mean.size) != n_active:
-                    state_mean = np.asarray(2.0 * training_maf, dtype=np.float32)
+                    if int(state_mean.size) != n_active:
+                        marker_mean_raw = model_state.get("marker_means", None)
+                        marker_mean = (
+                            np.asarray(marker_mean_raw, dtype=np.float32).reshape(-1)
+                            if marker_mean_raw is not None
+                            else np.asarray([], dtype=np.float32)
+                        )
+                        state_mean = marker_mean if int(marker_mean.size) == n_active else np.asarray([], dtype=np.float32)
+                    if int(state_mean.size) != n_active and training_sample_indices is not None:
+                        train_idx = np.ascontiguousarray(
+                            np.asarray(training_sample_indices, dtype=np.int64).reshape(-1),
+                            dtype=np.int64,
+                        )
+                        if int(train_idx.size) > 0:
+                            try:
+                                training_mean, _training_inv_sd = _ensure_packed_standard_stats_cached(
+                                    packed_local,
+                                    sample_indices=train_idx,
+                                    std_mode="strict_train",
+                                )
+                                training_mean = _packed_ctx_select_active_metadata(
+                                    training_mean,
+                                    active_row_idx,
+                                    dtype=np.float32,
+                                    name="training_row_mean",
+                                )
+                            except Exception:
+                                # Optional export metadata must not make a fitted
+                                # model unsaveable; the oriented AF fallback below
+                                # remains safe when exact subset statistics are unavailable.
+                                training_mean = None
+                            if training_mean is not None:
+                                state_mean = training_mean
+                    if int(state_mean.size) != n_active:
+                        state_mean = np.asarray(2.0 * training_maf, dtype=np.float32)
                 model_state["export_training_dosage_mean"] = np.ascontiguousarray(
                     state_mean,
                     dtype=np.float32,
@@ -3849,27 +3856,75 @@ def _format_cli_finished_timestamp(ts: float | None = None) -> str:
     )
 
 
+def _summarize_gs_output_entries(
+    saved_paths: typing.Sequence[str],
+    *,
+    model_dir: str = "",
+    log_path: str = "",
+) -> list[str]:
+    """Return one-level output display entries, collapsing model_dir children and appending log."""
+    entries: list[str] = []
+    seen: set[str] = set()
+    model_dir_abs = os.path.abspath(str(model_dir)) if str(model_dir).strip() else ""
+    model_dir_added = False
+
+    def _format_entry_path(raw: str) -> str:
+        p_str = str(raw).strip()
+        if not p_str:
+            return ""
+        if os.path.isabs(p_str):
+            try:
+                cwd_abs = os.path.abspath(os.getcwd())
+                p_abs = os.path.abspath(p_str)
+                if os.path.commonpath([cwd_abs, p_abs]) == cwd_abs:
+                    rel = os.path.relpath(p_abs, cwd_abs)
+                    if rel and rel != "." and not rel.startswith(".."):
+                        p_str = rel
+            except Exception:
+                pass
+        return format_path_for_display(p_str)
+
+    def _add(display: str) -> None:
+        item = str(display).strip()
+        if item and item not in seen:
+            seen.add(item)
+            entries.append(item)
+
+    for raw_path in saved_paths:
+        p = str(raw_path).strip()
+        if not p:
+            continue
+        if model_dir_abs:
+            p_abs = os.path.abspath(p)
+            if p_abs == model_dir_abs or p_abs.startswith(model_dir_abs + os.sep):
+                if not model_dir_added:
+                    disp_dir = _format_entry_path(model_dir).rstrip("/\\") + "/"
+                    _add(disp_dir)
+                    model_dir_added = True
+                continue
+        _add(_format_entry_path(p))
+
+    if model_dir_abs and (not model_dir_added) and os.path.isdir(model_dir_abs):
+        disp_dir = _format_entry_path(model_dir).rstrip("/\\") + "/"
+        _add(disp_dir)
+
+    if str(log_path).strip():
+        _add(_format_entry_path(str(log_path).strip()))
+    return entries
+
+
 def _emit_gs_finished_lines(
     logger: logging.Logger,
     *,
     elapsed_sec: float,
     finished_unix: float | None = None,
 ) -> None:
-    lines = [
-        "",
-        f"Finished. Total wall time: {float(max(elapsed_sec, 0.0)):.2f} seconds",
-        _format_cli_finished_timestamp(finished_unix),
-    ]
-    targets: list[logging.Logger] = []
-    report_logger = _gs_report_logger(logger)
-    targets.append(report_logger)
-    if _gs_terminal_rich(logger):
-        stream_logger = _gs_stream_logger(logger)
-        if isinstance(stream_logger, logging.Logger) and id(stream_logger) != id(report_logger):
-            targets.append(stream_logger)
-    for target in targets:
-        for line in lines:
-            target.info(line)
+    _common_emit_cli_finished_footer(
+        logger,
+        elapsed_sec=float(max(elapsed_sec, 0.0)),
+        finished_unix=finished_unix,
+        emit_to_stdout=bool(_gs_terminal_rich(logger)),
+    )
 
 
 def _gs_terminal_rule_width(
@@ -4775,8 +4830,16 @@ def build_cv_splits(
     ]
 
 
-_SAFE_ASCII_TRAIT_STEM_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+_SAFE_ASCII_TRAIT_STEM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _TRAIT_HASH_SUFFIX_RE = re.compile(r"__[0-9a-f]{8}$", re.IGNORECASE)
+
+
+def _hashed_trait_file_stem(trait_name: str) -> str:
+    raw = str(trait_name)
+    ascii_base = re.sub(r"[^A-Za-z0-9._-]+", "_", raw.strip()).strip("._")
+    base = ascii_base or "trait"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+    return f"{base}__{digest}"
 
 
 def _safe_trait_file_stem(trait_name: str) -> str:
@@ -4786,21 +4849,35 @@ def _safe_trait_file_stem(trait_name: str) -> str:
         and _TRAIT_HASH_SUFFIX_RE.search(raw) is None
     ):
         return raw
-    ascii_base = re.sub(r"[^A-Za-z0-9._-]+", "_", raw.strip()).strip("._")
-    base = ascii_base or "trait"
-    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
-    return f"{base}__{digest}"
+    return _hashed_trait_file_stem(raw)
 
 
 def _build_trait_file_stem_map(trait_names: typing.Sequence[str]) -> dict[str, str]:
-    """Map each trait name to a deterministic, case-insensitively collision-free file stem."""
-    mapping: dict[str, str] = {}
-    used_folded: set[str] = set()
+    """Map each trait name to a clean, case-insensitively collision-free file stem.
+
+    Normal ASCII trait names (including uppercase such as ``DTA`` or ``ASI``)
+    are preserved verbatim without a hash suffix unless another trait in the
+    same run collides with them case-insensitively.
+    """
+    unique_names: list[str] = []
+    seen_raw: set[str] = set()
     for raw_name in trait_names:
         key = str(raw_name)
-        if key in mapping:
-            continue
+        if key not in seen_raw:
+            seen_raw.add(key)
+            unique_names.append(key)
+
+    folded_counts: dict[str, int] = {}
+    for key in unique_names:
+        folded = _safe_trait_file_stem(key).casefold()
+        folded_counts[folded] = folded_counts.get(folded, 0) + 1
+
+    mapping: dict[str, str] = {}
+    used_folded: set[str] = set()
+    for key in unique_names:
         base = _safe_trait_file_stem(key)
+        if folded_counts.get(base.casefold(), 0) > 1:
+            base = _hashed_trait_file_stem(key)
         cand = base
         suffix = 2
         while cand.casefold() in used_folded:
@@ -9344,12 +9421,14 @@ def GSapi(
                         sigma_e2=float(_sigma_e2),
                         pve_trainvar=float(pve),
                     )
+                pred_train = (
+                    np.zeros((0, 1), dtype=float)
+                    if (not need_train_pred)
+                    else np.asarray(pred_train_raw, dtype=float).reshape(-1, 1)
+                )
+                pred_test = np.asarray(pred_test_raw, dtype=float).reshape(-1, 1)
                 if (model_state is not None) and (gblup_return_effect or (gblup_effect_vec is not None)):
-                    model_state["kind"] = "gblup_kernel_projection"
-                    model_state["method"] = str(method)
-                    model_state["effect_kind"] = "kernel_projection"
-                    model_state["alpha"] = float(np.mean(np.asarray(Y, dtype=np.float64)))
-                    model_state["kernel_projection"] = (
+                    beta_kp_arr = (
                         np.ascontiguousarray(
                             np.asarray(gblup_effect_vec, dtype=np.float64).reshape(-1),
                             dtype=np.float64,
@@ -9357,16 +9436,47 @@ def GSapi(
                         if gblup_effect_vec is not None
                         else None
                     )
-                    model_state["beta"] = model_state["kernel_projection"]
+                    model_state["kind"] = "gblup_kernel_projection"
+                    model_state["method"] = str(method)
+                    model_state["effect_kind"] = "kernel_projection"
+                    model_state["alpha"] = float(np.mean(np.asarray(Y, dtype=np.float64)))
+                    model_state["kernel_projection"] = beta_kp_arr
+                    model_state["beta"] = beta_kp_arr
                     model_state["packed"] = True
                     model_state["standardized"] = False
                     model_state["pve"] = float(pve)
-                pred_train = (
-                    np.zeros((0, 1), dtype=float)
-                    if (not need_train_pred)
-                    else np.asarray(pred_train_raw, dtype=float).reshape(-1, 1)
-                )
-                pred_test = np.asarray(pred_test_raw, dtype=float).reshape(-1, 1)
+                    if beta_kp_arr is not None and int(beta_kp_arr.size) > 0:
+                        probe_idx: np.ndarray | None = None
+                        probe_pred: np.ndarray | None = None
+                        if int(pred_test.shape[0]) > 0 and int(test_abs.shape[0]) == int(pred_test.shape[0]):
+                            k_probe = min(64, int(test_abs.shape[0]))
+                            probe_idx = np.ascontiguousarray(test_abs[:k_probe], dtype=np.int64)
+                            probe_pred = np.asarray(pred_test[:k_probe, 0], dtype=np.float64)
+                        elif int(pred_train.shape[0]) > 0:
+                            train_pred_abs_probe = (
+                                train_abs[np.asarray(train_pred_local_arg, dtype=np.int64)]
+                                if train_pred_local_arg is not None
+                                else train_abs
+                            )
+                            if int(train_pred_abs_probe.shape[0]) == int(pred_train.shape[0]):
+                                k_probe = min(64, int(train_pred_abs_probe.shape[0]))
+                                probe_idx = np.ascontiguousarray(train_pred_abs_probe[:k_probe], dtype=np.int64)
+                                probe_pred = np.asarray(pred_train[:k_probe, 0], dtype=np.float64)
+                        if probe_idx is not None and probe_pred is not None and int(probe_idx.size) > 0:
+                            try:
+                                xb_probe = _predict_bayes_packed_raw_from_effects(
+                                    packed_ctx=packed_train,
+                                    sample_indices=probe_idx,
+                                    alpha0=0.0,
+                                    beta=beta_kp_arr,
+                                    row_block_size=int(max(1, int(gblup_block_rows))),
+                                    sample_chunk_size=64,
+                                ).reshape(-1)
+                                alpha_raw_exact = float(np.mean(probe_pred - xb_probe))
+                                if np.isfinite(alpha_raw_exact):
+                                    model_state["prediction_alpha_raw_012"] = alpha_raw_exact
+                            except Exception:
+                                pass
                 if _GS_DEBUG_STAGE:
                     rust_blas_after = get_rust_blas_threads()
                     print(
@@ -9757,7 +9867,26 @@ def GSapi(
                         _emit_debug_malloc_trim("[rrBLUP-DEBUG] PCG")
                 rr_out_t = tuple(rr_out)
                 beta_export = None
-                if len(rr_out_t) >= 10:
+                alpha_use_export = float("nan")
+                if len(rr_out_t) >= 11:
+                    (
+                        pred_train_raw,
+                        pred_test_raw,
+                        pve_trainvar,
+                        pcg_converged,
+                        pcg_iters,
+                        pcg_rel_res,
+                        m_effective,
+                        pve_lambda_trace,
+                        k_trace_mean,
+                        beta_export,
+                        alpha_use_export_raw,
+                    ) = rr_out_t[:11]
+                    try:
+                        alpha_use_export = float(alpha_use_export_raw)
+                    except Exception:
+                        alpha_use_export = float("nan")
+                elif len(rr_out_t) >= 10:
                     (
                         pred_train_raw,
                         pred_test_raw,
@@ -9951,30 +10080,54 @@ def GSapi(
                         sample_indices=train_abs,
                         std_mode=rr_std_mode,
                     )
+                    beta_pc_f32 = np.ascontiguousarray(
+                        np.asarray(beta_export, dtype=np.float32).reshape(-1),
+                        dtype=np.float32,
+                    )
+                    row_mean_pc_f32 = np.ascontiguousarray(
+                        np.asarray(row_mean_pc, dtype=np.float32).reshape(-1),
+                        dtype=np.float32,
+                    )
+                    row_inv_pc_f32 = np.ascontiguousarray(
+                        np.asarray(row_inv_pc, dtype=np.float32).reshape(-1),
+                        dtype=np.float32,
+                    )
+                    pcg_sample_chunk = int(max(1, int(rr_cfg.get("sample_chunk_size", 4096))))
+                    y_mean_pc = float(np.mean(np.asarray(Y, dtype=np.float64)))
+                    if np.isfinite(alpha_use_export):
+                        alpha_pc_use = float(alpha_use_export)
+                    else:
+                        alpha_pc_use = y_mean_pc
+                        if int(train_abs.shape[0]) > 0:
+                            try:
+                                z_beta_train = _predict_rrblup_packed_from_beta(
+                                    packed_ctx=packed_train,
+                                    sample_indices=np.ascontiguousarray(train_abs, dtype=np.int64),
+                                    alpha=0.0,
+                                    beta=beta_pc_f32,
+                                    row_mean=row_mean_pc_f32,
+                                    row_inv_sd=row_inv_pc_f32,
+                                    snp_block_size=int(max(1, int(pcg_block_rows))),
+                                    sample_chunk_size=pcg_sample_chunk,
+                                )
+                                zb_mean = float(np.mean(np.asarray(z_beta_train, dtype=np.float64)))
+                                if np.isfinite(zb_mean):
+                                    alpha_pc_use = float(y_mean_pc - zb_mean)
+                            except Exception:
+                                pass
                     model_state["kind"] = "rrblup_linear"
                     model_state["method"] = "rrBLUP"
                     model_state["solver"] = "pcg"
                     model_state["operator_mode"] = str(rr_operator_mode)
                     model_state["standardized_mode"] = str(rr_std_mode)
-                    model_state["alpha"] = float(np.mean(np.asarray(Y, dtype=np.float64)))
-                    model_state["beta"] = np.ascontiguousarray(
-                        np.asarray(beta_export, dtype=np.float32).reshape(-1),
-                        dtype=np.float32,
-                    )
+                    model_state["alpha"] = float(alpha_pc_use)
+                    model_state["beta"] = beta_pc_f32
                     model_state["packed"] = True
                     model_state["standardized"] = True
-                    model_state["row_mean"] = np.ascontiguousarray(
-                        np.asarray(row_mean_pc, dtype=np.float32).reshape(-1),
-                        dtype=np.float32,
-                    )
-                    model_state["row_inv_sd"] = np.ascontiguousarray(
-                        np.asarray(row_inv_pc, dtype=np.float32).reshape(-1),
-                        dtype=np.float32,
-                    )
+                    model_state["row_mean"] = row_mean_pc_f32
+                    model_state["row_inv_sd"] = row_inv_pc_f32
                     model_state["snp_block_size"] = int(max(1, int(pcg_block_rows)))
-                    model_state["sample_chunk_size"] = int(
-                        max(1, int(rr_cfg.get("sample_chunk_size", 4096)))
-                    )
+                    model_state["sample_chunk_size"] = pcg_sample_chunk
                     model_state["pve"] = float(pve)
 
                 if _GS_DEBUG_STAGE:
@@ -10680,10 +10833,16 @@ def GSapi(
                 u_vec = np.asarray(getattr(model, "u", np.zeros((0, 1))), dtype=np.float64).reshape(-1)
                 if not is_packed_input and int(u_vec.size) == int(np.asarray(Xtrain).shape[0]):
                     beta_kp = np.ascontiguousarray(u_vec, dtype=np.float64)
+            beta_fix_gblup = np.asarray(getattr(model, "beta", np.zeros((0,), dtype=np.float64)), dtype=np.float64).reshape(-1)
+            alpha_gblup_use = (
+                float(beta_fix_gblup[0])
+                if int(beta_fix_gblup.size) > 0 and np.isfinite(float(beta_fix_gblup[0]))
+                else float(np.mean(np.asarray(Y, dtype=np.float64)))
+            )
             model_state["kind"] = "gblup_kernel_projection"
             model_state["method"] = "GBLUP"
             model_state["effect_kind"] = "kernel_projection"
-            model_state["alpha"] = float(np.mean(np.asarray(Y, dtype=np.float64)))
+            model_state["alpha"] = float(alpha_gblup_use)
             model_state["kernel_projection"] = (
                 np.ascontiguousarray(beta_kp, dtype=np.float64)
                 if beta_kp is not None
@@ -10694,6 +10853,26 @@ def GSapi(
             model_state["standardized"] = False
             model_state["kernel_mode"] = "a"
             model_state["pve"] = float(model.pve)
+            if (not is_packed_input) and beta_kp is not None and int(beta_kp.size) > 0:
+                try:
+                    if int(pred_test.shape[0]) > 0 and Xtest is not None:
+                        x_probe = np.asarray(Xtest, dtype=np.float64)
+                        if x_probe.ndim == 2 and int(x_probe.shape[0]) == int(beta_kp.size) and int(x_probe.shape[1]) == int(pred_test.shape[0]):
+                            k_probe = min(64, int(x_probe.shape[1]))
+                            xb_probe = np.asarray(x_probe[:, :k_probe].T @ beta_kp, dtype=np.float64).reshape(-1)
+                            alpha_raw_exact = float(np.mean(np.asarray(pred_test[:k_probe, 0], dtype=np.float64) - xb_probe))
+                            if np.isfinite(alpha_raw_exact):
+                                model_state["prediction_alpha_raw_012"] = alpha_raw_exact
+                    elif int(pred_train.shape[0]) > 0:
+                        x_probe = np.asarray(Xtrain, dtype=np.float64)
+                        if x_probe.ndim == 2 and int(x_probe.shape[0]) == int(beta_kp.size) and int(x_probe.shape[1]) == int(pred_train.shape[0]):
+                            k_probe = min(64, int(x_probe.shape[1]))
+                            xb_probe = np.asarray(x_probe[:, :k_probe].T @ beta_kp, dtype=np.float64).reshape(-1)
+                            alpha_raw_exact = float(np.mean(np.asarray(pred_train[:k_probe, 0], dtype=np.float64) - xb_probe))
+                            if np.isfinite(alpha_raw_exact):
+                                model_state["prediction_alpha_raw_012"] = alpha_raw_exact
+                except Exception:
+                    pass
         if _GS_DEBUG_STAGE:
             print(
                 f"[GS-DEBUG] GSapi predict_done method={method} "
@@ -13280,26 +13459,50 @@ def _run_method_task(
                 dense_marker_by_sample=dense_add_marker,
                 n_jobs=n_jobs,
             )
+            beta_kp_arr = (
+                np.ascontiguousarray(beta_kp, dtype=np.float64)
+                if beta_kp is not None
+                else None
+            )
             model_state_final = {
                 "kind": "gblup_kernel_projection",
                 "method": str(method),
                 "effect_kind": "kernel_projection",
-                "alpha": float(np.mean(np.asarray(train_pheno, dtype=np.float64))),
-                "kernel_projection": (
-                    np.ascontiguousarray(beta_kp, dtype=np.float64)
-                    if beta_kp is not None
-                    else None
-                ),
-                "beta": (
-                    np.ascontiguousarray(beta_kp, dtype=np.float64)
-                    if beta_kp is not None
-                    else None
-                ),
+                "alpha": float(beta) if np.isfinite(float(beta)) else float(np.mean(np.asarray(train_pheno, dtype=np.float64))),
+                "kernel_projection": beta_kp_arr,
+                "beta": beta_kp_arr,
                 "packed": bool(packed_method_ctx is not None),
                 "standardized": False,
                 "kernel_mode": "a",
                 "pve": float(pve_final),
             }
+            if beta_kp_arr is not None and int(beta_kp_arr.size) > 0 and int(test_pred.shape[0]) > 0:
+                try:
+                    if packed_method_ctx is not None and final_test_idx_arg is not None:
+                        t_idx_arr = np.ascontiguousarray(np.asarray(final_test_idx_arg, dtype=np.int64).reshape(-1), dtype=np.int64)
+                        if int(t_idx_arr.shape[0]) == int(test_pred.shape[0]):
+                            k_probe = min(64, int(t_idx_arr.shape[0]))
+                            xb_probe = _predict_bayes_packed_raw_from_effects(
+                                packed_ctx=typing.cast(dict[str, typing.Any], packed_method_ctx),
+                                sample_indices=np.ascontiguousarray(t_idx_arr[:k_probe], dtype=np.int64),
+                                alpha0=0.0,
+                                beta=beta_kp_arr,
+                                row_block_size=int(max(1, int(packed_method_ctx.get("__gblup_grm_block_rows__", 4096)))),
+                                sample_chunk_size=64,
+                            ).reshape(-1)
+                            alpha_raw_exact = float(np.mean(np.asarray(test_pred[:k_probe, 0], dtype=np.float64) - xb_probe))
+                            if np.isfinite(alpha_raw_exact):
+                                model_state_final["prediction_alpha_raw_012"] = alpha_raw_exact
+                    elif final_test is not None and hasattr(final_test, "shape") and len(getattr(final_test, "shape")) >= 2:
+                        x_test_probe = np.asarray(final_test, dtype=np.float64)
+                        if int(x_test_probe.shape[0]) == int(beta_kp_arr.size) and int(x_test_probe.shape[1]) == int(test_pred.shape[0]):
+                            k_probe = min(64, int(x_test_probe.shape[1]))
+                            xb_probe = np.asarray(x_test_probe[:, :k_probe].T @ beta_kp_arr, dtype=np.float64).reshape(-1)
+                            alpha_raw_exact = float(np.mean(np.asarray(test_pred[:k_probe, 0], dtype=np.float64) - xb_probe))
+                            if np.isfinite(alpha_raw_exact):
+                                model_state_final["prediction_alpha_raw_012"] = alpha_raw_exact
+                except Exception:
+                    pass
         gblup_final_state = {
             "variance_component_path": "grm",
             "variance_component": "REML/GRM",
@@ -14881,6 +15084,187 @@ def _fill_missing_model_dosage_mean(
             "could not be recovered from the prediction genotype."
         )
     return out
+
+
+def _loaded_model_preprocess_signature(
+    *,
+    model_file: str,
+    payload: typing.Mapping[str, typing.Any],
+) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    model_state_raw = payload.get("model_state", None)
+    if not isinstance(model_state_raw, dict):
+        h.update(str(model_file).encode("utf-8", errors="replace"))
+        return h.hexdigest()
+    model_state = typing.cast(typing.Mapping[str, typing.Any], model_state_raw)
+    kind_norm = str(model_state.get("kind", "")).strip().lower()
+    apply_std = (kind_norm in {"rrblup_linear", "bayes_linear"}) and bool(
+        model_state.get("standardized", True)
+    )
+    h.update(kind_norm.encode("utf-8"))
+    h.update(b"\x00")
+    h.update(b"1" if apply_std else b"0")
+    h.update(b"\x00")
+    marker_table = payload.get("_jxmodel_marker_table", None)
+    if isinstance(marker_table, pd.DataFrame):
+        h.update(b"MT")
+        h.update(str(int(marker_table.shape[0])).encode("utf-8"))
+        h.update(b"\x00")
+        columns = {str(c).strip().lower(): str(c) for c in marker_table.columns}
+        canonical_alleles = "allele0" in columns or "allele1" in columns
+        h.update(b"CA1" if canonical_alleles else b"CA0")
+        sig_cols: list[str] = ["chr", "pos", "snp"]
+        sig_cols.extend(["allele0", "allele1"] if canonical_alleles else ["ref", "alt"])
+        sig_cols.extend(
+            [
+                "a1",
+                "a2",
+                "af",
+                "train_af",
+                "maf",
+                "row_flip",
+                "impute",
+                "dosage_mean",
+                "row_mean",
+                "mean",
+                "row_inv_sd",
+                "inv_sd",
+                "sd",
+            ]
+        )
+        for logical_col in sig_cols:
+            actual_col = columns.get(logical_col)
+            if actual_col is None:
+                continue
+            h.update(logical_col.encode("utf-8"))
+            h.update(b"=")
+            h.update(
+                "\n".join(map(str, marker_table[actual_col].tolist())).encode(
+                    "utf-8", errors="replace"
+                )
+            )
+            h.update(b"\x00")
+    else:
+        h.update(b"NO_MT")
+    for key in (
+        "export_site_keep",
+        "export_active_row_idx",
+        "export_row_flip",
+        "export_training_maf",
+        "export_training_dosage_mean",
+        "marker_means",
+        "row_mean",
+        "export_training_row_inv_sd",
+        "row_inv_sd",
+    ):
+        val = model_state.get(key, None)
+        if val is None:
+            continue
+        try:
+            arr = np.ascontiguousarray(np.asarray(val))
+            h.update(key.encode("utf-8"))
+            h.update(str(arr.dtype).encode("utf-8"))
+            h.update(str(arr.shape).encode("utf-8"))
+            h.update(arr.tobytes())
+            h.update(b"\x00")
+        except Exception:
+            h.update(f"{key}:{model_file}".encode("utf-8", errors="replace"))
+    return h.hexdigest()
+
+
+def _align_genotype_for_loaded_model_artifact(
+    *,
+    model_file: str,
+    payload: typing.Mapping[str, typing.Any],
+    sample_ids: np.ndarray,
+    raw_genotype: np.ndarray | None,
+    packed_genotype: np.ndarray | None,
+    source_meta: pd.DataFrame | None,
+) -> np.ndarray:
+    model_state_raw = payload.get("model_state", None)
+    if not isinstance(model_state_raw, dict) or len(model_state_raw) == 0:
+        raise ValueError(f"Loaded model artifact missing model_state: {model_file}")
+    model_state = typing.cast(typing.Mapping[str, typing.Any], model_state_raw)
+    observed_markers = int(
+        packed_genotype.shape[0]
+        if packed_genotype is not None
+        else typing.cast(np.ndarray, raw_genotype).shape[0]
+    )
+    marker_table = payload.get("_jxmodel_marker_table", None)
+    if isinstance(marker_table, pd.DataFrame):
+        source_rows, row_flip, dosage_mean, row_inv = _model_only_marker_alignment(
+            marker_table=marker_table,
+            source_meta=source_meta,
+            model_state=model_state,
+            model_path=model_file,
+        )
+    else:
+        source_rows, row_flip, dosage_mean, row_inv = _model_only_training_alignment(
+            model_state=model_state,
+            model_path=model_file,
+            n_source=observed_markers,
+        )
+
+    # Canonical marker tables print AF to four decimals, but prediction
+    # must use exact training statistics retained in the model state.
+    active_model_rows = np.arange(int(source_rows.size), dtype=np.int64)
+    for stat_name in ("export_training_dosage_mean", "marker_means"):
+        state_stat = _model_only_source_row_vector(
+            model_state.get(stat_name, None),
+            active_row_idx=active_model_rows,
+            n_source=int(source_rows.size),
+            name=stat_name,
+            dtype=np.float32,
+        )
+        if state_stat is not None and np.all(np.isfinite(state_stat)):
+            dosage_mean = np.ascontiguousarray(state_stat, dtype=np.float32)
+            break
+    for stat_name in ("export_training_row_inv_sd", "row_inv_sd"):
+        state_stat = _model_only_source_row_vector(
+            model_state.get(stat_name, None),
+            active_row_idx=active_model_rows,
+            n_source=int(source_rows.size),
+            name=stat_name,
+            dtype=np.float32,
+        )
+        if state_stat is not None:
+            row_inv = np.ascontiguousarray(state_stat, dtype=np.float32)
+            break
+
+    dosage_mean = _fill_missing_model_dosage_mean(
+        dosage_mean=dosage_mean,
+        source_rows=source_rows,
+        row_flip=row_flip,
+        n_samples=int(sample_ids.size),
+        packed_genotype=packed_genotype,
+        raw_genotype=raw_genotype,
+        model_file=model_file,
+    )
+    if packed_genotype is not None:
+        _check_ml_dense_memory_guard(int(sample_ids.size), int(source_rows.size))
+        genotype_aligned = _decode_model_only_packed(
+            packed=packed_genotype,
+            n_samples=int(sample_ids.size),
+            source_rows=source_rows,
+            row_flip=row_flip,
+            dosage_mean=dosage_mean,
+        )
+    else:
+        genotype_aligned = _apply_model_only_dense_alignment(
+            genotype=typing.cast(np.ndarray, raw_genotype),
+            source_rows=source_rows,
+            row_flip=row_flip,
+            dosage_mean=dosage_mean,
+        )
+    return _prepare_model_only_dense_matrix(
+        model_state=model_state,
+        genotype=genotype_aligned,
+        model_path=model_file,
+        row_mean=dosage_mean,
+        row_inv_sd=row_inv,
+    )
 
 
 def _run_gs_model_only_prediction(
@@ -17050,6 +17434,7 @@ def _run_methods_parallel(
                     enabled=True,
                     use_process=True,
                     show_elapsed=True,
+                    force_animate=True,
                 )
                 fit_status.__enter__()
 
@@ -17112,6 +17497,7 @@ def _run_methods_parallel(
                     enabled=True,
                     use_process=True,
                     show_elapsed=True,
+                    force_animate=True,
                 )
                 pred_status.__enter__()
 
@@ -20490,7 +20876,18 @@ def _precompute_rrblup_multi_trait_batch(
     he_batch_fn = getattr(_jxrs, "he_pcg_bed_batch", None)
     shared_he_groups_used = 0
     t_he_start = time.monotonic()
-    for group_items in he_groups.values():
+    # Keep the live label short enough for the spinner and elapsed clock.
+    wave_label = f"Wave {wave_index}/{wave_total}" if wave_total > 1 else f"Wave {wave_index}"
+    live_label = f"BLUP {wave_index}/{wave_total}" if wave_total > 1 else "BLUP"
+    he_status_ctx = CliStatus(
+        f"{live_label} · Variance estimation...",
+        enabled=bool(stdout_is_tty() and len(he_groups) > 0),
+        show_elapsed=True,
+        force_animate=True,
+    )
+    he_status_ctx.__enter__()
+    try:
+      for group_items in he_groups.values():
         rep = group_items[0]
         cfg_he = dict(rep["eff_rr_cfg"])
         rr_strat = str(cfg_he.get("lambda_auto_strategy", "he_first")).strip().lower()
@@ -20635,6 +21032,8 @@ def _precompute_rrblup_multi_trait_batch(
                         f"[GS-DEBUG] multi-trait lambda-auto skip trait={item['trait_name']}: {ex}",
                         flush=True,
                     )
+    finally:
+        he_status_ctx.__exit__(None, None, None)
 
     he_elapsed_sec = float(max(0.0, time.monotonic() - t_he_start))
     ready_traits = [
@@ -20805,19 +21204,60 @@ def _precompute_rrblup_multi_trait_batch(
 
         try:
             t_pcg_group = time.monotonic()
-            with runtime_thread_stage(
-                blas_threads=int(pcg_thread_spec_b["blas_threads"]),
-                rayon_threads=int(pcg_thread_spec_b["rayon_threads"]),
-            ):
-                _raw_batch_ret_g = batch_fn(
-                    str(src_prefix_b),
-                    tr_list,
-                    y_list,
-                    te_list,
-                    tp_list,
-                    lam_list,
-                    **batch_kwargs,
-                )
+            tty_pcg_live = bool(stdout_is_tty())
+            n_tasks_live = int(len(task_meta))
+            with CliStatus(
+                f"{live_label} · PCG ({n_tasks_live}t)...",
+                enabled=tty_pcg_live,
+                show_elapsed=True,
+                force_animate=True,
+            ) as pcg_status:
+                if tty_pcg_live:
+                    _last_pcg_ui_ts = [t_pcg_group]
+
+                    def _on_mt_pcg_progress(
+                        done: int,
+                        total_iters: int = 0,
+                        rel_res_now: float = float("nan"),
+                    ) -> None:
+                        try:
+                            it_now = int(max(0, int(done)))
+                            now = time.monotonic()
+                            is_final = (int(total_iters) > 0 and it_now >= int(total_iters))
+                            if (now - _last_pcg_ui_ts[0]) < 1.0 and not (
+                                is_final and _last_pcg_ui_ts[0] > t_pcg_group
+                            ):
+                                return
+                            _last_pcg_ui_ts[0] = now
+                            res_f = float(rel_res_now)
+                            if np.isfinite(res_f):
+                                pcg_status.set_desc(
+                                    f"{live_label} · PCG ({n_tasks_live}t) · it {it_now} · {res_f:.1e}"
+                                )
+                            else:
+                                pcg_status.set_desc(
+                                    f"{live_label} · PCG ({n_tasks_live}t) · it {it_now}"
+                                )
+                        except Exception:
+                            return
+
+                    batch_kwargs["progress_callback"] = _on_mt_pcg_progress
+                    batch_kwargs["progress_every"] = int(
+                        max(1, int((rrblup_cfg or {}).get("pcg_progress_every", 1)))
+                    )
+                with runtime_thread_stage(
+                    blas_threads=int(pcg_thread_spec_b["blas_threads"]),
+                    rayon_threads=int(pcg_thread_spec_b["rayon_threads"]),
+                ):
+                    _raw_batch_ret_g = batch_fn(
+                        str(src_prefix_b),
+                        tr_list,
+                        y_list,
+                        te_list,
+                        tp_list,
+                        lam_list,
+                        **batch_kwargs,
+                    )
             pcg_elapsed_sec += float(max(0.0, time.monotonic() - t_pcg_group))
             if batch_fn_with_meta is not None:
                 batch_outs, _raw_meta_mt = _raw_batch_ret_g
@@ -20908,11 +21348,6 @@ def _precompute_rrblup_multi_trait_batch(
             wave_summary_payload["exec_meta"] = dict(exec_meta_summary)
         for _entry in multi_trait_cache.values():
             _entry["wave_summary"] = dict(wave_summary_payload)
-        wave_label = (
-            f"Wave {int(wave_index)}/{int(wave_total)}"
-            if int(wave_total) > 1
-            else f"Wave {int(wave_index)}"
-        )
         header_parts = [
             f"{len(multi_trait_cache)} traits",
             f"HE groups={len(he_groups)} (shared={shared_he_groups_used})",
@@ -20949,7 +21384,7 @@ def _precompute_rrblup_multi_trait_batch(
             report_logger = _gs_report_logger(logger)
             for wl in wave_lines:
                 report_logger.info(wl)
-            if stdout_is_tty():
+            if stdout_is_tty() and _GS_DEBUG_STAGE:
                 for wl in wave_lines:
                     print(wl, flush=True)
         elif _GS_DEBUG_STAGE:
@@ -21407,6 +21842,7 @@ def _run_gs_pipeline_impl_body(
             loaded_bundle_payload = None
     loaded_model_file_for_preprocess: str | None = None
     loaded_model_payload_for_preprocess: dict[str, typing.Any] | None = None
+    multi_model_dir_frozen_preprocess = False
     if model_mode and loaded_bundle_payload is None:
         model_arg = str(args.model)
         candidates: list[str] = []
@@ -21414,10 +21850,9 @@ def _run_gs_pipeline_impl_body(
             candidates = [model_arg]
         elif os.path.isdir(model_arg):
             candidates = sorted(glob.glob(os.path.join(model_arg, "*.jxmodel")))
-        # A direct artifact (or a directory containing one artifact) can use
-        # the strict frozen-preprocessing route.  Multi-artifact directories
-        # keep the existing trait dispatcher because each model may have a
-        # different marker set.
+        # A direct artifact (or a directory containing one artifact) aligns once
+        # up front; a multi-artifact directory loads raw genotypes once without
+        # deployment-side QC and aligns each loaded model independently.
         if len(candidates) == 1:
             try:
                 loaded_model_payload_for_preprocess = _load_jxmodel(candidates[0])
@@ -21427,6 +21862,8 @@ def _run_gs_pipeline_impl_body(
                 loaded_model_payload_for_preprocess = None
             else:
                 loaded_model_file_for_preprocess = str(candidates[0])
+        elif len(candidates) > 1:
+            multi_model_dir_frozen_preprocess = True
     if len(methods) == 0:
         logger.error(
             "No model selected. Use "
@@ -21882,6 +22319,7 @@ def _run_gs_pipeline_impl_body(
         )
         raise SystemExit(1)
 
+    all_pheno_trait_names = [str(x) for x in list(pheno.columns)]
     if args.ncol is not None:
         try:
             selected_cols, invalid_specs = resolve_trait_selectors(
@@ -22007,6 +22445,11 @@ def _run_gs_pipeline_impl_body(
     geno_is_memmap = False
     geno_marker_meta: pd.DataFrame | None = None
     ibd_n_bins: int = 0
+    model_dir_raw_geno_ctx: dict[str, typing.Any] | None = None
+    # Keep at most one aligned dense matrix resident at a time, keyed by
+    # preprocessing signature so identical models share it while distinct
+    # models release the previous buffer before allocating a new one.
+    model_dir_last_aligned: tuple[str, np.ndarray] | None = None
     if ibd_mode:
         if _jxrs is None or not hasattr(_jxrs, "hgwas_inspect_jhibd"):
             raise RuntimeError("Rust extension with hgwas_inspect_jhibd is required for jx gs -ibd.")
@@ -22032,92 +22475,24 @@ def _run_gs_pipeline_impl_body(
     elif model_mode and loaded_model_payload_for_preprocess is not None:
         model_file = str(loaded_model_file_for_preprocess or args.model)
         payload = typing.cast(dict[str, typing.Any], loaded_model_payload_for_preprocess)
-        model_state_raw = payload.get("model_state", None)
-        if not isinstance(model_state_raw, dict) or len(model_state_raw) == 0:
-            raise ValueError(f"Loaded model artifact missing model_state: {model_file}")
-        model_state = typing.cast(typing.Mapping[str, typing.Any], model_state_raw)
         sample_ids, raw_genotype, packed_genotype, source_meta = _load_model_only_raw_genotype(str(gfile))
         observed_markers = int(
             packed_genotype.shape[0]
             if packed_genotype is not None
-            else raw_genotype.shape[0]
+            else typing.cast(np.ndarray, raw_genotype).shape[0]
         )
-        marker_table = payload.get("_jxmodel_marker_table", None)
-        if isinstance(marker_table, pd.DataFrame):
-            source_rows, row_flip, dosage_mean, row_inv = _model_only_marker_alignment(
-                marker_table=marker_table,
-                source_meta=source_meta,
-                model_state=model_state,
-                model_path=model_file,
-            )
-        else:
-            source_rows, row_flip, dosage_mean, row_inv = _model_only_training_alignment(
-                model_state=model_state,
-                model_path=model_file,
-                n_source=observed_markers,
-            )
-
-        # Canonical marker tables print AF to four decimals, but prediction
-        # must use exact training statistics retained in the model state.
-        active_model_rows = np.arange(int(source_rows.size), dtype=np.int64)
-        for stat_name in ("export_training_dosage_mean", "marker_means"):
-            state_stat = _model_only_source_row_vector(
-                model_state.get(stat_name, None),
-                active_row_idx=active_model_rows,
-                n_source=int(source_rows.size),
-                name=stat_name,
-                dtype=np.float32,
-            )
-            if state_stat is not None and np.all(np.isfinite(state_stat)):
-                dosage_mean = np.ascontiguousarray(state_stat, dtype=np.float32)
-                break
-        for stat_name in ("export_training_row_inv_sd", "row_inv_sd"):
-            state_stat = _model_only_source_row_vector(
-                model_state.get(stat_name, None),
-                active_row_idx=active_model_rows,
-                n_source=int(source_rows.size),
-                name=stat_name,
-                dtype=np.float32,
-            )
-            if state_stat is not None:
-                row_inv = np.ascontiguousarray(state_stat, dtype=np.float32)
-                break
-
-        dosage_mean = _fill_missing_model_dosage_mean(
-            dosage_mean=dosage_mean,
-            source_rows=source_rows,
-            row_flip=row_flip,
-            n_samples=int(sample_ids.size),
-            packed_genotype=packed_genotype,
-            raw_genotype=raw_genotype,
+        geno = _align_genotype_for_loaded_model_artifact(
             model_file=model_file,
-        )
-        if packed_genotype is not None:
-            _check_ml_dense_memory_guard(int(sample_ids.size), int(source_rows.size))
-            genotype_aligned = _decode_model_only_packed(
-                packed=packed_genotype,
-                n_samples=int(sample_ids.size),
-                source_rows=source_rows,
-                row_flip=row_flip,
-                dosage_mean=dosage_mean,
-            )
-        else:
-            genotype_aligned = _apply_model_only_dense_alignment(
-                genotype=typing.cast(np.ndarray, raw_genotype),
-                source_rows=source_rows,
-                row_flip=row_flip,
-                dosage_mean=dosage_mean,
-            )
-        geno = _prepare_model_only_dense_matrix(
-            model_state=model_state,
-            genotype=genotype_aligned,
-            model_path=model_file,
-            row_mean=dosage_mean,
-            row_inv_sd=row_inv,
+            payload=payload,
+            sample_ids=sample_ids,
+            raw_genotype=raw_genotype,
+            packed_genotype=packed_genotype,
+            source_meta=source_meta,
         )
         samples = np.asarray(sample_ids, dtype=str)
         packed_lmm_ctx = None
         packed_bayes_ctx = None
+        use_packed_lmm = False
         geno_is_memmap = False
         geno_marker_meta = None
         # The artifact has already fixed the marker mask, orientation,
@@ -22135,6 +22510,37 @@ def _run_gs_pipeline_impl_body(
                 int(observed_markers),
                 int(m),
                 model_file,
+            )
+    elif model_mode and multi_model_dir_frozen_preprocess:
+        sample_ids, raw_genotype, packed_genotype, source_meta = _load_model_only_raw_genotype(str(gfile))
+        observed_markers = int(
+            packed_genotype.shape[0]
+            if packed_genotype is not None
+            else typing.cast(np.ndarray, raw_genotype).shape[0]
+        )
+        model_dir_raw_geno_ctx = {
+            "sample_ids": np.asarray(sample_ids, dtype=str),
+            "raw_genotype": raw_genotype,
+            "packed_genotype": packed_genotype,
+            "source_meta": source_meta,
+            "observed_markers": int(observed_markers),
+        }
+        samples = np.asarray(sample_ids, dtype=str)
+        geno = None
+        geno_raw = None
+        geno_add_raw = None
+        geno_ml_raw = None
+        packed_lmm_ctx = None
+        packed_bayes_ctx = None
+        use_packed_lmm = False
+        geno_is_memmap = False
+        geno_marker_meta = None
+        _ensure_gs_memory_and_config(int(samples.size), int(observed_markers))
+        if bool(debug_mode):
+            logger.info(
+                "Loaded multi-model directory raw genotype: raw_markers=%d; "
+                "each loaded artifact will align independently to its archived marker table and training scale.",
+                int(observed_markers),
             )
     elif use_packed_lmm:
         with CliStatus(
@@ -22984,7 +23390,11 @@ def _run_gs_pipeline_impl_body(
     # ------------------------------------------------------------------
     single_trait_mode = (pheno.shape[1] == 1)
     trait_order = [str(x) for x in list(pheno.columns)]
-    trait_file_stem_map = _build_trait_file_stem_map(trait_order)
+    stem_universe = list(all_pheno_trait_names)
+    for _t_ord in trait_order:
+        if _t_ord not in stem_universe:
+            stem_universe.append(_t_ord)
+    trait_file_stem_map = _build_trait_file_stem_map(stem_universe)
     shared_additive_gblup_n_markers = (
         int(ibd_n_bins)
         if ibd_mode
@@ -23019,6 +23429,7 @@ def _run_gs_pipeline_impl_body(
         with CliStatus(
             f"Building haplotype-IBD GRM from {gsrc} (n={int(len(samples))}, bins={int(ibd_n_bins)})...",
             enabled=use_spinner,
+            force_animate=True,
         ) as task:
             try:
                 ibd_idx = np.arange(int(len(samples)), dtype=np.int64)
@@ -23115,6 +23526,7 @@ def _run_gs_pipeline_impl_body(
         with CliStatus(
             shared_grm_load_msg,
             enabled=use_spinner,
+            force_animate=True,
         ) as task:
             try:
                 shared_additive_gblup_cache = _build_shared_additive_gblup_full_grm_cache(
@@ -23157,15 +23569,19 @@ def _run_gs_pipeline_impl_body(
             int(ibd_n_bins)
             if ibd_mode
             else (
-                int(_packed_ctx_active_rows(packed_lmm_ctx))
-                if packed_lmm_ctx is not None
+                int(model_dir_raw_geno_ctx["observed_markers"])
+                if model_dir_raw_geno_ctx is not None
                 else (
-                    int(np.asarray(geno_add_raw).shape[0])
-                    if geno_add_raw is not None
+                    int(_packed_ctx_active_rows(packed_lmm_ctx))
+                    if packed_lmm_ctx is not None
                     else (
-                        int(np.asarray(geno_raw).shape[0])
-                        if geno_raw is not None
-                        else (int(np.asarray(geno).shape[0]) if geno is not None else 0)
+                        int(np.asarray(geno_add_raw).shape[0])
+                        if geno_add_raw is not None
+                        else (
+                            int(np.asarray(geno_raw).shape[0])
+                            if geno_raw is not None
+                            else (int(np.asarray(geno).shape[0]) if geno is not None else 0)
+                        )
                     )
                 )
             )
@@ -23173,6 +23589,8 @@ def _run_gs_pipeline_impl_body(
         backend_tags: list[str] = []
         if ibd_mode:
             backend_tags.append("ibd-jhibd")
+        elif model_dir_raw_geno_ctx is not None:
+            backend_tags.append("model-dir-frozen")
         elif packed_lmm_ctx is not None:
             backend_tags.append("packed-meta" if packed_meta_only_main_requested else "packed")
         elif args.hash_dim is not None and geno is not None:
@@ -23347,6 +23765,8 @@ def _run_gs_pipeline_impl_body(
                     f"[GS-DEBUG][{trait_name}] stage=ibd_grm_indices "
                     f"train={int(train_sample_idx.shape[0])} test={int(test_sample_idx.shape[0])}"
                 )
+        elif model_dir_raw_geno_ctx is not None:
+            pass
         else:
             t_stage = time.time()
             assert geno is not None
@@ -23879,7 +24299,7 @@ def _run_gs_pipeline_impl_body(
                     raise RuntimeError("Internal error: raw genotype matrix for MLGS is missing.")
                 train_snp_ml = geno_ml_raw[:, trainmask]
                 test_snp_ml = geno_ml_raw[:, testmask]
-        elif any(m in ml_methods for m in methods):
+        elif (model_dir_raw_geno_ctx is None) and any(m in ml_methods for m in methods):
             if geno_ml_raw is None:
                 raise RuntimeError(
                     "Internal error: ML dense preload is missing for packed GS mixed-method run."
@@ -23915,10 +24335,18 @@ def _run_gs_pipeline_impl_body(
             gblup_backend_m = int(train_snp.shape[0])
             gblup_backend_label = "ZTZ" if gblup_backend_n > gblup_backend_m else "kinship"
 
-        sep_w = (
-            _gs_terminal_rule_width(80, logger=terminal_logger)
-            if terminal_rich
-            else max(40, min(60, _terminal_columns()))
+        min_cv_w = (
+            45 + max(10, min(18, max((len(str(_method_display_name(m))) for m in methods), default=10)))
+            if (args.cv is not None and int(args.cv) > 1)
+            else 0
+        )
+        sep_w = max(
+            min_cv_w,
+            (
+                _gs_terminal_rule_width(80, logger=terminal_logger)
+                if terminal_rich
+                else max(40, min(60, _terminal_columns()))
+            ),
         )
         gs_output.emit_trait_header(
             terminal_logger if terminal_rich else logger,
@@ -24516,6 +24944,7 @@ def _run_gs_pipeline_impl_body(
                         str(state_export.get("kind", "")).strip().lower()
                         == "gblup_kernel_projection"
                         and not bool(state_export.get("standardized", False))
+                        and "prediction_alpha_raw_012" not in state_export
                     ):
                         projection_raw = state_export.get(
                             "kernel_projection",
@@ -24929,7 +25358,10 @@ def _run_gs_pipeline_impl_body(
                         method=str(m),
                         prefix_hint=str(args.prefix),
                     )
-                    artifact = _load_jxmodel(model_file)
+                    try:
+                        artifact = _load_jxmodel(model_file)
+                    except Exception:
+                        artifact = _load_legacy_text_effect_jxmodel(model_file)
                     artifact_method = str(artifact.get("method", "")).strip()
                     if artifact_method != "" and artifact_method != str(m):
                         raise ValueError(
@@ -24950,27 +25382,70 @@ def _run_gs_pipeline_impl_body(
                     if not isinstance(raw_state, dict) or len(raw_state) == 0:
                         raise ValueError(f"Loaded model artifact missing model_state: {model_file}")
                     model_state = dict(raw_state)
+                task_train_snp = train_snp
+                task_test_snp = test_snp
+                task_train_snp_ml = loaded_train_snp_ml
+                task_test_snp_ml = loaded_test_snp_ml
                 loaded_method_packed_ctx = _select_gs_packed_context(
                     str(m), trait_packed_ctx, packed_bayes_ctx
                 )
-                res = _run_loaded_model_task(
-                    method=str(m),
-                    model_state=dict(model_state),
-                    train_pheno=train_pheno,
-                    train_snp=train_snp,
-                    test_snp=test_snp,
-                    train_snp_ml=loaded_train_snp_ml,
-                    test_snp_ml=loaded_test_snp_ml,
-                    packed_ctx=_select_loaded_model_packed_context(
-                        dict(model_state),
-                        loaded_method_packed_ctx,
-                    ),
-                    train_sample_indices=method_train_sample_idx,
-                    test_sample_indices=method_test_sample_idx,
-                    cv_splits=None,
-                    limit_predtrain=args.limit_predtrain,
-                    prediction_threads=max(1, int(args.thread)),
+                task_packed_ctx = _select_loaded_model_packed_context(
+                    dict(model_state),
+                    loaded_method_packed_ctx,
                 )
+                aligned_geno: np.ndarray | None = None
+                if (not bundle_mode) and (model_dir_raw_geno_ctx is not None):
+                    preprocess_sig = _loaded_model_preprocess_signature(
+                        model_file=str(model_file),
+                        payload=artifact,
+                    )
+                    if model_dir_last_aligned is not None and model_dir_last_aligned[0] == preprocess_sig:
+                        aligned_geno = model_dir_last_aligned[1]
+                    else:
+                        # Release every local and cached reference to the previous
+                        # dense matrix before allocating the next one.
+                        aligned_geno = None
+                        task_train_snp = None
+                        task_test_snp = None
+                        task_train_snp_ml = None
+                        task_test_snp_ml = None
+                        model_dir_last_aligned = None
+                        aligned_geno = _align_genotype_for_loaded_model_artifact(
+                            model_file=str(model_file),
+                            payload=artifact,
+                            sample_ids=typing.cast(np.ndarray, model_dir_raw_geno_ctx["sample_ids"]),
+                            raw_genotype=typing.cast(np.ndarray | None, model_dir_raw_geno_ctx["raw_genotype"]),
+                            packed_genotype=typing.cast(np.ndarray | None, model_dir_raw_geno_ctx["packed_genotype"]),
+                            source_meta=typing.cast(pd.DataFrame | None, model_dir_raw_geno_ctx["source_meta"]),
+                        )
+                        model_dir_last_aligned = (preprocess_sig, aligned_geno)
+                    task_train_snp = aligned_geno[:, trainmask]
+                    task_test_snp = aligned_geno[:, testmask]
+                    task_train_snp_ml = task_train_snp
+                    task_test_snp_ml = task_test_snp
+                    task_packed_ctx = None
+                try:
+                    res = _run_loaded_model_task(
+                        method=str(m),
+                        model_state=dict(model_state),
+                        train_pheno=train_pheno,
+                        train_snp=task_train_snp,
+                        test_snp=task_test_snp,
+                        train_snp_ml=task_train_snp_ml,
+                        test_snp_ml=task_test_snp_ml,
+                        packed_ctx=task_packed_ctx,
+                        train_sample_indices=method_train_sample_idx,
+                        test_sample_indices=method_test_sample_idx,
+                        cv_splits=None,
+                        limit_predtrain=args.limit_predtrain,
+                        prediction_threads=max(1, int(args.thread)),
+                    )
+                finally:
+                    aligned_geno = None
+                    task_train_snp = None
+                    task_test_snp = None
+                    task_train_snp_ml = None
+                    task_test_snp_ml = None
                 res["model_file"] = str(model_file)
                 method_results.append(res)
                 _emit_method_header(str(m))
@@ -25263,6 +25738,7 @@ def _run_gs_pipeline_impl_body(
                 all_rows=all_rows,
                 method_result_map=typing.cast(dict[str, dict[str, typing.Any]], method_result_map),
                 method_display_map=method_display_map,
+                sep_width=int(sep_w),
             )
             if len(_file_only_logger.handlers) > 0:
                 gs_output.emit_cv_fold_table(
@@ -25299,7 +25775,19 @@ def _run_gs_pipeline_impl_body(
                         [float(x[8]) if len(x) > 8 else float("nan") for x in fold_rows]
                     )
                 )
-                elapsed_mean = float(np.nanmean([float(x[6]) for x in fold_rows]))
+                elapsed_mean = float(
+                    np.nanmean(
+                        [
+                            gs_output.amortize_shared_fold_time(
+                                res,
+                                float(x[6]),
+                                fold_id=int(x[1]),
+                                n_folds=len(fold_rows),
+                            )
+                            for x in fold_rows
+                        ]
+                    )
+                )
             else:
                 pear_mean = float("nan")
                 spear_mean = float("nan")
@@ -25342,7 +25830,31 @@ def _run_gs_pipeline_impl_body(
                     method_display_map.get(str(selected_cv_model_key), str(selected_cv_model_key)),
                 )
         # log_success(logger, f"Saved predictions to {format_path_for_display(out_tsv)}")
-        log_success(logger, f"Trait {trait_name} finished in {(time.time() - t_trait):.2f} secs")
+        trait_post_sec = max(float(time.time() - t_trait), 0.0)
+        seen_wave_ids: set[int] = set()
+        wave_share_sec = 0.0
+        for _res_w in method_result_map.values():
+            if not isinstance(_res_w, dict):
+                continue
+            _wsum = _res_w.get("wave_summary", None)
+            if not isinstance(_wsum, dict):
+                continue
+            _wid = int(_wsum.get("wave_id", 0) or 0)
+            if _wid in seen_wave_ids:
+                continue
+            _wtot = float(_wsum.get("wave_total_sec", float("nan")))
+            _wtr = int(_wsum.get("traits_in_wave", 0) or 0)
+            if np.isfinite(_wtot) and _wtot > 0.0 and _wtr > 0:
+                seen_wave_ids.add(_wid)
+                wave_share_sec += _wtot / float(_wtr)
+        if wave_share_sec > 0.0:
+            log_success(
+                logger,
+                f"Trait {trait_name} finished in {(trait_post_sec + wave_share_sec):.2f} secs "
+                f"(local {trait_post_sec:.2f}s + shared wave {wave_share_sec:.2f}s)",
+            )
+        else:
+            log_success(logger, f"Trait {trait_name} finished in {trait_post_sec:.2f} secs")
         if str(trait_name) in shared_additive_gblup_pending_traits:
             shared_additive_gblup_pending_traits.discard(str(trait_name))
             if shared_additive_gblup_cache is not None:
@@ -25708,11 +26220,20 @@ def _run_gs_pipeline_impl_body(
         logger.warning(f"Failed to write GS summary.json: {ex}")
     saved_result_paths = _order_gs_saved_result_paths([str(x) for x in saved_result_paths])
     _emit_gs_resource_report(logger, resource_metrics)
-    if len(saved_result_paths) > 0:
+    effective_log_path = str(get_log_path(logger) or log_path or "").strip()
+    output_display_entries = _summarize_gs_output_entries(
+        saved_result_paths,
+        model_dir=str(gs_model_dir),
+        log_path=effective_log_path,
+    )
+    if len(output_display_entries) > 0:
         report_logger.info("")
         _emit_report_block(report_logger, "Outputs Generated")
-        for path in saved_result_paths:
-            report_logger.info(f"  * {format_path_for_display(str(path))}")
+        for entry in output_display_entries:
+            report_logger.info(f"  * {entry}")
+        if _gs_terminal_rich(logger):
+            saved_body = "\n".join(f"  {entry}" for entry in output_display_entries)
+            print_success(f"\nResults saved:\n{saved_body}", force_color=True)
     _emit_gs_finished_lines(
         logger,
         elapsed_sec=float(max(time.time() - t_start, 0.0)),

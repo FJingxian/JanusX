@@ -549,22 +549,22 @@ def format_memory_limit_display(
                 if auto_budget > 0 and req_bytes > auto_budget:
                     if total_bytes > 0:
                         return (
-                            f"{auto_budget / gib:.2f} / {total_bytes / gib:.2f} GiB "
-                            f"({gpu_label}; req {req_gib:.2f} GiB)"
+                            f"{auto_budget / gib:.1f} / {total_bytes / gib:.1f} GiB "
+                            f"({gpu_label}; req {req_gib:.1f} GiB)"
                         )
-                    return f"{auto_budget / gib:.2f} GiB ({gpu_label}; req {req_gib:.2f} GiB)"
+                    return f"{auto_budget / gib:.1f} GiB ({gpu_label}; req {req_gib:.1f} GiB)"
                 if total_bytes > 0:
-                    return f"{req_gib:.2f} / {total_bytes / gib:.2f} GiB ({gpu_label})"
-                return f"{req_gib:.2f} GiB ({gpu_label})"
-            return f"{req_gib:.2f} GiB ({gpu_label})"
+                    return f"{req_gib:.1f} / {total_bytes / gib:.1f} GiB ({gpu_label})"
+                return f"{req_gib:.1f} GiB ({gpu_label})"
+            return f"{req_gib:.1f} GiB ({gpu_label})"
 
         if gpu_status == "disabled":
             return "off (cpu)"
         if gpu_status == "ok":
             if auto_budget > 0 and total_bytes > 0:
-                return f"{auto_budget / gib:.2f} / {total_bytes / gib:.2f} GiB ({gpu_label})"
+                return f"{auto_budget / gib:.1f} / {total_bytes / gib:.1f} GiB ({gpu_label})"
             if auto_budget > 0:
-                return f"{auto_budget / gib:.2f} GiB ({gpu_label})"
+                return f"{auto_budget / gib:.1f} GiB ({gpu_label})"
             return f"auto ({gpu_label})"
         return "none (no GPU)"
 
@@ -578,8 +578,8 @@ def format_memory_limit_display(
     if explicit_bytes is not None:
         exp_gib = explicit_bytes / gib
         if total_bytes > 0:
-            return f"{exp_gib:.2f} / {total_bytes / gib:.2f} GiB{cpu_suffix}"
-        return f"{exp_gib:.2f} GiB{cpu_suffix}"
+            return f"{exp_gib:.1f} / {total_bytes / gib:.1f} GiB{cpu_suffix}"
+        return f"{exp_gib:.1f} GiB{cpu_suffix}"
 
     avail, limit, _rss = detect_available_host_memory_bytes()
     denom = (
@@ -588,11 +588,11 @@ def format_memory_limit_display(
         else total_bytes
     )
     if avail is not None and denom > 0:
-        return f"{avail / gib:.2f} / {denom / gib:.2f} GiB{cpu_suffix}"
+        return f"{avail / gib:.1f} / {denom / gib:.1f} GiB{cpu_suffix}"
     if avail is not None:
-        return f"{avail / gib:.2f} GiB{cpu_suffix}"
+        return f"{avail / gib:.1f} GiB{cpu_suffix}"
     if denom > 0:
-        return f"{denom / gib:.2f} GiB{cpu_suffix}"
+        return f"{denom / gib:.1f} GiB{cpu_suffix}"
     return f"auto{cpu_suffix}" if cpu_label else "auto"
 
 

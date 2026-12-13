@@ -363,6 +363,59 @@ def emit_method_detail_lines(
             logger.info(f"PVE                 {pve_val:.3f}")
 
 
+def amortize_shared_fold_time(
+    m_res: typing.Mapping[str, typing.Any] | None,
+    t_fold: float,
+    *,
+    fold_id: int | None = None,
+    n_folds: int = 0,
+) -> float:
+    """Return amortized per-fold wall time for shared single- or multi-trait PCG solves."""
+    raw_t = float(t_fold)
+    if not isinstance(m_res, typing.Mapping):
+        return raw_t
+    is_shared_cv = bool(m_res.get("cv_shared_solve", False))
+    if not is_shared_cv and fold_id is not None:
+        shared_folds = m_res.get("cv_shared_folds", None)
+        if isinstance(shared_folds, (list, tuple, set)) and int(fold_id) in {
+            int(x) for x in shared_folds
+        }:
+            is_shared_cv = True
+    if not is_shared_cv:
+        return raw_t
+    post_sec = raw_t if math.isfinite(raw_t) and raw_t >= 0.0 else 0.0
+    amortized: float | None = None
+    jpcg = m_res.get("joint_pcg_summary", None)
+    if isinstance(jpcg, typing.Mapping):
+        try:
+            j_sec = float(jpcg.get("elapsed_sec", float("nan")))
+            j_tasks = int(jpcg.get("tasks", 0) or 0)
+            if math.isfinite(j_sec) and j_sec >= 0.0 and j_tasks > 0:
+                amortized = j_sec / float(j_tasks) + post_sec
+        except Exception:
+            amortized = None
+    if amortized is None:
+        wsum = m_res.get("wave_summary", None)
+        if isinstance(wsum, typing.Mapping):
+            try:
+                w_pcg_sec = float(wsum.get("joint_pcg_sec", float("nan")))
+                w_tasks = int(wsum.get("pcg_tasks", 0) or 0)
+                if math.isfinite(w_pcg_sec) and w_pcg_sec >= 0.0 and w_tasks > 0:
+                    amortized = w_pcg_sec / float(w_tasks) + post_sec
+            except Exception:
+                amortized = None
+    if amortized is None:
+        try:
+            cv_sec = float(m_res.get("elapsed_cv_sec", float("nan")))
+            if math.isfinite(cv_sec) and cv_sec >= 0.0 and int(n_folds) > 0:
+                amortized = cv_sec / float(n_folds)
+        except Exception:
+            amortized = None
+    if amortized is not None and math.isfinite(amortized):
+        return float(amortized)
+    return raw_t
+
+
 def emit_cv_fold_table(
     logger: logging.Logger,
     *,
@@ -371,10 +424,10 @@ def emit_cv_fold_table(
     method_display_map: dict[str, str],
     extended_metrics: bool = False,
     section_title: str | None = None,
+    sep_width: int | None = None,
 ) -> None:
     if section_title is not None and str(section_title).strip() != "":
         logger.info(str(section_title))
-    logger.info("-" * (92 if extended_metrics else 60))
     best_row_idx_by_fold = _best_row_idx_by_fold(all_rows)
 
     method_w = max(
@@ -407,20 +460,24 @@ def emit_cv_fold_table(
             "{time:<8} "
             "{best}"
         )
-    logger.info(
-        row_fmt.format(
-            fold="Fold",
-            method="Method",
-            pear="Pearsonr",
-            spear="Spearmanr",
-            r2="R2",
-            mse=("MSE" if extended_metrics else ""),
-            mae=("MAE" if extended_metrics else ""),
-            pve=("PVE(ph)" if extended_metrics else ""),
-            time="time(s)",
-            best="Best",
-        )
+    header_line = row_fmt.format(
+        fold="Fold",
+        method="Method",
+        pear="Pearsonr",
+        spear="Spearmanr",
+        r2="R2",
+        mse=("MSE" if extended_metrics else ""),
+        mae=("MAE" if extended_metrics else ""),
+        pve=("PVE(ph)" if extended_metrics else ""),
+        time="time(s)",
+        best="Best",
     )
+    if sep_width is not None:
+        rule_w = max(int(sep_width), len(header_line))
+    else:
+        rule_w = max(92 if extended_metrics else len(header_line), len(header_line))
+    logger.info("-" * rule_w)
+    logger.info(header_line)
     method_fold_counts: dict[str, int] = {}
     for row in all_rows:
         m_name_cnt = str(_unpack_fold_row(row)[0])
@@ -429,37 +486,12 @@ def emit_cv_fold_table(
         m_name, fold_id, pear, spear, r2, pve, t_fold, mse, mae = _unpack_fold_row(row)
         is_best = int(best_row_idx_by_fold.get(int(fold_id), -1)) == int(idx)
         m_res = method_result_map.get(str(m_name)) if isinstance(method_result_map, dict) else None
-        is_shared_cv = False
-        if isinstance(m_res, dict):
-            if bool(m_res.get("cv_shared_solve", False)):
-                is_shared_cv = True
-            else:
-                shared_folds = m_res.get("cv_shared_folds", None)
-                if isinstance(shared_folds, (list, tuple, set)) and int(fold_id) in {int(x) for x in shared_folds}:
-                    is_shared_cv = True
-        display_t_fold = float(t_fold)
-        if is_shared_cv and isinstance(m_res, dict):
-            amortized: float | None = None
-            jpcg = m_res.get("joint_pcg_summary", None)
-            if isinstance(jpcg, dict):
-                try:
-                    j_sec = float(jpcg.get("elapsed_sec", float("nan")))
-                    j_tasks = int(jpcg.get("tasks", 0) or 0)
-                    if math.isfinite(j_sec) and j_sec >= 0.0 and j_tasks > 0:
-                        post_sec = float(t_fold) if math.isfinite(float(t_fold)) and float(t_fold) >= 0.0 else 0.0
-                        amortized = j_sec / float(j_tasks) + post_sec
-                except Exception:
-                    amortized = None
-            if amortized is None:
-                try:
-                    cv_sec = float(m_res.get("elapsed_cv_sec", float("nan")))
-                    n_m_folds = int(method_fold_counts.get(str(m_name), 0))
-                    if math.isfinite(cv_sec) and cv_sec >= 0.0 and n_m_folds > 0:
-                        amortized = cv_sec / float(n_m_folds)
-                except Exception:
-                    amortized = None
-            if amortized is not None and math.isfinite(amortized):
-                display_t_fold = amortized
+        display_t_fold = amortize_shared_fold_time(
+            m_res,
+            float(t_fold),
+            fold_id=int(fold_id),
+            n_folds=int(method_fold_counts.get(str(m_name), 0)),
+        )
         row_data = dict(
             fold=int(fold_id),
             method=method_display_map.get(str(m_name), str(m_name)),

@@ -53,7 +53,11 @@ from janusx.script._common.cli_args import (
     describe_compute_device_status,
     parse_trait_selector_specs,
 )
-from janusx.script._common.config_render import emit_cli_config_and_log, is_verbose_debug
+from janusx.script._common.config_render import (
+    emit_cli_config_and_log,
+    emit_cli_finished_footer,
+    is_verbose_debug,
+)
 from janusx.script._common.genoio import (
     determine_genotype_source_from_args as determine_genotype_source,
     prepare_packed_ctx_from_plink,
@@ -4856,11 +4860,10 @@ def main() -> None:
         except FileNotFoundError:
             pass
 
-    _rich_success(
+    emit_cli_finished_footer(
         logger,
-        f"\nFinished. Total wall time: {round(time.time() - t_start, 2)} seconds\n"
-        f"{_format_cli_finished_timestamp()}",
-        use_spinner=use_spinner,
+        elapsed_sec=max(time.time() - t_start, 0.0),
+        emit_to_stdout=True,
     )
 
 

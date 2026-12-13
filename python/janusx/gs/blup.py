@@ -59,11 +59,8 @@ def describe_blup_dispatch_policy(
         return f"forced by {BLUP_FORCE_ENV}=1 -> exact rrBLUP(snp spectral REML)"
     if force_mode == "pcg":
         return f"forced by {BLUP_FORCE_ENV}=2 -> PCG rrBLUP"
-    return (
-        f"auto dispatch: n<={int(threshold_n)} -> GBLUP; "
-        f"n>{int(threshold_n)} and m<={int(threshold_m)} -> exact rrBLUP(snp); "
-        f"n>{int(threshold_n)} and m>{int(threshold_m)} -> PCG rrBLUP"
-    )
+    _ = (threshold_n, threshold_m)
+    return "auto"
 
 
 def resolve_blup_dispatch(

@@ -7998,6 +7998,7 @@ fn rrblup_pcg_bed_impl<'py>(
     f64,
     f64,
     Bound<'py, PyArray1<f32>>,
+    f64,
 )> {
     if max_iter == 0 {
         return Err(PyRuntimeError::new_err("max_iter must be > 0"));
@@ -8420,9 +8421,10 @@ fn rrblup_pcg_bed_impl<'py>(
         pve_lambda_vc,
         k_trace_mean,
         beta_ret,
+        alpha_use_ret,
     ) = py
         .detach(
-            move || -> Result<(Vec<f64>, Vec<f64>, f64, bool, usize, f64, f64, f64, Vec<f32>), String> {
+            move || -> Result<(Vec<f64>, Vec<f64>, f64, bool, usize, f64, f64, f64, Vec<f32>, f64), String> {
                 let blas_threads_effective = if blas_threads > 0 {
                     blas_threads.max(1)
                 } else {
@@ -8830,6 +8832,7 @@ fn rrblup_pcg_bed_impl<'py>(
                         pve_lambda_vc,
                         mean_k_trace,
                         beta,
+                        alpha_use as f64,
                     ));
                 }
                 let prep_t0 = Instant::now();
@@ -9186,6 +9189,7 @@ fn rrblup_pcg_bed_impl<'py>(
                     pve_lambda_vc,
                     mean_k_trace,
                     beta,
+                    alpha_use as f64,
                 ))
             },
         )
@@ -9216,6 +9220,7 @@ fn rrblup_pcg_bed_impl<'py>(
         pve_lambda_vc,
         k_trace_mean,
         beta_arr,
+        alpha_use_ret,
     ))
 }
 
@@ -9281,6 +9286,7 @@ pub fn rrblup_pcg_bed<'py>(
     f64,
     f64,
     Bound<'py, PyArray1<f32>>,
+    f64,
 )> {
     rrblup_pcg_bed_impl(
         py,
@@ -9369,6 +9375,7 @@ pub fn rrblupc_pcg_bed<'py>(
     f64,
     f64,
     Bound<'py, PyArray1<f32>>,
+    f64,
 )> {
     rrblup_pcg_bed_impl(
         py,
@@ -9441,6 +9448,7 @@ struct BatchPcgSolveOut {
     pve_lambda_vc: f64,
     k_trace_mean: f64,
     beta: Vec<f32>,
+    alpha_use: f64,
 }
 
 #[inline]
@@ -9668,6 +9676,7 @@ fn solve_single_batch_task_fallback_with_meta(
             pve_lambda_vc,
             k_trace_mean: mean_k_trace,
             beta: if task.return_beta { beta } else { Vec::new() },
+            alpha_use: alpha_use as f64,
         },
         precond_eff_rank,
     ))
@@ -10795,6 +10804,7 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve_with_meta(
                 pve_lambda_vc,
                 k_trace_mean: mean_k_trace,
                 beta: if task.return_beta { beta } else { Vec::new() },
+                alpha_use: alpha_use as f64,
             });
         }
         }
@@ -12578,6 +12588,7 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
                 pve_lambda_vc,
                 k_trace_mean: mean_k_trace,
                 beta: if task.return_beta { beta } else { Vec::new() },
+                alpha_use: alpha_use as f64,
             });
         }
         precond_active_count += chunk_precond_count;
@@ -12671,6 +12682,7 @@ type PyBatchSolveRow<'py> = (
     f64,
     f64,
     Bound<'py, PyArray1<f32>>,
+    f64,
 );
 
 #[allow(clippy::too_many_arguments)]
@@ -12915,6 +12927,7 @@ fn rrblup_pcg_bed_batch_impl<'py>(
             res.pve_lambda_vc,
             res.k_trace_mean,
             PyArray1::from_vec(py, res.beta),
+            res.alpha_use,
         ));
     }
     Ok((out_py, Some(exec_meta)))

@@ -705,15 +705,22 @@ struct SpillStore {
     dir: PathBuf,
     next_file_id: AtomicUsize,
     spilled_bytes: AtomicU64,
+    writer_buf_bytes: usize,
     index: Mutex<SpillIndex>,
 }
 
 impl SpillStore {
+    #[cfg(test)]
     fn new(dir: &Path, n_buckets: usize) -> Self {
+        Self::with_writer_buf_bytes(dir, n_buckets, 4 << 20)
+    }
+
+    fn with_writer_buf_bytes(dir: &Path, n_buckets: usize, writer_buf_bytes: usize) -> Self {
         Self {
             dir: dir.to_path_buf(),
             next_file_id: AtomicUsize::new(0),
             spilled_bytes: AtomicU64::new(0),
+            writer_buf_bytes: writer_buf_bytes.clamp(64 << 10, 4 << 20),
             index: Mutex::new(SpillIndex {
                 files: Vec::new(),
                 bucket_slices: vec![Vec::new(); n_buckets],
@@ -786,7 +793,10 @@ impl SpillStore {
                     let file = File::create(&spill_path).with_context(|| {
                         format!("failed to create spill file: {}", spill_path.display())
                     })?;
-                    writer_opt.insert((spill_path, BufWriter::with_capacity(4 << 20, file)))
+                    writer_opt.insert((
+                        spill_path,
+                        BufWriter::with_capacity(self.writer_buf_bytes, file),
+                    ))
                 }
             };
             let offset = cursor;
@@ -824,7 +834,10 @@ impl SpillStore {
                     let file = File::create(&spill_path).with_context(|| {
                         format!("failed to create spill file: {}", spill_path.display())
                     })?;
-                    writer_opt.insert((spill_path, BufWriter::with_capacity(4 << 20, file)))
+                    writer_opt.insert((
+                        spill_path,
+                        BufWriter::with_capacity(self.writer_buf_bytes, file),
+                    ))
                 }
             };
             let offset = cursor;
@@ -916,8 +929,10 @@ impl<'a> SpillStreamWriter<'a> {
                 let file = File::create(&spill_path).with_context(|| {
                     format!("failed to create spill file: {}", spill_path.display())
                 })?;
-                self.writer_opt
-                    .insert((spill_path, BufWriter::with_capacity(4 << 20, file)))
+                self.writer_opt.insert((
+                    spill_path,
+                    BufWriter::with_capacity(self.store.writer_buf_bytes, file),
+                ))
             }
         };
         let offset = self.cursor;
@@ -1111,6 +1126,7 @@ pub struct KmerCountArgs {
     pub kmer_len: u32,
     pub threads: usize,
     pub max_ram_gb: u32,
+    pub max_ram_bytes: Option<u64>,
     pub cutoff_min: u64,
     pub cutoff_max: u64,
     pub counter_max: u64,
@@ -1150,7 +1166,8 @@ pub struct KmerCountStatsResult {
         canonical = true,
         input_type = "auto",
         min_qual = 0,
-        progress_callback = None
+        progress_callback = None,
+        max_ram_bytes = None
     )
 )]
 #[allow(clippy::too_many_arguments)]
@@ -1169,6 +1186,7 @@ pub fn kmer_count_run_py(
     input_type: &str,
     min_qual: u8,
     progress_callback: Option<Py<PyAny>>,
+    max_ram_bytes: Option<u64>,
 ) -> PyResult<Py<PyDict>> {
     enum WorkerMsg {
         Progress(usize, usize, u64, u64),
@@ -1200,6 +1218,7 @@ pub fn kmer_count_run_py(
         kmer_len,
         threads,
         max_ram_gb,
+        max_ram_bytes,
         cutoff_min,
         cutoff_max,
         counter_max,
@@ -1331,7 +1350,15 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
             args.kmer_len
         );
     }
-    if args.max_ram_gb == 0 {
+    const KMER_MIN_RAM_BYTES: u64 = 64 * 1024 * 1024;
+    if let Some(bytes) = args.max_ram_bytes {
+        if bytes < KMER_MIN_RAM_BYTES {
+            bail!(
+                "kmer memory budget ({:.1} MiB) is below the minimum required 64.0 MiB",
+                bytes as f64 / (1024.0 * 1024.0)
+            );
+        }
+    } else if args.max_ram_gb == 0 {
         bail!("max_ram_gb must be > 0");
     }
     if args.cutoff_min == 0 {
@@ -1378,18 +1405,28 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
         .build()
         .context("failed to build kmer count thread pool")?;
 
-    // Split RAM budget across active workers and shared aggregated in-memory buckets
-    // (accounting for Vec capacity growth overhead).
-    let total_ram_bytes = (args.max_ram_gb as usize)
-        .saturating_mul(1024 * 1024 * 1024)
-        .max(256 * 1024 * 1024);
+    // Split RAM budget proportionally across active workers, hash tables, I/O buffers,
+    // and async spill queues (accounting for Vec capacity growth overhead).
+    let total_ram_bytes = if let Some(bytes) = args.max_ram_bytes {
+        (bytes as usize).max(KMER_MIN_RAM_BYTES as usize)
+    } else {
+        (args.max_ram_gb as usize)
+            .saturating_mul(1024 * 1024 * 1024)
+            .max(256 * 1024 * 1024)
+    };
+    let pipelined_budget =
+        plan_pipelined_budget(total_ram_bytes, threads, args.input_files.len(), n_buckets);
     let active_workers = threads.min(args.input_files.len().max(1)).max(1);
-    let worker_budget_bytes = (total_ram_bytes / 2 / active_workers / 2).max(4 * 1024 * 1024);
-    let flush_raw_codes_limit = (worker_budget_bytes / std::mem::size_of::<u64>()).max(262_144);
+    let worker_budget_bytes = (total_ram_bytes / 4 / active_workers).max(1024 * 1024);
+    let flush_raw_codes_limit = (worker_budget_bytes / std::mem::size_of::<u64>()).max(65_536);
     let global_mem_entries_limit =
-        (total_ram_bytes / 4 / std::mem::size_of::<(u64, u64)>()).max(500_000);
+        (total_ram_bytes / 4 / std::mem::size_of::<(u64, u64)>()).max(65_536);
 
-    let spill_store = SpillStore::new(run_tmp_dir, n_buckets);
+    let spill_store = SpillStore::with_writer_buf_bytes(
+        run_tmp_dir,
+        n_buckets,
+        pipelined_budget.spill_writer_buf_bytes,
+    );
     let n_sequences = AtomicU64::new(0);
     let file_totals: Vec<u64> = args
         .input_files
@@ -1532,10 +1569,6 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
                 .collect()
         })
     } else {
-        let chunk_bytes = (total_ram_bytes / 64).clamp(4 << 20, 8 << 20);
-        let raw_flush_limit =
-            (total_ram_bytes / 32 / std::mem::size_of::<u64>()).clamp(2_000_000, 32_000_000);
-        let table_ram_budget = (total_ram_bytes / 2).max(64 << 20);
         count_files_pipelined(
             &args.input_files,
             &args.input_type,
@@ -1543,9 +1576,7 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
             args.canonical,
             args.min_qual,
             bucket_bits,
-            chunk_bytes,
-            raw_flush_limit,
-            table_ram_budget,
+            pipelined_budget,
             &spill_store,
             &n_sequences,
             &pool,
@@ -1588,7 +1619,7 @@ pub fn run_kmer_count_checked(args: KmerCountArgs) -> Result<KmerCountStatsResul
     let next_bucket = AtomicUsize::new(0);
     let cancelled = AtomicBool::new(false);
     let external_cancel = stage1_cancel.as_ref();
-    let max_in_flight_buckets = (threads * 2).clamp(8, 64);
+    let max_in_flight_buckets = pipelined_budget.stage2_max_in_flight;
     let write_progress = (Mutex::new(0usize), Condvar::new());
     let (tx, rx) = mpsc::sync_channel::<Result<BucketEncodeResult>>(max_in_flight_buckets);
     let cutoff_min = args.cutoff_min;
@@ -2040,6 +2071,17 @@ fn open_sequence_reader<'a>(
     pool: Option<&'a rayon::ThreadPool>,
     bytes_read: Option<Arc<AtomicU64>>,
 ) -> Result<Box<dyn BufRead + 'a>> {
+    open_sequence_reader_with_buf_bytes(path, pool, bytes_read, 4 << 20)
+}
+
+fn open_sequence_reader_with_buf_bytes<'a>(
+    path: &Path,
+    pool: Option<&'a rayon::ThreadPool>,
+    bytes_read: Option<Arc<AtomicU64>>,
+    reader_buf_bytes: usize,
+) -> Result<Box<dyn BufRead + 'a>> {
+    let raw_buf_cap = reader_buf_bytes.clamp(64 << 10, 4 << 20);
+    let dec_buf_cap = (raw_buf_cap / 2).clamp(64 << 10, 1 << 20);
     let mut probe = File::open(path)
         .with_context(|| format!("failed to open input sequence file: {}", path.display()))?;
     let mut magic = [0u8; 64];
@@ -2056,19 +2098,19 @@ fn open_sequence_reader<'a>(
         if let Some(pool) = pool {
             if pool.current_num_threads() > 1 && parse_bgzf_block_size(&magic[..n]).is_some() {
                 let dec = BgzfParallelReader::new(counting, pool);
-                return Ok(Box::new(BufReader::with_capacity(1 << 20, dec)));
+                return Ok(Box::new(BufReader::with_capacity(dec_buf_cap, dec)));
             }
         }
-        let raw_buf = BufReader::with_capacity(4 << 20, counting);
+        let raw_buf = BufReader::with_capacity(raw_buf_cap, counting);
         let dec = MultiGzDecoder::new(raw_buf);
-        Ok(Box::new(BufReader::with_capacity(1 << 20, dec)))
+        Ok(Box::new(BufReader::with_capacity(dec_buf_cap, dec)))
     } else if n >= 4 && magic[..4] == [0x28, 0xB5, 0x2F, 0xFD] {
-        let raw_buf = BufReader::with_capacity(4 << 20, counting);
+        let raw_buf = BufReader::with_capacity(raw_buf_cap, counting);
         let dec = zstd::stream::read::Decoder::with_buffer(raw_buf)
             .with_context(|| format!("failed to open zstd stream: {}", path.display()))?;
-        Ok(Box::new(BufReader::with_capacity(1 << 20, dec)))
+        Ok(Box::new(BufReader::with_capacity(dec_buf_cap, dec)))
     } else {
-        Ok(Box::new(BufReader::with_capacity(4 << 20, counting)))
+        Ok(Box::new(BufReader::with_capacity(raw_buf_cap, counting)))
     }
 }
 
@@ -2368,6 +2410,7 @@ fn read_sequence_chunk(
 
     match fmt {
         SeqFormat::Fastq => {
+            let seg_limit = max_segment_bytes.max(overlap_len + 1);
             let min_qual_ascii = if min_qual > 0 {
                 Some(33u8.saturating_add(min_qual))
             } else {
@@ -2391,7 +2434,23 @@ fn read_sequence_chunk(
                     &mut seqs_out.data[seq_start..seq_start + seq_len],
                     min_qual_ascii,
                 )?;
-                seqs_out.offsets.push(seqs_out.data.len());
+                if seq_len <= seg_limit {
+                    seqs_out.offsets.push(seqs_out.data.len());
+                } else {
+                    // Segment ultra-long FASTQ records with `overlap_len = k - 1` overlap so
+                    // downstream raw-buffer extraction stays strictly bounded under `raw_flush_limit`.
+                    let full_record = seqs_out.data.split_off(seq_start);
+                    let stride = seg_limit.saturating_sub(overlap_len).max(1);
+                    let mut pos = 0usize;
+                    while pos < full_record.len() {
+                        let end = (pos + seg_limit).min(full_record.len());
+                        seqs_out.push_slice(&full_record[pos..end]);
+                        if end == full_record.len() {
+                            break;
+                        }
+                        pos = pos.saturating_add(stride);
+                    }
+                }
                 total_bytes += seq_len;
                 n_new_sequences += 1;
             }
@@ -2742,6 +2801,101 @@ fn clear_worker_raws(
     });
 }
 
+#[derive(Clone, Copy, Debug)]
+struct KmerPipelinedBudget {
+    table_ram_budget: usize,
+    raw_flush_limit: usize,
+    chunk_bytes: usize,
+    reader_buf_bytes: usize,
+    chunk_chan_cap: usize,
+    spill_chunk_buckets: usize,
+    spill_chan_cap: usize,
+    spill_writer_buf_bytes: usize,
+    max_worker_bucket_cap: usize,
+    stage2_max_in_flight: usize,
+}
+
+/// Proportionally partition `total_ram_bytes` across pipelined k-mer counting components:
+/// - 35% hash tables (`table_ram_budget`)
+/// - 15% raw k-mer code buffers (`raw_flush_limit`, accounting for 2x Vec growth slack)
+/// - 10% input pipeline (`chunk_bytes`, `chunk_chan_cap`, `reader_buf_bytes`)
+/// - 15% async spill encoding/write queue (`spill_chunk_buckets`, `spill_chan_cap`, `spill_writer_buf_bytes`)
+/// - remaining 25% covers sort/aggregation scratch and runtime headroom.
+fn plan_pipelined_budget(
+    total_ram_bytes: usize,
+    n_threads: usize,
+    n_files: usize,
+    n_buckets: usize,
+) -> KmerPipelinedBudget {
+    let n_threads = n_threads.max(1);
+    let n_files = n_files.max(1);
+    let n_buckets = n_buckets.max(1);
+    let tight = total_ram_bytes <= (256 << 20);
+
+    let table_ram_budget = ((total_ram_bytes * 35) / 100).max(4 << 20);
+
+    let raw_budget_bytes = (total_ram_bytes * 15) / 100;
+    let raw_by_budget = raw_budget_bytes / (std::mem::size_of::<u64>() * 2);
+    // Keep one flush batch <= 1/3 of table_ram_budget so a single batch cannot trigger
+    // an unchecked global power-of-2 table doubling past the budget.
+    let raw_by_table = table_ram_budget / (std::mem::size_of::<u64>() * 3);
+    let raw_flush_limit = raw_by_budget.min(raw_by_table).clamp(65_536, 32_000_000);
+
+    let chunk_chan_cap = if tight {
+        1
+    } else {
+        (n_files * 2).clamp(2, 4)
+    };
+    let in_flight_chunks = chunk_chan_cap + n_files + 1;
+    let input_budget_bytes = (total_ram_bytes * 10) / 100;
+    // Bind chunk_bytes to raw_flush_limit so a single high-complexity input chunk cannot
+    // emit more k-mers than one raw flush batch.
+    let chunk_bytes = (input_budget_bytes / in_flight_chunks)
+        .min(raw_flush_limit)
+        .clamp(128 << 10, 8 << 20);
+    let reader_buf_bytes = (chunk_bytes / 2).clamp(64 << 10, 4 << 20);
+
+    let spill_budget_bytes = (total_ram_bytes * 15) / 100;
+    let spill_chan_cap = if tight { 1 } else { 2 };
+    let spill_chunk_buckets = if total_ram_bytes <= (128 << 20) {
+        16usize.min(n_buckets)
+    } else if tight {
+        32usize.min(n_buckets)
+    } else {
+        64usize.min(n_buckets)
+    };
+    let spill_writer_buf_bytes = (spill_budget_bytes / 4).clamp(64 << 10, 4 << 20);
+
+    let max_worker_bucket_cap = (raw_flush_limit / n_threads / n_buckets * 2).clamp(32, 4096);
+    let stage2_max_in_flight = if tight {
+        n_threads.clamp(2, 8)
+    } else {
+        (n_threads * 2).clamp(8, 64)
+    };
+
+    KmerPipelinedBudget {
+        table_ram_budget,
+        raw_flush_limit,
+        chunk_bytes,
+        reader_buf_bytes,
+        chunk_chan_cap,
+        spill_chunk_buckets,
+        spill_chan_cap,
+        spill_writer_buf_bytes,
+        max_worker_bucket_cap,
+        stage2_max_in_flight,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[allow(dead_code)]
+struct PipelinedHighWatermarks {
+    peak_raw_buffered: usize,
+    peak_table_bytes: usize,
+    flush_count: usize,
+    spill_count: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn count_files_pipelined(
     paths: &[String],
@@ -2750,9 +2904,7 @@ fn count_files_pipelined(
     canonical: bool,
     min_qual: u8,
     bucket_bits: u8,
-    chunk_bytes: usize,
-    raw_flush_limit: usize,
-    table_ram_budget: usize,
+    budget: KmerPipelinedBudget,
     spill_store: &SpillStore,
     n_sequences: &AtomicU64,
     pool: &rayon::ThreadPool,
@@ -2760,13 +2912,53 @@ fn count_files_pipelined(
     file_totals: &[u64],
     external_cancel: &AtomicBool,
 ) -> Result<Vec<MemBucket>> {
+    count_files_pipelined_inner(
+        paths,
+        input_type,
+        k,
+        canonical,
+        min_qual,
+        bucket_bits,
+        budget,
+        spill_store,
+        n_sequences,
+        pool,
+        file_bytes,
+        file_totals,
+        external_cancel,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn count_files_pipelined_inner(
+    paths: &[String],
+    input_type: &str,
+    k: u32,
+    canonical: bool,
+    min_qual: u8,
+    bucket_bits: u8,
+    budget: KmerPipelinedBudget,
+    spill_store: &SpillStore,
+    n_sequences: &AtomicU64,
+    pool: &rayon::ThreadPool,
+    file_bytes: &[Arc<AtomicU64>],
+    file_totals: &[u64],
+    external_cancel: &AtomicBool,
+    mut high_watermarks: Option<&mut PipelinedHighWatermarks>,
+) -> Result<Vec<MemBucket>> {
     let n_buckets = 1usize << bucket_bits;
-    let table_ram_budget = table_ram_budget.max(64 << 20);
-    let raw_flush_limit = raw_flush_limit.max(1_000_000);
+    let table_ram_budget = budget.table_ram_budget;
+    let raw_flush_limit = budget.raw_flush_limit;
+    let chunk_bytes = budget.chunk_bytes;
+    let reader_buf_bytes = budget.reader_buf_bytes;
+    let spill_chunk_buckets = budget.spill_chunk_buckets.max(1);
     let overlap_len = (k as usize).saturating_sub(1);
     let n_threads = pool.current_num_threads().max(1);
-    let max_worker_bucket_cap = (raw_flush_limit / n_threads / n_buckets.max(1) * 2).max(256);
-    let max_segment_bytes = (chunk_bytes / n_threads).clamp(512 << 10, 4 << 20);
+    let max_worker_bucket_cap = budget.max_worker_bucket_cap;
+    let max_segment_bytes = (chunk_bytes / n_threads)
+        .min((raw_flush_limit / 2).max(64 << 10))
+        .clamp(64 << 10, 4 << 20);
     let (bucket_shift, bucket_mask) = bucket_shift_and_mask(k, bucket_bits);
     let suffix_mask = if bucket_shift >= 64 {
         u64::MAX
@@ -2776,16 +2968,15 @@ fn count_files_pipelined(
 
     let cancelled = AtomicBool::new(false);
     std::thread::scope(|scope| -> Result<Vec<MemBucket>> {
-        let chunk_chan_cap = (paths.len() * 2).clamp(2, 4);
-        let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Result<(SeqChunk, u64)>>(chunk_chan_cap);
+        let (chunk_tx, chunk_rx) =
+            mpsc::sync_channel::<Result<(SeqChunk, u64)>>(budget.chunk_chan_cap);
         enum SpillMsg {
             Chunk(Vec<(usize, Vec<u8>)>),
             FinishFile,
         }
-        // Stream 64-bucket delta-varint chunks (~50 MiB each) instead of buffering all 1,024
-        // buckets (~800 MiB) in RAM before writing, overlapping encoding and disk I/O.
-        const SPILL_CHUNK_BUCKETS: usize = 64;
-        let (spill_tx, spill_rx) = mpsc::sync_channel::<SpillMsg>(2);
+        // Stream bounded delta-varint bucket chunks instead of buffering all 1,024 buckets
+        // in RAM before writing, overlapping encoding and disk I/O within the RAM budget.
+        let (spill_tx, spill_rx) = mpsc::sync_channel::<SpillMsg>(budget.spill_chan_cap);
 
         let cancelled_spill = &cancelled;
         let spill_handle = scope.spawn(move || -> Result<()> {
@@ -2829,10 +3020,11 @@ fn count_files_pipelined(
             let file_total = file_totals[file_idx];
             scope.spawn(move || {
                 let res: Result<()> = (|| {
-                    let mut reader = open_sequence_reader(
+                    let mut reader = open_sequence_reader_with_buf_bytes(
                         path_ref,
                         Some(pool),
                         Some(Arc::clone(&bytes_counter)),
+                        reader_buf_bytes,
                     )?;
                     let fmt = detect_seq_format(input_type, reader.as_mut(), path_ref)?;
                     let mut carry = FastaChunkCarry::default();
@@ -2879,9 +3071,91 @@ fn count_files_pipelined(
             .collect();
         let mut spill_tx = Some(spill_tx);
         let mut read_err: Option<anyhow::Error> = None;
+        let mut stop_pipeline = false;
+
+        let flush_and_maybe_spill = |worker_raws: &mut [Vec<Vec<u64>>],
+                                         raw_buffered: &mut usize,
+                                         bucket_tables: &mut [PackedBucketTable],
+                                         high_watermarks: &mut Option<
+            &mut PipelinedHighWatermarks,
+        >|
+         -> bool {
+            let (total_entries, total_slots, total_table_bytes) = pool.install(|| {
+                bucket_tables
+                    .par_iter_mut()
+                    .enumerate()
+                    .map_init(
+                        || {
+                            std::array::from_fn::<Vec<u64>, SUB_BUCKETS_MAX, _>(|_| {
+                                Vec::with_capacity(SUB_SCATTER_CAP)
+                            })
+                        },
+                        |sub_bufs, (b, table)| {
+                            table.insert_batch_from_workers(worker_raws, b, suffix_mask, sub_bufs)
+                        },
+                    )
+                    .reduce(
+                        || (0usize, 0usize, 0usize),
+                        |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
+                    )
+            });
+            clear_worker_raws(worker_raws, max_worker_bucket_cap, pool);
+            *raw_buffered = 0;
+            if let Some(hw) = high_watermarks.as_deref_mut() {
+                hw.flush_count += 1;
+                hw.peak_table_bytes = hw.peak_table_bytes.max(total_table_bytes);
+            }
+
+            // Spill strictly within `table_ram_budget`, and proactively before a
+            // power-of-2 doubling would push total table RAM over budget.
+            let should_spill = total_table_bytes >= table_ram_budget
+                || (total_table_bytes >= (table_ram_budget * 2) / 3
+                    && total_entries.saturating_mul(100) >= total_slots.saturating_mul(50));
+            if should_spill {
+                if let Some(hw) = high_watermarks.as_deref_mut() {
+                    hw.spill_count += 1;
+                }
+                for (chunk_idx, tables_chunk) in
+                    bucket_tables.chunks_mut(spill_chunk_buckets).enumerate()
+                {
+                    if external_cancel.load(AtomicOrdering::Relaxed) {
+                        cancelled.store(true, AtomicOrdering::Relaxed);
+                        return false;
+                    }
+                    let base_b = chunk_idx * spill_chunk_buckets;
+                    let encoded_chunk: Vec<(usize, Vec<u8>)> = pool.install(|| {
+                        tables_chunk
+                            .par_iter_mut()
+                            .enumerate()
+                            .map_init(Vec::<u64>::new, |scratch, (offset, table)| {
+                                let b = base_b + offset;
+                                let bytes = table.drain_into_delta_varint(
+                                    (b as u64) << bucket_shift,
+                                    scratch,
+                                );
+                                (b, bytes)
+                            })
+                            .collect()
+                    });
+                    if let Some(tx) = spill_tx.as_ref() {
+                        if tx.send(SpillMsg::Chunk(encoded_chunk)).is_err() {
+                            cancelled.store(true, AtomicOrdering::Relaxed);
+                            return false;
+                        }
+                    }
+                }
+                if let Some(tx) = spill_tx.as_ref() {
+                    if tx.send(SpillMsg::FinishFile).is_err() {
+                        cancelled.store(true, AtomicOrdering::Relaxed);
+                        return false;
+                    }
+                }
+            }
+            true
+        };
 
         for msg in chunk_rx {
-            if external_cancel.load(AtomicOrdering::Relaxed) {
+            if stop_pipeline || external_cancel.load(AtomicOrdering::Relaxed) {
                 cancelled.store(true, AtomicOrdering::Relaxed);
                 break;
             }
@@ -2898,129 +3172,149 @@ fn count_files_pipelined(
                 continue;
             }
             let n_seqs = seqs.len();
-            let n_parts = n_threads.min(n_seqs.max(1));
-            let part_size = n_seqs.div_ceil(n_parts);
+            let mut cursor = 0usize;
+            while cursor < n_seqs {
+                if external_cancel.load(AtomicOrdering::Relaxed) {
+                    cancelled.store(true, AtomicOrdering::Relaxed);
+                    stop_pipeline = true;
+                    break;
+                }
+                // Enforce `raw_flush_limit` BEFORE extracting the next sub-batch so high-complexity
+                // chunks never overshoot the raw buffer budget or batch-insert ceiling.
+                let first_max_kmers = seqs.seq(cursor).len().saturating_sub(overlap_len);
+                if raw_buffered > 0
+                    && raw_buffered.saturating_add(first_max_kmers) > raw_flush_limit
+                {
+                    if !flush_and_maybe_spill(
+                        &mut worker_raws,
+                        &mut raw_buffered,
+                        &mut bucket_tables,
+                        &mut high_watermarks,
+                    ) {
+                        stop_pipeline = true;
+                        break;
+                    }
+                }
 
-            // Step 1: all-core parallel extraction directly into persistent per-worker buckets.
-            let chunk_emitted: usize = pool.install(|| {
-                worker_raws[..n_parts]
-                    .par_iter_mut()
-                    .enumerate()
-                    .map(|(part, local_raw)| {
-                        let mut emitted = 0usize;
-                        let start = part * part_size;
-                        let end = (start + part_size).min(n_seqs);
-                        for seq_idx in start..end {
-                            emitted += extract_kmers_into_buckets_fast(
-                                seqs.seq(seq_idx),
-                                k,
-                                canonical,
-                                bucket_shift,
-                                bucket_mask,
-                                local_raw,
-                            );
-                        }
-                        emitted
-                    })
-                    .sum()
-            });
-            raw_buffered = raw_buffered.saturating_add(chunk_emitted);
-
-            // Step 2: scatter into L1 sub-buffers and probe L2-resident sub-tables in parallel.
-            if raw_buffered >= raw_flush_limit {
-                let (total_entries, total_slots, total_table_bytes) = pool.install(|| {
-                    bucket_tables
-                        .par_iter_mut()
-                        .enumerate()
-                        .map_init(
-                            || {
-                                std::array::from_fn::<Vec<u64>, SUB_BUCKETS_MAX, _>(|_| {
-                                    Vec::with_capacity(SUB_SCATTER_CAP)
-                                })
-                            },
-                            |sub_bufs, (b, table)| {
-                                table.insert_batch_from_workers(
-                                    &worker_raws,
-                                    b,
-                                    suffix_mask,
-                                    sub_bufs,
-                                )
-                            },
-                        )
-                        .reduce(
-                            || (0usize, 0usize, 0usize),
-                            |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
-                        )
-                });
-                clear_worker_raws(&mut worker_raws, max_worker_bucket_cap, pool);
-                raw_buffered = 0;
-
-                // Spill once hash tables fill >=62% at budget (before next power-of-2 doubling)
-                // or if skew pushes total table RAM above 125% of budget.
-                let should_spill = total_table_bytes >= (table_ram_budget * 5) / 4
-                    || (total_table_bytes >= table_ram_budget
-                        && total_entries.saturating_mul(100) >= total_slots.saturating_mul(62));
-                if should_spill {
-                    let mut send_failed = false;
-                    for (chunk_idx, tables_chunk) in
-                        bucket_tables.chunks_mut(SPILL_CHUNK_BUCKETS).enumerate()
-                    {
+                // Guard against any single sequence whose length exceeds `raw_flush_limit + overlap_len`:
+                // slice it into overlapping windows bounded by remaining raw capacity so `peak_raw_buffered`
+                // strictly never overshoots `raw_flush_limit`.
+                let first_seq = seqs.seq(cursor);
+                if first_seq.len().saturating_sub(overlap_len) > raw_flush_limit {
+                    let mut pos = 0usize;
+                    while pos < first_seq.len() {
                         if external_cancel.load(AtomicOrdering::Relaxed) {
                             cancelled.store(true, AtomicOrdering::Relaxed);
-                            send_failed = true;
+                            stop_pipeline = true;
                             break;
                         }
-                        let base_b = chunk_idx * SPILL_CHUNK_BUCKETS;
-                        let encoded_chunk: Vec<(usize, Vec<u8>)> = pool.install(|| {
-                            tables_chunk
-                                .par_iter_mut()
-                                .enumerate()
-                                .map_init(Vec::<u64>::new, |scratch, (offset, table)| {
-                                    let b = base_b + offset;
-                                    let bytes = table.drain_into_delta_varint(
-                                        (b as u64) << bucket_shift,
-                                        scratch,
-                                    );
-                                    (b, bytes)
-                                })
-                                .collect()
-                        });
-                        if let Some(tx) = spill_tx.as_ref() {
-                            if tx.send(SpillMsg::Chunk(encoded_chunk)).is_err() {
-                                cancelled.store(true, AtomicOrdering::Relaxed);
-                                send_failed = true;
+                        let rem = raw_flush_limit.saturating_sub(raw_buffered).max(1);
+                        let win_end = (pos.saturating_add(rem).saturating_add(overlap_len))
+                            .min(first_seq.len());
+                        let sub_emitted = extract_kmers_into_buckets_fast(
+                            &first_seq[pos..win_end],
+                            k,
+                            canonical,
+                            bucket_shift,
+                            bucket_mask,
+                            &mut worker_raws[0],
+                        );
+                        raw_buffered = raw_buffered.saturating_add(sub_emitted);
+                        if let Some(hw) = high_watermarks.as_deref_mut() {
+                            hw.peak_raw_buffered = hw.peak_raw_buffered.max(raw_buffered);
+                        }
+                        if raw_buffered >= raw_flush_limit {
+                            if !flush_and_maybe_spill(
+                                &mut worker_raws,
+                                &mut raw_buffered,
+                                &mut bucket_tables,
+                                &mut high_watermarks,
+                            ) {
+                                stop_pipeline = true;
                                 break;
                             }
                         }
-                    }
-                    if send_failed {
-                        break;
-                    }
-                    if let Some(tx) = spill_tx.as_ref() {
-                        if tx.send(SpillMsg::FinishFile).is_err() {
-                            cancelled.store(true, AtomicOrdering::Relaxed);
+                        if win_end == first_seq.len() {
                             break;
                         }
+                        pos = win_end.saturating_sub(overlap_len);
+                    }
+                    cursor += 1;
+                    continue;
+                }
+
+                let remaining_raw = raw_flush_limit.saturating_sub(raw_buffered);
+                let mut batch_end = cursor;
+                let mut batch_max_kmers = 0usize;
+                while batch_end < n_seqs {
+                    let seq_max_kmers = seqs.seq(batch_end).len().saturating_sub(overlap_len);
+                    if batch_end > cursor
+                        && batch_max_kmers.saturating_add(seq_max_kmers) > remaining_raw
+                    {
+                        break;
+                    }
+                    batch_max_kmers = batch_max_kmers.saturating_add(seq_max_kmers);
+                    batch_end += 1;
+                    if batch_max_kmers >= remaining_raw {
+                        break;
                     }
                 }
+
+                // Step 1: all-core parallel extraction for this budget-bounded sub-batch.
+                let batch_n = batch_end - cursor;
+                let n_parts = n_threads.min(batch_n.max(1));
+                let part_size = batch_n.div_ceil(n_parts);
+                let sub_emitted: usize = pool.install(|| {
+                    worker_raws[..n_parts]
+                        .par_iter_mut()
+                        .enumerate()
+                        .map(|(part, local_raw)| {
+                            let mut emitted = 0usize;
+                            let start = cursor + part * part_size;
+                            let end = (start + part_size).min(batch_end);
+                            for seq_idx in start..end {
+                                emitted += extract_kmers_into_buckets_fast(
+                                    seqs.seq(seq_idx),
+                                    k,
+                                    canonical,
+                                    bucket_shift,
+                                    bucket_mask,
+                                    local_raw,
+                                );
+                            }
+                            emitted
+                        })
+                        .sum()
+                });
+                raw_buffered = raw_buffered.saturating_add(sub_emitted);
+                if let Some(hw) = high_watermarks.as_deref_mut() {
+                    hw.peak_raw_buffered = hw.peak_raw_buffered.max(raw_buffered);
+                }
+
+                // Step 2: scatter into L1 sub-buffers and probe L2-resident sub-tables in parallel.
+                if raw_buffered >= raw_flush_limit {
+                    if !flush_and_maybe_spill(
+                        &mut worker_raws,
+                        &mut raw_buffered,
+                        &mut bucket_tables,
+                        &mut high_watermarks,
+                    ) {
+                        stop_pipeline = true;
+                        break;
+                    }
+                }
+                cursor = batch_end;
             }
         }
 
         if read_err.is_none() && !external_cancel.load(AtomicOrdering::Relaxed) && raw_buffered > 0
         {
-            pool.install(|| {
-                bucket_tables.par_iter_mut().enumerate().for_each_init(
-                    || {
-                        std::array::from_fn::<Vec<u64>, SUB_BUCKETS_MAX, _>(|_| {
-                            Vec::with_capacity(SUB_SCATTER_CAP)
-                        })
-                    },
-                    |sub_bufs, (b, table)| {
-                        let _ =
-                            table.insert_batch_from_workers(&worker_raws, b, suffix_mask, sub_bufs);
-                    },
-                );
-            });
+            let _ = flush_and_maybe_spill(
+                &mut worker_raws,
+                &mut raw_buffered,
+                &mut bucket_tables,
+                &mut high_watermarks,
+            );
         }
 
         drop(spill_tx.take());
@@ -3248,6 +3542,7 @@ mod tests {
             kmer_len: 5,
             threads: 2,
             max_ram_gb: 2,
+            max_ram_bytes: None,
             cutoff_min: 1,
             cutoff_max: 1_000_000,
             counter_max: 65_535,
@@ -3463,6 +3758,7 @@ mod tests {
             kmer_len: 5,
             threads: 1,
             max_ram_gb: 1,
+            max_ram_bytes: None,
             cutoff_min: 1,
             cutoff_max: 1_000_000,
             counter_max: 65_535,
@@ -3483,6 +3779,7 @@ mod tests {
             kmer_len: 5,
             threads: 1,
             max_ram_gb: 1,
+            max_ram_bytes: None,
             cutoff_min: 1,
             cutoff_max: 1_000_000,
             counter_max: 65_535,
@@ -3514,6 +3811,7 @@ mod tests {
                 kmer_len: 4,
                 threads,
                 max_ram_gb: 1,
+            max_ram_bytes: None,
                 cutoff_min: 1,
                 cutoff_max: 1_000_000,
                 counter_max: 65_535,
@@ -3681,6 +3979,7 @@ mod tests {
             kmer_len: 5,
             threads: 4,
             max_ram_gb: 1,
+            max_ram_bytes: None,
             cutoff_min: 1,
             cutoff_max: 1_000_000,
             counter_max: 65_535,
@@ -3736,6 +4035,7 @@ mod tests {
             kmer_len: 5,
             threads: 1,
             max_ram_gb: 1,
+            max_ram_bytes: None,
             cutoff_min: 1,
             cutoff_max: 1_000_000,
             counter_max: 65_535,
@@ -3754,6 +4054,7 @@ mod tests {
             kmer_len: 5,
             threads: 4,
             max_ram_gb: 1,
+            max_ram_bytes: None,
             cutoff_min: 1,
             cutoff_max: 1_000_000,
             counter_max: 65_535,
@@ -3803,6 +4104,7 @@ mod tests {
             kmer_len: 5,
             threads: 2,
             max_ram_gb: 1,
+            max_ram_bytes: None,
             cutoff_min: 1,
             cutoff_max: 1_000_000,
             counter_max: 65_535,
@@ -3823,6 +4125,7 @@ mod tests {
             kmer_len: 5,
             threads: 2,
             max_ram_gb: 1,
+            max_ram_bytes: None,
             cutoff_min: 1,
             cutoff_max: 1_000_000,
             counter_max: 65_535,
@@ -3843,6 +4146,7 @@ mod tests {
             kmer_len: 5,
             threads: 2,
             max_ram_gb: 1,
+            max_ram_bytes: None,
             cutoff_min: 1,
             cutoff_max: 1_000_000,
             counter_max: 65_535,
@@ -3984,6 +4288,7 @@ mod tests {
             kmer_len: 5,
             threads: 4,
             max_ram_gb: 1,
+            max_ram_bytes: None,
             cutoff_min: 1,
             cutoff_max: 1_000_000,
             counter_max: 65_535,
@@ -4031,6 +4336,7 @@ mod tests {
             kmer_len: 5,
             threads: 2,
             max_ram_gb: 1,
+            max_ram_bytes: None,
             cutoff_min: 1,
             cutoff_max: 1_000_000,
             counter_max: 65_535,
@@ -4044,6 +4350,108 @@ mod tests {
         assert!(err.to_string().contains("interrupted"));
         assert!(!resolve_jxk_path(cancel_out.to_string_lossy().as_ref()).exists());
         assert!(fs::read_dir(&cancel_tmp).unwrap().next().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pipelined_budget_scales_proportionally_under_tight_ram_limit() {
+        let tight = plan_pipelined_budget(64 << 20, 2, 1, 1024);
+        assert!(tight.table_ram_budget <= (24 << 20));
+        assert!(tight.raw_flush_limit < 1_000_000);
+        assert!(tight.chunk_bytes <= tight.raw_flush_limit);
+        assert!(tight.reader_buf_bytes < (4 << 20));
+        assert_eq!(tight.chunk_chan_cap, 1);
+        assert_eq!(tight.spill_chan_cap, 1);
+        assert!(tight.spill_chunk_buckets <= 16);
+        assert!(tight.spill_writer_buf_bytes < (4 << 20));
+
+        let large = plan_pipelined_budget(8usize << 30, 8, 1, 1024);
+        assert!(large.table_ram_budget >= (2usize << 30));
+        assert!(large.raw_flush_limit >= 10_000_000);
+        assert_eq!(large.chunk_bytes, 8 << 20);
+        assert_eq!(large.spill_chunk_buckets, 64);
+        assert_eq!(large.spill_writer_buf_bytes, 4 << 20);
+    }
+
+    #[test]
+    fn pipelined_tight_budget_enforces_raw_and_table_high_watermarks() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "jx_kmer_watermark_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let fa_path = dir.join("rand_3mb.fa");
+        {
+            let mut f = BufWriter::new(File::create(&fa_path).unwrap());
+            let bases = [b'A', b'C', b'G', b'T'];
+            let mut state = 0x9E37_79B9_7F4A_7C15u64;
+            let mut seq = vec![0u8; 100_000];
+            for s in 0..30usize {
+                writeln!(f, ">seq_{s}").unwrap();
+                for b in &mut seq {
+                    state ^= state >> 12;
+                    state ^= state << 25;
+                    state ^= state >> 27;
+                    let x = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+                    *b = bases[(x >> 62) as usize];
+                }
+                f.write_all(&seq).unwrap();
+                f.write_all(b"\n").unwrap();
+            }
+            f.flush().unwrap();
+        }
+
+        let bucket_bits = JXK_DEFAULT_BUCKET_BITS;
+        let n_buckets = 1usize << bucket_bits;
+        let budget = plan_pipelined_budget(64 << 20, 2, 1, n_buckets);
+        let spill_store =
+            SpillStore::with_writer_buf_bytes(&dir, n_buckets, budget.spill_writer_buf_bytes);
+        let pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let n_sequences = AtomicU64::new(0);
+        let file_totals = vec![fs::metadata(&fa_path).unwrap().len()];
+        let file_bytes = vec![Arc::new(AtomicU64::new(0))];
+        let cancel = AtomicBool::new(false);
+        let mut hw = PipelinedHighWatermarks::default();
+
+        let _buckets = count_files_pipelined_inner(
+            &[fa_path.to_string_lossy().into_owned()],
+            "fa",
+            29,
+            true,
+            0,
+            bucket_bits,
+            budget,
+            &spill_store,
+            &n_sequences,
+            &pool,
+            &file_bytes,
+            &file_totals,
+            &cancel,
+            Some(&mut hw),
+        )
+        .unwrap();
+
+        assert_eq!(n_sequences.load(AtomicOrdering::Relaxed), 30);
+        assert!(hw.flush_count >= 4, "expected >=4 flushes, got {}", hw.flush_count);
+        assert!(
+            hw.peak_raw_buffered <= budget.raw_flush_limit,
+            "peak_raw_buffered {} exceeded raw_flush_limit {}",
+            hw.peak_raw_buffered,
+            budget.raw_flush_limit
+        );
+        assert!(hw.spill_count >= 1, "expected >=1 spill under 64 MiB budget");
+        assert!(
+            hw.peak_table_bytes <= (budget.table_ram_budget * 3) / 2,
+            "peak_table_bytes {} exceeded 1.5x table_ram_budget {}",
+            hw.peak_table_bytes,
+            budget.table_ram_budget
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

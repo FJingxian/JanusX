@@ -36,10 +36,15 @@ from contextlib import nullcontext
 from typing import Any, Optional
 from janusx.gtools.cleaner import chrom_sort_key as _chrom_sort_key
 
-from ._common.cli_args import add_common_out_arg, add_common_prefix_arg, add_common_thread_arg
+from ._common.cli_args import (
+    add_common_out_arg,
+    add_common_prefix_arg,
+    add_common_thread_arg,
+    add_common_verbose_arg,
+)
 from ._common.log import setup_logging
 from ._common.outprefix import apply_output_prefix_compat
-from ._common.config_render import emit_cli_configuration
+from ._common.config_render import emit_cli_config_and_log
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.pathcheck import ensure_all_true, ensure_file_exists, format_path_for_display
 from ._common.progress import (
@@ -1767,6 +1772,7 @@ def build_parser() -> argparse.ArgumentParser:
         default_threads=detect_effective_threads(),
         help_profile="glob_jobs",
     )
+    add_common_verbose_arg(optional_group)
     return parser
 
 
@@ -1849,11 +1855,11 @@ def main() -> None:
         worker_count = 1
         os.environ["RAYON_NUM_THREADS"] = str(args.thread)
 
-    emit_cli_configuration(
+    emit_cli_config_and_log(
         logger,
-        app_title="JanusX - Post-BSA",
+        module_name="Post-BSA",
         config_title="POST-BSA CONFIG",
-        host=socket.gethostname(),
+        args=args,
         sections=[
             (
                 "General",
@@ -1877,18 +1883,12 @@ def main() -> None:
                 ],
             )
         ],
-        footer_rows=[
-            (
-                "Threads",
-                format_requested_thread_usage(
-                    requested_threads=int(requested_threads),
-                    using_threads=int(args.thread),
-                    detected_threads=int(detected_threads),
-                ),
-            ),
-            ("Parallel jobs", worker_count if len(input_files) > 1 else 1),
-            ("Output stem", output_stem),
-        ],
+        requested_threads=int(requested_threads),
+        using_threads=int(args.thread),
+        detected_threads=int(detected_threads),
+        runtime_extra_rows=[("Parallel jobs", worker_count if len(input_files) > 1 else 1)],
+        output_extra_rows=[("Output stem", output_stem)],
+        default_prog="jx postbsa",
         line_max_chars=60,
     )
 

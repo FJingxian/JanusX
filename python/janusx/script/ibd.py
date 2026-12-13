@@ -8,7 +8,6 @@ import json
 import logging
 import math
 import os
-import shlex
 import socket
 import sys
 import time
@@ -18,14 +17,18 @@ from pathlib import Path
 
 from janusx import janusx as jxrs
 from janusx._plink import open_text_auto, pvar_path_for_prefix
+from ._common.cli_args import add_common_verbose_arg
 from ._common.cli_core import (
     CliArgumentParser,
     cli_help_formatter,
     minimal_help_epilog,
 )
 from ._common.config_render import (
+    build_repro_log_rows,
+    emit_command_to_log,
     emit_cli_configuration,
     format_config_value_for_display,
+    set_verbose_debug,
 )
 from ._common.log import get_log_path, setup_logging
 from ._common.pathcheck import safe_expanduser
@@ -51,10 +54,6 @@ def _janusx_version() -> str:
         return version("janusx")
     except PackageNotFoundError:
         return "unknown"
-
-
-def _invocation_command() -> str:
-    return shlex.join([str(value) for value in sys.argv])
 
 
 def _report_banner(logger: logging.Logger, title: str) -> None:
@@ -956,6 +955,7 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
         default=None,
         help="Number of CPU threads (default: auto-detected).",
     )
+    add_common_verbose_arg(runtime)
     return parser
 
 
@@ -1347,6 +1347,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     argv_tokens = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser(argv_tokens)
     args = parser.parse_args(argv_tokens)
+    set_verbose_debug(bool(getattr(args, "verbose", False)))
     ancestry_model_explicit = _flag_explicitly_passed(argv_tokens, "--ancestry-model")
     if args.threads is None:
         args.threads = max(1, int(detect_effective_threads()))
@@ -1446,15 +1447,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     _report_banner(report_logger, "JanusX - IBD Pipeline Analysis")
     _report_block(report_logger, "System Context")
     _report_kv(report_logger, "Host", host)
-    _report_kv(report_logger, "Version", _janusx_version())
+    for _rk, _rv in build_repro_log_rows():
+        _report_kv(report_logger, _rk, _rv)
     _report_kv(report_logger, "Threads", int(args.threads))
     report_logger.info("")
     _report_block(report_logger, "Configuration")
     for key, value in config_rows:
         _report_kv(report_logger, key, format_config_value_for_display(key, value))
-    report_logger.info("")
-    _report_block(report_logger, "Command")
-    report_logger.info(f"  {_invocation_command()}")
+    emit_command_to_log(report_logger, default_prog="jx ibd", argv=argv)
     report_logger.info("")
     _report_block(report_logger, "Stage Progress")
 

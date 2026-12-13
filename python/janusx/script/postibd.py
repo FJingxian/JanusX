@@ -62,8 +62,9 @@ import numpy as np
 
 from janusx import janusx as jxrs
 from janusx.gtools.cleaner import chrom_sort_key
+from ._common.cli_args import add_common_verbose_arg
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
-from ._common.config_render import emit_cli_configuration
+from ._common.config_render import emit_cli_config_and_log
 from ._common.log import setup_logging
 from ._common.progress import CliStatus, format_elapsed, log_success
 
@@ -1914,6 +1915,7 @@ def build_parser() -> CliArgumentParser:
         default=None,
         help="Optional comma-separated sample ID(s) zoomed in --paper-style panels a and c (defaults to --samples).",
     )
+    add_common_verbose_arg(opt_group)
     return parser
 
 
@@ -1956,11 +1958,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         if flag
     ]
-    emit_cli_configuration(
+    emit_cli_config_and_log(
         logger,
-        app_title="JanusX - Post-IBD",
+        module_name="Post-IBD",
         config_title="POST-IBD CONFIG",
-        host=socket.gethostname(),
+        args=args,
         sections=[
             (
                 "General",
@@ -1981,7 +1983,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 ],
             )
         ],
-        footer_rows=[("Output prefix", str(out_prefix))],
+        output_prefix=str(out_prefix),
+        command_argv=argv,
+        default_prog="jx postibd",
         line_max_chars=60,
     )
 

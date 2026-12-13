@@ -107,12 +107,13 @@ try:
 except Exception:
     _packed_prune_kernel_stats = None
 
-from ._common.config_render import emit_cli_configuration
+from ._common.config_render import emit_cli_config_and_log
 from ._common.cli_args import (
     add_common_genotype_source_args,
     add_common_out_arg,
     add_common_prefix_arg,
     add_common_thread_arg,
+    add_common_verbose_arg,
 )
 from ._common.genoio import (
     GENOTYPE_TEXT_SUFFIXES,
@@ -2417,6 +2418,7 @@ def build_parser() -> CliArgumentParser:
     )
     add_common_out_arg(opt, default=".", help_profile="converted_results")
     add_common_prefix_arg(opt, default=None, help_profile="input_basename")
+    add_common_verbose_arg(opt)
     opt.add_argument(
         "-maf",
         "--maf",
@@ -2590,11 +2592,11 @@ def main() -> None:
     if (args.from_bp is not None or args.to_bp is not None) and len(chr_keys) != 1:
         raise ValueError("--from-bp/--to-bp requires a single chromosome in --chr.")
 
-    emit_cli_configuration(
+    emit_cli_config_and_log(
         logger,
-        app_title="JanusX - gformat",
+        module_name="gformat",
         config_title="GFORMAT CONFIG",
-        host=socket.gethostname(),
+        args=args,
         sections=[
             (
                 "General",
@@ -2621,14 +2623,6 @@ def main() -> None:
                             else "packed-speed"
                         ),
                     ),
-                    (
-                        "Threads",
-                        format_requested_thread_usage(
-                            requested_threads=int(requested_threads),
-                            using_threads=int(args.thread),
-                            detected_threads=int(detected_threads),
-                        ),
-                    ),
                     ("Chr filter", ",".join(sorted(chr_keys)) if chr_keys else "None"),
                     ("BP range", f"{args.from_bp if args.from_bp is not None else '-'}..{args.to_bp if args.to_bp is not None else '-'}"),
                     ("SNP name template", snp_name_template or "inherit"),
@@ -2640,9 +2634,11 @@ def main() -> None:
                 ],
             )
         ],
-        footer_rows=[
-            ("Output", output_display),
-        ],
+        requested_threads=int(requested_threads),
+        using_threads=int(args.thread),
+        detected_threads=int(detected_threads),
+        output_path=output_display,
+        default_prog="jx gformat",
         line_max_chars=60,
     )
 

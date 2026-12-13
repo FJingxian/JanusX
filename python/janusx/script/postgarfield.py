@@ -36,13 +36,14 @@ from janusx.script._common.cli_args import (
     add_common_out_arg,
     add_common_prefix_arg,
     add_common_thread_arg,
+    add_common_verbose_arg,
 )
 from janusx.script._common.cli_core import (
     CliArgumentParser,
     cli_help_formatter,
     minimal_help_epilog,
 )
-from janusx.script._common.config_render import emit_cli_configuration
+from janusx.script._common.config_render import emit_cli_config_and_log
 from janusx.script._common.log import setup_logging
 from janusx.script._common.outprefix import apply_output_prefix_compat
 from janusx.script._common.pathcheck import (
@@ -1093,6 +1094,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     add_common_out_arg(optional_group, default=".", help_profile="plot_annotation")
     add_common_prefix_arg(optional_group, default=None, help_profile="inferred_input")
     add_common_thread_arg(optional_group, default_threads=detect_effective_threads())
+    add_common_verbose_arg(optional_group)
 
     args = parser.parse_args(argv)
     args.anno_file = _resolve_postgwas_annotation_file(args)
@@ -1155,11 +1157,11 @@ def main(argv: Optional[list[str]] = None) -> None:
     if not ensure_all_true(checks):
         raise SystemExit(1)
 
-    emit_cli_configuration(
+    emit_cli_config_and_log(
         logger,
-        app_title="JanusX - Post-GARFIELD",
+        module_name="Post-GARFIELD",
         config_title="POST-GARFIELD CONFIG",
-        host=socket.gethostname(),
+        args=args,
         sections=[
             (
                 "General",
@@ -1171,21 +1173,17 @@ def main(argv: Optional[list[str]] = None) -> None:
                     ("Threshold", str(args.thr) if args.thr is not None else "auto Bonferroni(1/n_combo)"),
                     ("Circle", f"size={float(args.circle_size):g}, track_ratio={float(args.circle_track_ratio):g}, gap={float(args.circle_interval):g}, lw={float(args.circle_lw):g}, dir={str(args.circle_direction)}"),
                     ("Output format", str(args.format)),
-                    (
-                        "Threads",
-                        format_requested_thread_usage(
-                            requested_threads=int(requested_threads),
-                            using_threads=int(args.thread),
-                            detected_threads=int(detected_threads),
-                        ),
-                    ),
                 ],
             )
         ],
-        footer_rows=[("Output dir", args.out)],
+        requested_threads=int(requested_threads),
+        using_threads=int(args.thread),
+        detected_threads=int(detected_threads),
+        output_extra_rows=[("Output dir", args.out)],
+        command_argv=argv,
+        default_prog="jx postgarfield",
         line_max_chars=_gwas_terminal_config_line_max_chars(60),
     )
-    _emit_postgarfield_command_to_log(logger, argv)
 
     _apply_postgwas_matplotlib_style(args)
     anno_is_gff = _postgwas_annotation_is_gff(

@@ -42,9 +42,10 @@ from ._common.cli_args import (
     add_common_out_arg,
     add_common_prefix_arg,
     add_common_thread_arg,
+    add_common_verbose_arg,
 )
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
-from ._common.config_render import emit_cli_configuration
+from ._common.config_render import emit_cli_config_and_log
 from ._common.genoio import (
     determine_genotype_source_from_args,
     genotype_load_status_done,
@@ -530,6 +531,7 @@ def _build_parser() -> CliArgumentParser:
         "-cv", "--cv", nargs="?", const=str(_DEFAULT_CV_FOLDS), default=None, metavar="N",
         help="Delegate N-fold cross-validation to ADAMIXTURE (default 5 when omitted).",
     )
+    add_common_verbose_arg(runtime)
     return parser
 
 
@@ -572,34 +574,29 @@ def main() -> int:
     log_path = f"{outprefix}.adamixture.log"
     logger = setup_logging(log_path)
     _log_detail(logger, "=" * 60)
-    _log_detail(logger, "JanusX - ADAMIXTURE")
-    _log_detail(logger, "=" * 60)
-    _log_detail(logger, "[ Command ]")
-    _log_detail(logger, "  %s", _adamixture_invocation_command())
-    _log_detail(logger, "")
-
     genotype_src = format_path_for_display(str(genotype_path))
 
-    emit_cli_configuration(
+    emit_cli_config_and_log(
         logger,
-        app_title="JanusX - ADAMIXTURE",
-        config_title="ADAMIXTURE CONFIG",
-        host=socket.gethostname(),
+        module_name="ADAMIXTURE",
+        args=args,
         sections=[
             ("Input", [("Genotype", genotype_path), ("Input type", source), ("K", args.k)]),
             ("ADAMIXTURE", [
                 ("Executable", executable),
-                ("Threads", int(args.thread)),
                 ("Seed", int(args.seed)),
                 ("Algorithm", str(args.algorithm)),
-                ("Device", str(args.device)),
                 ("Initialisations", int(args.n_inits)),
                 ("Max iter", int(args.max_iter)),
                 ("Tol", float(args.tol)),
                 ("CV", cv_label),
             ]),
         ],
-        footer_rows=[("Output prefix", outprefix)],
+        using_threads=int(args.thread),
+        device=str(args.device),
+        include_device=True,
+        output_prefix=outprefix,
+        default_prog="jx adamixture",
     )
 
     inspect_t0 = time.monotonic()

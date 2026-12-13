@@ -10,7 +10,6 @@ import json
 import logging
 import math
 import os
-import shlex
 import socket
 import sys
 import time
@@ -23,6 +22,7 @@ from pathlib import Path
 
 from janusx import janusx as jxrs
 from janusx._plink import open_text_auto, pvar_path_for_prefix
+from ._common.cli_args import add_common_verbose_arg
 from ._common.cli_core import (
     CliArgumentParser,
     cli_help_formatter,
@@ -36,8 +36,11 @@ from ._common.cli_ranges import (
     parse_cli_ranges,
 )
 from ._common.config_render import (
+    build_repro_log_rows,
+    emit_command_to_log,
     emit_cli_configuration,
     format_config_value_for_display,
+    set_verbose_debug,
 )
 from ._common.grmio import genotype_cache_prefix
 from ._common.log import get_log_path, setup_logging
@@ -967,10 +970,6 @@ def _janusx_version() -> str:
         return "unknown"
 
 
-def _invocation_command() -> str:
-    return shlex.join([str(value) for value in sys.argv])
-
-
 def _logger_handlers(
     logger: logging.Logger,
     name: str,
@@ -1616,6 +1615,7 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
         default=-99_999,
         help=help_text("Random seed (default: %(default)s).", advanced=True),
     )
+    add_common_verbose_arg(runtime)
     diagnostics = parser.add_argument_group("Diagnostics")
     diagnostics.add_argument(
         "--trace-site",
@@ -1636,6 +1636,7 @@ def main() -> int:
     wall_started = time.monotonic()
     parser = build_parser()
     args = parser.parse_args()
+    set_verbose_debug(bool(getattr(args, "verbose", False)))
     if args.threads is None:
         args.threads = max(1, int(detect_effective_threads()))
     if args.threads <= 0:
@@ -1739,15 +1740,14 @@ def main() -> int:
     _report_banner(report_logger, "JanusX - IMP Pipeline Analysis")
     _report_block(report_logger, "System Context")
     _report_kv(report_logger, "Host", host)
-    _report_kv(report_logger, "Version", _janusx_version())
+    for _rk, _rv in build_repro_log_rows():
+        _report_kv(report_logger, _rk, _rv)
     _report_kv(report_logger, "Threads", int(args.threads))
     report_logger.info("")
     _report_block(report_logger, "Configuration")
     for key, value in config_rows:
         _report_kv(report_logger, key, format_config_value_for_display(key, value))
-    report_logger.info("")
-    _report_block(report_logger, "Command")
-    report_logger.info(f"  {_invocation_command()}")
+    emit_command_to_log(report_logger, default_prog="jx imp")
     report_logger.info("")
     _report_block(report_logger, "Stage Progress")
     options = {

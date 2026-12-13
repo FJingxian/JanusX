@@ -41,8 +41,9 @@ from ._common.cli_args import (
     add_common_out_arg,
     add_common_prefix_arg,
     add_common_variant_filter_args,
+    add_common_verbose_arg,
 )
-from ._common.config_render import emit_cli_configuration
+from ._common.config_render import emit_cli_config_and_log
 from ._common.genocache import configure_genotype_cache_from_out
 from ._common.genoio import determine_genotype_source_from_args as determine_genotype_source
 from ._common.outprefix import apply_output_prefix_compat
@@ -1774,6 +1775,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_common_out_arg(optional_group, default=".")
     add_common_prefix_arg(optional_group, default=None)
+    add_common_verbose_arg(optional_group)
     add_common_grm_file_arg(
         optional_group,
         default=None,
@@ -2039,11 +2041,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         else "None"
     )
 
-    emit_cli_configuration(
+    emit_cli_config_and_log(
         logger,
-        app_title="JanusX - Simulation",
+        module_name="Simulation",
         config_title="SIMULATION CONFIG",
-        host=socket.gethostname(),
+        args=args,
         sections=[
             (
                 "General",
@@ -2097,7 +2099,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 ],
             ),
         ],
-        footer_rows=[("Output prefix", outprefix)],
+        output_prefix=outprefix,
+        default_prog="jx simulation",
+        command_argv=argv,
         line_max_chars=60,
     )
 

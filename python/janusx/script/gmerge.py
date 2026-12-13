@@ -35,8 +35,13 @@ import pandas as pd
 
 from janusx._plink import normalize_plink_prefix
 
-from ._common.cli_args import add_common_out_arg, add_common_prefix_arg, add_common_thread_arg
-from ._common.config_render import emit_cli_configuration
+from ._common.cli_args import (
+    add_common_out_arg,
+    add_common_prefix_arg,
+    add_common_thread_arg,
+    add_common_verbose_arg,
+)
+from ._common.config_render import emit_cli_config_and_log
 from ._common.genoio import (
     GENOTYPE_TEXT_SUFFIXES,
     build_prefix_candidates,
@@ -720,6 +725,7 @@ def build_parser() -> CliArgumentParser:
         default=argparse.SUPPRESS,
         help=argparse.SUPPRESS,
     )
+    add_common_verbose_arg(opt)
     return parser
 
 
@@ -777,11 +783,11 @@ def main(log: bool = True) -> None:
             input_rows.append((f"BFILE {idx}", src))
         for idx, src in enumerate(file_inputs, start=1):
             input_rows.append((f"FILE {idx}", src))
-        emit_cli_configuration(
+        emit_cli_config_and_log(
             logger,
-            app_title="JanusX - gmerge",
+            module_name="gmerge",
             config_title="GMERGE CONFIG",
-            host=socket.gethostname(),
+            args=args,
             sections=[
                 ("Inputs", input_rows),
                 (
@@ -793,12 +799,14 @@ def main(log: bool = True) -> None:
                         ("Sample prefix", bool(args.sample_prefix)),
                         ("MAF", args.maf),
                         ("GENO", args.geno),
-                        ("Threads", threads),
                         ("Log file", log_path),
                     ],
                 ),
             ],
-            footer_rows=[("Output prefix", outprefix), ("Output", final_output)],
+            using_threads=int(threads),
+            output_prefix=outprefix,
+            output_path=final_output,
+            default_prog="jx gmerge",
             line_max_chars=60,
         )
 

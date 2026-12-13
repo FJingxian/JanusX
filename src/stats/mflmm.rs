@@ -351,9 +351,31 @@ struct PackedPanel {
     bytes_per_snp: usize,
     sample_idx: Vec<usize>,
     sample_identity: bool,
+    /// Optional pre-decoded `m1 x n` row-major f32 panel cached on CPU when
+    /// no GPU panel is active and `m1 * n * 4 <= mflmm_cpu_tile_budget_bytes()`.
+    /// Eliminates repeated 2-bit decoding across Nyström and PCG iterations.
+    decoded_f32: Option<Vec<f32>>,
 }
 
 impl PackedPanel {
+    fn maybe_populate_cpu_f32_cache(&mut self, pool: &Option<Arc<rayon::ThreadPool>>) {
+        if self.decoded_f32.is_some() || self.m1 == 0 || self.n == 0 {
+            return;
+        }
+        let Some(total_elems) = self.m1.checked_mul(self.n) else {
+            return;
+        };
+        let Some(total_bytes) = total_elems.checked_mul(std::mem::size_of::<f32>()) else {
+            return;
+        };
+        if total_bytes > mflmm_cpu_tile_budget_bytes() {
+            return;
+        }
+        let mut buf = vec![0.0_f32; total_elems];
+        self.decode_block_into(0, self.m1, &mut buf, pool);
+        self.decoded_f32 = Some(buf);
+    }
+
     #[inline]
     fn frob2(&self) -> f64 {
         self.row_ss.iter().sum()
@@ -472,6 +494,30 @@ impl PackedPanel {
         out_z: &mut [f32],
         pool: &Option<Arc<rayon::ThreadPool>>,
     ) {
+        if k == 0 || self.n == 0 || self.m1 == 0 {
+            return;
+        }
+        if let Some(ref dense) = self.decoded_f32 {
+            unsafe {
+                cblas_sgemm_dispatch(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_NO_TRANS,
+                    CBLAS_TRANS,
+                    self.m1 as CblasInt,
+                    k as CblasInt,
+                    self.n as CblasInt,
+                    1.0_f32,
+                    dense.as_ptr(),
+                    self.n as CblasInt,
+                    x_t.as_ptr(),
+                    self.n as CblasInt,
+                    0.0_f32,
+                    out_z.as_mut_ptr(),
+                    k as CblasInt,
+                );
+            }
+            return;
+        }
         let tile_rows = self.tile_rows_for_width(self.n);
         let mut tile_buf = vec![0.0_f32; tile_rows * self.n];
         let mut blk_st = 0usize;
@@ -501,7 +547,9 @@ impl PackedPanel {
         }
     }
 
-    const FUSED_2BIT_MAX_K: usize = 32;
+    /// Only very narrow RHS batches (`k <= 4`) use the scalar fused 2-bit kernel;
+    /// wider batches dispatch to BLAS-3 `cblas_sgemm` over L2/L3-friendly f32 tiles.
+    const FUSED_2BIT_MAX_K: usize = 4;
 
     /// Fused 2-bit Gram-vector product `out_y_t (k x n) = (G_raw^T * G_raw) * X_t^T`,
     /// reading packed 2-bit bytes directly without materializing `f32` genotype tiles.
@@ -512,6 +560,7 @@ impl PackedPanel {
         x_t: &[f32],
         k: usize,
         regions_opt: Option<(&[LoroRegion], &[usize])>,
+        z_buf: &mut Vec<f32>,
         out_y_t: &mut [f32],
         pool: &Option<Arc<rayon::ThreadPool>>,
     ) {
@@ -530,7 +579,12 @@ impl PackedPanel {
         assert!(out_y_t.len() >= k * n);
 
         let bps = self.bytes_per_snp;
-        let mut z = vec![0.0_f32; m1 * k];
+        let z_len = m1 * k;
+        if z_buf.len() < z_len {
+            z_buf.resize(z_len, 0.0_f32);
+        }
+        let z = &mut z_buf[..z_len];
+        z.fill(0.0_f32);
 
         // Phase 1: z[r, col] = G_raw[r, :] . X_t[col, :] directly from 2-bit packed bytes.
         let mut phase1 = || {
@@ -658,11 +712,20 @@ impl PackedPanel {
         unsafe impl Sync for MutF32Ptr {}
 
         let out_ptr = MutF32Ptr(out_y_t.as_mut_ptr());
-        let n_blocks = (n + BLK_SAMPLES - 1) / BLK_SAMPLES;
+        let n_threads = pool
+            .as_ref()
+            .map(|tp| tp.current_num_threads())
+            .unwrap_or_else(rayon::current_num_threads)
+            .max(1);
+        // Keep sample blocks byte-aligned (multiple of 4) so `s0 >> 2` is exact,
+        // and split `n` across all threads so small/medium `n` never collapses to 1 thread.
+        let target_blk = n.div_ceil(n_threads).max(64);
+        let blk_samples = ((target_blk + 3) & !3).min(BLK_SAMPLES).max(4);
+        let n_blocks = n.div_ceil(blk_samples);
         let phase2 = || {
             (0..n_blocks).into_par_iter().for_each(|blk_i| {
-                let s0 = blk_i * BLK_SAMPLES;
-                let s1 = (s0 + BLK_SAMPLES).min(n);
+                let s0 = blk_i * blk_samples;
+                let s1 = (s0 + blk_samples).min(n);
                 let nb = s1 - s0;
                 let base_ptr = out_ptr;
 
@@ -771,8 +834,8 @@ impl PackedPanel {
     }
 
     /// Computes `out_y_t (k x n) = (G_raw^T * G_raw) * X_t^T` in one pass.
-    /// Uses the fused 2-bit kernel for small batches (`k <= 32`) to avoid materializing
-    /// `f32` genotype tiles, and tiled BLAS-3 SGEMM for large batches (e.g. Nyström `k = 512`).
+    /// Uses cached dense f32 BLAS-3 SGEMM when the full panel fits in the CPU tile budget,
+    /// fused 2-bit for narrow batches (`k <= 4`), and tiled BLAS-3 SGEMM otherwise.
     fn gram_mul_t(
         &self,
         x_t: &[f32],
@@ -787,11 +850,58 @@ impl PackedPanel {
             out_y_t[..k * self.n].fill(0.0_f32);
             return;
         }
-        if k <= Self::FUSED_2BIT_MAX_K {
-            self.gram_mul_t_fused_2bit(x_t, k, None, out_y_t, pool);
+        let tile_rows = self.tile_rows_for_width(self.n);
+        if let Some(ref dense) = self.decoded_f32 {
+            let mut z_blk = vec![0.0_f32; tile_rows * k];
+            let mut blk_st = 0usize;
+            while blk_st < self.m1 {
+                let blk_ed = (blk_st + tile_rows).min(self.m1);
+                let blk = blk_ed - blk_st;
+                let tile_ptr = unsafe { dense.as_ptr().add(blk_st * self.n) };
+                let beta_acc = if blk_st == 0 { 0.0_f32 } else { 1.0_f32 };
+                unsafe {
+                    cblas_sgemm_dispatch(
+                        CBLAS_ROW_MAJOR,
+                        CBLAS_NO_TRANS,
+                        CBLAS_TRANS,
+                        blk as CblasInt,
+                        k as CblasInt,
+                        self.n as CblasInt,
+                        1.0_f32,
+                        tile_ptr,
+                        self.n as CblasInt,
+                        x_t.as_ptr(),
+                        self.n as CblasInt,
+                        0.0_f32,
+                        z_blk.as_mut_ptr(),
+                        k as CblasInt,
+                    );
+                    cblas_sgemm_dispatch(
+                        CBLAS_ROW_MAJOR,
+                        CBLAS_TRANS,
+                        CBLAS_NO_TRANS,
+                        k as CblasInt,
+                        self.n as CblasInt,
+                        blk as CblasInt,
+                        1.0_f32,
+                        z_blk.as_ptr(),
+                        k as CblasInt,
+                        tile_ptr,
+                        self.n as CblasInt,
+                        beta_acc,
+                        out_y_t.as_mut_ptr(),
+                        self.n as CblasInt,
+                    );
+                }
+                blk_st = blk_ed;
+            }
             return;
         }
-        let tile_rows = self.tile_rows_for_width(self.n);
+        if k <= Self::FUSED_2BIT_MAX_K {
+            let mut z_buf = Vec::new();
+            self.gram_mul_t_fused_2bit(x_t, k, None, &mut z_buf, out_y_t, pool);
+            return;
+        }
         let mut tile_buf = vec![0.0_f32; tile_rows * self.n];
         let mut z_blk = vec![0.0_f32; tile_rows * k];
         let mut blk_st = 0usize;
@@ -1428,19 +1538,20 @@ fn apply_loro_operator_batch(
         }
     }
     if !used_gpu {
-        if k_act <= PackedPanel::FUSED_2BIT_MAX_K {
+        if panel.decoded_f32.is_none() && k_act <= PackedPanel::FUSED_2BIT_MAX_K {
             panel.gram_mul_t_fused_2bit(
                 &v_act_t[..k_act * n],
                 k_act,
                 Some((regions, col_regions)),
+                w_all,
                 ap_slice,
                 pool,
             );
         } else {
-            // Stream 2-bit PackedPanel in adaptive CPU tiles (`mflmm_cpu_tile_budget_bytes()`,
-            // default 256 MiB; reusing `gpu_v_rm`). Each tile is decoded ONCE for Gram + LORO.
+            // Use pre-decoded dense f32 panel when cached in RAM (zero per-iter decoding),
+            // otherwise stream 2-bit PackedPanel in adaptive CPU tiles (`gpu_v_rm`).
             let tile_rows = panel.tile_rows_for_width(n);
-            if gpu_v_rm.len() < tile_rows * n {
+            if panel.decoded_f32.is_none() && gpu_v_rm.len() < tile_rows * n {
                 gpu_v_rm.resize(tile_rows * n, 0.0_f32);
             }
             if w_all.len() < tile_rows * k_act {
@@ -1453,7 +1564,12 @@ fn apply_loro_operator_batch(
             while blk_st < m1 {
                 let blk_ed = (blk_st + tile_rows).min(m1);
                 let blk = blk_ed - blk_st;
-                panel.decode_block_into(blk_st, blk_ed, gpu_v_rm, pool);
+                let tile_ref: &[f32] = if let Some(ref dense) = panel.decoded_f32 {
+                    &dense[blk_st * n..blk_ed * n]
+                } else {
+                    panel.decode_block_into(blk_st, blk_ed, gpu_v_rm, pool);
+                    &gpu_v_rm[..blk * n]
+                };
                 let beta_acc = if blk_st == 0 { 0.0_f32 } else { 1.0_f32 };
                 unsafe {
                     cblas_sgemm_dispatch(
@@ -1464,7 +1580,7 @@ fn apply_loro_operator_batch(
                         k_act as CblasInt,
                         n as CblasInt,
                         1.0_f32,
-                        gpu_v_rm.as_ptr(),
+                        tile_ref.as_ptr(),
                         n as CblasInt,
                         v_act_t.as_ptr(),
                         n as CblasInt,
@@ -1482,7 +1598,7 @@ fn apply_loro_operator_batch(
                         1.0_f32,
                         w_all.as_ptr(),
                         k_act as CblasInt,
-                        gpu_v_rm.as_ptr(),
+                        tile_ref.as_ptr(),
                         n as CblasInt,
                         beta_acc,
                         ap_slice.as_mut_ptr(),
@@ -1490,7 +1606,6 @@ fn apply_loro_operator_batch(
                     );
                 }
                 if has_exclusions {
-                    let tile_ref = &gpu_v_rm[..blk * n];
                     let z_ref = &w_all[..blk * k_act];
                     let mut sub_excl = || {
                         ap_slice
@@ -2199,7 +2314,7 @@ impl MflmmPreparedState {
         } else {
             (None, 0)
         };
-    let panel = PackedPanel {
+    let mut panel = PackedPanel {
         packed: panel_packed,
         luts: panel_luts,
         row_ss: panel_row_ss,
@@ -2208,6 +2323,7 @@ impl MflmmPreparedState {
         bytes_per_snp,
         sample_idx: sample_idx.to_vec(),
         sample_identity,
+        decoded_f32: None,
     };
     let gpu_panel_arg = match gpu_ctx.as_deref() {
         Some(ctx) if want_gpu_panel => Some((
@@ -2218,6 +2334,9 @@ impl MflmmPreparedState {
         )),
         _ => None,
     };
+    if gpu_panel_arg.is_none() {
+        panel.maybe_populate_cpu_f32_cache(&pool);
+    }
     let panel_secs = t_panel.elapsed().as_secs_f64();
 
     // Build LORO regions.

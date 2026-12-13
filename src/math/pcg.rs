@@ -1816,6 +1816,21 @@ impl NystromPreconditioner {
         })
     }
 
+    /// Owned variant that performs orthogonalization and small-matrix eigendecomposition
+    /// in `f64`, then drops `u_t_f64` and retains only the `f32` eigenvector basis (~66.7%
+    /// lower resident memory for `f32` PCG operators).
+    pub(crate) fn from_sketch_owned_f32_only(
+        omega_t: Vec<f64>,
+        y_t: Vec<f64>,
+        n: usize,
+        r: usize,
+        lambda: f64,
+    ) -> Result<Self, String> {
+        let mut precond = Self::from_sketch_owned(omega_t, y_t, n, r, lambda)?;
+        precond.u_t_f64 = Vec::new();
+        Ok(precond)
+    }
+
     #[inline]
     #[allow(dead_code)]
     pub(crate) fn eff_rank(&self) -> usize {
@@ -1885,20 +1900,40 @@ impl PcgPreconditioner<f64> for NystromPreconditioner {
         }
         let n = self.n;
         let r = self.eff_r;
-        for k in 0..r {
-            let row = &self.u_t_f64[k * n..(k + 1) * n];
-            let mut dot = 0.0_f64;
-            for i in 0..n {
-                dot += row[i] * rhs[i];
+        let has_f64_basis = self.u_t_f64.len() >= r * n;
+        if has_f64_basis {
+            for k in 0..r {
+                let row = &self.u_t_f64[k * n..(k + 1) * n];
+                let mut dot = 0.0_f64;
+                for i in 0..n {
+                    dot += row[i] * rhs[i];
+                }
+                self.work_f64[k] = dot * self.weights_f64[k];
             }
-            self.work_f64[k] = dot * self.weights_f64[k];
-        }
-        output.copy_from_slice(rhs);
-        for k in 0..r {
-            let w = self.work_f64[k];
-            let row = &self.u_t_f64[k * n..(k + 1) * n];
-            for i in 0..n {
-                output[i] -= w * row[i];
+            output.copy_from_slice(rhs);
+            for k in 0..r {
+                let w = self.work_f64[k];
+                let row = &self.u_t_f64[k * n..(k + 1) * n];
+                for i in 0..n {
+                    output[i] -= w * row[i];
+                }
+            }
+        } else {
+            for k in 0..r {
+                let row = &self.u_t_f32[k * n..(k + 1) * n];
+                let mut dot = 0.0_f64;
+                for i in 0..n {
+                    dot += (row[i] as f64) * rhs[i];
+                }
+                self.work_f64[k] = dot * self.weights_f64[k];
+            }
+            output.copy_from_slice(rhs);
+            for k in 0..r {
+                let w = self.work_f64[k];
+                let row = &self.u_t_f32[k * n..(k + 1) * n];
+                for i in 0..n {
+                    output[i] -= w * (row[i] as f64);
+                }
             }
         }
         for v in output.iter_mut() {

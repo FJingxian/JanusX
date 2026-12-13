@@ -11963,6 +11963,9 @@ def _run_method_task(
             )
     rrblup_batch_precomputed: dict[tuple[str, int], tuple] = {}
 
+    class _PcgBatchFailure(RuntimeError):
+        """A solver failure must not silently retry through a different memory plan."""
+
     def _try_precompute_rrblup_pcg_batch(start_fold_idx: int, selected_lambda_raw: float) -> None:
         if os.getenv("JX_RRBLUP_PCG_BATCH", "1").strip().lower() in {"0", "false", "off", "no"}:
             return
@@ -12188,6 +12191,8 @@ def _run_method_task(
                     rrblup_batch_precomputed[key_b] = tuple(item_b)
         except Exception as ex:
             rrblup_batch_precomputed.clear()
+            if isinstance(ex, (MemoryError, RuntimeError)):
+                raise _PcgBatchFailure(str(ex)) from ex
             if _GS_DEBUG_STAGE:
                 print(
                     f"[GS-DEBUG] rrBLUP PCG batch precompute fallback: {ex}",
@@ -12298,6 +12303,8 @@ def _run_method_task(
                                     flush=True,
                                 )
                             _try_precompute_rrblup_pcg_batch(0, float(sel_lam_f1))
+                    except _PcgBatchFailure:
+                        raise
                     except Exception as ex:
                         fold1_lambda_auto_precomputed = None
                         rrblup_cv_selected = None

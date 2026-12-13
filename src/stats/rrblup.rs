@@ -30,6 +30,7 @@ use numpy::PyArray1;
 use numpy::{PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 use pyo3::Bound;
 use pyo3::BoundObject;
 use rayon::prelude::*;
@@ -9451,6 +9452,7 @@ fn vec_dot_f32_f64(a: &[f32], b: &[f32]) -> f64 {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 fn solve_single_batch_task_fallback(
     prefix: &str,
     n_samples: usize,
@@ -9469,6 +9471,46 @@ fn solve_single_batch_task_fallback(
     stage_timing: bool,
     task: &BatchPcgTask,
 ) -> Result<BatchPcgSolveOut, String> {
+    solve_single_batch_task_fallback_with_meta(
+        prefix,
+        n_samples,
+        bytes_per_snp,
+        m,
+        m_effective,
+        row_flip,
+        row_mean,
+        row_inv_sd,
+        packed_row_indices,
+        row_step,
+        tol_use,
+        max_iter,
+        code4_lut,
+        pool_ref,
+        stage_timing,
+        task,
+    )
+    .map(|(out, _)| out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_single_batch_task_fallback_with_meta(
+    prefix: &str,
+    n_samples: usize,
+    bytes_per_snp: usize,
+    m: usize,
+    m_effective: usize,
+    row_flip: &[bool],
+    row_mean: &[f32],
+    row_inv_sd: &[f32],
+    packed_row_indices: Option<&[usize]>,
+    row_step: usize,
+    tol_use: f64,
+    max_iter: usize,
+    code4_lut: &[[u8; 4]; 256],
+    pool_ref: Option<&Arc<rayon::ThreadPool>>,
+    stage_timing: bool,
+    task: &BatchPcgTask,
+) -> Result<(BatchPcgSolveOut, usize), String> {
     let n_train = task.train_idx.len();
     let dual_row_step = fused_2bit_packed_row_step(row_step, bytes_per_snp, m);
     let dual_source = build_rrblup_source(None, bytes_per_snp, prefix, n_samples, dual_row_step)?;
@@ -9493,6 +9535,7 @@ fn solve_single_batch_task_fallback(
         &mut sum_ss_global,
         &mut sum_ss_captured,
     )?;
+    let mut precond_eff_rank = 0usize;
     let pcg_res = if task.y_scale == 0.0 {
         crate::pcg::PcgResult {
             x: vec![0.0_f32; n_train],
@@ -9503,6 +9546,7 @@ fn solve_single_batch_task_fallback(
     } else {
         let nystrom_precond = op.build_nystrom_preconditioner()?;
         if let Some(mut precond) = nystrom_precond {
+            precond_eff_rank = precond.eff_rank();
             pcg_solve(
                 &task.y_center_f32,
                 None,
@@ -9613,17 +9657,20 @@ fn solve_single_batch_task_fallback(
     } else {
         f64::NAN
     };
-    Ok(BatchPcgSolveOut {
-        pred_train,
-        pred_test,
-        pve_trainvar,
-        converged: pcg_res.converged,
-        iters: pcg_res.iters,
-        rel_res: pcg_res.rel_res,
-        pve_lambda_vc,
-        k_trace_mean: mean_k_trace,
-        beta: if task.return_beta { beta } else { Vec::new() },
-    })
+    Ok((
+        BatchPcgSolveOut {
+            pred_train,
+            pred_test,
+            pve_trainvar,
+            converged: pcg_res.converged,
+            iters: pcg_res.iters,
+            rel_res: pcg_res.rel_res,
+            pve_lambda_vc,
+            k_trace_mean: mean_k_trace,
+            beta: if task.return_beta { beta } else { Vec::new() },
+        },
+        precond_eff_rank,
+    ))
 }
 
 /// Solves a batch of independent Dual rrBLUP-PCG systems sharing the same 2-bit genotype matrix
@@ -9702,6 +9749,7 @@ fn accumulate_batch_tail_ss_chunk(
 /// converge), capturing iter-0 `sum_ss` during the first sweep and recovering marker effects
 /// and test predictions for all columns in a single batched pass.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 fn rrblup_dual_fused_pcg_cpu_batch_solve(
     prefix: &str,
     n_samples: usize,
@@ -9722,8 +9770,52 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve(
     progress_every: usize,
     tasks: &[BatchPcgTask],
 ) -> Result<Vec<BatchPcgSolveOut>, String> {
+    rrblup_dual_fused_pcg_cpu_batch_solve_with_meta(
+        prefix,
+        n_samples,
+        bytes_per_snp,
+        m,
+        m_effective,
+        row_flip,
+        row_mean,
+        row_inv_sd,
+        packed_row_indices,
+        row_step,
+        tol_use,
+        max_iter,
+        code4_lut,
+        pool_ref,
+        stage_timing,
+        progress_callback,
+        progress_every,
+        tasks,
+    )
+    .map(|(outs, _)| outs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rrblup_dual_fused_pcg_cpu_batch_solve_with_meta(
+    prefix: &str,
+    n_samples: usize,
+    bytes_per_snp: usize,
+    m: usize,
+    m_effective: usize,
+    row_flip: &[bool],
+    row_mean: &[f32],
+    row_inv_sd: &[f32],
+    packed_row_indices: Option<&[usize]>,
+    row_step: usize,
+    tol_use: f64,
+    max_iter: usize,
+    code4_lut: &[[u8; 4]; 256],
+    pool_ref: Option<&Arc<rayon::ThreadPool>>,
+    stage_timing: bool,
+    progress_callback: Option<&Py<PyAny>>,
+    progress_every: usize,
+    tasks: &[BatchPcgTask],
+) -> Result<(Vec<BatchPcgSolveOut>, RrblupBatchExecMeta), String> {
     if tasks.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), RrblupBatchExecMeta::empty()));
     }
     let t_api = stage_timing.then(Instant::now);
     let padded_n = bytes_per_snp.saturating_mul(4);
@@ -9837,6 +9929,7 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve(
     let mut iter0_ss_secs = 0.0_f64;
     let mut precond_secs = 0.0_f64;
     let mut precond_active_count = 0usize;
+    let mut precond_eff_rank_max = 0usize;
     let mut max_iters_done = 0usize;
     let mut pcg_solve_secs = 0.0_f64;
     let mut recover_secs = 0.0_f64;
@@ -9866,7 +9959,10 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve(
                 None,
             )?;
             precond_secs += t_precond.elapsed().as_secs_f64();
-            precond_active_count += built.iter().filter(|p| p.is_some()).count();
+            for p in built.iter().flatten() {
+                precond_active_count += 1;
+                precond_eff_rank_max = precond_eff_rank_max.max(p.eff_rank());
+            }
             built
         } else {
             vec![None; wave_tasks.len()]
@@ -10704,6 +10800,23 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve(
         }
     }
 
+    let exec_meta = RrblupBatchExecMeta {
+        backend: "cpu_multi_rhs".to_string(),
+        tasks: tasks.len(),
+        planned_k,
+        nystrom_wave_k,
+        preconditioner: if precond_active_count > 0 {
+            "nystrom".to_string()
+        } else {
+            "identity".to_string()
+        },
+        precond_active_tasks: precond_active_count,
+        effective_rank: precond_eff_rank_max,
+        max_iters_done,
+        gpu_completed_tasks: 0,
+        cpu_fallback_tasks: 0,
+        fallback_count: 0,
+    };
     if stage_timing {
         let api_total = t_api.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
         let precond_tag = if precond_active_count > 0 {
@@ -10729,10 +10842,11 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve(
             api_total,
         );
     }
-    Ok(all_results)
+    Ok((all_results, exec_meta))
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 fn rrblup_dual_fused_pcg_batch_solve(
     prefix: &str,
     n_samples: usize,
@@ -10753,7 +10867,51 @@ fn rrblup_dual_fused_pcg_batch_solve(
     progress_every: usize,
     tasks: &[BatchPcgTask],
 ) -> Result<Vec<BatchPcgSolveOut>, String> {
-    rrblup_dual_fused_pcg_batch_solve_with_cap(
+    rrblup_dual_fused_pcg_batch_solve_with_meta(
+        prefix,
+        n_samples,
+        bytes_per_snp,
+        m,
+        m_effective,
+        row_flip,
+        row_mean,
+        row_inv_sd,
+        packed_row_indices,
+        row_step,
+        tol_use,
+        max_iter,
+        code4_lut,
+        pool_ref,
+        stage_timing,
+        progress_callback,
+        progress_every,
+        tasks,
+    )
+    .map(|(outs, _)| outs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rrblup_dual_fused_pcg_batch_solve_with_meta(
+    prefix: &str,
+    n_samples: usize,
+    bytes_per_snp: usize,
+    m: usize,
+    m_effective: usize,
+    row_flip: &[bool],
+    row_mean: &[f32],
+    row_inv_sd: &[f32],
+    packed_row_indices: Option<&[usize]>,
+    row_step: usize,
+    tol_use: f64,
+    max_iter: usize,
+    code4_lut: &[[u8; 4]; 256],
+    pool_ref: Option<&Arc<rayon::ThreadPool>>,
+    stage_timing: bool,
+    progress_callback: Option<&Py<PyAny>>,
+    progress_every: usize,
+    tasks: &[BatchPcgTask],
+) -> Result<(Vec<BatchPcgSolveOut>, RrblupBatchExecMeta), String> {
+    rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
         prefix,
         n_samples,
         bytes_per_snp,
@@ -10777,6 +10935,7 @@ fn rrblup_dual_fused_pcg_batch_solve(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 fn rrblup_dual_fused_pcg_batch_solve_with_cap(
     prefix: &str,
     n_samples: usize,
@@ -10798,8 +10957,54 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
     resident_rows_cap_override: Option<usize>,
     tasks: &[BatchPcgTask],
 ) -> Result<Vec<BatchPcgSolveOut>, String> {
+    rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
+        prefix,
+        n_samples,
+        bytes_per_snp,
+        m,
+        m_effective,
+        row_flip,
+        row_mean,
+        row_inv_sd,
+        packed_row_indices,
+        row_step,
+        tol_use,
+        max_iter,
+        code4_lut,
+        pool_ref,
+        stage_timing,
+        progress_callback,
+        progress_every,
+        resident_rows_cap_override,
+        tasks,
+    )
+    .map(|(outs, _)| outs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
+    prefix: &str,
+    n_samples: usize,
+    bytes_per_snp: usize,
+    m: usize,
+    m_effective: usize,
+    row_flip: &[bool],
+    row_mean: &[f32],
+    row_inv_sd: &[f32],
+    packed_row_indices: Option<&[usize]>,
+    row_step: usize,
+    tol_use: f64,
+    max_iter: usize,
+    code4_lut: &[[u8; 4]; 256],
+    pool_ref: Option<&Arc<rayon::ThreadPool>>,
+    stage_timing: bool,
+    progress_callback: Option<&Py<PyAny>>,
+    progress_every: usize,
+    resident_rows_cap_override: Option<usize>,
+    tasks: &[BatchPcgTask],
+) -> Result<(Vec<BatchPcgSolveOut>, RrblupBatchExecMeta), String> {
     if tasks.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), RrblupBatchExecMeta::empty()));
     }
     let t_api = stage_timing.then(Instant::now);
     let padded_n = bytes_per_snp.saturating_mul(4);
@@ -10838,7 +11043,7 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
 
     let Some(ctx) = gpu_ctx_opt else {
         if tasks.len() >= 2 && m > 0 {
-            return rrblup_dual_fused_pcg_cpu_batch_solve(
+            return rrblup_dual_fused_pcg_cpu_batch_solve_with_meta(
                 prefix,
                 n_samples,
                 bytes_per_snp,
@@ -10859,29 +11064,54 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
                 tasks,
             );
         }
-        return tasks
-            .iter()
-            .map(|t| {
-                solve_single_batch_task_fallback(
-                    prefix,
-                    n_samples,
-                    bytes_per_snp,
-                    m,
-                    m_effective,
-                    row_flip,
-                    row_mean,
-                    row_inv_sd,
-                    packed_row_indices,
-                    row_step,
-                    tol_use,
-                    max_iter,
-                    code4_lut,
-                    pool_ref,
-                    stage_timing,
-                    t,
-                )
-            })
-            .collect();
+        let mut results = Vec::with_capacity(tasks.len());
+        let mut precond_active = 0usize;
+        let mut max_rank = 0usize;
+        let mut max_it = 0usize;
+        for t in tasks {
+            let (out, eff_rank) = solve_single_batch_task_fallback_with_meta(
+                prefix,
+                n_samples,
+                bytes_per_snp,
+                m,
+                m_effective,
+                row_flip,
+                row_mean,
+                row_inv_sd,
+                packed_row_indices,
+                row_step,
+                tol_use,
+                max_iter,
+                code4_lut,
+                pool_ref,
+                stage_timing,
+                t,
+            )?;
+            if eff_rank > 0 {
+                precond_active += 1;
+                max_rank = max_rank.max(eff_rank);
+            }
+            max_it = max_it.max(out.iters);
+            results.push(out);
+        }
+        let meta = RrblupBatchExecMeta {
+            backend: "cpu_single_fallback".to_string(),
+            tasks: tasks.len(),
+            planned_k: 1,
+            nystrom_wave_k: 1,
+            preconditioner: if precond_active > 0 {
+                "nystrom".to_string()
+            } else {
+                "identity".to_string()
+            },
+            precond_active_tasks: precond_active,
+            effective_rank: max_rank,
+            max_iters_done: max_it,
+            gpu_completed_tasks: 0,
+            cpu_fallback_tasks: 0,
+            fallback_count: 0,
+        };
+        return Ok((results, meta));
     };
 
     let mut gpu_luts = Vec::new();
@@ -11174,29 +11404,54 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
     }
     if planned_k == 0 {
         clear_rrblup_gpu_resident_cache();
-        return tasks
-            .iter()
-            .map(|t| {
-                solve_single_batch_task_fallback(
-                    prefix,
-                    n_samples,
-                    bytes_per_snp,
-                    m,
-                    m_effective,
-                    row_flip,
-                    row_mean,
-                    row_inv_sd,
-                    packed_row_indices,
-                    row_step,
-                    tol_use,
-                    max_iter,
-                    code4_lut,
-                    pool_ref,
-                    stage_timing,
-                    t,
-                )
-            })
-            .collect();
+        let mut results = Vec::with_capacity(tasks.len());
+        let mut precond_active = 0usize;
+        let mut max_rank = 0usize;
+        let mut max_it = 0usize;
+        for t in tasks {
+            let (out, eff_rank) = solve_single_batch_task_fallback_with_meta(
+                prefix,
+                n_samples,
+                bytes_per_snp,
+                m,
+                m_effective,
+                row_flip,
+                row_mean,
+                row_inv_sd,
+                packed_row_indices,
+                row_step,
+                tol_use,
+                max_iter,
+                code4_lut,
+                pool_ref,
+                stage_timing,
+                t,
+            )?;
+            if eff_rank > 0 {
+                precond_active += 1;
+                max_rank = max_rank.max(eff_rank);
+            }
+            max_it = max_it.max(out.iters);
+            results.push(out);
+        }
+        let meta = RrblupBatchExecMeta {
+            backend: "cpu_single_fallback".to_string(),
+            tasks: tasks.len(),
+            planned_k: 1,
+            nystrom_wave_k: 1,
+            preconditioner: if precond_active > 0 {
+                "nystrom".to_string()
+            } else {
+                "identity".to_string()
+            },
+            precond_active_tasks: precond_active,
+            effective_rank: max_rank,
+            max_iters_done: max_it,
+            gpu_completed_tasks: 0,
+            cpu_fallback_tasks: tasks.len(),
+            fallback_count: 1,
+        };
+        return Ok((results, meta));
     }
 
     if resident_arc.is_none() && target_rows > 0 {
@@ -11295,7 +11550,12 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
     let mut iter0_ss_secs = 0.0_f64;
     let mut precond_secs = 0.0_f64;
     let mut precond_active_count = 0usize;
-    let mut max_iters_done = 0usize;
+    let mut precond_eff_rank_max = 0usize;
+    let mut gpu_completed_tasks = 0usize;
+    let mut cpu_fallback_tasks = 0usize;
+    let mut fallback_count = 0usize;
+    let mut gpu_backend_tag: Option<String> = None;
+    let mut fallback_backends: Vec<String> = Vec::new();
     let mut pcg_solve_secs = 0.0_f64;
     let mut recover_secs = 0.0_f64;
     let tiny_use = 1e-20_f64;
@@ -11345,9 +11605,14 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
             resident_rows = 0;
             need_stream_tail = true;
             clear_rrblup_gpu_resident_cache();
+            fallback_count += 1;
+            cpu_fallback_tasks += chunk_tasks.len();
+            if !fallback_backends.iter().any(|b| b == "cpu_single_fallback") {
+                fallback_backends.push("cpu_single_fallback".to_string());
+            }
             let _fallback_cache_scope = crate::bed2bit_gpu::SharedGpuResidentCacheScope::enter();
             for task in chunk_tasks {
-                all_results.push(solve_single_batch_task_fallback(
+                let (out, eff_rank) = solve_single_batch_task_fallback_with_meta(
                     prefix,
                     n_samples,
                     bytes_per_snp,
@@ -11364,7 +11629,12 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
                     pool_ref,
                     stage_timing,
                     task,
-                )?);
+                )?;
+                if eff_rank > 0 {
+                    precond_active_count += 1;
+                    precond_eff_rank_max = precond_eff_rank_max.max(eff_rank);
+                }
+                all_results.push(out);
             }
             continue;
         }
@@ -11448,6 +11718,9 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
         let use_double_buffer_tail =
             need_stream_tail && m.saturating_sub(resident_rows) > dual_row_step;
 
+        // A failed GPU chunk is solved again on CPU. Count only the accepted solve.
+        let mut chunk_precond_count = 0usize;
+        let mut chunk_precond_rank = 0usize;
         let mut gpu_cg_ok = true;
         let mut gpu_loop_done = false;
         if !need_stream_tail && !active.is_empty() {
@@ -11545,7 +11818,10 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
                     Some(ctx.as_ref()),
                 )?;
                 precond_secs += t_precond.elapsed().as_secs_f64();
-                precond_active_count += precond_list.iter().filter(|p| p.is_some()).count();
+                for p in precond_list.iter().flatten() {
+                    chunk_precond_count += 1;
+                    chunk_precond_rank = chunk_precond_rank.max(p.eff_rank());
+                }
                 for &c in &active {
                     if let Some(ref mut precond) = precond_list[c] {
                         let b = &r_list[c];
@@ -11871,9 +12147,6 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
                 let rel_res = (rr_new.sqrt() / denom_b_list[c]).max(0.0_f64);
                 rel_res_list[c] = rel_res;
                 iters_list[c] = it + 1;
-                if it + 1 > max_iters_done {
-                    max_iters_done = it + 1;
-                }
                 if rel_res.is_finite() && rel_res <= tol_use {
                     converged_list[c] = true;
                     continue;
@@ -11938,8 +12211,10 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
             resident_rows = 0;
             need_stream_tail = true;
             clear_rrblup_gpu_resident_cache();
+            fallback_count += 1;
+            cpu_fallback_tasks += chunk_tasks.len();
             if chunk_tasks.len() >= 2 && m > 0 {
-                let cpu_chunk_outs = rrblup_dual_fused_pcg_cpu_batch_solve(
+                let (cpu_chunk_outs, cpu_meta) = rrblup_dual_fused_pcg_cpu_batch_solve_with_meta(
                     prefix,
                     n_samples,
                     bytes_per_snp,
@@ -11959,12 +12234,20 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
                     progress_every,
                     chunk_tasks,
                 )?;
+                if !fallback_backends.iter().any(|b| b == &cpu_meta.backend) {
+                    fallback_backends.push(cpu_meta.backend);
+                }
+                precond_active_count += cpu_meta.precond_active_tasks;
+                precond_eff_rank_max = precond_eff_rank_max.max(cpu_meta.effective_rank);
                 all_results.extend(cpu_chunk_outs);
             } else {
+                if !fallback_backends.iter().any(|b| b == "cpu_single_fallback") {
+                    fallback_backends.push("cpu_single_fallback".to_string());
+                }
                 let _fallback_cache_scope =
                     crate::bed2bit_gpu::SharedGpuResidentCacheScope::enter();
                 for task in chunk_tasks {
-                    all_results.push(solve_single_batch_task_fallback(
+                    let (out, eff_rank) = solve_single_batch_task_fallback_with_meta(
                         prefix,
                         n_samples,
                         bytes_per_snp,
@@ -11981,7 +12264,12 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
                         pool_ref,
                         stage_timing,
                         task,
-                    )?);
+                    )?;
+                    if eff_rank > 0 {
+                        precond_active_count += 1;
+                        precond_eff_rank_max = precond_eff_rank_max.max(eff_rank);
+                    }
+                    all_results.push(out);
                 }
             }
             continue;
@@ -12292,17 +12580,59 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
                 beta: if task.return_beta { beta } else { Vec::new() },
             });
         }
+        precond_active_count += chunk_precond_count;
+        precond_eff_rank_max = precond_eff_rank_max.max(chunk_precond_rank);
+        gpu_completed_tasks += k;
+        if gpu_backend_tag.is_none() {
+            gpu_backend_tag = Some(if resident_rows == m {
+                format!("{}_resident", ctx.backend_tag())
+            } else if resident_rows > 0 {
+                format!("{}_hybrid({}/{})", ctx.backend_tag(), resident_rows, m)
+            } else {
+                format!("{}_stream", ctx.backend_tag())
+            });
+        }
     }
 
+    // Includes device-native CG, which bypasses the host iteration loop.
+    let max_iters_done = all_results.iter().map(|r| r.iters).max().unwrap_or(0);
+    let mut backend_parts: Vec<String> = Vec::new();
+    if let Some(gt) = gpu_backend_tag {
+        backend_parts.push(gt);
+    }
+    for fb in fallback_backends {
+        if !backend_parts.contains(&fb) {
+            backend_parts.push(fb);
+        }
+    }
+    let gpu_mode_tag = if !backend_parts.is_empty() {
+        backend_parts.join("+")
+    } else if resident_rows == m {
+        format!("{}_resident", ctx.backend_tag())
+    } else if resident_rows > 0 {
+        format!("{}_hybrid({}/{})", ctx.backend_tag(), resident_rows, m)
+    } else {
+        format!("{}_stream", ctx.backend_tag())
+    };
+    let exec_meta = RrblupBatchExecMeta {
+        backend: gpu_mode_tag.clone(),
+        tasks: tasks.len(),
+        planned_k,
+        nystrom_wave_k: planned_k,
+        preconditioner: if precond_active_count > 0 {
+            "nystrom".to_string()
+        } else {
+            "identity".to_string()
+        },
+        precond_active_tasks: precond_active_count,
+        effective_rank: precond_eff_rank_max,
+        max_iters_done,
+        gpu_completed_tasks,
+        cpu_fallback_tasks,
+        fallback_count,
+    };
     if stage_timing {
         let api_total = t_api.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
-        let gpu_mode_tag = if resident_rows == m {
-            format!("{}_resident", ctx.backend_tag())
-        } else if resident_rows > 0 {
-            format!("{}_hybrid({}/{})", ctx.backend_tag(), resident_rows, m)
-        } else {
-            format!("{}_stream", ctx.backend_tag())
-        };
         let precond_tag = if precond_active_count > 0 {
             format!(
                 "nystrom({}/{},build={:.1}ms)",
@@ -12327,8 +12657,21 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap(
             gpu_mode_tag,
         );
     }
-    Ok(all_results)
+    Ok((all_results, exec_meta))
 }
+
+type PyBatchSolveRow<'py> = (
+    Bound<'py, PyArray2<f64>>,
+    Bound<'py, PyArray2<f64>>,
+    f64,
+    bool,
+    usize,
+    f64,
+    usize,
+    f64,
+    f64,
+    Bound<'py, PyArray1<f32>>,
+);
 
 #[allow(clippy::too_many_arguments)]
 fn rrblup_pcg_bed_batch_impl<'py>(
@@ -12356,23 +12699,11 @@ fn rrblup_pcg_bed_batch_impl<'py>(
     blas_threads: usize,
     return_beta_flags: Option<Vec<bool>>,
     scale_mode: RrblupScaleMode,
-) -> PyResult<
-    Vec<(
-        Bound<'py, PyArray2<f64>>,
-        Bound<'py, PyArray2<f64>>,
-        f64,
-        bool,
-        usize,
-        f64,
-        usize,
-        f64,
-        f64,
-        Bound<'py, PyArray1<f32>>,
-    )>,
-> {
+) -> PyResult<(Vec<PyBatchSolveRow<'py>>, Option<RrblupBatchExecMeta>)> {
+    clear_last_rrblup_batch_exec_meta();
     let n_tasks = train_sample_indices_list.len();
     if n_tasks == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     if y_train_list.len() != n_tasks
         || test_sample_indices_list.len() != n_tasks
@@ -12533,7 +12864,7 @@ fn rrblup_pcg_bed_batch_impl<'py>(
     let stage_timing = env_truthy("JX_GS_PCG_STAGE_TIMING");
     let code4_lut = packed_byte_lut().code4;
 
-    let solved = py
+    let (solved, exec_meta) = py
         .detach(move || {
             let blas_threads_effective = if blas_threads > 0 {
                 blas_threads.max(1)
@@ -12541,7 +12872,7 @@ fn rrblup_pcg_bed_batch_impl<'py>(
                 1usize
             };
             let _pcg_blas_guard = OpenBlasThreadGuard::enter(blas_threads_effective);
-            rrblup_dual_fused_pcg_batch_solve(
+            rrblup_dual_fused_pcg_batch_solve_with_meta(
                 prefix.as_str(),
                 n_samples,
                 bytes_per_snp,
@@ -12563,6 +12894,7 @@ fn rrblup_pcg_bed_batch_impl<'py>(
             )
         })
         .map_err(map_err_string_to_py)?;
+    set_last_rrblup_batch_exec_meta(exec_meta.clone());
 
     let mut out_py = Vec::with_capacity(solved.len());
     for res in solved {
@@ -12585,7 +12917,7 @@ fn rrblup_pcg_bed_batch_impl<'py>(
             PyArray1::from_vec(py, res.beta),
         ));
     }
-    Ok(out_py)
+    Ok((out_py, Some(exec_meta)))
 }
 
 #[pyfunction]
@@ -12638,20 +12970,7 @@ pub fn rrblup_pcg_bed_batch<'py>(
     row_inv_sd: Option<PyReadonlyArray1<'py, f32>>,
     blas_threads: usize,
     return_beta_flags: Option<Vec<bool>>,
-) -> PyResult<
-    Vec<(
-        Bound<'py, PyArray2<f64>>,
-        Bound<'py, PyArray2<f64>>,
-        f64,
-        bool,
-        usize,
-        f64,
-        usize,
-        f64,
-        f64,
-        Bound<'py, PyArray1<f32>>,
-    )>,
-> {
+) -> PyResult<Vec<PyBatchSolveRow<'py>>> {
     let maf = maf
         .ok_or_else(|| PyRuntimeError::new_err("rrblup_pcg_bed_batch requires `maf` argument."))?;
     let row_flip = row_flip.ok_or_else(|| {
@@ -12683,6 +13002,97 @@ pub fn rrblup_pcg_bed_batch<'py>(
         return_beta_flags,
         RrblupScaleMode::Standardized,
     )
+    .map(|(outs, _)| outs)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    prefix,
+    train_sample_indices_list,
+    y_train_list,
+    test_sample_indices_list,
+    train_pred_local_indices_list,
+    lambda_values,
+    tol=1e-4_f64,
+    max_iter=300,
+    block_rows=4096,
+    std_eps=1e-12_f64,
+    threads=0,
+    progress_callback=None,
+    progress_every=0,
+    compute_trainvar=false,
+    packed_n_samples=0,
+    maf=None,
+    row_flip=None,
+    row_source_indices=None,
+    row_mean=None,
+    row_inv_sd=None,
+    blas_threads=0,
+    return_beta_flags=None
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn rrblup_pcg_bed_batch_with_meta<'py>(
+    py: Python<'py>,
+    prefix: String,
+    train_sample_indices_list: Vec<PyReadonlyArray1<'py, i64>>,
+    y_train_list: Vec<PyReadonlyArray1<'py, f64>>,
+    test_sample_indices_list: Vec<Option<PyReadonlyArray1<'py, i64>>>,
+    train_pred_local_indices_list: Vec<Option<PyReadonlyArray1<'py, i64>>>,
+    lambda_values: Vec<f64>,
+    tol: f64,
+    max_iter: usize,
+    block_rows: usize,
+    std_eps: f64,
+    threads: usize,
+    progress_callback: Option<Py<PyAny>>,
+    progress_every: usize,
+    compute_trainvar: bool,
+    packed_n_samples: usize,
+    maf: Option<PyReadonlyArray1<'py, f32>>,
+    row_flip: Option<PyReadonlyArray1<'py, bool>>,
+    row_source_indices: Option<PyReadonlyArray1<'py, i64>>,
+    row_mean: Option<PyReadonlyArray1<'py, f32>>,
+    row_inv_sd: Option<PyReadonlyArray1<'py, f32>>,
+    blas_threads: usize,
+    return_beta_flags: Option<Vec<bool>>,
+) -> PyResult<(Vec<PyBatchSolveRow<'py>>, Option<Py<PyDict>>)> {
+    let maf = maf.ok_or_else(|| {
+        PyRuntimeError::new_err("rrblup_pcg_bed_batch_with_meta requires `maf` argument.")
+    })?;
+    let row_flip = row_flip.ok_or_else(|| {
+        PyRuntimeError::new_err("rrblup_pcg_bed_batch_with_meta requires `row_flip` argument.")
+    })?;
+    let (outs, meta_opt) = rrblup_pcg_bed_batch_impl(
+        py,
+        prefix,
+        train_sample_indices_list,
+        y_train_list,
+        test_sample_indices_list,
+        train_pred_local_indices_list,
+        lambda_values,
+        tol,
+        max_iter,
+        block_rows,
+        std_eps,
+        threads,
+        progress_callback,
+        progress_every,
+        compute_trainvar,
+        packed_n_samples,
+        maf,
+        row_flip,
+        row_source_indices,
+        row_mean,
+        row_inv_sd,
+        blas_threads,
+        return_beta_flags,
+        RrblupScaleMode::Standardized,
+    )?;
+    let meta_py = match meta_opt {
+        Some(m) => Some(m.to_pydict(py)?),
+        None => None,
+    };
+    Ok((outs, meta_py))
 }
 
 #[pyfunction]
@@ -12731,20 +13141,7 @@ pub fn rrblupc_pcg_bed_batch<'py>(
     row_source_indices: Option<PyReadonlyArray1<'py, i64>>,
     blas_threads: usize,
     return_beta_flags: Option<Vec<bool>>,
-) -> PyResult<
-    Vec<(
-        Bound<'py, PyArray2<f64>>,
-        Bound<'py, PyArray2<f64>>,
-        f64,
-        bool,
-        usize,
-        f64,
-        usize,
-        f64,
-        f64,
-        Bound<'py, PyArray1<f32>>,
-    )>,
-> {
+) -> PyResult<Vec<PyBatchSolveRow<'py>>> {
     let maf = maf
         .ok_or_else(|| PyRuntimeError::new_err("rrblupc_pcg_bed_batch requires `maf` argument."))?;
     let row_flip = row_flip.ok_or_else(|| {
@@ -12776,6 +13173,168 @@ pub fn rrblupc_pcg_bed_batch<'py>(
         return_beta_flags,
         RrblupScaleMode::Centered,
     )
+    .map(|(outs, _)| outs)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    prefix,
+    train_sample_indices_list,
+    y_train_list,
+    test_sample_indices_list,
+    train_pred_local_indices_list,
+    lambda_values,
+    tol=1e-4_f64,
+    max_iter=300,
+    block_rows=4096,
+    std_eps=1e-12_f64,
+    threads=0,
+    progress_callback=None,
+    progress_every=0,
+    compute_trainvar=false,
+    packed_n_samples=0,
+    maf=None,
+    row_flip=None,
+    row_source_indices=None,
+    blas_threads=0,
+    return_beta_flags=None
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn rrblupc_pcg_bed_batch_with_meta<'py>(
+    py: Python<'py>,
+    prefix: String,
+    train_sample_indices_list: Vec<PyReadonlyArray1<'py, i64>>,
+    y_train_list: Vec<PyReadonlyArray1<'py, f64>>,
+    test_sample_indices_list: Vec<Option<PyReadonlyArray1<'py, i64>>>,
+    train_pred_local_indices_list: Vec<Option<PyReadonlyArray1<'py, i64>>>,
+    lambda_values: Vec<f64>,
+    tol: f64,
+    max_iter: usize,
+    block_rows: usize,
+    std_eps: f64,
+    threads: usize,
+    progress_callback: Option<Py<PyAny>>,
+    progress_every: usize,
+    compute_trainvar: bool,
+    packed_n_samples: usize,
+    maf: Option<PyReadonlyArray1<'py, f32>>,
+    row_flip: Option<PyReadonlyArray1<'py, bool>>,
+    row_source_indices: Option<PyReadonlyArray1<'py, i64>>,
+    blas_threads: usize,
+    return_beta_flags: Option<Vec<bool>>,
+) -> PyResult<(Vec<PyBatchSolveRow<'py>>, Option<Py<PyDict>>)> {
+    let maf = maf.ok_or_else(|| {
+        PyRuntimeError::new_err("rrblupc_pcg_bed_batch_with_meta requires `maf` argument.")
+    })?;
+    let row_flip = row_flip.ok_or_else(|| {
+        PyRuntimeError::new_err("rrblupc_pcg_bed_batch_with_meta requires `row_flip` argument.")
+    })?;
+    let (outs, meta_opt) = rrblup_pcg_bed_batch_impl(
+        py,
+        prefix,
+        train_sample_indices_list,
+        y_train_list,
+        test_sample_indices_list,
+        train_pred_local_indices_list,
+        lambda_values,
+        tol,
+        max_iter,
+        block_rows,
+        std_eps,
+        threads,
+        progress_callback,
+        progress_every,
+        compute_trainvar,
+        packed_n_samples,
+        maf,
+        row_flip,
+        row_source_indices,
+        None,
+        None,
+        blas_threads,
+        return_beta_flags,
+        RrblupScaleMode::Centered,
+    )?;
+    let meta_py = match meta_opt {
+        Some(m) => Some(m.to_pydict(py)?),
+        None => None,
+    };
+    Ok((outs, meta_py))
+}
+
+#[derive(Clone, Debug)]
+struct RrblupBatchExecMeta {
+    backend: String,
+    tasks: usize,
+    planned_k: usize,
+    nystrom_wave_k: usize,
+    preconditioner: String,
+    precond_active_tasks: usize,
+    effective_rank: usize,
+    max_iters_done: usize,
+    gpu_completed_tasks: usize,
+    cpu_fallback_tasks: usize,
+    fallback_count: usize,
+}
+
+impl RrblupBatchExecMeta {
+    fn empty() -> Self {
+        Self {
+            backend: "empty".to_string(),
+            tasks: 0,
+            planned_k: 0,
+            nystrom_wave_k: 0,
+            preconditioner: "identity".to_string(),
+            precond_active_tasks: 0,
+            effective_rank: 0,
+            max_iters_done: 0,
+            gpu_completed_tasks: 0,
+            cpu_fallback_tasks: 0,
+            fallback_count: 0,
+        }
+    }
+
+    fn to_pydict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("backend", &self.backend)?;
+        d.set_item("tasks", self.tasks)?;
+        d.set_item("planned_k", self.planned_k)?;
+        d.set_item("nystrom_wave_k", self.nystrom_wave_k)?;
+        d.set_item("preconditioner", &self.preconditioner)?;
+        d.set_item("precond_active_tasks", self.precond_active_tasks)?;
+        d.set_item("effective_rank", self.effective_rank)?;
+        d.set_item("max_iters_done", self.max_iters_done)?;
+        d.set_item("gpu_completed_tasks", self.gpu_completed_tasks)?;
+        d.set_item("cpu_fallback_tasks", self.cpu_fallback_tasks)?;
+        d.set_item("fallback_count", self.fallback_count)?;
+        Ok(d.unbind())
+    }
+}
+
+thread_local! {
+    static LAST_RRBLUP_BATCH_EXEC_META: std::cell::RefCell<Option<RrblupBatchExecMeta>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn clear_last_rrblup_batch_exec_meta() {
+    LAST_RRBLUP_BATCH_EXEC_META.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
+fn set_last_rrblup_batch_exec_meta(meta: RrblupBatchExecMeta) {
+    LAST_RRBLUP_BATCH_EXEC_META.with(|cell| {
+        *cell.borrow_mut() = Some(meta);
+    });
+}
+
+#[pyfunction]
+pub fn rrblup_pcg_bed_batch_last_meta(py: Python<'_>) -> PyResult<Option<Py<PyDict>>> {
+    let meta_opt = LAST_RRBLUP_BATCH_EXEC_META.with(|cell| cell.borrow().clone());
+    let Some(meta) = meta_opt else {
+        return Ok(None);
+    };
+    Ok(Some(meta.to_pydict(py)?))
 }
 
 /// Build the rrBLUP standardized sample GRM from packed BED data using the

@@ -12064,7 +12064,13 @@ def _run_method_task(
         if _resolve_rrblup_standardized_mode() == "strict_train":
             return
         rr_op_mode_b = _resolve_rrblup_operator_mode(rrblup_cfg_base)
-        batch_fn = getattr(
+        _batch_meta_name_b = (
+            "rrblupc_pcg_bed_batch_with_meta"
+            if rr_op_mode_b == "centered"
+            else "rrblup_pcg_bed_batch_with_meta"
+        )
+        batch_fn_with_meta = getattr(_jxrs, _batch_meta_name_b, None)
+        batch_fn = batch_fn_with_meta or getattr(
             _jxrs,
             "rrblupc_pcg_bed_batch" if rr_op_mode_b == "centered" else "rrblup_pcg_bed_batch",
             None,
@@ -12249,11 +12255,12 @@ def _run_method_task(
             nonlocal rrblup_joint_pcg_summary
             _emit_stage("joint_pcg_start", method=str(method), tasks=int(len(task_keys)))
             t_jpcg_begin = time.monotonic()
+            _jpcg_exec_meta: dict[str, typing.Any] | None = None
             with runtime_thread_stage(
                 blas_threads=int(pcg_thread_spec_b["blas_threads"]),
                 rayon_threads=int(pcg_thread_spec_b["rayon_threads"]),
             ):
-                batch_outs = batch_fn(
+                _raw_batch_ret = batch_fn(
                     str(src_prefix_b),
                     tr_list,
                     y_list,
@@ -12263,6 +12270,20 @@ def _run_method_task(
                     **batch_kwargs,
                 )
             jpcg_elapsed = float(max(0.0, time.monotonic() - t_jpcg_begin))
+            if batch_fn_with_meta is not None:
+                batch_outs, _raw_meta_st = _raw_batch_ret
+                if isinstance(_raw_meta_st, dict) and len(_raw_meta_st) > 0:
+                    _jpcg_exec_meta = dict(_raw_meta_st)
+            else:
+                batch_outs = _raw_batch_ret
+                _meta_fn_st = getattr(_jxrs, "rrblup_pcg_bed_batch_last_meta", None)
+                if callable(_meta_fn_st):
+                    try:
+                        _raw_meta_st = _meta_fn_st()
+                        if isinstance(_raw_meta_st, dict) and len(_raw_meta_st) > 0:
+                            _jpcg_exec_meta = dict(_raw_meta_st)
+                    except Exception:
+                        _jpcg_exec_meta = None
             if len(batch_outs) == len(task_keys):
                 for key_b, item_b in zip(task_keys, batch_outs):
                     rrblup_batch_precomputed[key_b] = tuple(item_b)
@@ -12279,6 +12300,8 @@ def _run_method_task(
                     "includes_final_fit": bool(("final", 0) in rrblup_batch_precomputed),
                     "elapsed_sec": float(jpcg_elapsed),
                 }
+                if _jpcg_exec_meta is not None:
+                    rrblup_joint_pcg_summary["exec_meta"] = _jpcg_exec_meta
             else:
                 _emit_stage("joint_pcg_end", method=str(method), skipped=True)
         except Exception as ex:
@@ -20629,10 +20652,17 @@ def _precompute_rrblup_multi_trait_batch(
     multi_trait_cache: dict[str, dict[str, typing.Any]] = {}
     total_rhs_solved = 0
     pcg_elapsed_sec = 0.0
+    pcg_exec_metas: list[dict[str, typing.Any]] = []
     for (op_mode_g, std_mode_g), group_traits in pcg_groups.items():
         if len(group_traits) < 2:
             continue
-        batch_fn = getattr(
+        _batch_meta_name_g = (
+            "rrblupc_pcg_bed_batch_with_meta"
+            if op_mode_g == "centered"
+            else "rrblup_pcg_bed_batch_with_meta"
+        )
+        batch_fn_with_meta = getattr(_jxrs, _batch_meta_name_g, None)
+        batch_fn = batch_fn_with_meta or getattr(
             _jxrs,
             "rrblupc_pcg_bed_batch" if op_mode_g == "centered" else "rrblup_pcg_bed_batch",
             None,
@@ -20779,7 +20809,7 @@ def _precompute_rrblup_multi_trait_batch(
                 blas_threads=int(pcg_thread_spec_b["blas_threads"]),
                 rayon_threads=int(pcg_thread_spec_b["rayon_threads"]),
             ):
-                batch_outs = batch_fn(
+                _raw_batch_ret_g = batch_fn(
                     str(src_prefix_b),
                     tr_list,
                     y_list,
@@ -20789,6 +20819,20 @@ def _precompute_rrblup_multi_trait_batch(
                     **batch_kwargs,
                 )
             pcg_elapsed_sec += float(max(0.0, time.monotonic() - t_pcg_group))
+            if batch_fn_with_meta is not None:
+                batch_outs, _raw_meta_mt = _raw_batch_ret_g
+                if isinstance(_raw_meta_mt, dict) and len(_raw_meta_mt) > 0:
+                    pcg_exec_metas.append(dict(_raw_meta_mt))
+            else:
+                batch_outs = _raw_batch_ret_g
+                _meta_fn_mt = getattr(_jxrs, "rrblup_pcg_bed_batch_last_meta", None)
+                if callable(_meta_fn_mt):
+                    try:
+                        _raw_meta_mt = _meta_fn_mt()
+                        if isinstance(_raw_meta_mt, dict) and len(_raw_meta_mt) > 0:
+                            pcg_exec_metas.append(dict(_raw_meta_mt))
+                    except Exception:
+                        pass
             if len(batch_outs) == len(task_meta):
                 by_trait_map: dict[str, dict[tuple[str, int], tuple]] = {}
                 for (tname, kind, fid), out_item in zip(task_meta, batch_outs):
@@ -20820,6 +20864,25 @@ def _precompute_rrblup_multi_trait_batch(
             cpu_batch_limit_val = 8
         nystrom_disp = str(os.getenv("JANUSX_BLUP_NYSTROM_RANK", "auto")).strip() or "auto"
         is_explicit_gpu = is_explicit_accelerator_device(device_spec)
+        exec_meta_summary: dict[str, typing.Any] | None = None
+        if len(pcg_exec_metas) == 1:
+            exec_meta_summary = dict(pcg_exec_metas[0])
+        elif len(pcg_exec_metas) > 1:
+            _backends = list(dict.fromkeys(str(m.get("backend", "")) for m in pcg_exec_metas if m.get("backend")))
+            _preconds = list(dict.fromkeys(str(m.get("preconditioner", "")) for m in pcg_exec_metas if m.get("preconditioner")))
+            exec_meta_summary = {
+                "backend": ("+".join(_backends) if _backends else "unknown"),
+                "tasks": int(sum(int(m.get("tasks", 0) or 0) for m in pcg_exec_metas)),
+                "planned_k": int(max(int(m.get("planned_k", 0) or 0) for m in pcg_exec_metas)),
+                "nystrom_wave_k": int(max(int(m.get("nystrom_wave_k", 0) or 0) for m in pcg_exec_metas)),
+                "preconditioner": ("+".join(_preconds) if _preconds else "unknown"),
+                "precond_active_tasks": int(sum(int(m.get("precond_active_tasks", 0) or 0) for m in pcg_exec_metas)),
+                "effective_rank": int(max(int(m.get("effective_rank", 0) or 0) for m in pcg_exec_metas)),
+                "max_iters_done": int(max(int(m.get("max_iters_done", 0) or 0) for m in pcg_exec_metas)),
+                "gpu_completed_tasks": int(sum(int(m.get("gpu_completed_tasks", 0) or 0) for m in pcg_exec_metas)),
+                "cpu_fallback_tasks": int(sum(int(m.get("cpu_fallback_tasks", 0) or 0) for m in pcg_exec_metas)),
+                "fallback_count": int(sum(int(m.get("fallback_count", 0) or 0) for m in pcg_exec_metas)),
+            }
         wave_summary_payload: dict[str, typing.Any] = {
             "wave_id": int(wave_index),
             "wave_total": int(wave_total),
@@ -20833,6 +20896,16 @@ def _precompute_rrblup_multi_trait_batch(
             "joint_pcg_sec": float(pcg_elapsed_sec),
             "wave_total_sec": float(total_wave_sec),
         }
+        if exec_meta_summary is not None:
+            wave_summary_payload["backend"] = str(exec_meta_summary.get("backend", ""))
+            wave_summary_payload["planned_k"] = int(exec_meta_summary.get("planned_k", 0) or 0)
+            wave_summary_payload["nystrom_wave_k"] = int(exec_meta_summary.get("nystrom_wave_k", 0) or 0)
+            wave_summary_payload["preconditioner"] = str(exec_meta_summary.get("preconditioner", ""))
+            wave_summary_payload["effective_rank"] = int(exec_meta_summary.get("effective_rank", 0) or 0)
+            wave_summary_payload["gpu_completed_tasks"] = int(exec_meta_summary.get("gpu_completed_tasks", 0) or 0)
+            wave_summary_payload["cpu_fallback_tasks"] = int(exec_meta_summary.get("cpu_fallback_tasks", 0) or 0)
+            wave_summary_payload["fallback_count"] = int(exec_meta_summary.get("fallback_count", 0) or 0)
+            wave_summary_payload["exec_meta"] = dict(exec_meta_summary)
         for _entry in multi_trait_cache.values():
             _entry["wave_summary"] = dict(wave_summary_payload)
         wave_label = (
@@ -20845,9 +20918,26 @@ def _precompute_rrblup_multi_trait_batch(
             f"HE groups={len(he_groups)} (shared={shared_he_groups_used})",
             f"PCG tasks={total_rhs_solved}",
         ]
-        if not is_explicit_gpu:
-            header_parts.append(f"CPU batch limit={cpu_batch_limit_val}")
-        header_parts.append(f"Precond requested={nystrom_disp}")
+        if exec_meta_summary is not None:
+            _bk = str(exec_meta_summary.get("backend", "")).strip()
+            _pk = int(exec_meta_summary.get("planned_k", 0) or 0)
+            _nw = int(exec_meta_summary.get("nystrom_wave_k", 0) or 0)
+            _pc = str(exec_meta_summary.get("preconditioner", "")).strip() or "identity"
+            _er = int(exec_meta_summary.get("effective_rank", 0) or 0)
+            if _bk:
+                header_parts.append(f"Backend={_bk}")
+            if _pk > 0:
+                header_parts.append(f"Batch k={_pk}")
+            if _pc == "nystrom" and _nw > 0 and _nw < int(total_rhs_solved):
+                header_parts.append(f"Nyström wave={_nw}")
+            if _pc == "nystrom" and _er > 0:
+                header_parts.append(f"Precond=nystrom(rank={_er})")
+            else:
+                header_parts.append(f"Precond={_pc}")
+        else:
+            if not is_explicit_gpu:
+                header_parts.append(f"CPU batch limit={cpu_batch_limit_val}")
+            header_parts.append(f"Precond requested={nystrom_disp}")
         wave_header = f"[Multi-trait BLUP] {wave_label}: " + " | ".join(header_parts)
         wave_lines = [
             wave_header,

@@ -291,9 +291,11 @@ use rrblup::{
     exit_rrblup_gpu_resident_cache_scope, rrblup_exact_snp_fit_prepared_bed,
     rrblup_exact_snp_prepare_bed_from_meta, rrblup_exact_snp_prepare_bed_from_raw_cache,
     rrblup_exact_snp_prepare_raw_bed_from_meta, rrblup_pcg_bed, rrblup_pcg_bed_batch,
+    rrblup_pcg_bed_batch_last_meta, rrblup_pcg_bed_batch_with_meta,
     rrblup_standardized_grm_from_source, rrblupc_exact_snp_fit_prepared_bed,
     rrblupc_exact_snp_prepare_bed_from_meta, rrblupc_exact_snp_prepare_bed_from_raw_cache,
     rrblupc_exact_snp_prepare_raw_bed_from_meta, rrblupc_pcg_bed, rrblupc_pcg_bed_batch,
+    rrblupc_pcg_bed_batch_with_meta,
     RrblupCenteredExactSnpCache, RrblupExactSnpCache, RrblupExactSnpRawCache,
 };
 use rsvd::{admx_rsvd_stream_sample, admx_set_threads, py_rsvd_packed_subset};
@@ -833,7 +835,10 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(clear_rrblup_gpu_resident_cache, m)?)?;
     m.add_function(wrap_pyfunction!(rrblup_pcg_bed, m)?)?;
     m.add_function(wrap_pyfunction!(rrblup_pcg_bed_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(rrblup_pcg_bed_batch_with_meta, m)?)?;
+    m.add_function(wrap_pyfunction!(rrblup_pcg_bed_batch_last_meta, m)?)?;
     m.add_function(wrap_pyfunction!(rrblupc_pcg_bed_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(rrblupc_pcg_bed_batch_with_meta, m)?)?;
     m.add_function(wrap_pyfunction!(rrblup_standardized_grm_from_source, m)?)?;
     m.add_function(wrap_pyfunction!(rrblup_exact_snp_prepare_bed_from_meta, m)?)?;
     m.add_function(wrap_pyfunction!(

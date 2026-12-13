@@ -2033,11 +2033,15 @@ impl Bed2BitPackedMatrix {
 impl Drop for Bed2BitPackedMatrix {
     fn drop(&mut self) {
         if self.resident_bytes > 0 {
-            let _ = LIVE_GPU_RESIDENT_BYTES.fetch_update(
+            let mut cur = LIVE_GPU_RESIDENT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+            while let Err(next) = LIVE_GPU_RESIDENT_BYTES.compare_exchange_weak(
+                cur,
+                cur.saturating_sub(self.resident_bytes),
                 std::sync::atomic::Ordering::Relaxed,
                 std::sync::atomic::Ordering::Relaxed,
-                |cur| Some(cur.saturating_sub(self.resident_bytes)),
-            );
+            ) {
+                cur = next;
+            }
             self.resident_bytes = 0;
         }
         #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]

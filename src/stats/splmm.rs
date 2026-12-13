@@ -2806,6 +2806,7 @@ where
     })
 }
 
+#[cfg(test)]
 fn format_splmm_raw_tsv_block(
     sites: &[crate::gfcore::SiteInfo],
     alt_freq: &[f32],

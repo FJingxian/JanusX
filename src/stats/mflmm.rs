@@ -2459,7 +2459,8 @@ fn batched_loro_pcg_quad_and_norm2(
     ))
 }
 
-/// Core matrix-free full-rank LORO-LMM driver (callable from Rust tests and PyO3).
+/// Core matrix-free full-rank LORO-LMM driver (callable from Rust tests).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_mflmm_bed_to_tsv(
     bed_prefix: &str,

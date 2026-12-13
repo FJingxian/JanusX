@@ -220,6 +220,7 @@ macro_rules! declare_cblas_extern_block {
                 y: *const f64,
                 incy: CblasInt,
             ) -> f64;
+            #[cfg(test)]
             #[link_name = "cblas_daxpy"]
             fn $daxpy(
                 n: CblasInt,
@@ -991,7 +992,7 @@ unsafe fn cblas_ddot_rust(
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 #[inline]
 unsafe fn cblas_daxpy_rust(
     n: CblasInt,
@@ -1286,7 +1287,7 @@ pub(crate) unsafe fn cblas_ddot_dispatch(
     );
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 #[inline]
 pub(crate) unsafe fn cblas_daxpy_dispatch(
     n: CblasInt,

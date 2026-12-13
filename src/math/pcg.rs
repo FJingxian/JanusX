@@ -1405,6 +1405,7 @@ where
 }
 
 /// Deterministic SplitMix64 PRNG for reproducible Nyström random test matrices.
+#[cfg(test)]
 #[inline]
 fn nystrom_splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -1414,6 +1415,7 @@ fn nystrom_splitmix64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
+#[cfg(test)]
 #[inline]
 fn nystrom_uniform01(state: &mut u64) -> f64 {
     let bits = nystrom_splitmix64(state) >> 11;
@@ -1422,6 +1424,7 @@ fn nystrom_uniform01(state: &mut u64) -> f64 {
 
 /// Generates a deterministic `r x n` row-major matrix `Omega^T` whose `r` rows
 /// are orthonormal (`Omega^T Omega = I_r`), suitable for randomized Nyström sketching.
+#[cfg(test)]
 pub(crate) fn generate_orthonormal_omega_t(n: usize, r: usize, seed: u64) -> Vec<f64> {
     let eff_r = r.min(n);
     if n == 0 || eff_r == 0 {
@@ -1558,6 +1561,7 @@ pub(crate) struct NystromPreconditioner {
 impl NystromPreconditioner {
     /// Builds a Nyström preconditioner from `omega_t` (`r x n`, orthonormal rows) and
     /// `y_t` (`r x n`, where row `k` is `K * omega_k`), for `A = K + lambda * I_n`.
+    #[cfg(test)]
     pub(crate) fn from_sketch(
         omega_t: &[f64],
         y_t: &[f64],

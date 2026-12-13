@@ -59,6 +59,7 @@ use std::arch::aarch64::{
 
 use crate::bedmath::{decode_standardized_packed_block_f32, is_identity_indices};
 #[cfg(test)]
+#[cfg(test)]
 use crate::blas::cblas_daxpy_dispatch;
 use crate::blas::{
     cblas_ddot_dispatch, cblas_dgemm_dispatch, CblasInt, OpenBlasThreadGuard, CBLAS_COL_MAJOR,

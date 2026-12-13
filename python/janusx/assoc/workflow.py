@@ -7355,12 +7355,7 @@ def parse_args(argv: Optional[list[str]] = None):
         const="__SELF__",
         default=None,
         metavar="CUTOFF",
-        help=(
-            "Run SparseLMM with the exact sparse-Cholesky g'Pg scan denominator "
-            "for every SNP. "
-            "Optional CUTOFF sets the sparse kinship cutoff; negative disables "
-            "off-diagonal thresholding."
-        ),
+        help=argparse.SUPPRESS,
     )
     models_group.add_argument(
         "-splmm-approx", "--splmm-approx",
@@ -7408,7 +7403,7 @@ def parse_args(argv: Optional[list[str]] = None):
     add_common_grm_option_arg(optional_group, default="1", dest="grm")
     optional_group.add_argument(
         "-spk", "--grm-sparse", type=str, default="1", dest="grm_sparse",
-        help="Sparse GRM option for SparseLMM (-splmm / -splmm-exact): "
+        help="Sparse GRM option for SparseLMM (-splmm): "
              "1 (centering), 2 (standardization), "
              "or a path to a precomputed Sparse GRM file "
              "(.spgrm/.jxgrm or GCTA/fastGWA prefix/.grm.sp; default: %(default)s).",
@@ -8285,7 +8280,7 @@ def _run_gwas_pipeline_impl(
         or args.farmcpu
     ):
         logger.error(
-            "No model selected. Use -lm, -lmm, -lmm2, -fvlmm, -splmm, -splmm-exact, -mflmm, -farmcpu, and/or -algwas."
+            "No model selected. Use -lm, -lmm, -lmm2, -fvlmm, -splmm, -mflmm, and/or -farmcpu."
         )
         raise SystemExit(1)
     if args.memory is None:

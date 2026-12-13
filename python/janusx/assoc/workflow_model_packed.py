@@ -192,7 +192,7 @@ def _algwas_stage1_ebic_gamma() -> float:
 
 def _algwas_stage1_select_criterion_label() -> str:
     raw = str(os.environ.get("JX_ALGWAS_STAGE1_SELECT", "")).strip().lower()
-    return "BIC" if raw == "bic" else "EBIC"
+    return "EBIC" if raw == "ebic" else "BIC"
 
 
 def _log_algwas_stage1_model_selection(
@@ -4357,6 +4357,7 @@ def run_fvlmm_packed_fullrank(
                 else _gwas_scan_stage_ctx
             )
             with scan_stage_ctx(max(1, int(threads))):
+                scan_rows = None if _is_full_identity_index(packed_row_idx, packed.shape[0]) else packed_row_idx
                 u_sub = np.ascontiguousarray(np.asarray(eigvecs, dtype=np.float32), dtype=np.float32)
                 s_trait = np.ascontiguousarray(np.maximum(eigvals, 0.0), dtype=np.float32)
                 sample_idx_scan_arg: Optional[np.ndarray]
@@ -4434,7 +4435,7 @@ def run_fvlmm_packed_fullrank(
                             int(threads),
                             None,
                             int(max(1, int(chunk_size))),
-                            row_indices=packed_row_idx,
+                            row_indices=scan_rows,
                             bed_prefix=str(prefix),
                         )
                         r0 = _res[0]
@@ -4474,7 +4475,7 @@ def run_fvlmm_packed_fullrank(
                         [],
                         [],
                         tmp_tsv,
-                        row_indices=packed_row_idx,
+                        row_indices=scan_rows,
                         fixed_lbd=(float(fixed_lbd) if fixed_lbd is not None else None),
                         fixed_ml0=None,
                         rotate_block_rows=int(max(1, int(chunk_size))),
@@ -5525,6 +5526,10 @@ def run_lmm_packed_fullrank(
                 x_rot = np.ascontiguousarray(np.asarray(mod.Xcov, dtype=np.float64), dtype=np.float64)
                 y_rot = np.ascontiguousarray(np.asarray(mod.y, dtype=np.float64).reshape(-1), dtype=np.float64)
 
+                # Match the BED route's null-model search interval and iteration budget.
+                low, high = getattr(mod, "bounds", (-5.0, 5.0))
+                if not (np.isfinite(low) and np.isfinite(high) and low < high):
+                    low, high = -5.0, 5.0
                 _written_rows = jxrs.lmm_reml_assoc_packed_f32_to_tsv(
                     packed,
                     int(packed_n),
@@ -5542,10 +5547,10 @@ def run_lmm_packed_fullrank(
                     [],
                     tmp_tsv,
                     sample_idx_trait,
-                    row_indices=packed_row_idx,
-                    low=-5.0,
-                    high=5.0,
-                    max_iter=50,
+                    row_indices=None if _is_full_identity_index(packed_row_idx, packed.shape[0]) else packed_row_idx,
+                    low=float(low),
+                    high=float(high),
+                    max_iter=30,
                     tol=1e-2,
                     threads=int(threads),
                     model="add",
@@ -5579,9 +5584,7 @@ def run_lmm_packed_fullrank(
             if not gwas_ok:
                 _cleanup_gwas_result_tmp(tmp_tsv)
 
-        gwas_secs = max(stage1_secs + stage2_secs, 0.0)
-        if gwas_secs <= 0.0:
-            gwas_secs = max(time.monotonic() - gwas_t0, 0.0)
+        gwas_secs = max(time.monotonic() - gwas_t0, 0.0)
         _finalize_gwas_result_tsv(tmp_tsv, out_tsv, prefix, logger=logger)
         saved_paths.append(str(out_tsv))
         viz_secs = 0.0

@@ -793,6 +793,77 @@ fn resolve_lmm_gpu_context(
         .map_err(crate::bed2bit_gpu::Bed2BitGpuInitError::new_err)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn try_build_lmm_gpu_resident_matrix(
+    ctx: &crate::bed2bit_gpu::Bed2BitGpuContext,
+    packed_flat: &[u8],
+    bytes_per_snp: usize,
+    row_flip: &[bool],
+    row_maf: &[f32],
+    m: usize,
+    n_samples: usize,
+    sample_identity: bool,
+    sample_idx: &[usize],
+    excluded_sample_idx: Option<&[usize]>,
+) -> Option<(crate::bed2bit_gpu::Bed2BitPackedMatrix, usize)> {
+    if m == 0 || bytes_per_snp == 0 {
+        return None;
+    }
+    let target_rows = if m
+        .checked_mul(bytes_per_snp)
+        .map(|pb| ctx.can_hold_resident(pb, m))
+        .unwrap_or(false)
+    {
+        m
+    } else if crate::bed2bit_gpu::partial_resident_enabled() {
+        crate::bed2bit_gpu::plan_partial_resident_rows(m, 512, 512, None, |cand_rows| {
+            cand_rows
+                .checked_mul(bytes_per_snp)
+                .map(|pb| ctx.can_hold_resident(pb, cand_rows))
+                .unwrap_or(false)
+        })
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    if target_rows == 0 {
+        return None;
+    }
+    let prefix_packed = &packed_flat[..target_rows.saturating_mul(bytes_per_snp)];
+    let mut luts = Vec::new();
+    let mut ridx = Vec::new();
+    crate::bed2bit_gpu::build_centered_additive_luts_f32(
+        prefix_packed,
+        bytes_per_snp,
+        &row_flip[..target_rows],
+        &row_maf[..target_rows],
+        None,
+        0,
+        target_rows,
+        n_samples,
+        sample_identity,
+        sample_idx,
+        excluded_sample_idx,
+        &mut luts,
+        &mut ridx,
+    )
+    .ok()?;
+    let mat = ctx
+        .create_packed_matrix(
+            prefix_packed,
+            bytes_per_snp,
+            None,
+            &luts,
+            target_rows,
+            n_samples,
+        )
+        .ok()?;
+    if !ctx.packed_matrix_is_device_resident(&mat) {
+        return None;
+    }
+    Some((mat, target_rows))
+}
+
 fn compute_excluded_sample_idx(
     n_samples_full: usize,
     sample_identity: bool,
@@ -832,6 +903,8 @@ struct UnifiedBedScanSummary {
     proj_threads: usize,
     assoc_threads: usize,
     gpu_tag: String,
+    gpu_ok_chunks: u64,
+    gpu_fallback_chunks: u64,
 }
 
 struct PreparedBedScanMeta {
@@ -1669,10 +1742,12 @@ where
     writer.finish()?;
     record_elapsed_nanos(&tsv_nanos, writer_t0);
 
+    let gpu_ok_count = gpu_ok_chunks.load(Ordering::Relaxed);
+    let gpu_fb_count = gpu_fallback_chunks.load(Ordering::Relaxed);
     let gpu_tag = crate::bed2bit_gpu::format_gpu_exec_tag(
         gpu_rot.as_ref().map(|(c, _)| c.backend_tag()),
-        gpu_ok_chunks.load(Ordering::Relaxed),
-        gpu_fallback_chunks.load(Ordering::Relaxed),
+        gpu_ok_count,
+        gpu_fb_count,
     );
     Ok(UnifiedBedScanSummary {
         total_rows,
@@ -1690,6 +1765,8 @@ where
         proj_threads,
         assoc_threads,
         gpu_tag,
+        gpu_ok_chunks: gpu_ok_count,
+        gpu_fallback_chunks: gpu_fb_count,
     })
 }
 
@@ -2515,7 +2592,8 @@ pub fn lmm_reml_assoc_bed_to_tsv_f32<'py>(
 
     let bed_prefix_owned = bed_prefix.to_string();
     let out_tsv_owned = out_tsv.to_string();
-    let stage_timing = env_truthy("JX_LMM_UNIFIED_STAGE_TIMING");
+    let stage_timing =
+        crate::stats_common::gwas_stage_timing_enabled(&["JX_LMM_UNIFIED_STAGE_TIMING"]);
     let (seed_with_null_lambda, carry_snp_lambda) =
         unified_lmm_reml_start_policy(env_truthy("JX_LMM_UNIFIED_NO_WARM_START"));
 
@@ -2670,6 +2748,34 @@ pub fn lmm_reml_assoc_bed_to_tsv_f32<'py>(
                 summary.proj_threads,
                 summary.assoc_threads,
                 summary.gpu_tag,
+            );
+            let gpu_mode_str = crate::stats_common::format_gwas_gpu_mode(
+                summary.gpu_ok_chunks > 0,
+                0,
+                summary.n_snps,
+            );
+            crate::stats_common::emit_gwas_stage_timing(
+                &crate::stats_common::GwasStageTimingReport {
+                    engine: "lmm",
+                    path: "bed",
+                    gpu_tag: &summary.gpu_tag,
+                    gpu_mode: &gpu_mode_str,
+                    panel_mode: None,
+                    io_async: true,
+                    gpu_async: false,
+                    n: summary.n,
+                    m_scanned: summary.n_snps,
+                    m_written: summary.total_rows,
+                    gpu_ok_chunks: summary.gpu_ok_chunks,
+                    gpu_fallback_chunks: summary.gpu_fallback_chunks,
+                    decode_secs: Some(summary.decode_secs),
+                    gpu_submit_secs: None,
+                    gpu_wait_secs: None,
+                    proj_secs: Some(summary.proj_secs),
+                    assoc_secs: Some(summary.assoc_secs),
+                    tsv_secs: Some(summary.tsv_secs),
+                    total_secs: summary.total_secs,
+                },
             );
         }
         Ok(summary.total_rows)
@@ -2831,8 +2937,10 @@ pub fn lmm_reml_lmm2_assoc_bed_to_tsv_f32<'py>(
             "bimranges cannot be combined with prepared row metadata",
         ));
     }
-    let stage_timing =
-        env_truthy("JX_LMM2_UNIFIED_STAGE_TIMING") || env_truthy("JX_LMM_UNIFIED_STAGE_TIMING");
+    let stage_timing = crate::stats_common::gwas_stage_timing_enabled(&[
+        "JX_LMM2_UNIFIED_STAGE_TIMING",
+        "JX_LMM_UNIFIED_STAGE_TIMING",
+    ]);
     let m_hint = prepared_meta
         .as_ref()
         .map(|pm| pm.row_indices.len())
@@ -2974,6 +3082,34 @@ pub fn lmm_reml_lmm2_assoc_bed_to_tsv_f32<'py>(
                 summary.proj_threads,
                 summary.assoc_threads,
                 summary.gpu_tag,
+            );
+            let gpu_mode_str = crate::stats_common::format_gwas_gpu_mode(
+                summary.gpu_ok_chunks > 0,
+                0,
+                summary.n_snps,
+            );
+            crate::stats_common::emit_gwas_stage_timing(
+                &crate::stats_common::GwasStageTimingReport {
+                    engine: "lmm",
+                    path: "bed_lmm2",
+                    gpu_tag: &summary.gpu_tag,
+                    gpu_mode: &gpu_mode_str,
+                    panel_mode: None,
+                    io_async: true,
+                    gpu_async: false,
+                    n: summary.n,
+                    m_scanned: summary.n_snps,
+                    m_written: summary.total_rows,
+                    gpu_ok_chunks: summary.gpu_ok_chunks,
+                    gpu_fallback_chunks: summary.gpu_fallback_chunks,
+                    decode_secs: Some(summary.decode_secs),
+                    gpu_submit_secs: None,
+                    gpu_wait_secs: None,
+                    proj_secs: Some(summary.proj_secs),
+                    assoc_secs: Some(summary.assoc_secs),
+                    tsv_secs: Some(summary.tsv_secs),
+                    total_secs: summary.total_secs,
+                },
             );
         }
         Ok(summary.total_rows)
@@ -3160,7 +3296,8 @@ pub fn lmm_reml_assoc_packed_f32<'py>(
     } else {
         progress_every.max(1)
     };
-    let stage_timing = env_truthy("JX_LMM_PACKED_STAGE_TIMING");
+    let stage_timing =
+        crate::stats_common::gwas_stage_timing_enabled(&["JX_LMM_PACKED_STAGE_TIMING"]);
     let gpu_ctx = resolve_lmm_gpu_context(m, n, gm)?;
 
     py.detach(move || -> PyResult<()> {
@@ -3197,6 +3334,25 @@ pub fn lmm_reml_assoc_packed_f32<'py>(
         } else {
             Vec::new()
         };
+        let gpu_resident_mat = if row_idx.is_none() {
+            gpu_rot.as_ref().and_then(|(ctx, _)| {
+                try_build_lmm_gpu_resident_matrix(
+                    ctx,
+                    &packed_flat,
+                    bytes_per_snp,
+                    row_flip,
+                    row_maf,
+                    m,
+                    n_samples,
+                    sample_identity,
+                    &sample_idx,
+                    excluded_sample_idx.as_deref(),
+                )
+            })
+        } else {
+            None
+        };
+        let gpu_resident_rows = gpu_resident_mat.as_ref().map(|(_, r)| *r).unwrap_or(0);
         let mut gpu_luts_buf = Vec::<f32>::new();
         let mut gpu_ridx_buf = Vec::<u32>::new();
         let mut gpu_ok_chunks = 0u64;
@@ -3244,45 +3400,123 @@ pub fn lmm_reml_assoc_packed_f32<'py>(
                 let mut gpu_done = false;
                 if let Some((ref ctx, ref rhs_ut)) = gpu_rot {
                     let pt0 = Instant::now();
-                    let packed_slice: &[u8] = if let Some(ridx) = row_idx.as_deref() {
-                        let dst = &mut gpu_packed_buf[..rows * bytes_per_snp];
-                        for (out_r, &src_r) in ridx[start..start + rows].iter().enumerate() {
-                            let src_off = src_r * bytes_per_snp;
-                            let dst_off = out_r * bytes_per_snp;
-                            dst[dst_off..dst_off + bytes_per_snp]
-                                .copy_from_slice(&packed_flat[src_off..src_off + bytes_per_snp]);
+                    let gpu_res = if let Some((ref mat, res_rows)) = gpu_resident_mat {
+                        if start < res_rows {
+                            let res_cnt = (res_rows - start).min(rows);
+                            let mut r = ctx.gemm_fwd_resident_slice_f32(
+                                mat,
+                                start,
+                                res_cnt,
+                                rhs_ut,
+                                &mut rot_block[..res_cnt * n],
+                            );
+                            if r.is_ok() && res_cnt < rows {
+                                let tail_start = start + res_cnt;
+                                let tail_rows = rows - res_cnt;
+                                let packed_slice = &packed_flat[tail_start * bytes_per_snp
+                                    ..(tail_start + tail_rows) * bytes_per_snp];
+                                r = crate::bed2bit_gpu::build_centered_additive_luts_f32(
+                                    packed_slice,
+                                    bytes_per_snp,
+                                    &row_flip[tail_start..tail_start + tail_rows],
+                                    &row_maf[tail_start..tail_start + tail_rows],
+                                    None,
+                                    0,
+                                    tail_rows,
+                                    n_samples,
+                                    sample_identity,
+                                    &sample_idx,
+                                    excluded_sample_idx.as_deref(),
+                                    &mut gpu_luts_buf,
+                                    &mut gpu_ridx_buf,
+                                )
+                                .and_then(|()| {
+                                    ctx.gemm_fwd_f32(
+                                        packed_slice,
+                                        bytes_per_snp,
+                                        None,
+                                        &gpu_luts_buf,
+                                        tail_rows,
+                                        n_samples,
+                                        rhs_ut,
+                                        &mut rot_block[res_cnt * n..rows * n],
+                                    )
+                                });
+                            }
+                            r
+                        } else {
+                            let packed_slice =
+                                &packed_flat[start * bytes_per_snp..(start + rows) * bytes_per_snp];
+                            crate::bed2bit_gpu::build_centered_additive_luts_f32(
+                                packed_slice,
+                                bytes_per_snp,
+                                &row_flip[start..start + rows],
+                                &row_maf[start..start + rows],
+                                None,
+                                0,
+                                rows,
+                                n_samples,
+                                sample_identity,
+                                &sample_idx,
+                                excluded_sample_idx.as_deref(),
+                                &mut gpu_luts_buf,
+                                &mut gpu_ridx_buf,
+                            )
+                            .and_then(|()| {
+                                ctx.gemm_fwd_f32(
+                                    packed_slice,
+                                    bytes_per_snp,
+                                    None,
+                                    &gpu_luts_buf,
+                                    rows,
+                                    n_samples,
+                                    rhs_ut,
+                                    rot_block,
+                                )
+                            })
                         }
-                        dst
                     } else {
-                        &packed_flat[start * bytes_per_snp..(start + rows) * bytes_per_snp]
-                    };
-                    let gpu_res = crate::bed2bit_gpu::build_centered_additive_luts_f32(
-                        packed_slice,
-                        bytes_per_snp,
-                        &row_flip[start..start + rows],
-                        &row_maf[start..start + rows],
-                        None,
-                        0,
-                        rows,
-                        n_samples,
-                        sample_identity,
-                        &sample_idx,
-                        excluded_sample_idx.as_deref(),
-                        &mut gpu_luts_buf,
-                        &mut gpu_ridx_buf,
-                    )
-                    .and_then(|()| {
-                        ctx.gemm_fwd_f32(
+                        let packed_slice: &[u8] = if let Some(ridx) = row_idx.as_deref() {
+                            let dst = &mut gpu_packed_buf[..rows * bytes_per_snp];
+                            for (out_r, &src_r) in ridx[start..start + rows].iter().enumerate() {
+                                let src_off = src_r * bytes_per_snp;
+                                let dst_off = out_r * bytes_per_snp;
+                                dst[dst_off..dst_off + bytes_per_snp].copy_from_slice(
+                                    &packed_flat[src_off..src_off + bytes_per_snp],
+                                );
+                            }
+                            dst
+                        } else {
+                            &packed_flat[start * bytes_per_snp..(start + rows) * bytes_per_snp]
+                        };
+                        crate::bed2bit_gpu::build_centered_additive_luts_f32(
                             packed_slice,
                             bytes_per_snp,
+                            &row_flip[start..start + rows],
+                            &row_maf[start..start + rows],
                             None,
-                            &gpu_luts_buf,
+                            0,
                             rows,
                             n_samples,
-                            rhs_ut,
-                            rot_block,
+                            sample_identity,
+                            &sample_idx,
+                            excluded_sample_idx.as_deref(),
+                            &mut gpu_luts_buf,
+                            &mut gpu_ridx_buf,
                         )
-                    });
+                        .and_then(|()| {
+                            ctx.gemm_fwd_f32(
+                                packed_slice,
+                                bytes_per_snp,
+                                None,
+                                &gpu_luts_buf,
+                                rows,
+                                n_samples,
+                                rhs_ut,
+                                rot_block,
+                            )
+                        })
+                    };
                     if gpu_res.is_ok() {
                         proj_secs += pt0.elapsed().as_secs_f64();
                         gpu_ok_chunks += 1;
@@ -3400,6 +3634,34 @@ pub fn lmm_reml_assoc_packed_f32<'py>(
                     rayon::current_num_threads()
                 },
                 gpu_tag,
+            );
+            let gpu_mode_str = crate::stats_common::format_gwas_gpu_mode(
+                gpu_ok_chunks > 0,
+                gpu_resident_rows,
+                m,
+            );
+            crate::stats_common::emit_gwas_stage_timing(
+                &crate::stats_common::GwasStageTimingReport {
+                    engine: "lmm",
+                    path: "packed",
+                    gpu_tag: &gpu_tag,
+                    gpu_mode: &gpu_mode_str,
+                    panel_mode: None,
+                    io_async: false,
+                    gpu_async: false,
+                    n,
+                    m_scanned: m,
+                    m_written: m,
+                    gpu_ok_chunks,
+                    gpu_fallback_chunks,
+                    decode_secs: Some(decode_secs),
+                    gpu_submit_secs: None,
+                    gpu_wait_secs: None,
+                    proj_secs: Some(proj_secs),
+                    assoc_secs: Some(assoc_secs),
+                    tsv_secs: None,
+                    total_secs,
+                },
             );
         }
         Ok(())
@@ -3609,7 +3871,8 @@ pub fn lmm_reml_assoc_packed_f32_to_tsv<'py>(
     } else {
         progress_every.max(1)
     };
-    let stage_timing = env_truthy("JX_LMM_PACKED_STAGE_TIMING");
+    let stage_timing =
+        crate::stats_common::gwas_stage_timing_enabled(&["JX_LMM_PACKED_STAGE_TIMING"]);
     let out_tsv_path = out_tsv.to_string();
     let gpu_ctx = resolve_lmm_gpu_context(m, n, gm)?;
 
@@ -3648,6 +3911,25 @@ pub fn lmm_reml_assoc_packed_f32_to_tsv<'py>(
         } else {
             Vec::new()
         };
+        let gpu_resident_mat = if row_idx.is_none() {
+            gpu_rot.as_ref().and_then(|(ctx, _)| {
+                try_build_lmm_gpu_resident_matrix(
+                    ctx,
+                    &packed_flat,
+                    bytes_per_snp,
+                    row_flip,
+                    row_maf,
+                    m,
+                    n_samples,
+                    sample_identity,
+                    &sample_idx,
+                    excluded_sample_idx.as_deref(),
+                )
+            })
+        } else {
+            None
+        };
+        let gpu_resident_rows = gpu_resident_mat.as_ref().map(|(_, r)| *r).unwrap_or(0);
         let mut gpu_luts_buf = Vec::<f32>::new();
         let mut gpu_ridx_buf = Vec::<u32>::new();
         let mut gpu_ok_chunks = 0u64;
@@ -3725,45 +4007,123 @@ pub fn lmm_reml_assoc_packed_f32_to_tsv<'py>(
                 let mut gpu_done = false;
                 if let Some((ref ctx, ref rhs_ut)) = gpu_rot {
                     let pt0 = Instant::now();
-                    let packed_slice: &[u8] = if let Some(ridx) = row_idx.as_deref() {
-                        let dst = &mut gpu_packed_buf[..rows * bytes_per_snp];
-                        for (out_r, &src_r) in ridx[start..start + rows].iter().enumerate() {
-                            let src_off = src_r * bytes_per_snp;
-                            let dst_off = out_r * bytes_per_snp;
-                            dst[dst_off..dst_off + bytes_per_snp]
-                                .copy_from_slice(&packed_flat[src_off..src_off + bytes_per_snp]);
+                    let gpu_res = if let Some((ref mat, res_rows)) = gpu_resident_mat {
+                        if start < res_rows {
+                            let res_cnt = (res_rows - start).min(rows);
+                            let mut r = ctx.gemm_fwd_resident_slice_f32(
+                                mat,
+                                start,
+                                res_cnt,
+                                rhs_ut,
+                                &mut rot_block[..res_cnt * n],
+                            );
+                            if r.is_ok() && res_cnt < rows {
+                                let tail_start = start + res_cnt;
+                                let tail_rows = rows - res_cnt;
+                                let packed_slice = &packed_flat[tail_start * bytes_per_snp
+                                    ..(tail_start + tail_rows) * bytes_per_snp];
+                                r = crate::bed2bit_gpu::build_centered_additive_luts_f32(
+                                    packed_slice,
+                                    bytes_per_snp,
+                                    &row_flip[tail_start..tail_start + tail_rows],
+                                    &row_maf[tail_start..tail_start + tail_rows],
+                                    None,
+                                    0,
+                                    tail_rows,
+                                    n_samples,
+                                    sample_identity,
+                                    &sample_idx,
+                                    excluded_sample_idx.as_deref(),
+                                    &mut gpu_luts_buf,
+                                    &mut gpu_ridx_buf,
+                                )
+                                .and_then(|()| {
+                                    ctx.gemm_fwd_f32(
+                                        packed_slice,
+                                        bytes_per_snp,
+                                        None,
+                                        &gpu_luts_buf,
+                                        tail_rows,
+                                        n_samples,
+                                        rhs_ut,
+                                        &mut rot_block[res_cnt * n..rows * n],
+                                    )
+                                });
+                            }
+                            r
+                        } else {
+                            let packed_slice =
+                                &packed_flat[start * bytes_per_snp..(start + rows) * bytes_per_snp];
+                            crate::bed2bit_gpu::build_centered_additive_luts_f32(
+                                packed_slice,
+                                bytes_per_snp,
+                                &row_flip[start..start + rows],
+                                &row_maf[start..start + rows],
+                                None,
+                                0,
+                                rows,
+                                n_samples,
+                                sample_identity,
+                                &sample_idx,
+                                excluded_sample_idx.as_deref(),
+                                &mut gpu_luts_buf,
+                                &mut gpu_ridx_buf,
+                            )
+                            .and_then(|()| {
+                                ctx.gemm_fwd_f32(
+                                    packed_slice,
+                                    bytes_per_snp,
+                                    None,
+                                    &gpu_luts_buf,
+                                    rows,
+                                    n_samples,
+                                    rhs_ut,
+                                    rot_block,
+                                )
+                            })
                         }
-                        dst
                     } else {
-                        &packed_flat[start * bytes_per_snp..(start + rows) * bytes_per_snp]
-                    };
-                    let gpu_res = crate::bed2bit_gpu::build_centered_additive_luts_f32(
-                        packed_slice,
-                        bytes_per_snp,
-                        &row_flip[start..start + rows],
-                        &row_maf[start..start + rows],
-                        None,
-                        0,
-                        rows,
-                        n_samples,
-                        sample_identity,
-                        &sample_idx,
-                        excluded_sample_idx.as_deref(),
-                        &mut gpu_luts_buf,
-                        &mut gpu_ridx_buf,
-                    )
-                    .and_then(|()| {
-                        ctx.gemm_fwd_f32(
+                        let packed_slice: &[u8] = if let Some(ridx) = row_idx.as_deref() {
+                            let dst = &mut gpu_packed_buf[..rows * bytes_per_snp];
+                            for (out_r, &src_r) in ridx[start..start + rows].iter().enumerate() {
+                                let src_off = src_r * bytes_per_snp;
+                                let dst_off = out_r * bytes_per_snp;
+                                dst[dst_off..dst_off + bytes_per_snp].copy_from_slice(
+                                    &packed_flat[src_off..src_off + bytes_per_snp],
+                                );
+                            }
+                            dst
+                        } else {
+                            &packed_flat[start * bytes_per_snp..(start + rows) * bytes_per_snp]
+                        };
+                        crate::bed2bit_gpu::build_centered_additive_luts_f32(
                             packed_slice,
                             bytes_per_snp,
+                            &row_flip[start..start + rows],
+                            &row_maf[start..start + rows],
                             None,
-                            &gpu_luts_buf,
+                            0,
                             rows,
                             n_samples,
-                            rhs_ut,
-                            rot_block,
+                            sample_identity,
+                            &sample_idx,
+                            excluded_sample_idx.as_deref(),
+                            &mut gpu_luts_buf,
+                            &mut gpu_ridx_buf,
                         )
-                    });
+                        .and_then(|()| {
+                            ctx.gemm_fwd_f32(
+                                packed_slice,
+                                bytes_per_snp,
+                                None,
+                                &gpu_luts_buf,
+                                rows,
+                                n_samples,
+                                rhs_ut,
+                                rot_block,
+                            )
+                        })
+                    };
                     if gpu_res.is_ok() {
                         proj_secs += pt0.elapsed().as_secs_f64();
                         gpu_ok_chunks += 1;
@@ -3929,6 +4289,34 @@ pub fn lmm_reml_assoc_packed_f32_to_tsv<'py>(
                     rayon::current_num_threads()
                 },
                 gpu_tag,
+            );
+            let gpu_mode_str = crate::stats_common::format_gwas_gpu_mode(
+                gpu_ok_chunks > 0,
+                gpu_resident_rows,
+                m,
+            );
+            crate::stats_common::emit_gwas_stage_timing(
+                &crate::stats_common::GwasStageTimingReport {
+                    engine: "lmm",
+                    path: "packed_tsv",
+                    gpu_tag: &gpu_tag,
+                    gpu_mode: &gpu_mode_str,
+                    panel_mode: None,
+                    io_async: false,
+                    gpu_async: false,
+                    n,
+                    m_scanned: m,
+                    m_written: m,
+                    gpu_ok_chunks,
+                    gpu_fallback_chunks,
+                    decode_secs: Some(decode_secs),
+                    gpu_submit_secs: None,
+                    gpu_wait_secs: None,
+                    proj_secs: Some(proj_secs),
+                    assoc_secs: Some(assoc_secs),
+                    tsv_secs: Some(tsv_secs),
+                    total_secs,
+                },
             );
         }
         Ok(())

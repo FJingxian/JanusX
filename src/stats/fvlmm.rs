@@ -268,7 +268,7 @@ fn fvlmm_bed_other_nanos(total_nanos: u64, accounted_nanos: u64) -> u64 {
 
 #[inline]
 fn fvlmm_bed_stage_timing_enabled() -> bool {
-    env_truthy("JX_FVLMM_BED_STAGE_TIMING")
+    crate::stats_common::gwas_stage_timing_enabled(&["JX_FVLMM_BED_STAGE_TIMING"])
 }
 
 #[inline]
@@ -4177,11 +4177,12 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                     gpu_ok_chunks,
                     gpu_fallback_chunks,
                 );
+                let total_nanos_now = stage_total_t0
+                    .elapsed()
+                    .as_nanos()
+                    .min(u128::from(u64::MAX)) as u64;
                 emit_fvlmm_bed_stage_timing(
-                    stage_total_t0
-                        .elapsed()
-                        .as_nanos()
-                        .min(u128::from(u64::MAX)) as u64,
+                    total_nanos_now,
                     stage_decode_nanos.load(Ordering::Relaxed),
                     stage_projection_nanos.load(Ordering::Relaxed),
                     stage_association_nanos.load(Ordering::Relaxed),
@@ -4197,6 +4198,45 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                     proj_threads,
                     assoc_threads,
                     total_scan_units > scan_chunk_snps,
+                );
+                let gpu_mode_str = crate::stats_common::format_gwas_gpu_mode(
+                    gpu_ok_chunks > 0,
+                    0,
+                    total_scan_units,
+                );
+                let gpu_async_active = gpu_async.is_some() && gpu_ok_chunks > 0;
+                crate::stats_common::emit_gwas_stage_timing(
+                    &crate::stats_common::GwasStageTimingReport {
+                        engine: "fvlmm",
+                        path: "bed",
+                        gpu_tag: &bed2bit_gpu_tag,
+                        gpu_mode: &gpu_mode_str,
+                        panel_mode: None,
+                        io_async: true,
+                        gpu_async: gpu_async_active,
+                        n,
+                        m_scanned: total_scan_units,
+                        m_written: written_total,
+                        gpu_ok_chunks,
+                        gpu_fallback_chunks,
+                        decode_secs: Some(
+                            (stage_decode_nanos.load(Ordering::Relaxed) as f64) * 1e-9,
+                        ),
+                        gpu_submit_secs: gpu_async_active.then(|| {
+                            (stage_proj_submit_nanos.load(Ordering::Relaxed) as f64) * 1e-9
+                        }),
+                        gpu_wait_secs: gpu_async_active.then(|| {
+                            (stage_proj_wait_nanos.load(Ordering::Relaxed) as f64) * 1e-9
+                        }),
+                        proj_secs: Some(
+                            (stage_projection_nanos.load(Ordering::Relaxed) as f64) * 1e-9,
+                        ),
+                        assoc_secs: Some(
+                            (stage_association_nanos.load(Ordering::Relaxed) as f64) * 1e-9,
+                        ),
+                        tsv_secs: Some((stage_tsv_nanos.load(Ordering::Relaxed) as f64) * 1e-9),
+                        total_secs: (total_nanos_now as f64) * 1e-9,
+                    },
                 );
                 let prod_total = stage_decode_nanos.load(Ordering::Relaxed);
                 let prod_bed_io = stage_prod_bed_io_nanos.load(Ordering::Relaxed);
@@ -4609,8 +4649,10 @@ pub fn fvlmm_assoc_packed_f32_to_tsv<'py>(
         progress_every.max(1)
     };
     let out_cols = if with_plrt { 4usize } else { 3usize };
-    let stage_timing =
-        env_truthy("JX_FVLMM_PACKED_STAGE_TIMING") || env_truthy("JX_FASTLMM_PACKED_STAGE_TIMING");
+    let stage_timing = crate::stats_common::gwas_stage_timing_enabled(&[
+        "JX_FVLMM_PACKED_STAGE_TIMING",
+        "JX_FASTLMM_PACKED_STAGE_TIMING",
+    ]);
 
     let cache = prepare_fixed_lambda_assoc_cache_f32(&s_vec, &x_rot, &y_rot, n, p, lbd)?;
 
@@ -4620,6 +4662,8 @@ pub fn fvlmm_assoc_packed_f32_to_tsv<'py>(
         let proj_nanos = AtomicU64::new(0);
         let assoc_nanos = AtomicU64::new(0);
         let tsv_nanos = AtomicU64::new(0);
+        let gpu_ok_chunks = AtomicU64::new(0);
+        let gpu_fallback_chunks = AtomicU64::new(0);
 
         let header: &[u8] = if with_plrt {
             b"chrom\tpos\tsnp\tallele0\tallele1\taf\tmiss\tbeta\tse\tchisq\tpwald\tplrt\n"
@@ -4683,6 +4727,68 @@ pub fn fvlmm_assoc_packed_f32_to_tsv<'py>(
                 None
             };
         let use_gpu_rot = gpu_rot.is_some();
+        let gpu_resident_mat: Option<(crate::bed2bit_gpu::Bed2BitPackedMatrix, usize)> = if row_idx
+            .is_none()
+        {
+            gpu_rot.as_ref().and_then(|(ctx, _)| {
+                let target_rows = if m
+                    .checked_mul(bytes_per_snp)
+                    .map(|pb| ctx.can_hold_resident(pb, m))
+                    .unwrap_or(false)
+                {
+                    m
+                } else if crate::bed2bit_gpu::partial_resident_enabled() {
+                    crate::bed2bit_gpu::plan_partial_resident_rows(m, 512, 512, None, |cand_rows| {
+                        cand_rows
+                            .checked_mul(bytes_per_snp)
+                            .map(|pb| ctx.can_hold_resident(pb, cand_rows))
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(0)
+                } else {
+                    0
+                };
+                if target_rows == 0 {
+                    return None;
+                }
+                let mut res_luts = Vec::new();
+                let mut res_ridx = Vec::new();
+                let prefix_packed = &packed_flat[..target_rows.saturating_mul(bytes_per_snp)];
+                build_centered_additive_luts_f32(
+                    prefix_packed,
+                    bytes_per_snp,
+                    &row_flip[..target_rows],
+                    &row_maf[..target_rows],
+                    None,
+                    0,
+                    target_rows,
+                    n_samples,
+                    sample_identity,
+                    &sample_idx,
+                    selected_excluded_sample_indices,
+                    &mut res_luts,
+                    &mut res_ridx,
+                )
+                .ok()?;
+                let mat = ctx
+                    .create_packed_matrix(
+                        prefix_packed,
+                        bytes_per_snp,
+                        None,
+                        &res_luts,
+                        target_rows,
+                        n_samples,
+                    )
+                    .ok()?;
+                if !ctx.packed_matrix_is_device_resident(&mat) {
+                    return None;
+                }
+                Some((mat, target_rows))
+            })
+        } else {
+            None
+        };
+        let gpu_resident_rows = gpu_resident_mat.as_ref().map(|(_, r)| *r).unwrap_or(0);
 
         run_packed_decode_rotate_finalize_triple_buffer_f32(
             m,
@@ -4729,7 +4835,79 @@ pub fn fvlmm_assoc_packed_f32_to_tsv<'py>(
                 if let Some((ref gpu_ctx, ref gpu_rhs)) = gpu_rot {
                     let mut luts = Vec::new();
                     let mut ridx_u32 = Vec::new();
-                    let gpu_res = if let Some(indices) = row_idx.as_deref() {
+                    let gpu_res = if let Some((ref mat, res_rows)) = gpu_resident_mat {
+                        if start < res_rows {
+                            let res_cnt = (res_rows - start).min(rows);
+                            let res_out = &mut g_rot[..res_cnt * n];
+                            let mut r = gpu_ctx.gemm_fwd_resident_slice_f32(
+                                mat, start, res_cnt, gpu_rhs, res_out,
+                            );
+                            if r.is_ok() && res_cnt < rows {
+                                let tail_start = start + res_cnt;
+                                let tail_rows = rows - res_cnt;
+                                let tail_packed = &packed_flat
+                                    [tail_start * bytes_per_snp..(tail_start + tail_rows) * bytes_per_snp];
+                                r = build_centered_additive_luts_f32(
+                                    tail_packed,
+                                    bytes_per_snp,
+                                    &row_flip[tail_start..tail_start + tail_rows],
+                                    &row_maf[tail_start..tail_start + tail_rows],
+                                    None,
+                                    0,
+                                    tail_rows,
+                                    n_samples,
+                                    sample_identity,
+                                    &sample_idx,
+                                    selected_excluded_sample_indices,
+                                    &mut luts,
+                                    &mut ridx_u32,
+                                )
+                                .and_then(|()| {
+                                    gpu_ctx.gemm_fwd_f32(
+                                        tail_packed,
+                                        bytes_per_snp,
+                                        None,
+                                        &luts,
+                                        tail_rows,
+                                        n_samples,
+                                        gpu_rhs,
+                                        &mut g_rot[res_cnt * n..rows * n],
+                                    )
+                                });
+                            }
+                            r
+                        } else {
+                            let chunk_packed = &packed_flat
+                                [start * bytes_per_snp..(start + rows) * bytes_per_snp];
+                            build_centered_additive_luts_f32(
+                                chunk_packed,
+                                bytes_per_snp,
+                                &row_flip[start..start + rows],
+                                &row_maf[start..start + rows],
+                                None,
+                                0,
+                                rows,
+                                n_samples,
+                                sample_identity,
+                                &sample_idx,
+                                selected_excluded_sample_indices,
+                                &mut luts,
+                                &mut ridx_u32,
+                            )
+                            .and_then(|()| {
+                                gpu_ctx.gemm_fwd_f32(
+                                    chunk_packed,
+                                    bytes_per_snp,
+                                    None,
+                                    &luts,
+                                    rows,
+                                    n_samples,
+                                    gpu_rhs,
+                                    g_rot,
+                                )
+                            })
+                        }
+                    } else if let Some(indices) = row_idx.as_deref() {
                         let mut chunk_packed = vec![0u8; rows.saturating_mul(bytes_per_snp)];
                         for off in 0..rows {
                             let src_row = indices[start + off];
@@ -4798,8 +4976,10 @@ pub fn fvlmm_assoc_packed_f32_to_tsv<'py>(
                         })
                     };
                     if gpu_res.is_ok() {
+                        gpu_ok_chunks.fetch_add(1, Ordering::Relaxed);
                         rotated_on_gpu = true;
                     } else {
+                        gpu_fallback_chunks.fetch_add(1, Ordering::Relaxed);
                         let mut g_tmp = vec![0.0_f32; rows * n];
                         decode_centered_block_packed_model_f32(
                             &packed_flat,
@@ -4929,8 +5109,17 @@ pub fn fvlmm_assoc_packed_f32_to_tsv<'py>(
                     0.0
                 }
             };
+            let ok_c = gpu_ok_chunks.load(Ordering::Relaxed);
+            let fb_c = gpu_fallback_chunks.load(Ordering::Relaxed);
+            let gpu_tag = crate::bed2bit_gpu::format_gpu_exec_tag(
+                gpu_rot.as_ref().map(|(c, _)| c.backend_tag()),
+                ok_c,
+                fb_c,
+            );
+            let gpu_mode_str =
+                crate::stats_common::format_gwas_gpu_mode(ok_c > 0, gpu_resident_rows, m);
             eprintln!(
-                "FvLMM packed timing: decode={:.3}s ({:.1}%), proj={:.3}s ({:.1}%), assoc={:.3}s ({:.1}%), tsv={:.3}s ({:.1}%), other={:.3}s ({:.1}%), total={:.3}s, rows={}, n={}, threads={}",
+                "FvLMM packed timing: decode={:.3}s ({:.1}%), proj={:.3}s ({:.1}%), assoc={:.3}s ({:.1}%), tsv={:.3}s ({:.1}%), other={:.3}s ({:.1}%), total={:.3}s, rows={}, n={}, threads={}, gpu={}",
                 decode_secs,
                 to_pct(decode_secs),
                 proj_secs,
@@ -4944,7 +5133,31 @@ pub fn fvlmm_assoc_packed_f32_to_tsv<'py>(
                 total_secs,
                 m,
                 n,
-                if threads > 0 { threads } else { rayon::current_num_threads() }
+                if threads > 0 { threads } else { rayon::current_num_threads() },
+                gpu_tag,
+            );
+            crate::stats_common::emit_gwas_stage_timing(
+                &crate::stats_common::GwasStageTimingReport {
+                    engine: "fvlmm",
+                    path: "packed",
+                    gpu_tag: &gpu_tag,
+                    gpu_mode: &gpu_mode_str,
+                    panel_mode: None,
+                    io_async: pipeline_depth > 0,
+                    gpu_async: false,
+                    n,
+                    m_scanned: m,
+                    m_written: m,
+                    gpu_ok_chunks: ok_c,
+                    gpu_fallback_chunks: fb_c,
+                    decode_secs: Some(decode_secs),
+                    gpu_submit_secs: None,
+                    gpu_wait_secs: None,
+                    proj_secs: Some(proj_secs),
+                    assoc_secs: Some(assoc_secs),
+                    tsv_secs: Some(tsv_secs),
+                    total_secs,
+                },
             );
         }
         Ok(())

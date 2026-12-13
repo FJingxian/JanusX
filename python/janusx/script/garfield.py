@@ -53,7 +53,7 @@ from janusx.script._common.cli_args import (
     describe_compute_device_status,
     parse_trait_selector_specs,
 )
-from janusx.script._common.config_render import emit_cli_config_and_log
+from janusx.script._common.config_render import emit_cli_config_and_log, is_verbose_debug
 from janusx.script._common.genoio import (
     determine_genotype_source_from_args as determine_genotype_source,
     prepare_packed_ctx_from_plink,
@@ -293,7 +293,7 @@ def _resolve_garfield_null_resampling(
 
 
 def _garfield_rss_debug_enabled() -> bool:
-    return _env_truthy("JX_GARFIELD_RSS_DEBUG")
+    return bool(is_verbose_debug())
 
 
 def _resolve_logic_maf_threshold(

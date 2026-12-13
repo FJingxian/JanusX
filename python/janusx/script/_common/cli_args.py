@@ -79,6 +79,7 @@ __all__ = [
     "describe_compute_device_status",
     "dev_help_requested",
     "format_gpu_device_tag",
+    "is_explicit_accelerator_device",
     "memory_limit_scope",
     "normalize_device_spec",
     "parse_memory_limit_bytes",
@@ -837,6 +838,34 @@ def normalize_device_spec(raw: str | None) -> str:
         f"Invalid -device value '{raw}'. Expected 'auto', 'cpu', 'gpu0', 'gpu1', ... "
         "(run `jx -device` to inspect available devices)."
     )
+
+
+def is_explicit_accelerator_device(device_spec: str | None = None) -> bool:
+    """Return True when an explicit GPU/NPU device is requested via CLI or environment."""
+    import os
+
+    candidates: list[str] = []
+    if device_spec is not None and str(device_spec).strip():
+        candidates.append(str(device_spec).strip())
+    for var in ("JX_BED2BIT_GPU", "JX_DEVICE"):
+        val = str(os.environ.get(var, "")).strip()
+        if val:
+            candidates.append(val)
+            break
+
+    for raw in candidates:
+        low = raw.lower()
+        if low in _DEVICE_DISABLE_TOKENS or low in {"auto", "none"}:
+            return False
+        if low in _TRUTHY_ENV_TOKENS or low == "force":
+            return True
+        try:
+            spec = normalize_device_spec(raw)
+        except ValueError:
+            continue
+        if spec not in {"auto", "cpu"}:
+            return True
+    return False
 
 
 _DEVICE_DISABLE_TOKENS = frozenset({"off", "0", "false", "no", "cpu"})

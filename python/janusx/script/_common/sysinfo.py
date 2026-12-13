@@ -7,7 +7,13 @@ existing workflow modules can migrate cleanly.
 
 from __future__ import annotations
 
+import ctypes
+import functools
 import os
+import platform
+import re
+import subprocess
+import sys
 import time
 from typing import NamedTuple, Optional
 
@@ -333,12 +339,154 @@ class Process:
         raise OSError("process create_time unavailable without native sysinfo extension")
 
 
+_HW_TRADEMARK_RE = re.compile(r"\((?:r|tm|c)\)|[®™©]", re.IGNORECASE)
+_CPU_IGPU_SUFFIX_RE = re.compile(
+    r"\s+(?:w/|with)\s+radeon\b.*$",
+    re.IGNORECASE,
+)
+_CPU_CLOCK_SUFFIX_RE = re.compile(
+    r"\s*(?:cpu\s*)?@\s*[0-9]+(?:\.[0-9]+)?\s*[gm]hz\b.*$",
+    re.IGNORECASE,
+)
+_CPU_CORE_SUFFIX_RE = re.compile(
+    r"\s+\d+-core(?:\s+processor)?\s*$",
+    re.IGNORECASE,
+)
+_CPU_TRAILING_WORD_RE = re.compile(
+    r"\s+(?:processor|cpu)\s*$",
+    re.IGNORECASE,
+)
+
+
+def clean_hardware_model_name(raw: Optional[str], *, is_cpu: bool = False) -> Optional[str]:
+    """Normalize a raw OS/driver CPU or GPU model string into a concise display label."""
+    if raw is None:
+        return None
+    text = str(raw).replace("\x00", " ").strip()
+    if not text:
+        return None
+    text = _HW_TRADEMARK_RE.sub("", text)
+    if is_cpu:
+        text = _CPU_IGPU_SUFFIX_RE.sub("", text)
+        text = _CPU_CLOCK_SUFFIX_RE.sub("", text)
+        text = _CPU_CORE_SUFFIX_RE.sub("", text)
+        text = _CPU_TRAILING_WORD_RE.sub("", text)
+    text = " ".join(text.split()).strip(" ,;-")
+    return text or None
+
+
+def _detect_macos_cpu_brand() -> Optional[str]:
+    try:
+        libc = ctypes.CDLL(None)
+        sysctlbyname = libc.sysctlbyname
+        sysctlbyname.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        sysctlbyname.restype = ctypes.c_int
+        key = b"machdep.cpu.brand_string"
+        size = ctypes.c_size_t(0)
+        if sysctlbyname(key, None, ctypes.byref(size), None, 0) == 0 and size.value > 0:
+            buf = ctypes.create_string_buffer(size.value)
+            if sysctlbyname(key, buf, ctypes.byref(size), None, 0) == 0:
+                val = buf.value.decode("utf-8", errors="ignore").strip()
+                if val:
+                    return val
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(
+            ["sysctl", "-n", "machdep.cpu.brand_string"],
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+        )
+        val = out.decode("utf-8", errors="ignore").strip()
+        if val:
+            return val
+    except Exception:
+        pass
+    return None
+
+
+def _detect_linux_cpu_brand() -> Optional[str]:
+    if os.path.isfile("/proc/cpuinfo"):
+        fallback_label: Optional[str] = None
+        try:
+            with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    if ":" not in line:
+                        continue
+                    key, val = line.split(":", 1)
+                    k = key.strip().lower()
+                    v = val.strip()
+                    if not v:
+                        continue
+                    if k in {"model name", "model"}:
+                        return v
+                    if k in {"hardware", "processor"} and fallback_label is None:
+                        if not v.isdigit():
+                            fallback_label = v
+        except OSError:
+            pass
+        if fallback_label:
+            return fallback_label
+    dt_model = "/sys/firmware/devicetree/base/model"
+    if os.path.isfile(dt_model):
+        try:
+            with open(dt_model, "rb") as fh:
+                val = fh.read().replace(b"\x00", b"").decode("utf-8", errors="ignore").strip()
+            if val:
+                return val
+        except OSError:
+            pass
+    return None
+
+
+def _detect_windows_cpu_brand() -> Optional[str]:
+    try:
+        import winreg  # type: ignore[import-not-found]
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+            text = str(val).strip()
+            if text:
+                return text
+    except Exception:
+        pass
+    return None
+
+
+@functools.lru_cache(maxsize=1)
+def cpu_model_name() -> Optional[str]:
+    """Return a concise, cached CPU model name (e.g. ``Apple M1 Pro``, ``AMD Ryzen 7 7840H``)."""
+    raw: Optional[str] = None
+    if sys.platform == "darwin":
+        raw = _detect_macos_cpu_brand()
+    elif os.name == "nt":
+        raw = _detect_windows_cpu_brand()
+    else:
+        raw = _detect_linux_cpu_brand()
+    if not raw:
+        cand = str(platform.processor() or "").strip()
+        if cand and cand.lower() not in {"arm", "arm64", "aarch64", "x86_64", "amd64", "i386"}:
+            raw = cand
+    return clean_hardware_model_name(raw, is_cpu=True)
+
+
 __all__ = [
     "CpuTimes",
     "MemoryInfo",
     "Process",
     "VirtualMemory",
     "cgroup_memory_bytes",
+    "clean_hardware_model_name",
+    "cpu_model_name",
     "path_is_remote_fs",
     "pid_exists",
     "terminate_descendants",

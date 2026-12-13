@@ -321,11 +321,8 @@ def format_requested_thread_usage(
     using_threads: int,
     detected_threads: int,
 ) -> str:
-    return (
-        f"Requested={int(requested_threads)} | "
-        f"Using={int(using_threads)} "
-        f"(Local Effective: {int(detected_threads)})"
-    )
+    _ = requested_threads
+    return f"{int(using_threads)} (avail: {int(detected_threads)})"
 
 
 def apply_blas_thread_env(

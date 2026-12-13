@@ -113,11 +113,15 @@ from janusx.script._common.config_render import (
     emit_cli_config_and_log,
     emit_command_to_log,
     emit_report_banner as _common_emit_report_banner,
+    build_repro_log_rows,
     emit_report_block as _common_emit_report_block,
     emit_report_kv as _common_emit_report_kv,
     emit_report_major_section as _common_emit_report_major_section,
     format_cli_invocation_command as _common_format_cli_invocation_command,
     resolve_runtime_limit_displays,
+    set_verbose_debug,
+    should_display_device,
+    should_display_vram,
 )
 from janusx.script._common.cli_args import (
     add_common_covariate_file_or_site_arg,
@@ -8086,7 +8090,9 @@ def _run_gwas_pipeline_impl(
                 except OSError:
                     pass
             break
-    setattr(logger, "_janusx_gwas_verbose", bool(getattr(args, "verbose", False)))
+    _gwas_verbose = bool(getattr(args, "verbose", False))
+    set_verbose_debug(_gwas_verbose)
+    setattr(logger, "_janusx_gwas_verbose", _gwas_verbose)
     progress_log_enabled = _gwas_progress_enabled(None)
     setattr(logger, "_janusx_gwas_progress_enabled", progress_log_enabled)
     _file_only_logger = logging.getLogger("janusx.gwas.file_only")
@@ -8495,16 +8501,24 @@ def _run_gwas_pipeline_impl(
         _emit_report_kv(
             report_logger,
             "Threads",
-            f"Requested={requested_threads} | Using={int(args.thread)} (Local Effective: {detected_threads})",
+            format_requested_thread_usage(
+                int(requested_threads),
+                int(args.thread),
+                int(detected_threads),
+            ),
         )
         _emit_report_kv(
             report_logger,
             "Thread Plan",
             _format_gwas_thread_plan(args, fvlmm_scan_spec),
         )
-        _emit_report_kv(report_logger, "Device", dev_disp or "auto")
+        if should_display_device(dev_disp):
+            _emit_report_kv(report_logger, "Device", str(dev_disp).strip())
         _emit_report_kv(report_logger, "RAM Limit", ram_limit_disp)
-        _emit_report_kv(report_logger, "VRAM Limit", vram_limit_disp)
+        if should_display_vram(dev_disp, vram_limit_disp):
+            _emit_report_kv(report_logger, "VRAM Limit", vram_limit_disp)
+        for _rk, _rv in build_repro_log_rows():
+            _emit_report_kv(report_logger, _rk, _rv)
         report_logger.info("")
         _emit_report_block(report_logger, "Configuration")
         _emit_report_kv(report_logger, "Genotype File", _display_filename(gfile))
@@ -8531,7 +8545,6 @@ def _run_gwas_pipeline_impl(
             "Thresholds",
             f"MAF={float(args.maf):g} | Miss={float(args.geno):g}",
         )
-        _emit_report_kv(report_logger, "Decode Block", memory_cfg)
         _emit_report_kv(report_logger, "Output Prefix", _display_filename(outprefix))
         emit_command_to_log(report_logger, default_prog="jx gwas", argv=argv)
         advanced_config_rows: list[tuple[str, object]] = [
@@ -8539,7 +8552,6 @@ def _run_gwas_pipeline_impl(
         ]
         if covariates_cfg:
             advanced_config_rows.append(("Covariates", covariates_cfg))
-        advanced_config_rows.append(("Memory", memory_cfg))
         if bool(getattr(args, "intrans", False)):
             advanced_config_rows.append(
                 ("Phenotype Transform", "inverse-normal rank transform")

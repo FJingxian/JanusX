@@ -1,5 +1,7 @@
+import importlib.metadata
 import logging
 import os
+import platform
 import shlex
 import socket
 import sys
@@ -28,6 +30,21 @@ except Exception:
     Text = None  # type: ignore[assignment]
     box = None  # type: ignore[assignment]
     _HAS_RICH = False
+
+
+_VERBOSE_DEBUG_ENABLED: bool = False
+
+
+def set_verbose_debug(enabled: bool) -> bool:
+    """Enable or disable process-wide verbose debug output (triggered by `-v`)."""
+    global _VERBOSE_DEBUG_ENABLED
+    _VERBOSE_DEBUG_ENABLED = bool(enabled)
+    return _VERBOSE_DEBUG_ENABLED
+
+
+def is_verbose_debug() -> bool:
+    """Return True when `-v` / `--verbose` debug output is active."""
+    return bool(_VERBOSE_DEBUG_ENABLED)
 
 
 def _is_light_terminal() -> bool:
@@ -616,6 +633,158 @@ def emit_report_kv(
     logger.info(f"  {str(key):<{int(key_width)}} : {val_text}")
 
 
+_REPRO_ENV_WHITELIST: tuple[str, ...] = (
+    "JX_ALGWAS_STAGE1_SELECT",
+    "JX_RRBLUP_CPU_BATCH_MAX_K",
+    "JX_RRBLUP_MULTI_TRAIT_BATCH",
+    "JX_RRBLUP_MULTI_TRAIT_WAVE_SIZE",
+    "JANUSX_BLUP_NYSTROM_RANK",
+    "JANUSX_MFLMM_REFINE_THRESH",
+    "JX_DEVICE",
+    "JX_BED2BIT_GPU",
+    "JX_MEM_LIMIT_BYTES",
+    "JX_VRAM_LIMIT_BYTES",
+    "JX_THREAD_POLICY",
+    "JX_GS_HE_THREAD_POLICY",
+    "JX_RRBLUP_HE_THREAD_POLICY",
+    "JX_GS_PCG_THREAD_POLICY",
+    "JX_RRBLUP_PCG_THREAD_POLICY",
+    "JX_RRBLUP_OPERATOR_MODE",
+    "JX_RRBLUP_STANDARDIZED_MODE",
+    "JX_FVLMM_SCAN_STAGE",
+    "JX_GWAS_EIGH_DRIVER",
+    "JX_GWAS_EIGH_IMPL",
+)
+
+
+def should_display_device(device_spec: Optional[object]) -> bool:
+    """Return True only when an explicit non-auto device is requested."""
+    if device_spec is None:
+        return False
+    txt = str(device_spec).strip()
+    return txt != "" and txt.lower() != "auto"
+
+
+def should_display_vram(
+    device_spec: Optional[object],
+    vram_disp: Optional[object],
+) -> bool:
+    """Return False in CPU-only mode or when VRAM is explicitly disabled."""
+    dev_txt = "" if device_spec is None else str(device_spec).strip().lower()
+    if dev_txt == "cpu":
+        return False
+    vram_txt = "" if vram_disp is None else str(vram_disp).strip().lower()
+    if vram_txt == "" or vram_txt.startswith("off"):
+        return False
+    return True
+
+
+def collect_effective_env_overrides(
+    env: Optional[dict[str, str]] = None,
+) -> list[tuple[str, str]]:
+    """Return whitelisted algorithm/runtime env overrides that are currently set."""
+    src = os.environ if env is None else env
+    out: list[tuple[str, str]] = []
+    for key in _REPRO_ENV_WHITELIST:
+        val = src.get(key)
+        if val is None:
+            continue
+        txt = str(val).strip()
+        if txt != "":
+            out.append((key, txt))
+    return out
+
+
+def detect_janusx_version() -> str:
+    """Return installed JanusX version string."""
+    try:
+        import janusx  # type: ignore
+
+        ver = getattr(janusx, "__version__", None)
+        if ver is not None and str(ver).strip() != "":
+            return str(ver).strip()
+    except Exception:
+        pass
+    try:
+        ver = importlib.metadata.version("janusx")
+        if ver and str(ver).strip() != "":
+            return str(ver).strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+def detect_platform_label() -> str:
+    """Return concise OS / architecture label for `.log` reproducibility."""
+    sys_name = platform.system() or "unknown"
+    machine = platform.machine() or "unknown"
+    if sys_name == "Darwin":
+        mac_ver = platform.mac_ver()[0]
+        if mac_ver:
+            return f"macOS {mac_ver} ({machine})"
+        return f"Darwin {platform.release()} ({machine})"
+    rel = platform.release()
+    if rel:
+        return f"{sys_name} {rel} ({machine})"
+    return f"{sys_name} ({machine})"
+
+
+def detect_blas_backend() -> str:
+    """Return best-effort BLAS backend name without failing in minimal envs."""
+    try:
+        import numpy as _np  # type: ignore
+
+        show_cfg = getattr(_np, "show_config", None)
+        if callable(show_cfg):
+            try:
+                cfg = show_cfg(mode="dicts")
+            except TypeError:
+                cfg = None
+            if isinstance(cfg, dict):
+                bd = cfg.get("Build Dependencies", {})
+                if isinstance(bd, dict):
+                    blas = bd.get("blas", {})
+                    if isinstance(blas, dict):
+                        name = str(blas.get("name", "") or "").strip()
+                        if name:
+                            return name
+    except Exception:
+        pass
+    if platform.system() == "Darwin":
+        return "Accelerate"
+    return "unknown"
+
+
+def build_repro_log_rows(
+    env: Optional[dict[str, str]] = None,
+) -> list[tuple[str, str]]:
+    """Build reproducible system context rows for `.log` headers."""
+    rows: list[tuple[str, str]] = [
+        ("JanusX Version", detect_janusx_version()),
+        ("Platform", detect_platform_label()),
+        ("BLAS Backend", detect_blas_backend()),
+    ]
+    overrides = collect_effective_env_overrides(env=env)
+    if len(overrides) > 0:
+        rows.append(("Env Overrides", ", ".join(f"{k}={v}" for k, v in overrides)))
+    return rows
+
+
+def emit_repro_context_to_log(
+    logger: logging.Logger,
+    *,
+    key_width: int = 16,
+    env: Optional[dict[str, str]] = None,
+) -> None:
+    """Write reproducible runtime metadata to FileHandler(s) only."""
+    rows = build_repro_log_rows(env=env)
+    if len(rows) == 0:
+        return
+    _emit_info_to_file_handlers(logger, "[ Environment ]")
+    for k, v in rows:
+        _emit_info_to_file_handlers(logger, f"  {str(k):<{int(key_width)}} : {v}")
+
+
 def emit_command_to_log(
     logger: logging.Logger,
     *,
@@ -686,10 +855,8 @@ def build_common_runtime_rows(
 
     ram_disp, vram_disp, runtime_dev = resolve_runtime_limit_displays(args)
     effective_device = device if device is not None else runtime_dev
-    if effective_device is not None and str(effective_device).strip() != "":
-        rows.append(("Device", str(effective_device)))
-    elif include_device:
-        rows.append(("Device", "auto"))
+    if should_display_device(effective_device):
+        rows.append(("Device", str(effective_device).strip()))
 
     if include_ram_limit:
         rows.append(("RAM limit", ram_disp))
@@ -699,14 +866,10 @@ def build_common_runtime_rows(
         if include_vram_limit is not None
         else bool(include_device or (effective_device is not None))
     )
-    if show_vram:
+    if show_vram and should_display_vram(effective_device, vram_disp):
         rows.append(("VRAM limit", vram_disp))
 
-    if decode_memory is not None and str(decode_memory).strip() != "":
-        if isinstance(decode_memory, (int, float)) and not isinstance(decode_memory, bool):
-            rows.append(("Decode memory", f"{float(decode_memory):.2f} GiB"))
-        else:
-            rows.append(("Decode memory", str(decode_memory).replace(" GB", " GiB")))
+    _ = decode_memory
 
     if working_budget is not None and str(working_budget).strip() != "":
         if isinstance(working_budget, (int, float)) and not isinstance(working_budget, bool):
@@ -774,6 +937,8 @@ def emit_cli_config_and_log(
     host: Optional[str] = None,
 ) -> None:
     """Unified entry point for CLI CONFIG panel + `.log` command header."""
+    if args is not None and hasattr(args, "verbose"):
+        set_verbose_debug(bool(getattr(args, "verbose", False)))
     mod_label = str(module_name).strip()
     resolved_app_title = str(app_title) if app_title else f"JanusX - {mod_label}"
     resolved_config_title = str(config_title) if config_title else f"{mod_label} CONFIG"
@@ -833,6 +998,7 @@ def emit_cli_config_and_log(
     )
 
     if emit_command_to_log_file:
+        emit_repro_context_to_log(logger)
         prog_name = default_prog or f"jx {mod_label.lower().replace('-', '')}"
         emit_command_to_log(
             logger,

@@ -580,7 +580,11 @@ class BLUP:
             Kinship specification; 0/None disables kinship, 1 enables GBLUP kinship.
         """
         self.log = log
-        self._debug_stage = _env_truthy("JX_MLM_DEBUG_STAGE", "0")
+        try:
+            from janusx.script._common.config_render import is_verbose_debug
+            self._debug_stage = bool(is_verbose_debug())
+        except Exception:
+            self._debug_stage = False
         self._reml_calls = 0
         self._force_fast = bool(force_fast)
         self._eig_floor = _env_positive_float("JX_MLM_EIG_FLOOR", 1e-12)

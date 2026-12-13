@@ -448,6 +448,74 @@ def cap_working_budget_gb(
     return float(requested_gb), False
 
 
+_GPU_DISABLE_TOKENS = frozenset({"off", "0", "false", "no", "cpu"})
+
+
+def _detect_active_gpu_memory_info() -> tuple[
+    str, Optional[tuple[str, str, Optional[str], int, int]]
+]:
+    """Inspect the active GPU's ``(dev_id, backend, clean_name, free_bytes, total_bytes)``.
+
+    Returns ``("disabled", None)`` without touching GPU drivers when GPU is disabled
+    via ``JX_BED2BIT_GPU`` or ``JX_DEVICE``, ``("ok", tuple)`` when a matching GPU is
+    available, or ``("none", None)`` when no GPU is detected or matched.
+    """
+    for var in ("JX_BED2BIT_GPU", "JX_DEVICE"):
+        raw = str(os.environ.get(var, "")).strip().lower()
+        if raw:
+            if raw in _GPU_DISABLE_TOKENS:
+                return "disabled", None
+            break
+
+    try:
+        from janusx import janusx as core
+
+        if not hasattr(core, "bed2bit_gpu_list_devices"):
+            return "none", None
+        devices = list(core.bed2bit_gpu_list_devices())
+    except Exception:
+        return "none", None
+
+    if not devices:
+        return "none", None
+
+    try:
+        from .cli_args import _select_device_from_list
+
+        selected, _ = _select_device_from_list(devices, opt_in=False)
+    except Exception:
+        selected = devices[0]
+
+    if selected is None or len(selected) < 6:
+        return "none", None
+
+    dev_id = str(selected[0])
+    backend = str(selected[1]).lower()
+    dev_name = psutil.clean_hardware_model_name(str(selected[3]), is_cpu=False)
+    free_bytes = max(0, int(selected[4] or 0))
+    total_bytes = max(0, int(selected[5] or 0))
+    return "ok", (dev_id, backend, dev_name, free_bytes, total_bytes)
+
+
+def _compute_auto_vram_budget_bytes(
+    backend: str,
+    free_bytes: int,
+    total_bytes: int,
+) -> int:
+    """Estimate the effective auto VRAM working-set budget matching Rust ``gpu_budget_bytes()``."""
+    base_avail = free_bytes if free_bytes > 0 else total_bytes
+    if base_avail <= 0:
+        return 0
+    budget = (base_avail * 95) // 100
+    if backend == "metal":
+        host_lim = detect_host_memory_limit_bytes()
+        if host_lim is not None:
+            rss, _ = process_memory_info_bytes()
+            host_rem = max(0, int(host_lim) - int(rss or 0))
+            budget = min(budget, host_rem)
+    return max(0, int(budget))
+
+
 def format_memory_limit_display(
     raw_limit: Union[str, int, float, None],
     *,
@@ -459,19 +527,73 @@ def format_memory_limit_display(
         explicit_bytes = parse_memory_limit_bytes(raw_limit, default_unit="gb", arg_name=arg_name)
     except ValueError:
         return str(raw_limit)
-    if explicit_bytes is not None:
-        return f"{explicit_bytes / (1024.0 ** 3):.2f} GiB (explicit {arg_name})"
+
+    gib = 1024.0**3
     if kind == "vram":
-        env_vram = detect_vram_limit_bytes()
-        if env_vram is not None:
-            return f"{env_vram / (1024.0 ** 3):.2f} GiB (env JX_VRAM_LIMIT_BYTES)"
-        return "auto (detected device memory)"
+        gpu_status, gpu_info = _detect_active_gpu_memory_info()
+        auto_budget = 0
+        total_bytes = 0
+        if gpu_status == "ok" and gpu_info is not None:
+            dev_id, backend, dev_name, free_bytes, total_bytes = gpu_info
+            gpu_label = dev_name if dev_name else dev_id
+            auto_budget = _compute_auto_vram_budget_bytes(backend, free_bytes, total_bytes)
+        elif gpu_status == "disabled":
+            gpu_label = "cpu"
+        else:
+            gpu_label = "no GPU"
+
+        req_bytes = explicit_bytes if explicit_bytes is not None else detect_vram_limit_bytes()
+        if req_bytes is not None:
+            req_gib = req_bytes / gib
+            if gpu_status == "ok":
+                if auto_budget > 0 and req_bytes > auto_budget:
+                    if total_bytes > 0:
+                        return (
+                            f"{auto_budget / gib:.2f} / {total_bytes / gib:.2f} GiB "
+                            f"({gpu_label}; req {req_gib:.2f} GiB)"
+                        )
+                    return f"{auto_budget / gib:.2f} GiB ({gpu_label}; req {req_gib:.2f} GiB)"
+                if total_bytes > 0:
+                    return f"{req_gib:.2f} / {total_bytes / gib:.2f} GiB ({gpu_label})"
+                return f"{req_gib:.2f} GiB ({gpu_label})"
+            return f"{req_gib:.2f} GiB ({gpu_label})"
+
+        if gpu_status == "disabled":
+            return "off (cpu)"
+        if gpu_status == "ok":
+            if auto_budget > 0 and total_bytes > 0:
+                return f"{auto_budget / gib:.2f} / {total_bytes / gib:.2f} GiB ({gpu_label})"
+            if auto_budget > 0:
+                return f"{auto_budget / gib:.2f} GiB ({gpu_label})"
+            return f"auto ({gpu_label})"
+        return "none (no GPU)"
+
+    cpu_label = psutil.cpu_model_name()
+    cpu_suffix = f" ({cpu_label})" if cpu_label else ""
+    try:
+        total_bytes = max(0, int(psutil.virtual_memory().total))
+    except Exception:
+        total_bytes = 0
+
+    if explicit_bytes is not None:
+        exp_gib = explicit_bytes / gib
+        if total_bytes > 0:
+            return f"{exp_gib:.2f} / {total_bytes / gib:.2f} GiB{cpu_suffix}"
+        return f"{exp_gib:.2f} GiB{cpu_suffix}"
+
     avail, limit, _rss = detect_available_host_memory_bytes()
-    if limit is not None and avail is not None:
-        return f"auto ({avail / (1024.0 ** 3):.2f} GiB avail; limit {limit / (1024.0 ** 3):.2f} GiB)"
+    denom = (
+        int(limit)
+        if (limit is not None and (total_bytes <= 0 or int(limit) < total_bytes))
+        else total_bytes
+    )
+    if avail is not None and denom > 0:
+        return f"{avail / gib:.2f} / {denom / gib:.2f} GiB{cpu_suffix}"
     if avail is not None:
-        return f"auto ({avail / (1024.0 ** 3):.2f} GiB avail)"
-    return "auto (detected system memory)"
+        return f"{avail / gib:.2f} GiB{cpu_suffix}"
+    if denom > 0:
+        return f"{denom / gib:.2f} GiB{cpu_suffix}"
+    return f"auto{cpu_suffix}" if cpu_label else "auto"
 
 
 def normalize_decode_memory_gb(

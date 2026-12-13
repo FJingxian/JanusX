@@ -700,6 +700,17 @@ class CliStatus:
         self._thread.start()
         return self
 
+    def set_desc(self, desc: str) -> None:
+        self.desc = str(desc)
+        if (
+            self._backend == "rich"
+            and self._rich_progress is not None
+            and self._rich_task_id is not None
+        ):
+            self._rich_progress.update(
+                self._rich_task_id, description=_truncate_console_text(self.desc), refresh=True
+            )
+
     def _stop_spinner(self) -> None:
         self._plain_done = True
         if self._thread is not None:
@@ -1038,6 +1049,12 @@ class SpinnerStatusAdapter:
             self._status.__enter__()
             self._started = True
         return self
+
+    def set_desc(self, desc: str) -> None:
+        if self._closed:
+            return
+        self.desc = _normalize_status_base(desc)
+        self._status.set_desc(running_status_text(self.desc))
 
     def __enter__(self) -> "SpinnerStatusAdapter":
         return self.start()

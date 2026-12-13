@@ -242,6 +242,20 @@ def run_mflmm_bed_route(
         gwas_pbar: Optional[_ProgressAdapter] = None
         gwas_last_done = 0
         gwas_ok = False
+        def _pcg_progress(
+            it: int, max_it: int, conv: int, total_reg: int, max_res: float
+        ) -> None:
+            msg = (
+                f"MFLMM Stage 1 PCG (iter {int(it)}/{int(max_it)}, "
+                f"reg {int(conv)}/{int(total_reg)}, res={float(max_res):.2e})"
+            )
+            if spin_handle is not None and hasattr(spin_handle, "set_desc"):
+                try:
+                    spin_handle.set_desc(msg)
+                except Exception:
+                    pass
+            if conv >= total_reg or it in (1, max_it) or it % 5 == 0:
+                _log_file_only(logger, logging.INFO, f"[{trait}] {msg}")
 
         def _scan_progress(done: int, total: int) -> None:
             nonlocal spin_handle, gwas_pbar, gwas_last_done, gwas_total
@@ -276,6 +290,7 @@ def run_mflmm_bed_route(
                     int(pcg_max_iter),
                     progress_callback=_scan_progress,
                     progress_every=progress_every,
+                    pcg_progress_callback=_pcg_progress,
                 )
             else:
                 stats = jxrs.mflmm_assoc_bed_to_tsv(
@@ -294,6 +309,7 @@ def run_mflmm_bed_route(
                     int(threads),
                     progress_callback=_scan_progress,
                     progress_every=progress_every,
+                    pcg_progress_callback=_pcg_progress,
                 )
             gwas_ok = True
         finally:
@@ -333,6 +349,7 @@ def run_mflmm_bed_route(
                 f"MFLMM[{trait}] ({mflmm_mode_label}) done in {gwas_secs:.2f}s | "
                 f"N={int(stats['n_samples'])}, SNPs={int(stats['n_snps_tested'])}, "
                 f"panel={int(stats['n_panel_snps'])}, regions={int(stats['n_regions'])}, "
+                f"vc={stats.get('vc_method', 'unknown')}, "
                 f"h2={float(stats['h2_hat']):.3f}, nystrom_r={int(stats['nystrom_rank'])} "
                 f"({float(stats['nystrom_build_ms']):.1f}ms), "
                 f"pcg_avg={float(stats['pcg_avg_iters']):.1f} it ({float(stats['pcg_solve_secs']):.2f}s), "

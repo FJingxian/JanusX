@@ -109,18 +109,27 @@ from janusx.script._common.log import (
     reserve_log_path,
     setup_logging,
 )
-from janusx.script._common.config_render import emit_cli_configuration
+from janusx.script._common.config_render import (
+    emit_cli_config_and_log,
+    emit_command_to_log,
+    emit_report_banner as _common_emit_report_banner,
+    emit_report_block as _common_emit_report_block,
+    emit_report_kv as _common_emit_report_kv,
+    emit_report_major_section as _common_emit_report_major_section,
+    format_cli_invocation_command as _common_format_cli_invocation_command,
+    resolve_runtime_limit_displays,
+)
 from janusx.script._common.cli_args import (
     add_common_covariate_file_or_site_arg,
     add_common_device_arg,
     add_common_genotype_source_args,
     add_common_grm_option_arg,
-    add_common_memory_arg,
     add_common_pheno_arg,
+    add_common_runtime_args,
     add_common_thread_arg,
     add_common_trait_selector_args,
     add_common_variant_filter_args,
-    apply_device_env,
+    resolve_common_runtime,
     format_gpu_device_tag,
     parse_trait_selector_specs,
     resolve_trait_selectors,
@@ -833,45 +842,23 @@ def _gwas_terminal_config_line_max_chars(default: int = 60) -> int:
 
 
 def _gwas_invocation_command(argv: Optional[list[str]] = None) -> str:
-    tokens = [str(x) for x in (sys.argv[1:] if argv is None else argv)]
-    prog_raw = str(sys.argv[0]).strip() if len(sys.argv) > 0 else ""
-    if prog_raw == "":
-        prog_raw = "jx gwas"
-    try:
-        prog_parts = shlex.split(prog_raw)
-    except Exception:
-        prog_parts = [prog_raw]
-    if len(prog_parts) == 0:
-        prog_parts = ["jx", "gwas"]
-    return shlex.join([str(x) for x in (prog_parts + tokens)])
+    return _common_format_cli_invocation_command("jx gwas", argv=argv)
 
 
 def _emit_report_banner(logger: logging.Logger, title: str) -> None:
-    logger.info(_REPORT_RULE)
-    logger.info(str(title))
-    logger.info(_REPORT_RULE)
-    logger.info("")
+    _common_emit_report_banner(logger, title)
 
 
 def _emit_report_block(logger: logging.Logger, title: str) -> None:
-    logger.info(f"[ {str(title)} ]")
+    _common_emit_report_block(logger, title)
 
 
 def _emit_report_major_section(logger: logging.Logger, title: str) -> None:
-    logger.info("")
-    logger.info(_REPORT_RULE)
-    logger.info(f"[ {str(title)} ]")
-    logger.info(_REPORT_SUBRULE)
+    _common_emit_report_major_section(logger, title)
 
 
 def _emit_report_kv(logger: logging.Logger, key: str, value: object, *, key_width: int = 16) -> None:
-    if isinstance(value, (list, tuple)):
-        val_text = ", ".join(str(x) for x in value) if len(value) > 0 else "None"
-    elif isinstance(value, set):
-        val_text = ", ".join(sorted(str(x) for x in value)) if len(value) > 0 else "None"
-    else:
-        val_text = str(value)
-    logger.info(f"  {str(key):<{int(key_width)}} : {val_text}")
+    _common_emit_report_kv(logger, key, value, key_width=key_width)
 
 
 def _normalize_gwas_model_name(model_name: object) -> str:
@@ -7523,16 +7510,19 @@ def parse_args(argv: Optional[list[str]] = None):
             if show_dev_help else argparse.SUPPRESS
         ),
     )
-    add_common_memory_arg(
+    add_common_runtime_args(
         optional_group,
-        default=None,
-        help_text=(
-            "Working memory budget in GB for BED GWAS kernels. "
+        memory=True,
+        vram=True,
+        decode=True,
+        decode_default=None,
+        decode_dest="memory",
+        decode_help_text=(
+            "Advanced decode block memory budget in GB for BED GWAS kernels. "
             "When omitted, GWAS chooses a route-aware default from loaded sample/marker counts; "
-            "explicit -mem keeps the requested fixed budget."
+            "overall RAM/VRAM caps are governed by -mem-limit and -vram-limit."
         ),
-        dest="memory",
-        include_hidden_legacy_single_dash_alias=True,
+        show_dev_help=show_dev_help,
     )
     optional_group.add_argument(
         "-pg", "--preload-genotypes",
@@ -7693,7 +7683,7 @@ def parse_args(argv: Optional[list[str]] = None):
         )
     except ValueError as e:
         parser.error(str(e))
-    args._memory_user_set = bool(_option_present(argv, "-mem", "--memory", "-memory"))
+    args._memory_user_set = bool(_option_present(argv, "-mem-decode", "--mem-decode"))
     try:
         args.memory = _normalize_bed_memory_gb(getattr(args, "memory", None))
     except ValueError as e:
@@ -7706,10 +7696,7 @@ def parse_args(argv: Optional[list[str]] = None):
     args.mmap_limit = False
     args.chunksize = 10_000
     args.model = "add"
-    try:
-        apply_device_env(getattr(args, "device", None))
-    except ValueError as ex:
-        parser.error(str(ex))
+    resolve_common_runtime(args, parser)
     return args
 
 
@@ -8376,7 +8363,7 @@ def _run_gwas_pipeline_impl(
                 "GWAS decode memory auto: "
                 f"{float(args.memory):.2f} GB "
                 f"(reason: {str(auto_memory_reason).strip() or 'route-aware default'}). "
-                "Override with -mem/--memory to keep a fixed working-memory budget."
+                "Override with -mem-decode/--mem-decode (dev) or -mem-limit/--mem-limit."
             )
             if _gwas_logger_verbose(logger):
                 logger.info(auto_memory_msg)
@@ -8414,75 +8401,94 @@ def _run_gwas_pipeline_impl(
     elif preinspect_ids is not None:
         qcov_needs_grm = _gwas_qcov_prefers_grm_route(args.qcov, int(len(preinspect_ids)))
 
+    if args.memory is not None:
+        from janusx.script._common.memory import cap_working_budget_gb as _cap_working_budget_gb
+
+        requested_decode_gb = float(args.memory)
+        capped_decode_gb, was_decode_capped = _cap_working_budget_gb(
+            requested_decode_gb,
+            fraction=0.25,
+        )
+        if was_decode_capped:
+            args.memory = max(1.0 / 1024.0, float(capped_decode_gb))
+            args._memory_mb = _bed_memory_gb_to_mb(args.memory)
+            if not bool(getattr(args, "_memory_auto_requested", False)):
+                logger.warning(
+                    "Requested -mem-decode %.2f GB exceeds effective host memory budget; tightened to %.2f GB.",
+                    requested_decode_gb,
+                    float(args.memory),
+                )
+
     if log:
         memory_cfg = _format_gwas_memory_cfg(
             args.memory,
             auto_requested=bool(getattr(args, "_memory_auto_requested", False)),
         )
         covariates_cfg = _format_gwas_covariates_display(args.cov, args.qcov)
-        cfg_rows: list[tuple[str, object]] = [
-            ("Genotype file", _display_filename(gfile)),
-            ("Phenotype file", _display_filename(args.pheno)),
-            ("Phenotype cols", args.ncol if args.ncol is not None else "All"),
+        input_rows: list[tuple[str, object]] = [
+            ("Genotype", _display_filename(gfile)),
+            ("Phenotype", _display_filename(args.pheno)),
+            ("Trait/Pcol", args.ncol if args.ncol is not None else "All"),
+        ]
+        if bool(getattr(args, "intrans", False)):
+            input_rows.append(("Phenotype transform", "inverse-normal"))
+        if qtn_input_requested and (args.farmcpu or args.algwas):
+            _qtn_kind, _qtn_path, _ = _qtn_source_from_args(args) or ("", "", None)
+            input_rows.append(("QTN stage1 input", f"{_qtn_kind}:{_display_filename(_qtn_path)}"))
+
+        filter_rows: list[tuple[str, object]] = [
+            ("MAF", args.maf),
+            ("Missing", args.geno),
+        ]
+        if float(args.het) < 1.0:
+            filter_rows.append(("Het max", f"het<={float(args.het):g}"))
+        if len(scan_bimranges) > 0:
+            filter_rows.append(("Scan bimrange", _format_scan_bimrange_summary(scan_bimranges)))
+
+        analysis_rows: list[tuple[str, object]] = [
             ("Models", _format_gwas_models_executed(args, show_device_candidate=True)),
             ("GRM option", _display_filename(args.grm)),
         ]
         if covariates_cfg:
-            cfg_rows.append(("Covariates", covariates_cfg))
-        cfg_rows.extend(
-            [
-                ("MAF threshold", args.maf),
-                ("Miss threshold", args.geno),
-                ("Memory", memory_cfg),
-            ]
-        )
-        if qtn_input_requested and (args.farmcpu or args.algwas):
-            _qtn_kind, _qtn_path, _ = _qtn_source_from_args(args) or ("", "", None)
-            cfg_rows.append(("QTN stage1 input", f"{_qtn_kind}:{_display_filename(_qtn_path)}"))
-        if len(scan_bimranges) > 0:
-            cfg_rows.append(("Scan bimrange", _format_scan_bimrange_summary(scan_bimranges)))
-        if float(args.het) < 1.0:
-            cfg_rows.append(("Het filter", f"het<={float(args.het):g}"))
+            analysis_rows.append(("Covariates", covariates_cfg))
         if args.farmcpu:
-            cfg_rows.extend(
+            analysis_rows.extend(
                 [
                     ("FarmCPU iter", int(args.farmcpu_iter)),
                     ("FarmCPU threshold", _format_farmcpu_threshold_display(args.farmcpu_threshold)),
                     ("FarmCPU nbin", int(args.farmcpu_nbin)),
                     ("FarmCPU QTNbound", "auto" if args.farmcpu_qtn_bound is None else int(args.farmcpu_qtn_bound)),
                     ("FarmCPU szbin", ",".join(f"{float(x):g}" for x in args.farmcpu_bin_size)),
-                    (
-                        "FarmCPU stage1",
-                        "raw REM/SUPER",
-                    ),
+                    ("FarmCPU stage1", "raw REM/SUPER"),
                 ]
             )
         if _gwas_splmm_requested(args):
-            cfg_rows.append(("SparseLMM sparse", True))
-        footer_rows: list[tuple[str, object]] = [
-            (
-                "Threads",
-                format_requested_thread_usage(
-                    requested_threads=int(requested_threads),
-                    using_threads=int(args.thread),
-                    detected_threads=int(detected_threads),
-                ),
-            ),
-            ("Output prefix", _display_filename(outprefix)),
-        ]
+            analysis_rows.append(("SparseLMM sparse", True))
+
         if terminal_rich:
-            emit_cli_configuration(
+            emit_cli_config_and_log(
                 terminal_logger,
-                app_title="JanusX - GWAS",
-                config_title="GWAS CONFIG",
-                host=socket.gethostname(),
-                sections=[("General", cfg_rows)],
-                footer_rows=footer_rows,
+                module_name="GWAS",
+                sections=[
+                    ("Input", input_rows),
+                    ("Data filters", filter_rows),
+                    ("Analysis", analysis_rows),
+                ],
+                args=args,
+                requested_threads=int(requested_threads),
+                using_threads=int(args.thread),
+                detected_threads=int(detected_threads),
+                include_device=True,
+                include_vram_limit=True,
+                decode_memory=memory_cfg,
+                output_prefix=_display_filename(outprefix),
+                emit_command_to_log_file=False,
                 line_max_chars=_gwas_terminal_config_line_max_chars(60),
             )
         if not bool(terminal_rich):
             _flush_preconfig_successes()
 
+        ram_limit_disp, vram_limit_disp, dev_disp = resolve_runtime_limit_displays(args)
         _emit_report_banner(report_logger, "JanusX - GWAS Pipeline Analysis")
         _emit_report_block(report_logger, "System Context")
         _emit_report_kv(report_logger, "Host", socket.gethostname())
@@ -8496,6 +8502,9 @@ def _run_gwas_pipeline_impl(
             "Thread Plan",
             _format_gwas_thread_plan(args, fvlmm_scan_spec),
         )
+        _emit_report_kv(report_logger, "Device", dev_disp or "auto")
+        _emit_report_kv(report_logger, "RAM Limit", ram_limit_disp)
+        _emit_report_kv(report_logger, "VRAM Limit", vram_limit_disp)
         report_logger.info("")
         _emit_report_block(report_logger, "Configuration")
         _emit_report_kv(report_logger, "Genotype File", _display_filename(gfile))
@@ -8524,10 +8533,7 @@ def _run_gwas_pipeline_impl(
         )
         _emit_report_kv(report_logger, "Decode Block", memory_cfg)
         _emit_report_kv(report_logger, "Output Prefix", _display_filename(outprefix))
-        report_logger.info("")
-        _emit_report_block(report_logger, "Command")
-        cmd_text = _gwas_invocation_command(argv)
-        report_logger.info(f"  {cmd_text}")
+        emit_command_to_log(report_logger, default_prog="jx gwas", argv=argv)
         advanced_config_rows: list[tuple[str, object]] = [
             ("GRM Option", _display_filename(args.grm)),
         ]
@@ -9030,8 +9036,16 @@ def _run_gwas_pipeline_impl(
                                     break
                         elif os.path.isfile(f"{ml_prefix}.bim"):
                             est_meta_bytes = int(os.path.getsize(f"{ml_prefix}.bim"))
+                        from janusx.script._common.memory import detect_available_host_memory_bytes
+
+                        avail_ram_bytes, eff_limit_bytes, _rss_bytes = detect_available_host_memory_bytes()
                         total_ram_bytes = int(psutil.virtual_memory().total)
-                        max_preload_bytes = total_ram_bytes // 2
+                        budget_base_bytes = (
+                            int(avail_ram_bytes)
+                            if avail_ram_bytes is not None
+                            else total_ram_bytes
+                        )
+                        max_preload_bytes = max(0, budget_base_bytes // 2)
                         est_total_bytes = (
                             int(est_packed_bytes) + int(est_meta_bytes)
                             if est_packed_bytes is not None
@@ -9039,16 +9053,20 @@ def _run_gwas_pipeline_impl(
                         )
                         if (
                             est_total_bytes is not None
-                            and max_preload_bytes > 0
-                            and est_total_bytes > max_preload_bytes
+                            and (max_preload_bytes <= 0 or est_total_bytes > max_preload_bytes)
                         ):
+                            budget_label = (
+                                "available/limited host memory"
+                                if eff_limit_bytes is not None or avail_ram_bytes is not None
+                                else "physical memory"
+                            )
                             _emit_warning_line(
                                 logger,
                                 (
                                     f"Skipping -pg/--preload-genotypes: estimated RAM "
                                     f"({est_total_bytes / (1024 ** 3):.2f} GiB) exceeds 50% of "
-                                    f"physical memory ({max_preload_bytes / (1024 ** 3):.2f} / "
-                                    f"{total_ram_bytes / (1024 ** 3):.2f} GiB); falling back to "
+                                    f"{budget_label} ({max_preload_bytes / (1024 ** 3):.2f} / "
+                                    f"{budget_base_bytes / (1024 ** 3):.2f} GiB); falling back to "
                                     "streaming from disk."
                                 ),
                                 use_spinner=bool(use_spinner),

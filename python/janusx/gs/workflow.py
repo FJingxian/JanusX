@@ -145,21 +145,29 @@ from janusx.pyBLUP.bayes import (
 )
 from janusx.script._common.log import setup_logging
 from janusx.script._common.config_render import (
-    emit_cli_configuration,
+    emit_cli_config_and_log,
+    emit_command_to_log,
+    emit_report_banner as _common_emit_report_banner,
+    emit_report_block as _common_emit_report_block,
+    emit_report_kv as _common_emit_report_kv,
+    emit_report_major_section as _common_emit_report_major_section,
+    format_cli_invocation_command as _common_format_cli_invocation_command,
     format_config_value_for_display,
+    resolve_runtime_limit_displays,
 )
 from janusx.script._common.cli_args import (
     add_common_device_arg,
     add_common_genotype_source_args,
-    add_common_memory_arg,
     add_common_out_arg,
     add_common_pheno_arg,
+    add_common_runtime_args,
     add_common_thread_arg,
     add_common_trait_selector_args,
     add_common_variant_filter_args,
-    apply_device_env,
+    dev_help_requested,
     format_gpu_device_tag,
     parse_trait_selector_specs,
+    resolve_common_runtime,
     resolve_trait_selectors,
 )
 from janusx.script._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
@@ -175,6 +183,8 @@ from janusx.script._common.pathcheck import (
 )
 from janusx.script._common.memory import (
     decode_memory_gb_to_mb as _common_decode_memory_gb_to_mb,
+    detect_available_host_memory_bytes as _common_detect_available_host_memory_bytes,
+    detect_host_memory_limit_bytes as _common_detect_host_memory_limit_bytes,
     finalize_peak_memory_metrics as _finalize_peak_memory_metrics,
     normalize_decode_memory_gb as _common_normalize_decode_memory_gb,
     resolve_decode_block_rows as _common_resolve_decode_block_rows,
@@ -518,70 +528,13 @@ def _parse_gs_memory_bytes(raw: object, *, default_unit: str = "bytes") -> int |
 
 
 def _detect_gs_memory_limit_bytes() -> int | None:
-    """Return the tightest scheduler/container memory limit when available."""
-    candidates: list[int] = []
-    for name in (
-        "SLURM_MEM_PER_NODE",
-        "SBATCH_MEM_PER_NODE",
-        "LSB_MAX_MEM",
-        "MEMORY_LIMIT_IN_MB",
-        "PBS_RESOURCE_LIST_MEM",
-        "PBS_RESOURCE_LIST_PMEM",
-        "PBS_RESOURCE_LIST_VMEM",
-    ):
-        parsed = _parse_gs_memory_bytes(os.environ.get(name, ""), default_unit="mb")
-        if parsed is not None:
-            candidates.append(int(parsed))
-
-    mem_per_cpu = _parse_gs_memory_bytes(
-        os.environ.get("SLURM_MEM_PER_CPU", ""),
-        default_unit="mb",
-    )
-    if mem_per_cpu is not None:
-        raw_cpus = (
-            os.environ.get("SLURM_CPUS_PER_TASK", "").strip()
-            or os.environ.get("OMP_NUM_THREADS", "").strip()
-            or os.environ.get("SLURM_CPUS_ON_NODE", "").strip()
-        )
-        try:
-            cpu_count = max(1, int(raw_cpus))
-        except Exception:
-            cpu_count = 1
-        candidates.append(int(mem_per_cpu) * int(cpu_count))
-
-    for path in (
-        "/sys/fs/cgroup/memory.max",
-        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-    ):
-        try:
-            with open(path, "r", encoding="utf-8") as handle:
-                parsed = _parse_gs_memory_bytes(handle.read(), default_unit="bytes")
-        except Exception:
-            parsed = None
-        if parsed is not None:
-            candidates.append(int(parsed))
-
-    return min(candidates) if candidates else None
+    """Return the tightest explicit/scheduler/container memory limit when available."""
+    return _common_detect_host_memory_limit_bytes()
 
 
 def _detect_gs_available_memory_bytes() -> tuple[int | None, int | None, int | None]:
     """Return (available, effective_limit, current_rss) for GS route planning."""
-    try:
-        from janusx.script._common import sysinfo as psutil
-
-        available = int(psutil.virtual_memory().available)
-    except Exception:
-        available = None
-    limit = _detect_gs_memory_limit_bytes()
-    rss = _get_process_rss_bytes()
-    if limit is not None:
-        limit_available = max(0, int(limit) - int(rss or 0))
-        available = (
-            limit_available
-            if available is None
-            else min(int(available), int(limit_available))
-        )
-    return available, limit, rss
+    return _common_detect_available_host_memory_bytes()
 
 
 def _gs_route_budget_bytes(
@@ -592,38 +545,46 @@ def _gs_route_budget_bytes(
     memory_limit_bytes: int | None,
     rss_bytes: int | None,
 ) -> tuple[int, str]:
-    """Resolve the safe half-memory budget used for GS genotype routing."""
-    gib = float(1024**3)
-    if not bool(auto_requested):
-        requested_gb = float(memory_gb if memory_gb is not None else 1.0)
-        budget = max(1, int(requested_gb * gib * 0.5))
-        return budget, "explicit -mem x0.5"
+    """Resolve the safe half-memory budget used for GS genotype routing.
 
+    Strictly distinguishes ``None`` (memory undetectable -> fallback floor) from
+    explicit ``0`` (budget/limit exhausted -> returns ``0``).
+    """
+    gib = float(1024**3)
     detected = False
     if available_bytes is None and memory_limit_bytes is None and rss_bytes is None:
         available_bytes, memory_limit_bytes, rss_bytes = _detect_gs_available_memory_bytes()
         detected = True
-    effective_available = int(available_bytes or 0)
+
+    effective_available: int | None = (
+        max(0, int(available_bytes)) if available_bytes is not None else None
+    )
     if memory_limit_bytes is not None and int(memory_limit_bytes) > 0:
         limit_available = max(0, int(memory_limit_bytes) - int(rss_bytes or 0))
         effective_available = (
             limit_available
-            if effective_available <= 0
+            if effective_available is None
             else min(effective_available, limit_available)
         )
-    if effective_available <= 0:
-        # The shape-derived decode budget remains a safe fallback, but it is
-        # deliberately widened to at least 1 GiB for route selection.  It is
-        # not used to enlarge the decode block itself.
+
+    if effective_available is None:
         fallback_gb = max(1.0, 2.0 * float(memory_gb or 1.0))
-        effective_available = int(fallback_gb * gib)
+        budget = max(1, int(fallback_gb * gib * 0.5))
         reason = "auto fallback route floor"
+    elif effective_available <= 0:
+        return 0, "memory budget exhausted"
     else:
         source = "detected available" if detected else "provided available"
         if memory_limit_bytes is not None:
-            source += " constrained by limit"
+            source += " constrained by -mem-limit/limit"
         reason = f"{source} x0.5"
-    return max(1, int(effective_available * 0.5)), reason
+        budget = max(1, int(effective_available * 0.5))
+
+    if not bool(auto_requested) and memory_gb is not None:
+        decode_cap = max(1, int(float(memory_gb) * gib * 0.5))
+        if decode_cap < budget:
+            return decode_cap, "explicit -mem-decode x0.5"
+    return budget, reason
 
 
 def _debug_malloc_trim_enabled() -> bool:
@@ -3900,35 +3861,19 @@ def _gs_terminal_rule_width(
 
 
 def _gs_invocation_command(argv: list[str] | None = None) -> str:
-    tokens = [str(x) for x in (sys.argv[1:] if argv is None else argv)]
-    prog_raw = str(sys.argv[0]).strip() if len(sys.argv) > 0 else ""
-    if prog_raw == "":
-        prog_raw = "jx gs"
-    try:
-        prog_parts = shlex.split(prog_raw)
-    except Exception:
-        prog_parts = [prog_raw]
-    if len(prog_parts) == 0:
-        prog_parts = ["jx", "gs"]
-    return shlex.join([str(x) for x in (prog_parts + tokens)])
+    return _common_format_cli_invocation_command("jx gs", argv=argv)
 
 
 def _emit_report_banner(logger: logging.Logger, title: str) -> None:
-    logger.info(_REPORT_RULE)
-    logger.info(str(title))
-    logger.info(_REPORT_RULE)
-    logger.info("")
+    _common_emit_report_banner(logger, title)
 
 
 def _emit_report_block(logger: logging.Logger, title: str) -> None:
-    logger.info(f"[ {str(title)} ]")
+    _common_emit_report_block(logger, title)
 
 
 def _emit_report_major_section(logger: logging.Logger, title: str) -> None:
-    logger.info("")
-    logger.info(_REPORT_RULE)
-    logger.info(f"[ {str(title)} ]")
-    logger.info(_REPORT_SUBRULE)
+    _common_emit_report_major_section(logger, title)
 
 
 def _emit_report_kv(
@@ -3938,13 +3883,7 @@ def _emit_report_kv(
     *,
     key_width: int = 16,
 ) -> None:
-    if isinstance(value, (list, tuple)):
-        val_text = ", ".join(str(x) for x in value) if len(value) > 0 else "None"
-    elif isinstance(value, set):
-        val_text = ", ".join(sorted(str(x) for x in value)) if len(value) > 0 else "None"
-    else:
-        val_text = str(value)
-    logger.info(f"  {str(key):<{int(key_width)}} : {val_text}")
+    _common_emit_report_kv(logger, key, value, key_width=key_width)
 
 
 def _format_gs_models_executed(methods: typing.Sequence[str]) -> str:
@@ -4159,6 +4098,16 @@ def _resolve_gs_auto_decode_memory_gb(
         return (1.0, "fallback default=1GB")
     picked_gb, _picked_reason = max(candidates, key=lambda item: float(item[0]))
     reason_join = "; ".join(reason for _gb, reason in candidates)
+    # P2-1 + P1-2 unified memory cap: keep auto decode block budget within 25% of
+    # live/limited available host RAM (no blind 0.5 GiB floor when budget is tight/exhausted).
+    avail_bytes, _limit_bytes, _rss_bytes = _detect_gs_available_memory_bytes()
+    if avail_bytes is not None:
+        if int(avail_bytes) <= 0:
+            return (0.01, f"{reason_join}; minimal decode (host budget exhausted)")
+        host_cap_gb = max(0.01, (float(avail_bytes) * 0.25) / float(1024**3))
+        if float(picked_gb) > host_cap_gb:
+            picked_gb = host_cap_gb
+            reason_join = f"{reason_join}; capped to {host_cap_gb:.2f}GB (25% host avail/limit)"
     return (float(picked_gb), reason_join)
 
 
@@ -19801,19 +19750,20 @@ def parse_args(argv: typing.Optional[list[str]] = None):
             if show_dev_help else argparse.SUPPRESS
         ),
     )
-    add_common_memory_arg(
+    add_common_runtime_args(
         optional_group,
-        default=None,
-        help_text=(
-            "Decode block memory budget in GB for Bayesian packed/streamed BED "
-            "kernels in GS. It controls reusable single/double decode buffers and "
-            "promotes a block covering all markers to dense. For genotype route "
-            "selection, explicit -mem contributes a 50%% safety budget; when "
-            "omitted, GS separately detects available scheduler/container memory. "
-            "The decode block itself still uses a sample/marker shape default "
-            "when -mem is omitted."
+        memory=True,
+        vram=True,
+        decode=True,
+        decode_default=None,
+        decode_dest="memory",
+        decode_help_text=(
+            "Advanced decode block memory budget in GB for packed/streamed BED "
+            "kernels in GS. Controls reusable single/double decode buffers; "
+            "overall process RAM and GPU VRAM ceilings are governed by "
+            "-mem-limit and -vram-limit."
         ),
-        dest="memory",
+        show_dev_help=show_dev_help,
     )
     optional_group.add_argument(
         "-int", "--intrans",
@@ -20038,10 +19988,7 @@ def parse_args(argv: typing.Optional[list[str]] = None):
         parser.error("-geno/--geno must be a finite value in [0, 1].")
     if (not np.isfinite(float(args.het))) or (float(args.het) < 0.0) or (float(args.het) > 1.0):
         parser.error("-het/--het must be a finite value in [0, 1].")
-    try:
-        apply_device_env(getattr(args, "device", None))
-    except ValueError as ex:
-        parser.error(str(ex))
+    resolve_common_runtime(args, parser)
     return args
 
 
@@ -20759,16 +20706,7 @@ def _run_gs_pipeline_impl_body(
                         f"std={'off' if args.hash_raw else 'on'}",
                     )
                 )
-            runtime_rows = [
-                (
-                    "Threads",
-                    format_requested_thread_usage(
-                        requested_threads=int(requested_threads),
-                        using_threads=int(args.thread),
-                        detected_threads=int(detected_threads),
-                    ),
-                ),
-                ("Memory", memory_cfg),
+            runtime_extra_rows: list[tuple[str, object]] = [
                 ("CV", cv_cfg),
                 (
                     "Train prediction",
@@ -20776,24 +20714,31 @@ def _run_gs_pipeline_impl_body(
                 ),
             ]
             if model_mode:
-                runtime_rows.append(("Model mode", "on"))
+                runtime_extra_rows.append(("Model mode", "on"))
             if top_cfg is not None:
-                runtime_rows.append(("TOP", top_cfg))
-            emit_cli_configuration(
+                runtime_extra_rows.append(("TOP", top_cfg))
+            emit_cli_config_and_log(
                 terminal_logger,
-                app_title="JanusX - GS",
-                config_title="GS CONFIG",
-                host=socket.gethostname(),
+                module_name="GS",
                 sections=[
                     ("Input", input_rows),
                     ("Data filters", filter_rows),
-                    ("Runtime", runtime_rows),
+                    ("Runtime", runtime_extra_rows),
                     ("Enabled models", model_rows),
                 ],
-                footer_rows=[("Output prefix", outprefix)],
+                args=args,
+                requested_threads=int(requested_threads),
+                using_threads=int(args.thread),
+                detected_threads=int(detected_threads),
+                include_device=True,
+                include_vram_limit=True,
+                decode_memory=memory_cfg,
+                output_prefix=outprefix,
+                emit_command_to_log_file=False,
                 line_max_chars=62,
             )
 
+        ram_limit_disp, vram_limit_disp, dev_disp = resolve_runtime_limit_displays(args)
         _emit_report_banner(report_logger, "JanusX - GS Pipeline Analysis")
         _emit_report_block(report_logger, "System Context")
         _emit_report_kv(report_logger, "Host", socket.gethostname())
@@ -20807,6 +20752,9 @@ def _run_gs_pipeline_impl_body(
             "Thread Detect",
             format_thread_budget_summary(thread_budget),
         )
+        _emit_report_kv(report_logger, "Device", dev_disp or "auto")
+        _emit_report_kv(report_logger, "RAM Limit", ram_limit_disp)
+        _emit_report_kv(report_logger, "VRAM Limit", vram_limit_disp)
         report_logger.info("")
         _emit_report_block(report_logger, "Configuration")
         _emit_report_kv(report_logger, "Genotype File", format_config_value_for_display("Genotype File", gfile))
@@ -20831,9 +20779,7 @@ def _run_gs_pipeline_impl_body(
                 format_config_value_for_display("Loaded Model", loaded_bundle_file or args.model),
             )
         _emit_report_kv(report_logger, "Output Prefix", format_config_value_for_display("Output Prefix", outprefix))
-        report_logger.info("")
-        _emit_report_block(report_logger, "Command")
-        report_logger.info(f"  {_gs_invocation_command(argv)}")
+        emit_command_to_log(report_logger, default_prog="jx gs", argv=argv)
         gs_config_emitted = True
 
     def _ensure_gs_memory_and_config(
@@ -20856,12 +20802,27 @@ def _run_gs_pipeline_impl_body(
                 "GS decode memory auto: "
                 f"{float(args.memory):.2f} GB "
                 f"(reason: {str(auto_memory_reason).strip() or 'route-aware default'}). "
-                "Override with -mem/--memory to keep a fixed working-memory budget."
+                "Override with -mem-decode/--mem-decode (dev) or -mem-limit/--mem-limit."
             )
             if bool(debug_mode):
                 logger.info(auto_memory_msg)
             else:
                 _log_file_only(auto_memory_msg)
+        else:
+            from janusx.script._common.memory import cap_working_budget_gb as _cap_working_budget_gb
+
+            requested_decode_gb = float(args.memory)
+            capped_decode_gb, was_decode_capped = _cap_working_budget_gb(
+                requested_decode_gb,
+                fraction=0.25,
+            )
+            if was_decode_capped:
+                args.memory = max(1.0 / 1024.0, float(capped_decode_gb))
+                logger.warning(
+                    "Requested -mem-decode %.2f GB exceeds effective host memory budget; tightened to %.2f GB.",
+                    requested_decode_gb,
+                    float(args.memory),
+                )
         gs_route_budget_bytes, gs_route_budget_reason = _gs_route_budget_bytes(
             memory_gb=float(args.memory),
             auto_requested=bool(gs_memory_auto_requested),

@@ -29,7 +29,9 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from ._common.cli_args import (
-    add_common_memory_arg,
+    add_common_runtime_args,
+    cap_working_budget_gb,
+    resolve_common_runtime,
     add_common_out_arg,
     add_common_prefix_arg,
     add_common_thread_arg,
@@ -64,7 +66,7 @@ from ._common.progress import (
 from ._common.progress import build_rich_progress, rich_progress_available
 from ._common.genocache import configure_genotype_cache_from_out
 from ._common.outprefix import apply_output_prefix_compat
-from ._common.config_render import emit_cli_configuration
+from ._common.config_render import emit_cli_config_and_log
 from ._common.threads import (
     apply_blas_thread_env,
     detect_effective_threads,
@@ -3863,7 +3865,7 @@ def _validate_postgwas_finemap_args(
         parser.error("finemap-purity-r2 must be a finite number in [0, 1].")
     args.finemap_purity_r2 = purity_r2
     if not np.isfinite(float(args.memory)) or float(args.memory) <= 0.0:
-        parser.error("-mem must be a finite number > 0 (GB).")
+        parser.error("-mem-decode must be a finite number > 0 (GB).")
     args.finemap_memory_bytes = int(round(float(args.memory) * 1024**3))
 
 
@@ -16200,13 +16202,17 @@ def main(argv: Optional[list[str]] = None):
         default=None,
         help="Run SuSiE-RSS fine-mapping for the requested -bimrange loci.",
     )
-    add_common_memory_arg(
+    add_common_runtime_args(
         finemap_group,
-        default=_POSTGWAS_FINEMAP_DEFAULT_MEMORY_GB,
-        help_text=(
-            "Dense signed-LD fine-mapping memory limit in GB "
+        memory=True,
+        vram=True,
+        decode=True,
+        decode_default=_POSTGWAS_FINEMAP_DEFAULT_MEMORY_GB,
+        decode_help_text=(
+            "Advanced dense signed-LD fine-mapping decode memory budget in GB "
             "(default: %(default)s)."
         ),
+        show_dev_help=show_dev_help,
     )
     finemap_group.add_argument(
         "-finemap-L",
@@ -16648,6 +16654,17 @@ def main(argv: Optional[list[str]] = None):
     )
 
     args = parser.parse_args(argv)
+    rt = resolve_common_runtime(args, parser, apply_device=False)
+    if rt.available_host_bytes == 0:
+        parser.error("Available host memory budget is exhausted under -mem-limit.")
+    if getattr(args, "memory", None) is not None and float(args.memory) > 0.0:
+        eff_mem_gb, _capped = cap_working_budget_gb(
+            float(args.memory),
+            available_bytes=rt.available_host_bytes,
+            fraction=0.85,
+        )
+        if eff_mem_gb > 0.0:
+            args.memory = float(eff_mem_gb)
     try:
         args.plink_input = _postgwas_selected_plink_input(args)
     except ValueError as exc:
@@ -17490,7 +17507,7 @@ def main(argv: Optional[list[str]] = None):
                 )
             )
 
-    sections: list[tuple[str, list[tuple[str, object]]]] = [("General", base_rows)]
+    sections: list[tuple[str, list[tuple[str, object]]]] = [("Input", base_rows)]
     if len(merge_map_rows) > 0:
         sections.append(("Merge files", merge_map_rows))
     if vis_rows is None:
@@ -17499,23 +17516,25 @@ def main(argv: Optional[list[str]] = None):
         sections.append(("Visualization", vis_rows))
     if anno_rows is not None:
         sections.append(("Annotation", anno_rows))
-    emit_cli_configuration(
+    emit_cli_config_and_log(
         logger,
+        module_name="POST-GWAS",
         app_title=config_title,
         config_title="POST-GWAS CONFIG",
         host=host_text,
         sections=sections,
-        footer_rows=[
-            ("Threads", threads_text),
+        args=args,
+        threads_text=threads_text,
+        runtime_extra_rows=[
             ("PostGWAS workers", int(getattr(args, "_postgwas_outer_workers", 1))),
         ],
+        output_path=getattr(args, "out", None),
+        command_argv=argv,
+        default_prog="jx postgwas",
         emit_to_stdout=True,
         line_max_chars=_CONFIG_LINE_MAX_CHARS,
         overflow_mark=_CONFIG_OVERFLOW_MARK,
     )
-    _emit_info_to_file_handlers(logger, "")
-    _emit_info_to_file_handlers(logger, "[ Command ]")
-    _emit_info_to_file_handlers(logger, f"  {_postgwas_invocation_command(argv)}")
     if no_plot_or_anno:
         logger.warning(
             "Warning: No --manh/--circle/--qq/--manh-merge/--qq-merge/--ldblock/--ldblock-all/--anno provided. Nothing will be plotted or annotated."

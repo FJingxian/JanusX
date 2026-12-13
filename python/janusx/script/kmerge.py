@@ -7,12 +7,14 @@ from pathlib import Path
 from janusx import janusx as jxrs
 
 from ._common.cli_args import (
-    add_common_memory_arg,
+    add_common_runtime_args,
+    cap_working_budget_gb,
+    resolve_common_runtime,
     add_common_out_arg,
     add_common_prefix_arg,
     add_common_thread_arg,
 )
-from ._common.config_render import emit_cli_configuration
+from ._common.config_render import emit_cli_config_and_log
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.log import get_log_spool_path, setup_logging
 from ._common.outprefix import apply_output_prefix_compat
@@ -28,7 +30,7 @@ def _normalize_memory_gb(memory_gb: float | int | None) -> float:
         return float(DEFAULT_MEMORY_GB)
     gb = float(memory_gb)
     if gb <= 0.0:
-        raise ValueError(f"--memory must be > 0 GB, got {memory_gb}")
+        raise ValueError(f"--mem-decode must be > 0 GB, got {memory_gb}")
     return gb
 
 
@@ -191,17 +193,18 @@ def build_parser():
         default_threads=8,
         help_text="Number of worker threads (default: %(default)s).",
     )
-    add_common_memory_arg(
+    add_common_runtime_args(
         basic,
-        default=DEFAULT_MEMORY_GB,
-        dest="memory",
-        metavar="MEMORY",
-        help_text=(
-            "Runtime memory budget in GB for merge and sorted-run stages. "
-            "Larger values reduce temp-run fragmentation; this is not a decode-block size "
-            "(default: %(default)s)."
+        memory=True,
+        vram=False,
+        decode=True,
+        decode_default=DEFAULT_MEMORY_GB,
+        decode_dest="memory",
+        decode_metavar="MEMORY",
+        decode_help_text=(
+            "Advanced runtime memory budget in GB for merge and sorted-run stages. "
+            "Larger values reduce temp-run fragmentation (default: %(default)s)."
         ),
-        include_hidden_legacy_single_dash_alias=True,
     )
     basic.add_argument(
         "-freq",
@@ -273,11 +276,21 @@ def build_parser():
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    rt = resolve_common_runtime(args, parser, apply_device=False)
     try:
         args.memory = _normalize_memory_gb(args.memory)
         part_spec = _parse_part_spec(args.part)
     except ValueError as exc:
         parser.error(str(exc))
+    if rt.available_host_bytes == 0:
+        parser.error("Available host memory budget is exhausted under -mem-limit.")
+    eff_mem_gb, _capped = cap_working_budget_gb(
+        float(args.memory),
+        available_bytes=rt.available_host_bytes,
+        fraction=0.85,
+    )
+    if eff_mem_gb > 0.0:
+        args.memory = float(eff_mem_gb)
     memory_mb = _memory_gb_to_mb(args.memory)
 
     db_inputs = [str(item) for group in args.db for item in group]
@@ -340,11 +353,9 @@ def main() -> int:
         )
         threads = detected_threads
 
-    emit_cli_configuration(
+    emit_cli_config_and_log(
         logger,
-        app_title="JanusX kmerge",
-        config_title="Multi-sample .jxk merge",
-        host=socket.gethostname(),
+        module_name="KMERGE",
         sections=[
             (
                 "Input",
@@ -354,36 +365,32 @@ def main() -> int:
                 ],
             ),
             (
-                "Filter",
+                "Data filters",
                 [
                     ("Min count", int(args.min_count)),
                     ("Freq", float(args.freq)),
                 ],
             ),
-            (
-                "Runtime",
-                [
-                    (
-                        "Threads",
-                        format_requested_thread_usage(
-                            requested_threads=args.thread,
-                            using_threads=threads,
-                            detected_threads=detected_threads,
-                        ),
-                    ),
-                    ("Memory budget GB", float(args.memory)),
-                    ("Bucket bits", int(args.bucket_bits)),
-                    ("Part", "all" if part_arg is None else part_arg),
-                    ("Batch size", int(args.batch_size)),
-                    ("Keep tmp", bool(args.keep_tmp)),
-                    ("Resume", bool(args.resume)),
-                    ("Force", bool(args.force)),
-                    ("Output format", "pfile"),
-                    ("Log file", log_path),
-                ],
-            ),
         ],
-        footer_rows=[("Output prefix", outprefix)],
+        args=args,
+        requested_threads=args.thread,
+        using_threads=threads,
+        detected_threads=detected_threads,
+        working_budget=float(args.memory),
+        runtime_extra_rows=[
+            ("Bucket bits", int(args.bucket_bits)),
+            ("Part", "all" if part_arg is None else part_arg),
+            ("Batch size", int(args.batch_size)),
+            ("Keep tmp", bool(args.keep_tmp)),
+            ("Resume", bool(args.resume)),
+            ("Force", bool(args.force)),
+        ],
+        output_prefix=outprefix,
+        output_extra_rows=[
+            ("Output format", "pfile"),
+            ("Log file", log_path),
+        ],
+        default_prog="jx kmerge",
     )
     logger.info("Resolved .jxk databases:")
     for idx, (sample_id, resolved_path) in enumerate(

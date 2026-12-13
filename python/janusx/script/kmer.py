@@ -19,12 +19,14 @@ except Exception:
     jxrs = None
 
 from ._common.cli_args import (
-    add_common_memory_arg,
+    add_common_runtime_args,
+    cap_working_budget_gb,
+    resolve_common_runtime,
     add_common_out_arg,
     add_common_prefix_arg,
     add_common_thread_arg,
 )
-from ._common.config_render import emit_cli_configuration
+from ._common.config_render import emit_cli_config_and_log
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.interrupt import force_exit
 from ._common.log import setup_logging
@@ -450,13 +452,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=19,
         help=f"K-mer length (1..31, default: 19). For k > 31, use KFC ({KFC_URL}).",
     )
-    add_common_memory_arg(
+    add_common_runtime_args(
         common_group,
-        default=8,
-        dest="limit_mem_gb",
-        metavar="MEMORY",
-        help_text=(
-            "Runtime memory budget in GB before spilling bucket runs to disk "
+        memory=True,
+        vram=False,
+        decode=True,
+        decode_default=8,
+        decode_dest="limit_mem_gb",
+        decode_metavar="MEMORY",
+        decode_help_text=(
+            "Advanced runtime spill memory budget in GB before spilling bucket runs to disk "
             "(default: %(default)s)."
         ),
     )
@@ -526,9 +531,24 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    rt = resolve_common_runtime(args, parser, apply_device=False)
 
-    if float(args.limit_mem_gb) < 1.0:
-        parser.error("-mem/--memory must be >= 1 GB.")
+    if float(args.limit_mem_gb) <= 0.0:
+        parser.error("-mem-decode/--mem-decode must be > 0 GB.")
+    eff_mem_gb, _capped = cap_working_budget_gb(
+        float(args.limit_mem_gb),
+        available_bytes=rt.available_host_bytes,
+        fraction=0.85,
+    )
+    max_ram_bytes = int(max(0.0, float(eff_mem_gb)) * float(1024**3))
+    min_kmer_bytes = 64 * 1024 * 1024
+    if max_ram_bytes < min_kmer_bytes:
+        parser.error(
+            f"Effective memory budget ({max_ram_bytes / (1024**2):.1f} MiB) is below the "
+            "minimum 64.0 MiB required by jx kmer."
+        )
+    args.limit_mem_gb = float(max_ram_bytes) / float(1024**3)
+    args._max_ram_bytes = int(max_ram_bytes)
     if int(args.kmer_len) <= 0:
         parser.error("-k/--kmer-len must be within [1, 31].")
     if int(args.kmer_len) > 31:
@@ -599,11 +619,9 @@ def main() -> int:
         tmp_dir = str(safe_expanduser(args.tmp_dir)) if args.tmp_dir else f"{output_prefix}.jxk_tmp"
         Path(tmp_dir).mkdir(parents=True, exist_ok=True)
 
-        emit_cli_configuration(
+        emit_cli_config_and_log(
             logger,
-            app_title="JanusX kmer",
-            config_title="Native Rust k-mer counting (.jxk)",
-            host=socket.gethostname(),
+            module_name="KMER",
             sections=[
                 (
                     "Input",
@@ -623,24 +641,16 @@ def main() -> int:
                         ("Min qual (FASTQ)", int(args.min_qual)),
                     ],
                 ),
-                (
-                    "Runtime",
-                    [
-                        (
-                            "Threads",
-                            format_requested_thread_usage(
-                                requested_threads=requested_threads,
-                                using_threads=threads,
-                                detected_threads=detected_threads,
-                            ),
-                        ),
-                        ("Memory budget GB", float(args.limit_mem_gb)),
-                        ("Tmp dir", tmp_dir),
-                        ("Log file", log_path),
-                    ],
-                ),
             ],
-            footer_rows=[("Output prefix", output_prefix)],
+            args=args,
+            requested_threads=requested_threads,
+            using_threads=threads,
+            detected_threads=detected_threads,
+            working_budget=float(args.limit_mem_gb),
+            runtime_extra_rows=[("Tmp dir", tmp_dir)],
+            output_prefix=output_prefix,
+            output_extra_rows=[("Log file", log_path)],
+            default_prog="jx kmer",
         )
         logger.info("Input FASTA/FASTQ files:")
         for idx, path in enumerate(input_files, start=1):
@@ -648,7 +658,8 @@ def main() -> int:
 
         auto_tmp_dir = not bool(args.tmp_dir)
         t0 = time.monotonic()
-        max_ram_gb = max(1, int(math.ceil(float(args.limit_mem_gb))))
+        max_ram_bytes = int(getattr(args, "_max_ram_bytes", int(float(args.limit_mem_gb) * (1024**3))))
+        max_ram_gb = max(1, int(max_ram_bytes // (1024**3)))
         progress_ui = _KmerCountCliProgress(input_files) if rich_progress_available() else None
         try:
             with _cooperative_sigint_scope():
@@ -662,6 +673,7 @@ def main() -> int:
                                 kmer_len=int(args.kmer_len),
                                 threads=threads,
                                 max_ram_gb=max_ram_gb,
+                                max_ram_bytes=max_ram_bytes,
                                 cutoff_min=int(args.cutoff_min),
                                 cutoff_max=int(args.cutoff_max),
                                 counter_max=int(args.counter_max),
@@ -687,6 +699,7 @@ def main() -> int:
                                         kmer_len=int(args.kmer_len),
                                         threads=threads,
                                         max_ram_gb=max_ram_gb,
+                                        max_ram_bytes=max_ram_bytes,
                                         cutoff_min=int(args.cutoff_min),
                                         cutoff_max=int(args.cutoff_max),
                                         counter_max=int(args.counter_max),
@@ -707,6 +720,7 @@ def main() -> int:
                                 kmer_len=int(args.kmer_len),
                                 threads=threads,
                                 max_ram_gb=max_ram_gb,
+                                max_ram_bytes=max_ram_bytes,
                                 cutoff_min=int(args.cutoff_min),
                                 cutoff_max=int(args.cutoff_max),
                                 counter_max=int(args.counter_max),

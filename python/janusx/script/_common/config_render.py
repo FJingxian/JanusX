@@ -1,10 +1,14 @@
 import logging
 import os
+import shlex
+import socket
 import sys
 import textwrap
 from typing import Any, Optional, Sequence
 
+from .memory import format_memory_limit_display
 from .progress import stdout_is_tty
+from .threads import format_requested_thread_usage
 
 try:
     from rich.console import Console, Group
@@ -550,3 +554,288 @@ def emit_cli_configuration(
     _emit_info_to_file_handlers(logger, f"Host: {host}\n")
     for line in full_lines:
         _emit_info_to_file_handlers(logger, line)
+
+
+REPORT_SECTION_WIDTH = 80
+REPORT_RULE = "=" * REPORT_SECTION_WIDTH
+REPORT_SUBRULE = "-" * REPORT_SECTION_WIDTH
+
+
+def format_cli_invocation_command(
+    default_prog: str,
+    argv: Optional[Sequence[str]] = None,
+) -> str:
+    """Format a shell-escaped, copy-pasteable CLI command line for `.log` headers."""
+    prog_raw = str(default_prog).strip()
+    if prog_raw == "" and len(sys.argv) > 0:
+        prog_raw = str(sys.argv[0]).strip()
+    if prog_raw == "":
+        prog_raw = "jx"
+    try:
+        prog_parts = [tok for tok in shlex.split(prog_raw) if tok != ""]
+    except Exception:
+        prog_parts = [prog_raw]
+    if len(prog_parts) == 0:
+        prog_parts = ["jx"]
+    raw_args = sys.argv[1:] if argv is None else argv
+    arg_tokens = [str(tok) for tok in raw_args if str(tok) != ""]
+    return shlex.join(prog_parts + arg_tokens)
+
+
+def emit_report_banner(logger: logging.Logger, title: str) -> None:
+    logger.info(REPORT_RULE)
+    logger.info(str(title))
+    logger.info(REPORT_RULE)
+    logger.info("")
+
+
+def emit_report_block(logger: logging.Logger, title: str) -> None:
+    logger.info(f"[ {str(title)} ]")
+
+
+def emit_report_major_section(logger: logging.Logger, title: str) -> None:
+    logger.info("")
+    logger.info(REPORT_RULE)
+    logger.info(f"[ {str(title)} ]")
+    logger.info(REPORT_SUBRULE)
+
+
+def emit_report_kv(
+    logger: logging.Logger,
+    key: str,
+    value: object,
+    *,
+    key_width: int = 16,
+) -> None:
+    if isinstance(value, (list, tuple)):
+        val_text = ", ".join(str(x) for x in value) if len(value) > 0 else "None"
+    elif isinstance(value, set):
+        val_text = ", ".join(sorted(str(x) for x in value)) if len(value) > 0 else "None"
+    else:
+        val_text = str(value)
+    logger.info(f"  {str(key):<{int(key_width)}} : {val_text}")
+
+
+def emit_command_to_log(
+    logger: logging.Logger,
+    *,
+    default_prog: str,
+    argv: Optional[Sequence[str]] = None,
+) -> str:
+    """Write the invocation command block to FileHandler(s) only."""
+    cmd_text = format_cli_invocation_command(default_prog, argv=argv)
+    _emit_info_to_file_handlers(logger, "")
+    _emit_info_to_file_handlers(logger, "[ Command ]")
+    _emit_info_to_file_handlers(logger, f"  {cmd_text}")
+    return cmd_text
+
+
+def resolve_runtime_limit_displays(
+    args: Any = None,
+) -> tuple[str, str, Optional[str]]:
+    """Return ``(ram_limit_display, vram_limit_display, device_spec)``."""
+    runtime = getattr(args, "_common_runtime", None) if args is not None else None
+    if runtime is not None:
+        ram_disp = str(getattr(runtime, "ram_limit_display", "auto") or "auto")
+        vram_disp = str(getattr(runtime, "vram_limit_display", "auto") or "auto")
+        dev_raw = getattr(runtime, "device_spec", None)
+        dev_disp = None if dev_raw is None or str(dev_raw).strip() == "" else str(dev_raw).strip()
+        return ram_disp, vram_disp, dev_disp
+
+    ram_raw = getattr(args, "mem_limit", None) if args is not None else None
+    vram_raw = getattr(args, "vram_limit", None) if args is not None else None
+    dev_raw = getattr(args, "device", None) if args is not None else None
+    ram_disp = format_memory_limit_display(ram_raw, kind="ram")
+    vram_disp = format_memory_limit_display(vram_raw, kind="vram")
+    dev_disp = None if dev_raw is None or str(dev_raw).strip() == "" else str(dev_raw).strip()
+    return ram_disp, vram_disp, dev_disp
+
+
+def build_common_runtime_rows(
+    args: Any = None,
+    *,
+    requested_threads: Optional[int] = None,
+    using_threads: Optional[int] = None,
+    detected_threads: Optional[int] = None,
+    threads_text: Optional[str] = None,
+    device: Optional[object] = None,
+    include_device: bool = False,
+    include_ram_limit: bool = True,
+    include_vram_limit: Optional[bool] = None,
+    decode_memory: Optional[object] = None,
+    working_budget: Optional[object] = None,
+    extra_rows: Optional[Sequence[tuple[str, object]]] = None,
+) -> list[tuple[str, object]]:
+    """Build standardized ``Runtime`` section rows for CLI CONFIG panels."""
+    rows: list[tuple[str, object]] = []
+    if threads_text is not None and str(threads_text).strip() != "":
+        rows.append(("Threads", str(threads_text)))
+    elif using_threads is not None:
+        req = int(requested_threads) if requested_threads is not None else int(using_threads)
+        det = int(detected_threads) if detected_threads is not None else int(using_threads)
+        rows.append(
+            (
+                "Threads",
+                format_requested_thread_usage(
+                    requested_threads=req,
+                    using_threads=int(using_threads),
+                    detected_threads=det,
+                ),
+            )
+        )
+
+    ram_disp, vram_disp, runtime_dev = resolve_runtime_limit_displays(args)
+    effective_device = device if device is not None else runtime_dev
+    if effective_device is not None and str(effective_device).strip() != "":
+        rows.append(("Device", str(effective_device)))
+    elif include_device:
+        rows.append(("Device", "auto"))
+
+    if include_ram_limit:
+        rows.append(("RAM limit", ram_disp))
+
+    show_vram = (
+        bool(include_vram_limit)
+        if include_vram_limit is not None
+        else bool(include_device or (effective_device is not None))
+    )
+    if show_vram:
+        rows.append(("VRAM limit", vram_disp))
+
+    if decode_memory is not None and str(decode_memory).strip() != "":
+        if isinstance(decode_memory, (int, float)) and not isinstance(decode_memory, bool):
+            rows.append(("Decode memory", f"{float(decode_memory):.2f} GiB"))
+        else:
+            rows.append(("Decode memory", str(decode_memory).replace(" GB", " GiB")))
+
+    if working_budget is not None and str(working_budget).strip() != "":
+        if isinstance(working_budget, (int, float)) and not isinstance(working_budget, bool):
+            rows.append(("Working budget", f"{float(working_budget):.2f} GiB"))
+        else:
+            rows.append(("Working budget", str(working_budget).replace(" GB", " GiB")))
+
+    if extra_rows:
+        for key, val in extra_rows:
+            if val is None:
+                continue
+            rows.append((str(key), val))
+    return rows
+
+
+def build_common_output_rows(
+    *,
+    output_prefix: Optional[object] = None,
+    output_path: Optional[object] = None,
+    extra_rows: Optional[Sequence[tuple[str, object]]] = None,
+) -> list[tuple[str, object]]:
+    """Build standardized ``Output`` footer rows for CLI CONFIG panels."""
+    rows: list[tuple[str, object]] = []
+    if output_prefix is not None and str(output_prefix).strip() != "":
+        rows.append(("Output prefix", output_prefix))
+    if output_path is not None and str(output_path).strip() != "":
+        rows.append(("Output", output_path))
+    if extra_rows:
+        for key, val in extra_rows:
+            if val is None:
+                continue
+            rows.append((str(key), val))
+    return rows
+
+
+def emit_cli_config_and_log(
+    logger: logging.Logger,
+    *,
+    module_name: str,
+    sections: Sequence[tuple[str, Sequence[tuple[str, object]]]],
+    args: Any = None,
+    runtime_rows: Optional[Sequence[tuple[str, object]]] = None,
+    output_prefix: Optional[object] = None,
+    output_path: Optional[object] = None,
+    output_extra_rows: Optional[Sequence[tuple[str, object]]] = None,
+    requested_threads: Optional[int] = None,
+    using_threads: Optional[int] = None,
+    detected_threads: Optional[int] = None,
+    threads_text: Optional[str] = None,
+    device: Optional[object] = None,
+    include_device: bool = False,
+    include_ram_limit: bool = True,
+    include_vram_limit: Optional[bool] = None,
+    decode_memory: Optional[object] = None,
+    working_budget: Optional[object] = None,
+    runtime_extra_rows: Optional[Sequence[tuple[str, object]]] = None,
+    command_argv: Optional[Sequence[str]] = None,
+    default_prog: Optional[str] = None,
+    emit_command_to_log_file: bool = True,
+    emit_to_stdout: bool = True,
+    line_max_chars: int = 60,
+    overflow_mark: str = "***",
+    app_title: Optional[str] = None,
+    config_title: Optional[str] = None,
+    host: Optional[str] = None,
+) -> None:
+    """Unified entry point for CLI CONFIG panel + `.log` command header."""
+    mod_label = str(module_name).strip()
+    resolved_app_title = str(app_title) if app_title else f"JanusX - {mod_label}"
+    resolved_config_title = str(config_title) if config_title else f"{mod_label} CONFIG"
+    resolved_host = str(host) if host else socket.gethostname()
+
+    built_runtime = (
+        list(runtime_rows)
+        if runtime_rows is not None
+        else build_common_runtime_rows(
+            args,
+            requested_threads=requested_threads,
+            using_threads=using_threads,
+            detected_threads=detected_threads,
+            threads_text=threads_text,
+            device=device,
+            include_device=include_device,
+            include_ram_limit=include_ram_limit,
+            include_vram_limit=include_vram_limit,
+            decode_memory=decode_memory,
+            working_budget=working_budget,
+            extra_rows=runtime_extra_rows,
+        )
+    )
+
+    merged_sections: list[tuple[str, list[tuple[str, object]]]] = []
+    runtime_inserted = False
+    for sec_name, sec_rows in sections:
+        sec_title = str(sec_name)
+        filtered_rows = [(str(k), v) for k, v in sec_rows if v is not None]
+        if sec_title.strip().lower() == "runtime":
+            combined = list(built_runtime) + filtered_rows
+            if len(combined) > 0:
+                merged_sections.append(("Runtime", combined))
+            runtime_inserted = True
+        elif len(filtered_rows) > 0:
+            merged_sections.append((sec_title, filtered_rows))
+
+    if not runtime_inserted and len(built_runtime) > 0:
+        merged_sections.append(("Runtime", built_runtime))
+
+    footer_rows = build_common_output_rows(
+        output_prefix=output_prefix,
+        output_path=output_path,
+        extra_rows=output_extra_rows,
+    )
+
+    emit_cli_configuration(
+        logger,
+        app_title=resolved_app_title,
+        config_title=resolved_config_title,
+        host=resolved_host,
+        sections=merged_sections,
+        footer_rows=footer_rows if len(footer_rows) > 0 else None,
+        emit_to_stdout=emit_to_stdout,
+        line_max_chars=line_max_chars,
+        overflow_mark=overflow_mark,
+    )
+
+    if emit_command_to_log_file:
+        prog_name = default_prog or f"jx {mod_label.lower().replace('-', '')}"
+        emit_command_to_log(
+            logger,
+            default_prog=prog_name,
+            argv=command_argv,
+        )

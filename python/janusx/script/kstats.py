@@ -7,12 +7,14 @@ from pathlib import Path
 from janusx import janusx as jxrs
 
 from ._common.cli_args import (
-    add_common_memory_arg,
+    add_common_runtime_args,
+    cap_working_budget_gb,
+    resolve_common_runtime,
     add_common_out_arg,
     add_common_prefix_arg,
     add_common_thread_arg,
 )
-from ._common.config_render import emit_cli_configuration
+from ._common.config_render import emit_cli_config_and_log
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.log import get_log_spool_path, setup_logging
 from ._common.outprefix import apply_output_prefix_compat
@@ -28,7 +30,7 @@ def _normalize_memory_gb(memory_gb: float | int | None) -> float:
         return float(DEFAULT_MEMORY_GB)
     gb = float(memory_gb)
     if gb <= 0.0:
-        raise ValueError(f"--memory must be > 0 GB, got {memory_gb}")
+        raise ValueError(f"--mem-decode must be > 0 GB, got {memory_gb}")
     return gb
 
 
@@ -187,17 +189,18 @@ def build_parser():
         default_threads=8,
         help_text="Number of worker threads for bucket-parallel stages (default: 8).",
     )
-    add_common_memory_arg(
+    add_common_runtime_args(
         basic,
-        default=DEFAULT_MEMORY_GB,
-        dest="memory",
-        metavar="MEMORY",
-        help_text=(
-            "Runtime memory budget in GB for bucket and sorted-run stages. "
-            "Larger values reduce temp-run fragmentation; this is not a decode-block size "
-            "(default: %(default)s)."
+        memory=True,
+        vram=False,
+        decode=True,
+        decode_default=DEFAULT_MEMORY_GB,
+        decode_dest="memory",
+        decode_metavar="MEMORY",
+        decode_help_text=(
+            "Advanced runtime memory budget in GB for bucket and sorted-run stages. "
+            "Larger values reduce temp-run fragmentation (default: %(default)s)."
         ),
-        include_hidden_legacy_single_dash_alias=True,
     )
 
     advanced.add_argument(
@@ -246,10 +249,20 @@ def build_parser():
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    rt = resolve_common_runtime(args, parser, apply_device=False)
     try:
         args.memory = _normalize_memory_gb(args.memory)
     except ValueError as exc:
         parser.error(str(exc))
+    if rt.available_host_bytes == 0:
+        parser.error("Available host memory budget is exhausted under -mem-limit.")
+    eff_mem_gb, _capped = cap_working_budget_gb(
+        float(args.memory),
+        available_bytes=rt.available_host_bytes,
+        fraction=0.85,
+    )
+    if eff_mem_gb > 0.0:
+        args.memory = float(eff_mem_gb)
     memory_mb = _memory_gb_to_mb(args.memory)
 
     db_inputs = [str(item) for group in (args.db or []) for item in group]
@@ -294,11 +307,9 @@ def main() -> int:
     resolved_n_samples = int(resolved["n_samples"])
     resolved_sample_ids = [str(x) for x in resolved["sample_ids"]]
     resolved_paths = [str(x) for x in resolved["prefixes"]]
-    emit_cli_configuration(
+    emit_cli_config_and_log(
         logger,
-        app_title="JanusX kstats",
-        config_title="Pairwise .jxk k-mer statistics",
-        host=socket.gethostname(),
+        module_name="KSTATS",
         sections=[
             (
                 "Input",
@@ -308,35 +319,29 @@ def main() -> int:
                 ],
             ),
             (
-                "Mode",
+                "Analysis",
                 [
                     ("Operation", f"pair:{args.pair}" if args.pair is not None else "venn"),
                     ("Backend", "bucket-parallel"),
-                ],
-            ),
-            (
-                "Runtime",
-                [
-                    (
-                        "Threads",
-                        format_requested_thread_usage(
-                            requested_threads=requested_threads,
-                            using_threads=using_threads,
-                            detected_threads=detected_threads,
-                        ),
-                    ),
-                    ("Memory budget GB", float(args.memory)),
-                    ("Bucket bits", int(args.bucket_bits)),
-                    ("Max run MB", int(args.max_run_size)),
-                    ("Batch size", int(args.batch_size)),
                     ("Min count", int(args.min_count)),
-                    ("Keep tmp", bool(args.keep_tmp)),
-                    ("Force", bool(args.force)),
-                    ("Log file", log_path),
                 ],
             ),
         ],
-        footer_rows=[("Output prefix", outprefix)],
+        args=args,
+        requested_threads=requested_threads,
+        using_threads=using_threads,
+        detected_threads=detected_threads,
+        working_budget=float(args.memory),
+        runtime_extra_rows=[
+            ("Bucket bits", int(args.bucket_bits)),
+            ("Max run MB", int(args.max_run_size)),
+            ("Batch size", int(args.batch_size)),
+            ("Keep tmp", bool(args.keep_tmp)),
+            ("Force", bool(args.force)),
+        ],
+        output_prefix=outprefix,
+        output_extra_rows=[("Log file", log_path)],
+        default_prog="jx kstats",
     )
     logger.info("Resolved .jxk databases:")
     for idx, (sample_id, resolved_path) in enumerate(

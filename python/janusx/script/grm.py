@@ -46,15 +46,15 @@ from ._common.log import setup_logging
 from ._common.cli_args import (
     add_common_device_arg,
     add_common_genotype_source_args,
-    add_common_memory_arg,
     add_common_out_arg,
     add_common_prefix_arg,
+    add_common_runtime_args,
     add_common_thread_arg,
     add_common_variant_filter_args,
-    apply_device_env,
+    resolve_common_runtime,
     format_gpu_device_tag,
 )
-from ._common.config_render import emit_cli_configuration
+from ._common.config_render import emit_cli_config_and_log
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.pathcheck import (
     ensure_all_true,
@@ -90,6 +90,7 @@ from ._common.grmstable import (
 from ._common.grmio import read_id_file, resolve_grm_id_path
 from ._common.memory import (
     bed_block_target_env as _common_bed_block_target_env,
+    cap_working_budget_gb as _common_cap_working_budget_gb,
     decode_memory_gb_to_mb as _common_decode_memory_gb_to_mb,
     normalize_decode_memory_gb as _common_normalize_decode_memory_gb,
     resolve_decode_block_rows as _common_resolve_decode_block_rows,
@@ -256,38 +257,40 @@ def _resolve_grm_auto_decode_memory_gb(
     m_total = int(max(1, int(n_markers_total)))
     if bool(sparse):
         block_rows = min(int(_GRM_AUTO_MEM_SPARSE_BLOCK_ROWS), m_total)
-        return (
-            _memory_gb_for_target_decode_shape(
-                n_total,
-                block_rows,
-                elem_bytes=4,
-                buffers=_GRM_WORKING_BUFFERS_SPARSE,
-            ),
-            (
-                f"sparse-GRM stream-bed block_rows={int(block_rows)} "
-                f"x{int(_GRM_WORKING_BUFFERS_SPARSE)}"
+        gb_need = _memory_gb_for_target_decode_shape(
+            n_total,
+            block_rows,
+            elem_bytes=4,
+            buffers=_GRM_WORKING_BUFFERS_SPARSE,
+        )
+        reason = (
+            f"sparse-GRM stream-bed block_rows={int(block_rows)} "
+            f"x{int(_GRM_WORKING_BUFFERS_SPARSE)}"
+        )
+    else:
+        dense_block_rows = min(
+            m_total,
+            max(
+                int(_GRM_AUTO_MEM_DENSE_BLOCK_ROWS),
+                int(_GRM_AUTO_MEM_PACKED_BLOCK_ROWS),
             ),
         )
-    dense_block_rows = min(
-        m_total,
-        max(
-            int(_GRM_AUTO_MEM_DENSE_BLOCK_ROWS),
-            int(_GRM_AUTO_MEM_PACKED_BLOCK_ROWS),
-        ),
-    )
-    return (
-        _memory_gb_for_target_decode_shape(
+        gb_need = _memory_gb_for_target_decode_shape(
             n_total,
             dense_block_rows,
             elem_bytes=4,
             buffers=_GRM_WORKING_BUFFERS_DENSE,
-        ),
-        (
+        )
+        reason = (
             "dense-GRM memmap/packed block_rows="
             f"{int(dense_block_rows)} "
             f"x{int(_GRM_WORKING_BUFFERS_DENSE)}"
-        ),
-    )
+        )
+    capped_gb, was_capped = _common_cap_working_budget_gb(float(gb_need), fraction=0.25)
+    if was_capped:
+        gb_need = max(1.0 / 1024.0, float(capped_gb))
+        reason = f"{reason}; capped to 25% effective host budget"
+    return float(gb_need), reason
 
 
 def _format_grm_memory_cfg(
@@ -329,80 +332,76 @@ def _emit_grm_configuration(
         resolved=bool(memory_resolved),
     )
     plink_backend_policy = "auto: streaming primary, packed fallback"
+    sections: list[tuple[str, list[tuple[str, object]]]] = []
+    decode_mem_val: Optional[str] = None
+    include_vram = False
     if getattr(args, "dense_grm", None):
-        general_rows = [
-            ("Dense GRM file", gfile),
-            ("Sparse GRM cutoff", "disabled" if args.sparse is None else args.sparse),
+        sections.append(("Input", [("Dense GRM file", gfile)]))
+        sections.append(
             (
-                "Threads",
-                format_requested_thread_usage(
-                    requested_threads=int(requested_threads),
-                    using_threads=int(args.thread),
-                    detected_threads=int(detected_threads),
-                ),
-            ),
-            ("Save as text", args.txt),
-        ]
+                "Analysis",
+                [("Sparse GRM cutoff", "disabled" if args.sparse is None else args.sparse)],
+            )
+        )
     elif getattr(args, "ibd", None):
-        general_rows = [
-            ("IBD ancestry file", gfile),
+        decode_mem_val = memory_cfg
+        sections.append(("Input", [("IBD ancestry file", gfile)]))
+        sections.append(
             (
-                "GRM method",
-                "Centered (span-weighted)" if args.method == 1 else "Standardized (span-weighted)",
-            ),
-            ("Weighting", "physical_span_bp"),
-            ("Sparse GRM cutoff", "disabled" if args.sparse is None else args.sparse),
-            ("Memory", memory_cfg),
-            ("Stage timing", bool(args.stage_timing or spgrm_timing_enabled)),
-            (
-                "Threads",
-                format_requested_thread_usage(
-                    requested_threads=int(requested_threads),
-                    using_threads=int(args.thread),
-                    detected_threads=int(detected_threads),
-                ),
-            ),
-            ("Save as text", args.txt),
-        ]
+                "Analysis",
+                [
+                    (
+                        "GRM method",
+                        "Centered (span-weighted)" if args.method == 1 else "Standardized (span-weighted)",
+                    ),
+                    ("Weighting", "physical_span_bp"),
+                    ("Sparse GRM cutoff", "disabled" if args.sparse is None else args.sparse),
+                    ("Stage timing", bool(args.stage_timing or spgrm_timing_enabled)),
+                ],
+            )
+        )
     else:
         grm_method_label = "Centered" if args.method == 1 else "Standardized/weighted"
         grm_gpu_enabled = bool(args.sparse is None and args.part is None and args.part_group is None)
-        general_rows = [
-            ("Genotype file", gfile),
-            ("GRM method", format_gpu_device_tag(grm_method_label, opt_in=False, enabled=grm_gpu_enabled)),
-            ("Sparse GRM cutoff", "disabled" if args.sparse is None else args.sparse),
-            ("MAF threshold", args.maf),
-            ("Missing rate", args.geno),
-            ("Het threshold", args.het),
-            ("Memory", memory_cfg),
+        decode_mem_val = memory_cfg
+        include_vram = True
+        sections.append(("Input", [("Genotype", gfile)]))
+        sections.append(
             (
-                "Experimental part",
-                getattr(args, "part_display", None) or "disabled",
-            ),
-            ("Stage timing", bool(args.stage_timing or spgrm_timing_enabled)),
-            (
-                "Threads",
-                format_requested_thread_usage(
-                    requested_threads=int(requested_threads),
-                    using_threads=int(args.thread),
-                    detected_threads=int(detected_threads),
-                ),
-            ),
-            ("PLINK backend", plink_backend_policy),
-            ("Save as text", args.txt),
-        ]
-    emit_cli_configuration(
-        logger,
-        app_title="JanusX - GRM",
-        config_title="GRM CONFIG",
-        host=socket.gethostname(),
-        sections=[
-            (
-                "General",
-                general_rows,
+                "Data filters",
+                [
+                    ("MAF", args.maf),
+                    ("Missing", args.geno),
+                    ("Het max", args.het),
+                ],
             )
-        ],
-        footer_rows=[("Output prefix", outprefix)],
+        )
+        sections.append(
+            (
+                "Analysis",
+                [
+                    ("GRM method", format_gpu_device_tag(grm_method_label, opt_in=False, enabled=grm_gpu_enabled)),
+                    ("Sparse GRM cutoff", "disabled" if args.sparse is None else args.sparse),
+                    ("Experimental part", getattr(args, "part_display", None) or "disabled"),
+                    ("Stage timing", bool(args.stage_timing or spgrm_timing_enabled)),
+                    ("PLINK backend", plink_backend_policy),
+                ],
+            )
+        )
+    emit_cli_config_and_log(
+        logger,
+        module_name="GRM",
+        sections=sections,
+        args=args,
+        requested_threads=int(requested_threads),
+        using_threads=int(args.thread),
+        detected_threads=int(detected_threads),
+        include_device=True,
+        include_vram_limit=include_vram,
+        decode_memory=decode_mem_val,
+        output_prefix=outprefix,
+        output_extra_rows=[("Save as text", args.txt)],
+        default_prog="jx grm",
         line_max_chars=60,
     )
 
@@ -2458,16 +2457,17 @@ def main(log: bool = True):
         geno_default=0.05,
         het_default=1.0,
     )
-    add_common_memory_arg(
+    add_common_runtime_args(
         optional_group,
-        default=None,
-        help_text=(
-            "Working memory budget in GB for BED GRM kernels. "
-            "When omitted, GRM chooses a route-aware default from loaded sample counts; "
-            "explicit -mem keeps the requested fixed budget."
+        memory=True,
+        vram=True,
+        decode=True,
+        decode_default=None,
+        decode_dest="memory",
+        decode_help_text=(
+            "Advanced decode block memory budget in GB for BED GRM kernels. "
+            "Overall RAM/VRAM caps are governed by -mem-limit and -vram-limit."
         ),
-        dest="memory",
-        include_hidden_legacy_single_dash_alias=True,
     )
     optional_group.add_argument(
         "-v", "--verbose", action="store_true", default=False,
@@ -2502,10 +2502,7 @@ def main(log: bool = True):
     )
 
     args = parser.parse_args()
-    try:
-        apply_device_env(getattr(args, "device", None))
-    except ValueError as ex:
-        parser.error(str(ex))
+    resolve_common_runtime(args, parser)
     if getattr(args, "ibd", None):
         bad_filter_flags = _find_explicit_cli_flags(
             sys.argv[1:],
@@ -2616,6 +2613,22 @@ def main(log: bool = True):
         preconfig_terminal_successes.clear()
         for msg in pending:
             log_success(logger, msg, force_color=True)
+
+    if args.memory is not None:
+        requested_decode_gb = _normalize_memory_gb(args.memory)
+        capped_decode_gb, was_decode_capped = _common_cap_working_budget_gb(
+            float(requested_decode_gb),
+            fraction=0.25,
+        )
+        if was_decode_capped:
+            args.memory = max(1.0 / 1024.0, float(capped_decode_gb))
+            logger.warning(
+                "Requested -mem-decode %.2f GB exceeds effective host memory budget; tightened to %.2f GB.",
+                float(requested_decode_gb),
+                float(args.memory),
+            )
+        else:
+            args.memory = float(requested_decode_gb)
 
     defer_config_emit = bool(
         log
@@ -2735,7 +2748,15 @@ def main(log: bool = True):
                 elem_bytes=4,
                 buffers=1,
             )
-            args.memory = float(auto_memory_gb)
+            capped_ibd_gb, was_ibd_capped = _common_cap_working_budget_gb(
+                float(auto_memory_gb),
+                fraction=0.25,
+            )
+            args.memory = (
+                max(1.0 / 1024.0, float(capped_ibd_gb))
+                if was_ibd_capped
+                else float(auto_memory_gb)
+            )
             if defer_config_emit:
                 _emit_grm_configuration(
                     logger=logger,
@@ -2869,7 +2890,7 @@ def main(log: bool = True):
                 "GRM decode memory auto: "
                 f"{float(args.memory):.2f} GB "
                 f"(reason: {str(auto_memory_reason).strip() or 'route-aware default'}). "
-                "Override with -mem/--memory to keep a fixed working-memory budget."
+                "Override with -mem-decode/--mem-decode (dev) or -mem-limit/--mem-limit."
             ),
         )
     _flush_preconfig_successes()

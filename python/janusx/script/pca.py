@@ -67,15 +67,15 @@ from ._common.log import setup_logging
 from ._common.cli_args import (
     add_common_device_arg,
     add_common_genotype_source_args,
-    add_common_memory_arg,
     add_common_out_arg,
     add_common_prefix_arg,
+    add_common_runtime_args,
     add_common_thread_arg,
     add_common_variant_filter_args,
-    apply_device_env,
+    resolve_common_runtime,
     format_gpu_device_tag,
 )
-from ._common.config_render import emit_cli_configuration
+from ._common.config_render import emit_cli_config_and_log
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.pathcheck import (
     ensure_all_true,
@@ -1193,14 +1193,16 @@ def main(log: bool = True):
         maf_default=0.02,
         geno_default=0.05,
     )
-    add_common_memory_arg(
+    add_common_runtime_args(
         optional_group,
-        default=DEFAULT_BED_MEMORY_GB,
-        help_text=(
-            "Working memory budget in GB for PCA BED/GRM kernels. "
-            "Explicit -mem keeps the requested fixed budget."
+        memory=True,
+        vram=True,
+        decode=True,
+        decode_default=DEFAULT_BED_MEMORY_GB,
+        decode_help_text=(
+            "Advanced decode block memory budget in GB for PCA BED/GRM kernels. "
+            "Overall RAM/VRAM caps are governed by -mem-limit and -vram-limit."
         ),
-        include_hidden_legacy_single_dash_alias=True,
     )
     optional_group.add_argument(
         "-v", "--verbose", action="store_true", default=False,
@@ -1247,10 +1249,7 @@ def main(log: bool = True):
     )
 
     args = parser.parse_args()
-    try:
-        apply_device_env(getattr(args, "device", None))
-    except ValueError as ex:
-        parser.error(str(ex))
+    resolve_common_runtime(args, parser)
     detected_threads = detect_effective_threads()
     requested_threads = int(args.thread)
     thread_capped = False
@@ -1340,6 +1339,14 @@ def main(log: bool = True):
     out_dir, outprefix, out_stem = apply_output_prefix_compat(args, auto_prefix)
     genotype_input_mode = bool(args.vcf or args.hmp or args.file or args.bfile or args.pfile)
     args.memory = _normalize_memory_gb(args.memory)
+    from janusx.script._common.memory import cap_working_budget_gb
+
+    eff_pca_mem_gb, _pca_mem_capped = cap_working_budget_gb(
+        float(args.memory),
+        fraction=0.25,
+    )
+    if eff_pca_mem_gb > 0.0:
+        args.memory = float(eff_pca_mem_gb)
     memory_mb = _memory_gb_to_mb(args.memory)
 
     # ------------------------- Logging -------------------------
@@ -1372,7 +1379,6 @@ def main(log: bool = True):
         raise SystemExit(1)
 
     if log:
-        cfg_rows: list[tuple[str, object]] = []
         rsvd_bed_cache_build = bool(
             args.rsvd and (args.vcf or args.hmp or (args.file and _is_txt_like_input_path(gfile)))
         )
@@ -1384,28 +1390,26 @@ def main(log: bool = True):
                 or bool(args.file and _is_txt_like_input_path(gfile))
             )
         )
+        input_rows: list[tuple[str, object]] = []
+        filter_rows: list[tuple[str, object]] = []
+        analysis_rows: list[tuple[str, object]] = []
+        vis_rows: list[tuple[str, object]] = []
+        decode_mem_val: Optional[object] = None
+        include_vram = False
         if args.vcf or args.hmp or args.file or args.bfile or args.pfile:
-            cfg_rows.extend(
+            input_rows.append(("Genotype", gfile))
+            filter_rows.extend([("MAF", args.maf), ("Missing", args.geno)])
+            decode_mem_val = args.memory
+            include_vram = True
+            analysis_rows.extend(
                 [
-                    ("Genotype file", gfile),
                     ("Output PCs", f"top {args.dim}"),
-                    ("MAF threshold", args.maf),
-                    ("Missing rate", args.geno),
-                    (
-                        "Threads",
-                        format_requested_thread_usage(
-                            requested_threads=int(requested_threads),
-                            using_threads=int(args.thread),
-                            detected_threads=int(detected_threads),
-                        ),
-                    ),
-                    ("Memory", args.memory),
                     ("BED backend", format_gpu_device_tag("memmap (default)", opt_in=False, enabled=(not bool(args.rsvd)))),
                     ("RSVD mode", format_gpu_device_tag("True", opt_in=False) if bool(args.rsvd) else False),
                 ]
             )
             if bool(args.rsvd):
-                cfg_rows.extend(
+                analysis_rows.extend(
                     [
                         ("RSVD power", args.rsvd_power),
                         ("RSVD tol", args.rsvd_tol),
@@ -1415,43 +1419,41 @@ def main(log: bool = True):
                     ]
                 )
         elif args.grm:
-            cfg_rows.extend(
-                [
-                    ("GRM prefix", gfile),
-                    ("Output PCs", f"top {args.dim}"),
-                    (
-                        "Threads",
-                        format_requested_thread_usage(
-                            requested_threads=int(requested_threads),
-                            using_threads=int(args.thread),
-                            detected_threads=int(detected_threads),
-                        ),
-                    ),
-                ]
-            )
+            input_rows.append(("GRM prefix", gfile))
+            analysis_rows.append(("Output PCs", f"top {args.dim}"))
         elif args.qcov:
-            cfg_rows.append(("PCA prefix", f"{gfile} (visualization only)"))
+            input_rows.append(("PCA prefix", f"{gfile} (visualization only)"))
+        if args.group:
+            input_rows.append(("Group file", args.group))
         if args.plot or args.plot3D:
-            cfg_rows.extend(
+            vis_rows.extend(
                 [
                     ("2D visualization", args.plot),
                     ("3D visualization (GIF)", args.plot3D),
                 ]
             )
         if args.group:
-            cfg_rows.extend(
-                [
-                    ("Group file", args.group),
-                    ("Palette", str(args.palette)),
-                ]
-            )
-        emit_cli_configuration(
+            vis_rows.append(("Palette", str(args.palette)))
+        sections: list[tuple[str, list[tuple[str, object]]]] = [("Input", input_rows)]
+        if filter_rows:
+            sections.append(("Data filters", filter_rows))
+        if analysis_rows:
+            sections.append(("Analysis", analysis_rows))
+        if vis_rows:
+            sections.append(("Visualization", vis_rows))
+        emit_cli_config_and_log(
             logger,
-            app_title="JanusX - PCA",
-            config_title="PCA CONFIG",
-            host=socket.gethostname(),
-            sections=[("General", cfg_rows)],
-            footer_rows=[("Output prefix", outprefix)],
+            module_name="PCA",
+            sections=sections,
+            args=args,
+            requested_threads=int(requested_threads),
+            using_threads=int(args.thread),
+            detected_threads=int(detected_threads),
+            include_device=True,
+            include_vram_limit=include_vram,
+            decode_memory=decode_mem_val,
+            output_prefix=outprefix,
+            default_prog="jx pca",
             line_max_chars=60,
         )
 

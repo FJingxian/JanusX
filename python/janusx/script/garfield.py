@@ -45,14 +45,15 @@ from janusx.script._common.cli_args import (
     add_common_out_arg,
     add_common_pheno_arg,
     add_common_prefix_arg,
+    add_common_runtime_args,
     add_common_thread_arg,
     add_common_trait_selector_args,
     add_common_variant_filter_args,
-    apply_device_env,
+    resolve_common_runtime,
     describe_compute_device_status,
     parse_trait_selector_specs,
 )
-from janusx.script._common.config_render import emit_cli_configuration
+from janusx.script._common.config_render import emit_cli_config_and_log
 from janusx.script._common.genoio import (
     determine_genotype_source_from_args as determine_genotype_source,
     prepare_packed_ctx_from_plink,
@@ -857,36 +858,6 @@ def _sort_garfield_fvlmm_rows_for_tsv(df: pd.DataFrame) -> pd.DataFrame:
     out = out.sort_values(by=sort_cols, kind="mergesort", na_position="last").reset_index(drop=True)
     return out.drop(columns=["__sort_pwald", "__sort_pos"], errors="ignore")
 
-
-def _garfield_invocation_command() -> str:
-    tokens = [str(x) for x in sys.argv[1:]]
-    prog_raw = str(sys.argv[0]).strip() if len(sys.argv) > 0 else ""
-    if prog_raw == "":
-        prog_raw = "jx garfield"
-    try:
-        prog_parts = shlex.split(prog_raw)
-    except Exception:
-        prog_parts = [prog_raw]
-    if len(prog_parts) == 0:
-        prog_parts = ["jx", "garfield"]
-    return shlex.join([str(x) for x in (prog_parts + tokens)])
-
-
-def _emit_garfield_command_to_log(logger: logging.Logger) -> None:
-    lines = ["", "[ Command ]", f"  {_garfield_invocation_command()}"]
-    for message in lines:
-        record = logger.makeRecord(
-            logger.name,
-            logging.INFO,
-            __file__,
-            0,
-            message,
-            args=(),
-            exc_info=None,
-        )
-        for handler in logger.handlers:
-            if isinstance(handler, logging.FileHandler):
-                handler.handle(record)
 
 
 def _emit_garfield_file_only_line(logger: logging.Logger, message: str) -> None:
@@ -2065,17 +2036,19 @@ def main() -> None:
             "Input genotype filtering still uses -maf/--maf."
         ) if show_dev_help else argparse.SUPPRESS,
     )
-    optional_group.add_argument(
-        "-mem",
-        "--memory",
-        dest="logic_memory_mb",
-        type=float,
-        default=0.0,
-        help=(
-            "Decoded GARFIELD logic-bit working budget in MiB. "
+    add_common_runtime_args(
+        optional_group,
+        memory=True,
+        vram=True,
+        decode=True,
+        decode_default=0.0,
+        decode_dest="logic_memory_mb",
+        decode_help_text=(
+            "Advanced decoded GARFIELD logic-bit working budget in MiB. "
             "0 keeps the resident path; a positive value enables the mmap-backed path "
             "when the decoded bitset exceeds this budget."
         ),
+        show_dev_help=show_dev_help,
     )
     optional_group.add_argument(
         "-dev",
@@ -2543,10 +2516,7 @@ def main() -> None:
         parser.error("the following arguments are required: -p/--pheno")
     if len(extras) > 0:
         parser.error("unrecognized arguments: " + " ".join(extras))
-    try:
-        apply_device_env(getattr(args, "device", None))
-    except ValueError as exc:
-        parser.error(str(exc))
+    resolve_common_runtime(args, parser)
     if bool(args.diagnostics) and not bool(args.dev):
         parser.error("--diagnostics requires -dev")
     if bool(args.sampled_screen_null_diagnostic):
@@ -2751,7 +2721,7 @@ def main() -> None:
     if int(args.width) <= 0:
         parser.error("-width/--width must be > 0")
     if not np.isfinite(float(args.logic_memory_mb)) or float(args.logic_memory_mb) < 0.0:
-        parser.error("-mem/--memory must be >= 0")
+        parser.error("-mem-decode/--mem-decode must be >= 0")
     args.beam_width = int(args.width)
 
     args.layer = (
@@ -2869,8 +2839,9 @@ def main() -> None:
     if not ensure_all_true(checks):
         raise SystemExit(1)
 
-    general_rows = [
-        ("Genotype input", gfile),
+    input_rows: list[tuple[str, object]] = [
+        ("Genotype", gfile),
+        ("Phenotype", args.pheno),
         (
             "Residualization GRM",
             args.grm
@@ -2882,16 +2853,19 @@ def main() -> None:
             ),
         ),
         ("Covariates", None if not args.cov_inputs else ",".join(str(x) for x in args.cov_inputs)),
-        ("Phenotype", args.pheno),
-        ("Scan mode", args.scan_mode),
         ("Gene files", genefile_display),
         ("GFF3", gff3_effective if gff3_effective else ("ignored" if args.gff3 else None)),
-        ("Input MAF", float(args.maf)),
-        ("Missing max (NA only)", float(args.geno)),
+    ]
+    filter_rows: list[tuple[str, object]] = [
+        ("MAF", float(args.maf)),
+        ("Missing", float(args.geno)),
         ("Het max", float(args.het)),
+        ("Bimrange", None if not args.bimrange else ",".join(str(x) for x in args.bimrange)),
+    ]
+    analysis_rows: list[tuple[str, object]] = [
+        ("Scan mode", args.scan_mode),
         ("Extension", int(args.extension)),
         ("Step", int(args.step)),
-        ("Bimrange", None if not args.bimrange else ",".join(str(x) for x in args.bimrange)),
         ("Engine", "none (skip ML)" if ml_skipped else args.engine),
         ("Structured pruning", not bool(args.no_clean)),
         ("Width", int(args.width)),
@@ -2924,27 +2898,24 @@ def main() -> None:
         garfield=True,
     )
 
-    emit_cli_configuration(
+    emit_cli_config_and_log(
         logger,
-        app_title="JanusX - GARFIELD",
-        config_title="GARFIELD CONFIG",
-        host=socket.gethostname(),
-        sections=[("General", general_rows)],
-        footer_rows=[
-            ("Device", device_display),
-            (
-                "Threads",
-                format_requested_thread_usage(
-                    requested_threads=int(requested_threads),
-                    using_threads=int(args.thread),
-                    detected_threads=int(detected_threads),
-                ),
-            ),
-            ("Output prefix", outprefix),
+        module_name="GARFIELD",
+        sections=[
+            ("Input", input_rows),
+            ("Data filters", filter_rows),
+            ("Analysis", analysis_rows),
         ],
+        args=args,
+        requested_threads=int(requested_threads),
+        using_threads=int(args.thread),
+        detected_threads=int(detected_threads),
+        device=device_display,
+        include_vram_limit=True,
+        output_prefix=outprefix,
+        default_prog="jx garfield",
         line_max_chars=_gwas_terminal_config_line_max_chars(60),
     )
-    _emit_garfield_command_to_log(logger)
     if device_warning:
         logger.warning("%s", device_warning)
     if bool(args.dev) and int(args.null_repeats) < 50:

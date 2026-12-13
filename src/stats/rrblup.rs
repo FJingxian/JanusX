@@ -17461,6 +17461,7 @@ mod tests {
 
     #[test]
     fn rrblup_cpu_multi_rhs_batch_matches_single_task_baseline_5fold() {
+        let _cpu = crate::bed2bit_gpu::test_gpu_mode(crate::bed2bit_gpu::Bed2BitGpuMode::Off);
         Python::initialize();
         let n_samples = 83usize;
         let bps = n_samples.div_ceil(4);
@@ -17681,6 +17682,7 @@ mod tests {
 
     #[test]
     fn rrblup_cpu_multi_rhs_batch_dyn_k_10_matches_single_task_baseline() {
+        let _cpu = crate::bed2bit_gpu::test_gpu_mode(crate::bed2bit_gpu::Bed2BitGpuMode::Off);
         Python::initialize();
         let n_samples = 61usize;
         let bps = n_samples.div_ceil(4);

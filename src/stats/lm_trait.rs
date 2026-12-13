@@ -273,9 +273,7 @@ fn resolve_trait_batch_size(n_samples: usize, n_snps: usize, n_traits: usize) ->
 
 #[inline]
 fn lm_assoc_from_shared_projection(
-    qg: &[f32],
-    qty: &[f64],
-    gy_raw: f64,
+    gy_resid: f64,
     gg_resid: f64,
     rss0: f64,
     n: usize,
@@ -286,10 +284,6 @@ fn lm_assoc_from_shared_projection(
         return (f64::NAN, f64::NAN, f64::NAN, f64::NAN);
     }
 
-    let mut gy_resid = gy_raw;
-    for k in 0..rank {
-        gy_resid -= (qg[k] as f64) * qty[k];
-    }
     let beta = gy_resid / gg_resid;
     let rss1 = (rss0 - gy_resid * beta).max(0.0_f64);
     let ve = rss1 / (df as f64);
@@ -504,32 +498,35 @@ fn lm_trait_assoc_bed_to_tsv_shared_fast(
         let batch_end = (batch_start + trait_batch).min(total_traits);
         let batch_traits = batch_end - batch_start;
         let mut y_batch = vec![0.0_f32; n.saturating_mul(batch_traits)];
-        let mut qty_batch = vec![0.0_f64; batch_traits.saturating_mul(rank)];
         let mut rss0_batch = vec![0.0_f64; batch_traits];
         let mut gy_batch = vec![0.0_f32; m.saturating_mul(batch_traits)];
+        let mut y_resid = vec![0.0_f64; n];
 
         for trait_local in 0..batch_traits {
             let job = &jobs[batch_start + trait_local];
-            let mut yy = 0.0_f64;
-            for sample_idx in 0..n {
-                let yv = job.y[sample_idx];
-                y_batch[sample_idx * batch_traits + trait_local] = yv as f32;
-                yy += yv * yv;
-            }
+            y_resid.copy_from_slice(&job.y[..n]);
             if rank > 0 {
-                let qty_row = &mut qty_batch[trait_local * rank..(trait_local + 1) * rank];
-                for k in 0..rank {
-                    let mut acc = 0.0_f64;
-                    for sample_idx in 0..n {
-                        acc += q_f64[sample_idx * rank + k] * job.y[sample_idx];
+                for _ in 0..2 {
+                    for k in 0..rank {
+                        let mut coeff = 0.0_f64;
+                        for sample_idx in 0..n {
+                            coeff += q_f64[sample_idx * rank + k] * y_resid[sample_idx];
+                        }
+                        if coeff != 0.0 {
+                            for sample_idx in 0..n {
+                                y_resid[sample_idx] -= coeff * q_f64[sample_idx * rank + k];
+                            }
+                        }
                     }
-                    qty_row[k] = acc;
                 }
-                let q_norm = qty_row.iter().map(|v| v * v).sum::<f64>();
-                rss0_batch[trait_local] = yy - q_norm;
-            } else {
-                rss0_batch[trait_local] = yy;
             }
+            let mut rss0 = 0.0_f64;
+            for sample_idx in 0..n {
+                let yr = y_resid[sample_idx];
+                y_batch[sample_idx * batch_traits + trait_local] = yr as f32;
+                rss0 += yr * yr;
+            }
+            rss0_batch[trait_local] = rss0;
         }
 
         row_major_block_mul_mat_f32(
@@ -545,19 +542,11 @@ fn lm_trait_assoc_bed_to_tsv_shared_fast(
         for trait_local in 0..batch_traits {
             check_ctrlc()?;
             let job = &jobs[batch_start + trait_local];
-            let qty_row = &qty_batch[trait_local * rank..(trait_local + 1) * rank];
             let rss0 = rss0_batch[trait_local];
             for row_idx in 0..m {
-                let qg_row = if rank > 0 {
-                    &qg_mat[row_idx * rank..(row_idx + 1) * rank]
-                } else {
-                    &[]
-                };
-                let gy_raw = gy_batch[row_idx * batch_traits + trait_local] as f64;
+                let gy_resid = gy_batch[row_idx * batch_traits + trait_local] as f64;
                 let (beta, se, stat, raw_p) = lm_assoc_from_shared_projection(
-                    qg_row,
-                    qty_row,
-                    gy_raw,
+                    gy_resid,
                     gg_resid[row_idx],
                     rss0,
                     n,
@@ -722,33 +711,36 @@ fn lm_trait_assoc_bed_matrix_shared_fast(
         let batch_end = (batch_start + trait_batch).min(n_traits);
         let batch_traits = batch_end - batch_start;
         let mut y_batch = vec![0.0_f32; n.saturating_mul(batch_traits)];
-        let mut qty_batch = vec![0.0_f64; batch_traits.saturating_mul(rank)];
         let mut rss0_batch = vec![0.0_f64; batch_traits];
         let mut gy_batch = vec![0.0_f32; m.saturating_mul(batch_traits)];
+        let mut y_resid = vec![0.0_f64; n];
 
         for trait_local in 0..batch_traits {
             let trait_idx = batch_start + trait_local;
             let y_row = &y_trait_major[trait_idx * n..(trait_idx + 1) * n];
-            let mut yy = 0.0_f64;
-            for sample_idx in 0..n {
-                let yv = y_row[sample_idx];
-                y_batch[sample_idx * batch_traits + trait_local] = yv as f32;
-                yy += yv * yv;
-            }
+            y_resid.copy_from_slice(y_row);
             if rank > 0 {
-                let qty_row = &mut qty_batch[trait_local * rank..(trait_local + 1) * rank];
-                for k in 0..rank {
-                    let mut acc = 0.0_f64;
-                    for sample_idx in 0..n {
-                        acc += q_f64[sample_idx * rank + k] * y_row[sample_idx];
+                for _ in 0..2 {
+                    for k in 0..rank {
+                        let mut coeff = 0.0_f64;
+                        for sample_idx in 0..n {
+                            coeff += q_f64[sample_idx * rank + k] * y_resid[sample_idx];
+                        }
+                        if coeff != 0.0 {
+                            for sample_idx in 0..n {
+                                y_resid[sample_idx] -= coeff * q_f64[sample_idx * rank + k];
+                            }
+                        }
                     }
-                    qty_row[k] = acc;
                 }
-                let q_norm = qty_row.iter().map(|v| v * v).sum::<f64>();
-                rss0_batch[trait_local] = yy - q_norm;
-            } else {
-                rss0_batch[trait_local] = yy;
             }
+            let mut rss0 = 0.0_f64;
+            for sample_idx in 0..n {
+                let yr = y_resid[sample_idx];
+                y_batch[sample_idx * batch_traits + trait_local] = yr as f32;
+                rss0 += yr * yr;
+            }
+            rss0_batch[trait_local] = rss0;
         }
 
         row_major_block_mul_mat_f32(
@@ -764,19 +756,11 @@ fn lm_trait_assoc_bed_matrix_shared_fast(
         for trait_local in 0..batch_traits {
             check_ctrlc()?;
             let trait_idx = batch_start + trait_local;
-            let qty_row = &qty_batch[trait_local * rank..(trait_local + 1) * rank];
             let rss0 = rss0_batch[trait_local];
             for row_idx in 0..m {
-                let qg_row = if rank > 0 {
-                    &qg_mat[row_idx * rank..(row_idx + 1) * rank]
-                } else {
-                    &[]
-                };
-                let gy_raw = gy_batch[row_idx * batch_traits + trait_local] as f64;
+                let gy_resid = gy_batch[row_idx * batch_traits + trait_local] as f64;
                 let (beta, se, stat, raw_p) = lm_assoc_from_shared_projection(
-                    qg_row,
-                    qty_row,
-                    gy_raw,
+                    gy_resid,
                     gg_resid[row_idx],
                     rss0,
                     n,
@@ -1210,7 +1194,7 @@ pub fn lm_trait_assoc_bed_to_tsv(
                         }
                     };
                     let rhs_add_f32 = match crate::glm::pack_lm_scan_rhs_f32(
-                        job.y.as_slice(),
+                        qr_ctx.y_resid(),
                         if qr_ctx.rank() > 0 {
                             Some(qr_ctx.q_f32())
                         } else {

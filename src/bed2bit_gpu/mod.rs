@@ -72,8 +72,29 @@ fn parse_indexed_prefix(s: &str, prefix: &str) -> Option<u32> {
     }
 }
 
+// Keep backend comparisons local to the test thread, including during unwinding.
+#[cfg(test)]
+thread_local! {
+    static TEST_GPU_MODE: std::cell::Cell<Option<Bed2BitGpuMode>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_gpu_mode(mode: Bed2BitGpuMode) -> impl Drop {
+    struct Restore(Option<Bed2BitGpuMode>, std::marker::PhantomData<*mut ()>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_GPU_MODE.set(self.0);
+        }
+    }
+    Restore(TEST_GPU_MODE.replace(Some(mode)), std::marker::PhantomData)
+}
+
 impl Bed2BitGpuMode {
     pub(crate) fn from_env() -> Self {
+        #[cfg(test)]
+        if let Some(mode) = TEST_GPU_MODE.get() {
+            return mode;
+        }
         let Some(raw) = raw_device_env() else {
             return Self::Auto;
         };

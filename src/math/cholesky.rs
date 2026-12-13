@@ -1633,7 +1633,7 @@ impl SparseJxgrmCholesky {
 /// Parallelizes the panel solve and trailing rank-k updates (`dsyrk` + `dgemm`)
 /// across Rayon workers while guarding BLAS to 1 thread so OpenBLAS/Accelerate
 /// never oversubscribe or stall on a single thread when `OPENBLAS_NUM_THREADS=1`.
-fn dense_cholesky_lower_col_major_inplace(
+pub(crate) fn dense_cholesky_lower_col_major_inplace(
     a: &mut [f64],
     n: usize,
     pool: Option<&rayon::ThreadPool>,

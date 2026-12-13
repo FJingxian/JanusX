@@ -30,9 +30,11 @@ use crate::bed2bit_gpu::{
     Bed2BitGpuContext, Bed2BitPackedMatrix, Bed2BitRhsMatrix, Bit2SubsetCountPlan,
 };
 use crate::blas::{
-    cblas_dgemm_dispatch, cblas_sgemm_dispatch, CblasInt, CBLAS_NO_TRANS, CBLAS_ROW_MAJOR,
-    CBLAS_TRANS,
+    cblas_dgemm_dispatch, cblas_dtrsm_dispatch, cblas_sgemm_dispatch, cblas_ssyrk_dispatch,
+    CblasInt, CBLAS_COL_MAJOR, CBLAS_DIAG_NON_UNIT, CBLAS_LEFT, CBLAS_LOWER, CBLAS_NO_TRANS,
+    CBLAS_ROW_MAJOR, CBLAS_TRANS,
 };
+use crate::cholesky::dense_cholesky_lower_col_major_inplace;
 use crate::eigh::symmetric_eigh_f64_row_major;
 use crate::gfcore::{read_bim, read_fam, SiteInfo};
 use crate::gload::WindowedBedMatrix;
@@ -272,10 +274,10 @@ fn decode_and_qc_snp_row(
         let byte = packed_row[sid >> 2];
         let code = (byte >> ((sid & 3) << 1)) & 0b11;
         match code {
+            // Match LM/LMM/FvLMM/packed.rs/he.rs convention: dosage counts allele1
+            // (0b00 = hom allele0 -> 0, 0b10 = het -> 1, 0b11 = hom allele1 -> 2, 0b01 = missing).
             0b00 => {
-                out_centered[i] = 2.0_f32;
-                sum_g += 2.0;
-                sum_sq += 4.0;
+                out_centered[i] = 0.0_f32;
                 n_obs += 1;
             }
             0b10 => {
@@ -286,7 +288,9 @@ fn decode_and_qc_snp_row(
                 n_het += 1;
             }
             0b11 => {
-                out_centered[i] = 0.0_f32;
+                out_centered[i] = 2.0_f32;
+                sum_g += 2.0;
+                sum_sq += 4.0;
                 n_obs += 1;
             }
             _ => {
@@ -1866,9 +1870,24 @@ fn apply_loro_operator_batch(
             let has_exclusions = col_regions
                 .iter()
                 .any(|&q| regions[q].panel_end > regions[q].panel_start);
+            let uniform_excluded_reg = if has_exclusions
+                && col_regions.iter().all(|&q| q == col_regions[0])
+            {
+                let reg = &regions[col_regions[0]];
+                (reg.panel_end > reg.panel_start).then_some(reg)
+            } else {
+                None
+            };
+            let mut wrote_any = false;
             let mut blk_st = 0usize;
             while blk_st < m1 {
                 let blk_ed = (blk_st + tile_rows).min(m1);
+                if let Some(reg) = uniform_excluded_reg {
+                    if blk_st >= reg.panel_start && blk_ed <= reg.panel_end {
+                        blk_st = blk_ed;
+                        continue;
+                    }
+                }
                 let blk = blk_ed - blk_st;
                 let tile_ref: &[f32] = if let Some(ref dense) = panel.decoded_f32 {
                     &dense[blk_st * n..blk_ed * n]
@@ -1876,7 +1895,8 @@ fn apply_loro_operator_batch(
                     panel.decode_block_into(blk_st, blk_ed, gpu_v_rm, pool);
                     &gpu_v_rm[..blk * n]
                 };
-                let beta_acc = if blk_st == 0 { 0.0_f32 } else { 1.0_f32 };
+                let beta_acc = if wrote_any { 1.0_f32 } else { 0.0_f32 };
+                wrote_any = true;
                 unsafe {
                     cblas_sgemm_dispatch(
                         CBLAS_ROW_MAJOR,
@@ -1928,6 +1948,9 @@ fn apply_loro_operator_batch(
                     );
                 }
                 blk_st = blk_ed;
+            }
+            if !wrote_any {
+                ap_slice.fill(0.0_f32);
             }
         }
     }
@@ -2176,13 +2199,14 @@ fn batched_loro_pcg_quad_and_norm2(
     let can_use_gpu = regions.len() == 1 && regions[0].panel_end == 0 && gpu_panel.is_some();
     let gpu_n_fam = gpu_panel.map(|g| g.2).unwrap_or(n);
     // Account for all 6 simultaneous length-n f32 vectors per active RHS (x, r, z, p, p_act, ap_all)
-    // plus either GPU temp buffers (gpu_v_rm f32 + gpu_y_f64 f64 = 3 * n_fam f32 equiv) or CPU `w_all` (m1 f32).
+    // plus either GPU temp buffers (3 * n_fam f32 equiv) or tiled CPU `w_all` (tile_rows f32).
+    let tile_rows = panel.tile_rows_for_width(n);
     let bytes_per_rhs = 6usize
         .saturating_mul(n)
         .saturating_add(if can_use_gpu {
             3usize.saturating_mul(gpu_n_fam)
         } else {
-            m1
+            tile_rows
         })
         .saturating_mul(std::mem::size_of::<f32>())
         .max(1);
@@ -2194,7 +2218,7 @@ fn batched_loro_pcg_quad_and_norm2(
     let mut w_all = if can_use_gpu {
         Vec::new()
     } else {
-        vec![0.0_f32; m1 * batch_cap]
+        vec![0.0_f32; tile_rows * batch_cap]
     };
     let mut ap_all_t = vec![0.0_f32; batch_cap * n];
     let mut gpu_v_rm: Vec<f32> = Vec::new();
@@ -2459,6 +2483,355 @@ fn batched_loro_pcg_quad_and_norm2(
     ))
 }
 
+/// Lazy, bounded-memory exact Cholesky cache for refinement quadratic forms
+/// `d_exact(g) = g^T (P K_{-q} P + delta I)^{-1} g = ||L_q^{-1} g||_2^2`.
+///
+/// Active only when `n <= JANUSX_MFLMM_EXACT_CHOL_MAX_N` (default `4096`), `n*n*8 <= 128 MiB`,
+/// and `m1 > n / 2` so that one-time Gram + per-region Cholesky + batched `DTRSM` replaces
+/// tens of thousands of `O(m1 * n)` PCG matvecs with exact `O(n^2)` triangular solves.
+/// For large `n` (> 4096), this stays disabled and MFLMM remains strictly matrix-free.
+struct ExactRefineCholeskyCache {
+    enabled: bool,
+    gram_total_lower: Option<Vec<f64>>,
+    cached_region: Option<(usize, Vec<f64>)>,
+    tile_scratch: Vec<f32>,
+    tile_gram_f32: Vec<f32>,
+}
+
+impl ExactRefineCholeskyCache {
+    fn new(n: usize, m1: usize) -> Self {
+        let max_n = std::env::var("JANUSX_MFLMM_EXACT_CHOL_MAX_N")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(4096);
+        let mat_bytes = n
+            .checked_mul(n)
+            .and_then(|nn| nn.checked_mul(std::mem::size_of::<f64>()))
+            .unwrap_or(usize::MAX);
+        let enabled = n > 0 && n <= max_n && m1 > n / 2 && mat_bytes <= 128 * 1024 * 1024;
+        Self {
+            enabled,
+            gram_total_lower: None,
+            cached_region: None,
+            tile_scratch: Vec::new(),
+            tile_gram_f32: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn accumulate_panel_gram_lower_f64(
+        panel: &PackedPanel,
+        row_start: usize,
+        row_end: usize,
+        n: usize,
+        pool: &Option<Arc<rayon::ThreadPool>>,
+        tile_scratch: &mut Vec<f32>,
+        tile_gram_f32: &mut Vec<f32>,
+        out_lower_f64: &mut [f64],
+    ) {
+        out_lower_f64.fill(0.0_f64);
+        if row_start >= row_end || n == 0 {
+            return;
+        }
+        let tile_rows = panel.tile_rows_for_width(n);
+        if panel.decoded_f32.is_none() && tile_scratch.len() < tile_rows * n {
+            tile_scratch.resize(tile_rows * n, 0.0_f32);
+        }
+        if tile_gram_f32.len() < n * n {
+            tile_gram_f32.resize(n * n, 0.0_f32);
+        }
+        let mut blk_st = row_start;
+        while blk_st < row_end {
+            let blk_ed = (blk_st + tile_rows).min(row_end);
+            let blk = blk_ed - blk_st;
+            let tile_ref: &[f32] = if let Some(ref dense) = panel.decoded_f32 {
+                &dense[blk_st * n..blk_ed * n]
+            } else {
+                panel.decode_block_into(blk_st, blk_ed, tile_scratch, pool);
+                &tile_scratch[..blk * n]
+            };
+            // Row-major `blk x n` tile is col-major `n x blk` A = T^T (lda = n),
+            // so SSYRK(COL_MAJOR, LOWER, NO_TRANS) computes lower(T^T T).
+            unsafe {
+                cblas_ssyrk_dispatch(
+                    CBLAS_COL_MAJOR,
+                    CBLAS_LOWER,
+                    CBLAS_NO_TRANS,
+                    n as CblasInt,
+                    blk as CblasInt,
+                    1.0_f32,
+                    tile_ref.as_ptr(),
+                    n as CblasInt,
+                    0.0_f32,
+                    tile_gram_f32.as_mut_ptr(),
+                    n as CblasInt,
+                );
+            }
+            let tile_g = &tile_gram_f32[..n * n];
+            let mut add_tile = || {
+                out_lower_f64
+                    .par_chunks_mut(n)
+                    .enumerate()
+                    .for_each(|(j, dst_col)| {
+                        let src_col = &tile_g[j * n..(j + 1) * n];
+                        for i in j..n {
+                            dst_col[i] += src_col[i] as f64;
+                        }
+                    });
+            };
+            if let Some(ref tp) = pool {
+                tp.install(add_tile);
+            } else {
+                add_tile();
+            }
+            blk_st = blk_ed;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn factor_for_region(
+        &mut self,
+        q: usize,
+        panel: &PackedPanel,
+        m1: usize,
+        n: usize,
+        regions: &[LoroRegion],
+        q_t_f64: &[f64],
+        c_eff: usize,
+        delta: f64,
+        pool: &Option<Arc<rayon::ThreadPool>>,
+    ) -> Result<&[f64], String> {
+        if let Some((cached_q, _)) = self.cached_region {
+            if cached_q == q {
+                return Ok(self.cached_region.as_ref().unwrap().1.as_slice());
+            }
+        }
+        if self.gram_total_lower.is_none() {
+            let mut gram_total = vec![0.0_f64; n * n];
+            Self::accumulate_panel_gram_lower_f64(
+                panel,
+                0,
+                m1,
+                n,
+                pool,
+                &mut self.tile_scratch,
+                &mut self.tile_gram_f32,
+                &mut gram_total,
+            );
+            self.gram_total_lower = Some(gram_total);
+        }
+        let reg = &regions[q];
+        let m_q = reg.panel_end.saturating_sub(reg.panel_start);
+        let inv_m = 1.0_f64 / (m1.saturating_sub(m_q).max(1) as f64);
+
+        let mut a_q = vec![0.0_f64; n * n];
+        if m_q > 0 {
+            Self::accumulate_panel_gram_lower_f64(
+                panel,
+                reg.panel_start,
+                reg.panel_end,
+                n,
+                pool,
+                &mut self.tile_scratch,
+                &mut self.tile_gram_f32,
+                &mut a_q,
+            );
+            let g_tot = self.gram_total_lower.as_ref().unwrap();
+            for j in 0..n {
+                let jn = j * n;
+                for i in j..n {
+                    let val = (g_tot[jn + i] - a_q[jn + i]) * inv_m;
+                    a_q[jn + i] = val;
+                    a_q[i * n + j] = val;
+                }
+            }
+        } else {
+            let g_tot = self.gram_total_lower.as_ref().unwrap();
+            for j in 0..n {
+                let jn = j * n;
+                for i in j..n {
+                    let val = g_tot[jn + i] * inv_m;
+                    a_q[jn + i] = val;
+                    a_q[i * n + j] = val;
+                }
+            }
+        }
+
+        // Project out covariates: P K_{-q} P = K_{-q} - Q W^T - W Q^T, where
+        // B = K_{-q} Q, C = Q^T B, W = B - 0.5 Q C.
+        if c_eff > 0 {
+            let mut b_t = vec![0.0_f64; c_eff * n];
+            unsafe {
+                cblas_dgemm_dispatch(
+                    CBLAS_COL_MAJOR,
+                    CBLAS_NO_TRANS,
+                    CBLAS_NO_TRANS,
+                    n as CblasInt,
+                    c_eff as CblasInt,
+                    n as CblasInt,
+                    1.0_f64,
+                    a_q.as_ptr(),
+                    n as CblasInt,
+                    q_t_f64.as_ptr(),
+                    n as CblasInt,
+                    0.0_f64,
+                    b_t.as_mut_ptr(),
+                    n as CblasInt,
+                );
+            }
+            let mut c_mat = vec![0.0_f64; c_eff * c_eff];
+            for r in 0..c_eff {
+                let qr = &q_t_f64[r * n..(r + 1) * n];
+                for s in 0..c_eff {
+                    let bs = &b_t[s * n..(s + 1) * n];
+                    let mut acc = 0.0_f64;
+                    for i in 0..n {
+                        acc += qr[i] * bs[i];
+                    }
+                    c_mat[r * c_eff + s] = acc;
+                }
+            }
+            let mut w_t = b_t;
+            for r in 0..c_eff {
+                let wr = &mut w_t[r * n..(r + 1) * n];
+                for s in 0..c_eff {
+                    let coef = 0.5_f64 * c_mat[s * c_eff + r];
+                    if coef != 0.0 {
+                        let qs = &q_t_f64[s * n..(s + 1) * n];
+                        for i in 0..n {
+                            wr[i] -= coef * qs[i];
+                        }
+                    }
+                }
+            }
+            let mut apply_proj = || {
+                a_q.par_chunks_mut(n).enumerate().for_each(|(j, col_j)| {
+                    for i in j..n {
+                        let mut sub = 0.0_f64;
+                        for r in 0..c_eff {
+                            let rn = r * n;
+                            sub += q_t_f64[rn + i] * w_t[rn + j]
+                                + w_t[rn + i] * q_t_f64[rn + j];
+                        }
+                        col_j[i] -= sub;
+                    }
+                    col_j[j] += delta;
+                });
+            };
+            if let Some(ref tp) = pool {
+                tp.install(apply_proj);
+            } else {
+                apply_proj();
+            }
+        } else {
+            for i in 0..n {
+                a_q[i * n + i] += delta;
+            }
+        }
+
+        let n_threads = pool
+            .as_ref()
+            .map(|tp| tp.current_num_threads())
+            .unwrap_or_else(rayon::current_num_threads);
+        dense_cholesky_lower_col_major_inplace(
+            &mut a_q,
+            n,
+            pool.as_ref().map(|tp| tp.as_ref()),
+            n_threads,
+        )?;
+        self.cached_region = Some((q, a_q));
+        Ok(self.cached_region.as_ref().unwrap().1.as_slice())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_quad_forms(
+        &mut self,
+        panel: &PackedPanel,
+        m1: usize,
+        n: usize,
+        regions: &[LoroRegion],
+        q_t_f64: &[f64],
+        c_eff: usize,
+        delta: f64,
+        rhs_t: &[f32],
+        rhs_regions: &[usize],
+        pool: &Option<Arc<rayon::ThreadPool>>,
+    ) -> Result<Vec<f64>, String> {
+        let k_total = rhs_regions.len();
+        if k_total == 0 {
+            return Ok(Vec::new());
+        }
+        let mut by_region: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+        for (idx, &q) in rhs_regions.iter().enumerate() {
+            by_region.entry(q).or_default().push(idx);
+        }
+        let mut quad_out = vec![f64::NAN; k_total];
+        const CHUNK_K: usize = 256;
+        let mut rhs_f64 = vec![0.0_f64; CHUNK_K.min(k_total) * n];
+        for (q, idxs) in by_region {
+            let l_q = self.factor_for_region(
+                q,
+                panel,
+                m1,
+                n,
+                regions,
+                q_t_f64,
+                c_eff,
+                delta,
+                pool,
+            )?;
+            let mut pos = 0usize;
+            while pos < idxs.len() {
+                check_ctrlc()?;
+                let end = (pos + CHUNK_K).min(idxs.len());
+                let k_blk = end - pos;
+                let rhs_slice = &mut rhs_f64[..k_blk * n];
+                for (c, &idx) in idxs[pos..end].iter().enumerate() {
+                    let src = &rhs_t[idx * n..(idx + 1) * n];
+                    let dst = &mut rhs_slice[c * n..(c + 1) * n];
+                    for i in 0..n {
+                        dst[i] = src[i] as f64;
+                    }
+                    if c_eff > 0 {
+                        project_out_f64(q_t_f64, c_eff, n, dst);
+                    }
+                }
+                unsafe {
+                    cblas_dtrsm_dispatch(
+                        CBLAS_COL_MAJOR,
+                        CBLAS_LEFT,
+                        CBLAS_LOWER,
+                        CBLAS_NO_TRANS,
+                        CBLAS_DIAG_NON_UNIT,
+                        n as CblasInt,
+                        k_blk as CblasInt,
+                        1.0_f64,
+                        l_q.as_ptr(),
+                        n as CblasInt,
+                        rhs_slice.as_mut_ptr(),
+                        n as CblasInt,
+                    );
+                }
+                for (c, &idx) in idxs[pos..end].iter().enumerate() {
+                    let col = &rhs_slice[c * n..(c + 1) * n];
+                    let dot: f64 = col.iter().map(|&v| v * v).sum();
+                    quad_out[idx] = if dot.is_finite() && dot >= 0.0 {
+                        dot
+                    } else {
+                        f64::NAN
+                    };
+                }
+                pos = end;
+            }
+        }
+        Ok(quad_out)
+    }
+}
+
 /// Core matrix-free full-rank LORO-LMM driver (callable from Rust tests).
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
@@ -2705,10 +3078,10 @@ impl MflmmPreparedState {
                                 scratch.iter().map(|&v| (v as f64) * (v as f64)).sum();
                             let mean = 2.0 * af;
                             let lut = [
-                                (2.0 - mean) as f32,
+                                (-mean) as f32,
                                 0.0_f32,
                                 (1.0 - mean) as f32,
-                                (-mean) as f32,
+                                (2.0 - mean) as f32,
                             ];
                             (var, row_ss, lut)
                         })
@@ -3679,17 +4052,34 @@ impl MflmmPreparedState {
             panel_start: 0,
             panel_end: 0,
         }];
-        const N_EMP_TARGET: usize = 16;
-        const N_EMP_CAND: usize = 64;
+        // Sample up to 64 QC-passing SNPs uniformly across the full genome (all chromosomes)
+        // in two interleaved passes (primary anchors + offset backups) so w_tail is unbiased.
+        const N_EMP_TARGET: usize = 64;
+        const N_EMP_CAND: usize = 128;
         let emp_offset = (stride / 2).max(1);
-        let emp_step = (m_total / N_EMP_CAND).max(1);
         let mut emp_cands: Vec<usize> = Vec::with_capacity(N_EMP_CAND);
-        let mut c_idx = emp_offset % m_total;
-        while emp_cands.len() < N_EMP_CAND && c_idx < m_total {
-            if stride <= 1 || (c_idx % stride) != 0 {
-                emp_cands.push(c_idx);
+        if m_total > 0 {
+            let n_primary = N_EMP_TARGET.min(m_total);
+            for pass in 0..2usize {
+                for i in 0..n_primary {
+                    if emp_cands.len() >= N_EMP_CAND {
+                        break;
+                    }
+                    let base = (i * m_total) / n_primary;
+                    let shift = if pass == 0 {
+                        emp_offset
+                    } else {
+                        emp_offset + (m_total / (2 * n_primary)).max(1)
+                    };
+                    let mut c_idx = (base + shift) % m_total;
+                    if stride > 1 && (c_idx % stride) == 0 {
+                        c_idx = (c_idx + 1) % m_total;
+                    }
+                    if !emp_cands.contains(&c_idx) {
+                        emp_cands.push(c_idx);
+                    }
+                }
             }
-            c_idx += emp_step;
         }
 
         let mut emp_g_t: Vec<f32> = Vec::with_capacity(N_EMP_TARGET * n);
@@ -3784,8 +4174,8 @@ impl MflmmPreparedState {
                 &mut precond,
                 &emp_g_t,
                 &emp_regs,
-                1e-3,
-                40,
+                5e-4,
+                60,
                 &pool,
                 gpu_panel_arg,
                 CAL_PCG_WORK_BUDGET_BYTES,
@@ -3804,7 +4194,11 @@ impl MflmmPreparedState {
             }
             if w_ratios.len() >= 4 {
                 w_ratios.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                emp_w_opt = Some(w_ratios[w_ratios.len() / 2]);
+                let n_w = w_ratios.len();
+                let trim = (n_w / 10).min((n_w - 1) / 2);
+                let slice = &w_ratios[trim..(n_w - trim)];
+                let mean_w = slice.iter().sum::<f64>() / (slice.len() as f64);
+                emp_w_opt = Some(mean_w);
             }
         }
 
@@ -4281,10 +4675,10 @@ impl MflmmPreparedState {
                     {
                         if m_total <= 2048 {
                             0.0
-                        } else if delta < 0.05 {
-                            6.63
                         } else {
-                            10.83
+                            // Refine all SNPs above P=0.01 (chi2=6.63) so marginal P<0.001 (chi2=10.83)
+                            // boundary crossings are eliminated on large panels.
+                            6.63
                         }
                     } else {
                         f64::INFINITY
@@ -4420,10 +4814,10 @@ impl MflmmPreparedState {
                     {
                         if m_total <= 2048 {
                             0.0
-                        } else if delta < 0.05 || (delta < 0.1 && schur_damped) {
-                            6.63
                         } else {
-                            10.83
+                            // Refine LOCO SNPs above P=0.025 (chi2=5.02) to cover marginal
+                            // P<0.001 (chi2=10.83) boundary variance across chromosome blocks.
+                            5.02
                         }
                     } else {
                         f64::INFINITY
@@ -4722,6 +5116,7 @@ impl MflmmPreparedState {
         iter_sum: 0.0,
         secs: 0.0,
     };
+    let exact_chol_cache = std::cell::RefCell::new(ExactRefineCholeskyCache::new(n, m1));
 
     let flush_pending = |pending_text: &mut Vec<u8>,
                              pending_cands: &mut Vec<PendingCand>,
@@ -4742,23 +5137,60 @@ impl MflmmPreparedState {
         let cand_regions: Vec<usize> = pending_cands.iter().map(|c| c.q).collect();
         let ref_tol = if m_total <= 2048 || delta < 0.1 { 1e-4 } else { 5e-4 };
         let ref_max_iter = if delta < 0.1 { 160 } else { 80 };
-        let (d_exact_vec, avg_it) = batched_loro_pcg_quad_forms(
-            &panel,
-            m1,
-            n,
-            &regions,
-            &q_t_f32,
-            c_eff,
-            delta,
-            precond,
-            pending_cand_g_t,
-            &cand_regions,
-            ref_tol,
-            ref_max_iter,
-            &pool,
-            gpu_panel_arg,
-            48 * 1024 * 1024,
-        )?;
+        let (d_exact_vec, avg_it) = {
+            let mut chol_opt = exact_chol_cache.borrow_mut();
+            if chol_opt.is_enabled() {
+                match chol_opt.solve_quad_forms(
+                    &panel,
+                    m1,
+                    n,
+                    &regions,
+                    q_t_f64,
+                    c_eff,
+                    delta,
+                    pending_cand_g_t,
+                    &cand_regions,
+                    &pool,
+                ) {
+                    Ok(v) => (v, 1.0_f64),
+                    Err(_) => batched_loro_pcg_quad_forms(
+                        &panel,
+                        m1,
+                        n,
+                        &regions,
+                        &q_t_f32,
+                        c_eff,
+                        delta,
+                        precond,
+                        pending_cand_g_t,
+                        &cand_regions,
+                        ref_tol,
+                        ref_max_iter,
+                        &pool,
+                        gpu_panel_arg,
+                        48 * 1024 * 1024,
+                    )?,
+                }
+            } else {
+                batched_loro_pcg_quad_forms(
+                    &panel,
+                    m1,
+                    n,
+                    &regions,
+                    &q_t_f32,
+                    c_eff,
+                    delta,
+                    precond,
+                    pending_cand_g_t,
+                    &cand_regions,
+                    ref_tol,
+                    ref_max_iter,
+                    &pool,
+                    gpu_panel_arg,
+                    48 * 1024 * 1024,
+                )?
+            }
+        };
         refine_stats.secs += t_ref.elapsed().as_secs_f64();
         refine_stats.requested += pending_cands.len();
         refine_stats.iter_sum += avg_it * (pending_cands.len() as f64);
@@ -5178,7 +5610,8 @@ impl MflmmPreparedState {
                                 return None;
                             }
                             let n_obs_f = n_obs as f64;
-                            let sum_g = 2.0 * (c0 as f64) + (c2 as f64);
+                            // Dosage counts allele1 (code 0b11 -> 2, 0b10 -> 1, 0b00 -> 0).
+                            let sum_g = 2.0 * (c3 as f64) + (c2 as f64);
                             let af = sum_g / (2.0 * n_obs_f);
                             let maf = af.min(1.0 - af);
                             if maf < maf_min {
@@ -5189,17 +5622,17 @@ impl MflmmPreparedState {
                                 return None;
                             }
                             let mean = sum_g / n_obs_f;
-                            let sum_sq = 4.0 * (c0 as f64) + (c2 as f64);
+                            let sum_sq = 4.0 * (c3 as f64) + (c2 as f64);
                             let var = (sum_sq / n_obs_f - mean * mean).max(0.0);
                             if !var.is_finite() || var <= 1e-8 {
                                 return None;
                             }
                             let g_ss = var * n_obs_f;
                             let lut4 = [
-                                (2.0 - mean) as f32,
+                                (-mean) as f32,
                                 0.0_f32,
                                 (1.0 - mean) as f32,
-                                (-mean) as f32,
+                                (2.0 - mean) as f32,
                             ];
                             let bim_idx = row_start + local_i;
                             let q = if is_global_mode {
@@ -6084,7 +6517,7 @@ impl MflmmPreparedState {
             m1,
         );
         eprintln!(
-            "mflmm stage timing gpu={} panel_gpu={} n={} m_total={} m_tested={} m1={} regions={} h2={:.3} delta={:.3} nystrom_r={} (build={:.1}ms) pcg_iters=avg:{:.1}/max:{} ({:.2}s) w_tail={:.3} cal_trim={:.3} (lam_raw={:.3}->lam_cal={:.3}) refine={}/{} (fail={}, {:.1}it, {:.2}s) panel={:.2}s vc={:.2}s tail_cal={:.2}s schur_cal={:.2}s scan={:.2}s total={:.2}s",
+            "mflmm stage timing gpu={} panel_gpu={} n={} m_total={} m_tested={} m1={} regions={} h2={:.10} delta={:.10e} nystrom_r={} (build={:.1}ms) pcg_iters=avg:{:.1}/max:{} ({:.2}s) w_tail={:.6} cal_trim={:.6} (lam_raw={:.3}->lam_cal={:.3}) refine={}/{} (fail={}, {:.1}it, {:.2}s) panel={:.2}s vc={:.2}s tail_cal={:.2}s schur_cal={:.2}s scan={:.2}s total={:.2}s",
             gpu_tag,
             panel_gpu_tag,
             n,
@@ -6617,6 +7050,7 @@ mod tests {
 
     #[test]
     fn mflmm_recovers_causal_peak_with_controlled_lambda_gc() {
+        pyo3::Python::initialize();
         let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Generate a synthetic structured PLINK BED dataset (N=200, M=600 across 4 chromosomes)
         // with strong population structure + 1 true causal SNP on chr2.
@@ -6671,9 +7105,9 @@ mod tests {
                         causal_g[i] = g as f64;
                     }
                     let code: u8 = match g {
-                        0 => 0b11,
+                        0 => 0b00,
                         1 => 0b10,
-                        _ => 0b00,
+                        _ => 0b11,
                     };
                     row_bytes[i / 4] |= code << ((i % 4) * 2);
                 }
@@ -6748,6 +7182,7 @@ mod tests {
 
     #[test]
     fn mflmm_global_mode_subset_recovers_causal_peak_and_matches_gpu_cpu() {
+        pyo3::Python::initialize();
         let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let n_fam = 200usize;
         let m = 600usize;
@@ -6798,9 +7233,9 @@ mod tests {
                         causal_g[i] = g as f64;
                     }
                     let code: u8 = match g {
-                        0 => 0b11,
+                        0 => 0b00,
                         1 => 0b10,
-                        _ => 0b00,
+                        _ => 0b11,
                     };
                     row_bytes[i / 4] |= code << ((i % 4) * 2);
                 }
@@ -6821,8 +7256,8 @@ mod tests {
         let out_cpu = tmp_dir.join("sim_cpu.mflmm.tsv");
         let out_gpu = tmp_dir.join("sim_gpu.mflmm.tsv");
 
-        let prev_env = std::env::var("JX_BED2BIT_GPU").ok();
-        std::env::set_var("JX_BED2BIT_GPU", "off");
+        use crate::bed2bit_gpu::{test_gpu_mode, Bed2BitGpuMode};
+        let cpu_mode = test_gpu_mode(Bed2BitGpuMode::Off);
         let sum_cpu = run_mflmm_bed_to_tsv(
             &prefix_str,
             &sample_idx,
@@ -6841,7 +7276,8 @@ mod tests {
         )
         .expect("CPU global mflmm should succeed");
 
-        std::env::set_var("JX_BED2BIT_GPU", "force");
+        drop(cpu_mode);
+        let gpu_mode = test_gpu_mode(Bed2BitGpuMode::Force);
         let gpu_res = run_mflmm_bed_to_tsv(
             &prefix_str,
             &sample_idx,
@@ -6858,11 +7294,7 @@ mod tests {
             200,
             2,
         );
-        if let Some(v) = prev_env {
-            std::env::set_var("JX_BED2BIT_GPU", v);
-        } else {
-            std::env::remove_var("JX_BED2BIT_GPU");
-        }
+        drop(gpu_mode);
 
         assert_eq!(sum_cpu.n_regions, 1);
         assert!(sum_cpu.n_snps_tested >= 500);
@@ -6958,6 +7390,7 @@ mod tests {
 
     #[test]
     fn mflmm_pcg_rejects_zero_iter_and_nonconvergence() {
+        pyo3::Python::initialize();
         let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp_dir = std::env::temp_dir().join(format!(
             "janusx_mflmm_pcg_err_{}",
@@ -6996,9 +7429,9 @@ mod tests {
                 };
                 row[i / 4] |= code << (2 * (i % 4));
                 g_mat[j * n + i] = match code {
-                    0b00 => 2.0,
+                    0b00 => 0.0,
                     0b10 => 1.0,
-                    _ => 0.0,
+                    _ => 2.0,
                 };
             }
             bed.write_all(&row).unwrap();
@@ -7055,6 +7488,7 @@ mod tests {
 
     #[test]
     fn mflmm_small_panel_matches_dense_gls_and_loro_exclusion() {
+        pyo3::Python::initialize();
         // Pure-Rust Cholesky / Gauss-Jordan solver for small N x N SPD matrix V = K + delta I.
         fn solve_dense_linear(a_in: &[f64], b_in: &[f64], n: usize) -> Vec<f64> {
             let mut a = a_in.to_vec();
@@ -7136,9 +7570,9 @@ mod tests {
                 let u2 = (next_u64() % 10_000) as f64 / 10_000.0;
                 let g_cnt = (if u1 < p_alt { 1 } else { 0 }) + (if u2 < p_alt { 1 } else { 0 });
                 let code = match g_cnt {
-                    2 => 0b00,
+                    2 => 0b11,
                     1 => 0b10,
-                    _ => 0b11,
+                    _ => 0b00,
                 };
                 row[i / 4] |= code << (2 * (i % 4));
                 raw_g[j * n + i] = g_cnt as f64;
@@ -7432,6 +7866,7 @@ mod tests {
 
     #[test]
     fn mflmm_default_approx_path_matches_dense_gls_and_tails() {
+        pyo3::Python::initialize();
         fn solve_dense_linear(a_in: &[f64], b_in: &[f64], n: usize) -> Vec<f64> {
             let mut a = a_in.to_vec();
             let mut b = b_in.to_vec();
@@ -7513,9 +7948,9 @@ mod tests {
                 let u2 = (next_u64() % 10_000) as f64 / 10_000.0;
                 let g_cnt = (if u1 < p_alt { 1 } else { 0 }) + (if u2 < p_alt { 1 } else { 0 });
                 let code = match g_cnt {
-                    2 => 0b00,
+                    2 => 0b11,
                     1 => 0b10,
-                    _ => 0b11,
+                    _ => 0b00,
                 };
                 row[i / 4] |= code << (2 * (i % 4));
                 raw_g[j * n + i] = g_cnt as f64;
@@ -7702,6 +8137,7 @@ mod tests {
 
     #[test]
     fn mflmm_null_phenotype_tail_calibration_with_kinship() {
+        pyo3::Python::initialize();
         // Multi-replicate null-phenotype test preserving kinship structure:
         // y ~ N(0, h2 * K_{-chr1} + (1 - h2) * I), verifying chr1 SNPs have well-calibrated
         // lambda_GC and p < 0.05 / p < 0.01 tails on the default approximate LOCO path.
@@ -7743,9 +8179,9 @@ mod tests {
                 let u2 = (next_u64() % 10_000) as f64 / 10_000.0;
                 let g_cnt = (if u1 < p_alt { 1 } else { 0 }) + (if u2 < p_alt { 1 } else { 0 });
                 let code = match g_cnt {
-                    2 => 0b00,
+                    2 => 0b11,
                     1 => 0b10,
-                    _ => 0b11,
+                    _ => 0b00,
                 };
                 row[i / 4] |= code << (2 * (i % 4));
                 raw_g[j * n + i] = g_cnt as f64;
@@ -7859,5 +8295,188 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn mflmm_decode_and_qc_uses_allele1_dosage_direction() {
+        // 4 samples packed into 1 byte: [0b00, 0b10, 0b11, 0b11] -> dosages [0, 1, 2, 2]
+        // mean = 5/4 = 1.25, af(allele1) = 5/8 = 0.625, het = 1/4 = 0.25.
+        let byte: u8 = (0b00) | (0b10 << 2) | (0b11 << 4) | (0b11 << 6);
+        let packed = [byte];
+        let sample_idx = [0usize, 1, 2, 3];
+        let mut out = vec![0.0_f32; 4];
+        let (af, miss, het, var) = decode_and_qc_snp_row(&packed, &sample_idx, 0.0, 1.0, 1.0, &mut out)
+            .expect("row should pass QC");
+        assert!((af - 0.625).abs() < 1e-12, "expected allele1 af=0.625, got {af}");
+        assert!((miss - 0.0).abs() < 1e-12);
+        assert!((het - 0.25).abs() < 1e-12);
+        assert!(var > 0.0);
+        let expected = [-1.25_f32, -0.25_f32, 0.75_f32, 0.75_f32];
+        for (i, (&got, &exp)) in out.iter().zip(expected.iter()).enumerate() {
+            assert!((got - exp).abs() < 1e-6, "centered dosage mismatch at {i}: got={got}, exp={exp}");
+        }
+    }
+
+    #[test]
+    fn exact_refine_cholesky_matches_batched_pcg_global_and_loco() {
+        pyo3::Python::initialize();
+        let n = 64usize;
+        let m1 = 160usize;
+        let delta = 0.75_f64;
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_f32 = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((seed >> 33) as f32) / ((u32::MAX >> 1) as f32);
+            u * 2.0 - 1.0
+        };
+
+        let mut decoded = vec![0.0_f32; m1 * n];
+        let mut row_ss = vec![0.0_f64; m1];
+        for r in 0..m1 {
+            let mut mean = 0.0_f32;
+            for i in 0..n {
+                let v = next_f32();
+                decoded[r * n + i] = v;
+                mean += v;
+            }
+            mean /= n as f32;
+            let mut ss = 0.0_f64;
+            for i in 0..n {
+                let c = decoded[r * n + i] - mean;
+                decoded[r * n + i] = c;
+                ss += (c as f64) * (c as f64);
+            }
+            row_ss[r] = ss;
+        }
+        let panel = PackedPanel {
+            packed: Vec::new(),
+            luts: Vec::new(),
+            row_ss,
+            m1,
+            n,
+            bytes_per_snp: 0,
+            sample_idx: (0..n).collect(),
+            sample_identity: true,
+            decoded_f32: Some(decoded),
+        };
+
+        // Intercept + 1 covariate
+        let mut x_cov = vec![0.0_f64; n];
+        for i in 0..n {
+            x_cov[i] = ((i as f64) / (n as f64) * 6.2831853).sin();
+        }
+        let (q_t_f64, q_t_f32, c_eff) = build_orthonormal_cov_basis(&x_cov, n, 1);
+
+        let k_cands = 12usize;
+        let mut rhs_t = vec![0.0_f32; k_cands * n];
+        for c in 0..k_cands {
+            let row = &mut rhs_t[c * n..(c + 1) * n];
+            for i in 0..n {
+                row[i] = next_f32();
+            }
+            project_out_f32(&q_t_f32, c_eff, n, row);
+        }
+
+        // 1) Global (single region, no exclusions)
+        let global_regions = vec![LoroRegion {
+            chrom: "all".to_string(),
+            pos_end: i32::MAX,
+            panel_start: 0,
+            panel_end: 0,
+        }];
+        let global_rhs_regions = vec![0usize; k_cands];
+        let mut precond: Option<NystromPreconditioner> = None;
+        let (pcg_g, _) = batched_loro_pcg_quad_forms(
+            &panel,
+            m1,
+            n,
+            &global_regions,
+            &q_t_f32,
+            c_eff,
+            delta,
+            &mut precond,
+            &rhs_t,
+            &global_rhs_regions,
+            1e-6,
+            200,
+            &None,
+            None,
+            16 * 1024 * 1024,
+        )
+        .unwrap();
+        let mut chol_g = ExactRefineCholeskyCache::new(n, m1);
+        assert!(chol_g.is_enabled());
+        let direct_g = chol_g
+            .solve_quad_forms(
+                &panel,
+                m1,
+                n,
+                &global_regions,
+                &q_t_f64,
+                c_eff,
+                delta,
+                &rhs_t,
+                &global_rhs_regions,
+                &None,
+            )
+            .unwrap();
+        for c in 0..k_cands {
+            let rel = (direct_g[c] - pcg_g[c]).abs() / pcg_g[c].abs().max(1e-12);
+            assert!(rel < 1e-4, "global quad mismatch at {c}: direct={} pcg={} rel={rel}", direct_g[c], pcg_g[c]);
+        }
+
+        // 2) LOCO (2 regions with panel exclusions)
+        let loco_regions = vec![
+            LoroRegion {
+                chrom: "1".to_string(),
+                pos_end: i32::MAX,
+                panel_start: 0,
+                panel_end: 80,
+            },
+            LoroRegion {
+                chrom: "2".to_string(),
+                pos_end: i32::MAX,
+                panel_start: 80,
+                panel_end: 160,
+            },
+        ];
+        let loco_rhs_regions: Vec<usize> = (0..k_cands).map(|c| c % 2).collect();
+        let (pcg_l, _) = batched_loro_pcg_quad_forms(
+            &panel,
+            m1,
+            n,
+            &loco_regions,
+            &q_t_f32,
+            c_eff,
+            delta,
+            &mut precond,
+            &rhs_t,
+            &loco_rhs_regions,
+            1e-6,
+            200,
+            &None,
+            None,
+            16 * 1024 * 1024,
+        )
+        .unwrap();
+        let mut chol_l = ExactRefineCholeskyCache::new(n, m1);
+        let direct_l = chol_l
+            .solve_quad_forms(
+                &panel,
+                m1,
+                n,
+                &loco_regions,
+                &q_t_f64,
+                c_eff,
+                delta,
+                &rhs_t,
+                &loco_rhs_regions,
+                &None,
+            )
+            .unwrap();
+        for c in 0..k_cands {
+            let rel = (direct_l[c] - pcg_l[c]).abs() / pcg_l[c].abs().max(1e-12);
+            assert!(rel < 1e-4, "LOCO quad mismatch at {c}: direct={} pcg={} rel={rel}", direct_l[c], pcg_l[c]);
+        }
     }
 }

@@ -119,7 +119,7 @@ pub(crate) fn ixx_from_x_qr(x_flat: &[f64], n: usize, q0: usize) -> Result<Vec<f
 pub(crate) struct LmQrProjection {
     q: Vec<f64>,
     q_f32: Vec<f32>,
-    qty: Vec<f64>,
+    y_resid: Vec<f64>,
     rss0: f64,
     rank: usize,
     n: usize,
@@ -204,25 +204,23 @@ impl LmQrProjection {
                 q[i * rank + j] = qv[i];
             }
         }
-        let mut qty = vec![0.0_f64; rank];
-        for j in 0..rank {
-            let mut acc = 0.0_f64;
-            for i in 0..n {
-                acc += q[i * rank + j] * y[i];
+        // Two-pass Modified Gram-Schmidt residualization in f64 ensures exact shift invariance
+        // even when |mean(y)| >> sd(y), preventing f32 cancellation in downstream g^T (M_X y).
+        let mut y_resid = y.to_vec();
+        for _ in 0..2 {
+            for qv in q_cols.iter() {
+                let coeff = dot(&y_resid, qv);
+                if coeff != 0.0 {
+                    for i in 0..n {
+                        y_resid[i] -= coeff * qv[i];
+                    }
+                }
             }
-            qty[j] = acc;
         }
-        let mut y_resid = vec![0.0_f64; n];
-        for i in 0..n {
-            let mut fitted = 0.0_f64;
-            for j in 0..rank {
-                fitted += q[i * rank + j] * qty[j];
-            }
-            let value = y[i] - fitted;
+        for &value in y_resid.iter() {
             if !value.is_finite() {
                 return Err("LM QR residualization produced non-finite values".to_string());
             }
-            y_resid[i] = value;
         }
         let rss0 = y_resid.iter().map(|v| v * v).sum::<f64>();
         if !rss0.is_finite() {
@@ -232,7 +230,7 @@ impl LmQrProjection {
         Ok(Self {
             q,
             q_f32,
-            qty,
+            y_resid,
             rss0,
             rank,
             n,
@@ -247,6 +245,11 @@ impl LmQrProjection {
     #[inline]
     pub(crate) fn q_f32(&self) -> &[f32] {
         self.q_f32.as_slice()
+    }
+
+    #[inline]
+    pub(crate) fn y_resid(&self) -> &[f64] {
+        self.y_resid.as_slice()
     }
 
     #[inline]
@@ -632,12 +635,12 @@ fn lm_assoc_from_projection_residual(
 #[inline]
 fn lm_assoc_from_qr_projection_raw(
     qg: &[f64],
-    gy_raw: f64,
+    gy_resid: f64,
     ss: f64,
     ctx: &LmQrProjection,
 ) -> [f64; 5] {
     debug_assert_eq!(qg.len(), ctx.rank);
-    let gy_resid = gy_raw - dot(qg, &ctx.qty);
+    // RHS column 0 carries y_resid = M_X y, so g^T y_resid == (M_X g)^T y directly.
     lm_assoc_from_projection_residual_opt_plrt(qg, gy_resid, ss, ctx.rss0, ctx.n, ctx.rank, false)
 }
 
@@ -1740,7 +1743,7 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
     let q_rank = qr_ctx.rank;
     let rhs_cols = q_rank.saturating_add(1);
     let rhs_f32 = pack_lm_scan_rhs_f32(
-        y_raw,
+        qr_ctx.y_resid(),
         if q_rank > 0 {
             Some(qr_ctx.q_f32.as_slice())
         } else {
@@ -3422,7 +3425,7 @@ pub fn lm_stream_bed_to_tsv(
             )));
         }
         let rhs_add_f32 =
-            pack_lm_scan_rhs_f32(y_raw.as_slice(), Some(qr_ctx.q_f32.as_slice()), q_rank)
+            pack_lm_scan_rhs_f32(qr_ctx.y_resid(), Some(qr_ctx.q_f32.as_slice()), q_rank)
                 .map_err(PyRuntimeError::new_err)?;
         let out_tsv_path = out_tsv.clone();
         return py.detach(move || -> PyResult<(usize, usize)> {
@@ -3606,10 +3609,9 @@ pub fn lm_pgen_to_tsv_f32<'py>(
     let qr_ctx =
         LmQrProjection::from_design(x_flat.as_ref(), y, n, q0).map_err(PyRuntimeError::new_err)?;
     let q_rank = qr_ctx.rank;
-    let y_raw = y.to_vec();
     let rhs_add_cols = q_rank.saturating_add(1);
     let rhs_add_f32 = pack_lm_scan_rhs_f32(
-        y_raw.as_slice(),
+        qr_ctx.y_resid(),
         if q_rank > 0 {
             Some(qr_ctx.q_f32.as_slice())
         } else {
@@ -4436,8 +4438,13 @@ pub fn lm_stream_bed_segments_compact_to_tsv<'py>(
         )));
     }
 
-    let y_raw = y_slice.to_vec();
-    let yy = y_raw.iter().map(|v| v * v).sum::<f64>();
+    // Residualize y against x_base in f64 before f32 scanning: since col(x_base) is a subset
+    // of every compact context X_c, M_{X_c} y == M_{X_c} y_base_resid identically without
+    // large-mean cancellation.
+    let base_qr = LmQrProjection::from_design(x_base_flat.as_ref(), y_slice, n, base_cols)
+        .map_err(PyRuntimeError::new_err)?;
+    let y_base_resid = base_qr.y_resid().to_vec();
+    let yy = y_base_resid.iter().map(|v| v * v).sum::<f64>();
     let q_all = base_cols.saturating_add(qtn_cols);
     if let Some(cb) = setup_callback.as_ref() {
         cb.call1(
@@ -4467,7 +4474,7 @@ pub fn lm_stream_bed_segments_compact_to_tsv<'py>(
     let xty_all = lm_stage2_xty_from_design(
         x_base_flat.as_ref(),
         qtn_flat.as_ref(),
-        y_raw.as_slice(),
+        y_base_resid.as_slice(),
         n,
         base_cols,
         qtn_cols,
@@ -4505,7 +4512,7 @@ pub fn lm_stream_bed_segments_compact_to_tsv<'py>(
     py.detach(move || -> PyResult<(usize, usize)> {
         lm_stream_bed_segments_compact_windowed_unified(
             norm_prefix.as_str(),
-            y_raw.as_slice(),
+            y_base_resid.as_slice(),
             x_all_f32.as_slice(),
             q_all,
             compact_contexts.as_slice(),
@@ -5541,5 +5548,63 @@ mod async_lm_tsv_tests {
              1\t10\trs1\tA\tG\t0.1235\t0.1000\t0.2500\t0.1250\t4.0000e0\t3.0000e-2\n"
         );
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn lm_qr_projection_is_invariant_to_large_phenotype_translation() {
+        use super::{lm_assoc_from_qr_projection_raw, pack_lm_scan_rhs_f32, LmQrProjection};
+
+        let n = 400usize;
+        let q0 = 3usize;
+        let mut x = vec![0.0_f64; n * q0];
+        let mut g = vec![0.0_f32; n];
+        let mut y_base = vec![0.0_f64; n];
+        for i in 0..n {
+            let t = (i as f64) / (n as f64);
+            x[i * q0] = 1.0;
+            x[i * q0 + 1] = (t * 6.2831853).sin();
+            x[i * q0 + 2] = (t * 12.5663706).cos();
+            let gi = ((i * 7 + 3) % 3) as f64 - 1.0;
+            g[i] = gi as f32;
+            y_base[i] = 75.0 + 0.35 * gi + 0.8 * x[i * q0 + 1] - 0.4 * x[i * q0 + 2] + 0.2 * ((i % 5) as f64 - 2.0);
+        }
+        let y_shift_small: Vec<f64> = y_base.iter().map(|v| v - 70.0).collect();
+        let y_shift_large: Vec<f64> = y_base.iter().map(|v| v + 100_000.0).collect();
+
+        let eval = |y: &[f64]| -> [f64; 5] {
+            let ctx = LmQrProjection::from_design(&x, y, n, q0).unwrap();
+            let rhs = pack_lm_scan_rhs_f32(ctx.y_resid(), Some(ctx.q_f32()), ctx.rank()).unwrap();
+            let rhs_cols = ctx.rank() + 1;
+            let mut gy_f32 = 0.0_f32;
+            let mut qg = vec![0.0_f64; ctx.rank()];
+            let mut ss = 0.0_f64;
+            for i in 0..n {
+                let gi = g[i];
+                gy_f32 += gi * rhs[i * rhs_cols];
+                for k in 0..ctx.rank() {
+                    qg[k] += (gi * rhs[i * rhs_cols + 1 + k]) as f64;
+                }
+                ss += (gi as f64) * (gi as f64);
+            }
+            lm_assoc_from_qr_projection_raw(&qg, gy_f32 as f64, ss, &ctx)
+        };
+
+        let s0 = eval(&y_base);
+        let s1 = eval(&y_shift_small);
+        let s2 = eval(&y_shift_large);
+        for idx in 0..4 {
+            assert!(
+                (s0[idx] - s1[idx]).abs() < 1e-10,
+                "shift -70 mismatch at idx={idx}: base={} shifted={}",
+                s0[idx],
+                s1[idx]
+            );
+            assert!(
+                (s0[idx] - s2[idx]).abs() < 1e-9,
+                "shift +1e5 mismatch at idx={idx}: base={} shifted={}",
+                s0[idx],
+                s2[idx]
+            );
+        }
     }
 }

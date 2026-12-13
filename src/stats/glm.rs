@@ -45,6 +45,7 @@ use crate::gfcore;
 use crate::gfcore::{BimChunkReader, RawBimChunk};
 use crate::gfreader::{
     build_sample_selection, count_packed_row_counts,
+    count_packed_row_counts_selected_prevalidated,
     count_packed_row_counts_selected_with_excluded, evaluate_packed_snp_qc,
 };
 use crate::gload::WindowedBedMatrix;
@@ -1734,7 +1735,6 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
 
     let decode_plan = AdditiveDecodePlan::from_sample_indices(n_samples_full, sample_indices);
     let sample_identity = decode_plan.sample_identity();
-    let use_selected = !sample_identity;
     let selected_excluded_sample_indices = decode_plan.selected_excluded_sample_indices();
     let sample_subset_plan = decode_plan.subset_decode_plan();
     let dense_subset_pos = decode_plan.dense_subset_pos();
@@ -1894,16 +1894,13 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
         let n_chunk_rows = chunk_end.saturating_sub(chunk_start);
         let eval_row_qc = |local_idx: usize| -> Option<LmUnifiedSnpCounts> {
             let row = &chunk_packed[local_idx * bytes_per_snp..(local_idx + 1) * bytes_per_snp];
-            let (missing, het, hom_alt) = if use_selected {
-                count_packed_row_counts_selected_with_excluded(
-                    row,
-                    n_samples_full,
-                    sample_indices,
-                    selected_excluded_sample_indices,
-                )
-            } else {
-                count_packed_row_counts(row, n_samples_full)
-            };
+            let (missing, het, hom_alt) = count_packed_row_counts_selected_prevalidated(
+                row,
+                n_samples_full,
+                sample_indices,
+                selected_excluded_sample_indices,
+                sample_identity,
+            );
             let qc = evaluate_packed_snp_qc(
                 missing,
                 het,

@@ -421,6 +421,10 @@ def emit_cv_fold_table(
             best="Best",
         )
     )
+    method_fold_counts: dict[str, int] = {}
+    for row in all_rows:
+        m_name_cnt = str(_unpack_fold_row(row)[0])
+        method_fold_counts[m_name_cnt] = method_fold_counts.get(m_name_cnt, 0) + 1
     for idx, row in enumerate(all_rows):
         m_name, fold_id, pear, spear, r2, pve, t_fold, mse, mae = _unpack_fold_row(row)
         is_best = int(best_row_idx_by_fold.get(int(fold_id), -1)) == int(idx)
@@ -433,13 +437,36 @@ def emit_cv_fold_table(
                 shared_folds = m_res.get("cv_shared_folds", None)
                 if isinstance(shared_folds, (list, tuple, set)) and int(fold_id) in {int(x) for x in shared_folds}:
                     is_shared_cv = True
+        display_t_fold = float(t_fold)
+        if is_shared_cv and isinstance(m_res, dict):
+            amortized: float | None = None
+            jpcg = m_res.get("joint_pcg_summary", None)
+            if isinstance(jpcg, dict):
+                try:
+                    j_sec = float(jpcg.get("elapsed_sec", float("nan")))
+                    j_tasks = int(jpcg.get("tasks", 0) or 0)
+                    if math.isfinite(j_sec) and j_sec >= 0.0 and j_tasks > 0:
+                        post_sec = float(t_fold) if math.isfinite(float(t_fold)) and float(t_fold) >= 0.0 else 0.0
+                        amortized = j_sec / float(j_tasks) + post_sec
+                except Exception:
+                    amortized = None
+            if amortized is None:
+                try:
+                    cv_sec = float(m_res.get("elapsed_cv_sec", float("nan")))
+                    n_m_folds = int(method_fold_counts.get(str(m_name), 0))
+                    if math.isfinite(cv_sec) and cv_sec >= 0.0 and n_m_folds > 0:
+                        amortized = cv_sec / float(n_m_folds)
+                except Exception:
+                    amortized = None
+            if amortized is not None and math.isfinite(amortized):
+                display_t_fold = amortized
         row_data = dict(
             fold=int(fold_id),
             method=method_display_map.get(str(m_name), str(m_name)),
             pear=_fmt_num(float(pear), digits=3),
             spear=_fmt_num(float(spear), digits=3),
             r2=_fmt_num(float(r2), digits=3),
-            time=("shared" if is_shared_cv else _fmt_num(float(t_fold), digits=3)),
+            time=_fmt_num(float(display_t_fold), digits=3),
             best=("*" if is_best else ""),
             mse=_fmt_num(float(mse), digits=6),
             mae=_fmt_num(float(mae), digits=6),

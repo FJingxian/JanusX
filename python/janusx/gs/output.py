@@ -220,6 +220,11 @@ def emit_method_stage_lines(
     log_success: SuccessLogger,
     cv_terminal_emitted: bool = False,
     stages_terminal_emitted: bool = False,
+    cv_shared_solve: bool = False,
+    fit_shared_solve: bool = False,
+    predict_shared_solve: bool = False,
+    joint_pcg_elapsed_sec: float | None = None,
+    joint_pcg_tasks: int | None = None,
 ) -> None:
     def emit(message: str, *, terminal_message: str | None = None, file_only=False):
         formatted_message = format_completion(message)
@@ -237,6 +242,18 @@ def emit_method_stage_lines(
                 force_color=stdout_is_tty(),
             )
 
+    if joint_pcg_elapsed_sec is not None and math.isfinite(float(joint_pcg_elapsed_sec)):
+        jpcg_elapsed = format_elapsed(float(max(0.0, float(joint_pcg_elapsed_sec))))
+        if joint_pcg_tasks is not None and int(joint_pcg_tasks) > 0:
+            jpcg_detail = f"{int(joint_pcg_tasks)} tasks | {jpcg_elapsed}"
+        else:
+            jpcg_detail = jpcg_elapsed
+        emit(
+            f"Joint PCG ...Finished [{jpcg_detail}]",
+            terminal_message=f"Joint PCG ...Finished [{jpcg_detail}]",
+            file_only=stages_terminal_emitted,
+        )
+
     if cv_skipped:
         total_sec = float(total_elapsed_sec) if total_elapsed_sec is not None else 0.0
         if not math.isfinite(total_sec):
@@ -249,7 +266,11 @@ def emit_method_stage_lines(
         )
     elif cv_folds is not None and int(cv_folds) > 0:
         total = int(max(1, int(cv_folds)))
-        elapsed_text = format_elapsed(float(cv_elapsed_sec) if math.isfinite(float(cv_elapsed_sec)) else 0.0)
+        elapsed_text = (
+            "shared solve"
+            if bool(cv_shared_solve)
+            else format_elapsed(float(cv_elapsed_sec) if math.isfinite(float(cv_elapsed_sec)) else 0.0)
+        )
         bar_w = max(
             12,
             min(
@@ -273,6 +294,12 @@ def emit_method_stage_lines(
                 terminal_message=f"Fitting ...Skipped [{format_elapsed(0.0)}]",
                 file_only=stages_terminal_emitted,
             )
+        elif bool(fit_shared_solve):
+            emit(
+                "Fit ...Finished [shared solve]",
+                terminal_message="Fitting ...Finished [shared solve]",
+                file_only=stages_terminal_emitted,
+            )
         else:
             fit_sec = float(fit_elapsed_sec) if math.isfinite(float(fit_elapsed_sec)) else 0.0
             emit(
@@ -286,6 +313,12 @@ def emit_method_stage_lines(
             emit(
                 f"Predict ...Skipped [{format_elapsed(0.0)}]",
                 terminal_message=f"Predicting ...Skipped [{format_elapsed(0.0)}]",
+                file_only=stages_terminal_emitted,
+            )
+        elif bool(predict_shared_solve):
+            emit(
+                "Predict ...Finished [shared solve]",
+                terminal_message="Predicting ...Finished [shared solve]",
                 file_only=stages_terminal_emitted,
             )
         else:
@@ -339,7 +372,6 @@ def emit_cv_fold_table(
     extended_metrics: bool = False,
     section_title: str | None = None,
 ) -> None:
-    del method_result_map
     if section_title is not None and str(section_title).strip() != "":
         logger.info(str(section_title))
     logger.info("-" * (92 if extended_metrics else 60))
@@ -392,13 +424,22 @@ def emit_cv_fold_table(
     for idx, row in enumerate(all_rows):
         m_name, fold_id, pear, spear, r2, pve, t_fold, mse, mae = _unpack_fold_row(row)
         is_best = int(best_row_idx_by_fold.get(int(fold_id), -1)) == int(idx)
+        m_res = method_result_map.get(str(m_name)) if isinstance(method_result_map, dict) else None
+        is_shared_cv = False
+        if isinstance(m_res, dict):
+            if bool(m_res.get("cv_shared_solve", False)):
+                is_shared_cv = True
+            else:
+                shared_folds = m_res.get("cv_shared_folds", None)
+                if isinstance(shared_folds, (list, tuple, set)) and int(fold_id) in {int(x) for x in shared_folds}:
+                    is_shared_cv = True
         row_data = dict(
             fold=int(fold_id),
             method=method_display_map.get(str(m_name), str(m_name)),
             pear=_fmt_num(float(pear), digits=3),
             spear=_fmt_num(float(spear), digits=3),
             r2=_fmt_num(float(r2), digits=3),
-            time=_fmt_num(float(t_fold), digits=3),
+            time=("shared" if is_shared_cv else _fmt_num(float(t_fold), digits=3)),
             best=("*" if is_best else ""),
             mse=_fmt_num(float(mse), digits=6),
             mae=_fmt_num(float(mae), digits=6),

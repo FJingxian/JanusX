@@ -8,6 +8,7 @@ import re
 import time
 from functools import wraps
 
+from janusx.script._common.config_render import is_verbose_debug
 from janusx.script._common.progress import (
     ProgressAdapter,
     _emit_to_file_handlers,
@@ -74,6 +75,8 @@ class GSProgressLog:
         self.search_total = None
         self.search_stage = "Search"
         self.states = {}
+        self._shared_solve_seen = False
+        self._local_joint_pcg_seen = False
         if start_method:
             self.update("Method", status="started")
 
@@ -87,7 +90,7 @@ class GSProgressLog:
             self.states[stage] = state
         if state["closed"]:
             return
-        terminal = status in {"finished", "skipped", "failed"}
+        terminal = status in {"finished", "skipped", "failed", "shared solve"}
         enabled = os.environ.get("JX_GS_PROGRESS", "1").strip().lower() in {"1", "true", "yes", "on"}
         if status == "running" and (not enabled or now - state["last"] < self.interval):
             return
@@ -108,10 +111,13 @@ class GSProgressLog:
                         remaining = format_elapsed(elapsed * (total - done) / done)
             else:
                 count = f" done={done:,}"
-        line = (
-            f"GS [{self.trait}] {self.model:<10} {stage:<7}{count}"
-            f" | elapsed={format_elapsed(elapsed)} ETA={remaining} {status}"
-        )
+        if status == "shared solve":
+            line = f"GS [{self.trait}] {self.model:<10} {stage:<7}{count} | shared solve"
+        else:
+            line = (
+                f"GS [{self.trait}] {self.model:<10} {stage:<7}{count}"
+                f" | elapsed={format_elapsed(elapsed)} ETA={remaining} {status}"
+            )
         if self._file_only:
             _emit_to_file_handlers(self.logger, logging.INFO, line)
         else:
@@ -124,11 +130,21 @@ class GSProgressLog:
     def wrap_stage(self, hook):
         def callback(event, payload):
             stage, _, action = str(event).rpartition("_")
-            if stage in {"cv", "fit", "predict"} and action in {"start", "end"}:
+            if stage in {"cv", "fit", "predict", "joint_pcg"} and action in {"start", "end"}:
                 if action == "start" and self.search_stage in self.states and not self.states[self.search_stage]["closed"]:
                     self.update(self.search_stage, done=self.search_done, total=self.search_total, status="finished")
-                name = {"cv": "CV", "fit": "Fit", "predict": "Predict"}[stage]
-                status = "started" if action == "start" else ("skipped" if payload.get("skipped") else "finished")
+                name = {"cv": "CV", "fit": "Fit", "predict": "Predict", "joint_pcg": "Joint PCG"}[stage]
+                if stage == "joint_pcg" and action == "end" and not payload.get("skipped"):
+                    self._local_joint_pcg_seen = True
+                if action == "start":
+                    status = "started"
+                elif payload.get("skipped"):
+                    status = "skipped"
+                elif payload.get("shared_solve"):
+                    self._shared_solve_seen = True
+                    status = "shared solve"
+                else:
+                    status = "finished"
                 self.update(name, done=self.cv_done if stage == "cv" else None,
                             total=self.folds if stage == "cv" else None, status=status)
             if hook is not None:
@@ -161,8 +177,8 @@ class GSProgressLog:
 
     def wrap_iterations(self, hook):
         def callback(event, payload):
-            # PCG iteration limits are ceilings, not a known amount of work.
-            if event in {"pcg_start", "pcg_iter", "pcg_end"}:
+            # Suppress noisy per-fold/per-iter PCG lines in .log unless -v verbose debug is enabled.
+            if is_verbose_debug() and event in {"pcg_start", "pcg_iter", "pcg_end"}:
                 self.update("PCG", done=payload.get("iter", payload.get("iters", 0)),
                             status="started" if event == "pcg_start" else "finished" if event == "pcg_end" else "running",
                             eta=False)
@@ -176,7 +192,13 @@ class GSProgressLog:
                 # A successful method return closes stages without inventing counts.
                 self.update(stage, status="failed" if failed else "finished")
         if "Method" in self.states:
-            self.update("Method", status="failed" if failed else "finished")
+            if failed:
+                method_status = "failed"
+            elif self._shared_solve_seen and not self._local_joint_pcg_seen:
+                method_status = "shared solve"
+            else:
+                method_status = "finished"
+            self.update("Method", status=method_status)
 
 
 def trace_preparation(stage, *, counted=False):

@@ -149,11 +149,16 @@ from janusx.script._common.config_render import (
     emit_command_to_log,
     emit_report_banner as _common_emit_report_banner,
     emit_report_block as _common_emit_report_block,
+    build_repro_log_rows,
     emit_report_kv as _common_emit_report_kv,
     emit_report_major_section as _common_emit_report_major_section,
     format_cli_invocation_command as _common_format_cli_invocation_command,
     format_config_value_for_display,
+    is_verbose_debug,
     resolve_runtime_limit_displays,
+    set_verbose_debug,
+    should_display_device,
+    should_display_vram,
 )
 from janusx.script._common.cli_args import (
     add_common_device_arg,
@@ -166,6 +171,7 @@ from janusx.script._common.cli_args import (
     add_common_variant_filter_args,
     dev_help_requested,
     format_gpu_device_tag,
+    is_explicit_accelerator_device,
     parse_trait_selector_specs,
     resolve_common_runtime,
     resolve_trait_selectors,
@@ -374,7 +380,34 @@ def _rrblup_vc_method_display(name: object) -> str:
         return "GRMreml"
     if norm == "fastreml":
         return "FaSTreml"
+    if norm in {"fixed", "manual"}:
+        return "fixed"
     return txt
+
+
+def _resolve_rrblup_vc_method_display(
+    rr_state: typing.Mapping[str, typing.Any] | None,
+) -> str:
+    """Resolve true variance-component estimator label without defaulting to GRMreml."""
+    if not isinstance(rr_state, typing.Mapping):
+        return ""
+    vc_method = str(rr_state.get("lambda_vc_method", "")).strip()
+    if vc_method != "":
+        return _rrblup_vc_method_display(vc_method)
+    lam_src = str(rr_state.get("lambda_source", "")).strip().lower()
+    if lam_src == "":
+        return ""
+    if lam_src.startswith("he"):
+        return "HE"
+    if "fast_reml" in lam_src or lam_src == "reml_exact_fast":
+        return "FaSTreml"
+    if "subsample" in lam_src:
+        return "Sub/REML"
+    if "grm_reml" in lam_src or "grmreml" in lam_src or lam_src == "reml_exact_snp":
+        return "GRMreml"
+    if lam_src in {"manual", "fixed"} or lam_src.endswith("_fallback_manual"):
+        return "fixed"
+    return ""
 
 
 def _gblup_vc_method_display(name: object) -> str:
@@ -455,11 +488,12 @@ def _emit_gs_resource_report(
         "Peak RSS",
         _format_debug_bytes(resource_metrics.get("peak_rss_bytes")),
     )
-    _emit_report_kv(
-        report_logger,
-        "Peak VMS",
-        _format_debug_bytes(resource_metrics.get("peak_vms_bytes")),
-    )
+    if _GS_DEBUG_STAGE:
+        _emit_report_kv(
+            report_logger,
+            "Peak VMS (virtual)",
+            _format_debug_bytes(resource_metrics.get("peak_vms_bytes")),
+        )
     peak_footprint_bytes = resource_metrics.get("peak_footprint_bytes")
     _emit_report_kv(
         report_logger,
@@ -588,8 +622,7 @@ def _gs_route_budget_bytes(
 
 
 def _debug_malloc_trim_enabled() -> bool:
-    raw = str(os.getenv("JX_GS_DEBUG_MALLOC_TRIM", "0")).strip().lower()
-    return raw in {"1", "true", "yes", "on", "y"}
+    return bool(_GS_DEBUG_STAGE or is_verbose_debug())
 
 
 def _maybe_linux_malloc_trim() -> tuple[bool, int | None, int | None, str]:
@@ -3699,7 +3732,7 @@ def _env_truthy(name: str, default: str = "0") -> bool:
     return v in {"1", "true", "yes", "y", "on"}
 
 
-_GS_DEBUG_STAGE = _env_truthy("JX_GS_DEBUG_STAGE", "0")
+_GS_DEBUG_STAGE = False
 _GS_AUTO_MEM_GBLUP_BLOCK_ROWS = 4096
 _GS_AUTO_MEM_PCG_BLOCK_ROWS = 4096
 _GS_AUTO_MEM_EXACT_SAMPLE_BLOCK = 2048
@@ -11558,7 +11591,7 @@ def _run_method_task(
                 bayes_cv_shared_r2 = float("nan")
 
     rrblup_cv_reuse_enabled = bool(method == "rrBLUP" and cv_splits is not None)
-    rrblup_cv_selected: dict[str, float] | None = None
+    rrblup_cv_selected: dict[str, typing.Any] | None = None
     packed_payload = (
         typing.cast(dict[str, typing.Any], packed_ctx)
         if _looks_like_packed_payload(packed_ctx)
@@ -11972,12 +12005,19 @@ def _run_method_task(
     rrblup_batch_precomputed: dict[tuple[str, int], tuple] = {}
     fold1_lambda_auto_precomputed: dict[str, typing.Any] | None = None
     final_lambda_auto_precomputed: dict[str, typing.Any] | None = None
+    rrblup_multi_trait_shared = False
+    rrblup_wave_summary: dict[str, typing.Any] | None = None
+    rrblup_joint_pcg_summary: dict[str, typing.Any] | None = None
     if method == "rrBLUP" and isinstance(packed_method_ctx, dict):
         _mt_pre = packed_method_ctx.get("__rrblup_multi_trait_precomputed__", None)
         if isinstance(_mt_pre, dict):
             _mt_batch_map = _mt_pre.get("batch_precomputed", None)
             if isinstance(_mt_batch_map, dict) and len(_mt_batch_map) > 0:
                 rrblup_batch_precomputed.update(_mt_batch_map)
+                rrblup_multi_trait_shared = True
+            _mt_wave = _mt_pre.get("wave_summary", None)
+            if isinstance(_mt_wave, dict):
+                rrblup_wave_summary = dict(_mt_wave)
             _mt_lam_info = _mt_pre.get("lambda_auto_info", None)
             _mt_sel_lam = _mt_pre.get("selected_lambda_raw", None)
             if cv_splits is not None:
@@ -11985,6 +12025,13 @@ def _run_method_task(
                     fold1_lambda_auto_precomputed = dict(_mt_lam_info)
                 if _mt_sel_lam is not None and np.isfinite(float(_mt_sel_lam)):
                     rrblup_cv_selected = {"lambda_value": float(_mt_sel_lam)}
+                    if isinstance(_mt_lam_info, dict):
+                        _vc_m = str(_mt_lam_info.get("vc_method", "")).strip()
+                        _vc_s = str(_mt_lam_info.get("strategy", "")).strip()
+                        if _vc_m:
+                            rrblup_cv_selected["lambda_vc_method"] = _vc_m
+                        if _vc_s:
+                            rrblup_cv_selected["lambda_source"] = _vc_s
             else:
                 if isinstance(_mt_lam_info, dict):
                     final_lambda_auto_precomputed = dict(_mt_lam_info)
@@ -12199,6 +12246,9 @@ def _run_method_task(
                 )
                 batch_kwargs["row_mean"] = rm_b
                 batch_kwargs["row_inv_sd"] = ri_b
+            nonlocal rrblup_joint_pcg_summary
+            _emit_stage("joint_pcg_start", method=str(method), tasks=int(len(task_keys)))
+            t_jpcg_begin = time.monotonic()
             with runtime_thread_stage(
                 blas_threads=int(pcg_thread_spec_b["blas_threads"]),
                 rayon_threads=int(pcg_thread_spec_b["rayon_threads"]),
@@ -12212,13 +12262,30 @@ def _run_method_task(
                     lam_list,
                     **batch_kwargs,
                 )
+            jpcg_elapsed = float(max(0.0, time.monotonic() - t_jpcg_begin))
             if len(batch_outs) == len(task_keys):
                 for key_b, item_b in zip(task_keys, batch_outs):
                     rrblup_batch_precomputed[key_b] = tuple(item_b)
+                _emit_stage(
+                    "joint_pcg_end",
+                    method=str(method),
+                    tasks=int(len(task_keys)),
+                    elapsed=jpcg_elapsed,
+                )
+                rrblup_joint_pcg_summary = {
+                    "scope": "single_trait",
+                    "tasks": int(len(task_keys)),
+                    "folds": sorted(int(fid) for (kind, fid) in task_keys if kind == "fold"),
+                    "includes_final_fit": bool(("final", 0) in rrblup_batch_precomputed),
+                    "elapsed_sec": float(jpcg_elapsed),
+                }
+            else:
+                _emit_stage("joint_pcg_end", method=str(method), skipped=True)
         except Exception as ex:
             rrblup_batch_precomputed.clear()
             if isinstance(ex, (MemoryError, RuntimeError)):
                 raise _PcgBatchFailure(str(ex)) from ex
+            _emit_stage("joint_pcg_end", method=str(method), skipped=True)
             if _GS_DEBUG_STAGE:
                 print(
                     f"[GS-DEBUG] rrBLUP PCG batch precompute fallback: {ex}",
@@ -12321,6 +12388,12 @@ def _run_method_task(
                             )
                             fold1_lambda_auto_precomputed = dict(lam_info_pre)
                             rrblup_cv_selected = {"lambda_value": float(sel_lam_f1)}
+                            _vc_m_pre = str(lam_info_pre.get("vc_method", "")).strip()
+                            _vc_s_pre = str(lam_info_pre.get("strategy", "")).strip()
+                            if _vc_m_pre:
+                                rrblup_cv_selected["lambda_vc_method"] = _vc_m_pre
+                            if _vc_s_pre:
+                                rrblup_cv_selected["lambda_source"] = _vc_s_pre
                             if _GS_DEBUG_STAGE:
                                 print(
                                     "[GS-DEBUG] rrBLUP CV full-batch reuse armed "
@@ -12659,6 +12732,12 @@ def _run_method_task(
                         and sel_lam >= 0.0
                     ):
                         rrblup_cv_selected = {"lambda_value": float(sel_lam)}
+                        _vc_m_f = str(rr_state_call.get("lambda_vc_method", "")).strip()
+                        _vc_s_f = str(rr_state_call.get("lambda_source", "")).strip()
+                        if _vc_m_f:
+                            rrblup_cv_selected["lambda_vc_method"] = _vc_m_f
+                        if _vc_s_f:
+                            rrblup_cv_selected["lambda_source"] = _vc_s_f
                         if _GS_DEBUG_STAGE:
                             print(
                                 "[GS-DEBUG] rrBLUP CV reuse armed "
@@ -12733,6 +12812,8 @@ def _run_method_task(
                             "solver_requested": str(solver_req_fold),
                             "solver_effective": str(solver_eff_fold),
                             "solver_fallback_reason": str(solver_reason_fold),
+                            "lambda_vc_method": str(rr_state_call.get("lambda_vc_method", "")).strip(),
+                            "lambda_source": str(rr_state_call.get("lambda_source", "")).strip(),
                             "pve_mode": str(rr_cfg_mode),
                             "pve_used": pve_used_f,
                             "pve_pheno_scale": pve_used_f,
@@ -12831,7 +12912,15 @@ def _run_method_task(
         cv_elapsed_now = float(
             np.nansum(np.asarray([float(r[6]) for r in fold_rows], dtype=np.float64))
         ) if len(fold_rows) > 0 else 0.0
-        _emit_stage("cv_end", method=str(method), total=int(cv_total), elapsed=float(max(0.0, cv_elapsed_now)))
+        _cv_shared_folds_now = {int(fid) for (kind, fid) in rrblup_batch_precomputed.keys() if kind == "fold"}
+        _cv_shared_all_now = bool(len(_cv_shared_folds_now) > 0 and len(_cv_shared_folds_now) >= int(cv_total))
+        _emit_stage(
+            "cv_end",
+            method=str(method),
+            total=int(cv_total),
+            elapsed=float(max(0.0, cv_elapsed_now)),
+            shared_solve=_cv_shared_all_now,
+        )
 
     if use_hash_cv_compact:
         _elapsed_total = float(max(0.0, time.time() - _t_method_begin))
@@ -13089,6 +13178,27 @@ def _run_method_task(
                 "solver_requested": str(solver_req_final),
                 "solver_effective": str(solver_eff_final),
             }
+            _vc_m_skip = ""
+            _vc_s_skip = ""
+            if isinstance(rrblup_cv_selected, dict):
+                _vc_m_skip = str(rrblup_cv_selected.get("lambda_vc_method", "")).strip()
+                _vc_s_skip = str(rrblup_cv_selected.get("lambda_source", "")).strip()
+            if _vc_m_skip == "":
+                for _row in rrblup_pve_rows:
+                    cand_m = str(_row.get("lambda_vc_method", "")).strip()
+                    if cand_m != "":
+                        _vc_m_skip = cand_m
+                        break
+            if _vc_s_skip == "":
+                for _row in rrblup_pve_rows:
+                    cand_s = str(_row.get("lambda_source", "")).strip()
+                    if cand_s != "":
+                        _vc_s_skip = cand_s
+                        break
+            if _vc_m_skip != "":
+                rrblup_final_state["lambda_vc_method"] = _vc_m_skip
+            if _vc_s_skip != "":
+                rrblup_final_state["lambda_source"] = _vc_s_skip
             if np.isfinite(float(rrblup_pve_final.get("va", np.nan))):
                 rrblup_final_state["var_g"] = float(rrblup_pve_final["va"])
                 rrblup_final_state["va"] = float(rrblup_pve_final["va"])
@@ -13258,9 +13368,15 @@ def _run_method_task(
             _rrblup_pcg_precomputed_out=rrblup_batch_precomputed.get(("final", 0)),
             _rrblup_lambda_auto_precomputed=final_lambda_auto_precomputed,
         )
-        _emit_stage("fit_end", method=str(method), elapsed=float(max(0.0, time.time() - _t_fit_stage)))
+        _fit_shared_solve = bool(("final", 0) in rrblup_batch_precomputed)
+        _emit_stage(
+            "fit_end",
+            method=str(method),
+            elapsed=float(max(0.0, time.time() - _t_fit_stage)),
+            shared_solve=_fit_shared_solve,
+        )
         _emit_stage("predict_start", method=str(method))
-        _emit_stage("predict_end", method=str(method), elapsed=0.0)
+        _emit_stage("predict_end", method=str(method), elapsed=0.0, shared_solve=_fit_shared_solve)
         if model_state_call is not None and len(model_state_call) > 0:
             model_state_final = dict(model_state_call)
         if _is_gblup_method(str(method)) and gblup_state_final is not None:
@@ -13380,6 +13496,17 @@ def _run_method_task(
                 ),
             }
             rrblup_final_state = dict(rr_state_final)
+            if (
+                rrblup_cv_reuse_enabled
+                and isinstance(rrblup_cv_selected, dict)
+                and str(rrblup_final_state.get("lambda_vc_method", "")).strip() == ""
+            ):
+                _vc_m_re = str(rrblup_cv_selected.get("lambda_vc_method", "")).strip()
+                _vc_s_re = str(rrblup_cv_selected.get("lambda_source", "")).strip()
+                if _vc_m_re != "":
+                    rrblup_final_state["lambda_vc_method"] = _vc_m_re
+                if _vc_s_re != "":
+                    rrblup_final_state["lambda_source"] = _vc_s_re
             if np.isfinite(float(va_final)):
                 rrblup_final_state["var_g"] = float(va_final)
                 rrblup_final_state["va"] = float(va_final)
@@ -13596,6 +13723,22 @@ def _run_method_task(
         "cv_skipped": bool(cv_skipped),
         "final_fit_skipped": bool(final_fit_skipped),
         "final_predict_skipped": bool(final_predict_skipped),
+        "cv_shared_solve": bool(
+            (not cv_skipped)
+            and (cv_splits is not None)
+            and (len(cv_splits) > 0)
+            and (len({int(fid) for (kind, fid) in rrblup_batch_precomputed.keys() if kind == "fold"}) >= int(len(cv_splits)))
+        ),
+        "cv_shared_folds": sorted(
+            int(fid) for (kind, fid) in rrblup_batch_precomputed.keys() if kind == "fold"
+        ),
+        "final_fit_shared_solve": bool(
+            (not final_fit_skipped)
+            and (("final", 0) in rrblup_batch_precomputed)
+        ),
+        "multi_trait_shared_solve": bool(rrblup_multi_trait_shared),
+        "joint_pcg_summary": (dict(rrblup_joint_pcg_summary) if isinstance(rrblup_joint_pcg_summary, dict) else None),
+        "wave_summary": (dict(rrblup_wave_summary) if isinstance(rrblup_wave_summary, dict) else None),
     }
 
 
@@ -15146,18 +15289,7 @@ def _run_methods_parallel(
                         ),
                     )
                 )
-                vc_method = str(rr_state.get("lambda_vc_method", "")).strip()
-                if vc_method == "":
-                    lam_src = str(rr_state.get("lambda_source", "")).strip().lower()
-                    if lam_src.startswith("he"):
-                        vc_method = "HE"
-                    elif "fast_reml" in lam_src:
-                        vc_method = "FaSTreml"
-                    elif "subsample" in lam_src:
-                        vc_method = "Sub/REML"
-                    elif lam_src != "":
-                        vc_method = "GRMreml"
-                vc_method = _rrblup_vc_method_display(vc_method)
+                vc_method = _resolve_rrblup_vc_method_display(rr_state)
                 if vc_method != "":
                     rows.append(("vc", vc_method))
                 he_thread_policy = str(rr_state.get("lambda_he_thread_policy", "")).strip()
@@ -15466,6 +15598,8 @@ def _run_methods_parallel(
         if not bool(result.get("__stage_lines_emitted", False)):
             if bool(result.get("final_fit_skipped", False)):
                 line_printer(f"Fitting ...Skipped [{format_elapsed(0.0)}]")
+            elif bool(result.get("final_fit_shared_solve", False)):
+                line_printer("Fitting ...Finished [shared solve]")
             else:
                 elapsed_fit = _float_or_nan(result.get("elapsed_fit_sec", np.nan))
                 line_printer(
@@ -15473,6 +15607,8 @@ def _run_methods_parallel(
                 )
             if bool(result.get("final_predict_skipped", False)):
                 line_printer(f"Predicting ...Skipped [{format_elapsed(0.0)}]")
+            elif bool(result.get("final_fit_shared_solve", False)):
+                line_printer("Predicting ...Finished [shared solve]")
             else:
                 elapsed_predict = _float_or_nan(result.get("elapsed_predict_sec", np.nan))
                 line_printer(
@@ -15986,8 +16122,12 @@ def _run_methods_parallel(
                         cv_bar.update(delta)
                         cv_done_units += delta
 
-                def _finish_cv_stage() -> None:
-                    nonlocal cv_bar, cv_done_folds, cv_done_units, cv_line_emitted, cv_stage_closed, cv_rr_phase_desc
+                cv_shared_solve_flag = False
+
+                def _finish_cv_stage(*, shared_solve: bool | None = None) -> None:
+                    nonlocal cv_bar, cv_done_folds, cv_done_units, cv_line_emitted, cv_stage_closed, cv_rr_phase_desc, cv_shared_solve_flag
+                    if shared_solve is not None:
+                        cv_shared_solve_flag = bool(shared_solve)
                     if cv_stage_closed:
                         return
                     if show_method_progress:
@@ -16008,7 +16148,9 @@ def _run_methods_parallel(
                             cv_bar.close(show_done=False)
                             cv_bar = None
                             msg = "CV ...Finished"
-                            if cv_elapsed is not None:
+                            if cv_shared_solve_flag:
+                                msg = f"{msg} [{cv_total}/{cv_total} folds | shared solve]"
+                            elif cv_elapsed is not None:
                                 msg = f"{msg} [{cv_total}/{cv_total} folds | {format_elapsed(cv_elapsed)}]"
                             print_success(msg, force_color=True)
                             cv_line_emitted = True
@@ -16029,6 +16171,7 @@ def _run_methods_parallel(
                     elapsed_payload: float | None = None,
                     *,
                     skipped: bool = False,
+                    shared_solve: bool = False,
                 ) -> None:
                     nonlocal fit_status, stage_lines_emitted
                     if (cv_splits is None) or (len(cv_splits) == 0):
@@ -16043,7 +16186,9 @@ def _run_methods_parallel(
                     )
                     if use_rrblup_subprogress and fit_status is None:
                         msg = "Fitting ...Skipped" if skipped else "Fitting ...Finished"
-                        if elapsed_parts is not None:
+                        if (not skipped) and shared_solve:
+                            msg = f"{msg} [shared solve]"
+                        elif elapsed_parts is not None:
                             msg = f"{msg} [{format_elapsed(float(elapsed_payload))}]"
                         print_success(msg, force_color=True)
                         stage_lines_emitted = True
@@ -16052,7 +16197,9 @@ def _run_methods_parallel(
                         return
                     fit_status.close(show_done=False)
                     msg = "Fit ...Skipped" if skipped else "Fit ...Finished"
-                    if elapsed_parts is not None:
+                    if (not skipped) and shared_solve:
+                        msg += " [shared solve]"
+                    elif elapsed_parts is not None:
                         msg += f" [{format_elapsed(float(elapsed_payload))}]"
                     print_success(msg, force_color=True)
                     fit_status = None
@@ -16073,6 +16220,7 @@ def _run_methods_parallel(
                     elapsed_payload: float | None = None,
                     *,
                     skipped: bool = False,
+                    shared_solve: bool = False,
                 ) -> None:
                     nonlocal pred_status, stage_lines_emitted
                     if (cv_splits is None) or (len(cv_splits) == 0):
@@ -16087,7 +16235,9 @@ def _run_methods_parallel(
                     )
                     if use_rrblup_subprogress and pred_status is None:
                         msg = "Predicting ...Skipped" if skipped else "Predicting ...Finished"
-                        if elapsed_parts is not None:
+                        if (not skipped) and shared_solve:
+                            msg = f"{msg} [shared solve]"
+                        elif elapsed_parts is not None:
                             msg = f"{msg} [{format_elapsed(float(elapsed_payload))}]"
                         print_success(msg, force_color=True)
                         stage_lines_emitted = True
@@ -16096,7 +16246,9 @@ def _run_methods_parallel(
                         return
                     pred_status.close(show_done=False)
                     msg = "Predict ...Skipped" if skipped else "Predict ...Finished"
-                    if elapsed_parts is not None:
+                    if (not skipped) and shared_solve:
+                        msg += " [shared solve]"
+                    elif elapsed_parts is not None:
                         msg += f" [{format_elapsed(float(elapsed_payload))}]"
                     print_success(msg, force_color=True)
                     pred_status = None
@@ -16149,6 +16301,8 @@ def _run_methods_parallel(
                         _ensure_cv_bar()
                         return
                     if ev == "cv_end":
+                        if bool(payload.get("shared_solve", False)):
+                            _finish_cv_stage(shared_solve=True)
                         return
                     if ev == "fit_start":
                         _finish_cv_stage()
@@ -16158,6 +16312,7 @@ def _run_methods_parallel(
                         _finish_fit_stage(
                             payload.get("elapsed"),
                             skipped=bool(payload.get("skipped", False)),
+                            shared_solve=bool(payload.get("shared_solve", False)),
                         )
                         return
                     if ev == "predict_start":
@@ -16167,6 +16322,7 @@ def _run_methods_parallel(
                         _finish_predict_stage(
                             payload.get("elapsed"),
                             skipped=bool(payload.get("skipped", False)),
+                            shared_solve=bool(payload.get("shared_solve", False)),
                         )
                         return
 
@@ -16878,6 +17034,7 @@ def _run_methods_parallel(
                 elapsed: float | None = None,
                 *,
                 skipped: bool = False,
+                shared_solve: bool = False,
             ) -> None:
                 nonlocal fit_status, stage_lines_emitted
                 if (cv_splits is None) or (len(cv_splits) == 0):
@@ -16892,7 +17049,9 @@ def _run_methods_parallel(
                 )
                 if fit_status is None and rr_subprogress_seen:
                     msg = "Fitting ...Skipped" if skipped else "Fitting ...Finished"
-                    if elapsed_parts is not None:
+                    if (not skipped) and shared_solve:
+                        msg = f"{msg} [shared solve]"
+                    elif elapsed_parts is not None:
                         msg = f"{msg} [{format_elapsed(float(elapsed))}]"
                     print_success(msg, force_color=True)
                     stage_lines_emitted = True
@@ -16900,7 +17059,9 @@ def _run_methods_parallel(
                 if fit_status is None:
                     return
                 msg = "Fitting ...Skipped" if skipped else "Fitting ...Finished"
-                if elapsed_parts is not None:
+                if (not skipped) and shared_solve:
+                    msg = f"{msg} [shared solve]"
+                elif elapsed_parts is not None:
                     msg = f"{msg} [{format_elapsed(float(elapsed))}]"
                     elapsed_parts = None
                 fit_status.close(show_done=False)
@@ -16935,6 +17096,7 @@ def _run_methods_parallel(
                 elapsed: float | None = None,
                 *,
                 skipped: bool = False,
+                shared_solve: bool = False,
             ) -> None:
                 nonlocal pred_status, stage_lines_emitted
                 if (cv_splits is None) or (len(cv_splits) == 0):
@@ -16950,7 +17112,9 @@ def _run_methods_parallel(
                 if pred_status is None:
                     return
                 msg = "Predicting ...Skipped" if skipped else "Predicting ...Finished"
-                if elapsed_parts is not None:
+                if (not skipped) and shared_solve:
+                    msg = f"{msg} [shared solve]"
+                elif elapsed_parts is not None:
                     msg = f"{msg} [{format_elapsed(float(elapsed))}]"
                     elapsed_parts = None
                 pred_status.close(show_done=False)
@@ -17024,6 +17188,7 @@ def _run_methods_parallel(
                     _complete_fit_status(
                         float(payload.get("elapsed", np.nan)),
                         skipped=bool(payload.get("skipped", False)),
+                        shared_solve=bool(payload.get("shared_solve", False)),
                     )
                     return
                 if ev == "predict_start":
@@ -17033,6 +17198,7 @@ def _run_methods_parallel(
                     _complete_predict_status(
                         float(payload.get("elapsed", np.nan)),
                         skipped=bool(payload.get("skipped", False)),
+                        shared_solve=bool(payload.get("shared_solve", False)),
                     )
                     return
 
@@ -20130,6 +20296,9 @@ def _precompute_rrblup_multi_trait_batch(
     save_model_artifact: bool,
     logger: logging.Logger | None = None,
     trait_names: typing.Sequence[typing.Any] | None = None,
+    wave_index: int = 1,
+    wave_total: int = 1,
+    device_spec: str | None = None,
 ) -> dict[str, dict[str, typing.Any]]:
     """Jointly precompute HE variance components and multi-RHS PCG across eligible rrBLUP traits.
 
@@ -20294,8 +20463,10 @@ def _precompute_rrblup_multi_trait_batch(
         else:
             item["selected_lambda_raw"] = float(item["eff_rr_cfg"].get("lambda_value", 1.0))
 
+    t_wave_start = time.monotonic()
     he_batch_fn = getattr(_jxrs, "he_pcg_bed_batch", None)
     shared_he_groups_used = 0
+    t_he_start = time.monotonic()
     for group_items in he_groups.values():
         rep = group_items[0]
         cfg_he = dict(rep["eff_rr_cfg"])
@@ -20442,6 +20613,7 @@ def _precompute_rrblup_multi_trait_batch(
                         flush=True,
                     )
 
+    he_elapsed_sec = float(max(0.0, time.monotonic() - t_he_start))
     ready_traits = [
         it for it in eligible_traits
         if (it["selected_lambda_raw"] is not None) and np.isfinite(float(it["selected_lambda_raw"]))
@@ -20456,6 +20628,7 @@ def _precompute_rrblup_multi_trait_batch(
 
     multi_trait_cache: dict[str, dict[str, typing.Any]] = {}
     total_rhs_solved = 0
+    pcg_elapsed_sec = 0.0
     for (op_mode_g, std_mode_g), group_traits in pcg_groups.items():
         if len(group_traits) < 2:
             continue
@@ -20601,6 +20774,7 @@ def _precompute_rrblup_multi_trait_batch(
             batch_kwargs["row_inv_sd"] = ri_b
 
         try:
+            t_pcg_group = time.monotonic()
             with runtime_thread_stage(
                 blas_threads=int(pcg_thread_spec_b["blas_threads"]),
                 rayon_threads=int(pcg_thread_spec_b["rayon_threads"]),
@@ -20614,6 +20788,7 @@ def _precompute_rrblup_multi_trait_batch(
                     lam_list,
                     **batch_kwargs,
                 )
+            pcg_elapsed_sec += float(max(0.0, time.monotonic() - t_pcg_group))
             if len(batch_outs) == len(task_meta):
                 by_trait_map: dict[str, dict[tuple[str, int], tuple]] = {}
                 for (tname, kind, fid), out_item in zip(task_meta, batch_outs):
@@ -20635,16 +20810,61 @@ def _precompute_rrblup_multi_trait_batch(
             if _GS_DEBUG_STAGE:
                 print(f"[GS-DEBUG] multi-trait PCG batch fallback: {ex}", flush=True)
 
-    if len(multi_trait_cache) > 0 and (_GS_DEBUG_STAGE or logger is not None):
-        msg = (
-            f"[GS-DEBUG] multi-trait rrBLUP batch precomputed: "
-            f"traits={len(multi_trait_cache)}, rhs={total_rhs_solved}, "
-            f"he_groups={len(he_groups)} (shared={shared_he_groups_used})"
+    total_wave_sec = float(max(0.0, time.monotonic() - t_wave_start))
+    if len(multi_trait_cache) > 0:
+        cpu_batch_raw = str(os.getenv("JX_RRBLUP_CPU_BATCH_MAX_K", "")).strip()
+        try:
+            _parsed_k = int(cpu_batch_raw) if cpu_batch_raw else 0
+            cpu_batch_limit_val = max(1, min(32, _parsed_k)) if _parsed_k > 0 else 8
+        except Exception:
+            cpu_batch_limit_val = 8
+        nystrom_disp = str(os.getenv("JANUSX_BLUP_NYSTROM_RANK", "auto")).strip() or "auto"
+        is_explicit_gpu = is_explicit_accelerator_device(device_spec)
+        wave_summary_payload: dict[str, typing.Any] = {
+            "wave_id": int(wave_index),
+            "wave_total": int(wave_total),
+            "traits_in_wave": int(len(multi_trait_cache)),
+            "he_groups": int(len(he_groups)),
+            "he_shared_groups": int(shared_he_groups_used),
+            "pcg_tasks": int(total_rhs_solved),
+            "cpu_batch_limit": (None if is_explicit_gpu else int(cpu_batch_limit_val)),
+            "precond_requested": str(nystrom_disp),
+            "variance_estimation_sec": float(he_elapsed_sec),
+            "joint_pcg_sec": float(pcg_elapsed_sec),
+            "wave_total_sec": float(total_wave_sec),
+        }
+        for _entry in multi_trait_cache.values():
+            _entry["wave_summary"] = dict(wave_summary_payload)
+        wave_label = (
+            f"Wave {int(wave_index)}/{int(wave_total)}"
+            if int(wave_total) > 1
+            else f"Wave {int(wave_index)}"
         )
-        if _GS_DEBUG_STAGE:
-            print(msg, flush=True)
-        if logger is not None and _GS_DEBUG_STAGE:
-            logger.info(msg)
+        header_parts = [
+            f"{len(multi_trait_cache)} traits",
+            f"HE groups={len(he_groups)} (shared={shared_he_groups_used})",
+            f"PCG tasks={total_rhs_solved}",
+        ]
+        if not is_explicit_gpu:
+            header_parts.append(f"CPU batch limit={cpu_batch_limit_val}")
+        header_parts.append(f"Precond requested={nystrom_disp}")
+        wave_header = f"[Multi-trait BLUP] {wave_label}: " + " | ".join(header_parts)
+        wave_lines = [
+            wave_header,
+            f"  > Variance estimation : {format_elapsed(he_elapsed_sec)}",
+            f"  > Joint PCG solve     : {format_elapsed(pcg_elapsed_sec)}",
+            f"  > Wave total          : {format_elapsed(total_wave_sec)}",
+        ]
+        if logger is not None:
+            report_logger = _gs_report_logger(logger)
+            for wl in wave_lines:
+                report_logger.info(wl)
+            if stdout_is_tty():
+                for wl in wave_lines:
+                    print(wl, flush=True)
+        elif _GS_DEBUG_STAGE:
+            for wl in wave_lines:
+                print(wl, flush=True)
     return multi_trait_cache
 
 
@@ -20726,10 +20946,10 @@ def _run_gs_pipeline_impl_body(
         "BayesB": bayes_b_pi,
         "BayesC": bayes_c_pi,
     }
+    global _GS_DEBUG_STAGE
     debug_mode = bool(getattr(args, "verbose", False))
-    if bool(debug_mode):
-        os.environ.setdefault("JX_GFREADER_RSS_DEBUG", "1")
-        os.environ.setdefault("JX_GS_DEBUG_STAGE", "1")
+    _GS_DEBUG_STAGE = bool(debug_mode)
+    set_verbose_debug(debug_mode)
 
     gblup_methods: list[str] = []
 
@@ -21371,16 +21591,24 @@ def _run_gs_pipeline_impl_body(
         _emit_report_kv(
             report_logger,
             "Threads",
-            f"Requested={requested_threads} | Using={int(args.thread)} (Local Effective: {detected_threads})",
+            format_requested_thread_usage(
+                int(requested_threads),
+                int(args.thread),
+                int(detected_threads),
+            ),
         )
         _emit_report_kv(
             report_logger,
             "Thread Detect",
             format_thread_budget_summary(thread_budget),
         )
-        _emit_report_kv(report_logger, "Device", dev_disp or "auto")
+        if should_display_device(dev_disp):
+            _emit_report_kv(report_logger, "Device", str(dev_disp).strip())
         _emit_report_kv(report_logger, "RAM Limit", ram_limit_disp)
-        _emit_report_kv(report_logger, "VRAM Limit", vram_limit_disp)
+        if should_display_vram(dev_disp, vram_limit_disp):
+            _emit_report_kv(report_logger, "VRAM Limit", vram_limit_disp)
+        for _rk, _rv in build_repro_log_rows():
+            _emit_report_kv(report_logger, _rk, _rv)
         report_logger.info("")
         _emit_report_block(report_logger, "Configuration")
         _emit_report_kv(report_logger, "Genotype File", format_config_value_for_display("Genotype File", gfile))
@@ -21394,7 +21622,6 @@ def _run_gs_pipeline_impl_body(
             "Thresholds",
             f"MAF={float(args.maf):g} | Missing={float(args.geno):g}",
         )
-        _emit_report_kv(report_logger, "Decode Block", memory_cfg)
         _emit_report_kv(report_logger, "CV Mode", cv_cfg)
         if top_cfg is not None:
             _emit_report_kv(report_logger, "TOP", top_cfg)
@@ -22931,11 +23158,18 @@ def _run_gs_pipeline_impl_body(
     )
     multi_trait_rrblup_cache: dict[str, dict[str, typing.Any]] = {}
     multi_trait_wave_cursor = 0
+    multi_trait_wave_idx = 0
+    multi_trait_wave_total = (
+        int((len(all_trait_cols) + multi_trait_wave_size - 1) // multi_trait_wave_size)
+        if multi_trait_wave_size >= 2
+        else 0
+    )
     for trait_idx, trait_name in enumerate(all_trait_cols):
         if multi_trait_wave_size >= 2 and trait_idx >= multi_trait_wave_cursor:
             wave_end = min(len(all_trait_cols), trait_idx + multi_trait_wave_size)
             wave_cols = all_trait_cols[trait_idx:wave_end]
             multi_trait_wave_cursor = wave_end
+            multi_trait_wave_idx += 1
             multi_trait_rrblup_cache.clear()
             if len(wave_cols) >= 2:
                 multi_trait_rrblup_cache = _precompute_rrblup_multi_trait_batch(
@@ -22957,6 +23191,9 @@ def _run_gs_pipeline_impl_body(
                     save_model_artifact=bool(args.save_model),
                     logger=logger,
                     trait_names=wave_cols,
+                    wave_index=multi_trait_wave_idx,
+                    wave_total=multi_trait_wave_total,
+                    device_spec=getattr(args, "device", None),
                 )
         t_trait = time.time()
         if _GS_DEBUG_STAGE:
@@ -23783,18 +24020,7 @@ def _run_gs_pipeline_impl_body(
                                 ),
                             )
                         )
-                        vc_method = str(rr_state.get("lambda_vc_method", "")).strip()
-                        if vc_method == "":
-                            lam_src = str(rr_state.get("lambda_source", "")).strip().lower()
-                            if lam_src.startswith("he"):
-                                vc_method = "HE"
-                            elif "fast_reml" in lam_src:
-                                vc_method = "FaSTreml"
-                            elif "subsample" in lam_src:
-                                vc_method = "Sub/REML"
-                            elif lam_src != "":
-                                vc_method = "GRMreml"
-                        vc_method = _rrblup_vc_method_display(vc_method)
+                        vc_method = _resolve_rrblup_vc_method_display(rr_state)
                         if vc_method != "":
                             rows.append(("vc", vc_method))
                         va = _detail_float_or_nan(
@@ -24040,6 +24266,19 @@ def _run_gs_pipeline_impl_body(
             pred_sec = float(res_obj.get("elapsed_predict_sec", np.nan))
             stage_lines_emitted = bool(res_obj.get("__stage_lines_emitted", False))
             cv_line_emitted = bool(res_obj.get("__cv_line_emitted", False))
+            cv_shared_flag = bool(res_obj.get("cv_shared_solve", False))
+            fit_shared_flag = bool(res_obj.get("final_fit_shared_solve", False))
+            _jpcg_emit = res_obj.get("joint_pcg_summary", None)
+            _jpcg_emit_sec = (
+                float(_jpcg_emit["elapsed_sec"])
+                if isinstance(_jpcg_emit, dict) and "elapsed_sec" in _jpcg_emit
+                else None
+            )
+            _jpcg_emit_tasks = (
+                int(_jpcg_emit["tasks"])
+                if isinstance(_jpcg_emit, dict) and "tasks" in _jpcg_emit
+                else None
+            )
             gs_output.emit_method_stage_lines(
                 logger,
                 cv_folds=(int(len(cv_splits)) if cv_splits is not None else None),
@@ -24054,6 +24293,11 @@ def _run_gs_pipeline_impl_body(
                 include_predict=True,
                 cv_terminal_emitted=cv_line_emitted,
                 stages_terminal_emitted=stage_lines_emitted,
+                cv_shared_solve=cv_shared_flag,
+                fit_shared_solve=fit_shared_flag,
+                predict_shared_solve=fit_shared_flag,
+                joint_pcg_elapsed_sec=_jpcg_emit_sec,
+                joint_pcg_tasks=_jpcg_emit_tasks,
                 terminal_columns=int(_terminal_columns()),
                 format_elapsed=format_elapsed,
                 log_success=log_success,
@@ -24383,23 +24627,29 @@ def _run_gs_pipeline_impl_body(
                     detail_rows_safe.append(
                         {"name": str(row[0]), "value": str(row[1])}
                     )
+            _is_shared_cv_fold = bool(res_obj.get("cv_shared_solve", False))
+            _shared_fold_ids = {int(x) for x in list(res_obj.get("cv_shared_folds", []) or [])}
             fold_rows_safe: list[dict[str, typing.Any]] = []
             for row in list(res_obj.get("fold_rows", []) or []):
                 if len(row) < 7:
                     continue
-                fold_rows_safe.append(
-                    {
-                        "method": str(row[0]),
-                        "fold": int(row[1]),
-                        "pearson": float(row[2]),
-                        "spearman": float(row[3]),
-                        "r2": float(row[4]),
-                        "pve": float(row[5]),
-                        "elapsed_sec": float(row[6]),
-                        "mse": float(row[7]) if len(row) > 7 else float("nan"),
-                        "mae": float(row[8]) if len(row) > 8 else float("nan"),
-                    }
-                )
+                _fid_json = int(row[1])
+                _fold_is_shared = bool(_is_shared_cv_fold or (_fid_json in _shared_fold_ids))
+                _fold_entry: dict[str, typing.Any] = {
+                    "method": str(row[0]),
+                    "fold": _fid_json,
+                    "shared_solve": bool(_fold_is_shared),
+                    "pearson": float(row[2]),
+                    "spearman": float(row[3]),
+                    "r2": float(row[4]),
+                    "pve": float(row[5]),
+                    "elapsed_sec": (None if _fold_is_shared else float(row[6])),
+                    "mse": float(row[7]) if len(row) > 7 else float("nan"),
+                    "mae": float(row[8]) if len(row) > 8 else float("nan"),
+                }
+                if _fold_is_shared:
+                    _fold_entry["postprocess_sec"] = float(row[6])
+                fold_rows_safe.append(_fold_entry)
             rrblup_pcg_traces_safe: list[dict[str, typing.Any]] = []
             for trace_row in list(res_obj.get("rrblup_pcg_trace_rows", []) or []):
                 trace_items_safe: list[dict[str, typing.Any]] = []
@@ -24458,13 +24708,26 @@ def _run_gs_pipeline_impl_body(
                         )
                         prev_rel_res = rel_res_now
                 _log_file_only(f"[rrBLUP-PCG][trait={trait_name}][method={m_key}] residual_trace_end")
-            trait_method_summary[str(trait_name)][str(m_key)] = {
+            _is_shared_cv_sum = bool(res_obj.get("cv_shared_solve", False))
+            _is_shared_fit_sum = bool(res_obj.get("final_fit_shared_solve", False))
+            _is_multi_trait_shared = bool(res_obj.get("multi_trait_shared_solve", False))
+            _is_shared_any = bool(_is_shared_cv_sum or _is_shared_fit_sum)
+            _wave_sum_raw = res_obj.get("wave_summary", None)
+            _wave_sum = dict(_wave_sum_raw) if isinstance(_wave_sum_raw, dict) else None
+            _jpcg_sum_raw = res_obj.get("joint_pcg_summary", None)
+            _jpcg_sum = dict(_jpcg_sum_raw) if isinstance(_jpcg_sum_raw, dict) else None
+            _raw_total_sec = float(res_obj.get("elapsed_total_sec", np.nan))
+            _raw_cv_sec = float(res_obj.get("elapsed_cv_sec", np.nan))
+            _raw_fit_sec = float(res_obj.get("elapsed_fit_sec", np.nan))
+            _raw_pred_sec = float(res_obj.get("elapsed_predict_sec", np.nan))
+            _summary_entry: dict[str, typing.Any] = {
                 "method_display": str(m_disp),
                 "cv_mode": str(res_obj.get("cv_mode", "train_cv")),
-                "elapsed_total_sec": float(res_obj.get("elapsed_total_sec", np.nan)),
-                "elapsed_cv_sec": float(res_obj.get("elapsed_cv_sec", np.nan)),
-                "elapsed_fit_sec": float(res_obj.get("elapsed_fit_sec", np.nan)),
-                "elapsed_predict_sec": float(res_obj.get("elapsed_predict_sec", np.nan)),
+                "shared_solve": bool(_is_shared_any),
+                "elapsed_total_sec": (None if _is_multi_trait_shared else _raw_total_sec),
+                "elapsed_cv_sec": (None if _is_shared_cv_sum else _raw_cv_sec),
+                "elapsed_fit_sec": (None if _is_shared_fit_sum else _raw_fit_sec),
+                "elapsed_predict_sec": (None if _is_shared_fit_sum else _raw_pred_sec),
                 "pve_final": float(res_obj.get("pve_final", np.nan)),
                 "gblup_final_state": dict(
                     typing.cast(dict[str, typing.Any] | None, res_obj.get("gblup_final_state")) or {}
@@ -24479,6 +24742,19 @@ def _run_gs_pipeline_impl_body(
                 "effect_file": (str(effect_out_export) if effect_out_export is not None else None),
                 "effect_meta": (dict(effect_meta) if isinstance(effect_meta, dict) else None),
             }
+            if _is_shared_any:
+                _summary_entry["postprocess_sec"] = {
+                    "total": _raw_total_sec,
+                    "cv": _raw_cv_sec,
+                    "fit": _raw_fit_sec,
+                    "predict": _raw_pred_sec,
+                }
+            if _jpcg_sum is not None:
+                _summary_entry["joint_pcg_timing"] = _jpcg_sum
+            if _wave_sum is not None:
+                _summary_entry["wave_id"] = _wave_sum.get("wave_id")
+                _summary_entry["wave_timing"] = _wave_sum
+            trait_method_summary[str(trait_name)][str(m_key)] = _summary_entry
 
         method_train_sample_idx = np.ascontiguousarray(train_sample_idx, dtype=np.int64)
         method_test_sample_idx = np.ascontiguousarray(test_sample_idx, dtype=np.int64)

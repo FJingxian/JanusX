@@ -93,8 +93,8 @@ from ._kernel_ml import (
 )
 
 # ----------------------------------------------------------------------
-# Lazy loaders for heavy plotting (matplotlib) and ML (sklearn/xgboost)
-# dependencies so BLUP/rrBLUP/Bayes runs avoid multi-second startup imports.
+# Lazy loaders for heavy plotting (matplotlib) and ML (sklearn)
+# dependencies so BLUP/rrBLUP/Bayes and packed Rust ML runs avoid multi-second startup imports.
 # ----------------------------------------------------------------------
 _GS_PLOT_DEPS: tuple[typing.Any, typing.Any, typing.Any, typing.Any] | None = None
 _GS_ML_MODULE: typing.Any | None = None
@@ -16260,7 +16260,7 @@ def _run_methods_parallel(
         if ml_dense_materialized:
             return
         # If dense/ml arrays are already provided (including memmap-backed slices),
-        # materialize once to in-RAM float32 for sklearn/XGBoost routes.
+        # materialize once to in-RAM float32 for sklearn routes.
         if train_snp_ml_runtime is not None and test_snp_ml_runtime is not None:
             _check_ml_dense_memory_guard(
                 int(train_snp_ml_runtime.shape[1]) + int(test_snp_ml_runtime.shape[1]),
@@ -22014,12 +22014,34 @@ def _run_gs_pipeline_impl_body(
         logger.error("Rust backend missing top_fit_model export. Please rebuild JanusX.")
         raise SystemExit(1)
     ml_methods = {"GBDT", "SVM", "ENET", "PLS", "KRR"}
+    _early_ldprune_spec = getattr(args, "ldprune_spec", None)
+    _packed_rust_ml_early = {
+        str(m)
+        for m in methods
+        if str(m) in ml_methods
+        and gfile_is_plink
+        and (not model_mode)
+        and (args.hash_dim is None)
+        and (_early_ldprune_spec is None)
+        and _can_use_packed_kernel_ml(
+            str(m),
+            {"source_prefix": str(gfile)},
+            _jxrs,
+            save_model_artifact=bool(args.save_model),
+        )
+    }
+    _sklearn_required_ml = [
+        m
+        for m in methods
+        if (m in ml_methods) and (str(m) not in _packed_rust_ml_early)
+    ]
 
-    if any(m in ml_methods for m in methods):
+    if len(_sklearn_required_ml) > 0:
         _ml_mod = _load_ml_module()
         if not _ml_mod._HAS_SKLEARN:
-            skipped_ml = [m for m in methods if m in ml_methods]
-            methods = [m for m in methods if m not in ml_methods]
+            skipped_ml = list(_sklearn_required_ml)
+            _skipped_ml_set = set(skipped_ml)
+            methods = [m for m in methods if m not in _skipped_ml_set]
             sklearn_state = (
                 "scikit-learn is installed but failed to import, likely due to an "
                 "ABI or runtime-library mismatch."
@@ -22028,7 +22050,7 @@ def _run_gs_pipeline_impl_body(
             )
             logger.warning(
                 format_missing_dependency_message(
-                    "Skip ML models (GBDT/SVM/ENET/PLS/KRR) because "
+                    f"Skip ML models ({'/'.join(skipped_ml)}) because "
                     + sklearn_state,
                     packages=("scikit-learn",),
                     extra="ml",
@@ -26458,9 +26480,6 @@ _LAZY_ML_ATTRS = {
     "_HAS_SKLEARN": "_HAS_SKLEARN",
     "_SKLEARN_IMPORT_ERROR": "_SKLEARN_IMPORT_ERROR",
     "_SKLEARN_IMPORT_STATUS": "_SKLEARN_IMPORT_STATUS",
-    "_HAS_XGBOOST": "_HAS_XGBOOST",
-    "_XGBOOST_IMPORT_ERROR": "_XGBOOST_IMPORT_ERROR",
-    "_XGBOOST_IMPORT_STATUS": "_XGBOOST_IMPORT_STATUS",
     "_ml_threadpool_limits": "threadpool_limits",
 }
 _LAZY_PLOT_ATTRS = {"mpl": 0, "plt": 1, "gsplot": 2, "color_set": 3}

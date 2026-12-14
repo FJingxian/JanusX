@@ -26,12 +26,10 @@ adamixture = [
 ]
 ml = [
     "scikit-learn",
-    "xgboost",
 ]
 full = [
     "adamixture==1.9.6",
     "scikit-learn",
-    "xgboost",
 ]
 
 [tool.uv]

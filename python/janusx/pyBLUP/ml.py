@@ -59,22 +59,10 @@ except Exception as _sklearn_exc:  # pragma: no cover - optional dependency path
     _SKLEARN_IMPORT_ERROR = _sklearn_exc
     _SKLEARN_IMPORT_STATUS = classify_import_failure(_sklearn_exc, "sklearn")
 
-_XGBOOST_IMPORT_STATUS = "available"
 try:
     from threadpoolctl import threadpool_limits
 except Exception:  # pragma: no cover - optional dependency path
     threadpool_limits = None  # type: ignore[assignment]
-
-try:
-    from xgboost import XGBRegressor
-
-    _HAS_XGBOOST = True
-    _XGBOOST_IMPORT_ERROR: Exception | None = None
-except Exception as _xgb_exc:  # pragma: no cover - optional dependency
-    XGBRegressor = None  # type: ignore[assignment]
-    _HAS_XGBOOST = False
-    _XGBOOST_IMPORT_ERROR = _xgb_exc
-    _XGBOOST_IMPORT_STATUS = classify_import_failure(_xgb_exc, "xgboost")
 
 
 def _require_sklearn(requirement: str) -> None:
@@ -96,7 +84,8 @@ def _require_sklearn(requirement: str) -> None:
 
 
 ScoreName = typing.Literal["pearson", "r2", "neg_rmse"]
-MethodName = typing.Literal["rf", "et", "gbdt", "xgb", "svm", "enet", "pls", "krr"]
+MethodName = typing.Literal["rf", "et", "gbdt", "svm", "enet", "pls", "krr"]
+_SUPPORTED_MLGS_METHODS = frozenset({"rf", "et", "gbdt", "svm", "enet", "pls", "krr"})
 FeatureAxisName = typing.Literal["auto", "marker_by_sample", "sample_by_marker"]
 SearchSchemeName = typing.Literal["legacy", "multicenter"]
 
@@ -301,8 +290,10 @@ class MLGS:
         progress_callback: typing.Callable[[str, dict[str, Any]], None] | None = None,
     ):
         self.method = str(method)
+        if self.method not in _SUPPORTED_MLGS_METHODS:
+            raise ValueError(f"Unsupported MLGS method: {self.method}")
         _require_sklearn(
-            "scikit-learn is required for MLGS models (RF/ET/GBDT/SVM/ENET/PLS/KRR/XGB)."
+            "scikit-learn is required for MLGS models (RF/ET/GBDT/SVM/ENET/PLS/KRR)."
         )
         self.seed = 0 if seed is None else int(seed)
         self.cv = max(2, int(cv))
@@ -498,18 +489,6 @@ class MLGS:
             if medium_n or large_p:
                 return 2
             return 3
-        if self.method == "xgb":
-            if stage == "coarse":
-                if large_n or huge_p:
-                    return 8
-                if medium_n or large_p:
-                    return 10
-                return 12
-            if large_n or huge_p:
-                return 4
-            if medium_n or large_p:
-                return 5
-            return 6
         if self.method == "svm":
             if stage == "coarse":
                 if large_n or huge_p:
@@ -604,36 +583,6 @@ class MLGS:
             )
             base.update(params)
             return HistGradientBoostingRegressor(**base)
-
-        if self.method == "xgb":
-            if not _HAS_XGBOOST or XGBRegressor is None:
-                requirement = "XGBoost is required for method='xgb'."
-                if _XGBOOST_IMPORT_STATUS == "broken":
-                    requirement = (
-                        f"{requirement} xgboost is installed but failed to import; "
-                        "this usually indicates an ABI or runtime-library mismatch."
-                    )
-                raise ImportError(
-                    format_missing_dependency_message(
-                        requirement,
-                        packages=("xgboost",),
-                        extra="ml",
-                        original_error=_XGBOOST_IMPORT_ERROR,
-                    )
-                )
-            base = dict(
-                objective="reg:squarederror",
-                booster="gbtree",
-                tree_method="hist",
-                random_state=self.seed,
-                n_jobs=self._model_n_jobs(),
-                verbosity=0,
-                eval_metric="rmse",
-                early_stopping_rounds=40,
-                n_estimators=1200,
-            )
-            base.update(params)
-            return XGBRegressor(**base)
 
         if self.method == "svm":
             est = Pipeline(
@@ -764,20 +713,6 @@ class MLGS:
                 "min_samples_leaf": min_leaf,
                 "l2_regularization": [0.0, 0.01, 0.1, 1.0],
                 "max_depth": [None, 4, 8],
-            }
-
-        if self.method == "xgb":
-            frac_min = max(0.02, min(0.20, 64.0 / max(1.0, float(p))))
-            colsample = _unique_sorted(
-                [round(frac_min, 4), 0.05, 0.10, 0.20, 0.40, 0.70]
-            )
-            return {
-                "learning_rate": [0.03, 0.05, 0.10],
-                "max_depth": [2, 4, 6],
-                "subsample": [0.5, 0.7, 0.9, 1.0],
-                "colsample_bytree": colsample,
-                "min_child_weight": [1, 3, 5, 10],
-                "reg_lambda": [1.0, 3.0, 5.0, 10.0],
             }
 
         if self.method == "svm":
@@ -932,23 +867,6 @@ class MLGS:
                 "min_samples_leaf": _unique_sorted([max(2, best_min_leaf // 2), best_min_leaf, best_min_leaf * 2, max(20, n // 40)]),
                 "l2_regularization": _unique_sorted([0.0, float(best.get("l2_regularization", 0.0)), 0.1, 1.0]),
                 "max_depth": depth_vals,
-            }
-
-        if self.method == "xgb":
-            best_lr = float(best.get("learning_rate", 0.05))
-            best_depth = int(best.get("max_depth", 4))
-            best_sub = float(best.get("subsample", 0.8))
-            best_col = float(best.get("colsample_bytree", 0.2))
-            best_mc = int(best.get("min_child_weight", 3))
-            best_l2 = float(best.get("reg_lambda", 1.0))
-            min_col = max(0.02, 32.0 / max(1.0, float(p)))
-            return {
-                "learning_rate": _unique_sorted([0.02, round(best_lr, 4), min(0.2, round(best_lr * 1.5, 4))]),
-                "max_depth": _unique_sorted([max(2, best_depth - 1), best_depth, best_depth + 1]),
-                "subsample": _unique_sorted([max(0.4, round(best_sub - 0.2, 3)), round(best_sub, 3), min(1.0, round(best_sub + 0.2, 3))]),
-                "colsample_bytree": _unique_sorted([max(min_col, round(best_col / 2.0, 3)), round(best_col, 3), min(0.8, round(best_col * 1.5, 3))]),
-                "min_child_weight": _unique_sorted([max(1, best_mc // 2), best_mc, best_mc * 2]),
-                "reg_lambda": _unique_sorted([max(0.5, best_l2 / 2.0), best_l2, best_l2 * 2.0]),
             }
 
         if self.method == "svm":
@@ -1118,7 +1036,7 @@ class MLGS:
         boost_rounds: list[int] = []
         convergence_warnings = 0
 
-        for fold_id, (tr, va) in enumerate(splitter.split(self.X), start=1):
+        for tr, va in splitter.split(self.X):
             est = self._build_estimator(params)
             y_tr = self.y[tr]
             y_va = self.y[va]
@@ -1126,45 +1044,12 @@ class MLGS:
             with self._thread_context():
                 with warnings.catch_warnings(record=True) as fit_warnings:
                     warnings.simplefilter("always", ConvergenceWarning)
-                    if self.method == "xgb":
-                        # Split an internal early-stopping holdout strictly from tr
-                        # before imputing missing values so neither X_es nor X_va
-                        # leaks into imputation or XGBoost early stopping.
-                        n_tr = int(y_tr.size)
-                        if n_tr >= 20:
-                            es_seed = int(self.seed if splitter_seed is None else splitter_seed) + fold_id * 1009
-                            es_rng = np.random.default_rng(es_seed)
-                            perm = es_rng.permutation(n_tr)
-                            n_es = max(4, int(round(n_tr * 0.15)))
-                            es_tr = tr[perm[:n_es]]
-                            fit_tr = tr[perm[n_es:]]
-                            X_fit, X_es = self._fold_matrices(fit_tr, es_tr)
-                            _, X_va = self._fold_matrices(fit_tr, va)
-                            est.fit(
-                                X_fit,
-                                self.y[fit_tr],
-                                eval_set=[(X_es, self.y[es_tr])],
-                                verbose=False,
-                            )
-                            best_iter = getattr(est, "best_iteration", None)
-                            if best_iter is not None:
-                                boost_rounds.append(int(best_iter) + 1)
-                        else:
-                            X_tr, X_va = self._fold_matrices(tr, va)
-                            capped_n = min(int(est.get_params().get("n_estimators", 200)), 200)
-                            est.set_params(
-                                early_stopping_rounds=None,
-                                n_estimators=capped_n,
-                            )
-                            est.fit(X_tr, y_tr, verbose=False)
-                            boost_rounds.append(int(capped_n))
-                    else:
-                        X_tr, X_va = self._fold_matrices(tr, va)
-                        est.fit(X_tr, y_tr)
-                        if self.method == "gbdt":
-                            best_iter = getattr(est, "n_iter_", None)
-                            if best_iter is not None:
-                                boost_rounds.append(int(best_iter))
+                    X_tr, X_va = self._fold_matrices(tr, va)
+                    est.fit(X_tr, y_tr)
+                    if self.method == "gbdt":
+                        best_iter = getattr(est, "n_iter_", None)
+                        if best_iter is not None:
+                            boost_rounds.append(int(best_iter))
                 if self.method == "enet":
                     convergence_warnings += sum(
                         1 for w in fit_warnings if issubclass(w.category, ConvergenceWarning)
@@ -1191,8 +1076,6 @@ class MLGS:
         }
         if boost_rounds:
             result["boost_rounds"] = int(np.median(boost_rounds))
-            if self.method == "xgb":
-                result["n_estimators"] = int(np.median(boost_rounds))
         if self.method == "enet" and convergence_warnings > 0:
             result["convergence_warnings"] = int(convergence_warnings)
             result["score"] -= 0.01 * float(convergence_warnings)
@@ -1222,8 +1105,6 @@ class MLGS:
         boost_rounds = [int(x["boost_rounds"]) for x in rows if "boost_rounds" in x]
         if boost_rounds:
             result["boost_rounds"] = int(np.median(boost_rounds))
-            if self.method == "xgb":
-                result["n_estimators"] = int(np.median(boost_rounds))
         return result
 
     def _evaluate_candidates(
@@ -1337,15 +1218,6 @@ class MLGS:
             if self.best_boost_rounds_ is not None:
                 final_params["max_iter"] = int(max(50, self.best_boost_rounds_))
             final_params["early_stopping"] = False
-        if self.method == "xgb":
-            if self.best_boost_rounds_ is not None:
-                final_params["n_estimators"] = int(max(50, self.best_boost_rounds_))
-            else:
-                final_params["n_estimators"] = min(
-                    int(final_params.get("n_estimators", 200)),
-                    200,
-                )
-            final_params["early_stopping_rounds"] = None
         return final_params
 
     def get_final_params(self) -> dict[str, Any]:
@@ -1362,14 +1234,6 @@ class MLGS:
                 except Exception:
                     self.best_boost_rounds_ = None
             final_params.setdefault("early_stopping", False)
-        if self.method == "xgb" and "n_estimators" in final_params:
-            try:
-                self.best_boost_rounds_ = int(final_params["n_estimators"])
-                self.best_n_estimators_ = int(final_params["n_estimators"])
-            except Exception:
-                self.best_boost_rounds_ = None
-                self.best_n_estimators_ = None
-            final_params.setdefault("early_stopping_rounds", None)
         self.model = self._build_estimator(final_params)
         with self._thread_context():
             self.model.fit(self.X, self.y)
@@ -1453,7 +1317,4 @@ __all__ = [
     "_HAS_SKLEARN",
     "_SKLEARN_IMPORT_ERROR",
     "_SKLEARN_IMPORT_STATUS",
-    "_HAS_XGBOOST",
-    "_XGBOOST_IMPORT_ERROR",
-    "_XGBOOST_IMPORT_STATUS",
 ]

@@ -720,7 +720,9 @@ __global__ void bed2bit_reduce_k1_acc_f64(
 }
 
 // 3. Shared-memory register-tiled Forward: T = Z @ V
-//    Block: 128 threads, computes 32 rows x K_TILE cols (K_TILE = 8, 16, 32).
+//    Block: 128 threads (4 warps), computes 32 rows x K_TILE cols (K_TILE = 8, 16, 32).
+//    Loads 32 consecutive packed BED bytes per row (full 32-byte coalesced warp
+//    transactions) into shared sPacked[32][32] and decodes 2-bit codes on the fly.
 template <uint32_t K_TILE>
 __global__ void bed2bit_gemm_fwd_tile(
     const uint8_t* __restrict__ packed,
@@ -735,18 +737,25 @@ __global__ void bed2bit_gemm_fwd_tile(
     const uint32_t k_base = blockIdx.x * K_TILE;
     if (m_base >= p.M || k_base >= p.K_pad) return;
 
-    __shared__ float sZ[32][33];
+    __shared__ uint32_t sSrcRow[32];
+    __shared__ uint8_t sPacked[32][32];
     __shared__ float sV[32][K_TILE + 1];
 
     const uint32_t tid = threadIdx.x;
-    const uint32_t r0 = tid >> 3u;   // 0..15
-    const uint32_t r1 = r0 + 16u;    // 16..31
+    const uint32_t wid = tid >> 5u;   // 0..3
+    const uint32_t lane = tid & 31u;  // 0..31
+    const uint32_t r0 = tid >> 3u;    // 0..15
+    const uint32_t r1 = r0 + 16u;     // 16..31
     const uint32_t c_lane = tid & 7u; // 0..7
+
+    if (tid < 32u) {
+        const uint32_t gr = m_base + tid;
+        sSrcRow[tid] = (gr < p.M) ? ((p.use_row_indices != 0u) ? row_indices[gr] : gr) : 0u;
+    }
+    __syncthreads();
 
     const uint32_t g_r0 = m_base + r0;
     const uint32_t g_r1 = m_base + r1;
-    const uint32_t src_r0 = (g_r0 < p.M) ? ((p.use_row_indices != 0u) ? row_indices[g_r0] : g_r0) : 0u;
-    const uint32_t src_r1 = (g_r1 < p.M) ? ((p.use_row_indices != 0u) ? row_indices[g_r1] : g_r1) : 0u;
     const float4 lut0 = (g_r0 < p.M) ? row_luts[g_r0] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     const float4 lut1 = (g_r1 < p.M) ? row_luts[g_r1] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
@@ -759,64 +768,70 @@ __global__ void bed2bit_gemm_fwd_tile(
     }
 
     const uint32_t bps = p.bytes_per_snp;
-    for (uint32_t b0 = 0u; b0 < bps; b0 += 8u) {
-        const uint32_t gb = b0 + c_lane;
-
-        if (g_r0 < p.M && gb < bps) {
-            const uint32_t byte_u8 = static_cast<uint32_t>(
-                packed[static_cast<uint64_t>(src_r0) * static_cast<uint64_t>(bps) + static_cast<uint64_t>(gb)]
-            );
-            sZ[r0][c_lane * 4u + 0u] = decode_2bit(byte_u8 & 3u, lut0);
-            sZ[r0][c_lane * 4u + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut0);
-            sZ[r0][c_lane * 4u + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut0);
-            sZ[r0][c_lane * 4u + 3u] = decode_2bit((byte_u8 >> 6u) & 3u, lut0);
-        } else {
-            sZ[r0][c_lane * 4u + 0u] = 0.0f;
-            sZ[r0][c_lane * 4u + 1u] = 0.0f;
-            sZ[r0][c_lane * 4u + 2u] = 0.0f;
-            sZ[r0][c_lane * 4u + 3u] = 0.0f;
-        }
-        if (g_r1 < p.M && gb < bps) {
-            const uint32_t byte_u8 = static_cast<uint32_t>(
-                packed[static_cast<uint64_t>(src_r1) * static_cast<uint64_t>(bps) + static_cast<uint64_t>(gb)]
-            );
-            sZ[r1][c_lane * 4u + 0u] = decode_2bit(byte_u8 & 3u, lut1);
-            sZ[r1][c_lane * 4u + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut1);
-            sZ[r1][c_lane * 4u + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut1);
-            sZ[r1][c_lane * 4u + 3u] = decode_2bit((byte_u8 >> 6u) & 3u, lut1);
-        } else {
-            sZ[r1][c_lane * 4u + 0u] = 0.0f;
-            sZ[r1][c_lane * 4u + 1u] = 0.0f;
-            sZ[r1][c_lane * 4u + 2u] = 0.0f;
-            sZ[r1][c_lane * 4u + 3u] = 0.0f;
-        }
-
-        const uint32_t s0 = b0 * 4u;
-        constexpr uint32_t TOTAL_V = 32u * K_TILE;
-        for (uint32_t idx = tid; idx < TOTAL_V; idx += 128u) {
-            const uint32_t vr = idx / K_TILE;
-            const uint32_t vc = idx % K_TILE;
-            const uint32_t gs = s0 + vr;
-            sV[vr][vc] = (gs < p.padded_n)
-                ? v_rm[static_cast<uint64_t>(gs) * static_cast<uint64_t>(p.K_pad) + static_cast<uint64_t>(k_base + vc)]
-                : 0.0f;
-        }
-
-        __syncthreads();
-
+    for (uint32_t b0 = 0u; b0 < bps; b0 += 32u) {
+        // 1) Coalesced 32-byte warp loads for 32 rows x 32 bytes (= 128 samples)
+        const uint32_t gb_load = b0 + lane;
         #pragma unroll
-        for (uint32_t ks = 0u; ks < 32u; ++ks) {
-            const float a0 = sZ[r0][ks];
-            const float a1 = sZ[r1][ks];
-            #pragma unroll
-            for (uint32_t j = 0u; j < COLS_PER_THREAD; ++j) {
-                const float bv = sV[ks][c_lane + j * 8u];
-                acc0[j] = fmaf(a0, bv, acc0[j]);
-                acc1[j] = fmaf(a1, bv, acc1[j]);
-            }
+        for (uint32_t step = 0u; step < 8u; ++step) {
+            const uint32_t rr = wid + step * 4u;
+            const uint32_t gr = m_base + rr;
+            sPacked[rr][lane] = (gr < p.M && gb_load < bps)
+                ? packed[static_cast<uint64_t>(sSrcRow[rr]) * static_cast<uint64_t>(bps) + static_cast<uint64_t>(gb_load)]
+                : static_cast<uint8_t>(0u);
         }
 
-        __syncthreads();
+        // 2) Process 4 sub-tiles of 8 bytes (32 samples) each, decoding directly from sPacked
+        for (uint32_t sub = 0u; sub < 4u; ++sub) {
+            const uint32_t b_sub = b0 + sub * 8u;
+            if (b_sub >= bps) break;
+
+            const uint32_t s0 = b_sub * 4u;
+            constexpr uint32_t TOTAL_V = 32u * K_TILE;
+            for (uint32_t idx = tid; idx < TOTAL_V; idx += 128u) {
+                const uint32_t vr = idx / K_TILE;
+                const uint32_t vc = idx % K_TILE;
+                const uint32_t gs = s0 + vr;
+                sV[vr][vc] = (gs < p.padded_n)
+                    ? v_rm[static_cast<uint64_t>(gs) * static_cast<uint64_t>(p.K_pad) + static_cast<uint64_t>(k_base + vc)]
+                    : 0.0f;
+            }
+
+            __syncthreads();
+
+            const uint32_t sub_off = sub * 8u;
+            #pragma unroll
+            for (uint32_t b = 0u; b < 8u; ++b) {
+                const uint32_t byte0 = static_cast<uint32_t>(sPacked[r0][sub_off + b]);
+                const uint32_t byte1 = static_cast<uint32_t>(sPacked[r1][sub_off + b]);
+                const float a0_0 = decode_2bit(byte0 & 3u, lut0);
+                const float a0_1 = decode_2bit((byte0 >> 2u) & 3u, lut0);
+                const float a0_2 = decode_2bit((byte0 >> 4u) & 3u, lut0);
+                const float a0_3 = decode_2bit((byte0 >> 6u) & 3u, lut0);
+                const float a1_0 = decode_2bit(byte1 & 3u, lut1);
+                const float a1_1 = decode_2bit((byte1 >> 2u) & 3u, lut1);
+                const float a1_2 = decode_2bit((byte1 >> 4u) & 3u, lut1);
+                const float a1_3 = decode_2bit((byte1 >> 6u) & 3u, lut1);
+                const uint32_t ks = b * 4u;
+                #pragma unroll
+                for (uint32_t j = 0u; j < COLS_PER_THREAD; ++j) {
+                    const uint32_t col = c_lane + j * 8u;
+                    const float v0 = sV[ks + 0u][col];
+                    const float v1 = sV[ks + 1u][col];
+                    const float v2 = sV[ks + 2u][col];
+                    const float v3 = sV[ks + 3u][col];
+                    acc0[j] = fmaf(a0_0, v0, acc0[j]);
+                    acc0[j] = fmaf(a0_1, v1, acc0[j]);
+                    acc0[j] = fmaf(a0_2, v2, acc0[j]);
+                    acc0[j] = fmaf(a0_3, v3, acc0[j]);
+                    acc1[j] = fmaf(a1_0, v0, acc1[j]);
+                    acc1[j] = fmaf(a1_1, v1, acc1[j]);
+                    acc1[j] = fmaf(a1_2, v2, acc1[j]);
+                    acc1[j] = fmaf(a1_3, v3, acc1[j]);
+                }
+            }
+
+            __syncthreads();
+        }
     }
 
     #pragma unroll
@@ -836,6 +851,8 @@ __global__ void bed2bit_gemm_fwd_tile(
 }
 
 // 4. Shared-memory register-tiled Backward: Y_partials[strip, padded_n, K_pad] = Z^T @ T
+//    Block: 128 threads (4 warps), handles 32 packed bytes (= 128 samples) per block
+//    with full 32-byte coalesced warp loads into sPacked[32][32].
 template <uint32_t K_TILE>
 __global__ void bed2bit_zt_tile_strip(
     const uint8_t* __restrict__ packed,
@@ -845,13 +862,13 @@ __global__ void bed2bit_zt_tile_strip(
     BedGemmParams p,
     const uint32_t* __restrict__ row_indices
 ) {
-    constexpr uint32_t COLS_PER_THREAD = K_TILE / 8u;
-    const uint32_t b0 = blockIdx.x * 8u;
+    const uint32_t b0 = blockIdx.x * 32u;
     const uint32_t strip = blockIdx.y;
     const uint32_t k_base = blockIdx.z * K_TILE;
     if (b0 >= p.bytes_per_snp || strip >= p.n_strips || k_base >= p.K_pad) return;
 
-    __shared__ float sZ[32][33];
+    __shared__ uint8_t sPacked[32][32];
+    __shared__ float4 sLuts[32];
     __shared__ float sT[32][K_TILE + 1];
 
     const uint32_t r_start = strip * p.strip_rows;
@@ -859,54 +876,33 @@ __global__ void bed2bit_zt_tile_strip(
     const uint32_t bps = p.bytes_per_snp;
 
     const uint32_t tid = threadIdx.x;
-    const uint32_t r0 = tid >> 3u;
-    const uint32_t r1 = r0 + 16u;
-    const uint32_t c_lane = tid & 7u;
-    const uint32_t gb = b0 + c_lane;
+    const uint32_t wid = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t b_local = tid >> 2u;         // 0..31
+    const uint32_t shift = (tid & 3u) * 2u;     // 0, 2, 4, 6
+    const uint32_t gb_load = b0 + lane;
 
-    float acc0[COLS_PER_THREAD];
-    float acc1[COLS_PER_THREAD];
+    float acc[K_TILE];
     #pragma unroll
-    for (uint32_t j = 0u; j < COLS_PER_THREAD; ++j) {
-        acc0[j] = 0.0f;
-        acc1[j] = 0.0f;
+    for (uint32_t c = 0u; c < K_TILE; ++c) {
+        acc[c] = 0.0f;
     }
 
     for (uint32_t rm = r_start; rm < r_end; rm += 32u) {
-        const uint32_t g_r0 = rm + r0;
-        const uint32_t g_r1 = rm + r1;
-
-        if (g_r0 < r_end && gb < bps) {
-            const uint32_t src_r0 = (p.use_row_indices != 0u) ? row_indices[g_r0] : g_r0;
-            const float4 lut0 = row_luts[g_r0];
-            const uint32_t byte_u8 = static_cast<uint32_t>(
-                packed[static_cast<uint64_t>(src_r0) * static_cast<uint64_t>(bps) + static_cast<uint64_t>(gb)]
-            );
-            sZ[r0][c_lane * 4u + 0u] = decode_2bit(byte_u8 & 3u, lut0);
-            sZ[r0][c_lane * 4u + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut0);
-            sZ[r0][c_lane * 4u + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut0);
-            sZ[r0][c_lane * 4u + 3u] = decode_2bit((byte_u8 >> 6u) & 3u, lut0);
-        } else {
-            sZ[r0][c_lane * 4u + 0u] = 0.0f;
-            sZ[r0][c_lane * 4u + 1u] = 0.0f;
-            sZ[r0][c_lane * 4u + 2u] = 0.0f;
-            sZ[r0][c_lane * 4u + 3u] = 0.0f;
+        #pragma unroll
+        for (uint32_t step = 0u; step < 8u; ++step) {
+            const uint32_t rr = wid + step * 4u;
+            const uint32_t gr = rm + rr;
+            if (gr < r_end && gb_load < bps) {
+                const uint32_t src_r = (p.use_row_indices != 0u) ? row_indices[gr] : gr;
+                sPacked[rr][lane] = packed[static_cast<uint64_t>(src_r) * static_cast<uint64_t>(bps) + static_cast<uint64_t>(gb_load)];
+            } else {
+                sPacked[rr][lane] = static_cast<uint8_t>(0u);
+            }
         }
-        if (g_r1 < r_end && gb < bps) {
-            const uint32_t src_r1 = (p.use_row_indices != 0u) ? row_indices[g_r1] : g_r1;
-            const float4 lut1 = row_luts[g_r1];
-            const uint32_t byte_u8 = static_cast<uint32_t>(
-                packed[static_cast<uint64_t>(src_r1) * static_cast<uint64_t>(bps) + static_cast<uint64_t>(gb)]
-            );
-            sZ[r1][c_lane * 4u + 0u] = decode_2bit(byte_u8 & 3u, lut1);
-            sZ[r1][c_lane * 4u + 1u] = decode_2bit((byte_u8 >> 2u) & 3u, lut1);
-            sZ[r1][c_lane * 4u + 2u] = decode_2bit((byte_u8 >> 4u) & 3u, lut1);
-            sZ[r1][c_lane * 4u + 3u] = decode_2bit((byte_u8 >> 6u) & 3u, lut1);
-        } else {
-            sZ[r1][c_lane * 4u + 0u] = 0.0f;
-            sZ[r1][c_lane * 4u + 1u] = 0.0f;
-            sZ[r1][c_lane * 4u + 2u] = 0.0f;
-            sZ[r1][c_lane * 4u + 3u] = 0.0f;
+        if (tid < 32u) {
+            const uint32_t gr = rm + tid;
+            sLuts[tid] = (gr < r_end) ? row_luts[gr] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
 
         constexpr uint32_t TOTAL_T = 32u * K_TILE;
@@ -923,31 +919,24 @@ __global__ void bed2bit_zt_tile_strip(
 
         #pragma unroll
         for (uint32_t rs = 0u; rs < 32u; ++rs) {
-            const float a0 = sZ[rs][r0];
-            const float a1 = sZ[rs][r1];
+            const uint32_t byte_u8 = static_cast<uint32_t>(sPacked[rs][b_local]);
+            const float a = decode_2bit((byte_u8 >> shift) & 3u, sLuts[rs]);
             #pragma unroll
-            for (uint32_t j = 0u; j < COLS_PER_THREAD; ++j) {
-                const float bt = sT[rs][c_lane + j * 8u];
-                acc0[j] = fmaf(a0, bt, acc0[j]);
-                acc1[j] = fmaf(a1, bt, acc1[j]);
+            for (uint32_t c = 0u; c < K_TILE; ++c) {
+                acc[c] = fmaf(a, sT[rs][c], acc[c]);
             }
         }
 
         __syncthreads();
     }
 
-    const uint32_t s_base = b0 * 4u;
-    const uint64_t strip_off = static_cast<uint64_t>(strip) * static_cast<uint64_t>(p.padded_n) * static_cast<uint64_t>(p.K_pad);
-    const uint32_t gs0 = s_base + r0;
-    const uint32_t gs1 = s_base + r1;
-    #pragma unroll
-    for (uint32_t j = 0u; j < COLS_PER_THREAD; ++j) {
-        const uint32_t gc = k_base + c_lane + j * 8u;
-        if (gs0 < p.padded_n) {
-            partials[strip_off + static_cast<uint64_t>(gs0) * static_cast<uint64_t>(p.K_pad) + static_cast<uint64_t>(gc)] = acc0[j];
-        }
-        if (gs1 < p.padded_n) {
-            partials[strip_off + static_cast<uint64_t>(gs1) * static_cast<uint64_t>(p.K_pad) + static_cast<uint64_t>(gc)] = acc1[j];
+    const uint32_t gs = b0 * 4u + tid;
+    if (gs < p.padded_n) {
+        const uint64_t strip_off = static_cast<uint64_t>(strip) * static_cast<uint64_t>(p.padded_n) * static_cast<uint64_t>(p.K_pad);
+        const uint64_t row_off = strip_off + static_cast<uint64_t>(gs) * static_cast<uint64_t>(p.K_pad) + static_cast<uint64_t>(k_base);
+        #pragma unroll
+        for (uint32_t c = 0u; c < K_TILE; ++c) {
+            partials[row_off + static_cast<uint64_t>(c)] = acc[c];
         }
     }
 }
@@ -1026,9 +1015,37 @@ __device__ __forceinline__ double pcg_block_reduce_sum_f64(double val, double* s
     return res;
 }
 
-__global__ void bed2bit_pcg_center_p_to_q(
+// Multi-block PCG vector kernels (grid = (s_blocks, k), block = 256) so small-K
+// resident solves (e.g. 5-fold CV) saturate all GPU SMs.
+__global__ void bed2bit_pcg_center_p_sum(
     const uint8_t* __restrict__ mask_rm,
     const float* __restrict__ p_rm,
+    const uint8_t* __restrict__ active,
+    double* __restrict__ sum_p_out,
+    uint32_t n,
+    uint32_t k_pad
+) {
+    __shared__ double smem[8];
+    const uint32_t c = blockIdx.y;
+    if (active[c] == 0u) return;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    double sum_p = 0.0;
+    for (uint32_t s = blockIdx.x * blockDim.x + threadIdx.x; s < n; s += stride) {
+        const uint64_t idx = static_cast<uint64_t>(s) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c);
+        if (mask_rm[idx] != 0u) {
+            sum_p += static_cast<double>(p_rm[idx]);
+        }
+    }
+    const double blk = pcg_block_reduce_sum_f64(sum_p, smem);
+    if (threadIdx.x == 0u && blk != 0.0) {
+        atomicAdd(&sum_p_out[c], blk);
+    }
+}
+
+__global__ void bed2bit_pcg_center_p_apply(
+    const uint8_t* __restrict__ mask_rm,
+    const float* __restrict__ p_rm,
+    const double* __restrict__ sum_p_in,
     const double* __restrict__ inv_n,
     const uint8_t* __restrict__ active,
     float* __restrict__ q_rm,
@@ -1036,68 +1053,66 @@ __global__ void bed2bit_pcg_center_p_to_q(
     uint32_t padded_n,
     uint32_t k_pad
 ) {
-    __shared__ double smem[8];
-    const uint32_t c = blockIdx.x;
+    const uint32_t c = blockIdx.y;
+    const uint32_t stride = gridDim.x * blockDim.x;
     if (active[c] == 0u) {
-        for (uint32_t s = threadIdx.x; s < padded_n; s += blockDim.x) {
+        for (uint32_t s = blockIdx.x * blockDim.x + threadIdx.x; s < padded_n; s += stride) {
             q_rm[static_cast<uint64_t>(s) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c)] = 0.0f;
         }
         return;
     }
-    double sum_p = 0.0;
-    for (uint32_t s = threadIdx.x; s < n; s += blockDim.x) {
-        const uint64_t idx = static_cast<uint64_t>(s) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c);
-        if (mask_rm[idx] != 0u) {
-            sum_p += static_cast<double>(p_rm[idx]);
-        }
-    }
-    const float mean_p = static_cast<float>(pcg_block_reduce_sum_f64(sum_p, smem) * inv_n[c]);
-    for (uint32_t s = threadIdx.x; s < padded_n; s += blockDim.x) {
+    const float mean_p = static_cast<float>(sum_p_in[c] * inv_n[c]);
+    for (uint32_t s = blockIdx.x * blockDim.x + threadIdx.x; s < padded_n; s += stride) {
         const uint64_t idx = static_cast<uint64_t>(s) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c);
         q_rm[idx] = (s < n && mask_rm[idx] != 0u) ? (p_rm[idx] - mean_p) : 0.0f;
     }
 }
 
-__global__ void bed2bit_pcg_step_update(
+__global__ void bed2bit_pcg_step_sum_u(
     const uint8_t* __restrict__ mask_rm,
     const double* __restrict__ y_f64_rm,
-    const float* __restrict__ lambdas,
-    const double* __restrict__ inv_n,
-    const double* __restrict__ denom_b,
-    float* __restrict__ x_rm,
-    float* __restrict__ r_rm,
-    float* __restrict__ p_rm,
-    double* __restrict__ rz_old,
-    double* __restrict__ rel_res_out,
-    uint32_t* __restrict__ iters_out,
-    uint8_t* __restrict__ active,
-    uint8_t* __restrict__ converged,
+    const uint8_t* __restrict__ active,
+    double* __restrict__ sum_u_out,
     uint32_t n,
-    uint32_t k_pad,
-    uint32_t cur_iter,
-    double tol,
-    double tiny
+    uint32_t k_pad
 ) {
     __shared__ double smem[8];
-    __shared__ float sh_scalar;
-    __shared__ int sh_flag;
-    const uint32_t c = blockIdx.x;
+    const uint32_t c = blockIdx.y;
     if (active[c] == 0u) return;
-
-    const float lam = lambdas[c];
-    // 1) mean_u = mean_{mask}( (float)y_f64 )
+    const uint32_t stride = gridDim.x * blockDim.x;
     double sum_u = 0.0;
-    for (uint32_t s = threadIdx.x; s < n; s += blockDim.x) {
+    for (uint32_t s = blockIdx.x * blockDim.x + threadIdx.x; s < n; s += stride) {
         const uint64_t idx = static_cast<uint64_t>(s) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c);
         if (mask_rm[idx] != 0u) {
             sum_u += static_cast<double>(static_cast<float>(y_f64_rm[idx]));
         }
     }
-    const float mean_u = static_cast<float>(pcg_block_reduce_sum_f64(sum_u, smem) * inv_n[c]);
+    const double blk = pcg_block_reduce_sum_f64(sum_u, smem);
+    if (threadIdx.x == 0u && blk != 0.0) {
+        atomicAdd(&sum_u_out[c], blk);
+    }
+}
 
-    // 2) denom = dot(p, ap) where ap = ((float)y_f64 - mean_u) + lam * p
+__global__ void bed2bit_pcg_step_denom(
+    const uint8_t* __restrict__ mask_rm,
+    const double* __restrict__ y_f64_rm,
+    const float* __restrict__ p_rm,
+    const float* __restrict__ lambdas,
+    const double* __restrict__ sum_u_in,
+    const double* __restrict__ inv_n,
+    const uint8_t* __restrict__ active,
+    double* __restrict__ denom_out,
+    uint32_t n,
+    uint32_t k_pad
+) {
+    __shared__ double smem[8];
+    const uint32_t c = blockIdx.y;
+    if (active[c] == 0u) return;
+    const float lam = lambdas[c];
+    const float mean_u = static_cast<float>(sum_u_in[c] * inv_n[c]);
+    const uint32_t stride = gridDim.x * blockDim.x;
     double denom_acc = 0.0;
-    for (uint32_t s = threadIdx.x; s < n; s += blockDim.x) {
+    for (uint32_t s = blockIdx.x * blockDim.x + threadIdx.x; s < n; s += stride) {
         const uint64_t idx = static_cast<uint64_t>(s) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c);
         if (mask_rm[idx] != 0u) {
             const float pv = p_rm[idx];
@@ -1105,23 +1120,61 @@ __global__ void bed2bit_pcg_step_update(
             denom_acc += static_cast<double>(pv) * static_cast<double>(apv);
         }
     }
-    const double denom = pcg_block_reduce_sum_f64(denom_acc, smem);
-    if (threadIdx.x == 0u) {
-        if (!isfinite(denom) || denom <= tiny) {
-            active[c] = 0u;
-            sh_flag = 0;
-        } else {
-            sh_scalar = static_cast<float>(rz_old[c] / denom);
-            sh_flag = 1;
-        }
+    const double blk = pcg_block_reduce_sum_f64(denom_acc, smem);
+    if (threadIdx.x == 0u && blk != 0.0) {
+        atomicAdd(&denom_out[c], blk);
     }
-    __syncthreads();
-    if (sh_flag == 0) return;
-    const float alpha = sh_scalar;
+}
 
-    // 3) x += alpha * p; r -= alpha * ap; rz_new = dot(r, r)
+__global__ void bed2bit_pcg_step_finish_alpha(
+    const double* __restrict__ denom_in,
+    const double* __restrict__ rz_old,
+    uint8_t* __restrict__ active,
+    float* __restrict__ step_scalar,
+    uint8_t* __restrict__ step_ok,
+    uint32_t k,
+    double tiny
+) {
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= k) return;
+    if (active[c] == 0u) {
+        step_ok[c] = 0u;
+        return;
+    }
+    const double denom = denom_in[c];
+    if (!isfinite(denom) || denom <= tiny) {
+        active[c] = 0u;
+        step_ok[c] = 0u;
+    } else {
+        step_scalar[c] = static_cast<float>(rz_old[c] / denom);
+        step_ok[c] = 1u;
+    }
+}
+
+__global__ void bed2bit_pcg_step_update_xr(
+    const uint8_t* __restrict__ mask_rm,
+    const double* __restrict__ y_f64_rm,
+    const float* __restrict__ p_rm,
+    const float* __restrict__ lambdas,
+    const double* __restrict__ sum_u_in,
+    const double* __restrict__ inv_n,
+    const float* __restrict__ alpha_in,
+    const uint8_t* __restrict__ step_ok,
+    float* __restrict__ x_rm,
+    float* __restrict__ r_rm,
+    double* __restrict__ rz_new_out,
+    uint32_t n,
+    uint32_t k_pad
+) {
+    __shared__ double smem[8];
+    const uint32_t c = blockIdx.y;
+    if (step_ok[c] == 0u) return;
+    const float lam = lambdas[c];
+    const float mean_u = static_cast<float>(sum_u_in[c] * inv_n[c]);
+    const float alpha = alpha_in[c];
+    const uint32_t stride = gridDim.x * blockDim.x;
     double rz_acc = 0.0;
-    for (uint32_t s = threadIdx.x; s < n; s += blockDim.x) {
+    for (uint32_t s = blockIdx.x * blockDim.x + threadIdx.x; s < n; s += stride) {
         const uint64_t idx = static_cast<uint64_t>(s) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c);
         if (mask_rm[idx] != 0u) {
             const float pv = p_rm[idx];
@@ -1132,31 +1185,62 @@ __global__ void bed2bit_pcg_step_update(
             rz_acc += static_cast<double>(r_new) * static_cast<double>(r_new);
         }
     }
-    const double rz_new = pcg_block_reduce_sum_f64(rz_acc, smem);
-    if (threadIdx.x == 0u) {
-        const double rel_res = fmax(sqrt(rz_new) / denom_b[c], 0.0);
-        rel_res_out[c] = rel_res;
-        iters_out[c] = cur_iter;
-        if (isfinite(rel_res) && rel_res <= tol) {
-            converged[c] = 1u;
-            active[c] = 0u;
-            sh_flag = 0;
-        } else if (!isfinite(rz_new) || rz_new <= tiny) {
-            active[c] = 0u;
-            sh_flag = 0;
-        } else {
-            const double old_safe = (rz_old[c] > tiny) ? rz_old[c] : tiny;
-            sh_scalar = static_cast<float>(rz_new / old_safe);
-            rz_old[c] = rz_new;
-            sh_flag = 1;
-        }
+    const double blk = pcg_block_reduce_sum_f64(rz_acc, smem);
+    if (threadIdx.x == 0u && blk != 0.0) {
+        atomicAdd(&rz_new_out[c], blk);
     }
-    __syncthreads();
-    if (sh_flag == 0) return;
-    const float beta = sh_scalar;
+}
 
-    // 4) p = r + beta * p
-    for (uint32_t s = threadIdx.x; s < n; s += blockDim.x) {
+__global__ void bed2bit_pcg_step_finish_beta(
+    const double* __restrict__ rz_new_in,
+    const double* __restrict__ denom_b,
+    double* __restrict__ rz_old,
+    double* __restrict__ rel_res_out,
+    uint32_t* __restrict__ iters_out,
+    uint8_t* __restrict__ active,
+    uint8_t* __restrict__ converged,
+    float* __restrict__ step_scalar,
+    uint8_t* __restrict__ step_ok,
+    uint32_t k,
+    uint32_t cur_iter,
+    double tol,
+    double tiny
+) {
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= k || step_ok[c] == 0u) return;
+    const double rz_new = rz_new_in[c];
+    const double rel_res = fmax(sqrt(rz_new) / denom_b[c], 0.0);
+    rel_res_out[c] = rel_res;
+    iters_out[c] = cur_iter;
+    if (isfinite(rel_res) && rel_res <= tol) {
+        converged[c] = 1u;
+        active[c] = 0u;
+        step_ok[c] = 0u;
+    } else if (!isfinite(rz_new) || rz_new <= tiny) {
+        active[c] = 0u;
+        step_ok[c] = 0u;
+    } else {
+        const double old_safe = (rz_old[c] > tiny) ? rz_old[c] : tiny;
+        step_scalar[c] = static_cast<float>(rz_new / old_safe);
+        rz_old[c] = rz_new;
+        step_ok[c] = 1u;
+    }
+}
+
+__global__ void bed2bit_pcg_step_update_p(
+    const uint8_t* __restrict__ mask_rm,
+    const float* __restrict__ r_rm,
+    const float* __restrict__ beta_in,
+    const uint8_t* __restrict__ step_ok,
+    float* __restrict__ p_rm,
+    uint32_t n,
+    uint32_t k_pad
+) {
+    const uint32_t c = blockIdx.y;
+    if (step_ok[c] == 0u) return;
+    const float beta = beta_in[c];
+    const uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t s = blockIdx.x * blockDim.x + threadIdx.x; s < n; s += stride) {
         const uint64_t idx = static_cast<uint64_t>(s) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c);
         if (mask_rm[idx] != 0u) {
             p_rm[idx] = r_rm[idx] + beta * p_rm[idx];
@@ -3361,7 +3445,7 @@ static int enqueue_ztz_slabs_to_f64(
                 slab_packed, slab_luts, d_v,
                 d_t, params, slab_ridx
             );
-            dim3 grid_zt((bytes_per_snp + 7u) / 8u, n_strips, k_pad / k_tile);
+            dim3 grid_zt((bytes_per_snp + 31u) / 32u, n_strips, k_pad / k_tile);
             launch_zt_tile(
                 k_tile, grid_zt, stream,
                 slab_packed, slab_luts, d_t,
@@ -3612,7 +3696,7 @@ static int run_gemm_adj_on_buffers(
                 static_cast<float4*>(ctx->buf_y), params
             );
         } else {
-            dim3 grid_zt((bytes_per_snp + 7u) / 8u, n_strips, k_pad / k_tile);
+            dim3 grid_zt((bytes_per_snp + 31u) / 32u, n_strips, k_pad / k_tile);
             launch_zt_tile(
                 k_tile, grid_zt, ctx->stream,
                 slab_packed, slab_luts, static_cast<const float*>(ctx->buf_t),
@@ -6427,6 +6511,9 @@ int jx_cuda_bed2bit_pcg_resident_batch(
     void* d_iters = nullptr;
     void* d_active = nullptr;
     void* d_converged = nullptr;
+    void* d_pcg_accum = nullptr;
+    void* d_step_scalar = nullptr;
+    void* d_step_ok = nullptr;
 
     auto free_local_bufs = [&]() {
         if (d_mask) { cudaFree(d_mask); d_mask = nullptr; }
@@ -6441,12 +6528,16 @@ int jx_cuda_bed2bit_pcg_resident_batch(
         if (d_iters) { cudaFree(d_iters); d_iters = nullptr; }
         if (d_active) { cudaFree(d_active); d_active = nullptr; }
         if (d_converged) { cudaFree(d_converged); d_converged = nullptr; }
+        if (d_pcg_accum) { cudaFree(d_pcg_accum); d_pcg_accum = nullptr; }
+        if (d_step_scalar) { cudaFree(d_step_scalar); d_step_scalar = nullptr; }
+        if (d_step_ok) { cudaFree(d_step_ok); d_step_ok = nullptr; }
     };
 
     const size_t k_f32_bytes = static_cast<size_t>(k_pad) * sizeof(float);
     const size_t k_f64_bytes = static_cast<size_t>(k_pad) * sizeof(double);
     const size_t k_u32_bytes = static_cast<size_t>(k_pad) * sizeof(uint32_t);
     const size_t k_u8_bytes = static_cast<size_t>(k_pad) * sizeof(uint8_t);
+    const size_t pcg_accum_bytes = static_cast<size_t>(4u) * k_f64_bytes;
 
     if (!check_cuda(cudaMalloc(&d_mask, mask_bytes), "cudaMalloc pcg mask", err_buf, err_cap) ||
         !check_cuda(cudaMalloc(&d_x, vec_bytes), "cudaMalloc pcg x", err_buf, err_cap) ||
@@ -6459,7 +6550,10 @@ int jx_cuda_bed2bit_pcg_resident_batch(
         !check_cuda(cudaMalloc(&d_rel_res, k_f64_bytes), "cudaMalloc pcg rel_res", err_buf, err_cap) ||
         !check_cuda(cudaMalloc(&d_iters, k_u32_bytes), "cudaMalloc pcg iters", err_buf, err_cap) ||
         !check_cuda(cudaMalloc(&d_active, k_u8_bytes), "cudaMalloc pcg active", err_buf, err_cap) ||
-        !check_cuda(cudaMalloc(&d_converged, k_u8_bytes), "cudaMalloc pcg converged", err_buf, err_cap)) {
+        !check_cuda(cudaMalloc(&d_converged, k_u8_bytes), "cudaMalloc pcg converged", err_buf, err_cap) ||
+        !check_cuda(cudaMalloc(&d_pcg_accum, pcg_accum_bytes), "cudaMalloc pcg accum", err_buf, err_cap) ||
+        !check_cuda(cudaMalloc(&d_step_scalar, k_f32_bytes), "cudaMalloc pcg step_scalar", err_buf, err_cap) ||
+        !check_cuda(cudaMalloc(&d_step_ok, k_u8_bytes), "cudaMalloc pcg step_ok", err_buf, err_cap)) {
         free_local_bufs();
         return -4;
     }
@@ -6494,15 +6588,35 @@ int jx_cuda_bed2bit_pcg_resident_batch(
         return fail_drain(-5);
     }
 
+    const uint32_t pcg_s_blocks = std::max<uint32_t>(1u, std::min<uint32_t>(64u, (padded_n + 255u) / 256u));
+    const dim3 pcg_vec_grid(pcg_s_blocks, k, 1u);
+    const uint32_t pcg_k_blocks = (k + 31u) / 32u;
+    double* d_sum_p = static_cast<double*>(d_pcg_accum);
+    double* d_sum_u = d_sum_p + k_pad;
+    double* d_denom = d_sum_u + k_pad;
+    double* d_rz_new = d_denom + k_pad;
+
     const uint32_t chunk_steps = std::max<uint32_t>(1u, step_iters);
     uint32_t it = 0u;
     while (it < max_iter) {
         const uint32_t run_steps = std::min<uint32_t>(chunk_steps, max_iter - it);
         for (uint32_t s = 0u; s < run_steps; ++s) {
             const uint32_t cur_iter = it + s + 1u;
-            bed2bit_pcg_center_p_to_q<<<k, 256, 0, ctx->stream>>>(
+            if (!check_cuda(cudaMemsetAsync(d_pcg_accum, 0, pcg_accum_bytes, ctx->stream), "memset pcg accum", err_buf, err_cap)) {
+                return fail_drain(-5);
+            }
+            bed2bit_pcg_center_p_sum<<<pcg_vec_grid, 256, 0, ctx->stream>>>(
                 static_cast<const uint8_t*>(d_mask),
                 static_cast<const float*>(d_p),
+                static_cast<const uint8_t*>(d_active),
+                d_sum_p,
+                n,
+                k_pad
+            );
+            bed2bit_pcg_center_p_apply<<<pcg_vec_grid, 256, 0, ctx->stream>>>(
+                static_cast<const uint8_t*>(d_mask),
+                static_cast<const float*>(d_p),
+                d_sum_p,
                 static_cast<const double*>(d_inv_n),
                 static_cast<const uint8_t*>(d_active),
                 static_cast<float*>(ctx->buf_v),
@@ -6534,25 +6648,73 @@ int jx_cuda_bed2bit_pcg_resident_batch(
             if (ztz_rc != 0) {
                 return fail_drain(ztz_rc);
             }
-            bed2bit_pcg_step_update<<<k, 256, 0, ctx->stream>>>(
+            bed2bit_pcg_step_sum_u<<<pcg_vec_grid, 256, 0, ctx->stream>>>(
                 static_cast<const uint8_t*>(d_mask),
                 static_cast<const double*>(ctx->buf_y_f64),
+                static_cast<const uint8_t*>(d_active),
+                d_sum_u,
+                n,
+                k_pad
+            );
+            bed2bit_pcg_step_denom<<<pcg_vec_grid, 256, 0, ctx->stream>>>(
+                static_cast<const uint8_t*>(d_mask),
+                static_cast<const double*>(ctx->buf_y_f64),
+                static_cast<const float*>(d_p),
                 static_cast<const float*>(d_lambdas),
+                d_sum_u,
                 static_cast<const double*>(d_inv_n),
-                static_cast<const double*>(d_denom_b),
+                static_cast<const uint8_t*>(d_active),
+                d_denom,
+                n,
+                k_pad
+            );
+            bed2bit_pcg_step_finish_alpha<<<pcg_k_blocks, 32, 0, ctx->stream>>>(
+                d_denom,
+                static_cast<const double*>(d_rz_old),
+                static_cast<uint8_t*>(d_active),
+                static_cast<float*>(d_step_scalar),
+                static_cast<uint8_t*>(d_step_ok),
+                k,
+                tiny
+            );
+            bed2bit_pcg_step_update_xr<<<pcg_vec_grid, 256, 0, ctx->stream>>>(
+                static_cast<const uint8_t*>(d_mask),
+                static_cast<const double*>(ctx->buf_y_f64),
+                static_cast<const float*>(d_p),
+                static_cast<const float*>(d_lambdas),
+                d_sum_u,
+                static_cast<const double*>(d_inv_n),
+                static_cast<const float*>(d_step_scalar),
+                static_cast<const uint8_t*>(d_step_ok),
                 static_cast<float*>(d_x),
                 static_cast<float*>(d_r),
-                static_cast<float*>(d_p),
+                d_rz_new,
+                n,
+                k_pad
+            );
+            bed2bit_pcg_step_finish_beta<<<pcg_k_blocks, 32, 0, ctx->stream>>>(
+                d_rz_new,
+                static_cast<const double*>(d_denom_b),
                 static_cast<double*>(d_rz_old),
                 static_cast<double*>(d_rel_res),
                 static_cast<uint32_t*>(d_iters),
                 static_cast<uint8_t*>(d_active),
                 static_cast<uint8_t*>(d_converged),
-                n,
-                k_pad,
+                static_cast<float*>(d_step_scalar),
+                static_cast<uint8_t*>(d_step_ok),
+                k,
                 cur_iter,
                 tol,
                 tiny
+            );
+            bed2bit_pcg_step_update_p<<<pcg_vec_grid, 256, 0, ctx->stream>>>(
+                static_cast<const uint8_t*>(d_mask),
+                static_cast<const float*>(d_r),
+                static_cast<const float*>(d_step_scalar),
+                static_cast<const uint8_t*>(d_step_ok),
+                static_cast<float*>(d_p),
+                n,
+                k_pad
             );
         }
         it += run_steps;

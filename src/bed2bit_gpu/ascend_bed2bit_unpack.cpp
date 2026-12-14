@@ -997,7 +997,9 @@ public:
 
                         for (uint32_t c = 0u; c < cur_k; ++c) {
                             const float tv = t_batch.GetValue(c * kAdjRowBatch + br);
-                            AscendC::Axpy(y_acc[c * kAdjTileElems], z_f32, tv, elems_pad);
+                            if (tv != 0.0f) {
+                                AscendC::Axpy(y_acc[c * kAdjTileElems], z_f32, tv, elems_pad);
+                            }
                         }
                         AscendC::PipeBarrier<PIPE_V>();
                     }

@@ -109,6 +109,29 @@ def can_use_dense_enet_ml(
     return rust_dense_enet_available(method, jxrs)
 
 
+def rust_dense_gbdt_available(method: str, jxrs: typing.Any) -> bool:
+    if str(method).strip().upper() != "GBDT":
+        return False
+    if not _env_enabled("JX_GS_ML_GBDT_RUST", default=True):
+        return False
+    return bool(
+        jxrs is not None
+        and hasattr(jxrs, "gs_gbdt_cv_tune_dense_f64")
+        and hasattr(jxrs, "gs_gbdt_fit_predict_dense_f64")
+    )
+
+
+def can_use_dense_gbdt_ml(
+    method: str,
+    jxrs: typing.Any,
+    *,
+    save_model_artifact: bool = False,
+) -> bool:
+    if save_model_artifact:
+        return False
+    return rust_dense_gbdt_available(method, jxrs)
+
+
 def can_use_packed_kernel_ml(
     method: str,
     packed_ctx: dict[str, typing.Any] | None,
@@ -1376,6 +1399,279 @@ def fit_predict_gbdt_packed(
     yhat_te_arr = (
         np.asarray(yhat_te, dtype=np.float64).reshape(-1)
         if int(te_g.size) > 0
+        else np.zeros((0,), dtype=np.float64)
+    )
+    if not np.isfinite(pve) and int(yhat_tr_full.size) == int(y.size) and int(y.size) >= 2:
+        pve, _, _ = _safe_metrics(y, np.asarray(yhat_tr_full, dtype=np.float64))
+    return yhat_tr.reshape(-1, 1), yhat_te_arr.reshape(-1, 1), float(pve)
+
+
+def _resolve_dense_gbdt_budget_and_screen_k(
+    n_train: int,
+    n_markers: int,
+    *,
+    n_folds: int = 1,
+    max_bins: int = 64,
+) -> tuple[int, int]:
+    """Compute unified memory budget (bytes) and screening width for dense Rust GBDT."""
+    m = max(1, int(n_markers))
+    n = max(1, int(n_train))
+    folds = max(1, int(n_folds))
+    bins = max(2, min(254, int(max_bins)))
+
+    budget_bytes: int | None = None
+    effective_avail: int | None = None
+    raw_mem_mb = str(os.getenv("JX_GS_GBDT_MEM_MB", "")).strip()
+    if raw_mem_mb:
+        try:
+            mb = float(raw_mem_mb)
+            if np.isfinite(mb) and mb > 0.0:
+                budget_bytes = max(1, int(round(mb * 1024.0 * 1024.0)))
+        except ValueError:
+            budget_bytes = None
+
+    if budget_bytes is None:
+        try:
+            from janusx.script._common.memory import detect_available_host_memory_bytes
+
+            avail_bytes, limit_bytes, rss_bytes = detect_available_host_memory_bytes()
+            if avail_bytes is not None:
+                effective_avail = max(0, int(avail_bytes))
+            if limit_bytes is not None and int(limit_bytes) > 0:
+                limit_avail = max(0, int(limit_bytes) - int(rss_bytes or 0))
+                effective_avail = (
+                    limit_avail
+                    if effective_avail is None
+                    else min(effective_avail, limit_avail)
+                )
+        except Exception:
+            effective_avail = None
+
+        if effective_avail is None:
+            budget_bytes = 256 * 1024 * 1024
+        else:
+            # Strictly respect 20% of available host RAM, capped at 256 MiB (no hard floor).
+            budget_bytes = min(256 * 1024 * 1024, int(effective_avail * 0.20))
+
+    # Each quantized feature stores n_train u8 bins + up to max_bins f32 thresholds + metadata.
+    row_bytes = max(1, n + bins * 4 + 64)
+    per_fold_budget = max(1, int(budget_bytes) // folds)
+    mem_cap = int(per_fold_budget // row_bytes)
+    min_required = min(m, 64)
+    if mem_cap < min_required:
+        avail_msg = (
+            f"{effective_avail / (1024 ** 2):.1f} MiB available"
+            if effective_avail is not None
+            else "unknown available RAM"
+        )
+        raise MemoryError(
+            f"Insufficient memory budget for dense GBDT quantized matrix: n_train={n}, "
+            f"n_folds={folds}, row_bytes={row_bytes}, budget={budget_bytes / (1024 ** 2):.1f} MiB "
+            f"({avail_msg}), max_features_per_fold={mem_cap} < min_required={min_required}. "
+            "Reduce sample/marker size or set JX_GS_GBDT_MEM_MB explicitly."
+        )
+
+    requested_k = min(m, 16_384)
+    raw_k = str(os.getenv("JX_GS_GBDT_SCREEN_K", "")).strip()
+    if raw_k:
+        try:
+            parsed_k = int(raw_k)
+            if parsed_k > 0:
+                requested_k = min(m, parsed_k)
+        except ValueError:
+            pass
+
+    screen_k = int(min(m, requested_k, mem_cap))
+    return screen_k, int(budget_bytes)
+
+
+def fit_predict_gbdt_from_dense(
+    Xtrain: np.ndarray,
+    Xtest: np.ndarray | None,
+    y_train: np.ndarray,
+    *,
+    params: dict[str, typing.Any] | None,
+    need_train_pred: bool,
+    train_pred_local_idx: np.ndarray | None,
+    cv_folds: int,
+    seed: int,
+    n_jobs: int,
+    jxrs: typing.Any,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    x_tr = np.ascontiguousarray(np.asarray(Xtrain, dtype=np.float32), dtype=np.float32)
+    if x_tr.ndim != 2:
+        raise ValueError(f"Xtrain must be 2D (markers x samples), got shape={x_tr.shape}")
+    n_markers = int(x_tr.shape[0])
+    n_train = int(x_tr.shape[1])
+    y = _validate_finite_y_train(y_train)
+    if int(y.size) != n_train:
+        raise ValueError(
+            f"Phenotype y_train length ({y.size}) != Xtrain sample count ({n_train})"
+        )
+
+    x_te: np.ndarray | None = None
+    n_test = 0
+    if Xtest is not None:
+        arr_te = np.asarray(Xtest, dtype=np.float32)
+        if arr_te.ndim != 2:
+            raise ValueError(f"Xtest must be 2D (markers x samples), got shape={arr_te.shape}")
+        if int(arr_te.shape[1]) > 0:
+            if int(arr_te.shape[0]) != n_markers:
+                raise ValueError(
+                    f"Xtest marker count ({arr_te.shape[0]}) != Xtrain marker count ({n_markers})"
+                )
+            x_te = np.ascontiguousarray(arr_te, dtype=np.float32)
+            n_test = int(x_te.shape[1])
+
+    raw_bins = str(os.getenv("JX_GS_GBDT_MAX_BINS", "")).strip()
+    max_bins = 64
+    if raw_bins:
+        try:
+            parsed_bins = int(raw_bins)
+            if parsed_bins >= 2:
+                max_bins = min(254, parsed_bins)
+        except ValueError:
+            pass
+
+    effective_params = params
+    if effective_params is None and n_train < 4:
+        effective_params = {
+            "n_trees": 50,
+            "learning_rate": 0.05,
+            "max_depth": 3,
+            "l2_regularization": 10.0,
+        }
+
+    pve = float("nan")
+    if effective_params is None and hasattr(jxrs, "gs_gbdt_tune_and_fit_predict_dense_f64"):
+        folds = max(2, min(int(cv_folds), max(2, n_train)))
+        screen_k, mem_budget_bytes = _resolve_dense_gbdt_budget_and_screen_k(
+            n_train,
+            max(1, n_markers),
+            n_folds=folds,
+            max_bins=max_bins,
+        )
+        (
+            yhat_tr_full,
+            yhat_te,
+            _used_rows,
+            _used_imp,
+            _y_mean,
+            _best_trees,
+            _best_lr,
+            _best_depth,
+            _best_l2,
+            pve_cv,
+            _backend_tag,
+        ) = jxrs.gs_gbdt_tune_and_fit_predict_dense_f64(
+            x_tr,
+            x_te,
+            y,
+            max_depth_grid=None,
+            lr_grid=None,
+            l2_grid=None,
+            max_trees=300,
+            early_stopping_rounds=25,
+            min_child_samples=20,
+            subsample=0.8,
+            colsample_bytree=0.5,
+            cv_folds=int(folds),
+            screen_k=int(screen_k),
+            max_bins=int(max_bins),
+            seed=int(seed),
+            threads=max(1, int(n_jobs)),
+            mem_budget_bytes=int(mem_budget_bytes),
+        )
+        pve = float(pve_cv)
+    else:
+        if effective_params is None:
+            folds = max(2, min(int(cv_folds), max(2, n_train)))
+            screen_k_cv, mem_budget_cv = _resolve_dense_gbdt_budget_and_screen_k(
+                n_train,
+                max(1, n_markers),
+                n_folds=folds,
+                max_bins=max_bins,
+            )
+            best_trees, best_lr, best_depth, best_l2, br2, _bp, _brmse = (
+                jxrs.gs_gbdt_cv_tune_dense_f64(
+                    x_tr,
+                    y,
+                    max_depth_grid=None,
+                    lr_grid=None,
+                    l2_grid=None,
+                    max_trees=300,
+                    early_stopping_rounds=25,
+                    min_child_samples=20,
+                    subsample=0.8,
+                    colsample_bytree=0.5,
+                    cv_folds=int(folds),
+                    screen_k=int(screen_k_cv),
+                    max_bins=int(max_bins),
+                    seed=int(seed),
+                    threads=max(1, int(n_jobs)),
+                    mem_budget_bytes=int(mem_budget_cv),
+                )
+            )
+            effective_params = {
+                "n_trees": int(best_trees),
+                "learning_rate": float(best_lr),
+                "max_depth": int(best_depth),
+                "l2_regularization": float(best_l2),
+            }
+            pve = float(br2)
+
+        screen_k, mem_budget_bytes = _resolve_dense_gbdt_budget_and_screen_k(
+            n_train,
+            max(1, n_markers),
+            n_folds=1,
+            max_bins=max_bins,
+        )
+        n_trees = int(effective_params.get("n_trees", effective_params.get("max_iter", 150)))
+        lr_val = float(effective_params.get("learning_rate", 0.05))
+        max_depth = int(effective_params.get("max_depth", 3))
+        l2_val = float(
+            effective_params.get("l2_regularization", effective_params.get("reg_lambda", 10.0))
+        )
+        (
+            yhat_tr_full,
+            yhat_te,
+            _used_rows,
+            _used_imp,
+            _y_mean,
+            _trees_used,
+            _backend_tag,
+        ) = jxrs.gs_gbdt_fit_predict_dense_f64(
+            x_tr,
+            x_te,
+            y,
+            n_trees=max(1, n_trees),
+            learning_rate=lr_val,
+            max_depth=max(1, max_depth),
+            reg_lambda=max(0.0, l2_val),
+            min_child_samples=20,
+            subsample=0.8,
+            colsample_bytree=0.5,
+            screen_k=int(screen_k),
+            max_bins=int(max_bins),
+            seed=int(seed),
+            threads=max(1, int(n_jobs)),
+            mem_budget_bytes=int(mem_budget_bytes),
+        )
+
+    if need_train_pred:
+        yhat_tr_arr = np.asarray(yhat_tr_full, dtype=np.float64).reshape(-1)
+        if train_pred_local_idx is None:
+            yhat_tr = yhat_tr_arr
+        elif int(train_pred_local_idx.size) == 0:
+            yhat_tr = np.zeros((0,), dtype=np.float64)
+        else:
+            yhat_tr = yhat_tr_arr[np.asarray(train_pred_local_idx, dtype=np.int64).reshape(-1)]
+    else:
+        yhat_tr = np.zeros((0,), dtype=np.float64)
+
+    yhat_te_arr = (
+        np.asarray(yhat_te, dtype=np.float64).reshape(-1)
+        if n_test > 0
         else np.zeros((0,), dtype=np.float64)
     )
     if not np.isfinite(pve) and int(yhat_tr_full.size) == int(y.size) and int(y.size) >= 2:

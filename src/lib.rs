@@ -37,6 +37,8 @@ mod grm;
 mod gs_enet;
 #[path = "stats/gs_gbdt.rs"]
 mod gs_gbdt;
+#[path = "stats/gs_gbdt_dense.rs"]
+mod gs_gbdt_dense;
 #[path = "stats/gs_ml.rs"]
 mod gs_ml;
 #[path = "stats/gstats.rs"]
@@ -255,6 +257,10 @@ use gs_enet::{
 };
 use gs_gbdt::{
     gs_gbdt_cv_tune_bed_f64, gs_gbdt_fit_predict_bed_f64, gs_gbdt_tune_and_fit_predict_bed_f64,
+};
+use gs_gbdt_dense::{
+    gs_gbdt_cv_tune_dense_f64, gs_gbdt_fit_predict_dense_f64,
+    gs_gbdt_tune_and_fit_predict_dense_f64,
 };
 use gs_ml::{
     gs_kpls_cv_tune_from_gram_f64, gs_kpls_fit_predict_from_gram_f64,
@@ -936,6 +942,9 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(gs_gbdt_cv_tune_bed_f64, m)?)?;
     m.add_function(wrap_pyfunction!(gs_gbdt_fit_predict_bed_f64, m)?)?;
     m.add_function(wrap_pyfunction!(gs_gbdt_tune_and_fit_predict_bed_f64, m)?)?;
+    m.add_function(wrap_pyfunction!(gs_gbdt_cv_tune_dense_f64, m)?)?;
+    m.add_function(wrap_pyfunction!(gs_gbdt_fit_predict_dense_f64, m)?)?;
+    m.add_function(wrap_pyfunction!(gs_gbdt_tune_and_fit_predict_dense_f64, m)?)?;
     m.add_function(wrap_pyfunction!(gstats_bed_site_stats, m)?)?;
     m.add_function(wrap_pyfunction!(gstats_bed_joint_stats, m)?)?;
     m.add_function(wrap_pyfunction!(gstats_bed_individual_stats, m)?)?;

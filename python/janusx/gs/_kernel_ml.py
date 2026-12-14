@@ -59,7 +59,10 @@ def rust_kernel_ml_available(method: str, jxrs: typing.Any) -> bool:
             and hasattr(jxrs, "gs_kpls_cv_tune_from_gram_f64")
         )
     if m == "SVM":
-        return bool(hasattr(jxrs, "gs_rbf_kernel_from_gram_f64"))
+        return bool(
+            hasattr(jxrs, "gs_svm_fit_predict_from_gram_f64")
+            and hasattr(jxrs, "gs_svm_cv_tune_from_gram_f64")
+        )
     return False
 
 
@@ -206,105 +209,31 @@ def _tune_svm_precomputed_from_gram(
     n_jobs: int,
     jxrs: typing.Any,
 ) -> dict[str, typing.Any]:
-    from concurrent.futures import ThreadPoolExecutor
-    from sklearn.model_selection import KFold
-    from sklearn.svm import SVR
-
-    n = int(train_local.size)
     y = np.ascontiguousarray(np.asarray(y_train, dtype=np.float64).reshape(-1), dtype=np.float64)
-    n_splits = max(2, min(int(cv_folds), n))
-    kf = KFold(n_splits=n_splits, shuffle=True, random_state=int(seed))
-    splits = [(np.asarray(tr, dtype=np.int64), np.asarray(va, dtype=np.int64)) for tr, va in kf.split(np.arange(n))]
-    y_train_folds = [np.ascontiguousarray(y[f_tr], dtype=np.float64) for f_tr, _ in splits]
-
-    # Probe z_var once to match sklearn gamma="scale" (1 / (p * Var(Z)) => gamma_scaled = 1 / Var(Z))
-    _, _, z_var = jxrs.gs_rbf_kernel_from_gram_f64(
+    n_splits = max(2, min(int(cv_folds), max(2, int(train_local.size))))
+    bg, bc, beps, br2, bp, brmse = jxrs.gs_svm_cv_tune_from_gram_f64(
         gram,
         train_local,
-        np.zeros((0,), dtype=np.int64),
-        1.0,
+        y,
+        gamma_grid=None,
+        c_grid=None,
+        epsilon_grid=None,
+        cv_folds=int(n_splits),
+        seed=int(seed),
+        tol=1e-3,
         threads=max(1, int(n_jobs)),
     )
-    gamma_scale = float(1.0 / max(float(z_var), 1e-12))
-    gamma_candidates = sorted({round(g, 6) for g in (0.25, 1.0, gamma_scale, 4.0) if g > 0.0})
-    c_candidates = [0.5, 1.0, 2.0, 4.0, 8.0]
-    eps_candidates = [0.01, 0.05, 0.10, 0.20]
-
-    best_params = {"C": 1.0, "epsilon": 0.1, "gamma_scaled": gamma_scale}
-    best_score = (float("-inf"), float("-inf"), float("inf"))
-
-    n_c = len(c_candidates)
-    n_eps = len(eps_candidates)
-    n_folds = len(splits)
-    workers = max(1, min(int(n_jobs), n_c * n_eps * n_folds))
-    svr_cache_mb = 128 if workers > 1 else 512
-
-    def _fit_one(task: tuple[int, int, int, np.ndarray, np.ndarray, np.ndarray]) -> tuple[int, int, int, np.ndarray]:
-        ci, ei, fi, k_tr, k_va, y_tr_f = task
-        svr = SVR(
-            kernel="precomputed",
-            C=float(c_candidates[ci]),
-            epsilon=float(eps_candidates[ei]),
-            cache_size=svr_cache_mb,
-        )
-        svr.fit(k_tr, y_tr_f)
-        return ci, ei, fi, svr.predict(k_va)
-
-    executor = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
-    try:
-        for gamma_s in gamma_candidates:
-            # Build fold kernels once per gamma_s in Rust
-            fold_kernels = []
-            for fi, (f_tr, f_va) in enumerate(splits):
-                k_tr, k_va, _ = jxrs.gs_rbf_kernel_from_gram_f64(
-                    gram,
-                    train_local[f_tr],
-                    train_local[f_va],
-                    float(gamma_s),
-                    threads=max(1, int(n_jobs)),
-                )
-                fold_kernels.append((f_va, k_tr, k_va, y_train_folds[fi]))
-
-            oof_grid = [
-                [np.empty((n,), dtype=np.float64) for _ in range(n_eps)]
-                for _ in range(n_c)
-            ]
-            tasks = (
-                (ci, ei, fi, fold_kernels[fi][1], fold_kernels[fi][2], fold_kernels[fi][3])
-                for ci in range(n_c)
-                for ei in range(n_eps)
-                for fi in range(n_folds)
-            )
-            results = executor.map(_fit_one, tasks) if executor is not None else map(_fit_one, tasks)
-            for ci, ei, fi, pred in results:
-                f_va = fold_kernels[fi][0]
-                oof_grid[ci][ei][f_va] = pred
-
-            for ci, c_val in enumerate(c_candidates):
-                for ei, eps_val in enumerate(eps_candidates):
-                    r2, pear, rmse = _safe_metrics(y, oof_grid[ci][ei])
-                    sp = pear if np.isfinite(pear) else float("-inf")
-                    sr2 = r2 if np.isfinite(r2) else float("-inf")
-                    srmse = rmse if np.isfinite(rmse) else float("inf")
-                    key = (sp, sr2, -srmse)
-                    if key > (best_score[0], best_score[1], -best_score[2]):
-                        best_score = (sp, sr2, srmse)
-                        best_params = {
-                            "C": float(c_val),
-                            "epsilon": float(eps_val),
-                            "gamma_scaled": float(gamma_s),
-                        }
-    finally:
-        if executor is not None:
-            executor.shutdown(wait=True)
-
     return {
-        "params": best_params,
-        "pve": float(best_score[1]),
+        "params": {
+            "C": float(bc),
+            "epsilon": float(beps),
+            "gamma_scaled": float(bg),
+        },
+        "pve": float(br2),
         "best_metrics": {
-            "pearson": float(best_score[0]),
-            "r2": float(best_score[1]),
-            "rmse": float(best_score[2]),
+            "pearson": float(bp),
+            "r2": float(br2),
+            "rmse": float(brmse),
         },
         "backend": "rust_gpu_kernel",
     }
@@ -439,22 +368,21 @@ def fit_predict_kernel_ml_from_gram(
             threads=max(1, int(n_jobs)),
         )
     elif m == "SVM":
-        from sklearn.svm import SVR
-
         gamma_s = float(params.get("gamma_scaled", 1.0))
         c_val = float(params.get("C", 1.0))
         eps_val = float(params.get("epsilon", 0.1))
-        k_tr, k_te, _ = jxrs.gs_rbf_kernel_from_gram_f64(
+        yhat_tr_full, yhat_te, _dual_coef, _intercept = jxrs.gs_svm_fit_predict_from_gram_f64(
             gram,
             tr_loc,
             te_loc,
+            y,
             gamma_scaled=gamma_s,
+            c_val=c_val,
+            epsilon=eps_val,
+            tol=1e-3,
+            max_iter=0,
             threads=max(1, int(n_jobs)),
         )
-        svr = SVR(kernel="precomputed", C=c_val, epsilon=eps_val, cache_size=512)
-        svr.fit(k_tr, y)
-        yhat_tr_full = svr.predict(k_tr) if need_train_pred else np.zeros((0,), dtype=np.float64)
-        yhat_te = svr.predict(k_te) if int(te_loc.size) > 0 else np.zeros((0,), dtype=np.float64)
     else:
         raise ValueError(f"Unsupported kernel ML method: {method}")
 

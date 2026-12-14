@@ -1119,6 +1119,683 @@ pub fn gs_kpls_cv_tune_from_gram_f64<'py>(
     Ok(res)
 }
 
+/// Solve exact epsilon-SVR dual QP via LIBSVM-style SMO with WSS3 second-order working-set selection:
+///   min_{alpha, alpha* in [0, C]^n} 0.5 * (alpha - alpha*)^T K (alpha - alpha*)
+///                                   + epsilon * sum(alpha_i + alpha*_i)
+///                                   - sum(y_i * (alpha_i - alpha*_i))
+///   s.t. sum(alpha_i - alpha*_i) = 0.
+/// Returns `(dual_coef, intercept)` where `dual_coef[i] = alpha_i - alpha*_i` and
+/// prediction is `f(x) = sum_i dual_coef[i] * K(x, x_i) + intercept`.
+fn solve_epsilon_svr_precomputed(
+    k_tr: &[f64],
+    y_tr: &[f64],
+    n_tr: usize,
+    c_val: f64,
+    epsilon: f64,
+    tol: f64,
+    max_iter: usize,
+) -> Result<(Vec<f64>, f64), String> {
+    if n_tr == 0 {
+        return Err("SVR requires at least 1 training sample".to_string());
+    }
+    if k_tr.len() != n_tr * n_tr {
+        return Err(format!(
+            "SVR kernel size mismatch: len={}, expected {}x{}",
+            k_tr.len(),
+            n_tr,
+            n_tr
+        ));
+    }
+    if !c_val.is_finite() || c_val <= 0.0 {
+        return Err("SVR C must be positive and finite".to_string());
+    }
+    if !epsilon.is_finite() || epsilon < 0.0 {
+        return Err("SVR epsilon must be non-negative and finite".to_string());
+    }
+    if !tol.is_finite() || tol <= 0.0 {
+        return Err("SVR tol must be positive and finite".to_string());
+    }
+    if y_tr.iter().any(|v| !v.is_finite()) {
+        return Err("SVR y_train must contain only finite values".to_string());
+    }
+    if n_tr == 1 {
+        return Ok((vec![0.0_f64], y_tr[0]));
+    }
+
+    const TAU: f64 = 1e-12;
+    let n = n_tr;
+    let iter_limit = if max_iter > 0 {
+        max_iter
+    } else {
+        1_000_000usize.max(200usize.saturating_mul(n))
+    };
+
+    let mut alpha_pos = vec![0.0_f64; n];
+    let mut alpha_neg = vec![0.0_f64; n];
+    // f[k] = sum_m K[k, m] * (alpha_pos[m] - alpha_neg[m])
+    let mut f = vec![0.0_f64; n];
+    let diag: Vec<f64> = (0..n).map(|k| k_tr[k * n + k]).collect();
+    let mut converged = false;
+    let mut last_kkt_gap = f64::INFINITY;
+
+    for _iter in 0..iter_limit {
+        // 1. Select i in I_up maximizing -s_t * G_t
+        let mut g_max = f64::NEG_INFINITY;
+        let mut i_idx = usize::MAX;
+        let mut i_is_pos = true;
+        for k in 0..n {
+            let r = y_tr[k] - f[k];
+            if alpha_pos[k] < c_val {
+                let v = r - epsilon;
+                if v >= g_max {
+                    g_max = v;
+                    i_idx = k;
+                    i_is_pos = true;
+                }
+            }
+            if alpha_neg[k] > 0.0 {
+                let v = r + epsilon;
+                if v >= g_max {
+                    g_max = v;
+                    i_idx = k;
+                    i_is_pos = false;
+                }
+            }
+        }
+        if i_idx == usize::MAX {
+            converged = true;
+            break;
+        }
+
+        // 2. Select j in I_low via WSS3 second-order decrease and compute g_max2 = max_{I_low} (s_t * G_t)
+        let row_i = &k_tr[i_idx * n..(i_idx + 1) * n];
+        let qd_i = diag[i_idx];
+        let mut g_max2 = f64::NEG_INFINITY;
+        let mut obj_diff_min = f64::INFINITY;
+        let mut j_idx = usize::MAX;
+        let mut j_is_pos = true;
+
+        for k in 0..n {
+            let r = y_tr[k] - f[k];
+            if alpha_pos[k] > 0.0 {
+                let sg = -r + epsilon;
+                if sg >= g_max2 {
+                    g_max2 = sg;
+                }
+                let grad_diff = g_max + sg;
+                if grad_diff > 0.0 {
+                    let mut quad_coef = qd_i + diag[k] - 2.0 * row_i[k];
+                    if quad_coef <= 0.0 {
+                        quad_coef = TAU;
+                    }
+                    let obj_diff = -(grad_diff * grad_diff) / quad_coef;
+                    if obj_diff <= obj_diff_min {
+                        obj_diff_min = obj_diff;
+                        j_idx = k;
+                        j_is_pos = true;
+                    }
+                }
+            }
+            if alpha_neg[k] < c_val {
+                let sg = -r - epsilon;
+                if sg >= g_max2 {
+                    g_max2 = sg;
+                }
+                let grad_diff = g_max + sg;
+                if grad_diff > 0.0 {
+                    let mut quad_coef = qd_i + diag[k] - 2.0 * row_i[k];
+                    if quad_coef <= 0.0 {
+                        quad_coef = TAU;
+                    }
+                    let obj_diff = -(grad_diff * grad_diff) / quad_coef;
+                    if obj_diff <= obj_diff_min {
+                        obj_diff_min = obj_diff;
+                        j_idx = k;
+                        j_is_pos = false;
+                    }
+                }
+            }
+        }
+
+        last_kkt_gap = g_max + g_max2;
+        if last_kkt_gap < tol || j_idx == usize::MAX {
+            converged = true;
+            break;
+        }
+
+        // 3. Analytical 2-variable QP update
+        let g_i = if i_is_pos {
+            f[i_idx] + epsilon - y_tr[i_idx]
+        } else {
+            -f[i_idx] + epsilon + y_tr[i_idx]
+        };
+        let g_j = if j_is_pos {
+            f[j_idx] + epsilon - y_tr[j_idx]
+        } else {
+            -f[j_idx] + epsilon + y_tr[j_idx]
+        };
+        let old_ai = if i_is_pos {
+            alpha_pos[i_idx]
+        } else {
+            alpha_neg[i_idx]
+        };
+        let old_aj = if j_is_pos {
+            alpha_pos[j_idx]
+        } else {
+            alpha_neg[j_idx]
+        };
+        let mut quad_coef = qd_i + diag[j_idx] - 2.0 * row_i[j_idx];
+        if quad_coef <= 0.0 {
+            quad_coef = TAU;
+        }
+
+        let (mut ai, mut aj) = if i_is_pos != j_is_pos {
+            let delta = (-g_i - g_j) / quad_coef;
+            let diff = old_ai - old_aj;
+            let mut nai = old_ai + delta;
+            let mut naj = old_aj + delta;
+            if diff > 0.0 {
+                if naj < 0.0 {
+                    naj = 0.0;
+                    nai = diff;
+                }
+                if nai > c_val {
+                    nai = c_val;
+                    naj = c_val - diff;
+                }
+            } else {
+                if nai < 0.0 {
+                    nai = 0.0;
+                    naj = -diff;
+                }
+                if naj > c_val {
+                    naj = c_val;
+                    nai = c_val + diff;
+                }
+            }
+            (nai, naj)
+        } else {
+            let delta = (g_i - g_j) / quad_coef;
+            let sum = old_ai + old_aj;
+            let mut nai = old_ai - delta;
+            let mut naj = old_aj + delta;
+            if sum > c_val {
+                if nai > c_val {
+                    nai = c_val;
+                    naj = sum - c_val;
+                }
+                if naj > c_val {
+                    naj = c_val;
+                    nai = sum - c_val;
+                }
+            } else {
+                if naj < 0.0 {
+                    naj = 0.0;
+                    nai = sum;
+                }
+                if nai < 0.0 {
+                    nai = 0.0;
+                    naj = sum;
+                }
+            }
+            (nai, naj)
+        };
+
+        ai = ai.clamp(0.0, c_val);
+        aj = aj.clamp(0.0, c_val);
+        if i_is_pos {
+            alpha_pos[i_idx] = ai;
+        } else {
+            alpha_neg[i_idx] = ai;
+        }
+        if j_is_pos {
+            alpha_pos[j_idx] = aj;
+        } else {
+            alpha_neg[j_idx] = aj;
+        }
+
+        let di_signed = if i_is_pos { ai - old_ai } else { old_ai - ai };
+        let dj_signed = if j_is_pos { aj - old_aj } else { old_aj - aj };
+        if di_signed != 0.0 || dj_signed != 0.0 {
+            let row_j = &k_tr[j_idx * n..(j_idx + 1) * n];
+            for k in 0..n {
+                f[k] += di_signed * row_i[k] + dj_signed * row_j[k];
+            }
+        }
+    }
+
+    if !converged {
+        // Recompute exact KKT gap after the final update in case the last step achieved convergence
+        let mut g_max = f64::NEG_INFINITY;
+        let mut g_max2 = f64::NEG_INFINITY;
+        for k in 0..n {
+            let r = y_tr[k] - f[k];
+            if alpha_pos[k] < c_val {
+                g_max = g_max.max(r - epsilon);
+            }
+            if alpha_neg[k] > 0.0 {
+                g_max = g_max.max(r + epsilon);
+            }
+            if alpha_pos[k] > 0.0 {
+                g_max2 = g_max2.max(-r + epsilon);
+            }
+            if alpha_neg[k] < c_val {
+                g_max2 = g_max2.max(-r - epsilon);
+            }
+        }
+        let final_gap = if g_max.is_finite() && g_max2.is_finite() {
+            g_max + g_max2
+        } else {
+            last_kkt_gap
+        };
+        if !(final_gap < tol) {
+            return Err(format!(
+                "SVR SMO did not converge within {iter_limit} iterations (kkt_gap={final_gap:.6e} >= tol={tol:.6e}, C={c_val}, epsilon={epsilon})"
+            ));
+        }
+    }
+
+    // 4. Compute rho (exact LIBSVM calculate_rho) and intercept = -rho
+    let mut nr_free = 0usize;
+    let mut sum_free = 0.0_f64;
+    let mut ub = f64::INFINITY;
+    let mut lb = f64::NEG_INFINITY;
+    for k in 0..n {
+        let yg_pos = f[k] + epsilon - y_tr[k];
+        if alpha_pos[k] >= c_val {
+            if yg_pos > lb {
+                lb = yg_pos;
+            }
+        } else if alpha_pos[k] <= 0.0 {
+            if yg_pos < ub {
+                ub = yg_pos;
+            }
+        } else {
+            nr_free += 1;
+            sum_free += yg_pos;
+        }
+
+        let yg_neg = f[k] - epsilon - y_tr[k];
+        if alpha_neg[k] >= c_val {
+            if yg_neg < ub {
+                ub = yg_neg;
+            }
+        } else if alpha_neg[k] <= 0.0 {
+            if yg_neg > lb {
+                lb = yg_neg;
+            }
+        } else {
+            nr_free += 1;
+            sum_free += yg_neg;
+        }
+    }
+    let rho = if nr_free > 0 {
+        sum_free / (nr_free as f64)
+    } else if ub.is_finite() && lb.is_finite() {
+        0.5 * (ub + lb)
+    } else {
+        -(y_tr.iter().copied().sum::<f64>() / (n as f64))
+    };
+    let intercept = -rho;
+    let dual_coef: Vec<f64> = (0..n).map(|k| alpha_pos[k] - alpha_neg[k]).collect();
+    Ok((dual_coef, intercept))
+}
+
+fn predict_svr_from_kernel(
+    k_mat: &[f64],
+    n_rows: usize,
+    n_tr: usize,
+    dual_coef: &[f64],
+    intercept: f64,
+) -> Vec<f64> {
+    if n_rows == 0 {
+        return Vec::new();
+    }
+    let sv: Vec<(usize, f64)> = dual_coef
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &c)| if c != 0.0 { Some((i, c)) } else { None })
+        .collect();
+    let mut out = vec![intercept; n_rows];
+    if sv.is_empty() {
+        return out;
+    }
+    for r in 0..n_rows {
+        let row = &k_mat[r * n_tr..(r + 1) * n_tr];
+        let mut acc = intercept;
+        for &(idx, coef) in &sv {
+            acc += row[idx] * coef;
+        }
+        out[r] = acc;
+    }
+    out
+}
+
+fn fit_predict_svm_from_kernels(
+    k_tr: &[f64],
+    k_te: &[f64],
+    y_tr: &[f64],
+    n_tr: usize,
+    n_te: usize,
+    c_val: f64,
+    epsilon: f64,
+    tol: f64,
+    max_iter: usize,
+) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>, f64), String> {
+    let (dual_coef, intercept) =
+        solve_epsilon_svr_precomputed(k_tr, y_tr, n_tr, c_val, epsilon, tol, max_iter)?;
+    let yhat_tr = predict_svr_from_kernel(k_tr, n_tr, n_tr, &dual_coef, intercept);
+    let yhat_te = predict_svr_from_kernel(k_te, n_te, n_tr, &dual_coef, intercept);
+    Ok((yhat_tr, yhat_te, dual_coef, intercept))
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    gram,
+    train_indices,
+    test_indices,
+    y_train,
+    gamma_scaled,
+    c_val,
+    epsilon,
+    tol=1e-3,
+    max_iter=0,
+    threads=0
+))]
+pub fn gs_svm_fit_predict_from_gram_f64<'py>(
+    py: Python<'py>,
+    gram: PyReadonlyArray2<'py, f64>,
+    train_indices: PyReadonlyArray1<'py, i64>,
+    test_indices: PyReadonlyArray1<'py, i64>,
+    y_train: PyReadonlyArray1<'py, f64>,
+    gamma_scaled: f64,
+    c_val: f64,
+    epsilon: f64,
+    tol: f64,
+    max_iter: usize,
+    threads: usize,
+) -> PyResult<(
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    f64,
+)> {
+    let shape = gram.shape();
+    if shape.len() != 2 || shape[0] != shape[1] {
+        return Err(PyValueError::new_err("gram must be a square 2D float64 array"));
+    }
+    let n_all = shape[0];
+    let gram_slice = gram
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("gram must be C-contiguous float64"))?;
+    check_square_gram(gram_slice, n_all).map_err(PyValueError::new_err)?;
+    let tr = validate_indices(
+        train_indices
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("train_indices must be contiguous int64"))?,
+        n_all,
+        "train_indices",
+    )
+    .map_err(PyValueError::new_err)?;
+    let te = validate_indices(
+        test_indices
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("test_indices must be contiguous int64"))?,
+        n_all,
+        "test_indices",
+    )
+    .map_err(PyValueError::new_err)?;
+    let y_tr = y_train
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("y_train must be contiguous float64"))?;
+    if y_tr.len() != tr.len() || tr.is_empty() {
+        return Err(PyValueError::new_err(
+            "SVM requires non-empty y_train with length == train_indices length",
+        ));
+    }
+    if !gamma_scaled.is_finite() || gamma_scaled <= 0.0 {
+        return Err(PyValueError::new_err("gamma_scaled must be positive and finite"));
+    }
+    if !c_val.is_finite() || c_val <= 0.0 {
+        return Err(PyValueError::new_err("c_val must be positive and finite"));
+    }
+    if !epsilon.is_finite() || epsilon < 0.0 {
+        return Err(PyValueError::new_err("epsilon must be non-negative and finite"));
+    }
+    if !tol.is_finite() || tol <= 0.0 {
+        return Err(PyValueError::new_err("tol must be positive and finite"));
+    }
+
+    let pool = get_cached_pool(threads)?;
+    let (yhat_tr, yhat_te, dual_coef, intercept) = py
+        .detach(|| -> Result<_, String> {
+            run_with_pool(&pool, || {
+                let (k_tr, k_te) =
+                    build_rbf_kernels_from_gram(gram_slice, n_all, &tr, &te, gamma_scaled);
+                fit_predict_svm_from_kernels(
+                    &k_tr,
+                    &k_te,
+                    y_tr,
+                    tr.len(),
+                    te.len(),
+                    c_val,
+                    epsilon,
+                    tol,
+                    max_iter,
+                )
+            })
+        })
+        .map_err(PyRuntimeError::new_err)?;
+
+    Ok((
+        PyArray1::from_owned_array(py, Array1::from_vec(yhat_tr)).into_bound(),
+        PyArray1::from_owned_array(py, Array1::from_vec(yhat_te)).into_bound(),
+        PyArray1::from_owned_array(py, Array1::from_vec(dual_coef)).into_bound(),
+        intercept,
+    ))
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    gram,
+    train_indices,
+    y_train,
+    gamma_grid=None,
+    c_grid=None,
+    epsilon_grid=None,
+    cv_folds=5,
+    seed=42,
+    tol=1e-3,
+    threads=0
+))]
+pub fn gs_svm_cv_tune_from_gram_f64<'py>(
+    py: Python<'py>,
+    gram: PyReadonlyArray2<'py, f64>,
+    train_indices: PyReadonlyArray1<'py, i64>,
+    y_train: PyReadonlyArray1<'py, f64>,
+    gamma_grid: Option<Vec<f64>>,
+    c_grid: Option<Vec<f64>>,
+    epsilon_grid: Option<Vec<f64>>,
+    cv_folds: usize,
+    seed: u64,
+    tol: f64,
+    threads: usize,
+) -> PyResult<(f64, f64, f64, f64, f64, f64)> {
+    let shape = gram.shape();
+    if shape.len() != 2 || shape[0] != shape[1] {
+        return Err(PyValueError::new_err("gram must be a square 2D float64 array"));
+    }
+    let n_all = shape[0];
+    let gram_slice = gram
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("gram must be C-contiguous float64"))?;
+    check_square_gram(gram_slice, n_all).map_err(PyValueError::new_err)?;
+    let tr = validate_indices(
+        train_indices
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("train_indices must be contiguous int64"))?,
+        n_all,
+        "train_indices",
+    )
+    .map_err(PyValueError::new_err)?;
+    let y_tr = y_train
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("y_train must be contiguous float64"))?;
+    if y_tr.len() != tr.len() || tr.len() < 4 {
+        return Err(PyValueError::new_err(
+            "SVM CV tuning requires y_train length == train_indices length >= 4",
+        ));
+    }
+    if !tol.is_finite() || tol <= 0.0 {
+        return Err(PyValueError::new_err("tol must be positive and finite"));
+    }
+
+    let c_cands: Vec<f64> = c_grid
+        .unwrap_or_else(|| vec![0.5, 1.0, 2.0, 4.0, 8.0])
+        .into_iter()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    let eps_cands: Vec<f64> = epsilon_grid
+        .unwrap_or_else(|| vec![0.01, 0.05, 0.10, 0.20])
+        .into_iter()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .collect();
+    if c_cands.is_empty() || eps_cands.is_empty() {
+        return Err(PyValueError::new_err(
+            "c_grid and epsilon_grid must be non-empty",
+        ));
+    }
+
+    let pool = get_cached_pool(threads)?;
+    let res = py
+        .detach(|| -> Result<_, String> {
+            run_with_pool(&pool, || {
+                let n_tr = tr.len();
+                let gammas: Vec<f64> = if let Some(g_in) = gamma_grid {
+                    g_in.into_iter()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .collect()
+                } else {
+                    let z_var = standardized_entry_variance_from_gram(gram_slice, n_all, &tr);
+                    let gamma_scale = 1.0_f64 / z_var.max(1e-12);
+                    let mut gs = vec![0.25, 1.0, gamma_scale, 4.0];
+                    for v in &mut gs {
+                        *v = (*v * 1_000_000.0).round() / 1_000_000.0;
+                    }
+                    gs.retain(|v| v.is_finite() && *v > 0.0);
+                    gs.sort_by(|a, b| a.total_cmp(b));
+                    gs.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+                    gs
+                };
+                if gammas.is_empty() {
+                    return Err("gamma_grid must be non-empty".to_string());
+                }
+
+                let folds = make_kfold_splits(n_tr, cv_folds, seed);
+                let n_folds = folds.len();
+                let n_c = c_cands.len();
+                let n_eps = eps_cands.len();
+                let y_folds: Vec<Vec<f64>> = folds
+                    .iter()
+                    .map(|(f_tr_loc, _)| f_tr_loc.iter().map(|&i| y_tr[i]).collect())
+                    .collect();
+                let fold_globals: Vec<(Vec<usize>, Vec<usize>)> = folds
+                    .iter()
+                    .map(|(f_tr_loc, f_va_loc)| {
+                        (
+                            f_tr_loc.iter().map(|&i| tr[i]).collect(),
+                            f_va_loc.iter().map(|&i| tr[i]).collect(),
+                        )
+                    })
+                    .collect();
+
+                let mut best_gamma = gammas[0];
+                let mut best_c = c_cands[0];
+                let mut best_eps = eps_cands[0];
+                let mut best_r2 = f64::NEG_INFINITY;
+                let mut best_pear = f64::NEG_INFINITY;
+                let mut best_rmse = f64::INFINITY;
+
+                let tasks: Vec<(usize, usize, usize)> = (0..n_c)
+                    .flat_map(|ci| {
+                        (0..n_eps).flat_map(move |ei| (0..n_folds).map(move |fi| (ci, ei, fi)))
+                    })
+                    .collect();
+
+                for &gamma_s in &gammas {
+                    // Build fold RBF kernels once for this gamma_s
+                    let fold_kernels: Vec<(Vec<f64>, Vec<f64>)> = fold_globals
+                        .iter()
+                        .map(|(f_tr_g, f_va_g)| {
+                            build_rbf_kernels_from_gram(gram_slice, n_all, f_tr_g, f_va_g, gamma_s)
+                        })
+                        .collect();
+
+                    let fold_preds: Result<Vec<(usize, usize, usize, Vec<f64>)>, String> = tasks
+                        .par_iter()
+                        .map(|&(ci, ei, fi)| {
+                            let (ref k_ftr, ref k_fva) = fold_kernels[fi];
+                            let n_ftr = folds[fi].0.len();
+                            let n_fva = folds[fi].1.len();
+                            let (dual_coef, intercept) = solve_epsilon_svr_precomputed(
+                                k_ftr,
+                                &y_folds[fi],
+                                n_ftr,
+                                c_cands[ci],
+                                eps_cands[ei],
+                                tol,
+                                0,
+                            )?;
+                            let pred =
+                                predict_svr_from_kernel(k_fva, n_fva, n_ftr, &dual_coef, intercept);
+                            Ok((ci, ei, fi, pred))
+                        })
+                        .collect();
+                    let fold_preds = fold_preds?;
+
+                    let mut oof = vec![vec![vec![0.0_f64; n_tr]; n_eps]; n_c];
+                    for (ci, ei, fi, pred) in fold_preds {
+                        let f_va_loc = &folds[fi].1;
+                        for (k, &loc) in f_va_loc.iter().enumerate() {
+                            oof[ci][ei][loc] = pred[k];
+                        }
+                    }
+
+                    for (ci, &c_val) in c_cands.iter().enumerate() {
+                        for (ei, &eps_val) in eps_cands.iter().enumerate() {
+                            let (r2, rmse) = safe_r2_and_rmse(y_tr, &oof[ci][ei]);
+                            let pear = safe_pearson(y_tr, &oof[ci][ei]);
+                            let sr2 = if r2.is_finite() { r2 } else { f64::NEG_INFINITY };
+                            let sp = if pear.is_finite() {
+                                pear
+                            } else {
+                                f64::NEG_INFINITY
+                            };
+                            let better = (sp > best_pear + 1e-12)
+                                || ((sp - best_pear).abs() <= 1e-12 && sr2 > best_r2 + 1e-12)
+                                || ((sp - best_pear).abs() <= 1e-12
+                                    && (sr2 - best_r2).abs() <= 1e-12
+                                    && rmse < best_rmse);
+                            if better {
+                                best_gamma = gamma_s;
+                                best_c = c_val;
+                                best_eps = eps_val;
+                                best_r2 = sr2;
+                                best_pear = sp;
+                                best_rmse = rmse;
+                            }
+                        }
+                    }
+                }
+
+                Ok((best_gamma, best_c, best_eps, best_r2, best_pear, best_rmse))
+            })
+        })
+        .map_err(PyRuntimeError::new_err)?;
+
+    Ok(res)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1331,5 +2008,94 @@ mod tests {
         assert!(bg > 0.0 && ba > 0.0);
         assert!(bp > 0.5, "expected positive pearson, got {bp}");
         assert!(br2 > 0.2, "expected positive r2, got {br2}");
+    }
+
+    #[test]
+    fn svr_precomputed_satisfies_kkt_and_predicts_signal() {
+        let n = 48;
+        let p = 60;
+        let (z, gram) = synthetic_standardized_z_and_gram(n, p, 314);
+        let tr: Vec<usize> = (0..36).collect();
+        let te: Vec<usize> = (36..48).collect();
+        let y_all: Vec<f64> = (0..n)
+            .map(|i| 1.5 * z[i * p] - 1.1 * z[i * p + 2] + 0.7 * z[i * p + 5])
+            .collect();
+        let y_tr: Vec<f64> = tr.iter().map(|&i| y_all[i]).collect();
+        let y_te: Vec<f64> = te.iter().map(|&i| y_all[i]).collect();
+
+        let gamma_s = 1.0;
+        let c_val = 2.0;
+        let eps = 0.05;
+        let tol = 1e-6;
+        let (k_tr, k_te) = build_rbf_kernels_from_gram(&gram, n, &tr, &te, gamma_s);
+        let (yhat_tr, yhat_te, dual_coef, intercept) =
+            fit_predict_svm_from_kernels(&k_tr, &k_te, &y_tr, tr.len(), te.len(), c_val, eps, tol, 0)
+                .expect("SVR fit failed");
+        assert!(intercept.is_finite(), "intercept must be finite");
+
+        // Dual equality constraint sum(dual_coef) == 0
+        let coef_sum: f64 = dual_coef.iter().copied().sum();
+        assert!(coef_sum.abs() < 1e-9, "sum(dual_coef)={coef_sum}");
+
+        // Verify KKT optimality conditions at every training sample
+        for i in 0..tr.len() {
+            let c = dual_coef[i];
+            assert!(c >= -c_val - 1e-12 && c <= c_val + 1e-12);
+            let err = y_tr[i] - yhat_tr[i];
+            if c > 1e-8 && c < c_val - 1e-8 {
+                assert!((err - eps).abs() < 1e-4, "free pos KKT err={err}, eps={eps}");
+            } else if c < -1e-8 && c > -c_val + 1e-8 {
+                assert!((err + eps).abs() < 1e-4, "free neg KKT err={err}, eps={eps}");
+            } else if c.abs() <= 1e-8 {
+                assert!(err.abs() <= eps + 1e-4, "inside tube KKT err={err}, eps={eps}");
+            } else if c >= c_val - 1e-8 {
+                assert!(err >= eps - 1e-4, "upper bound pos KKT err={err}, eps={eps}");
+            } else {
+                assert!(err <= -eps + 1e-4, "upper bound neg KKT err={err}, eps={eps}");
+            }
+        }
+
+        let pear_te = safe_pearson(&y_te, &yhat_te);
+        assert!(pear_te > 0.5, "expected positive test pearson, got {pear_te}");
+    }
+
+    #[test]
+    fn svr_handles_constant_target_and_single_sample() {
+        let k1 = vec![1.0_f64];
+        let y1 = vec![3.25_f64];
+        let (coef1, b1) = solve_epsilon_svr_precomputed(&k1, &y1, 1, 1.0, 0.1, 1e-4, 0).unwrap();
+        assert_eq!(coef1, vec![0.0]);
+        assert!((b1 - 3.25).abs() < 1e-12);
+
+        let k4 = vec![
+            1.0, 0.5, 0.3, 0.2,
+            0.5, 1.0, 0.4, 0.3,
+            0.3, 0.4, 1.0, 0.6,
+            0.2, 0.3, 0.6, 1.0,
+        ];
+        let y4 = vec![7.5, 7.5, 7.5, 7.5];
+        let (yhat, _, coef4, b4) =
+            fit_predict_svm_from_kernels(&k4, &[], &y4, 4, 0, 1.0, 0.1, 1e-6, 0).unwrap();
+        assert!(coef4.iter().all(|&v| v.abs() < 1e-12));
+        assert!((b4 - 7.5).abs() < 1e-12);
+        assert!(yhat.iter().all(|&v| (v - 7.5).abs() < 1e-12));
+    }
+
+    #[test]
+    fn svr_errors_when_max_iter_exhausted_before_convergence() {
+        let n = 32;
+        let p = 40;
+        let (z, gram) = synthetic_standardized_z_and_gram(n, p, 2026);
+        let tr: Vec<usize> = (0..n).collect();
+        let y_tr: Vec<f64> = (0..n)
+            .map(|i| 2.0 * z[i * p] - 1.5 * z[i * p + 1])
+            .collect();
+        let (k_tr, _) = build_rbf_kernels_from_gram(&gram, n, &tr, &[], 1.0);
+        let err = solve_epsilon_svr_precomputed(&k_tr, &y_tr, n, 2.0, 0.05, 1e-3, 1)
+            .expect_err("expected non-convergence error for max_iter=1");
+        assert!(
+            err.contains("did not converge"),
+            "unexpected error message: {err}"
+        );
     }
 }

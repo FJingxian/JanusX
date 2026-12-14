@@ -1164,12 +1164,8 @@ def resolve_active_gpu_device_tag(*, opt_in: bool = False) -> str | None:
 
 
 def format_gpu_device_tag(label: str, *, opt_in: bool = False, enabled: bool = True) -> str:
-    """Append the selected GPU tag to a configuration label."""
-    if not enabled:
-        return str(label)
-    dev = resolve_active_gpu_device_tag(opt_in=opt_in)
-    if dev:
-        return f"{label} [{dev}]"
+    """Return the configuration label without appending a ``[gpuN]`` suffix."""
+    _ = (opt_in, enabled)
     return str(label)
 
 

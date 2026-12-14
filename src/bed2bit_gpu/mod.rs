@@ -1979,6 +1979,7 @@ pub(crate) struct Bed2BitPackedMatrix {
     n: usize,
     resident_bytes: u64,
     _pinned_host_owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    created_epoch: u64,
 }
 
 #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
@@ -2944,6 +2945,7 @@ impl Bed2BitGpuContext {
                 n,
                 resident_bytes,
                 _pinned_host_owner: None,
+                created_epoch: shared_gpu_resident_cache_epoch(),
             })
         }
         #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit)))]
@@ -3007,6 +3009,7 @@ impl Bed2BitGpuContext {
                 n,
                 resident_bytes,
                 _pinned_host_owner: None,
+                created_epoch: shared_gpu_resident_cache_epoch(),
             })
         }
         #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit)))]
@@ -3082,6 +3085,7 @@ impl Bed2BitGpuContext {
                 n,
                 resident_bytes,
                 _pinned_host_owner: Some(host_owner),
+                created_epoch: shared_gpu_resident_cache_epoch(),
             })
         }
         #[cfg(not(jx_metal_bed2bit))]
@@ -3114,6 +3118,13 @@ impl Bed2BitGpuContext {
         extra_peak_bytes: u64,
     ) -> Option<Bed2BitPackedMatrix> {
         if !self.backend_tag().eq_ignore_ascii_case("metal") || m_rows == 0 || n == 0 {
+            return None;
+        }
+        // Capture cache epoch BEFORE checking res_bed.is_active() so any concurrent
+        // clear_resident_packed_bed() (which sets active=false then bumps epoch)
+        // guarantees created_epoch < new_epoch and blocks stale publish.
+        let created_epoch = shared_gpu_resident_cache_epoch();
+        if !res_bed.is_active() {
             return None;
         }
         if res_bed.bytes_per_snp != bytes_per_snp {
@@ -3155,17 +3166,20 @@ impl Bed2BitGpuContext {
         if !self.can_hold_peak_bytes(need_bytes) {
             return None;
         }
-        self.create_packed_matrix_nocopy(
-            Arc::clone(res_bed) as Arc<dyn std::any::Any + Send + Sync>,
-            packed_ptr,
-            packed_aligned_bytes,
-            bytes_per_snp,
-            row_indices_u32.as_deref(),
-            lut4,
-            m_rows,
-            n,
-        )
-        .ok()
+        let mut mat = self
+            .create_packed_matrix_nocopy(
+                Arc::clone(res_bed) as Arc<dyn std::any::Any + Send + Sync>,
+                packed_ptr,
+                packed_aligned_bytes,
+                bytes_per_snp,
+                row_indices_u32.as_deref(),
+                lut4,
+                m_rows,
+                n,
+            )
+            .ok()?;
+        mat.created_epoch = created_epoch;
+        Some(mat)
     }
 
     /// Computes the total sum-of-squares across all rows of a resident 2-bit GPU matrix
@@ -5408,9 +5422,32 @@ struct CachedSharedGpuResident {
 }
 
 type SharedGpuResidentCacheSlot = Arc<Mutex<Option<CachedSharedGpuResident>>>;
+type SharedGpuResidentCacheWeakSlot =
+    std::sync::Weak<Mutex<Option<CachedSharedGpuResident>>>;
 
 static NEXT_SHARED_GPU_CACHE_SCOPE_ID: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
+
+static ALL_SHARED_GPU_RESIDENT_SLOTS: OnceLock<Mutex<Vec<SharedGpuResidentCacheWeakSlot>>> =
+    OnceLock::new();
+
+static SHARED_GPU_CACHE_EPOCH_LOCK: OnceLock<std::sync::RwLock<u64>> = OnceLock::new();
+
+fn all_shared_gpu_resident_slots() -> &'static Mutex<Vec<SharedGpuResidentCacheWeakSlot>> {
+    ALL_SHARED_GPU_RESIDENT_SLOTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn shared_gpu_cache_epoch_lock() -> &'static std::sync::RwLock<u64> {
+    SHARED_GPU_CACHE_EPOCH_LOCK.get_or_init(|| std::sync::RwLock::new(1))
+}
+
+#[inline]
+pub(crate) fn shared_gpu_resident_cache_epoch() -> u64 {
+    shared_gpu_cache_epoch_lock()
+        .read()
+        .map(|g| *g)
+        .unwrap_or_else(|e| *e.into_inner())
+}
 
 thread_local! {
     static SCOPED_GPU_RESIDENT_CACHE: std::cell::RefCell<Vec<(u64, SharedGpuResidentCacheSlot)>> =
@@ -5428,6 +5465,10 @@ pub(crate) fn enter_shared_gpu_resident_cache_scope() -> u64 {
     let scope_id =
         NEXT_SHARED_GPU_CACHE_SCOPE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let slot = Arc::new(Mutex::new(None));
+    if let Ok(mut reg) = all_shared_gpu_resident_slots().lock() {
+        reg.retain(|w| w.strong_count() > 0);
+        reg.push(Arc::downgrade(&slot));
+    }
     SCOPED_GPU_RESIDENT_CACHE.with(|cell| {
         cell.borrow_mut().push((scope_id, slot));
     });
@@ -5564,21 +5605,57 @@ where
 }
 
 /// Stores a newly uploaded GPU-resident matrix in the active thread-local cache scope.
-/// No-op when no cache scope is active.
+/// Rejects stale publishes if a global invalidation occurred after the matrix was built.
 pub(crate) fn store_shared_gpu_resident(
     key: SharedGpuResidentCacheKey,
     matrix: Arc<Bed2BitPackedMatrix>,
 ) {
-    if let Some(slot) = active_shared_gpu_resident_cache_slot() {
-        if let Ok(mut guard) = slot.lock() {
-            *guard = Some(CachedSharedGpuResident { key, matrix });
-        }
+    let Some(slot) = active_shared_gpu_resident_cache_slot() else {
+        return;
+    };
+    let Ok(epoch_guard) = shared_gpu_cache_epoch_lock().read() else {
+        return;
+    };
+    if *epoch_guard != matrix.created_epoch {
+        return;
     }
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(CachedSharedGpuResident { key, matrix });
+    };
 }
 
 /// Drops any cached GPU-resident packed matrix in the active thread-local cache scope.
 pub(crate) fn clear_shared_gpu_resident_cache() {
     if let Some(slot) = active_shared_gpu_resident_cache_slot() {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = None;
+        }
+    }
+}
+
+/// Drops all cached GPU-resident packed matrices across every thread and nested scope
+/// and advances the global epoch so in-flight stale builds cannot re-publish.
+pub(crate) fn clear_all_shared_gpu_resident_caches() {
+    let Ok(mut epoch_guard) = shared_gpu_cache_epoch_lock().write() else {
+        return;
+    };
+    *epoch_guard = epoch_guard.wrapping_add(1);
+    let live_slots: Vec<SharedGpuResidentCacheSlot> = {
+        let Ok(mut reg) = all_shared_gpu_resident_slots().lock() else {
+            return;
+        };
+        let mut slots = Vec::with_capacity(reg.len());
+        reg.retain(|w| {
+            if let Some(s) = w.upgrade() {
+                slots.push(s);
+                true
+            } else {
+                false
+            }
+        });
+        slots
+    };
+    for slot in live_slots {
         if let Ok(mut guard) = slot.lock() {
             *guard = None;
         }

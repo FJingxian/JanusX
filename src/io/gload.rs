@@ -495,9 +495,15 @@ pub(crate) struct ResidentPackedBed {
     pub(crate) data: ResidentGenotypeData,
     pub(crate) meta_bytes: Option<Arc<Vec<u8>>>,
     pub(crate) meta_is_zst: bool,
+    active: std::sync::atomic::AtomicBool,
 }
 
 impl ResidentPackedBed {
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     #[inline]
     pub(crate) fn packed_bed_bytes(&self) -> Option<&[u8]> {
         match &self.data {
@@ -752,11 +758,16 @@ pub(crate) fn open_resident_variant_meta_reader(
 }
 
 pub(crate) fn clear_resident_packed_bed(token: Option<u64>) {
+    let mut cleared_slot = false;
     if let Ok(mut guard) = resident_packed_bed_slot().lock() {
         match token {
             None => {
                 if let Some(prev) = guard.active.take() {
+                    prev.entry
+                        .active
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
                     guard.last_weak = Arc::downgrade(&prev.entry);
+                    cleared_slot = true;
                 }
             }
             Some(tok) => {
@@ -768,11 +779,21 @@ pub(crate) fn clear_resident_packed_bed(token: Option<u64>) {
                 };
                 if should_clear {
                     if let Some(prev) = guard.active.take() {
+                        prev.entry
+                            .active
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
                         guard.last_weak = Arc::downgrade(&prev.entry);
+                        cleared_slot = true;
                     }
                 }
             }
         }
+    }
+    if cleared_slot {
+        // Release all shared GPU resident matrices across every thread and nested
+        // scope (e.g. Metal zero-copy wrappers from HE/rrBLUP) that still hold an
+        // Arc<ResidentPackedBed>, outside the slot mutex to avoid lock-order inversion.
+        crate::bed2bit_gpu::clear_all_shared_gpu_resident_caches();
     }
 }
 
@@ -809,15 +830,6 @@ pub(crate) fn load_resident_packed_bed(
             }
         }
         if let Some(live_prev) = guard.last_weak.upgrade() {
-            if live_prev.key == key {
-                let mut owners = std::collections::HashSet::new();
-                owners.insert(token);
-                guard.active = Some(ActiveResidentSlot {
-                    entry: Arc::clone(&live_prev),
-                    owners,
-                });
-                return Ok((live_prev, token));
-            }
             return Err(format!(
                 "cannot preload '{}' while a previous resident genotype buffer '{}' is still held by an active reader",
                 key, live_prev.key
@@ -995,6 +1007,7 @@ pub(crate) fn load_resident_packed_bed(
         data,
         meta_bytes,
         meta_is_zst,
+        active: std::sync::atomic::AtomicBool::new(true),
     });
     let mut owners = std::collections::HashSet::new();
     owners.insert(token);

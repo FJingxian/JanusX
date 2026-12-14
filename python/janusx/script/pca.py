@@ -73,7 +73,6 @@ from ._common.cli_args import (
     add_common_thread_arg,
     add_common_variant_filter_args,
     resolve_common_runtime,
-    format_gpu_device_tag,
 )
 from ._common.config_render import emit_cli_config_and_log
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
@@ -1404,8 +1403,8 @@ def main(log: bool = True):
             analysis_rows.extend(
                 [
                     ("Output PCs", f"top {args.dim}"),
-                    ("BED backend", format_gpu_device_tag("memmap (default)", opt_in=False, enabled=(not bool(args.rsvd)))),
-                    ("RSVD mode", format_gpu_device_tag("True", opt_in=False) if bool(args.rsvd) else False),
+                    ("BED backend", "memmap (default)"),
+                    ("RSVD mode", bool(args.rsvd)),
                 ]
             )
             if bool(args.rsvd):

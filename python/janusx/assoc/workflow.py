@@ -134,7 +134,6 @@ from janusx.script._common.cli_args import (
     add_common_trait_selector_args,
     add_common_variant_filter_args,
     resolve_common_runtime,
-    format_gpu_device_tag,
     parse_trait_selector_specs,
     resolve_trait_selectors,
     trait_selector_help_text,
@@ -884,24 +883,24 @@ def _gwas_splmm_requested(args) -> bool:
 
 
 def _format_gwas_models_executed(args, *, show_device_candidate: bool = False) -> str:
-    gpu_eligible = show_device_candidate and not bool(getattr(args, "ibd", None))
+    _ = show_device_candidate
     models: list[str] = []
     if bool(args.lm):
-        models.append(format_gpu_device_tag("LM", opt_in=False, enabled=gpu_eligible))
+        models.append("LM")
     if bool(args.lmm):
         models.append("LMM")
     if bool(getattr(args, "lmm2", False)):
         models.append("LMM2")
     if bool(args.fvlmm):
-        models.append(format_gpu_device_tag("FvLMM", opt_in=False, enabled=gpu_eligible))
+        models.append("FvLMM")
     for splmm_cfg in _gwas_splmm_run_configs(args):
         label = str(splmm_cfg.get("model_label", "")).strip()
         if label != "":
             models.append(label)
     if bool(args.farmcpu):
-        models.append(format_gpu_device_tag("FarmCPU", opt_in=False, enabled=gpu_eligible))
+        models.append("FarmCPU")
     if bool(args.algwas):
-        models.append(format_gpu_device_tag("ALGWAS", opt_in=False, enabled=gpu_eligible))
+        models.append("ALGWAS")
     if bool(getattr(args, "mflmm", False)):
         models.append("MFLMM")
     return ", ".join(models) if len(models) > 0 else "None"
@@ -7995,6 +7994,11 @@ def _run_gwas_pipeline(
         _finish_gwas_runlog(context)
         raise
     finally:
+        if hasattr(jxrs, "clear_rrblup_gpu_resident_cache"):
+            try:
+                jxrs.clear_rrblup_gpu_resident_cache()
+            except Exception:
+                pass
         preload_token = context.get("preload_genotypes_token")
         if preload_token is not None and hasattr(jxrs, "gwas_memload_clear"):
             try:
@@ -9041,38 +9045,53 @@ def _run_gwas_pipeline_impl(
                         from janusx.script._common.memory import detect_available_host_memory_bytes
 
                         avail_ram_bytes, eff_limit_bytes, _rss_bytes = detect_available_host_memory_bytes()
-                        total_ram_bytes = int(psutil.virtual_memory().total)
-                        budget_base_bytes = (
-                            int(avail_ram_bytes)
-                            if avail_ram_bytes is not None
-                            else total_ram_bytes
+                        try:
+                            total_ram_bytes: Optional[int] = int(psutil.virtual_memory().total)
+                        except Exception:
+                            total_ram_bytes = None
+                        if avail_ram_bytes is not None:
+                            budget_base_bytes: Optional[int] = max(0, int(avail_ram_bytes))
+                        elif total_ram_bytes is not None and int(total_ram_bytes) > 0:
+                            budget_base_bytes = int(total_ram_bytes)
+                        else:
+                            budget_base_bytes = None
+                        max_preload_bytes = (
+                            max(0, (int(budget_base_bytes) * 95) // 100)
+                            if budget_base_bytes is not None
+                            else 0
                         )
-                        max_preload_bytes = max(0, (budget_base_bytes * 95) // 100)
                         est_total_bytes = (
                             int(est_packed_bytes) + int(est_meta_bytes)
                             if est_packed_bytes is not None
                             else None
                         )
-                        if (
+                        if budget_base_bytes is None or (
                             est_total_bytes is not None
                             and (max_preload_bytes <= 0 or est_total_bytes > max_preload_bytes)
                         ):
-                            budget_label = (
-                                "available/limited host memory"
-                                if eff_limit_bytes is not None or avail_ram_bytes is not None
-                                else "physical memory"
-                            )
-                            _emit_warning_line(
-                                logger,
-                                (
-                                    f"Skipping -pg/--preload-genotypes: estimated RAM "
-                                    f"({est_total_bytes / (1024 ** 3):.2f} GiB) exceeds 95% of "
-                                    f"{budget_label} ({max_preload_bytes / (1024 ** 3):.2f} / "
-                                    f"{budget_base_bytes / (1024 ** 3):.2f} GiB); falling back to "
-                                    "streaming from disk."
-                                ),
-                                use_spinner=bool(use_spinner),
-                            )
+                            if budget_base_bytes is None:
+                                _emit_warning_line(
+                                    logger,
+                                    "Skipping -pg/--preload-genotypes: host memory budget could not be determined; falling back to streaming from disk.",
+                                    use_spinner=bool(use_spinner),
+                                )
+                            else:
+                                budget_label = (
+                                    "available/limited host memory"
+                                    if eff_limit_bytes is not None or avail_ram_bytes is not None
+                                    else "physical memory"
+                                )
+                                _emit_warning_line(
+                                    logger,
+                                    (
+                                        f"Skipping -pg/--preload-genotypes: estimated RAM "
+                                        f"({est_total_bytes / (1024 ** 3):.2f} GiB) exceeds 95% of "
+                                        f"{budget_label} ({max_preload_bytes / (1024 ** 3):.2f} / "
+                                        f"{budget_base_bytes / (1024 ** 3):.2f} GiB); falling back to "
+                                        "streaming from disk."
+                                    ),
+                                    use_spinner=bool(use_spinner),
+                                )
                             if (
                                 preinspect_ids is not None
                                 and preinspect_n_snps is not None

@@ -52,7 +52,6 @@ from ._common.cli_args import (
     add_common_thread_arg,
     add_common_variant_filter_args,
     resolve_common_runtime,
-    format_gpu_device_tag,
 )
 from ._common.config_render import emit_cli_config_and_log
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
@@ -362,7 +361,6 @@ def _emit_grm_configuration(
         )
     else:
         grm_method_label = "Centered" if args.method == 1 else "Standardized/weighted"
-        grm_gpu_enabled = bool(args.sparse is None and args.part is None and args.part_group is None)
         decode_mem_val = memory_cfg
         include_vram = True
         sections.append(("Input", [("Genotype", gfile)]))
@@ -380,7 +378,7 @@ def _emit_grm_configuration(
             (
                 "Analysis",
                 [
-                    ("GRM method", format_gpu_device_tag(grm_method_label, opt_in=False, enabled=grm_gpu_enabled)),
+                    ("GRM method", grm_method_label),
                     ("Sparse GRM cutoff", "disabled" if args.sparse is None else args.sparse),
                     ("Experimental part", getattr(args, "part_display", None) or "disabled"),
                     ("Stage timing", bool(args.stage_timing or spgrm_timing_enabled)),

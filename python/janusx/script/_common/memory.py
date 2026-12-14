@@ -398,8 +398,15 @@ def detect_available_host_memory_bytes() -> tuple[Optional[int], Optional[int], 
     Accounts for cgroup ``memory.current`` / ``memory.usage_in_bytes`` when present.
     """
     try:
-        raw_avail = int(psutil.virtual_memory().available)
-        available: Optional[int] = raw_avail if raw_avail > 0 else None
+        vm = psutil.virtual_memory()
+        raw_total = int(vm.total)
+        raw_avail = int(vm.available)
+        if raw_avail > 0:
+            available: Optional[int] = raw_avail
+        elif raw_avail == 0 and raw_total > 0:
+            available = 0
+        else:
+            available = None
     except Exception:
         available = None
 

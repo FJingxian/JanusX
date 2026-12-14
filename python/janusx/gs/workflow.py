@@ -176,7 +176,6 @@ from janusx.script._common.cli_args import (
     add_common_trait_selector_args,
     add_common_variant_filter_args,
     dev_help_requested,
-    format_gpu_device_tag,
     is_explicit_accelerator_device,
     parse_trait_selector_specs,
     resolve_common_runtime,
@@ -18799,17 +18798,26 @@ def _estimate_pgen_resident_bytes(pgen_prefix: str) -> int | None:
 
 
 def _standardize_dense_geno_inplace(geno: np.ndarray) -> np.ndarray:
-    """Row-standardize dense genotype matrix in place without full-size temporaries."""
+    """Row-standardize dense genotype matrix in place using bounded row chunks."""
     arr = geno
     if not np.issubdtype(arr.dtype, np.floating):
         arr = np.asarray(arr, dtype=np.float32)
     if not arr.flags.writeable:
         arr = np.array(arr, dtype=arr.dtype, copy=True)
-    mu = arr.mean(axis=1, keepdims=True)
-    sd = arr.std(axis=1, keepdims=True)
-    sd += np.asarray(1e-6, dtype=sd.dtype)
-    arr -= mu
-    arr /= sd
+    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
+        return arr
+    n_rows, n_cols = int(arr.shape[0]), int(arr.shape[1])
+    row_bytes = max(1, n_cols * int(arr.itemsize))
+    chunk_rows = max(1, min(n_rows, (32 * 1024 * 1024) // row_bytes))
+    eps = np.asarray(1e-6, dtype=arr.dtype)
+    for start in range(0, n_rows, chunk_rows):
+        end = min(n_rows, start + chunk_rows)
+        block = arr[start:end]
+        mu = block.mean(axis=1, keepdims=True)
+        sd = block.std(axis=1, keepdims=True)
+        sd += eps
+        block -= mu
+        block /= sd
     return arr
 
 
@@ -22450,13 +22458,6 @@ def _run_gs_pipeline_impl_body(
             elif str(m) in {"BayesA", "BayesB", "BayesC", "BayesR"}:
                 detail = "bayesian marker model"
             model_disp = _method_display_name(str(m))
-            if (not ibd_mode) and (
-                _is_blup_method(str(m))
-                or _is_gblup_method(str(m))
-                or str(m) == "rrBLUP"
-                or str(m) in _PACKED_RUST_ML_METHODS
-            ):
-                model_disp = format_gpu_device_tag(model_disp, opt_in=False)
             model_rows.append((f"{i}. {model_disp}", detail))
         memory_cfg = _format_gs_memory_cfg(
             args.memory,

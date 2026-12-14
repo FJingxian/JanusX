@@ -500,22 +500,22 @@ def _resolve_enet_active_set_limits(n_train: int, n_markers: int) -> tuple[int, 
         try:
             parsed_cap = int(raw_cap)
             if parsed_cap > 0:
-                return min(m, max(64, parsed_cap)), max_outer
+                return min(m, parsed_cap), max_outer
         except ValueError:
             pass
 
     budget_bytes: int | None = None
+    effective_avail: int | None = None
     raw_mem_mb = str(os.getenv("JX_GS_ENET_ACTIVE_MEM_MB", "")).strip()
     if raw_mem_mb:
         try:
             mb = float(raw_mem_mb)
             if np.isfinite(mb) and mb > 0.0:
-                budget_bytes = max(16 * 1024 * 1024, int(mb * 1024.0 * 1024.0))
+                budget_bytes = int(mb * 1024.0 * 1024.0)
         except ValueError:
             budget_bytes = None
 
     if budget_bytes is None:
-        effective_avail: int | None = None
         try:
             from janusx.script._common.memory import detect_available_host_memory_bytes
 
@@ -535,17 +535,28 @@ def _resolve_enet_active_set_limits(n_train: int, n_markers: int) -> tuple[int, 
         if effective_avail is None:
             budget_bytes = 512 * 1024 * 1024
         else:
-            # Use at most 20% of currently available host RAM, capped at 1 GiB.
-            share = int(effective_avail * 0.20)
-            floor = min(64 * 1024 * 1024, max(16 * 1024 * 1024, share))
-            budget_bytes = min(1024 * 1024 * 1024, max(floor, share))
+            # Strictly respect 20% of available host RAM, capped at 1 GiB (no hard floor).
+            budget_bytes = min(1024 * 1024 * 1024, int(effective_avail * 0.20))
 
     # Each active SNP stores n_train float32 values plus small f64/index metadata.
     row_bytes = max(1, n * 4 + 64)
     mem_cap = int(budget_bytes // row_bytes)
+    min_required = min(m, 64)
+    if mem_cap < min_required:
+        avail_msg = (
+            f"{effective_avail / (1024 ** 2):.1f} MiB available"
+            if effective_avail is not None
+            else "unknown available RAM"
+        )
+        raise MemoryError(
+            f"Insufficient memory budget for ENET active set: n_train={n}, "
+            f"row_bytes={row_bytes}, budget={budget_bytes / (1024 ** 2):.1f} MiB "
+            f"({avail_msg}), max_rows={mem_cap} < min_required={min_required}. "
+            "Reduce sample/marker size (--hash-dim / -maf / --ldprune) or set "
+            "JX_GS_ENET_ACTIVE_MEM_MB explicitly."
+        )
     upper = min(m, 131_072)
-    lower = min(upper, 256)
-    active_cap = max(lower, min(upper, mem_cap))
+    active_cap = min(upper, mem_cap)
     return int(active_cap), int(max_outer)
 
 
@@ -567,21 +578,6 @@ def fit_predict_enet_packed(
     tr_g = np.ascontiguousarray(np.asarray(train_global_indices, dtype=np.int64).reshape(-1), dtype=np.int64)
     te_g = np.ascontiguousarray(np.asarray(test_global_indices, dtype=np.int64).reshape(-1), dtype=np.int64)
     y = np.ascontiguousarray(np.asarray(y_train, dtype=np.float64).reshape(-1), dtype=np.float64)
-    pve = float("nan")
-    if params is None:
-        tuned = tune_enet_packed(
-            packed_ctx,
-            tr_g,
-            y,
-            cv_folds=int(cv_folds),
-            seed=int(seed),
-            n_jobs=max(1, int(n_jobs)),
-            jxrs=jxrs,
-            meta_helper=meta_helper,
-        )
-        params = dict(tuned["params"])
-        pve = float(tuned.get("pve", float("nan")))
-
     (
         source_prefix,
         _site_keep_arg,
@@ -590,34 +586,89 @@ def fit_predict_enet_packed(
         _row_maf_arg,
         _mmap_window_mb,
     ) = meta_helper(packed_ctx, block_rows=4096)
-    alpha_val = float(params.get("alpha", params.get("enet__alpha", 0.05)))
-    l1_val = float(params.get("l1_ratio", params.get("enet__l1_ratio", 0.5)))
     n_markers_active = int(np.asarray(row_source_indices_arg).reshape(-1).size)
     active_cap, max_outer = _resolve_enet_active_set_limits(int(tr_g.size), n_markers_active)
-    (
-        yhat_tr_full,
-        yhat_te,
-        nz_rows,
-        _nz_betas,
-        _y_mean,
-        conv,
-        cd_conv,
-        kkt_violators_left,
-        max_kkt_violation,
-    ) = jxrs.gs_enet_fit_predict_bed_f64(
-        source_prefix,
-        row_source_indices_arg,
-        row_flip_arg,
-        tr_g,
-        te_g,
-        y,
-        alpha=alpha_val,
-        l1_ratio=l1_val,
-        tol=1e-4,
-        max_outer=int(max_outer),
-        active_cap=int(active_cap),
-        threads=max(1, int(n_jobs)),
-    )
+
+    pve = float("nan")
+    if params is None and hasattr(jxrs, "gs_enet_tune_and_fit_predict_bed_f64"):
+        folds = max(2, min(int(cv_folds), max(2, int(tr_g.size))))
+        screen_k = min(8192, int(active_cap))
+        (
+            yhat_tr_full,
+            yhat_te,
+            nz_rows,
+            _nz_betas,
+            _y_mean,
+            conv,
+            cd_conv,
+            kkt_violators_left,
+            max_kkt_violation,
+            alpha_val,
+            l1_val,
+            pve_cv,
+        ) = jxrs.gs_enet_tune_and_fit_predict_bed_f64(
+            source_prefix,
+            row_source_indices_arg,
+            row_flip_arg,
+            tr_g,
+            te_g,
+            y,
+            alpha_grid=None,
+            l1_ratio_grid=None,
+            cv_folds=int(folds),
+            screen_k=int(screen_k),
+            seed=int(seed),
+            tune_tol=1e-3,
+            fit_tol=1e-4,
+            max_outer=int(max_outer),
+            active_cap=int(active_cap),
+            threads=max(1, int(n_jobs)),
+        )
+        alpha_val = float(alpha_val)
+        l1_val = float(l1_val)
+        pve = float(pve_cv)
+    else:
+        if params is None:
+            tuned = tune_enet_packed(
+                packed_ctx,
+                tr_g,
+                y,
+                cv_folds=int(cv_folds),
+                seed=int(seed),
+                n_jobs=max(1, int(n_jobs)),
+                jxrs=jxrs,
+                meta_helper=meta_helper,
+            )
+            params = dict(tuned["params"])
+            pve = float(tuned.get("pve", float("nan")))
+
+        alpha_val = float(params.get("alpha", params.get("enet__alpha", 0.05)))
+        l1_val = float(params.get("l1_ratio", params.get("enet__l1_ratio", 0.5)))
+        (
+            yhat_tr_full,
+            yhat_te,
+            nz_rows,
+            _nz_betas,
+            _y_mean,
+            conv,
+            cd_conv,
+            kkt_violators_left,
+            max_kkt_violation,
+        ) = jxrs.gs_enet_fit_predict_bed_f64(
+            source_prefix,
+            row_source_indices_arg,
+            row_flip_arg,
+            tr_g,
+            te_g,
+            y,
+            alpha=alpha_val,
+            l1_ratio=l1_val,
+            tol=1e-4,
+            max_outer=int(max_outer),
+            active_cap=int(active_cap),
+            threads=max(1, int(n_jobs)),
+        )
+
     if not bool(conv):
         msg = (
             f"ENET did not fully converge (alpha={alpha_val:.6g}, l1_ratio={l1_val:.4g}, "

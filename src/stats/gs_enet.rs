@@ -19,25 +19,62 @@ const DEFAULT_ENET_SCREEN_K: usize = 8_192usize;
 const DEFAULT_ENET_MAX_ACTIVE_CAP: usize = 131_072usize;
 const DEFAULT_ENET_AUTO_MEM_BYTES: usize = 512 * 1024 * 1024;
 const DEFAULT_ENET_INITIAL_ADD: usize = 2_048usize;
-const DEFAULT_ENET_BATCH_ADD: usize = 1_024usize;
+const DEFAULT_ENET_BATCH_ADD: usize = 2_048usize;
 const DEFAULT_ENET_MAX_OUTER: usize = 64usize;
 const DEFAULT_ENET_MAX_SWEEPS: usize = 4_000usize;
 
+#[derive(Default, Clone, Debug)]
+struct EnetScanDiag {
+    scans: usize,
+    gpu_slabs: usize,
+    cpu_slabs: usize,
+    gpu_init_ok: bool,
+    last_gpu_err: Option<String>,
+}
+
 #[inline]
-fn resolve_enet_active_cap(requested_cap: usize, n_tr: usize, m: usize) -> usize {
+fn env_truthy_enet(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "y" | "on"
+        ),
+        Err(_) => false,
+    }
+}
+
+#[inline]
+fn check_enet_gpu_requirement(diag: &EnetScanDiag) -> Result<(), String> {
+    if env_truthy_enet("JX_GS_ENET_REQUIRE_GPU") && diag.cpu_slabs > 0 {
+        return Err(format!(
+            "JX_GS_ENET_REQUIRE_GPU=1 violated in ENET: scans={}, gpu_slabs={}, cpu_slabs={}, gpu_init_ok={}, last_gpu_err={:?}",
+            diag.scans, diag.gpu_slabs, diag.cpu_slabs, diag.gpu_init_ok, diag.last_gpu_err
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
+fn resolve_enet_active_cap(requested_cap: usize, n_tr: usize, m: usize) -> Result<usize, String> {
     if m == 0 {
-        return 0;
+        return Ok(0);
     }
     if requested_cap > 0 {
-        return requested_cap.max(64).min(m);
+        return Ok(requested_cap.min(m));
     }
     let row_bytes = n_tr
         .saturating_mul(std::mem::size_of::<f32>())
         .saturating_add(64)
         .max(1);
-    (DEFAULT_ENET_AUTO_MEM_BYTES / row_bytes)
-        .clamp(256, DEFAULT_ENET_MAX_ACTIVE_CAP)
-        .min(m)
+    let mem_cap = DEFAULT_ENET_AUTO_MEM_BYTES / row_bytes;
+    let min_req = m.min(64);
+    if mem_cap < min_req {
+        return Err(format!(
+            "Insufficient memory budget for ENET active set: n_train={}, row_bytes={}, budget_bytes={}, max_rows={} < min_required={}",
+            n_tr, row_bytes, DEFAULT_ENET_AUTO_MEM_BYTES, mem_cap, min_req
+        ));
+    }
+    Ok(mem_cap.min(DEFAULT_ENET_MAX_ACTIVE_CAP).min(m))
 }
 
 #[inline]
@@ -289,6 +326,7 @@ fn scan_ztr_and_optionally_stats(
     row_inv_sd: &mut Vec<f32>,
     compute_stats: bool,
     gpu_ctx: Option<&Arc<Bed2BitGpuContext>>,
+    diag: &mut EnetScanDiag,
 ) -> Result<Vec<f32>, String> {
     let m = row_indices.len();
     let n = sample_idx.len();
@@ -301,6 +339,7 @@ fn scan_ztr_and_optionally_stats(
     if m == 0 || n == 0 {
         return Ok(out_grad);
     }
+    diag.scans += 1;
 
     let sample_identity = is_identity_indices(sample_idx, n_samples_full);
     let count_plan = if compute_stats {
@@ -314,8 +353,14 @@ fn scan_ztr_and_optionally_stats(
     let mut slab_out: Vec<f32> = vec![0.0_f32; slab_rows];
 
     let gpu_rhs = if let Some(gpu) = gpu_ctx {
-        gpu.prepare_rhs_with_sample_idx_f32(rhs, n_samples_full, 1, sample_identity, sample_idx)
-            .ok()
+        diag.gpu_init_ok = true;
+        match gpu.prepare_rhs_with_sample_idx_f32(rhs, n_samples_full, 1, sample_identity, sample_idx) {
+            Ok(dev) => Some(dev),
+            Err(e) => {
+                diag.last_gpu_err = Some(e);
+                None
+            }
+        }
     } else {
         None
     };
@@ -359,20 +404,23 @@ fn scan_ztr_and_optionally_stats(
 
         let mut used_gpu = false;
         if let (Some(gpu), Some(ref rhs_dev)) = (gpu_ctx, &gpu_rhs) {
-            if gpu
-                .gemm_fwd_f32(
-                    &slab_buf[..need_bytes],
-                    bps,
-                    None,
-                    &slab_luts[..len * 4],
-                    len,
-                    n_samples_full,
-                    rhs_dev,
-                    &mut slab_out[..len],
-                )
-                .is_ok()
-            {
-                used_gpu = true;
+            match gpu.gemm_fwd_f32(
+                &slab_buf[..need_bytes],
+                bps,
+                None,
+                &slab_luts[..len * 4],
+                len,
+                n_samples_full,
+                rhs_dev,
+                &mut slab_out[..len],
+            ) {
+                Ok(()) => {
+                    used_gpu = true;
+                    diag.gpu_slabs += 1;
+                }
+                Err(e) => {
+                    diag.last_gpu_err = Some(e);
+                }
             }
         }
 
@@ -381,6 +429,7 @@ fn scan_ztr_and_optionally_stats(
                 out_grad[start + r] = slab_out[r] * inv_n;
             }
         } else {
+            diag.cpu_slabs += 1;
             let packed_slice = &slab_buf[..need_bytes];
             let luts_slice = &slab_luts[..len * 4];
             out_grad[start..end]
@@ -598,6 +647,7 @@ pub fn gs_enet_cv_tune_bed_f64<'py>(
                 let gpu_ctx = Bed2BitGpuContext::maybe_for_workload(m, n_samples_full, 1)
                     .ok()
                     .flatten();
+                let mut diag = EnetScanDiag::default();
 
                 // 1. Single full-genome GPU/2-bit pass for marginal correlations & stats
                 let mut row_mean = Vec::new();
@@ -613,7 +663,9 @@ pub fn gs_enet_cv_tune_bed_f64<'py>(
                     &mut row_inv_sd,
                     true,
                     gpu_ctx.as_ref(),
+                    &mut diag,
                 )?;
+                check_enet_gpu_requirement(&diag)?;
 
                 // 2. Build scale-invariant glmnet-style alpha path per l1_ratio when alpha_grid is None,
                 //    and select top screen_k candidate SNPs by |grad0|.
@@ -914,11 +966,527 @@ pub fn gs_enet_fit_predict_bed_f64<'py>(
                     .collect::<Result<Vec<_>, _>>()?;
                 let source = FarmcpuPackedSource::stream(&bed_prefix, n_samples_full)?;
                 let m = row_idx.len();
-                let n_tr = tr.len();
-                let n_te = te.len();
-                let bps = source.bytes_per_snp();
+                let gpu_ctx = Bed2BitGpuContext::maybe_for_workload(m, n_samples_full, 1)
+                    .ok()
+                    .flatten();
+                let mut diag = EnetScanDiag::default();
+                run_enet_active_set_fit(
+                    &source,
+                    n_samples_full,
+                    &row_idx,
+                    &row_flip_vec,
+                    &tr,
+                    &te,
+                    &y_tr,
+                    alpha,
+                    l1_ratio,
+                    tol,
+                    max_outer,
+                    active_cap,
+                    gpu_ctx.as_ref(),
+                    &mut diag,
+                    None,
+                    None,
+                )
+            })
+        })
+        .map_err(PyRuntimeError::new_err)?;
 
-                let y_mean = y_tr.iter().copied().sum::<f64>() / (n_tr as f64);
+    Ok((
+        PyArray1::from_owned_array(py, Array1::from_vec(yhat_tr)).into_bound(),
+        PyArray1::from_owned_array(py, Array1::from_vec(yhat_te)).into_bound(),
+        PyArray1::from_owned_array(py, Array1::from_vec(nz_rows)).into_bound(),
+        PyArray1::from_owned_array(py, Array1::from_vec(nz_betas)).into_bound(),
+        y_mean,
+        converged,
+        cd_converged,
+        kkt_violators_left,
+        max_kkt_violation,
+    ))
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn run_enet_active_set_fit(
+    source: &FarmcpuPackedSource,
+    n_samples_full: usize,
+    row_idx: &[usize],
+    row_flip_vec: &[bool],
+    tr: &[usize],
+    te: &[usize],
+    y_tr: &[f64],
+    alpha: f64,
+    l1_ratio: f64,
+    tol: f64,
+    max_outer: usize,
+    active_cap: usize,
+    gpu_ctx: Option<&Arc<Bed2BitGpuContext>>,
+    diag: &mut EnetScanDiag,
+    precomputed_stats: Option<(Vec<f32>, Vec<f32>)>,
+    warm_start: Option<(Vec<usize>, Vec<f32>)>,
+) -> Result<
+    (
+        Vec<f64>,
+        Vec<f64>,
+        Vec<i64>,
+        Vec<f64>,
+        f64,
+        bool,
+        bool,
+        usize,
+        f64,
+    ),
+    String,
+> {
+    let m = row_idx.len();
+    let n_tr = tr.len();
+    let n_te = te.len();
+    let bps = source.bytes_per_snp();
+
+    let y_mean = y_tr.iter().copied().sum::<f64>() / (n_tr as f64);
+    let y_var = y_tr
+        .iter()
+        .map(|&v| {
+            let d = v - y_mean;
+            d * d
+        })
+        .sum::<f64>()
+        / (n_tr as f64);
+    let y_std = y_var.sqrt();
+    let mut residual: Vec<f64> = y_tr.iter().map(|&v| v - y_mean).collect();
+    let l1 = alpha * l1_ratio;
+    let l2 = alpha * (1.0 - l1_ratio);
+    let cd_tol = tol.max(1e-6) * y_std.max(1.0);
+    let kkt_tol = (tol.max(1e-5) * y_std.max(1.0)) as f32;
+    let cap = resolve_enet_active_cap(active_cap, n_tr, m)?;
+    let outer_limit = if max_outer == 0 {
+        DEFAULT_ENET_MAX_OUTER
+    } else {
+        max_outer.max(1)
+    };
+
+    let has_precomputed_stats = precomputed_stats.is_some();
+    let (mut row_mean, mut row_inv_sd) = precomputed_stats.unwrap_or_default();
+    let mut in_active = vec![false; m];
+    let mut active_local: Vec<usize> = Vec::new();
+    let mut active_x: Vec<f32> = Vec::new();
+    let mut active_diag: Vec<f64> = Vec::new();
+    let mut active_beta: Vec<f64> = Vec::new();
+    let mut converged = false;
+    let mut last_cd_ok = true;
+    let mut kkt_violators_left = 0usize;
+    let mut max_kkt_violation = 0.0_f64;
+    let mut outer_iters_run = 0usize;
+
+    let inv_ntr = 1.0_f64 / (n_tr as f64);
+
+    // Optional warm-start on pre-decoded screened candidates (e.g. from fused CV tune):
+    // solve CD directly before any full-genome KKT scan, then compact to non-zero support.
+    if let Some((w_local, w_x)) = warm_start {
+        let w_k = w_local.len().min(cap);
+        if w_k > 0 && w_x.len() >= w_k * n_tr {
+            let w_x_slice = &w_x[..w_k * n_tr];
+            let mut w_diag = vec![0.0_f64; w_k];
+            w_diag
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(pos, d_out)| {
+                    let row = &w_x_slice[pos * n_tr..(pos + 1) * n_tr];
+                    let ss: f64 = row.iter().map(|&v| (v as f64) * (v as f64)).sum();
+                    *d_out = ss * inv_ntr;
+                });
+            let mut w_beta = vec![0.0_f64; w_k];
+            last_cd_ok = solve_enet_cd_dense_f32(
+                w_x_slice,
+                &w_diag,
+                n_tr,
+                &mut w_beta,
+                &mut residual,
+                l1,
+                l2,
+                DEFAULT_ENET_MAX_SWEEPS,
+                cd_tol,
+            );
+            let nz_count = w_beta.iter().filter(|&&b| b != 0.0 && b.is_finite()).count();
+            if nz_count > 0 {
+                active_local.reserve(nz_count);
+                active_diag.reserve(nz_count);
+                active_beta.reserve(nz_count);
+                active_x.reserve(nz_count * n_tr);
+                for pos in 0..w_k {
+                    let b = w_beta[pos];
+                    if b != 0.0 && b.is_finite() {
+                        let j = w_local[pos];
+                        in_active[j] = true;
+                        active_local.push(j);
+                        active_diag.push(w_diag[pos]);
+                        active_beta.push(b);
+                        active_x.extend_from_slice(&w_x_slice[pos * n_tr..(pos + 1) * n_tr]);
+                    }
+                }
+            }
+        }
+    }
+
+    for outer in 0..outer_limit {
+        outer_iters_run = outer + 1;
+        let res_f32: Vec<f32> = residual.iter().map(|&v| v as f32).collect();
+        let need_stats = !has_precomputed_stats && outer == 0;
+        let grad = scan_ztr_and_optionally_stats(
+            source,
+            n_samples_full,
+            row_idx,
+            row_flip_vec,
+            tr,
+            &res_f32,
+            &mut row_mean,
+            &mut row_inv_sd,
+            need_stats,
+            gpu_ctx,
+            diag,
+        )?;
+
+        // Collect inactive KKT violators: |grad[j]| > l1 + kkt_tol
+        let thresh = (l1 as f32) + kkt_tol;
+        let mut violators: Vec<(usize, f32)> = grad
+            .iter()
+            .enumerate()
+            .filter(|&(j, &g)| {
+                !in_active[j] && row_inv_sd[j] > 0.0 && g.is_finite() && g.abs() > thresh
+            })
+            .map(|(j, &g)| (j, g.abs()))
+            .collect();
+
+        kkt_violators_left = violators.len();
+        max_kkt_violation = violators
+            .iter()
+            .map(|&(_, abs_g)| ((abs_g as f64) - l1).max(0.0))
+            .fold(0.0_f64, f64::max);
+
+        if violators.is_empty() {
+            converged = last_cd_ok;
+            break;
+        }
+
+        let batch_limit = if outer == 0 {
+            DEFAULT_ENET_INITIAL_ADD
+        } else {
+            DEFAULT_ENET_BATCH_ADD
+        };
+        let desired_add = violators.len().min(batch_limit);
+        let mut room = cap.saturating_sub(active_local.len());
+        if room < desired_add && !active_local.is_empty() {
+            // Compact zero-beta non-violating SNPs out of the working set.
+            // Removing zero-beta coordinates leaves `residual` unchanged.
+            let mut write_pos = 0usize;
+            let cur_len = active_local.len();
+            for read_pos in 0..cur_len {
+                let j = active_local[read_pos];
+                let keep = active_beta[read_pos] != 0.0 || grad[j].abs() > (l1 as f32);
+                if keep {
+                    if write_pos != read_pos {
+                        active_local[write_pos] = j;
+                        active_diag[write_pos] = active_diag[read_pos];
+                        active_beta[write_pos] = active_beta[read_pos];
+                        active_x.copy_within(
+                            read_pos * n_tr..(read_pos + 1) * n_tr,
+                            write_pos * n_tr,
+                        );
+                    }
+                    write_pos += 1;
+                } else {
+                    in_active[j] = false;
+                }
+            }
+            if write_pos < cur_len {
+                active_local.truncate(write_pos);
+                active_diag.truncate(write_pos);
+                active_beta.truncate(write_pos);
+                active_x.truncate(write_pos * n_tr);
+                room = cap.saturating_sub(active_local.len());
+            }
+        }
+        if room == 0 {
+            break;
+        }
+        let take = desired_add.min(room);
+        if violators.len() > take {
+            violators.select_nth_unstable_by(take, |a, b| {
+                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            violators.truncate(take);
+        }
+        violators.sort_unstable_by_key(|&(j, _)| j);
+
+        let add_local: Vec<usize> = violators.iter().map(|&(j, _)| j).collect();
+        let add_src: Vec<usize> = add_local.iter().map(|&j| row_idx[j]).collect();
+        let mut packed_add = vec![0u8; add_src.len() * bps];
+        source.read_rows_packed_into(None, &add_src, &mut packed_add)?;
+
+        let old_k = active_local.len();
+        let new_k = old_k + add_local.len();
+        active_x.resize(new_k * n_tr, 0.0_f32);
+        active_diag.resize(new_k, 0.0_f64);
+        active_beta.resize(new_k, 0.0_f64);
+
+        let new_x_slice = &mut active_x[old_k * n_tr..new_k * n_tr];
+        let new_diag_slice = &mut active_diag[old_k..new_k];
+        new_x_slice
+            .par_chunks_mut(n_tr)
+            .zip(new_diag_slice.par_iter_mut())
+            .enumerate()
+            .for_each(|(pos, (dst, d_out))| {
+                let j = add_local[pos];
+                let lut = lut4_for_row(row_flip_vec[j], row_mean[j], row_inv_sd[j]);
+                decode_standardized_row_f32(
+                    &packed_add[pos * bps..(pos + 1) * bps],
+                    tr,
+                    &lut,
+                    dst,
+                );
+                let ss: f64 = dst.iter().map(|&v| (v as f64) * (v as f64)).sum();
+                *d_out = ss * inv_ntr;
+            });
+
+        for &j in &add_local {
+            in_active[j] = true;
+            active_local.push(j);
+        }
+
+        last_cd_ok = solve_enet_cd_dense_f32(
+            &active_x,
+            &active_diag,
+            n_tr,
+            &mut active_beta,
+            &mut residual,
+            l1,
+            l2,
+            DEFAULT_ENET_MAX_SWEEPS,
+            cd_tol,
+        );
+    }
+
+    check_enet_gpu_requirement(diag)?;
+
+    // Training predictions directly from residual: yhat_tr = y_tr - residual
+    let yhat_tr: Vec<f64> = y_tr
+        .iter()
+        .zip(residual.iter())
+        .map(|(&y, &r)| y - r)
+        .collect();
+
+    // Extract non-zero SNPs and predict on test_indices by decoding ONLY non-zero SNPs
+    let mut nz_local = Vec::new();
+    let mut nz_rows_out = Vec::new();
+    let mut nz_betas_out = Vec::new();
+    for (pos, &b) in active_beta.iter().enumerate() {
+        if b != 0.0 && b.is_finite() {
+            let j = active_local[pos];
+            nz_local.push(j);
+            nz_rows_out.push(row_idx[j] as i64);
+            nz_betas_out.push(b);
+        }
+    }
+
+    if env_truthy_enet("JX_GS_ENET_DEBUG") || env_truthy_enet("JX_GS_DEBUG") {
+        eprintln!(
+            "[GS-ENET-DEBUG] scans={} outer_iters={} gpu_slabs={} cpu_slabs={} active_k={} nz={} alpha={:.6e} l1_ratio={:.4} conv={} cd_conv={} violators={} max_viol={:.3e}",
+            diag.scans,
+            outer_iters_run,
+            diag.gpu_slabs,
+            diag.cpu_slabs,
+            active_local.len(),
+            nz_local.len(),
+            alpha,
+            l1_ratio,
+            converged,
+            last_cd_ok,
+            kkt_violators_left,
+            max_kkt_violation
+        );
+    }
+
+    let mut yhat_te = vec![y_mean; n_te];
+    if n_te > 0 && !nz_local.is_empty() {
+        let nz_src: Vec<usize> = nz_local.iter().map(|&j| row_idx[j]).collect();
+        let mut packed_nz = vec![0u8; nz_src.len() * bps];
+        source.read_rows_packed_into(None, &nz_src, &mut packed_nz)?;
+        let mut tmp_te = vec![0.0_f32; n_te];
+        for (pos, &j) in nz_local.iter().enumerate() {
+            let lut = lut4_for_row(row_flip_vec[j], row_mean[j], row_inv_sd[j]);
+            decode_standardized_row_f32(
+                &packed_nz[pos * bps..(pos + 1) * bps],
+                te,
+                &lut,
+                &mut tmp_te,
+            );
+            let bj = nz_betas_out[pos];
+            for i in 0..n_te {
+                yhat_te[i] += (tmp_te[i] as f64) * bj;
+            }
+        }
+    }
+
+    Ok((
+        yhat_tr,
+        yhat_te,
+        nz_rows_out,
+        nz_betas_out,
+        y_mean,
+        converged,
+        last_cd_ok,
+        kkt_violators_left,
+        max_kkt_violation,
+    ))
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    prefix,
+    row_indices,
+    row_flip,
+    train_indices,
+    test_indices,
+    y_train,
+    alpha_grid=None,
+    l1_ratio_grid=None,
+    cv_folds=5,
+    screen_k=8192,
+    seed=42,
+    tune_tol=1e-3,
+    fit_tol=1e-4,
+    max_outer=64,
+    active_cap=0,
+    threads=0
+))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn gs_enet_tune_and_fit_predict_bed_f64<'py>(
+    py: Python<'py>,
+    prefix: String,
+    row_indices: PyReadonlyArray1<'py, i64>,
+    row_flip: PyReadonlyArray1<'py, bool>,
+    train_indices: PyReadonlyArray1<'py, i64>,
+    test_indices: PyReadonlyArray1<'py, i64>,
+    y_train: PyReadonlyArray1<'py, f64>,
+    alpha_grid: Option<Vec<f64>>,
+    l1_ratio_grid: Option<Vec<f64>>,
+    cv_folds: usize,
+    screen_k: usize,
+    seed: u64,
+    tune_tol: f64,
+    fit_tol: f64,
+    max_outer: usize,
+    active_cap: usize,
+    threads: usize,
+) -> PyResult<(
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<f64>>,
+    f64,
+    bool,
+    bool,
+    usize,
+    f64,
+    f64,
+    f64,
+    f64,
+)> {
+    let bed_prefix = normalize_plink_prefix_enet(&prefix);
+    let n_samples_full = read_fam(&bed_prefix)
+        .map_err(PyRuntimeError::new_err)?
+        .len();
+    if n_samples_full == 0 {
+        return Err(PyRuntimeError::new_err("no samples found in PLINK input"));
+    }
+    let tr = parse_index_vec_i64(
+        train_indices
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("train_indices must be contiguous int64"))?,
+        n_samples_full,
+        "train_indices",
+    )?;
+    let te = parse_index_vec_i64(
+        test_indices
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("test_indices must be contiguous int64"))?,
+        n_samples_full,
+        "test_indices",
+    )?;
+    let y_tr = y_train
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("y_train must be contiguous float64"))?
+        .to_vec();
+    if tr.len() != y_tr.len() || tr.len() < 4 {
+        return Err(PyValueError::new_err(
+            "ENET tune+fit requires y_train length == train_indices length >= 4",
+        ));
+    }
+    let row_idx64 = row_indices
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("row_indices must be contiguous int64"))?
+        .to_vec();
+    let row_flip_vec = match crate::stats_common::array_standard_slice(&row_flip) {
+        Ok(s) => s.to_vec(),
+        Err(_) => crate::stats_common::copy_array_standard_layout(&row_flip.as_array()),
+    };
+    if row_idx64.len() != row_flip_vec.len() || row_idx64.is_empty() {
+        return Err(PyValueError::new_err("row_indices and row_flip length mismatch"));
+    }
+    let explicit_alphas: Option<Vec<f64>> = alpha_grid.map(|grid| {
+        let mut v: Vec<f64> = grid
+            .into_iter()
+            .filter(|x| x.is_finite() && *x > 0.0)
+            .collect();
+        v.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        v
+    });
+    if let Some(ref v) = explicit_alphas {
+        if v.is_empty() {
+            return Err(PyValueError::new_err("alpha_grid must be non-empty"));
+        }
+    }
+    let l1_ratios: Vec<f64> = l1_ratio_grid
+        .unwrap_or_else(|| vec![0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95])
+        .into_iter()
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+        .collect();
+    if l1_ratios.is_empty() {
+        return Err(PyValueError::new_err("l1_ratio_grid must be non-empty"));
+    }
+
+    let pool = get_cached_pool(threads)?;
+    let (
+        yhat_tr,
+        yhat_te,
+        nz_rows,
+        nz_betas,
+        y_mean,
+        converged,
+        cd_converged,
+        kkt_violators_left,
+        max_kkt_violation,
+        best_alpha,
+        best_l1,
+        best_r2,
+    ) = py
+        .detach(move || -> Result<_, String> {
+            run_with_pool(&pool, || {
+                let row_idx: Vec<usize> = row_idx64
+                    .iter()
+                    .map(|&v| {
+                        if v < 0 {
+                            Err(format!("negative row index: {v}"))
+                        } else {
+                            Ok(v as usize)
+                        }
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let source = FarmcpuPackedSource::stream(&bed_prefix, n_samples_full)?;
+                let m = row_idx.len();
+                let n = tr.len();
+                let cap = resolve_enet_active_cap(active_cap, n, m)?;
+
+                let y_mean = y_tr.iter().copied().sum::<f64>() / (n as f64);
                 let y_var = y_tr
                     .iter()
                     .map(|&v| {
@@ -926,228 +1494,274 @@ pub fn gs_enet_fit_predict_bed_f64<'py>(
                         d * d
                     })
                     .sum::<f64>()
-                    / (n_tr as f64);
+                    / (n as f64);
                 let y_std = y_var.sqrt();
-                let mut residual: Vec<f64> = y_tr.iter().map(|&v| v - y_mean).collect();
-                let l1 = alpha * l1_ratio;
-                let l2 = alpha * (1.0 - l1_ratio);
-                let cd_tol = tol.max(1e-6) * y_std.max(1.0);
-                let kkt_tol = (tol.max(1e-5) * y_std.max(1.0)) as f32;
-                let cap = resolve_enet_active_cap(active_cap, n_tr, m);
-                let outer_limit = if max_outer == 0 {
-                    DEFAULT_ENET_MAX_OUTER
-                } else {
-                    max_outer.max(1)
-                };
+                let cd_tol_cv = tune_tol.max(1e-5) * y_std.max(1.0);
+                let y_c_f32: Vec<f32> = y_tr.iter().map(|&v| (v - y_mean) as f32).collect();
 
                 let gpu_ctx = Bed2BitGpuContext::maybe_for_workload(m, n_samples_full, 1)
                     .ok()
                     .flatten();
+                let mut diag = EnetScanDiag::default();
 
+                // 1. Single full-genome GPU/2-bit pass for marginal correlations & stats
+                //    (reused directly by the active-set fit below without rescanning stats).
                 let mut row_mean = Vec::new();
                 let mut row_inv_sd = Vec::new();
-                let mut in_active = vec![false; m];
-                let mut active_local: Vec<usize> = Vec::new();
-                let mut active_x: Vec<f32> = Vec::new();
-                let mut active_diag: Vec<f64> = Vec::new();
-                let mut active_beta: Vec<f64> = Vec::new();
-                let mut converged = false;
-                let mut last_cd_ok = true;
-                let mut kkt_violators_left = 0usize;
-                let mut max_kkt_violation = 0.0_f64;
+                let grad0 = scan_ztr_and_optionally_stats(
+                    &source,
+                    n_samples_full,
+                    &row_idx,
+                    &row_flip_vec,
+                    &tr,
+                    &y_c_f32,
+                    &mut row_mean,
+                    &mut row_inv_sd,
+                    true,
+                    gpu_ctx.as_ref(),
+                    &mut diag,
+                )?;
+                check_enet_gpu_requirement(&diag)?;
 
-                let inv_ntr = 1.0_f64 / (n_tr as f64);
-
-                for outer in 0..outer_limit {
-                    let res_f32: Vec<f32> = residual.iter().map(|&v| v as f32).collect();
-                    let grad = scan_ztr_and_optionally_stats(
-                        &source,
-                        n_samples_full,
-                        &row_idx,
-                        &row_flip_vec,
-                        &tr,
-                        &res_f32,
-                        &mut row_mean,
-                        &mut row_inv_sd,
-                        outer == 0,
-                        gpu_ctx.as_ref(),
-                    )?;
-
-                    // Collect inactive KKT violators: |grad[j]| > l1 + kkt_tol
-                    let thresh = (l1 as f32) + kkt_tol;
-                    let mut violators: Vec<(usize, f32)> = grad
-                        .iter()
-                        .enumerate()
-                        .filter(|&(j, &g)| {
-                            !in_active[j]
-                                && row_inv_sd[j] > 0.0
-                                && g.is_finite()
-                                && g.abs() > thresh
-                        })
-                        .map(|(j, &g)| (j, g.abs()))
-                        .collect();
-
-                    kkt_violators_left = violators.len();
-                    max_kkt_violation = violators
-                        .iter()
-                        .map(|&(_, abs_g)| ((abs_g as f64) - l1).max(0.0))
-                        .fold(0.0_f64, f64::max);
-
-                    if violators.is_empty() {
-                        converged = last_cd_ok;
-                        break;
-                    }
-
-                    let batch_limit = if outer == 0 {
-                        DEFAULT_ENET_INITIAL_ADD
-                    } else {
-                        DEFAULT_ENET_BATCH_ADD
-                    };
-                    let desired_add = violators.len().min(batch_limit);
-                    let mut room = cap.saturating_sub(active_local.len());
-                    if room < desired_add && !active_local.is_empty() {
-                        // Compact zero-beta non-violating SNPs out of the working set.
-                        // Removing zero-beta coordinates leaves `residual` unchanged.
-                        let mut write_pos = 0usize;
-                        let cur_len = active_local.len();
-                        for read_pos in 0..cur_len {
-                            let j = active_local[read_pos];
-                            let keep = active_beta[read_pos] != 0.0
-                                || grad[j].abs() > (l1 as f32);
-                            if keep {
-                                if write_pos != read_pos {
-                                    active_local[write_pos] = j;
-                                    active_diag[write_pos] = active_diag[read_pos];
-                                    active_beta[write_pos] = active_beta[read_pos];
-                                    active_x.copy_within(
-                                        read_pos * n_tr..(read_pos + 1) * n_tr,
-                                        write_pos * n_tr,
-                                    );
-                                }
-                                write_pos += 1;
-                            } else {
-                                in_active[j] = false;
-                            }
-                        }
-                        if write_pos < cur_len {
-                            active_local.truncate(write_pos);
-                            active_diag.truncate(write_pos);
-                            active_beta.truncate(write_pos);
-                            active_x.truncate(write_pos * n_tr);
-                            room = cap.saturating_sub(active_local.len());
-                        }
-                    }
-                    if room == 0 {
-                        break;
-                    }
-                    let take = desired_add.min(room);
-                    if violators.len() > take {
-                        violators.select_nth_unstable_by(take, |a, b| {
-                            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-                        });
-                        violators.truncate(take);
-                    }
-                    violators.sort_unstable_by_key(|&(j, _)| j);
-
-                    let add_local: Vec<usize> = violators.iter().map(|&(j, _)| j).collect();
-                    let add_src: Vec<usize> = add_local.iter().map(|&j| row_idx[j]).collect();
-                    let mut packed_add = vec![0u8; add_src.len() * bps];
-                    source.read_rows_packed_into(None, &add_src, &mut packed_add)?;
-
-                    let old_k = active_local.len();
-                    let new_k = old_k + add_local.len();
-                    active_x.resize(new_k * n_tr, 0.0_f32);
-                    active_diag.resize(new_k, 0.0_f64);
-                    active_beta.resize(new_k, 0.0_f64);
-
-                    let new_x_slice = &mut active_x[old_k * n_tr..new_k * n_tr];
-                    let new_diag_slice = &mut active_diag[old_k..new_k];
-                    new_x_slice
-                        .par_chunks_mut(n_tr)
-                        .zip(new_diag_slice.par_iter_mut())
-                        .enumerate()
-                        .for_each(|(pos, (dst, d_out))| {
-                            let j = add_local[pos];
-                            let lut = lut4_for_row(row_flip_vec[j], row_mean[j], row_inv_sd[j]);
-                            decode_standardized_row_f32(
-                                &packed_add[pos * bps..(pos + 1) * bps],
-                                &tr,
-                                &lut,
-                                dst,
-                            );
-                            let ss: f64 = dst.iter().map(|&v| (v as f64) * (v as f64)).sum();
-                            *d_out = ss * inv_ntr;
-                        });
-
-                    for &j in &add_local {
-                        in_active[j] = true;
-                        active_local.push(j);
-                    }
-
-                    last_cd_ok = solve_enet_cd_dense_f32(
-                        &active_x,
-                        &active_diag,
-                        n_tr,
-                        &mut active_beta,
-                        &mut residual,
-                        l1,
-                        l2,
-                        DEFAULT_ENET_MAX_SWEEPS,
-                        cd_tol,
-                    );
-                }
-
-                // Training predictions directly from residual: yhat_tr = y_tr - residual
-                let yhat_tr: Vec<f64> = y_tr
+                let max_abs_grad0 = grad0
                     .iter()
-                    .zip(residual.iter())
-                    .map(|(&y, &r)| y - r)
-                    .collect();
+                    .enumerate()
+                    .filter(|&(j, g)| g.is_finite() && row_inv_sd[j] > 0.0)
+                    .map(|(_, &g)| (g as f64).abs())
+                    .fold(0.0_f64, f64::max);
+                const DEFAULT_ALPHA_FRACS: [f64; 7] = [0.80, 0.55, 0.35, 0.22, 0.14, 0.09, 0.05];
+                let alphas_per_l1: Vec<Vec<f64>> = if let Some(ref exp) = explicit_alphas {
+                    vec![exp.clone(); l1_ratios.len()]
+                } else {
+                    let g_max = if max_abs_grad0 > 1e-12 {
+                        max_abs_grad0
+                    } else {
+                        y_std.max(1.0)
+                    };
+                    l1_ratios
+                        .iter()
+                        .map(|&rho| {
+                            let alpha_max = (g_max / rho).max(1e-6);
+                            DEFAULT_ALPHA_FRACS
+                                .iter()
+                                .map(|&frac| (alpha_max * frac).max(1e-6))
+                                .collect()
+                        })
+                        .collect()
+                };
 
-                // Extract non-zero SNPs and predict on test_indices by decoding ONLY non-zero SNPs
-                let mut nz_local = Vec::new();
-                let mut nz_rows_out = Vec::new();
-                let mut nz_betas_out = Vec::new();
-                for (pos, &b) in active_beta.iter().enumerate() {
-                    if b != 0.0 && b.is_finite() {
-                        let j = active_local[pos];
-                        nz_local.push(j);
-                        nz_rows_out.push(row_idx[j] as i64);
-                        nz_betas_out.push(b);
-                    }
+                // 2. Select top k_screen <= cap candidate SNPs by |grad0|
+                let k_screen = screen_k.max(1).min(cap.max(1)).min(m);
+                let mut ranked: Vec<(usize, f32)> = grad0
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, g)| g.is_finite() && row_inv_sd[j] > 0.0)
+                    .map(|(j, &g)| (j, g.abs()))
+                    .collect();
+                if ranked.len() > k_screen {
+                    ranked.select_nth_unstable_by(k_screen, |a, b| {
+                        b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    ranked.truncate(k_screen);
+                }
+                ranked.sort_unstable_by_key(|&(j, _)| j);
+                let sel_local: Vec<usize> = ranked.iter().map(|&(j, _)| j).collect();
+                let sel_src: Vec<usize> = sel_local.iter().map(|&j| row_idx[j]).collect();
+                let k = sel_local.len();
+                if k == 0 {
+                    return Ok((
+                        vec![y_mean; n],
+                        vec![y_mean; te.len()],
+                        Vec::new(),
+                        Vec::new(),
+                        y_mean,
+                        true,
+                        true,
+                        0usize,
+                        0.0_f64,
+                        alphas_per_l1[0][0],
+                        l1_ratios[0],
+                        0.0_f64,
+                    ));
                 }
 
-                let mut yhat_te = vec![y_mean; n_te];
-                if n_te > 0 && !nz_local.is_empty() {
-                    let nz_src: Vec<usize> = nz_local.iter().map(|&j| row_idx[j]).collect();
-                    let mut packed_nz = vec![0u8; nz_src.len() * bps];
-                    source.read_rows_packed_into(None, &nz_src, &mut packed_nz)?;
-                    let mut tmp_te = vec![0.0_f32; n_te];
-                    for (pos, &j) in nz_local.iter().enumerate() {
+                // 3. Decode screened k SNPs once; reused for BOTH inner CV and warm-start fit.
+                let bps = source.bytes_per_snp();
+                let mut packed_sel = vec![0u8; k * bps];
+                source.read_rows_packed_into(None, &sel_src, &mut packed_sel)?;
+                let mut x_screen = vec![0.0_f32; k * n];
+                x_screen
+                    .par_chunks_mut(n)
+                    .enumerate()
+                    .for_each(|(pos, dst)| {
+                        let j = sel_local[pos];
                         let lut = lut4_for_row(row_flip_vec[j], row_mean[j], row_inv_sd[j]);
                         decode_standardized_row_f32(
-                            &packed_nz[pos * bps..(pos + 1) * bps],
-                            &te,
+                            &packed_sel[pos * bps..(pos + 1) * bps],
+                            &tr,
                             &lut,
-                            &mut tmp_te,
+                            dst,
                         );
-                        let bj = nz_betas_out[pos];
-                        for i in 0..n_te {
-                            yhat_te[i] += (tmp_te[i] as f64) * bj;
+                    });
+                drop(packed_sel);
+
+                // 4. Parallel inner CV across (l1_ratio, fold)
+                let folds = make_kfold_splits_enet(n, cv_folds, seed);
+                let n_folds = folds.len();
+                let n_l1 = l1_ratios.len();
+                let n_alpha = alphas_per_l1[0].len();
+                let tasks: Vec<(usize, usize)> = (0..n_l1)
+                    .flat_map(|li| (0..n_folds).map(move |fi| (li, fi)))
+                    .collect();
+
+                let fold_preds: Vec<(usize, usize, Vec<Vec<f64>>)> = tasks
+                    .par_iter()
+                    .map(|&(li, fi)| {
+                        let rho = l1_ratios[li];
+                        let alphas_li = &alphas_per_l1[li];
+                        let (ref f_tr, ref f_va) = folds[fi];
+                        let n_ftr = f_tr.len();
+                        let n_fva = f_va.len();
+                        let y_fmean = f_tr.iter().map(|&i| y_tr[i]).sum::<f64>() / (n_ftr as f64);
+
+                        let mut x_ftr = vec![0.0_f32; k * n_ftr];
+                        let mut diag_f = vec![0.0_f64; k];
+                        let inv_nftr = 1.0_f64 / (n_ftr as f64);
+                        for j in 0..k {
+                            let src_row = &x_screen[j * n..(j + 1) * n];
+                            let dst_row = &mut x_ftr[j * n_ftr..(j + 1) * n_ftr];
+                            let mut ss = 0.0_f64;
+                            for (p_i, &idx) in f_tr.iter().enumerate() {
+                                let v = src_row[idx];
+                                dst_row[p_i] = v;
+                                ss += (v as f64) * (v as f64);
+                            }
+                            diag_f[j] = ss * inv_nftr;
+                        }
+
+                        let mut beta = vec![0.0_f64; k];
+                        let mut residual: Vec<f64> =
+                            f_tr.iter().map(|&i| y_tr[i] - y_fmean).collect();
+                        let mut preds_for_alphas = Vec::with_capacity(n_alpha);
+
+                        for &alpha in alphas_li {
+                            let l1 = alpha * rho;
+                            let l2 = alpha * (1.0 - rho);
+                            let _ = solve_enet_cd_dense_f32(
+                                &x_ftr,
+                                &diag_f,
+                                n_ftr,
+                                &mut beta,
+                                &mut residual,
+                                l1,
+                                l2,
+                                1_000,
+                                cd_tol_cv,
+                            );
+                            let mut pred = vec![y_fmean; n_fva];
+                            for j in 0..k {
+                                let bj = beta[j];
+                                if bj != 0.0 {
+                                    let src_row = &x_screen[j * n..(j + 1) * n];
+                                    for (vi, &v_idx) in f_va.iter().enumerate() {
+                                        pred[vi] += (src_row[v_idx] as f64) * bj;
+                                    }
+                                }
+                            }
+                            preds_for_alphas.push(pred);
+                        }
+                        (li, fi, preds_for_alphas)
+                    })
+                    .collect();
+
+                let mut oof = vec![vec![vec![0.0_f64; n]; n_alpha]; n_l1];
+                for (li, fi, preds) in fold_preds {
+                    let f_va = &folds[fi].1;
+                    for ai in 0..n_alpha {
+                        for (vi, &loc) in f_va.iter().enumerate() {
+                            oof[li][ai][loc] = preds[ai][vi];
                         }
                     }
                 }
+
+                let mut best_alpha = alphas_per_l1[0][0];
+                let mut best_l1 = l1_ratios[0];
+                let mut best_r2 = f64::NEG_INFINITY;
+                let mut best_pear = f64::NEG_INFINITY;
+                let mut best_rmse = f64::INFINITY;
+
+                for li in 0..n_l1 {
+                    for ai in 0..n_alpha {
+                        let (r2, rmse) = safe_r2_rmse_f64(&y_tr, &oof[li][ai]);
+                        let pear = safe_pearson_f64(&y_tr, &oof[li][ai]);
+                        let sp = if pear.is_finite() {
+                            pear
+                        } else {
+                            f64::NEG_INFINITY
+                        };
+                        let sr2 = if r2.is_finite() {
+                            r2
+                        } else {
+                            f64::NEG_INFINITY
+                        };
+                        let better = (sp > best_pear + 1e-12)
+                            || ((sp - best_pear).abs() <= 1e-12 && sr2 > best_r2 + 1e-12)
+                            || ((sp - best_pear).abs() <= 1e-12
+                                && (sr2 - best_r2).abs() <= 1e-12
+                                && rmse < best_rmse);
+                        if better {
+                            best_alpha = alphas_per_l1[li][ai];
+                            best_l1 = l1_ratios[li];
+                            best_r2 = sr2;
+                            best_pear = sp;
+                            best_rmse = rmse;
+                        }
+                    }
+                }
+
+                // 5. Warm-started exact KKT fit reusing row_mean, row_inv_sd, and x_screen!
+                let (
+                    yhat_tr,
+                    yhat_te,
+                    nz_rows_out,
+                    nz_betas_out,
+                    y_mean_fit,
+                    converged,
+                    last_cd_ok,
+                    kkt_violators_left,
+                    max_kkt_violation,
+                ) = run_enet_active_set_fit(
+                    &source,
+                    n_samples_full,
+                    &row_idx,
+                    &row_flip_vec,
+                    &tr,
+                    &te,
+                    &y_tr,
+                    best_alpha,
+                    best_l1,
+                    fit_tol,
+                    max_outer,
+                    cap,
+                    gpu_ctx.as_ref(),
+                    &mut diag,
+                    Some((row_mean, row_inv_sd)),
+                    Some((sel_local, x_screen)),
+                )?;
 
                 Ok((
                     yhat_tr,
                     yhat_te,
                     nz_rows_out,
                     nz_betas_out,
-                    y_mean,
+                    y_mean_fit,
                     converged,
                     last_cd_ok,
                     kkt_violators_left,
                     max_kkt_violation,
+                    best_alpha,
+                    best_l1,
+                    best_r2,
                 ))
             })
         })
@@ -1163,6 +1777,9 @@ pub fn gs_enet_fit_predict_bed_f64<'py>(
         cd_converged,
         kkt_violators_left,
         max_kkt_violation,
+        best_alpha,
+        best_l1,
+        best_r2,
     ))
 }
 
@@ -1232,5 +1849,14 @@ mod tests {
                 assert!(grad.abs() <= l1 + 1e-5, "inactive KKT violation at j={j}: {grad}");
             }
         }
+    }
+
+    #[test]
+    fn enet_active_cap_rejects_insufficient_budget() {
+        let cap_ok = resolve_enet_active_cap(0, 500_000, 10_000).expect("512 MiB fits 256 rows");
+        assert!(cap_ok >= 64 && cap_ok <= 300);
+
+        let err = resolve_enet_active_cap(0, 3_000_000, 10_000);
+        assert!(err.is_err(), "expected error when budget cannot fit 64 rows");
     }
 }

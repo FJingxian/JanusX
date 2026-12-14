@@ -576,8 +576,6 @@ def _detect_gs_available_memory_bytes() -> tuple[int | None, int | None, int | N
 
 def _gs_route_budget_bytes(
     *,
-    memory_gb: float | int | None,
-    auto_requested: bool,
     available_bytes: int | None,
     memory_limit_bytes: int | None,
     rss_bytes: int | None,
@@ -586,6 +584,8 @@ def _gs_route_budget_bytes(
 
     Strictly distinguishes ``None`` (memory undetectable -> fallback floor) from
     explicit ``0`` (budget/limit exhausted -> returns ``0``).
+    Controlled solely by host available memory and ``-mem-limit``/cgroup limits
+    (never capped by or falling back to ``-mem-decode``).
     """
     gib = float(1024**3)
     detected = False
@@ -605,8 +605,7 @@ def _gs_route_budget_bytes(
         )
 
     if effective_available is None:
-        fallback_gb = max(1.0, 2.0 * float(memory_gb or 1.0))
-        budget = max(1, int(fallback_gb * gib * 0.5))
+        budget = max(1, int(1.0 * gib))
         reason = "auto fallback route floor"
     elif effective_available <= 0:
         return 0, "memory budget exhausted"
@@ -617,10 +616,6 @@ def _gs_route_budget_bytes(
         reason = f"{source} x0.5"
         budget = max(1, int(effective_available * 0.5))
 
-    if not bool(auto_requested) and memory_gb is not None:
-        decode_cap = max(1, int(float(memory_gb) * gib * 0.5))
-        if decode_cap < budget:
-            return decode_cap, "explicit -mem-decode x0.5"
     return budget, reason
 
 
@@ -927,14 +922,10 @@ def _packed_ctx_source_payload_bytes(packed_ctx: dict[str, typing.Any]) -> int:
     return int(source_rows * bytes_per_snp)
 
 
-def _gs_bayes_resident_payload_cap_bytes(
-    memory_gb: float | int | None = None,
-) -> int:
+def _gs_bayes_resident_payload_cap_bytes() -> int:
     # Legacy payload-only fallback for callers that do not provide the new GS
     # route budget. The main GS workflow uses `_gs_route_budget_bytes` and the
     # full dense/resident peak estimates below.
-    if memory_gb is not None:
-        return int(max(0.0, float(_memory_gb_to_mb(memory_gb)))) * 1024 * 1024
     raw = os.getenv("JX_GS_BAYES_PACKED_MAX_MB", "").strip()
     parsed = _parse_nonnegative_int(raw)
     if parsed is not None:
@@ -1027,7 +1018,10 @@ def _should_promote_bayes_resident_packed(
     memory_gb: float | int | None = None,
     *,
     route_budget_bytes: int | None = None,
+    resident_preloaded: bool = False,
 ) -> bool:
+    if bool(resident_preloaded):
+        return False
     if packed_ctx is None or packed_ctx.get("packed", None) is not None:
         return False
     source_prefix = str(packed_ctx.get("source_prefix", "") or "").strip()
@@ -1035,7 +1029,7 @@ def _should_promote_bayes_resident_packed(
         return False
     payload_bytes = int(_packed_ctx_source_payload_bytes(packed_ctx))
     if route_budget_bytes is None:
-        cap_bytes = _gs_bayes_resident_payload_cap_bytes(memory_gb=memory_gb)
+        cap_bytes = _gs_bayes_resident_payload_cap_bytes()
         return bool(cap_bytes > 0 and payload_bytes <= int(cap_bytes))
     estimate = _gs_bayes_route_estimate(
         n_samples=int(packed_ctx.get("n_samples", 0)),
@@ -4380,7 +4374,7 @@ def _release_shared_gblup_full_grm_cache(
 def _estimate_gblup_stream_reserve_bytes(
     packed_ctx: dict[str, typing.Any] | None,
 ) -> int:
-    # GS `--memory` controls streamed decode size only.
+    # GS `-mem-decode` controls streamed decode size only.
     _ = packed_ctx
     return 0
 
@@ -18808,22 +18802,58 @@ def _maybe_preload_gs_pgen_resident(
     genotype_prefix: str,
     *,
     threads: int,
-    memory_gb: float | int | None,
-    memory_auto_requested: bool,
     logger: logging.Logger,
     debug_mode: bool,
+    preload_genotypes: bool = False,
+    packed_meta_only: bool = True,
+    use_spinner: bool = False,
 ) -> int | None:
-    if not _cfg_truthy(os.environ.get("JX_GS_PGEN_PRELOAD", "1"), default=True):
+    explicit_pg = bool(preload_genotypes)
+    if not bool(packed_meta_only):
+        if explicit_pg and debug_mode:
+            logger.info(
+                "[GS-DEBUG] Skipping -pg/--preload-genotypes: current path loads packed genotype directly into memory."
+            )
+        return None
+    if (not explicit_pg) and (not _cfg_truthy(os.environ.get("JX_GS_PGEN_PRELOAD", "1"), default=True)):
         return None
     if _jxrs is None or not hasattr(_jxrs, "gwas_memload_register"):
         return None
     resolved = detect_existing_plink_kind(str(genotype_prefix))
-    if resolved is None or resolved[0] != "pfile":
+    if resolved is None:
         return None
-    pgen_prefix = str(resolved[1])
-    est_bytes = _estimate_pgen_resident_bytes(pgen_prefix)
+    kind, plink_prefix = str(resolved[0]), str(resolved[1])
+    if explicit_pg:
+        if kind not in {"bfile", "pfile"}:
+            return None
+    elif kind != "pfile":
+        return None
+
+    if kind == "pfile":
+        src_path = f"{plink_prefix}.pgen"
+        est_bytes = _estimate_pgen_resident_bytes(plink_prefix)
+    else:
+        src_path = f"{plink_prefix}.bed"
+        if not os.path.isfile(src_path):
+            return None
+        try:
+            est_packed = max(0, int(os.path.getsize(src_path)) - 3)
+        except OSError:
+            return None
+        est_meta = 0
+        bim_path = f"{plink_prefix}.bim"
+        if os.path.isfile(bim_path):
+            try:
+                est_meta = int(os.path.getsize(bim_path))
+            except OSError:
+                est_meta = 0
+        est_bytes = int(est_packed) + int(est_meta)
     if est_bytes is None or est_bytes <= 0:
         return None
+
+    from janusx.script._common.memory import detect_available_host_memory_bytes
+
+    avail_ram_bytes, eff_limit_bytes, _rss_bytes = detect_available_host_memory_bytes()
     total_bytes: int | None = None
     try:
         from janusx.script._common import sysinfo as psutil
@@ -18832,53 +18862,98 @@ def _maybe_preload_gs_pgen_resident(
     except Exception:
         total_bytes = None
     limit_bytes = _detect_gs_memory_limit_bytes()
-    effective_total: int | None = total_bytes if (total_bytes is not None and total_bytes > 0) else None
+    # Strictly distinguish None (undetectable) from 0 (explicitly exhausted).
+    if avail_ram_bytes is not None:
+        budget_base_bytes: int | None = max(0, int(avail_ram_bytes))
+    elif total_bytes is not None and int(total_bytes) > 0:
+        budget_base_bytes = int(total_bytes)
+    else:
+        budget_base_bytes = None
     if limit_bytes is not None and int(limit_bytes) > 0:
-        effective_total = (
+        budget_base_bytes = (
             int(limit_bytes)
-            if effective_total is None
-            else min(int(effective_total), int(limit_bytes))
+            if budget_base_bytes is None
+            else min(int(budget_base_bytes), int(limit_bytes))
         )
-    if effective_total is None or int(effective_total) <= 0:
-        if debug_mode:
+    if budget_base_bytes is None:
+        if explicit_pg:
+            logger.warning(
+                "Skipping -pg/--preload-genotypes: host memory budget could not be determined; falling back to streaming from disk."
+            )
+        elif debug_mode:
             logger.info(
-                "[GS-DEBUG] Skipping PGEN resident preload: total/limit memory could not be determined; streaming directly."
+                "[GS-DEBUG] Skipping PGEN resident preload: host memory budget could not be determined; streaming directly."
             )
         return None
-    # Follow PLINK's half-RAM budget (min(total_ram, cgroup_limit) / 2) so
-    # macOS dynamic file cache / inactive pages do not falsely block preload.
-    max_preload_bytes = int(effective_total) // 2
-    if (not bool(memory_auto_requested)) and (memory_gb is not None):
-        explicit_cap = max(0, int(float(memory_gb) * float(1024**3) * 0.5))
-        if explicit_cap <= 0:
-            return None
-        max_preload_bytes = min(max_preload_bytes, explicit_cap)
+    preload_ratio_pct = 95 if explicit_pg else 50
+    max_preload_bytes = max(0, (int(budget_base_bytes) * preload_ratio_pct) // 100)
     if max_preload_bytes <= 0 or est_bytes > max_preload_bytes:
-        if debug_mode:
+        if explicit_pg:
+            budget_label = (
+                "available/limited host memory"
+                if (eff_limit_bytes is not None or avail_ram_bytes is not None or limit_bytes is not None)
+                else "physical memory"
+            )
+            logger.warning(
+                "Skipping -pg/--preload-genotypes: estimated RAM (%.2f GiB) exceeds 95%% of %s (%.2f / %.2f GiB); falling back to streaming from disk.",
+                float(est_bytes) / float(1024**3),
+                budget_label,
+                float(max_preload_bytes) / float(1024**3),
+                float(budget_base_bytes) / float(1024**3),
+            )
+        elif debug_mode:
             logger.info(
-                "[GS-DEBUG] Skipping PGEN resident preload: est=%s exceeds safe budget (%s); streaming directly.",
+                "[GS-DEBUG] Skipping PGEN resident preload: est=%s exceeds %d%% budget (%s); streaming directly.",
                 _format_debug_bytes(est_bytes),
+                preload_ratio_pct,
                 _format_debug_bytes(max_preload_bytes),
             )
         return None
-    pgen_src = f"{pgen_prefix}.pgen"
-    try:
-        reg = _jxrs.gwas_memload_register(pgen_src, int(max(1, int(threads))))
-    except Exception as exc:
-        if debug_mode:
-            logger.warning(
-                "[GS-DEBUG] PGEN resident preload failed (%s); falling back to streaming PGEN.",
-                exc,
+
+    src_label = os.path.basename(src_path)
+    if explicit_pg:
+        preload_open = f"Preloading genotype from {src_label}..."
+        preload_fail = f"Preloading genotype from {src_label} ...Failed"
+        with CliStatus(
+            preload_open,
+            enabled=bool(use_spinner),
+            use_process=True,
+        ) as preload_task:
+            try:
+                reg = _jxrs.gwas_memload_register(src_path, int(max(1, int(threads))))
+            except Exception as exc:
+                preload_task.fail(preload_fail)
+                logger.warning(
+                    "[GS] Resident genotype preload failed (%s); falling back to streaming from disk.",
+                    exc,
+                )
+                return None
+            preload_done = (
+                f"Preloading genotype from {src_label} "
+                f"(n={int(reg[0])}, nSNP={int(reg[1])}, {_format_debug_bytes(int(reg[2]))})"
             )
-        return None
+            preload_task.complete(preload_done)
+        if not bool(use_spinner):
+            logger.info(preload_done)
+    else:
+        try:
+            reg = _jxrs.gwas_memload_register(src_path, int(max(1, int(threads))))
+        except Exception as exc:
+            if debug_mode:
+                logger.warning(
+                    "[GS] Resident genotype preload failed (%s); falling back to streaming from disk.",
+                    exc,
+                )
+            return None
+        if debug_mode:
+            logger.info(
+                "[GS-DEBUG] Preloaded %s into resident cache: n=%d nSNP=%d bytes=%s",
+                src_label,
+                int(reg[0]),
+                int(reg[1]),
+                _format_debug_bytes(int(reg[2])),
+            )
     token = int(reg[3]) if len(reg) >= 4 else None
-    if debug_mode:
-        logger.info(
-            "[GS-DEBUG] Preloaded PGEN into resident cache: n=%d nSNP=%d bytes=%s",
-            int(reg[0]),
-            int(reg[1]),
-            _format_debug_bytes(int(reg[2])),
-        )
     return token
 
 
@@ -20279,6 +20354,18 @@ def parse_args(argv: typing.Optional[list[str]] = None):
             "Save each fitted model as a self-contained .jxmodel container with "
             "embedded marker metadata. Disabled by default to save post-fit time "
             "and disk usage."
+        ),
+    )
+    optional_group.add_argument(
+        "-pg", "--preload-genotypes",
+        dest="preload_genotypes",
+        action="store_true",
+        default=False,
+        help=(
+            "Preload the full 2-bit packed genotype payload and variant metadata "
+            "(-bfile/.bed+.bim or -pfile/.pgen+.pvar) into RAM once and stream GS models "
+            "from that single in-memory copy; automatically falls back to disk streaming "
+            "if estimated size exceeds 95%% of available/limited host memory."
         ),
     )
     optional_group.add_argument(
@@ -22514,8 +22601,6 @@ def _run_gs_pipeline_impl_body(
                     float(args.memory),
                 )
         gs_route_budget_bytes, gs_route_budget_reason = _gs_route_budget_bytes(
-            memory_gb=float(args.memory),
-            auto_requested=bool(gs_memory_auto_requested),
             available_bytes=None,
             memory_limit_bytes=None,
             rss_bytes=None,
@@ -22870,22 +22955,24 @@ def _run_gs_pipeline_impl_body(
                 int(observed_markers),
             )
     elif use_packed_lmm:
+        explicit_pg_requested = bool(getattr(args, "preload_genotypes", False))
+        pgen_tok = _maybe_preload_gs_pgen_resident(
+            str(gfile),
+            threads=int(max(1, int(args.thread))),
+            logger=logger,
+            debug_mode=bool(debug_mode),
+            preload_genotypes=explicit_pg_requested,
+            packed_meta_only=bool(packed_meta_only_main_requested),
+            use_spinner=bool(use_spinner),
+        )
+        if pgen_tok is not None and _resident_tokens is not None:
+            _resident_tokens.append(int(pgen_tok))
         with CliStatus(
             genotype_load_status_open(gsrc),
             enabled=bool(use_spinner),
             use_process=True,
         ) as task:
             try:
-                pgen_tok = _maybe_preload_gs_pgen_resident(
-                    str(gfile),
-                    threads=int(max(1, int(args.thread))),
-                    memory_gb=args.memory,
-                    memory_auto_requested=bool(gs_memory_auto_requested),
-                    logger=logger,
-                    debug_mode=bool(debug_mode),
-                )
-                if pgen_tok is not None and _resident_tokens is not None:
-                    _resident_tokens.append(int(pgen_tok))
                 if packed_meta_only_main_requested:
                     sample_ids, packed_lmm_ctx = _load_plink_stats_for_lmm(
                         str(gfile),
@@ -22918,6 +23005,7 @@ def _run_gs_pipeline_impl_body(
         )
         _ensure_gs_memory_and_config(int(n), int(m))
         bayes_route_should_promote = False
+        pg_resident_active = bool(pgen_tok is not None and explicit_pg_requested)
         if packed_meta_only_main_requested and bayes_requested and packed_lmm_ctx is not None:
             route_estimate = _gs_bayes_route_estimate(
                 n_samples=int(packed_lmm_ctx.get("n_samples", n)),
@@ -22930,6 +23018,7 @@ def _run_gs_pipeline_impl_body(
                 packed_lmm_ctx,
                 memory_gb=args.memory,
                 route_budget_bytes=int(gs_route_budget_bytes or 0),
+                resident_preloaded=pg_resident_active,
             )
             route_msg = (
                 "GS Bayes genotype route: "

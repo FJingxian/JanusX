@@ -6,7 +6,9 @@ use pyo3::prelude::*;
 use pyo3::BoundObject;
 use rayon::prelude::*;
 
-use crate::stats_common::get_cached_pool;
+use crate::farmcpu::FarmcpuPackedSource;
+use crate::gfcore::read_fam;
+use crate::stats_common::{get_cached_pool, parse_index_vec_i64};
 
 #[inline]
 fn run_with_pool<T: Send, F: FnOnce() -> T + Send>(
@@ -1794,6 +1796,361 @@ pub fn gs_svm_cv_tune_from_gram_f64<'py>(
         .map_err(PyRuntimeError::new_err)?;
 
     Ok(res)
+}
+
+#[inline]
+fn normalize_plink_prefix_ml(prefix: &str) -> String {
+    let trimmed = prefix.trim();
+    if crate::pgen::path_uses_pgen(trimmed) {
+        return crate::pgen::normalize_pgen_prefix(trimmed);
+    }
+    for ext in [".bed", ".bim", ".fam"] {
+        if let Some(stem) = trimmed.strip_suffix(ext) {
+            return stem.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Extract canonical (unflipped Convention A: 0->0, 1->missing, 2->1, 3->2)
+/// 2-bit packed genotype bytes for `row_source_indices` x `sample_indices`,
+/// together with Convention-A empirical (ddof=0) `row_mean` and `row_inv_sd`.
+#[pyfunction]
+#[pyo3(signature = (prefix, row_source_indices, row_flip, sample_indices, threads=0))]
+pub(crate) fn gs_bed_extract_rows_stats_and_packed_u8<'py>(
+    py: Python<'py>,
+    prefix: String,
+    row_source_indices: PyReadonlyArray1<'py, i64>,
+    row_flip: PyReadonlyArray1<'py, bool>,
+    sample_indices: PyReadonlyArray1<'py, i64>,
+    threads: usize,
+) -> PyResult<(
+    Bound<'py, PyArray2<u8>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+)> {
+    let bed_prefix = normalize_plink_prefix_ml(&prefix);
+    let n_samples_full = read_fam(&bed_prefix)
+        .map_err(PyRuntimeError::new_err)?
+        .len();
+    if n_samples_full == 0 {
+        return Err(PyRuntimeError::new_err("no samples found in PLINK input"));
+    }
+    let src_rows_i64 = row_source_indices
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("row_source_indices must be contiguous int64"))?;
+    let flips_slice = row_flip
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("row_flip must be contiguous bool"))?;
+    let m = src_rows_i64.len();
+    if flips_slice.len() != m {
+        return Err(PyValueError::new_err(format!(
+            "row_flip length {} != row_source_indices length {m}",
+            flips_slice.len()
+        )));
+    }
+    let sel = parse_index_vec_i64(
+        sample_indices
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("sample_indices must be contiguous int64"))?,
+        n_samples_full,
+        "sample_indices",
+    )?;
+    if sel.is_empty() {
+        return Err(PyValueError::new_err("sample_indices must not be empty"));
+    }
+
+    let flips = flips_slice.to_vec();
+    let src_rows_copy = src_rows_i64.to_vec();
+    let pool = get_cached_pool(threads)?;
+
+    let (packed_flat, row_mean, row_inv_sd, out_bps) = py
+        .detach(move || -> Result<(Vec<u8>, Vec<f64>, Vec<f64>, usize), String> {
+            let source = FarmcpuPackedSource::stream(&bed_prefix, n_samples_full)?;
+            let m_packed = source.m_packed();
+            let bps_full = source.bytes_per_snp();
+            let mut src_rows = Vec::with_capacity(m);
+            for &r in &src_rows_copy {
+                if r < 0 || (r as usize) >= m_packed {
+                    return Err(format!(
+                        "row_source_indices entry {r} out of range 0..{m_packed}"
+                    ));
+                }
+                src_rows.push(r as usize);
+            }
+
+            let n_sel = sel.len();
+            let out_bps = (n_sel + 3) / 4;
+            let mut out_packed = vec![0u8; m.saturating_mul(out_bps)];
+            let mut out_mean = vec![0.0_f64; m];
+            let mut out_inv_sd = vec![0.0_f64; m];
+            if m == 0 {
+                return Ok((out_packed, out_mean, out_inv_sd, out_bps));
+            }
+            let mut scan_reader = source.open_scan_reader()?;
+            let slab_rows = 4096usize.min(m).max(1);
+            let mut slab_buf = vec![0u8; slab_rows * bps_full];
+
+            let mut start = 0usize;
+            while start < m {
+                let end = (start + slab_rows).min(m);
+                let len = end - start;
+                let need_bytes = len * bps_full;
+                source.read_rows_packed_into(
+                    scan_reader.as_mut(),
+                    &src_rows[start..end],
+                    &mut slab_buf[..need_bytes],
+                )?;
+
+                let packed_slice = &slab_buf[..need_bytes];
+                let flips_chunk = &flips[start..end];
+                let out_packed_chunk = &mut out_packed[start * out_bps..end * out_bps];
+                let out_mean_chunk = &mut out_mean[start..end];
+                let out_isd_chunk = &mut out_inv_sd[start..end];
+
+                run_with_pool(&pool, || {
+                    out_packed_chunk
+                        .par_chunks_mut(out_bps)
+                        .zip(out_mean_chunk.par_iter_mut())
+                        .zip(out_isd_chunk.par_iter_mut())
+                        .enumerate()
+                        .for_each(|(r, ((dst_row, mean_out), isd_out))| {
+                            let src_row = &packed_slice[r * bps_full..(r + 1) * bps_full];
+                            let flip = flips_chunk[r];
+                            let mut c0 = 0u64;
+                            let mut c2 = 0u64;
+                            let mut c3 = 0u64;
+                            for (j, &s) in sel.iter().enumerate() {
+                                let raw_c = (src_row[s >> 2] >> ((s & 3) * 2)) & 3u8;
+                                let canon = if flip {
+                                    match raw_c {
+                                        0 => 3u8,
+                                        3 => 0u8,
+                                        other => other,
+                                    }
+                                } else {
+                                    raw_c
+                                };
+                                dst_row[j >> 2] |= canon << ((j & 3) * 2);
+                                match canon {
+                                    0 => c0 += 1,
+                                    2 => c2 += 1,
+                                    3 => c3 += 1,
+                                    _ => {}
+                                }
+                            }
+                            let n_obs = c0 + c2 + c3;
+                            if n_obs > 0 {
+                                let mu = ((c2 as f64) + 2.0 * (c3 as f64)) / (n_obs as f64);
+                                let d0 = 0.0 - mu;
+                                let d2 = 1.0 - mu;
+                                let d3 = 2.0 - mu;
+                                // Missing entries are mean-imputed (contributing 0 to SS) with denominator n_sel.
+                                let ss = (c0 as f64) * d0 * d0
+                                    + (c2 as f64) * d2 * d2
+                                    + (c3 as f64) * d3 * d3;
+                                let var = ss / (n_sel as f64);
+                                *mean_out = mu;
+                                *isd_out = if var.is_finite() && var > 1e-12 {
+                                    1.0 / var.sqrt()
+                                } else {
+                                    0.0
+                                };
+                            } else {
+                                *mean_out = 0.0;
+                                *isd_out = 0.0;
+                            }
+                        });
+                });
+
+                start = end;
+            }
+            Ok((out_packed, out_mean, out_inv_sd, out_bps))
+        })
+        .map_err(PyRuntimeError::new_err)?;
+
+    let packed_arr = Array2::from_shape_vec((m, out_bps), packed_flat)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    Ok((
+        PyArray2::from_owned_array(py, packed_arr),
+        PyArray1::from_vec(py, row_mean),
+        PyArray1::from_vec(py, row_inv_sd),
+    ))
+}
+
+/// Compute `beta_std = (1 / m) * Z_tr^T v` using the exact `gblup.rs`
+/// `StreamKernelMode::StandardizedAdditive` Convention-A LUT from `row_maf`,
+/// returning `(beta_std, row_mean, row_inv_sd)` so PLS primal weights match
+/// the dual kernel-PLS prediction on new samples.
+#[pyfunction]
+#[pyo3(signature = (prefix, row_source_indices, row_flip, row_maf, sample_indices, v, threads=0))]
+pub(crate) fn gs_bed_standardized_ztv_f64<'py>(
+    py: Python<'py>,
+    prefix: String,
+    row_source_indices: PyReadonlyArray1<'py, i64>,
+    row_flip: PyReadonlyArray1<'py, bool>,
+    row_maf: PyReadonlyArray1<'py, f32>,
+    sample_indices: PyReadonlyArray1<'py, i64>,
+    v: PyReadonlyArray1<'py, f64>,
+    threads: usize,
+) -> PyResult<(
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f32>>,
+    Bound<'py, PyArray1<f32>>,
+)> {
+    let bed_prefix = normalize_plink_prefix_ml(&prefix);
+    let n_samples_full = read_fam(&bed_prefix)
+        .map_err(PyRuntimeError::new_err)?
+        .len();
+    if n_samples_full == 0 {
+        return Err(PyRuntimeError::new_err("no samples found in PLINK input"));
+    }
+    let src_rows_i64 = row_source_indices
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("row_source_indices must be contiguous int64"))?;
+    let flips_slice = row_flip
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("row_flip must be contiguous bool"))?;
+    let maf_slice = row_maf
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("row_maf must be contiguous float32"))?;
+    let m = src_rows_i64.len();
+    if m == 0 {
+        return Err(PyValueError::new_err("row_source_indices must not be empty"));
+    }
+    if flips_slice.len() != m || maf_slice.len() != m {
+        return Err(PyValueError::new_err(
+            "row_flip and row_maf must have the same length as row_source_indices",
+        ));
+    }
+    let sel = parse_index_vec_i64(
+        sample_indices
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("sample_indices must be contiguous int64"))?,
+        n_samples_full,
+        "sample_indices",
+    )?;
+    if sel.is_empty() {
+        return Err(PyValueError::new_err("sample_indices must not be empty"));
+    }
+    let v_slice = v
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("v must be contiguous float64"))?;
+    if v_slice.len() != sel.len() {
+        return Err(PyValueError::new_err(format!(
+            "v length {} != sample_indices length {}",
+            v_slice.len(),
+            sel.len()
+        )));
+    }
+    if v_slice.iter().any(|x| !x.is_finite()) {
+        return Err(PyValueError::new_err("v must contain only finite values"));
+    }
+
+    let flips = flips_slice.to_vec();
+    let mafs = maf_slice.to_vec();
+    let src_rows_copy = src_rows_i64.to_vec();
+    let v_vec = v_slice.to_vec();
+    let pool = get_cached_pool(threads)?;
+
+    let (beta_std, row_mean, row_inv_sd) = py
+        .detach(move || -> Result<(Vec<f64>, Vec<f32>, Vec<f32>), String> {
+            let source = FarmcpuPackedSource::stream(&bed_prefix, n_samples_full)?;
+            let m_packed = source.m_packed();
+            let bps_full = source.bytes_per_snp();
+            let mut src_rows = Vec::with_capacity(m);
+            for &r in &src_rows_copy {
+                if r < 0 || (r as usize) >= m_packed {
+                    return Err(format!(
+                        "row_source_indices entry {r} out of range 0..{m_packed}"
+                    ));
+                }
+                src_rows.push(r as usize);
+            }
+
+            let inv_m = 1.0_f64 / (m as f64);
+            let mut out_beta = vec![0.0_f64; m];
+            let mut out_mean = vec![0.0_f32; m];
+            let mut out_inv_sd = vec![0.0_f32; m];
+            let mut scan_reader = source.open_scan_reader()?;
+            let slab_rows = 4096usize.min(m).max(1);
+            let mut slab_buf = vec![0u8; slab_rows * bps_full];
+
+            let mut start = 0usize;
+            while start < m {
+                let end = (start + slab_rows).min(m);
+                let len = end - start;
+                let need_bytes = len * bps_full;
+                source.read_rows_packed_into(
+                    scan_reader.as_mut(),
+                    &src_rows[start..end],
+                    &mut slab_buf[..need_bytes],
+                )?;
+
+                let packed_slice = &slab_buf[..need_bytes];
+                let flips_chunk = &flips[start..end];
+                let mafs_chunk = &mafs[start..end];
+                let out_beta_chunk = &mut out_beta[start..end];
+                let out_mean_chunk = &mut out_mean[start..end];
+                let out_isd_chunk = &mut out_inv_sd[start..end];
+
+                run_with_pool(&pool, || {
+                    out_beta_chunk
+                        .par_iter_mut()
+                        .zip(out_mean_chunk.par_iter_mut())
+                        .zip(out_isd_chunk.par_iter_mut())
+                        .enumerate()
+                        .for_each(|(r, ((b_out, m_out), s_out))| {
+                            let src_row = &packed_slice[r * bps_full..(r + 1) * bps_full];
+                            let p_f32 = mafs_chunk[r].clamp(0.0_f32, 1.0_f32);
+                            let mean_f32 = 2.0_f32 * p_f32;
+                            let var_f32 = 2.0_f32 * p_f32 * (1.0_f32 - p_f32);
+                            let s_f32 = if var_f32 > 1e-12_f32 {
+                                1.0_f32 / var_f32.sqrt()
+                            } else {
+                                0.0_f32
+                            };
+                            *m_out = mean_f32;
+                            *s_out = s_f32;
+                            if s_f32 == 0.0_f32 {
+                                *b_out = 0.0_f64;
+                                return;
+                            }
+                            let lut = if flips_chunk[r] {
+                                [
+                                    (2.0_f32 - mean_f32) * s_f32,
+                                    0.0_f32,
+                                    (1.0_f32 - mean_f32) * s_f32,
+                                    -mean_f32 * s_f32,
+                                ]
+                            } else {
+                                [
+                                    -mean_f32 * s_f32,
+                                    0.0_f32,
+                                    (1.0_f32 - mean_f32) * s_f32,
+                                    (2.0_f32 - mean_f32) * s_f32,
+                                ]
+                            };
+                            let mut acc = 0.0_f64;
+                            for (j, &s) in sel.iter().enumerate() {
+                                let code = ((src_row[s >> 2] >> ((s & 3) * 2)) & 3u8) as usize;
+                                acc += (lut[code] as f64) * v_vec[j];
+                            }
+                            *b_out = acc * inv_m;
+                        });
+                });
+
+                start = end;
+            }
+            Ok((out_beta, out_mean, out_inv_sd))
+        })
+        .map_err(PyRuntimeError::new_err)?;
+
+    Ok((
+        PyArray1::from_vec(py, beta_std),
+        PyArray1::from_vec(py, row_mean),
+        PyArray1::from_vec(py, row_inv_sd),
+    ))
 }
 
 #[cfg(test)]

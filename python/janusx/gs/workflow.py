@@ -93,6 +93,7 @@ from ._kernel_ml import (
     fit_predict_gbdt_packed as _fit_predict_gbdt_packed,
     fit_predict_kernel_ml_from_dense as _fit_predict_kernel_ml_from_dense,
     fit_predict_kernel_ml_from_gram as _fit_predict_kernel_ml_from_gram,
+    predict_native_ml_from_state as _predict_native_ml_from_state,
     tune_enet_packed as _tune_enet_packed,
     tune_gbdt_packed as _tune_gbdt_packed,
     tune_kernel_ml_from_gram as _tune_kernel_ml_from_gram,
@@ -1600,6 +1601,24 @@ def _read_jxmodel_identity(path: str) -> tuple[str | None, str | None]:
         return None, None
 
 
+def _read_jxmodel_state_kind(path: str) -> str | None:
+    """Inspect manifest.json inside a zip .jxmodel to get model_state_kind without unpickling."""
+    p = str(path)
+    if not os.path.isfile(p) or not zipfile.is_zipfile(p):
+        return None
+    try:
+        with zipfile.ZipFile(p, mode="r") as archive:
+            if "manifest.json" in archive.namelist():
+                manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+                if isinstance(manifest, dict):
+                    raw_kind = manifest.get("model_state_kind", None)
+                    if raw_kind is not None and str(raw_kind).strip() != "":
+                        return str(raw_kind).strip().lower()
+    except Exception:
+        pass
+    return None
+
+
 def _discover_jxmodel_methods(model_arg: str) -> list[str]:
     def _from_bundle(payload: dict[str, typing.Any]) -> list[str]:
         trait_models = payload.get("trait_models", None)
@@ -1623,6 +1642,8 @@ def _discover_jxmodel_methods(model_arg: str) -> list[str]:
             if _is_top_bundle_method(archived_method):
                 try:
                     return _from_bundle(_load_jxmodel(p))
+                except ImportError:
+                    raise
                 except Exception:
                     return []
             return [archived_method]
@@ -1635,6 +1656,8 @@ def _discover_jxmodel_methods(model_arg: str) -> list[str]:
             if _is_top_bundle_method(method):
                 return _from_bundle(payload)
             return [method] if method != "" else []
+        except ImportError:
+            raise
         except Exception:
             return []
     if not os.path.isdir(p):
@@ -1650,6 +1673,8 @@ def _discover_jxmodel_methods(model_arg: str) -> list[str]:
                         if x not in seen:
                             seen.add(x)
                             found.append(x)
+                except ImportError:
+                    raise
                 except Exception:
                     pass
                 continue
@@ -1951,7 +1976,16 @@ def _load_jxmodel(path: str) -> dict[str, typing.Any]:
                         raise ValueError(f"Checksum mismatch for {name} in jxmodel: {path}")
                 return data
 
-            payload = pickle.loads(_read_entry("payload.pkl"))
+            try:
+                payload = pickle.loads(_read_entry("payload.pkl"))
+            except (ModuleNotFoundError, ImportError) as exc:
+                missing_mod = getattr(exc, "name", None) or str(exc)
+                raise ImportError(
+                    f"Cannot load legacy .jxmodel '{path}' because required module "
+                    f"'{missing_mod}' is unavailable. Legacy scikit-learn ML .jxmodel "
+                    "artifacts require scikit-learn; re-save with JanusX native "
+                    "serialization to remove this dependency."
+                ) from exc
             if not isinstance(payload, dict):
                 raise ValueError(f"Invalid jxmodel payload type: {type(payload)!r}")
             payload["format"] = _JXMODEL_FORMAT
@@ -1979,7 +2013,16 @@ def _load_jxmodel(path: str) -> dict[str, typing.Any]:
             return typing.cast(dict[str, typing.Any], payload)
 
     with open(path, "rb") as fh:
-        obj = pickle.load(fh)
+        try:
+            obj = pickle.load(fh)
+        except (ModuleNotFoundError, ImportError) as exc:
+            missing_mod = getattr(exc, "name", None) or str(exc)
+            raise ImportError(
+                f"Cannot load legacy .jxmodel '{path}' because required module "
+                f"'{missing_mod}' is unavailable. Legacy scikit-learn ML .jxmodel "
+                "artifacts require scikit-learn; re-save with JanusX native "
+                "serialization to remove this dependency."
+            ) from exc
     if not isinstance(obj, dict):
         raise ValueError(f"Invalid jxmodel payload type: {type(obj)!r}")
     fmt = str(obj.get("format", "")).strip()
@@ -2374,7 +2417,44 @@ def _prepare_model_state_for_export_raw_012(
     alpha_export_val: float | None = None
     if scale_now == "raw_012":
         try:
-            alpha_export_val = float(state_export.get("alpha", alpha_raw))
+            if kind == "rust_ml_native":
+                subkind_now = str(state_export.get("subkind", "")).strip().lower()
+                alpha_std_val = float(state_export.get("alpha", alpha_raw))
+                if subkind_now == "sparse_linear":
+                    nz_mean_v = _as_opt_f64_vector(state_export.get("nz_mean", None))
+                    nz_beta_std_v = _as_opt_f64_vector(state_export.get("nz_beta_std", None))
+                    nz_inv_sd_v = _as_opt_f64_vector(state_export.get("nz_inv_sd", None))
+                    if (
+                        nz_mean_v is not None
+                        and nz_beta_std_v is not None
+                        and nz_inv_sd_v is not None
+                        and int(nz_mean_v.size) == int(nz_beta_std_v.size) == int(nz_inv_sd_v.size)
+                    ):
+                        alpha_export_val = float(
+                            alpha_std_val - float(np.dot(nz_mean_v, nz_beta_std_v * nz_inv_sd_v))
+                        )
+                    else:
+                        alpha_export_val = float(alpha_std_val)
+                elif subkind_now == "dense_linear":
+                    rm_v = _as_opt_f64_vector(state_export.get("row_mean", None))
+                    bs_v = _as_opt_f64_vector(state_export.get("beta_std", None))
+                    ri_v = _as_opt_f64_vector(state_export.get("row_inv_sd", None))
+                    if (
+                        rm_v is not None
+                        and bs_v is not None
+                        and ri_v is not None
+                        and int(rm_v.size) == int(bs_v.size) == int(ri_v.size)
+                    ):
+                        inv_s = np.where(np.isfinite(ri_v), ri_v, 0.0)
+                        rm_s = np.where(np.isfinite(rm_v), rm_v, 0.0)
+                        bs_s = np.where(np.isfinite(bs_v), bs_v, 0.0)
+                        alpha_export_val = float(alpha_std_val - float(np.dot(rm_s, bs_s * inv_s)))
+                    else:
+                        alpha_export_val = float(alpha_std_val)
+                else:
+                    alpha_export_val = float(alpha_std_val)
+            else:
+                alpha_export_val = float(state_export.get("alpha", alpha_raw))
         except Exception:
             alpha_export_val = None
     state_export["export_alpha_raw_012"] = alpha_export_val
@@ -11556,7 +11636,12 @@ def GSapi(
     if (
         method in _PACKED_RUST_ML_METHODS
         and is_packed_input
-        and _can_use_packed_kernel_ml(method, typing.cast(dict[str, typing.Any], Xtrain), _jxrs)
+        and _can_use_packed_kernel_ml(
+            method,
+            typing.cast(dict[str, typing.Any], Xtrain),
+            _jxrs,
+            save_model_artifact=(model_state is not None),
+        )
     ):
         if packed_train_indices is None or packed_test_indices is None:
             raise ValueError(f"Packed {method} requires packed_train_indices and packed_test_indices.")
@@ -11576,6 +11661,7 @@ def GSapi(
                 n_jobs=max(1, int(n_jobs)),
                 jxrs=_jxrs,
                 meta_helper=_packed_gblup_stream_metadata,
+                model_state=model_state,
             )
         if method == "GBDT":
             return _fit_predict_gbdt_packed(
@@ -11591,6 +11677,7 @@ def GSapi(
                 n_jobs=max(1, int(n_jobs)),
                 jxrs=_jxrs,
                 meta_helper=_packed_gblup_stream_metadata,
+                model_state=model_state,
             )
         all_g = np.unique(np.concatenate([tr_g, te_g])) if int(te_g.size) > 0 else np.unique(tr_g)
         gram_std, idx_map = _ensure_standardized_gram_for_packed_ctx(
@@ -11614,13 +11701,15 @@ def GSapi(
             seed=int(seed),
             n_jobs=max(1, int(n_jobs)),
             jxrs=_jxrs,
+            packed_ctx=typing.cast(dict[str, typing.Any], Xtrain),
+            meta_helper=_packed_gblup_stream_metadata,
+            model_state=model_state,
         )
 
     if (
         method in _KERNEL_ML_METHODS
         and (not is_packed_input)
-        and (model_state is None)
-        and _can_use_dense_kernel_ml(method, _jxrs, save_model_artifact=False)
+        and _can_use_dense_kernel_ml(method, _jxrs, save_model_artifact=(model_state is not None))
     ):
         return _fit_predict_kernel_ml_from_dense(
             method,
@@ -11634,13 +11723,13 @@ def GSapi(
             seed=int(seed),
             n_jobs=max(1, int(n_jobs)),
             jxrs=_jxrs,
+            model_state=model_state,
         )
 
     if (
         method == "ENET"
         and (not is_packed_input)
-        and (model_state is None)
-        and _can_use_dense_enet_ml(method, _jxrs, save_model_artifact=False)
+        and _can_use_dense_enet_ml(method, _jxrs, save_model_artifact=(model_state is not None))
     ):
         return _fit_predict_enet_from_dense(
             Xtrain,
@@ -11653,13 +11742,13 @@ def GSapi(
             seed=int(seed),
             n_jobs=max(1, int(n_jobs)),
             jxrs=_jxrs,
+            model_state=model_state,
         )
 
     if (
         method == "GBDT"
         and (not is_packed_input)
-        and (model_state is None)
-        and _can_use_dense_gbdt_ml(method, _jxrs, save_model_artifact=False)
+        and _can_use_dense_gbdt_ml(method, _jxrs, save_model_artifact=(model_state is not None))
     ):
         return _fit_predict_gbdt_from_dense(
             Xtrain,
@@ -11672,6 +11761,7 @@ def GSapi(
             seed=int(seed),
             n_jobs=max(1, int(n_jobs)),
             jxrs=_jxrs,
+            model_state=model_state,
         )
 
     if method in _ML_METHOD_MAP:
@@ -14343,6 +14433,16 @@ def _predict_from_loaded_model_state(
         pred += np.asarray(x.T @ beta, dtype=np.float64).reshape(-1)
         return np.asarray(pred, dtype=np.float64).reshape(-1, 1)
 
+    if kind == "rust_ml_native":
+        if dense_matrix is None:
+            raise ValueError(f"Loaded native ML model {m} requires dense genotype matrix for prediction.")
+        return _predict_native_ml_from_state(
+            model_state,
+            dense_matrix,
+            jxrs=_jxrs,
+            threads=max(0, int(thread_limit)) if thread_limit is not None else 0,
+        )
+
     if kind == "mlsk_model":
         estimator = model_state.get("estimator", None)
         if estimator is None:
@@ -14601,6 +14701,21 @@ def _expand_model_only_paths(model_paths: typing.Sequence[str]) -> list[str]:
 
 def _loaded_model_feature_count(model_state: typing.Mapping[str, typing.Any]) -> int | None:
     kind = str(model_state.get("kind", "")).strip().lower()
+    if kind == "rust_ml_native":
+        try:
+            n_m = int(model_state.get("n_markers", 0))
+        except Exception:
+            n_m = 0
+        if n_m > 0:
+            return n_m
+        for key in ("row_mean", "beta", "importance"):
+            raw = model_state.get(key, None)
+            if raw is None:
+                continue
+            values = np.asarray(raw).reshape(-1)
+            if int(values.size) > 0:
+                return int(values.size)
+        return None
     if kind == "mlsk_model":
         marker_means = np.asarray(
             model_state.get("marker_means", np.zeros((0,), dtype=np.float32))
@@ -15109,6 +15224,7 @@ def _decode_model_only_packed(
     source_rows: np.ndarray,
     row_flip: np.ndarray,
     dosage_mean: np.ndarray,
+    impute_missing: bool = True,
 ) -> np.ndarray:
     if _jxrs is None or not hasattr(_jxrs, "bed_packed_decode_rows_f32"):
         raise RuntimeError(
@@ -15122,6 +15238,7 @@ def _decode_model_only_packed(
         np.ascontiguousarray(np.asarray(row_flip, dtype=np.bool_), dtype=np.bool_),
         row_maf,
         None,
+        bool(impute_missing),
     )
     matrix = np.ascontiguousarray(np.asarray(decoded, dtype=np.float32), dtype=np.float32)
     expected = (int(source_rows.size), int(n_samples))
@@ -15136,6 +15253,7 @@ def _apply_model_only_dense_alignment(
     source_rows: np.ndarray,
     row_flip: np.ndarray,
     dosage_mean: np.ndarray,
+    impute_missing: bool = True,
 ) -> np.ndarray:
     matrix = np.ascontiguousarray(np.asarray(genotype, dtype=np.float32)[source_rows, :], dtype=np.float32)
     valid = np.isfinite(matrix) & (matrix >= 0.0)
@@ -15144,8 +15262,11 @@ def _apply_model_only_dense_alignment(
         for row in flip_rows.tolist():
             matrix[row, valid[row]] = 2.0 - matrix[row, valid[row]]
     if np.any(~valid):
-        missing_rows, missing_cols = np.where(~valid)
-        matrix[missing_rows, missing_cols] = dosage_mean[missing_rows]
+        if impute_missing:
+            missing_rows, missing_cols = np.where(~valid)
+            matrix[missing_rows, missing_cols] = dosage_mean[missing_rows]
+        else:
+            matrix[~valid] = np.nan
     return matrix
 
 
@@ -15267,9 +15388,12 @@ def _loaded_model_preprocess_signature(
     apply_std = (kind_norm in {"rrblup_linear", "bayes_linear"}) and bool(
         model_state.get("standardized", True)
     )
+    impute_missing = kind_norm != "rust_ml_native"
     h.update(kind_norm.encode("utf-8"))
     h.update(b"\x00")
     h.update(b"1" if apply_std else b"0")
+    h.update(b"\x00")
+    h.update(b"1" if impute_missing else b"0")
     h.update(b"\x00")
     marker_table = payload.get("_jxmodel_marker_table", None)
     if isinstance(marker_table, pd.DataFrame):
@@ -15406,6 +15530,7 @@ def _align_genotype_for_loaded_model_artifact(
         raw_genotype=raw_genotype,
         model_file=model_file,
     )
+    impute_missing = str(model_state.get("kind", "")).strip().lower() != "rust_ml_native"
     if packed_genotype is not None:
         _check_ml_dense_memory_guard(int(sample_ids.size), int(source_rows.size))
         genotype_aligned = _decode_model_only_packed(
@@ -15414,6 +15539,7 @@ def _align_genotype_for_loaded_model_artifact(
             source_rows=source_rows,
             row_flip=row_flip,
             dosage_mean=dosage_mean,
+            impute_missing=impute_missing,
         )
     else:
         genotype_aligned = _apply_model_only_dense_alignment(
@@ -15421,6 +15547,7 @@ def _align_genotype_for_loaded_model_artifact(
             source_rows=source_rows,
             row_flip=row_flip,
             dosage_mean=dosage_mean,
+            impute_missing=impute_missing,
         )
     return _prepare_model_only_dense_matrix(
         model_state=model_state,
@@ -15447,6 +15574,8 @@ def _run_gs_model_only_prediction(
     for model_file in model_files:
         try:
             payload = _load_jxmodel(model_file)
+        except ImportError:
+            raise
         except Exception as exc:
             try:
                 payload = _load_legacy_text_effect_jxmodel(model_file)
@@ -15543,6 +15672,7 @@ def _run_gs_model_only_prediction(
             raw_genotype=raw_genotype,
             model_file=model_file,
         )
+        impute_missing = str(model_state.get("kind", "")).strip().lower() != "rust_ml_native"
         if packed_genotype is not None:
             _check_ml_dense_memory_guard(int(sample_ids.size), int(source_rows.size))
             genotype = _decode_model_only_packed(
@@ -15551,6 +15681,7 @@ def _run_gs_model_only_prediction(
                 source_rows=source_rows,
                 row_flip=row_flip,
                 dosage_mean=dosage_mean,
+                impute_missing=impute_missing,
             )
         else:
             genotype = _apply_model_only_dense_alignment(
@@ -15558,6 +15689,7 @@ def _run_gs_model_only_prediction(
                 source_rows=source_rows,
                 row_flip=row_flip,
                 dosage_mean=dosage_mean,
+                impute_missing=impute_missing,
             )
         dense_matrix = _prepare_model_only_dense_matrix(
             model_state=model_state,
@@ -22053,6 +22185,8 @@ def _run_gs_pipeline_impl_body(
         if len(candidates) == 1:
             try:
                 loaded_model_payload_for_preprocess = _load_jxmodel(candidates[0])
+            except ImportError:
+                raise
             except Exception:
                 loaded_model_payload_for_preprocess = _load_legacy_text_effect_jxmodel(candidates[0])
             if _is_top_bundle_payload(loaded_model_payload_for_preprocess):
@@ -22181,7 +22315,48 @@ def _run_gs_pipeline_impl_body(
             )
         )
     }
-    _native_rust_ml_early = _packed_rust_ml_early | _dense_rust_ml_early
+    _native_loaded_ml_early: set[str] = set()
+    if model_mode:
+        if loaded_bundle_payload is not None:
+            _bundle_tm = loaded_bundle_payload.get("trait_models", None)
+            if isinstance(_bundle_tm, dict):
+                _method_needs_sk: dict[str, bool] = {}
+                for _entry in _bundle_tm.values():
+                    if not isinstance(_entry, dict):
+                        continue
+                    _m_str = str(_entry.get("selected_method", "")).strip()
+                    if _m_str not in ml_methods:
+                        continue
+                    _st = _entry.get("model_state", None)
+                    _st_kind = str(_st.get("kind", "")).strip().lower() if isinstance(_st, dict) else ""
+                    if _st_kind != "rust_ml_native":
+                        _method_needs_sk[_m_str] = True
+                    elif _m_str not in _method_needs_sk:
+                        _method_needs_sk[_m_str] = False
+                for _mk, _needs in _method_needs_sk.items():
+                    if not _needs:
+                        _native_loaded_ml_early.add(_mk)
+        else:
+            _model_arg_early = str(args.model)
+            _cand_files_early: list[str] = []
+            if os.path.isfile(_model_arg_early):
+                _cand_files_early = [_model_arg_early]
+            elif os.path.isdir(_model_arg_early):
+                _cand_files_early = sorted(glob.glob(os.path.join(_model_arg_early, "*.jxmodel")))
+            _method_needs_sk = {}
+            for _cf in _cand_files_early:
+                _, _cf_method = _read_jxmodel_identity(_cf)
+                if _cf_method is None or str(_cf_method) not in ml_methods:
+                    continue
+                _cf_kind = _read_jxmodel_state_kind(_cf)
+                if _cf_kind != "rust_ml_native":
+                    _method_needs_sk[str(_cf_method)] = True
+                elif str(_cf_method) not in _method_needs_sk:
+                    _method_needs_sk[str(_cf_method)] = False
+            for _mk, _needs in _method_needs_sk.items():
+                if not _needs:
+                    _native_loaded_ml_early.add(_mk)
+    _native_rust_ml_early = _packed_rust_ml_early | _dense_rust_ml_early | _native_loaded_ml_early
     _sklearn_required_ml = [
         m
         for m in methods
@@ -25608,6 +25783,8 @@ def _run_gs_pipeline_impl_body(
                     )
                     try:
                         artifact = _load_jxmodel(model_file)
+                    except ImportError:
+                        raise
                     except Exception:
                         artifact = _load_legacy_text_effect_jxmodel(model_file)
                     artifact_method = str(artifact.get("method", "")).strip()

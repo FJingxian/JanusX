@@ -1790,6 +1790,541 @@ pub fn gs_gbdt_tune_and_fit_predict_dense_f64<'py>(
     ))
 }
 
+fn flatten_dense_gbdt_trees(
+    trees: &[DenseGbdtTree],
+) -> (
+    Vec<i32>,
+    Vec<u8>,
+    Vec<i32>,
+    Vec<i32>,
+    Vec<i32>,
+    Vec<f64>,
+    Vec<f32>,
+    Vec<u8>,
+) {
+    let total_nodes: usize = trees.iter().map(|t| t.nodes.len()).sum();
+    let mut tree_offsets = Vec::with_capacity(trees.len() + 1);
+    let mut node_is_leaf = Vec::with_capacity(total_nodes);
+    let mut node_feat = Vec::with_capacity(total_nodes);
+    let mut node_left = Vec::with_capacity(total_nodes);
+    let mut node_right = Vec::with_capacity(total_nodes);
+    let mut node_value = Vec::with_capacity(total_nodes);
+    let mut node_threshold = Vec::with_capacity(total_nodes);
+    let mut node_missing_left = Vec::with_capacity(total_nodes);
+
+    tree_offsets.push(0i32);
+    for tr in trees {
+        for nd in &tr.nodes {
+            node_is_leaf.push(u8::from(nd.is_leaf));
+            if nd.is_leaf {
+                node_feat.push(-1i32);
+                node_left.push(0i32);
+                node_right.push(0i32);
+                node_value.push(nd.value);
+                node_threshold.push(0.0_f32);
+                node_missing_left.push(0u8);
+            } else {
+                node_feat.push(nd.orig_feat as i32);
+                node_left.push(nd.left as i32);
+                node_right.push(nd.right as i32);
+                node_value.push(0.0);
+                node_threshold.push(nd.threshold);
+                node_missing_left.push(u8::from(nd.missing_goes_left));
+            }
+        }
+        tree_offsets.push(node_is_leaf.len() as i32);
+    }
+    (
+        tree_offsets,
+        node_is_leaf,
+        node_feat,
+        node_left,
+        node_right,
+        node_value,
+        node_threshold,
+        node_missing_left,
+    )
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    x_train,
+    x_test,
+    y_train,
+    n_trees=150,
+    learning_rate=0.05,
+    max_depth=3,
+    reg_lambda=10.0,
+    min_child_samples=20,
+    subsample=0.8,
+    colsample_bytree=0.5,
+    screen_k=16384,
+    max_bins=64,
+    seed=42,
+    threads=0,
+    mem_budget_bytes=None
+))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn gs_gbdt_fit_export_dense_f64<'py>(
+    py: Python<'py>,
+    x_train: PyReadonlyArray2<'py, f32>,
+    x_test: Option<PyReadonlyArray2<'py, f32>>,
+    y_train: PyReadonlyArray1<'py, f64>,
+    n_trees: usize,
+    learning_rate: f64,
+    max_depth: usize,
+    reg_lambda: f64,
+    min_child_samples: usize,
+    subsample: f64,
+    colsample_bytree: f64,
+    screen_k: usize,
+    max_bins: usize,
+    seed: u64,
+    threads: usize,
+    mem_budget_bytes: Option<usize>,
+) -> PyResult<(
+    (
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<i64>>,
+        Bound<'py, PyArray1<f64>>,
+        f64,
+        usize,
+        String,
+    ),
+    (
+        Bound<'py, PyArray1<i32>>,
+        Bound<'py, PyArray1<u8>>,
+        Bound<'py, PyArray1<i32>>,
+        Bound<'py, PyArray1<i32>>,
+        Bound<'py, PyArray1<i32>>,
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<f32>>,
+        Bound<'py, PyArray1<u8>>,
+    ),
+)> {
+    let tr_shape = x_train.shape();
+    if tr_shape.len() != 2 {
+        return Err(PyValueError::new_err("x_train must be a 2D float32 array"));
+    }
+    let m = tr_shape[0];
+    let n_tr = tr_shape[1];
+    if n_tr == 0 {
+        return Err(PyValueError::new_err(
+            "x_train must have at least 1 training sample",
+        ));
+    }
+    if !learning_rate.is_finite() || learning_rate <= 0.0 || learning_rate > 1.0 {
+        return Err(PyValueError::new_err("learning_rate must be in (0, 1]"));
+    }
+    if !reg_lambda.is_finite() || reg_lambda < 0.0 {
+        return Err(PyValueError::new_err("reg_lambda must be >= 0"));
+    }
+
+    let x_tr_cow = borrow_or_copy_f32_2d_row_major(&x_train);
+    let x_tr_slice: &[f32] = x_tr_cow.as_ref();
+    let (x_te_cow, n_te) = match x_test.as_ref() {
+        Some(xt) => {
+            let s = xt.shape();
+            if s.len() != 2 {
+                return Err(PyValueError::new_err("x_test must be a 2D float32 array"));
+            }
+            if s[1] == 0 {
+                (None, 0usize)
+            } else {
+                if s[0] != m {
+                    return Err(PyValueError::new_err(format!(
+                        "x_test marker count ({}) != x_train marker count ({m})",
+                        s[0]
+                    )));
+                }
+                (Some(borrow_or_copy_f32_2d_row_major(xt)), s[1])
+            }
+        }
+        None => (None, 0usize),
+    };
+    let x_te_slice: Option<&[f32]> = x_te_cow.as_deref();
+
+    let y_tr = y_train
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("y_train must be contiguous float64"))?;
+    validate_finite_y_train_gbdt(y_tr)?;
+    if y_tr.len() != n_tr {
+        return Err(PyValueError::new_err(
+            "y_train length must equal x_train.shape[1]",
+        ));
+    }
+    let budget =
+        resolve_dense_gbdt_mem_budget_bytes(mem_budget_bytes).map_err(PyValueError::new_err)?;
+    let mb = if max_bins == 0 {
+        DEFAULT_DENSE_GBDT_MAX_BINS
+    } else {
+        max_bins.clamp(2, 254)
+    };
+
+    let pool = get_cached_pool(threads)?;
+    let (
+        yhat_tr,
+        yhat_te,
+        used_rows,
+        used_imp,
+        y_mean,
+        trees_used,
+        backend_tag,
+        tree_offsets,
+        node_is_leaf,
+        node_feat,
+        node_left,
+        node_right,
+        node_value,
+        node_threshold,
+        node_missing_left,
+    ) = py
+        .detach(|| {
+            run_with_pool(&pool, || -> Result<_, String> {
+                let y_mean = y_tr.iter().copied().sum::<f64>() / (n_tr as f64);
+                if m == 0 || n_tr < 2 || n_trees == 0 {
+                    return Ok((
+                        vec![y_mean; n_tr],
+                        vec![y_mean; n_te],
+                        Vec::new(),
+                        Vec::new(),
+                        y_mean,
+                        0usize,
+                        "rust_dense_hist_gbdt".to_string(),
+                        vec![0i32],
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                    ));
+                }
+                let k_cap = resolve_dense_gbdt_screen_cap(screen_k, n_tr, m, mb, budget)?;
+                let all_tr: Vec<usize> = (0..n_tr).collect();
+                let feats =
+                    screen_dense_features_for_subset(x_tr_slice, m, n_tr, &all_tr, y_tr, k_cap);
+                let ds = QuantileBinnedDataset::from_dense_subset(
+                    x_tr_slice,
+                    n_tr,
+                    &feats,
+                    &all_tr,
+                    None,
+                    mb,
+                );
+                let eff_min_child = min_child_samples.min((n_tr / 4).max(1)).max(1);
+                let params = DenseGbdtParams {
+                    n_trees,
+                    learning_rate,
+                    max_depth: max_depth.clamp(1, 6),
+                    reg_lambda,
+                    min_child_samples: eff_min_child,
+                    subsample,
+                    colsample_bytree,
+                    early_stopping_rounds: 0,
+                };
+                let fit = fit_dense_gbdt_ensemble(&ds, y_tr, None, params, seed, true);
+                let (used_rows, used_imp) = summarize_used_features(&fit.trees);
+                let yhat_te =
+                    predict_dense_test(&fit.trees, fit.y_mean, learning_rate, x_te_slice, n_te);
+                let (
+                    tree_offsets,
+                    node_is_leaf,
+                    node_feat,
+                    node_left,
+                    node_right,
+                    node_value,
+                    node_threshold,
+                    node_missing_left,
+                ) = flatten_dense_gbdt_trees(&fit.trees);
+                Ok((
+                    fit.yhat_fit,
+                    yhat_te,
+                    used_rows,
+                    used_imp,
+                    fit.y_mean,
+                    fit.trees.len(),
+                    "rust_dense_hist_gbdt".to_string(),
+                    tree_offsets,
+                    node_is_leaf,
+                    node_feat,
+                    node_left,
+                    node_right,
+                    node_value,
+                    node_threshold,
+                    node_missing_left,
+                ))
+            })
+        })
+        .map_err(PyRuntimeError::new_err)?;
+
+    Ok((
+        (
+            PyArray1::from_owned_array(py, Array1::from_vec(yhat_tr)).into_bound(),
+            PyArray1::from_owned_array(py, Array1::from_vec(yhat_te)).into_bound(),
+            PyArray1::from_owned_array(py, Array1::from_vec(used_rows)).into_bound(),
+            PyArray1::from_owned_array(py, Array1::from_vec(used_imp)).into_bound(),
+            y_mean,
+            trees_used,
+            backend_tag,
+        ),
+        (
+            PyArray1::from_owned_array(py, Array1::from_vec(tree_offsets)).into_bound(),
+            PyArray1::from_owned_array(py, Array1::from_vec(node_is_leaf)).into_bound(),
+            PyArray1::from_owned_array(py, Array1::from_vec(node_feat)).into_bound(),
+            PyArray1::from_owned_array(py, Array1::from_vec(node_left)).into_bound(),
+            PyArray1::from_owned_array(py, Array1::from_vec(node_right)).into_bound(),
+            PyArray1::from_owned_array(py, Array1::from_vec(node_value)).into_bound(),
+            PyArray1::from_owned_array(py, Array1::from_vec(node_threshold)).into_bound(),
+            PyArray1::from_owned_array(py, Array1::from_vec(node_missing_left)).into_bound(),
+        ),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn predict_exported_gbdt_trees_impl(
+    x_new: &[f32],
+    m: usize,
+    n_new: usize,
+    y_mean: f64,
+    learning_rate: f64,
+    is_packed_mask: bool,
+    tree_offsets: &[i32],
+    node_is_leaf: &[u8],
+    node_feat: &[i32],
+    node_left: &[i32],
+    node_right: &[i32],
+    node_value: &[f64],
+    node_threshold: &[f32],
+    node_missing_left: &[u8],
+    node_dosage_mask: &[u8],
+) -> Result<Vec<f64>, String> {
+    if n_new == 0 {
+        return Ok(Vec::new());
+    }
+    if tree_offsets.len() < 2 {
+        return Ok(vec![y_mean; n_new]);
+    }
+    let total_nodes = node_is_leaf.len();
+    if node_feat.len() != total_nodes
+        || node_left.len() != total_nodes
+        || node_right.len() != total_nodes
+        || node_value.len() != total_nodes
+    {
+        return Err("Exported GBDT node arrays have inconsistent lengths".to_string());
+    }
+    if is_packed_mask {
+        if node_dosage_mask.len() != total_nodes {
+            return Err("Exported packed GBDT missing node_dosage_mask".to_string());
+        }
+    } else if node_threshold.len() != total_nodes || node_missing_left.len() != total_nodes {
+        return Err(
+            "Exported dense GBDT missing node_threshold or node_missing_left".to_string(),
+        );
+    }
+
+    let n_trees = tree_offsets.len() - 1;
+    for t in 0..n_trees {
+        let s = tree_offsets[t];
+        let e = tree_offsets[t + 1];
+        if s < 0 || e < s || (e as usize) > total_nodes {
+            return Err(format!(
+                "Invalid exported GBDT tree_offsets[{t}] = ({s}, {e}) for total_nodes={total_nodes}"
+            ));
+        }
+        let tree_len = (e - s) as usize;
+        for local_i in 0..tree_len {
+            let g = (s as usize) + local_i;
+            if node_is_leaf[g] == 0 {
+                let f = node_feat[g];
+                let l = node_left[g];
+                let r = node_right[g];
+                if f < 0 || (f as usize) >= m {
+                    return Err(format!(
+                        "Exported GBDT split feature {f} out of bounds for n_markers={m}"
+                    ));
+                }
+                if l < 0 || (l as usize) >= tree_len || r < 0 || (r as usize) >= tree_len {
+                    return Err(format!(
+                        "Exported GBDT child index out of bounds in tree {t}: left={l}, right={r}, tree_len={tree_len}"
+                    ));
+                }
+                if (l as usize) <= local_i || (r as usize) <= local_i {
+                    return Err(format!(
+                        "Exported GBDT non-DAG child reference in tree {t} node {local_i}: left={l}, right={r}"
+                    ));
+                }
+            }
+        }
+    }
+
+    let preds: Vec<f64> = (0..n_new)
+        .into_par_iter()
+        .map(|i| {
+            let mut acc = y_mean;
+            for t in 0..n_trees {
+                let base = tree_offsets[t] as usize;
+                let end = tree_offsets[t + 1] as usize;
+                let tree_len = end - base;
+                if tree_len == 0 {
+                    continue;
+                }
+                let mut local_idx = 0usize;
+                for _step in 0..tree_len {
+                    let g = base + local_idx;
+                    if node_is_leaf[g] != 0 {
+                        acc += learning_rate * node_value[g];
+                        break;
+                    }
+                    let f = node_feat[g] as usize;
+                    let v = x_new[f * n_new + i];
+                    let go_left = if is_packed_mask {
+                        let mask = node_dosage_mask[g];
+                        let bit = if !v.is_finite() {
+                            3u8
+                        } else {
+                            v.round().clamp(0.0, 2.0) as u8
+                        };
+                        ((mask >> bit) & 1) != 0
+                    } else if !v.is_finite() {
+                        node_missing_left[g] != 0
+                    } else {
+                        v <= node_threshold[g]
+                    };
+                    local_idx = if go_left {
+                        node_left[g] as usize
+                    } else {
+                        node_right[g] as usize
+                    };
+                }
+            }
+            acc
+        })
+        .collect();
+    Ok(preds)
+}
+
+/// Fast Rayon-parallel predictor for exported native `.jxmodel` GBDT trees
+/// (supporting both `"dense_threshold"` and `"packed_dosage_mask"` modes).
+#[pyfunction]
+#[pyo3(signature = (
+    x_new,
+    y_mean,
+    learning_rate,
+    tree_mode,
+    tree_offsets,
+    node_is_leaf,
+    node_feat,
+    node_left,
+    node_right,
+    node_value,
+    node_threshold=None,
+    node_missing_left=None,
+    node_dosage_mask=None,
+    threads=0
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn gs_gbdt_predict_exported_f64<'py>(
+    py: Python<'py>,
+    x_new: PyReadonlyArray2<'py, f32>,
+    y_mean: f64,
+    learning_rate: f64,
+    tree_mode: String,
+    tree_offsets: PyReadonlyArray1<'py, i32>,
+    node_is_leaf: PyReadonlyArray1<'py, u8>,
+    node_feat: PyReadonlyArray1<'py, i32>,
+    node_left: PyReadonlyArray1<'py, i32>,
+    node_right: PyReadonlyArray1<'py, i32>,
+    node_value: PyReadonlyArray1<'py, f64>,
+    node_threshold: Option<PyReadonlyArray1<'py, f32>>,
+    node_missing_left: Option<PyReadonlyArray1<'py, u8>>,
+    node_dosage_mask: Option<PyReadonlyArray1<'py, u8>>,
+    threads: usize,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let shape = x_new.shape();
+    if shape.len() != 2 {
+        return Err(PyValueError::new_err("x_new must be a 2D float32 array"));
+    }
+    let m = shape[0];
+    let n_new = shape[1];
+    let is_packed_mask = match tree_mode.trim() {
+        "packed_dosage_mask" => true,
+        "dense_threshold" => false,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "Unsupported GBDT tree_mode: {other:?}"
+            )));
+        }
+    };
+    let x_cow = borrow_or_copy_f32_2d_row_major(&x_new);
+    let x_slice: &[f32] = x_cow.as_ref();
+    let offsets = tree_offsets
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("tree_offsets must be contiguous int32"))?;
+    let is_leaf = node_is_leaf
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("node_is_leaf must be contiguous uint8"))?;
+    let feat = node_feat
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("node_feat must be contiguous int32"))?;
+    let left = node_left
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("node_left must be contiguous int32"))?;
+    let right = node_right
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("node_right must be contiguous int32"))?;
+    let val = node_value
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("node_value must be contiguous float64"))?;
+    let thresh: &[f32] = match node_threshold.as_ref() {
+        Some(a) => a
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("node_threshold must be contiguous float32"))?,
+        None => &[],
+    };
+    let miss_l: &[u8] = match node_missing_left.as_ref() {
+        Some(a) => a
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("node_missing_left must be contiguous uint8"))?,
+        None => &[],
+    };
+    let dmask: &[u8] = match node_dosage_mask.as_ref() {
+        Some(a) => a
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("node_dosage_mask must be contiguous uint8"))?,
+        None => &[],
+    };
+
+    let pool = get_cached_pool(threads)?;
+    let preds = py
+        .detach(|| {
+            run_with_pool(&pool, || {
+                predict_exported_gbdt_trees_impl(
+                    x_slice,
+                    m,
+                    n_new,
+                    y_mean,
+                    learning_rate,
+                    is_packed_mask,
+                    offsets,
+                    is_leaf,
+                    feat,
+                    left,
+                    right,
+                    val,
+                    thresh,
+                    miss_l,
+                    dmask,
+                )
+            })
+        })
+        .map_err(PyRuntimeError::new_err)?;
+
+    Ok(PyArray1::from_owned_array(py, Array1::from_vec(preds)).into_bound())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2047,5 +2582,65 @@ mod tests {
     fn dense_gbdt_rejects_insufficient_memory_budget() {
         let err = resolve_dense_gbdt_screen_cap(1024, 500, 1000, 64, 1024);
         assert!(err.is_err(), "expected Err for 1 KiB budget");
+    }
+
+    #[test]
+    fn exported_gbdt_predictor_matches_dense_and_packed_modes() {
+        // Dense threshold mode: 2 features x 4 samples (row-major m x n)
+        // f0: [0.0, 1.0, 2.0, NaN], f1: [0.5, 1.5, 0.2, 1.8]
+        let x_dense = vec![0.0_f32, 1.0, 2.0, f32::NAN, 0.5, 1.5, 0.2, 1.8];
+        // Single tree: root splits f0 <= 0.5 (missing_left = 1) -> leaf +1.0, else leaf -2.0
+        let pred_dense = predict_exported_gbdt_trees_impl(
+            &x_dense,
+            2,
+            4,
+            10.0,
+            0.5,
+            false,
+            &[0, 3],
+            &[0, 1, 1],
+            &[0, -1, -1],
+            &[1, -1, -1],
+            &[2, -1, -1],
+            &[0.0, 1.0, -2.0],
+            &[0.5, 0.0, 0.0],
+            &[1, 0, 0],
+            &[0, 0, 0],
+        )
+        .expect("dense exported predict");
+        // Sample 0 (0.0 <= 0.5 -> +1.0): 10.5
+        // Sample 1 (1.0 > 0.5 -> -2.0): 9.0
+        // Sample 2 (2.0 > 0.5 -> -2.0): 9.0
+        // Sample 3 (NaN -> missing_left=1 -> +1.0): 10.5
+        let expected_dense = [10.5, 9.0, 9.0, 10.5];
+        for (a, b) in pred_dense.iter().zip(expected_dense.iter()) {
+            assert!((a - b).abs() < 1e-12, "got {a}, expected {b}");
+        }
+
+        // Packed dosage mask mode (bit0=dosage0, bit1=dosage1, bit2=dosage2, bit3=missing)
+        // mask = 0b0101 (dosage 0 and dosage 2 go left; dosage 1 and missing go right)
+        let pred_packed = predict_exported_gbdt_trees_impl(
+            &x_dense,
+            2,
+            4,
+            3.0,
+            1.0,
+            true,
+            &[0, 3],
+            &[0, 1, 1],
+            &[0, -1, -1],
+            &[1, -1, -1],
+            &[2, -1, -1],
+            &[0.0, 2.0, -1.0],
+            &[0.0, 0.0, 0.0],
+            &[0, 0, 0],
+            &[0b0101, 0, 0],
+        )
+        .expect("packed exported predict");
+        // Sample 0 (0 -> left): 5.0; Sample 1 (1 -> right): 2.0; Sample 2 (2 -> left): 5.0; Sample 3 (NaN -> right): 2.0
+        let expected_packed = [5.0, 2.0, 5.0, 2.0];
+        for (a, b) in pred_packed.iter().zip(expected_packed.iter()) {
+            assert!((a - b).abs() < 1e-12, "got {a}, expected {b}");
+        }
     }
 }

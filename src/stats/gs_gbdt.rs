@@ -2801,6 +2801,394 @@ pub fn gs_gbdt_tune_and_fit_predict_bed_f64<'py>(
     ))
 }
 
+fn flatten_packed_gbdt_trees(
+    trees: &[GbtTree],
+    sel_local: &[usize],
+    flips: &[bool],
+) -> (
+    Vec<i32>,
+    Vec<u8>,
+    Vec<i32>,
+    Vec<i32>,
+    Vec<i32>,
+    Vec<f64>,
+    Vec<u8>,
+) {
+    let total_nodes: usize = trees.iter().map(|t| t.nodes.len()).sum();
+    let mut tree_offsets = Vec::with_capacity(trees.len() + 1);
+    let mut node_is_leaf = Vec::with_capacity(total_nodes);
+    let mut node_feat = Vec::with_capacity(total_nodes);
+    let mut node_left = Vec::with_capacity(total_nodes);
+    let mut node_right = Vec::with_capacity(total_nodes);
+    let mut node_value = Vec::with_capacity(total_nodes);
+    let mut node_dosage_mask = Vec::with_capacity(total_nodes);
+
+    tree_offsets.push(0i32);
+    for tr in trees {
+        for nd in &tr.nodes {
+            node_is_leaf.push(u8::from(nd.is_leaf));
+            if nd.is_leaf {
+                node_feat.push(-1i32);
+                node_left.push(0i32);
+                node_right.push(0i32);
+                node_value.push(nd.leaf_val);
+                node_dosage_mask.push(0u8);
+            } else {
+                let active_idx = sel_local[nd.feat_idx] as i32;
+                let flip = flips[nd.feat_idx];
+                // Convert PLINK 2-bit left_mask into canonical dosage mask:
+                // bit0=dosage0, bit1=dosage1, bit2=dosage2, bit3=missing.
+                let code_d0 = if flip { 3u8 } else { 0u8 };
+                let code_d1 = 2u8;
+                let code_d2 = if flip { 0u8 } else { 3u8 };
+                let code_miss = 1u8;
+                let mut dmask = 0u8;
+                if ((nd.left_mask >> code_d0) & 1) != 0 {
+                    dmask |= 1 << 0;
+                }
+                if ((nd.left_mask >> code_d1) & 1) != 0 {
+                    dmask |= 1 << 1;
+                }
+                if ((nd.left_mask >> code_d2) & 1) != 0 {
+                    dmask |= 1 << 2;
+                }
+                if ((nd.left_mask >> code_miss) & 1) != 0 {
+                    dmask |= 1 << 3;
+                }
+                node_feat.push(active_idx);
+                node_left.push(nd.left as i32);
+                node_right.push(nd.right as i32);
+                node_value.push(0.0);
+                node_dosage_mask.push(dmask);
+            }
+        }
+        tree_offsets.push(node_is_leaf.len() as i32);
+    }
+    (
+        tree_offsets,
+        node_is_leaf,
+        node_feat,
+        node_left,
+        node_right,
+        node_value,
+        node_dosage_mask,
+    )
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    prefix,
+    row_indices,
+    row_flip,
+    train_indices,
+    test_indices,
+    y_train,
+    n_trees=150,
+    learning_rate=0.05,
+    max_depth=3,
+    reg_lambda=10.0,
+    min_child_samples=20,
+    subsample=0.8,
+    colsample_bytree=0.5,
+    screen_k=16384,
+    seed=42,
+    threads=0,
+    mem_budget_bytes=None
+))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn gs_gbdt_fit_export_bed_f64<'py>(
+    py: Python<'py>,
+    prefix: String,
+    row_indices: PyReadonlyArray1<'py, i64>,
+    row_flip: PyReadonlyArray1<'py, bool>,
+    train_indices: PyReadonlyArray1<'py, i64>,
+    test_indices: PyReadonlyArray1<'py, i64>,
+    y_train: PyReadonlyArray1<'py, f64>,
+    n_trees: usize,
+    learning_rate: f64,
+    max_depth: usize,
+    reg_lambda: f64,
+    min_child_samples: usize,
+    subsample: f64,
+    colsample_bytree: f64,
+    screen_k: usize,
+    seed: u64,
+    threads: usize,
+    mem_budget_bytes: Option<usize>,
+) -> PyResult<(
+    (
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<i64>>,
+        Bound<'py, PyArray1<f64>>,
+        f64,
+        usize,
+        String,
+    ),
+    (
+        Bound<'py, PyArray1<i32>>,
+        Bound<'py, PyArray1<u8>>,
+        Bound<'py, PyArray1<i32>>,
+        Bound<'py, PyArray1<i32>>,
+        Bound<'py, PyArray1<i32>>,
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<u8>>,
+    ),
+)> {
+    let bed_prefix = normalize_plink_prefix_gbdt(&prefix);
+    let n_samples_full = read_fam(&bed_prefix)
+        .map_err(PyRuntimeError::new_err)?
+        .len();
+    if n_samples_full == 0 {
+        return Err(PyRuntimeError::new_err("no samples found in PLINK input"));
+    }
+    let tr = parse_index_vec_i64(
+        train_indices
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("train_indices must be contiguous int64"))?,
+        n_samples_full,
+        "train_indices",
+    )?;
+    let te = parse_index_vec_i64(
+        test_indices
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("test_indices must be contiguous int64"))?,
+        n_samples_full,
+        "test_indices",
+    )?;
+    let y_tr = y_train
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("y_train must be contiguous float64"))?
+        .to_vec();
+    if tr.len() != y_tr.len() || tr.is_empty() {
+        return Err(PyValueError::new_err(
+            "GBDT fit requires non-empty y_train matching train_indices",
+        ));
+    }
+    let row_idx64 = row_indices
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("row_indices must be contiguous int64"))?
+        .to_vec();
+    let row_flip_vec = match crate::stats_common::array_standard_slice(&row_flip) {
+        Ok(s) => s.to_vec(),
+        Err(_) => crate::stats_common::copy_array_standard_layout(&row_flip.as_array()),
+    };
+    if row_idx64.len() != row_flip_vec.len() || row_idx64.is_empty() {
+        return Err(PyValueError::new_err(
+            "row_indices and row_flip length mismatch",
+        ));
+    }
+
+    let pool = get_cached_pool(threads)?;
+    let (
+        yhat_tr,
+        yhat_te,
+        used_active_rows,
+        used_imp,
+        y_mean_fit,
+        trees_used,
+        backend_tag,
+        tree_offsets,
+        node_is_leaf,
+        node_feat,
+        node_left,
+        node_right,
+        node_value,
+        node_dosage_mask,
+    ) = py
+        .detach(move || -> Result<_, String> {
+            run_with_pool(&pool, || {
+                let row_idx: Vec<usize> = row_idx64
+                    .iter()
+                    .map(|&v| {
+                        if v < 0 {
+                            Err(format!("negative row index: {v}"))
+                        } else {
+                            Ok(v as usize)
+                        }
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(row_idx64);
+                let source = FarmcpuPackedSource::stream(&bed_prefix, n_samples_full)?;
+                let m = row_idx.len();
+                let n = tr.len();
+                let mem_budget = resolve_gbdt_mem_budget_bytes(mem_budget_bytes)?;
+                let k_cap = resolve_gbdt_screen_cap(screen_k, n, m, mem_budget)?;
+
+                let y_mean = y_tr.iter().copied().sum::<f64>() / (n as f64);
+                let inv_n = 1.0 / (n.max(1) as f64);
+                let y_c_f32: Vec<f32> =
+                    y_tr.iter().map(|&v| ((v - y_mean) * inv_n) as f32).collect();
+
+                let gpu_ctx = Bed2BitGpuContext::maybe_for_workload(m, n_samples_full, 1)
+                    .ok()
+                    .flatten();
+                let mut diag = GbdtDiag::default();
+                if let Some(ref gpu) = gpu_ctx {
+                    diag.gpu_backend = Some(gpu.backend_tag().to_string());
+                }
+                check_gbdt_gpu_requirement(&diag)?;
+
+                let mut row_mean = Vec::new();
+                let mut row_inv_sd = Vec::new();
+                let grad_cols = scan_ztr_multi_rhs_and_stats_gbdt(
+                    &source,
+                    n_samples_full,
+                    &row_idx,
+                    &row_flip_vec,
+                    &tr,
+                    &y_c_f32,
+                    1,
+                    &mut row_mean,
+                    &mut row_inv_sd,
+                    true,
+                    gpu_ctx.as_ref(),
+                    &mut diag,
+                )?;
+                let sel_local = select_top_k_candidates(&grad_cols[0], &row_inv_sd, k_cap);
+                drop(grad_cols);
+                drop(row_mean);
+                drop(row_inv_sd);
+                if sel_local.is_empty() {
+                    return Ok((
+                        vec![y_mean; n],
+                        vec![y_mean; te.len()],
+                        Vec::new(),
+                        Vec::new(),
+                        y_mean,
+                        0usize,
+                        diag.gpu_backend.unwrap_or_else(|| "cpu".to_string()),
+                        vec![0i32],
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                    ));
+                }
+
+                let cands = PackedCandidates2Bit::from_source(
+                    &source,
+                    &row_idx,
+                    &row_flip_vec,
+                    &sel_local,
+                    &tr,
+                )?;
+                drop(row_idx);
+                drop(row_flip_vec);
+                let mut gpu_accel = gpu_ctx
+                    .as_ref()
+                    .map(|ctx| GpuHistAccelerator::new(Arc::clone(ctx), &cands, &mut diag));
+
+                let all_tr: Vec<usize> = (0..n).collect();
+                let params = GbdtParams {
+                    n_trees: n_trees.max(1),
+                    learning_rate: learning_rate.clamp(1e-4, 1.0),
+                    max_depth: max_depth.clamp(1, 6),
+                    reg_lambda: reg_lambda.max(0.0),
+                    min_child_samples: min_child_samples.max(2).min((n / 4).max(2)),
+                    min_split_gain: 1e-7,
+                    subsample: subsample.clamp(0.1, 1.0),
+                    colsample_bytree: colsample_bytree.clamp(0.05, 1.0),
+                };
+
+                let (trees, trees_used, _, y_mean_fit) = fit_gbdt_ensemble(
+                    &cands,
+                    &all_tr,
+                    None,
+                    None,
+                    &y_tr,
+                    params,
+                    0,
+                    seed,
+                    gpu_accel.as_mut(),
+                    &mut diag,
+                )?;
+                check_gbdt_gpu_requirement(&diag)?;
+
+                let mut yhat_tr = vec![y_mean_fit; n];
+                for i in 0..n {
+                    let mut p = y_mean_fit;
+                    for tree in &trees {
+                        p += tree.predict_cand_sample(&cands, i);
+                    }
+                    yhat_tr[i] = p;
+                }
+
+                let (yhat_te, _used_src_rows, _used_src_imp) =
+                    predict_gbdt_test_from_source(&source, &cands, &trees, y_mean_fit, &te)?;
+
+                // Summarize gain importance indexed by active marker index (0..m_active)
+                let mut imp_map: std::collections::BTreeMap<usize, f64> =
+                    std::collections::BTreeMap::new();
+                for tr_tree in &trees {
+                    for nd in &tr_tree.nodes {
+                        if !nd.is_leaf && nd.gain > 0.0 {
+                            *imp_map.entry(sel_local[nd.feat_idx]).or_insert(0.0) += nd.gain;
+                        }
+                    }
+                }
+                let mut used_active_rows = Vec::with_capacity(imp_map.len());
+                let mut used_imp = Vec::with_capacity(imp_map.len());
+                for (r, g) in imp_map {
+                    used_active_rows.push(r as i64);
+                    used_imp.push(g);
+                }
+
+                let (
+                    tree_offsets,
+                    node_is_leaf,
+                    node_feat,
+                    node_left,
+                    node_right,
+                    node_value,
+                    node_dosage_mask,
+                ) = flatten_packed_gbdt_trees(&trees, &sel_local, &cands.flips);
+
+                let backend_tag = diag.gpu_backend.clone().unwrap_or_else(|| "cpu".to_string());
+                Ok((
+                    yhat_tr,
+                    yhat_te,
+                    used_active_rows,
+                    used_imp,
+                    y_mean_fit,
+                    trees_used,
+                    backend_tag,
+                    tree_offsets,
+                    node_is_leaf,
+                    node_feat,
+                    node_left,
+                    node_right,
+                    node_value,
+                    node_dosage_mask,
+                ))
+            })
+        })
+        .map_err(PyRuntimeError::new_err)?;
+
+    Ok((
+        (
+            PyArray1::from_owned_array(py, Array1::from_vec(yhat_tr)).into_bound(),
+            PyArray1::from_owned_array(py, Array1::from_vec(yhat_te)).into_bound(),
+            PyArray1::from_owned_array(py, Array1::from_vec(used_active_rows)).into_bound(),
+            PyArray1::from_owned_array(py, Array1::from_vec(used_imp)).into_bound(),
+            y_mean_fit,
+            trees_used,
+            backend_tag,
+        ),
+        (
+            PyArray1::from_owned_array(py, Array1::from_vec(tree_offsets)).into_bound(),
+            PyArray1::from_owned_array(py, Array1::from_vec(node_is_leaf)).into_bound(),
+            PyArray1::from_owned_array(py, Array1::from_vec(node_feat)).into_bound(),
+            PyArray1::from_owned_array(py, Array1::from_vec(node_left)).into_bound(),
+            PyArray1::from_owned_array(py, Array1::from_vec(node_right)).into_bound(),
+            PyArray1::from_owned_array(py, Array1::from_vec(node_value)).into_bound(),
+            PyArray1::from_owned_array(py, Array1::from_vec(node_dosage_mask)).into_bound(),
+        ),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

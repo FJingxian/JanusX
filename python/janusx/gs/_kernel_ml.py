@@ -81,8 +81,7 @@ def can_use_dense_kernel_ml(
     *,
     save_model_artifact: bool = False,
 ) -> bool:
-    if save_model_artifact:
-        return False
+    _ = save_model_artifact
     return rust_dense_kernel_ml_available(method, jxrs)
 
 
@@ -104,8 +103,7 @@ def can_use_dense_enet_ml(
     *,
     save_model_artifact: bool = False,
 ) -> bool:
-    if save_model_artifact:
-        return False
+    _ = save_model_artifact
     return rust_dense_enet_available(method, jxrs)
 
 
@@ -127,9 +125,15 @@ def can_use_dense_gbdt_ml(
     *,
     save_model_artifact: bool = False,
 ) -> bool:
-    if save_model_artifact:
+    if not rust_dense_gbdt_available(method, jxrs):
         return False
-    return rust_dense_gbdt_available(method, jxrs)
+    if save_model_artifact:
+        return bool(
+            jxrs is not None
+            and hasattr(jxrs, "gs_gbdt_fit_export_dense_f64")
+            and hasattr(jxrs, "gs_gbdt_predict_exported_f64")
+        )
+    return True
 
 
 def can_use_packed_kernel_ml(
@@ -139,15 +143,27 @@ def can_use_packed_kernel_ml(
     *,
     save_model_artifact: bool = False,
 ) -> bool:
-    if save_model_artifact:
-        return False
-    if str(method).strip().upper() not in PACKED_RUST_ML_METHODS:
+    m = str(method).strip().upper()
+    if m not in PACKED_RUST_ML_METHODS:
         return False
     if not isinstance(packed_ctx, dict):
         return False
     if str(packed_ctx.get("source_prefix", "") or "").strip() == "":
         return False
-    return rust_kernel_ml_available(method, jxrs)
+    if not rust_kernel_ml_available(m, jxrs):
+        return False
+    if save_model_artifact:
+        if m in {"KRR", "SVM", "ENET"}:
+            return bool(jxrs is not None and hasattr(jxrs, "gs_bed_extract_rows_stats_and_packed_u8"))
+        if m == "PLS":
+            return bool(jxrs is not None and hasattr(jxrs, "gs_bed_standardized_ztv_f64"))
+        if m == "GBDT":
+            return bool(
+                jxrs is not None
+                and hasattr(jxrs, "gs_gbdt_fit_export_bed_f64")
+                and hasattr(jxrs, "gs_gbdt_predict_exported_f64")
+            )
+    return True
 
 
 def ensure_standardized_gram_for_packed_ctx(
@@ -437,6 +453,10 @@ def fit_predict_kernel_ml_from_gram(
     seed: int,
     n_jobs: int,
     jxrs: typing.Any,
+    packed_ctx: dict[str, typing.Any] | None = None,
+    meta_helper: typing.Callable[..., tuple] | None = None,
+    model_state: dict[str, typing.Any] | None = None,
+    _fit_out: dict[str, typing.Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     m = str(method).strip().upper()
     tr_loc = _map_global_to_local(train_global_indices, idx_map)
@@ -459,6 +479,11 @@ def fit_predict_kernel_ml_from_gram(
         params = dict(tuned["params"])
         pve = float(tuned.get("pve", float("nan")))
 
+    fit_coef: np.ndarray
+    fit_intercept: float
+    fit_gamma_scaled: float | None = None
+    fit_params: dict[str, typing.Any]
+
     if m == "KRR":
         gamma_s = float(params.get("gamma_scaled", 1.0))
         alpha = float(params.get("alpha", 1.0))
@@ -471,6 +496,10 @@ def fit_predict_kernel_ml_from_gram(
             alpha=alpha,
             threads=max(1, int(n_jobs)),
         )
+        fit_coef = np.asarray(_coef, dtype=np.float64).reshape(-1)
+        fit_intercept = float(_y_mean)
+        fit_gamma_scaled = float(gamma_s)
+        fit_params = {"gamma_scaled": float(gamma_s), "alpha": float(alpha)}
     elif m == "PLS":
         n_comp = int(params.get("n_components", 4))
         yhat_tr_full, yhat_te, _alpha_c, _intercept, _used_k = jxrs.gs_kpls_fit_predict_from_gram_f64(
@@ -481,6 +510,9 @@ def fit_predict_kernel_ml_from_gram(
             n_components=max(1, n_comp),
             threads=max(1, int(n_jobs)),
         )
+        fit_coef = np.asarray(_alpha_c, dtype=np.float64).reshape(-1)
+        fit_intercept = float(_intercept)
+        fit_params = {"n_components": int(_used_k)}
     elif m == "SVM":
         gamma_s = float(params.get("gamma_scaled", 1.0))
         c_val = float(params.get("C", 1.0))
@@ -497,6 +529,14 @@ def fit_predict_kernel_ml_from_gram(
             max_iter=0,
             threads=max(1, int(n_jobs)),
         )
+        fit_coef = np.asarray(_dual_coef, dtype=np.float64).reshape(-1)
+        fit_intercept = float(_intercept)
+        fit_gamma_scaled = float(gamma_s)
+        fit_params = {
+            "gamma_scaled": float(gamma_s),
+            "C": float(c_val),
+            "epsilon": float(eps_val),
+        }
     else:
         raise ValueError(f"Unsupported kernel ML method: {method}")
 
@@ -518,6 +558,128 @@ def fit_predict_kernel_ml_from_gram(
     )
     if not np.isfinite(pve) and int(yhat_tr_full.size) == int(y.size) and int(y.size) >= 2:
         pve, _, _ = _safe_metrics(y, np.asarray(yhat_tr_full, dtype=np.float64))
+
+    if _fit_out is not None:
+        _fit_out.clear()
+        _fit_out.update(
+            {
+                "coef": fit_coef,
+                "intercept": float(fit_intercept),
+                "gamma_scaled": fit_gamma_scaled,
+                "params": dict(fit_params),
+                "pve": float(pve),
+                "tr_diag": np.asarray(gram[tr_loc, tr_loc], dtype=np.float64).reshape(-1),
+            }
+        )
+
+    if model_state is not None and packed_ctx is not None and meta_helper is not None:
+        (
+            source_prefix,
+            _site_keep_arg,
+            row_source_indices_arg,
+            row_flip_arg,
+            row_maf_arg,
+            _mmap_window_mb,
+        ) = meta_helper(packed_ctx, block_rows=4096)
+        n_markers_active = int(np.asarray(row_source_indices_arg).reshape(-1).size)
+        tr_g = np.ascontiguousarray(
+            np.asarray(train_global_indices, dtype=np.int64).reshape(-1),
+            dtype=np.int64,
+        )
+        if m == "PLS":
+            beta_std, row_mean_f32, row_inv_sd_f32 = jxrs.gs_bed_standardized_ztv_f64(
+                source_prefix,
+                row_source_indices_arg,
+                row_flip_arg,
+                row_maf_arg,
+                tr_g,
+                np.ascontiguousarray(fit_coef, dtype=np.float64),
+                threads=max(1, int(n_jobs)),
+            )
+            beta_std_arr = np.asarray(beta_std, dtype=np.float64).reshape(-1)
+            rm_f32 = np.asarray(row_mean_f32, dtype=np.float32).reshape(-1)
+            rs_f32 = np.asarray(row_inv_sd_f32, dtype=np.float32).reshape(-1)
+            beta_raw = beta_std_arr * rs_f32.astype(np.float64)
+            model_state.clear()
+            model_state.update(
+                {
+                    "kind": "rust_ml_native",
+                    "subkind": "dense_linear",
+                    "method": "PLS",
+                    "format_version": 1,
+                    "n_markers": int(n_markers_active),
+                    "packed": True,
+                    "standardized": False,
+                    "pve": float(pve),
+                    "params": dict(fit_params),
+                    "alpha": float(fit_intercept),
+                    "beta_std": beta_std_arr,
+                    "row_mean": rm_f32,
+                    "row_inv_sd": rs_f32,
+                    "beta": beta_raw,
+                    "effect_kind": "signed_beta",
+                }
+            )
+        else:
+            # KRR or SVM (RBF kernel)
+            if m == "SVM":
+                ref_mask = np.abs(fit_coef) > 0.0
+            else:
+                ref_mask = np.ones((int(fit_coef.size),), dtype=bool)
+            ref_global = np.ascontiguousarray(tr_g[ref_mask], dtype=np.int64)
+            ref_loc = tr_loc[ref_mask]
+            ref_dual = np.ascontiguousarray(fit_coef[ref_mask], dtype=np.float64)
+            ref_diag = np.ascontiguousarray(
+                np.asarray(gram[ref_loc, ref_loc], dtype=np.float64).reshape(-1),
+                dtype=np.float64,
+            )
+            p_f32 = np.clip(np.asarray(row_maf_arg, dtype=np.float32).reshape(-1), 0.0, 1.0)
+            rm_f32 = (2.0 * p_f32).astype(np.float32)
+            var_f32 = (2.0 * p_f32 * (1.0 - p_f32)).astype(np.float32)
+            rs_f32 = np.where(
+                var_f32 > np.float32(1e-12),
+                np.float32(1.0) / np.sqrt(np.maximum(var_f32, np.float32(1e-12))),
+                np.float32(0.0),
+            ).astype(np.float32)
+            if int(ref_global.size) > 0:
+                ref_packed_2bit, _, _ = jxrs.gs_bed_extract_rows_stats_and_packed_u8(
+                    source_prefix,
+                    row_source_indices_arg,
+                    row_flip_arg,
+                    ref_global,
+                    threads=max(1, int(n_jobs)),
+                )
+                ref_packed_arr = np.ascontiguousarray(
+                    np.asarray(ref_packed_2bit, dtype=np.uint8)
+                )
+            else:
+                ref_packed_arr = np.zeros((int(n_markers_active), 0), dtype=np.uint8)
+            model_state.clear()
+            model_state.update(
+                {
+                    "kind": "rust_ml_native",
+                    "subkind": "rbf_kernel",
+                    "method": m,
+                    "format_version": 1,
+                    "n_markers": int(n_markers_active),
+                    "packed": True,
+                    "standardized": False,
+                    "pve": float(pve),
+                    "params": dict(fit_params),
+                    "gamma_scaled": float(fit_gamma_scaled if fit_gamma_scaled is not None else 1.0),
+                    "intercept": float(fit_intercept),
+                    "dual_coef": ref_dual,
+                    "ref_diag": ref_diag,
+                    "gram_scale": float(max(1, n_markers_active)),
+                    "row_mean": rm_f32,
+                    "row_inv_sd": rs_f32,
+                    "ref_encoding": "packed_2bit",
+                    "ref_packed_2bit": ref_packed_arr,
+                    "n_ref": int(ref_global.size),
+                    "beta": None,
+                }
+            )
+
     return yhat_tr.reshape(-1, 1), yhat_te_arr.reshape(-1, 1), float(pve)
 
 
@@ -643,6 +805,167 @@ def build_standardized_gram_from_dense(
     return gram_f.T, tr_idx, te_idx
 
 
+def _capture_dense_kernel_ml_state(
+    method: str,
+    Xtrain: np.ndarray,
+    fit_out: dict[str, typing.Any],
+    model_state: dict[str, typing.Any],
+    *,
+    chunk_rows: int = 2048,
+) -> None:
+    m = str(method).strip().upper()
+    x_tr = np.asarray(Xtrain)
+    n_markers = int(x_tr.shape[0])
+    n_train = int(x_tr.shape[1])
+    fit_coef = np.asarray(fit_out["coef"], dtype=np.float64).reshape(-1)
+    fit_intercept = float(fit_out["intercept"])
+    fit_gamma_scaled = fit_out.get("gamma_scaled", None)
+    fit_params = dict(fit_out.get("params", {}))
+    pve = float(fit_out.get("pve", float("nan")))
+    tr_diag = np.asarray(fit_out["tr_diag"], dtype=np.float64).reshape(-1)
+
+    row_mean_f32 = np.zeros((n_markers,), dtype=np.float32)
+    row_inv_sd_f32 = np.zeros((n_markers,), dtype=np.float32)
+    valid_row_chunks: list[np.ndarray] = []
+
+    if m == "PLS":
+        beta_std = np.zeros((n_markers,), dtype=np.float64)
+        step = max(1, int(chunk_rows))
+        m_valid = 0
+        for st in range(0, n_markers, step):
+            ed = min(st + step, n_markers)
+            tr_blk = np.asarray(x_tr[st:ed], dtype=np.float64)
+            tr_fin = np.isfinite(tr_blk)
+            cnt = np.sum(tr_fin, axis=1, dtype=np.int64)
+            tr_sum = np.sum(np.where(tr_fin, tr_blk, 0.0), axis=1, dtype=np.float64)
+            mu = np.divide(
+                tr_sum,
+                cnt,
+                out=np.zeros_like(tr_sum, dtype=np.float64),
+                where=cnt > 0,
+            )
+            tr_c = np.where(tr_fin, tr_blk - mu[:, None], 0.0)
+            var = np.mean(tr_c * tr_c, axis=1, dtype=np.float64)
+            keep = (cnt > 0) & np.isfinite(var) & (var > 1e-12)
+            row_mean_f32[st:ed] = mu.astype(np.float32)
+            n_keep = int(np.count_nonzero(keep))
+            if n_keep == 0:
+                continue
+            inv_sd = 1.0 / np.sqrt(var[keep])
+            inv_full = np.zeros((ed - st,), dtype=np.float64)
+            inv_full[keep] = inv_sd
+            row_inv_sd_f32[st:ed] = inv_full.astype(np.float32)
+            z_tr = tr_c[keep] * inv_sd[:, None]
+            beta_keep = np.asarray(z_tr @ fit_coef, dtype=np.float64).reshape(-1)
+            beta_full = np.zeros((ed - st,), dtype=np.float64)
+            beta_full[keep] = beta_keep
+            beta_std[st:ed] = beta_full
+            m_valid += n_keep
+        if m_valid > 0:
+            beta_std /= float(m_valid)
+        beta_raw = beta_std * row_inv_sd_f32.astype(np.float64)
+        model_state.clear()
+        model_state.update(
+            {
+                "kind": "rust_ml_native",
+                "subkind": "dense_linear",
+                "method": "PLS",
+                "format_version": 1,
+                "n_markers": int(n_markers),
+                "packed": False,
+                "standardized": False,
+                "pve": float(pve),
+                "params": fit_params,
+                "alpha": float(fit_intercept),
+                "beta_std": beta_std,
+                "row_mean": row_mean_f32,
+                "row_inv_sd": row_inv_sd_f32,
+                "beta": beta_raw,
+                "effect_kind": "signed_beta",
+            }
+        )
+        return
+
+    # KRR or SVM (RBF kernel)
+    if m == "SVM":
+        ref_mask = np.abs(fit_coef) > 0.0
+    else:
+        ref_mask = np.ones((n_train,), dtype=bool)
+    ref_cols = np.flatnonzero(ref_mask).astype(np.int64, copy=False)
+    n_ref = int(ref_cols.size)
+    ref_dual = np.ascontiguousarray(fit_coef[ref_cols], dtype=np.float64)
+    ref_diag = np.ascontiguousarray(tr_diag[ref_cols], dtype=np.float64)
+
+    ref_z_chunks: list[np.ndarray] = []
+    step = max(1, int(chunk_rows))
+    m_valid = 0
+    for st in range(0, n_markers, step):
+        ed = min(st + step, n_markers)
+        tr_blk = np.asarray(x_tr[st:ed], dtype=np.float64)
+        tr_fin = np.isfinite(tr_blk)
+        cnt = np.sum(tr_fin, axis=1, dtype=np.int64)
+        tr_sum = np.sum(np.where(tr_fin, tr_blk, 0.0), axis=1, dtype=np.float64)
+        mu = np.divide(
+            tr_sum,
+            cnt,
+            out=np.zeros_like(tr_sum, dtype=np.float64),
+            where=cnt > 0,
+        )
+        tr_c = np.where(tr_fin, tr_blk - mu[:, None], 0.0)
+        var = np.mean(tr_c * tr_c, axis=1, dtype=np.float64)
+        keep = (cnt > 0) & np.isfinite(var) & (var > 1e-12)
+        row_mean_f32[st:ed] = mu.astype(np.float32)
+        n_keep = int(np.count_nonzero(keep))
+        if n_keep == 0:
+            continue
+        inv_sd = 1.0 / np.sqrt(var[keep])
+        inv_full = np.zeros((ed - st,), dtype=np.float64)
+        inv_full[keep] = inv_sd
+        row_inv_sd_f32[st:ed] = inv_full.astype(np.float32)
+        valid_row_chunks.append(np.flatnonzero(keep).astype(np.int64) + int(st))
+        if n_ref > 0:
+            z_ref_blk = (tr_c[keep][:, ref_cols] * inv_sd[:, None]).astype(np.float32)
+            ref_z_chunks.append(np.ascontiguousarray(z_ref_blk, dtype=np.float32))
+        m_valid += n_keep
+
+    valid_rows = (
+        np.concatenate(valid_row_chunks, axis=0).astype(np.int64, copy=False)
+        if len(valid_row_chunks) > 0
+        else np.zeros((0,), dtype=np.int64)
+    )
+    ref_z = (
+        np.ascontiguousarray(np.concatenate(ref_z_chunks, axis=0), dtype=np.float32)
+        if len(ref_z_chunks) > 0
+        else np.zeros((int(m_valid), int(n_ref)), dtype=np.float32)
+    )
+    model_state.clear()
+    model_state.update(
+        {
+            "kind": "rust_ml_native",
+            "subkind": "rbf_kernel",
+            "method": m,
+            "format_version": 1,
+            "n_markers": int(n_markers),
+            "packed": False,
+            "standardized": False,
+            "pve": float(pve),
+            "params": fit_params,
+            "gamma_scaled": float(fit_gamma_scaled if fit_gamma_scaled is not None else 1.0),
+            "intercept": float(fit_intercept),
+            "dual_coef": ref_dual,
+            "ref_diag": ref_diag,
+            "gram_scale": float(max(1, m_valid)),
+            "row_mean": row_mean_f32,
+            "row_inv_sd": row_inv_sd_f32,
+            "ref_encoding": "dense_z_f32",
+            "valid_rows": valid_rows,
+            "ref_z": ref_z,
+            "n_ref": int(n_ref),
+            "beta": None,
+        }
+    )
+
+
 def fit_predict_kernel_ml_from_dense(
     method: str,
     Xtrain: np.ndarray,
@@ -656,6 +979,7 @@ def fit_predict_kernel_ml_from_dense(
     seed: int,
     n_jobs: int,
     jxrs: typing.Any,
+    model_state: dict[str, typing.Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     m = str(method).strip().upper()
     y = _validate_finite_y_train(y_train)
@@ -670,7 +994,8 @@ def fit_predict_kernel_ml_from_dense(
             effective_params = {"n_components": 1}
         elif m == "SVM":
             effective_params = {"gamma_scaled": 1.0, "C": 1.0, "epsilon": 0.1}
-    return fit_predict_kernel_ml_from_gram(
+    fit_out: dict[str, typing.Any] | None = {} if model_state is not None else None
+    yhat_tr, yhat_te, pve = fit_predict_kernel_ml_from_gram(
         m,
         gram,
         idx_map,
@@ -684,7 +1009,11 @@ def fit_predict_kernel_ml_from_dense(
         seed=seed,
         n_jobs=n_jobs,
         jxrs=jxrs,
+        _fit_out=fit_out,
     )
+    if model_state is not None and fit_out is not None:
+        _capture_dense_kernel_ml_state(m, Xtrain, fit_out, model_state)
+    return yhat_tr, yhat_te, pve
 
 
 def tune_enet_packed(
@@ -827,6 +1156,7 @@ def fit_predict_enet_packed(
     n_jobs: int,
     jxrs: typing.Any,
     meta_helper: typing.Callable[..., tuple],
+    model_state: dict[str, typing.Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     tr_g = np.ascontiguousarray(np.asarray(train_global_indices, dtype=np.int64).reshape(-1), dtype=np.int64)
     te_g = np.ascontiguousarray(np.asarray(test_global_indices, dtype=np.int64).reshape(-1), dtype=np.int64)
@@ -850,8 +1180,8 @@ def fit_predict_enet_packed(
             yhat_tr_full,
             yhat_te,
             nz_rows,
-            _nz_betas,
-            _y_mean,
+            nz_betas,
+            y_mean_val,
             conv,
             cd_conv,
             kkt_violators_left,
@@ -901,8 +1231,8 @@ def fit_predict_enet_packed(
             yhat_tr_full,
             yhat_te,
             nz_rows,
-            _nz_betas,
-            _y_mean,
+            nz_betas,
+            y_mean_val,
             conv,
             cd_conv,
             kkt_violators_left,
@@ -952,7 +1282,97 @@ def fit_predict_enet_packed(
     )
     if not np.isfinite(pve) and int(yhat_tr_full.size) == int(y.size) and int(y.size) >= 2:
         pve, _, _ = _safe_metrics(y, np.asarray(yhat_tr_full, dtype=np.float64))
+
+    if model_state is not None:
+        nz_src_raw = np.ascontiguousarray(np.asarray(nz_rows, dtype=np.int64).reshape(-1), dtype=np.int64)
+        nz_beta_b = np.ascontiguousarray(np.asarray(nz_betas, dtype=np.float64).reshape(-1), dtype=np.float64)
+        if int(nz_src_raw.size) > 0:
+            src_arr = np.asarray(row_source_indices_arg, dtype=np.int64).reshape(-1)
+            flip_arr = np.asarray(row_flip_arg, dtype=bool).reshape(-1)
+            if int(src_arr.size) > 1 and bool(np.all(src_arr[:-1] < src_arr[1:])):
+                pos = np.searchsorted(src_arr, nz_src_raw)
+                valid = (pos >= 0) & (pos < int(src_arr.size))
+                valid[valid] &= src_arr[pos[valid]] == nz_src_raw[valid]
+                if not bool(np.all(valid)):
+                    raise ValueError(
+                        "Packed ENET returned non-zero source row index not present in active row_source_indices."
+                    )
+                nz_active = np.ascontiguousarray(pos, dtype=np.int64)
+            else:
+                src_to_active = {int(s): int(i) for i, s in enumerate(src_arr.tolist())}
+                mapped = [src_to_active.get(int(s), -1) for s in nz_src_raw.tolist()]
+                if any(idx < 0 for idx in mapped):
+                    raise ValueError(
+                        "Packed ENET returned non-zero source row index not present in active row_source_indices."
+                    )
+                nz_active = np.ascontiguousarray(np.asarray(mapped, dtype=np.int64), dtype=np.int64)
+            nz_flips = np.ascontiguousarray(flip_arr[nz_active], dtype=bool)
+            _, nz_mean_arr, nz_inv_sd_arr = jxrs.gs_bed_extract_rows_stats_and_packed_u8(
+                source_prefix,
+                nz_src_raw,
+                nz_flips,
+                tr_g,
+                threads=max(1, int(n_jobs)),
+            )
+            nz_mean = np.ascontiguousarray(np.asarray(nz_mean_arr, dtype=np.float64).reshape(-1), dtype=np.float64)
+            nz_inv_sd = np.ascontiguousarray(np.asarray(nz_inv_sd_arr, dtype=np.float64).reshape(-1), dtype=np.float64)
+            # Packed ENET trains in Convention B (d_B = 2 - d_A); negate standardized beta for Convention A.
+            nz_beta_std = np.ascontiguousarray(-nz_beta_b, dtype=np.float64)
+        else:
+            nz_active = np.zeros((0,), dtype=np.int64)
+            nz_mean = np.zeros((0,), dtype=np.float64)
+            nz_inv_sd = np.zeros((0,), dtype=np.float64)
+            nz_beta_std = np.zeros((0,), dtype=np.float64)
+        beta_full = np.zeros((int(n_markers_active),), dtype=np.float64)
+        if int(nz_active.size) > 0:
+            beta_full[nz_active] = nz_beta_std * nz_inv_sd
+        model_state.clear()
+        model_state.update(
+            {
+                "kind": "rust_ml_native",
+                "subkind": "sparse_linear",
+                "method": "ENET",
+                "format_version": 1,
+                "n_markers": int(n_markers_active),
+                "packed": True,
+                "standardized": False,
+                "pve": float(pve),
+                "params": {"alpha": float(alpha_val), "l1_ratio": float(l1_val)},
+                "alpha": float(y_mean_val),
+                "nz_indices": nz_active,
+                "nz_beta_std": nz_beta_std,
+                "nz_mean": nz_mean,
+                "nz_inv_sd": nz_inv_sd,
+                "beta": beta_full,
+                "effect_kind": "signed_beta",
+            }
+        )
+
     return yhat_tr.reshape(-1, 1), yhat_te_arr.reshape(-1, 1), float(pve)
+
+
+def _compute_dense_row_means_f32(
+    x_tr: np.ndarray,
+    *,
+    chunk_rows: int = 4096,
+) -> np.ndarray:
+    n_markers = int(x_tr.shape[0])
+    out = np.zeros((n_markers,), dtype=np.float32)
+    step = max(1, int(chunk_rows))
+    for st in range(0, n_markers, step):
+        ed = min(st + step, n_markers)
+        blk = np.asarray(x_tr[st:ed], dtype=np.float64)
+        fin = np.isfinite(blk)
+        cnt = np.sum(fin, axis=1, dtype=np.int64)
+        blk_sum = np.sum(np.where(fin, blk, 0.0), axis=1, dtype=np.float64)
+        mu = np.divide(
+            blk_sum,
+            cnt,
+            out=np.zeros_like(blk_sum, dtype=np.float64),
+            where=cnt > 0,
+        )
+        out[st:ed] = mu.astype(np.float32)
+    return out
 
 
 def fit_predict_enet_from_dense(
@@ -967,6 +1387,7 @@ def fit_predict_enet_from_dense(
     seed: int,
     n_jobs: int,
     jxrs: typing.Any,
+    model_state: dict[str, typing.Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     x_tr = np.ascontiguousarray(np.asarray(Xtrain, dtype=np.float32), dtype=np.float32)
     if x_tr.ndim != 2:
@@ -1006,8 +1427,8 @@ def fit_predict_enet_from_dense(
             yhat_tr_full,
             yhat_te,
             nz_rows,
-            _nz_betas,
-            _y_mean,
+            nz_betas,
+            y_mean_val,
             conv,
             cd_conv,
             kkt_violators_left,
@@ -1057,8 +1478,8 @@ def fit_predict_enet_from_dense(
             yhat_tr_full,
             yhat_te,
             nz_rows,
-            _nz_betas,
-            _y_mean,
+            nz_betas,
+            y_mean_val,
             conv,
             cd_conv,
             kkt_violators_left,
@@ -1106,6 +1527,58 @@ def fit_predict_enet_from_dense(
     )
     if not np.isfinite(pve) and int(yhat_tr_full.size) == int(y.size) and int(y.size) >= 2:
         pve, _, _ = _safe_metrics(y, np.asarray(yhat_tr_full, dtype=np.float64))
+
+    if model_state is not None:
+        nz_active = np.ascontiguousarray(np.asarray(nz_rows, dtype=np.int64).reshape(-1), dtype=np.int64)
+        nz_beta_std = np.ascontiguousarray(np.asarray(nz_betas, dtype=np.float64).reshape(-1), dtype=np.float64)
+        if int(nz_active.size) > 0:
+            sub = np.asarray(x_tr[nz_active], dtype=np.float64)
+            fin = np.isfinite(sub)
+            cnt = np.sum(fin, axis=1, dtype=np.int64)
+            sub_sum = np.sum(np.where(fin, sub, 0.0), axis=1, dtype=np.float64)
+            nz_mean = np.divide(
+                sub_sum,
+                cnt,
+                out=np.zeros_like(sub_sum, dtype=np.float64),
+                where=cnt > 0,
+            )
+            sub_c = np.where(fin, sub - nz_mean[:, None], 0.0)
+            var = np.mean(sub_c * sub_c, axis=1, dtype=np.float64)
+            nz_inv_sd = np.where(
+                (cnt > 0) & np.isfinite(var) & (var > 1e-12),
+                1.0 / np.sqrt(np.maximum(var, 1e-12)),
+                0.0,
+            ).astype(np.float64)
+        else:
+            nz_mean = np.zeros((0,), dtype=np.float64)
+            nz_inv_sd = np.zeros((0,), dtype=np.float64)
+        beta_full = np.zeros((int(n_markers),), dtype=np.float64)
+        if int(nz_active.size) > 0:
+            beta_full[nz_active] = nz_beta_std * nz_inv_sd
+        row_mean_f32 = _compute_dense_row_means_f32(x_tr)
+        model_state.clear()
+        model_state.update(
+            {
+                "kind": "rust_ml_native",
+                "subkind": "sparse_linear",
+                "method": "ENET",
+                "format_version": 1,
+                "n_markers": int(n_markers),
+                "packed": False,
+                "standardized": False,
+                "pve": float(pve),
+                "params": {"alpha": float(alpha_val), "l1_ratio": float(l1_val)},
+                "alpha": float(y_mean_val),
+                "nz_indices": nz_active,
+                "nz_beta_std": nz_beta_std,
+                "nz_mean": nz_mean,
+                "nz_inv_sd": nz_inv_sd,
+                "row_mean": row_mean_f32,
+                "beta": beta_full,
+                "effect_kind": "signed_beta",
+            }
+        )
+
     return yhat_tr.reshape(-1, 1), yhat_te_arr.reshape(-1, 1), float(pve)
 
 
@@ -1277,6 +1750,7 @@ def fit_predict_gbdt_packed(
     n_jobs: int,
     jxrs: typing.Any,
     meta_helper: typing.Callable[..., tuple],
+    model_state: dict[str, typing.Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     tr_g = np.ascontiguousarray(np.asarray(train_global_indices, dtype=np.int64).reshape(-1), dtype=np.int64)
     te_g = np.ascontiguousarray(np.asarray(test_global_indices, dtype=np.int64).reshape(-1), dtype=np.int64)
@@ -1292,7 +1766,11 @@ def fit_predict_gbdt_packed(
     n_markers_active = int(np.asarray(row_source_indices_arg).reshape(-1).size)
 
     pve = float("nan")
-    if params is None and hasattr(jxrs, "gs_gbdt_tune_and_fit_predict_bed_f64"):
+    if (
+        model_state is None
+        and params is None
+        and hasattr(jxrs, "gs_gbdt_tune_and_fit_predict_bed_f64")
+    ):
         folds = max(2, min(int(cv_folds), max(2, int(tr_g.size))))
         screen_k, mem_budget_bytes = _resolve_gbdt_budget_and_screen_k(
             int(tr_g.size),
@@ -1357,33 +1835,113 @@ def fit_predict_gbdt_packed(
         lr_val = float(params.get("learning_rate", 0.05))
         max_depth = int(params.get("max_depth", 3))
         l2_val = float(params.get("l2_regularization", params.get("reg_lambda", 10.0)))
-        (
-            yhat_tr_full,
-            yhat_te,
-            _used_rows,
-            _used_imp,
-            _y_mean,
-            _trees_used,
-            _backend_tag,
-        ) = jxrs.gs_gbdt_fit_predict_bed_f64(
-            source_prefix,
-            row_source_indices_arg,
-            row_flip_arg,
-            tr_g,
-            te_g,
-            y,
-            n_trees=max(1, n_trees),
-            learning_rate=lr_val,
-            max_depth=max(1, max_depth),
-            reg_lambda=max(0.0, l2_val),
-            min_child_samples=20,
-            subsample=0.8,
-            colsample_bytree=0.5,
-            screen_k=int(screen_k),
-            seed=int(seed),
-            threads=max(1, int(n_jobs)),
-            mem_budget_bytes=int(mem_budget_bytes),
-        )
+        if model_state is not None:
+            (
+                (
+                    yhat_tr_full,
+                    yhat_te,
+                    used_rows,
+                    used_imp,
+                    y_mean_val,
+                    trees_used,
+                    _backend_tag,
+                ),
+                (
+                    tree_offsets,
+                    node_is_leaf,
+                    node_feat,
+                    node_left,
+                    node_right,
+                    node_value,
+                    node_dosage_mask,
+                ),
+            ) = jxrs.gs_gbdt_fit_export_bed_f64(
+                source_prefix,
+                row_source_indices_arg,
+                row_flip_arg,
+                tr_g,
+                te_g,
+                y,
+                n_trees=max(1, n_trees),
+                learning_rate=lr_val,
+                max_depth=max(1, max_depth),
+                reg_lambda=max(0.0, l2_val),
+                min_child_samples=20,
+                subsample=0.8,
+                colsample_bytree=0.5,
+                screen_k=int(screen_k),
+                seed=int(seed),
+                threads=max(1, int(n_jobs)),
+                mem_budget_bytes=int(mem_budget_bytes),
+            )
+            imp_full = np.zeros((int(n_markers_active),), dtype=np.float64)
+            u_rows = np.asarray(used_rows, dtype=np.int64).reshape(-1)
+            u_imp = np.asarray(used_imp, dtype=np.float64).reshape(-1)
+            if int(u_rows.size) > 0:
+                valid_u = (u_rows >= 0) & (u_rows < int(n_markers_active))
+                imp_full[u_rows[valid_u]] = u_imp[valid_u]
+            if not np.isfinite(pve) and int(yhat_tr_full.size) == int(y.size) and int(y.size) >= 2:
+                pve, _, _ = _safe_metrics(y, np.asarray(yhat_tr_full, dtype=np.float64))
+            model_state.clear()
+            model_state.update(
+                {
+                    "kind": "rust_ml_native",
+                    "subkind": "gbdt_trees",
+                    "method": "GBDT",
+                    "format_version": 1,
+                    "n_markers": int(n_markers_active),
+                    "packed": True,
+                    "standardized": False,
+                    "pve": float(pve),
+                    "params": {
+                        "n_trees": int(trees_used),
+                        "learning_rate": float(lr_val),
+                        "max_depth": int(max_depth),
+                        "l2_regularization": float(l2_val),
+                    },
+                    "y_mean": float(y_mean_val),
+                    # Packed GBDT bakes learning_rate into leaf values.
+                    "learning_rate": 1.0,
+                    "tree_mode": "packed_dosage_mask",
+                    "tree_offsets": np.ascontiguousarray(np.asarray(tree_offsets, dtype=np.int32)),
+                    "node_is_leaf": np.ascontiguousarray(np.asarray(node_is_leaf, dtype=np.uint8)),
+                    "node_feat": np.ascontiguousarray(np.asarray(node_feat, dtype=np.int32)),
+                    "node_left": np.ascontiguousarray(np.asarray(node_left, dtype=np.int32)),
+                    "node_right": np.ascontiguousarray(np.asarray(node_right, dtype=np.int32)),
+                    "node_value": np.ascontiguousarray(np.asarray(node_value, dtype=np.float64)),
+                    "node_dosage_mask": np.ascontiguousarray(np.asarray(node_dosage_mask, dtype=np.uint8)),
+                    "importance": imp_full,
+                    "effect_kind": "importance",
+                }
+            )
+        else:
+            (
+                yhat_tr_full,
+                yhat_te,
+                _used_rows,
+                _used_imp,
+                _y_mean,
+                _trees_used,
+                _backend_tag,
+            ) = jxrs.gs_gbdt_fit_predict_bed_f64(
+                source_prefix,
+                row_source_indices_arg,
+                row_flip_arg,
+                tr_g,
+                te_g,
+                y,
+                n_trees=max(1, n_trees),
+                learning_rate=lr_val,
+                max_depth=max(1, max_depth),
+                reg_lambda=max(0.0, l2_val),
+                min_child_samples=20,
+                subsample=0.8,
+                colsample_bytree=0.5,
+                screen_k=int(screen_k),
+                seed=int(seed),
+                threads=max(1, int(n_jobs)),
+                mem_budget_bytes=int(mem_budget_bytes),
+            )
 
     if need_train_pred:
         yhat_tr_arr = np.asarray(yhat_tr_full, dtype=np.float64).reshape(-1)
@@ -1497,6 +2055,7 @@ def fit_predict_gbdt_from_dense(
     seed: int,
     n_jobs: int,
     jxrs: typing.Any,
+    model_state: dict[str, typing.Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     x_tr = np.ascontiguousarray(np.asarray(Xtrain, dtype=np.float32), dtype=np.float32)
     if x_tr.ndim != 2:
@@ -1543,7 +2102,11 @@ def fit_predict_gbdt_from_dense(
         }
 
     pve = float("nan")
-    if effective_params is None and hasattr(jxrs, "gs_gbdt_tune_and_fit_predict_dense_f64"):
+    if (
+        model_state is None
+        and effective_params is None
+        and hasattr(jxrs, "gs_gbdt_tune_and_fit_predict_dense_f64")
+    ):
         folds = max(2, min(int(cv_folds), max(2, n_train)))
         screen_k, mem_budget_bytes = _resolve_dense_gbdt_budget_and_screen_k(
             n_train,
@@ -1632,31 +2195,112 @@ def fit_predict_gbdt_from_dense(
         l2_val = float(
             effective_params.get("l2_regularization", effective_params.get("reg_lambda", 10.0))
         )
-        (
-            yhat_tr_full,
-            yhat_te,
-            _used_rows,
-            _used_imp,
-            _y_mean,
-            _trees_used,
-            _backend_tag,
-        ) = jxrs.gs_gbdt_fit_predict_dense_f64(
-            x_tr,
-            x_te,
-            y,
-            n_trees=max(1, n_trees),
-            learning_rate=lr_val,
-            max_depth=max(1, max_depth),
-            reg_lambda=max(0.0, l2_val),
-            min_child_samples=20,
-            subsample=0.8,
-            colsample_bytree=0.5,
-            screen_k=int(screen_k),
-            max_bins=int(max_bins),
-            seed=int(seed),
-            threads=max(1, int(n_jobs)),
-            mem_budget_bytes=int(mem_budget_bytes),
-        )
+        if model_state is not None:
+            (
+                (
+                    yhat_tr_full,
+                    yhat_te,
+                    used_rows,
+                    used_imp,
+                    y_mean_val,
+                    trees_used,
+                    _backend_tag,
+                ),
+                (
+                    tree_offsets,
+                    node_is_leaf,
+                    node_feat,
+                    node_left,
+                    node_right,
+                    node_value,
+                    node_threshold,
+                    node_missing_left,
+                ),
+            ) = jxrs.gs_gbdt_fit_export_dense_f64(
+                x_tr,
+                x_te,
+                y,
+                n_trees=max(1, n_trees),
+                learning_rate=lr_val,
+                max_depth=max(1, max_depth),
+                reg_lambda=max(0.0, l2_val),
+                min_child_samples=20,
+                subsample=0.8,
+                colsample_bytree=0.5,
+                screen_k=int(screen_k),
+                max_bins=int(max_bins),
+                seed=int(seed),
+                threads=max(1, int(n_jobs)),
+                mem_budget_bytes=int(mem_budget_bytes),
+            )
+            imp_full = np.zeros((int(n_markers),), dtype=np.float64)
+            u_rows = np.asarray(used_rows, dtype=np.int64).reshape(-1)
+            u_imp = np.asarray(used_imp, dtype=np.float64).reshape(-1)
+            if int(u_rows.size) > 0:
+                valid_u = (u_rows >= 0) & (u_rows < int(n_markers))
+                imp_full[u_rows[valid_u]] = u_imp[valid_u]
+            if not np.isfinite(pve) and int(yhat_tr_full.size) == int(y.size) and int(y.size) >= 2:
+                pve, _, _ = _safe_metrics(y, np.asarray(yhat_tr_full, dtype=np.float64))
+            row_mean_f32 = _compute_dense_row_means_f32(x_tr)
+            model_state.clear()
+            model_state.update(
+                {
+                    "kind": "rust_ml_native",
+                    "subkind": "gbdt_trees",
+                    "method": "GBDT",
+                    "format_version": 1,
+                    "n_markers": int(n_markers),
+                    "packed": False,
+                    "standardized": False,
+                    "pve": float(pve),
+                    "params": {
+                        "n_trees": int(trees_used),
+                        "learning_rate": float(lr_val),
+                        "max_depth": int(max_depth),
+                        "l2_regularization": float(l2_val),
+                    },
+                    "y_mean": float(y_mean_val),
+                    "learning_rate": float(lr_val),
+                    "tree_mode": "dense_threshold",
+                    "tree_offsets": np.ascontiguousarray(np.asarray(tree_offsets, dtype=np.int32)),
+                    "node_is_leaf": np.ascontiguousarray(np.asarray(node_is_leaf, dtype=np.uint8)),
+                    "node_feat": np.ascontiguousarray(np.asarray(node_feat, dtype=np.int32)),
+                    "node_left": np.ascontiguousarray(np.asarray(node_left, dtype=np.int32)),
+                    "node_right": np.ascontiguousarray(np.asarray(node_right, dtype=np.int32)),
+                    "node_value": np.ascontiguousarray(np.asarray(node_value, dtype=np.float64)),
+                    "node_threshold": np.ascontiguousarray(np.asarray(node_threshold, dtype=np.float32)),
+                    "node_missing_left": np.ascontiguousarray(np.asarray(node_missing_left, dtype=np.uint8)),
+                    "row_mean": row_mean_f32,
+                    "importance": imp_full,
+                    "effect_kind": "importance",
+                }
+            )
+        else:
+            (
+                yhat_tr_full,
+                yhat_te,
+                _used_rows,
+                _used_imp,
+                _y_mean,
+                _trees_used,
+                _backend_tag,
+            ) = jxrs.gs_gbdt_fit_predict_dense_f64(
+                x_tr,
+                x_te,
+                y,
+                n_trees=max(1, n_trees),
+                learning_rate=lr_val,
+                max_depth=max(1, max_depth),
+                reg_lambda=max(0.0, l2_val),
+                min_child_samples=20,
+                subsample=0.8,
+                colsample_bytree=0.5,
+                screen_k=int(screen_k),
+                max_bins=int(max_bins),
+                seed=int(seed),
+                threads=max(1, int(n_jobs)),
+                mem_budget_bytes=int(mem_budget_bytes),
+            )
 
     if need_train_pred:
         yhat_tr_arr = np.asarray(yhat_tr_full, dtype=np.float64).reshape(-1)
@@ -1677,3 +2321,181 @@ def fit_predict_gbdt_from_dense(
     if not np.isfinite(pve) and int(yhat_tr_full.size) == int(y.size) and int(y.size) >= 2:
         pve, _, _ = _safe_metrics(y, np.asarray(yhat_tr_full, dtype=np.float64))
     return yhat_tr.reshape(-1, 1), yhat_te_arr.reshape(-1, 1), float(pve)
+
+
+def predict_native_ml_from_state(
+    model_state: dict[str, typing.Any],
+    dense_matrix: np.ndarray,
+    *,
+    jxrs: typing.Any = None,
+    threads: int = 0,
+    chunk_rows: int = 2048,
+) -> np.ndarray:
+    """Predict from a native `kind='rust_ml_native'` model_state with zero sklearn dependency."""
+    x = np.asarray(dense_matrix)
+    if x.ndim != 2:
+        raise ValueError(f"Native ML predict expects 2D (markers x samples) matrix, got {x.shape}.")
+    n_markers_mat = int(x.shape[0])
+    n_new = int(x.shape[1])
+    n_markers_expected = int(model_state.get("n_markers", n_markers_mat))
+    if n_markers_mat != n_markers_expected:
+        raise ValueError(
+            f"Native ML marker mismatch: matrix m={n_markers_mat} vs model m={n_markers_expected}."
+        )
+    if n_new == 0:
+        return np.zeros((0, 1), dtype=np.float64)
+
+    subkind = str(model_state.get("subkind", "")).strip().lower()
+    step = max(1, int(chunk_rows))
+
+    if subkind == "sparse_linear":
+        alpha = float(model_state.get("alpha", 0.0))
+        nz_idx = np.asarray(model_state.get("nz_indices", np.zeros((0,), dtype=np.int64)), dtype=np.int64).reshape(-1)
+        nz_beta_std = np.asarray(model_state.get("nz_beta_std", np.zeros((0,), dtype=np.float64)), dtype=np.float64).reshape(-1)
+        nz_mean = np.asarray(model_state.get("nz_mean", np.zeros((0,), dtype=np.float64)), dtype=np.float64).reshape(-1)
+        nz_inv_sd = np.asarray(model_state.get("nz_inv_sd", np.zeros((0,), dtype=np.float64)), dtype=np.float64).reshape(-1)
+        pred = np.full((n_new,), alpha, dtype=np.float64)
+        if int(nz_idx.size) > 0:
+            x_sub = np.asarray(x[nz_idx], dtype=np.float64)
+            fin = np.isfinite(x_sub)
+            z_sub = np.where(fin, x_sub - nz_mean[:, None], 0.0) * nz_inv_sd[:, None]
+            pred += np.asarray(z_sub.T @ nz_beta_std, dtype=np.float64).reshape(-1)
+        return pred.reshape(-1, 1)
+
+    if subkind == "dense_linear":
+        alpha = float(model_state.get("alpha", 0.0))
+        beta_std = np.asarray(model_state.get("beta_std", np.zeros((0,), dtype=np.float64)), dtype=np.float64).reshape(-1)
+        row_mean = np.asarray(model_state.get("row_mean", np.zeros((0,), dtype=np.float32)), dtype=np.float64).reshape(-1)
+        row_inv_sd = np.asarray(model_state.get("row_inv_sd", np.zeros((0,), dtype=np.float32)), dtype=np.float64).reshape(-1)
+        if int(beta_std.size) != n_markers_expected:
+            raise ValueError(
+                f"Native dense_linear beta_std mismatch: {beta_std.size} vs {n_markers_expected}."
+            )
+        pred = np.full((n_new,), alpha, dtype=np.float64)
+        for st in range(0, n_markers_expected, step):
+            ed = min(st + step, n_markers_expected)
+            x_blk = np.asarray(x[st:ed], dtype=np.float64)
+            fin = np.isfinite(x_blk)
+            z_blk = np.where(fin, x_blk - row_mean[st:ed, None], 0.0) * row_inv_sd[st:ed, None]
+            pred += np.asarray(z_blk.T @ beta_std[st:ed], dtype=np.float64).reshape(-1)
+        return pred.reshape(-1, 1)
+
+    if subkind == "rbf_kernel":
+        intercept = float(model_state.get("intercept", 0.0))
+        gamma_scaled = float(model_state.get("gamma_scaled", 1.0))
+        dual_coef = np.asarray(model_state.get("dual_coef", np.zeros((0,), dtype=np.float64)), dtype=np.float64).reshape(-1)
+        ref_diag = np.asarray(model_state.get("ref_diag", np.zeros((0,), dtype=np.float64)), dtype=np.float64).reshape(-1)
+        n_ref = int(model_state.get("n_ref", int(dual_coef.size)))
+        gram_scale = float(model_state.get("gram_scale", float(max(1, n_markers_expected))))
+        if n_ref == 0 or int(dual_coef.size) == 0 or gram_scale <= 0.0:
+            return np.full((n_new, 1), intercept, dtype=np.float64)
+        row_mean = np.asarray(model_state.get("row_mean", np.zeros((0,), dtype=np.float32)), dtype=np.float64).reshape(-1)
+        row_inv_sd = np.asarray(model_state.get("row_inv_sd", np.zeros((0,), dtype=np.float32)), dtype=np.float64).reshape(-1)
+        ref_encoding = str(model_state.get("ref_encoding", "")).strip().lower()
+
+        new_diag = np.zeros((n_new,), dtype=np.float64)
+        cross_gram = np.zeros((n_new, n_ref), dtype=np.float64)
+
+        if ref_encoding == "packed_2bit":
+            ref_packed = np.asarray(model_state["ref_packed_2bit"], dtype=np.uint8)
+            if ref_packed.ndim != 2 or int(ref_packed.shape[0]) != n_markers_expected:
+                raise ValueError(
+                    f"Native rbf_kernel ref_packed_2bit shape mismatch: {ref_packed.shape} vs m={n_markers_expected}."
+                )
+            for st in range(0, n_markers_expected, step):
+                ed = min(st + step, n_markers_expected)
+                m_blk = row_mean[st:ed]
+                s_blk = row_inv_sd[st:ed]
+                x_blk = np.asarray(x[st:ed], dtype=np.float64)
+                fin = np.isfinite(x_blk)
+                z_new = np.where(fin, x_blk - m_blk[:, None], 0.0) * s_blk[:, None]
+
+                p_blk = ref_packed[st:ed]
+                b = int(ed - st)
+                bps = int(p_blk.shape[1])
+                codes = np.empty((b, bps * 4), dtype=np.uint8)
+                codes[:, 0::4] = p_blk & np.uint8(3)
+                codes[:, 1::4] = (p_blk >> np.uint8(2)) & np.uint8(3)
+                codes[:, 2::4] = (p_blk >> np.uint8(4)) & np.uint8(3)
+                codes[:, 3::4] = (p_blk >> np.uint8(6)) & np.uint8(3)
+                codes = codes[:, :n_ref]
+
+                lut = np.empty((b, 4), dtype=np.float64)
+                lut[:, 0] = -m_blk * s_blk
+                lut[:, 1] = 0.0
+                lut[:, 2] = (1.0 - m_blk) * s_blk
+                lut[:, 3] = (2.0 - m_blk) * s_blk
+                z_ref = np.take_along_axis(lut, codes, axis=1)
+
+                new_diag += np.sum(z_new * z_new, axis=0, dtype=np.float64)
+                cross_gram += z_new.T @ z_ref
+        elif ref_encoding == "dense_z_f32":
+            valid_rows = np.asarray(model_state["valid_rows"], dtype=np.int64).reshape(-1)
+            ref_z = np.asarray(model_state["ref_z"], dtype=np.float32)
+            m_valid = int(valid_rows.size)
+            if m_valid == 0:
+                return np.full((n_new, 1), intercept, dtype=np.float64)
+            if ref_z.ndim != 2 or int(ref_z.shape[0]) != m_valid or int(ref_z.shape[1]) != n_ref:
+                raise ValueError(
+                    f"Native rbf_kernel ref_z shape mismatch: {ref_z.shape} vs ({m_valid}, {n_ref})."
+                )
+            for st in range(0, m_valid, step):
+                ed = min(st + step, m_valid)
+                idx_blk = valid_rows[st:ed]
+                m_blk = row_mean[idx_blk]
+                s_blk = row_inv_sd[idx_blk]
+                x_blk = np.asarray(x[idx_blk], dtype=np.float64)
+                fin = np.isfinite(x_blk)
+                z_new = np.where(fin, x_blk - m_blk[:, None], 0.0) * s_blk[:, None]
+                z_ref = np.asarray(ref_z[st:ed], dtype=np.float64)
+                new_diag += np.sum(z_new * z_new, axis=0, dtype=np.float64)
+                cross_gram += z_new.T @ z_ref
+        else:
+            raise ValueError(f"Unsupported native rbf_kernel ref_encoding: {ref_encoding!r}")
+
+        inv_scale = 1.0 / gram_scale
+        new_diag *= inv_scale
+        cross_gram *= inv_scale
+        d2 = np.maximum(new_diag[:, None] + ref_diag[None, :] - 2.0 * cross_gram, 0.0)
+        k_new = np.exp(-gamma_scaled * d2)
+        pred = intercept + np.asarray(k_new @ dual_coef, dtype=np.float64).reshape(-1)
+        return pred.reshape(-1, 1)
+
+    if subkind == "gbdt_trees":
+        if jxrs is None or not hasattr(jxrs, "gs_gbdt_predict_exported_f64"):
+            raise RuntimeError(
+                "Rust backend missing gs_gbdt_predict_exported_f64 export. Please rebuild JanusX."
+            )
+        x_f32 = np.ascontiguousarray(np.asarray(x, dtype=np.float32), dtype=np.float32)
+        tree_mode = str(model_state.get("tree_mode", "")).strip()
+        pred = jxrs.gs_gbdt_predict_exported_f64(
+            x_f32,
+            float(model_state.get("y_mean", 0.0)),
+            float(model_state.get("learning_rate", 1.0)),
+            tree_mode,
+            np.ascontiguousarray(np.asarray(model_state["tree_offsets"], dtype=np.int32)),
+            np.ascontiguousarray(np.asarray(model_state["node_is_leaf"], dtype=np.uint8)),
+            np.ascontiguousarray(np.asarray(model_state["node_feat"], dtype=np.int32)),
+            np.ascontiguousarray(np.asarray(model_state["node_left"], dtype=np.int32)),
+            np.ascontiguousarray(np.asarray(model_state["node_right"], dtype=np.int32)),
+            np.ascontiguousarray(np.asarray(model_state["node_value"], dtype=np.float64)),
+            node_threshold=(
+                np.ascontiguousarray(np.asarray(model_state["node_threshold"], dtype=np.float32))
+                if model_state.get("node_threshold", None) is not None
+                else None
+            ),
+            node_missing_left=(
+                np.ascontiguousarray(np.asarray(model_state["node_missing_left"], dtype=np.uint8))
+                if model_state.get("node_missing_left", None) is not None
+                else None
+            ),
+            node_dosage_mask=(
+                np.ascontiguousarray(np.asarray(model_state["node_dosage_mask"], dtype=np.uint8))
+                if model_state.get("node_dosage_mask", None) is not None
+                else None
+            ),
+            threads=max(0, int(threads)),
+        )
+        return np.asarray(pred, dtype=np.float64).reshape(-1, 1)
+
+    raise ValueError(f"Unsupported native ML subkind: {subkind!r}")

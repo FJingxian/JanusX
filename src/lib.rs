@@ -256,13 +256,15 @@ use gs_enet::{
     gs_enet_tune_and_fit_predict_dense_f64,
 };
 use gs_gbdt::{
-    gs_gbdt_cv_tune_bed_f64, gs_gbdt_fit_predict_bed_f64, gs_gbdt_tune_and_fit_predict_bed_f64,
+    gs_gbdt_cv_tune_bed_f64, gs_gbdt_fit_export_bed_f64, gs_gbdt_fit_predict_bed_f64,
+    gs_gbdt_tune_and_fit_predict_bed_f64,
 };
 use gs_gbdt_dense::{
-    gs_gbdt_cv_tune_dense_f64, gs_gbdt_fit_predict_dense_f64,
-    gs_gbdt_tune_and_fit_predict_dense_f64,
+    gs_gbdt_cv_tune_dense_f64, gs_gbdt_fit_export_dense_f64, gs_gbdt_fit_predict_dense_f64,
+    gs_gbdt_predict_exported_f64, gs_gbdt_tune_and_fit_predict_dense_f64,
 };
 use gs_ml::{
+    gs_bed_extract_rows_stats_and_packed_u8, gs_bed_standardized_ztv_f64,
     gs_kpls_cv_tune_from_gram_f64, gs_kpls_fit_predict_from_gram_f64,
     gs_krr_cv_tune_from_gram_f64, gs_krr_fit_predict_from_gram_f64,
     gs_rbf_kernel_from_gram_f64, gs_svm_cv_tune_from_gram_f64,
@@ -933,6 +935,8 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(gs_kpls_cv_tune_from_gram_f64, m)?)?;
     m.add_function(wrap_pyfunction!(gs_svm_fit_predict_from_gram_f64, m)?)?;
     m.add_function(wrap_pyfunction!(gs_svm_cv_tune_from_gram_f64, m)?)?;
+    m.add_function(wrap_pyfunction!(gs_bed_extract_rows_stats_and_packed_u8, m)?)?;
+    m.add_function(wrap_pyfunction!(gs_bed_standardized_ztv_f64, m)?)?;
     m.add_function(wrap_pyfunction!(gs_enet_cv_tune_bed_f64, m)?)?;
     m.add_function(wrap_pyfunction!(gs_enet_fit_predict_bed_f64, m)?)?;
     m.add_function(wrap_pyfunction!(gs_enet_tune_and_fit_predict_bed_f64, m)?)?;
@@ -941,10 +945,13 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(gs_enet_tune_and_fit_predict_dense_f64, m)?)?;
     m.add_function(wrap_pyfunction!(gs_gbdt_cv_tune_bed_f64, m)?)?;
     m.add_function(wrap_pyfunction!(gs_gbdt_fit_predict_bed_f64, m)?)?;
+    m.add_function(wrap_pyfunction!(gs_gbdt_fit_export_bed_f64, m)?)?;
     m.add_function(wrap_pyfunction!(gs_gbdt_tune_and_fit_predict_bed_f64, m)?)?;
     m.add_function(wrap_pyfunction!(gs_gbdt_cv_tune_dense_f64, m)?)?;
     m.add_function(wrap_pyfunction!(gs_gbdt_fit_predict_dense_f64, m)?)?;
+    m.add_function(wrap_pyfunction!(gs_gbdt_fit_export_dense_f64, m)?)?;
     m.add_function(wrap_pyfunction!(gs_gbdt_tune_and_fit_predict_dense_f64, m)?)?;
+    m.add_function(wrap_pyfunction!(gs_gbdt_predict_exported_f64, m)?)?;
     m.add_function(wrap_pyfunction!(gstats_bed_site_stats, m)?)?;
     m.add_function(wrap_pyfunction!(gstats_bed_joint_stats, m)?)?;
     m.add_function(wrap_pyfunction!(gstats_bed_individual_stats, m)?)?;

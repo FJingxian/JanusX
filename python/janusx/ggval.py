@@ -127,7 +127,7 @@ def _is_ml_gs_subcommand(cmd: list[str]) -> bool:
     sub = str(cmd[1]).strip().lower()
     if prog not in {"jx", "janusx"} or sub != "gs":
         return False
-    ml_flags = {"-RF", "--RF", "-ET", "--ET", "-GBDT", "--GBDT", "-XGB", "--XGB", "-SVM", "--SVM", "-ENET", "--ENET"}
+    ml_flags = {"-GBDT", "--GBDT", "-SVM", "--SVM", "-ENET", "--ENET", "-PLS", "--PLS", "-KRR", "--KRR"}
     return any(str(tok) in ml_flags for tok in cmd[2:])
 
 
@@ -1616,8 +1616,8 @@ def run_gs_ml_suite(
     sim_prefix = paths["sim_prefix"]
     pheno_txt = paths["pheno_txt"]
 
-    step("GS-ML. Validate scikit-learn GS save-model/postgs compatibility")
-    for method_name in ["RF", "ENET"]:
+    step("GS-ML. Validate ML GS save-model/postgs compatibility")
+    for method_name in ["GBDT", "ENET"]:
         method_prefix = f"{GS_ML_PREFIX_NAME}_{method_name.lower()}"
         run(
             [

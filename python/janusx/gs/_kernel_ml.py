@@ -16,7 +16,7 @@ import warnings
 import numpy as np
 
 KERNEL_ML_METHODS: frozenset[str] = frozenset({"KRR", "SVM", "PLS"})
-PACKED_RUST_ML_METHODS: frozenset[str] = frozenset({"KRR", "SVM", "PLS", "ENET"})
+PACKED_RUST_ML_METHODS: frozenset[str] = frozenset({"KRR", "SVM", "PLS", "ENET", "GBDT"})
 
 
 def _env_enabled(name: str, default: bool = True) -> bool:
@@ -35,6 +35,14 @@ def rust_kernel_ml_available(method: str, jxrs: typing.Any) -> bool:
             jxrs is not None
             and hasattr(jxrs, "gs_enet_cv_tune_bed_f64")
             and hasattr(jxrs, "gs_enet_fit_predict_bed_f64")
+        )
+    if m == "GBDT":
+        if not _env_enabled("JX_GS_ML_GBDT_RUST", default=True):
+            return False
+        return bool(
+            jxrs is not None
+            and hasattr(jxrs, "gs_gbdt_cv_tune_bed_f64")
+            and hasattr(jxrs, "gs_gbdt_fit_predict_bed_f64")
         )
     if not _env_enabled("JX_GS_ML_KERNEL_RUST", default=True):
         return False
@@ -718,6 +726,303 @@ def fit_predict_enet_packed(
         warnings.warn(msg, RuntimeWarning, stacklevel=2)
         if _env_enabled("JX_GS_ENET_STRICT_CONVERGENCE", default=False):
             raise RuntimeError(msg)
+    if need_train_pred:
+        yhat_tr_arr = np.asarray(yhat_tr_full, dtype=np.float64).reshape(-1)
+        if train_pred_local_idx is None:
+            yhat_tr = yhat_tr_arr
+        elif int(train_pred_local_idx.size) == 0:
+            yhat_tr = np.zeros((0,), dtype=np.float64)
+        else:
+            yhat_tr = yhat_tr_arr[np.asarray(train_pred_local_idx, dtype=np.int64).reshape(-1)]
+    else:
+        yhat_tr = np.zeros((0,), dtype=np.float64)
+
+    yhat_te_arr = (
+        np.asarray(yhat_te, dtype=np.float64).reshape(-1)
+        if int(te_g.size) > 0
+        else np.zeros((0,), dtype=np.float64)
+    )
+    if not np.isfinite(pve) and int(yhat_tr_full.size) == int(y.size) and int(y.size) >= 2:
+        pve, _, _ = _safe_metrics(y, np.asarray(yhat_tr_full, dtype=np.float64))
+    return yhat_tr.reshape(-1, 1), yhat_te_arr.reshape(-1, 1), float(pve)
+
+
+def _resolve_gbdt_budget_and_screen_k(
+    n_train: int,
+    n_markers: int,
+    *,
+    n_rhs_cols: int = 1,
+) -> tuple[int, int]:
+    """Compute unified memory budget (bytes) and per-column 2-bit screen_k for Rust GBDT.
+
+    Always enforces memory limits even when JX_GS_GBDT_SCREEN_K is explicitly set, and
+    returns `(screen_k, budget_bytes)` so Rust enforces the exact same byte budget for
+    multi-fold candidate unions and inner CV working memory.
+    """
+    m = max(1, int(n_markers))
+    n = max(1, int(n_train))
+    k_rhs = max(1, int(n_rhs_cols))
+
+    budget_bytes: int | None = None
+    effective_avail: int | None = None
+    raw_mem_mb = str(os.getenv("JX_GS_GBDT_MEM_MB", "")).strip()
+    if raw_mem_mb:
+        try:
+            mb = float(raw_mem_mb)
+            if np.isfinite(mb) and mb > 0.0:
+                budget_bytes = max(1, int(round(mb * 1024.0 * 1024.0)))
+        except ValueError:
+            budget_bytes = None
+
+    if budget_bytes is None:
+        try:
+            from janusx.script._common.memory import detect_available_host_memory_bytes
+
+            avail_bytes, limit_bytes, rss_bytes = detect_available_host_memory_bytes()
+            if avail_bytes is not None:
+                effective_avail = max(0, int(avail_bytes))
+            if limit_bytes is not None and int(limit_bytes) > 0:
+                limit_avail = max(0, int(limit_bytes) - int(rss_bytes or 0))
+                effective_avail = (
+                    limit_avail
+                    if effective_avail is None
+                    else min(effective_avail, limit_avail)
+                )
+        except Exception:
+            effective_avail = None
+
+        if effective_avail is None:
+            budget_bytes = 128 * 1024 * 1024
+        else:
+            # Strictly respect 20% of available host RAM, capped at 256 MiB (no hard floor).
+            budget_bytes = min(256 * 1024 * 1024, int(effective_avail * 0.20))
+
+    # Each 2-bit packed SNP stores ((n_train + 3) // 4) bytes plus row metadata.
+    row_bytes = max(1, ((n + 3) // 4) + 48)
+    max_union_rows = min(m, int(budget_bytes // row_bytes))
+    min_required = min(m, 64)
+    if max_union_rows < min_required or (max_union_rows < m and max_union_rows < k_rhs):
+        avail_msg = (
+            f"{effective_avail / (1024 ** 2):.1f} MiB available"
+            if effective_avail is not None
+            else "unknown available RAM"
+        )
+        raise MemoryError(
+            f"Insufficient memory budget for GBDT 2-bit candidate matrix: n_train={n}, "
+            f"k_rhs={k_rhs}, row_bytes={row_bytes}, budget={budget_bytes / (1024 ** 2):.1f} MiB "
+            f"({avail_msg}), max_rows={max_union_rows} < min_required={max(min_required, min(m, k_rhs))}. "
+            "Reduce sample/marker size or set JX_GS_GBDT_MEM_MB explicitly."
+        )
+
+    per_col_mem_cap = m if max_union_rows >= m else (max_union_rows // k_rhs)
+
+    requested_k = min(m, 16_384)
+    raw_k = str(os.getenv("JX_GS_GBDT_SCREEN_K", "")).strip()
+    if raw_k:
+        try:
+            parsed_k = int(raw_k)
+            if parsed_k > 0:
+                requested_k = min(m, parsed_k)
+        except ValueError:
+            pass
+
+    screen_k = int(min(m, requested_k, per_col_mem_cap))
+    return screen_k, int(budget_bytes)
+
+
+def _resolve_gbdt_screen_k(n_train: int, n_markers: int, *, n_rhs_cols: int = 1) -> int:
+    """Compute memory-bounded 2-bit candidate screening width for Rust GBDT."""
+    screen_k, _ = _resolve_gbdt_budget_and_screen_k(
+        n_train,
+        n_markers,
+        n_rhs_cols=n_rhs_cols,
+    )
+    return screen_k
+
+
+def tune_gbdt_packed(
+    packed_ctx: dict[str, typing.Any],
+    train_global_indices: np.ndarray,
+    y_train: np.ndarray,
+    *,
+    cv_folds: int,
+    seed: int,
+    n_jobs: int,
+    jxrs: typing.Any,
+    meta_helper: typing.Callable[..., tuple],
+) -> dict[str, typing.Any]:
+    tr_g = np.ascontiguousarray(np.asarray(train_global_indices, dtype=np.int64).reshape(-1), dtype=np.int64)
+    y = np.ascontiguousarray(np.asarray(y_train, dtype=np.float64).reshape(-1), dtype=np.float64)
+    (
+        source_prefix,
+        _site_keep_arg,
+        row_source_indices_arg,
+        row_flip_arg,
+        _row_maf_arg,
+        _mmap_window_mb,
+    ) = meta_helper(packed_ctx, block_rows=4096)
+    folds = max(2, min(int(cv_folds), max(2, int(tr_g.size))))
+    n_markers_active = int(np.asarray(row_source_indices_arg).reshape(-1).size)
+    screen_k, mem_budget_bytes = _resolve_gbdt_budget_and_screen_k(
+        int(tr_g.size),
+        n_markers_active,
+        n_rhs_cols=folds,
+    )
+    best_trees, best_lr, best_depth, best_l2, br2, bp, brmse = jxrs.gs_gbdt_cv_tune_bed_f64(
+        source_prefix,
+        row_source_indices_arg,
+        row_flip_arg,
+        tr_g,
+        y,
+        max_depth_grid=None,
+        lr_grid=None,
+        l2_grid=None,
+        max_trees=300,
+        early_stopping_rounds=25,
+        min_child_samples=20,
+        subsample=0.8,
+        colsample_bytree=0.5,
+        cv_folds=int(folds),
+        screen_k=int(screen_k),
+        seed=int(seed),
+        threads=max(1, int(n_jobs)),
+        mem_budget_bytes=int(mem_budget_bytes),
+    )
+    return {
+        "params": {
+            "n_trees": int(best_trees),
+            "learning_rate": float(best_lr),
+            "max_depth": int(best_depth),
+            "l2_regularization": float(best_l2),
+        },
+        "pve": float(br2),
+        "best_metrics": {"r2": float(br2), "pearson": float(bp), "rmse": float(brmse)},
+        "backend": "rust_gpu_gbdt",
+    }
+
+
+def fit_predict_gbdt_packed(
+    packed_ctx: dict[str, typing.Any],
+    train_global_indices: np.ndarray,
+    test_global_indices: np.ndarray,
+    y_train: np.ndarray,
+    *,
+    params: dict[str, typing.Any] | None,
+    need_train_pred: bool,
+    train_pred_local_idx: np.ndarray | None,
+    cv_folds: int,
+    seed: int,
+    n_jobs: int,
+    jxrs: typing.Any,
+    meta_helper: typing.Callable[..., tuple],
+) -> tuple[np.ndarray, np.ndarray, float]:
+    tr_g = np.ascontiguousarray(np.asarray(train_global_indices, dtype=np.int64).reshape(-1), dtype=np.int64)
+    te_g = np.ascontiguousarray(np.asarray(test_global_indices, dtype=np.int64).reshape(-1), dtype=np.int64)
+    y = np.ascontiguousarray(np.asarray(y_train, dtype=np.float64).reshape(-1), dtype=np.float64)
+    (
+        source_prefix,
+        _site_keep_arg,
+        row_source_indices_arg,
+        row_flip_arg,
+        _row_maf_arg,
+        _mmap_window_mb,
+    ) = meta_helper(packed_ctx, block_rows=4096)
+    n_markers_active = int(np.asarray(row_source_indices_arg).reshape(-1).size)
+
+    pve = float("nan")
+    if params is None and hasattr(jxrs, "gs_gbdt_tune_and_fit_predict_bed_f64"):
+        folds = max(2, min(int(cv_folds), max(2, int(tr_g.size))))
+        screen_k, mem_budget_bytes = _resolve_gbdt_budget_and_screen_k(
+            int(tr_g.size),
+            n_markers_active,
+            n_rhs_cols=folds + 1,
+        )
+        (
+            yhat_tr_full,
+            yhat_te,
+            _used_rows,
+            _used_imp,
+            _y_mean,
+            _best_trees,
+            _best_lr,
+            _best_depth,
+            _best_l2,
+            pve_cv,
+            _backend_tag,
+        ) = jxrs.gs_gbdt_tune_and_fit_predict_bed_f64(
+            source_prefix,
+            row_source_indices_arg,
+            row_flip_arg,
+            tr_g,
+            te_g,
+            y,
+            max_depth_grid=None,
+            lr_grid=None,
+            l2_grid=None,
+            max_trees=300,
+            early_stopping_rounds=25,
+            min_child_samples=20,
+            subsample=0.8,
+            colsample_bytree=0.5,
+            cv_folds=int(folds),
+            screen_k=int(screen_k),
+            seed=int(seed),
+            threads=max(1, int(n_jobs)),
+            mem_budget_bytes=int(mem_budget_bytes),
+        )
+        pve = float(pve_cv)
+    else:
+        if params is None:
+            tuned = tune_gbdt_packed(
+                packed_ctx,
+                tr_g,
+                y,
+                cv_folds=int(cv_folds),
+                seed=int(seed),
+                n_jobs=max(1, int(n_jobs)),
+                jxrs=jxrs,
+                meta_helper=meta_helper,
+            )
+            params = dict(tuned["params"])
+            pve = float(tuned.get("pve", float("nan")))
+
+        screen_k, mem_budget_bytes = _resolve_gbdt_budget_and_screen_k(
+            int(tr_g.size),
+            n_markers_active,
+            n_rhs_cols=1,
+        )
+        n_trees = int(params.get("n_trees", params.get("max_iter", 150)))
+        lr_val = float(params.get("learning_rate", 0.05))
+        max_depth = int(params.get("max_depth", 3))
+        l2_val = float(params.get("l2_regularization", params.get("reg_lambda", 10.0)))
+        (
+            yhat_tr_full,
+            yhat_te,
+            _used_rows,
+            _used_imp,
+            _y_mean,
+            _trees_used,
+            _backend_tag,
+        ) = jxrs.gs_gbdt_fit_predict_bed_f64(
+            source_prefix,
+            row_source_indices_arg,
+            row_flip_arg,
+            tr_g,
+            te_g,
+            y,
+            n_trees=max(1, n_trees),
+            learning_rate=lr_val,
+            max_depth=max(1, max_depth),
+            reg_lambda=max(0.0, l2_val),
+            min_child_samples=20,
+            subsample=0.8,
+            colsample_bytree=0.5,
+            screen_k=int(screen_k),
+            seed=int(seed),
+            threads=max(1, int(n_jobs)),
+            mem_budget_bytes=int(mem_budget_bytes),
+        )
+
     if need_train_pred:
         yhat_tr_arr = np.asarray(yhat_tr_full, dtype=np.float64).reshape(-1)
         if train_pred_local_idx is None:

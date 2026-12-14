@@ -1318,14 +1318,14 @@ def build_test_cases(profile: str) -> list[CaseSpec]:
             rtol=5e-2,
         ),
         CaseSpec(
-            case_id="gs_rf",
+            case_id="gs_gbdt",
             module="gs",
             difficulty="standard",
-            description="GS Random Forest (`jx gs -RF -seed 42`)",
+            description="GS Histogram GBDT (`jx gs -GBDT -seed 42`)",
             build_args=lambda out, root, fx, t: [
                 "gs", "-bfile", str(fx["multi_bfile"]),
                 "-p", str(fx["base_pheno_na"]),
-                "-RF", "-seed", "42", "-o", str(out / "gs_rf"), "-t", str(t),
+                "-GBDT", "-seed", "42", "-o", str(out / "gs_gbdt"), "-t", str(t),
             ],
             expected_globs=["*.gebv.tsv", "summary.json"],
             stochastic=True,

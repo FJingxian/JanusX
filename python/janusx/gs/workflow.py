@@ -12,10 +12,7 @@ Supported models
   - BayesB : Bayesian variable selection model (via pyBLUP.bayes)
   - BayesC : Bayesian variable selection model with shared variance (via pyBLUP.bayes)
   - BayesR : Four-component Bayesian mixture model (via pyBLUP.bayes)
-  - RF     : Random forest regression with GS-oriented inner tuning
-  - ET     : Extra-trees regression with GS-oriented inner tuning
-  - GBDT   : Histogram gradient boosting regression with inner tuning
-  - XGB    : XGBoost regression with compact inner tuning
+  - GBDT   : Native 2-bit GPU/NPU histogram gradient boosting regression with inner tuning
   - SVM    : RBF-support vector regression with compact inner tuning
   - ENET   : ElasticNet regression with compact inner tuning
   - PLS    : Partial least-squares regression with compact component tuning
@@ -88,8 +85,10 @@ from ._kernel_ml import (
     can_use_packed_kernel_ml as _can_use_packed_kernel_ml,
     ensure_standardized_gram_for_packed_ctx as _ensure_standardized_gram_for_packed_ctx,
     fit_predict_enet_packed as _fit_predict_enet_packed,
+    fit_predict_gbdt_packed as _fit_predict_gbdt_packed,
     fit_predict_kernel_ml_from_gram as _fit_predict_kernel_ml_from_gram,
     tune_enet_packed as _tune_enet_packed,
+    tune_gbdt_packed as _tune_gbdt_packed,
     tune_kernel_ml_from_gram as _tune_kernel_ml_from_gram,
 )
 
@@ -294,10 +293,7 @@ except Exception:
 # ======================================================================
 
 _ML_METHOD_MAP: dict[str, str] = {
-    "RF": "rf",
-    "ET": "et",
     "GBDT": "gbdt",
-    "XGB": "xgb",
     "SVM": "svm",
     "ENET": "enet",
     "PLS": "pls",
@@ -8599,7 +8595,7 @@ def GSapi(
     Y: np.ndarray,
     Xtrain: typing.Any,
     Xtest: typing.Any,
-    method: typing.Literal["GBLUP", "rrBLUP", "BayesA", "BayesB", "BayesC", "BayesR", "RF", "ET", "GBDT", "XGB", "SVM", "ENET", "PLS", "KRR"],
+    method: typing.Literal["GBLUP", "rrBLUP", "BayesA", "BayesB", "BayesC", "BayesR", "GBDT", "SVM", "ENET", "PLS", "KRR"],
     n_jobs: int = 1,
     seed: int = 42,
     force_fast: bool = False,
@@ -8635,7 +8631,7 @@ def GSapi(
         Genotype matrix for training individuals, shape (m_markers, n_train).
     Xtest : np.ndarray
         Genotype matrix for test individuals, shape (m_markers, n_test).
-    method : {'GBLUP', 'rrBLUP', 'BayesA', 'BayesB', 'BayesC', 'BayesR', 'RF', 'ET', 'GBDT', 'XGB', 'SVM', 'ENET', 'PLS', 'KRR'}
+    method : {'GBLUP', 'rrBLUP', 'BayesA', 'BayesB', 'BayesC', 'BayesR', 'GBDT', 'SVM', 'ENET', 'PLS', 'KRR'}
         Prediction model.
     n_jobs : int, optional
         Thread count for ML models. Non-ML models currently ignore this setting.
@@ -11562,6 +11558,21 @@ def GSapi(
         te_g = np.ascontiguousarray(np.asarray(packed_test_indices, dtype=np.int64).reshape(-1), dtype=np.int64)
         if method == "ENET":
             return _fit_predict_enet_packed(
+                typing.cast(dict[str, typing.Any], Xtrain),
+                tr_g,
+                te_g,
+                np.asarray(Y, dtype=np.float64).reshape(-1),
+                params=ml_fixed_params,
+                need_train_pred=bool(need_train_pred),
+                train_pred_local_idx=train_pred_idx,
+                cv_folds=_mlgs_inner_cv(int(np.asarray(Y).reshape(-1).shape[0])),
+                seed=int(seed),
+                n_jobs=max(1, int(n_jobs)),
+                jxrs=_jxrs,
+                meta_helper=_packed_gblup_stream_metadata,
+            )
+        if method == "GBDT":
+            return _fit_predict_gbdt_packed(
                 typing.cast(dict[str, typing.Any], Xtrain),
                 tr_g,
                 te_g,
@@ -16017,10 +16028,7 @@ def _run_methods_parallel(
                 return rows
             params = dict(typing.cast(dict[str, typing.Any], tune.get("params", {})))
             key_pref = {
-                "RF": ["n_estimators", "max_features", "max_depth"],
-                "ET": ["n_estimators", "max_features", "max_depth"],
-                "GBDT": ["max_iter", "learning_rate", "max_depth"],
-                "XGB": ["n_estimators", "learning_rate", "max_depth"],
+                "GBDT": ["n_trees", "max_iter", "learning_rate", "max_depth", "l2_regularization"],
                 "SVM": ["C", "gamma", "epsilon"],
                 "ENET": ["alpha", "l1_ratio"],
                 "PLS": ["n_components"],
@@ -19930,7 +19938,7 @@ def parse_args(argv: typing.Optional[list[str]] = None):
             "jx gs -hmp geno.hmp.gz -p pheno.tsv -BLUP -cv 5",
             "jx gs -file geno_prefix -p pheno.tsv -BLUP -cv 5",
             "jx gs -bfile geno_prefix -p pheno.tsv -BLUP -cv 5",
-            "jx gs -vcf geno.vcf.gz -p pheno.tsv -RF -ET -GBDT -SVM -ENET -PLS -KRR -cv 5",
+            "jx gs -vcf geno.vcf.gz -p pheno.tsv -GBDT -SVM -ENET -PLS -KRR -cv 5",
             "jx gs -vcf geno.vcf.gz -p pheno.tsv -BLUP -BayesA -cv 5",
             "jx gs -h -dev",
         ]),
@@ -20042,31 +20050,10 @@ def parse_args(argv: typing.Optional[list[str]] = None):
         help="Use the four-component BayesR mixture model with default pi/gamma priors.",
     )
     model_group.add_argument(
-        "-RF", "--RF",
-        action="store_true",
-        default=False,
-        help="Use random forest genomic selection with compact inner tuning "
-             "(default: %(default)s).",
-    )
-    model_group.add_argument(
-        "-ET", "--ET",
-        action="store_true",
-        default=False,
-        help="Use extra-trees genomic selection with compact inner tuning "
-             "(default: %(default)s).",
-    )
-    model_group.add_argument(
         "-GBDT", "--GBDT",
         action="store_true",
         default=False,
-        help="Use histogram gradient boosting genomic selection with compact inner tuning "
-             "(default: %(default)s).",
-    )
-    model_group.add_argument(
-        "-XGB", "--XGB",
-        action="store_true",
-        default=False,
-        help="Use XGBoost genomic selection with compact inner tuning "
+        help="Use native 2-bit GPU/NPU histogram gradient boosting genomic selection with compact inner tuning "
              "(default: %(default)s).",
     )
     model_group.add_argument(
@@ -20552,10 +20539,7 @@ def parse_args(argv: typing.Optional[list[str]] = None):
             args.BayesB,
             args.BayesC,
             args.BayesR,
-            args.RF,
-            args.ET,
             args.GBDT,
-            args.XGB,
             args.SVM,
             args.ENET,
             args.PLS,
@@ -21767,10 +21751,7 @@ def _run_gs_pipeline_impl_body(
         pcg_requested = False
     packed_only_requested = bool(
         packed_model_requested
-        and (not bool(args.RF))
-        and (not bool(args.ET))
         and (not bool(args.GBDT))
-        and (not bool(args.XGB))
         and (not bool(args.SVM))
         and (not bool(args.ENET))
         and (not bool(args.PLS))
@@ -21881,14 +21862,8 @@ def _run_gs_pipeline_impl_body(
         methods.append("BayesC")
     if bayes_r_enabled:
         methods.append("BayesR")
-    if args.RF:
-        methods.append("RF")
-    if args.ET:
-        methods.append("ET")
     if args.GBDT:
         methods.append("GBDT")
-    if args.XGB:
-        methods.append("XGB")
     if args.SVM:
         methods.append("SVM")
     if args.ENET:
@@ -21961,7 +21936,7 @@ def _run_gs_pipeline_impl_body(
     if len(methods) == 0:
         logger.error(
             "No model selected. Use "
-            "--BLUP/--BayesA/--BayesB/--BayesC/--BayesR/--RF/--ET/--GBDT/--XGB/--SVM/--ENET/--PLS/--KRR "
+            "--BLUP/--BayesA/--BayesB/--BayesC/--BayesR/--GBDT/--SVM/--ENET/--PLS/--KRR "
             "or provide --model with discoverable *.jxmodel files."
         )
         raise SystemExit(1)
@@ -22004,7 +21979,7 @@ def _run_gs_pipeline_impl_body(
         if len(unsupported) > 0:
             logger.error(
                 "Loaded-model mode currently supports additive GBLUP, rrBLUP, "
-                "RF/ET/GBDT/XGB/SVM/ENET/PLS/KRR and BLUP inside TOP bundles. "
+                "GBDT/SVM/ENET/PLS/KRR and BLUP inside TOP bundles. "
                 "Unsupported: " + ", ".join(unsupported)
             )
             raise SystemExit(1)
@@ -22038,7 +22013,7 @@ def _run_gs_pipeline_impl_body(
     if top_enabled and (not model_mode) and (not hasattr(_jxrs, "top_fit_model")):
         logger.error("Rust backend missing top_fit_model export. Please rebuild JanusX.")
         raise SystemExit(1)
-    ml_methods = {"RF", "ET", "GBDT", "XGB", "SVM", "ENET", "PLS", "KRR"}
+    ml_methods = {"GBDT", "SVM", "ENET", "PLS", "KRR"}
 
     if any(m in ml_methods for m in methods):
         _ml_mod = _load_ml_module()
@@ -22053,7 +22028,7 @@ def _run_gs_pipeline_impl_body(
             )
             logger.warning(
                 format_missing_dependency_message(
-                    "Skip ML models (RF/ET/GBDT/SVM/ENET/PLS/KRR/XGB) because "
+                    "Skip ML models (GBDT/SVM/ENET/PLS/KRR) because "
                     + sklearn_state,
                     packages=("scikit-learn",),
                     extra="ml",
@@ -22061,23 +22036,6 @@ def _run_gs_pipeline_impl_body(
                 )
             )
             logger.warning("Skipped models: " + ", ".join(skipped_ml))
-
-        if ("XGB" in methods) and (not _ml_mod._HAS_XGBOOST):
-            methods = [m for m in methods if m != "XGB"]
-            xgboost_state = (
-                "xgboost is installed but failed to import, likely due to an ABI or "
-                "runtime-library mismatch."
-                if _ml_mod._XGBOOST_IMPORT_STATUS == "broken"
-                else "xgboost is unavailable."
-            )
-            logger.warning(
-                format_missing_dependency_message(
-                    "Skip model XGB because " + xgboost_state,
-                    packages=("xgboost",),
-                    extra="ml",
-                    original_error=_ml_mod._XGBOOST_IMPORT_ERROR,
-                )
-            )
 
     if len(methods) == 0:
         logger.error(
@@ -22132,12 +22090,17 @@ def _run_gs_pipeline_impl_body(
                     else:
                         solver_txt = "auto"
                 detail = f"solver={solver_txt}"
-            elif str(m) in {"RF", "ET", "GBDT", "XGB", "SVM", "ENET", "PLS", "KRR"}:
+            elif str(m) in {"GBDT", "SVM", "ENET", "PLS", "KRR"}:
                 detail = "compact tuning=on"
             elif str(m) in {"BayesA", "BayesB", "BayesC", "BayesR"}:
                 detail = "bayesian marker model"
             model_disp = _method_display_name(str(m))
-            if (not ibd_mode) and (_is_blup_method(str(m)) or _is_gblup_method(str(m)) or str(m) == "rrBLUP"):
+            if (not ibd_mode) and (
+                _is_blup_method(str(m))
+                or _is_gblup_method(str(m))
+                or str(m) == "rrBLUP"
+                or str(m) in _PACKED_RUST_ML_METHODS
+            ):
                 model_disp = format_gpu_device_tag(model_disp, opt_in=False)
             model_rows.append((f"{i}. {model_disp}", detail))
         memory_cfg = _format_gs_memory_cfg(

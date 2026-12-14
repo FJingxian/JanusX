@@ -2036,6 +2036,49 @@ fn apply_grm_to_mat_f32_fused_2bit_from_source_with_cap(
             crate::bed2bit_gpu::clear_shared_gpu_resident_cache();
 
             if let Some(ref fp) = source_fp_owned {
+                if allow_full {
+                    if let HeGrmSource::Windowed { matrix, .. } = source {
+                        if let Some(res_bed) = matrix.resident_packed_bed() {
+                            let (_, compact_ztz_gpu, _, _) =
+                                gpu_ctx.rsvd_resident_peaks(0, m, padded_n, n_rhs, false);
+                            let full_luts = &gpu_luts[..m.saturating_mul(4)];
+                            if let Some(mat) = gpu_ctx.try_create_packed_matrix_from_resident_nocopy(
+                                &res_bed,
+                                bps,
+                                row_source_indices,
+                                Some(full_luts),
+                                m,
+                                padded_n,
+                                compact_ztz_gpu,
+                            ) {
+                                let key = crate::bed2bit_gpu::SharedGpuResidentCacheKey {
+                                    backend_tag: gpu_ctx.backend_tag().to_string(),
+                                    source_fingerprint: fp.clone(),
+                                    bytes_per_snp: bps,
+                                    padded_n,
+                                    m_total: m,
+                                    resident_rows: m,
+                                    row_indices_digest:
+                                        crate::bed2bit_gpu::digest_u64_pair_opt_usize(
+                                            row_source_indices,
+                                        ),
+                                    luts_digest: crate::bed2bit_gpu::digest_u64_pair_f32(full_luts),
+                                };
+                                gpu_ctx.set_packed_matrix_dense_materialize(&mat, false);
+                                let mat_arc = Arc::new(mat);
+                                crate::bed2bit_gpu::store_shared_gpu_resident(
+                                    key,
+                                    Arc::clone(&mat_arc),
+                                );
+                                resident_mat = Some(mat_arc);
+                                resident_rows = m;
+                            }
+                        }
+                    }
+                }
+            }
+            if resident_mat.is_none() {
+            if let Some(ref fp) = source_fp_owned {
                 let full_packed_bytes = m.saturating_mul(bps);
                 let full_res_bytes =
                     (full_packed_bytes as u64).saturating_add((m as u64).saturating_mul(16));
@@ -2186,6 +2229,7 @@ fn apply_grm_to_mat_f32_fused_2bit_from_source_with_cap(
                         }
                     }
                 }
+            }
             }
         }
 

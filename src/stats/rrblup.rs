@@ -2335,7 +2335,27 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
                     // free memory on CUDA/Ascend.
                     clear_rrblup_gpu_resident_cache();
 
-                    let (target_rows, approve_dense) = if allow_full {
+                    let mut nocopy_resident: Option<crate::bed2bit_gpu::Bed2BitPackedMatrix> = None;
+                    if allow_full {
+                        if let RrblupPcgSource::Windowed { matrix, .. } = &source {
+                            if let Some(res_bed) = matrix.resident_packed_bed() {
+                                let (_, compact_ztz_gpu, _, _) =
+                                    ctx.rsvd_resident_peaks(0, m, padded_n, 1, false);
+                                nocopy_resident = ctx.try_create_packed_matrix_from_resident_nocopy(
+                                    &res_bed,
+                                    bytes_per_snp,
+                                    packed_row_indices,
+                                    Some(&gpu_luts[..m.saturating_mul(4)]),
+                                    m,
+                                    padded_n,
+                                    compact_ztz_gpu,
+                                );
+                            }
+                        }
+                    }
+                    let (target_rows, approve_dense) = if nocopy_resident.is_some() {
+                        (m, false)
+                    } else if allow_full {
                         let (_, dense_ztz_gpu, _, _) =
                             ctx.rsvd_resident_peaks(0, m, padded_n, 1, true);
                         let (_, compact_ztz_gpu, _, _) =
@@ -2407,7 +2427,8 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
                             }
                         });
                         let mut fresh_resident: Option<crate::bed2bit_gpu::Bed2BitPackedMatrix> =
-                            None;
+                            nocopy_resident;
+                        if fresh_resident.is_none() {
                         match &mut source {
                             RrblupPcgSource::Resident { packed_flat, .. } => {
                                 if target_rows == m {
@@ -2593,6 +2614,7 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
                                     }
                                 }
                             }
+                        }
                         }
                         if let Some(mat) = fresh_resident {
                             if target_rows < m && !ctx.packed_matrix_is_device_resident(&mat) {
@@ -11318,6 +11340,58 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
         clear_rrblup_gpu_resident_cache();
 
         if allow_full {
+            if let Some(res_bed) = matrix.resident_packed_bed() {
+                let mut cand_k = tasks.len().min(32);
+                while cand_k >= 1 {
+                    let (_, compact_ztz_gpu, _, _) =
+                        ctx.rsvd_resident_peaks(0, m, padded_n, cand_k, false);
+                    if let Some(mat) = ctx.try_create_packed_matrix_from_resident_nocopy(
+                        &res_bed,
+                        bytes_per_snp,
+                        packed_row_indices,
+                        Some(&gpu_luts[..m.saturating_mul(4)]),
+                        m,
+                        padded_n,
+                        compact_ztz_gpu,
+                    ) {
+                        ctx.set_packed_matrix_dense_materialize(&mat, false);
+                        let mat_arc = Arc::new(mat);
+                        if let Some(fp) = source_fp_owned.as_ref() {
+                            let cache_key = crate::bed2bit_gpu::SharedGpuResidentCacheKey {
+                                backend_tag: ctx.backend_tag().to_string(),
+                                source_fingerprint: fp.clone(),
+                                bytes_per_snp,
+                                padded_n,
+                                m_total: m,
+                                resident_rows: m,
+                                row_indices_digest: crate::bed2bit_gpu::digest_u64_pair_opt_usize(
+                                    packed_row_indices,
+                                ),
+                                luts_digest: crate::bed2bit_gpu::digest_u64_pair_f32(
+                                    &gpu_luts[..m.saturating_mul(4)],
+                                ),
+                            };
+                            crate::bed2bit_gpu::store_shared_gpu_resident(
+                                cache_key,
+                                Arc::clone(&mat_arc),
+                            );
+                        }
+                        planned_k = cand_k;
+                        target_rows = m;
+                        approve_dense = false;
+                        resident_arc = Some(mat_arc);
+                        resident_rows = m;
+                        break;
+                    }
+                    if cand_k == 1 {
+                        break;
+                    }
+                    cand_k = (cand_k / 2).max(1);
+                }
+            }
+        }
+
+        if resident_arc.is_none() && allow_full {
             let mut cand_k = tasks.len().min(32);
             while cand_k >= 1 {
                 let (_, dense_ztz_gpu, _, _) =

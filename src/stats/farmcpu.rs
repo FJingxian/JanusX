@@ -1257,6 +1257,15 @@ impl<'a> FarmcpuPackedSource<'a> {
         }
     }
 
+    pub(crate) fn resident_packed_bed(&self) -> Option<Arc<crate::gload::ResidentPackedBed>> {
+        match self {
+            Self::Slice { .. } => None,
+            Self::Stream { reader, .. } => {
+                reader.lock().ok().and_then(|r| r.resident_packed_bed())
+            }
+        }
+    }
+
     pub(crate) fn open_scan_reader(&self) -> Result<Option<PackedBedSourceReader>, String> {
         match self {
             Self::Slice { .. } => Ok(None),
@@ -2220,6 +2229,133 @@ fn build_farmcpu_gpu_resident_cache(
     let sample_identity = is_identity_indices(sample_idx, n_samples);
     let impute_major = farmcpu_raw_major_impute_enabled();
     let force_stream = env_truthy("JX_FARMCPU_GPU_STREAM");
+    if ctx.backend_tag().eq_ignore_ascii_case("metal")
+        && farmcpu_gpu_resident_enabled()
+        && !force_stream
+    {
+        if let Some(res_bed) = packed_source.resident_packed_bed() {
+            if res_bed.bytes_per_snp == bytes_per_snp {
+                if let (Some((packed_ptr, packed_aligned_bytes)), Some(packed_ref)) = (
+                    res_bed.packed_bed_page_aligned(),
+                    res_bed.packed_bed_bytes(),
+                ) {
+                    let row_indices_u32_opt: Option<Option<Vec<u32>>> = if let Some(ridx) = row_indices {
+                        if m <= res_bed.n_snps && ridx.iter().enumerate().all(|(i, &r)| r == i) {
+                            Some(None)
+                        } else {
+                            ridx.iter()
+                                .map(|&r| {
+                                    if r < res_bed.n_snps {
+                                        u32::try_from(r).ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect::<Option<Vec<u32>>>()
+                                .map(Some)
+                        }
+                    } else if m <= res_bed.n_snps {
+                        Some(None)
+                    } else {
+                        None
+                    };
+                    if let Some(row_indices_u32) = row_indices_u32_opt {
+                        let extra_bytes = (m as u64)
+                            .saturating_mul(16)
+                            .saturating_add(
+                                row_indices_u32
+                                    .as_ref()
+                                    .map_or(0, |v| (v.len() as u64).saturating_mul(4)),
+                            )
+                            .saturating_add((m as u64).saturating_mul(12))
+                            .saturating_add(256 * 1024 * 1024);
+                        if ctx.can_hold_peak_bytes(extra_bytes) {
+                            let preload_t0 = Instant::now();
+                            let mut lut4 = vec![0.0_f32; m.saturating_mul(4)];
+                            let mut ss_centered_f64 = vec![0.0_f64; m];
+                            let mut miss_count = vec![0u32; m];
+                            let n_u64 = n as u64;
+                            let inv_n = 1.0_f64 / (n as f64);
+                            let mut fill_stats = || {
+                                ss_centered_f64
+                                    .par_iter_mut()
+                                    .zip(miss_count.par_iter_mut())
+                                    .zip(lut4.par_chunks_mut(4))
+                                    .enumerate()
+                                    .for_each(|(idx, ((ss_dst, miss_dst), lut_dst))| {
+                                        let src_row = row_indices.map_or(idx, |v| v[idx]);
+                                        let row_off = src_row * bytes_per_snp;
+                                        let row = &packed_ref[row_off..row_off + bytes_per_snp];
+                                        let (c0, c2, c3) = count_plan.count_c023(row);
+                                        let c1 = n_u64.saturating_sub(c0 + c2 + c3);
+                                        let mean_g = (2.0_f64 * row_maf[idx] as f64)
+                                            .clamp(0.0_f64, 2.0_f64);
+                                        let missing_g =
+                                            additive_missing_impute_value(mean_g, impute_major);
+                                        let (v0, v3) = if row_flip[idx] {
+                                            (2.0_f64, 0.0_f64)
+                                        } else {
+                                            (0.0_f64, 2.0_f64)
+                                        };
+                                        let v1 = missing_g;
+                                        let v2 = 1.0_f64;
+                                        let g_bar = ((c0 as f64) * v0
+                                            + (c1 as f64) * v1
+                                            + (c2 as f64) * v2
+                                            + (c3 as f64) * v3)
+                                            * inv_n;
+                                        let d0 = v0 - g_bar;
+                                        let d1 = v1 - g_bar;
+                                        let d2 = v2 - g_bar;
+                                        let d3 = v3 - g_bar;
+                                        lut_dst[0] = d0 as f32;
+                                        lut_dst[1] = d1 as f32;
+                                        lut_dst[2] = d2 as f32;
+                                        lut_dst[3] = d3 as f32;
+                                        *ss_dst = (c0 as f64) * (d0 * d0)
+                                            + (c1 as f64) * (d1 * d1)
+                                            + (c2 as f64) * (d2 * d2)
+                                            + (c3 as f64) * (d3 * d3);
+                                        *miss_dst = c1.min(u32::MAX as u64) as u32;
+                                    });
+                            };
+                            if let Some(p) = pool {
+                                p.install(fill_stats);
+                            } else {
+                                fill_stats();
+                            }
+                            if let Ok(mat) = ctx.create_packed_matrix_nocopy(
+                                Arc::clone(&res_bed) as Arc<dyn std::any::Any + Send + Sync>,
+                                packed_ptr,
+                                packed_aligned_bytes,
+                                bytes_per_snp,
+                                row_indices_u32.as_deref(),
+                                Some(&lut4),
+                                m,
+                                n_samples,
+                            ) {
+                                telemetry.backend =
+                                    Some(format!("{}:resident_nocopy", ctx.backend_tag()));
+                                telemetry.preload_secs = preload_t0.elapsed().as_secs_f64();
+                                return Some(FarmcpuGpuResidentCache {
+                                    ctx,
+                                    mat: Some(mat),
+                                    ss_centered_f64,
+                                    miss_count,
+                                    n_samples,
+                                    sample_identity,
+                                    bytes_per_snp,
+                                    n_active: n,
+                                    impute_major,
+                                    count_plan: Some(count_plan),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let packed_bytes = m.checked_mul(bytes_per_snp);
     let try_resident = farmcpu_gpu_resident_enabled()
         && !force_stream

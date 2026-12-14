@@ -2691,6 +2691,13 @@ impl<'a> AlgwasPackedBackend<'a> {
         }
     }
 
+    fn resident_packed_bed(&self) -> Option<Arc<crate::gload::ResidentPackedBed>> {
+        match self {
+            Self::Bytes { .. } => None,
+            Self::Source(src) => src.resident_packed_bed(),
+        }
+    }
+
     fn read_rows_packed_into(
         &self,
         scan_reader: Option<&mut crate::gload::PackedBedSourceReader>,
@@ -2763,6 +2770,58 @@ fn build_algwas_gpu_cache(
         .flatten()?;
     let sample_identity = is_identity_indices(sample_idx, n_samples_full);
     let count_plan = Bit2SubsetCountPlan::new(bytes_per_snp, sample_idx);
+    if !algwas_gpu_stream_forced() {
+        if let Some(res_bed) = packed_backend.resident_packed_bed() {
+            if let Some(packed_ref) = res_bed.packed_bed_bytes() {
+                let mut lut_all = Vec::<f32>::with_capacity(m.saturating_mul(4));
+                build_standardized_luts_f32(row_flip, row_mean, row_inv_sd, &mut lut_all);
+                if let Some(mat) = ctx.try_create_packed_matrix_from_resident_nocopy(
+                    &res_bed,
+                    bytes_per_snp,
+                    row_indices,
+                    Some(&lut_all),
+                    m,
+                    n_samples_full,
+                    (m as u64).saturating_mul(4).saturating_add(256 * 1024 * 1024),
+                ) {
+                    let row_ss_std = count_plan.as_ref().map(|plan| {
+                        let mut ss_vec = vec![0.0_f32; m];
+                        let mut compute_ss = || {
+                            ss_vec.par_iter_mut().enumerate().for_each(|(idx, dst)| {
+                                let src_row = row_indices.map_or(idx, |v| v[idx]);
+                                let row = &packed_ref
+                                    [src_row * bytes_per_snp..(src_row + 1) * bytes_per_snp];
+                                let (c0, c2, c3) = plan.count_c023(row);
+                                let l0 = lut_all[idx * 4] as f64;
+                                let l2 = lut_all[idx * 4 + 2] as f64;
+                                let l3 = lut_all[idx * 4 + 3] as f64;
+                                *dst = ((c0 as f64) * l0 * l0
+                                    + (c2 as f64) * l2 * l2
+                                    + (c3 as f64) * l3 * l3)
+                                    as f32;
+                            });
+                        };
+                        if let Some(tp) = pool {
+                            tp.install(compute_ss);
+                        } else {
+                            compute_ss();
+                        }
+                        ss_vec
+                    });
+                    return Some(AlgwasGpuCache {
+                        ctx,
+                        mat: Some(mat),
+                        resident_rows: m,
+                        row_ss_std,
+                        n_samples_full,
+                        sample_identity,
+                        bytes_per_snp,
+                        count_plan,
+                    });
+                }
+            }
+        }
+    }
     let target_rows = if algwas_gpu_stream_forced() {
         0
     } else if m
@@ -3392,39 +3451,66 @@ impl<'a> AlgwasPackedDesign<'a> {
             let sample_identity = is_identity_indices(&sample_idx, n_samples_full);
             let count_plan = Bit2SubsetCountPlan::new(bytes_per_snp, &sample_idx);
             let (mut gpu_mat, mut gpu_resident_rows) = if let Some(ctx) = gpu_ctx.as_ref() {
-                let target_rows = if algwas_gpu_stream_forced() {
-                    0
-                } else if n_features
-                    .checked_mul(bytes_per_snp)
-                    .map(|pb| ctx.can_hold_resident(pb, n_features))
-                    .unwrap_or(false)
-                {
-                    n_features
-                } else if crate::bed2bit_gpu::partial_resident_enabled() {
-                    crate::bed2bit_gpu::plan_partial_resident_rows(n_features, 512, 512, None, |cand_rows| {
-                        cand_rows
-                            .checked_mul(bytes_per_snp)
-                            .map(|pb| ctx.can_hold_resident(pb, cand_rows))
-                            .unwrap_or(false)
+                let nocopy_mat = if !algwas_gpu_stream_forced() {
+                    packed_backend.resident_packed_bed().and_then(|res_bed| {
+                        ctx.try_create_packed_matrix_from_resident_nocopy(
+                            &res_bed,
+                            bytes_per_snp,
+                            row_indices.as_deref(),
+                            None,
+                            n_features,
+                            n_samples_full,
+                            (n_features as u64)
+                                .saturating_mul(4)
+                                .saturating_add(256 * 1024 * 1024),
+                        )
                     })
-                    .unwrap_or(0)
                 } else {
-                    0
+                    None
                 };
-                if target_rows > 0 {
-                    match ctx.create_packed_matrix_streaming(
-                        bytes_per_snp,
-                        &[],
-                        target_rows,
-                        n_samples_full,
-                    ) {
-                        Ok(mat) if ctx.packed_matrix_is_device_resident(&mat) => {
-                            (Some(mat), target_rows)
-                        }
-                        _ => (None, 0),
-                    }
+                if let Some(mat) = nocopy_mat {
+                    (Some(mat), n_features)
                 } else {
-                    (None, 0)
+                    let target_rows = if algwas_gpu_stream_forced() {
+                        0
+                    } else if n_features
+                        .checked_mul(bytes_per_snp)
+                        .map(|pb| ctx.can_hold_resident(pb, n_features))
+                        .unwrap_or(false)
+                    {
+                        n_features
+                    } else if crate::bed2bit_gpu::partial_resident_enabled() {
+                        crate::bed2bit_gpu::plan_partial_resident_rows(
+                            n_features,
+                            512,
+                            512,
+                            None,
+                            |cand_rows| {
+                                cand_rows
+                                    .checked_mul(bytes_per_snp)
+                                    .map(|pb| ctx.can_hold_resident(pb, cand_rows))
+                                    .unwrap_or(false)
+                            },
+                        )
+                        .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    if target_rows > 0 {
+                        match ctx.create_packed_matrix_streaming(
+                            bytes_per_snp,
+                            &[],
+                            target_rows,
+                            n_samples_full,
+                        ) {
+                            Ok(mat) if ctx.packed_matrix_is_device_resident(&mat) => {
+                                (Some(mat), target_rows)
+                            }
+                            _ => (None, 0),
+                        }
+                    } else {
+                        (None, 0)
+                    }
                 }
             } else {
                 (None, 0)
@@ -3564,9 +3650,10 @@ impl<'a> AlgwasPackedDesign<'a> {
                                 &row_inv_sd[row_start..upload_end],
                                 &mut lut_buf,
                             );
-                            let upload_ok = mat
-                                .write_rows(row_start, upload_cnt, &slab_buf[..upload_bytes])
-                                .is_ok()
+                            let upload_ok = (mat.is_nocopy_pinned()
+                                || mat
+                                    .write_rows(row_start, upload_cnt, &slab_buf[..upload_bytes])
+                                    .is_ok())
                                 && mat
                                     .write_luts(row_start, upload_cnt, &lut_buf[..upload_cnt * 4])
                                     .is_ok();

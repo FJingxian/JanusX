@@ -1509,6 +1509,75 @@ JxMetalPackedMatrix* jx_metal_bed2bit_create_packed_matrix(
     }
 }
 
+JxMetalPackedMatrix* jx_metal_bed2bit_create_packed_matrix_nocopy(
+    JxMetalBed2BitCtx* ctx,
+    const uint8_t* packed_aligned,
+    size_t packed_aligned_bytes,
+    uint32_t bytes_per_snp,
+    const uint32_t* row_indices,
+    const float* lut4,
+    uint32_t m_rows,
+    uint32_t n,
+    char* err_buf,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        if (!ctx || !packed_aligned || packed_aligned_bytes == 0 || m_rows == 0 || n == 0) {
+            write_err(err_buf, err_cap, "invalid arguments to create_packed_matrix_nocopy");
+            return nullptr;
+        }
+        uint32_t expected_bps = (n + 3u) / 4u;
+        if (bytes_per_snp != expected_bps) {
+            write_err(err_buf, err_cap, "bytes_per_snp mismatch in create_packed_matrix_nocopy");
+            return nullptr;
+        }
+
+        size_t luts_bytes = static_cast<size_t>(m_rows) * 4u * sizeof(float);
+        size_t ridx_bytes = row_indices
+            ? static_cast<size_t>(m_rows) * sizeof(uint32_t)
+            : 64u;
+
+        id<MTLBuffer> buf_packed = [ctx->device newBufferWithBytesNoCopy:const_cast<uint8_t*>(packed_aligned)
+                                                                  length:packed_aligned_bytes
+                                                                 options:MTLResourceStorageModeShared
+                                                             deallocator:nil];
+        if (buf_packed == nil) {
+            write_err(err_buf, err_cap, "Metal failed to wrap page-aligned packed BED buffer (newBufferWithBytesNoCopy)");
+            return nullptr;
+        }
+        id<MTLBuffer> buf_luts = [ctx->device newBufferWithLength:std::max<size_t>(luts_bytes, 64u)
+                                                          options:MTLResourceStorageModeShared];
+        if (buf_luts == nil) {
+            write_err(err_buf, err_cap, "Metal failed to allocate resident LUT buffer");
+            return nullptr;
+        }
+        id<MTLBuffer> buf_row_idx = [ctx->device newBufferWithLength:std::max<size_t>(ridx_bytes, 64u)
+                                                             options:MTLResourceStorageModeShared];
+        if (buf_row_idx == nil) {
+            write_err(err_buf, err_cap, "Metal failed to allocate resident row_indices buffer");
+            return nullptr;
+        }
+
+        if (lut4) {
+            std::memcpy([buf_luts contents], lut4, luts_bytes);
+        }
+        if (row_indices) {
+            std::memcpy([buf_row_idx contents], row_indices, static_cast<size_t>(m_rows) * sizeof(uint32_t));
+        }
+
+        auto* mat = new JxMetalPackedMatrix();
+        mat->buf_packed = buf_packed;
+        mat->buf_luts = buf_luts;
+        mat->buf_row_idx = buf_row_idx;
+        mat->m_rows = m_rows;
+        mat->n = n;
+        mat->bytes_per_snp = bytes_per_snp;
+        mat->padded_n = bytes_per_snp * 4u;
+        mat->use_row_indices = row_indices ? 1u : 0u;
+        return mat;
+    }
+}
+
 JxMetalPackedMatrix* jx_metal_bed2bit_create_packed_matrix_uninit(
     JxMetalBed2BitCtx* ctx,
     uint32_t bytes_per_snp,

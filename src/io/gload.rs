@@ -375,15 +375,111 @@ pub trait GenotypeMatrix: Send + Sync {
 /// Direct source-order BED reader with a caller-owned packed destination.
 /// It validates the file header and row shape once, then reads only requested
 /// source rows into the supplied buffer.
-/// Single process-wide resident 2-bit packed BED buffer populated by `-memload`.
+/// Single process-wide resident 2-bit packed BED buffer populated by `-pg`.
 /// Keeping strictly one slot guarantees at most one packed BED copy in RAM.
 fn next_resident_generation() -> u64 {
     static NEXT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Page-aligned owned byte buffer whose base pointer and backing capacity are
+/// aligned to at least the OS page size (16 KiB on Apple Silicon), enabling
+/// zero-copy `MTLBuffer` wrapping via `newBufferWithBytesNoCopy`.
+pub(crate) struct PageAlignedBytes {
+    ptr: std::ptr::NonNull<u8>,
+    len: usize,
+    aligned_len: usize,
+    layout: std::alloc::Layout,
+}
+
+unsafe impl Send for PageAlignedBytes {}
+unsafe impl Sync for PageAlignedBytes {}
+
+impl PageAlignedBytes {
+    #[inline]
+    fn page_align() -> usize {
+        #[cfg(unix)]
+        let sys_page = {
+            let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if raw > 0 {
+                raw as usize
+            } else {
+                16384
+            }
+        };
+        #[cfg(not(unix))]
+        let sys_page = 16384usize;
+        sys_page.max(16384).next_power_of_two()
+    }
+
+    pub(crate) fn new_zeroed(len: usize) -> Result<Self, String> {
+        let align = Self::page_align();
+        let aligned_len = if len == 0 {
+            align
+        } else {
+            len.checked_add(align - 1)
+                .map(|v| (v / align) * align)
+                .ok_or_else(|| "page-aligned buffer size overflow".to_string())?
+        };
+        let layout = std::alloc::Layout::from_size_align(aligned_len, align)
+            .map_err(|e| format!("invalid page-aligned layout: {e}"))?;
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        let ptr = std::ptr::NonNull::new(raw)
+            .ok_or_else(|| format!("failed to allocate {aligned_len} bytes for resident BED"))?;
+        Ok(Self {
+            ptr,
+            len,
+            aligned_len,
+            layout,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    #[inline]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn page_aligned_parts(&self) -> (*const u8, usize) {
+        (self.ptr.as_ptr(), self.aligned_len)
+    }
+}
+
+impl Drop for PageAlignedBytes {
+    fn drop(&mut self) {
+        unsafe {
+            std::alloc::dealloc(self.ptr.as_ptr(), self.layout);
+        }
+    }
+}
+
+impl std::ops::Deref for PageAlignedBytes {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for PageAlignedBytes {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
 pub(crate) enum ResidentGenotypeData {
-    PackedBed(Vec<u8>),
+    PackedBed(PageAlignedBytes),
     CompressedPgen {
         path: std::path::PathBuf,
         bytes: Arc<Vec<u8>>,
@@ -406,6 +502,14 @@ impl ResidentPackedBed {
     pub(crate) fn packed_bed_bytes(&self) -> Option<&[u8]> {
         match &self.data {
             ResidentGenotypeData::PackedBed(buf) => Some(buf.as_slice()),
+            ResidentGenotypeData::CompressedPgen { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn packed_bed_page_aligned(&self) -> Option<(*const u8, usize)> {
+        match &self.data {
+            ResidentGenotypeData::PackedBed(buf) => Some(buf.page_aligned_parts()),
             ResidentGenotypeData::CompressedPgen { .. } => None,
         }
     }
@@ -766,7 +870,7 @@ pub(crate) fn load_resident_packed_bed(
                 ));
             }
             hint_file_nocache(&file);
-            let mut packed = vec![0u8; expected_payload];
+            let mut packed = PageAlignedBytes::new_zeroed(expected_payload)?;
             const IO_CHUNK: usize = 4 * 1024 * 1024;
             let mut aligned_buf = vec![0u8; IO_CHUNK.min(expected_size)];
             let mut file_offset = 0usize;
@@ -826,7 +930,7 @@ pub(crate) fn load_resident_packed_bed(
         let total_file_bytes = BED_HEADER_LEN
             .checked_add(info.payload_size)
             .ok_or_else(|| "resident packed BED size overflow".to_string())?;
-        let mut packed = vec![0u8; info.payload_size];
+        let mut packed = PageAlignedBytes::new_zeroed(info.payload_size)?;
         const IO_CHUNK: usize = 4 * 1024 * 1024;
         let mut aligned_buf = vec![0u8; IO_CHUNK.min(total_file_bytes)];
         let mut file_offset = 0usize;
@@ -1028,6 +1132,14 @@ impl PackedBedSourceReader {
     #[inline]
     pub(crate) fn n_snps(&self) -> usize {
         self.n_snps
+    }
+
+    #[inline]
+    pub(crate) fn resident_packed_bed(&self) -> Option<Arc<ResidentPackedBed>> {
+        match &self.source {
+            PackedBedSource::Memory(res) => Some(Arc::clone(res)),
+            _ => None,
+        }
     }
 
     pub(crate) fn read_source_block(
@@ -2094,6 +2206,11 @@ impl WindowedBedMatrix {
 
     pub fn open_lm_lmm(prefix: &str, window_mb: usize) -> Result<Self, String> {
         Self::open_inner(prefix, window_mb)
+    }
+
+    #[inline]
+    pub(crate) fn resident_packed_bed(&self) -> Option<Arc<ResidentPackedBed>> {
+        self.resident.as_ref().map(Arc::clone)
     }
 
     fn open_inner(prefix: &str, mmap_window_mb: usize) -> Result<Self, String> {

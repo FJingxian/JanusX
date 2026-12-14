@@ -7525,7 +7525,6 @@ def parse_args(argv: Optional[list[str]] = None):
     )
     optional_group.add_argument(
         "-pg", "--preload-genotypes",
-        "-memload", "--memload",
         dest="preload_genotypes",
         action="store_true",
         default=False,
@@ -7533,8 +7532,7 @@ def parse_args(argv: Optional[list[str]] = None):
             "Preload the full 2-bit packed genotype payload and variant metadata "
             "(-bfile/.bed+.bim or -pfile/.pgen+.pvar) into RAM once and stream all GWAS models "
             "(lm, lmm, lmm2, fvlmm, splmm, farmcpu) from that single in-memory copy; "
-            "automatically falls back to disk streaming if estimated size exceeds 50%% of physical RAM "
-            "(aliases: -memload, --memload)."
+            "automatically falls back to disk streaming if estimated size exceeds 95%% of available/limited host memory."
         ),
     )
     optional_group.add_argument(
@@ -8342,10 +8340,7 @@ def _run_gwas_pipeline_impl(
             preinspect_elapsed_secs = max(time.monotonic() - preinspect_t0, 0.0)
             preinspect_src_for_merge = str(preinspect_src)
             qcov_needs_grm = _gwas_qcov_prefers_grm_route(args.qcov, int(len(preinspect_ids)))
-            preload_genotypes_requested = (
-                bool(getattr(args, "preload_genotypes", False))
-                or bool(getattr(args, "memload", False))
-            )
+            preload_genotypes_requested = bool(getattr(args, "preload_genotypes", False))
             if not bool(defer_genotype_success_until_scanmeta) and not bool(preload_genotypes_requested):
                 _queue_preconfig_success(
                     f"{genotype_load_status_done(preinspect_src, n_samples=len(preinspect_ids), n_snps=int(preinspect_n_snps))} "
@@ -9007,10 +9002,7 @@ def _run_gwas_pipeline_impl(
                 if (not bool(preconfig_successes_flushed)) and len(preconfig_terminal_successes) > 0:
                     _flush_preconfig_successes()
                 preload_genotypes_active = False
-                if (
-                    bool(getattr(args, "preload_genotypes", False))
-                    or bool(getattr(args, "memload", False))
-                ) and hasattr(jxrs, "gwas_memload_register"):
+                if bool(getattr(args, "preload_genotypes", False)) and hasattr(jxrs, "gwas_memload_register"):
                     memload_resolved = detect_existing_plink_kind(str(genofile_stream))
                     if memload_resolved is not None and memload_resolved[0] in {"bfile", "pfile"}:
                         ml_kind, ml_prefix = memload_resolved[0], str(memload_resolved[1])
@@ -9052,7 +9044,7 @@ def _run_gwas_pipeline_impl(
                             if avail_ram_bytes is not None
                             else total_ram_bytes
                         )
-                        max_preload_bytes = max(0, budget_base_bytes // 2)
+                        max_preload_bytes = max(0, (budget_base_bytes * 95) // 100)
                         est_total_bytes = (
                             int(est_packed_bytes) + int(est_meta_bytes)
                             if est_packed_bytes is not None
@@ -9071,7 +9063,7 @@ def _run_gwas_pipeline_impl(
                                 logger,
                                 (
                                     f"Skipping -pg/--preload-genotypes: estimated RAM "
-                                    f"({est_total_bytes / (1024 ** 3):.2f} GiB) exceeds 50% of "
+                                    f"({est_total_bytes / (1024 ** 3):.2f} GiB) exceeds 95% of "
                                     f"{budget_label} ({max_preload_bytes / (1024 ** 3):.2f} / "
                                     f"{budget_base_bytes / (1024 ** 3):.2f} GiB); falling back to "
                                     "streaming from disk."
@@ -9550,110 +9542,12 @@ def _run_gwas_pipeline_impl(
                             row_stat_mode=gwas_row_stat_mode,
                         )
 
-                    def _can_use_packed_kinship_route(model_key: str) -> bool:
-                        if not bool(preload_genotypes_active):
-                            return False
-                        if str(args.model).strip().lower() != "add":
-                            return False
-                        if len(scan_bimranges) > 0:
-                            return False
-                        if packed_preload_is_disabled(preloaded_packed):
-                            return False
-                        resolved_kind = detect_existing_plink_kind(str(genofile_stream))
-                        if resolved_kind is None or resolved_kind[0] != "bfile":
-                            return False
-                        if model_key == "lmm":
-                            return bool(
-                                grm is not None
-                                and hasattr(jxrs, "lmm_reml_assoc_packed_f32_to_tsv")
-                            )
-                        if model_key == "fvlmm":
-                            return bool(
-                                hasattr(jxrs, "fvlmm_assoc_packed_f32_to_tsv")
-                                and hasattr(jxrs, "grm_packed_f64_with_stats")
-                                and hasattr(jxrs, "rust_eigh_from_array_f64")
-                            )
-                        return False
-
-                    def _ensure_packed_kinship_preload() -> Union[dict[str, object], None]:
-                        nonlocal preloaded_packed
-                        if packed_preload_is_ready(preloaded_packed):
-                            return preloaded_packed
-                        if packed_preload_is_disabled(preloaded_packed):
-                            return None
-                        try:
-                            prefix0, full_ids0, packed_ctx0, _sites0 = _prepare_packed_bed_once_for_gwas(
-                                genofile=genofile_stream,
-                                maf_threshold=float(maf_threshold_scan),
-                                max_missing_rate=float(max_missing_rate_scan),
-                                het_threshold=float(het_threshold_scan),
-                                snps_only=bool(args.snps_only),
-                                use_spinner=bool(use_spinner),
-                                preloaded_packed=None,
-                                load_site_meta=False,
-                            )
-                            preloaded_packed = {
-                                "prefix": str(prefix0),
-                                "full_ids": np.asarray(full_ids0, dtype=str),
-                                "packed_ctx": packed_ctx0,
-                            }
-                            return preloaded_packed
-                        except Exception as ex:
-                            logger.warning(
-                                f"Packed preload unavailable for -pg kinship route; falling back to BED stream. reason={ex}"
-                            )
-                            preloaded_packed = packed_preload_failure_state(genofile_stream, ex)
-                            return None
-
-                    def _packed_kinship_for_trait(model_key, trait_one):
-                        if not _can_use_packed_kinship_route(model_key):
-                            return None
-                        state = _ensure_packed_kinship_preload()
-                        if state is not None and gwas_row_stat_mode == "strict-train":
-                            # The cached allele frequencies and QC mask describe the full BED.
-                            # Keep trait-specific QC on the streaming route for sample subsets.
-                            n_full = len(state["full_ids"])
-                            for trait in trait_one:
-                                _, mask = _trait_values_and_mask(pheno, trait)
-                                if np.count_nonzero(mask) != n_full:
-                                    return None
-                        return state
-
                     def _run_route_fvlmm_stream(
                         trait_one: list[str],
                         emit_trait_header_model: bool,
                         trait_prepared_meta: Union[dict[str, object], None] = None,
                         fused_qc: bool = False,
                     ) -> None:
-                        if preload_genotypes_active:
-                            packed_state = _packed_kinship_for_trait("fvlmm", trait_one)
-                            if packed_state is not None:
-                                run_fvlmm_packed_fullrank(
-                                    genofile=genofile_stream,
-                                    pheno=pheno,
-                                    ids=ids,
-                                    grm=grm,
-                                    outprefix=outprefix,
-                                    maf_threshold=maf_threshold_scan,
-                                    max_missing_rate=max_missing_rate_scan,
-                                    genetic_model=args.model,
-                                    het_threshold=het_threshold_scan,
-                                    chunk_size=args.chunksize,
-                                    qmatrix=qmatrix,
-                                    cov_all=cov_all,
-                                    plot=args.plot,
-                                    threads=args.thread,
-                                    logger=logger,
-                                    use_spinner=use_spinner,
-                                    snps_only=bool(args.snps_only),
-                                    eff_snp_by_trait=eff_snp_by_trait,
-                                    summary_rows=gwas_summary_rows,
-                                    saved_paths=saved_result_paths,
-                                    trait_names=trait_one,
-                                    emit_trait_header=bool(emit_trait_header_model),
-                                    preloaded_packed=packed_state,
-                                )
-                                return
                         run_chunked_gwas_lmm_lm(
                             model_name="fvlmm",
                             genofile=genofile_stream,
@@ -9736,35 +9630,6 @@ def _run_gwas_pipeline_impl(
                         trait_prepared_meta: Union[dict[str, object], None] = None,
                         fused_qc: bool = False,
                     ) -> None:
-                        if preload_genotypes_active:
-                            packed_state = _packed_kinship_for_trait("lmm", trait_one)
-                            if packed_state is not None:
-                                run_lmm_packed_fullrank(
-                                    genofile=genofile_stream,
-                                    pheno=pheno,
-                                    ids=ids,
-                                    grm=grm,
-                                    outprefix=outprefix,
-                                    maf_threshold=maf_threshold_scan,
-                                    max_missing_rate=max_missing_rate_scan,
-                                    genetic_model=args.model,
-                                    het_threshold=het_threshold_scan,
-                                    chunk_size=args.chunksize,
-                                    qmatrix=qmatrix,
-                                    cov_all=cov_all,
-                                    plot=args.plot,
-                                    threads=args.thread,
-                                    logger=logger,
-                                    use_spinner=use_spinner,
-                                    snps_only=bool(args.snps_only),
-                                    eff_snp_by_trait=eff_snp_by_trait,
-                                    summary_rows=gwas_summary_rows,
-                                    saved_paths=saved_result_paths,
-                                    trait_names=trait_one,
-                                    emit_trait_header=bool(emit_trait_header_model),
-                                    preloaded_packed=packed_state,
-                                )
-                                return
                         run_chunked_gwas_lmm_lm(
                             model_name="lmm",
                             genofile=genofile_stream,

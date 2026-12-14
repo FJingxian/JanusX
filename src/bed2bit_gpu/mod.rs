@@ -1725,6 +1725,19 @@ mod gpu_ffi {
         ) -> *mut c_void;
         #[cfg(jx_metal_bed2bit)]
         pub(super) fn jx_metal_bed2bit_max6_reduce_profile_take(out: *mut MetalMax6ReduceProfile);
+        #[cfg(jx_metal_bed2bit)]
+        pub(super) fn jx_metal_bed2bit_create_packed_matrix_nocopy(
+            ctx: *mut c_void,
+            packed_aligned: *const u8,
+            packed_aligned_bytes: usize,
+            bytes_per_snp: u32,
+            row_indices: *const u32,
+            lut4: *const f32,
+            m_rows: u32,
+            n: u32,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> *mut c_void;
 
         #[cfg(jx_cuda_bed2bit)]
         pub(super) fn jx_cuda_bed2bit_device_count() -> u32;
@@ -1965,6 +1978,7 @@ pub(crate) struct Bed2BitPackedMatrix {
     m_rows: usize,
     n: usize,
     resident_bytes: u64,
+    _pinned_host_owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
@@ -1973,6 +1987,11 @@ unsafe impl Send for Bed2BitPackedMatrix {}
 unsafe impl Sync for Bed2BitPackedMatrix {}
 
 impl Bed2BitPackedMatrix {
+    #[inline]
+    pub(crate) fn is_nocopy_pinned(&self) -> bool {
+        self._pinned_host_owner.is_some()
+    }
+
     /// Writes a contiguous block of `row_count` packed 2-bit SNP rows starting at `row_start`
     /// into a matrix allocated by `Bed2BitGpuContext::create_packed_matrix_streaming`.
     pub(crate) fn write_rows(
@@ -2072,6 +2091,7 @@ impl Drop for Bed2BitPackedMatrix {
                 self.raw = std::ptr::null_mut();
             }
         }
+        self._pinned_host_owner = None;
     }
 }
 
@@ -2923,6 +2943,7 @@ impl Bed2BitGpuContext {
                 m_rows,
                 n,
                 resident_bytes,
+                _pinned_host_owner: None,
             })
         }
         #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit)))]
@@ -2985,6 +3006,7 @@ impl Bed2BitGpuContext {
                 m_rows,
                 n,
                 resident_bytes,
+                _pinned_host_owner: None,
             })
         }
         #[cfg(not(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit)))]
@@ -2992,6 +3014,158 @@ impl Bed2BitGpuContext {
             let _ = bytes_per_snp;
             Err("bed2bit_gpu backend is not enabled on this target platform".to_string())
         }
+    }
+
+    /// Wraps a page-aligned host packed BED buffer into a Metal `MTLBuffer` with
+    /// `newBufferWithBytesNoCopy` (zero extra packed allocation) while keeping `host_owner` alive.
+    pub(crate) fn create_packed_matrix_nocopy(
+        &self,
+        host_owner: Arc<dyn std::any::Any + Send + Sync>,
+        packed_aligned_ptr: *const u8,
+        packed_aligned_bytes: usize,
+        bytes_per_snp: usize,
+        row_indices_u32: Option<&[u32]>,
+        lut4: Option<&[f32]>,
+        m_rows: usize,
+        n: usize,
+    ) -> Result<Bed2BitPackedMatrix, String> {
+        #[cfg(jx_metal_bed2bit)]
+        {
+            if self.backend_tag() != "metal" {
+                return Err("create_packed_matrix_nocopy is only supported on Metal backend".to_string());
+            }
+            if m_rows == 0 || n == 0 || packed_aligned_ptr.is_null() || packed_aligned_bytes == 0 {
+                return Err("create_packed_matrix_nocopy: invalid dimensions or null pointer".to_string());
+            }
+            if let Some(ridx) = row_indices_u32 {
+                if ridx.len() < m_rows {
+                    return Err("create_packed_matrix_nocopy: row_indices_u32 too small".to_string());
+                }
+            }
+            if let Some(luts) = lut4 {
+                if luts.len() < m_rows.saturating_mul(4) {
+                    return Err("create_packed_matrix_nocopy: lut4 too small".to_string());
+                }
+            }
+            let bps_u32 = u32::try_from(bytes_per_snp).map_err(|_| "bytes_per_snp exceeds u32::MAX")?;
+            let m_u32 = u32::try_from(m_rows).map_err(|_| "m_rows exceeds u32::MAX")?;
+            let n_u32 = u32::try_from(n).map_err(|_| "n exceeds u32::MAX")?;
+            let ridx_ptr = row_indices_u32.map_or(std::ptr::null(), |s| s.as_ptr());
+            let lut_ptr = lut4.map_or(std::ptr::null(), |s| s.as_ptr());
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let raw = unsafe {
+                gpu_ffi::jx_metal_bed2bit_create_packed_matrix_nocopy(
+                    self.raw,
+                    packed_aligned_ptr,
+                    packed_aligned_bytes,
+                    bps_u32,
+                    ridx_ptr,
+                    lut_ptr,
+                    m_u32,
+                    n_u32,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if raw.is_null() {
+                return Err(gpu_ffi::c_err_to_string(&err_buf));
+            }
+            let resident_bytes = (m_rows as u64)
+                .saturating_mul(16)
+                .saturating_add(row_indices_u32.map_or(0, |r| (r.len() as u64).saturating_mul(4)));
+            LIVE_GPU_RESIDENT_BYTES
+                .fetch_add(resident_bytes, std::sync::atomic::Ordering::Relaxed);
+            Ok(Bed2BitPackedMatrix {
+                raw,
+                vtable: self.vtable,
+                m_rows,
+                n,
+                resident_bytes,
+                _pinned_host_owner: Some(host_owner),
+            })
+        }
+        #[cfg(not(jx_metal_bed2bit))]
+        {
+            let _ = (
+                host_owner,
+                packed_aligned_ptr,
+                packed_aligned_bytes,
+                bytes_per_snp,
+                row_indices_u32,
+                lut4,
+                m_rows,
+                n,
+            );
+            Err("create_packed_matrix_nocopy is only supported on Metal backend".to_string())
+        }
+    }
+
+    /// Attempts to wrap a `-pg` `ResidentPackedBed` directly into a Metal `MTLBuffer`
+    /// with `newBufferWithBytesNoCopy` (zero packed-BED memory duplication).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_create_packed_matrix_from_resident_nocopy(
+        &self,
+        res_bed: &Arc<crate::gload::ResidentPackedBed>,
+        bytes_per_snp: usize,
+        row_indices: Option<&[usize]>,
+        lut4: Option<&[f32]>,
+        m_rows: usize,
+        n: usize,
+        extra_peak_bytes: u64,
+    ) -> Option<Bed2BitPackedMatrix> {
+        if !self.backend_tag().eq_ignore_ascii_case("metal") || m_rows == 0 || n == 0 {
+            return None;
+        }
+        if res_bed.bytes_per_snp != bytes_per_snp {
+            return None;
+        }
+        let (packed_ptr, packed_aligned_bytes) = res_bed.packed_bed_page_aligned()?;
+        let row_indices_u32: Option<Vec<u32>> = if let Some(ridx) = row_indices {
+            if ridx.len() < m_rows {
+                return None;
+            }
+            let ridx = &ridx[..m_rows];
+            if m_rows <= res_bed.n_snps && ridx.iter().enumerate().all(|(i, &r)| r == i) {
+                None
+            } else {
+                Some(
+                    ridx.iter()
+                        .map(|&r| {
+                            if r < res_bed.n_snps {
+                                u32::try_from(r).ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Option<Vec<u32>>>()?,
+                )
+            }
+        } else if m_rows <= res_bed.n_snps {
+            None
+        } else {
+            return None;
+        };
+        let lut_bytes = (m_rows as u64).saturating_mul(16);
+        let ridx_bytes = row_indices_u32
+            .as_ref()
+            .map_or(0, |v| (v.len() as u64).saturating_mul(4));
+        let need_bytes = lut_bytes
+            .saturating_add(ridx_bytes)
+            .saturating_add(extra_peak_bytes);
+        if !self.can_hold_peak_bytes(need_bytes) {
+            return None;
+        }
+        self.create_packed_matrix_nocopy(
+            Arc::clone(res_bed) as Arc<dyn std::any::Any + Send + Sync>,
+            packed_ptr,
+            packed_aligned_bytes,
+            bytes_per_snp,
+            row_indices_u32.as_deref(),
+            lut4,
+            m_rows,
+            n,
+        )
+        .ok()
     }
 
     /// Computes the total sum-of-squares across all rows of a resident 2-bit GPU matrix

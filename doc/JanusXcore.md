@@ -275,17 +275,16 @@ fast_stats = fast.gwas(M_snp_major, threads=4)
 
 This layer is best when you already have in-memory matrices and want to bypass file-mode workflow orchestration.
 
-### 5.2 BLUP, ML, and Bayes kernels
+### 5.2 BLUP and Bayes kernels
 
 ```python
-from janusx.pyBLUP import BLUP, MLGS
+from janusx.pyBLUP import BLUP
 from janusx.pyBLUP.bayes import BayesA, BayesB, BayesC, BayesR, BAYES
 ```
 
 Use:
 
 - `BLUP` for direct mixed-model prediction on in-memory matrices
-- `MLGS` for ML-based GS in Python
 - `BayesA`, `BayesB`, `BayesC`, `BayesR`, or `BAYES` for Bayesian GS. Pass
   `pi=` to `BayesB`/`BayesC` to keep the marker inclusion probability fixed.
   `BayesR` exposes its four-component `pi` and `gamma` priors at the Python

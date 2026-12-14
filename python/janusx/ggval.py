@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import importlib.util
 import json
 import math
 import os
@@ -1608,11 +1607,6 @@ def run_gs_ml_suite(
     cv_folds: int,
     postgs_enabled: bool,
 ) -> str:
-    if importlib.util.find_spec("sklearn") is None:
-        print("GS-ML skipped        : scikit-learn is unavailable in current Python environment")
-        sep()
-        return "skipped (scikit-learn unavailable)"
-
     sim_prefix = paths["sim_prefix"]
     pheno_txt = paths["pheno_txt"]
 
@@ -1702,7 +1696,6 @@ def run_validation_flow(
     cleanup_validation_artifacts(outdir)
     suite_status: dict[str, str] = {}
     main_paths: dict[str, Path] | None = None
-    sklearn_available = importlib.util.find_spec("sklearn") is not None
 
     def ensure_main_paths() -> dict[str, Path]:
         nonlocal main_paths
@@ -1746,18 +1739,13 @@ def run_validation_flow(
             run_gs_hmp_suite(ensure_main_paths(), outdir, threads=threads, cv_folds=cv_folds)
             suite_status[suite] = "ok"
         elif suite == "gs-ml":
-            if not sklearn_available:
-                print("GS-ML skipped        : scikit-learn is unavailable in current Python environment")
-                sep()
-                suite_status[suite] = "skipped (scikit-learn unavailable)"
-            else:
-                suite_status[suite] = run_gs_ml_suite(
-                    ensure_main_paths(),
-                    outdir,
-                    threads=threads,
-                    cv_folds=cv_folds,
-                    postgs_enabled=postgs_enabled,
-                )
+            suite_status[suite] = run_gs_ml_suite(
+                ensure_main_paths(),
+                outdir,
+                threads=threads,
+                cv_folds=cv_folds,
+                postgs_enabled=postgs_enabled,
+            )
         elif suite == "reml":
             run_reml_suite(ensure_main_paths(), outdir)
             suite_status[suite] = "ok"

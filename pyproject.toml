@@ -24,12 +24,8 @@ cuda = [
 adamixture = [
     "adamixture==1.9.6",
 ]
-ml = [
-    "scikit-learn",
-]
 full = [
     "adamixture==1.9.6",
-    "scikit-learn",
 ]
 
 [tool.uv]

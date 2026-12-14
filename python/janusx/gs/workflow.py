@@ -100,11 +100,10 @@ from ._kernel_ml import (
 )
 
 # ----------------------------------------------------------------------
-# Lazy loaders for heavy plotting (matplotlib) and ML (sklearn)
-# dependencies so BLUP/rrBLUP/Bayes and packed Rust ML runs avoid multi-second startup imports.
+# Lazy loader for heavy plotting (matplotlib) dependencies so GS runs
+# avoid multi-second startup imports when plotting is not needed.
 # ----------------------------------------------------------------------
 _GS_PLOT_DEPS: tuple[typing.Any, typing.Any, typing.Any, typing.Any] | None = None
-_GS_ML_MODULE: typing.Any | None = None
 
 
 def _load_gs_plot_deps() -> tuple[typing.Any, typing.Any, typing.Any, typing.Any]:
@@ -130,20 +129,10 @@ def _load_gs_plot_deps() -> tuple[typing.Any, typing.Any, typing.Any, typing.Any
     return _GS_PLOT_DEPS
 
 
-def _load_ml_module() -> typing.Any:
-    global _GS_ML_MODULE
-    if _GS_ML_MODULE is None:
-        from janusx.pyBLUP import ml as _ml_mod
-
-        _GS_ML_MODULE = _ml_mod
-    return _GS_ML_MODULE
-
-
 import pandas as pd
 import numpy as np
 from scipy.optimize import minimize_scalar
 from scipy.stats import pearsonr, spearmanr
-from janusx._optional_deps import format_missing_dependency_message
 from janusx.gfreader import (
     inspect_genotype_file,
     load_bed_2bit_packed,
@@ -6221,45 +6210,6 @@ def _build_gblup_test_train_cross_from_markers(
     return np.ascontiguousarray(cross, dtype=np.float64)
 
 
-def _tune_ml_method_once(
-    method: str,
-    Y: np.ndarray,
-    Xtrain: np.ndarray,
-    n_jobs: int,
-    seed: int = 42,
-    progress_hook: typing.Any = None,
-) -> dict[str, typing.Any]:
-    def _on_ml_search_progress(event: str, payload: dict[str, typing.Any]) -> None:
-        if progress_hook is None:
-            return
-        try:
-            progress_hook(str(event), dict(payload))
-        except Exception:
-            return
-
-    model = _load_ml_module().MLGS(
-        y=Y.reshape(-1),
-        M=Xtrain,
-        method=typing.cast(typing.Any, _ML_METHOD_MAP[method]),
-        seed=int(seed),
-        cv=_mlgs_inner_cv(int(Y.shape[0])),
-        n_jobs=max(1, int(n_jobs)),
-        fit_on_init=False,
-        verbose=False,
-        progress_callback=_on_ml_search_progress,
-    )
-    try:
-        planned_total = int(max(1, int(model.planned_search_steps())))
-        _on_ml_search_progress("search_total", {"count": planned_total})
-    except Exception:
-        pass
-    model.fit()
-    return {
-        "params": model.get_final_params(),
-        "pve": float((model.best_metrics_ or {}).get("r2", np.nan)),
-        "best_metrics": dict(model.best_metrics_ or {}),
-    }
-
 
 def _iter_row_blocks(
     n_rows: int,
@@ -11765,67 +11715,9 @@ def GSapi(
         )
 
     if method in _ML_METHOD_MAP:
-        Xtrain_ml = np.ascontiguousarray(np.asarray(Xtrain, dtype=np.float32), dtype=np.float32)
-        Xtest_ml = np.ascontiguousarray(np.asarray(Xtest, dtype=np.float32), dtype=np.float32)
-        model = _load_ml_module().MLGS(
-            y=Y.reshape(-1),
-            M=Xtrain_ml,
-            method=typing.cast(typing.Any, _ML_METHOD_MAP[method]),
-            seed=int(seed),
-            cv=_mlgs_inner_cv(int(Y.shape[0])),
-            n_jobs=max(1, int(n_jobs)),
-            fit_on_init=False,
-            verbose=False,
-        )
-        if ml_fixed_params is not None:
-            model.fit_with_params(ml_fixed_params)
-        else:
-            model.fit()
-        if need_train_pred:
-            if train_pred_idx is None:
-                yhat_train = model.predict(Xtrain_ml)
-            elif int(train_pred_idx.size) == 0:
-                yhat_train = np.zeros((0, 1), dtype=float)
-            else:
-                yhat_train = model.predict(np.asarray(Xtrain_ml)[:, train_pred_idx])
-        else:
-            yhat_train = np.zeros((0, 1), dtype=float)
-        if int(Xtest_ml.shape[1]) > 0:
-            yhat_test = model.predict(Xtest_ml)
-        else:
-            yhat_test = np.zeros((0, 1), dtype=float)
-        pve = float(
-            (model.best_metrics_ or {}).get("r2", np.nan)
-        )
-        if model_state is not None:
-            model_state["kind"] = "mlsk_model"
-            model_state["method"] = str(method)
-            model_state["alpha"] = float(0.0)
-            model_state["beta"] = None
-            model_state["packed"] = bool(is_packed_input)
-            model_state["standardized"] = False
-            model_state["estimator"] = model.model
-            model_state["feature_axis"] = str(getattr(model, "feature_axis_", "auto"))
-            model_state["marker_means"] = np.ascontiguousarray(
-                np.asarray(getattr(model, "marker_means_", np.zeros((0,), dtype=np.float32)), dtype=np.float32).reshape(-1),
-                dtype=np.float32,
-            )
-            model_state["cov_means"] = (
-                None
-                if getattr(model, "cov_means_", None) is None
-                else np.ascontiguousarray(
-                    np.asarray(getattr(model, "cov_means_", np.zeros((0,), dtype=np.float32)), dtype=np.float32).reshape(-1),
-                    dtype=np.float32,
-                )
-            )
-            model_state["cov_count"] = int(getattr(model, "cov_count_", 0))
-            model_state["snp_block_size"] = int(getattr(model, "best_n_estimators_", 0) or 0)
-            model_state["sample_chunk_size"] = int(getattr(model, "best_boost_rounds_", 0) or 0)
-            model_state["pve"] = float(pve)
-        return (
-            np.asarray(yhat_train, dtype=float).reshape(-1, 1),
-            np.asarray(yhat_test, dtype=float).reshape(-1, 1),
-            pve,
+        raise RuntimeError(
+            f"Native Rust ML backend for {method} is unavailable. "
+            "Rebuild/install the JanusX Rust extension (and ensure JX_GS_ML_*_RUST is not disabled)."
         )
 
     raise ValueError(f"Unsupported GS method: {method}")
@@ -14474,7 +14366,12 @@ def _predict_from_loaded_model_state(
             if thread_limit is not None
             else (1 if m in {"PLS", "KRR"} else None)
         )
-        _ml_tpl = _load_ml_module().threadpool_limits if predict_limit is not None else None
+        _ml_tpl = None
+        if predict_limit is not None:
+            try:
+                from threadpoolctl import threadpool_limits as _ml_tpl
+            except Exception:
+                _ml_tpl = None
         if (predict_limit is not None) and (_ml_tpl is not None):
             # Keep loaded estimators bounded on runtimes where the process
             # already contains multiple OpenMP/BLAS implementations.
@@ -22357,39 +22254,46 @@ def _run_gs_pipeline_impl_body(
                 if not _needs:
                     _native_loaded_ml_early.add(_mk)
     _native_rust_ml_early = _packed_rust_ml_early | _dense_rust_ml_early | _native_loaded_ml_early
-    _sklearn_required_ml = [
+    _non_native_ml = [
         m
         for m in methods
         if (m in ml_methods) and (str(m) not in _native_rust_ml_early)
     ]
 
-    if len(_sklearn_required_ml) > 0:
-        _ml_mod = _load_ml_module()
-        if not _ml_mod._HAS_SKLEARN:
-            skipped_ml = list(_sklearn_required_ml)
+    if len(_non_native_ml) > 0:
+        if model_mode:
+            import importlib.util as _importlib_util
+
+            try:
+                _sklearn_spec = _importlib_util.find_spec("sklearn")
+            except Exception:
+                _sklearn_spec = None
+            if _sklearn_spec is None:
+                skipped_ml = list(_non_native_ml)
+                _skipped_ml_set = set(skipped_ml)
+                methods = [m for m in methods if m not in _skipped_ml_set]
+                logger.warning(
+                    f"Skip legacy ML models ({'/'.join(skipped_ml)}) because "
+                    "scikit-learn is unavailable. Legacy scikit-learn .jxmodel "
+                    "artifacts require scikit-learn; re-save with JanusX native "
+                    "serialization to remove this dependency."
+                )
+                logger.warning("Skipped models: " + ", ".join(skipped_ml))
+        else:
+            skipped_ml = list(_non_native_ml)
             _skipped_ml_set = set(skipped_ml)
             methods = [m for m in methods if m not in _skipped_ml_set]
-            sklearn_state = (
-                "scikit-learn is installed but failed to import, likely due to an "
-                "ABI or runtime-library mismatch."
-                if _ml_mod._SKLEARN_IMPORT_STATUS == "broken"
-                else "scikit-learn is unavailable."
-            )
             logger.warning(
-                format_missing_dependency_message(
-                    f"Skip ML models ({'/'.join(skipped_ml)}) because "
-                    + sklearn_state,
-                    packages=("scikit-learn",),
-                    extra="ml",
-                    original_error=_ml_mod._SKLEARN_IMPORT_ERROR,
-                )
+                f"Skip ML models ({'/'.join(skipped_ml)}) because the native "
+                "Rust ML backend is unavailable. Rebuild/install the JanusX "
+                "extension (and ensure JX_GS_ML_*_RUST is not disabled)."
             )
             logger.warning("Skipped models: " + ", ".join(skipped_ml))
 
     if len(methods) == 0:
         logger.error(
-            "All selected models were skipped because optional dependencies were "
-            "unavailable or failed to import."
+            "All selected models were skipped because required model backends "
+            "or legacy artifact dependencies were unavailable."
         )
         raise SystemExit(1)
 
@@ -26804,19 +26708,10 @@ def _run_gs_pipeline(
     raise SystemExit(130 if exc is None else 1)
 
 
-_LAZY_ML_ATTRS = {
-    "MLGS": "MLGS",
-    "_HAS_SKLEARN": "_HAS_SKLEARN",
-    "_SKLEARN_IMPORT_ERROR": "_SKLEARN_IMPORT_ERROR",
-    "_SKLEARN_IMPORT_STATUS": "_SKLEARN_IMPORT_STATUS",
-    "_ml_threadpool_limits": "threadpool_limits",
-}
 _LAZY_PLOT_ATTRS = {"mpl": 0, "plt": 1, "gsplot": 2, "color_set": 3}
 
 
 def __getattr__(name: str) -> typing.Any:
-    if name in _LAZY_ML_ATTRS:
-        return getattr(_load_ml_module(), _LAZY_ML_ATTRS[name])
     if name in _LAZY_PLOT_ATTRS:
         return _load_gs_plot_deps()[_LAZY_PLOT_ATTRS[name]]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

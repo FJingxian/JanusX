@@ -36,8 +36,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "KFold": ("janusx.pyBLUP.kfold", "KFold"),
     "mlm": ("janusx.pyBLUP.mlm", None),
     "BLUP": ("janusx.pyBLUP.mlm", "BLUP"),
-    "ml": ("janusx.pyBLUP.ml", None),
-    "MLGS": ("janusx.pyBLUP.ml", "MLGS"),
     "bayes": ("janusx.pyBLUP.bayes", None),
     "blup": ("janusx.pyBLUP.blup", None),
 }

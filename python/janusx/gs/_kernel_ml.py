@@ -198,6 +198,7 @@ def _tune_svm_precomputed_from_gram(
     n_jobs: int,
     jxrs: typing.Any,
 ) -> dict[str, typing.Any]:
+    from concurrent.futures import ThreadPoolExecutor
     from sklearn.model_selection import KFold
     from sklearn.svm import SVR
 
@@ -206,6 +207,7 @@ def _tune_svm_precomputed_from_gram(
     n_splits = max(2, min(int(cv_folds), n))
     kf = KFold(n_splits=n_splits, shuffle=True, random_state=int(seed))
     splits = [(np.asarray(tr, dtype=np.int64), np.asarray(va, dtype=np.int64)) for tr, va in kf.split(np.arange(n))]
+    y_train_folds = [np.ascontiguousarray(y[f_tr], dtype=np.float64) for f_tr, _ in splits]
 
     # Probe z_var once to match sklearn gamma="scale" (1 / (p * Var(Z)) => gamma_scaled = 1 / Var(Z))
     _, _, z_var = jxrs.gs_rbf_kernel_from_gram_f64(
@@ -223,38 +225,70 @@ def _tune_svm_precomputed_from_gram(
     best_params = {"C": 1.0, "epsilon": 0.1, "gamma_scaled": gamma_scale}
     best_score = (float("-inf"), float("-inf"), float("inf"))
 
-    for gamma_s in gamma_candidates:
-        # Build fold kernels once per gamma_s in Rust
-        fold_kernels = []
-        for f_tr, f_va in splits:
-            k_tr, k_va, _ = jxrs.gs_rbf_kernel_from_gram_f64(
-                gram,
-                train_local[f_tr],
-                train_local[f_va],
-                float(gamma_s),
-                threads=max(1, int(n_jobs)),
-            )
-            fold_kernels.append((f_tr, f_va, k_tr, k_va))
+    n_c = len(c_candidates)
+    n_eps = len(eps_candidates)
+    n_folds = len(splits)
+    workers = max(1, min(int(n_jobs), n_c * n_eps * n_folds))
+    svr_cache_mb = 128 if workers > 1 else 512
 
-        for c_val in c_candidates:
-            for eps_val in eps_candidates:
-                oof = np.empty((n,), dtype=np.float64)
-                for f_tr, f_va, k_tr, k_va in fold_kernels:
-                    svr = SVR(kernel="precomputed", C=float(c_val), epsilon=float(eps_val), cache_size=512)
-                    svr.fit(k_tr, y[f_tr])
-                    oof[f_va] = svr.predict(k_va)
-                r2, pear, rmse = _safe_metrics(y, oof)
-                sp = pear if np.isfinite(pear) else float("-inf")
-                sr2 = r2 if np.isfinite(r2) else float("-inf")
-                srmse = rmse if np.isfinite(rmse) else float("inf")
-                key = (sp, sr2, -srmse)
-                if key > (best_score[0], best_score[1], -best_score[2]):
-                    best_score = (sp, sr2, srmse)
-                    best_params = {
-                        "C": float(c_val),
-                        "epsilon": float(eps_val),
-                        "gamma_scaled": float(gamma_s),
-                    }
+    def _fit_one(task: tuple[int, int, int, np.ndarray, np.ndarray, np.ndarray]) -> tuple[int, int, int, np.ndarray]:
+        ci, ei, fi, k_tr, k_va, y_tr_f = task
+        svr = SVR(
+            kernel="precomputed",
+            C=float(c_candidates[ci]),
+            epsilon=float(eps_candidates[ei]),
+            cache_size=svr_cache_mb,
+        )
+        svr.fit(k_tr, y_tr_f)
+        return ci, ei, fi, svr.predict(k_va)
+
+    executor = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+    try:
+        for gamma_s in gamma_candidates:
+            # Build fold kernels once per gamma_s in Rust
+            fold_kernels = []
+            for fi, (f_tr, f_va) in enumerate(splits):
+                k_tr, k_va, _ = jxrs.gs_rbf_kernel_from_gram_f64(
+                    gram,
+                    train_local[f_tr],
+                    train_local[f_va],
+                    float(gamma_s),
+                    threads=max(1, int(n_jobs)),
+                )
+                fold_kernels.append((f_va, k_tr, k_va, y_train_folds[fi]))
+
+            oof_grid = [
+                [np.empty((n,), dtype=np.float64) for _ in range(n_eps)]
+                for _ in range(n_c)
+            ]
+            tasks = (
+                (ci, ei, fi, fold_kernels[fi][1], fold_kernels[fi][2], fold_kernels[fi][3])
+                for ci in range(n_c)
+                for ei in range(n_eps)
+                for fi in range(n_folds)
+            )
+            results = executor.map(_fit_one, tasks) if executor is not None else map(_fit_one, tasks)
+            for ci, ei, fi, pred in results:
+                f_va = fold_kernels[fi][0]
+                oof_grid[ci][ei][f_va] = pred
+
+            for ci, c_val in enumerate(c_candidates):
+                for ei, eps_val in enumerate(eps_candidates):
+                    r2, pear, rmse = _safe_metrics(y, oof_grid[ci][ei])
+                    sp = pear if np.isfinite(pear) else float("-inf")
+                    sr2 = r2 if np.isfinite(r2) else float("-inf")
+                    srmse = rmse if np.isfinite(rmse) else float("inf")
+                    key = (sp, sr2, -srmse)
+                    if key > (best_score[0], best_score[1], -best_score[2]):
+                        best_score = (sp, sr2, srmse)
+                        best_params = {
+                            "C": float(c_val),
+                            "epsilon": float(eps_val),
+                            "gamma_scaled": float(gamma_s),
+                        }
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
 
     return {
         "params": best_params,

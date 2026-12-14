@@ -44,9 +44,18 @@ def rust_kernel_ml_available(method: str, jxrs: typing.Any) -> bool:
             and hasattr(jxrs, "gs_gbdt_cv_tune_bed_f64")
             and hasattr(jxrs, "gs_gbdt_fit_predict_bed_f64")
         )
+    if not rust_dense_kernel_ml_available(m, jxrs):
+        return False
+    return bool(jxrs is not None and hasattr(jxrs, "grm_bed_f64_from_meta"))
+
+
+def rust_dense_kernel_ml_available(method: str, jxrs: typing.Any) -> bool:
+    m = str(method).strip().upper()
+    if m not in KERNEL_ML_METHODS:
+        return False
     if not _env_enabled("JX_GS_ML_KERNEL_RUST", default=True):
         return False
-    if jxrs is None or not hasattr(jxrs, "grm_bed_f64_from_meta"):
+    if jxrs is None:
         return False
     if m == "KRR":
         return bool(
@@ -64,6 +73,17 @@ def rust_kernel_ml_available(method: str, jxrs: typing.Any) -> bool:
             and hasattr(jxrs, "gs_svm_cv_tune_from_gram_f64")
         )
     return False
+
+
+def can_use_dense_kernel_ml(
+    method: str,
+    jxrs: typing.Any,
+    *,
+    save_model_artifact: bool = False,
+) -> bool:
+    if save_model_artifact:
+        return False
+    return rust_dense_kernel_ml_available(method, jxrs)
 
 
 def can_use_packed_kernel_ml(
@@ -199,6 +219,54 @@ def _safe_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> tuple[float, float,
     return r2, pear, rmse
 
 
+def _validate_finite_y_train(y_train: np.ndarray) -> np.ndarray:
+    y = np.ascontiguousarray(
+        np.asarray(y_train, dtype=np.float64).reshape(-1), dtype=np.float64
+    )
+    if int(y.size) == 0:
+        raise ValueError("Phenotype y_train must not be empty.")
+    if not bool(np.isfinite(y).all()):
+        bad = int(np.count_nonzero(~np.isfinite(y)))
+        raise ValueError(
+            f"Phenotype y_train contains {bad} non-finite value(s) (NaN or Inf)."
+        )
+    return y
+
+
+def _resolve_dense_gram_budget_bytes() -> tuple[int | None, int | None]:
+    """Return (budget_bytes, effective_available_bytes) for dense kernel Gram allocation."""
+    raw_mb = str(os.getenv("JX_GS_ML_GRAM_MAX_MEM_MB", "")).strip()
+    if raw_mb:
+        try:
+            mb = float(raw_mb)
+            if np.isfinite(mb) and mb > 0.0:
+                return max(1, int(round(mb * 1024.0 * 1024.0))), None
+        except ValueError:
+            pass
+
+    effective_avail: int | None = None
+    try:
+        from janusx.script._common.memory import detect_available_host_memory_bytes
+
+        avail_bytes, limit_bytes, rss_bytes = detect_available_host_memory_bytes()
+        if avail_bytes is not None:
+            effective_avail = max(0, int(avail_bytes))
+        if limit_bytes is not None and int(limit_bytes) > 0:
+            limit_avail = max(0, int(limit_bytes) - int(rss_bytes or 0))
+            effective_avail = (
+                limit_avail
+                if effective_avail is None
+                else min(effective_avail, limit_avail)
+            )
+    except Exception:
+        effective_avail = None
+
+    if effective_avail is None:
+        return None, None
+    budget_bytes = (effective_avail * 95) // 100
+    return int(budget_bytes), int(effective_avail)
+
+
 def _tune_svm_precomputed_from_gram(
     gram: np.ndarray,
     train_local: np.ndarray,
@@ -209,7 +277,7 @@ def _tune_svm_precomputed_from_gram(
     n_jobs: int,
     jxrs: typing.Any,
 ) -> dict[str, typing.Any]:
-    y = np.ascontiguousarray(np.asarray(y_train, dtype=np.float64).reshape(-1), dtype=np.float64)
+    y = _validate_finite_y_train(y_train)
     n_splits = max(2, min(int(cv_folds), max(2, int(train_local.size))))
     bg, bc, beps, br2, bp, brmse = jxrs.gs_svm_cv_tune_from_gram_f64(
         gram,
@@ -253,7 +321,7 @@ def tune_kernel_ml_from_gram(
 ) -> dict[str, typing.Any]:
     m = str(method).strip().upper()
     tr_loc = _map_global_to_local(train_global_indices, idx_map)
-    y = np.ascontiguousarray(np.asarray(y_train, dtype=np.float64).reshape(-1), dtype=np.float64)
+    y = _validate_finite_y_train(y_train)
     folds = max(2, min(int(cv_folds), max(2, int(tr_loc.size))))
 
     if m == "KRR":
@@ -327,7 +395,7 @@ def fit_predict_kernel_ml_from_gram(
     m = str(method).strip().upper()
     tr_loc = _map_global_to_local(train_global_indices, idx_map)
     te_loc = _map_global_to_local(test_global_indices, idx_map)
-    y = np.ascontiguousarray(np.asarray(y_train, dtype=np.float64).reshape(-1), dtype=np.float64)
+    y = _validate_finite_y_train(y_train)
 
     pve = float("nan")
     if params is None:
@@ -405,6 +473,172 @@ def fit_predict_kernel_ml_from_gram(
     if not np.isfinite(pve) and int(yhat_tr_full.size) == int(y.size) and int(y.size) >= 2:
         pve, _, _ = _safe_metrics(y, np.asarray(yhat_tr_full, dtype=np.float64))
     return yhat_tr.reshape(-1, 1), yhat_te_arr.reshape(-1, 1), float(pve)
+
+
+def build_standardized_gram_from_dense(
+    Xtrain: np.ndarray,
+    Xtest: np.ndarray | None,
+    *,
+    chunk_rows: int = 2048,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Build standardized Gram matrix G = (1 / m_valid) Z Z^T for dense marker-by-sample
+    matrices `Xtrain` (m, n_train) and optional `Xtest` (m, n_test).
+
+    Marker means and standard deviations are computed strictly from `Xtrain` (with
+    mean imputation for non-finite values and monomorphic markers dropped) so there
+    is zero test-set leakage.
+    """
+    x_tr = np.asarray(Xtrain)
+    if x_tr.ndim != 2:
+        raise ValueError(f"Xtrain must be 2D (markers x samples), got shape={x_tr.shape}")
+    n_markers = int(x_tr.shape[0])
+    n_train = int(x_tr.shape[1])
+    if n_train <= 0:
+        raise ValueError("Xtrain must have at least 1 training sample.")
+
+    x_te: np.ndarray | None = None
+    n_test = 0
+    if Xtest is not None:
+        arr_te = np.asarray(Xtest)
+        if arr_te.ndim != 2:
+            raise ValueError(f"Xtest must be 2D (markers x samples), got shape={arr_te.shape}")
+        if int(arr_te.shape[1]) > 0:
+            if int(arr_te.shape[0]) != n_markers:
+                raise ValueError(
+                    f"Xtest marker count ({arr_te.shape[0]}) != Xtrain marker count ({n_markers})"
+                )
+            x_te = arr_te
+            n_test = int(arr_te.shape[1])
+
+    n_total = n_train + n_test
+    gram_bytes = int(n_total) * int(n_total) * np.dtype(np.float64).itemsize
+    budget_bytes, effective_avail = _resolve_dense_gram_budget_bytes()
+    if budget_bytes is not None and gram_bytes > budget_bytes:
+        need_gib = float(gram_bytes) / float(1024 ** 3)
+        budget_gib = float(budget_bytes) / float(1024 ** 3)
+        avail_txt = (
+            f" (available={float(effective_avail) / float(1024 ** 3):.2f} GiB)"
+            if effective_avail is not None
+            else ""
+        )
+        raise MemoryError(
+            f"Dense kernel ML Gram matrix requires {need_gib:.2f} GiB "
+            f"(n_total={n_total}, float64 {n_total}x{n_total}), exceeding memory budget "
+            f"{budget_gib:.2f} GiB{avail_txt}. Use a linear/streaming model (-BLUP, -ENET, -GBDT) "
+            "or set JX_GS_ML_GRAM_MAX_MEM_MB explicitly."
+        )
+
+    tr_idx = np.arange(n_train, dtype=np.int64)
+    te_idx = np.arange(n_train, n_total, dtype=np.int64)
+    if n_markers == 0:
+        return np.zeros((n_total, n_total), dtype=np.float64), tr_idx, te_idx
+
+    try:
+        from scipy.linalg import blas as _scipy_blas
+
+        dsyrk = _scipy_blas.dsyrk
+    except Exception:
+        dsyrk = None
+
+    gram_f = np.zeros((n_total, n_total), dtype=np.float64, order="F")
+    step = max(1, int(chunk_rows))
+    m_valid = 0
+    for st in range(0, n_markers, step):
+        ed = min(st + step, n_markers)
+        tr_blk = np.asarray(x_tr[st:ed], dtype=np.float64)
+        tr_fin = np.isfinite(tr_blk)
+        cnt = np.sum(tr_fin, axis=1, dtype=np.int64)
+        tr_sum = np.sum(np.where(tr_fin, tr_blk, 0.0), axis=1, dtype=np.float64)
+        mu = np.divide(
+            tr_sum,
+            cnt,
+            out=np.zeros_like(tr_sum, dtype=np.float64),
+            where=cnt > 0,
+        )
+        tr_c = np.where(tr_fin, tr_blk - mu[:, None], 0.0)
+        var = np.mean(tr_c * tr_c, axis=1, dtype=np.float64)
+        keep = (cnt > 0) & np.isfinite(var) & (var > 1e-12)
+        n_keep = int(np.count_nonzero(keep))
+        if n_keep == 0:
+            continue
+        inv_sd = 1.0 / np.sqrt(var[keep])
+        z_tr = tr_c[keep] * inv_sd[:, None]
+        if x_te is not None:
+            te_blk = np.asarray(x_te[st:ed], dtype=np.float64)[keep]
+            te_fin = np.isfinite(te_blk)
+            mu_k = mu[keep][:, None]
+            z_te = np.where(te_fin, te_blk - mu_k, 0.0) * inv_sd[:, None]
+            z_all = np.concatenate([z_tr, z_te], axis=1)
+        else:
+            z_all = z_tr
+        z_all_c = np.ascontiguousarray(z_all, dtype=np.float64)
+        if dsyrk is not None:
+            # z_all_c is C-contiguous (n_keep, n_total), so z_all_c.T is a zero-copy
+            # F-contiguous (n_total, n_keep) view. dsyrk(trans=0, lower=0, overwrite_c=1)
+            # updates the upper triangle of gram_f in-place: G += (z_all.T) @ (z_all.T).T.
+            dsyrk(1.0, z_all_c.T, beta=1.0, c=gram_f, trans=0, lower=0, overwrite_c=1)
+        else:
+            gram_f += z_all_c.T @ z_all_c
+        m_valid += n_keep
+
+    if m_valid > 0:
+        gram_f /= float(m_valid)
+        if dsyrk is not None:
+            for i in range(n_total - 1):
+                gram_f[i + 1 :, i] = gram_f[i, i + 1 :]
+        else:
+            for i in range(n_total - 1):
+                avg = 0.5 * (gram_f[i, i + 1 :] + gram_f[i + 1 :, i])
+                gram_f[i, i + 1 :] = avg
+                gram_f[i + 1 :, i] = avg
+
+    # Since gram_f is symmetric and F-contiguous, gram_f.T is a zero-copy C-contiguous view.
+    return gram_f.T, tr_idx, te_idx
+
+
+def fit_predict_kernel_ml_from_dense(
+    method: str,
+    Xtrain: np.ndarray,
+    Xtest: np.ndarray | None,
+    y_train: np.ndarray,
+    *,
+    params: dict[str, typing.Any] | None,
+    need_train_pred: bool,
+    train_pred_local_idx: np.ndarray | None,
+    cv_folds: int,
+    seed: int,
+    n_jobs: int,
+    jxrs: typing.Any,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    m = str(method).strip().upper()
+    y = _validate_finite_y_train(y_train)
+    gram, tr_idx, te_idx = build_standardized_gram_from_dense(Xtrain, Xtest)
+    n_total = int(gram.shape[0])
+    idx_map = {i: i for i in range(n_total)}
+    effective_params = params
+    if effective_params is None and int(tr_idx.size) < 4:
+        if m == "KRR":
+            effective_params = {"gamma_scaled": 1.0, "alpha": 1.0}
+        elif m == "PLS":
+            effective_params = {"n_components": 1}
+        elif m == "SVM":
+            effective_params = {"gamma_scaled": 1.0, "C": 1.0, "epsilon": 0.1}
+    return fit_predict_kernel_ml_from_gram(
+        m,
+        gram,
+        idx_map,
+        tr_idx,
+        te_idx,
+        y,
+        params=effective_params,
+        need_train_pred=need_train_pred,
+        train_pred_local_idx=train_pred_local_idx,
+        cv_folds=cv_folds,
+        seed=seed,
+        n_jobs=n_jobs,
+        jxrs=jxrs,
+    )
 
 
 def tune_enet_packed(

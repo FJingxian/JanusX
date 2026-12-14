@@ -82,10 +82,12 @@ import concurrent.futures as cf
 from ._kernel_ml import (
     KERNEL_ML_METHODS as _KERNEL_ML_METHODS,
     PACKED_RUST_ML_METHODS as _PACKED_RUST_ML_METHODS,
+    can_use_dense_kernel_ml as _can_use_dense_kernel_ml,
     can_use_packed_kernel_ml as _can_use_packed_kernel_ml,
     ensure_standardized_gram_for_packed_ctx as _ensure_standardized_gram_for_packed_ctx,
     fit_predict_enet_packed as _fit_predict_enet_packed,
     fit_predict_gbdt_packed as _fit_predict_gbdt_packed,
+    fit_predict_kernel_ml_from_dense as _fit_predict_kernel_ml_from_dense,
     fit_predict_kernel_ml_from_gram as _fit_predict_kernel_ml_from_gram,
     tune_enet_packed as _tune_enet_packed,
     tune_gbdt_packed as _tune_gbdt_packed,
@@ -11610,6 +11612,26 @@ def GSapi(
             jxrs=_jxrs,
         )
 
+    if (
+        method in _KERNEL_ML_METHODS
+        and (not is_packed_input)
+        and (model_state is None)
+        and _can_use_dense_kernel_ml(method, _jxrs, save_model_artifact=False)
+    ):
+        return _fit_predict_kernel_ml_from_dense(
+            method,
+            Xtrain,
+            Xtest,
+            np.asarray(Y, dtype=np.float64).reshape(-1),
+            params=ml_fixed_params,
+            need_train_pred=bool(need_train_pred),
+            train_pred_local_idx=train_pred_idx,
+            cv_folds=_mlgs_inner_cv(int(np.asarray(Y).reshape(-1).shape[0])),
+            seed=int(seed),
+            n_jobs=max(1, int(n_jobs)),
+            jxrs=_jxrs,
+        )
+
     if method in _ML_METHOD_MAP:
         Xtrain_ml = np.ascontiguousarray(np.asarray(Xtrain, dtype=np.float32), dtype=np.float32)
         Xtest_ml = np.ascontiguousarray(np.asarray(Xtest, dtype=np.float32), dtype=np.float32)
@@ -19057,9 +19079,21 @@ def _apply_packed_ld_prune_for_gs(
     if np.all(keep):
         return packed_ctx
 
+    n_kept = int(np.count_nonzero(keep))
     packed_ctx["packed"] = np.ascontiguousarray(packed[keep], dtype=np.uint8)
     packed_ctx["maf"] = np.ascontiguousarray(maf[keep], dtype=np.float32)
     packed_ctx["missing_rate"] = np.ascontiguousarray(miss[keep], dtype=np.float32)
+
+    af_raw = packed_ctx.get("af", None)
+    if af_raw is not None:
+        af_arr = np.ascontiguousarray(
+            np.asarray(af_raw, dtype=np.float32).reshape(-1), dtype=np.float32
+        )
+        if int(af_arr.shape[0]) == m:
+            packed_ctx["af"] = np.ascontiguousarray(af_arr[keep], dtype=np.float32)
+        else:
+            packed_ctx["af"] = packed_ctx["maf"]
+
     row_flip_raw = packed_ctx.get("row_flip", None)
     if row_flip_raw is not None:
         row_flip = np.ascontiguousarray(
@@ -19069,6 +19103,18 @@ def _apply_packed_ld_prune_for_gs(
             raise ValueError("Packed payload mismatch: row_flip length does not match packed rows.")
         packed_ctx["row_flip"] = np.ascontiguousarray(row_flip[keep], dtype=np.bool_)
 
+    active_row_idx_new: np.ndarray | None = None
+    active_raw = packed_ctx.get("active_row_idx", None)
+    if active_raw is not None:
+        active_arr = np.ascontiguousarray(
+            np.asarray(active_raw, dtype=np.int64).reshape(-1), dtype=np.int64
+        )
+        if int(active_arr.shape[0]) != m:
+            raise ValueError(
+                "Packed payload mismatch: active_row_idx length does not match packed rows."
+            )
+        active_row_idx_new = np.ascontiguousarray(active_arr[keep], dtype=np.int64)
+
     if site_keep_raw is not None:
         site_keep = np.ascontiguousarray(
             np.asarray(site_keep_raw, dtype=np.bool_).reshape(-1), dtype=np.bool_
@@ -19076,9 +19122,49 @@ def _apply_packed_ld_prune_for_gs(
         idx_kept = np.flatnonzero(site_keep).astype(np.int64, copy=False)
         if int(idx_kept.shape[0]) != m:
             raise ValueError("Packed payload mismatch: site_keep true-count does not match packed rows.")
+        kept_source = np.ascontiguousarray(idx_kept[keep], dtype=np.int64)
         site_keep_new = np.zeros_like(site_keep, dtype=np.bool_)
-        site_keep_new[idx_kept[keep]] = True
+        site_keep_new[kept_source] = True
         packed_ctx["site_keep"] = np.ascontiguousarray(site_keep_new, dtype=np.bool_)
+        if active_row_idx_new is None:
+            active_row_idx_new = kept_source
+
+    if active_row_idx_new is not None:
+        packed_ctx["active_row_idx"] = active_row_idx_new
+
+    row_indices_raw = packed_ctx.get("row_indices", None)
+    if row_indices_raw is not None:
+        row_indices_arr = np.ascontiguousarray(
+            np.asarray(row_indices_raw, dtype=np.int64).reshape(-1), dtype=np.int64
+        )
+        if int(row_indices_arr.shape[0]) == m:
+            packed_ctx["row_indices"] = np.ascontiguousarray(
+                row_indices_arr[keep], dtype=np.int64
+            )
+        elif active_row_idx_new is not None:
+            packed_ctx["row_indices"] = active_row_idx_new
+    elif active_row_idx_new is not None:
+        packed_ctx["row_indices"] = active_row_idx_new
+
+    packed_ctx["n_active_sites"] = int(n_kept)
+
+    for opt_key in (
+        "row_mean",
+        "row_inv_sd",
+        "row_source_indices",
+        "__emp_sum_f64__",
+        "__emp_sq_f64__",
+    ):
+        opt_raw = packed_ctx.get(opt_key, None)
+        if opt_raw is not None:
+            opt_arr = np.asarray(opt_raw)
+            if opt_arr.ndim >= 1 and int(opt_arr.shape[0]) == m:
+                packed_ctx[opt_key] = np.ascontiguousarray(opt_arr[keep])
+            else:
+                packed_ctx.pop(opt_key, None)
+
+    for cache_key in ("__gs_ml_std_gram_cache__", "__rrblup_std_grm_cache__"):
+        packed_ctx.pop(cache_key, None)
 
     return packed_ctx
 
@@ -22030,10 +22116,22 @@ def _run_gs_pipeline_impl_body(
             save_model_artifact=bool(args.save_model),
         )
     }
+    _dense_rust_ml_early = {
+        str(m)
+        for m in methods
+        if str(m) in ml_methods
+        and (not model_mode)
+        and _can_use_dense_kernel_ml(
+            str(m),
+            _jxrs,
+            save_model_artifact=bool(args.save_model),
+        )
+    }
+    _native_rust_ml_early = _packed_rust_ml_early | _dense_rust_ml_early
     _sklearn_required_ml = [
         m
         for m in methods
-        if (m in ml_methods) and (str(m) not in _packed_rust_ml_early)
+        if (m in ml_methods) and (str(m) not in _native_rust_ml_early)
     ]
 
     if len(_sklearn_required_ml) > 0:

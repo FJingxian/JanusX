@@ -472,8 +472,11 @@ def _packed_model_fused_qc_eligible(
     n_samples: Union[int, None] = None,
     n_snps: Union[int, None] = None,
     bimranges: Optional[Sequence[tuple[str, int, int]]] = None,
+    resident_preload_active: bool = False,
 ) -> bool:
     """Gate packed fused QC loads; auto-enabled for -bimrange when within memory budget."""
+    if bool(resident_preload_active):
+        return False
     model_key = str(model_token).strip().lower()
     route_key = str(route_name).strip().lower()
     env_key = {
@@ -10156,6 +10159,7 @@ def _run_gwas_pipeline_impl(
                             ),
                             n_snps=(None if n_snps is None else int(n_snps)),
                             bimranges=scan_bimranges,
+                            resident_preload_active=bool(preload_genotypes_active),
                         )
                         if not eligible:
                             return False
@@ -10618,6 +10622,7 @@ def _run_gwas_pipeline_impl(
                                 n_samples=int(len(strict_full_ids_meta)),
                                 n_snps=(None if n_snps is None else int(n_snps)),
                                 bimranges=scan_bimranges,
+                                resident_preload_active=bool(preload_genotypes_active),
                             )
                         )
                         if fused_qc_load_single:

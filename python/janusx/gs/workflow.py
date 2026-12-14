@@ -580,7 +580,7 @@ def _gs_route_budget_bytes(
     memory_limit_bytes: int | None,
     rss_bytes: int | None,
 ) -> tuple[int, str]:
-    """Resolve the safe half-memory budget used for GS genotype routing.
+    """Resolve the 95% host/limit memory budget used for GS genotype routing.
 
     Strictly distinguishes ``None`` (memory undetectable -> fallback floor) from
     explicit ``0`` (budget/limit exhausted -> returns ``0``).
@@ -613,8 +613,8 @@ def _gs_route_budget_bytes(
         source = "detected available" if detected else "provided available"
         if memory_limit_bytes is not None:
             source += " constrained by -mem-limit/limit"
-        reason = f"{source} x0.5"
-        budget = max(1, int(effective_available * 0.5))
+        reason = f"{source} x0.95"
+        budget = max(1, (int(effective_available) * 95) // 100)
 
     return budget, reason
 
@@ -18798,6 +18798,21 @@ def _estimate_pgen_resident_bytes(pgen_prefix: str) -> int | None:
     return int(est_packed_bytes) + int(est_meta_bytes)
 
 
+def _standardize_dense_geno_inplace(geno: np.ndarray) -> np.ndarray:
+    """Row-standardize dense genotype matrix in place without full-size temporaries."""
+    arr = geno
+    if not np.issubdtype(arr.dtype, np.floating):
+        arr = np.asarray(arr, dtype=np.float32)
+    if not arr.flags.writeable:
+        arr = np.array(arr, dtype=arr.dtype, copy=True)
+    mu = arr.mean(axis=1, keepdims=True)
+    sd = arr.std(axis=1, keepdims=True)
+    sd += np.asarray(1e-6, dtype=sd.dtype)
+    arr -= mu
+    arr /= sd
+    return arr
+
+
 def _maybe_preload_gs_pgen_resident(
     genotype_prefix: str,
     *,
@@ -18885,7 +18900,7 @@ def _maybe_preload_gs_pgen_resident(
                 "[GS-DEBUG] Skipping PGEN resident preload: host memory budget could not be determined; streaming directly."
             )
         return None
-    preload_ratio_pct = 95 if explicit_pg else 50
+    preload_ratio_pct = 95
     max_preload_bytes = max(0, (int(budget_base_bytes) * preload_ratio_pct) // 100)
     if max_preload_bytes <= 0 or est_bytes > max_preload_bytes:
         if explicit_pg:
@@ -23005,7 +23020,7 @@ def _run_gs_pipeline_impl_body(
         )
         _ensure_gs_memory_and_config(int(n), int(m))
         bayes_route_should_promote = False
-        pg_resident_active = bool(pgen_tok is not None and explicit_pg_requested)
+        resident_preloaded_active = bool(pgen_tok is not None)
         if packed_meta_only_main_requested and bayes_requested and packed_lmm_ctx is not None:
             route_estimate = _gs_bayes_route_estimate(
                 n_samples=int(packed_lmm_ctx.get("n_samples", n)),
@@ -23018,7 +23033,7 @@ def _run_gs_pipeline_impl_body(
                 packed_lmm_ctx,
                 memory_gb=args.memory,
                 route_budget_bytes=int(gs_route_budget_bytes or 0),
-                resident_preloaded=pg_resident_active,
+                resident_preloaded=resident_preloaded_active,
             )
             route_msg = (
                 "GS Bayes genotype route: "
@@ -23221,9 +23236,7 @@ def _run_gs_pipeline_impl_body(
                 geno_add_raw = geno_raw if need_add_raw else None
                 geno_ml_raw = geno_raw if any(m in ml_methods for m in methods) else None
                 if need_std_geno:
-                    geno = (geno - geno.mean(axis=1, keepdims=True)) / (
-                        geno.std(axis=1, keepdims=True) + 1e-6
-                    )
+                    geno = _standardize_dense_geno_inplace(geno)
         else:
             samples = sample_ids
             geno = None
@@ -23405,9 +23418,7 @@ def _run_gs_pipeline_impl_body(
         geno_add_raw = geno_raw if need_add_raw else None
         geno_ml_raw = geno_raw if any(m in ml_methods for m in methods) else None
         if need_std_geno:
-            geno = (geno - geno.mean(axis=1, keepdims=True)) / (
-                geno.std(axis=1, keepdims=True) + 1e-6
-            )
+            geno = _standardize_dense_geno_inplace(geno)
     elif gfile_is_plink and (ldprune_spec is not None):
         # For non-GBLUP/rrBLUP model sets, allow global LD prune by
         # pruning on packed BED first, then decoding once to dense matrix.
@@ -23528,9 +23539,7 @@ def _run_gs_pipeline_impl_body(
         geno_add_raw = geno_raw if need_add_raw else None
         geno_ml_raw = geno_raw if any(m in ml_methods for m in methods) else None
         if need_std_geno:
-            geno = (geno - geno.mean(axis=1, keepdims=True)) / (
-                geno.std(axis=1, keepdims=True) + 1e-6
-            )
+            geno = _standardize_dense_geno_inplace(geno)
     else:
         with CliStatus(
             genotype_load_status_open(gsrc),
@@ -23586,9 +23595,7 @@ def _run_gs_pipeline_impl_body(
         geno_add_raw = geno_raw if need_add_raw else None
         geno_ml_raw = geno_raw if any(m in ml_methods for m in methods) else None
         if need_std_geno and (not geno_is_memmap):
-            geno = (geno - geno.mean(axis=1, keepdims=True)) / (
-                geno.std(axis=1, keepdims=True) + 1e-6
-            )  # standardization for marker-effect models
+            geno = _standardize_dense_geno_inplace(geno)  # standardization for marker-effect models
 
     if packed_lmm_ctx is not None:
         _attach_stream_decode_budget_to_packed_ctx(

@@ -82,9 +82,11 @@ import concurrent.futures as cf
 from ._kernel_ml import (
     KERNEL_ML_METHODS as _KERNEL_ML_METHODS,
     PACKED_RUST_ML_METHODS as _PACKED_RUST_ML_METHODS,
+    can_use_dense_enet_ml as _can_use_dense_enet_ml,
     can_use_dense_kernel_ml as _can_use_dense_kernel_ml,
     can_use_packed_kernel_ml as _can_use_packed_kernel_ml,
     ensure_standardized_gram_for_packed_ctx as _ensure_standardized_gram_for_packed_ctx,
+    fit_predict_enet_from_dense as _fit_predict_enet_from_dense,
     fit_predict_enet_packed as _fit_predict_enet_packed,
     fit_predict_gbdt_packed as _fit_predict_gbdt_packed,
     fit_predict_kernel_ml_from_dense as _fit_predict_kernel_ml_from_dense,
@@ -11632,6 +11634,25 @@ def GSapi(
             jxrs=_jxrs,
         )
 
+    if (
+        method == "ENET"
+        and (not is_packed_input)
+        and (model_state is None)
+        and _can_use_dense_enet_ml(method, _jxrs, save_model_artifact=False)
+    ):
+        return _fit_predict_enet_from_dense(
+            Xtrain,
+            Xtest,
+            np.asarray(Y, dtype=np.float64).reshape(-1),
+            params=ml_fixed_params,
+            need_train_pred=bool(need_train_pred),
+            train_pred_local_idx=train_pred_idx,
+            cv_folds=_mlgs_inner_cv(int(np.asarray(Y).reshape(-1).shape[0])),
+            seed=int(seed),
+            n_jobs=max(1, int(n_jobs)),
+            jxrs=_jxrs,
+        )
+
     if method in _ML_METHOD_MAP:
         Xtrain_ml = np.ascontiguousarray(np.asarray(Xtrain, dtype=np.float32), dtype=np.float32)
         Xtest_ml = np.ascontiguousarray(np.asarray(Xtest, dtype=np.float32), dtype=np.float32)
@@ -22121,10 +22142,17 @@ def _run_gs_pipeline_impl_body(
         for m in methods
         if str(m) in ml_methods
         and (not model_mode)
-        and _can_use_dense_kernel_ml(
-            str(m),
-            _jxrs,
-            save_model_artifact=bool(args.save_model),
+        and (
+            _can_use_dense_kernel_ml(
+                str(m),
+                _jxrs,
+                save_model_artifact=bool(args.save_model),
+            )
+            or _can_use_dense_enet_ml(
+                str(m),
+                _jxrs,
+                save_model_artifact=bool(args.save_model),
+            )
         )
     }
     _native_rust_ml_early = _packed_rust_ml_early | _dense_rust_ml_early

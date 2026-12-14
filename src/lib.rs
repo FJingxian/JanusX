@@ -249,7 +249,9 @@ use grm::{
     grm_packed_f64_with_stats, grm_stream_bed_f32, grm_stream_bed_f32_to_npy,
 };
 use gs_enet::{
-    gs_enet_cv_tune_bed_f64, gs_enet_fit_predict_bed_f64, gs_enet_tune_and_fit_predict_bed_f64,
+    gs_enet_cv_tune_bed_f64, gs_enet_cv_tune_dense_f64, gs_enet_fit_predict_bed_f64,
+    gs_enet_fit_predict_dense_f64, gs_enet_tune_and_fit_predict_bed_f64,
+    gs_enet_tune_and_fit_predict_dense_f64,
 };
 use gs_gbdt::{
     gs_gbdt_cv_tune_bed_f64, gs_gbdt_fit_predict_bed_f64, gs_gbdt_tune_and_fit_predict_bed_f64,
@@ -928,6 +930,9 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(gs_enet_cv_tune_bed_f64, m)?)?;
     m.add_function(wrap_pyfunction!(gs_enet_fit_predict_bed_f64, m)?)?;
     m.add_function(wrap_pyfunction!(gs_enet_tune_and_fit_predict_bed_f64, m)?)?;
+    m.add_function(wrap_pyfunction!(gs_enet_cv_tune_dense_f64, m)?)?;
+    m.add_function(wrap_pyfunction!(gs_enet_fit_predict_dense_f64, m)?)?;
+    m.add_function(wrap_pyfunction!(gs_enet_tune_and_fit_predict_dense_f64, m)?)?;
     m.add_function(wrap_pyfunction!(gs_gbdt_cv_tune_bed_f64, m)?)?;
     m.add_function(wrap_pyfunction!(gs_gbdt_fit_predict_bed_f64, m)?)?;
     m.add_function(wrap_pyfunction!(gs_gbdt_tune_and_fit_predict_bed_f64, m)?)?;

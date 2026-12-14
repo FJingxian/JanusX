@@ -86,6 +86,29 @@ def can_use_dense_kernel_ml(
     return rust_dense_kernel_ml_available(method, jxrs)
 
 
+def rust_dense_enet_available(method: str, jxrs: typing.Any) -> bool:
+    if str(method).strip().upper() != "ENET":
+        return False
+    if not _env_enabled("JX_GS_ML_ENET_RUST", default=True):
+        return False
+    return bool(
+        jxrs is not None
+        and hasattr(jxrs, "gs_enet_cv_tune_dense_f64")
+        and hasattr(jxrs, "gs_enet_fit_predict_dense_f64")
+    )
+
+
+def can_use_dense_enet_ml(
+    method: str,
+    jxrs: typing.Any,
+    *,
+    save_model_artifact: bool = False,
+) -> bool:
+    if save_model_artifact:
+        return False
+    return rust_dense_enet_available(method, jxrs)
+
+
 def can_use_packed_kernel_ml(
     method: str,
     packed_ctx: dict[str, typing.Any] | None,
@@ -902,6 +925,160 @@ def fit_predict_enet_packed(
     yhat_te_arr = (
         np.asarray(yhat_te, dtype=np.float64).reshape(-1)
         if int(te_g.size) > 0
+        else np.zeros((0,), dtype=np.float64)
+    )
+    if not np.isfinite(pve) and int(yhat_tr_full.size) == int(y.size) and int(y.size) >= 2:
+        pve, _, _ = _safe_metrics(y, np.asarray(yhat_tr_full, dtype=np.float64))
+    return yhat_tr.reshape(-1, 1), yhat_te_arr.reshape(-1, 1), float(pve)
+
+
+def fit_predict_enet_from_dense(
+    Xtrain: np.ndarray,
+    Xtest: np.ndarray | None,
+    y_train: np.ndarray,
+    *,
+    params: dict[str, typing.Any] | None,
+    need_train_pred: bool,
+    train_pred_local_idx: np.ndarray | None,
+    cv_folds: int,
+    seed: int,
+    n_jobs: int,
+    jxrs: typing.Any,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    x_tr = np.ascontiguousarray(np.asarray(Xtrain, dtype=np.float32), dtype=np.float32)
+    if x_tr.ndim != 2:
+        raise ValueError(f"Xtrain must be 2D (markers x samples), got shape={x_tr.shape}")
+    n_markers = int(x_tr.shape[0])
+    n_train = int(x_tr.shape[1])
+    y = _validate_finite_y_train(y_train)
+    if int(y.size) != n_train:
+        raise ValueError(
+            f"Phenotype y_train length ({y.size}) != Xtrain sample count ({n_train})"
+        )
+
+    x_te: np.ndarray | None = None
+    n_test = 0
+    if Xtest is not None:
+        arr_te = np.asarray(Xtest, dtype=np.float32)
+        if arr_te.ndim != 2:
+            raise ValueError(f"Xtest must be 2D (markers x samples), got shape={arr_te.shape}")
+        if int(arr_te.shape[1]) > 0:
+            if int(arr_te.shape[0]) != n_markers:
+                raise ValueError(
+                    f"Xtest marker count ({arr_te.shape[0]}) != Xtrain marker count ({n_markers})"
+                )
+            x_te = np.ascontiguousarray(arr_te, dtype=np.float32)
+            n_test = int(x_te.shape[1])
+
+    active_cap, max_outer = _resolve_enet_active_set_limits(n_train, max(1, n_markers))
+    effective_params = params
+    if effective_params is None and n_train < 4:
+        effective_params = {"alpha": 0.1, "l1_ratio": 0.5}
+
+    pve = float("nan")
+    if effective_params is None and hasattr(jxrs, "gs_enet_tune_and_fit_predict_dense_f64"):
+        folds = max(2, min(int(cv_folds), max(2, n_train)))
+        screen_k = min(8192, int(active_cap))
+        (
+            yhat_tr_full,
+            yhat_te,
+            nz_rows,
+            _nz_betas,
+            _y_mean,
+            conv,
+            cd_conv,
+            kkt_violators_left,
+            max_kkt_violation,
+            alpha_val,
+            l1_val,
+            pve_cv,
+        ) = jxrs.gs_enet_tune_and_fit_predict_dense_f64(
+            x_tr,
+            x_te,
+            y,
+            alpha_grid=None,
+            l1_ratio_grid=None,
+            cv_folds=int(folds),
+            screen_k=int(screen_k),
+            seed=int(seed),
+            tune_tol=1e-3,
+            fit_tol=1e-4,
+            max_outer=int(max_outer),
+            active_cap=int(active_cap),
+            threads=max(1, int(n_jobs)),
+        )
+        alpha_val = float(alpha_val)
+        l1_val = float(l1_val)
+        pve = float(pve_cv)
+    else:
+        if effective_params is None:
+            folds = max(2, min(int(cv_folds), max(2, n_train)))
+            screen_k = min(8192, int(active_cap))
+            ba, bl1, br2, _bp, _brmse = jxrs.gs_enet_cv_tune_dense_f64(
+                x_tr,
+                y,
+                alpha_grid=None,
+                l1_ratio_grid=None,
+                cv_folds=int(folds),
+                screen_k=int(screen_k),
+                seed=int(seed),
+                tol=1e-3,
+                threads=max(1, int(n_jobs)),
+            )
+            effective_params = {"alpha": float(ba), "l1_ratio": float(bl1)}
+            pve = float(br2)
+
+        alpha_val = float(effective_params.get("alpha", effective_params.get("enet__alpha", 0.05)))
+        l1_val = float(effective_params.get("l1_ratio", effective_params.get("enet__l1_ratio", 0.5)))
+        (
+            yhat_tr_full,
+            yhat_te,
+            nz_rows,
+            _nz_betas,
+            _y_mean,
+            conv,
+            cd_conv,
+            kkt_violators_left,
+            max_kkt_violation,
+        ) = jxrs.gs_enet_fit_predict_dense_f64(
+            x_tr,
+            x_te,
+            y,
+            alpha=alpha_val,
+            l1_ratio=l1_val,
+            tol=1e-4,
+            max_outer=int(max_outer),
+            active_cap=int(active_cap),
+            threads=max(1, int(n_jobs)),
+        )
+
+    if not bool(conv):
+        msg = (
+            f"ENET did not fully converge (alpha={alpha_val:.6g}, l1_ratio={l1_val:.4g}, "
+            f"nz={int(np.asarray(nz_rows).size)}, active_cap={int(active_cap)}, "
+            f"max_outer={int(max_outer)}, cd_converged={bool(cd_conv)}, "
+            f"kkt_violators_left={int(kkt_violators_left)}, "
+            f"max_kkt_violation={float(max_kkt_violation):.6e})"
+        )
+        logging.getLogger("janusx.gs").warning(msg)
+        warnings.warn(msg, RuntimeWarning, stacklevel=2)
+        if _env_enabled("JX_GS_ENET_STRICT_CONVERGENCE", default=False):
+            raise RuntimeError(msg)
+
+    if need_train_pred:
+        yhat_tr_arr = np.asarray(yhat_tr_full, dtype=np.float64).reshape(-1)
+        if train_pred_local_idx is None:
+            yhat_tr = yhat_tr_arr
+        elif int(train_pred_local_idx.size) == 0:
+            yhat_tr = np.zeros((0,), dtype=np.float64)
+        else:
+            yhat_tr = yhat_tr_arr[np.asarray(train_pred_local_idx, dtype=np.int64).reshape(-1)]
+    else:
+        yhat_tr = np.zeros((0,), dtype=np.float64)
+
+    yhat_te_arr = (
+        np.asarray(yhat_te, dtype=np.float64).reshape(-1)
+        if n_test > 0
         else np.zeros((0,), dtype=np.float64)
     )
     if not np.isfinite(pve) and int(yhat_tr_full.size) == int(y.size) and int(y.size) >= 2:

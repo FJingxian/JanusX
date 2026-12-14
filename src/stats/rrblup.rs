@@ -1730,6 +1730,7 @@ fn row_2bit_axpy_dyn_k(
     }
 }
 
+#[cfg(not(target_arch = "aarch64"))]
 #[inline]
 fn row_2bit_tile_dot_soa_scalar_const_k<const K: usize>(
     row_tile: &[u8],
@@ -1792,6 +1793,7 @@ fn row_2bit_tile_dot_soa_scalar_dyn_k(
     }
 }
 
+#[cfg(not(target_arch = "aarch64"))]
 #[inline]
 fn row_2bit_tile_axpy_soa_scalar_const_k<const K: usize>(
     row_tile: &[u8],
@@ -1970,6 +1972,146 @@ unsafe fn row_2bit_tile_axpy_soa_avx2_const_k<const K: usize>(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+const fn build_bed2bit_neon_tbl_idx() -> [[u8; 16]; 256] {
+    let mut tbl = [[0u8; 16]; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let c0 = ((b & 3) * 4) as u8;
+        let c1 = (((b >> 2) & 3) * 4) as u8;
+        let c2 = (((b >> 4) & 3) * 4) as u8;
+        let c3 = (((b >> 6) & 3) * 4) as u8;
+        tbl[b] = [
+            c0,
+            c0 + 1,
+            c0 + 2,
+            c0 + 3,
+            c1,
+            c1 + 1,
+            c1 + 2,
+            c1 + 3,
+            c2,
+            c2 + 1,
+            c2 + 2,
+            c2 + 3,
+            c3,
+            c3 + 1,
+            c3 + 2,
+            c3 + 3,
+        ];
+        b += 1;
+    }
+    tbl
+}
+
+#[cfg(target_arch = "aarch64")]
+static BED2BIT_NEON_TBL_IDX: [[u8; 16]; 256] = build_bed2bit_neon_tbl_idx();
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn row_2bit_tile_dot_soa_neon_const_k<const K: usize>(
+    row_tile: &[u8],
+    q_soa: &[f32],
+    s_len: usize,
+    v_lut: &[f32; 4],
+    t_out: &mut [f64],
+) {
+    use std::arch::aarch64::*;
+    debug_assert_eq!(s_len, row_tile.len() * 4);
+    debug_assert!(q_soa.len() >= K * s_len);
+    debug_assert!(t_out.len() >= K);
+    let lut_bytes = vreinterpretq_u8_f32(vld1q_f32(v_lut.as_ptr()));
+    let mut acc0 = [vdupq_n_f32(0.0); K];
+    let mut acc1 = [vdupq_n_f32(0.0); K];
+    let q_base = q_soa.as_ptr();
+    let pairs = row_tile.len() / 2;
+    for p in 0..pairs {
+        let b0 = *row_tile.get_unchecked(p * 2) as usize;
+        let b1 = *row_tile.get_unchecked(p * 2 + 1) as usize;
+        let idx0 = vld1q_u8(BED2BIT_NEON_TBL_IDX.get_unchecked(b0).as_ptr());
+        let idx1 = vld1q_u8(BED2BIT_NEON_TBL_IDX.get_unchecked(b1).as_ptr());
+        let v0 = vreinterpretq_f32_u8(vqtbl1q_u8(lut_bytes, idx0));
+        let v1 = vreinterpretq_f32_u8(vqtbl1q_u8(lut_bytes, idx1));
+        let s = p * 8;
+        for c in 0..K {
+            let qp = q_base.add(c * s_len + s);
+            let q0 = vld1q_f32(qp);
+            let q1 = vld1q_f32(qp.add(4));
+            acc0[c] = vfmaq_f32(acc0[c], v0, q0);
+            acc1[c] = vfmaq_f32(acc1[c], v1, q1);
+        }
+    }
+    if row_tile.len() & 1 == 1 {
+        let b = row_tile.len() - 1;
+        let byte = *row_tile.get_unchecked(b) as usize;
+        let idx = vld1q_u8(BED2BIT_NEON_TBL_IDX.get_unchecked(byte).as_ptr());
+        let v_vec = vreinterpretq_f32_u8(vqtbl1q_u8(lut_bytes, idx));
+        let s = b * 4;
+        for c in 0..K {
+            let q_vec = vld1q_f32(q_base.add(c * s_len + s));
+            acc0[c] = vfmaq_f32(acc0[c], v_vec, q_vec);
+        }
+    }
+    let mut tmp0 = [0.0_f32; 4];
+    let mut tmp1 = [0.0_f32; 4];
+    for c in 0..K {
+        vst1q_f32(tmp0.as_mut_ptr(), acc0[c]);
+        vst1q_f32(tmp1.as_mut_ptr(), acc1[c]);
+        t_out[c] += ((tmp0[0] as f64 + tmp0[1] as f64) + (tmp0[2] as f64 + tmp0[3] as f64))
+            + ((tmp1[0] as f64 + tmp1[1] as f64) + (tmp1[2] as f64 + tmp1[3] as f64));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn row_2bit_tile_axpy_soa_neon_const_k<const K: usize>(
+    row_tile: &[u8],
+    scale: &[f32],
+    v_lut: &[f32; 4],
+    u_soa: &mut [f32],
+    s_len: usize,
+) {
+    use std::arch::aarch64::*;
+    debug_assert_eq!(s_len, row_tile.len() * 4);
+    debug_assert!(u_soa.len() >= K * s_len);
+    debug_assert!(scale.len() >= K);
+    let lut_bytes = vreinterpretq_u8_f32(vld1q_f32(v_lut.as_ptr()));
+    let mut sc_vec = [vdupq_n_f32(0.0); K];
+    for c in 0..K {
+        sc_vec[c] = vdupq_n_f32(*scale.get_unchecked(c));
+    }
+    let u_base = u_soa.as_mut_ptr();
+    let pairs = row_tile.len() / 2;
+    for p in 0..pairs {
+        let b0 = *row_tile.get_unchecked(p * 2) as usize;
+        let b1 = *row_tile.get_unchecked(p * 2 + 1) as usize;
+        let idx0 = vld1q_u8(BED2BIT_NEON_TBL_IDX.get_unchecked(b0).as_ptr());
+        let idx1 = vld1q_u8(BED2BIT_NEON_TBL_IDX.get_unchecked(b1).as_ptr());
+        let v0 = vreinterpretq_f32_u8(vqtbl1q_u8(lut_bytes, idx0));
+        let v1 = vreinterpretq_f32_u8(vqtbl1q_u8(lut_bytes, idx1));
+        let s = p * 8;
+        for c in 0..K {
+            let up = u_base.add(c * s_len + s);
+            let u0 = vld1q_f32(up);
+            let u1 = vld1q_f32(up.add(4));
+            vst1q_f32(up, vfmaq_f32(u0, v0, sc_vec[c]));
+            vst1q_f32(up.add(4), vfmaq_f32(u1, v1, sc_vec[c]));
+        }
+    }
+    if row_tile.len() & 1 == 1 {
+        let b = row_tile.len() - 1;
+        let byte = *row_tile.get_unchecked(b) as usize;
+        let idx = vld1q_u8(BED2BIT_NEON_TBL_IDX.get_unchecked(byte).as_ptr());
+        let v_vec = vreinterpretq_f32_u8(vqtbl1q_u8(lut_bytes, idx));
+        let s = b * 4;
+        for c in 0..K {
+            let up = u_base.add(c * s_len + s);
+            let u_vec = vld1q_f32(up);
+            vst1q_f32(up, vfmaq_f32(u_vec, v_vec, sc_vec[c]));
+        }
+    }
+}
+
 #[inline]
 fn row_2bit_tile_dot_soa_dispatch(
     row_tile: &[u8],
@@ -1980,34 +2122,54 @@ fn row_2bit_tile_dot_soa_dispatch(
     t_out: &mut [f64],
     use_avx2: bool,
 ) {
-    #[cfg(target_arch = "x86_64")]
-    if use_avx2 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = use_avx2;
         unsafe {
             match k_act {
-                1 => row_2bit_tile_dot_soa_avx2_const_k::<1>(row_tile, q_soa, s_len, v_lut, t_out),
-                2 => row_2bit_tile_dot_soa_avx2_const_k::<2>(row_tile, q_soa, s_len, v_lut, t_out),
-                3 => row_2bit_tile_dot_soa_avx2_const_k::<3>(row_tile, q_soa, s_len, v_lut, t_out),
-                4 => row_2bit_tile_dot_soa_avx2_const_k::<4>(row_tile, q_soa, s_len, v_lut, t_out),
-                5 => row_2bit_tile_dot_soa_avx2_const_k::<5>(row_tile, q_soa, s_len, v_lut, t_out),
-                6 => row_2bit_tile_dot_soa_avx2_const_k::<6>(row_tile, q_soa, s_len, v_lut, t_out),
-                7 => row_2bit_tile_dot_soa_avx2_const_k::<7>(row_tile, q_soa, s_len, v_lut, t_out),
-                8 => row_2bit_tile_dot_soa_avx2_const_k::<8>(row_tile, q_soa, s_len, v_lut, t_out),
+                1 => row_2bit_tile_dot_soa_neon_const_k::<1>(row_tile, q_soa, s_len, v_lut, t_out),
+                2 => row_2bit_tile_dot_soa_neon_const_k::<2>(row_tile, q_soa, s_len, v_lut, t_out),
+                3 => row_2bit_tile_dot_soa_neon_const_k::<3>(row_tile, q_soa, s_len, v_lut, t_out),
+                4 => row_2bit_tile_dot_soa_neon_const_k::<4>(row_tile, q_soa, s_len, v_lut, t_out),
+                5 => row_2bit_tile_dot_soa_neon_const_k::<5>(row_tile, q_soa, s_len, v_lut, t_out),
+                6 => row_2bit_tile_dot_soa_neon_const_k::<6>(row_tile, q_soa, s_len, v_lut, t_out),
+                7 => row_2bit_tile_dot_soa_neon_const_k::<7>(row_tile, q_soa, s_len, v_lut, t_out),
+                8 => row_2bit_tile_dot_soa_neon_const_k::<8>(row_tile, q_soa, s_len, v_lut, t_out),
                 _ => row_2bit_tile_dot_soa_scalar_dyn_k(row_tile, q_soa, s_len, k_act, v_lut, t_out),
             }
         }
-        return;
     }
-    let _ = use_avx2;
-    match k_act {
-        1 => row_2bit_tile_dot_soa_scalar_const_k::<1>(row_tile, q_soa, s_len, v_lut, t_out),
-        2 => row_2bit_tile_dot_soa_scalar_const_k::<2>(row_tile, q_soa, s_len, v_lut, t_out),
-        3 => row_2bit_tile_dot_soa_scalar_const_k::<3>(row_tile, q_soa, s_len, v_lut, t_out),
-        4 => row_2bit_tile_dot_soa_scalar_const_k::<4>(row_tile, q_soa, s_len, v_lut, t_out),
-        5 => row_2bit_tile_dot_soa_scalar_const_k::<5>(row_tile, q_soa, s_len, v_lut, t_out),
-        6 => row_2bit_tile_dot_soa_scalar_const_k::<6>(row_tile, q_soa, s_len, v_lut, t_out),
-        7 => row_2bit_tile_dot_soa_scalar_const_k::<7>(row_tile, q_soa, s_len, v_lut, t_out),
-        8 => row_2bit_tile_dot_soa_scalar_const_k::<8>(row_tile, q_soa, s_len, v_lut, t_out),
-        _ => row_2bit_tile_dot_soa_scalar_dyn_k(row_tile, q_soa, s_len, k_act, v_lut, t_out),
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            unsafe {
+                match k_act {
+                    1 => row_2bit_tile_dot_soa_avx2_const_k::<1>(row_tile, q_soa, s_len, v_lut, t_out),
+                    2 => row_2bit_tile_dot_soa_avx2_const_k::<2>(row_tile, q_soa, s_len, v_lut, t_out),
+                    3 => row_2bit_tile_dot_soa_avx2_const_k::<3>(row_tile, q_soa, s_len, v_lut, t_out),
+                    4 => row_2bit_tile_dot_soa_avx2_const_k::<4>(row_tile, q_soa, s_len, v_lut, t_out),
+                    5 => row_2bit_tile_dot_soa_avx2_const_k::<5>(row_tile, q_soa, s_len, v_lut, t_out),
+                    6 => row_2bit_tile_dot_soa_avx2_const_k::<6>(row_tile, q_soa, s_len, v_lut, t_out),
+                    7 => row_2bit_tile_dot_soa_avx2_const_k::<7>(row_tile, q_soa, s_len, v_lut, t_out),
+                    8 => row_2bit_tile_dot_soa_avx2_const_k::<8>(row_tile, q_soa, s_len, v_lut, t_out),
+                    _ => row_2bit_tile_dot_soa_scalar_dyn_k(row_tile, q_soa, s_len, k_act, v_lut, t_out),
+                }
+            }
+            return;
+        }
+        let _ = use_avx2;
+        match k_act {
+            1 => row_2bit_tile_dot_soa_scalar_const_k::<1>(row_tile, q_soa, s_len, v_lut, t_out),
+            2 => row_2bit_tile_dot_soa_scalar_const_k::<2>(row_tile, q_soa, s_len, v_lut, t_out),
+            3 => row_2bit_tile_dot_soa_scalar_const_k::<3>(row_tile, q_soa, s_len, v_lut, t_out),
+            4 => row_2bit_tile_dot_soa_scalar_const_k::<4>(row_tile, q_soa, s_len, v_lut, t_out),
+            5 => row_2bit_tile_dot_soa_scalar_const_k::<5>(row_tile, q_soa, s_len, v_lut, t_out),
+            6 => row_2bit_tile_dot_soa_scalar_const_k::<6>(row_tile, q_soa, s_len, v_lut, t_out),
+            7 => row_2bit_tile_dot_soa_scalar_const_k::<7>(row_tile, q_soa, s_len, v_lut, t_out),
+            8 => row_2bit_tile_dot_soa_scalar_const_k::<8>(row_tile, q_soa, s_len, v_lut, t_out),
+            _ => row_2bit_tile_dot_soa_scalar_dyn_k(row_tile, q_soa, s_len, k_act, v_lut, t_out),
+        }
     }
 }
 
@@ -2021,34 +2183,54 @@ fn row_2bit_tile_axpy_soa_dispatch(
     k_act: usize,
     use_avx2: bool,
 ) {
-    #[cfg(target_arch = "x86_64")]
-    if use_avx2 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = use_avx2;
         unsafe {
             match k_act {
-                1 => row_2bit_tile_axpy_soa_avx2_const_k::<1>(row_tile, scale, v_lut, u_soa, s_len),
-                2 => row_2bit_tile_axpy_soa_avx2_const_k::<2>(row_tile, scale, v_lut, u_soa, s_len),
-                3 => row_2bit_tile_axpy_soa_avx2_const_k::<3>(row_tile, scale, v_lut, u_soa, s_len),
-                4 => row_2bit_tile_axpy_soa_avx2_const_k::<4>(row_tile, scale, v_lut, u_soa, s_len),
-                5 => row_2bit_tile_axpy_soa_avx2_const_k::<5>(row_tile, scale, v_lut, u_soa, s_len),
-                6 => row_2bit_tile_axpy_soa_avx2_const_k::<6>(row_tile, scale, v_lut, u_soa, s_len),
-                7 => row_2bit_tile_axpy_soa_avx2_const_k::<7>(row_tile, scale, v_lut, u_soa, s_len),
-                8 => row_2bit_tile_axpy_soa_avx2_const_k::<8>(row_tile, scale, v_lut, u_soa, s_len),
+                1 => row_2bit_tile_axpy_soa_neon_const_k::<1>(row_tile, scale, v_lut, u_soa, s_len),
+                2 => row_2bit_tile_axpy_soa_neon_const_k::<2>(row_tile, scale, v_lut, u_soa, s_len),
+                3 => row_2bit_tile_axpy_soa_neon_const_k::<3>(row_tile, scale, v_lut, u_soa, s_len),
+                4 => row_2bit_tile_axpy_soa_neon_const_k::<4>(row_tile, scale, v_lut, u_soa, s_len),
+                5 => row_2bit_tile_axpy_soa_neon_const_k::<5>(row_tile, scale, v_lut, u_soa, s_len),
+                6 => row_2bit_tile_axpy_soa_neon_const_k::<6>(row_tile, scale, v_lut, u_soa, s_len),
+                7 => row_2bit_tile_axpy_soa_neon_const_k::<7>(row_tile, scale, v_lut, u_soa, s_len),
+                8 => row_2bit_tile_axpy_soa_neon_const_k::<8>(row_tile, scale, v_lut, u_soa, s_len),
                 _ => row_2bit_tile_axpy_soa_scalar_dyn_k(row_tile, scale, v_lut, u_soa, s_len, k_act),
             }
         }
-        return;
     }
-    let _ = use_avx2;
-    match k_act {
-        1 => row_2bit_tile_axpy_soa_scalar_const_k::<1>(row_tile, scale, v_lut, u_soa, s_len),
-        2 => row_2bit_tile_axpy_soa_scalar_const_k::<2>(row_tile, scale, v_lut, u_soa, s_len),
-        3 => row_2bit_tile_axpy_soa_scalar_const_k::<3>(row_tile, scale, v_lut, u_soa, s_len),
-        4 => row_2bit_tile_axpy_soa_scalar_const_k::<4>(row_tile, scale, v_lut, u_soa, s_len),
-        5 => row_2bit_tile_axpy_soa_scalar_const_k::<5>(row_tile, scale, v_lut, u_soa, s_len),
-        6 => row_2bit_tile_axpy_soa_scalar_const_k::<6>(row_tile, scale, v_lut, u_soa, s_len),
-        7 => row_2bit_tile_axpy_soa_scalar_const_k::<7>(row_tile, scale, v_lut, u_soa, s_len),
-        8 => row_2bit_tile_axpy_soa_scalar_const_k::<8>(row_tile, scale, v_lut, u_soa, s_len),
-        _ => row_2bit_tile_axpy_soa_scalar_dyn_k(row_tile, scale, v_lut, u_soa, s_len, k_act),
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            unsafe {
+                match k_act {
+                    1 => row_2bit_tile_axpy_soa_avx2_const_k::<1>(row_tile, scale, v_lut, u_soa, s_len),
+                    2 => row_2bit_tile_axpy_soa_avx2_const_k::<2>(row_tile, scale, v_lut, u_soa, s_len),
+                    3 => row_2bit_tile_axpy_soa_avx2_const_k::<3>(row_tile, scale, v_lut, u_soa, s_len),
+                    4 => row_2bit_tile_axpy_soa_avx2_const_k::<4>(row_tile, scale, v_lut, u_soa, s_len),
+                    5 => row_2bit_tile_axpy_soa_avx2_const_k::<5>(row_tile, scale, v_lut, u_soa, s_len),
+                    6 => row_2bit_tile_axpy_soa_avx2_const_k::<6>(row_tile, scale, v_lut, u_soa, s_len),
+                    7 => row_2bit_tile_axpy_soa_avx2_const_k::<7>(row_tile, scale, v_lut, u_soa, s_len),
+                    8 => row_2bit_tile_axpy_soa_avx2_const_k::<8>(row_tile, scale, v_lut, u_soa, s_len),
+                    _ => row_2bit_tile_axpy_soa_scalar_dyn_k(row_tile, scale, v_lut, u_soa, s_len, k_act),
+                }
+            }
+            return;
+        }
+        let _ = use_avx2;
+        match k_act {
+            1 => row_2bit_tile_axpy_soa_scalar_const_k::<1>(row_tile, scale, v_lut, u_soa, s_len),
+            2 => row_2bit_tile_axpy_soa_scalar_const_k::<2>(row_tile, scale, v_lut, u_soa, s_len),
+            3 => row_2bit_tile_axpy_soa_scalar_const_k::<3>(row_tile, scale, v_lut, u_soa, s_len),
+            4 => row_2bit_tile_axpy_soa_scalar_const_k::<4>(row_tile, scale, v_lut, u_soa, s_len),
+            5 => row_2bit_tile_axpy_soa_scalar_const_k::<5>(row_tile, scale, v_lut, u_soa, s_len),
+            6 => row_2bit_tile_axpy_soa_scalar_const_k::<6>(row_tile, scale, v_lut, u_soa, s_len),
+            7 => row_2bit_tile_axpy_soa_scalar_const_k::<7>(row_tile, scale, v_lut, u_soa, s_len),
+            8 => row_2bit_tile_axpy_soa_scalar_const_k::<8>(row_tile, scale, v_lut, u_soa, s_len),
+            _ => row_2bit_tile_axpy_soa_scalar_dyn_k(row_tile, scale, v_lut, u_soa, s_len, k_act),
+        }
     }
 }
 

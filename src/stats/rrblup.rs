@@ -1591,47 +1591,6 @@ fn row_2bit_value_lut(flip: bool, mean_g: f32, inv_sd: f32) -> [f32; 4] {
     }
 }
 
-#[inline]
-fn row_2bit_dot_f32(row: &[u8], q_full: &[f32], v_lut: &[f32; 4]) -> f32 {
-    debug_assert_eq!(q_full.len(), row.len() * 4);
-    let mut acc0 = 0.0_f32;
-    let mut acc1 = 0.0_f32;
-    let mut acc2 = 0.0_f32;
-    let mut acc3 = 0.0_f32;
-    let lut = *v_lut;
-    for (b, &byte_u8) in row.iter().enumerate() {
-        let byte = byte_u8 as usize;
-        let q4 = &q_full[b * 4..b * 4 + 4];
-        acc0 += lut[byte & 3] * q4[0];
-        acc1 += lut[(byte >> 2) & 3] * q4[1];
-        acc2 += lut[(byte >> 4) & 3] * q4[2];
-        acc3 += lut[byte >> 6] * q4[3];
-    }
-    (acc0 + acc1) + (acc2 + acc3)
-}
-
-#[inline]
-fn row_2bit_axpy_f32(row: &[u8], scale: f32, v_lut: &[f32; 4], u_local: &mut [f32]) {
-    debug_assert_eq!(u_local.len(), row.len() * 4);
-    if scale == 0.0_f32 {
-        return;
-    }
-    let tv = [
-        scale * v_lut[0],
-        0.0_f32,
-        scale * v_lut[2],
-        scale * v_lut[3],
-    ];
-    for (b, &byte_u8) in row.iter().enumerate() {
-        let byte = byte_u8 as usize;
-        let u4 = &mut u_local[b * 4..b * 4 + 4];
-        u4[0] += tv[byte & 3];
-        u4[1] += tv[(byte >> 2) & 3];
-        u4[2] += tv[(byte >> 4) & 3];
-        u4[3] += tv[byte >> 6];
-    }
-}
-
 /// Fused 2-bit multi-RHS dot product `t[c] = sum_s Z_row[s] * Q[s, c]` for compile-time `K`
 /// active columns (`Q` laid out row-major as `padded_n x K`). Decodes each 2-bit byte once and
 /// keeps all `K` accumulators in registers for optimal L1/SIMD throughput.
@@ -2327,19 +2286,24 @@ fn cpu_2bit_ztz_chunk_multi_rhs(
         let b_len = b_hi - b_lo;
         let s_lo = b_lo * 4;
         let s_len = b_len * 4;
-        for s in 0..s_len {
-            let src = &q_slice[(s_lo + s) * k_act..(s_lo + s + 1) * k_act];
-            for c in 0..k_act {
-                q_soa[c * s_len + s] = src[c];
+        let q_tile_slice: &[f32] = if k_act == 1 {
+            &q_slice[s_lo..s_lo + s_len]
+        } else {
+            for s in 0..s_len {
+                let src = &q_slice[(s_lo + s) * k_act..(s_lo + s + 1) * k_act];
+                for c in 0..k_act {
+                    q_soa[c * s_len + s] = src[c];
+                }
             }
-        }
+            &q_soa[..k_act * s_len]
+        };
         for (ar_idx, &(_local_r, src_r, v_lut)) in active_rows.iter().enumerate() {
             let row_off = src_r * bytes_per_snp;
             let row_tile = &packed_slice[row_off + b_lo..row_off + b_hi];
             let t_slot = &mut t_acc[ar_idx * k_act..(ar_idx + 1) * k_act];
             row_2bit_tile_dot_soa_dispatch(
                 row_tile,
-                &q_soa[..k_act * s_len],
+                q_tile_slice,
                 s_len,
                 k_act,
                 &v_lut,
@@ -2357,7 +2321,11 @@ fn cpu_2bit_ztz_chunk_multi_rhs(
             (0..n_workers).map(|_| vec![0.0_f64; t_len]).collect();
         let mut run_phase1_par = || {
             worker_t_accs.par_iter_mut().for_each(|t_acc| {
-                let mut q_soa = vec![0.0_f32; tile_elems];
+                let mut q_soa = if k_act == 1 {
+                    Vec::new()
+                } else {
+                    vec![0.0_f32; tile_elems]
+                };
                 loop {
                     let tile_idx = next_tile.fetch_add(1, Ordering::Relaxed);
                     if tile_idx >= num_tiles {
@@ -2381,7 +2349,11 @@ fn cpu_2bit_ztz_chunk_multi_rhs(
         }
         total
     } else {
-        let mut q_soa = vec![0.0_f32; tile_elems];
+        let mut q_soa = if k_act == 1 {
+            Vec::new()
+        } else {
+            vec![0.0_f32; tile_elems]
+        };
         let mut t_acc = vec![0.0_f64; t_len];
         for tile_idx in 0..num_tiles {
             process_phase1_tile(&mut q_soa, &mut t_acc, tile_idx);
@@ -2662,15 +2634,13 @@ struct RrblupDualFusedPcgOperator<'a> {
     q_full: Vec<f32>,
     train_mult: Vec<u32>,
     ss_plan: Option<crate::bed2bit_gpu::Bit2SubsetCountPlan>,
-    u_locals: Vec<Vec<f32>>,
-    ss_locals: Vec<f64>,
     rel_indices: Vec<usize>,
     gpu_ctx: Option<Arc<crate::bed2bit_gpu::Bed2BitGpuContext>>,
     gpu_resident: Option<Arc<crate::bed2bit_gpu::Bed2BitPackedMatrix>>,
     gpu_resident_rows: usize,
     gpu_resident_ss: Option<f64>,
     gpu_luts: Vec<f32>,
-    gpu_u_full_f64: Vec<f64>,
+    u_full_f64: Vec<f64>,
     gpu_compact_buf: Vec<u8>,
     sum_ss_global: &'a mut f64,
     sum_ss_captured: &'a mut bool,
@@ -2697,9 +2667,6 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
         sum_ss_captured: &'a mut bool,
     ) -> Result<Self, String> {
         let padded_n = bytes_per_snp.saturating_mul(4);
-        let n_threads = pool
-            .map(|tp| tp.current_num_threads().max(1))
-            .unwrap_or(1usize);
         let train_mult = build_train_sample_multiplicity(sample_idx, padded_n);
         let ss_plan = crate::bed2bit_gpu::Bit2SubsetCountPlan::new(bytes_per_snp, sample_idx);
         let gpu_ctx = crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(m, padded_n, 1)?;
@@ -3189,11 +3156,6 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
                 clear_rrblup_gpu_resident_cache();
             }
         }
-        let gpu_u_full_f64 = if gpu_ctx.is_some() {
-            vec![0.0_f64; padded_n]
-        } else {
-            Vec::new()
-        };
         Ok(Self {
             source,
             bytes_per_snp,
@@ -3212,15 +3174,13 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
             q_full: vec![0.0_f32; padded_n],
             train_mult,
             ss_plan,
-            u_locals: (0..n_threads).map(|_| vec![0.0_f32; padded_n]).collect(),
-            ss_locals: vec![0.0_f64; n_threads],
             rel_indices: Vec::new(),
             gpu_ctx,
             gpu_resident,
             gpu_resident_rows,
             gpu_resident_ss,
             gpu_luts,
-            gpu_u_full_f64,
+            u_full_f64: vec![0.0_f64; padded_n],
             gpu_compact_buf: Vec::new(),
             sum_ss_global,
             sum_ss_captured,
@@ -3507,7 +3467,7 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
                     None
                 };
                 if ctx
-                    .ztz_resident_f64(resident, &self.q_full, 1, &mut self.gpu_u_full_f64, false)
+                    .ztz_resident_f64(resident, &self.q_full, 1, &mut self.u_full_f64, false)
                     .is_ok()
                 {
                     let mut resident_result_usable = true;
@@ -3575,7 +3535,7 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
                     if resident_result_usable {
                         let mut sum_u = 0.0_f64;
                         for (i, &sid) in self.sample_idx.iter().enumerate() {
-                            let v = self.gpu_u_full_f64[sid] as f32;
+                            let v = self.u_full_f64[sid] as f32;
                             output[i] = v;
                             sum_u += v as f64;
                         }
@@ -3604,13 +3564,8 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
             clear_rrblup_gpu_resident_cache();
         }
 
-        for u_loc in &mut self.u_locals {
-            u_loc.fill(0.0_f32);
-        }
-        self.ss_locals.fill(0.0_f64);
-        if self.gpu_ctx.is_some() {
-            self.gpu_u_full_f64.fill(0.0_f64);
-        }
+        self.u_full_f64.fill(0.0_f64);
+        let mut ss_acc = 0.0_f64;
 
         let mut io_acc = 0.0_f64;
         let mut fused_acc = 0.0_f64;
@@ -3621,7 +3576,7 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
         let mut resident_prefix_ss_failed = false;
 
         // Fast path B: hybrid partial-resident prefix [0..gpu_resident_rows) on GPU
-        // plus streaming tail [gpu_resident_rows..m) accumulated into gpu_u_full_f64.
+        // plus streaming tail [gpu_resident_rows..m) accumulated into u_full_f64.
         if self.gpu_resident_rows > 0 && self.gpu_resident_rows < m {
             if let (Some(ctx), Some(resident)) =
                 (self.gpu_ctx.as_ref(), self.gpu_resident.as_deref())
@@ -3632,7 +3587,7 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
                     None
                 };
                 if ctx
-                    .ztz_resident_f64(resident, &self.q_full, 1, &mut self.gpu_u_full_f64, false)
+                    .ztz_resident_f64(resident, &self.q_full, 1, &mut self.u_full_f64, false)
                     .is_ok()
                 {
                     resident_ok_iter = 1;
@@ -3642,13 +3597,13 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
                     }
                     if capture_ss {
                         if let Some(ss_prefix) = self.gpu_resident_ss {
-                            self.ss_locals[0] += ss_prefix;
+                            ss_acc += ss_prefix;
                         } else {
                             let t_ss = self.stage_timing.then(Instant::now);
                             if let Ok(ss_gpu) =
                                 ctx.resident_ss_f64(resident, &self.train_mult, true)
                             {
-                                self.ss_locals[0] += ss_gpu;
+                                ss_acc += ss_gpu;
                             } else if let RrblupPcgSource::Resident { packed_flat, .. } =
                                 &self.source
                             {
@@ -3686,7 +3641,7 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
                                         })
                                         .sum()
                                 };
-                                self.ss_locals[0] += if let Some(tp) = self.pool {
+                                ss_acc += if let Some(tp) = self.pool {
                                     tp.install(compute_ss)
                                 } else {
                                     compute_ss()
@@ -3703,14 +3658,14 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
                         }
                     }
                 } else {
-                    self.gpu_u_full_f64.fill(0.0_f64);
+                    self.u_full_f64.fill(0.0_f64);
                 }
             }
         }
         if resident_prefix_ss_failed {
             resident_ok_iter = 0;
             stream_start_row = 0;
-            self.gpu_u_full_f64.fill(0.0_f64);
+            self.u_full_f64.fill(0.0_f64);
             self.gpu_resident = None;
             self.gpu_resident_rows = 0;
             self.gpu_resident_ss = None;
@@ -3718,7 +3673,10 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
         }
 
         let row_step = self.block_rows.max(1).min(m.max(1));
-        let n_threads = self.u_locals.len().max(1);
+        let n_threads = self
+            .pool
+            .map_or_else(rayon::current_num_threads, |tp| tp.current_num_threads())
+            .max(1);
         let q_full = self.q_full.as_slice();
         let train_mult = self.train_mult.as_slice();
         let ss_plan = self.ss_plan.as_ref();
@@ -3728,11 +3686,9 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
         let packed_row_indices = self.packed_row_indices;
         let pool = self.pool;
         let stage_timing = self.stage_timing;
-        let u_locals = &mut self.u_locals;
-        let ss_locals = &mut self.ss_locals;
         let gpu_ctx_opt = self.gpu_ctx.as_deref();
         let gpu_luts = self.gpu_luts.as_slice();
-        let gpu_u_full_f64 = &mut self.gpu_u_full_f64;
+        let u_full_f64 = &mut self.u_full_f64;
         let gpu_compact_buf = &mut self.gpu_compact_buf;
         let mut gpu_failed = gpu_ctx_opt.is_none();
         let mut gpu_ok_chunks_iter: u64 = 0;
@@ -3749,6 +3705,37 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
                 Some(Instant::now())
             } else {
                 None
+            };
+            let compute_chunk_ss = || -> f64 {
+                let ss_for_row = |local_r: usize| -> f64 {
+                    let global_r = row_start + local_r;
+                    let inv_sd = row_inv_sd[global_r];
+                    if inv_sd == 0.0_f32 {
+                        return 0.0_f64;
+                    }
+                    let src_r = rel_map
+                        .map(|mp| mp[local_r])
+                        .unwrap_or(base_offset + local_r);
+                    let row = &packed_slice[src_r * bps..(src_r + 1) * bps];
+                    let v_lut = row_2bit_value_lut(row_flip[global_r], row_mean[global_r], inv_sd);
+                    let cnt = if let Some(plan) = ss_plan {
+                        let (c0, c2, c3) = plan.count_c023(row);
+                        [c0, 0, c2, c3]
+                    } else {
+                        row_2bit_train_counts(row, train_mult)
+                    };
+                    row_2bit_centered_ss(&cnt, &v_lut, n_f64).1
+                };
+                if n_threads > 1 && cur_rows > 1 {
+                    let run_par = || (0..cur_rows).into_par_iter().map(ss_for_row).sum::<f64>();
+                    if let Some(tp) = pool {
+                        tp.install(run_par)
+                    } else {
+                        run_par()
+                    }
+                } else {
+                    (0..cur_rows).map(ss_for_row).sum::<f64>()
+                }
             };
             if !gpu_failed {
                 if let Some(ctx) = gpu_ctx_opt {
@@ -3769,7 +3756,7 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
                             padded_n,
                             q_full,
                             1,
-                            gpu_u_full_f64.as_mut_slice(),
+                            u_full_f64.as_mut_slice(),
                             true,
                         ),
                         None => Err("packed row index out of bounds".to_string()),
@@ -3777,39 +3764,7 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
                     if gpu_res.is_ok() {
                         if capture_ss {
                             let t_ss = stage_timing.then(Instant::now);
-                            let compute_ss = || -> f64 {
-                                (0..cur_rows)
-                                    .into_par_iter()
-                                    .map(|local_r| {
-                                        let global_r = row_start + local_r;
-                                        let inv_sd = row_inv_sd[global_r];
-                                        if inv_sd == 0.0_f32 {
-                                            return 0.0_f64;
-                                        }
-                                        let src_r = rel_map
-                                            .map(|mp| mp[local_r])
-                                            .unwrap_or(base_offset + local_r);
-                                        let row = &packed_slice[src_r * bps..(src_r + 1) * bps];
-                                        let v_lut = row_2bit_value_lut(
-                                            row_flip[global_r],
-                                            row_mean[global_r],
-                                            inv_sd,
-                                        );
-                                        let cnt = if let Some(plan) = ss_plan {
-                                            let (c0, c2, c3) = plan.count_c023(row);
-                                            [c0, 0, c2, c3]
-                                        } else {
-                                            row_2bit_train_counts(row, train_mult)
-                                        };
-                                        row_2bit_centered_ss(&cnt, &v_lut, n_f64).1
-                                    })
-                                    .sum()
-                            };
-                            ss_locals[0] += if let Some(tp) = pool {
-                                tp.install(compute_ss)
-                            } else {
-                                compute_ss()
-                            };
+                            ss_acc += compute_chunk_ss();
                             if let Some(ts) = t_ss {
                                 iter0_ss_acc += ts.elapsed().as_secs_f64();
                             }
@@ -3822,53 +3777,38 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
                     } else {
                         gpu_failed = true;
                         gpu_fallback_chunks_iter = gpu_fallback_chunks_iter.saturating_add(1);
-                        for (dst, &src) in u_locals[0].iter_mut().zip(gpu_u_full_f64.iter()) {
-                            *dst += src as f32;
-                        }
-                        gpu_u_full_f64.fill(0.0_f64);
                     }
                 }
             } else if gpu_ctx_opt.is_some() {
                 gpu_fallback_chunks_iter = gpu_fallback_chunks_iter.saturating_add(1);
             }
-            let run_chunk = |tid: usize, u_local: &mut [f32], ss_local: &mut f64| {
-                let base = cur_rows / n_threads;
-                let rem = cur_rows % n_threads;
-                let lo = tid * base + tid.min(rem);
-                let hi = lo + base + usize::from(tid < rem);
-                for local_r in lo..hi {
-                    let global_r = row_start + local_r;
-                    let inv_sd = row_inv_sd[global_r];
-                    if inv_sd == 0.0_f32 {
-                        continue;
-                    }
-                    let src_r = rel_map
-                        .map(|mp| mp[local_r])
-                        .unwrap_or(base_offset + local_r);
-                    let row = &packed_slice[src_r * bps..(src_r + 1) * bps];
-                    let v_lut = row_2bit_value_lut(row_flip[global_r], row_mean[global_r], inv_sd);
-                    if capture_ss {
-                        let cnt = row_2bit_train_counts(row, train_mult);
-                        let (_mu, ss) = row_2bit_centered_ss(&cnt, &v_lut, n_f64);
-                        *ss_local += ss;
-                    }
-                    let t_j = row_2bit_dot_f32(row, q_full, &v_lut);
-                    row_2bit_axpy_f32(row, t_j, &v_lut, u_local);
+            if capture_ss {
+                let t_ss = stage_timing.then(Instant::now);
+                ss_acc += compute_chunk_ss();
+                if let Some(ts) = t_ss {
+                    iter0_ss_acc += ts.elapsed().as_secs_f64();
                 }
-            };
-            if let Some(tp) = pool.filter(|_| n_threads > 1 && cur_rows > 1) {
-                tp.install(|| {
-                    u_locals
-                        .par_iter_mut()
-                        .zip(ss_locals.par_iter_mut())
-                        .enumerate()
-                        .for_each(|(tid, (u_local, ss_local))| {
-                            run_chunk(tid, u_local.as_mut_slice(), ss_local);
-                        });
-                });
-            } else {
-                run_chunk(0, u_locals[0].as_mut_slice(), &mut ss_locals[0]);
             }
+            let packed_for_cpu = if rel_map.is_some() {
+                packed_slice
+            } else {
+                &packed_slice[base_offset * bps..(base_offset + cur_rows) * bps]
+            };
+            cpu_2bit_ztz_chunk_multi_rhs(
+                packed_for_cpu,
+                bps,
+                row_start,
+                cur_rows,
+                rel_map,
+                row_flip,
+                row_mean,
+                row_inv_sd,
+                q_full,
+                1,
+                u_full_f64.as_mut_slice(),
+                None,
+                pool,
+            );
             if let Some(ts) = t1 {
                 fused_acc += ts.elapsed().as_secs_f64();
             }
@@ -4009,28 +3949,14 @@ impl PcgOperator<f32> for RrblupDualFusedPcgOperator<'_> {
         }
 
         if capture_ss {
-            *self.sum_ss_global = self.ss_locals.iter().sum::<f64>();
+            *self.sum_ss_global = ss_acc;
             *self.sum_ss_captured = true;
         }
         let mut sum_u = 0.0_f64;
-        if !gpu_failed {
-            for (i, &sid) in self.sample_idx.iter().enumerate() {
-                let v = self.gpu_u_full_f64[sid] as f32;
-                output[i] = v;
-                sum_u += v as f64;
-            }
-        } else {
-            let (first, rest) = self.u_locals.split_first_mut().expect("u_locals non-empty");
-            for other in rest.iter() {
-                for (dst, &src) in first.iter_mut().zip(other.iter()) {
-                    *dst += src;
-                }
-            }
-            for (i, &sid) in self.sample_idx.iter().enumerate() {
-                let v = first[sid];
-                output[i] = v;
-                sum_u += v as f64;
-            }
+        for (i, &sid) in self.sample_idx.iter().enumerate() {
+            let v = self.u_full_f64[sid] as f32;
+            output[i] = v;
+            sum_u += v as f64;
         }
         let mean_u = (sum_u / n_f64) as f32;
         for i in 0..n {
@@ -5407,22 +5333,22 @@ fn rrblup_dual_recover_beta_and_test_fused(
     let row_step = block_rows.max(1).min(m.max(1));
     let padded_n = bytes_per_snp.saturating_mul(4);
     let n_threads = pool
-        .map(|tp| tp.current_num_threads().max(1))
-        .unwrap_or(1usize);
+        .map_or_else(rayon::current_num_threads, |tp| tp.current_num_threads())
+        .max(1);
 
     let mut alpha_full = vec![0.0_f32; padded_n];
     for (i, &sid) in train_idx.iter().enumerate() {
         alpha_full[sid] += alpha_c[i];
     }
     let train_mult = build_train_sample_multiplicity(train_idx, padded_n);
-    let mut beta = vec![0.0_f32; m];
-    let mut u_test_locals: Vec<Vec<f32>> = if n_test > 0 {
-        (0..n_threads).map(|_| vec![0.0_f32; padded_n]).collect()
+    let ss_plan = if need_sum_ss {
+        crate::bed2bit_gpu::Bit2SubsetCountPlan::new(bytes_per_snp, train_idx)
     } else {
-        (0..n_threads).map(|_| Vec::new()).collect()
+        None
     };
-    let mut dot_locals = vec![0.0_f64; n_threads];
-    let mut ss_locals = vec![0.0_f64; n_threads];
+    let mut beta = vec![0.0_f32; m];
+    let mut u_all_f64 = vec![0.0_f64; padded_n];
+    let mut sum_ss_global = 0.0_f64;
     let mut rel_indices = Vec::new();
     let use_double_buffer = matches!(source, RrblupPcgSource::Windowed { .. }) && m > row_step;
 
@@ -5432,71 +5358,56 @@ fn rrblup_dual_recover_beta_and_test_fused(
                              rel_map: Option<&[usize]>,
                              base_offset: usize| {
         let row_end = row_start + cur_rows;
-        let beta_chunk = &mut beta[row_start..row_end];
-        let base = cur_rows / n_threads;
-        let rem = cur_rows % n_threads;
-        let mut beta_parts: Vec<(usize, &mut [f32])> = Vec::with_capacity(n_threads);
-        let mut tail = beta_chunk;
-        let mut offset = 0usize;
-        for tid in 0..n_threads {
-            let len = base + usize::from(tid < rem);
-            let (head, rest) = tail.split_at_mut(len);
-            beta_parts.push((offset, head));
-            offset += len;
-            tail = rest;
-        }
-
-        let run_part = |local_offset: usize,
-                        beta_part: &mut [f32],
-                        u_test_local: &mut [f32],
-                        dot_local: &mut f64,
-                        ss_local: &mut f64| {
-            for (off, beta_slot) in beta_part.iter_mut().enumerate() {
-                let local_r = local_offset + off;
+        let packed_for_cpu = if rel_map.is_some() {
+            packed_slice
+        } else {
+            &packed_slice[base_offset * bytes_per_snp..(base_offset + cur_rows) * bytes_per_snp]
+        };
+        cpu_2bit_ztz_chunk_multi_rhs(
+            packed_for_cpu,
+            bytes_per_snp,
+            row_start,
+            cur_rows,
+            rel_map,
+            row_flip,
+            row_mean,
+            row_inv_sd,
+            &alpha_full,
+            1,
+            &mut u_all_f64,
+            Some(&mut beta[row_start..row_end]),
+            pool,
+        );
+        if need_sum_ss {
+            let ss_for_row = |local_r: usize| -> f64 {
                 let global_r = row_start + local_r;
                 let inv_sd = row_inv_sd[global_r];
                 if inv_sd == 0.0_f32 {
-                    *beta_slot = 0.0_f32;
-                    continue;
+                    return 0.0_f64;
                 }
                 let src_r = rel_map
                     .map(|mp| mp[local_r])
                     .unwrap_or(base_offset + local_r);
                 let row = &packed_slice[src_r * bytes_per_snp..(src_r + 1) * bytes_per_snp];
                 let v_lut = row_2bit_value_lut(row_flip[global_r], row_mean[global_r], inv_sd);
-                let bj = row_2bit_dot_f32(row, &alpha_full, &v_lut);
-                *beta_slot = bj;
-                let cnt = row_2bit_train_counts(row, &train_mult);
-                let (row_mu, ss) = row_2bit_centered_ss(&cnt, &v_lut, n_train_f64);
-                *dot_local += row_mu * (bj as f64);
-                if need_sum_ss {
-                    *ss_local += ss;
+                let cnt = if let Some(plan) = ss_plan.as_ref() {
+                    let (c0, c2, c3) = plan.count_c023(row);
+                    [c0, 0, c2, c3]
+                } else {
+                    row_2bit_train_counts(row, &train_mult)
+                };
+                row_2bit_centered_ss(&cnt, &v_lut, n_train_f64).1
+            };
+            sum_ss_global += if n_threads > 1 && cur_rows > 1 {
+                let run_par = || (0..cur_rows).into_par_iter().map(ss_for_row).sum::<f64>();
+                if let Some(tp) = pool {
+                    tp.install(run_par)
+                } else {
+                    run_par()
                 }
-                if n_test > 0 {
-                    row_2bit_axpy_f32(row, bj, &v_lut, u_test_local);
-                }
-            }
-        };
-
-        if let Some(tp) = pool.filter(|_| n_threads > 1 && cur_rows > 1) {
-            tp.install(|| {
-                beta_parts
-                    .into_par_iter()
-                    .zip(u_test_locals.par_iter_mut())
-                    .zip(dot_locals.par_iter_mut())
-                    .zip(ss_locals.par_iter_mut())
-                    .for_each(|((((lo, part), u_loc), d_loc), s_loc)| {
-                        run_part(lo, part, u_loc.as_mut_slice(), d_loc, s_loc);
-                    });
-            });
-        } else {
-            for (((lo, part), u_loc), (d_loc, s_loc)) in beta_parts
-                .into_iter()
-                .zip(u_test_locals.iter_mut())
-                .zip(dot_locals.iter_mut().zip(ss_locals.iter_mut()))
-            {
-                run_part(lo, part, u_loc.as_mut_slice(), d_loc, s_loc);
-            }
+            } else {
+                (0..cur_rows).map(ss_for_row).sum::<f64>()
+            };
         }
     };
 
@@ -5625,21 +5536,21 @@ fn rrblup_dual_recover_beta_and_test_fused(
         }
     }
 
-    let dot_mean_beta: f64 = dot_locals.iter().sum();
-    let sum_ss_global: f64 = ss_locals.iter().sum();
+    let dot_mean_beta: f64 = if n_train > 0 {
+        train_mult
+            .iter()
+            .zip(u_all_f64.iter())
+            .map(|(&cnt, &u)| (cnt as f64) * u)
+            .sum::<f64>()
+            / n_train_f64
+    } else {
+        0.0_f64
+    };
     let alpha_use = (y_mean - dot_mean_beta) as f32;
     let pred_test_ret: Vec<f64> = if n_test > 0 {
-        let (first, rest) = u_test_locals
-            .split_first_mut()
-            .expect("u_test_locals non-empty");
-        for other in rest.iter() {
-            for (dst, &src) in first.iter_mut().zip(other.iter()) {
-                *dst += src;
-            }
-        }
         test_idx
             .iter()
-            .map(|&sid| (first[sid] as f64) + (alpha_use as f64))
+            .map(|&sid| u_all_f64[sid] + (alpha_use as f64))
             .collect()
     } else {
         Vec::new()
@@ -18559,6 +18470,237 @@ mod tests {
             for c in 0..k {
                 assert_eq!(got_beta[4 * k + c], 0.0_f32);
             }
+        }
+    }
+
+    #[test]
+    fn test_rrblup_dual_fused_single_column_large_n_matches_reference() {
+        // Exercises the large-N (bytes_per_snp >= 2048) tiled SoA kernel for single-column
+        // RrblupDualFusedPcgOperator::apply and rrblup_dual_recover_beta_and_test_fused
+        // across multi-chunk streaming offsets, zero-variance markers, and both 1-thread
+        // and multi-thread execution.
+        let bytes_per_snp = 2100usize; // 8,400 samples >= 8,192 threshold
+        let n_samples = bytes_per_snp * 4;
+        let m = 24usize;
+        let block_rows = 10usize;
+        let train_idx: Vec<usize> = (0..6720).collect();
+        let test_idx: Vec<usize> = (6720..n_samples).collect();
+        let n_train = train_idx.len();
+
+        let mut packed = vec![0u8; m * bytes_per_snp];
+        let mut state: u64 = 0x51A9_C0DE_1234_5678;
+        for byte in &mut packed {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *byte = (state >> 56) as u8;
+        }
+        let row_flip: Vec<bool> = (0..m).map(|r| r % 3 == 0).collect();
+        let row_mean: Vec<f32> = (0..m).map(|r| 0.35 + 0.05 * (r as f32)).collect();
+        let mut row_inv_sd: Vec<f32> = (0..m).map(|r| 0.8 + 0.02 * (r as f32)).collect();
+        row_inv_sd[4] = 0.0_f32;
+
+        let mut input = vec![0.0_f32; n_train];
+        for (i, v) in input.iter_mut().enumerate() {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((state >> 40) as f32) / ((1u32 << 24) as f32);
+            *v = (u - 0.5) * 2.0 + if i % 17 == 0 { 0.1 } else { 0.0 };
+        }
+        let mean_in = (input.iter().map(|&v| v as f64).sum::<f64>() / (n_train as f64)) as f32;
+        let alpha_c: Vec<f32> = input.iter().map(|&v| v - mean_in).collect();
+        let lambda_use = 12.5_f32;
+        let y_mean = 3.75_f64;
+        let code4_lut = packed_byte_lut().code4;
+        let stage_accum = Mutex::new(PcgStageTimingAccum::default());
+
+        let mut ss_ref = 0.0_f64;
+        let mut cap_ref = false;
+        let mut ref_op = RrblupDualPcgOperator {
+            source: RrblupPcgSource::Resident {
+                packed_flat: &packed,
+                bytes_per_snp,
+            },
+            n_samples,
+            n_train,
+            m,
+            row_flip: &row_flip,
+            row_mean: &row_mean,
+            row_inv_sd: &row_inv_sd,
+            sample_idx: &train_idx,
+            full_sample_fast: false,
+            packed_row_indices: None,
+            block_rows,
+            code4_lut: &code4_lut,
+            pool: None,
+            lambda_use,
+            stage_timing: false,
+            stage_accum: &stage_accum,
+            block_buf: Vec::new(),
+            tmp_buf: vec![0.0_f32; block_rows],
+            q_buf: vec![0.0_f32; n_train],
+            sum_ss_global: &mut ss_ref,
+            sum_ss_captured: &mut cap_ref,
+        };
+        let mut out_ref = vec![0.0_f32; n_train];
+        ref_op
+            .apply(&input, &mut out_ref)
+            .expect("ref single-col apply");
+        assert!(cap_ref);
+
+        let mut rec_src_ref = RrblupPcgSource::Resident {
+            packed_flat: &packed,
+            bytes_per_snp,
+        };
+        let (beta_ref, alpha_ref, pred_te_ref, ss_rec_ref) = rrblup_dual_recover_beta_and_test(
+            &mut rec_src_ref,
+            n_samples,
+            &row_flip,
+            &row_mean,
+            &row_inv_sd,
+            &train_idx,
+            false,
+            &test_idx,
+            false,
+            None,
+            block_rows,
+            &alpha_c,
+            y_mean,
+            true,
+            &code4_lut,
+            None,
+        )
+        .expect("ref single-col recover");
+        assert!((ss_rec_ref - ss_ref).abs() / ss_ref.abs().max(1.0) < 1e-6);
+
+        let pool_1 = get_cached_pool(1).expect("1-thread pool");
+        let pool_cases: [Option<&Arc<rayon::ThreadPool>>; 2] = [pool_1.as_ref(), None];
+
+        for (case_idx, pool_opt) in pool_cases.iter().enumerate() {
+            let mut ss_fused = 0.0_f64;
+            let mut cap_fused = false;
+            let mut fused_op = RrblupDualFusedPcgOperator::new(
+                RrblupPcgSource::Resident {
+                    packed_flat: &packed,
+                    bytes_per_snp,
+                },
+                bytes_per_snp,
+                n_train,
+                m,
+                &row_flip,
+                &row_mean,
+                &row_inv_sd,
+                &train_idx,
+                None,
+                block_rows,
+                *pool_opt,
+                lambda_use,
+                false,
+                &stage_accum,
+                &mut ss_fused,
+                &mut cap_fused,
+            )
+            .expect("build fused single-col op");
+            let mut out_fused = vec![0.0_f32; n_train];
+            fused_op
+                .apply(&input, &mut out_fused)
+                .expect("fused single-col apply");
+            assert!(cap_fused);
+            assert!(
+                (ss_fused - ss_ref).abs() / ss_ref.abs().max(1.0) < 1e-6,
+                "case={case_idx} ss_fused={ss_fused} ss_ref={ss_ref}"
+            );
+            let out_norm = out_ref
+                .iter()
+                .map(|&v| (v as f64) * (v as f64))
+                .sum::<f64>()
+                .sqrt()
+                .max(1e-12);
+            let out_rel_err = out_fused
+                .iter()
+                .zip(out_ref.iter())
+                .map(|(&a, &b)| {
+                    let d = (a as f64) - (b as f64);
+                    d * d
+                })
+                .sum::<f64>()
+                .sqrt()
+                / out_norm;
+            assert!(
+                out_rel_err < 1e-5,
+                "case={case_idx} out_rel_err={out_rel_err}"
+            );
+
+            let mut rec_src_f = RrblupPcgSource::Resident {
+                packed_flat: &packed,
+                bytes_per_snp,
+            };
+            let (beta_f, alpha_f, pred_te_f, ss_rec_f) = rrblup_dual_recover_beta_and_test_fused(
+                &mut rec_src_f,
+                bytes_per_snp,
+                &row_flip,
+                &row_mean,
+                &row_inv_sd,
+                &train_idx,
+                &test_idx,
+                None,
+                block_rows,
+                &alpha_c,
+                y_mean,
+                true,
+                *pool_opt,
+            )
+            .expect("fused single-col recover");
+            assert!(
+                (ss_rec_f - ss_ref).abs() / ss_ref.abs().max(1.0) < 1e-6,
+                "case={case_idx} ss_rec_f={ss_rec_f} ss_ref={ss_ref}"
+            );
+            assert_eq!(beta_f[4], 0.0_f32);
+            let beta_norm = beta_ref
+                .iter()
+                .map(|&v| (v as f64) * (v as f64))
+                .sum::<f64>()
+                .sqrt()
+                .max(1e-12);
+            let beta_rel_err = beta_f
+                .iter()
+                .zip(beta_ref.iter())
+                .map(|(&a, &b)| {
+                    let d = (a as f64) - (b as f64);
+                    d * d
+                })
+                .sum::<f64>()
+                .sqrt()
+                / beta_norm;
+            assert!(
+                beta_rel_err < 1e-5,
+                "case={case_idx} beta_rel_err={beta_rel_err}"
+            );
+            assert!(
+                (alpha_f - alpha_ref).abs() < 1e-3,
+                "case={case_idx} alpha_f={alpha_f} alpha_ref={alpha_ref}"
+            );
+            let pred_norm = pred_te_ref
+                .iter()
+                .map(|&v| v * v)
+                .sum::<f64>()
+                .sqrt()
+                .max(1e-12);
+            let pred_rel_err = pred_te_f
+                .iter()
+                .zip(pred_te_ref.iter())
+                .map(|(&a, &b)| {
+                    let d = a - b;
+                    d * d
+                })
+                .sum::<f64>()
+                .sqrt()
+                / pred_norm;
+            assert!(
+                pred_rel_err < 1e-5,
+                "case={case_idx} pred_rel_err={pred_rel_err}"
+            );
         }
     }
 }

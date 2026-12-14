@@ -501,6 +501,7 @@ jobs:
               export CUDA_PATH=/cuda-cache
               export JANUSX_REQUIRE_CUDA_BED2BIT=1
               export JANUSX_BUILD_VERBOSE=1
+              export CARGO_PROFILE_RELEASE_STRIP=symbols
               /cuda-cache/bin/nvcc --version
               gcc --version | head -n 1
               export JANUSX_REQUIRE_OPENBLAS=1
@@ -525,6 +526,7 @@ jobs:
             export JANUSX_STRICT_KMC_BIND=1
             export JANUSX_BUNDLE_OPENBLAS_DYLIB=1
             export JANUSX_STRICT_OPENBLAS_BUNDLE=1
+            export JANUSX_STRIP_MACOS_EXTENSION=1
             python -m build --wheel --outdir dist --no-isolation
           elif [[ "${{ matrix.label }}" == "windows-x86_64" ]]; then
             export JANUSX_STRICT_KMC_BIND=1
@@ -827,15 +829,32 @@ jobs:
           "$PY" - <<'PY'
           import glob
           import os
-          import shutil
+          import zipfile
 
           wheels = sorted(glob.glob("dist/*.whl"))
           if len(wheels) != 1:
               raise SystemExit(f"Expected exactly one final wheel in dist/, got {len(wheels)}")
           wheel = wheels[0]
           dst = os.path.join("wheelhouse", os.path.basename(wheel))
-          shutil.copy2(wheel, dst)
-          print(f"[wheel-build] staged final wheel: {dst}")
+          src_size = os.path.getsize(wheel)
+          with zipfile.ZipFile(wheel, "r") as zin, zipfile.ZipFile(
+              dst, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+          ) as zout:
+              for info in zin.infolist():
+                  data = zin.read(info.filename)
+                  out_info = zipfile.ZipInfo(
+                      filename=info.filename,
+                      date_time=info.date_time,
+                  )
+                  out_info.compress_type = zipfile.ZIP_DEFLATED
+                  out_info.external_attr = info.external_attr
+                  out_info.create_system = info.create_system
+                  zout.writestr(out_info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+          dst_size = os.path.getsize(dst)
+          print(
+              f"[wheel-build] staged final wheel: {dst} "
+              f"({src_size / 1e6:.2f} MB -> {dst_size / 1e6:.2f} MB)"
+          )
           PY
 
       - name: Upload final wheel artifact

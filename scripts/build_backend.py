@@ -176,6 +176,14 @@ def _sha256_record(path: Path) -> tuple[str, int]:
     return f"sha256={digest}", int(size)
 
 
+def _is_macos_metadata_path(path: Path, root: Path | None = None) -> bool:
+    rel = path.relative_to(root) if root is not None else path
+    for part in rel.parts:
+        if part == "__MACOSX" or part == ".DS_Store" or part.startswith("._"):
+            return True
+    return False
+
+
 def _rewrite_record(extract_root: Path) -> None:
     dist_infos = [p for p in extract_root.glob("*.dist-info") if p.is_dir()]
     if len(dist_infos) != 1:
@@ -184,7 +192,11 @@ def _rewrite_record(extract_root: Path) -> None:
     record = dist / "RECORD"
 
     rows: list[list[str]] = []
-    files = sorted([p for p in extract_root.rglob("*") if p.is_file()])
+    files = sorted([
+        p
+        for p in extract_root.rglob("*")
+        if p.is_file() and not _is_macos_metadata_path(p, extract_root)
+    ])
     for p in files:
         rel = p.relative_to(extract_root).as_posix()
         if rel == f"{dist.name}/RECORD":
@@ -621,7 +633,15 @@ def _rewrite_macos_extension_install_names(
         return
 
     package_dir = extract_root / "janusx"
-    extensions = sorted(package_dir.rglob("*.so")) if package_dir.is_dir() else []
+    extensions = (
+        sorted(
+            p
+            for p in package_dir.rglob("*.so")
+            if p.is_file() and not _is_macos_metadata_path(p, extract_root)
+        )
+        if package_dir.is_dir()
+        else []
+    )
     if not extensions:
         raise RuntimeError("macOS wheel contains bundled dylibs but no JanusX extension module")
 
@@ -644,13 +664,40 @@ def _rewrite_macos_extension_install_names(
             _codesign_macos_binary(extension)
 
 
+def _strip_macos_extensions(extract_root: Path) -> None:
+    if sys.platform != "darwin" or not _env_flag("JANUSX_STRIP_MACOS_EXTENSION"):
+        return
+    package_dir = extract_root / "janusx"
+    if not package_dir.is_dir():
+        return
+    for ext in sorted(
+        p
+        for p in package_dir.rglob("*.so")
+        if p.is_file() and not _is_macos_metadata_path(p, extract_root)
+    ):
+        before = ext.stat().st_size
+        subprocess.run(["strip", "-x", str(ext)], check=True)
+        _codesign_macos_binary(ext)
+        after = ext.stat().st_size
+        print(
+            f"[build-backend] stripped macOS extension {ext.name}: "
+            f"{before / 1e6:.2f} MB -> {after / 1e6:.2f} MB",
+            flush=True,
+        )
+
+
 def _inject_artifacts_into_wheel(
     wheel_path: Path,
     artifacts: list[tuple[Path, Path]],
     *,
     require_bundled_extension: bool,
 ) -> None:
-    if len(artifacts) == 0:
+    should_strip_macos = (
+        sys.platform == "darwin"
+        and require_bundled_extension
+        and _env_flag("JANUSX_STRIP_MACOS_EXTENSION")
+    )
+    if len(artifacts) == 0 and not should_strip_macos:
         return
 
     with tempfile.TemporaryDirectory(prefix="janusx_wheel_edit_") as td:
@@ -663,6 +710,9 @@ def _inject_artifacts_into_wheel(
             target = root / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, target)
+
+        if should_strip_macos:
+            _strip_macos_extensions(root)
 
         # For macOS wheel-local dylibs, fix install names to avoid dependence
         # on host-specific Homebrew/Conda absolute paths.
@@ -677,9 +727,11 @@ def _inject_artifacts_into_wheel(
         _rewrite_record(root)
 
         rebuilt = wheel_path.with_suffix(".tmp.whl")
-        with zipfile.ZipFile(rebuilt, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        with zipfile.ZipFile(
+            rebuilt, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+        ) as zf:
             for p in sorted(root.rglob("*")):
-                if p.is_file():
+                if p.is_file() and not _is_macos_metadata_path(p, root):
                     arc = p.relative_to(root).as_posix()
                     zf.write(p, arcname=arc)
         rebuilt.replace(wheel_path)
@@ -1780,7 +1832,12 @@ def _inject_runtime_artifacts(
     for src_path, rel_path in (linux_extra_files or []):
         artifacts.append((src_path, rel_path))
 
-    if len(artifacts) == 0:
+    should_strip_macos = (
+        sys.platform == "darwin"
+        and require_bundled_extension
+        and _env_flag("JANUSX_STRIP_MACOS_EXTENSION")
+    )
+    if len(artifacts) == 0 and not should_strip_macos:
         return
 
     wheel_path = Path(wheel_directory).resolve() / wheel_name

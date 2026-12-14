@@ -25,6 +25,7 @@ make_args=(
   "USE_OPENMP=0"
   "NO_AFFINITY=1"
   "NO_STATIC=1"
+  "NO_LAPACKE=1"
   "NUM_THREADS=128"
   "CC=gcc"
   "FC=gfortran"
@@ -33,7 +34,7 @@ make_args=(
 
 case "${arch}" in
   x86_64)
-    make_args+=("TARGET=CORE2" "DYNAMIC_ARCH=1" "DYNAMIC_OLDER=1")
+    make_args+=("TARGET=CORE2" "DYNAMIC_ARCH=1")
     ;;
   aarch64)
     make_args+=("TARGET=ARMV8" "DYNAMIC_ARCH=1")
@@ -78,6 +79,10 @@ fi
     echo "ERROR: OpenBLAS install did not produce libopenblas.so" >&2
     ls -al "${OPENBLAS_PREFIX}/lib" >&2
     exit 1
+  fi
+  if command -v strip >/dev/null 2>&1; then
+    real_so="$(readlink -f libopenblas.so)"
+    strip --strip-unneeded "${real_so}"
   fi
 )
 

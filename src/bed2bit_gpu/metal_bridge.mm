@@ -535,6 +535,8 @@ struct JxMetalBed2BitCtx {
     size_t cap_partials = 0;
     id<MTLBuffer> buf_y = nil;
     size_t cap_y = 0;
+    // Reusable host-side f64 accumulator for multi-slab ztz / gemm_adj.
+    std::vector<double> ztz_acc_buf;
     // Reusable GRM MPS panel & output buffers.
     id<MTLBuffer> buf_grm_panel = nil;
     size_t cap_grm_panel = 0;
@@ -693,6 +695,123 @@ static id<MTLComputePipelineState> make_pso(
 // Executes Y(n, k) = Z_2bit(m_rows, n)^T * (Z_2bit(m_rows, n) * V(n, k))
 // using caller-supplied GPU buffers for packed / luts / row_idx.
 // Caller must hold `ctx->staging_mu`.
+static inline void metal_pack_padded_f32_range(
+    const float* src,
+    float* dst,
+    uint32_t r0,
+    uint32_t r1,
+    uint32_t k,
+    uint32_t k_pad
+) {
+    for (uint32_t row = r0; row < r1; ++row) {
+        const float* s_row = src + static_cast<size_t>(row) * static_cast<size_t>(k);
+        float* d_row = dst + static_cast<size_t>(row) * static_cast<size_t>(k_pad);
+        for (uint32_t col = 0u; col < k; ++col) {
+            d_row[col] = s_row[col];
+        }
+        for (uint32_t col = k; col < k_pad; ++col) {
+            d_row[col] = 0.0f;
+        }
+    }
+}
+
+static void metal_pack_padded_f32(
+    const float* src,
+    float* dst,
+    uint32_t n,
+    uint32_t padded_n,
+    uint32_t k,
+    uint32_t k_pad
+) {
+    constexpr uint32_t ROW_CHUNK = 4096u;
+    const bool use_parallel = (static_cast<size_t>(n) * static_cast<size_t>(k) >= 65536u) && (n > ROW_CHUNK);
+    if (k == k_pad) {
+        if (use_parallel) {
+            const size_t n_chunks = (static_cast<size_t>(n) + ROW_CHUNK - 1u) / ROW_CHUNK;
+            dispatch_queue_t dqueue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+            dispatch_apply(n_chunks, dqueue, ^(size_t c_idx) {
+                const uint32_t r0 = static_cast<uint32_t>(c_idx * ROW_CHUNK);
+                const uint32_t r1 = std::min<uint32_t>(n, r0 + ROW_CHUNK);
+                const size_t off = static_cast<size_t>(r0) * static_cast<size_t>(k);
+                const size_t cnt = static_cast<size_t>(r1 - r0) * static_cast<size_t>(k);
+                std::memcpy(dst + off, src + off, cnt * sizeof(float));
+            });
+        } else if (n > 0u) {
+            std::memcpy(dst, src, static_cast<size_t>(n) * static_cast<size_t>(k) * sizeof(float));
+        }
+    } else {
+        if (use_parallel) {
+            const size_t n_chunks = (static_cast<size_t>(n) + ROW_CHUNK - 1u) / ROW_CHUNK;
+            dispatch_queue_t dqueue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+            dispatch_apply(n_chunks, dqueue, ^(size_t c_idx) {
+                const uint32_t r0 = static_cast<uint32_t>(c_idx * ROW_CHUNK);
+                const uint32_t r1 = std::min<uint32_t>(n, r0 + ROW_CHUNK);
+                metal_pack_padded_f32_range(src, dst, r0, r1, k, k_pad);
+            });
+        } else {
+            metal_pack_padded_f32_range(src, dst, 0u, n, k, k_pad);
+        }
+    }
+    if (padded_n > n) {
+        std::memset(
+            dst + static_cast<size_t>(n) * static_cast<size_t>(k_pad),
+            0,
+            static_cast<size_t>(padded_n - n) * static_cast<size_t>(k_pad) * sizeof(float)
+        );
+    }
+}
+
+static inline void metal_readback_y_f32_to_f64_range(
+    const float* y_src,
+    double* dst,
+    uint32_t r0,
+    uint32_t r1,
+    uint32_t k,
+    uint32_t k_pad,
+    bool accumulate
+) {
+    if (accumulate) {
+        for (uint32_t row = r0; row < r1; ++row) {
+            const float* src_row = y_src + static_cast<size_t>(row) * static_cast<size_t>(k_pad);
+            double* dst_row = dst + static_cast<size_t>(row) * static_cast<size_t>(k);
+            for (uint32_t col = 0u; col < k; ++col) {
+                dst_row[col] += static_cast<double>(src_row[col]);
+            }
+        }
+    } else {
+        for (uint32_t row = r0; row < r1; ++row) {
+            const float* src_row = y_src + static_cast<size_t>(row) * static_cast<size_t>(k_pad);
+            double* dst_row = dst + static_cast<size_t>(row) * static_cast<size_t>(k);
+            for (uint32_t col = 0u; col < k; ++col) {
+                dst_row[col] = static_cast<double>(src_row[col]);
+            }
+        }
+    }
+}
+
+static void metal_readback_y_f32_to_f64(
+    const float* y_src,
+    double* dst,
+    uint32_t n,
+    uint32_t k,
+    uint32_t k_pad,
+    bool accumulate
+) {
+    constexpr uint32_t ROW_CHUNK = 4096u;
+    const bool use_parallel = (static_cast<size_t>(n) * static_cast<size_t>(k) >= 65536u) && (n > ROW_CHUNK);
+    if (use_parallel) {
+        const size_t n_chunks = (static_cast<size_t>(n) + ROW_CHUNK - 1u) / ROW_CHUNK;
+        dispatch_queue_t dqueue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        dispatch_apply(n_chunks, dqueue, ^(size_t c_idx) {
+            const uint32_t r0 = static_cast<uint32_t>(c_idx * ROW_CHUNK);
+            const uint32_t r1 = std::min<uint32_t>(n, r0 + ROW_CHUNK);
+            metal_readback_y_f32_to_f64_range(y_src, dst, r0, r1, k, k_pad, accumulate);
+        });
+    } else {
+        metal_readback_y_f32_to_f64_range(y_src, dst, 0u, n, k, k_pad, accumulate);
+    }
+}
+
 static int run_ztz_on_buffers(
     JxMetalBed2BitCtx* ctx,
     id<MTLBuffer> buf_packed,
@@ -736,36 +855,31 @@ static int run_ztz_on_buffers(
         return -4;
     }
 
-    // Upload V(n, k) into zero-padded [padded_n, k_pad] shared buffer.
-    float* v_dst = static_cast<float*>([ctx->buf_v contents]);
-    std::memset(v_dst, 0, v_bytes);
-    if (k == k_pad) {
-        std::memcpy(v_dst, v_rm, static_cast<size_t>(n) * static_cast<size_t>(k) * sizeof(float));
-    } else {
-        for (uint32_t row = 0; row < n; ++row) {
-            std::memcpy(
-                v_dst + static_cast<size_t>(row) * static_cast<size_t>(k_pad),
-                v_rm + static_cast<size_t>(row) * static_cast<size_t>(k),
-                static_cast<size_t>(k) * sizeof(float)
-            );
-        }
-    }
-
     const bool stage_timing = ztz_stage_timing_enabled();
     const auto wall_t0 = stage_timing
         ? std::chrono::steady_clock::now()
         : std::chrono::steady_clock::time_point{};
+
+    // Pack V(n, k) into zero-padded [padded_n, k_pad] shared buffer in parallel
+    // without redundant full-buffer memset.
+    float* v_dst = static_cast<float*>([ctx->buf_v contents]);
+    metal_pack_padded_f32(v_rm, v_dst, n, padded_n, k, k_pad);
+
     double fwd_gpu_ms = 0.0;
     double zt_gpu_ms = 0.0;
     double red_gpu_ms = 0.0;
     double y_read_ms = 0.0;
     uint32_t n_slabs = 0u;
 
-    // Accumulate all slabs into a local staging vector first so `out_y_f64` is
-    // only mutated atomically after every slab succeeds (prevents double-counting
-    // on partial-slab failure followed by CPU fallback).
+    // When all rows fit in a single slab (typical for M <= 4M, k_pad=8), write
+    // directly into `out_y_f64` after GPU completion (still atomic on failure,
+    // zero heap allocation or extra copy). For multi-slab runs, reuse
+    // `ctx->ztz_acc_buf` so `out_y_f64` is only mutated after every slab succeeds.
     const size_t out_elems = static_cast<size_t>(n) * static_cast<size_t>(k);
-    std::vector<double> chunk_acc(out_elems, 0.0);
+    const bool single_slab = (m_rows <= slab_rows_cap);
+    if (!single_slab && ctx->ztz_acc_buf.size() < out_elems) {
+        ctx->ztz_acc_buf.resize(out_elems);
+    }
 
     auto encode_stage1_for = [&](id<MTLComputeCommandEncoder> enc, const BedGemmParams& params, NSUInteger packed_off, NSUInteger luts_off, NSUInteger ridx_off) {
         if (k_tile == 1u) {
@@ -943,12 +1057,14 @@ static int run_ztz_on_buffers(
             ? std::chrono::steady_clock::now()
             : std::chrono::steady_clock::time_point{};
         const float* y_src = static_cast<const float*>([ctx->buf_y contents]);
-        for (uint32_t row = 0; row < n; ++row) {
-            const float* src_row = y_src + static_cast<size_t>(row) * static_cast<size_t>(k_pad);
-            double* dst_row = chunk_acc.data() + static_cast<size_t>(row) * static_cast<size_t>(k);
-            for (uint32_t col = 0; col < k; ++col) {
-                dst_row[col] += static_cast<double>(src_row[col]);
-            }
+        if (single_slab) {
+            metal_readback_y_f32_to_f64(
+                y_src, out_y_f64, n, k, k_pad, accumulate_into_out != 0u
+            );
+        } else {
+            metal_readback_y_f32_to_f64(
+                y_src, ctx->ztz_acc_buf.data(), n, k, k_pad, slab_start != 0u
+            );
         }
         if (stage_timing) {
             y_read_ms += std::chrono::duration<double, std::milli>(
@@ -957,11 +1073,14 @@ static int run_ztz_on_buffers(
         }
     }
 
-    if (accumulate_into_out == 0u) {
-        std::memcpy(out_y_f64, chunk_acc.data(), out_elems * sizeof(double));
-    } else {
-        for (size_t i = 0; i < out_elems; ++i) {
-            out_y_f64[i] += chunk_acc[i];
+    if (!single_slab) {
+        if (accumulate_into_out == 0u) {
+            std::memcpy(out_y_f64, ctx->ztz_acc_buf.data(), out_elems * sizeof(double));
+        } else {
+            const double* acc_ptr = ctx->ztz_acc_buf.data();
+            for (size_t i = 0; i < out_elems; ++i) {
+                out_y_f64[i] += acc_ptr[i];
+            }
         }
     }
 
@@ -3695,7 +3814,10 @@ static int run_gemm_adj_on_buffers(
     }
 
     const size_t out_elems = static_cast<size_t>(n) * static_cast<size_t>(k);
-    std::vector<double> chunk_acc(out_elems, 0.0);
+    const bool single_slab = (m_rows <= slab_rows_cap);
+    if (!single_slab && ctx->ztz_acc_buf.size() < out_elems) {
+        ctx->ztz_acc_buf.resize(out_elems);
+    }
 
     for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_rows_cap) {
         const uint32_t cur_m = std::min(slab_rows_cap, m_rows - slab_start);
@@ -3704,15 +3826,7 @@ static int run_gemm_adj_on_buffers(
 
         float* t_dst = static_cast<float*>([ctx->buf_t contents]);
         const float* t_src = t_rm + static_cast<size_t>(slab_start) * static_cast<size_t>(k);
-        if (k == k_pad) {
-            std::memcpy(t_dst, t_src, static_cast<size_t>(cur_m) * static_cast<size_t>(k) * sizeof(float));
-        } else {
-            for (uint32_t r = 0u; r < cur_m; ++r) {
-                float* dst_row = t_dst + static_cast<size_t>(r) * static_cast<size_t>(k_pad);
-                std::memcpy(dst_row, t_src + static_cast<size_t>(r) * static_cast<size_t>(k), static_cast<size_t>(k) * sizeof(float));
-                std::memset(dst_row + k, 0, static_cast<size_t>(k_pad - k) * sizeof(float));
-            }
-        }
+        metal_pack_padded_f32(t_src, t_dst, cur_m, cur_m, k, k_pad);
 
         const uint32_t abs_row_start = base_row_start + slab_start;
         const NSUInteger packed_off = (use_row_indices == 0u)
@@ -3803,20 +3917,25 @@ static int run_gemm_adj_on_buffers(
         }
 
         const float* y_src = static_cast<const float*>([ctx->buf_y contents]);
-        for (uint32_t row = 0u; row < n; ++row) {
-            const float* src_row = y_src + static_cast<size_t>(row) * static_cast<size_t>(k_pad);
-            double* dst_row = chunk_acc.data() + static_cast<size_t>(row) * static_cast<size_t>(k);
-            for (uint32_t col = 0u; col < k; ++col) {
-                dst_row[col] += static_cast<double>(src_row[col]);
-            }
+        if (single_slab) {
+            metal_readback_y_f32_to_f64(
+                y_src, out_y_f64, n, k, k_pad, accumulate_into_out != 0u
+            );
+        } else {
+            metal_readback_y_f32_to_f64(
+                y_src, ctx->ztz_acc_buf.data(), n, k, k_pad, slab_start != 0u
+            );
         }
     }
 
-    if (accumulate_into_out == 0u) {
-        std::memcpy(out_y_f64, chunk_acc.data(), out_elems * sizeof(double));
-    } else {
-        for (size_t i = 0; i < out_elems; ++i) {
-            out_y_f64[i] += chunk_acc[i];
+    if (!single_slab) {
+        if (accumulate_into_out == 0u) {
+            std::memcpy(out_y_f64, ctx->ztz_acc_buf.data(), out_elems * sizeof(double));
+        } else {
+            const double* acc_ptr = ctx->ztz_acc_buf.data();
+            for (size_t i = 0; i < out_elems; ++i) {
+                out_y_f64[i] += acc_ptr[i];
+            }
         }
     }
     return 0;

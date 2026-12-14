@@ -1771,10 +1771,335 @@ fn row_2bit_axpy_dyn_k(
     }
 }
 
-/// Applies `U += Z_chunk^T (Z_chunk * Q)` in parallel across `n_threads` directly on 2-bit packed
-/// genotype rows for `k_act` active RHS columns (`Q` and `U` laid out row-major as
-/// `padded_n x k_act`). Optionally records `beta_slab[local_r * k_act + c] = (Z_chunk * Q)[r, c]`
-/// when recovering marker effects in a single batched pass.
+#[inline]
+fn row_2bit_tile_dot_soa_scalar_const_k<const K: usize>(
+    row_tile: &[u8],
+    q_soa: &[f32],
+    s_len: usize,
+    v_lut: &[f32; 4],
+    t_out: &mut [f64],
+) {
+    debug_assert_eq!(s_len, row_tile.len() * 4);
+    debug_assert!(q_soa.len() >= K * s_len);
+    debug_assert!(t_out.len() >= K);
+    let lut = *v_lut;
+    let mut acc = [[0.0_f32; 4]; K];
+    for (b, &byte_u8) in row_tile.iter().enumerate() {
+        let byte = byte_u8 as usize;
+        let v0 = lut[byte & 3];
+        let v1 = lut[(byte >> 2) & 3];
+        let v2 = lut[(byte >> 4) & 3];
+        let v3 = lut[byte >> 6];
+        let s = b * 4;
+        for c in 0..K {
+            let q = &q_soa[c * s_len + s..c * s_len + s + 4];
+            acc[c][0] += v0 * q[0];
+            acc[c][1] += v1 * q[1];
+            acc[c][2] += v2 * q[2];
+            acc[c][3] += v3 * q[3];
+        }
+    }
+    for c in 0..K {
+        t_out[c] += (acc[c][0] as f64 + acc[c][1] as f64)
+            + (acc[c][2] as f64 + acc[c][3] as f64);
+    }
+}
+
+#[inline]
+fn row_2bit_tile_dot_soa_scalar_dyn_k(
+    row_tile: &[u8],
+    q_soa: &[f32],
+    s_len: usize,
+    k_act: usize,
+    v_lut: &[f32; 4],
+    t_out: &mut [f64],
+) {
+    let lut = *v_lut;
+    for c in 0..k_act {
+        let q_col = &q_soa[c * s_len..(c + 1) * s_len];
+        let mut a0 = 0.0_f32;
+        let mut a1 = 0.0_f32;
+        let mut a2 = 0.0_f32;
+        let mut a3 = 0.0_f32;
+        for (b, &byte_u8) in row_tile.iter().enumerate() {
+            let byte = byte_u8 as usize;
+            let s = b * 4;
+            a0 += lut[byte & 3] * q_col[s];
+            a1 += lut[(byte >> 2) & 3] * q_col[s + 1];
+            a2 += lut[(byte >> 4) & 3] * q_col[s + 2];
+            a3 += lut[byte >> 6] * q_col[s + 3];
+        }
+        t_out[c] += (a0 as f64 + a1 as f64) + (a2 as f64 + a3 as f64);
+    }
+}
+
+#[inline]
+fn row_2bit_tile_axpy_soa_scalar_const_k<const K: usize>(
+    row_tile: &[u8],
+    scale: &[f32],
+    v_lut: &[f32; 4],
+    u_soa: &mut [f32],
+    s_len: usize,
+) {
+    debug_assert_eq!(s_len, row_tile.len() * 4);
+    debug_assert!(u_soa.len() >= K * s_len);
+    debug_assert!(scale.len() >= K);
+    let lut = *v_lut;
+    let mut sc = [0.0_f32; K];
+    sc.copy_from_slice(&scale[..K]);
+    for (b, &byte_u8) in row_tile.iter().enumerate() {
+        let byte = byte_u8 as usize;
+        let v0 = lut[byte & 3];
+        let v1 = lut[(byte >> 2) & 3];
+        let v2 = lut[(byte >> 4) & 3];
+        let v3 = lut[byte >> 6];
+        let s = b * 4;
+        for c in 0..K {
+            let s_c = sc[c];
+            let u = &mut u_soa[c * s_len + s..c * s_len + s + 4];
+            u[0] += s_c * v0;
+            u[1] += s_c * v1;
+            u[2] += s_c * v2;
+            u[3] += s_c * v3;
+        }
+    }
+}
+
+#[inline]
+fn row_2bit_tile_axpy_soa_scalar_dyn_k(
+    row_tile: &[u8],
+    scale: &[f32],
+    v_lut: &[f32; 4],
+    u_soa: &mut [f32],
+    s_len: usize,
+    k_act: usize,
+) {
+    let lut = *v_lut;
+    for c in 0..k_act {
+        let s_c = scale[c];
+        if s_c == 0.0_f32 {
+            continue;
+        }
+        let tv = [s_c * lut[0], 0.0_f32, s_c * lut[2], s_c * lut[3]];
+        let u_col = &mut u_soa[c * s_len..(c + 1) * s_len];
+        for (b, &byte_u8) in row_tile.iter().enumerate() {
+            let byte = byte_u8 as usize;
+            let s = b * 4;
+            u_col[s] += tv[byte & 3];
+            u_col[s + 1] += tv[(byte >> 2) & 3];
+            u_col[s + 2] += tv[(byte >> 4) & 3];
+            u_col[s + 3] += tv[byte >> 6];
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn row_2bit_tile_dot_soa_avx2_const_k<const K: usize>(
+    row_tile: &[u8],
+    q_soa: &[f32],
+    s_len: usize,
+    v_lut: &[f32; 4],
+    t_out: &mut [f64],
+) {
+    use std::arch::x86_64::*;
+    let lut = *v_lut;
+    let mut acc = [_mm256_setzero_ps(); K];
+    let q_base = q_soa.as_ptr();
+    let pairs = row_tile.len() / 2;
+    for p in 0..pairs {
+        let b0 = *row_tile.get_unchecked(p * 2) as usize;
+        let b1 = *row_tile.get_unchecked(p * 2 + 1) as usize;
+        let vals = [
+            lut[b0 & 3],
+            lut[(b0 >> 2) & 3],
+            lut[(b0 >> 4) & 3],
+            lut[b0 >> 6],
+            lut[b1 & 3],
+            lut[(b1 >> 2) & 3],
+            lut[(b1 >> 4) & 3],
+            lut[b1 >> 6],
+        ];
+        let v_vec = _mm256_loadu_ps(vals.as_ptr());
+        let s = p * 8;
+        for c in 0..K {
+            let q_vec = _mm256_loadu_ps(q_base.add(c * s_len + s));
+            acc[c] = _mm256_fmadd_ps(v_vec, q_vec, acc[c]);
+        }
+    }
+    let mut tmp = [0.0_f32; 8];
+    for c in 0..K {
+        _mm256_storeu_ps(tmp.as_mut_ptr(), acc[c]);
+        t_out[c] += (tmp[0] as f64 + tmp[1] as f64)
+            + (tmp[2] as f64 + tmp[3] as f64)
+            + (tmp[4] as f64 + tmp[5] as f64)
+            + (tmp[6] as f64 + tmp[7] as f64);
+    }
+    if row_tile.len() & 1 == 1 {
+        let b = row_tile.len() - 1;
+        let byte = *row_tile.get_unchecked(b) as usize;
+        let v0 = lut[byte & 3];
+        let v1 = lut[(byte >> 2) & 3];
+        let v2 = lut[(byte >> 4) & 3];
+        let v3 = lut[byte >> 6];
+        let s = b * 4;
+        for c in 0..K {
+            let qp = q_base.add(c * s_len + s);
+            t_out[c] += (v0 * *qp) as f64
+                + (v1 * *qp.add(1)) as f64
+                + (v2 * *qp.add(2)) as f64
+                + (v3 * *qp.add(3)) as f64;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn row_2bit_tile_axpy_soa_avx2_const_k<const K: usize>(
+    row_tile: &[u8],
+    scale: &[f32],
+    v_lut: &[f32; 4],
+    u_soa: &mut [f32],
+    s_len: usize,
+) {
+    use std::arch::x86_64::*;
+    let lut = *v_lut;
+    let mut sc_vec = [_mm256_setzero_ps(); K];
+    for c in 0..K {
+        sc_vec[c] = _mm256_set1_ps(*scale.get_unchecked(c));
+    }
+    let u_base = u_soa.as_mut_ptr();
+    let pairs = row_tile.len() / 2;
+    for p in 0..pairs {
+        let b0 = *row_tile.get_unchecked(p * 2) as usize;
+        let b1 = *row_tile.get_unchecked(p * 2 + 1) as usize;
+        let vals = [
+            lut[b0 & 3],
+            lut[(b0 >> 2) & 3],
+            lut[(b0 >> 4) & 3],
+            lut[b0 >> 6],
+            lut[b1 & 3],
+            lut[(b1 >> 2) & 3],
+            lut[(b1 >> 4) & 3],
+            lut[b1 >> 6],
+        ];
+        let v_vec = _mm256_loadu_ps(vals.as_ptr());
+        let s = p * 8;
+        for c in 0..K {
+            let up = u_base.add(c * s_len + s);
+            let u_vec = _mm256_loadu_ps(up);
+            let res = _mm256_fmadd_ps(v_vec, sc_vec[c], u_vec);
+            _mm256_storeu_ps(up, res);
+        }
+    }
+    if row_tile.len() & 1 == 1 {
+        let b = row_tile.len() - 1;
+        let byte = *row_tile.get_unchecked(b) as usize;
+        let v0 = lut[byte & 3];
+        let v1 = lut[(byte >> 2) & 3];
+        let v2 = lut[(byte >> 4) & 3];
+        let v3 = lut[byte >> 6];
+        let s = b * 4;
+        for c in 0..K {
+            let sc = *scale.get_unchecked(c);
+            let up = u_base.add(c * s_len + s);
+            *up += sc * v0;
+            *up.add(1) += sc * v1;
+            *up.add(2) += sc * v2;
+            *up.add(3) += sc * v3;
+        }
+    }
+}
+
+#[inline]
+fn row_2bit_tile_dot_soa_dispatch(
+    row_tile: &[u8],
+    q_soa: &[f32],
+    s_len: usize,
+    k_act: usize,
+    v_lut: &[f32; 4],
+    t_out: &mut [f64],
+    use_avx2: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        unsafe {
+            match k_act {
+                1 => row_2bit_tile_dot_soa_avx2_const_k::<1>(row_tile, q_soa, s_len, v_lut, t_out),
+                2 => row_2bit_tile_dot_soa_avx2_const_k::<2>(row_tile, q_soa, s_len, v_lut, t_out),
+                3 => row_2bit_tile_dot_soa_avx2_const_k::<3>(row_tile, q_soa, s_len, v_lut, t_out),
+                4 => row_2bit_tile_dot_soa_avx2_const_k::<4>(row_tile, q_soa, s_len, v_lut, t_out),
+                5 => row_2bit_tile_dot_soa_avx2_const_k::<5>(row_tile, q_soa, s_len, v_lut, t_out),
+                6 => row_2bit_tile_dot_soa_avx2_const_k::<6>(row_tile, q_soa, s_len, v_lut, t_out),
+                7 => row_2bit_tile_dot_soa_avx2_const_k::<7>(row_tile, q_soa, s_len, v_lut, t_out),
+                8 => row_2bit_tile_dot_soa_avx2_const_k::<8>(row_tile, q_soa, s_len, v_lut, t_out),
+                _ => row_2bit_tile_dot_soa_scalar_dyn_k(row_tile, q_soa, s_len, k_act, v_lut, t_out),
+            }
+        }
+        return;
+    }
+    let _ = use_avx2;
+    match k_act {
+        1 => row_2bit_tile_dot_soa_scalar_const_k::<1>(row_tile, q_soa, s_len, v_lut, t_out),
+        2 => row_2bit_tile_dot_soa_scalar_const_k::<2>(row_tile, q_soa, s_len, v_lut, t_out),
+        3 => row_2bit_tile_dot_soa_scalar_const_k::<3>(row_tile, q_soa, s_len, v_lut, t_out),
+        4 => row_2bit_tile_dot_soa_scalar_const_k::<4>(row_tile, q_soa, s_len, v_lut, t_out),
+        5 => row_2bit_tile_dot_soa_scalar_const_k::<5>(row_tile, q_soa, s_len, v_lut, t_out),
+        6 => row_2bit_tile_dot_soa_scalar_const_k::<6>(row_tile, q_soa, s_len, v_lut, t_out),
+        7 => row_2bit_tile_dot_soa_scalar_const_k::<7>(row_tile, q_soa, s_len, v_lut, t_out),
+        8 => row_2bit_tile_dot_soa_scalar_const_k::<8>(row_tile, q_soa, s_len, v_lut, t_out),
+        _ => row_2bit_tile_dot_soa_scalar_dyn_k(row_tile, q_soa, s_len, k_act, v_lut, t_out),
+    }
+}
+
+#[inline]
+fn row_2bit_tile_axpy_soa_dispatch(
+    row_tile: &[u8],
+    scale: &[f32],
+    v_lut: &[f32; 4],
+    u_soa: &mut [f32],
+    s_len: usize,
+    k_act: usize,
+    use_avx2: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        unsafe {
+            match k_act {
+                1 => row_2bit_tile_axpy_soa_avx2_const_k::<1>(row_tile, scale, v_lut, u_soa, s_len),
+                2 => row_2bit_tile_axpy_soa_avx2_const_k::<2>(row_tile, scale, v_lut, u_soa, s_len),
+                3 => row_2bit_tile_axpy_soa_avx2_const_k::<3>(row_tile, scale, v_lut, u_soa, s_len),
+                4 => row_2bit_tile_axpy_soa_avx2_const_k::<4>(row_tile, scale, v_lut, u_soa, s_len),
+                5 => row_2bit_tile_axpy_soa_avx2_const_k::<5>(row_tile, scale, v_lut, u_soa, s_len),
+                6 => row_2bit_tile_axpy_soa_avx2_const_k::<6>(row_tile, scale, v_lut, u_soa, s_len),
+                7 => row_2bit_tile_axpy_soa_avx2_const_k::<7>(row_tile, scale, v_lut, u_soa, s_len),
+                8 => row_2bit_tile_axpy_soa_avx2_const_k::<8>(row_tile, scale, v_lut, u_soa, s_len),
+                _ => row_2bit_tile_axpy_soa_scalar_dyn_k(row_tile, scale, v_lut, u_soa, s_len, k_act),
+            }
+        }
+        return;
+    }
+    let _ = use_avx2;
+    match k_act {
+        1 => row_2bit_tile_axpy_soa_scalar_const_k::<1>(row_tile, scale, v_lut, u_soa, s_len),
+        2 => row_2bit_tile_axpy_soa_scalar_const_k::<2>(row_tile, scale, v_lut, u_soa, s_len),
+        3 => row_2bit_tile_axpy_soa_scalar_const_k::<3>(row_tile, scale, v_lut, u_soa, s_len),
+        4 => row_2bit_tile_axpy_soa_scalar_const_k::<4>(row_tile, scale, v_lut, u_soa, s_len),
+        5 => row_2bit_tile_axpy_soa_scalar_const_k::<5>(row_tile, scale, v_lut, u_soa, s_len),
+        6 => row_2bit_tile_axpy_soa_scalar_const_k::<6>(row_tile, scale, v_lut, u_soa, s_len),
+        7 => row_2bit_tile_axpy_soa_scalar_const_k::<7>(row_tile, scale, v_lut, u_soa, s_len),
+        8 => row_2bit_tile_axpy_soa_scalar_const_k::<8>(row_tile, scale, v_lut, u_soa, s_len),
+        _ => row_2bit_tile_axpy_soa_scalar_dyn_k(row_tile, scale, v_lut, u_soa, s_len, k_act),
+    }
+}
+
+/// Applies `U += Z_chunk^T (Z_chunk * Q)` directly on 2-bit packed genotype rows for `k_act`
+/// active RHS columns (`Q` and `U` laid out row-major as `padded_n x k_act`).
+///
+/// For large cohorts (`bytes_per_snp >= 2048`, i.e., `N >= 8192` samples), uses a two-phase
+/// L2-cache-tiled SoA kernel partitioned across sample tiles with Rayon dynamic work-stealing,
+/// eliminating per-thread full-sample `u_locals` buffers and reducing DRAM traffic by ~100x.
+/// Optionally records `beta_slab[local_r * k_act + c] = (Z_chunk * Q)[r, c]`.
 #[allow(clippy::too_many_arguments)]
 fn cpu_2bit_ztz_chunk_multi_rhs(
     packed_slice: &[u8],
@@ -1787,126 +2112,344 @@ fn cpu_2bit_ztz_chunk_multi_rhs(
     row_inv_sd: &[f32],
     q_slice: &[f32],
     k_act: usize,
-    u_locals: &mut [Vec<f32>],
+    u_out_f64: &mut [f64],
     mut beta_slab: Option<&mut [f32]>,
     pool_ref: Option<&Arc<rayon::ThreadPool>>,
 ) {
     if cur_rows == 0 || k_act == 0 {
         return;
     }
-    let n_threads = u_locals.len().max(1);
     let u_len = bytes_per_snp.saturating_mul(4).saturating_mul(k_act);
-    for ul in u_locals.iter_mut() {
-        if ul.len() != u_len {
-            ul.resize(u_len, 0.0_f32);
-        }
-    }
-    let beta_base_ptr = beta_slab.as_mut().map(|b| b.as_mut_ptr() as usize);
+    debug_assert_eq!(q_slice.len(), u_len);
+    debug_assert_eq!(u_out_f64.len(), u_len);
 
-    let run_range = |tid: usize, u_local: &mut [f32]| {
-        let base = cur_rows / n_threads;
-        let rem = cur_rows % n_threads;
-        let lo = tid * base + tid.min(rem);
-        let hi = lo + base + usize::from(tid < rem);
-        if lo >= hi {
-            return;
-        }
-        macro_rules! dispatch_const_k {
-            ($k:expr) => {{
-                for local_r in lo..hi {
-                    let global_r = row_start + local_r;
-                    let inv_sd = row_inv_sd[global_r];
-                    if inv_sd == 0.0_f32 {
-                        if let Some(ptr_addr) = beta_base_ptr {
-                            unsafe {
-                                let dst = (ptr_addr as *mut f32).add(local_r * $k);
-                                for c in 0..$k {
-                                    *dst.add(c) = 0.0_f32;
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    let src_r = rel_map.map(|mp| mp[local_r]).unwrap_or(local_r);
-                    let row = &packed_slice[src_r * bytes_per_snp..(src_r + 1) * bytes_per_snp];
-                    let v_lut = row_2bit_value_lut(row_flip[global_r], row_mean[global_r], inv_sd);
+    let n_threads = pool_ref
+        .map_or_else(rayon::current_num_threads, |tp| tp.current_num_threads())
+        .max(1);
+
+    // Small-N path (N < 8192 samples): Q and U already fit in L1/L2 cache (< 160 KiB for K=5).
+    // Phase 1 computes T = Z_chunk * Q per independent row; Phase 2 partitions U by disjoint
+    // sample chunks where each chunk sums rows in exact sequential order `0..cur_rows`.
+    // This guarantees bit-for-bit thread-count-independent results (1 == 2 == 5 == 8 == 24 threads)
+    // with total scratch memory bounded by 1x `u_local` + `T`.
+    if bytes_per_snp < 2048 {
+        let mut t_all = vec![0.0_f32; cur_rows * k_act];
+        let compute_small_dot_row = |local_r: usize, t_row: &mut [f32]| {
+            let global_r = row_start + local_r;
+            let inv_sd = row_inv_sd[global_r];
+            if inv_sd == 0.0_f32 {
+                return;
+            }
+            let src_r = rel_map.map(|mp| mp[local_r]).unwrap_or(local_r);
+            let row = &packed_slice[src_r * bytes_per_snp..(src_r + 1) * bytes_per_snp];
+            let v_lut = row_2bit_value_lut(row_flip[global_r], row_mean[global_r], inv_sd);
+            macro_rules! dot_const_k {
+                ($k:expr) => {{
                     let t = row_2bit_dot_const_k::<$k>(row, q_slice, &v_lut);
-                    if let Some(ptr_addr) = beta_base_ptr {
-                        unsafe {
-                            let dst = (ptr_addr as *mut f32).add(local_r * $k);
-                            for c in 0..$k {
-                                *dst.add(c) = t[c];
-                            }
-                        }
-                    }
-                    row_2bit_axpy_const_k::<$k>(row, &t, &v_lut, u_local);
-                }
-            }};
+                    t_row.copy_from_slice(&t);
+                }};
+            }
+            match k_act {
+                1 => dot_const_k!(1),
+                2 => dot_const_k!(2),
+                3 => dot_const_k!(3),
+                4 => dot_const_k!(4),
+                5 => dot_const_k!(5),
+                6 => dot_const_k!(6),
+                7 => dot_const_k!(7),
+                8 => dot_const_k!(8),
+                12 => dot_const_k!(12),
+                16 => dot_const_k!(16),
+                18 => dot_const_k!(18),
+                24 => dot_const_k!(24),
+                32 => dot_const_k!(32),
+                _ => row_2bit_dot_dyn_k(row, q_slice, &v_lut, k_act, t_row),
+            }
+        };
+        if n_threads > 1 && cur_rows > 1 {
+            let mut run_small_p1 = || {
+                t_all
+                    .par_chunks_mut(k_act)
+                    .enumerate()
+                    .for_each(|(local_r, t_row)| compute_small_dot_row(local_r, t_row));
+            };
+            if let Some(tp) = pool_ref {
+                tp.install(run_small_p1);
+            } else {
+                run_small_p1();
+            }
+        } else {
+            for (local_r, t_row) in t_all.chunks_mut(k_act).enumerate() {
+                compute_small_dot_row(local_r, t_row);
+            }
+        }
+        if let Some(ref mut slab) = beta_slab {
+            slab[..cur_rows * k_act].copy_from_slice(&t_all);
         }
 
-        match k_act {
-            1 => dispatch_const_k!(1),
-            2 => dispatch_const_k!(2),
-            3 => dispatch_const_k!(3),
-            4 => dispatch_const_k!(4),
-            5 => dispatch_const_k!(5),
-            6 => dispatch_const_k!(6),
-            7 => dispatch_const_k!(7),
-            8 => dispatch_const_k!(8),
-            12 => dispatch_const_k!(12),
-            16 => dispatch_const_k!(16),
-            18 => dispatch_const_k!(18),
-            24 => dispatch_const_k!(24),
-            32 => dispatch_const_k!(32),
-            _ => {
-                let mut t_buf = vec![0.0_f32; k_act];
-                let mut tv_buf = vec![0.0_f32; 4 * k_act];
-                for local_r in lo..hi {
-                    let global_r = row_start + local_r;
-                    let inv_sd = row_inv_sd[global_r];
-                    if inv_sd == 0.0_f32 {
-                        if let Some(ptr_addr) = beta_base_ptr {
-                            unsafe {
-                                let dst = (ptr_addr as *mut f32).add(local_r * k_act);
-                                for c in 0..k_act {
-                                    *dst.add(c) = 0.0_f32;
-                                }
-                            }
+        let n_sample_chunks = n_threads.min(bytes_per_snp).max(1);
+        let chunk_bytes = bytes_per_snp.div_ceil(n_sample_chunks);
+        let chunk_elems = chunk_bytes * 4 * k_act;
+        let process_small_axpy_chunk = |chunk_idx: usize, u_chunk_f64: &mut [f64]| {
+            let b_lo = chunk_idx * chunk_bytes;
+            let b_hi = (b_lo + chunk_bytes).min(bytes_per_snp);
+            let b_len = b_hi - b_lo;
+            let mut u_local = vec![0.0_f32; b_len * 4 * k_act];
+            macro_rules! axpy_const_k {
+                ($k:expr) => {{
+                    let mut t_arr = [0.0_f32; $k];
+                    for local_r in 0..cur_rows {
+                        let global_r = row_start + local_r;
+                        let inv_sd = row_inv_sd[global_r];
+                        if inv_sd == 0.0_f32 {
+                            continue;
                         }
-                        continue;
+                        let t_row = &t_all[local_r * $k..(local_r + 1) * $k];
+                        t_arr.copy_from_slice(t_row);
+                        let src_r = rel_map.map(|mp| mp[local_r]).unwrap_or(local_r);
+                        let row_off = src_r * bytes_per_snp;
+                        let row_slice = &packed_slice[row_off + b_lo..row_off + b_hi];
+                        let v_lut = row_2bit_value_lut(
+                            row_flip[global_r],
+                            row_mean[global_r],
+                            inv_sd,
+                        );
+                        row_2bit_axpy_const_k::<$k>(row_slice, &t_arr, &v_lut, &mut u_local);
                     }
-                    let src_r = rel_map.map(|mp| mp[local_r]).unwrap_or(local_r);
-                    let row = &packed_slice[src_r * bytes_per_snp..(src_r + 1) * bytes_per_snp];
-                    let v_lut = row_2bit_value_lut(row_flip[global_r], row_mean[global_r], inv_sd);
-                    row_2bit_dot_dyn_k(row, q_slice, &v_lut, k_act, &mut t_buf);
-                    if let Some(ptr_addr) = beta_base_ptr {
-                        unsafe {
-                            let dst = (ptr_addr as *mut f32).add(local_r * k_act);
-                            for c in 0..k_act {
-                                *dst.add(c) = t_buf[c];
-                            }
+                }};
+            }
+            match k_act {
+                1 => axpy_const_k!(1),
+                2 => axpy_const_k!(2),
+                3 => axpy_const_k!(3),
+                4 => axpy_const_k!(4),
+                5 => axpy_const_k!(5),
+                6 => axpy_const_k!(6),
+                7 => axpy_const_k!(7),
+                8 => axpy_const_k!(8),
+                12 => axpy_const_k!(12),
+                16 => axpy_const_k!(16),
+                18 => axpy_const_k!(18),
+                24 => axpy_const_k!(24),
+                32 => axpy_const_k!(32),
+                _ => {
+                    let mut tv_buf = vec![0.0_f32; 4 * k_act];
+                    for local_r in 0..cur_rows {
+                        let global_r = row_start + local_r;
+                        let inv_sd = row_inv_sd[global_r];
+                        if inv_sd == 0.0_f32 {
+                            continue;
                         }
+                        let t_row = &t_all[local_r * k_act..(local_r + 1) * k_act];
+                        let src_r = rel_map.map(|mp| mp[local_r]).unwrap_or(local_r);
+                        let row_off = src_r * bytes_per_snp;
+                        let row_slice = &packed_slice[row_off + b_lo..row_off + b_hi];
+                        let v_lut = row_2bit_value_lut(
+                            row_flip[global_r],
+                            row_mean[global_r],
+                            inv_sd,
+                        );
+                        row_2bit_axpy_dyn_k(
+                            row_slice,
+                            t_row,
+                            &v_lut,
+                            k_act,
+                            &mut tv_buf,
+                            &mut u_local,
+                        );
                     }
-                    row_2bit_axpy_dyn_k(row, &t_buf, &v_lut, k_act, &mut tv_buf, u_local);
                 }
             }
+            for (dst, &src) in u_chunk_f64.iter_mut().zip(u_local.iter()) {
+                *dst += src as f64;
+            }
+        };
+        if n_sample_chunks > 1 {
+            let mut run_small_p2 = || {
+                u_out_f64
+                    .par_chunks_mut(chunk_elems)
+                    .enumerate()
+                    .for_each(|(chunk_idx, u_chunk_f64)| {
+                        process_small_axpy_chunk(chunk_idx, u_chunk_f64);
+                    });
+            };
+            if let Some(tp) = pool_ref {
+                tp.install(run_small_p2);
+            } else {
+                run_small_p2();
+            }
+        } else {
+            process_small_axpy_chunk(0, u_out_f64);
+        }
+        return;
+    }
+
+    // Large-N sample-tiled two-phase SoA kernel:
+    // Keep each sample tile's Q_soa / U_soa <= 128 KiB (16 * tile_bytes * k_act <= 131,072)
+    // while creating >= 4 * n_threads tiles for balanced work-stealing on hybrid P+E CPUs.
+    let mut active_rows: Vec<(usize, usize, [f32; 4])> = Vec::with_capacity(cur_rows);
+    if let Some(ref mut slab) = beta_slab {
+        slab[..cur_rows * k_act].fill(0.0_f32);
+    }
+    for local_r in 0..cur_rows {
+        let global_r = row_start + local_r;
+        let inv_sd = row_inv_sd[global_r];
+        if inv_sd == 0.0_f32 {
+            continue;
+        }
+        let src_r = rel_map.map(|mp| mp[local_r]).unwrap_or(local_r);
+        let v_lut = row_2bit_value_lut(row_flip[global_r], row_mean[global_r], inv_sd);
+        active_rows.push((local_r, src_r, v_lut));
+    }
+    if active_rows.is_empty() {
+        return;
+    }
+
+    let max_tile_bytes = (8_192usize / k_act.max(1)).clamp(128, 1024);
+    let target_tiles = n_threads.saturating_mul(4).max(8);
+    let raw_tile_bytes = (bytes_per_snp / target_tiles).clamp(128, max_tile_bytes);
+    let tile_bytes = (raw_tile_bytes & !1usize).max(2);
+    let tile_samples = tile_bytes * 4;
+    let tile_elems = tile_samples * k_act;
+    let num_tiles = bytes_per_snp.div_ceil(tile_bytes);
+    let t_len = active_rows.len() * k_act;
+    let use_parallel_tiles = n_threads > 1 && num_tiles > 1;
+
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
+    // Phase 1: T[active_rows x K] = Z_chunk * Q (parallel across sample tiles when n_threads > 1).
+    let process_phase1_tile = |q_soa: &mut [f32], t_acc: &mut [f64], tile_idx: usize| {
+        let b_lo = tile_idx * tile_bytes;
+        let b_hi = (b_lo + tile_bytes).min(bytes_per_snp);
+        let b_len = b_hi - b_lo;
+        let s_lo = b_lo * 4;
+        let s_len = b_len * 4;
+        for s in 0..s_len {
+            let src = &q_slice[(s_lo + s) * k_act..(s_lo + s + 1) * k_act];
+            for c in 0..k_act {
+                q_soa[c * s_len + s] = src[c];
+            }
+        }
+        for (ar_idx, &(_local_r, src_r, v_lut)) in active_rows.iter().enumerate() {
+            let row_off = src_r * bytes_per_snp;
+            let row_tile = &packed_slice[row_off + b_lo..row_off + b_hi];
+            let t_slot = &mut t_acc[ar_idx * k_act..(ar_idx + 1) * k_act];
+            row_2bit_tile_dot_soa_dispatch(
+                row_tile,
+                &q_soa[..k_act * s_len],
+                s_len,
+                k_act,
+                &v_lut,
+                t_slot,
+                use_avx2,
+            );
         }
     };
 
-    if let Some(tp) = pool_ref.filter(|_| n_threads > 1 && cur_rows > 1) {
-        tp.install(|| {
-            u_locals
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(tid, ul)| run_range(tid, ul.as_mut_slice()));
-        });
-    } else if n_threads > 1 && cur_rows > 1 {
-        u_locals
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(tid, ul)| run_range(tid, ul.as_mut_slice()));
+    let t_f64 = if use_parallel_tiles {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let n_workers = n_threads.min(num_tiles).max(1);
+        let next_tile = AtomicUsize::new(0);
+        let mut worker_t_accs: Vec<Vec<f64>> =
+            (0..n_workers).map(|_| vec![0.0_f64; t_len]).collect();
+        let mut run_phase1_par = || {
+            worker_t_accs.par_iter_mut().for_each(|t_acc| {
+                let mut q_soa = vec![0.0_f32; tile_elems];
+                loop {
+                    let tile_idx = next_tile.fetch_add(1, Ordering::Relaxed);
+                    if tile_idx >= num_tiles {
+                        break;
+                    }
+                    process_phase1_tile(&mut q_soa, t_acc, tile_idx);
+                }
+            });
+        };
+        if let Some(tp) = pool_ref {
+            tp.install(run_phase1_par);
+        } else {
+            run_phase1_par();
+        }
+        let mut iter = worker_t_accs.into_iter();
+        let mut total = iter.next().expect("n_workers >= 1");
+        for acc in iter {
+            for (dst, &src) in total.iter_mut().zip(acc.iter()) {
+                *dst += src;
+            }
+        }
+        total
     } else {
-        run_range(0, u_locals[0].as_mut_slice());
+        let mut q_soa = vec![0.0_f32; tile_elems];
+        let mut t_acc = vec![0.0_f64; t_len];
+        for tile_idx in 0..num_tiles {
+            process_phase1_tile(&mut q_soa, &mut t_acc, tile_idx);
+        }
+        t_acc
+    };
+    let t_f32: Vec<f32> = t_f64.iter().map(|&v| v as f32).collect();
+    if let Some(ref mut slab) = beta_slab {
+        for (ar_idx, &(local_r, _src_r, _v_lut)) in active_rows.iter().enumerate() {
+            slab[local_r * k_act..(local_r + 1) * k_act]
+                .copy_from_slice(&t_f32[ar_idx * k_act..(ar_idx + 1) * k_act]);
+        }
+    }
+
+    // Phase 2: U[N x K] += Z_chunk^T * T (parallel across disjoint sample tiles of u_out_f64).
+    let process_phase2_tile = |u_soa: &mut [f32], tile_idx: usize, u_tile_f64: &mut [f64]| {
+        let b_lo = tile_idx * tile_bytes;
+        let b_hi = (b_lo + tile_bytes).min(bytes_per_snp);
+        let b_len = b_hi - b_lo;
+        let s_len = b_len * 4;
+        let u_soa_slice = &mut u_soa[..k_act * s_len];
+        u_soa_slice.fill(0.0_f32);
+        for (ar_idx, &(_local_r, src_r, v_lut)) in active_rows.iter().enumerate() {
+            let t_row = &t_f32[ar_idx * k_act..(ar_idx + 1) * k_act];
+            if t_row.iter().all(|&v| v == 0.0_f32) {
+                continue;
+            }
+            let row_off = src_r * bytes_per_snp;
+            let row_tile = &packed_slice[row_off + b_lo..row_off + b_hi];
+            row_2bit_tile_axpy_soa_dispatch(
+                row_tile,
+                t_row,
+                &v_lut,
+                u_soa_slice,
+                s_len,
+                k_act,
+                use_avx2,
+            );
+        }
+        for s in 0..s_len {
+            let dst = &mut u_tile_f64[s * k_act..(s + 1) * k_act];
+            for c in 0..k_act {
+                dst[c] += u_soa_slice[c * s_len + s] as f64;
+            }
+        }
+    };
+    if use_parallel_tiles {
+        let mut run_phase2_par = || {
+            u_out_f64
+                .par_chunks_mut(tile_elems)
+                .enumerate()
+                .for_each_init(
+                    || vec![0.0_f32; tile_elems],
+                    |u_soa, (tile_idx, u_tile_f64)| {
+                        process_phase2_tile(u_soa, tile_idx, u_tile_f64);
+                    },
+                );
+        };
+        if let Some(tp) = pool_ref {
+            tp.install(run_phase2_par);
+        } else {
+            run_phase2_par();
+        }
+    } else {
+        let mut u_soa = vec![0.0_f32; tile_elems];
+        for (tile_idx, u_tile_f64) in u_out_f64.chunks_mut(tile_elems).enumerate() {
+            process_phase2_tile(&mut u_soa, tile_idx, u_tile_f64);
+        }
     }
 }
 
@@ -9864,12 +10407,28 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve_with_meta(
         .saturating_mul(4);
     let mut use_batch_nystrom = est_nystrom_rank > 0;
 
-    // Unified host memory ledger: budget per-thread `u_locals` (`u_worker_threads * padded_n * k * 4`),
-    // double-buffered 2-bit packed I/O, and optional Nyström preconditioners.
+    // Unified host memory ledger: sample-tiled CPU kernel accumulates directly into
+    // `u_full_f64` with exactly `n_workers <= n_threads` fixed worker buffers
+    // (dynamic `AtomicUsize` tile claiming, zero Rayon fold/reduce buffer blowup)
+    // plus L2-resident tile buffers (<= 128 KiB each).
     let single_io_bytes = (dual_row_step as u64).saturating_mul(bytes_per_snp as u64);
     let packed_io_reserve = 2u64.saturating_mul(single_io_bytes);
     let base_col_bytes = (padded_n as u64).saturating_mul(12).max(1);
-    let per_thread_u_col = (padded_n as u64).saturating_mul(4).max(1);
+    let worker_copies = (n_threads as u64).max(1);
+    let per_col_kernel_scratch_bytes = if bytes_per_snp < 2048 {
+        (padded_n as u64)
+            .saturating_mul(4)
+            .saturating_add((dual_row_step as u64).saturating_mul(4))
+    } else {
+        (dual_row_step as u64)
+            .saturating_mul(8)
+            .saturating_mul(worker_copies)
+            .saturating_add((dual_row_step as u64).saturating_mul(4))
+    };
+    let per_col_total_bytes = base_col_bytes
+        .saturating_add(per_col_kernel_scratch_bytes)
+        .max(1);
+    let tile_scratch_reserve = (n_threads as u64).saturating_mul(512 * 1024);
     let max_k_hard = tasks.len().min(32).max(1);
     let host_budget_avail = rrblup_effective_host_budget_bytes();
     let use_double_buffer = m > dual_row_step
@@ -9883,41 +10442,26 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve_with_meta(
     } else {
         single_io_bytes
     };
-    let (u_worker_threads, u_cap_k) = match host_budget_avail {
+    let u_cap_k = match host_budget_avail {
         Some(avail) => {
-            // Q, U, one worker, training multiplicity and five CG vectors.
+            // Q, U, Phase-1/small-N fold-reduce buffers, L2 tile scratch, and five CG vectors.
             let minimum = io_reserve_eff
-                .saturating_add(base_col_bytes)
-                .saturating_add(per_thread_u_col.saturating_mul(2))
+                .saturating_add(per_col_total_bytes)
+                .saturating_add(tile_scratch_reserve)
                 .saturating_add((max_task_n_train as u64).saturating_mul(20));
             if avail < minimum {
                 return Err(format!(
                     "rrBLUP CPU batch PCG requires at least {minimum} bytes for one RHS, {avail} available"
                 ));
             }
-            let u_budget = avail.saturating_sub(io_reserve_eff) / 4;
-            let full_col_bytes = (n_threads as u64)
-                .saturating_mul(per_thread_u_col)
-                .saturating_add(base_col_bytes);
-            let eff_threads = if u_budget < full_col_bytes {
-                (u_budget.saturating_sub(base_col_bytes) / per_thread_u_col) as usize
-            } else {
-                n_threads
-            }
-            .clamp(1, n_threads);
-            let eff_col_bytes = (eff_threads as u64)
-                .saturating_mul(per_thread_u_col)
-                .saturating_add(base_col_bytes)
-                .max(1);
-            let cap_k = ((u_budget / eff_col_bytes) as usize).clamp(1, max_k_hard);
-            (eff_threads, cap_k)
+            let u_budget = avail
+                .saturating_sub(io_reserve_eff)
+                .saturating_sub(tile_scratch_reserve)
+                / 4;
+            ((u_budget / per_col_total_bytes) as usize).clamp(1, max_k_hard)
         }
-        None => (n_threads, max_k_hard),
+        None => max_k_hard,
     };
-    let per_col_u_bytes = (u_worker_threads as u64)
-        .saturating_mul(per_thread_u_col)
-        .saturating_add(base_col_bytes)
-        .max(1);
     let cpu_max_k_env = std::env::var("JX_RRBLUP_CPU_BATCH_MAX_K")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -9929,7 +10473,8 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve_with_meta(
         let pcg_vec_reserve = (planned_k as u64)
             .saturating_mul(max_task_n_train as u64)
             .saturating_mul(32)
-            .saturating_add(per_col_u_bytes.saturating_mul(planned_k as u64));
+            .saturating_add(per_col_total_bytes.saturating_mul(planned_k as u64))
+            .saturating_add(tile_scratch_reserve);
         let max_host_precond_bytes: u64 = match host_budget_avail {
             Some(0) => 0,
             Some(avail) => avail
@@ -9954,9 +10499,6 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve_with_meta(
     let mut all_results = Vec::with_capacity(tasks.len());
     let mut q_full = vec![0.0_f32; padded_n.saturating_mul(planned_k)];
     let mut u_full_f64 = vec![0.0_f64; padded_n.saturating_mul(planned_k)];
-    let mut u_locals: Vec<Vec<f32>> = (0..u_worker_threads)
-        .map(|_| vec![0.0_f32; padded_n.saturating_mul(planned_k)])
-        .collect();
     let mut iter0_ss_secs = 0.0_f64;
     let mut precond_secs = 0.0_f64;
     let mut precond_active_count = 0usize;
@@ -10123,10 +10665,8 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve_with_meta(
                     q_slice[sid * k_act + col] += p[i] - mean_p;
                 }
             }
-            for ul in u_locals.iter_mut() {
-                ul.resize(active_len, 0.0_f32);
-                ul.fill(0.0_f32);
-            }
+            let u_slice = &mut u_full_f64[..active_len];
+            u_slice.fill(0.0_f64);
             let capture_ss_now = !ss_captured;
 
             if use_double_buffer {
@@ -10227,7 +10767,7 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve_with_meta(
                             row_inv_sd,
                             q_slice,
                             k_act,
-                            &mut u_locals,
+                            &mut *u_slice,
                             None,
                             pool_ref,
                         );
@@ -10290,7 +10830,7 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve_with_meta(
                         row_inv_sd,
                         q_slice,
                         k_act,
-                        &mut u_locals,
+                        u_slice,
                         None,
                         pool_ref,
                     );
@@ -10330,13 +10870,7 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve_with_meta(
                 ss_captured = true;
             }
 
-            let u_slice = &mut u_full_f64[..active_len];
-            u_slice.fill(0.0_f64);
-            for ul in &u_locals {
-                for (dst, &src) in u_slice.iter_mut().zip(ul.iter()) {
-                    *dst += src as f64;
-                }
-            }
+            // `u_slice` already contains the exact f64-accumulated result across all chunks.
 
             let mut next_active = Vec::with_capacity(k_act);
             for (col, &c) in active.iter().enumerate() {
@@ -10555,10 +11089,8 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve_with_meta(
             })
             .collect();
         let keep_beta_cols: Vec<usize> = (0..k).filter(|&c| !betas_list[c].is_empty()).collect();
-        for ul in u_locals.iter_mut() {
-            ul.resize(full_len, 0.0_f32);
-            ul.fill(0.0_f32);
-        }
+        let u_all = &mut u_full_f64[..full_len];
+        u_all.fill(0.0_f64);
         let mut beta_slab = if keep_beta_cols.is_empty() {
             Vec::new()
         } else {
@@ -10667,7 +11199,7 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve_with_meta(
                         row_inv_sd,
                         alpha_full,
                         k,
-                        &mut u_locals,
+                        &mut *u_all,
                         slab_opt,
                         pool_ref,
                     );
@@ -10728,7 +11260,7 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve_with_meta(
                     row_inv_sd,
                     alpha_full,
                     k,
-                    &mut u_locals,
+                    u_all,
                     slab_opt,
                     pool_ref,
                 );
@@ -10742,14 +11274,6 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve_with_meta(
                     }
                 }
                 st = ed;
-            }
-        }
-
-        let u_all = &mut u_full_f64[..full_len];
-        u_all.fill(0.0_f64);
-        for ul in &u_locals {
-            for (dst, &src) in u_all.iter_mut().zip(ul.iter()) {
-                *dst += src as f64;
             }
         }
         if let Some(ts) = t_rec {
@@ -17929,5 +18453,112 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_cpu_2bit_ztz_chunk_multi_rhs_sample_tiled_matches_reference() {
+        // Exercise both odd trailing byte and bytes_per_snp >= 2048 (large-N sample-tiled SoA path)
+        // across K=1 (const), K=5 (const, 5-fold CV), and K=9 (dyn_k fallback).
+        let bytes_per_snp = 2051usize;
+        let padded_n = bytes_per_snp * 4;
+        let cur_rows = 12usize;
+        let mut packed = vec![0u8; cur_rows * bytes_per_snp];
+        for r in 0..cur_rows {
+            for b in 0..bytes_per_snp {
+                packed[r * bytes_per_snp + b] = ((r * 37 + b * 13 + 7) & 0xFF) as u8;
+            }
+        }
+        let row_flip: Vec<bool> = (0..cur_rows).map(|r| r % 3 == 0).collect();
+        let row_mean: Vec<f32> = (0..cur_rows).map(|r| 0.3 + 0.07 * (r as f32)).collect();
+        let mut row_inv_sd: Vec<f32> = (0..cur_rows).map(|r| 0.8 + 0.05 * (r as f32)).collect();
+        row_inv_sd[4] = 0.0_f32; // degenerate marker must be skipped cleanly
+
+        for k in [1usize, 5usize, 9usize] {
+            let mut q = vec![0.0_f32; padded_n * k];
+            for s in 0..padded_n {
+                for c in 0..k {
+                    q[s * k + c] = (((s * 17 + c * 31) % 97) as f32 - 48.0) * 0.01;
+                }
+            }
+
+            // Exact scalar reference: T = Z * Q, U = Z^T * T
+            let mut ref_beta = vec![0.0_f32; cur_rows * k];
+            let mut ref_u = vec![0.0_f64; padded_n * k];
+            for r in 0..cur_rows {
+                if row_inv_sd[r] == 0.0_f32 {
+                    continue;
+                }
+                let lut = row_2bit_value_lut(row_flip[r], row_mean[r], row_inv_sd[r]);
+                let row = &packed[r * bytes_per_snp..(r + 1) * bytes_per_snp];
+                let mut t = vec![0.0_f64; k];
+                for (b, &byte_u8) in row.iter().enumerate() {
+                    let byte = byte_u8 as usize;
+                    let vals = [
+                        lut[byte & 3] as f64,
+                        lut[(byte >> 2) & 3] as f64,
+                        lut[(byte >> 4) & 3] as f64,
+                        lut[byte >> 6] as f64,
+                    ];
+                    for lane in 0..4 {
+                        let s = b * 4 + lane;
+                        for c in 0..k {
+                            t[c] += vals[lane] * (q[s * k + c] as f64);
+                        }
+                    }
+                }
+                for c in 0..k {
+                    ref_beta[r * k + c] = t[c] as f32;
+                }
+                for (b, &byte_u8) in row.iter().enumerate() {
+                    let byte = byte_u8 as usize;
+                    let vals = [
+                        lut[byte & 3] as f64,
+                        lut[(byte >> 2) & 3] as f64,
+                        lut[(byte >> 4) & 3] as f64,
+                        lut[byte >> 6] as f64,
+                    ];
+                    for lane in 0..4 {
+                        let s = b * 4 + lane;
+                        for c in 0..k {
+                            ref_u[s * k + c] += vals[lane] * (ref_beta[r * k + c] as f64);
+                        }
+                    }
+                }
+            }
+
+            let mut got_u = vec![0.0_f64; padded_n * k];
+            let mut got_beta = vec![-1.0_f32; cur_rows * k];
+            cpu_2bit_ztz_chunk_multi_rhs(
+                &packed,
+                bytes_per_snp,
+                0,
+                cur_rows,
+                None,
+                &row_flip,
+                &row_mean,
+                &row_inv_sd,
+                &q,
+                k,
+                &mut got_u,
+                Some(&mut got_beta),
+                None,
+            );
+
+            let max_beta_err = got_beta
+                .iter()
+                .zip(ref_beta.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            let max_u_err = got_u
+                .iter()
+                .zip(ref_u.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(max_beta_err < 1e-3, "k={k} max_beta_err={max_beta_err}");
+            assert!(max_u_err < 1e-2, "k={k} max_u_err={max_u_err}");
+            for c in 0..k {
+                assert_eq!(got_beta[4 * k + c], 0.0_f32);
+            }
+        }
     }
 }

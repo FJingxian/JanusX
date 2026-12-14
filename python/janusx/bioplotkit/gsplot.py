@@ -141,6 +141,69 @@ def _gaussian_kde_eval_1d(values: np.ndarray, y_grid: np.ndarray, *, span_hint: 
     return dens
 
 
+def _density_colormap_for_base(base_color: Any) -> mcolors.LinearSegmentedColormap:
+    """Build a light-to-dark sequential colormap for 2D scatter point density."""
+    try:
+        r, g, b, _ = mcolors.to_rgba(base_color)
+        h, _l, s = colorsys.rgb_to_hls(r, g, b)
+    except Exception:
+        h, s = 0.0, 0.0
+
+    if s < 0.08:
+        # Neutral/black base: crisp scientific slate-blue ramp (light -> deep ink)
+        stops = ["#C6D8E8", "#74A0C2", "#2C638F", "#0D243A"]
+    else:
+        s_hi = max(0.35, min(0.85, s))
+        stops = [
+            colorsys.hls_to_rgb(h, 0.84, max(0.25, s_hi * 0.55)),
+            colorsys.hls_to_rgb(h, 0.62, s_hi * 0.80),
+            colorsys.hls_to_rgb(h, 0.40, s_hi),
+            colorsys.hls_to_rgb(h, 0.20, min(0.95, s_hi * 1.1)),
+        ]
+    return mcolors.LinearSegmentedColormap.from_list("janusx_scatter_density", stops, N=256)
+
+
+def _point_density_2d(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Fast O(N) smoothed 2D histogram density normalized to [0, 1]."""
+    xv = np.asarray(x, dtype=float).reshape(-1)
+    yv = np.asarray(y, dtype=float).reshape(-1)
+    n = int(xv.size)
+    if n < 8:
+        return np.full((n,), 0.65, dtype=float)
+    xmin, xmax = float(np.min(xv)), float(np.max(xv))
+    ymin, ymax = float(np.min(yv)), float(np.max(yv))
+    if (xmax - xmin) <= 1e-12 or (ymax - ymin) <= 1e-12:
+        return np.full((n,), 0.65, dtype=float)
+
+    bins = int(min(64, max(20, int(np.sqrt(n)))))
+    x_pad = 1e-9 * (xmax - xmin)
+    y_pad = 1e-9 * (ymax - ymin)
+    hist, x_edges, y_edges = np.histogram2d(
+        xv,
+        yv,
+        bins=bins,
+        range=[[xmin - x_pad, xmax + x_pad], [ymin - y_pad, ymax + y_pad]],
+    )
+
+    # Separable 1D Gaussian blur (sigma=1.2 bins) for smooth density shading
+    sigma = 1.2
+    radius = 3
+    kx = np.arange(-radius, radius + 1, dtype=float)
+    kern = np.exp(-0.5 * (kx / sigma) ** 2)
+    kern /= float(np.sum(kern))
+    smoothed = np.apply_along_axis(lambda row: np.convolve(row, kern, mode="same"), 0, hist)
+    smoothed = np.apply_along_axis(lambda col: np.convolve(col, kern, mode="same"), 1, smoothed)
+
+    ix = np.clip(np.searchsorted(x_edges, xv, side="right") - 1, 0, bins - 1)
+    iy = np.clip(np.searchsorted(y_edges, yv, side="right") - 1, 0, bins - 1)
+    raw_d = np.log1p(np.maximum(smoothed[ix, iy], 0.0))
+    d_min = float(np.min(raw_d))
+    d_max = float(np.max(raw_d))
+    if not np.isfinite(d_max) or (d_max - d_min) <= 1e-12:
+        return np.full((n,), 0.65, dtype=float)
+    return np.clip((raw_d - d_min) / (d_max - d_min), 0.0, 1.0)
+
+
 def scatterh(
     ttest: np.ndarray,
     ttrain: np.ndarray = None,
@@ -150,6 +213,7 @@ def scatterh(
     test_label: str = "Test data",
     train_label: str = "Train data",
     metric_prefix: str = "Test",
+    density_color: bool = True,
 ):
     if not fig:
         fig = plt.figure(figsize=(5, 4), dpi=300)
@@ -165,11 +229,29 @@ def scatterh(
     else:
         rasterized_flag = bool(rasterized)
 
+    density_cmap = _density_colormap_for_base(color_set[0])
+    hist_color = density_cmap(0.68) if density_color else color_set[0]
+    try:
+        r0, g0, b0, _ = mcolors.to_rgba(color_set[0])
+        _, _, s0 = colorsys.rgb_to_hls(r0, g0, b0)
+    except Exception:
+        s0 = 0.0
+    ideal_color = "#C0392B" if (density_color and s0 < 0.08) else color_set[0]
+
     ttest_finite = ttest[np.isfinite(ttest)]
     if ttest_finite.size > 0:
         tmin = float(np.min(ttest_finite))
         tmax = float(np.max(ttest_finite))
-        ax2.plot([tmin, tmax], [tmin, tmax], linestyle="--", color=color_set[0], alpha=0.8, label="y = x (Ideal)")
+        ax2.plot(
+            [tmin, tmax],
+            [tmin, tmax],
+            linestyle="--",
+            linewidth=1.3,
+            color=ideal_color,
+            alpha=0.85,
+            label="y = x (Ideal)",
+            zorder=4,
+        )
     if ttrain is not None:
         ttrain = np.asarray(ttrain, dtype=float)
         ttrain_valid = np.isfinite(ttrain[:, 0]) & np.isfinite(ttrain[:, 1])
@@ -178,26 +260,63 @@ def scatterh(
                 ttrain[ttrain_valid, 0],
                 ttrain[ttrain_valid, 1],
                 color=color_set[1],
-                alpha=0.4,
+                s=12.0,
+                alpha=0.35,
                 marker="+",
                 label=str(train_label),
                 rasterized=rasterized_flag,
+                zorder=2,
             )
     ttest_valid = np.isfinite(ttest[:, 0]) & np.isfinite(ttest[:, 1])
     if np.any(ttest_valid):
-        ax2.scatter(
-            ttest[ttest_valid, 0],
-            ttest[ttest_valid, 1],
-            color=color_set[0],
-            alpha=0.8,
-            marker="*",
-            label=str(test_label),
-            rasterized=rasterized_flag,
-        )
+        x_val = ttest[ttest_valid, 0]
+        y_val = ttest[ttest_valid, 1]
+        n_val = int(x_val.size)
+        pt_size = 18.0 if n_val <= 250 else (12.0 if n_val <= 2000 else 7.0)
+        if density_color and n_val >= 8:
+            dens = _point_density_2d(x_val, y_val)
+            order = np.argsort(dens)
+            ax2.scatter(
+                x_val[order],
+                y_val[order],
+                c=dens[order],
+                cmap=density_cmap,
+                vmin=0.0,
+                vmax=1.0,
+                s=pt_size,
+                alpha=0.88,
+                marker="o",
+                edgecolors="none",
+                rasterized=rasterized_flag,
+                zorder=3,
+            )
+            # Clean legend proxy showing representative mid-dark density tone
+            ax2.scatter(
+                [],
+                [],
+                color=density_cmap(0.75),
+                s=22.0,
+                marker="o",
+                edgecolors="none",
+                label=f"{test_label} (density)",
+            )
+        else:
+            ax2.scatter(
+                x_val,
+                y_val,
+                color=hist_color,
+                s=pt_size,
+                alpha=0.85,
+                marker="o",
+                edgecolors="none",
+                label=str(test_label),
+                rasterized=rasterized_flag,
+                zorder=3,
+            )
     ax2.set_xlabel("Observed Value")
     ax2.set_ylabel("Predicted Value")
-    ax2.legend(loc="upper left")
-    ax2.grid(True, alpha=0.3, axis="both")
+    ax2.legend(loc="upper left", framealpha=0.85)
+    ax2.grid(True, alpha=0.3, axis="both", zorder=0)
     prefix = str(metric_prefix).strip() or "Test"
     if ttrain is not None:
         stat_txt = (
@@ -220,8 +339,8 @@ def scatterh(
         transform=ax2.transAxes,
         ha="right",
         va="bottom",
-        color="gray",
-        alpha=0.8,
+        color="#334155",
+        alpha=0.9,
         multialignment="left",
     )
 
@@ -237,11 +356,11 @@ def scatterh(
         ax_target.hist(vals, **hist_kwargs)
 
     if ttrain is not None:
-        _safe_hist(ax1, ttrain[:, 0], color=color_set[1], density=True, alpha=0.4, bins=20)
-    _safe_hist(ax1, ttest[:, 0], color=color_set[0], density=True, alpha=0.8, bins=20)
+        _safe_hist(ax1, ttrain[:, 0], color=color_set[1], density=True, alpha=0.35, bins=20)
+    _safe_hist(ax1, ttest[:, 0], color=hist_color, density=True, alpha=0.75, bins=20)
     if ttrain is not None:
-        _safe_hist(ax3, ttrain[:, 1], color=color_set[1], density=True, alpha=0.4, orientation="horizontal", bins=20)
-    _safe_hist(ax3, ttest[:, 1], color=color_set[0], density=True, alpha=0.8, orientation="horizontal", bins=20)
+        _safe_hist(ax3, ttrain[:, 1], color=color_set[1], density=True, alpha=0.35, orientation="horizontal", bins=20)
+    _safe_hist(ax3, ttest[:, 1], color=hist_color, density=True, alpha=0.75, orientation="horizontal", bins=20)
 
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)

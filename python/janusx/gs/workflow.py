@@ -36,8 +36,8 @@ Phenotype input format
 Cross-validation
 ----------------
   - 5-fold cross-validation is performed within the training population for each model.
-  - For each method, the fold with the highest R^2 on the validation set is reported
-    and visualized.
+  - For each method, pooled out-of-fold (OOF) validation predictions across all folds
+    are visualized to reflect true generalization accuracy.
 
 Genomic selection workflow
 --------------------------
@@ -48,7 +48,7 @@ Genomic selection workflow
        - Split individuals into training (non-missing phenotype) and test sets.
        - Run 5-fold CV on the training set for each selected model.
        - Report Pearson, Spearman, and R2 per fold.
-       - Use the best fold for diagnostic plotting.
+       - Visualize pooled all-fold OOF predictions (training points shown only in dev mode).
        - Refit model on full training set and predict the test set.
   4. Write prediction results to {prefix}.{trait}.gebv.tsv.
 
@@ -25735,25 +25735,47 @@ def _run_gs_pipeline_impl_body(
                 )
             )
         if cv_splits is not None:
+            show_train_scatter = bool(_env_truthy("JX_GS_PLOT_SHOW_TRAIN", "0") or is_verbose_debug())
             for method in trait_methods:
                 res = method_result_map.get(method)
                 if res is None:
                     continue
-                best_test = res.get("best_test")
-                best_train = res.get("best_train")
-                if best_test is None or best_train is None:
+                plot_test = None
+                test_label = "CV OOF"
+                metric_prefix = "OOF"
+                oof_pred_raw = res.get("oof_pred")
+                oof_truth_raw = res.get("oof_truth")
+                if oof_pred_raw is not None and oof_truth_raw is not None:
+                    y_t = np.asarray(oof_truth_raw, dtype=np.float64).reshape(-1)
+                    y_p = np.asarray(oof_pred_raw, dtype=np.float64).reshape(-1)
+                    if int(y_t.shape[0]) == int(y_p.shape[0]) and int(y_t.shape[0]) > 0:
+                        valid_mask = np.isfinite(y_t) & np.isfinite(y_p)
+                        if np.any(valid_mask):
+                            plot_test = np.column_stack([y_t[valid_mask], y_p[valid_mask]])
+                if plot_test is None:
+                    best_test = res.get("best_test")
+                    if best_test is not None:
+                        plot_test = np.asarray(best_test, dtype=np.float64)
+                        test_label = "Test data"
+                        metric_prefix = "Test"
+                if plot_test is None or int(plot_test.shape[0]) == 0:
                     continue
+                plot_train = res.get("best_train") if show_train_scatter else None
+                train_label = "Train data (best fold)" if test_label == "CV OOF" else "Train data"
                 fig = None
                 _plt = None
                 try:
                     _mpl, _plt, _gsplot, _color_set = _load_gs_plot_deps()
                     fig = _plt.figure(figsize=(5, 4), dpi=300)
                     _gsplot.scatterh(
-                        best_test,
-                        best_train,
+                        plot_test,
+                        plot_train,
                         color_set=_color_set[0],
                         fig=fig,
                         rasterized=False,
+                        test_label=test_label,
+                        train_label=train_label,
+                        metric_prefix=metric_prefix,
                     )
                     for ax in fig.axes:
                         if str(ax.get_ylabel()).strip() == "Predicted Value":

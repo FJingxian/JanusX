@@ -10,24 +10,52 @@ import pandas as pd
 from matplotlib.patches import Patch
 
 
+def _finite_pairs(tparray: np.ndarray) -> np.ndarray:
+    arr = np.asarray(tparray, dtype=float)
+    if arr.ndim != 2 or arr.shape[1] < 2:
+        return np.zeros((0, 2), dtype=float)
+    mask = np.isfinite(arr[:, 0]) & np.isfinite(arr[:, 1])
+    return arr[mask, :2]
+
+
 def mse(tparray: np.ndarray) -> float:
-    se = np.asarray(tparray, dtype=float)[:, 0] - np.asarray(tparray, dtype=float)[:, 1]
+    arr = _finite_pairs(tparray)
+    if arr.shape[0] == 0:
+        return float("nan")
+    se = arr[:, 0] - arr[:, 1]
     return float(np.mean(se * se))
 
 
 def mae(tparray: np.ndarray) -> float:
-    ae = np.abs(np.asarray(tparray, dtype=float)[:, 0] - np.asarray(tparray, dtype=float)[:, 1])
+    arr = _finite_pairs(tparray)
+    if arr.shape[0] == 0:
+        return float("nan")
+    ae = np.abs(arr[:, 0] - arr[:, 1])
     return float(np.mean(ae))
 
 
 def r2(tparray: np.ndarray) -> float:
-    arr = np.asarray(tparray, dtype=float)
+    arr = _finite_pairs(tparray)
+    if arr.shape[0] == 0:
+        return float("nan")
     sse1 = arr[:, 0] - arr[:, 1]
     sse2 = arr[:, 0] - np.mean(arr[:, 0])
     denom = float(sse2.T @ sse2)
     if denom <= 0.0:
         return float("nan")
     return float(1.0 - (sse1.T @ sse1) / denom)
+
+
+def pearson_r(tparray: np.ndarray) -> float:
+    arr = _finite_pairs(tparray)
+    if arr.shape[0] < 2:
+        return float("nan")
+    x = arr[:, 0] - np.mean(arr[:, 0])
+    y = arr[:, 1] - np.mean(arr[:, 1])
+    denom = float(np.sqrt(float(x @ x) * float(y @ y)))
+    if denom <= 0.0 or not np.isfinite(denom):
+        return float("nan")
+    return float(np.clip(float(x @ y) / denom, -1.0, 1.0))
 
 
 def _split_palette_tokens(text: str) -> list[str]:
@@ -119,6 +147,9 @@ def scatterh(
     color_set: list = ["black", "grey"],
     fig: plt.Figure = None,
     rasterized: bool | None = None,
+    test_label: str = "Test data",
+    train_label: str = "Train data",
+    metric_prefix: str = "Test",
 ):
     if not fig:
         fig = plt.figure(figsize=(5, 4), dpi=300)
@@ -127,13 +158,13 @@ def scatterh(
     ax1: plt.Axes = axe["A"]
     ax2: plt.Axes = axe["C"]
     ax3: plt.Axes = axe["D"]
+    ttest = np.asarray(ttest, dtype=float)
     if rasterized is None:
-        n_train = int(ttrain.shape[0]) if (ttrain is not None) else 0
-        rasterized_flag = True if n_train > 2000 else False  # reduce vector size on very large plots
+        n_pts = int(ttest.shape[0]) + (int(ttrain.shape[0]) if (ttrain is not None) else 0)
+        rasterized_flag = True if n_pts > 2000 else False  # reduce vector size on very large plots
     else:
         rasterized_flag = bool(rasterized)
 
-    ttest = np.asarray(ttest, dtype=float)
     ttest_finite = ttest[np.isfinite(ttest)]
     if ttest_finite.size > 0:
         tmin = float(np.min(ttest_finite))
@@ -149,7 +180,7 @@ def scatterh(
                 color=color_set[1],
                 alpha=0.4,
                 marker="+",
-                label="Train data",
+                label=str(train_label),
                 rasterized=rasterized_flag,
             )
     ttest_valid = np.isfinite(ttest[:, 0]) & np.isfinite(ttest[:, 1])
@@ -160,22 +191,28 @@ def scatterh(
             color=color_set[0],
             alpha=0.8,
             marker="*",
-            label="Test data",
+            label=str(test_label),
             rasterized=rasterized_flag,
         )
     ax2.set_xlabel("Observed Value")
     ax2.set_ylabel("Predicted Value")
     ax2.legend(loc="upper left")
     ax2.grid(True, alpha=0.3, axis="both")
+    prefix = str(metric_prefix).strip() or "Test"
     if ttrain is not None:
         stat_txt = (
             f"Train MAE: {mae(ttrain):.2f}\n"
-            f"Test MAE: {mae(ttest):.2f}\n"
+            f"{prefix} MAE: {mae(ttest):.2f}\n"
             f"Train R2: {r2(ttrain):.2f}\n"
-            f"Test R2: {r2(ttest):.2f}"
+            f"{prefix} R2: {r2(ttest):.2f}\n"
+            f"{prefix} r: {pearson_r(ttest):.2f}"
         )
     else:
-        stat_txt = f"Test MAE: {mae(ttest):.2f}\nTest R2: {r2(ttest):.2f}"
+        stat_txt = (
+            f"{prefix} r: {pearson_r(ttest):.2f}\n"
+            f"{prefix} R2: {r2(ttest):.2f}\n"
+            f"{prefix} MAE: {mae(ttest):.2f}"
+        )
     ax2.text(
         0.98,
         0.04,

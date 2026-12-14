@@ -38,9 +38,9 @@ def validate_output_prefix_arg(
     *,
     auto_prefix: str = "output",
 ) -> str:
-    """Validate and expand a ``-o/--out`` argument under unified output-prefix semantics."""
+    """Validate and expand a ``-o/--out`` argument under PLINK-aligned output-prefix semantics."""
     raw = str(out_value).strip()
-    if _is_directory_only_output_path(raw) or safe_expanduser(raw).is_dir():
+    if _is_directory_only_output_path(raw):
         example_dir = raw.rstrip("/\\") or "."
         example_stem = str(auto_prefix).strip() or "output"
         raise ValueError(

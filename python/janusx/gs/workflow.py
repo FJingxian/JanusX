@@ -82,6 +82,16 @@ from collections import OrderedDict
 import multiprocessing as mp
 import queue as queue_mod
 import concurrent.futures as cf
+from ._kernel_ml import (
+    KERNEL_ML_METHODS as _KERNEL_ML_METHODS,
+    PACKED_RUST_ML_METHODS as _PACKED_RUST_ML_METHODS,
+    can_use_packed_kernel_ml as _can_use_packed_kernel_ml,
+    ensure_standardized_gram_for_packed_ctx as _ensure_standardized_gram_for_packed_ctx,
+    fit_predict_enet_packed as _fit_predict_enet_packed,
+    fit_predict_kernel_ml_from_gram as _fit_predict_kernel_ml_from_gram,
+    tune_enet_packed as _tune_enet_packed,
+    tune_kernel_ml_from_gram as _tune_kernel_ml_from_gram,
+)
 
 # ----------------------------------------------------------------------
 # Lazy loaders for heavy plotting (matplotlib) and ML (sklearn/xgboost)
@@ -11541,6 +11551,54 @@ def GSapi(
             pve,
         )
 
+    if (
+        method in _PACKED_RUST_ML_METHODS
+        and is_packed_input
+        and _can_use_packed_kernel_ml(method, typing.cast(dict[str, typing.Any], Xtrain), _jxrs)
+    ):
+        if packed_train_indices is None or packed_test_indices is None:
+            raise ValueError(f"Packed {method} requires packed_train_indices and packed_test_indices.")
+        tr_g = np.ascontiguousarray(np.asarray(packed_train_indices, dtype=np.int64).reshape(-1), dtype=np.int64)
+        te_g = np.ascontiguousarray(np.asarray(packed_test_indices, dtype=np.int64).reshape(-1), dtype=np.int64)
+        if method == "ENET":
+            return _fit_predict_enet_packed(
+                typing.cast(dict[str, typing.Any], Xtrain),
+                tr_g,
+                te_g,
+                np.asarray(Y, dtype=np.float64).reshape(-1),
+                params=ml_fixed_params,
+                need_train_pred=bool(need_train_pred),
+                train_pred_local_idx=train_pred_idx,
+                cv_folds=_mlgs_inner_cv(int(np.asarray(Y).reshape(-1).shape[0])),
+                seed=int(seed),
+                n_jobs=max(1, int(n_jobs)),
+                jxrs=_jxrs,
+                meta_helper=_packed_gblup_stream_metadata,
+            )
+        all_g = np.unique(np.concatenate([tr_g, te_g])) if int(te_g.size) > 0 else np.unique(tr_g)
+        gram_std, idx_map = _ensure_standardized_gram_for_packed_ctx(
+            typing.cast(dict[str, typing.Any], Xtrain),
+            all_g,
+            n_jobs=max(1, int(n_jobs)),
+            jxrs=_jxrs,
+            meta_helper=_packed_gblup_stream_metadata,
+        )
+        return _fit_predict_kernel_ml_from_gram(
+            method,
+            gram_std,
+            idx_map,
+            tr_g,
+            te_g,
+            np.asarray(Y, dtype=np.float64).reshape(-1),
+            params=ml_fixed_params,
+            need_train_pred=bool(need_train_pred),
+            train_pred_local_idx=train_pred_idx,
+            cv_folds=_mlgs_inner_cv(int(np.asarray(Y).reshape(-1).shape[0])),
+            seed=int(seed),
+            n_jobs=max(1, int(n_jobs)),
+            jxrs=_jxrs,
+        )
+
     if method in _ML_METHOD_MAP:
         Xtrain_ml = np.ascontiguousarray(np.asarray(Xtrain, dtype=np.float32), dtype=np.float32)
         Xtest_ml = np.ascontiguousarray(np.asarray(Xtest, dtype=np.float32), dtype=np.float32)
@@ -11717,6 +11775,14 @@ def _run_method_task(
         "BayesC",
         "BayesR",
     }
+    use_packed_kernel_ml = _can_use_packed_kernel_ml(
+        method,
+        packed_ctx if isinstance(packed_ctx, dict) else None,
+        _jxrs,
+        save_model_artifact=bool(save_model_artifact),
+    )
+    if use_packed_kernel_ml:
+        packed_lmm_methods.add(str(method))
     bayes_methods = {"BayesA", "BayesB", "BayesC", "BayesR"}
     bayes_cfg_base = dict(bayes_auto_r2_cfg or {})
     bayes_cv_reuse_enabled = bool(
@@ -11779,6 +11845,29 @@ def _run_method_task(
     packed_method_ctx = packed_payload
     if (method in packed_lmm_methods) and _looks_like_packed_ctx(packed_ctx):
         packed_method_ctx = typing.cast(dict[str, typing.Any], packed_ctx)
+    if (
+        use_packed_kernel_ml
+        and method in _KERNEL_ML_METHODS
+        and isinstance(packed_method_ctx, dict)
+        and train_sample_indices is not None
+    ):
+        # Prebuild and cache the phenotype-independent standardized Gram matrix once
+        # so all kernel models and folds share it without any phenotype leakage.
+        # Hyperparameter tuning is performed strictly inside each outer CV training fold.
+        tr_all_kml = np.ascontiguousarray(np.asarray(train_sample_indices, dtype=np.int64).reshape(-1), dtype=np.int64)
+        te_all_kml = (
+            np.ascontiguousarray(np.asarray(test_sample_indices, dtype=np.int64).reshape(-1), dtype=np.int64)
+            if test_sample_indices is not None
+            else np.zeros((0,), dtype=np.int64)
+        )
+        union_kml = np.unique(np.concatenate([tr_all_kml, te_all_kml])) if int(te_all_kml.size) > 0 else np.unique(tr_all_kml)
+        _ensure_standardized_gram_for_packed_ctx(
+            packed_method_ctx,
+            union_kml,
+            n_jobs=max(1, int(n_jobs)),
+            jxrs=_jxrs,
+            meta_helper=_packed_gblup_stream_metadata,
+        )
     precomputed_train_grm = None
     precomputed_test_train_grm = None
     precomputed_hash_ztz_test_pred = None
@@ -16240,7 +16329,12 @@ def _run_methods_parallel(
         np.ndarray | None,
     ]:
         m_key = str(method_name)
-        if m_key in _ML_METHOD_MAP:
+        if m_key in _ML_METHOD_MAP and not _can_use_packed_kernel_ml(
+            m_key,
+            packed_ctx if isinstance(packed_ctx, dict) else None,
+            _jxrs,
+            save_model_artifact=bool(save_model_artifact),
+        ):
             _ensure_ml_dense_runtime()
         return (
             train_snp_runtime,
@@ -22415,6 +22509,20 @@ def _run_gs_pipeline_impl_body(
     bayes_requested = bool(
         any(str(m) in {"BayesA", "BayesB", "BayesC", "BayesR"} for m in methods)
     )
+    packed_rust_ml_eligible = {
+        str(m)
+        for m in methods
+        if gfile_is_plink
+        and (not model_mode)
+        and (args.hash_dim is None)
+        and (ldprune_spec is None)
+        and _can_use_packed_kernel_ml(
+            str(m),
+            {"source_prefix": str(gfile)},
+            _jxrs,
+            save_model_artifact=bool(args.save_model),
+        )
+    }
     stream_meta_method_set = {
         _GBLUP_METHOD_ADD,
         BLUP_METHOD,
@@ -22423,8 +22531,11 @@ def _run_gs_pipeline_impl_body(
         "BayesB",
         "BayesC",
         "BayesR",
+        *packed_rust_ml_eligible,
     }
-    ml_requested = bool(any(m in ml_methods for m in methods))
+    ml_requested = bool(
+        any((m in ml_methods) and (str(m) not in packed_rust_ml_eligible) for m in methods)
+    )
     packed_meta_only_main_requested = bool(
         gfile_is_plink
         and (args.hash_dim is None)
@@ -24299,7 +24410,7 @@ def _run_gs_pipeline_impl_body(
                     raise RuntimeError("Internal error: raw genotype matrix for MLGS is missing.")
                 train_snp_ml = geno_ml_raw[:, trainmask]
                 test_snp_ml = geno_ml_raw[:, testmask]
-        elif (model_dir_raw_geno_ctx is None) and any(m in ml_methods for m in methods):
+        elif (model_dir_raw_geno_ctx is None) and ml_requested:
             if geno_ml_raw is None:
                 raise RuntimeError(
                     "Internal error: ML dense preload is missing for packed GS mixed-method run."

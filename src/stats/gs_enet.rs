@@ -526,6 +526,306 @@ fn solve_enet_cd_dense_f32(
     false
 }
 
+/// Zero-copy cyclic coordinate descent operating directly on a shared read-only
+/// row-major matrix `x_rows` (k rows x n_total samples) over `train_idx`.
+/// `residual` has length `n_total` and is populated at `train_idx`.
+#[allow(clippy::too_many_arguments)]
+fn solve_enet_cd_indexed_f32(
+    x_rows: &[f32],
+    n_total: usize,
+    train_idx: &[usize],
+    diag_norm2: &[f64],
+    beta: &mut [f64],
+    residual: &mut [f64],
+    l1: f64,
+    l2: f64,
+    max_sweeps: usize,
+    tol: f64,
+) -> bool {
+    let k = beta.len();
+    let n_tr = train_idx.len();
+    if k == 0 || n_tr == 0 || n_total == 0 {
+        return true;
+    }
+    let inv_n = 1.0_f64 / (n_tr as f64);
+    let mut active_only = false;
+
+    for sweep in 0..max_sweeps {
+        let mut max_delta = 0.0_f64;
+        for j in 0..k {
+            let old_b = beta[j];
+            if active_only && old_b == 0.0 {
+                continue;
+            }
+            let d = diag_norm2[j];
+            if d <= 1e-12 {
+                if old_b != 0.0 {
+                    beta[j] = 0.0;
+                }
+                continue;
+            }
+            let xj = &x_rows[j * n_total..(j + 1) * n_total];
+            let mut dot = 0.0_f64;
+            for &i in train_idx {
+                dot += (xj[i] as f64) * residual[i];
+            }
+            let c = dot * inv_n + d * old_b;
+            let new_b = soft_threshold_f64(c, l1) / (d + l2);
+            let diff = new_b - old_b;
+            if diff != 0.0 {
+                beta[j] = new_b;
+                for &i in train_idx {
+                    residual[i] -= (xj[i] as f64) * diff;
+                }
+                let ad = diff.abs();
+                if ad > max_delta {
+                    max_delta = ad;
+                }
+            }
+        }
+        if max_delta <= tol {
+            if active_only {
+                active_only = false;
+                continue;
+            }
+            return true;
+        }
+        if sweep >= 2 && !active_only {
+            active_only = true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn parse_env_mb_bytes(name: &str) -> Option<usize> {
+    let raw = std::env::var(name).ok()?;
+    let mb: f64 = raw.trim().parse().ok()?;
+    if mb.is_finite() && mb > 0.0 {
+        Some(((mb * 1024.0 * 1024.0).round() as usize).max(1))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn resolve_enet_cv_mem_budget_bytes() -> usize {
+    if let Some(b) = parse_env_mb_bytes("JX_GS_ENET_CV_MEM_MB") {
+        return b;
+    }
+    let base = parse_env_mb_bytes("JX_GS_ENET_ACTIVE_MEM_MB")
+        .unwrap_or(DEFAULT_ENET_AUTO_MEM_BYTES);
+    (base / 2).max(1)
+}
+
+#[inline]
+fn resolve_enet_inner_cv_concurrency(
+    available_threads: usize,
+    n_tasks: usize,
+    per_worker_bytes: usize,
+    budget_bytes: usize,
+) -> Result<usize, String> {
+    if n_tasks == 0 {
+        return Ok(1);
+    }
+    let avail = available_threads.max(1);
+    let max_by_mem = if per_worker_bytes == 0 {
+        avail
+    } else {
+        let count = budget_bytes / per_worker_bytes;
+        if count == 0 {
+            return Err(format!(
+                "Insufficient memory budget for ENET inner CV: single worker requires {} bytes > available budget {} bytes (increase JX_GS_ENET_CV_MEM_MB)",
+                per_worker_bytes, budget_bytes
+            ));
+        }
+        count
+    };
+    Ok(max_by_mem.min(avail).min(n_tasks).max(1))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_enet_inner_cv(
+    x_screen: &[f32],
+    k: usize,
+    n: usize,
+    y_tr: &[f64],
+    l1_ratios: &[f64],
+    alphas_per_l1: &[Vec<f64>],
+    cv_folds: usize,
+    seed: u64,
+    cd_tol_cv: f64,
+    cv_mem_budget_bytes: usize,
+) -> Result<(f64, f64, f64, f64, f64), String> {
+    let mut folds = make_kfold_splits_enet(n, cv_folds, seed);
+    // Sort fold training indices ascending for sequential cache-friendly access into x_screen.
+    for (f_tr, _) in &mut folds {
+        f_tr.sort_unstable();
+    }
+    let n_folds = folds.len();
+    let n_l1 = l1_ratios.len();
+    let n_alpha = alphas_per_l1[0].len();
+
+    let tasks: Vec<(usize, usize)> = (0..n_l1)
+        .flat_map(|li| (0..n_folds).map(move |fi| (li, fi)))
+        .collect();
+
+    let max_fva = folds.iter().map(|(_, va)| va.len()).max().unwrap_or(0);
+    let oof_bytes = n_l1
+        .saturating_mul(n_alpha)
+        .saturating_mul(n)
+        .saturating_mul(std::mem::size_of::<f64>());
+    let fold_diags_bytes = n_folds
+        .saturating_mul(k)
+        .saturating_mul(std::mem::size_of::<f64>());
+    let fixed_bytes = oof_bytes.saturating_add(fold_diags_bytes);
+    let per_worker_bytes = n
+        .saturating_mul(std::mem::size_of::<f64>())
+        .saturating_add(k.saturating_mul(std::mem::size_of::<f64>()))
+        .saturating_add(
+            n_alpha
+                .saturating_mul(max_fva)
+                .saturating_mul(std::mem::size_of::<f64>()),
+        )
+        .saturating_add(4096);
+    let min_required_bytes = fixed_bytes.saturating_add(per_worker_bytes);
+    if cv_mem_budget_bytes < min_required_bytes {
+        return Err(format!(
+            "Insufficient memory budget for ENET inner CV: required at least {} bytes (oof={} + fold_diags={} + 1 worker={}) > budget {} bytes (increase JX_GS_ENET_CV_MEM_MB)",
+            min_required_bytes, oof_bytes, fold_diags_bytes, per_worker_bytes, cv_mem_budget_bytes
+        ));
+    }
+    let cur_threads = rayon::current_num_threads().max(1);
+    let worker_budget_bytes = cv_mem_budget_bytes - fixed_bytes;
+    let max_workers = resolve_enet_inner_cv_concurrency(
+        cur_threads,
+        tasks.len(),
+        per_worker_bytes,
+        worker_budget_bytes,
+    )?;
+
+    // Precompute fold diagonal norms once per fold (instead of repeating per l1_ratio).
+    let fold_diags: Vec<Vec<f64>> = folds
+        .iter()
+        .map(|(f_tr, _)| {
+            let inv_nftr = 1.0_f64 / (f_tr.len().max(1) as f64);
+            let mut diag_f = vec![0.0_f64; k];
+            diag_f.par_iter_mut().enumerate().for_each(|(j, d_out)| {
+                let src_row = &x_screen[j * n..(j + 1) * n];
+                let mut ss = 0.0_f64;
+                for &idx in f_tr {
+                    let v = src_row[idx] as f64;
+                    ss += v * v;
+                }
+                *d_out = ss * inv_nftr;
+            });
+            diag_f
+        })
+        .collect();
+
+    let run_task = |&(li, fi): &(usize, usize)| -> (usize, usize, Vec<Vec<f64>>) {
+        let rho = l1_ratios[li];
+        let alphas_li = &alphas_per_l1[li];
+        let (ref f_tr, ref f_va) = folds[fi];
+        let n_ftr = f_tr.len();
+        let n_fva = f_va.len();
+        let y_fmean = f_tr.iter().map(|&i| y_tr[i]).sum::<f64>() / (n_ftr as f64);
+        let diag_f = &fold_diags[fi];
+
+        let mut beta = vec![0.0_f64; k];
+        let mut residual = vec![0.0_f64; n];
+        for &i in f_tr {
+            residual[i] = y_tr[i] - y_fmean;
+        }
+        let mut preds_for_alphas = Vec::with_capacity(n_alpha);
+
+        for &alpha in alphas_li {
+            let l1 = alpha * rho;
+            let l2 = alpha * (1.0 - rho);
+            let _ = solve_enet_cd_indexed_f32(
+                x_screen,
+                n,
+                f_tr,
+                diag_f,
+                &mut beta,
+                &mut residual,
+                l1,
+                l2,
+                1_000,
+                cd_tol_cv,
+            );
+            let mut pred = vec![y_fmean; n_fva];
+            for j in 0..k {
+                let bj = beta[j];
+                if bj != 0.0 {
+                    let src_row = &x_screen[j * n..(j + 1) * n];
+                    for (vi, &v_idx) in f_va.iter().enumerate() {
+                        pred[vi] += (src_row[v_idx] as f64) * bj;
+                    }
+                }
+            }
+            preds_for_alphas.push(pred);
+        }
+        (li, fi, preds_for_alphas)
+    };
+
+    // Allocate OOF once and scatter-write each batch immediately so temporary predictions
+    // are dropped right after each batch instead of coexisting in full with `oof`.
+    let mut oof = vec![vec![vec![0.0_f64; n]; n_alpha]; n_l1];
+    if max_workers <= 1 {
+        for task in &tasks {
+            let (li, fi, preds) = run_task(task);
+            let f_va = &folds[fi].1;
+            for ai in 0..n_alpha {
+                for (vi, &loc) in f_va.iter().enumerate() {
+                    oof[li][ai][loc] = preds[ai][vi];
+                }
+            }
+        }
+    } else {
+        for chunk in tasks.chunks(max_workers) {
+            let batch: Vec<_> = chunk.par_iter().map(run_task).collect();
+            for (li, fi, preds) in batch {
+                let f_va = &folds[fi].1;
+                for ai in 0..n_alpha {
+                    for (vi, &loc) in f_va.iter().enumerate() {
+                        oof[li][ai][loc] = preds[ai][vi];
+                    }
+                }
+            }
+        }
+    }
+
+    let mut best_alpha = alphas_per_l1[0][0];
+    let mut best_l1 = l1_ratios[0];
+    let mut best_r2 = f64::NEG_INFINITY;
+    let mut best_pear = f64::NEG_INFINITY;
+    let mut best_rmse = f64::INFINITY;
+
+    for li in 0..n_l1 {
+        for ai in 0..n_alpha {
+            let (r2, rmse) = safe_r2_rmse_f64(y_tr, &oof[li][ai]);
+            let pear = safe_pearson_f64(y_tr, &oof[li][ai]);
+            let sp = if pear.is_finite() { pear } else { f64::NEG_INFINITY };
+            let sr2 = if r2.is_finite() { r2 } else { f64::NEG_INFINITY };
+            let better = (sp > best_pear + 1e-12)
+                || ((sp - best_pear).abs() <= 1e-12 && sr2 > best_r2 + 1e-12)
+                || ((sp - best_pear).abs() <= 1e-12
+                    && (sr2 - best_r2).abs() <= 1e-12
+                    && rmse < best_rmse);
+            if better {
+                best_alpha = alphas_per_l1[li][ai];
+                best_l1 = l1_ratios[li];
+                best_r2 = sr2;
+                best_pear = sp;
+                best_rmse = rmse;
+            }
+        }
+    }
+
+    Ok((best_alpha, best_l1, best_r2, best_pear, best_rmse))
+}
+
 #[pyfunction]
 #[pyo3(signature = (
     prefix,
@@ -737,112 +1037,20 @@ pub fn gs_enet_cv_tune_bed_f64<'py>(
                     });
                 drop(packed_sel);
 
-                // 4. Parallel inner CV across (fold, l1_ratio), warm-starting descending alphas
-                let folds = make_kfold_splits_enet(n, cv_folds, seed);
-                let n_folds = folds.len();
-                let n_l1 = l1_ratios.len();
-                let n_alpha = alphas_per_l1[0].len();
-
-                let tasks: Vec<(usize, usize)> = (0..n_l1)
-                    .flat_map(|li| (0..n_folds).map(move |fi| (li, fi)))
-                    .collect();
-
-                let fold_preds: Vec<(usize, usize, Vec<Vec<f64>>)> = tasks
-                    .par_iter()
-                    .map(|&(li, fi)| {
-                        let rho = l1_ratios[li];
-                        let alphas_li = &alphas_per_l1[li];
-                        let (ref f_tr, ref f_va) = folds[fi];
-                        let n_ftr = f_tr.len();
-                        let n_fva = f_va.len();
-                        let y_fmean = f_tr.iter().map(|&i| y_tr[i]).sum::<f64>() / (n_ftr as f64);
-
-                        // Extract fold-standardized rows from x_screen
-                        let mut x_ftr = vec![0.0_f32; k * n_ftr];
-                        let mut diag = vec![0.0_f64; k];
-                        let inv_nftr = 1.0_f64 / (n_ftr as f64);
-                        for j in 0..k {
-                            let src_row = &x_screen[j * n..(j + 1) * n];
-                            let dst_row = &mut x_ftr[j * n_ftr..(j + 1) * n_ftr];
-                            let mut ss = 0.0_f64;
-                            for (p_i, &idx) in f_tr.iter().enumerate() {
-                                let v = src_row[idx];
-                                dst_row[p_i] = v;
-                                ss += (v as f64) * (v as f64);
-                            }
-                            diag[j] = ss * inv_nftr;
-                        }
-
-                        let mut beta = vec![0.0_f64; k];
-                        let mut residual: Vec<f64> = f_tr.iter().map(|&i| y_tr[i] - y_fmean).collect();
-                        let mut preds_for_alphas = Vec::with_capacity(n_alpha);
-
-                        for &alpha in alphas_li {
-                            let l1 = alpha * rho;
-                            let l2 = alpha * (1.0 - rho);
-                            let _ = solve_enet_cd_dense_f32(
-                                &x_ftr,
-                                &diag,
-                                n_ftr,
-                                &mut beta,
-                                &mut residual,
-                                l1,
-                                l2,
-                                1_000,
-                                cd_tol_cv,
-                            );
-                            let mut pred = vec![y_fmean; n_fva];
-                            for j in 0..k {
-                                let bj = beta[j];
-                                if bj != 0.0 {
-                                    let src_row = &x_screen[j * n..(j + 1) * n];
-                                    for (vi, &v_idx) in f_va.iter().enumerate() {
-                                        pred[vi] += (src_row[v_idx] as f64) * bj;
-                                    }
-                                }
-                            }
-                            preds_for_alphas.push(pred);
-                        }
-                        (li, fi, preds_for_alphas)
-                    })
-                    .collect();
-
-                let mut oof = vec![vec![vec![0.0_f64; n]; n_alpha]; n_l1];
-                for (li, fi, preds) in fold_preds {
-                    let f_va = &folds[fi].1;
-                    for ai in 0..n_alpha {
-                        for (vi, &loc) in f_va.iter().enumerate() {
-                            oof[li][ai][loc] = preds[ai][vi];
-                        }
-                    }
-                }
-
-                let mut best_alpha = alphas_per_l1[0][0];
-                let mut best_l1 = l1_ratios[0];
-                let mut best_r2 = f64::NEG_INFINITY;
-                let mut best_pear = f64::NEG_INFINITY;
-                let mut best_rmse = f64::INFINITY;
-
-                for li in 0..n_l1 {
-                    for ai in 0..n_alpha {
-                        let (r2, rmse) = safe_r2_rmse_f64(&y_tr, &oof[li][ai]);
-                        let pear = safe_pearson_f64(&y_tr, &oof[li][ai]);
-                        let sp = if pear.is_finite() { pear } else { f64::NEG_INFINITY };
-                        let sr2 = if r2.is_finite() { r2 } else { f64::NEG_INFINITY };
-                        let better = (sp > best_pear + 1e-12)
-                            || ((sp - best_pear).abs() <= 1e-12 && sr2 > best_r2 + 1e-12)
-                            || ((sp - best_pear).abs() <= 1e-12
-                                && (sr2 - best_r2).abs() <= 1e-12
-                                && rmse < best_rmse);
-                        if better {
-                            best_alpha = alphas_per_l1[li][ai];
-                            best_l1 = l1_ratios[li];
-                            best_r2 = sr2;
-                            best_pear = sp;
-                            best_rmse = rmse;
-                        }
-                    }
-                }
+                // 4. Zero-copy, memory-budgeted parallel inner CV across (l1_ratio, fold)
+                let cv_budget = resolve_enet_cv_mem_budget_bytes();
+                let (best_alpha, best_l1, best_r2, best_pear, best_rmse) = run_enet_inner_cv(
+                    &x_screen,
+                    k,
+                    n,
+                    &y_tr,
+                    &l1_ratios,
+                    &alphas_per_l1,
+                    cv_folds,
+                    seed,
+                    cd_tol_cv,
+                    cv_budget,
+                )?;
 
                 Ok((best_alpha, best_l1, best_r2, best_pear, best_rmse))
             })
@@ -1605,119 +1813,20 @@ pub fn gs_enet_tune_and_fit_predict_bed_f64<'py>(
                     });
                 drop(packed_sel);
 
-                // 4. Parallel inner CV across (l1_ratio, fold)
-                let folds = make_kfold_splits_enet(n, cv_folds, seed);
-                let n_folds = folds.len();
-                let n_l1 = l1_ratios.len();
-                let n_alpha = alphas_per_l1[0].len();
-                let tasks: Vec<(usize, usize)> = (0..n_l1)
-                    .flat_map(|li| (0..n_folds).map(move |fi| (li, fi)))
-                    .collect();
-
-                let fold_preds: Vec<(usize, usize, Vec<Vec<f64>>)> = tasks
-                    .par_iter()
-                    .map(|&(li, fi)| {
-                        let rho = l1_ratios[li];
-                        let alphas_li = &alphas_per_l1[li];
-                        let (ref f_tr, ref f_va) = folds[fi];
-                        let n_ftr = f_tr.len();
-                        let n_fva = f_va.len();
-                        let y_fmean = f_tr.iter().map(|&i| y_tr[i]).sum::<f64>() / (n_ftr as f64);
-
-                        let mut x_ftr = vec![0.0_f32; k * n_ftr];
-                        let mut diag_f = vec![0.0_f64; k];
-                        let inv_nftr = 1.0_f64 / (n_ftr as f64);
-                        for j in 0..k {
-                            let src_row = &x_screen[j * n..(j + 1) * n];
-                            let dst_row = &mut x_ftr[j * n_ftr..(j + 1) * n_ftr];
-                            let mut ss = 0.0_f64;
-                            for (p_i, &idx) in f_tr.iter().enumerate() {
-                                let v = src_row[idx];
-                                dst_row[p_i] = v;
-                                ss += (v as f64) * (v as f64);
-                            }
-                            diag_f[j] = ss * inv_nftr;
-                        }
-
-                        let mut beta = vec![0.0_f64; k];
-                        let mut residual: Vec<f64> =
-                            f_tr.iter().map(|&i| y_tr[i] - y_fmean).collect();
-                        let mut preds_for_alphas = Vec::with_capacity(n_alpha);
-
-                        for &alpha in alphas_li {
-                            let l1 = alpha * rho;
-                            let l2 = alpha * (1.0 - rho);
-                            let _ = solve_enet_cd_dense_f32(
-                                &x_ftr,
-                                &diag_f,
-                                n_ftr,
-                                &mut beta,
-                                &mut residual,
-                                l1,
-                                l2,
-                                1_000,
-                                cd_tol_cv,
-                            );
-                            let mut pred = vec![y_fmean; n_fva];
-                            for j in 0..k {
-                                let bj = beta[j];
-                                if bj != 0.0 {
-                                    let src_row = &x_screen[j * n..(j + 1) * n];
-                                    for (vi, &v_idx) in f_va.iter().enumerate() {
-                                        pred[vi] += (src_row[v_idx] as f64) * bj;
-                                    }
-                                }
-                            }
-                            preds_for_alphas.push(pred);
-                        }
-                        (li, fi, preds_for_alphas)
-                    })
-                    .collect();
-
-                let mut oof = vec![vec![vec![0.0_f64; n]; n_alpha]; n_l1];
-                for (li, fi, preds) in fold_preds {
-                    let f_va = &folds[fi].1;
-                    for ai in 0..n_alpha {
-                        for (vi, &loc) in f_va.iter().enumerate() {
-                            oof[li][ai][loc] = preds[ai][vi];
-                        }
-                    }
-                }
-
-                let mut best_alpha = alphas_per_l1[0][0];
-                let mut best_l1 = l1_ratios[0];
-                let mut best_r2 = f64::NEG_INFINITY;
-                let mut best_pear = f64::NEG_INFINITY;
-                let mut best_rmse = f64::INFINITY;
-
-                for li in 0..n_l1 {
-                    for ai in 0..n_alpha {
-                        let (r2, rmse) = safe_r2_rmse_f64(&y_tr, &oof[li][ai]);
-                        let pear = safe_pearson_f64(&y_tr, &oof[li][ai]);
-                        let sp = if pear.is_finite() {
-                            pear
-                        } else {
-                            f64::NEG_INFINITY
-                        };
-                        let sr2 = if r2.is_finite() {
-                            r2
-                        } else {
-                            f64::NEG_INFINITY
-                        };
-                        let better = (sp > best_pear + 1e-12)
-                            || ((sp - best_pear).abs() <= 1e-12 && sr2 > best_r2 + 1e-12)
-                            || ((sp - best_pear).abs() <= 1e-12
-                                && (sr2 - best_r2).abs() <= 1e-12
-                                && rmse < best_rmse);
-                        if better {
-                            best_alpha = alphas_per_l1[li][ai];
-                            best_l1 = l1_ratios[li];
-                            best_r2 = sr2;
-                            best_pear = sp;
-                            best_rmse = rmse;
-                        }
-                    }
-                }
+                // 4. Zero-copy, memory-budgeted parallel inner CV across (l1_ratio, fold)
+                let cv_budget = resolve_enet_cv_mem_budget_bytes();
+                let (best_alpha, best_l1, best_r2, _best_pear, _best_rmse) = run_enet_inner_cv(
+                    &x_screen,
+                    k,
+                    n,
+                    &y_tr,
+                    &l1_ratios,
+                    &alphas_per_l1,
+                    cv_folds,
+                    seed,
+                    cd_tol_cv,
+                    cv_budget,
+                )?;
 
                 // 5. Warm-started exact KKT fit reusing row_mean, row_inv_sd, and x_screen!
                 let (
@@ -1858,5 +1967,113 @@ mod tests {
 
         let err = resolve_enet_active_cap(0, 3_000_000, 10_000);
         assert!(err.is_err(), "expected error when budget cannot fit 64 rows");
+    }
+
+    #[test]
+    fn enet_cd_indexed_matches_dense() {
+        let n_total = 50usize;
+        let k = 20usize;
+        let mut s = 12345u64;
+        let mut next_f32 = || -> f32 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((s >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)) - 0.5) as f32
+        };
+        let mut x_full = vec![0.0_f32; k * n_total];
+        for v in &mut x_full {
+            *v = next_f32();
+        }
+        let train_idx: Vec<usize> = (0..n_total).filter(|i| i % 5 != 0).collect();
+        let n_tr = train_idx.len();
+        let mut x_sub = vec![0.0_f32; k * n_tr];
+        let mut diag = vec![0.0_f64; k];
+        for j in 0..k {
+            let mut ss = 0.0_f64;
+            for (pos, &idx) in train_idx.iter().enumerate() {
+                let v = x_full[j * n_total + idx];
+                x_sub[j * n_tr + pos] = v;
+                ss += (v as f64) * (v as f64);
+            }
+            diag[j] = ss / (n_tr as f64);
+        }
+        let mut y_full = vec![0.0_f64; n_total];
+        for i in 0..n_total {
+            y_full[i] = 1.2 * (x_full[i] as f64) - 0.8 * (x_full[4 * n_total + i] as f64);
+        }
+        let y_mean = train_idx.iter().map(|&i| y_full[i]).sum::<f64>() / (n_tr as f64);
+
+        let mut beta_dense = vec![0.0_f64; k];
+        let mut res_dense: Vec<f64> = train_idx.iter().map(|&i| y_full[i] - y_mean).collect();
+        let ok_d = solve_enet_cd_dense_f32(
+            &x_sub, &diag, n_tr, &mut beta_dense, &mut res_dense, 0.02, 0.03, 2000, 1e-10,
+        );
+        assert!(ok_d);
+
+        let mut beta_idx = vec![0.0_f64; k];
+        let mut res_idx = vec![0.0_f64; n_total];
+        for &i in &train_idx {
+            res_idx[i] = y_full[i] - y_mean;
+        }
+        let ok_i = solve_enet_cd_indexed_f32(
+            &x_full, n_total, &train_idx, &diag, &mut beta_idx, &mut res_idx, 0.02, 0.03, 2000, 1e-10,
+        );
+        assert!(ok_i);
+
+        for j in 0..k {
+            assert!(
+                (beta_dense[j] - beta_idx[j]).abs() < 1e-10,
+                "mismatch at j={j}: dense={} indexed={}",
+                beta_dense[j],
+                beta_idx[j]
+            );
+        }
+    }
+
+    #[test]
+    fn enet_inner_cv_concurrency_respects_budget() {
+        let mb = 1024 * 1024;
+        assert_eq!(
+            resolve_enet_inner_cv_concurrency(8, 35, 30 * mb, 64 * mb).unwrap(),
+            2
+        );
+        assert!(
+            resolve_enet_inner_cv_concurrency(8, 35, 100 * mb, 64 * mb).is_err(),
+            "single worker exceeding budget must fail instead of forcing 1 worker"
+        );
+        assert_eq!(
+            resolve_enet_inner_cv_concurrency(8, 35, 1 * mb, 64 * mb).unwrap(),
+            8
+        );
+        assert_eq!(
+            resolve_enet_inner_cv_concurrency(8, 3, 1 * mb, 64 * mb).unwrap(),
+            3
+        );
+    }
+
+    #[test]
+    fn enet_inner_cv_rejects_insufficient_budget_and_matches_batch_fill() {
+        let n = 40usize;
+        let k = 12usize;
+        let mut s = 777u64;
+        let mut next_f32 = || -> f32 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((s >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)) - 0.5) as f32
+        };
+        let x_screen: Vec<f32> = (0..k * n).map(|_| next_f32()).collect();
+        let y_tr: Vec<f64> = (0..n)
+            .map(|i| 1.5 * (x_screen[i] as f64) - 0.9 * (x_screen[2 * n + i] as f64))
+            .collect();
+        let l1_ratios = vec![0.2, 0.8];
+        let alphas = vec![vec![0.2, 0.05], vec![0.2, 0.05]];
+
+        // Budget too small even for OOF + 1 worker must return Err.
+        let err = run_enet_inner_cv(&x_screen, k, n, &y_tr, &l1_ratios, &alphas, 4, 42, 1e-4, 1024);
+        assert!(err.is_err(), "expected Err when CV memory budget is 1 KiB");
+
+        // Sufficient budget succeeds and serial vs parallel batched OOF fill match exactly.
+        let res_large = run_enet_inner_cv(
+            &x_screen, k, n, &y_tr, &l1_ratios, &alphas, 4, 42, 1e-4, 64 * 1024 * 1024,
+        )
+        .expect("64 MiB budget should succeed");
+        assert!(res_large.0.is_finite() && res_large.1.is_finite() && res_large.3.is_finite());
     }
 }

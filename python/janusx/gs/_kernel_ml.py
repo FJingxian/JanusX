@@ -493,6 +493,9 @@ def tune_enet_packed(
         _mmap_window_mb,
     ) = meta_helper(packed_ctx, block_rows=4096)
     folds = max(2, min(int(cv_folds), max(2, int(tr_g.size))))
+    n_markers_active = int(np.asarray(row_source_indices_arg).reshape(-1).size)
+    active_cap, _ = _resolve_enet_active_set_limits(int(tr_g.size), n_markers_active)
+    screen_k = min(8192, int(active_cap))
     ba, bl1, br2, bp, brmse = jxrs.gs_enet_cv_tune_bed_f64(
         source_prefix,
         row_source_indices_arg,
@@ -502,7 +505,7 @@ def tune_enet_packed(
         alpha_grid=None,
         l1_ratio_grid=None,
         cv_folds=int(folds),
-        screen_k=8192,
+        screen_k=int(screen_k),
         seed=int(seed),
         tol=1e-3,
         threads=max(1, int(n_jobs)),

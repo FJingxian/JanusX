@@ -2113,7 +2113,7 @@ unsafe fn row_2bit_tile_axpy_soa_neon_const_k<const K: usize>(
 }
 
 #[inline]
-fn row_2bit_tile_dot_soa_dispatch(
+pub(crate) fn row_2bit_tile_dot_soa_dispatch(
     row_tile: &[u8],
     q_soa: &[f32],
     s_len: usize,
@@ -2174,7 +2174,7 @@ fn row_2bit_tile_dot_soa_dispatch(
 }
 
 #[inline]
-fn row_2bit_tile_axpy_soa_dispatch(
+pub(crate) fn row_2bit_tile_axpy_soa_dispatch(
     row_tile: &[u8],
     scale: &[f32],
     v_lut: &[f32; 4],

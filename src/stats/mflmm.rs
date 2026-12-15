@@ -41,6 +41,7 @@ use crate::gload::WindowedBedMatrix;
 use crate::linalg::chi2_sf_df1;
 use crate::lmm_common::resolve_snp_name;
 use crate::pcg::{NystromPreconditioner, PcgPreconditioner};
+use crate::rrblup::{row_2bit_tile_axpy_soa_dispatch, row_2bit_tile_dot_soa_dispatch};
 use crate::stats_common::{
     check_ctrlc, emit_gwas_stage_timing, format_gwas_gpu_mode, get_cached_pool,
     gwas_stage_timing_enabled, map_err_string_to_py, parse_index_vec_i64, AsyncTsvWriter,
@@ -595,9 +596,19 @@ impl PackedPanel {
         }
     }
 
-    /// Only very narrow RHS batches (`k <= 4`) use the scalar fused 2-bit kernel;
-    /// wider batches dispatch to BLAS-3 `cblas_sgemm` over L2/L3-friendly f32 tiles.
-    const FUSED_2BIT_MAX_K: usize = 4;
+    /// Narrow RHS batches (`k <= 8` on identity-indexed cohorts using AVX2/FMA or NEON,
+    /// or `k <= 4` on subset/reordered cohorts using scalar gather/scatter) use the fused
+    /// 2-bit kernel; wider batches dispatch to BLAS-3 `cblas_sgemm` over f32 tiles.
+    const FUSED_2BIT_MAX_K: usize = 8;
+
+    #[inline]
+    fn fused_2bit_max_k(&self) -> usize {
+        if self.sample_identity {
+            Self::FUSED_2BIT_MAX_K
+        } else {
+            4
+        }
+    }
 
     /// Fused 2-bit Gram-vector product `out_y_t (k x n) = (G_raw^T * G_raw) * X_t^T`,
     /// reading packed 2-bit bytes directly without materializing `f32` genotype tiles.
@@ -626,6 +637,11 @@ impl PackedPanel {
         debug_assert!(x_t.len() >= k * n);
         assert!(out_y_t.len() >= k * n);
 
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
+
         let bps = self.bytes_per_snp;
         let z_len = m1 * k;
         if z_buf.len() < z_len {
@@ -634,55 +650,36 @@ impl PackedPanel {
         let z = &mut z_buf[..z_len];
         z.fill(0.0_f32);
 
+        // For `sample_identity`, prepare a 4-sample-aligned SoA slice `q_soa (k x padded_n)`
+        // (zero-copy when `n % 4 == 0`, tiny zero-padded copy otherwise) so both Phase 1
+        // and Phase 2 run directly through the AVX2/FMA and aarch64 NEON 2-bit SIMD kernels.
+        let padded_n = (n + 3) & !3;
+        let tile_bytes = padded_n >> 2;
+        let x_padded_owned: Vec<f32> = if self.sample_identity && padded_n != n {
+            let mut buf = vec![0.0_f32; k * padded_n];
+            for col in 0..k {
+                buf[col * padded_n..col * padded_n + n]
+                    .copy_from_slice(&x_t[col * n..(col + 1) * n]);
+            }
+            buf
+        } else {
+            Vec::new()
+        };
+        let q_soa_identity: &[f32] = if self.sample_identity {
+            if padded_n == n {
+                &x_t[..k * n]
+            } else {
+                &x_padded_owned
+            }
+        } else {
+            &[]
+        };
+
         // Phase 1: z[r, col] = G_raw[r, :] . X_t[col, :] directly from 2-bit packed bytes.
         let mut phase1 = || {
             z.par_chunks_mut(k).enumerate().for_each(|(r, z_row)| {
                 let packed_row = &self.packed[r * bps..(r + 1) * bps];
                 let lut = &self.luts[r * 4..(r + 1) * 4];
-                if k == 1 {
-                    if let Some((regions, col_regions)) = regions_opt {
-                        let reg = &regions[col_regions[0]];
-                        if r >= reg.panel_start && r < reg.panel_end {
-                            return;
-                        }
-                    }
-                    let x0 = &x_t[..n];
-                    let sum = if self.sample_identity {
-                        let full_bytes = n >> 2;
-                        let mut s0 = 0.0_f32;
-                        let mut s1 = 0.0_f32;
-                        let mut s2 = 0.0_f32;
-                        let mut s3 = 0.0_f32;
-                        for b_i in 0..full_bytes {
-                            let byte = packed_row[b_i];
-                            let base = b_i << 2;
-                            s0 += lut[(byte & 3) as usize] * x0[base];
-                            s1 += lut[((byte >> 2) & 3) as usize] * x0[base + 1];
-                            s2 += lut[((byte >> 4) & 3) as usize] * x0[base + 2];
-                            s3 += lut[((byte >> 6) & 3) as usize] * x0[base + 3];
-                        }
-                        let mut acc = (s0 + s1) + (s2 + s3);
-                        let rem_start = full_bytes << 2;
-                        if rem_start < n {
-                            let byte = packed_row[full_bytes];
-                            for rem_k in 0..(n - rem_start) {
-                                acc += lut[((byte >> (rem_k << 1)) & 3) as usize]
-                                    * x0[rem_start + rem_k];
-                            }
-                        }
-                        acc
-                    } else {
-                        let mut acc = 0.0_f32;
-                        for (i, &s) in self.sample_idx.iter().enumerate() {
-                            let code = (packed_row[s >> 2] >> ((s & 3) << 1)) & 3;
-                            acc += lut[code as usize] * x0[i];
-                        }
-                        acc
-                    };
-                    z_row[0] = sum;
-                    return;
-                }
-
                 let mut active_cols = [0usize; Self::FUSED_2BIT_MAX_K];
                 let mut n_act = 0usize;
                 if let Some((regions, col_regions)) = regions_opt {
@@ -703,35 +700,43 @@ impl PackedPanel {
                     n_act = k;
                 }
 
+                if self.sample_identity {
+                    let lut4 = [lut[0], lut[1], lut[2], lut[3]];
+                    let mut t_acc = [0.0_f64; Self::FUSED_2BIT_MAX_K];
+                    row_2bit_tile_dot_soa_dispatch(
+                        &packed_row[..tile_bytes],
+                        q_soa_identity,
+                        padded_n,
+                        k,
+                        &lut4,
+                        &mut t_acc[..k],
+                        use_avx2,
+                    );
+                    for &col in &active_cols[..n_act] {
+                        z_row[col] = t_acc[col] as f32;
+                    }
+                    return;
+                }
+
+                if k == 1 {
+                    let x0 = &x_t[..n];
+                    let mut acc = 0.0_f32;
+                    for (i, &s) in self.sample_idx.iter().enumerate() {
+                        let code = (packed_row[s >> 2] >> ((s & 3) << 1)) & 3;
+                        acc += lut[code as usize] * x0[i];
+                    }
+                    z_row[0] = acc;
+                    return;
+                }
+
                 let mut g_blk = [0.0_f32; BLK_SAMPLES];
                 let mut s0 = 0usize;
                 while s0 < n {
                     let s1 = (s0 + BLK_SAMPLES).min(n);
                     let nb = s1 - s0;
-                    if self.sample_identity {
-                        let b_start = s0 >> 2;
-                        let full_bytes = nb >> 2;
-                        for b_off in 0..full_bytes {
-                            let byte = packed_row[b_start + b_off];
-                            let base = b_off << 2;
-                            g_blk[base] = lut[(byte & 3) as usize];
-                            g_blk[base + 1] = lut[((byte >> 2) & 3) as usize];
-                            g_blk[base + 2] = lut[((byte >> 4) & 3) as usize];
-                            g_blk[base + 3] = lut[((byte >> 6) & 3) as usize];
-                        }
-                        let rem_start = full_bytes << 2;
-                        if rem_start < nb {
-                            let byte = packed_row[b_start + full_bytes];
-                            for rem_k in 0..(nb - rem_start) {
-                                g_blk[rem_start + rem_k] =
-                                    lut[((byte >> (rem_k << 1)) & 3) as usize];
-                            }
-                        }
-                    } else {
-                        for (j, &s) in self.sample_idx[s0..s1].iter().enumerate() {
-                            let code = (packed_row[s >> 2] >> ((s & 3) << 1)) & 3;
-                            g_blk[j] = lut[code as usize];
-                        }
+                    for (j, &s) in self.sample_idx[s0..s1].iter().enumerate() {
+                        let code = (packed_row[s >> 2] >> ((s & 3) << 1)) & 3;
+                        g_blk[j] = lut[code as usize];
                     }
                     let g_slice = &g_blk[..nb];
                     for &col in &active_cols[..n_act] {
@@ -777,6 +782,39 @@ impl PackedPanel {
                 let nb = s1 - s0;
                 let base_ptr = out_ptr;
 
+                if self.sample_identity {
+                    let nb_pad = (nb + 3) & !3;
+                    let b_start = s0 >> 2;
+                    let b_end = b_start + (nb_pad >> 2);
+                    let mut acc = vec![0.0_f32; k * nb_pad];
+                    for r in 0..m1 {
+                        let z_row = &z[r * k..(r + 1) * k];
+                        if !z_row.iter().any(|&v| v != 0.0_f32) {
+                            continue;
+                        }
+                        let lut = &self.luts[r * 4..(r + 1) * 4];
+                        let lut4 = [lut[0], lut[1], lut[2], lut[3]];
+                        let packed_row = &self.packed[r * bps..(r + 1) * bps];
+                        row_2bit_tile_axpy_soa_dispatch(
+                            &packed_row[b_start..b_end],
+                            z_row,
+                            &lut4,
+                            &mut acc[..k * nb_pad],
+                            nb_pad,
+                            k,
+                            use_avx2,
+                        );
+                    }
+                    for col in 0..k {
+                        unsafe {
+                            let dst =
+                                std::slice::from_raw_parts_mut(base_ptr.0.add(col * n + s0), nb);
+                            dst.copy_from_slice(&acc[col * nb_pad..col * nb_pad + nb]);
+                        }
+                    }
+                    return;
+                }
+
                 if k == 1 {
                     let mut acc = [0.0_f32; BLK_SAMPLES];
                     for r in 0..m1 {
@@ -787,30 +825,9 @@ impl PackedPanel {
                         let lut = &self.luts[r * 4..(r + 1) * 4];
                         let s_lut = [lut[0] * zr, lut[1] * zr, lut[2] * zr, lut[3] * zr];
                         let packed_row = &self.packed[r * bps..(r + 1) * bps];
-                        if self.sample_identity {
-                            let b_start = s0 >> 2;
-                            let full_bytes = nb >> 2;
-                            for b_off in 0..full_bytes {
-                                let byte = packed_row[b_start + b_off];
-                                let base = b_off << 2;
-                                acc[base] += s_lut[(byte & 3) as usize];
-                                acc[base + 1] += s_lut[((byte >> 2) & 3) as usize];
-                                acc[base + 2] += s_lut[((byte >> 4) & 3) as usize];
-                                acc[base + 3] += s_lut[((byte >> 6) & 3) as usize];
-                            }
-                            let rem_start = full_bytes << 2;
-                            if rem_start < nb {
-                                let byte = packed_row[b_start + full_bytes];
-                                for rem_k in 0..(nb - rem_start) {
-                                    acc[rem_start + rem_k] +=
-                                        s_lut[((byte >> (rem_k << 1)) & 3) as usize];
-                                }
-                            }
-                        } else {
-                            for (j, &s) in self.sample_idx[s0..s1].iter().enumerate() {
-                                let code = (packed_row[s >> 2] >> ((s & 3) << 1)) & 3;
-                                acc[j] += s_lut[code as usize];
-                            }
+                        for (j, &s) in self.sample_idx[s0..s1].iter().enumerate() {
+                            let code = (packed_row[s >> 2] >> ((s & 3) << 1)) & 3;
+                            acc[j] += s_lut[code as usize];
                         }
                     }
                     unsafe {
@@ -829,30 +846,9 @@ impl PackedPanel {
                     }
                     let lut = &self.luts[r * 4..(r + 1) * 4];
                     let packed_row = &self.packed[r * bps..(r + 1) * bps];
-                    if self.sample_identity {
-                        let b_start = s0 >> 2;
-                        let full_bytes = nb >> 2;
-                        for b_off in 0..full_bytes {
-                            let byte = packed_row[b_start + b_off];
-                            let base = b_off << 2;
-                            g_blk[base] = lut[(byte & 3) as usize];
-                            g_blk[base + 1] = lut[((byte >> 2) & 3) as usize];
-                            g_blk[base + 2] = lut[((byte >> 4) & 3) as usize];
-                            g_blk[base + 3] = lut[((byte >> 6) & 3) as usize];
-                        }
-                        let rem_start = full_bytes << 2;
-                        if rem_start < nb {
-                            let byte = packed_row[b_start + full_bytes];
-                            for rem_k in 0..(nb - rem_start) {
-                                g_blk[rem_start + rem_k] =
-                                    lut[((byte >> (rem_k << 1)) & 3) as usize];
-                            }
-                        }
-                    } else {
-                        for (j, &s) in self.sample_idx[s0..s1].iter().enumerate() {
-                            let code = (packed_row[s >> 2] >> ((s & 3) << 1)) & 3;
-                            g_blk[j] = lut[code as usize];
-                        }
+                    for (j, &s) in self.sample_idx[s0..s1].iter().enumerate() {
+                        let code = (packed_row[s >> 2] >> ((s & 3) << 1)) & 3;
+                        g_blk[j] = lut[code as usize];
                     }
                     let g_slice = &g_blk[..nb];
                     for col in 0..k {
@@ -883,7 +879,7 @@ impl PackedPanel {
 
     /// Computes `out_y_t (k x n) = (G_raw^T * G_raw) * X_t^T` in one pass.
     /// Uses cached dense f32 BLAS-3 SGEMM when the full panel fits in the CPU tile budget,
-    /// fused 2-bit for narrow batches (`k <= 4`), and tiled BLAS-3 SGEMM otherwise.
+    /// SIMD fused 2-bit for narrow batches (`k <= 8`), and tiled BLAS-3 SGEMM otherwise.
     fn gram_mul_t(
         &self,
         x_t: &[f32],
@@ -945,7 +941,7 @@ impl PackedPanel {
             }
             return;
         }
-        if k <= Self::FUSED_2BIT_MAX_K {
+        if k <= self.fused_2bit_max_k() {
             let mut z_buf = Vec::new();
             self.gram_mul_t_fused_2bit(x_t, k, None, &mut z_buf, out_y_t, pool);
             return;
@@ -1451,14 +1447,47 @@ fn estimate_h2_matrix_free_reml(
     Ok((h2, delta, sigma_g2, sigma_e2))
 }
 
-/// Partitions panel SNPs into contiguous LORO regions (up to `regions_per_chr` per chromosome).
+const MFLMM_MIN_WINDOW_BP: usize = 100_000;
+const MFLMM_DEFAULT_MAX_REGIONS: usize = 128;
+
+fn mflmm_max_regions_limit() -> usize {
+    std::env::var("JANUSX_MFLMM_MAX_REGIONS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v >= 2)
+        .unwrap_or(MFLMM_DEFAULT_MAX_REGIONS)
+}
+
+fn format_bp_human(bp: u128) -> String {
+    if bp >= 1_000_000_000 && bp % 1_000_000_000 == 0 {
+        format!("{}Gb", bp / 1_000_000_000)
+    } else if bp >= 1_000_000 && bp % 1_000_000 == 0 {
+        format!("{}Mb", bp / 1_000_000)
+    } else if bp >= 1_000_000 && bp % 100_000 == 0 {
+        format!("{:.1}Mb", (bp as f64) / 1_000_000.0)
+    } else if bp >= 1_000 && bp % 1_000 == 0 {
+        format!("{}kb", bp / 1_000)
+    } else {
+        format!("{bp}bp")
+    }
+}
+
+/// Partitions panel SNPs into contiguous LOCO/LORO regions, either by equal SNP chunk count
+/// per chromosome (`regions_per_chr > 0`) or by physical distance window (`region_window_bp > 0`).
 /// Also returns a fast lookup map `chrom -> Vec<(pos_end, region_id)>` for full-genome scanning.
 fn build_loro_regions(
     panel_sites: &[(String, i32)],
     regions_per_chr: usize,
+    region_window_bp: usize,
 ) -> Result<(Vec<LoroRegion>, HashMap<String, Vec<(i32, usize)>>, usize), String> {
     let m1 = panel_sites.len();
-    if regions_per_chr == 0 {
+    if regions_per_chr > 0 && region_window_bp > 0 {
+        return Err(
+            "mflmm cannot specify both chunk count (regions_per_chr) and physical window (region_window_bp) simultaneously"
+                .to_string(),
+        );
+    }
+    if regions_per_chr == 0 && region_window_bp == 0 {
         // Global non-LORO full-rank LMM mode (single region leaving out 0 SNPs).
         let regions = vec![LoroRegion {
             chrom: String::new(),
@@ -1468,7 +1497,13 @@ fn build_loro_regions(
         }];
         return Ok((regions, HashMap::new(), 0));
     }
+    if region_window_bp > 0 && region_window_bp < MFLMM_MIN_WINDOW_BP {
+        return Err(format!(
+            "mflmm physical window ({region_window_bp} bp) is below the minimum supported window of {MFLMM_MIN_WINDOW_BP} bp (100kb); use at least 100kb"
+        ));
+    }
     let rpc = regions_per_chr;
+    let need_sorted_pos = region_window_bp > 0 || rpc >= 2;
 
     // Group contiguous chromosome runs and strictly validate that chromosomes are not interleaved
     // (and positions are non-decreasing within each chromosome when splitting into LORO regions).
@@ -1485,7 +1520,7 @@ fn build_loro_regions(
         let st = idx;
         idx += 1;
         while idx < m1 && panel_sites[idx].0 == chr {
-            if rpc >= 2 && panel_sites[idx].1 < panel_sites[idx - 1].1 {
+            if need_sorted_pos && panel_sites[idx].1 < panel_sites[idx - 1].1 {
                 return Err(format!(
                     "mflmm LORO requires non-decreasing physical positions within chromosome '{chr}' (saw {} before {})",
                     panel_sites[idx - 1].1,
@@ -1499,50 +1534,46 @@ fn build_loro_regions(
 
     // In strict LOCO mode (regions_per_chr == 1), a single-chromosome panel has an empty
     // leave-one-chromosome-out complement; reject instead of silently splitting the chromosome.
-    if rpc == 1 && chr_runs.len() < 2 {
+    if region_window_bp == 0 && rpc == 1 && chr_runs.len() < 2 {
         return Err(
-            "mflmm LOCO mode (regions_per_chr=1) requires at least 2 distinct chromosomes in the panel so the leave-one-chromosome-out complement is non-empty; use Global mode (regions_per_chr=0) or LORO (regions_per_chr>=2)"
+            "mflmm LOCO mode (-mflmm 1) requires at least 2 distinct chromosomes in the panel so the leave-one-chromosome-out complement is non-empty; use Global mode (-mflmm 0) or LORO (-mflmm >=2 or physical window)"
                 .to_string(),
         );
     }
 
+    let n_chrs = chr_runs.len();
+    let total_span_bp: u128 = chr_runs
+        .iter()
+        .map(|&(_, st, ed)| {
+            let p0 = i64::from(panel_sites[st].1);
+            let p1 = i64::from(panel_sites[ed - 1].1);
+            p1.saturating_sub(p0).max(0) as u128
+        })
+        .sum();
+
     let mut regions: Vec<LoroRegion> = Vec::new();
-    for (chr, st, ed) in chr_runs {
-        let len = ed - st;
-        let k_reg = if rpc == 1 {
-            1
-        } else if len >= rpc * 2 {
-            rpc
-        } else if len >= 4 {
-            2
-        } else {
-            1
-        };
-        let chr_first_idx = regions.len();
-        let mut cur_st = st;
-        for r in 0..k_reg {
-            if cur_st >= ed {
-                break;
-            }
-            let mut cur_ed = if r + 1 == k_reg {
-                ed
-            } else {
-                let raw_ed = (st + ((r + 1) * len) / k_reg).max(cur_st + 1).min(ed);
-                let mut adj = raw_ed;
-                // Never split identical (chrom, pos) records across two adjacent LORO regions.
-                while adj < ed && panel_sites[adj].1 == panel_sites[adj - 1].1 {
-                    adj += 1;
+    if region_window_bp > 0 {
+        let win_bp_i64 = i64::try_from(region_window_bp).unwrap_or(i64::MAX);
+        for (chr, st, ed) in chr_runs {
+            let chr_first_idx = regions.len();
+            let mut cur_st = st;
+            while cur_st < ed {
+                let win_start = i64::from(panel_sites[cur_st].1);
+                let win_limit = win_start.saturating_add(win_bp_i64);
+                let mut cur_ed = cur_st + 1;
+                while cur_ed < ed && i64::from(panel_sites[cur_ed].1) < win_limit {
+                    cur_ed += 1;
                 }
-                adj
-            };
-            if cur_ed > ed {
-                cur_ed = ed;
-            }
-            if cur_ed > cur_st {
+                // Never split identical (chrom, pos) records across two adjacent LORO regions.
+                while cur_ed < ed && panel_sites[cur_ed].1 == panel_sites[cur_ed - 1].1 {
+                    cur_ed += 1;
+                }
                 let pos_end = if cur_ed >= ed {
                     i32::MAX
                 } else {
-                    panel_sites[cur_ed - 1].1
+                    i32::try_from(win_limit.saturating_sub(1))
+                        .unwrap_or(i32::MAX)
+                        .max(panel_sites[cur_ed - 1].1)
                 };
                 regions.push(LoroRegion {
                     chrom: chr.clone(),
@@ -1552,17 +1583,111 @@ fn build_loro_regions(
                 });
                 cur_st = cur_ed;
             }
-        }
-        if regions.len() > chr_first_idx {
-            if let Some(last) = regions.last_mut() {
-                last.pos_end = i32::MAX;
+            if regions.len() > chr_first_idx {
+                if let Some(last) = regions.last_mut() {
+                    last.pos_end = i32::MAX;
+                }
             }
+        }
+    } else {
+        for (chr, st, ed) in chr_runs {
+            let len = ed - st;
+            let k_reg = if rpc == 1 {
+                1
+            } else if len >= rpc * 2 {
+                rpc
+            } else if len >= 4 {
+                2
+            } else {
+                1
+            };
+            let chr_first_idx = regions.len();
+            let mut cur_st = st;
+            for r in 0..k_reg {
+                if cur_st >= ed {
+                    break;
+                }
+                let mut cur_ed = if r + 1 == k_reg {
+                    ed
+                } else {
+                    let raw_ed = (st + ((r + 1) * len) / k_reg).max(cur_st + 1).min(ed);
+                    let mut adj = raw_ed;
+                    // Never split identical (chrom, pos) records across two adjacent LORO regions.
+                    while adj < ed && panel_sites[adj].1 == panel_sites[adj - 1].1 {
+                        adj += 1;
+                    }
+                    adj
+                };
+                if cur_ed > ed {
+                    cur_ed = ed;
+                }
+                if cur_ed > cur_st {
+                    let pos_end = if cur_ed >= ed {
+                        i32::MAX
+                    } else {
+                        panel_sites[cur_ed - 1].1
+                    };
+                    regions.push(LoroRegion {
+                        chrom: chr.clone(),
+                        pos_end,
+                        panel_start: cur_st,
+                        panel_end: cur_ed,
+                    });
+                    cur_st = cur_ed;
+                }
+            }
+            if regions.len() > chr_first_idx {
+                if let Some(last) = regions.last_mut() {
+                    last.pos_end = i32::MAX;
+                }
+            }
+        }
+    }
+
+    let max_regions = mflmm_max_regions_limit();
+    if regions.len() > max_regions {
+        if n_chrs > max_regions {
+            return Err(format!(
+                "mflmm LOCO/LORO generated {} regions across {} chromosomes/scaffolds, exceeding the limit of {} because the panel itself has more chromosomes/scaffolds ({}) than the cap; set JANUSX_MFLMM_MAX_REGIONS={} (or higher) to override, or use Global mode (-mflmm 0)",
+                regions.len(),
+                n_chrs,
+                max_regions,
+                n_chrs,
+                n_chrs
+            ));
+        } else if region_window_bp > 0 {
+            let raw_suggest = if total_span_bp > 0 {
+                total_span_bp.div_ceil(max_regions as u128)
+            } else {
+                (region_window_bp as u128).saturating_mul(2)
+            };
+            let step: u128 = if raw_suggest >= 1_000_000 { 1_000_000 } else { 100_000 };
+            let suggest_bp = raw_suggest
+                .max(MFLMM_MIN_WINDOW_BP as u128)
+                .div_ceil(step)
+                .saturating_mul(step);
+            return Err(format!(
+                "mflmm physical window ({}) generated {} regions across {} chromosomes, exceeding the limit of {} (set JANUSX_MFLMM_MAX_REGIONS to override); increase the window to at least ~{} or use chunk mode (-mflmm <k>)",
+                format_bp_human(region_window_bp as u128),
+                regions.len(),
+                n_chrs,
+                max_regions,
+                format_bp_human(suggest_bp)
+            ));
+        } else {
+            let suggest_k = (max_regions / n_chrs.max(1)).max(1);
+            return Err(format!(
+                "mflmm chunk mode (-mflmm {rpc}) generated {} regions across {} chromosomes, exceeding the limit of {} (set JANUSX_MFLMM_MAX_REGIONS to override); reduce chunks per chromosome to <= {suggest_k}",
+                regions.len(),
+                n_chrs,
+                max_regions
+            ));
         }
     }
 
     if regions.iter().any(|reg| reg.panel_end.saturating_sub(reg.panel_start) >= m1) {
         return Err(
-            "mflmm LOCO/LORO produced a region covering the entire panel (empty complement); use Global mode (regions_per_chr=0) or more panel SNPs"
+            "mflmm LOCO/LORO produced a region covering the entire panel (empty complement); use Global mode (-mflmm 0), a smaller window, or more panel SNPs"
                 .to_string(),
         );
     }
@@ -1594,10 +1719,9 @@ fn resolve_loro_region(
     fallback_region_id: usize,
 ) -> usize {
     if let Some(entries) = lookup.get(chrom) {
-        for &(pos_end, rid) in entries.iter() {
-            if pos <= pos_end {
-                return rid;
-            }
+        let idx = entries.partition_point(|&(pos_end, _)| pos_end < pos);
+        if let Some(&(_, rid)) = entries.get(idx) {
+            return rid;
         }
         if let Some(&(_, last_rid)) = entries.last() {
             return last_rid;
@@ -1848,7 +1972,7 @@ fn apply_loro_operator_batch(
         }
     }
     if !used_gpu {
-        if panel.decoded_f32.is_none() && k_act <= PackedPanel::FUSED_2BIT_MAX_K {
+        if panel.decoded_f32.is_none() && k_act <= panel.fused_2bit_max_k() {
             panel.gram_mul_t_fused_2bit(
                 &v_act_t[..k_act * n],
                 k_act,
@@ -2863,6 +2987,7 @@ pub(crate) fn run_mflmm_bed_to_tsv(
         het_max,
         max_panel_snps,
         regions_per_chr,
+        0,
         pcg_tol,
         pcg_max_iter,
         threads,
@@ -2900,6 +3025,7 @@ pub(crate) struct MflmmPreparedState {
     miss_max: f64,
     het_max: f64,
     regions_per_chr: usize,
+    region_window_bp: usize,
     pool: Option<Arc<rayon::ThreadPool>>,
     gpu_ctx: Option<Arc<Bed2BitGpuContext>>,
     sample_identity: bool,
@@ -2954,6 +3080,7 @@ impl MflmmPreparedState {
         het_max: f64,
         max_panel_snps: usize,
         regions_per_chr: usize,
+        region_window_bp: usize,
         threads: usize,
         warm_basis: Option<MflmmWarmBasis>,
     ) -> Result<Self, String> {
@@ -3188,7 +3315,7 @@ impl MflmmPreparedState {
 
     // Build LORO regions.
     let (regions, region_lookup, fallback_region_id) =
-        build_loro_regions(&panel_sites, regions_per_chr)?;
+        build_loro_regions(&panel_sites, regions_per_chr, region_window_bp)?;
     drop(matrix);
     drop(rel_indices);
     drop(row_scratch);
@@ -3520,6 +3647,7 @@ impl MflmmPreparedState {
         miss_max,
         het_max,
         regions_per_chr,
+        region_window_bp,
         pool,
         gpu_ctx,
         sample_identity,
@@ -3593,6 +3721,8 @@ impl MflmmPreparedState {
             let miss_max = self.miss_max;
             let het_max = self.het_max;
             let regions_per_chr = self.regions_per_chr;
+            let region_window_bp = self.region_window_bp;
+            let is_global_mode = regions_per_chr == 0 && region_window_bp == 0;
             let pool = &self.pool;
             let gpu_ctx = &self.gpu_ctx;
             let sample_identity = self.sample_identity;
@@ -3796,7 +3926,7 @@ impl MflmmPreparedState {
 
     const MAX_RESIDUAL_RESTARTS: usize = 4;
     let mut active: Vec<usize> = (0..n_regions).collect();
-    let can_gpu_pcg_step4 = regions_per_chr == 0 && gpu_panel_arg.is_some();
+    let can_gpu_pcg_step4 = is_global_mode && gpu_panel_arg.is_some();
     let mut p_act_t = vec![0.0_f32; n_regions * n];
     let mut x_ver_f64_t = vec![0.0_f64; n_regions * n];
     let mut ax_ver_f64_t = vec![0.0_f64; n_regions * n];
@@ -4044,7 +4174,6 @@ impl MflmmPreparedState {
     let t_tail_cal = Instant::now();
     const CAL_PCG_WORK_BUDGET_BYTES: usize = 512 * 1024 * 1024;
     let denom_r = precond.as_ref().map(|p| p.eff_rank()).unwrap_or(0);
-    let is_global_mode = regions_per_chr == 0;
     let w_tail_exact_opt: Option<f64> = if denom_r > 0 && n > c_eff + denom_r {
         let global_reg = [LoroRegion {
             chrom: String::new(),
@@ -6576,7 +6705,7 @@ impl MflmmPreparedState {
         });
     }
 
-    let reported_regions = if regions_per_chr == 0 {
+    let reported_regions = if is_global_mode {
         1
     } else {
         regions.len().saturating_sub(1)
@@ -6631,6 +6760,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
     het_max: f64,
     max_panel_snps: usize,
     regions_per_chr: usize,
+    region_window_bp: usize,
     pcg_tol: f64,
     pcg_max_iter: usize,
     threads: usize,
@@ -6663,6 +6793,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
         het_max,
         max_panel_snps,
         regions_per_chr,
+        region_window_bp,
         threads,
         None,
     )?;
@@ -6731,7 +6862,8 @@ impl MflmmSharedModel {
         max_panel_snps=50000,
         regions_per_chr=0,
         threads=0,
-        warm_from=None
+        warm_from=None,
+        region_window_bp=0
     ))]
     #[allow(clippy::too_many_arguments)]
     fn prepare<'py>(
@@ -6747,6 +6879,7 @@ impl MflmmSharedModel {
         regions_per_chr: usize,
         threads: usize,
         warm_from: Option<&Bound<'py, MflmmSharedModel>>,
+        region_window_bp: usize,
     ) -> PyResult<Self> {
         let idx_slice = sample_indices.as_slice().map_err(|_| {
             pyo3::exceptions::PyValueError::new_err(
@@ -6788,6 +6921,7 @@ impl MflmmSharedModel {
                     het_max,
                     max_panel_snps,
                     regions_per_chr,
+                    region_window_bp,
                     threads,
                     warm_basis,
                 )
@@ -6932,7 +7066,8 @@ impl MflmmSharedModel {
     threads=0,
     progress_callback=None,
     progress_every=0,
-    pcg_progress_callback=None
+    pcg_progress_callback=None,
+    region_window_bp=0
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn mflmm_assoc_bed_to_tsv<'py>(
@@ -6953,6 +7088,7 @@ pub fn mflmm_assoc_bed_to_tsv<'py>(
     progress_callback: Option<Py<PyAny>>,
     progress_every: usize,
     pcg_progress_callback: Option<Py<PyAny>>,
+    region_window_bp: usize,
 ) -> PyResult<Py<PyDict>> {
     let idx_slice = sample_indices.as_slice().map_err(|_| {
         pyo3::exceptions::PyValueError::new_err("mflmm sample_indices must be contiguous int64")
@@ -7026,6 +7162,7 @@ pub fn mflmm_assoc_bed_to_tsv<'py>(
                 het_max,
                 max_panel_snps,
                 regions_per_chr,
+                region_window_bp,
                 pcg_tol,
                 pcg_max_iter,
                 threads,
@@ -7372,7 +7509,7 @@ mod tests {
         for i in 0..10 {
             panel_sites.push(("2".to_string(), (i + 1) * 1000));
         }
-        let (regions, lookup, fallback_id) = build_loro_regions(&panel_sites, 2).unwrap();
+        let (regions, lookup, fallback_id) = build_loro_regions(&panel_sites, 2, 0).unwrap();
         assert_eq!(regions[fallback_id].panel_start, 0);
         assert_eq!(regions[fallback_id].panel_end, 0);
 
@@ -7827,11 +7964,11 @@ mod tests {
             .map(|i| ("1".to_string(), (i + 1) * 1000))
             .collect();
         assert!(
-            build_loro_regions(&single_chr, 1).is_err(),
+            build_loro_regions(&single_chr, 1, 0).is_err(),
             "single-chromosome LOCO must return Err"
         );
         // Single-chromosome LORO (regions_per_chr=2) is valid with non-empty complements.
-        let (loro_regs, _, fb_id) = build_loro_regions(&single_chr, 2).unwrap();
+        let (loro_regs, _, fb_id) = build_loro_regions(&single_chr, 2, 0).unwrap();
         assert_eq!(loro_regs.len() - 1, 2);
         assert_eq!(loro_regs[fb_id].panel_end, 0);
 
@@ -7843,11 +7980,11 @@ mod tests {
             ("2".to_string(), 2000),
         ];
         assert!(
-            build_loro_regions(&interleaved, 1).is_err(),
+            build_loro_regions(&interleaved, 1, 0).is_err(),
             "interleaved BIM must return Err in LOCO"
         );
         assert!(
-            build_loro_regions(&interleaved, 2).is_err(),
+            build_loro_regions(&interleaved, 2, 0).is_err(),
             "interleaved BIM must return Err in LORO"
         );
 
@@ -7859,8 +7996,78 @@ mod tests {
             ("2".to_string(), 2000),
         ];
         assert!(
-            build_loro_regions(&unsorted_pos, 2).is_err(),
+            build_loro_regions(&unsorted_pos, 2, 0).is_err(),
             "unsorted physical positions within a chromosome must return Err in LORO"
+        );
+    }
+
+    #[test]
+    fn mflmm_distance_slicing_guardrails_and_lookup() {
+        // Reject specifying both chunk count and physical window.
+        let basic = vec![
+            ("1".to_string(), 1_000),
+            ("1".to_string(), 200_000),
+            ("2".to_string(), 1_000),
+        ];
+        assert!(build_loro_regions(&basic, 2, 100_000).is_err());
+
+        // Reject window below 100kb floor.
+        assert!(build_loro_regions(&basic, 0, 99_999).is_err());
+        assert!(build_loro_regions(&basic, 0, 10_000).is_err());
+
+        // Distance slicing skips empty centromere gaps, covers full physical window [win_start, win_limit)
+        // for non-panel test SNPs, and never splits duplicate positions.
+        let sites = vec![
+            ("1".to_string(), 10_000),
+            ("1".to_string(), 80_000),
+            ("1".to_string(), 80_000), // duplicate pos stays in region 0 (window [10kb, 110kb))
+            ("1".to_string(), 5_000_000), // large empty gap skipped -> starts region 1
+            ("1".to_string(), 5_050_000),
+            ("2".to_string(), 100_000), // window [100kb, 200kb)
+            ("2".to_string(), 250_000),
+        ];
+        let (regs, lookup, fb_id) = build_loro_regions(&sites, 0, 100_000).unwrap();
+        assert_eq!(regs.len() - 1, 4, "expected 2 regions on chr1 + 2 on chr2");
+        assert_eq!((regs[0].panel_start, regs[0].panel_end), (0, 3));
+        assert_eq!((regs[1].panel_start, regs[1].panel_end), (3, 5));
+        assert_eq!((regs[2].panel_start, regs[2].panel_end), (5, 6));
+        assert_eq!((regs[3].panel_start, regs[3].panel_end), (6, 7));
+        assert_eq!(regs[0].pos_end, 109_999);
+        assert_eq!(regs[2].pos_end, 199_999);
+        // Binary search lookup checks (including non-panel SNP at 95kb inside [10kb, 110kb))
+        assert_eq!(resolve_loro_region(&lookup, "1", 1, fb_id), 0);
+        assert_eq!(resolve_loro_region(&lookup, "1", 95_000, fb_id), 0);
+        assert_eq!(resolve_loro_region(&lookup, "1", 109_999, fb_id), 0);
+        assert_eq!(resolve_loro_region(&lookup, "1", 110_000, fb_id), 1);
+        assert_eq!(resolve_loro_region(&lookup, "1", 9_000_000, fb_id), 1);
+        assert_eq!(resolve_loro_region(&lookup, "2", 150_000, fb_id), 2);
+        assert_eq!(resolve_loro_region(&lookup, "2", 200_000, fb_id), 3);
+        assert_eq!(resolve_loro_region(&lookup, "9", 50_000, fb_id), fb_id);
+
+        // Reject > 128 total regions in distance mode and chunk mode.
+        let dense_260: Vec<(String, i32)> = (0..260)
+            .map(|i| ("1".to_string(), (i + 1) * 100_000))
+            .collect();
+        let err_dist = build_loro_regions(&dense_260, 0, 100_000).unwrap_err();
+        assert!(err_dist.contains("128"), "unexpected error: {err_dist}");
+        let err_chunk = build_loro_regions(&dense_260, 129, 0).unwrap_err();
+        assert!(err_chunk.contains("128"), "unexpected error: {err_chunk}");
+
+        // Dedicated guidance when n_chrs itself exceeds max_regions (128).
+        let scaf_130: Vec<(String, i32)> = (0..130)
+            .map(|i| (format!("scaf{i}"), 10_000))
+            .collect();
+        let err_scaf_loco = build_loro_regions(&scaf_130, 1, 0).unwrap_err();
+        assert!(
+            err_scaf_loco.contains("JANUSX_MFLMM_MAX_REGIONS=130")
+                && err_scaf_loco.contains("-mflmm 0"),
+            "unexpected n_chrs>cap LOCO error: {err_scaf_loco}"
+        );
+        let err_scaf_dist = build_loro_regions(&scaf_130, 0, 50_000_000).unwrap_err();
+        assert!(
+            err_scaf_dist.contains("JANUSX_MFLMM_MAX_REGIONS=130")
+                && err_scaf_dist.contains("-mflmm 0"),
+            "unexpected n_chrs>cap distance error: {err_scaf_dist}"
         );
     }
 

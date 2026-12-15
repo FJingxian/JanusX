@@ -882,6 +882,11 @@ def _gwas_splmm_requested(args) -> bool:
     return len(_gwas_splmm_run_configs(args)) > 0
 
 
+def _gwas_mflmm_requested(args) -> bool:
+    raw = getattr(args, "mflmm", None)
+    return raw is not None and raw is not False
+
+
 def _format_gwas_models_executed(args, *, show_device_candidate: bool = False) -> str:
     _ = show_device_candidate
     models: list[str] = []
@@ -901,8 +906,10 @@ def _format_gwas_models_executed(args, *, show_device_candidate: bool = False) -
         models.append("FarmCPU")
     if bool(args.algwas):
         models.append("ALGWAS")
-    if bool(getattr(args, "mflmm", False)):
-        models.append("MFLMM")
+    if _gwas_mflmm_requested(args):
+        from janusx.assoc.workflow_model_mflmm import parse_mflmm_region_spec
+        _, _, mflmm_label = parse_mflmm_region_spec(getattr(args, "mflmm", None))
+        models.append("MFLMM" if mflmm_label == "Global" else f"MFLMM({mflmm_label})")
     return ", ".join(models) if len(models) > 0 else "None"
 
 
@@ -7378,22 +7385,17 @@ def parse_args(argv: Optional[list[str]] = None):
     models_group.add_argument(
         "-mflmm", "--mflmm",
         dest="mflmm",
-        action="store_true",
-        default=False,
-        help="Run Matrix-Free Full-Rank LMM (zero N x N GRM, Nystrom-PCG; default global panel via --mflmm-regions 0, LOCO via 1, LORO via >=2; default: %(default)s).",
+        nargs="?",
+        const="0",
+        default=None,
+        metavar="SPEC",
+        help="Run Matrix-Free Full-Rank LMM (zero N x N GRM, Nystrom-PCG). Optional SPEC: 0=Global (default), 1=LOCO, >=2=LORO chunks per chromosome, or physical window >= 100kb with unit bp/kb/mb/gb (e.g., 100000bp, 100kb, 50mb; max 128 regions).",
     )
     models_group.add_argument(
         "-mflmm-panel", "--mflmm-panel",
         dest="mflmm_panel",
         type=int,
         default=50000,
-        help=argparse.SUPPRESS,
-    )
-    models_group.add_argument(
-        "-mflmm-regions", "--mflmm-regions",
-        dest="mflmm_regions",
-        type=int,
-        default=0,
         help=argparse.SUPPRESS,
     )
     models_group.add_argument(
@@ -7630,6 +7632,12 @@ def parse_args(argv: Optional[list[str]] = None):
         args.bimrange_ranges = _parse_scan_bimranges(raw_bimranges) if raw_bimranges else []
     except ValueError as e:
         parser.error(str(e))
+    if _gwas_mflmm_requested(args):
+        try:
+            from janusx.assoc.workflow_model_mflmm import parse_mflmm_region_spec
+            parse_mflmm_region_spec(getattr(args, "mflmm", None))
+        except ValueError as e:
+            parser.error(str(e))
     if int(args.farmcpu_iter) < 1:
         parser.error("--farmcpu-iter must be >= 1.")
     if args.farmcpu_threshold is not None and (
@@ -8221,7 +8229,9 @@ def _run_gwas_pipeline_impl(
             requested_stream_models.append(model_token)
     if args.algwas:
         requested_stream_models.append("algwas")
-    if bool(getattr(args, "mflmm", False)):
+    if _gwas_mflmm_requested(args):
+        from janusx.assoc.workflow_model_mflmm import parse_mflmm_region_spec
+        parse_mflmm_region_spec(getattr(args, "mflmm", None))
         requested_stream_models.append("mflmm")
     requested_memory_models = list(requested_stream_models)
     if bool(args.farmcpu):
@@ -8280,7 +8290,7 @@ def _run_gwas_pipeline_impl(
         or getattr(args, "lmm2", False)
         or args.fvlmm
         or _gwas_splmm_requested(args)
-        or getattr(args, "mflmm", False)
+        or _gwas_mflmm_requested(args)
         or args.algwas
         or args.farmcpu
     ):
@@ -9768,8 +9778,14 @@ def _run_gwas_pipeline_impl(
                         fused_qc_load: bool = False,
                         fused_qc_sample_indices: Union[np.ndarray, None] = None,
                     ) -> None:
-                        from janusx.assoc.workflow_model_mflmm import run_mflmm_bed_route
+                        from janusx.assoc.workflow_model_mflmm import (
+                            parse_mflmm_region_spec,
+                            run_mflmm_bed_route,
+                        )
 
+                        mflmm_regions_per_chr, mflmm_region_window_bp, _ = (
+                            parse_mflmm_region_spec(getattr(args, "mflmm", None))
+                        )
                         run_mflmm_bed_route(
                             genofile=str(genofile_stream),
                             pheno=pheno,
@@ -9783,7 +9799,8 @@ def _run_gwas_pipeline_impl(
                             threads=args.thread,
                             logger=logger,
                             max_panel_snps=int(getattr(args, "mflmm_panel", 50000)),
-                            regions_per_chr=int(getattr(args, "mflmm_regions", 0)),
+                            regions_per_chr=mflmm_regions_per_chr,
+                            region_window_bp=mflmm_region_window_bp,
                             genetic_model=str(getattr(args, "model", "add")),
                             bimranges=scan_bimranges,
                             snps_only=bool(getattr(args, "snps_only", False)),

@@ -4,9 +4,101 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import os
+import re
 import time
 from typing import Any, Optional, Sequence
+
+MFLMM_MIN_WINDOW_BP = 100_000
+MFLMM_DEFAULT_MAX_REGIONS = 128
+_MFLMM_MAX_SPEC_INT = (1 << 63) - 1
+_MFLMM_INT_RE = re.compile(r"^[+-]?\d+$")
+_MFLMM_DIST_RE = re.compile(
+    r"^(?P<num>(?:\d+(?:\.\d*)?|\.\d+))\s*(?P<unit>bp|kb|mb|gb)$",
+    re.IGNORECASE,
+)
+_MFLMM_UNIT_MULT = {
+    "bp": 1,
+    "kb": 1_000,
+    "mb": 1_000_000,
+    "gb": 1_000_000_000,
+}
+
+
+def format_mflmm_bp_window(bp: int) -> str:
+    """Format a positive physical window size in bp into a compact human label."""
+    bp_i = int(bp)
+    if bp_i >= 1_000_000_000:
+        if bp_i % 1_000_000_000 == 0:
+            return f"{bp_i // 1_000_000_000}Gb"
+        return f"{bp_i / 1_000_000_000:g}Gb"
+    if bp_i >= 1_000_000:
+        if bp_i % 1_000_000 == 0:
+            return f"{bp_i // 1_000_000}Mb"
+        return f"{bp_i / 1_000_000:g}Mb"
+    if bp_i >= 1_000:
+        if bp_i % 1_000 == 0:
+            return f"{bp_i // 1_000}kb"
+        return f"{bp_i / 1_000:g}kb"
+    return f"{bp_i}bp"
+
+
+def parse_mflmm_region_spec(raw: Any) -> tuple[int, int, str]:
+    """Parse `-mflmm [SPEC]` into `(regions_per_chr, region_window_bp, mode_label)`.
+
+    - Omitted / None / "0" -> `(0, 0, "Global")`
+    - Unitless positive int `k` -> `(k, 0, "LOCO" if k == 1 else f"LORO({k}/chr)")`
+    - Distance with unit (`bp`, `kb`, `mb`, `gb`, >= 100kb) -> `(0, bp, f"LORO({label})")`
+    """
+    if raw is None or raw is False or raw is True:
+        return 0, 0, "Global"
+    text = str(raw).strip()
+    if text == "":
+        return 0, 0, "Global"
+
+    if _MFLMM_INT_RE.match(text):
+        k = int(text)
+        if k < 0 or k > _MFLMM_MAX_SPEC_INT:
+            raise ValueError(
+                f"Invalid -mflmm spec '{raw}': chunk count must be between 0 and {_MFLMM_MAX_SPEC_INT} (0=Global, 1=LOCO, >=2=LORO chunks/chr)."
+            )
+        if k == 0:
+            return 0, 0, "Global"
+        if k == 1:
+            return 1, 0, "LOCO"
+        return k, 0, f"LORO({k}/chr)"
+
+    m = _MFLMM_DIST_RE.match(text)
+    if m is not None:
+        val = float(m.group("num"))
+        unit = m.group("unit").lower()
+        if (not math.isfinite(val)) or val <= 0.0:
+            raise ValueError(
+                f"Invalid -mflmm physical window '{raw}': distance must be positive."
+            )
+        scaled = val * _MFLMM_UNIT_MULT[unit]
+        if (not math.isfinite(scaled)) or scaled > float(_MFLMM_MAX_SPEC_INT):
+            raise ValueError(
+                f"Invalid -mflmm physical window '{raw}': distance exceeds maximum supported value ({_MFLMM_MAX_SPEC_INT} bp)."
+            )
+        bp = int(round(scaled))
+        if bp > _MFLMM_MAX_SPEC_INT:
+            raise ValueError(
+                f"Invalid -mflmm physical window '{raw}': distance exceeds maximum supported value ({_MFLMM_MAX_SPEC_INT} bp)."
+            )
+        if bp < MFLMM_MIN_WINDOW_BP:
+            raise ValueError(
+                f"Invalid -mflmm physical window '{raw}' ({bp} bp): "
+                f"minimum supported window is 100kb ({MFLMM_MIN_WINDOW_BP} bp)."
+            )
+        return 0, bp, f"LORO({format_mflmm_bp_window(bp)})"
+
+    raise ValueError(
+        f"Invalid -mflmm spec '{raw}': expected a non-negative integer chunk count "
+        "(0=Global, 1=LOCO, >=2=LORO chunks/chr) or a physical distance >= 100kb "
+        "with unit bp/kb/mb/gb (e.g., 100000bp, 100kb, 50mb)."
+    )
 
 import numpy as np
 import pandas as pd
@@ -124,6 +216,7 @@ def run_mflmm_bed_route(
     logger: logging.Logger,
     max_panel_snps: int = 50000,
     regions_per_chr: int = 0,
+    region_window_bp: int = 0,
     pcg_tol: float = 1e-5,
     pcg_max_iter: int = 200,
     genetic_model: str = "add",
@@ -183,11 +276,32 @@ def run_mflmm_bed_route(
     geno_input = _resolve_plink_input(genofile)
     fam_ids, n_bim_snps = _read_plink_meta(geno_input)
     fam_id_to_idx = {sid: idx for idx, sid in enumerate(fam_ids)}
-    mflmm_mode_label = (
-        "Global"
-        if int(regions_per_chr) == 0
-        else ("LOCO" if int(regions_per_chr) == 1 else f"LORO({int(regions_per_chr)}/chr)")
-    )
+    regions_per_chr_i = int(regions_per_chr)
+    region_window_bp_i = int(region_window_bp)
+    if regions_per_chr_i < 0 or regions_per_chr_i > _MFLMM_MAX_SPEC_INT:
+        raise ValueError(
+            f"MFLMM requires 0 <= regions_per_chr <= {_MFLMM_MAX_SPEC_INT}, got {regions_per_chr}."
+        )
+    if region_window_bp_i < 0 or region_window_bp_i > _MFLMM_MAX_SPEC_INT:
+        raise ValueError(
+            f"MFLMM requires 0 <= region_window_bp <= {_MFLMM_MAX_SPEC_INT}, got {region_window_bp}."
+        )
+    if regions_per_chr_i > 0 and region_window_bp_i > 0:
+        raise ValueError(
+            "MFLMM cannot specify both regions_per_chr and region_window_bp simultaneously."
+        )
+    if region_window_bp_i > 0:
+        if region_window_bp_i < MFLMM_MIN_WINDOW_BP:
+            raise ValueError(
+                f"MFLMM physical window ({region_window_bp_i} bp) is below minimum {MFLMM_MIN_WINDOW_BP} bp (100kb)."
+            )
+        mflmm_mode_label = f"LORO({format_mflmm_bp_window(region_window_bp_i)})"
+    elif regions_per_chr_i == 0:
+        mflmm_mode_label = "Global"
+    elif regions_per_chr_i == 1:
+        mflmm_mode_label = "LOCO"
+    else:
+        mflmm_mode_label = f"LORO({regions_per_chr_i}/chr)"
 
     pheno_aligned, ids_aligned = _align_pheno_to_sample_order(pheno, ids)
     ids_arr = [str(s) for s in ids_aligned]
@@ -303,13 +417,14 @@ def run_mflmm_bed_route(
                     float(max_missing_rate),
                     float(het_threshold),
                     int(max_panel_snps),
-                    int(regions_per_chr),
+                    regions_per_chr_i,
                     float(pcg_tol),
                     int(pcg_max_iter),
                     int(threads),
                     progress_callback=_scan_progress,
                     progress_every=progress_every,
                     pcg_progress_callback=_pcg_progress,
+                    region_window_bp=region_window_bp_i,
                 )
             gwas_ok = True
         finally:
@@ -565,9 +680,10 @@ def run_mflmm_bed_route(
                     float(max_missing_rate),
                     float(het_threshold),
                     int(max_panel_snps),
-                    int(regions_per_chr),
+                    regions_per_chr_i,
                     int(threads),
                     warm_from=shared_model,
+                    region_window_bp=region_window_bp_i,
                 )
             finally:
                 if prep_spin is not None:

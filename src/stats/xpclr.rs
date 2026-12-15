@@ -21,9 +21,51 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Default)]
+struct XpclrProfileStats {
+    ld_weights_ns: AtomicU64,
+    model_likelihood_ns: AtomicU64,
+    windows_evaluated: AtomicUsize,
+    total_window_snps: AtomicUsize,
+}
+
+fn xpclr_profile_enabled() -> bool {
+    std::env::var("JANUSX_XPCLR_PROFILE")
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn xpclr_use_simpson() -> bool {
+    std::env::var("JANUSX_XPCLR_INTEGRATOR")
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "simpson" | "adaptive_simpson" | "legacy"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn xpclr_use_scalar_ld() -> bool {
+    std::env::var("JANUSX_XPCLR_LD")
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "scalar" | "legacy" | "pairwise"
+            )
+        })
+        .unwrap_or(false)
+}
 const XPCLR_BLOCK_SITES: usize = 4096;
 const XPCLR_HEADER: &str =
     "chrom\tstart\tend\tmodelL\tnullL\tsel_coef\tnsnp\tnsnp_avail\tXPCLR\tnorm_XPCLR";
@@ -51,6 +93,7 @@ struct SiteCounts {
     calls1: usize,
     q2: f64,
     genetic_distance: f64,
+    log_binom_coeff: f64,
     null_likelihood: f64,
     dosages: Vec<i8>,
 }
@@ -116,10 +159,12 @@ struct XpclrWindowPipeline {
     next_submit: usize,
     in_flight: usize,
     max_in_flight: usize,
+    use_simpson: bool,
+    use_scalar_ld: bool,
 }
 
 impl XpclrWindowPipeline {
-    fn new(max_in_flight: usize) -> Self {
+    fn new(max_in_flight: usize, use_simpson: bool, use_scalar_ld: bool) -> Self {
         let capacity = max_in_flight.max(1);
         let (sender, receiver) = sync_channel(capacity);
         Self {
@@ -129,6 +174,8 @@ impl XpclrWindowPipeline {
             next_submit: 0,
             in_flight: 0,
             max_in_flight: capacity,
+            use_simpson,
+            use_scalar_ld,
         }
     }
 
@@ -141,6 +188,7 @@ impl XpclrWindowPipeline {
         minsnps: usize,
         chrom: &str,
         spool: &mut XpclrRawSpool,
+        profile: Option<&Arc<XpclrProfileStats>>,
     ) -> Result<(), String> {
         if self.in_flight >= self.max_in_flight {
             self.drain_one(spool)?;
@@ -150,12 +198,24 @@ impl XpclrWindowPipeline {
         self.in_flight = self.in_flight.saturating_add(1);
         let sender = self.sender.clone();
         let chrom = chrom.to_string();
+        let use_simpson = self.use_simpson;
+        let use_scalar_ld = self.use_scalar_ld;
+        let profile = profile.cloned();
         pool.spawn(move || {
             // A panic in a detached Rayon task must become a receiver error;
             // otherwise the bounded producer could wait forever for a result
             // that will never be sent.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                compute_window_work(&work, omega, ld_cutoff, minsnps, &chrom)
+                compute_window_work(
+                    &work,
+                    omega,
+                    ld_cutoff,
+                    minsnps,
+                    &chrom,
+                    use_simpson,
+                    use_scalar_ld,
+                    profile.as_deref(),
+                )
             }))
             .map_err(|_| "XP-CLR window task panicked".to_string());
             let _ = sender.send(XpclrWindowTaskResult {
@@ -808,21 +868,407 @@ fn integrate_split<F: Fn(f64) -> f64>(f: F, c: f64, extra_points: &[f64]) -> f64
         .sum()
 }
 
-/// The Chen likelihood ratio for one SNP/window observation.  The tuple is
-/// `(alternate alleles in pop1, called alleles in pop1, c, pop2 frequency,
-/// variance)` and mirrors `xpclr.methods.chen_likelihood`.
-pub(crate) fn chen_likelihood(data: (usize, usize, f64, f64, f64)) -> f64 {
-    let (xj, nj, c, p2, variance) = data;
+const XPCLR_INT_A: f64 = 0.001;
+const XPCLR_INT_B: f64 = 0.999;
+
+// Symmetric 24-point Gauss-Legendre nodes and weights on [0, 1].
+const GL24_POS_NODES: [f64; 12] = [
+    6.40568928626056300e-02,
+    1.91118867473616311e-01,
+    3.15042679696163397e-01,
+    4.33793507626045127e-01,
+    5.45421471388839563e-01,
+    6.48093651936975546e-01,
+    7.40124191578554358e-01,
+    8.20001985973902947e-01,
+    8.86415527004400960e-01,
+    9.38274552002732798e-01,
+    9.74728555971309474e-01,
+    9.95187219997021311e-01,
+];
+
+const GL24_POS_WEIGHTS: [f64; 12] = [
+    1.27938195346752215e-01,
+    1.25837456346828303e-01,
+    1.21670472927803419e-01,
+    1.15505668053725613e-01,
+    1.07444270115965607e-01,
+    9.76186521041140648e-02,
+    8.61901615319532882e-02,
+    7.33464814110804109e-02,
+    5.92985849154367417e-02,
+    4.42774388174195510e-02,
+    2.85313886289337432e-02,
+    1.23412297999870909e-02,
+];
+
+#[inline]
+fn erf_diff(za: f64, zb: f64) -> f64 {
+    if za > 0.0 && zb > 0.0 {
+        libm::erfc(za) - libm::erfc(zb)
+    } else if za < 0.0 && zb < 0.0 {
+        libm::erfc(-zb) - libm::erfc(-za)
+    } else {
+        libm::erf(zb) - libm::erf(za)
+    }
+}
+
+/// Closed-form integral of `xpclr_pdf_with_constants` over `[0.001, 0.999]`.
+#[inline]
+fn marginal_analytic(c: f64, p2: f64, variance: f64) -> f64 {
+    let std_v = variance.sqrt();
+    let inv_sqrt2_c_std = 1.0 / (std::f64::consts::SQRT_2 * c * std_v);
+    let gauss_pref = std_v / (2.0 * std::f64::consts::PI).sqrt();
+    let mu = c * p2;
+    let mut total = 0.0;
+
+    // Left branch: p in [0.001, min(0.999, c)]
+    let la = XPCLR_INT_A;
+    let lb = XPCLR_INT_B.min(c);
+    if lb > la {
+        let za = (la - mu) * inv_sqrt2_c_std;
+        let zb = (lb - mu) * inv_sqrt2_c_std;
+        let term = 0.5 * (1.0 - p2) * erf_diff(za, zb)
+            + gauss_pref * (libm::exp(-(zb * zb)) - libm::exp(-(za * za)));
+        if term > 0.0 {
+            total += term;
+        }
+    }
+
+    // Right branch: p in [max(0.001, 1 - c), 0.999], shifted u = p + c - 1
+    let ra = XPCLR_INT_A.max(1.0 - c);
+    let rb = XPCLR_INT_B;
+    if rb > ra {
+        let ua = ra + c - 1.0;
+        let ub = rb + c - 1.0;
+        let za = (ua - mu) * inv_sqrt2_c_std;
+        let zb = (ub - mu) * inv_sqrt2_c_std;
+        let term = 0.5 * p2 * erf_diff(za, zb)
+            - gauss_pref * (libm::exp(-(zb * zb)) - libm::exp(-(za * za)));
+        if term > 0.0 {
+            total += term;
+        }
+    }
+
+    total
+}
+
+#[derive(Clone, Copy)]
+struct BranchMode {
+    a: f64,
+    b: f64,
+    p_star: f64,
+    m_star: f64,
+    g_star: f64,
+    h_star: f64,
+}
+
+/// Safeguarded Newton mode-finder for the strictly concave log-integrand of one
+/// XP-CLR branch on `(a, b)`.
+#[inline]
+fn find_branch_mode(
+    a: f64,
+    b: f64,
+    is_right: bool,
+    xj: usize,
+    nj: usize,
+    c: f64,
+    p2: f64,
+    c2_var: f64,
+    log_pref: f64,
+) -> Option<BranchMode> {
+    if !(b > a) {
+        return None;
+    }
+    let span = b - a;
+    let xj_f = xj as f64;
+    let n_minus_x = (nj - xj) as f64;
+    let mu = c * p2;
+    let inv_c2_var = 1.0 / c2_var;
+    let inv_2c2_var = 0.5 * inv_c2_var;
+
+    let p_hat = xj_f / nj as f64;
+    let g_center = if is_right { 1.0 - c + mu } else { mu };
+    let w_bin = (nj as f64) / (p_hat * (1.0 - p_hat)).max(1.0e-4);
+    let mut p = (w_bin * p_hat + inv_c2_var * g_center) / (w_bin + inv_c2_var);
+    let margin = 1.0e-3 * span;
+    p = p.clamp(a + margin, b - margin);
+
+    let mut lo = a;
+    let mut hi = b;
+    for _ in 0..24 {
+        let (w_lin, centered, d_lin) = if is_right {
+            let u = p + c - 1.0;
+            (u, u - mu, 1.0 / u)
+        } else {
+            let u = c - p;
+            (u, p - mu, -1.0 / u)
+        };
+        if w_lin <= 0.0 {
+            p = 0.5 * (lo + hi);
+            continue;
+        }
+        let inv_p = 1.0 / p;
+        let inv_1mp = 1.0 / (1.0 - p);
+        let g = d_lin - centered * inv_c2_var + xj_f * inv_p - n_minus_x * inv_1mp;
+        let h = -(1.0 / (w_lin * w_lin))
+            - inv_c2_var
+            - xj_f * inv_p * inv_p
+            - n_minus_x * inv_1mp * inv_1mp;
+        if g > 0.0 {
+            lo = lo.max(p);
+        } else if g < 0.0 {
+            hi = hi.min(p);
+        } else {
+            break;
+        }
+        if hi - lo <= 1.0e-12 * span.max(1.0e-12) {
+            p = 0.5 * (lo + hi);
+            break;
+        }
+        let step = -g / h;
+        let p_next = p + step;
+        if p_next > lo && p_next < hi {
+            p = p_next;
+            if step.abs() <= 1.0e-12 * span.max(1.0e-12) {
+                break;
+            }
+        } else {
+            p = 0.5 * (lo + hi);
+        }
+    }
+
+    let (w_lin, centered, d_lin) = if is_right {
+        let u = p + c - 1.0;
+        (u, u - mu, 1.0 / u)
+    } else {
+        let u = c - p;
+        (u, p - mu, -1.0 / u)
+    };
+    if w_lin <= 0.0 {
+        return None;
+    }
+    let inv_p = 1.0 / p;
+    let inv_1mp = 1.0 / (1.0 - p);
+    let g = d_lin - centered * inv_c2_var + xj_f * inv_p - n_minus_x * inv_1mp;
+    let h = -(1.0 / (w_lin * w_lin))
+        - inv_c2_var
+        - xj_f * inv_p * inv_p
+        - n_minus_x * inv_1mp * inv_1mp;
+    let mut m_star = log_pref + libm::log(w_lin) - centered * centered * inv_2c2_var;
+    if xj > 0 {
+        m_star += xj_f * libm::log(p);
+    }
+    if xj < nj {
+        m_star += n_minus_x * libm::log1p(-p);
+    }
+    if !m_star.is_finite() {
+        return None;
+    }
+    Some(BranchMode {
+        a,
+        b,
+        p_star: p,
+        m_star,
+        g_star: g,
+        h_star: h,
+    })
+}
+
+/// Evaluate one branch's scaled integral `exp(-ref_max) * int_a^b f(p) dp`
+/// using localized 24-point Gauss-Legendre quadrature around the mode.
+#[inline]
+fn eval_branch_gl24(
+    mode: BranchMode,
+    is_right: bool,
+    xj: usize,
+    nj: usize,
+    c: f64,
+    p2: f64,
+    inv_2c2_var: f64,
+    log_pref: f64,
+    ref_max: f64,
+) -> f64 {
+    const TARGET_DROP: f64 = 26.0;
+    let mu = c * p2;
+    let xj_f = xj as f64;
+    let n_minus_x = (nj - xj) as f64;
+    let log_shift = log_pref - ref_max;
+
+    let log_shifted = |p: f64| -> f64 {
+        let (w_lin, centered) = if is_right {
+            let shifted = p + c - 1.0;
+            (shifted, shifted - mu)
+        } else {
+            (c - p, p - mu)
+        };
+        if w_lin <= 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        let mut lp = log_shift + libm::log(w_lin) - centered * centered * inv_2c2_var;
+        if xj > 0 {
+            lp += xj_f * libm::log(p);
+        }
+        if xj < nj {
+            lp += n_minus_x * libm::log1p(-p);
+        }
+        lp
+    };
+
+    let kappa = (-mode.h_star).max(1.0e-12);
+    let slope_left = mode.g_star.max(0.0);
+    let slope_right = (-mode.g_star).max(0.0);
+    let mut d_left = (2.0 * TARGET_DROP)
+        / (slope_left + (slope_left * slope_left + 2.0 * TARGET_DROP * kappa).sqrt());
+    let mut d_right = (2.0 * TARGET_DROP)
+        / (slope_right + (slope_right * slope_right + 2.0 * TARGET_DROP * kappa).sqrt());
+
+    // Adaptively expand support endpoints when the log-integrand is skewed or
+    // curvature changes rapidly near the boundary (e.g., rare sites alt1=1..4
+    // or gap sites with c < 0.5 near w_lin -> 0).
+    let threshold = (mode.m_star - ref_max) - TARGET_DROP;
+    let mut u = (mode.p_star - d_left).max(mode.a);
+    for _ in 0..12 {
+        if u <= mode.a || log_shifted(u) <= threshold {
+            break;
+        }
+        d_left *= 2.0;
+        u = (mode.p_star - d_left).max(mode.a);
+    }
+    let mut v = (mode.p_star + d_right).min(mode.b);
+    for _ in 0..12 {
+        if v >= mode.b || log_shifted(v) <= threshold {
+            break;
+        }
+        d_right *= 2.0;
+        v = (mode.p_star + d_right).min(mode.b);
+    }
+    if !(v > u) {
+        return 0.0;
+    }
+
+    let eval_gl24_interval = |lo: f64, hi: f64| -> f64 {
+        let mid = 0.5 * (lo + hi);
+        let half = 0.5 * (hi - lo);
+        let mut sum = 0.0;
+        for i in 0..12 {
+            let dx = half * GL24_POS_NODES[i];
+            let w = GL24_POS_WEIGHTS[i];
+            let lp_l = log_shifted(mid - dx);
+            let lp_r = log_shifted(mid + dx);
+            let val_l = if lp_l.is_finite() { libm::exp(lp_l) } else { 0.0 };
+            let val_r = if lp_r.is_finite() { libm::exp(lp_r) } else { 0.0 };
+            sum += w * (val_l + val_r);
+        }
+        half * sum
+    };
+
+    // If the mode is strongly off-center within [u, v], split at p_star so
+    // GL24 nodes resolve both the steep short tail and the long skewed tail.
+    let left_span = mode.p_star - u;
+    let right_span = v - mode.p_star;
+    if left_span > 0.0
+        && right_span > 0.0
+        && left_span.max(right_span) > 3.0 * left_span.min(right_span)
+    {
+        eval_gl24_interval(u, mode.p_star) + eval_gl24_interval(mode.p_star, v)
+    } else {
+        eval_gl24_interval(u, v)
+    }
+}
+
+fn chen_likelihood_gl24_with_log_coeff(
+    xj: usize,
+    nj: usize,
+    c: f64,
+    p2: f64,
+    variance: f64,
+    log_coefficient: f64,
+) -> f64 {
+    if nj == 0 || !c.is_finite() || !p2.is_finite() || variance <= 0.0 {
+        return 0.0;
+    }
+    let c2 = c * c;
+    if c2 == 0.0 {
+        return -1800.0;
+    }
+    let marginal = marginal_analytic(c, p2, variance);
+    if marginal <= 0.0 || !marginal.is_finite() {
+        return -1800.0;
+    }
+    let c2_var = c2 * variance;
+    let inv_2c2_var = 0.5 / c2_var;
+    let log_pref = log_coefficient
+        - 0.5 * libm::log(2.0 * std::f64::consts::PI * variance)
+        - libm::log(c2);
+
+    let left_mode = find_branch_mode(
+        XPCLR_INT_A,
+        XPCLR_INT_B.min(c),
+        false,
+        xj,
+        nj,
+        c,
+        p2,
+        c2_var,
+        log_pref,
+    );
+    let right_mode = find_branch_mode(
+        XPCLR_INT_A.max(1.0 - c),
+        XPCLR_INT_B,
+        true,
+        xj,
+        nj,
+        c,
+        p2,
+        c2_var,
+        log_pref,
+    );
+
+    let max_m_star = match (left_mode, right_mode) {
+        (Some(l), Some(r)) => l.m_star.max(r.m_star),
+        (Some(l), None) => l.m_star,
+        (None, Some(r)) => r.m_star,
+        (None, None) => return -1800.0,
+    };
+
+    let mut scaled_sum = 0.0;
+    if let Some(l) = left_mode {
+        if l.m_star >= max_m_star - 50.0 {
+            scaled_sum +=
+                eval_branch_gl24(l, false, xj, nj, c, p2, inv_2c2_var, log_pref, max_m_star);
+        }
+    }
+    if let Some(r) = right_mode {
+        if r.m_star >= max_m_star - 50.0 {
+            scaled_sum +=
+                eval_branch_gl24(r, true, xj, nj, c, p2, inv_2c2_var, log_pref, max_m_star);
+        }
+    }
+    if scaled_sum <= 0.0 || !scaled_sum.is_finite() {
+        return -1800.0;
+    }
+    let log_integrated = max_m_star + libm::log(scaled_sum);
+    let result = log_integrated - libm::log(marginal);
+    if result.is_finite() {
+        result
+    } else {
+        -1800.0
+    }
+}
+
+fn chen_likelihood_simpson_with_log_coeff(
+    xj: usize,
+    nj: usize,
+    c: f64,
+    p2: f64,
+    variance: f64,
+    log_coefficient: f64,
+) -> f64 {
     if nj == 0 || !c.is_finite() || !p2.is_finite() || variance <= 0.0 {
         return 0.0;
     }
     let sample_frequency = xj as f64 / nj as f64;
-    // The binomial coefficient is independent of the quadrature point.  The
-    // previous implementation recomputed three lgamma values at every
-    // adaptive-Simpson evaluation, which dominated large XP-CLR windows.
-    // Hoisting it preserves the exact arithmetic expression while removing
-    // that redundant work from the hot loop.
-    let log_coefficient = binomial_log_coefficient(xj, nj);
     let c2 = c * c;
     if c2 == 0.0 {
         return -1800.0;
@@ -849,10 +1295,41 @@ pub(crate) fn chen_likelihood(data: (usize, usize, f64, f64, f64)) -> f64 {
     }
 }
 
-fn calculate_xpclr(
-    rows: &[(usize, usize, f64, f64, f64)],
+/// Legacy adaptive-Simpson Chen likelihood, retained for precision verification
+/// and `JANUSX_XPCLR_INTEGRATOR=simpson` A/B comparison.
+#[cfg(test)]
+pub(crate) fn chen_likelihood_simpson(data: (usize, usize, f64, f64, f64)) -> f64 {
+    let (xj, nj, c, p2, variance) = data;
+    let log_coefficient = binomial_log_coefficient(xj, nj);
+    chen_likelihood_simpson_with_log_coeff(xj, nj, c, p2, variance, log_coefficient)
+}
+
+/// The Chen likelihood ratio for one SNP/window observation.  The tuple is
+/// `(alternate alleles in pop1, called alleles in pop1, c, pop2 frequency,
+/// variance)` and mirrors `xpclr.methods.chen_likelihood`.
+#[cfg(test)]
+pub(crate) fn chen_likelihood(data: (usize, usize, f64, f64, f64)) -> f64 {
+    let (xj, nj, c, p2, variance) = data;
+    let log_coefficient = binomial_log_coefficient(xj, nj);
+    chen_likelihood_gl24_with_log_coeff(xj, nj, c, p2, variance, log_coefficient)
+}
+
+#[derive(Clone, Copy)]
+struct XpclrSiteRow {
+    alt1: usize,
+    n1: usize,
+    distance: f64,
+    q2: f64,
+    weight: f64,
+    log_binom_coeff: f64,
+    null_likelihood: f64,
+}
+
+fn calculate_xpclr_rows(
+    rows: &[XpclrSiteRow],
     omega: f64,
     null_likelihood: f64,
+    use_simpson: bool,
 ) -> (f64, f64, f64) {
     if rows.is_empty() || !omega.is_finite() || omega < 0.0 || !null_likelihood.is_finite() {
         return (f64::NAN, f64::NAN, f64::NAN);
@@ -863,10 +1340,33 @@ fn calculate_xpclr(
     // grid.  It is supplied by the caller after being cached once per site.
     for &selection in SELECTION_COEFFICIENTS.iter().skip(1) {
         let mut likelihood = 0.0;
-        for &(alt1, n1, distance, q2, weight) in rows {
-            let variance = omega * q2 * (1.0 - q2);
-            let c = determine_c(distance, selection);
-            likelihood += weight * chen_likelihood((alt1, n1, c, q2, variance));
+        for row in rows {
+            let c = determine_c(row.distance, selection);
+            let site_lik = if c == 1.0 {
+                row.null_likelihood
+            } else {
+                let variance = omega * row.q2 * (1.0 - row.q2);
+                if use_simpson {
+                    chen_likelihood_simpson_with_log_coeff(
+                        row.alt1,
+                        row.n1,
+                        c,
+                        row.q2,
+                        variance,
+                        row.log_binom_coeff,
+                    )
+                } else {
+                    chen_likelihood_gl24_with_log_coeff(
+                        row.alt1,
+                        row.n1,
+                        c,
+                        row.q2,
+                        variance,
+                        row.log_binom_coeff,
+                    )
+                }
+            };
+            likelihood += row.weight * site_lik;
         }
         if likelihood > maximum_likelihood {
             maximum_likelihood = likelihood;
@@ -878,6 +1378,33 @@ fn calculate_xpclr(
         }
     }
     (maximum_likelihood, null_likelihood, maximum_selection)
+}
+
+#[cfg(test)]
+fn calculate_xpclr(
+    rows: &[(usize, usize, f64, f64, f64)],
+    omega: f64,
+    null_likelihood: f64,
+) -> (f64, f64, f64) {
+    let site_rows = rows
+        .iter()
+        .map(|&(alt1, n1, distance, q2, weight)| {
+            let log_binom_coeff = binomial_log_coefficient(alt1, n1);
+            let variance = omega * q2 * (1.0 - q2);
+            let site_null =
+                chen_likelihood_gl24_with_log_coeff(alt1, n1, 1.0, q2, variance, log_binom_coeff);
+            XpclrSiteRow {
+                alt1,
+                n1,
+                distance,
+                q2,
+                weight,
+                log_binom_coeff,
+                null_likelihood: site_null,
+            }
+        })
+        .collect::<Vec<_>>();
+    calculate_xpclr_rows(&site_rows, omega, null_likelihood, false)
 }
 
 #[inline]
@@ -977,7 +1504,7 @@ fn determine_weights_flat(
         .collect()
 }
 
-fn determine_weights_for_sites(sites: &[SiteCounts], ld_cutoff: f64) -> Vec<f64> {
+fn determine_weights_scalar(sites: &[SiteCounts], ld_cutoff: f64) -> Vec<f64> {
     let mut highly_correlated = vec![0usize; sites.len()];
     for lhs in 0..sites.len() {
         for rhs in lhs + 1..sites.len() {
@@ -994,6 +1521,156 @@ fn determine_weights_for_sites(sites: &[SiteCounts], ld_cutoff: f64) -> Vec<f64>
         .into_iter()
         .map(|count| 1.0 / (1.0 + count as f64))
         .collect()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[derive(Default)]
+struct LdScratch {
+    z: Vec<f32>,
+    gram: Vec<f32>,
+    valid_indices: Vec<usize>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+thread_local! {
+    static LD_SCRATCH: std::cell::RefCell<LdScratch> = std::cell::RefCell::new(LdScratch::default());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn determine_weights_syrk(sites: &[SiteCounts], ld_cutoff: f64) -> Vec<f64> {
+    let m = sites.len();
+    if m == 0 {
+        return Vec::new();
+    }
+    if m == 1 {
+        return vec![1.0];
+    }
+    let n = sites[0].dosages.len();
+    if n == 0
+        || m < 8
+        || m > crate::blas::CblasInt::MAX as usize
+        || n > crate::blas::CblasInt::MAX as usize
+        || sites.iter().any(|site| site.dosages.len() != n)
+    {
+        return determine_weights_scalar(sites, ld_cutoff);
+    }
+
+    let n_f = n as f64;
+    let mut highly_correlated = vec![m - 1; m];
+
+    LD_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.valid_indices.clear();
+        let z_cap_needed = n.saturating_mul(m);
+        if scratch.z.len() < z_cap_needed {
+            scratch.z.resize(z_cap_needed, 0.0_f32);
+        }
+
+        for (site_idx, site) in sites.iter().enumerate() {
+            let mut sx = 0.0_f64;
+            let mut sxx = 0.0_f64;
+            for &raw in &site.dosages {
+                // Match scikit-allel's to_n_alt(fill=0): missing calls (-1) -> 0.
+                let x = raw.max(0) as f64;
+                sx += x;
+                sxx += x * x;
+            }
+            let var = sxx - sx * sx / n_f;
+            if var <= 0.0 {
+                continue;
+            }
+            let mean = sx / n_f;
+            let inv_std = var.sqrt().recip();
+            let col_idx = scratch.valid_indices.len();
+            scratch.valid_indices.push(site_idx);
+            let dst = &mut scratch.z[col_idx * n..(col_idx + 1) * n];
+            for (slot, &raw) in dst.iter_mut().zip(site.dosages.iter()) {
+                *slot = ((raw.max(0) as f64 - mean) * inv_std) as f32;
+            }
+        }
+
+        let m_valid = scratch.valid_indices.len();
+        let n_deg = m - m_valid;
+        for &orig_idx in &scratch.valid_indices {
+            highly_correlated[orig_idx] = n_deg;
+        }
+
+        if m_valid < 2 {
+            return;
+        }
+
+        let gram_needed = m_valid * m_valid;
+        if scratch.gram.len() < gram_needed {
+            scratch.gram.resize(gram_needed, 0.0_f32);
+        }
+        // Compute upper triangle of R = Z^T Z via BLAS SSYRK (column-major).
+        unsafe {
+            crate::blas::cblas_ssyrk_dispatch(
+                crate::blas::CBLAS_COL_MAJOR,
+                crate::blas::CBLAS_UPPER,
+                crate::blas::CBLAS_TRANS,
+                m_valid as crate::blas::CblasInt,
+                n as crate::blas::CblasInt,
+                1.0_f32,
+                scratch.z.as_ptr(),
+                n as crate::blas::CblasInt,
+                0.0_f32,
+                scratch.gram.as_mut_ptr(),
+                m_valid as crate::blas::CblasInt,
+            );
+        }
+
+        // Verify pairs near the ld_cutoff decision boundary in exact f64 so
+        // single-precision accumulation never flips a threshold comparison.
+        let eps = (1.0e-4_f64).max(1.0e-5 * n_f.sqrt());
+        let hi_thresh = ld_cutoff + eps;
+        let lo_thresh = ld_cutoff - eps;
+        for col in 1..m_valid {
+            let col_offset = col * m_valid;
+            let orig_col = scratch.valid_indices[col];
+            for row in 0..col {
+                let r = scratch.gram[row + col_offset] as f64;
+                let r2 = r * r;
+                let above_cutoff = if r2 > hi_thresh {
+                    true
+                } else if r2 < lo_thresh {
+                    false
+                } else {
+                    let orig_row = scratch.valid_indices[row];
+                    rogers_huff_r_squared(&sites[orig_row].dosages, &sites[orig_col].dosages)
+                        .map(|exact_r2| exact_r2 > ld_cutoff)
+                        .unwrap_or(true)
+                };
+                if above_cutoff {
+                    let orig_row = scratch.valid_indices[row];
+                    highly_correlated[orig_row] += 1;
+                    highly_correlated[orig_col] += 1;
+                }
+            }
+        }
+    });
+
+    highly_correlated
+        .into_iter()
+        .map(|count| 1.0 / (1.0 + count as f64))
+        .collect()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn determine_weights_syrk(sites: &[SiteCounts], ld_cutoff: f64) -> Vec<f64> {
+    determine_weights_scalar(sites, ld_cutoff)
+}
+
+fn determine_weights_for_sites(
+    sites: &[SiteCounts],
+    ld_cutoff: f64,
+    use_scalar_ld: bool,
+) -> Vec<f64> {
+    if use_scalar_ld {
+        determine_weights_scalar(sites, ld_cutoff)
+    } else {
+        determine_weights_syrk(sites, ld_cutoff)
+    }
 }
 
 fn read_fam(path: &str) -> Result<Vec<FamSample>, String> {
@@ -2230,6 +2907,9 @@ fn compute_window_work(
     ld_cutoff: f64,
     minsnps: usize,
     chrom: &str,
+    use_simpson: bool,
+    use_scalar_ld: bool,
+    profile: Option<&XpclrProfileStats>,
 ) -> RawWindowResult {
     let n_snps = work.sites.len();
     let n_snps_avail = work.n_snps_avail;
@@ -2256,19 +2936,24 @@ fn compute_window_work(
         .map(|site| site.genetic_distance)
         .sum::<f64>()
         / work.sites.len() as f64;
-    let weights = determine_weights_for_sites(&work.sites, ld_cutoff);
+    let t_ld = profile.map(|_| Instant::now());
+    let weights = determine_weights_for_sites(&work.sites, ld_cutoff, use_scalar_ld);
+    if let (Some(p), Some(t0)) = (profile, t_ld) {
+        p.ld_weights_ns
+            .fetch_add(t0.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
+    }
     let rows = work
         .sites
         .iter()
         .zip(weights.iter().copied())
-        .map(|(site, weight)| {
-            (
-                site.alt1,
-                site.calls1 * 2,
-                (site.genetic_distance - mean_gdist).abs(),
-                site.q2,
-                weight,
-            )
+        .map(|(site, weight)| XpclrSiteRow {
+            alt1: site.alt1,
+            n1: site.calls1 * 2,
+            distance: (site.genetic_distance - mean_gdist).abs(),
+            q2: site.q2,
+            weight,
+            log_binom_coeff: site.log_binom_coeff,
+            null_likelihood: site.null_likelihood,
         })
         .collect::<Vec<_>>();
     let null_l = work
@@ -2277,7 +2962,15 @@ fn compute_window_work(
         .zip(weights.iter())
         .map(|(site, &weight)| weight * site.null_likelihood)
         .sum::<f64>();
-    let (model_l, _, sel_coef) = calculate_xpclr(&rows, omega, null_l);
+    let t_lik = profile.map(|_| Instant::now());
+    let (model_l, _, sel_coef) = calculate_xpclr_rows(&rows, omega, null_l, use_simpson);
+    if let (Some(p), Some(t0)) = (profile, t_lik) {
+        p.model_likelihood_ns
+            .fetch_add(t0.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
+        p.windows_evaluated.fetch_add(1, AtomicOrdering::Relaxed);
+        p.total_window_snps
+            .fetch_add(n_snps, AtomicOrdering::Relaxed);
+    }
     RawWindowResult {
         chrom: chrom.to_string(),
         start: work.start,
@@ -2305,6 +2998,7 @@ fn scan_site_counts(
     omega: Option<f64>,
     decode_dosages: bool,
     alt_is_11: bool,
+    use_simpson: bool,
 ) -> Result<Option<SiteCounts>, String> {
     let (alt1, calls1) = count_population_bitwise(row, n_samples, pop1_mask, alt_is_11);
     let (alt2, calls2) = count_population_bitwise(row, n_samples, pop2_mask, alt_is_11);
@@ -2328,10 +3022,19 @@ fn scan_site_counts(
     } else {
         bim.pos as f64 * rrate
     };
-    let null_likelihood = omega.map(|omega| {
+    let (log_binom_coeff, null_likelihood) = if let Some(omega) = omega {
+        let n1 = calls1 * 2;
+        let log_coeff = binomial_log_coefficient(alt1, n1);
         let variance = omega * q2 * (1.0 - q2);
-        chen_likelihood((alt1, calls1 * 2, 1.0, q2, variance))
-    });
+        let null_lik = if use_simpson {
+            chen_likelihood_simpson_with_log_coeff(alt1, n1, 1.0, q2, variance, log_coeff)
+        } else {
+            chen_likelihood_gl24_with_log_coeff(alt1, n1, 1.0, q2, variance, log_coeff)
+        };
+        (log_coeff, Some(null_lik))
+    } else {
+        (f64::NAN, None)
+    };
     let dosages = if decode_dosages {
         let mut dosages = vec![0i8; pop2_indices.len()];
         decode_population_into(row, pop2_indices, &mut dosages, alt_is_11);
@@ -2345,6 +3048,7 @@ fn scan_site_counts(
         calls1,
         q2,
         genetic_distance,
+        log_binom_coeff,
         null_likelihood: null_likelihood.unwrap_or(f64::NAN),
         dosages,
     }))
@@ -2364,6 +3068,7 @@ fn scan_block_sites(
     omega: Option<f64>,
     decode_dosages: bool,
     alt_is_11: bool,
+    use_simpson: bool,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> Vec<Result<Option<SiteCounts>, String>> {
     debug_assert_eq!(block_payload.len(), block_sites.len() * bytes_per_snp);
@@ -2386,6 +3091,7 @@ fn scan_block_sites(
                     omega,
                     decode_dosages,
                     alt_is_11,
+                    use_simpson,
                 )
             })
             .collect::<Vec<_>>()
@@ -2413,10 +3119,11 @@ fn finish_xpclr_chrom_pipeline(
     minsnps: usize,
     chrom: &str,
     output: &str,
+    profile: Option<&Arc<XpclrProfileStats>>,
 ) -> Result<(usize, usize), String> {
     if let Some(mut accumulator) = accumulator.take() {
         for work in accumulator.finish(max_pos, window, step, maxsnps, sample_seed, chrom_idx) {
-            pipeline.submit(pool, work, omega, ld_cutoff, minsnps, chrom, spool)?;
+            pipeline.submit(pool, work, omega, ld_cutoff, minsnps, chrom, spool, profile)?;
         }
     }
     pipeline.drain_all(spool)?;
@@ -2469,6 +3176,11 @@ fn run_xpclr(
     if !rrate.is_finite() || rrate < 0.0 {
         return Err("rrate must be finite and non-negative".to_string());
     }
+    let profile_enabled = xpclr_profile_enabled();
+    let use_simpson = xpclr_use_simpson();
+    let use_scalar_ld = xpclr_use_scalar_ld();
+    let t_total = profile_enabled.then(Instant::now);
+    let profile_stats = profile_enabled.then(|| Arc::new(XpclrProfileStats::default()));
     let requested_map_unit = MapUnit::parse(map_unit)?;
     let mut input = open_bed(prefix)?;
     if input.n_samples != input.fam.len() {
@@ -2532,6 +3244,11 @@ fn run_xpclr(
         emit_progress_callback(progress_callback, 0, 0, scan_sites)?;
     }
 
+    let setup_ns = t_total.map_or(0, |t| t.elapsed().as_nanos() as u64);
+    let t_pass1 = profile_enabled.then(Instant::now);
+    let mut pass1_io_ns = 0u64;
+    let mut pass1_scan_ns = 0u64;
+
     // Pass 1: stream BIM/PVAR + BED/PGEN once to estimate the global omega.
     // No per-site metadata or window index is retained.
     let mut bim_reader = XpclrVariantReader::open(
@@ -2550,6 +3267,7 @@ fn run_xpclr(
     while block_start < scan_sites {
         let block_len = (scan_sites - block_start).min(XPCLR_BLOCK_SITES);
         let abs_start = scan_plan.site_start + block_start;
+        let t_io = profile_enabled.then(Instant::now);
         let mut block_payload = vec![0u8; block_len * input.bytes_per_snp];
         let got = input
             .reader
@@ -2566,6 +3284,10 @@ fn run_xpclr(
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
+        if let Some(t) = t_io {
+            pass1_io_ns += t.elapsed().as_nanos() as u64;
+        }
+        let t_scan = profile_enabled.then(Instant::now);
         let block_results = scan_block_sites(
             &block_payload,
             input.bytes_per_snp,
@@ -2580,8 +3302,12 @@ fn run_xpclr(
             None,
             false,
             input.is_pgen,
+            false,
             Some(&pool),
         );
+        if let Some(t) = t_scan {
+            pass1_scan_ns += t.elapsed().as_nanos() as u64;
+        }
         for (bim, result) in block_sites.iter().zip(block_results) {
             let Some(site) = result? else { continue };
             if pass1_chrom_set.insert(bim.chrom.clone()) {
@@ -2628,12 +3354,18 @@ fn run_xpclr(
         }
     }
     let omega = omega_sum / omega_sites as f64;
+    let pass1_ns = t_pass1.map_or(0, |t| t.elapsed().as_nanos() as u64);
 
     if progress_callback.is_some() {
         emit_progress_callback(progress_callback, 0, scan_sites, scan_sites)?;
         emit_progress_callback(progress_callback, 1, 0, scan_sites)?;
         next_progress = progress_step;
     }
+    let t_pass2 = profile_enabled.then(Instant::now);
+    let mut pass2_io_ns = 0u64;
+    let mut pass2_scan_ns = 0u64;
+    let mut pass2_submit_ns = 0u64;
+    let mut pass2_drain_ns = 0u64;
 
     let output_path = Path::new(output);
     if let Some(parent) = output_path
@@ -2651,8 +3383,11 @@ fn run_xpclr(
         // graph.  The producer can continue decoding while workers calculate;
         // once the bound is reached it drains one completed result, which is
         // both backpressure and dynamic scheduling for uneven windows.
+        // Force single-threaded BLAS inside Rayon window workers to prevent
+        // nested thread oversubscription across Accelerate / OpenBLAS.
+        let _blas_guard = (!use_scalar_ld).then(|| crate::blas::BlasThreadGuard::enter(1));
         let max_in_flight = effective_threads.saturating_mul(4).max(32);
-        let mut pipeline = XpclrWindowPipeline::new(max_in_flight);
+        let mut pipeline = XpclrWindowPipeline::new(max_in_flight, use_simpson, use_scalar_ld);
         let mut valid = 0usize;
         let mut total_windows = 0usize;
         let mut bim_reader = XpclrVariantReader::open(
@@ -2676,6 +3411,7 @@ fn run_xpclr(
         while block_start < scan_sites {
             let block_len = (scan_sites - block_start).min(XPCLR_BLOCK_SITES);
             let abs_start = scan_plan.site_start + block_start;
+            let t_io = profile_enabled.then(Instant::now);
             let mut block_payload = vec![0u8; block_len * input.bytes_per_snp];
             let got = input
                 .reader
@@ -2692,6 +3428,10 @@ fn run_xpclr(
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
+            if let Some(t) = t_io {
+                pass2_io_ns += t.elapsed().as_nanos() as u64;
+            }
+            let t_scan = profile_enabled.then(Instant::now);
             let block_results = scan_block_sites(
                 &block_payload,
                 input.bytes_per_snp,
@@ -2706,8 +3446,13 @@ fn run_xpclr(
                 Some(omega),
                 true,
                 input.is_pgen,
+                use_simpson,
                 Some(&pool),
             );
+            if let Some(t) = t_scan {
+                pass2_scan_ns += t.elapsed().as_nanos() as u64;
+            }
+            let t_submit = profile_enabled.then(Instant::now);
             for (bim, result) in block_sites.into_iter().zip(block_results) {
                 let Some(site) = result? else { continue };
                 let site_chrom = bim.chrom.clone();
@@ -2734,6 +3479,7 @@ fn run_xpclr(
                             minsnps,
                             &chrom,
                             output,
+                            profile_stats.as_ref(),
                         )?;
                         total_windows += count;
                         valid += chrom_valid;
@@ -2785,8 +3531,12 @@ fn run_xpclr(
                         spool.as_mut().ok_or_else(|| {
                             "internal XP-CLR error: missing chromosome spool".to_string()
                         })?,
+                        profile_stats.as_ref(),
                     )?;
                 }
+            }
+            if let Some(t) = t_submit {
+                pass2_submit_ns += t.elapsed().as_nanos() as u64;
             }
             if progress_callback.is_some()
                 && (block_start + block_len >= next_progress
@@ -2816,6 +3566,7 @@ fn run_xpclr(
             let mut chrom_spool = spool
                 .take()
                 .ok_or_else(|| "internal XP-CLR error: missing chromosome spool".to_string())?;
+            let t_drain = profile_enabled.then(Instant::now);
             let (count, chrom_valid) = finish_xpclr_chrom_pipeline(
                 &mut pipeline,
                 &pool,
@@ -2833,13 +3584,18 @@ fn run_xpclr(
                 minsnps,
                 &chrom,
                 output,
+                profile_stats.as_ref(),
             )?;
+            if let Some(t) = t_drain {
+                pass2_drain_ns += t.elapsed().as_nanos() as u64;
+            }
             total_windows += count;
             valid += chrom_valid;
         }
         (total_windows, valid)
     };
     writer.flush().map_err(|e| format!("{output}: {e}"))?;
+    let pass2_ns = t_pass2.map_or(0, |t| t.elapsed().as_nanos() as u64);
 
     if let Some(gmap) = map.as_ref() {
         let exact = map_counters.exact.load(AtomicOrdering::Relaxed);
@@ -2927,6 +3683,46 @@ fn run_xpclr(
 
     if progress_callback.is_some() {
         emit_progress_callback(progress_callback, 1, scan_sites, scan_sites)?;
+    }
+    if let (Some(t0), Some(stats)) = (t_total, profile_stats.as_ref()) {
+        let total_s = t0.elapsed().as_secs_f64();
+        let setup_s = setup_ns as f64 / 1e9;
+        let pass1_s = pass1_ns as f64 / 1e9;
+        let pass1_io_s = pass1_io_ns as f64 / 1e9;
+        let pass1_scan_s = pass1_scan_ns as f64 / 1e9;
+        let pass2_s = pass2_ns as f64 / 1e9;
+        let pass2_io_s = pass2_io_ns as f64 / 1e9;
+        let pass2_scan_s = pass2_scan_ns as f64 / 1e9;
+        let pass2_submit_s = pass2_submit_ns as f64 / 1e9;
+        let pass2_drain_s = pass2_drain_ns as f64 / 1e9;
+        let ld_cpu_s = stats.ld_weights_ns.load(AtomicOrdering::Relaxed) as f64 / 1e9;
+        let lik_cpu_s = stats.model_likelihood_ns.load(AtomicOrdering::Relaxed) as f64 / 1e9;
+        let eval_win = stats.windows_evaluated.load(AtomicOrdering::Relaxed);
+        let total_win_snps = stats.total_window_snps.load(AtomicOrdering::Relaxed);
+        let avg_snps = if eval_win > 0 {
+            total_win_snps as f64 / eval_win as f64
+        } else {
+            0.0
+        };
+        let worker_total_cpu_s = ld_cpu_s + lik_cpu_s;
+        let ld_pct = if worker_total_cpu_s > 0.0 {
+            100.0 * ld_cpu_s / worker_total_cpu_s
+        } else {
+            0.0
+        };
+        let lik_pct = if worker_total_cpu_s > 0.0 {
+            100.0 * lik_cpu_s / worker_total_cpu_s
+        } else {
+            0.0
+        };
+        let integrator = if use_simpson { "simpson" } else { "gl24" };
+        let ld_mode = if use_scalar_ld { "scalar" } else { "syrk" };
+        eprintln!(
+            "[xpclr-profile] integrator={integrator} ld={ld_mode} | total={total_s:.3}s | setup+map={setup_s:.3}s | pass1={pass1_s:.3}s (io={pass1_io_s:.3}s, scan={pass1_scan_s:.3}s) | pass2={pass2_s:.3}s (io={pass2_io_s:.3}s, scan+nullL+decode={pass2_scan_s:.3}s, submit/backpressure={pass2_submit_s:.3}s, final_drain+spool={pass2_drain_s:.3}s)"
+        );
+        eprintln!(
+            "[xpclr-profile] workers(threads={effective_threads}, eval_windows={eval_win}/{total_windows}, avg_snps={avg_snps:.1}): ld_cpu={ld_cpu_s:.3}s ({ld_pct:.1}%), model_lik_cpu={lik_cpu_s:.3}s ({lik_pct:.1}%), sum_cpu={worker_total_cpu_s:.3}s"
+        );
     }
     Ok((total_windows, valid))
 }
@@ -3050,6 +3846,7 @@ mod tests {
             calls1: 4,
             q2: 0.25,
             genetic_distance: pos as f64,
+            log_binom_coeff: 0.0,
             null_likelihood: -1.0,
             dosages: vec![0, 1],
         };
@@ -3782,5 +4579,311 @@ mod tests {
         assert!((g_end - 0.5).abs() < 1e-12, "g_end={g_end}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn high_order_branch_integral(
+        a: f64,
+        b: f64,
+        is_right: bool,
+        xj: usize,
+        nj: usize,
+        c: f64,
+        p2: f64,
+        c2_var: f64,
+        log_pref: f64,
+        ref_max: f64,
+    ) -> f64 {
+        if !(b > a) {
+            return 0.0;
+        }
+        let mu = c * p2;
+        let inv_2c2_var = 0.5 / c2_var;
+        let xj_f = xj as f64;
+        let n_minus_x = (nj - xj) as f64;
+        let log_shift = log_pref - ref_max;
+        let mode = super::find_branch_mode(a, b, is_right, xj, nj, c, p2, c2_var, log_pref);
+        let p_star = mode.map(|m| m.p_star).unwrap_or(0.5 * (a + b));
+
+        let mut knots = vec![a, b, p_star];
+        let mut step = 1.0e-6_f64;
+        while step < 1.0 {
+            let pl = p_star - step;
+            let pr = p_star + step;
+            if pl > a {
+                knots.push(pl);
+            }
+            if pr < b {
+                knots.push(pr);
+            }
+            step *= 2.0;
+        }
+        knots.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        knots.dedup_by(|x, y| (*x - *y).abs() < 1.0e-15);
+
+        let eval_point = |p: f64| -> f64 {
+            let (w_lin, centered) = if is_right {
+                let shifted = p + c - 1.0;
+                (shifted, shifted - mu)
+            } else {
+                (c - p, p - mu)
+            };
+            if w_lin <= 0.0 {
+                return 0.0;
+            }
+            let mut lp = log_shift + libm::log(w_lin) - centered * centered * inv_2c2_var;
+            if xj > 0 {
+                lp += xj_f * libm::log(p);
+            }
+            if xj < nj {
+                lp += n_minus_x * libm::log1p(-p);
+            }
+            if lp.is_finite() {
+                libm::exp(lp)
+            } else {
+                0.0
+            }
+        };
+
+        let mut total = 0.0;
+        for pair in knots.windows(2) {
+            let mid = 0.5 * (pair[0] + pair[1]);
+            let half = 0.5 * (pair[1] - pair[0]);
+            let mut sum = 0.0;
+            for i in 0..12 {
+                let dx = half * super::GL24_POS_NODES[i];
+                let w = super::GL24_POS_WEIGHTS[i];
+                sum += w * (eval_point(mid - dx) + eval_point(mid + dx));
+            }
+            total += half * sum;
+        }
+        total
+    }
+
+    fn chen_likelihood_reference_gl(data: (usize, usize, f64, f64, f64)) -> f64 {
+        let (xj, nj, c, p2, variance) = data;
+        let log_coeff = super::binomial_log_coefficient(xj, nj);
+        let c2 = c * c;
+        let marginal = super::marginal_analytic(c, p2, variance);
+        let c2_var = c2 * variance;
+        let log_pref = log_coeff
+            - 0.5 * libm::log(2.0 * std::f64::consts::PI * variance)
+            - libm::log(c2);
+        let l_mode = super::find_branch_mode(
+            super::XPCLR_INT_A,
+            super::XPCLR_INT_B.min(c),
+            false,
+            xj,
+            nj,
+            c,
+            p2,
+            c2_var,
+            log_pref,
+        );
+        let r_mode = super::find_branch_mode(
+            super::XPCLR_INT_A.max(1.0 - c),
+            super::XPCLR_INT_B,
+            true,
+            xj,
+            nj,
+            c,
+            p2,
+            c2_var,
+            log_pref,
+        );
+        let max_m = match (l_mode, r_mode) {
+            (Some(l), Some(r)) => l.m_star.max(r.m_star),
+            (Some(l), None) => l.m_star,
+            (None, Some(r)) => r.m_star,
+            (None, None) => return -1800.0,
+        };
+        let scaled = high_order_branch_integral(
+            super::XPCLR_INT_A,
+            super::XPCLR_INT_B.min(c),
+            false,
+            xj,
+            nj,
+            c,
+            p2,
+            c2_var,
+            log_pref,
+            max_m,
+        ) + high_order_branch_integral(
+            super::XPCLR_INT_A.max(1.0 - c),
+            super::XPCLR_INT_B,
+            true,
+            xj,
+            nj,
+            c,
+            p2,
+            c2_var,
+            log_pref,
+            max_m,
+        );
+        max_m + libm::log(scaled) - libm::log(marginal)
+    }
+
+    #[test]
+    fn xpclr_gl24_matches_simpson_and_analytic_marginal() {
+        let simpson_cases = [
+            (2usize, 8usize, 1.0f64, 0.25f64, 0.03125 * 0.25),
+            (0, 20, 0.75, 0.2, 0.05 * 0.2 * 0.8),
+            (20, 20, 0.8, 0.85, 0.05 * 0.85 * 0.15),
+            (120, 400, 0.5, 0.3, 0.04 * 0.3 * 0.7),
+            (250, 500, 0.99, 0.5, 0.02 * 0.25),
+            (5, 500, 0.1, 0.05, 0.08 * 0.05 * 0.95),
+            (495, 500, 0.1, 0.95, 0.08 * 0.95 * 0.05),
+            (1500, 3000, 0.65, 0.45, 0.03 * 0.45 * 0.55),
+            (3000, 3000, 0.95, 0.9, 0.02 * 0.9 * 0.1),
+        ];
+        for &(xj, nj, c, p2, variance) in &simpson_cases {
+            let c2 = c * c;
+            let normalizer = (2.0 * std::f64::consts::PI * variance).sqrt().recip();
+            let denominator = 2.0 * c2 * variance;
+            let m_simpson = super::integrate_split(
+                |p| super::xpclr_pdf_with_constants(p, c, p2, c2, normalizer, denominator),
+                c,
+                &[],
+            );
+            let m_analytic = super::marginal_analytic(c, p2, variance);
+            assert!(
+                (m_analytic - m_simpson).abs() <= 1.0e-8 * m_simpson.abs().max(1.0),
+                "marginal mismatch for {:?}: analytic={m_analytic}, simpson={m_simpson}",
+                (xj, nj, c, p2, variance)
+            );
+
+            let lik_gl24 = chen_likelihood((xj, nj, c, p2, variance));
+            let lik_simpson = super::chen_likelihood_simpson((xj, nj, c, p2, variance));
+            assert!(
+                (lik_gl24 - lik_simpson).abs() < 1.0e-5,
+                "likelihood mismatch for {:?}: gl24={lik_gl24}, simpson={lik_simpson}",
+                (xj, nj, c, p2, variance)
+            );
+        }
+
+        // Narrow right-tail case where legacy adaptive Simpson misses [0.98, 0.999].
+        // Compare marginal_analytic against exact scipy.integrate.quad reference and
+        // GL24 likelihood against the composite high-order log-domain reference.
+        let narrow_case = (1usize, 3000usize, 0.02f64, 0.01f64, 0.05 * 0.01 * 0.99);
+        let m_analytic = super::marginal_analytic(narrow_case.2, narrow_case.3, narrow_case.4);
+        let m_scipy_ref = 0.04873249001468007;
+        assert!(
+            (m_analytic - m_scipy_ref).abs() < 1.0e-12,
+            "narrow marginal mismatch: analytic={m_analytic}, ref={m_scipy_ref}"
+        );
+        let lik_narrow = chen_likelihood(narrow_case);
+        let lik_narrow_ref = chen_likelihood_reference_gl(narrow_case);
+        assert!(
+            (lik_narrow - lik_narrow_ref).abs() < 1.0e-10,
+            "narrow likelihood mismatch: gl24={lik_narrow}, ref={lik_narrow_ref}"
+        );
+
+        // Regression cases for skewed/boundary-adjacent rare sites and c < 0.5 gap sites.
+        let hard_cases = [
+            (3usize, 2442usize, 1.0f64, 0.01f64, 0.05 * 0.01 * 0.99),
+            (1181, 2442, 0.25855, 0.48, 0.05 * 0.48 * 0.52),
+            (1500, 3000, 0.2, 0.4, 0.05 * 0.4 * 0.6),
+        ];
+        for &case in &hard_cases {
+            let lik_gl24 = chen_likelihood(case);
+            let lik_ref = chen_likelihood_reference_gl(case);
+            assert!(
+                (lik_gl24 - lik_ref).abs() < 1.0e-10,
+                "hard case mismatch for {case:?}: gl24={lik_gl24}, ref={lik_ref}"
+            );
+        }
+
+        // Sign-preservation check on rare site (1/2442) at c=0.99999 vs c=1.0.
+        let p2_rare = 0.01;
+        let var_rare = 0.05 * p2_rare * (1.0 - p2_rare);
+        let d_gl24 = chen_likelihood((1, 2442, 0.99999, p2_rare, var_rare))
+            - chen_likelihood((1, 2442, 1.0, p2_rare, var_rare));
+        let d_ref = chen_likelihood_reference_gl((1, 2442, 0.99999, p2_rare, var_rare))
+            - chen_likelihood_reference_gl((1, 2442, 1.0, p2_rare, var_rare));
+        assert!(
+            (d_gl24 - d_ref).abs() < 1.0e-12 && d_gl24.signum() == d_ref.signum(),
+            "rare-site delta mismatch: gl24={d_gl24:.6e}, ref={d_ref:.6e}"
+        );
+    }
+
+    #[test]
+    fn xpclr_syrk_ld_weights_match_scalar_with_missing_monomorphic_and_boundary_pairs() {
+        let make_site = |pos: i64, dosages: Vec<i8>| super::SiteCounts {
+            pos,
+            alt1: 10,
+            calls1: 20,
+            q2: 0.25,
+            genetic_distance: pos as f64 * 1e-8,
+            log_binom_coeff: 0.0,
+            null_likelihood: -1.0,
+            dosages,
+        };
+
+        let n = 160usize;
+        let mut sites = Vec::new();
+
+        // 0: all-missing (degenerate -> variance 0 after fill=0)
+        sites.push(make_site(100, vec![-1; n]));
+        // 1: monomorphic 2 (degenerate -> variance 0)
+        sites.push(make_site(200, vec![2; n]));
+
+        // 2..5: perfectly correlated block with missing calls (-1 treated as 0)
+        let mut base = vec![0i8; n];
+        for i in 0..n {
+            base[i] = match i % 7 {
+                0 => -1,
+                1 | 2 => 1,
+                3 => 2,
+                _ => 0,
+            };
+        }
+        sites.push(make_site(300, base.clone()));
+        let mut inverted = vec![0i8; n];
+        for i in 0..n {
+            inverted[i] = 2 - base[i].max(0);
+        }
+        sites.push(make_site(400, inverted));
+        // Near-identical copy differing at 1 sample (r^2 very close to 0.95..0.99)
+        let mut near_copy = base.clone();
+        near_copy[5] = 2;
+        sites.push(make_site(500, near_copy));
+        let mut near_copy2 = base.clone();
+        near_copy2[5] = 2;
+        near_copy2[12] = 1;
+        near_copy2[19] = 2;
+        sites.push(make_site(600, near_copy2));
+
+        // 6..35: deterministic pseudo-random sites with missing values
+        let mut state: u64 = 0x5EED_CAFE_1234_5678;
+        for k in 0..30usize {
+            let mut d = Vec::with_capacity(n);
+            for _ in 0..n {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let v = match (state >> 60) & 0x7 {
+                    0 => -1,
+                    1 | 2 => 1,
+                    3 => 2,
+                    _ => 0,
+                };
+                d.push(v);
+            }
+            sites.push(make_site(1000 + k as i64 * 100, d));
+        }
+
+        // Test across multiple cutoffs, including exact pair r^2 values right on
+        // the decision boundary to exercise f64 boundary refinement.
+        let mut cutoffs = vec![0.0, 0.25, 0.5, 0.95, 0.99];
+        if let Some(exact_r2) = super::rogers_huff_r_squared(&sites[2].dosages, &sites[5].dosages) {
+            cutoffs.push(exact_r2);
+            cutoffs.push(exact_r2 - 1.0e-7);
+            cutoffs.push(exact_r2 + 1.0e-7);
+        }
+        for cutoff in cutoffs {
+            let w_scalar = super::determine_weights_scalar(&sites, cutoff);
+            let w_syrk = super::determine_weights_syrk(&sites, cutoff);
+            assert_eq!(
+                w_syrk, w_scalar,
+                "SYRK LD weights diverged from scalar at cutoff={cutoff:.12}"
+            );
+        }
     }
 }

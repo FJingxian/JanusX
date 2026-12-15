@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
 const XPCLR_BLOCK_SITES: usize = 4096;
@@ -34,7 +35,6 @@ const SELECTION_COEFFICIENTS: [f64; 16] = [
 #[derive(Clone, Debug)]
 struct BimSite {
     chrom: String,
-    snp: String,
     pos: i64,
 }
 
@@ -1087,7 +1087,6 @@ impl BimReader {
         }
         Ok(Some(BimSite {
             chrom: columns[0].to_string(),
-            snp: columns[1].to_string(),
             pos,
         }))
     }
@@ -1233,7 +1232,6 @@ impl PvarXpclrReader {
         }
         Ok(Some(BimSite {
             chrom: columns[self.chrom_col].to_string(),
-            snp: columns[self.id_col].to_string(),
             pos,
         }))
     }
@@ -1300,6 +1298,9 @@ fn scan_bim_range(
         });
     };
 
+    let target_norm = normalize_chrom_key(target);
+    let matches_target = |chrom: &str| chrom == target || normalize_chrom_key(chrom) == target_norm;
+
     if is_pgen {
         let mut reader = PvarXpclrReader::open(prefix, 0, None)?;
         let mut site_idx = 0usize;
@@ -1312,7 +1313,7 @@ fn scan_bim_range(
                     "PVAR contains more variants than PGEN: PVAR>{total_sites}"
                 ));
             }
-            if site.chrom == target {
+            if matches_target(&site.chrom) {
                 if left_target {
                     return Err(format!(
                         "PVAR chromosome {target} reappears after a later chromosome; XP-CLR requires chromosome-sorted PVAR"
@@ -1374,7 +1375,7 @@ fn scan_bim_range(
                 site_idx + 1
             ));
         }
-        if chrom == target {
+        if matches_target(chrom) {
             if left_target {
                 return Err(format!(
                     "BIM chromosome {target} reappears after a later chromosome; XP-CLR requires chromosome-sorted BIM"
@@ -1494,31 +1495,702 @@ fn read_population(path: &str, fam: &[FamSample]) -> Result<Vec<usize>, String> 
     Ok(selected)
 }
 
-fn read_genetic_map(path: &str) -> Result<HashMap<(String, i64), f64>, String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MapFormat {
+    Plink,
+    Xpclr,
+}
+
+impl MapFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Plink => "plink",
+            Self::Xpclr => "xpclr",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MapUnit {
+    Auto,
+    Centimorgan,
+    Morgan,
+}
+
+impl MapUnit {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "cm" | "centimorgan" | "centimorgans" => Ok(Self::Centimorgan),
+            "m" | "morgan" | "morgans" => Ok(Self::Morgan),
+            other => Err(format!(
+                "invalid map_unit '{other}': expected one of auto, cm, morgan"
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Centimorgan => "cM",
+            Self::Morgan => "Morgan",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MapAnchor {
+    pos: i64,
+    gdist_morgan: f64,
+}
+
+#[derive(Clone, Debug)]
+struct ChromGeneticMap {
+    anchors: Vec<MapAnchor>,
+    extrap_rate_morgan_per_bp: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MapLookupKind {
+    Exact,
+    Interpolated,
+    ExtrapolatedLeft,
+    ExtrapolatedRight,
+    MissingChromFallback,
+}
+
+#[derive(Default)]
+struct MapUsageCounters {
+    exact: AtomicUsize,
+    interpolated: AtomicUsize,
+    extrapolated_left: AtomicUsize,
+    extrapolated_right: AtomicUsize,
+    missing_chrom_fallback: AtomicUsize,
+}
+
+impl MapUsageCounters {
+    fn record(&self, kind: MapLookupKind) {
+        match kind {
+            MapLookupKind::Exact => {
+                self.exact.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+            MapLookupKind::Interpolated => {
+                self.interpolated.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+            MapLookupKind::ExtrapolatedLeft => {
+                self.extrapolated_left.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+            MapLookupKind::ExtrapolatedRight => {
+                self.extrapolated_right.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+            MapLookupKind::MissingChromFallback => {
+                self.missing_chrom_fallback
+                    .fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct GeneticMap {
+    chroms: HashMap<String, ChromGeneticMap>,
+    display_names: HashMap<String, String>,
+    format: MapFormat,
+    resolved_unit: MapUnit,
+    n_anchors: usize,
+    warnings: Vec<String>,
+}
+
+fn normalize_chrom_key(chrom: &str) -> String {
+    let trimmed = chrom.trim();
+    let stripped = trimmed
+        .strip_prefix("chr")
+        .or_else(|| trimmed.strip_prefix("CHR"))
+        .or_else(|| trimmed.strip_prefix("Chr"))
+        .unwrap_or(trimmed);
+    stripped.to_ascii_lowercase()
+}
+
+fn is_chrom_header_token(token: &str) -> bool {
+    matches!(
+        token.trim().trim_start_matches('#').to_ascii_lowercase().as_str(),
+        "chr" | "chrom" | "chromosome"
+    )
+}
+
+fn parse_unit_header_token(token: &str) -> Option<MapUnit> {
+    let raw = token.trim().trim_start_matches('#').to_ascii_lowercase();
+    if raw.is_empty() {
+        return None;
+    }
+    let stripped = raw.trim_matches(|c| matches!(c, '(' | ')' | '[' | ']'));
+    if matches!(
+        stripped,
+        "cm" | "centimorgan"
+            | "centimorgans"
+            | "c_m"
+            | "gdist_cm"
+            | "genetic_cm"
+            | "map_cm"
+            | "pos_cm"
+    ) || raw.ends_with("_cm")
+        || raw.ends_with("(cm)")
+        || raw.ends_with("[cm]")
+    {
+        return Some(MapUnit::Centimorgan);
+    }
+    if matches!(
+        stripped,
+        "m" | "morgan" | "morgans" | "gdist_m" | "genetic_m" | "map_m" | "pos_m"
+    ) || raw.ends_with("_m")
+        || raw.ends_with("(m)")
+        || raw.ends_with("[m]")
+    {
+        return Some(MapUnit::Morgan);
+    }
+    None
+}
+
+fn is_snp_header_token(token: &str) -> bool {
+    matches!(
+        token.trim().trim_start_matches('#').to_ascii_lowercase().as_str(),
+        "snp"
+            | "snp_id"
+            | "snpid"
+            | "id"
+            | "rsid"
+            | "rs"
+            | "variant"
+            | "variant_id"
+            | "marker"
+            | "marker_id"
+            | "name"
+    )
+}
+
+fn is_pos_header_token(token: &str) -> bool {
+    let raw = token.trim().trim_start_matches('#').to_ascii_lowercase();
+    let stripped = raw.trim_matches(|c| matches!(c, '(' | ')' | '[' | ']'));
+    matches!(
+        stripped,
+        "bp"
+            | "pos"
+            | "position"
+            | "phys"
+            | "phys_pos"
+            | "physical_pos"
+            | "physical_position"
+            | "coord"
+            | "basepair"
+            | "base_pair"
+            | "bp_pos"
+            | "pos_bp"
+    ) || raw.ends_with("_bp")
+        || raw.ends_with("(bp)")
+        || raw.ends_with("[bp]")
+}
+
+fn is_gdist_header_token(token: &str) -> bool {
+    if parse_unit_header_token(token).is_some() {
+        return true;
+    }
+    let raw = token.trim().trim_start_matches('#').to_ascii_lowercase();
+    let stripped = raw.trim_matches(|c| matches!(c, '(' | ')' | '[' | ']'));
+    matches!(
+        stripped,
+        "gdist"
+            | "gd"
+            | "gen"
+            | "genetic"
+            | "genetic_dist"
+            | "genetic_distance"
+            | "genetic_pos"
+            | "genetic_position"
+            | "map"
+            | "dist"
+            | "distance"
+    )
+}
+
+fn parse_map_header_columns(cols: &[&str]) -> Option<(MapFormat, Option<MapUnit>)> {
+    if cols.len() < 4 {
+        return None;
+    }
+    if !is_gdist_header_token(cols[2]) || !is_pos_header_token(cols[3]) {
+        return None;
+    }
+    if is_chrom_header_token(cols[0]) && is_snp_header_token(cols[1]) {
+        return Some((MapFormat::Plink, parse_unit_header_token(cols[2])));
+    }
+    if is_snp_header_token(cols[0]) && is_chrom_header_token(cols[1]) {
+        return Some((MapFormat::Xpclr, parse_unit_header_token(cols[2])));
+    }
+    None
+}
+
+fn looks_like_chrom_token(token: &str) -> bool {
+    let s = token.trim();
+    if s.is_empty() || s.contains(':') {
+        return false;
+    }
+    let low = s.to_ascii_lowercase();
+    if low.starts_with("rs") && low[2..].chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let core = low.strip_prefix("chr").unwrap_or(&low);
+    if core.is_empty() {
+        return false;
+    }
+    core.chars().all(|c| c.is_ascii_digit())
+        || matches!(core, "x" | "y" | "z" | "w" | "m" | "mt" | "un" | "pt" | "chloroplast")
+}
+
+fn looks_like_snp_id_token(token: &str) -> bool {
+    let s = token.trim();
+    if s == "." || s.contains(':') {
+        return true;
+    }
+    let low = s.to_ascii_lowercase();
+    if low.starts_with("rs") && low.len() > 2 && low[2..].chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    // Common SNP IDs like `1_911587` or `1_911587_T_C`.
+    if let Some((head, tail)) = s.split_once('_') {
+        if looks_like_chrom_token(head)
+            && tail
+                .split('_')
+                .next()
+                .is_some_and(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_map_format(
+    raw_rows: &[(String, String, f64, i64)],
+    header_format: Option<MapFormat>,
+    hint_chroms: &[String],
+) -> MapFormat {
+    if let Some(fmt) = header_format {
+        return fmt;
+    }
+    if !hint_chroms.is_empty() {
+        let hint_exact: HashSet<&str> = hint_chroms.iter().map(String::as_str).collect();
+        let hint_norm: HashSet<String> = hint_chroms
+            .iter()
+            .map(|c| normalize_chrom_key(c))
+            .collect();
+        let mut col0_hits = 0usize;
+        let mut col1_hits = 0usize;
+        for (c0, c1, _, _) in raw_rows {
+            if hint_exact.contains(c0.as_str()) || hint_norm.contains(&normalize_chrom_key(c0)) {
+                col0_hits += 1;
+            }
+            if hint_exact.contains(c1.as_str()) || hint_norm.contains(&normalize_chrom_key(c1)) {
+                col1_hits += 1;
+            }
+        }
+        if col0_hits > 0 && col1_hits == 0 {
+            return MapFormat::Plink;
+        }
+        if col1_hits > 0 && col0_hits == 0 {
+            return MapFormat::Xpclr;
+        }
+    }
+
+    let uniq0: HashSet<&str> = raw_rows.iter().map(|r| r.0.as_str()).collect();
+    let uniq1: HashSet<&str> = raw_rows.iter().map(|r| r.1.as_str()).collect();
+    if raw_rows.len() >= 4 {
+        if uniq0.len() < uniq1.len() && uniq0.len().saturating_mul(2) <= raw_rows.len() {
+            return MapFormat::Plink;
+        }
+        if uniq1.len() < uniq0.len() && uniq1.len().saturating_mul(2) <= raw_rows.len() {
+            return MapFormat::Xpclr;
+        }
+    }
+
+    let mut plink_score: i64 = 0;
+    let mut xpclr_score: i64 = 0;
+    for (c0, c1, _, _) in raw_rows.iter().take(256) {
+        if looks_like_chrom_token(c0) {
+            plink_score += 2;
+        }
+        if looks_like_snp_id_token(c1) {
+            plink_score += 2;
+        }
+        if looks_like_chrom_token(c1) {
+            xpclr_score += 2;
+        }
+        if looks_like_snp_id_token(c0) {
+            xpclr_score += 2;
+        }
+    }
+    if xpclr_score > plink_score {
+        MapFormat::Xpclr
+    } else {
+        MapFormat::Plink
+    }
+}
+
+impl GeneticMap {
+    fn get_chrom(&self, chrom: &str) -> Option<&ChromGeneticMap> {
+        let norm = normalize_chrom_key(chrom);
+        self.chroms.get(&norm)
+    }
+
+    fn lookup(&self, chrom: &str, pos: i64, fallback_rrate: f64) -> (f64, MapLookupKind) {
+        let Some(cmap) = self.get_chrom(chrom) else {
+            return (pos as f64 * fallback_rrate, MapLookupKind::MissingChromFallback);
+        };
+        let anchors = &cmap.anchors;
+        let first = anchors[0];
+        if pos < first.pos {
+            let g = first.gdist_morgan
+                - cmap.extrap_rate_morgan_per_bp * (first.pos - pos) as f64;
+            return (g, MapLookupKind::ExtrapolatedLeft);
+        }
+        let last = anchors[anchors.len() - 1];
+        if pos > last.pos {
+            let g = last.gdist_morgan
+                + cmap.extrap_rate_morgan_per_bp * (pos - last.pos) as f64;
+            return (g, MapLookupKind::ExtrapolatedRight);
+        }
+        let idx = anchors.partition_point(|anchor| anchor.pos < pos);
+        if idx < anchors.len() && anchors[idx].pos == pos {
+            return (anchors[idx].gdist_morgan, MapLookupKind::Exact);
+        }
+        let left = anchors[idx - 1];
+        let right = anchors[idx];
+        let span = (right.pos - left.pos) as f64;
+        let frac = if span > 0.0 {
+            (pos - left.pos) as f64 / span
+        } else {
+            0.0
+        };
+        let g = left.gdist_morgan + frac * (right.gdist_morgan - left.gdist_morgan);
+        (g, MapLookupKind::Interpolated)
+    }
+
+    fn sample_chrom_names(&self, limit: usize) -> Vec<String> {
+        let mut names = self.display_names.values().cloned().collect::<Vec<_>>();
+        names.sort();
+        names.truncate(limit);
+        names
+    }
+}
+
+fn read_genetic_map(
+    path: &str,
+    requested_unit: MapUnit,
+    fallback_rrate: f64,
+    hint_chroms: &[String],
+) -> Result<GeneticMap, String> {
     let file = File::open(path).map_err(|e| format!("{path}: {e}"))?;
-    let mut map = HashMap::new();
+    let mut raw_rows: Vec<(String, String, f64, i64)> = Vec::new();
+    let mut header_format: Option<MapFormat> = None;
+    let mut header_unit: Option<MapUnit> = None;
+    let mut saw_first_non_comment = false;
+
     for (line_no, line) in BufReader::new(file).lines().enumerate() {
         let line = line.map_err(|e| format!("{path}: {e}"))?;
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() || trimmed.starts_with("##") {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if !saw_first_non_comment {
+                let cols = trimmed
+                    .trim_start_matches('#')
+                    .split_whitespace()
+                    .collect::<Vec<_>>();
+                // Only parse format/unit from a `#` line when all 4 columns match a real
+                // map header (chrom, SNP, genetic distance, physical position), never from
+                // arbitrary prose comments such as `# Chromosome 1 only (AGPv4)`.
+                if let Some((fmt, unit)) = parse_map_header_columns(&cols) {
+                    header_format = Some(fmt);
+                    if unit.is_some() {
+                        header_unit = unit;
+                    }
+                }
+            }
             continue;
         }
         let columns = trimmed.split_whitespace().collect::<Vec<_>>();
         if columns.len() < 4 {
             return Err(format!("malformed map line {}: {}", line_no + 1, line));
         }
-        let genetic_distance = columns[2]
-            .parse::<f64>()
+        let parsed_gdist = columns[2].parse::<f64>();
+        let parsed_pos = columns[3].parse::<i64>();
+        if !saw_first_non_comment {
+            saw_first_non_comment = true;
+            if parsed_gdist.is_err() || parsed_pos.is_err() {
+                if let Some((fmt, unit)) = parse_map_header_columns(&columns) {
+                    header_format = Some(fmt);
+                    if unit.is_some() {
+                        header_unit = unit;
+                    }
+                    continue;
+                }
+                let looks_like_generic_header = parsed_gdist.is_err()
+                    && parsed_pos.is_err()
+                    && !looks_like_chrom_token(columns[0])
+                    && !looks_like_chrom_token(columns[1]);
+                if looks_like_generic_header {
+                    continue;
+                }
+            }
+        }
+        let genetic_distance = parsed_gdist
             .map_err(|e| format!("invalid genetic distance at {}:{}: {e}", path, line_no + 1))?;
-        let position = columns[3]
-            .parse::<i64>()
+        if !genetic_distance.is_finite() || genetic_distance < 0.0 {
+            return Err(format!(
+                "invalid genetic distance {genetic_distance} at {}:{}: must be finite and non-negative",
+                path,
+                line_no + 1
+            ));
+        }
+        let position = parsed_pos
             .map_err(|e| format!("invalid map position at {}:{}: {e}", path, line_no + 1))?;
-        map.insert((columns[1].to_string(), position), genetic_distance);
+        if position < 0 {
+            return Err(format!(
+                "invalid map position {position} at {}:{}: must be non-negative",
+                path,
+                line_no + 1
+            ));
+        }
+        raw_rows.push((
+            columns[0].to_string(),
+            columns[1].to_string(),
+            genetic_distance,
+            position,
+        ));
     }
-    if map.is_empty() {
+    if raw_rows.is_empty() {
         return Err(format!("{path}: no map records found"));
     }
-    Ok(map)
+
+    let format = detect_map_format(&raw_rows, header_format, hint_chroms);
+    // Normalize chromosome names BEFORE grouping so aliases like `1` and `chr1`
+    // in the same map file merge into a single anchor table.
+    let mut by_chrom_raw: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
+    let mut display_names: HashMap<String, String> = HashMap::new();
+    let mut alias_names: HashMap<String, Vec<String>> = HashMap::new();
+    for (c0, c1, gdist, pos) in raw_rows {
+        let raw_chrom = match format {
+            MapFormat::Plink => c0,
+            MapFormat::Xpclr => c1,
+        };
+        let norm_key = normalize_chrom_key(&raw_chrom);
+        display_names
+            .entry(norm_key.clone())
+            .or_insert_with(|| raw_chrom.clone());
+        let aliases = alias_names.entry(norm_key.clone()).or_default();
+        if !aliases.iter().any(|existing| existing == &raw_chrom) {
+            aliases.push(raw_chrom);
+        }
+        by_chrom_raw.entry(norm_key).or_default().push((pos, gdist));
+    }
+
+    let mut warnings: Vec<String> = Vec::new();
+    let mut merged_alias_keys = alias_names
+        .iter()
+        .filter(|(_, aliases)| aliases.len() > 1)
+        .map(|(k, _)| k.clone())
+        .collect::<Vec<_>>();
+    merged_alias_keys.sort();
+    for norm_key in merged_alias_keys {
+        if let Some(aliases) = alias_names.get(&norm_key) {
+            warnings.push(format!(
+                "genetic map merged chromosome aliases [{}] into normalized key '{}'",
+                aliases.join(", "),
+                norm_key
+            ));
+        }
+    }
+
+    let mut sorted_by_chrom: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
+    let mut chrom_rates_raw: Vec<f64> = Vec::new();
+    let mut total_bp_span: i128 = 0;
+    let mut max_gdist_raw: f64 = 0.0;
+
+    for (norm_key, mut pts) in by_chrom_raw {
+        let chrom_label = display_names
+            .get(&norm_key)
+            .map(String::as_str)
+            .unwrap_or(&norm_key);
+        let was_unsorted = pts.windows(2).any(|w| w[1].0 < w[0].0);
+        if was_unsorted {
+            warnings.push(format!(
+                "genetic map chromosome {chrom_label} was not sorted by physical position; sorted automatically"
+            ));
+            pts.sort_by_key(|&(pos, _)| pos);
+        }
+        // Deduplicate identical physical positions and validate monotonic genetic distance.
+        let mut dedup: Vec<(i64, f64)> = Vec::with_capacity(pts.len());
+        let mut dup_conflict_reported = false;
+        let mut i = 0usize;
+        while i < pts.len() {
+            let pos = pts[i].0;
+            let mut g_min = pts[i].1;
+            let mut g_max = pts[i].1;
+            let mut g_sum = pts[i].1;
+            let mut count = 1usize;
+            i += 1;
+            while i < pts.len() && pts[i].0 == pos {
+                let g = pts[i].1;
+                g_min = g_min.min(g);
+                g_max = g_max.max(g);
+                g_sum += g;
+                count += 1;
+                i += 1;
+            }
+            if count > 1 && (g_max - g_min) > 1.0e-6 && !dup_conflict_reported {
+                dup_conflict_reported = true;
+                warnings.push(format!(
+                    "genetic map chromosome {chrom_label} has duplicate positions with differing genetic distances (e.g. pos={pos}); averaged"
+                ));
+            }
+            let g_val = g_sum / count as f64;
+            if let Some(&(prev_pos, prev_g)) = dedup.last() {
+                if g_val + 1.0e-6 < prev_g {
+                    return Err(format!(
+                        "{path}: non-monotonic genetic map on chromosome {chrom_label}: pos {pos} has genetic distance {g_val} < previous {prev_g} at pos {prev_pos}"
+                    ));
+                }
+                dedup.push((pos, g_val.max(prev_g)));
+            } else {
+                dedup.push((pos, g_val));
+            }
+        }
+        if let (Some(&first), Some(&last)) = (dedup.first(), dedup.last()) {
+            max_gdist_raw = max_gdist_raw.max(last.1);
+            let bp_span = last.0.saturating_sub(first.0);
+            let g_span = last.1 - first.1;
+            if bp_span > 0 && g_span > 0.0 {
+                chrom_rates_raw.push(g_span / bp_span as f64);
+                total_bp_span += i128::from(bp_span);
+            }
+        }
+        sorted_by_chrom.insert(norm_key, dedup);
+    }
+
+    chrom_rates_raw.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    let median_rate_raw = if chrom_rates_raw.is_empty() {
+        0.0
+    } else {
+        chrom_rates_raw[chrom_rates_raw.len() / 2]
+    };
+
+    // Precedence: explicit -map-unit > header column unit > format default (PLINK=cM, XP-CLR=Morgan).
+    // Numeric heuristics are advisory warnings only and never silently rescale distances.
+    let resolved_unit = match requested_unit {
+        MapUnit::Centimorgan => MapUnit::Centimorgan,
+        MapUnit::Morgan => MapUnit::Morgan,
+        MapUnit::Auto => header_unit.unwrap_or(match format {
+            MapFormat::Plink => MapUnit::Centimorgan,
+            MapFormat::Xpclr => MapUnit::Morgan,
+        }),
+    };
+    match resolved_unit {
+        MapUnit::Centimorgan => {
+            if max_gdist_raw > 0.0
+                && max_gdist_raw <= 5.0
+                && total_bp_span >= 50_000_000
+                && median_rate_raw < 2.0e-8
+            {
+                warnings.push(
+                    "genetic map values are very small for cM over a large physical span; verify whether values are in Morgans (pass -map-unit morgan if so)"
+                        .to_string(),
+                );
+            }
+        }
+        MapUnit::Morgan => {
+            if max_gdist_raw > 15.0 || (total_bp_span >= 1_000_000 && median_rate_raw > 1.0e-7) {
+                warnings.push(
+                    "genetic map values appear large for Morgans; verify whether values are in cM (pass -map-unit cm if so)"
+                        .to_string(),
+                );
+            }
+        }
+        MapUnit::Auto => {}
+    }
+
+    let unit_scale = match resolved_unit {
+        MapUnit::Centimorgan => 0.01,
+        MapUnit::Morgan | MapUnit::Auto => 1.0,
+    };
+
+    let mut global_g_span = 0.0f64;
+    let mut global_bp_span = 0.0f64;
+    for pts in sorted_by_chrom.values() {
+        if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+            let bp_span = (last.0 - first.0) as f64;
+            let g_span = (last.1 - first.1) * unit_scale;
+            if bp_span > 0.0 && g_span > 0.0 {
+                global_g_span += g_span;
+                global_bp_span += bp_span;
+            }
+        }
+    }
+    let global_rate = if global_bp_span > 0.0 && global_g_span > 0.0 {
+        global_g_span / global_bp_span
+    } else {
+        fallback_rrate
+    };
+
+    let mut chroms = HashMap::with_capacity(sorted_by_chrom.len());
+    let mut n_anchors = 0usize;
+    for (norm_key, pts) in sorted_by_chrom {
+        let chrom_label = display_names
+            .get(&norm_key)
+            .map(String::as_str)
+            .unwrap_or(&norm_key);
+        let anchors = pts
+            .into_iter()
+            .map(|(pos, g_raw)| MapAnchor {
+                pos,
+                gdist_morgan: g_raw * unit_scale,
+            })
+            .collect::<Vec<_>>();
+        n_anchors += anchors.len();
+        let chrom_rate = if anchors.len() >= 2 {
+            let first = anchors[0];
+            let last = anchors[anchors.len() - 1];
+            let bp_span = (last.pos - first.pos) as f64;
+            let g_span = last.gdist_morgan - first.gdist_morgan;
+            if bp_span > 0.0 && g_span > 0.0 {
+                g_span / bp_span
+            } else {
+                global_rate
+            }
+        } else {
+            global_rate
+        };
+        if chrom_rate > 1.0e-5 {
+            warnings.push(format!(
+                "genetic map chromosome {chrom_label} has unusually high average recombination rate ({:.3e} Morgan/bp); verify map units and reference genome build",
+                chrom_rate
+            ));
+        }
+        chroms.insert(
+            norm_key,
+            ChromGeneticMap {
+                anchors,
+                extrap_rate_morgan_per_bp: chrom_rate,
+            },
+        );
+    }
+
+    Ok(GeneticMap {
+        chroms,
+        display_names,
+        format,
+        resolved_unit,
+        n_anchors,
+        warnings,
+    })
 }
 
 fn select_sites_seeded(sites: &[usize], maxsnps: usize, seed: u64) -> Vec<usize> {
@@ -1627,7 +2299,8 @@ fn scan_site_counts(
     pop1_mask: &SampleMask,
     pop2_mask: &SampleMask,
     pop2_indices: &[usize],
-    map: Option<&HashMap<(String, i64), f64>>,
+    map: Option<&GeneticMap>,
+    map_counters: Option<&MapUsageCounters>,
     rrate: f64,
     omega: Option<f64>,
     decode_dosages: bool,
@@ -1644,19 +2317,17 @@ fn scan_site_counts(
         return Ok(None);
     }
     let q2 = alt2 as f64 / total2 as f64;
-    let genetic_distance = map
-        .map(|map| {
-            map.get(&(bim.chrom.clone(), bim.pos))
-                .copied()
-                .ok_or_else(|| {
-                    format!(
-                        "map has no record for BIM/PVAR variant {}:{} ({})",
-                        bim.chrom, bim.pos, bim.snp
-                    )
-                })
-        })
-        .transpose()?
-        .unwrap_or(bim.pos as f64 * rrate);
+    let genetic_distance = if let Some(gmap) = map {
+        if let Some(counters) = map_counters {
+            let (gdist, kind) = gmap.lookup(&bim.chrom, bim.pos, rrate);
+            counters.record(kind);
+            gdist
+        } else {
+            0.0
+        }
+    } else {
+        bim.pos as f64 * rrate
+    };
     let null_likelihood = omega.map(|omega| {
         let variance = omega * q2 * (1.0 - q2);
         chen_likelihood((alt1, calls1 * 2, 1.0, q2, variance))
@@ -1687,7 +2358,8 @@ fn scan_block_sites(
     pop1_mask: &SampleMask,
     pop2_mask: &SampleMask,
     pop2_indices: &[usize],
-    map: Option<&HashMap<(String, i64), f64>>,
+    map: Option<&GeneticMap>,
+    map_counters: Option<&MapUsageCounters>,
     rrate: f64,
     omega: Option<f64>,
     decode_dosages: bool,
@@ -1709,6 +2381,7 @@ fn scan_block_sites(
                     pop2_mask,
                     pop2_indices,
                     map,
+                    map_counters,
                     rrate,
                     omega,
                     decode_dosages,
@@ -1750,11 +2423,26 @@ fn finish_xpclr_chrom_pipeline(
     spool.finalize(writer, chrom, output)
 }
 
+fn emit_map_report_callback(
+    callback: Option<&Py<PyAny>>,
+    report_json: &str,
+) -> Result<(), String> {
+    if let Some(cb) = callback {
+        Python::attach(|py| -> PyResult<()> {
+            cb.call1(py, (report_json,))?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn run_xpclr(
     prefix: &str,
     pop1_path: &str,
     pop2_path: &str,
     map_path: Option<&str>,
+    map_unit: &str,
     chrom_filter: Option<&str>,
     output: &str,
     window: i64,
@@ -1767,6 +2455,7 @@ fn run_xpclr(
     threads: usize,
     progress_callback: Option<&Py<PyAny>>,
     progress_every: usize,
+    report_callback: Option<&Py<PyAny>>,
 ) -> Result<(usize, usize), String> {
     if window <= 0 || step <= 0 {
         return Err("window and step must be positive".to_string());
@@ -1780,6 +2469,7 @@ fn run_xpclr(
     if !rrate.is_finite() || rrate < 0.0 {
         return Err("rrate must be finite and non-negative".to_string());
     }
+    let requested_map_unit = MapUnit::parse(map_unit)?;
     let mut input = open_bed(prefix)?;
     if input.n_samples != input.fam.len() {
         return Err("genotype sample metadata length mismatch".to_string());
@@ -1792,15 +2482,41 @@ fn run_xpclr(
     }
     let pop1_mask = sample_mask(&pop1, input.n_samples)?;
     let pop2_mask = sample_mask(&pop2, input.n_samples)?;
-    let map = match map_path.map(str::trim).filter(|path| !path.is_empty()) {
-        Some(path) => Some(read_genetic_map(path)?),
-        None => None,
-    };
 
     let scan_plan = scan_bim_range(prefix, chrom_filter, input.n_sites, input.is_pgen)?;
     let scan_sites = scan_plan.n_sites;
     let check_full_exhaustion = chrom_filter.map(str::trim).map_or(true, str::is_empty);
     let remaining_sites = (!check_full_exhaustion).then_some(scan_sites);
+
+    let map = match map_path.map(str::trim).filter(|path| !path.is_empty()) {
+        Some(path) => {
+            let mut hint_chroms: Vec<String> = Vec::new();
+            if let Some(target) = chrom_filter.map(str::trim).filter(|c| !c.is_empty()) {
+                hint_chroms.push(target.to_string());
+            } else if scan_sites > 0 {
+                if let Ok(mut probe) = XpclrVariantReader::open(
+                    prefix,
+                    input.is_pgen,
+                    scan_plan.site_start,
+                    scan_plan.bim_offset,
+                    Some(1),
+                ) {
+                    if let Ok(Some(first_site)) = probe.next_site() {
+                        hint_chroms.push(first_site.chrom);
+                    }
+                }
+            }
+            Some(read_genetic_map(
+                path,
+                requested_map_unit,
+                rrate,
+                &hint_chroms,
+            )?)
+        }
+        None => None,
+    };
+    let map_counters = MapUsageCounters::default();
+
     // XP-CLR uses the same exact Rayon worker budget for the site scan and
     // the window pipeline.  The Python wrapper validates positive `-t`, while
     // the direct Rust/PyO3 API historically allowed zero to mean "default";
@@ -1828,6 +2544,8 @@ fn run_xpclr(
     let mut omega_sum = 0.0;
     let mut omega_sites = 0usize;
     let mut usable_sites = 0usize;
+    let mut pass1_chroms: Vec<String> = Vec::new();
+    let mut pass1_chrom_set: HashSet<String> = HashSet::new();
     let mut block_start = 0usize;
     while block_start < scan_sites {
         let block_len = (scan_sites - block_start).min(XPCLR_BLOCK_SITES);
@@ -1857,14 +2575,18 @@ fn run_xpclr(
             &pop2_mask,
             &pop2,
             map.as_ref(),
+            None,
             rrate,
             None,
             false,
             input.is_pgen,
             Some(&pool),
         );
-        for result in block_results {
+        for (bim, result) in block_sites.iter().zip(block_results) {
             let Some(site) = result? else { continue };
+            if pass1_chrom_set.insert(bim.chrom.clone()) {
+                pass1_chroms.push(bim.chrom.clone());
+            }
             let q1 = site.alt1 as f64 / (site.calls1 * 2) as f64;
             let denominator = site.q2 * (1.0 - site.q2);
             omega_sum += (q1 - site.q2).powi(2) / denominator;
@@ -1891,6 +2613,20 @@ fn run_xpclr(
     if usable_sites == 0 || omega_sites == 0 {
         return Err("no usable biallelic sites remain after XP-CLR filtering".to_string());
     }
+    if let Some(gmap) = map.as_ref() {
+        if !pass1_chroms.iter().any(|c| gmap.get_chrom(c).is_some()) {
+            let geno_sample = pass1_chroms
+                .iter()
+                .take(5)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let map_sample = gmap.sample_chrom_names(5).join(", ");
+            return Err(format!(
+                "genetic map has no chromosomes matching genotype input (genotype chroms: [{geno_sample}], map chroms: [{map_sample}])"
+            ));
+        }
+    }
     let omega = omega_sum / omega_sites as f64;
 
     if progress_callback.is_some() {
@@ -1909,6 +2645,7 @@ fn run_xpclr(
     let file = File::create(output).map_err(|e| format!("{output}: {e}"))?;
     let mut writer = BufWriter::new(file);
     writeln!(writer, "{XPCLR_HEADER}").map_err(|e| format!("{output}: {e}"))?;
+    let mut chrom_pos_ranges: Vec<(String, i64, i64)> = Vec::new();
     let (total_windows, valid) = {
         // Keep only a bounded number of window payloads in the Rayon task
         // graph.  The producer can continue decoding while workers calculate;
@@ -1930,6 +2667,7 @@ fn run_xpclr(
         let mut seen_chromosome = false;
         let mut completed_chroms = HashSet::<String>::new();
         let mut accumulator = None::<XpclrWindowAccumulator>;
+        let mut min_pos = i64::MAX;
         let mut max_pos = 0i64;
         let mut last_pos = None::<i64>;
         let mut spool = None::<XpclrRawSpool>;
@@ -1963,6 +2701,7 @@ fn run_xpclr(
                 &pop2_mask,
                 &pop2,
                 map.as_ref(),
+                map.as_ref().map(|_| &map_counters),
                 rrate,
                 Some(omega),
                 true,
@@ -1974,6 +2713,7 @@ fn run_xpclr(
                 let site_chrom = bim.chrom.clone();
                 if current_chrom.as_deref() != Some(site_chrom.as_str()) {
                     if let Some(chrom) = current_chrom.take() {
+                        chrom_pos_ranges.push((chrom.clone(), min_pos, max_pos));
                         let mut chrom_spool = spool.take().ok_or_else(|| {
                             "internal XP-CLR error: missing chromosome spool".to_string()
                         })?;
@@ -2012,6 +2752,7 @@ fn run_xpclr(
                     seen_chromosome = true;
                     accumulator = Some(XpclrWindowAccumulator::new());
                     spool = Some(XpclrRawSpool::new(output_path, current_chrom_idx)?);
+                    min_pos = i64::MAX;
                     max_pos = 0;
                     last_pos = None;
                 }
@@ -2022,6 +2763,7 @@ fn run_xpclr(
                     ));
                 }
                 last_pos = Some(site.pos);
+                min_pos = min_pos.min(site.pos);
                 max_pos = max_pos.max(site.pos);
                 let emitted = accumulator.as_mut().unwrap().push(
                     site,
@@ -2070,6 +2812,7 @@ fn run_xpclr(
             ));
         }
         if let Some(chrom) = current_chrom.take() {
+            chrom_pos_ranges.push((chrom.clone(), min_pos, max_pos));
             let mut chrom_spool = spool
                 .take()
                 .ok_or_else(|| "internal XP-CLR error: missing chromosome spool".to_string())?;
@@ -2097,6 +2840,91 @@ fn run_xpclr(
         (total_windows, valid)
     };
     writer.flush().map_err(|e| format!("{output}: {e}"))?;
+
+    if let Some(gmap) = map.as_ref() {
+        let exact = map_counters.exact.load(AtomicOrdering::Relaxed);
+        let interpolated = map_counters.interpolated.load(AtomicOrdering::Relaxed);
+        let extrap_left = map_counters.extrapolated_left.load(AtomicOrdering::Relaxed);
+        let extrap_right = map_counters.extrapolated_right.load(AtomicOrdering::Relaxed);
+        let missing_fallback = map_counters
+            .missing_chrom_fallback
+            .load(AtomicOrdering::Relaxed);
+
+        let mut warnings = gmap.warnings.clone();
+        let mut mapped_chroms = 0usize;
+        let mut missing_chroms: Vec<String> = Vec::new();
+        for (chrom, _geno_min, geno_max) in &chrom_pos_ranges {
+            if let Some(cmap) = gmap.get_chrom(chrom) {
+                mapped_chroms += 1;
+                if let Some(last_anchor) = cmap.anchors.last() {
+                    let map_max = last_anchor.pos;
+                    if map_max > geno_max.saturating_add(1_000_000)
+                        && (map_max as f64) > (*geno_max as f64) * 1.15
+                    {
+                        warnings.push(format!(
+                            "chromosome {chrom}: genetic map extends significantly beyond genotype max pos (map_max={map_max} vs geno_max={geno_max}); verify reference genome build"
+                        ));
+                    } else if *geno_max > map_max.saturating_add(1_000_000)
+                        && (*geno_max as f64) > (map_max as f64) * 1.5
+                    {
+                        warnings.push(format!(
+                            "chromosome {chrom}: genotype coordinates extend significantly beyond genetic map (geno_max={geno_max} vs map_max={map_max}); verify reference genome build or map coverage"
+                        ));
+                    }
+                }
+            } else {
+                missing_chroms.push(chrom.clone());
+            }
+        }
+        if mapped_chroms == 0 && !chrom_pos_ranges.is_empty() {
+            let geno_sample = chrom_pos_ranges
+                .iter()
+                .take(5)
+                .map(|(c, _, _)| c.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let map_sample = gmap.sample_chrom_names(5).join(", ");
+            return Err(format!(
+                "genetic map has no chromosomes matching genotype input (genotype chroms: [{geno_sample}], map chroms: [{map_sample}])"
+            ));
+        }
+        if !missing_chroms.is_empty() {
+            warnings.push(format!(
+                "genetic map is missing {} chromosome(s) ({}); fell back to physical distance * rrate ({:.3e}) for {} site(s)",
+                missing_chroms.len(),
+                missing_chroms.join(", "),
+                rrate,
+                missing_fallback
+            ));
+        }
+        let extrap_total = extrap_left + extrap_right;
+        let mapped_sites = exact + interpolated + extrap_total;
+        if mapped_sites > 0
+            && extrap_total >= 100
+            && (extrap_total as f64 / mapped_sites as f64) > 0.20
+        {
+            warnings.push(format!(
+                "{extrap_total}/{mapped_sites} ({:.1}%) mapped sites were extrapolated outside anchor bounds; verify map coverage and reference genome build",
+                100.0 * extrap_total as f64 / mapped_sites as f64
+            ));
+        }
+        if report_callback.is_some() {
+            let report = serde_json::json!({
+                "format": gmap.format.as_str(),
+                "unit": gmap.resolved_unit.as_str(),
+                "n_anchors": gmap.n_anchors,
+                "n_chroms": gmap.chroms.len(),
+                "exact_sites": exact,
+                "interpolated_sites": interpolated,
+                "extrapolated_left": extrap_left,
+                "extrapolated_right": extrap_right,
+                "missing_chrom_fallback_sites": missing_fallback,
+                "warnings": warnings,
+            });
+            emit_map_report_callback(report_callback, &report.to_string())?;
+        }
+    }
+
     if progress_callback.is_some() {
         emit_progress_callback(progress_callback, 1, scan_sites, scan_sites)?;
     }
@@ -2104,7 +2932,7 @@ fn run_xpclr(
 }
 
 #[pyfunction]
-#[pyo3(signature = (prefix, pop1, pop2, output, map_path=None, chrom=None, window=50000, step=50000, maxsnps=600, minsnps=10, ld_cutoff=0.95, rrate=1e-8, seed=42, threads=0, progress_callback=None, progress_every=0))]
+#[pyo3(signature = (prefix, pop1, pop2, output, map_path=None, chrom=None, window=50000, step=50000, maxsnps=600, minsnps=10, ld_cutoff=0.95, rrate=1e-8, seed=42, threads=0, progress_callback=None, progress_every=0, map_unit="auto", report_callback=None))]
 pub fn xpclr_bed_to_tsv(
     py: Python<'_>,
     prefix: String,
@@ -2123,13 +2951,17 @@ pub fn xpclr_bed_to_tsv(
     threads: usize,
     progress_callback: Option<Py<PyAny>>,
     progress_every: usize,
+    map_unit: &str,
+    report_callback: Option<Py<PyAny>>,
 ) -> PyResult<(usize, usize)> {
+    let map_unit_owned = map_unit.to_string();
     py.detach(move || {
         run_xpclr(
             &prefix,
             &pop1,
             &pop2,
             map_path.as_deref(),
+            &map_unit_owned,
             chrom.as_deref(),
             &output,
             window,
@@ -2142,6 +2974,7 @@ pub fn xpclr_bed_to_tsv(
             threads,
             progress_callback.as_ref(),
             progress_every,
+            report_callback.as_ref(),
         )
     })
     .map_err(map_err_string_to_py)
@@ -2294,6 +3127,7 @@ mod tests {
             pop1_path.to_str().unwrap(),
             pop2_path.to_str().unwrap(),
             None,
+            "auto",
             Some("1"),
             bed_out.to_str().unwrap(),
             500,
@@ -2306,6 +3140,7 @@ mod tests {
             1,
             None,
             0,
+            None,
         )
         .unwrap();
         let pgen_res = super::run_xpclr(
@@ -2313,6 +3148,7 @@ mod tests {
             pop1_path.to_str().unwrap(),
             pop2_path.to_str().unwrap(),
             None,
+            "auto",
             Some("1"),
             pgen_out.to_str().unwrap(),
             500,
@@ -2325,6 +3161,7 @@ mod tests {
             1,
             None,
             0,
+            None,
         )
         .unwrap();
 
@@ -2372,6 +3209,7 @@ mod tests {
             pop1_path.to_str().unwrap(),
             pop2_path.to_str().unwrap(),
             None,
+            "auto",
             None,
             out.to_str().unwrap(),
             500,
@@ -2384,6 +3222,7 @@ mod tests {
             1,
             None,
             0,
+            None,
         )
         .unwrap_err();
         assert!(err.contains("invalid BIM position"), "{err}");
@@ -2427,6 +3266,7 @@ mod tests {
             pop1_path.to_str().unwrap(),
             pop2_path.to_str().unwrap(),
             None,
+            "auto",
             None,
             out.to_str().unwrap(),
             10_000_000,
@@ -2439,12 +3279,507 @@ mod tests {
             1,
             None,
             0,
+            None,
         )
         .unwrap();
         assert!(
             total_windows > 0 && valid >= 1,
             "windows={total_windows}, valid={valid}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xpclr_plink_map_sparse_interpolation_extrapolation_and_cm_to_morgan() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("janusx_xpclr_plink_map_{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let map_path = dir.join("genetic_map.plink.map");
+        // Standard PLINK MAP: CHR SNP cM BP (1 cM per Mb -> 1e-8 Morgan/bp).
+        std::fs::write(
+            &map_path,
+            "1\t1_911587\t0.000000\t911587\n\
+             1\t1_1911587\t1.000000\t1911587\n\
+             1\t1_247311587\t246.400000\t247311587\n",
+        )
+        .unwrap();
+
+        let gmap = super::read_genetic_map(
+            map_path.to_str().unwrap(),
+            super::MapUnit::Auto,
+            1e-8,
+            &["1".to_string()],
+        )
+        .unwrap();
+        assert_eq!(gmap.format, super::MapFormat::Plink);
+        assert_eq!(gmap.resolved_unit, super::MapUnit::Centimorgan);
+
+        // Exact anchor hit -> converted from cM to Morgan.
+        let (g_exact, kind_exact) = gmap.lookup("1", 1_911_587, 1e-8);
+        assert_eq!(kind_exact, super::MapLookupKind::Exact);
+        assert!((g_exact - 0.01).abs() < 1e-12, "g_exact={g_exact}");
+
+        // Interior linear interpolation halfway between 911587 and 1911587 -> 0.5 cM = 0.005 Morgan.
+        let (g_interp, kind_interp) = gmap.lookup("1", 1_411_587, 1e-8);
+        assert_eq!(kind_interp, super::MapLookupKind::Interpolated);
+        assert!((g_interp - 0.005).abs() < 1e-12, "g_interp={g_interp}");
+
+        // Left extrapolation before first anchor (e.g., 26291 < 911587) keeps relative slope.
+        let (g_left1, kind_left1) = gmap.lookup("1", 26_291, 1e-8);
+        let (g_left2, kind_left2) = gmap.lookup("1", 76_291, 1e-8);
+        assert_eq!(kind_left1, super::MapLookupKind::ExtrapolatedLeft);
+        assert_eq!(kind_left2, super::MapLookupKind::ExtrapolatedLeft);
+        assert!(g_left2 > g_left1);
+        let delta_left = g_left2 - g_left1;
+        assert!(
+            (delta_left - 50_000.0 * (2.464 / 246_400_000.0)).abs() < 1e-12,
+            "delta_left={delta_left}"
+        );
+
+        // Right extrapolation past last anchor.
+        let (g_right, kind_right) = gmap.lookup("1", 248_311_587, 1e-8);
+        assert_eq!(kind_right, super::MapLookupKind::ExtrapolatedRight);
+        assert!((g_right - 2.474).abs() < 1e-9, "g_right={g_right}");
+
+        // Also accepts `chr1` normalized lookup.
+        let (g_chr, kind_chr) = gmap.lookup("chr1", 1_911_587, 1e-8);
+        assert_eq!(kind_chr, super::MapLookupKind::Exact);
+        assert!((g_chr - 0.01).abs() < 1e-12);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xpclr_legacy_map_format_and_non_monotonic_validation() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("janusx_xpclr_legacy_map_{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Legacy XP-CLR .snp format: SNP CHR Morgan BP
+        let legacy_path = dir.join("legacy.snp");
+        std::fs::write(
+            &legacy_path,
+            "rs1\t1\t0.001\t100000\n\
+             rs2\t1\t0.002\t200000\n\
+             rs3\t1\t0.003\t300000\n\
+             rs4\t1\t0.004\t400000\n",
+        )
+        .unwrap();
+        let gmap = super::read_genetic_map(
+            legacy_path.to_str().unwrap(),
+            super::MapUnit::Auto,
+            1e-8,
+            &["1".to_string()],
+        )
+        .unwrap();
+        assert_eq!(gmap.format, super::MapFormat::Xpclr);
+        assert_eq!(gmap.resolved_unit, super::MapUnit::Morgan);
+        let (g_mid, kind) = gmap.lookup("1", 150_000, 1e-8);
+        assert_eq!(kind, super::MapLookupKind::Interpolated);
+        assert!((g_mid - 0.0015).abs() < 1e-12);
+
+        // Non-monotonic genetic distance must be rejected.
+        let bad_path = dir.join("bad.map");
+        std::fs::write(
+            &bad_path,
+            "1\t1_100\t1.0\t100000\n\
+             1\t1_200\t0.5\t200000\n",
+        )
+        .unwrap();
+        let err = super::read_genetic_map(
+            bad_path.to_str().unwrap(),
+            super::MapUnit::Auto,
+            1e-8,
+            &["1".to_string()],
+        )
+        .unwrap_err();
+        assert!(err.contains("non-monotonic genetic map"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xpclr_map_header_unit_and_format_default_prevent_100x_heuristic_flip() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("janusx_xpclr_unit_prec_{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Low-recombination PLINK map with explicit `cM` header (0.5 cM over 10 Mb).
+        // Must stay in cM (0.005 Morgan), never flipped to Morgan by numeric heuristics.
+        let cm_path = dir.join("low_recomb_cm.map");
+        std::fs::write(
+            &cm_path,
+            "CHR\tSNP\tcM\tBP\n\
+             1\tsnp1\t0.0\t1000000\n\
+             1\tsnp2\t0.5\t11000000\n",
+        )
+        .unwrap();
+        let gmap_auto = super::read_genetic_map(
+            cm_path.to_str().unwrap(),
+            super::MapUnit::Auto,
+            1e-8,
+            &["1".to_string()],
+        )
+        .unwrap();
+        assert_eq!(gmap_auto.format, super::MapFormat::Plink);
+        assert_eq!(gmap_auto.resolved_unit, super::MapUnit::Centimorgan);
+        let (g_end, kind_end) = gmap_auto.lookup("1", 11_000_000, 1e-8);
+        assert_eq!(kind_end, super::MapLookupKind::Exact);
+        assert!((g_end - 0.005).abs() < 1e-12, "g_end={g_end}");
+
+        // Explicit -map-unit morgan overrides header unit.
+        let gmap_override = super::read_genetic_map(
+            cm_path.to_str().unwrap(),
+            super::MapUnit::Morgan,
+            1e-8,
+            &["1".to_string()],
+        )
+        .unwrap();
+        assert_eq!(gmap_override.resolved_unit, super::MapUnit::Morgan);
+        let (g_override, _) = gmap_override.lookup("1", 11_000_000, 1e-8);
+        assert!((g_override - 0.5).abs() < 1e-12, "g_override={g_override}");
+
+        // XP-CLR format with explicit `cM` header overrides format default (Morgan).
+        let xpclr_cm_path = dir.join("xpclr_with_cm_header.snp");
+        std::fs::write(
+            &xpclr_cm_path,
+            "SNP\tCHR\tcM\tBP\n\
+             rs1\t1\t0.0\t100000\n\
+             rs2\t1\t0.2\t300000\n",
+        )
+        .unwrap();
+        let gmap_xpclr_cm = super::read_genetic_map(
+            xpclr_cm_path.to_str().unwrap(),
+            super::MapUnit::Auto,
+            1e-8,
+            &["1".to_string()],
+        )
+        .unwrap();
+        assert_eq!(gmap_xpclr_cm.format, super::MapFormat::Xpclr);
+        assert_eq!(gmap_xpclr_cm.resolved_unit, super::MapUnit::Centimorgan);
+        let (g_xpclr, _) = gmap_xpclr_cm.lookup("1", 300_000, 1e-8);
+        assert!((g_xpclr - 0.002).abs() < 1e-12, "g_xpclr={g_xpclr}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xpclr_map_merges_mixed_chromosome_aliases_before_building_anchors() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("janusx_xpclr_alias_merge_{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let alias_path = dir.join("mixed_aliases.map");
+        std::fs::write(
+            &alias_path,
+            "1\tsnp1\t0.0\t100000\n\
+             chr1\tsnp2\t1.0\t1100000\n\
+             1\tsnp3\t2.0\t2100000\n",
+        )
+        .unwrap();
+        let gmap = super::read_genetic_map(
+            alias_path.to_str().unwrap(),
+            super::MapUnit::Auto,
+            1e-8,
+            &["1".to_string()],
+        )
+        .unwrap();
+        assert_eq!(gmap.chroms.len(), 1);
+        assert_eq!(gmap.n_anchors, 3);
+        assert!(
+            gmap.warnings
+                .iter()
+                .any(|w| w.contains("merged chromosome aliases")),
+            "warnings={:?}",
+            gmap.warnings
+        );
+
+        let (g1, k1) = gmap.lookup("1", 600_000, 1e-8);
+        assert_eq!(k1, super::MapLookupKind::Interpolated);
+        assert!((g1 - 0.005).abs() < 1e-12, "g1={g1}");
+
+        let (g2, k2) = gmap.lookup("chr1", 1_600_000, 1e-8);
+        assert_eq!(k2, super::MapLookupKind::Interpolated);
+        assert!((g2 - 0.015).abs() < 1e-12, "g2={g2}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xpclr_chromosome_mismatch_does_not_overwrite_existing_output() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("janusx_xpclr_no_clobber_{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = dir.join("cohort");
+        let pop1_path = dir.join("pop1.txt");
+        let pop2_path = dir.join("pop2.txt");
+        let map_path = dir.join("mismatch.map");
+        let out = dir.join("existing.xpclr.tsv");
+
+        let sentinel = "sentinel-previous-result\n";
+        std::fs::write(&out, sentinel).unwrap();
+
+        let fam = (1..=8)
+            .map(|i| format!("F1 S{i} 0 0 0 -9\n"))
+            .collect::<String>();
+        std::fs::write(prefix.with_extension("fam"), fam).unwrap();
+        std::fs::write(&pop1_path, "S1\nS2\nS3\nS4\n").unwrap();
+        std::fs::write(&pop2_path, "S5\nS6\nS7\nS8\n").unwrap();
+
+        let mut bim = String::new();
+        let mut bed = vec![0x6c, 0x1b, 0x01];
+        for (idx, pos) in [100i64, 200, 300, 400].into_iter().enumerate() {
+            bim.push_str(&format!("1 rs{} 0 {pos} G A\n", idx + 1));
+            bed.extend_from_slice(&[0xe0, 0x2b]);
+        }
+        std::fs::write(prefix.with_extension("bim"), bim).unwrap();
+        std::fs::write(prefix.with_extension("bed"), bed).unwrap();
+
+        // Map contains only chromosome 9, so zero overlap with genotype chromosome 1.
+        std::fs::write(
+            &map_path,
+            "9\t9_100\t0.0\t100\n\
+             9\t9_400\t0.5\t400\n",
+        )
+        .unwrap();
+
+        let err = super::run_xpclr(
+            prefix.with_extension("bed").to_str().unwrap(),
+            pop1_path.to_str().unwrap(),
+            pop2_path.to_str().unwrap(),
+            Some(map_path.to_str().unwrap()),
+            "auto",
+            None,
+            out.to_str().unwrap(),
+            500,
+            500,
+            600,
+            2,
+            0.95,
+            1e-8,
+            42,
+            1,
+            None,
+            0,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("no chromosomes matching genotype input"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), sentinel);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xpclr_comment_before_header_does_not_override_unit() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("janusx_xpclr_comment_hdr_{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let map_path = dir.join("comment_before_header.map");
+        std::fs::write(
+            &map_path,
+            "# Converted from Morgan to cM\n\
+             CHR\tSNP\tcM\tBP\n\
+             1\trs1\t0\t1\n\
+             1\trs2\t0.5\t10000001\n",
+        )
+        .unwrap();
+        let gmap = super::read_genetic_map(
+            map_path.to_str().unwrap(),
+            super::MapUnit::Auto,
+            1e-8,
+            &["1".to_string()],
+        )
+        .unwrap();
+        assert_eq!(gmap.format, super::MapFormat::Plink);
+        assert_eq!(gmap.resolved_unit, super::MapUnit::Centimorgan);
+        let (g_end, kind) = gmap.lookup("1", 10_000_001, 1e-8);
+        assert_eq!(kind, super::MapLookupKind::Exact);
+        assert!((g_end - 0.005).abs() < 1e-12, "g_end={g_end}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xpclr_first_data_row_with_invalid_gdist_is_rejected_not_skipped() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("janusx_xpclr_bad_first_row_{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let map_path = dir.join("bad_first_row.map");
+        std::fs::write(
+            &map_path,
+            "1\trs1\tbad_gdist\t100000\n\
+             1\trs2\t1.0\t200000\n",
+        )
+        .unwrap();
+        let err = super::read_genetic_map(
+            map_path.to_str().unwrap(),
+            super::MapUnit::Auto,
+            1e-8,
+            &["1".to_string()],
+        )
+        .unwrap_err();
+        assert!(err.contains("invalid genetic distance"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xpclr_chrom_filter_matches_normalized_chr_prefix_in_bed_and_pgen() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("janusx_xpclr_chr_filter_{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = dir.join("cohort");
+        let pop1_path = dir.join("pop1.txt");
+        let pop2_path = dir.join("pop2.txt");
+        let bed_out = dir.join("bed_chr1.xpclr.tsv");
+        let pgen_out = dir.join("pgen_chr1.xpclr.tsv");
+
+        let fam = (1..=8)
+            .map(|i| format!("F1 S{i} 0 0 0 -9\n"))
+            .collect::<String>();
+        let psam = std::iter::once("#FID\tIID\tSEX\n".to_string())
+            .chain((1..=8).map(|i| format!("F1\tS{i}\t0\n")))
+            .collect::<String>();
+        std::fs::write(prefix.with_extension("fam"), fam).unwrap();
+        std::fs::write(prefix.with_extension("psam"), psam).unwrap();
+        std::fs::write(&pop1_path, "S1\nS2\nS3\nS4\n").unwrap();
+        std::fs::write(&pop2_path, "S5\nS6\nS7\nS8\n").unwrap();
+
+        let mut bim = String::new();
+        let mut pvar = String::from("#CHROM\tPOS\tID\tREF\tALT\n");
+        let mut bed = vec![0x6c, 0x1b, 0x01];
+        let mut pgen = vec![0x6c, 0x1b, 0x02];
+        pgen.extend_from_slice(&5u32.to_le_bytes());
+        pgen.extend_from_slice(&8u32.to_le_bytes());
+        pgen.push(0);
+        for (idx, (chrom, pos)) in [("1", 100), ("1", 200), ("1", 300), ("1", 400), ("2", 100)]
+            .into_iter()
+            .enumerate()
+        {
+            bim.push_str(&format!("{chrom} rs{} 0 {pos} G A\n", idx + 1));
+            pvar.push_str(&format!("{chrom}\t{pos}\trs{}\tA\tG\n", idx + 1));
+            bed.extend_from_slice(&[0xe0, 0x2b]);
+            pgen.extend_from_slice(&[0x1a, 0x94]);
+        }
+        std::fs::write(prefix.with_extension("bim"), bim).unwrap();
+        std::fs::write(prefix.with_extension("pvar"), pvar).unwrap();
+        std::fs::write(prefix.with_extension("bed"), bed).unwrap();
+        std::fs::write(prefix.with_extension("pgen"), pgen).unwrap();
+
+        // Filter with `chr1` while BIM/PVAR stores `1`.
+        let bed_res = super::run_xpclr(
+            prefix.with_extension("bed").to_str().unwrap(),
+            pop1_path.to_str().unwrap(),
+            pop2_path.to_str().unwrap(),
+            None,
+            "auto",
+            Some("chr1"),
+            bed_out.to_str().unwrap(),
+            500,
+            500,
+            600,
+            2,
+            0.95,
+            1e-8,
+            42,
+            1,
+            None,
+            0,
+            None,
+        )
+        .unwrap();
+        let pgen_res = super::run_xpclr(
+            prefix.with_extension("pgen").to_str().unwrap(),
+            pop1_path.to_str().unwrap(),
+            pop2_path.to_str().unwrap(),
+            None,
+            "auto",
+            Some("chr1"),
+            pgen_out.to_str().unwrap(),
+            500,
+            500,
+            600,
+            2,
+            0.95,
+            1e-8,
+            42,
+            1,
+            None,
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(bed_res, pgen_res);
+        assert!(bed_res.0 > 0 && bed_res.1 > 0, "bed_res={bed_res:?}");
+        assert_eq!(
+            std::fs::read_to_string(&bed_out).unwrap(),
+            std::fs::read_to_string(&pgen_out).unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xpclr_chromosome_comment_after_header_does_not_overwrite_unit() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("janusx_xpclr_chr_comment_{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let map_path = dir.join("chr_comment_after_header.map");
+        std::fs::write(
+            &map_path,
+            "#CHR\tSNP\tMorgan\tBP\n\
+             # Chromosome 1 only (AGPv4)\n\
+             1\trs1\t0\t1\n\
+             1\trs2\t0.5\t10000001\n",
+        )
+        .unwrap();
+        let gmap = super::read_genetic_map(
+            map_path.to_str().unwrap(),
+            super::MapUnit::Auto,
+            1e-8,
+            &["1".to_string()],
+        )
+        .unwrap();
+        assert_eq!(gmap.format, super::MapFormat::Plink);
+        assert_eq!(gmap.resolved_unit, super::MapUnit::Morgan);
+        let (g_end, kind) = gmap.lookup("1", 10_000_001, 1e-8);
+        assert_eq!(kind, super::MapLookupKind::Exact);
+        assert!((g_end - 0.5).abs() < 1e-12, "g_end={g_end}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

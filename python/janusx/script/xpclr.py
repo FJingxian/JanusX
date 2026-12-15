@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import socket
 import time
@@ -61,7 +62,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--map",
         dest="map_path",
         default=None,
-        help="Optional XP-CLR map file; empty uses physical position * -rrate.",
+        help=(
+            "Optional genetic map file (standard PLINK .map or XP-CLR .snp; "
+            "supports sparse anchor interpolation and controlled boundary extrapolation). "
+            "Omit to use physical position * -rrate."
+        ),
+    )
+    data.add_argument(
+        "-map-unit",
+        "--map-unit",
+        dest="map_unit",
+        choices=("auto", "cm", "morgan"),
+        default="auto",
+        help="Genetic distance unit in -map: auto (default), cm, or morgan.",
     )
     data.add_argument("-chr", "--chr", dest="chrom", default=None, help="Restrict scan to one chromosome.")
 
@@ -146,7 +159,12 @@ def main() -> int:
                     (input_label, geno_prefix),
                     ("Population 1", args.p1),
                     ("Population 2", args.p2),
-                    ("Map", args.map_path or "physical-distance fallback"),
+                    (
+                        "Map",
+                        f"{args.map_path} (unit={args.map_unit})"
+                        if args.map_path
+                        else "physical-distance fallback",
+                    ),
                     ("Chromosome", args.chrom or "all"),
                 ],
             ),
@@ -173,6 +191,17 @@ def main() -> int:
         log_unit="site",
         stage_weights=(0.2, 0.8),
     )
+    map_report: dict[str, object] | None = None
+
+    def _on_map_report(payload: str) -> None:
+        nonlocal map_report
+        try:
+            parsed = json.loads(payload)
+            if isinstance(parsed, dict):
+                map_report = parsed
+        except Exception:
+            pass
+
     try:
         with CliStatus(
             "Computing windowed XP-CLR...",
@@ -196,6 +225,8 @@ def main() -> int:
                     threads=int(args.thread),
                     progress_callback=(progress.callback if progress.enabled else None),
                     progress_every=0,
+                    map_unit=str(args.map_unit),
+                    report_callback=(_on_map_report if args.map_path else None),
                 )
             except Exception:
                 progress.close()
@@ -205,6 +236,25 @@ def main() -> int:
             task.complete("Computing windowed XP-CLR ...Finished")
     finally:
         progress.close()
+    if map_report is not None:
+        extrap_left = int(map_report.get("extrapolated_left", 0) or 0)
+        extrap_right = int(map_report.get("extrapolated_right", 0) or 0)
+        extrap_total = extrap_left + extrap_right
+        logger.info(
+            "Genetic map: format=%s, unit=%s->Morgan, anchors=%d (%d chroms), "
+            "sites[exact=%d, interpolated=%d, extrapolated=%d (left=%d, right=%d)]",
+            str(map_report.get("format", "unknown")),
+            str(map_report.get("unit", "unknown")),
+            int(map_report.get("n_anchors", 0) or 0),
+            int(map_report.get("n_chroms", 0) or 0),
+            int(map_report.get("exact_sites", 0) or 0),
+            int(map_report.get("interpolated_sites", 0) or 0),
+            extrap_total,
+            extrap_left,
+            extrap_right,
+        )
+        for warning_msg in map_report.get("warnings", []) or []:
+            logger.warning("Genetic map: %s", str(warning_msg))
     elapsed = max(0.0, time.monotonic() - start)
     # Import the plotting stack only after the Rust scan completes.  This
     # keeps ``jx xpclr -h`` and the population scan startup path lightweight.

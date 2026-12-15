@@ -1738,6 +1738,28 @@ mod gpu_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> *mut c_void;
+        #[cfg(jx_metal_bed2bit)]
+        pub(super) fn jx_metal_bed2bit_pcg_resident_batch(
+            ctx: *mut c_void,
+            mat: *const c_void,
+            mask_rm: *const u8,
+            b_rm: *const f32,
+            lambdas: *const f32,
+            n_train_arr: *const u32,
+            k: u32,
+            max_iter: u32,
+            tol: f64,
+            tiny: f64,
+            step_iters: u32,
+            progress_cb: Option<unsafe extern "C" fn(*mut c_void, u32, f64, u32) -> i32>,
+            progress_user: *mut c_void,
+            out_x_rm: *mut f32,
+            out_iters: *mut u32,
+            out_converged: *mut u8,
+            out_rel_res: *mut f64,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
 
         #[cfg(jx_cuda_bed2bit)]
         pub(super) fn jx_cuda_bed2bit_device_count() -> u32;
@@ -1855,6 +1877,28 @@ mod gpu_ffi {
             out_y_f64: *mut f64,
             accumulate_into_out: u32,
             staging_budget_cap_bytes: u64,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+        #[cfg(jx_ascend_bed2bit)]
+        pub(super) fn jx_ascend_bed2bit_pcg_resident_batch(
+            ctx: *mut c_void,
+            mat: *const c_void,
+            mask_rm: *const u8,
+            b_rm: *const f32,
+            lambdas: *const f32,
+            n_train_arr: *const u32,
+            k: u32,
+            max_iter: u32,
+            tol: f64,
+            tiny: f64,
+            step_iters: u32,
+            progress_cb: Option<unsafe extern "C" fn(*mut c_void, u32, f64, u32) -> i32>,
+            progress_user: *mut c_void,
+            out_x_rm: *mut f32,
+            out_iters: *mut u32,
+            out_converged: *mut u8,
+            out_rel_res: *mut f64,
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
@@ -3380,8 +3424,8 @@ impl Bed2BitGpuContext {
         }
     }
 
-    /// Runs the entire dual-space PCG loop on GPU for a full-resident 2-bit matrix (CUDA only).
-    /// Opt-in via `JX_RRBLUP_PCG_GPU_LOOP=1`; returns `None` by default or on non-CUDA backends.
+    /// Runs the entire dual-space PCG loop on GPU for a full-resident 2-bit matrix (CUDA / Metal / Ascend).
+    /// Opt-in via `JX_RRBLUP_PCG_GPU_LOOP=1`; returns `None` by default or on unsupported backends.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn pcg_resident_batch_f32<F>(
         &self,
@@ -3411,11 +3455,13 @@ impl Bed2BitGpuContext {
         if !enabled {
             return None;
         }
-        #[cfg(jx_cuda_bed2bit)]
+        #[cfg(any(jx_cuda_bed2bit, jx_metal_bed2bit, jx_ascend_bed2bit))]
         {
             use std::ffi::{c_char, c_void};
 
-            if self.backend_tag() != "cuda" {
+            let tag = self.backend_tag();
+            let supported = matches!(tag, "cuda" | "metal" | "ascend");
+            if !supported {
                 return None;
             }
             let n = mat.n;
@@ -3472,28 +3518,80 @@ impl Bed2BitGpuContext {
             let mut out_conv_u8 = vec![0u8; k];
             let mut out_rel_res = vec![0.0_f64; k];
             let mut err_buf = [0 as c_char; 512];
-            let rc = unsafe {
-                gpu_ffi::jx_cuda_bed2bit_pcg_resident_batch(
-                    self.raw,
-                    mat.raw,
-                    mask_rm.as_ptr(),
-                    b_rm.as_ptr(),
-                    lambdas.as_ptr(),
-                    n_train_arr.as_ptr(),
-                    k_u32,
-                    max_iter_u32,
-                    tol,
-                    tiny,
-                    step_u32,
-                    Some(trampoline::<F>),
-                    (&mut bridge as *mut ProgressBridge<'_, F>) as *mut c_void,
-                    out_x_rm.as_mut_ptr(),
-                    out_iters_u32.as_mut_ptr(),
-                    out_conv_u8.as_mut_ptr(),
-                    out_rel_res.as_mut_ptr(),
-                    err_buf.as_mut_ptr(),
-                    err_buf.len(),
-                )
+            let rc = match tag {
+                #[cfg(jx_cuda_bed2bit)]
+                "cuda" => unsafe {
+                    gpu_ffi::jx_cuda_bed2bit_pcg_resident_batch(
+                        self.raw,
+                        mat.raw,
+                        mask_rm.as_ptr(),
+                        b_rm.as_ptr(),
+                        lambdas.as_ptr(),
+                        n_train_arr.as_ptr(),
+                        k_u32,
+                        max_iter_u32,
+                        tol,
+                        tiny,
+                        step_u32,
+                        Some(trampoline::<F>),
+                        (&mut bridge as *mut ProgressBridge<'_, F>) as *mut c_void,
+                        out_x_rm.as_mut_ptr(),
+                        out_iters_u32.as_mut_ptr(),
+                        out_conv_u8.as_mut_ptr(),
+                        out_rel_res.as_mut_ptr(),
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                },
+                #[cfg(jx_metal_bed2bit)]
+                "metal" => unsafe {
+                    gpu_ffi::jx_metal_bed2bit_pcg_resident_batch(
+                        self.raw,
+                        mat.raw,
+                        mask_rm.as_ptr(),
+                        b_rm.as_ptr(),
+                        lambdas.as_ptr(),
+                        n_train_arr.as_ptr(),
+                        k_u32,
+                        max_iter_u32,
+                        tol,
+                        tiny,
+                        step_u32,
+                        Some(trampoline::<F>),
+                        (&mut bridge as *mut ProgressBridge<'_, F>) as *mut c_void,
+                        out_x_rm.as_mut_ptr(),
+                        out_iters_u32.as_mut_ptr(),
+                        out_conv_u8.as_mut_ptr(),
+                        out_rel_res.as_mut_ptr(),
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                },
+                #[cfg(jx_ascend_bed2bit)]
+                "ascend" => unsafe {
+                    gpu_ffi::jx_ascend_bed2bit_pcg_resident_batch(
+                        self.raw,
+                        mat.raw,
+                        mask_rm.as_ptr(),
+                        b_rm.as_ptr(),
+                        lambdas.as_ptr(),
+                        n_train_arr.as_ptr(),
+                        k_u32,
+                        max_iter_u32,
+                        tol,
+                        tiny,
+                        step_u32,
+                        Some(trampoline::<F>),
+                        (&mut bridge as *mut ProgressBridge<'_, F>) as *mut c_void,
+                        out_x_rm.as_mut_ptr(),
+                        out_iters_u32.as_mut_ptr(),
+                        out_conv_u8.as_mut_ptr(),
+                        out_rel_res.as_mut_ptr(),
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                },
+                _ => return None,
             };
             if let Some(cb_err) = bridge.err {
                 return Some(Err(cb_err));
@@ -3505,7 +3603,7 @@ impl Bed2BitGpuContext {
             let out_conv: Vec<bool> = out_conv_u8.into_iter().map(|v| v != 0).collect();
             return Some(Ok((out_x_rm, out_iters, out_conv, out_rel_res)));
         }
-        #[cfg(not(jx_cuda_bed2bit))]
+        #[cfg(not(any(jx_cuda_bed2bit, jx_metal_bed2bit, jx_ascend_bed2bit)))]
         {
             let _ = (
                 mat,

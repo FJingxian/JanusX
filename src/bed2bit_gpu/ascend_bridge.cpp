@@ -156,6 +156,12 @@ struct AscendApi {
     );
     using FnMulRun = aclnnStatus (*)(void*, uint64_t, aclOpExecutor*, aclrtStream);
 
+    using FnAddGetWs = aclnnStatus (*)(
+        const aclTensor*, const aclTensor*, const aclScalar*, aclTensor*,
+        uint64_t*, aclOpExecutor**
+    );
+    using FnAddRun = aclnnStatus (*)(void*, uint64_t, aclOpExecutor*, aclrtStream);
+
     using FnReduceSumGetWs = aclnnStatus (*)(
         const aclTensor*, const aclIntArray*, bool, aclDataType, aclTensor*,
         uint64_t*, aclOpExecutor**
@@ -202,6 +208,7 @@ struct AscendApi {
     bool available = false;
     bool has_cast = false;
     bool has_fvlmm_ops = false;
+    bool has_pcg_ops = false;
     bool has_max6_bitset_kernel = false;
     bool has_max6_hetero_kernels = false;
     bool has_inplace_copy = false;
@@ -251,6 +258,8 @@ struct AscendApi {
     FnCastRun castRun = nullptr;
     FnMulGetWs mulGetWs = nullptr;
     FnMulRun mulRun = nullptr;
+    FnAddGetWs addGetWs = nullptr;
+    FnAddRun addRun = nullptr;
     FnReduceSumGetWs reduceSumGetWs = nullptr;
     FnReduceSumRun reduceSumRun = nullptr;
     FnInplaceCopyGetWs inplaceCopyGetWs = nullptr;
@@ -374,6 +383,8 @@ AscendApi& mutable_ascend_api() {
         api.castRun = reinterpret_cast<AscendApi::FnCastRun>(sym_op("aclnnCast"));
         api.mulGetWs = reinterpret_cast<AscendApi::FnMulGetWs>(sym_op("aclnnMulGetWorkspaceSize"));
         api.mulRun = reinterpret_cast<AscendApi::FnMulRun>(sym_op("aclnnMul"));
+        api.addGetWs = reinterpret_cast<AscendApi::FnAddGetWs>(sym_op("aclnnAddGetWorkspaceSize"));
+        api.addRun = reinterpret_cast<AscendApi::FnAddRun>(sym_op("aclnnAdd"));
         api.reduceSumGetWs = reinterpret_cast<AscendApi::FnReduceSumGetWs>(sym_op("aclnnReduceSumGetWorkspaceSize"));
         api.reduceSumRun = reinterpret_cast<AscendApi::FnReduceSumRun>(sym_op("aclnnReduceSum"));
         api.inplaceCopyGetWs = reinterpret_cast<AscendApi::FnInplaceCopyGetWs>(sym_op("aclnnInplaceCopyGetWorkspaceSize"));
@@ -394,6 +405,7 @@ AscendApi& mutable_ascend_api() {
             api.reduceSumGetWs && api.reduceSumRun &&
             api.createIntArray && api.destroyIntArray
         );
+        api.has_pcg_ops = (api.has_fvlmm_ops && api.addGetWs && api.addRun && api.rtMemsetAsync);
         api.has_inplace_copy = (api.inplaceCopyGetWs && api.inplaceCopyRun);
         if (!api.available) {
             api.load_error = "Required AscendCL/aclnn symbols missing from CANN runtime libraries";
@@ -9246,6 +9258,587 @@ int jx_ascend_bed2bit_grm_int_score_batch(
         g->prof_endpoints += static_cast<uint64_t>(ep_count);
         g->prof_pairs += static_cast<uint64_t>(n_pairs);
     }
+    return 0;
+}
+
+typedef int (*JxAscendPcgProgressCallback)(void* user_data, uint32_t iters_now, double max_rel_res, uint32_t all_done);
+
+int jx_ascend_bed2bit_pcg_resident_batch(
+    JxAscendBed2BitCtx* ctx,
+    const JxAscendPackedMatrix* mat,
+    const uint8_t* mask_rm,
+    const float* b_rm,
+    const float* lambdas,
+    const uint32_t* n_train_arr,
+    uint32_t k,
+    uint32_t max_iter,
+    double tol,
+    double tiny,
+    uint32_t step_iters,
+    JxAscendPcgProgressCallback progress_cb,
+    void* progress_user,
+    float* out_x_rm,
+    uint32_t* out_iters,
+    uint8_t* out_converged,
+    double* out_rel_res,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !mat || !mask_rm || !b_rm || !lambdas || !n_train_arr ||
+        !out_x_rm || !out_iters || !out_converged || !out_rel_res ||
+        k == 0u || mat->m_rows == 0u || mat->n == 0u) {
+        write_err(err_buf, err_cap, "invalid arguments to ascend pcg_resident_batch");
+        return -1;
+    }
+    const AscendApi& api = load_ascend_api();
+    if (!api.has_pcg_ops) {
+        write_err(err_buf, err_cap, "Ascend aclnnAdd/aclnnMul/aclnnReduceSum unavailable for resident PCG");
+        return -2;
+    }
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    if (!bind_ctx(api, ctx, err_buf, err_cap)) return -2;
+    if (!check_stream_usable(ctx->stream_poisoned, "pcg_resident_batch", err_buf, err_cap)) return -2;
+
+    const bool use_fused = (
+        mat->buf_dense_f32 == nullptr &&
+        mat->d_packed != nullptr &&
+        mat->d_luts != nullptr &&
+        api.has_ztz_fused_kernels &&
+        k <= 16u
+    );
+    const bool use_dense = (mat->buf_dense_f32 != nullptr);
+    const bool use_hbm_unpack = (
+        !use_fused && !use_dense &&
+        mat->d_packed != nullptr &&
+        mat->d_luts != nullptr &&
+        api.has_unpack_kernel
+    );
+    if (!use_fused && !use_dense && !use_hbm_unpack) {
+        write_err(err_buf, err_cap, "Ascend resident PCG requires HBM-resident matrix");
+        return -2;
+    }
+
+    const uint32_t n = mat->n;
+    const uint32_t m_rows = mat->m_rows;
+    const uint32_t bytes_per_snp = mat->bytes_per_snp;
+    const size_t vec_elems = static_cast<size_t>(n) * static_cast<size_t>(k);
+    const size_t vec_bytes = std::max<size_t>(vec_elems * sizeof(float), 64u);
+    const size_t k_bytes = std::max<size_t>(static_cast<size_t>(k) * sizeof(float), 64u);
+    const bool col_major = use_fused;
+
+    // Prepare initial host state matching Rust/CUDA step-for-step.
+    std::vector<float> h_mask(vec_elems, 0.0f);
+    std::vector<float> h_b(vec_elems, 0.0f);
+    std::vector<double> h_inv_n(k, 0.0);
+    std::vector<double> h_denom_b(k, 1e-12);
+    std::vector<double> h_rz_old(k, 0.0);
+    std::vector<double> h_rel_res(k, 0.0);
+    std::vector<uint32_t> h_iters(k, 0u);
+    std::vector<uint8_t> h_active(k, 0u);
+    std::vector<uint8_t> h_converged(k, 0u);
+
+    for (uint32_t s = 0u; s < n; ++s) {
+        const size_t src_off = static_cast<size_t>(s) * static_cast<size_t>(k);
+        for (uint32_t c = 0u; c < k; ++c) {
+            const size_t dst_idx = col_major
+                ? (static_cast<size_t>(c) * static_cast<size_t>(n) + static_cast<size_t>(s))
+                : (src_off + static_cast<size_t>(c));
+            const bool m_bit = (mask_rm[src_off + c] != 0u);
+            h_mask[dst_idx] = m_bit ? 1.0f : 0.0f;
+            h_b[dst_idx] = m_bit ? b_rm[src_off + c] : 0.0f;
+        }
+    }
+
+    uint32_t any_active = 0u;
+    double init_max_res = 0.0;
+    for (uint32_t c = 0u; c < k; ++c) {
+        const uint32_t n_c = n_train_arr[c];
+        h_inv_n[c] = (n_c > 0u) ? (1.0 / static_cast<double>(n_c)) : 0.0;
+        double b2 = 0.0;
+        for (uint32_t s = 0u; s < n; ++s) {
+            const size_t idx = col_major
+                ? (static_cast<size_t>(c) * static_cast<size_t>(n) + static_cast<size_t>(s))
+                : (static_cast<size_t>(s) * static_cast<size_t>(k) + static_cast<size_t>(c));
+            if (h_mask[idx] != 0.0f) {
+                const double bv = static_cast<double>(h_b[idx]);
+                b2 += bv * bv;
+            }
+        }
+        const double bnorm = std::sqrt(b2);
+        if (!std::isfinite(bnorm)) {
+            write_err(err_buf, err_cap, "PCG invalid RHS norm");
+            return -3;
+        }
+        const double denom_b = (bnorm > 1e-12) ? bnorm : 1e-12;
+        const double rel_res = std::max(bnorm / denom_b, 0.0);
+        h_denom_b[c] = denom_b;
+        h_rz_old[c] = b2;
+        h_rel_res[c] = rel_res;
+        if (rel_res > init_max_res) init_max_res = rel_res;
+        if (n_c == 0u || max_iter == 0u) {
+            h_converged[c] = (n_c == 0u) ? 1u : 0u;
+            h_active[c] = 0u;
+        } else if (std::isfinite(rel_res) && rel_res <= tol) {
+            h_converged[c] = 1u;
+            h_active[c] = 0u;
+        } else {
+            h_active[c] = 1u;
+            any_active = 1u;
+        }
+    }
+
+    if (progress_cb != nullptr) {
+        if (progress_cb(progress_user, 0u, init_max_res, any_active == 0u ? 1u : 0u) != 0) {
+            write_err(err_buf, err_cap, "PCG cancelled by progress callback");
+            return -8;
+        }
+    }
+    if (any_active == 0u) {
+        std::memset(out_x_rm, 0, vec_elems * sizeof(float));
+        for (uint32_t c = 0u; c < k; ++c) {
+            out_iters[c] = 0u;
+            out_converged[c] = h_converged[c];
+            out_rel_res[c] = h_rel_res[c];
+        }
+        return 0;
+    }
+
+    // Ensure reusable Z^T(Z*q) staging buffers.
+    const uint32_t fused_blocks = parse_ascend_unpack_blocks_env();
+    constexpr size_t MAX_FUSED_T_BYTES = 128u * 1024u * 1024u;
+    const uint32_t slab_cap = use_fused
+        ? std::min<uint32_t>(m_rows, static_cast<uint32_t>(std::max<size_t>(1024u, MAX_FUSED_T_BYTES / std::max<size_t>(static_cast<size_t>(k) * sizeof(float), 4u))))
+        : std::min<uint32_t>(m_rows, choose_panel_slab_rows(n, sizeof(float)));
+    const size_t t_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(k) * sizeof(float);
+    const size_t panel_bytes = use_hbm_unpack
+        ? static_cast<size_t>(slab_cap) * static_cast<size_t>(n) * sizeof(float)
+        : 0u;
+
+    if (!ensure_device_buffer(api, ctx->device_id, ctx->buf_v, ctx->cap_v, vec_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(api, ctx->device_id, ctx->buf_t, ctx->cap_t, t_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(api, ctx->device_id, ctx->buf_y, ctx->cap_y, vec_bytes, err_buf, err_cap) ||
+        !ensure_pinned_host_buffer(api, ctx->host_y, ctx->cap_host_y, vec_bytes, err_buf, err_cap)) {
+        return -4;
+    }
+    if (use_hbm_unpack) {
+        ctx->max6_panel_cache_valid = false;
+        if (!ensure_device_buffer(api, ctx->device_id, ctx->buf_panel, ctx->cap_panel, panel_bytes, err_buf, err_cap)) {
+            return -4;
+        }
+    }
+
+    // Allocate local PCG HBM buffers.
+    void* d_mask = nullptr;
+    void* d_x = nullptr;
+    void* d_r = nullptr;
+    void* d_p = nullptr;
+    void* d_ap = nullptr;
+    void* d_tmp1 = nullptr;
+    void* d_tmp2 = nullptr;
+    void* d_k_lam = nullptr;
+    void* d_k_scalar = nullptr;
+    void* d_k_active = nullptr;
+    void* d_k_out = nullptr;
+
+    aclTensor* ten_mask = nullptr;
+    aclTensor* ten_x = nullptr;
+    aclTensor* ten_r = nullptr;
+    aclTensor* ten_p = nullptr;
+    aclTensor* ten_ap = nullptr;
+    aclTensor* ten_tmp1 = nullptr;
+    aclTensor* ten_tmp2 = nullptr;
+    aclTensor* ten_v = nullptr;
+    aclTensor* ten_y = nullptr;
+    aclTensor* ten_k_lam = nullptr;
+    aclTensor* ten_k_scalar = nullptr;
+    aclTensor* ten_k_active = nullptr;
+    aclTensor* ten_k_out = nullptr;
+    aclScalar* sc_one = nullptr;
+    aclScalar* sc_neg_one = nullptr;
+    aclIntArray* reduce_dims = nullptr;
+
+    auto cleanup = [&]() {
+        if (ten_mask) api.destroyTensor(ten_mask);
+        if (ten_x) api.destroyTensor(ten_x);
+        if (ten_r) api.destroyTensor(ten_r);
+        if (ten_p) api.destroyTensor(ten_p);
+        if (ten_ap) api.destroyTensor(ten_ap);
+        if (ten_tmp1) api.destroyTensor(ten_tmp1);
+        if (ten_tmp2) api.destroyTensor(ten_tmp2);
+        if (ten_v) api.destroyTensor(ten_v);
+        if (ten_y) api.destroyTensor(ten_y);
+        if (ten_k_lam) api.destroyTensor(ten_k_lam);
+        if (ten_k_scalar) api.destroyTensor(ten_k_scalar);
+        if (ten_k_active) api.destroyTensor(ten_k_active);
+        if (ten_k_out) api.destroyTensor(ten_k_out);
+        if (sc_one) api.destroyScalar(sc_one);
+        if (sc_neg_one) api.destroyScalar(sc_neg_one);
+        if (reduce_dims) api.destroyIntArray(reduce_dims);
+        std::lock_guard<std::mutex> alloc_lock(ascend_device_alloc_mutex(ctx->device_id));
+        auto free_dev = [&](void*& ptr) {
+            if (ptr) {
+                api.rtFree(ptr);
+                ptr = nullptr;
+            }
+        };
+        free_dev(d_mask);
+        free_dev(d_x);
+        free_dev(d_r);
+        free_dev(d_p);
+        free_dev(d_ap);
+        free_dev(d_tmp1);
+        free_dev(d_tmp2);
+        free_dev(d_k_lam);
+        free_dev(d_k_scalar);
+        free_dev(d_k_active);
+        free_dev(d_k_out);
+    };
+
+    auto alloc_dev = [&](void*& ptr, size_t bytes, const char* label) -> bool {
+        std::lock_guard<std::mutex> alloc_lock(ascend_device_alloc_mutex(ctx->device_id));
+        return check_acl(api.rtMalloc(&ptr, bytes, ACL_MEM_MALLOC_HUGE_FIRST), label, err_buf, err_cap);
+    };
+    if (!alloc_dev(d_mask, vec_bytes, "aclrtMalloc pcg mask") ||
+        !alloc_dev(d_x, vec_bytes, "aclrtMalloc pcg x") ||
+        !alloc_dev(d_r, vec_bytes, "aclrtMalloc pcg r") ||
+        !alloc_dev(d_p, vec_bytes, "aclrtMalloc pcg p") ||
+        !alloc_dev(d_ap, vec_bytes, "aclrtMalloc pcg ap") ||
+        !alloc_dev(d_tmp1, vec_bytes, "aclrtMalloc pcg tmp1") ||
+        !alloc_dev(d_tmp2, vec_bytes, "aclrtMalloc pcg tmp2") ||
+        !alloc_dev(d_k_lam, k_bytes, "aclrtMalloc pcg lam") ||
+        !alloc_dev(d_k_scalar, k_bytes, "aclrtMalloc pcg scalar") ||
+        !alloc_dev(d_k_active, k_bytes, "aclrtMalloc pcg active") ||
+        !alloc_dev(d_k_out, k_bytes, "aclrtMalloc pcg k_out")) {
+        cleanup();
+        return -4;
+    }
+
+    const int64_t dim0 = col_major ? static_cast<int64_t>(k) : static_cast<int64_t>(n);
+    const int64_t dim1 = col_major ? static_cast<int64_t>(n) : static_cast<int64_t>(k);
+    const int64_t k_dim0 = col_major ? static_cast<int64_t>(k) : 1;
+    const int64_t k_dim1 = col_major ? 1 : static_cast<int64_t>(k);
+    const int64_t red_dim_val = col_major ? 1 : 0;
+
+    ten_mask = make_2d_tensor(api, d_mask, dim0, dim1, ACL_FLOAT, false, dim0, dim1, 0);
+    ten_x = make_2d_tensor(api, d_x, dim0, dim1, ACL_FLOAT, false, dim0, dim1, 0);
+    ten_r = make_2d_tensor(api, d_r, dim0, dim1, ACL_FLOAT, false, dim0, dim1, 0);
+    ten_p = make_2d_tensor(api, d_p, dim0, dim1, ACL_FLOAT, false, dim0, dim1, 0);
+    ten_ap = make_2d_tensor(api, d_ap, dim0, dim1, ACL_FLOAT, false, dim0, dim1, 0);
+    ten_tmp1 = make_2d_tensor(api, d_tmp1, dim0, dim1, ACL_FLOAT, false, dim0, dim1, 0);
+    ten_tmp2 = make_2d_tensor(api, d_tmp2, dim0, dim1, ACL_FLOAT, false, dim0, dim1, 0);
+    ten_v = make_2d_tensor(api, ctx->buf_v, dim0, dim1, ACL_FLOAT, false, dim0, dim1, 0);
+    ten_y = make_2d_tensor(api, ctx->buf_y, dim0, dim1, ACL_FLOAT, false, dim0, dim1, 0);
+    ten_k_lam = make_2d_tensor(api, d_k_lam, k_dim0, k_dim1, ACL_FLOAT, false, k_dim0, k_dim1, 0);
+    ten_k_scalar = make_2d_tensor(api, d_k_scalar, k_dim0, k_dim1, ACL_FLOAT, false, k_dim0, k_dim1, 0);
+    ten_k_active = make_2d_tensor(api, d_k_active, k_dim0, k_dim1, ACL_FLOAT, false, k_dim0, k_dim1, 0);
+    ten_k_out = make_1d_tensor(api, d_k_out, static_cast<int64_t>(k), ACL_FLOAT);
+    float one_val = 1.0f;
+    float neg_one_val = -1.0f;
+    sc_one = api.createScalar(&one_val, ACL_FLOAT);
+    sc_neg_one = api.createScalar(&neg_one_val, ACL_FLOAT);
+    reduce_dims = api.createIntArray(&red_dim_val, 1u);
+
+    if (!ten_mask || !ten_x || !ten_r || !ten_p || !ten_ap || !ten_tmp1 || !ten_tmp2 ||
+        !ten_v || !ten_y || !ten_k_lam || !ten_k_scalar || !ten_k_active || !ten_k_out ||
+        !sc_one || !sc_neg_one || !reduce_dims) {
+        write_err(err_buf, err_cap, "Ascend aclCreateTensor/Scalar failed in pcg_resident_batch");
+        cleanup();
+        return -6;
+    }
+
+    auto fail_drain = [&](int rc) -> int {
+        drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+        cleanup();
+        return rc;
+    };
+
+    const size_t raw_vec_bytes = vec_elems * sizeof(float);
+    const size_t raw_k_bytes = static_cast<size_t>(k) * sizeof(float);
+    if (!check_acl(api.rtMemcpyAsync(d_mask, raw_vec_bytes, h_mask.data(), raw_vec_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream), "H2D pcg mask", err_buf, err_cap) ||
+        !check_acl(api.rtMemsetAsync(d_x, vec_bytes, 0, raw_vec_bytes, ctx->stream), "memset pcg x", err_buf, err_cap) ||
+        !check_acl(api.rtMemcpyAsync(d_r, raw_vec_bytes, h_b.data(), raw_vec_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream), "H2D pcg r", err_buf, err_cap) ||
+        !check_acl(api.rtMemcpyAsync(d_p, raw_vec_bytes, h_b.data(), raw_vec_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream), "H2D pcg p", err_buf, err_cap) ||
+        !check_acl(api.rtMemcpyAsync(d_k_lam, raw_k_bytes, lambdas, raw_k_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream), "H2D pcg lam", err_buf, err_cap)) {
+        return fail_drain(-5);
+    }
+
+    auto run_mul = [&](const aclTensor* a, const aclTensor* b, aclTensor* out) -> bool {
+        uint64_t ws_size = 0u;
+        aclOpExecutor* exec = nullptr;
+        if (!check_acl(api.mulGetWs(a, b, out, &ws_size, &exec), "aclnnMulGetWorkspaceSize in pcg", err_buf, err_cap)) return false;
+        if (ws_size > 0u && !ensure_stream_workspace(api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace, static_cast<size_t>(ws_size), err_buf, err_cap)) return false;
+        return check_acl(api.mulRun(ws_size > 0u ? ctx->buf_workspace : nullptr, ws_size, exec, ctx->stream), "aclnnMul in pcg", err_buf, err_cap);
+    };
+    auto run_add = [&](const aclTensor* a, const aclTensor* b, const aclScalar* alpha, aclTensor* out) -> bool {
+        uint64_t ws_size = 0u;
+        aclOpExecutor* exec = nullptr;
+        if (!check_acl(api.addGetWs(a, b, alpha, out, &ws_size, &exec), "aclnnAddGetWorkspaceSize in pcg", err_buf, err_cap)) return false;
+        if (ws_size > 0u && !ensure_stream_workspace(api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace, static_cast<size_t>(ws_size), err_buf, err_cap)) return false;
+        return check_acl(api.addRun(ws_size > 0u ? ctx->buf_workspace : nullptr, ws_size, exec, ctx->stream), "aclnnAdd in pcg", err_buf, err_cap);
+    };
+    auto run_reduce_sum_to_host = [&](const aclTensor* src, std::vector<float>& out_k) -> bool {
+        uint64_t ws_size = 0u;
+        aclOpExecutor* exec = nullptr;
+        if (!check_acl(api.reduceSumGetWs(src, reduce_dims, false, ACL_FLOAT, ten_k_out, &ws_size, &exec), "aclnnReduceSumGetWorkspaceSize in pcg", err_buf, err_cap)) return false;
+        if (ws_size > 0u && !ensure_stream_workspace(api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace, static_cast<size_t>(ws_size), err_buf, err_cap)) return false;
+        if (!check_acl(api.reduceSumRun(ws_size > 0u ? ctx->buf_workspace : nullptr, ws_size, exec, ctx->stream), "aclnnReduceSum in pcg", err_buf, err_cap)) return false;
+        if (!check_acl(api.rtMemcpyAsync(out_k.data(), raw_k_bytes, d_k_out, raw_k_bytes, ACL_MEMCPY_DEVICE_TO_HOST, ctx->stream), "D2H pcg reduce_sum", err_buf, err_cap)) return false;
+        return sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync pcg reduce_sum", err_buf, err_cap);
+    };
+    auto run_ztz_device = [&]() -> bool {
+        if (use_fused) {
+            const uint8_t* d_packed = static_cast<const uint8_t*>(mat->d_packed);
+            const float* d_luts = static_cast<const float*>(mat->d_luts);
+            const uint32_t* d_ridx = static_cast<const uint32_t*>(mat->d_row_idx);
+            for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_cap) {
+                const uint32_t cur_m = std::min(slab_cap, m_rows - slab_start);
+                const int frc = api.bed2bitGemmFwdF32(
+                    ctx->stream, d_packed, d_luts, d_ridx,
+                    static_cast<const float*>(ctx->buf_v),
+                    static_cast<float*>(ctx->buf_t),
+                    slab_start, cur_m, n, k, bytes_per_snp, fused_blocks
+                );
+                if (frc != 0) {
+                    write_err(err_buf, err_cap, "Ascend C fused ztz fwd kernel failed in pcg (rc=" + std::to_string(frc) + ")");
+                    return false;
+                }
+                const uint32_t adj_acc = (slab_start > 0u) ? 1u : 0u;
+                const int arc = api.bed2bitGemmAdjF32(
+                    ctx->stream, d_packed, d_luts, d_ridx,
+                    static_cast<const float*>(ctx->buf_t),
+                    static_cast<float*>(ctx->buf_y),
+                    slab_start, cur_m, n, k, bytes_per_snp, fused_blocks, adj_acc
+                );
+                if (arc != 0) {
+                    write_err(err_buf, err_cap, "Ascend C fused ztz adj kernel failed in pcg (rc=" + std::to_string(arc) + ")");
+                    return false;
+                }
+            }
+            return true;
+        }
+        for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_cap) {
+            const uint32_t cur_m = std::min(slab_cap, m_rows - slab_start);
+            aclTensor* ten_z = nullptr;
+            aclTensor* ten_zt = nullptr;
+            if (use_dense) {
+                const int64_t off = static_cast<int64_t>(slab_start) * static_cast<int64_t>(n);
+                ten_z = make_2d_tensor(api, const_cast<void*>(mat->buf_dense_f32), cur_m, n, ACL_FLOAT, false, m_rows, n, off);
+                ten_zt = make_2d_tensor(api, const_cast<void*>(mat->buf_dense_f32), cur_m, n, ACL_FLOAT, true, m_rows, n, off);
+            } else {
+                const int urc = api.unpackBed2BitF32(
+                    ctx->stream,
+                    static_cast<const uint8_t*>(mat->d_packed),
+                    static_cast<const float*>(mat->d_luts),
+                    static_cast<const uint32_t*>(mat->d_row_idx),
+                    static_cast<float*>(ctx->buf_panel),
+                    slab_start, cur_m, n, bytes_per_snp, fused_blocks
+                );
+                if (urc != 0) {
+                    write_err(err_buf, err_cap, "Ascend C unpack kernel failed in pcg (rc=" + std::to_string(urc) + ")");
+                    return false;
+                }
+                ten_z = make_2d_tensor(api, ctx->buf_panel, cur_m, n, ACL_FLOAT, false, cur_m, n, 0);
+                ten_zt = make_2d_tensor(api, ctx->buf_panel, cur_m, n, ACL_FLOAT, true, cur_m, n, 0);
+            }
+            aclTensor* ten_t = make_2d_tensor(api, ctx->buf_t, cur_m, k, ACL_FLOAT, false, cur_m, k, 0);
+            if (!ten_z || !ten_zt || !ten_t) {
+                if (ten_z) api.destroyTensor(ten_z);
+                if (ten_zt) api.destroyTensor(ten_zt);
+                if (ten_t) api.destroyTensor(ten_t);
+                write_err(err_buf, err_cap, "Ascend aclCreateTensor failed for slab in pcg");
+                return false;
+            }
+            const bool ok1 = run_mm_op(
+                api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace,
+                ten_z, ten_v, ten_t, false, ctx->cube_math_type, err_buf, err_cap, 0u
+            );
+            const bool ok2 = ok1 && run_mm_op(
+                api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace,
+                ten_zt, ten_t, ten_y, slab_start > 0u, ctx->cube_math_type, err_buf, err_cap, 0u
+            );
+            api.destroyTensor(ten_z);
+            api.destroyTensor(ten_zt);
+            api.destroyTensor(ten_t);
+            if (!ok2) return false;
+        }
+        return true;
+    };
+
+    std::vector<float> h_k_out(k, 0.0f);
+    std::vector<float> h_k_scalar(k, 0.0f);
+    std::vector<float> h_k_active(k, 0.0f);
+    std::vector<uint8_t> h_step_ok(k, 0u);
+    const uint32_t report_every = std::max<uint32_t>(1u, step_iters);
+
+    for (uint32_t it = 0u; it < max_iter; ++it) {
+        const uint32_t cur_iter = it + 1u;
+
+        // 1. Center p -> q (ctx->buf_v)
+        if (!run_reduce_sum_to_host(ten_p, h_k_out)) return fail_drain(-7);
+        for (uint32_t c = 0u; c < k; ++c) {
+            h_k_active[c] = (h_active[c] != 0u) ? 1.0f : 0.0f;
+            h_k_scalar[c] = (h_active[c] != 0u)
+                ? static_cast<float>(-static_cast<double>(h_k_out[c]) * h_inv_n[c])
+                : 0.0f;
+        }
+        if (!check_acl(api.rtMemcpyAsync(d_k_scalar, raw_k_bytes, h_k_scalar.data(), raw_k_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream), "H2D pcg mean_p", err_buf, err_cap) ||
+            !check_acl(api.rtMemcpyAsync(d_k_active, raw_k_bytes, h_k_active.data(), raw_k_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream), "H2D pcg active_mask", err_buf, err_cap) ||
+            !run_add(ten_p, ten_k_scalar, sc_one, ten_tmp1) ||
+            !run_mul(ten_tmp1, ten_mask, ten_tmp2) ||
+            !run_mul(ten_tmp2, ten_k_active, ten_v)) {
+            return fail_drain(-7);
+        }
+
+        // 2. y = Z^T (Z * q) completely on NPU HBM
+        if (!run_ztz_device()) return fail_drain(-7);
+
+        // 3. u = y * mask, sum_u = sum(u)
+        if (!run_mul(ten_y, ten_mask, ten_tmp1) ||
+            !run_reduce_sum_to_host(ten_tmp1, h_k_out)) {
+            return fail_drain(-7);
+        }
+        for (uint32_t c = 0u; c < k; ++c) {
+            h_k_scalar[c] = (h_active[c] != 0u)
+                ? static_cast<float>(-static_cast<double>(h_k_out[c]) * h_inv_n[c])
+                : 0.0f;
+        }
+
+        // 4. ap = (u - mean_u) * mask + lam * p, denom = <p, ap>
+        if (!check_acl(api.rtMemcpyAsync(d_k_scalar, raw_k_bytes, h_k_scalar.data(), raw_k_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream), "H2D pcg mean_u", err_buf, err_cap) ||
+            !run_add(ten_tmp1, ten_k_scalar, sc_one, ten_tmp2) ||
+            !run_mul(ten_tmp2, ten_mask, ten_tmp1) ||
+            !run_mul(ten_p, ten_k_lam, ten_tmp2) ||
+            !run_add(ten_tmp1, ten_tmp2, sc_one, ten_ap) ||
+            !run_mul(ten_p, ten_ap, ten_tmp1) ||
+            !run_reduce_sum_to_host(ten_tmp1, h_k_out)) {
+            return fail_drain(-7);
+        }
+
+        // 5. Compute alpha in f64 on host
+        uint32_t any_step_ok = 0u;
+        for (uint32_t c = 0u; c < k; ++c) {
+            if (h_active[c] == 0u) {
+                h_step_ok[c] = 0u;
+                h_k_scalar[c] = 0.0f;
+                continue;
+            }
+            const double denom = static_cast<double>(h_k_out[c]);
+            if (!std::isfinite(denom) || denom <= tiny) {
+                h_active[c] = 0u;
+                h_step_ok[c] = 0u;
+                h_k_scalar[c] = 0.0f;
+            } else {
+                h_k_scalar[c] = static_cast<float>(h_rz_old[c] / denom);
+                h_step_ok[c] = 1u;
+                any_step_ok = 1u;
+            }
+        }
+
+        if (any_step_ok != 0u) {
+            // 6. Update x += alpha * p, r -= alpha * ap, rz_new = <r, r>
+            if (!check_acl(api.rtMemcpyAsync(d_k_scalar, raw_k_bytes, h_k_scalar.data(), raw_k_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream), "H2D pcg alpha", err_buf, err_cap) ||
+                !run_mul(ten_p, ten_k_scalar, ten_tmp1) ||
+                !run_add(ten_x, ten_tmp1, sc_one, ten_tmp2)) {
+                return fail_drain(-7);
+            }
+            std::swap(d_x, d_tmp2);
+            std::swap(ten_x, ten_tmp2);
+            if (!run_mul(ten_ap, ten_k_scalar, ten_tmp1) ||
+                !run_add(ten_r, ten_tmp1, sc_neg_one, ten_tmp2)) {
+                return fail_drain(-7);
+            }
+            std::swap(d_r, d_tmp2);
+            std::swap(ten_r, ten_tmp2);
+            if (!run_mul(ten_r, ten_r, ten_tmp1) ||
+                !run_reduce_sum_to_host(ten_tmp1, h_k_out)) {
+                return fail_drain(-7);
+            }
+
+            // 7. Convergence check & beta in f64 on host
+            for (uint32_t c = 0u; c < k; ++c) {
+                if (h_step_ok[c] == 0u) {
+                    h_k_scalar[c] = 0.0f;
+                    continue;
+                }
+                const double rz_new = static_cast<double>(h_k_out[c]);
+                const double rel_res = (std::isfinite(rz_new) && rz_new >= 0.0)
+                    ? std::max(std::sqrt(rz_new) / h_denom_b[c], 0.0)
+                    : std::nan("");
+                h_rel_res[c] = rel_res;
+                h_iters[c] = cur_iter;
+                if (std::isfinite(rel_res) && rel_res <= tol) {
+                    h_converged[c] = 1u;
+                    h_active[c] = 0u;
+                    h_k_scalar[c] = 0.0f;
+                } else if (!std::isfinite(rz_new) || rz_new <= tiny) {
+                    h_active[c] = 0u;
+                    h_k_scalar[c] = 0.0f;
+                } else {
+                    const double old_safe = (h_rz_old[c] > tiny) ? h_rz_old[c] : tiny;
+                    h_k_scalar[c] = static_cast<float>(rz_new / old_safe);
+                    h_rz_old[c] = rz_new;
+                }
+            }
+        }
+
+        uint32_t still_active = 0u;
+        double cur_max_res = 0.0;
+        for (uint32_t c = 0u; c < k; ++c) {
+            if (h_active[c] != 0u) {
+                still_active = 1u;
+                if (h_rel_res[c] > cur_max_res) cur_max_res = h_rel_res[c];
+            }
+        }
+        if (still_active == 0u) {
+            for (uint32_t c = 0u; c < k; ++c) {
+                if (h_rel_res[c] > cur_max_res) cur_max_res = h_rel_res[c];
+            }
+        }
+        const bool should_report = (still_active == 0u) || (cur_iter == max_iter) || ((cur_iter % report_every) == 0u);
+        if (progress_cb != nullptr && should_report) {
+            if (progress_cb(progress_user, cur_iter, cur_max_res, still_active == 0u ? 1u : 0u) != 0) {
+                write_err(err_buf, err_cap, "PCG cancelled by progress callback");
+                cleanup();
+                return -8;
+            }
+        }
+        if (still_active == 0u) {
+            break;
+        }
+        if (cur_iter < max_iter) {
+            // 8. Update p = r + beta * p
+            if (!check_acl(api.rtMemcpyAsync(d_k_scalar, raw_k_bytes, h_k_scalar.data(), raw_k_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream), "H2D pcg beta", err_buf, err_cap) ||
+                !run_mul(ten_p, ten_k_scalar, ten_tmp1) ||
+                !run_add(ten_r, ten_tmp1, sc_one, ten_tmp2)) {
+                return fail_drain(-7);
+            }
+            std::swap(d_p, d_tmp2);
+            std::swap(ten_p, ten_tmp2);
+        }
+    }
+
+    // Final D2H of x.
+    if (!check_acl(api.rtMemcpyAsync(ctx->host_y, raw_vec_bytes, d_x, raw_vec_bytes, ACL_MEMCPY_DEVICE_TO_HOST, ctx->stream), "D2H pcg x", err_buf, err_cap) ||
+        !sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync D2H pcg x", err_buf, err_cap)) {
+        return fail_drain(-8);
+    }
+    const float* x_src = static_cast<const float*>(ctx->host_y);
+    if (col_major && k > 1u) {
+        for (uint32_t s = 0u; s < n; ++s) {
+            float* dst_row = out_x_rm + static_cast<size_t>(s) * static_cast<size_t>(k);
+            for (uint32_t c = 0u; c < k; ++c) {
+                dst_row[c] = x_src[static_cast<size_t>(c) * static_cast<size_t>(n) + static_cast<size_t>(s)];
+            }
+        }
+    } else {
+        std::memcpy(out_x_rm, x_src, raw_vec_bytes);
+    }
+    for (uint32_t c = 0u; c < k; ++c) {
+        out_iters[c] = h_iters[c];
+        out_converged[c] = h_converged[c];
+        out_rel_res[c] = h_rel_res[c];
+    }
+    cleanup();
     return 0;
 }
 

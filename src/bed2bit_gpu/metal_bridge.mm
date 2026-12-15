@@ -480,6 +480,473 @@ kernel void grm_int_score_pairs_simd(
 }
 )METAL";
 
+struct MetalPcgParams {
+    uint32_t n;
+    uint32_t padded_n;
+    uint32_t k;
+    uint32_t k_pad;
+    uint32_t s_blocks;
+    uint32_t cur_iter;
+    uint32_t is_first_slab;
+    uint32_t is_last_slab;
+    float tol_hi;
+    float tol_lo;
+    float tiny_hi;
+    float tiny_lo;
+};
+static_assert(sizeof(MetalPcgParams) == 48u, "MetalPcgParams layout mismatch");
+
+static inline void metal_double_to_df(double v, float& hi, float& lo) {
+    hi = static_cast<float>(v);
+    lo = static_cast<float>(v - static_cast<double>(hi));
+}
+
+static inline double metal_df_to_double(float hi, float lo) {
+    return static_cast<double>(hi) + static_cast<double>(lo);
+}
+
+// Strict IEEE-754 (fastMathEnabled = NO) MSL kernels for full-iteration resident PCG.
+// Uses Knuth TwoSum + FMA TwoProd double-float (float2, ~48-bit mantissa) and 2-stage
+// deterministic block reductions (zero atomics).
+static const char* const kMetalPcgResidentMsl = R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct MetalPcgParams {
+    uint n;
+    uint padded_n;
+    uint k;
+    uint k_pad;
+    uint s_blocks;
+    uint cur_iter;
+    uint is_first_slab;
+    uint is_last_slab;
+    float2 tol_df;
+    float2 tiny_df;
+};
+
+inline float2 df_two_sum(float a, float b) {
+    float s = a + b;
+    float bb = s - a;
+    float e = (a - (s - bb)) + (b - bb);
+    return float2(s, e);
+}
+
+inline float2 df_quick_two_sum(float a, float b) {
+    float s = a + b;
+    float e = b - (s - a);
+    return float2(s, e);
+}
+
+inline float2 df_add(float2 a, float2 b) {
+    float2 s = df_two_sum(a.x, b.x);
+    float2 t = df_two_sum(a.y, b.y);
+    s.y += t.x;
+    s = df_quick_two_sum(s.x, s.y);
+    s.y += t.y;
+    return df_quick_two_sum(s.x, s.y);
+}
+
+inline float2 df_sub(float2 a, float2 b) {
+    return df_add(a, float2(-b.x, -b.y));
+}
+
+inline float2 df_two_prod(float a, float b) {
+    float p = a * b;
+    float e = fma(a, b, -p);
+    return float2(p, e);
+}
+
+inline float2 df_mul(float2 a, float2 b) {
+    float2 p = df_two_prod(a.x, b.x);
+    p.y += fma(a.x, b.y, a.y * b.x);
+    return df_quick_two_sum(p.x, p.y);
+}
+
+inline float2 df_div(float2 a, float2 b) {
+    float q1 = a.x / b.x;
+    float2 r = df_sub(a, df_mul(b, float2(q1, 0.0f)));
+    float q2 = r.x / b.x;
+    return df_quick_two_sum(q1, q2);
+}
+
+inline float2 df_sqrt(float2 a) {
+    if (a.x < 0.0f) return float2(NAN, NAN);
+    if (a.x == 0.0f) return float2(0.0f, 0.0f);
+    float x = sqrt(a.x);
+    float2 x2 = df_two_prod(x, x);
+    float2 diff = df_sub(a, x2);
+    float corr = diff.x / (2.0f * x);
+    return df_quick_two_sum(x, corr);
+}
+
+inline bool df_is_finite(float2 a) {
+    return isfinite(a.x) && isfinite(a.y);
+}
+
+inline bool df_le(float2 a, float2 b) {
+    return (a.x < b.x) || (a.x == b.x && a.y <= b.y);
+}
+
+inline bool df_gt(float2 a, float2 b) {
+    return (a.x > b.x) || (a.x == b.x && a.y > b.y);
+}
+
+inline float2 simd_df_sum(float2 v) {
+    for (ushort offset = 16; offset > 0; offset >>= 1) {
+        float hi = simd_shuffle_down(v.x, offset);
+        float lo = simd_shuffle_down(v.y, offset);
+        v = df_add(v, float2(hi, lo));
+    }
+    return v;
+}
+
+inline float2 tg_df_sum_256(float2 v, threadgroup float2* smem, uint simd_id, uint lane) {
+    v = simd_df_sum(v);
+    if (lane == 0u) {
+        smem[simd_id] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float2 out = float2(0.0f, 0.0f);
+    if (simd_id == 0u) {
+        float2 w = (lane < 8u) ? smem[lane] : float2(0.0f, 0.0f);
+        out = simd_df_sum(w);
+    }
+    return out;
+}
+
+kernel void pcg_acc_y_df(
+    device float* y_f32 [[buffer(0)]],
+    device float2* y_df [[buffer(1)]],
+    constant MetalPcgParams& params [[buffer(2)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint c = tg_id.y;
+    if (c >= params.k) return;
+    const uint stride = params.s_blocks * 256u;
+    for (uint s = tg_id.x * 256u + tid; s < params.n; s += stride) {
+        const ulong idx = ulong(s) * ulong(params.k_pad) + ulong(c);
+        float2 acc = (params.is_first_slab != 0u)
+            ? float2(y_f32[idx], 0.0f)
+            : df_add(y_df[idx], float2(y_f32[idx], 0.0f));
+        y_df[idx] = acc;
+        if (params.is_last_slab != 0u) {
+            y_f32[idx] = acc.x;
+        }
+    }
+}
+
+kernel void pcg_center_p_sum_part(
+    device const uchar* mask_rm [[buffer(0)]],
+    device const float* p_rm [[buffer(1)]],
+    device const uchar* active [[buffer(2)]],
+    device float2* partial_df [[buffer(3)]],
+    constant MetalPcgParams& params [[buffer(4)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float2 smem[8];
+    const uint c = tg_id.y;
+    if (c >= params.k) return;
+    if (active[c] == 0u) {
+        if (tid == 0u) {
+            partial_df[ulong(c) * ulong(params.s_blocks) + ulong(tg_id.x)] = float2(0.0f, 0.0f);
+        }
+        return;
+    }
+    const uint stride = params.s_blocks * 256u;
+    float2 sum_p = float2(0.0f, 0.0f);
+    for (uint s = tg_id.x * 256u + tid; s < params.n; s += stride) {
+        const ulong idx = ulong(s) * ulong(params.k_pad) + ulong(c);
+        if (mask_rm[idx] != 0u) {
+            sum_p = df_add(sum_p, float2(p_rm[idx], 0.0f));
+        }
+    }
+    float2 blk = tg_df_sum_256(sum_p, smem, simd_id, lane);
+    if (tid == 0u) {
+        partial_df[ulong(c) * ulong(params.s_blocks) + ulong(tg_id.x)] = blk;
+    }
+}
+
+kernel void pcg_reduce_mean_fin(
+    device const float2* partial_df [[buffer(0)]],
+    device const float2* inv_n_df [[buffer(1)]],
+    device const uchar* active [[buffer(2)]],
+    device float* mean_out [[buffer(3)]],
+    constant MetalPcgParams& params [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint c = tg_id;
+    if (c >= params.k) return;
+    if (active[c] == 0u) {
+        if (lane == 0u) mean_out[c] = 0.0f;
+        return;
+    }
+    float2 acc = float2(0.0f, 0.0f);
+    const ulong base = ulong(c) * ulong(params.s_blocks);
+    for (uint i = lane; i < params.s_blocks; i += 32u) {
+        acc = df_add(acc, partial_df[base + ulong(i)]);
+    }
+    acc = simd_df_sum(acc);
+    if (lane == 0u) {
+        mean_out[c] = df_mul(acc, inv_n_df[c]).x;
+    }
+}
+
+kernel void pcg_center_p_apply(
+    device const uchar* mask_rm [[buffer(0)]],
+    device const float* p_rm [[buffer(1)]],
+    device const float* mean_p_in [[buffer(2)]],
+    device const uchar* active [[buffer(3)]],
+    device float* q_rm [[buffer(4)]],
+    constant MetalPcgParams& params [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint c = tg_id.y;
+    if (c >= params.k) return;
+    const uint stride = params.s_blocks * 256u;
+    if (active[c] == 0u) {
+        for (uint s = tg_id.x * 256u + tid; s < params.padded_n; s += stride) {
+            q_rm[ulong(s) * ulong(params.k_pad) + ulong(c)] = 0.0f;
+        }
+        return;
+    }
+    const float mean_p = mean_p_in[c];
+    for (uint s = tg_id.x * 256u + tid; s < params.padded_n; s += stride) {
+        const ulong idx = ulong(s) * ulong(params.k_pad) + ulong(c);
+        q_rm[idx] = (s < params.n && mask_rm[idx] != 0u) ? (p_rm[idx] - mean_p) : 0.0f;
+    }
+}
+
+kernel void pcg_step_sum_u_part(
+    device const uchar* mask_rm [[buffer(0)]],
+    device const float* y_f32 [[buffer(1)]],
+    device const uchar* active [[buffer(2)]],
+    device float2* partial_df [[buffer(3)]],
+    constant MetalPcgParams& params [[buffer(4)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float2 smem[8];
+    const uint c = tg_id.y;
+    if (c >= params.k) return;
+    if (active[c] == 0u) {
+        if (tid == 0u) {
+            partial_df[ulong(c) * ulong(params.s_blocks) + ulong(tg_id.x)] = float2(0.0f, 0.0f);
+        }
+        return;
+    }
+    const uint stride = params.s_blocks * 256u;
+    float2 sum_u = float2(0.0f, 0.0f);
+    for (uint s = tg_id.x * 256u + tid; s < params.n; s += stride) {
+        const ulong idx = ulong(s) * ulong(params.k_pad) + ulong(c);
+        if (mask_rm[idx] != 0u) {
+            sum_u = df_add(sum_u, float2(y_f32[idx], 0.0f));
+        }
+    }
+    float2 blk = tg_df_sum_256(sum_u, smem, simd_id, lane);
+    if (tid == 0u) {
+        partial_df[ulong(c) * ulong(params.s_blocks) + ulong(tg_id.x)] = blk;
+    }
+}
+
+kernel void pcg_step_denom_part(
+    device const uchar* mask_rm [[buffer(0)]],
+    device const float* y_f32 [[buffer(1)]],
+    device const float* p_rm [[buffer(2)]],
+    device const float* lambdas [[buffer(3)]],
+    device const float* mean_u_in [[buffer(4)]],
+    device const uchar* active [[buffer(5)]],
+    device float2* partial_df [[buffer(6)]],
+    constant MetalPcgParams& params [[buffer(7)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float2 smem[8];
+    const uint c = tg_id.y;
+    if (c >= params.k) return;
+    if (active[c] == 0u) {
+        if (tid == 0u) {
+            partial_df[ulong(c) * ulong(params.s_blocks) + ulong(tg_id.x)] = float2(0.0f, 0.0f);
+        }
+        return;
+    }
+    const float lam = lambdas[c];
+    const float mean_u = mean_u_in[c];
+    const uint stride = params.s_blocks * 256u;
+    float2 denom_acc = float2(0.0f, 0.0f);
+    for (uint s = tg_id.x * 256u + tid; s < params.n; s += stride) {
+        const ulong idx = ulong(s) * ulong(params.k_pad) + ulong(c);
+        if (mask_rm[idx] != 0u) {
+            const float pv = p_rm[idx];
+            const float apv = (y_f32[idx] - mean_u) + lam * pv;
+            denom_acc = df_add(denom_acc, df_two_prod(pv, apv));
+        }
+    }
+    float2 blk = tg_df_sum_256(denom_acc, smem, simd_id, lane);
+    if (tid == 0u) {
+        partial_df[ulong(c) * ulong(params.s_blocks) + ulong(tg_id.x)] = blk;
+    }
+}
+
+kernel void pcg_step_finish_alpha(
+    device const float2* partial_df [[buffer(0)]],
+    device const float2* rz_old_df [[buffer(1)]],
+    device uchar* active [[buffer(2)]],
+    device float* step_scalar [[buffer(3)]],
+    device uchar* step_ok [[buffer(4)]],
+    constant MetalPcgParams& params [[buffer(5)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint c = tg_id;
+    if (c >= params.k) return;
+    if (active[c] == 0u) {
+        if (lane == 0u) step_ok[c] = 0u;
+        return;
+    }
+    float2 denom = float2(0.0f, 0.0f);
+    const ulong base = ulong(c) * ulong(params.s_blocks);
+    for (uint i = lane; i < params.s_blocks; i += 32u) {
+        denom = df_add(denom, partial_df[base + ulong(i)]);
+    }
+    denom = simd_df_sum(denom);
+    if (lane == 0u) {
+        if (!df_is_finite(denom) || df_le(denom, params.tiny_df)) {
+            active[c] = 0u;
+            step_ok[c] = 0u;
+        } else {
+            step_scalar[c] = df_div(rz_old_df[c], denom).x;
+            step_ok[c] = 1u;
+        }
+    }
+}
+
+kernel void pcg_step_update_xr_part(
+    device const uchar* mask_rm [[buffer(0)]],
+    device const float* y_f32 [[buffer(1)]],
+    device const float* p_rm [[buffer(2)]],
+    device const float* lambdas [[buffer(3)]],
+    device const float* mean_u_in [[buffer(4)]],
+    device const float* alpha_in [[buffer(5)]],
+    device const uchar* step_ok [[buffer(6)]],
+    device float* x_rm [[buffer(7)]],
+    device float* r_rm [[buffer(8)]],
+    device float2* partial_df [[buffer(9)]],
+    constant MetalPcgParams& params [[buffer(10)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float2 smem[8];
+    const uint c = tg_id.y;
+    if (c >= params.k) return;
+    if (step_ok[c] == 0u) {
+        if (tid == 0u) {
+            partial_df[ulong(c) * ulong(params.s_blocks) + ulong(tg_id.x)] = float2(0.0f, 0.0f);
+        }
+        return;
+    }
+    const float lam = lambdas[c];
+    const float mean_u = mean_u_in[c];
+    const float alpha = alpha_in[c];
+    const uint stride = params.s_blocks * 256u;
+    float2 rz_acc = float2(0.0f, 0.0f);
+    for (uint s = tg_id.x * 256u + tid; s < params.n; s += stride) {
+        const ulong idx = ulong(s) * ulong(params.k_pad) + ulong(c);
+        if (mask_rm[idx] != 0u) {
+            const float pv = p_rm[idx];
+            const float apv = (y_f32[idx] - mean_u) + lam * pv;
+            x_rm[idx] += alpha * pv;
+            const float r_new = r_rm[idx] - alpha * apv;
+            r_rm[idx] = r_new;
+            rz_acc = df_add(rz_acc, df_two_prod(r_new, r_new));
+        }
+    }
+    float2 blk = tg_df_sum_256(rz_acc, smem, simd_id, lane);
+    if (tid == 0u) {
+        partial_df[ulong(c) * ulong(params.s_blocks) + ulong(tg_id.x)] = blk;
+    }
+}
+
+kernel void pcg_step_finish_beta(
+    device const float2* partial_df [[buffer(0)]],
+    device const float2* denom_b_df [[buffer(1)]],
+    device float2* rz_old_df [[buffer(2)]],
+    device float2* rel_res_df [[buffer(3)]],
+    device uint* iters_out [[buffer(4)]],
+    device uchar* active [[buffer(5)]],
+    device uchar* converged [[buffer(6)]],
+    device float* step_scalar [[buffer(7)]],
+    device uchar* step_ok [[buffer(8)]],
+    constant MetalPcgParams& params [[buffer(9)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint c = tg_id;
+    if (c >= params.k || step_ok[c] == 0u) return;
+    float2 rz_new = float2(0.0f, 0.0f);
+    const ulong base = ulong(c) * ulong(params.s_blocks);
+    for (uint i = lane; i < params.s_blocks; i += 32u) {
+        rz_new = df_add(rz_new, partial_df[base + ulong(i)]);
+    }
+    rz_new = simd_df_sum(rz_new);
+    if (lane == 0u) {
+        float2 rel_res = df_div(df_sqrt(rz_new), denom_b_df[c]);
+        if (df_is_finite(rel_res) && rel_res.x < 0.0f) {
+            rel_res = float2(0.0f, 0.0f);
+        }
+        rel_res_df[c] = rel_res;
+        iters_out[c] = params.cur_iter;
+        if (df_is_finite(rel_res) && df_le(rel_res, params.tol_df)) {
+            converged[c] = 1u;
+            active[c] = 0u;
+            step_ok[c] = 0u;
+        } else if (!df_is_finite(rz_new) || df_le(rz_new, params.tiny_df)) {
+            active[c] = 0u;
+            step_ok[c] = 0u;
+        } else {
+            float2 old_safe = df_gt(rz_old_df[c], params.tiny_df) ? rz_old_df[c] : params.tiny_df;
+            step_scalar[c] = df_div(rz_new, old_safe).x;
+            rz_old_df[c] = rz_new;
+            step_ok[c] = 1u;
+        }
+    }
+}
+
+kernel void pcg_step_update_p(
+    device const uchar* mask_rm [[buffer(0)]],
+    device const float* r_rm [[buffer(1)]],
+    device const float* beta_in [[buffer(2)]],
+    device const uchar* step_ok [[buffer(3)]],
+    device float* p_rm [[buffer(4)]],
+    constant MetalPcgParams& params [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint c = tg_id.y;
+    if (c >= params.k || step_ok[c] == 0u) return;
+    const float beta = beta_in[c];
+    const uint stride = params.s_blocks * 256u;
+    for (uint s = tg_id.x * 256u + tid; s < params.n; s += stride) {
+        const ulong idx = ulong(s) * ulong(params.k_pad) + ulong(c);
+        if (mask_rm[idx] != 0u) {
+            p_rm[idx] = r_rm[idx] + beta * p_rm[idx];
+        }
+    }
+}
+)METAL";
+
 } // namespace
 
 struct JxMetalBed2BitCtx {
@@ -513,6 +980,16 @@ struct JxMetalBed2BitCtx {
     id<MTLComputePipelineState> pso_garfield_max6_blocks = nil;
     id<MTLComputePipelineState> pso_garfield_max6_blocks_reduce = nil;
     id<MTLComputePipelineState> pso_grm_int_score_pairs = nil;
+    id<MTLComputePipelineState> pso_pcg_acc_y_df = nil;
+    id<MTLComputePipelineState> pso_pcg_center_p_sum_part = nil;
+    id<MTLComputePipelineState> pso_pcg_reduce_mean_fin = nil;
+    id<MTLComputePipelineState> pso_pcg_center_p_apply = nil;
+    id<MTLComputePipelineState> pso_pcg_step_sum_u_part = nil;
+    id<MTLComputePipelineState> pso_pcg_step_denom_part = nil;
+    id<MTLComputePipelineState> pso_pcg_step_finish_alpha = nil;
+    id<MTLComputePipelineState> pso_pcg_step_update_xr_part = nil;
+    id<MTLComputePipelineState> pso_pcg_step_finish_beta = nil;
+    id<MTLComputePipelineState> pso_pcg_step_update_p = nil;
     std::string device_name;
     uint64_t max_working_set_bytes = 0;
 
@@ -1280,6 +1757,22 @@ JxMetalBed2BitCtx* jx_metal_bed2bit_create(
             if (strict_lib != nil) {
                 ctx->pso_grm_int_score_pairs =
                     make_pso(device, strict_lib, "grm_int_score_pairs_simd", nullptr, 0u);
+            }
+            NSError* pcg_err = nil;
+            NSString* pcg_src = [NSString stringWithUTF8String:kMetalPcgResidentMsl];
+            id<MTLLibrary> pcg_lib =
+                [device newLibraryWithSource:pcg_src options:opts_strict error:&pcg_err];
+            if (pcg_lib != nil) {
+                ctx->pso_pcg_acc_y_df = make_pso(device, pcg_lib, "pcg_acc_y_df", nullptr, 0u);
+                ctx->pso_pcg_center_p_sum_part = make_pso(device, pcg_lib, "pcg_center_p_sum_part", nullptr, 0u);
+                ctx->pso_pcg_reduce_mean_fin = make_pso(device, pcg_lib, "pcg_reduce_mean_fin", nullptr, 0u);
+                ctx->pso_pcg_center_p_apply = make_pso(device, pcg_lib, "pcg_center_p_apply", nullptr, 0u);
+                ctx->pso_pcg_step_sum_u_part = make_pso(device, pcg_lib, "pcg_step_sum_u_part", nullptr, 0u);
+                ctx->pso_pcg_step_denom_part = make_pso(device, pcg_lib, "pcg_step_denom_part", nullptr, 0u);
+                ctx->pso_pcg_step_finish_alpha = make_pso(device, pcg_lib, "pcg_step_finish_alpha", nullptr, 0u);
+                ctx->pso_pcg_step_update_xr_part = make_pso(device, pcg_lib, "pcg_step_update_xr_part", nullptr, 0u);
+                ctx->pso_pcg_step_finish_beta = make_pso(device, pcg_lib, "pcg_step_finish_beta", nullptr, 0u);
+                ctx->pso_pcg_step_update_p = make_pso(device, pcg_lib, "pcg_step_update_p", nullptr, 0u);
             }
         }
         return ctx;
@@ -6332,6 +6825,543 @@ int jx_metal_bed2bit_grm_int_score_batch(
             g->prof_batches += 1u;
             g->prof_endpoints += static_cast<uint64_t>(ep_count);
             g->prof_pairs += static_cast<uint64_t>(n_pairs);
+        }
+        return 0;
+    }
+}
+
+typedef int (*JxMetalPcgProgressCallback)(void* user_data, uint32_t iters_now, double max_rel_res, uint32_t all_done);
+
+int jx_metal_bed2bit_pcg_resident_batch(
+    JxMetalBed2BitCtx* ctx,
+    const JxMetalPackedMatrix* mat,
+    const uint8_t* mask_rm,
+    const float* b_rm,
+    const float* lambdas,
+    const uint32_t* n_train_arr,
+    uint32_t k,
+    uint32_t max_iter,
+    double tol,
+    double tiny,
+    uint32_t step_iters,
+    JxMetalPcgProgressCallback progress_cb,
+    void* progress_user,
+    float* out_x_rm,
+    uint32_t* out_iters,
+    uint8_t* out_converged,
+    double* out_rel_res,
+    char* err_buf,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        if (!ctx || !mat || !mask_rm || !b_rm || !lambdas || !n_train_arr ||
+            !out_x_rm || !out_iters || !out_converged || !out_rel_res ||
+            k == 0u || mat->m_rows == 0u || mat->n == 0u) {
+            write_err(err_buf, err_cap, "invalid arguments to metal pcg_resident_batch");
+            return -1;
+        }
+        if (!ctx->pso_pcg_acc_y_df || !ctx->pso_pcg_center_p_sum_part ||
+            !ctx->pso_pcg_reduce_mean_fin || !ctx->pso_pcg_center_p_apply ||
+            !ctx->pso_pcg_step_sum_u_part || !ctx->pso_pcg_step_denom_part ||
+            !ctx->pso_pcg_step_finish_alpha || !ctx->pso_pcg_step_update_xr_part ||
+            !ctx->pso_pcg_step_finish_beta || !ctx->pso_pcg_step_update_p) {
+            write_err(err_buf, err_cap, "Metal resident PCG pipelines unavailable");
+            return -2;
+        }
+
+        std::lock_guard<std::mutex> lock(ctx->staging_mu);
+
+        const uint32_t n = mat->n;
+        const uint32_t bytes_per_snp = mat->bytes_per_snp;
+        const uint32_t padded_n = bytes_per_snp * 4u;
+        const uint32_t k_tile = choose_k_tile(k);
+        const uint32_t k_pad = (k_tile == 1u) ? 1u : round_up_u32(k, k_tile);
+
+        constexpr size_t MAX_T_BYTES = 128u * 1024u * 1024u;
+        const size_t row_t_bytes = static_cast<size_t>(k_pad) * sizeof(float);
+        const uint32_t max_slab_rows = static_cast<uint32_t>(
+            std::max<size_t>(32u, (MAX_T_BYTES / std::max<size_t>(row_t_bytes, 4u)) & ~static_cast<size_t>(31u))
+        );
+        const uint32_t slab_rows_cap = std::min(mat->m_rows, max_slab_rows);
+        const bool multi_slab = (mat->m_rows > slab_rows_cap);
+
+        const size_t mat_elems = static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad);
+        const size_t mask_bytes = std::max<size_t>(mat_elems * sizeof(uint8_t), 64u);
+        const size_t vec_bytes = std::max<size_t>(mat_elems * sizeof(float), 64u);
+        const size_t y_df_bytes = multi_slab ? std::max<size_t>(mat_elems * 2u * sizeof(float), 64u) : 64u;
+        const size_t t_bytes = static_cast<size_t>(slab_rows_cap) * static_cast<size_t>(k_pad) * sizeof(float);
+        const uint32_t max_strips = choose_n_strips(slab_rows_cap, padded_n, k_pad);
+        const size_t partials_bytes = (k_tile == 1u)
+            ? static_cast<size_t>(max_strips) * static_cast<size_t>(bytes_per_snp) * 4u * sizeof(float)
+            : static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
+
+        const uint32_t s_blocks = std::max<uint32_t>(1u, std::min<uint32_t>(64u, (padded_n + 255u) / 256u));
+        const size_t k_f32_bytes = std::max<size_t>(static_cast<size_t>(k_pad) * sizeof(float), 64u);
+        const size_t k_df_bytes = std::max<size_t>(static_cast<size_t>(k_pad) * 2u * sizeof(float), 64u);
+        const size_t k_u32_bytes = std::max<size_t>(static_cast<size_t>(k_pad) * sizeof(uint32_t), 64u);
+        const size_t k_u8_bytes = std::max<size_t>(static_cast<size_t>(k_pad) * sizeof(uint8_t), 64u);
+        const size_t pcg_partial_bytes = std::max<size_t>(static_cast<size_t>(k) * static_cast<size_t>(s_blocks) * 2u * sizeof(float), 64u);
+
+        // Initial host validation and RHS norm matching Rust/CUDA step-for-step.
+        std::vector<double> init_inv_n(k_pad, 0.0);
+        std::vector<double> init_denom_b(k_pad, 1e-12);
+        std::vector<double> init_rz_old(k_pad, 0.0);
+        std::vector<double> init_rel_res(k_pad, 0.0);
+        std::vector<uint8_t> init_active(k_pad, 0u);
+        std::vector<uint8_t> init_converged(k_pad, 0u);
+
+        uint32_t any_active = 0u;
+        double init_max_res = 0.0;
+        for (uint32_t c = 0u; c < k; ++c) {
+            const uint32_t n_c = n_train_arr[c];
+            init_inv_n[c] = (n_c > 0u) ? (1.0 / static_cast<double>(n_c)) : 0.0;
+            double b2 = 0.0;
+            for (uint32_t s = 0u; s < n; ++s) {
+                const size_t idx = static_cast<size_t>(s) * static_cast<size_t>(k) + c;
+                if (mask_rm[idx] != 0u) {
+                    const double bv = static_cast<double>(b_rm[idx]);
+                    b2 += bv * bv;
+                }
+            }
+            const double bnorm = std::sqrt(b2);
+            if (!std::isfinite(bnorm)) {
+                write_err(err_buf, err_cap, "PCG invalid RHS norm");
+                return -3;
+            }
+            const double denom_b = (bnorm > 1e-12) ? bnorm : 1e-12;
+            const double rel_res = std::max(bnorm / denom_b, 0.0);
+            init_denom_b[c] = denom_b;
+            init_rz_old[c] = b2;
+            init_rel_res[c] = rel_res;
+            if (rel_res > init_max_res) init_max_res = rel_res;
+            if (n_c == 0u || max_iter == 0u) {
+                init_converged[c] = (n_c == 0u) ? 1u : 0u;
+                init_active[c] = 0u;
+            } else if (std::isfinite(rel_res) && rel_res <= tol) {
+                init_converged[c] = 1u;
+                init_active[c] = 0u;
+            } else {
+                init_active[c] = 1u;
+                any_active = 1u;
+            }
+        }
+
+        if (progress_cb != nullptr) {
+            if (progress_cb(progress_user, 0u, init_max_res, any_active == 0u ? 1u : 0u) != 0) {
+                write_err(err_buf, err_cap, "PCG cancelled by progress callback");
+                return -8;
+            }
+        }
+        if (any_active == 0u) {
+            std::memset(out_x_rm, 0, static_cast<size_t>(n) * static_cast<size_t>(k) * sizeof(float));
+            for (uint32_t c = 0u; c < k; ++c) {
+                out_iters[c] = 0u;
+                out_converged[c] = init_converged[c];
+                out_rel_res[c] = init_rel_res[c];
+            }
+            return 0;
+        }
+
+        if (!ensure_shared_buffer(ctx->device, ctx->buf_v, ctx->cap_v, vec_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_t, ctx->cap_t, t_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_partials, ctx->cap_partials, partials_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_y, ctx->cap_y, vec_bytes, err_buf, err_cap)) {
+            return -4;
+        }
+
+        auto make_shared = [&](size_t bytes) -> id<MTLBuffer> {
+            id<MTLBuffer> b = [ctx->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+            if (b == nil) {
+                write_err(err_buf, err_cap, "Failed to allocate Metal shared buffer for resident PCG");
+            }
+            return b;
+        };
+        id<MTLBuffer> buf_mask = make_shared(mask_bytes);
+        id<MTLBuffer> buf_x = make_shared(vec_bytes);
+        id<MTLBuffer> buf_r = make_shared(vec_bytes);
+        id<MTLBuffer> buf_p = make_shared(vec_bytes);
+        id<MTLBuffer> buf_y_df = make_shared(y_df_bytes);
+        id<MTLBuffer> buf_lambdas = make_shared(k_f32_bytes);
+        id<MTLBuffer> buf_inv_n = make_shared(k_df_bytes);
+        id<MTLBuffer> buf_denom_b = make_shared(k_df_bytes);
+        id<MTLBuffer> buf_rz_old = make_shared(k_df_bytes);
+        id<MTLBuffer> buf_rel_res = make_shared(k_df_bytes);
+        id<MTLBuffer> buf_iters = make_shared(k_u32_bytes);
+        id<MTLBuffer> buf_active = make_shared(k_u8_bytes);
+        id<MTLBuffer> buf_converged = make_shared(k_u8_bytes);
+        id<MTLBuffer> buf_partial_df = make_shared(pcg_partial_bytes);
+        id<MTLBuffer> buf_mean = make_shared(k_f32_bytes);
+        id<MTLBuffer> buf_step_scalar = make_shared(k_f32_bytes);
+        id<MTLBuffer> buf_step_ok = make_shared(k_u8_bytes);
+        if (!buf_mask || !buf_x || !buf_r || !buf_p || !buf_y_df || !buf_lambdas ||
+            !buf_inv_n || !buf_denom_b || !buf_rz_old || !buf_rel_res || !buf_iters ||
+            !buf_active || !buf_converged || !buf_partial_df || !buf_mean ||
+            !buf_step_scalar || !buf_step_ok) {
+            return -4;
+        }
+
+        // Initialize shared buffers in-place (zero extra CPU-GPU copy on Apple Silicon).
+        uint8_t* p_mask = static_cast<uint8_t*>([buf_mask contents]);
+        float* p_x = static_cast<float*>([buf_x contents]);
+        float* p_r = static_cast<float*>([buf_r contents]);
+        float* p_p = static_cast<float*>([buf_p contents]);
+        float* p_q = static_cast<float*>([ctx->buf_v contents]);
+        std::memset(p_mask, 0, mat_elems * sizeof(uint8_t));
+        std::memset(p_x, 0, mat_elems * sizeof(float));
+        std::memset(p_r, 0, mat_elems * sizeof(float));
+        std::memset(p_p, 0, mat_elems * sizeof(float));
+        std::memset(p_q, 0, mat_elems * sizeof(float));
+
+        for (uint32_t s = 0u; s < n; ++s) {
+            const size_t src_off = static_cast<size_t>(s) * static_cast<size_t>(k);
+            const size_t dst_off = static_cast<size_t>(s) * static_cast<size_t>(k_pad);
+            for (uint32_t c = 0u; c < k; ++c) {
+                const uint8_t m_bit = (mask_rm[src_off + c] != 0u) ? 1u : 0u;
+                p_mask[dst_off + c] = m_bit;
+                const float bv = m_bit ? b_rm[src_off + c] : 0.0f;
+                p_r[dst_off + c] = bv;
+                p_p[dst_off + c] = bv;
+            }
+        }
+
+        float* p_lam = static_cast<float*>([buf_lambdas contents]);
+        float* p_inv_n = static_cast<float*>([buf_inv_n contents]);
+        float* p_denom_b = static_cast<float*>([buf_denom_b contents]);
+        float* p_rz_old = static_cast<float*>([buf_rz_old contents]);
+        float* p_rel_res = static_cast<float*>([buf_rel_res contents]);
+        uint32_t* p_iters = static_cast<uint32_t*>([buf_iters contents]);
+        uint8_t* p_active = static_cast<uint8_t*>([buf_active contents]);
+        uint8_t* p_conv = static_cast<uint8_t*>([buf_converged contents]);
+        std::memset(p_lam, 0, k_f32_bytes);
+        std::memset(p_inv_n, 0, k_df_bytes);
+        std::memset(p_denom_b, 0, k_df_bytes);
+        std::memset(p_rz_old, 0, k_df_bytes);
+        std::memset(p_rel_res, 0, k_df_bytes);
+        std::memset(p_iters, 0, k_u32_bytes);
+        std::memset(p_active, 0, k_u8_bytes);
+        std::memset(p_conv, 0, k_u8_bytes);
+
+        for (uint32_t c = 0u; c < k; ++c) {
+            p_lam[c] = lambdas[c];
+            metal_double_to_df(init_inv_n[c], p_inv_n[2u * c], p_inv_n[2u * c + 1u]);
+            metal_double_to_df(init_denom_b[c], p_denom_b[2u * c], p_denom_b[2u * c + 1u]);
+            metal_double_to_df(init_rz_old[c], p_rz_old[2u * c], p_rz_old[2u * c + 1u]);
+            metal_double_to_df(init_rel_res[c], p_rel_res[2u * c], p_rel_res[2u * c + 1u]);
+            p_active[c] = init_active[c];
+            p_conv[c] = init_converged[c];
+        }
+
+        const double tiny_clamped = (tiny > 0.0 && tiny < 1e-37) ? 1e-37 : tiny;
+        MetalPcgParams pcg_params{};
+        pcg_params.n = n;
+        pcg_params.padded_n = padded_n;
+        pcg_params.k = k;
+        pcg_params.k_pad = k_pad;
+        pcg_params.s_blocks = s_blocks;
+        pcg_params.cur_iter = 0u;
+        pcg_params.is_first_slab = 1u;
+        pcg_params.is_last_slab = 1u;
+        metal_double_to_df(tol, pcg_params.tol_hi, pcg_params.tol_lo);
+        metal_double_to_df(tiny_clamped, pcg_params.tiny_hi, pcg_params.tiny_lo);
+
+        auto encode_ztz_stages = [&](id<MTLComputeCommandEncoder> enc) {
+            for (uint32_t slab_start = 0u; slab_start < mat->m_rows; slab_start += slab_rows_cap) {
+                const uint32_t cur_m = std::min(slab_rows_cap, mat->m_rows - slab_start);
+                const uint32_t n_strips = choose_n_strips(cur_m, padded_n, k_pad);
+                const uint32_t strip_rows = (cur_m + n_strips - 1u) / n_strips;
+                BedGemmParams gp{};
+                gp.M = cur_m;
+                gp.N = n;
+                gp.bytes_per_snp = bytes_per_snp;
+                gp.padded_n = padded_n;
+                gp.K = k;
+                gp.K_pad = k_pad;
+                gp.K_out_stride = k_pad;
+                gp.use_row_indices = mat->use_row_indices;
+                gp.n_strips = n_strips;
+                gp.strip_rows = strip_rows;
+                const NSUInteger packed_off = mat->use_row_indices
+                    ? 0u
+                    : static_cast<NSUInteger>(slab_start) * static_cast<NSUInteger>(bytes_per_snp);
+                const NSUInteger luts_off = static_cast<NSUInteger>(slab_start) * 4u * sizeof(float);
+                const NSUInteger ridx_off = mat->use_row_indices
+                    ? static_cast<NSUInteger>(slab_start) * sizeof(uint32_t)
+                    : 0u;
+
+                // Stage 1: T = Z * V
+                if (k_tile == 1u) {
+                    [enc setComputePipelineState:ctx->pso_gemv_k1];
+                    [enc setBuffer:mat->buf_packed offset:packed_off atIndex:0];
+                    [enc setBuffer:mat->buf_luts offset:luts_off atIndex:1];
+                    [enc setBuffer:ctx->buf_v offset:0 atIndex:2];
+                    [enc setBuffer:ctx->buf_t offset:0 atIndex:3];
+                    [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+                    [enc setBuffer:mat->buf_row_idx offset:ridx_off atIndex:5];
+                    constexpr NSUInteger simds_per_tg = 4;
+                    [enc dispatchThreadgroups:MTLSizeMake((cur_m + simds_per_tg - 1u) / simds_per_tg, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32 * simds_per_tg, 1, 1)];
+                } else {
+                    id<MTLComputePipelineState> pso_fwd =
+                        (k_tile == 8u) ? ctx->pso_fwd_sg8
+                        : (k_tile == 16u) ? ctx->pso_fwd_sg16
+                        : ctx->pso_fwd_sg32;
+                    [enc setComputePipelineState:pso_fwd];
+                    [enc setBuffer:mat->buf_packed offset:packed_off atIndex:0];
+                    [enc setBuffer:mat->buf_luts offset:luts_off atIndex:1];
+                    [enc setBuffer:ctx->buf_v offset:0 atIndex:2];
+                    [enc setBuffer:ctx->buf_t offset:0 atIndex:3];
+                    [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+                    [enc setBuffer:mat->buf_row_idx offset:ridx_off atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(k_pad / k_tile, (cur_m + 31u) / 32u, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+                // Stage 2: partials = Z^T * T
+                if (k_tile == 1u) {
+                    [enc setComputePipelineState:ctx->pso_zt_k1];
+                    [enc setBuffer:mat->buf_packed offset:packed_off atIndex:0];
+                    [enc setBuffer:mat->buf_luts offset:luts_off atIndex:1];
+                    [enc setBuffer:ctx->buf_t offset:0 atIndex:2];
+                    [enc setBuffer:ctx->buf_partials offset:0 atIndex:3];
+                    [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+                    [enc setBuffer:mat->buf_row_idx offset:ridx_off atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake((bytes_per_snp + 63u) / 64u, n_strips, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                } else {
+                    id<MTLComputePipelineState> pso_zt =
+                        (k_tile == 8u) ? ctx->pso_zt_sg8
+                        : (k_tile == 16u) ? ctx->pso_zt_sg16
+                        : ctx->pso_zt_sg32;
+                    [enc setComputePipelineState:pso_zt];
+                    [enc setBuffer:mat->buf_packed offset:packed_off atIndex:0];
+                    [enc setBuffer:mat->buf_luts offset:luts_off atIndex:1];
+                    [enc setBuffer:ctx->buf_t offset:0 atIndex:2];
+                    [enc setBuffer:ctx->buf_partials offset:0 atIndex:3];
+                    [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+                    [enc setBuffer:mat->buf_row_idx offset:ridx_off atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake((bytes_per_snp + 7u) / 8u, n_strips, k_pad / k_tile)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+                // Stage 3: reduce partials -> ctx->buf_y
+                if (k_tile == 1u) {
+                    [enc setComputePipelineState:ctx->pso_red_k1];
+                    [enc setBuffer:ctx->buf_partials offset:0 atIndex:0];
+                    [enc setBuffer:ctx->buf_y offset:0 atIndex:1];
+                    [enc setBytes:&gp length:sizeof(gp) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake((bytes_per_snp + 63u) / 64u, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:ctx->pso_red_rm];
+                    [enc setBuffer:ctx->buf_partials offset:0 atIndex:0];
+                    [enc setBuffer:ctx->buf_y offset:0 atIndex:1];
+                    [enc setBytes:&gp length:sizeof(gp) atIndex:2];
+                    const NSUInteger tg_x = std::min<NSUInteger>(k_pad, 32u);
+                    const NSUInteger tg_y = 8u;
+                    [enc dispatchThreadgroups:MTLSizeMake((k_pad + tg_x - 1u) / tg_x, (padded_n + tg_y - 1u) / tg_y, 1)
+                        threadsPerThreadgroup:MTLSizeMake(tg_x, tg_y, 1)];
+                }
+                if (multi_slab) {
+                    MetalPcgParams acc_p = pcg_params;
+                    acc_p.is_first_slab = (slab_start == 0u) ? 1u : 0u;
+                    acc_p.is_last_slab = (slab_start + cur_m >= mat->m_rows) ? 1u : 0u;
+                    [enc setComputePipelineState:ctx->pso_pcg_acc_y_df];
+                    [enc setBuffer:ctx->buf_y offset:0 atIndex:0];
+                    [enc setBuffer:buf_y_df offset:0 atIndex:1];
+                    [enc setBytes:&acc_p length:sizeof(acc_p) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(s_blocks, k, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+            }
+        };
+
+        const uint32_t report_every = std::max<uint32_t>(1u, step_iters);
+        // On unified memory, checking p_active between command buffers is zero-copy.
+        // When a single ZtZ pass reads >= 16 MiB of packed genotypes, run 1 iter per
+        // command buffer to avoid wasting 1..(step_iters-1) full ZtZ passes on zero q
+        // after convergence, while preserving progress_cb cadence.
+        const uint64_t packed_pass_bytes =
+            static_cast<uint64_t>(mat->m_rows) * static_cast<uint64_t>(bytes_per_snp);
+        const uint32_t chunk_steps = (packed_pass_bytes >= (16ull * 1024ull * 1024ull))
+            ? 1u
+            : report_every;
+        uint32_t it = 0u;
+        while (it < max_iter) {
+            const uint32_t run_steps = std::min<uint32_t>(chunk_steps, max_iter - it);
+            id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
+            if (cmd == nil) {
+                write_err(err_buf, err_cap, "Metal failed to create command buffer for pcg_resident_batch");
+                return -5;
+            }
+            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            if (enc == nil) {
+                write_err(err_buf, err_cap, "Metal failed to create compute encoder for pcg_resident_batch");
+                return -6;
+            }
+            for (uint32_t s = 0u; s < run_steps; ++s) {
+                pcg_params.cur_iter = it + s + 1u;
+
+                // 1. Center p -> q (ctx->buf_v)
+                [enc setComputePipelineState:ctx->pso_pcg_center_p_sum_part];
+                [enc setBuffer:buf_mask offset:0 atIndex:0];
+                [enc setBuffer:buf_p offset:0 atIndex:1];
+                [enc setBuffer:buf_active offset:0 atIndex:2];
+                [enc setBuffer:buf_partial_df offset:0 atIndex:3];
+                [enc setBytes:&pcg_params length:sizeof(pcg_params) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(s_blocks, k, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:ctx->pso_pcg_reduce_mean_fin];
+                [enc setBuffer:buf_partial_df offset:0 atIndex:0];
+                [enc setBuffer:buf_inv_n offset:0 atIndex:1];
+                [enc setBuffer:buf_active offset:0 atIndex:2];
+                [enc setBuffer:buf_mean offset:0 atIndex:3];
+                [enc setBytes:&pcg_params length:sizeof(pcg_params) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(k, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                [enc setComputePipelineState:ctx->pso_pcg_center_p_apply];
+                [enc setBuffer:buf_mask offset:0 atIndex:0];
+                [enc setBuffer:buf_p offset:0 atIndex:1];
+                [enc setBuffer:buf_mean offset:0 atIndex:2];
+                [enc setBuffer:buf_active offset:0 atIndex:3];
+                [enc setBuffer:ctx->buf_v offset:0 atIndex:4];
+                [enc setBytes:&pcg_params length:sizeof(pcg_params) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(s_blocks, k, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                // 2. y = Z^T (Z * q)
+                encode_ztz_stages(enc);
+
+                // 3. mean_u = mean(y[mask])
+                [enc setComputePipelineState:ctx->pso_pcg_step_sum_u_part];
+                [enc setBuffer:buf_mask offset:0 atIndex:0];
+                [enc setBuffer:ctx->buf_y offset:0 atIndex:1];
+                [enc setBuffer:buf_active offset:0 atIndex:2];
+                [enc setBuffer:buf_partial_df offset:0 atIndex:3];
+                [enc setBytes:&pcg_params length:sizeof(pcg_params) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(s_blocks, k, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:ctx->pso_pcg_reduce_mean_fin];
+                [enc setBuffer:buf_partial_df offset:0 atIndex:0];
+                [enc setBuffer:buf_inv_n offset:0 atIndex:1];
+                [enc setBuffer:buf_active offset:0 atIndex:2];
+                [enc setBuffer:buf_mean offset:0 atIndex:3];
+                [enc setBytes:&pcg_params length:sizeof(pcg_params) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(k, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                // 4. denom = <p, Ap> and alpha = rz_old / denom
+                [enc setComputePipelineState:ctx->pso_pcg_step_denom_part];
+                [enc setBuffer:buf_mask offset:0 atIndex:0];
+                [enc setBuffer:ctx->buf_y offset:0 atIndex:1];
+                [enc setBuffer:buf_p offset:0 atIndex:2];
+                [enc setBuffer:buf_lambdas offset:0 atIndex:3];
+                [enc setBuffer:buf_mean offset:0 atIndex:4];
+                [enc setBuffer:buf_active offset:0 atIndex:5];
+                [enc setBuffer:buf_partial_df offset:0 atIndex:6];
+                [enc setBytes:&pcg_params length:sizeof(pcg_params) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(s_blocks, k, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:ctx->pso_pcg_step_finish_alpha];
+                [enc setBuffer:buf_partial_df offset:0 atIndex:0];
+                [enc setBuffer:buf_rz_old offset:0 atIndex:1];
+                [enc setBuffer:buf_active offset:0 atIndex:2];
+                [enc setBuffer:buf_step_scalar offset:0 atIndex:3];
+                [enc setBuffer:buf_step_ok offset:0 atIndex:4];
+                [enc setBytes:&pcg_params length:sizeof(pcg_params) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(k, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                // 5. Update x, r and compute rz_new
+                [enc setComputePipelineState:ctx->pso_pcg_step_update_xr_part];
+                [enc setBuffer:buf_mask offset:0 atIndex:0];
+                [enc setBuffer:ctx->buf_y offset:0 atIndex:1];
+                [enc setBuffer:buf_p offset:0 atIndex:2];
+                [enc setBuffer:buf_lambdas offset:0 atIndex:3];
+                [enc setBuffer:buf_mean offset:0 atIndex:4];
+                [enc setBuffer:buf_step_scalar offset:0 atIndex:5];
+                [enc setBuffer:buf_step_ok offset:0 atIndex:6];
+                [enc setBuffer:buf_x offset:0 atIndex:7];
+                [enc setBuffer:buf_r offset:0 atIndex:8];
+                [enc setBuffer:buf_partial_df offset:0 atIndex:9];
+                [enc setBytes:&pcg_params length:sizeof(pcg_params) atIndex:10];
+                [enc dispatchThreadgroups:MTLSizeMake(s_blocks, k, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                // 6. Convergence check & beta
+                [enc setComputePipelineState:ctx->pso_pcg_step_finish_beta];
+                [enc setBuffer:buf_partial_df offset:0 atIndex:0];
+                [enc setBuffer:buf_denom_b offset:0 atIndex:1];
+                [enc setBuffer:buf_rz_old offset:0 atIndex:2];
+                [enc setBuffer:buf_rel_res offset:0 atIndex:3];
+                [enc setBuffer:buf_iters offset:0 atIndex:4];
+                [enc setBuffer:buf_active offset:0 atIndex:5];
+                [enc setBuffer:buf_converged offset:0 atIndex:6];
+                [enc setBuffer:buf_step_scalar offset:0 atIndex:7];
+                [enc setBuffer:buf_step_ok offset:0 atIndex:8];
+                [enc setBytes:&pcg_params length:sizeof(pcg_params) atIndex:9];
+                [enc dispatchThreadgroups:MTLSizeMake(k, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                // 7. Update p = r + beta * p
+                [enc setComputePipelineState:ctx->pso_pcg_step_update_p];
+                [enc setBuffer:buf_mask offset:0 atIndex:0];
+                [enc setBuffer:buf_r offset:0 atIndex:1];
+                [enc setBuffer:buf_step_scalar offset:0 atIndex:2];
+                [enc setBuffer:buf_step_ok offset:0 atIndex:3];
+                [enc setBuffer:buf_p offset:0 atIndex:4];
+                [enc setBytes:&pcg_params length:sizeof(pcg_params) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(s_blocks, k, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            if (cmd.status != MTLCommandBufferStatusCompleted) {
+                NSString* msg = cmd.error ? [cmd.error localizedDescription] : @"Metal pcg_resident_batch command buffer failed";
+                write_err(err_buf, err_cap, [msg UTF8String]);
+                return -7;
+            }
+
+            it += run_steps;
+            uint32_t still_active = 0u;
+            double cur_max_res = 0.0;
+            for (uint32_t c = 0u; c < k; ++c) {
+                const double r_c = metal_df_to_double(p_rel_res[2u * c], p_rel_res[2u * c + 1u]);
+                if (p_active[c] != 0u) {
+                    still_active = 1u;
+                    if (r_c > cur_max_res) cur_max_res = r_c;
+                }
+            }
+            if (still_active == 0u) {
+                for (uint32_t c = 0u; c < k; ++c) {
+                    const double r_c = metal_df_to_double(p_rel_res[2u * c], p_rel_res[2u * c + 1u]);
+                    if (r_c > cur_max_res) cur_max_res = r_c;
+                }
+            }
+            const bool should_report = (still_active == 0u) || (it >= max_iter) || ((it % report_every) == 0u);
+            if (progress_cb != nullptr && should_report) {
+                if (progress_cb(progress_user, it, cur_max_res, still_active == 0u ? 1u : 0u) != 0) {
+                    write_err(err_buf, err_cap, "PCG cancelled by progress callback");
+                    return -8;
+                }
+            }
+            if (still_active == 0u) {
+                break;
+            }
+        }
+
+        // Unpack final x(n, k) from zero-padded [padded_n, k_pad] shared buffer.
+        for (uint32_t s = 0u; s < n; ++s) {
+            const float* src = p_x + static_cast<size_t>(s) * static_cast<size_t>(k_pad);
+            float* dst = out_x_rm + static_cast<size_t>(s) * static_cast<size_t>(k);
+            std::memcpy(dst, src, static_cast<size_t>(k) * sizeof(float));
+        }
+        for (uint32_t c = 0u; c < k; ++c) {
+            out_iters[c] = p_iters[c];
+            out_converged[c] = p_conv[c];
+            out_rel_res[c] = metal_df_to_double(p_rel_res[2u * c], p_rel_res[2u * c + 1u]);
         }
         return 0;
     }

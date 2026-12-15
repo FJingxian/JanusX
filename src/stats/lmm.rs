@@ -45,7 +45,9 @@ use crate::lmm_common::{
 };
 use crate::reml::{
     final_beta_se_with_workspace, ml_loglike, ml_loglike_with_workspace,
-    reml_brent_minimize_with_workspace, run_rotated_assoc_block_f32, MlWorkspace, RemlWorkspace,
+    reml_brent_minimize_with_workspace, reml_newton_or_brent_minimize_with_workspace,
+    reml_solver_uses_newton, run_rotated_assoc_block_f32, MlWorkspace, RemlNullLambdaCache,
+    RemlWorkspace,
 };
 use crate::stats_common::{env_truthy, get_cached_pool, parse_index_vec_i64, AsyncTsvWriter};
 
@@ -60,6 +62,8 @@ const LMM_DETERMINISTIC_WARM_START_BLOCK_ROWS: usize = 16;
 struct RotatedRemlWarmStartState {
     assoc: RotatedRemlAssocState,
     rows_in_group: usize,
+    null_cache: Option<RemlNullLambdaCache>,
+    null_cache_init: bool,
 }
 
 impl RotatedRemlWarmStartState {
@@ -71,6 +75,26 @@ impl RotatedRemlWarmStartState {
                 last_log10_lbd: None,
             },
             rows_in_group: 0,
+            null_cache: None,
+            null_cache_init: false,
+        }
+    }
+
+    fn ensure_null_cache(
+        &mut self,
+        init_log10_lbd: Option<f64>,
+        s: &[f64],
+        xcov_flat: &[f64],
+        y: &[f64],
+        n: usize,
+        p_cov: usize,
+    ) {
+        if !self.null_cache_init {
+            self.null_cache_init = true;
+            if reml_solver_uses_newton() {
+                self.null_cache = init_log10_lbd
+                    .and_then(|u0| RemlNullLambdaCache::new(u0, s, xcov_flat, y, n, p_cov));
+            }
         }
     }
 }
@@ -133,6 +157,8 @@ fn process_rotated_reml_assoc_row(
     tol: f64,
     max_iter: usize,
     init_log10_lbd: Option<f64>,
+    null_cache: Option<&RemlNullLambdaCache>,
+    use_newton: bool,
     seed_with_init_guess: bool,
     carry_warm_start: bool,
     nullml_val: f64,
@@ -153,20 +179,23 @@ fn process_rotated_reml_assoc_row(
     } else {
         None
     };
-    let (best_log10_lbd, _best_cost, last_eval_log10_lbd) = reml_brent_minimize_with_workspace(
-        low,
-        high,
-        tol,
-        max_iter,
-        init_guess,
-        s,
-        xcov_flat,
-        y,
-        &state.snp_vec,
-        n,
-        p_cov,
-        &mut state.reml_workspace,
-    );
+    let (best_log10_lbd, _best_cost, last_eval_log10_lbd) =
+        reml_newton_or_brent_minimize_with_workspace(
+            low,
+            high,
+            tol,
+            max_iter,
+            init_guess,
+            null_cache,
+            use_newton,
+            s,
+            xcov_flat,
+            y,
+            &state.snp_vec,
+            n,
+            p_cov,
+            &mut state.reml_workspace,
+        );
     if carry_warm_start {
         state.last_log10_lbd = Some(best_log10_lbd);
     }
@@ -238,6 +267,59 @@ fn run_rotated_reml_assoc_block_f32(
     out_cols: usize,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) {
+    let use_newton = reml_solver_uses_newton();
+    let local_cache = if use_newton {
+        init_log10_lbd.and_then(|u0| RemlNullLambdaCache::new(u0, s, xcov_flat, y, n, p_cov))
+    } else {
+        None
+    };
+    run_rotated_reml_assoc_block_f32_cached(
+        g_block,
+        rows,
+        n,
+        s,
+        xcov_flat,
+        y,
+        p_cov,
+        low,
+        high,
+        tol,
+        max_iter,
+        init_log10_lbd,
+        local_cache.as_ref(),
+        use_newton,
+        seed_with_init_guess,
+        carry_warm_start,
+        nullml,
+        out,
+        out_cols,
+        pool,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_rotated_reml_assoc_block_f32_cached(
+    g_block: &[f32],
+    rows: usize,
+    n: usize,
+    s: &[f64],
+    xcov_flat: &[f64],
+    y: &[f64],
+    p_cov: usize,
+    low: f64,
+    high: f64,
+    tol: f64,
+    max_iter: usize,
+    init_log10_lbd: Option<f64>,
+    null_cache: Option<&RemlNullLambdaCache>,
+    use_newton: bool,
+    seed_with_init_guess: bool,
+    carry_warm_start: bool,
+    nullml: Option<f64>,
+    out: &mut [f64],
+    out_cols: usize,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) {
     debug_assert!(g_block.len() >= rows.saturating_mul(n));
     debug_assert!(out.len() >= rows.saturating_mul(out_cols));
     if rows == 0 || n == 0 || out_cols == 0 {
@@ -263,6 +345,8 @@ fn run_rotated_reml_assoc_block_f32(
             tol,
             max_iter,
             init_log10_lbd,
+            null_cache,
+            use_newton,
             seed_with_init_guess,
             carry_warm_start,
             nullml_val,
@@ -339,6 +423,8 @@ fn run_rotated_reml_assoc_block_f32_with_warm_state(
 
     let with_plrt = nullml.is_some();
     let nullml_val = nullml.unwrap_or(0.0);
+    let use_newton = reml_solver_uses_newton();
+    state.ensure_null_cache(init_log10_lbd, s, xcov_flat, y, n, p_cov);
     let mut row_start = 0usize;
 
     if state.rows_in_group > 0 {
@@ -358,6 +444,8 @@ fn run_rotated_reml_assoc_block_f32_with_warm_state(
                 tol,
                 max_iter,
                 init_log10_lbd,
+                state.null_cache.as_ref(),
+                use_newton,
                 seed_with_init_guess,
                 true,
                 nullml_val,
@@ -380,7 +468,7 @@ fn run_rotated_reml_assoc_block_f32_with_warm_state(
     if full_rows > 0 {
         let full_start = row_start;
         let full_end = full_start + full_rows;
-        run_rotated_reml_assoc_block_f32(
+        run_rotated_reml_assoc_block_f32_cached(
             &g_block[full_start * n..full_end * n],
             full_rows,
             n,
@@ -393,6 +481,8 @@ fn run_rotated_reml_assoc_block_f32_with_warm_state(
             tol,
             max_iter,
             init_log10_lbd,
+            state.null_cache.as_ref(),
+            use_newton,
             seed_with_init_guess,
             true,
             nullml,
@@ -422,6 +512,8 @@ fn run_rotated_reml_assoc_block_f32_with_warm_state(
                 tol,
                 max_iter,
                 init_log10_lbd,
+                state.null_cache.as_ref(),
+                use_newton,
                 seed_with_init_guess,
                 true,
                 nullml_val,
@@ -458,6 +550,59 @@ fn run_rotated_lmm2_assoc_block_f32(
     out_cols: usize,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) {
+    let use_newton = reml_solver_uses_newton();
+    let local_cache = if use_newton {
+        init_log10_lbd_reml
+            .or(init_log10_lbd_ml)
+            .and_then(|u0| RemlNullLambdaCache::new(u0, s, xcov_flat, y, n, p_cov))
+    } else {
+        None
+    };
+    run_rotated_lmm2_assoc_block_f32_cached(
+        g_block,
+        rows,
+        n,
+        s,
+        xcov_flat,
+        y,
+        p_cov,
+        low,
+        high,
+        tol,
+        max_iter,
+        init_log10_lbd_reml,
+        init_log10_lbd_ml,
+        local_cache.as_ref(),
+        use_newton,
+        nullml,
+        out,
+        out_cols,
+        pool,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_rotated_lmm2_assoc_block_f32_cached(
+    g_block: &[f32],
+    rows: usize,
+    n: usize,
+    s: &[f64],
+    xcov_flat: &[f64],
+    y: &[f64],
+    p_cov: usize,
+    low: f64,
+    high: f64,
+    tol: f64,
+    max_iter: usize,
+    init_log10_lbd_reml: Option<f64>,
+    init_log10_lbd_ml: Option<f64>,
+    null_cache: Option<&RemlNullLambdaCache>,
+    use_newton: bool,
+    nullml: f64,
+    out: &mut [f64],
+    out_cols: usize,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) {
     run_rotated_assoc_block_f32(
         g_block,
         rows,
@@ -479,12 +624,14 @@ fn run_rotated_lmm2_assoc_block_f32(
 
             let reml_init_guess = init_log10_lbd_reml.or(init_log10_lbd_ml);
             let (best_log10_lbd_reml, _best_reml_cost, last_eval_log10_lbd) =
-                reml_brent_minimize_with_workspace(
+                reml_newton_or_brent_minimize_with_workspace(
                     low,
                     high,
                     tol,
                     max_iter,
                     reml_init_guess,
+                    null_cache,
+                    use_newton,
                     s,
                     xcov_flat,
                     y,
@@ -905,6 +1052,7 @@ struct UnifiedBedScanSummary {
     gpu_tag: String,
     gpu_ok_chunks: u64,
     gpu_fallback_chunks: u64,
+    gpu_async: bool,
 }
 
 struct PreparedBedScanMeta {
@@ -1587,87 +1735,102 @@ where
         chunk_start < total_scan_units
     };
 
+    let gpu_async = use_gpu_rot
+        && !matches!(
+            std::env::var("JX_LMM_GPU_ASYNC")
+                .ok()
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        );
     let mut gpu_luts_buf = Vec::<f32>::new();
     let mut gpu_ridx_buf = Vec::<u32>::new();
-    let consumer = |chunk: &mut StreamingChunk| {
+    let mut project_chunk = |chunk: &mut StreamingChunk| {
         let rows = chunk.rows;
-        if rows > 0 {
-            let proj_t0 = Instant::now();
-            let mut gpu_done = false;
-            if let Some((ref ctx, ref rhs_ut)) = gpu_rot {
-                let packed_slice = &chunk.packed_block[..rows * bytes_per_snp];
-                let lut_res: Result<&[f32], String> = if chunk.lut4.len() == rows.saturating_mul(4)
-                {
-                    Ok(&chunk.lut4[..rows * 4])
-                } else {
-                    crate::bed2bit_gpu::build_centered_additive_luts_f32(
+        if rows == 0 {
+            return;
+        }
+        let proj_t0 = Instant::now();
+        let mut gpu_done = false;
+        if let Some((ref ctx, ref rhs_ut)) = gpu_rot {
+            let packed_slice = &chunk.packed_block[..rows * bytes_per_snp];
+            let lut_res: Result<&[f32], String> = if chunk.lut4.len() == rows.saturating_mul(4) {
+                Ok(&chunk.lut4[..rows * 4])
+            } else {
+                crate::bed2bit_gpu::build_centered_additive_luts_f32(
+                    packed_slice,
+                    bytes_per_snp,
+                    &chunk.flip,
+                    &chunk.maf,
+                    None,
+                    0,
+                    rows,
+                    n_samples_full,
+                    sample_identity,
+                    &sample_idx,
+                    excluded_sample_idx.as_deref(),
+                    &mut gpu_luts_buf,
+                    &mut gpu_ridx_buf,
+                )
+                .map(|()| gpu_luts_buf.as_slice())
+            };
+            if lut_res
+                .and_then(|luts| {
+                    ctx.gemm_fwd_f32(
                         packed_slice,
                         bytes_per_snp,
-                        &chunk.flip,
-                        &chunk.maf,
                         None,
-                        0,
+                        luts,
                         rows,
                         n_samples_full,
-                        sample_identity,
-                        &sample_idx,
-                        excluded_sample_idx.as_deref(),
-                        &mut gpu_luts_buf,
-                        &mut gpu_ridx_buf,
+                        rhs_ut,
+                        &mut chunk.rot_block[..rows * n],
                     )
-                    .map(|()| gpu_luts_buf.as_slice())
-                };
-                if lut_res
-                    .and_then(|luts| {
-                        ctx.gemm_fwd_f32(
-                            packed_slice,
-                            bytes_per_snp,
-                            None,
-                            luts,
-                            rows,
-                            n_samples_full,
-                            rhs_ut,
-                            &mut chunk.rot_block[..rows * n],
-                        )
-                    })
-                    .is_ok()
-                {
-                    gpu_ok_chunks.fetch_add(1, Ordering::Relaxed);
-                    gpu_done = true;
-                } else {
-                    gpu_fallback_chunks.fetch_add(1, Ordering::Relaxed);
-                    if chunk.g_block.len() < rows * n {
-                        chunk.g_block.resize(rows * n, 0.0_f32);
-                    }
-                    decode_centered_block_packed_model_f32(
-                        packed_slice,
-                        bytes_per_snp,
-                        &chunk.flip,
-                        &chunk.maf,
-                        None,
-                        0,
-                        rows,
-                        if sample_identity { n_samples_full } else { n },
-                        gm,
-                        sample_identity,
-                        sample_subset_plan,
-                        dense_subset_pos,
-                        &mut chunk.g_block[..rows * n],
-                    );
+                })
+                .is_ok()
+            {
+                gpu_ok_chunks.fetch_add(1, Ordering::Relaxed);
+                gpu_done = true;
+            } else {
+                gpu_fallback_chunks.fetch_add(1, Ordering::Relaxed);
+                if chunk.g_block.len() < rows * n {
+                    chunk.g_block.resize(rows * n, 0.0_f32);
                 }
-            }
-            if !gpu_done {
-                rotate_snp_block_with_ut_blas(
-                    &chunk.g_block[..rows * n],
+                decode_centered_block_packed_model_f32(
+                    packed_slice,
+                    bytes_per_snp,
+                    &chunk.flip,
+                    &chunk.maf,
+                    None,
+                    0,
                     rows,
-                    n,
-                    ut_flat,
-                    &mut chunk.rot_block[..rows * n],
-                    proj_threads,
-                    proj_pool.as_ref(),
+                    if sample_identity { n_samples_full } else { n },
+                    gm,
+                    sample_identity,
+                    sample_subset_plan,
+                    dense_subset_pos,
+                    &mut chunk.g_block[..rows * n],
                 );
             }
-            record_elapsed_nanos(&proj_nanos, proj_t0);
+        }
+        if !gpu_done {
+            rotate_snp_block_with_ut_blas(
+                &chunk.g_block[..rows * n],
+                rows,
+                n,
+                ut_flat,
+                &mut chunk.rot_block[..rows * n],
+                proj_threads,
+                proj_pool.as_ref(),
+            );
+        }
+        record_elapsed_nanos(&proj_nanos, proj_t0);
+    };
+
+    let mut assoc_consumer = |chunk: &mut StreamingChunk| {
+        let rows = chunk.rows;
+        if rows > 0 {
             let assoc_t0 = Instant::now();
             run_rows(
                 &chunk.rot_block[..rows * n],
@@ -1707,18 +1870,31 @@ where
     };
 
     let pipeline_t0 = Instant::now();
-    crate::pipeline::run_double_buffer(
-        if use_gpu_rot { 3 } else { 2 },
-        || {
-            if use_gpu_rot {
-                StreamingChunk::new_gpu_packed(scan_chunk_snps, n, out_cols, bytes_per_snp)
-            } else {
-                StreamingChunk::new_decoded(scan_chunk_snps, n, out_cols)
-            }
-        },
-        producer,
-        consumer,
-    )?;
+    if gpu_async {
+        crate::pipeline::run_three_stage_buffers(
+            3,
+            || StreamingChunk::new_gpu_packed(scan_chunk_snps, n, out_cols, bytes_per_snp),
+            producer,
+            project_chunk,
+            assoc_consumer,
+        )?;
+    } else {
+        crate::pipeline::run_double_buffer(
+            if use_gpu_rot { 3 } else { 2 },
+            || {
+                if use_gpu_rot {
+                    StreamingChunk::new_gpu_packed(scan_chunk_snps, n, out_cols, bytes_per_snp)
+                } else {
+                    StreamingChunk::new_decoded(scan_chunk_snps, n, out_cols)
+                }
+            },
+            producer,
+            |chunk| {
+                project_chunk(chunk);
+                assoc_consumer(chunk)
+            },
+        )?;
+    }
     let pipeline_secs = pipeline_t0.elapsed().as_secs_f64();
     if let Some(err) = producer_err.get() {
         return Err(err.clone());
@@ -1767,6 +1943,7 @@ where
         gpu_tag,
         gpu_ok_chunks: gpu_ok_count,
         gpu_fallback_chunks: gpu_fb_count,
+        gpu_async,
     })
 }
 
@@ -2616,6 +2793,12 @@ pub fn lmm_reml_assoc_bed_to_tsv_f32<'py>(
             b"chrom\tpos\tsnp\tallele0\tallele1\taf\tmiss\tbeta\tse\tchisq\tpwald\n"
         };
 
+        let use_newton = reml_solver_uses_newton();
+        let trait_null_cache = if !carry_snp_lambda && use_newton {
+            init_log10_lbd.and_then(|u0| RemlNullLambdaCache::new(u0, s_slice, &xcov_flat, y, n, p))
+        } else {
+            None
+        };
         let mut warm_state = RotatedRemlWarmStartState::new(n, p);
         let run_rows = |g_block: &[f32], rows: usize, out_block: &mut [f64]| {
             if carry_snp_lambda {
@@ -2640,7 +2823,7 @@ pub fn lmm_reml_assoc_bed_to_tsv_f32<'py>(
                     assoc_pool.as_ref(),
                 );
             } else {
-                run_rotated_reml_assoc_block_f32(
+                run_rotated_reml_assoc_block_f32_cached(
                     g_block,
                     rows,
                     n,
@@ -2653,6 +2836,8 @@ pub fn lmm_reml_assoc_bed_to_tsv_f32<'py>(
                     tol,
                     max_iter,
                     init_log10_lbd,
+                    trait_null_cache.as_ref(),
+                    use_newton,
                     seed_with_null_lambda,
                     false,
                     if with_plrt { Some(nullml_val) } else { None },
@@ -2762,7 +2947,7 @@ pub fn lmm_reml_assoc_bed_to_tsv_f32<'py>(
                     gpu_mode: &gpu_mode_str,
                     panel_mode: None,
                     io_async: true,
-                    gpu_async: false,
+                    gpu_async: summary.gpu_async,
                     n: summary.n,
                     m_scanned: summary.n_snps,
                     m_written: summary.total_rows,
@@ -2978,6 +3163,14 @@ pub fn lmm_reml_lmm2_assoc_bed_to_tsv_f32<'py>(
             b"chrom\tpos\tsnp\tallele0\tallele1\taf\tmiss\tbeta\tse\tchisq\tpwald\tlambda\tml\tplrt\n";
         let assoc_threads = stage_assoc_threads_or(threads, threads);
         let assoc_pool = get_cached_pool(assoc_threads).map_err(|e| format!("{e}"))?;
+        let use_newton = reml_solver_uses_newton();
+        let trait_null_cache = if use_newton {
+            init_log10_lbd_reml
+                .or(init_log10_lbd_ml)
+                .and_then(|u0| RemlNullLambdaCache::new(u0, s_slice, &xcov_flat, y, n, p))
+        } else {
+            None
+        };
 
         let summary = run_unified_bed_scan_to_tsv_common(
             &bed_prefix_owned,
@@ -3002,7 +3195,7 @@ pub fn lmm_reml_lmm2_assoc_bed_to_tsv_f32<'py>(
             160,
             gpu_ctx.as_ref(),
             |g_block, rows, out_block| {
-                run_rotated_lmm2_assoc_block_f32(
+                run_rotated_lmm2_assoc_block_f32_cached(
                     g_block,
                     rows,
                     n,
@@ -3016,6 +3209,8 @@ pub fn lmm_reml_lmm2_assoc_bed_to_tsv_f32<'py>(
                     max_iter,
                     init_log10_lbd_reml,
                     init_log10_lbd_ml,
+                    trait_null_cache.as_ref(),
+                    use_newton,
                     nullml_val,
                     out_block,
                     out_cols,
@@ -3096,7 +3291,7 @@ pub fn lmm_reml_lmm2_assoc_bed_to_tsv_f32<'py>(
                     gpu_mode: &gpu_mode_str,
                     panel_mode: None,
                     io_async: true,
-                    gpu_async: false,
+                    gpu_async: summary.gpu_async,
                     n: summary.n,
                     m_scanned: summary.n_snps,
                     m_written: summary.total_rows,

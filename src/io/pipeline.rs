@@ -104,6 +104,78 @@ where
     Ok(())
 }
 
+/// Run a three-stage recycled-buffer pipeline:
+/// Stage 1 (background thread): `producer(&mut B) -> bool` fills a free buffer.
+/// Stage 2 (background thread): `transformer(&mut B)` transforms the buffer in place
+/// (for example, submitting and waiting on a GPU projection into `rot_block`).
+/// Stage 3 (calling thread): `consumer(&mut B) -> Result<(), E>` consumes the buffer
+/// and recycles it back to Stage 1.
+///
+/// With `depth >= 3`, I/O+QC, GPU projection, and CPU association run concurrently
+/// without allocating extra buffers beyond `depth`.
+pub fn run_three_stage_buffers<B, M, P, T, C, E>(
+    depth: usize,
+    make_buffer: M,
+    mut producer: P,
+    mut transformer: T,
+    mut consumer: C,
+) -> Result<(), E>
+where
+    B: Send,
+    M: Fn() -> B,
+    P: FnMut(&mut B) -> bool + Send,
+    T: FnMut(&mut B) + Send,
+    C: FnMut(&mut B) -> Result<(), E>,
+{
+    assert!(depth >= 2, "pipeline depth must be at least 2");
+
+    let (free_tx, free_rx) = mpsc::sync_channel::<B>(depth);
+    let (mid_tx, mid_rx) = mpsc::sync_channel::<B>(depth);
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<B>(depth);
+
+    for _ in 0..depth {
+        free_tx
+            .send(make_buffer())
+            .expect("pipeline seed free channel");
+    }
+
+    thread::scope(move |scope| {
+        // Stage 1: background producer (I/O + QC)
+        scope.spawn(move || {
+            while let Ok(mut buf) = free_rx.recv() {
+                let more = producer(&mut buf);
+                if mid_tx.send(buf).is_err() || !more {
+                    break;
+                }
+            }
+        });
+
+        // Stage 2: background transformer (e.g. GPU projection)
+        scope.spawn(move || {
+            while let Ok(mut buf) = mid_rx.recv() {
+                transformer(&mut buf);
+                if ready_tx.send(buf).is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Stage 3: foreground consumer (CPU assoc + TSV)
+        while let Ok(mut buf) = ready_rx.recv() {
+            if let Err(error) = consumer(&mut buf) {
+                drop(free_tx);
+                drop(ready_rx);
+                return Err(error);
+            }
+            let _ = free_tx.send(buf);
+        }
+
+        Ok::<(), E>(())
+    })?;
+
+    Ok(())
+}
+
 /// Run a bounded three-stage pipeline with recycled consumer buffers.
 ///
 /// Stage 1 produces metadata descriptors on its own thread. Stage 2 consumes

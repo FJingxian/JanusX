@@ -75,30 +75,76 @@ _CLI_HELP_MAX_WIDTH = 100
 _CLI_HELP_KEY_WIDTH = 18
 _CLI_HELP_GAP = 2
 
-__BUILD_DATE_FALLBACK__ = "2026-07-28"
+_BUILD_INFO_CACHE: tuple[str, str] | None = None
 
 
-def _build_date() -> str:
-    """
-    Resolve build date from latest git commit date.
-    Fallback order:
-      1) release-tag-updated fallback date in source
-      2) local current date
-    """
-    repo_root = Path(__file__).resolve().parents[3]
+def _git_stdout(repo_root: Path, args: list[str]) -> str:
     try:
-        out = subprocess.check_output(
-            ["git", "-C", str(repo_root), "log", "-1", "--date=format:%Y-%m-%d", "--format=%cd"],
+        return subprocess.check_output(
+            ["git", "-C", str(repo_root), *args],
             text=True,
             stderr=subprocess.DEVNULL,
         ).strip()
-        if out:
-            return out
+    except Exception:
+        return ""
+
+
+def _resolve_build_info() -> tuple[str, str]:
+    """
+    Resolve (build_date, git_short_hash) from a single unified source.
+    Preference order:
+      1) compile-time metadata embedded in the native Rust extension
+      2) local git repository HEAD (fallback when extension is older)
+      3) local current date (with empty git hash)
+    """
+    global _BUILD_INFO_CACHE
+    if _BUILD_INFO_CACHE is not None:
+        return _BUILD_INFO_CACHE
+
+    build_date = ""
+    git_hash = ""
+    try:
+        from janusx import janusx as _native_jx
+
+        probe = getattr(_native_jx, "build_info", None)
+        if callable(probe):
+            native_date, native_hash = probe()
+            build_date = str(native_date or "").strip()
+            git_hash = str(native_hash or "").strip()
     except Exception:
         pass
-    if __BUILD_DATE_FALLBACK__:
-        return __BUILD_DATE_FALLBACK__
-    return date.today().isoformat()
+
+    if not build_date or not git_hash:
+        repo_root = Path(__file__).resolve().parents[3]
+        if not build_date:
+            build_date = _git_stdout(
+                repo_root, ["log", "-1", "--date=format:%Y-%m-%d", "--format=%cd"]
+            )
+        if not git_hash:
+            git_hash = _git_stdout(repo_root, ["rev-parse", "--short=7", "HEAD"])
+
+    if not build_date:
+        build_date = date.today().isoformat()
+
+    _BUILD_INFO_CACHE = (build_date, git_hash)
+    return _BUILD_INFO_CACHE
+
+
+def _format_version_text() -> str:
+    build_date, git_hash = _resolve_build_info()
+    build_line = f"Build: {build_date} ({git_hash})" if git_hash else f"Build: {build_date}"
+    return (
+        f"JanusX v{v} by Jingxian FU, Huazhong Agricultural University\n"
+        "Please report issues to <fujingxian@webmail.hzau.edu.cn>\n"
+        f"{build_line}\n"
+    )
+
+
+def __getattr__(name: str) -> str:
+    if name == "__version__":
+        return _format_version_text()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __logo__ = r'''
        _                      __   __
@@ -109,13 +155,6 @@ __logo__ = r'''
   \____/ \__,_|_| |_|\__,_|___/_/ \_\ Tools for GWAS and GS
   ---------------------------------------------------------
 '''
-_BUILD_DATE = _build_date()
-_HELP_BUILD_DATE = __BUILD_DATE_FALLBACK__ or _BUILD_DATE
-__version__ = (
-    f"JanusX v{v} by Jingxian FU, Huazhong Agricultural University\n"
-    "Please report issues to <fujingxian@webmail.hzau.edu.cn>\n"
-    f"Build date: {_BUILD_DATE}\n"
-)
 _CLI_FLAGS = [
     ("-h, --help", "Show this help message"),
     ("-v, --version", "Show version/build information"),
@@ -393,7 +432,8 @@ def _help_content_width() -> int:
 
 
 def _render_help_header() -> Panel:
-    title = Text(f"JanusX (v{v}  Build date: {_HELP_BUILD_DATE})", style="bold green", justify="center")
+    build_date, _ = _resolve_build_info()
+    title = Text(f"JanusX (v{v}  {build_date})", style="bold green", justify="center")
     return Panel(
         title,
         border_style="green",
@@ -541,7 +581,7 @@ def main():
             _print_help()
         elif sys.argv[1] == '-v' or sys.argv[1] == '--version':
             _CONSOLE.print(_render_logo())
-            _CONSOLE.print(__version__.rstrip())
+            _CONSOLE.print(_format_version_text().rstrip())
         elif sys.argv[1] in ('-device', '--device', 'device'):
             from . import device as _device_mod
 

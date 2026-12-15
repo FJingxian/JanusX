@@ -721,8 +721,17 @@ fn emit_imp_progress_callback(
     Ok(())
 }
 
+#[pyfunction]
+fn build_info() -> (&'static str, &'static str) {
+    (
+        option_env!("JX_BUILD_DATE").unwrap_or(""),
+        option_env!("JX_BUILD_GIT_HASH").unwrap_or(""),
+    )
+}
+
 #[pymodule]
 fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(build_info, m)?)?;
     m.add_class::<BedChunkReader>()?;
     m.add_class::<BedChunkReaderFromMeta>()?;
     m.add_class::<PgenChunkReader>()?;

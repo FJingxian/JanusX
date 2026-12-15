@@ -1337,7 +1337,80 @@ fn configure_ascend_bed2bit_backend() {
     );
 }
 
+fn utc_today_iso() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    // Howard Hinnant's civil_from_days algorithm (days since 1970-01-01).
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn git_output(args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git").args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn emit_git_rerun_hints() {
+    let head = Path::new(".git/HEAD");
+    if !head.is_file() {
+        return;
+    }
+    println!("cargo:rerun-if-changed=.git/HEAD");
+    if let Ok(content) = fs::read_to_string(head) {
+        if let Some(rel_ref) = content.trim().strip_prefix("ref:") {
+            let rel_ref = rel_ref.trim();
+            if !rel_ref.is_empty() {
+                let ref_path = Path::new(".git").join(rel_ref);
+                if ref_path.is_file() {
+                    println!("cargo:rerun-if-changed={}", ref_path.display());
+                }
+            }
+        }
+    }
+    if Path::new(".git/packed-refs").is_file() {
+        println!("cargo:rerun-if-changed=.git/packed-refs");
+    }
+}
+
+fn emit_build_metadata() {
+    println!("cargo:rerun-if-env-changed=JX_BUILD_DATE");
+    println!("cargo:rerun-if-env-changed=JX_BUILD_GIT_HASH");
+    emit_git_rerun_hints();
+
+    let build_date = env_value("JX_BUILD_DATE")
+        .or_else(|| git_output(&["log", "-1", "--date=format:%Y-%m-%d", "--format=%cd"]))
+        .unwrap_or_else(utc_today_iso);
+    let git_hash = env_value("JX_BUILD_GIT_HASH")
+        .or_else(|| git_output(&["rev-parse", "--short=7", "HEAD"]))
+        .unwrap_or_default();
+
+    println!("cargo:rustc-env=JX_BUILD_DATE={build_date}");
+    println!("cargo:rustc-env=JX_BUILD_GIT_HASH={git_hash}");
+}
+
 fn main() {
+    emit_build_metadata();
     println!("cargo:rerun-if-env-changed=PYO3_BUILD_EXTENSION_MODULE");
     println!("cargo:rerun-if-env-changed=JANUSX_BUILD_VERBOSE");
     configure_macos_deployment_target();

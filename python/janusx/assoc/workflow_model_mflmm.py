@@ -241,14 +241,12 @@ def run_mflmm_bed_route(
         raise ValueError(
             f"MFLMM currently supports additive genetic model ('add') only; got '{genetic_model}'."
         )
-    if bimranges:
-        raise ValueError(
-            "MFLMM does not yet support -bimrange region filtering; omit -bimrange or use -fvlmm/-lmm."
-        )
-    if bool(snps_only):
-        raise ValueError(
-            "MFLMM does not yet support --snps-only filtering; omit --snps-only or use -fvlmm/-lmm."
-        )
+    bimranges_arg = (
+        [(str(c), int(s), int(e)) for (c, s, e) in bimranges]
+        if bimranges
+        else None
+    )
+    snps_only_flag = bool(snps_only)
     if int(pcg_max_iter) < 1:
         raise ValueError(f"MFLMM requires pcg_max_iter >= 1, got {pcg_max_iter}.")
     if not np.isfinite(float(pcg_tol)) or float(pcg_tol) <= 0.0 or float(pcg_tol) >= 1.0:
@@ -405,6 +403,8 @@ def run_mflmm_bed_route(
                     progress_callback=_scan_progress,
                     progress_every=progress_every,
                     pcg_progress_callback=_pcg_progress,
+                    snps_only=snps_only_flag,
+                    bimranges=bimranges_arg,
                 )
             else:
                 stats = jxrs.mflmm_assoc_bed_to_tsv(
@@ -425,6 +425,8 @@ def run_mflmm_bed_route(
                     progress_every=progress_every,
                     pcg_progress_callback=_pcg_progress,
                     region_window_bp=region_window_bp_i,
+                    snps_only=snps_only_flag,
+                    bimranges=bimranges_arg,
                 )
             gwas_ok = True
         finally:

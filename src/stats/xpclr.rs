@@ -67,6 +67,7 @@ fn xpclr_use_scalar_ld() -> bool {
         .unwrap_or(false)
 }
 const XPCLR_BLOCK_SITES: usize = 4096;
+const DEFAULT_XPCLR_NE: f64 = 20_000.0;
 const XPCLR_HEADER: &str =
     "chrom\tstart\tend\tmodelL\tnullL\tsel_coef\tnsnp\tnsnp_avail\tXPCLR\tnorm_XPCLR";
 const SELECTION_COEFFICIENTS: [f64; 16] = [
@@ -159,12 +160,13 @@ struct XpclrWindowPipeline {
     next_submit: usize,
     in_flight: usize,
     max_in_flight: usize,
+    ne: f64,
     use_simpson: bool,
     use_scalar_ld: bool,
 }
 
 impl XpclrWindowPipeline {
-    fn new(max_in_flight: usize, use_simpson: bool, use_scalar_ld: bool) -> Self {
+    fn new(max_in_flight: usize, ne: f64, use_simpson: bool, use_scalar_ld: bool) -> Self {
         let capacity = max_in_flight.max(1);
         let (sender, receiver) = sync_channel(capacity);
         Self {
@@ -174,6 +176,7 @@ impl XpclrWindowPipeline {
             next_submit: 0,
             in_flight: 0,
             max_in_flight: capacity,
+            ne,
             use_simpson,
             use_scalar_ld,
         }
@@ -198,6 +201,7 @@ impl XpclrWindowPipeline {
         self.in_flight = self.in_flight.saturating_add(1);
         let sender = self.sender.clone();
         let chrom = chrom.to_string();
+        let ne = self.ne;
         let use_simpson = self.use_simpson;
         let use_scalar_ld = self.use_scalar_ld;
         let profile = profile.cloned();
@@ -212,6 +216,7 @@ impl XpclrWindowPipeline {
                     ld_cutoff,
                     minsnps,
                     &chrom,
+                    ne,
                     use_simpson,
                     use_scalar_ld,
                     profile.as_deref(),
@@ -681,14 +686,21 @@ fn count_population_bitwise(
     (alt_count, allele1_count + het_count + allele2_count)
 }
 
-/// XP-CLR's conversion from recombination distance `r` and selection
-/// coefficient `s` to the correlation parameter `c`.
-pub(crate) fn determine_c(r: f64, s: f64) -> f64 {
+/// XP-CLR's conversion from recombination distance `r`, selection
+/// coefficient `s`, and effective population size `ne` to the correlation
+/// parameter `c`.
+pub(crate) fn determine_c_with_ne(r: f64, s: f64, ne: f64) -> f64 {
     if s <= 0.0 {
         return 1.0;
     }
-    let exponent = -libm::log(2.0 * 20_000.0) * r.max(1.0e-7) / s;
+    let exponent = -libm::log(2.0 * ne) * r.max(1.0e-7) / s;
     (1.0 - libm::exp(exponent)).mul_add(100_000.0, 0.0).round() / 100_000.0
+}
+
+/// XP-CLR's conversion using the default effective population size (`20,000`).
+#[cfg(test)]
+pub(crate) fn determine_c(r: f64, s: f64) -> f64 {
+    determine_c_with_ne(r, s, DEFAULT_XPCLR_NE)
 }
 
 /// Mean XP-CLR drift statistic used as the variance multiplier.
@@ -1329,6 +1341,7 @@ fn calculate_xpclr_rows(
     rows: &[XpclrSiteRow],
     omega: f64,
     null_likelihood: f64,
+    ne: f64,
     use_simpson: bool,
 ) -> (f64, f64, f64) {
     if rows.is_empty() || !omega.is_finite() || omega < 0.0 || !null_likelihood.is_finite() {
@@ -1341,7 +1354,7 @@ fn calculate_xpclr_rows(
     for &selection in SELECTION_COEFFICIENTS.iter().skip(1) {
         let mut likelihood = 0.0;
         for row in rows {
-            let c = determine_c(row.distance, selection);
+            let c = determine_c_with_ne(row.distance, selection, ne);
             let site_lik = if c == 1.0 {
                 row.null_likelihood
             } else {
@@ -1404,7 +1417,7 @@ fn calculate_xpclr(
             }
         })
         .collect::<Vec<_>>();
-    calculate_xpclr_rows(&site_rows, omega, null_likelihood, false)
+    calculate_xpclr_rows(&site_rows, omega, null_likelihood, DEFAULT_XPCLR_NE, false)
 }
 
 #[inline]
@@ -2907,6 +2920,7 @@ fn compute_window_work(
     ld_cutoff: f64,
     minsnps: usize,
     chrom: &str,
+    ne: f64,
     use_simpson: bool,
     use_scalar_ld: bool,
     profile: Option<&XpclrProfileStats>,
@@ -2963,7 +2977,7 @@ fn compute_window_work(
         .map(|(site, &weight)| weight * site.null_likelihood)
         .sum::<f64>();
     let t_lik = profile.map(|_| Instant::now());
-    let (model_l, _, sel_coef) = calculate_xpclr_rows(&rows, omega, null_l, use_simpson);
+    let (model_l, _, sel_coef) = calculate_xpclr_rows(&rows, omega, null_l, ne, use_simpson);
     if let (Some(p), Some(t0)) = (profile, t_lik) {
         p.model_likelihood_ns
             .fetch_add(t0.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
@@ -3163,6 +3177,7 @@ fn run_xpclr(
     progress_callback: Option<&Py<PyAny>>,
     progress_every: usize,
     report_callback: Option<&Py<PyAny>>,
+    ne: f64,
 ) -> Result<(usize, usize), String> {
     if window <= 0 || step <= 0 {
         return Err("window and step must be positive".to_string());
@@ -3175,6 +3190,9 @@ fn run_xpclr(
     }
     if !rrate.is_finite() || rrate < 0.0 {
         return Err("rrate must be finite and non-negative".to_string());
+    }
+    if !ne.is_finite() || ne < 1.0 {
+        return Err("ne must be finite and at least 1".to_string());
     }
     let profile_enabled = xpclr_profile_enabled();
     let use_simpson = xpclr_use_simpson();
@@ -3387,7 +3405,7 @@ fn run_xpclr(
         // nested thread oversubscription across Accelerate / OpenBLAS.
         let _blas_guard = (!use_scalar_ld).then(|| crate::blas::BlasThreadGuard::enter(1));
         let max_in_flight = effective_threads.saturating_mul(4).max(32);
-        let mut pipeline = XpclrWindowPipeline::new(max_in_flight, use_simpson, use_scalar_ld);
+        let mut pipeline = XpclrWindowPipeline::new(max_in_flight, ne, use_simpson, use_scalar_ld);
         let mut valid = 0usize;
         let mut total_windows = 0usize;
         let mut bim_reader = XpclrVariantReader::open(
@@ -3728,7 +3746,7 @@ fn run_xpclr(
 }
 
 #[pyfunction]
-#[pyo3(signature = (prefix, pop1, pop2, output, map_path=None, chrom=None, window=50000, step=50000, maxsnps=600, minsnps=10, ld_cutoff=0.95, rrate=1e-8, seed=42, threads=0, progress_callback=None, progress_every=0, map_unit="auto", report_callback=None))]
+#[pyo3(signature = (prefix, pop1, pop2, output, map_path=None, chrom=None, window=50000, step=50000, maxsnps=600, minsnps=10, ld_cutoff=0.95, rrate=1e-8, seed=42, threads=0, progress_callback=None, progress_every=0, map_unit="auto", report_callback=None, ne=DEFAULT_XPCLR_NE))]
 pub fn xpclr_bed_to_tsv(
     py: Python<'_>,
     prefix: String,
@@ -3749,6 +3767,7 @@ pub fn xpclr_bed_to_tsv(
     progress_every: usize,
     map_unit: &str,
     report_callback: Option<Py<PyAny>>,
+    ne: f64,
 ) -> PyResult<(usize, usize)> {
     let map_unit_owned = map_unit.to_string();
     py.detach(move || {
@@ -3771,6 +3790,7 @@ pub fn xpclr_bed_to_tsv(
             progress_callback.as_ref(),
             progress_every,
             report_callback.as_ref(),
+            ne,
         )
     })
     .map_err(map_err_string_to_py)
@@ -3938,6 +3958,7 @@ mod tests {
             None,
             0,
             None,
+            super::DEFAULT_XPCLR_NE,
         )
         .unwrap();
         let pgen_res = super::run_xpclr(
@@ -3959,6 +3980,7 @@ mod tests {
             None,
             0,
             None,
+            super::DEFAULT_XPCLR_NE,
         )
         .unwrap();
 
@@ -4020,6 +4042,7 @@ mod tests {
             None,
             0,
             None,
+            super::DEFAULT_XPCLR_NE,
         )
         .unwrap_err();
         assert!(err.contains("invalid BIM position"), "{err}");
@@ -4077,6 +4100,7 @@ mod tests {
             None,
             0,
             None,
+            super::DEFAULT_XPCLR_NE,
         )
         .unwrap();
         assert!(
@@ -4375,6 +4399,7 @@ mod tests {
             None,
             0,
             None,
+            super::DEFAULT_XPCLR_NE,
         )
         .unwrap_err();
         assert!(
@@ -4514,6 +4539,7 @@ mod tests {
             None,
             0,
             None,
+            super::DEFAULT_XPCLR_NE,
         )
         .unwrap();
         let pgen_res = super::run_xpclr(
@@ -4535,6 +4561,7 @@ mod tests {
             None,
             0,
             None,
+            super::DEFAULT_XPCLR_NE,
         )
         .unwrap();
         assert_eq!(bed_res, pgen_res);
@@ -4883,6 +4910,49 @@ mod tests {
             assert_eq!(
                 w_syrk, w_scalar,
                 "SYRK LD weights diverged from scalar at cutoff={cutoff:.12}"
+            );
+        }
+    }
+
+    #[test]
+    fn xpclr_custom_ne_scales_correlation_and_validates_bounds() {
+        let r = 0.0005;
+        let s = 0.01;
+        let c_default = determine_c(r, s);
+        assert_eq!(c_default, super::determine_c_with_ne(r, s, 20_000.0));
+        let c_small_ne = super::determine_c_with_ne(r, s, 1_000.0);
+        let c_large_ne = super::determine_c_with_ne(r, s, 200_000.0);
+        assert!(
+            c_small_ne < c_default && c_default < c_large_ne,
+            "expected c to increase with Ne: small={c_small_ne}, default={c_default}, large={c_large_ne}"
+        );
+
+        for bad_ne in [0.0, -100.0, 0.5, f64::NAN, f64::INFINITY] {
+            let err = super::run_xpclr(
+                "unused.bed",
+                "pop1.txt",
+                "pop2.txt",
+                None,
+                "auto",
+                None,
+                "out.tsv",
+                50_000,
+                50_000,
+                600,
+                10,
+                0.95,
+                1e-8,
+                42,
+                1,
+                None,
+                0,
+                None,
+                bad_ne,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("ne must be finite and at least 1"),
+                "bad_ne={bad_ne}, err={err}"
             );
         }
     }

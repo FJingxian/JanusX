@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import socket
 import time
@@ -86,6 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
     advanced.add_argument("-minsnps", "--minsnps", type=int, default=10, help="Minimum SNPs per window (default: 10).")
     advanced.add_argument("-ld", "--ld", dest="ld", type=float, default=0.95, help="LD r² pruning threshold (default: 0.95).")
     advanced.add_argument("-rrate", "--rrate", type=float, default=1e-8, help="Physical-to-genetic distance rate (default: 1e-8).")
+    advanced.add_argument("-ne", "--ne", type=float, default=20000.0, help="Effective population size Ne used in recombination decay (default: 20000).")
     advanced.add_argument("-seed", "--seed", type=int, default=42, help="Seed for max-SNP window sampling (default: 42).")
 
     output = parser.add_argument_group("Output / runtime")
@@ -113,6 +115,8 @@ def main() -> int:
         parser.error("-ld must be within [0, 1]")
     if float(args.rrate) < 0.0:
         parser.error("-rrate must be non-negative")
+    if not math.isfinite(float(args.ne)) or float(args.ne) < 1.0:
+        parser.error("-ne must be finite and at least 1")
     if int(args.thread) <= 0:
         parser.error("-t/--thread must be positive")
 
@@ -177,6 +181,7 @@ def main() -> int:
                     ("Min SNPs", int(args.minsnps)),
                     ("LD cutoff", float(args.ld)),
                     ("Recombination rate", float(args.rrate)),
+                    ("Effective size (Ne)", float(args.ne)),
                 ],
             ),
             ("Runtime", [("Threads", int(args.thread)), ("Output", output_path)]),
@@ -227,6 +232,7 @@ def main() -> int:
                     progress_every=0,
                     map_unit=str(args.map_unit),
                     report_callback=(_on_map_report if args.map_path else None),
+                    ne=float(args.ne),
                 )
             except Exception:
                 progress.close()

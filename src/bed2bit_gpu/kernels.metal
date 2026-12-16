@@ -1265,6 +1265,31 @@ static inline long garfield_accum_u32_lut4_sh(
     return acc;
 }
 
+static inline long garfield_accum_u32_lut4_sh_half(
+    uint w32,
+    uint base,
+    threadgroup const int* lut_sh
+) {
+    // Bit-exact equivalent to garfield_accum_u32_lut4_sh (lut_sh[base + k*16 + 0] == 0),
+    // skipping zero 16-bit halves to halve SRAM LUT lookups on sparse intersections.
+    long acc = 0l;
+    uint lo16 = w32 & 0xFFFFu;
+    if (lo16 != 0u) {
+        acc += long(lut_sh[base +  0u + ( lo16         & 0xFu)]);
+        acc += long(lut_sh[base + 16u + ((lo16 >>  4u) & 0xFu)]);
+        acc += long(lut_sh[base + 32u + ((lo16 >>  8u) & 0xFu)]);
+        acc += long(lut_sh[base + 48u + ( lo16 >> 12u        )]);
+    }
+    uint hi16 = w32 >> 16u;
+    if (hi16 != 0u) {
+        acc += long(lut_sh[base +  64u + ( hi16         & 0xFu)]);
+        acc += long(lut_sh[base +  80u + ((hi16 >>  4u) & 0xFu)]);
+        acc += long(lut_sh[base +  96u + ((hi16 >>  8u) & 0xFu)]);
+        acc += long(lut_sh[base + 112u + ( hi16 >> 12u        )]);
+    }
+    return acc;
+}
+
 static inline void garfield_max6_scan_words_sh(
     device const ulong* bits_a,
     device const ulong* bits_b,
@@ -1872,11 +1897,14 @@ kernel void garfield_max6_bitset_blocks_reduce_f32(
     device GarfieldBlockSummary* out_summaries [[buffer(5)]],
     constant GarfieldMax6BitsetParams& p       [[buffer(6)]],
     uint2 tgid                                 [[threadgroup_position_in_grid]],
-    uint2 tid2                                 [[thread_position_in_threadgroup]]
+    uint2 tid2                                 [[thread_position_in_threadgroup]],
+    uint simd_id                               [[simdgroup_index_in_threadgroup]],
+    uint lane                                  [[thread_index_in_simdgroup]],
+    uint simds_per_tg                          [[simdgroups_per_threadgroup]]
 ) {
     // 8x8 threadgroup (64 threads = 2 SIMD groups): 2x2 pair reuse + 4-bit LUT.
-    // Each thread scores 4 pairs (r0/r1 x c0/c1), halving shared bitset loads
-    // per pair while scanning 8 u64 words (512 samples) per chunk.
+    // Total threadgroup memory = 0.5 KB (a_sh) + 0.5 KB (b_sh) + 4.0 KB (lut_sh/reduce) = 5.0 KB,
+    // maximizing resident threadgroup occupancy while scanning 4 u64 words (256 samples) per chunk.
     uint blk = tgid.x;
     if (blk >= p.m_b) return;
     uint bi = block_list[ulong(blk) * 2ul + 0ul];
@@ -1913,37 +1941,40 @@ kernel void garfield_max6_bitset_blocks_reduce_f32(
     bool act11 = garfield_init_pair_bounds(in_i1 && in_j1 && (gr_i1 < gr_j1), na1, nb1, p.n, p.min_cell, lo11, up11);
     bool any_act = act00 || act01 || act10 || act11;
 
-    threadgroup uint2 a_sh_v2[128];
-    threadgroup uint2 b_sh_v2[128];
-    threadgroup int4  lut_sh_v4[512];
-    threadgroup atomic_uint sh_any_active;
+    constexpr uint CHUNK_WORDS = 4u;
+
+    threadgroup uint2 a_sh_v2[64];
+    threadgroup uint2 b_sh_v2[64];
+    threadgroup int4  lut_sh_v4[256];
 
     threadgroup uint* a_sh = reinterpret_cast<threadgroup uint*>(a_sh_v2);
     threadgroup uint* b_sh = reinterpret_cast<threadgroup uint*>(b_sh_v2);
     threadgroup const int* lut_sh = reinterpret_cast<threadgroup const int*>(lut_sh_v4);
+    threadgroup uint* red_base = reinterpret_cast<threadgroup uint*>(lut_sh_v4);
 
-    constexpr uint CHUNK_WORDS = 8u;
     uint n11_00 = 0u, n11_01 = 0u, n11_10 = 0u, n11_11 = 0u;
     long y11_00 = 0l, y11_01 = 0l, y11_10 = 0l, y11_11 = 0l;
+    bool same_block = (bi == bj);
 
     if (p.min_cell > 0u) {
-        // Pass 1: popcount-only min_cell gate in 8-word (512-sample) 32-bit chunks.
+        // Pass 1: popcount-only min_cell gate in 4-word (256-sample) 32-bit chunks.
         for (uint w0 = 0u; w0 < p.needed_words; w0 += CHUNK_WORDS) {
             uint cw = min(CHUNK_WORDS, p.needed_words - w0);
             uint total_elems = cw << 4u;
-            for (uint idx = tid; idx < total_elems; idx += 64u) {
-                uint r = idx / cw;
-                uint w = idx - r * cw;
+            if (tid < total_elems) {
+                uint r = (cw == CHUNK_WORDS) ? (tid >> 2u) : (tid / cw);
+                uint w = (cw == CHUNK_WORDS) ? (tid & 3u) : (tid - r * cw);
                 uint gw = w0 + w;
                 ulong mask = (gw + 1u == p.needed_words) ? p.tail_mask : ~0ul;
                 uint ga = i0 + r;
-                uint gb = j0 + r;
                 ulong va = (ga < p.m_a)
                     ? (bits[ulong(ga) * ulong(p.row_words) + ulong(gw)] & mask)
                     : 0ul;
-                ulong vb = (gb < p.m_a)
-                    ? (bits[ulong(gb) * ulong(p.row_words) + ulong(gw)] & mask)
-                    : 0ul;
+                ulong vb = same_block
+                    ? va
+                    : (((j0 + r) < p.m_a)
+                        ? (bits[ulong(j0 + r) * ulong(p.row_words) + ulong(gw)] & mask)
+                        : 0ul);
                 uint u0 = w << 1u;
                 a_sh[(u0 << 4u) | r] = uint(va);
                 a_sh[((u0 + 1u) << 4u) | r] = uint(va >> 32u);
@@ -1977,33 +2008,37 @@ kernel void garfield_max6_bitset_blocks_reduce_f32(
         if (act11 && (n11_11 < lo11 || n11_11 > up11)) act11 = false;
         any_act = act00 || act01 || act10 || act11;
 
-        if (tid == 0u) {
-            atomic_store_explicit(&sh_any_active, 0u, memory_order_relaxed);
+        // Lock-free SIMD-group reduction for block activity (reusing red_base[0..simds_per_tg-1]).
+        bool sg_act = simd_any(any_act);
+        if (lane == 0u) {
+            red_base[simd_id] = sg_act ? 1u : 0u;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (any_act) {
-            atomic_store_explicit(&sh_any_active, 1u, memory_order_relaxed);
+        bool block_active = false;
+        for (uint s = 0u; s < simds_per_tg; ++s) {
+            block_active = block_active || (red_base[s] != 0u);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // Pass 2: skip completely if no pair in this 16x16 block passed min_cell.
-        if (atomic_load_explicit(&sh_any_active, memory_order_relaxed) != 0u) {
+        if (block_active) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint w0 = 0u; w0 < p.needed_words; w0 += CHUNK_WORDS) {
                 uint cw = min(CHUNK_WORDS, p.needed_words - w0);
                 uint total_elems = cw << 4u;
-                for (uint idx = tid; idx < total_elems; idx += 64u) {
-                    uint r = idx / cw;
-                    uint w = idx - r * cw;
+                if (tid < total_elems) {
+                    uint r = (cw == CHUNK_WORDS) ? (tid >> 2u) : (tid / cw);
+                    uint w = (cw == CHUNK_WORDS) ? (tid & 3u) : (tid - r * cw);
                     uint gw = w0 + w;
                     ulong mask = (gw + 1u == p.needed_words) ? p.tail_mask : ~0ul;
                     uint ga = i0 + r;
-                    uint gb = j0 + r;
                     ulong va = (ga < p.m_a)
                         ? (bits[ulong(ga) * ulong(p.row_words) + ulong(gw)] & mask)
                         : 0ul;
-                    ulong vb = (gb < p.m_a)
-                        ? (bits[ulong(gb) * ulong(p.row_words) + ulong(gw)] & mask)
-                        : 0ul;
+                    ulong vb = same_block
+                        ? va
+                        : (((j0 + r) < p.m_a)
+                            ? (bits[ulong(j0 + r) * ulong(p.row_words) + ulong(gw)] & mask)
+                            : 0ul);
                     uint u0 = w << 1u;
                     a_sh[(u0 << 4u) | r] = uint(va);
                     a_sh[((u0 + 1u) << 4u) | r] = uint(va >> 32u);
@@ -2025,19 +2060,19 @@ kernel void garfield_max6_bitset_blocks_reduce_f32(
                         uint lut_base = u << 7u;
                         if (act00) {
                             uint inter = av.x & bv.x;
-                            if (inter != 0u) y11_00 += garfield_accum_u32_lut4_sh(inter, lut_base, lut_sh);
+                            if (inter != 0u) y11_00 += garfield_accum_u32_lut4_sh_half(inter, lut_base, lut_sh);
                         }
                         if (act01) {
                             uint inter = av.x & bv.y;
-                            if (inter != 0u) y11_01 += garfield_accum_u32_lut4_sh(inter, lut_base, lut_sh);
+                            if (inter != 0u) y11_01 += garfield_accum_u32_lut4_sh_half(inter, lut_base, lut_sh);
                         }
                         if (act10) {
                             uint inter = av.y & bv.x;
-                            if (inter != 0u) y11_10 += garfield_accum_u32_lut4_sh(inter, lut_base, lut_sh);
+                            if (inter != 0u) y11_10 += garfield_accum_u32_lut4_sh_half(inter, lut_base, lut_sh);
                         }
                         if (act11) {
                             uint inter = av.y & bv.y;
-                            if (inter != 0u) y11_11 += garfield_accum_u32_lut4_sh(inter, lut_base, lut_sh);
+                            if (inter != 0u) y11_11 += garfield_accum_u32_lut4_sh_half(inter, lut_base, lut_sh);
                         }
                     }
                 }
@@ -2049,19 +2084,20 @@ kernel void garfield_max6_bitset_blocks_reduce_f32(
         for (uint w0 = 0u; w0 < p.needed_words; w0 += CHUNK_WORDS) {
             uint cw = min(CHUNK_WORDS, p.needed_words - w0);
             uint total_elems = cw << 4u;
-            for (uint idx = tid; idx < total_elems; idx += 64u) {
-                uint r = idx / cw;
-                uint w = idx - r * cw;
+            if (tid < total_elems) {
+                uint r = (cw == CHUNK_WORDS) ? (tid >> 2u) : (tid / cw);
+                uint w = (cw == CHUNK_WORDS) ? (tid & 3u) : (tid - r * cw);
                 uint gw = w0 + w;
                 ulong mask = (gw + 1u == p.needed_words) ? p.tail_mask : ~0ul;
                 uint ga = i0 + r;
-                uint gb = j0 + r;
                 ulong va = (ga < p.m_a)
                     ? (bits[ulong(ga) * ulong(p.row_words) + ulong(gw)] & mask)
                     : 0ul;
-                ulong vb = (gb < p.m_a)
-                    ? (bits[ulong(gb) * ulong(p.row_words) + ulong(gw)] & mask)
-                    : 0ul;
+                ulong vb = same_block
+                    ? va
+                    : (((j0 + r) < p.m_a)
+                        ? (bits[ulong(j0 + r) * ulong(p.row_words) + ulong(gw)] & mask)
+                        : 0ul);
                 uint u0 = w << 1u;
                 a_sh[(u0 << 4u) | r] = uint(va);
                 a_sh[((u0 + 1u) << 4u) | r] = uint(va >> 32u);
@@ -2085,28 +2121,28 @@ kernel void garfield_max6_bitset_blocks_reduce_f32(
                         uint inter = av.x & bv.x;
                         if (inter != 0u) {
                             n11_00 += popcount(inter);
-                            y11_00 += garfield_accum_u32_lut4_sh(inter, lut_base, lut_sh);
+                            y11_00 += garfield_accum_u32_lut4_sh_half(inter, lut_base, lut_sh);
                         }
                     }
                     if (act01) {
                         uint inter = av.x & bv.y;
                         if (inter != 0u) {
                             n11_01 += popcount(inter);
-                            y11_01 += garfield_accum_u32_lut4_sh(inter, lut_base, lut_sh);
+                            y11_01 += garfield_accum_u32_lut4_sh_half(inter, lut_base, lut_sh);
                         }
                     }
                     if (act10) {
                         uint inter = av.y & bv.x;
                         if (inter != 0u) {
                             n11_10 += popcount(inter);
-                            y11_10 += garfield_accum_u32_lut4_sh(inter, lut_base, lut_sh);
+                            y11_10 += garfield_accum_u32_lut4_sh_half(inter, lut_base, lut_sh);
                         }
                     }
                     if (act11) {
                         uint inter = av.y & bv.y;
                         if (inter != 0u) {
                             n11_11 += popcount(inter);
-                            y11_11 += garfield_accum_u32_lut4_sh(inter, lut_base, lut_sh);
+                            y11_11 += garfield_accum_u32_lut4_sh_half(inter, lut_base, lut_sh);
                         }
                     }
                 }
@@ -2139,11 +2175,13 @@ kernel void garfield_max6_bitset_blocks_reduce_f32(
     uint row0_bits = (ok00 ? (1u << c0) : 0u) | (ok01 ? (1u << c1) : 0u);
     uint row1_bits = (ok10 ? (1u << c0) : 0u) | (ok11 ? (1u << c1) : 0u);
 
-    threadgroup float sh_max1[64];
-    threadgroup float sh_max2[64];
-    threadgroup ushort sh_cell1[64];
-    threadgroup uchar sh_anom[64];
-    threadgroup atomic_uint sh_vrows[16];
+    // Reuse lut_sh_v4 (4 KB) for final block reduction (768 B) to keep total SRAM at 5.0 KB.
+    threadgroup float* sh_max1 = reinterpret_cast<threadgroup float*>(red_base + 0u);
+    threadgroup float* sh_max2 = reinterpret_cast<threadgroup float*>(red_base + 64u);
+    threadgroup ushort* sh_cell1 = reinterpret_cast<threadgroup ushort*>(red_base + 128u);
+    threadgroup uchar* sh_anom = reinterpret_cast<threadgroup uchar*>(red_base + 160u);
+    threadgroup atomic_uint* sh_vrows =
+        reinterpret_cast<threadgroup atomic_uint*>(red_base + 176u);
 
     if (tid < 16u) {
         atomic_store_explicit(&sh_vrows[tid], 0u, memory_order_relaxed);

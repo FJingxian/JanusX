@@ -26,6 +26,9 @@ use crate::assoc2tsv::{
     AssocMissBlock, AssocResultCols, AssocResultLayout,
 };
 use crate::bed2bit_gpu::centered_additive_lut_from_counts_f32;
+use crate::blas::{
+    cblas_dgemm_dispatch, BlasThreadGuard, CblasInt, CBLAS_NO_TRANS, CBLAS_ROW_MAJOR, CBLAS_TRANS,
+};
 use crate::brent::brent_minimize_with_init;
 use crate::decode::{
     decode_centered_block_packed_model_f32, AdditiveDecodePlan, PackedGeneticModel,
@@ -44,9 +47,10 @@ use crate::lmm_common::{
     stage_proj_threads_or, AssocScratch, SnpCounts, StreamingChunk,
 };
 use crate::reml::{
-    final_beta_se_with_workspace, ml_loglike, ml_loglike_with_workspace,
+    final_beta_se_with_workspace, ml_loglike, ml_loglike_with_workspace, reml_blas3_enabled,
     reml_brent_minimize_with_workspace, reml_newton_or_brent_minimize_with_workspace,
-    reml_solver_uses_newton, run_rotated_assoc_block_f32, MlWorkspace, RemlNullLambdaCache,
+    reml_newton_or_brent_with_precomputed_null, reml_solver_uses_newton,
+    run_rotated_assoc_block_f32, MlWorkspace, RemlNullLambdaCache, RemlNullPrecomputedRow,
     RemlWorkspace,
 };
 use crate::stats_common::{env_truthy, get_cached_pool, parse_index_vec_i64, AsyncTsvWriter};
@@ -297,6 +301,76 @@ fn run_rotated_reml_assoc_block_f32(
     );
 }
 
+struct Blas3RemlTileState {
+    tile_f64: Vec<f64>,
+    quad_stats: Vec<[f64; 4]>,
+    lin_stats: Vec<f64>,
+    reml_workspace: RemlWorkspace,
+    last_log10_lbd: Option<f64>,
+}
+
+#[inline]
+fn choose_reml_blas3_tile_rows(n: usize) -> usize {
+    // Keep each worker's f64 tile (~1.5 MB) inside L2 cache and a multiple of
+    // LMM_DETERMINISTIC_WARM_START_BLOCK_ROWS (16).
+    let raw = (262_144 / n.max(1)).clamp(LMM_DETERMINISTIC_WARM_START_BLOCK_ROWS, 64);
+    ((raw / LMM_DETERMINISTIC_WARM_START_BLOCK_ROWS) * LMM_DETERMINISTIC_WARM_START_BLOCK_ROWS)
+        .max(LMM_DETERMINISTIC_WARM_START_BLOCK_ROWS)
+}
+
+#[inline]
+fn compute_null_tile_blas3_stats(
+    g_tile_f32: &[f32],
+    blk_rows: usize,
+    n: usize,
+    cache: &RemlNullLambdaCache,
+    tile_f64: &mut [f64],
+    quad_stats: &mut [[f64; 4]],
+    lin_stats: &mut [f64],
+) {
+    let w1 = cache.w1();
+    let w2 = cache.w2();
+    let w3 = cache.w3();
+    for r in 0..blk_rows {
+        let src = &g_tile_f32[r * n..(r + 1) * n];
+        let dst = &mut tile_f64[r * n..(r + 1) * n];
+        let mut ssq = 0.0_f64;
+        let mut gg1 = 0.0_f64;
+        let mut gg2 = 0.0_f64;
+        let mut gg3 = 0.0_f64;
+        for i in 0..n {
+            let g = src[i] as f64;
+            dst[i] = g;
+            let g2 = g * g;
+            ssq += g2;
+            gg1 += g2 * w1[i];
+            gg2 += g2 * w2[i];
+            gg3 += g2 * w3[i];
+        }
+        quad_stats[r] = [ssq, gg1, gg2, gg3];
+    }
+
+    let k_cols = cache.linear_stat_cols();
+    unsafe {
+        cblas_dgemm_dispatch(
+            CBLAS_ROW_MAJOR,
+            CBLAS_NO_TRANS,
+            CBLAS_TRANS,
+            blk_rows as CblasInt,
+            k_cols as CblasInt,
+            n as CblasInt,
+            1.0_f64,
+            tile_f64.as_ptr(),
+            n as CblasInt,
+            cache.weighted_xy_t().as_ptr(),
+            n as CblasInt,
+            0.0_f64,
+            lin_stats.as_mut_ptr(),
+            k_cols as CblasInt,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_rotated_reml_assoc_block_f32_cached(
     g_block: &[f32],
@@ -327,6 +401,154 @@ fn run_rotated_reml_assoc_block_f32_cached(
     }
     let with_plrt = nullml.is_some();
     let nullml_val = nullml.unwrap_or(0.0);
+
+    if use_newton
+        && reml_blas3_enabled()
+        && n >= 64
+        && rows >= LMM_DETERMINISTIC_WARM_START_BLOCK_ROWS
+    {
+        if let Some(cache) = null_cache {
+            if cache.n() == n
+                && cache.p_cov() == p_cov
+                && cache.log10_lbd() >= low - 1e-12
+                && cache.log10_lbd() <= high + 1e-12
+            {
+                let tile_rows = choose_reml_blas3_tile_rows(n);
+                let k_cols = cache.linear_stat_cols();
+                let df = n.saturating_sub(p_cov + 1) as i32;
+                let _blas_guard = BlasThreadGuard::enter(1);
+                let mut run = || {
+                    out[..rows * out_cols]
+                        .par_chunks_mut(tile_rows * out_cols)
+                        .enumerate()
+                        .for_each_init(
+                            || Blas3RemlTileState {
+                                tile_f64: vec![0.0_f64; tile_rows * n],
+                                quad_stats: vec![[0.0_f64; 4]; tile_rows],
+                                lin_stats: vec![0.0_f64; tile_rows * k_cols],
+                                reml_workspace: RemlWorkspace::new(p_cov + 1),
+                                last_log10_lbd: None,
+                            },
+                            |state, (tile_idx, out_tile)| {
+                                let blk_rows = out_tile.len() / out_cols;
+                                let g_start = tile_idx * tile_rows * n;
+                                let g_tile = &g_block[g_start..g_start + blk_rows * n];
+                                compute_null_tile_blas3_stats(
+                                    g_tile,
+                                    blk_rows,
+                                    n,
+                                    cache,
+                                    &mut state.tile_f64,
+                                    &mut state.quad_stats,
+                                    &mut state.lin_stats,
+                                );
+                                state.last_log10_lbd = None;
+                                for r in 0..blk_rows {
+                                    if carry_warm_start
+                                        && r % LMM_DETERMINISTIC_WARM_START_BLOCK_ROWS == 0
+                                    {
+                                        state.last_log10_lbd = None;
+                                    }
+                                    let out_row = &mut out_tile[r * out_cols..(r + 1) * out_cols];
+                                    let [ssq, gg1, gg2, gg3] = state.quad_stats[r];
+                                    if !ssq.is_finite() || ssq <= 1e-12 {
+                                        fill_invalid_rotated_assoc_row(out_row, with_plrt);
+                                        continue;
+                                    }
+                                    let init_guess = if carry_warm_start {
+                                        state.last_log10_lbd.or(init_log10_lbd)
+                                    } else if seed_with_init_guess {
+                                        init_log10_lbd
+                                    } else {
+                                        None
+                                    };
+                                    let snp_slice = &state.tile_f64[r * n..(r + 1) * n];
+                                    let precomp = RemlNullPrecomputedRow {
+                                        gg1,
+                                        gg2,
+                                        gg3,
+                                        linear_stats: &state.lin_stats[r * k_cols..(r + 1) * k_cols],
+                                    };
+                                    let (best_log10_lbd, _best_cost, last_eval_log10_lbd) =
+                                        reml_newton_or_brent_with_precomputed_null(
+                                            low,
+                                            high,
+                                            tol,
+                                            max_iter,
+                                            init_guess,
+                                            cache,
+                                            precomp,
+                                            s,
+                                            xcov_flat,
+                                            y,
+                                            snp_slice,
+                                            n,
+                                            p_cov,
+                                            &mut state.reml_workspace,
+                                        );
+                                    if carry_warm_start {
+                                        state.last_log10_lbd = Some(best_log10_lbd);
+                                    }
+                                    let (beta, se, _lbd, _reused_fit) =
+                                        final_beta_se_with_workspace(
+                                            best_log10_lbd,
+                                            s,
+                                            xcov_flat,
+                                            y,
+                                            snp_slice,
+                                            n,
+                                            p_cov,
+                                            last_eval_log10_lbd,
+                                            &mut state.reml_workspace,
+                                        );
+                                    let pwald = if beta.is_finite()
+                                        && se.is_finite()
+                                        && se > 0.0
+                                        && df > 0
+                                    {
+                                        let t = beta / se;
+                                        student_t_p_two_sided(t, df)
+                                    } else {
+                                        fill_invalid_rotated_assoc_row(out_row, with_plrt);
+                                        continue;
+                                    };
+                                    out_row[0] = beta;
+                                    out_row[1] = se;
+                                    out_row[2] = if pwald.is_finite() { pwald } else { 1.0 };
+                                    if with_plrt {
+                                        let ml = ml_loglike(
+                                            best_log10_lbd,
+                                            s,
+                                            xcov_flat,
+                                            y,
+                                            Some(snp_slice),
+                                            n,
+                                            p_cov,
+                                        );
+                                        out_row[3] = if ml.is_finite() {
+                                            let mut stat = 2.0 * (ml - nullml_val);
+                                            if !stat.is_finite() || stat < 0.0 {
+                                                stat = 0.0;
+                                            }
+                                            chi2_sf_df1(stat)
+                                        } else {
+                                            1.0
+                                        };
+                                    }
+                                }
+                            },
+                        );
+                };
+                if let Some(tp) = pool {
+                    tp.install(run);
+                } else {
+                    run();
+                }
+                return;
+            }
+        }
+    }
+
     let init_state = || RotatedRemlAssocState {
         snp_vec: vec![0.0_f64; n],
         reml_workspace: RemlWorkspace::new(p_cov + 1),

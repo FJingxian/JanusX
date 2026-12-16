@@ -858,13 +858,32 @@ pub(crate) fn reml_solver_uses_newton() -> bool {
     })
 }
 
+/// Returns whether BLAS-3 batched null-lambda sufficient statistics should be
+/// used in LMM block scans (default: true; set `JX_LMM_REML_BLAS3=0` to
+/// disable for A/B benchmarking).
+pub(crate) fn reml_blas3_enabled() -> bool {
+    static USE_BLAS3: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *USE_BLAS3.get_or_init(|| {
+        !matches!(
+            std::env::var("JX_LMM_REML_BLAS3")
+                .ok()
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
 /// Trait-level precomputed terms at the null REML variance ratio `lambda_0`.
 ///
 /// For ~90%+ of markers in a GWAS scan, the per-SNP exact REML optimum lies
 /// within a tiny neighborhood of `lambda_0`. Caching `w1 = 1/(s+lambda_0)`,
-/// `w2 = w1^2`, `w3 = w1^3`, `log|V_0|`, and the covariate-only Gram/RHS blocks
-/// eliminates all divisions, `ln()` calls, and covariate-block recomputation on
-/// the first analytical Newton-Raphson evaluation.
+/// `w2 = w1^2`, `w3 = w1^3`, `log|V_0|`, the covariate-only Gram/RHS blocks,
+/// and the `[W_0 X, W_0 y, W_0^2 X, W_0^2 y, W_0^3 X, W_0^3 y]^T` matrix
+/// enables single-pass BLAS-3 (`dgemm`) batched evaluation of all linear
+/// sufficient statistics with zero divisions, zero `ln()`, and zero covariate
+/// block recomputation.
 pub(crate) struct RemlNullLambdaCache {
     log10_lbd: f64,
     lambda: f64,
@@ -876,6 +895,10 @@ pub(crate) struct RemlNullLambdaCache {
     w1: Vec<f64>,
     w2: Vec<f64>,
     w3: Vec<f64>,
+    /// Row-major `(3 * (p_cov + 1)) x n` matrix storing:
+    /// `[W1*X_0..W1*X_{p-1}, W1*y, W2*X_0..W2*X_{p-1}, W2*y, W3*X_0..W3*X_{p-1}, W3*y]`
+    /// so a single `dgemm(G_tile, weighted_xy_t^T)` yields all linear stats.
+    weighted_xy_t: Vec<f64>,
     x_w1_x: Vec<f64>,
     x_w2_x: Vec<f64>,
     x_w3_x: Vec<f64>,
@@ -980,6 +1003,26 @@ impl RemlNullLambdaCache {
             return None;
         }
 
+        let dim = p_cov + 1;
+        let k_cols = 3 * dim;
+        let mut weighted_xy_t = vec![0.0_f64; k_cols.saturating_mul(n)];
+        for i in 0..n {
+            let wi1 = w1[i];
+            let wi2 = w2[i];
+            let wi3 = w3[i];
+            let row = i * p_cov;
+            for c in 0..p_cov {
+                let xc = xcov[row + c];
+                weighted_xy_t[c * n + i] = wi1 * xc;
+                weighted_xy_t[(dim + c) * n + i] = wi2 * xc;
+                weighted_xy_t[(2 * dim + c) * n + i] = wi3 * xc;
+            }
+            let yi = y[i];
+            weighted_xy_t[p_cov * n + i] = wi1 * yi;
+            weighted_xy_t[(dim + p_cov) * n + i] = wi2 * yi;
+            weighted_xy_t[(2 * dim + p_cov) * n + i] = wi3 * yi;
+        }
+
         Some(Self {
             log10_lbd,
             lambda,
@@ -991,6 +1034,7 @@ impl RemlNullLambdaCache {
             w1,
             w2,
             w3,
+            weighted_xy_t,
             x_w1_x,
             x_w2_x,
             x_w3_x,
@@ -1002,6 +1046,57 @@ impl RemlNullLambdaCache {
             y_w3_y,
         })
     }
+
+    #[inline]
+    pub(crate) fn n(&self) -> usize {
+        self.n
+    }
+
+    #[inline]
+    pub(crate) fn p_cov(&self) -> usize {
+        self.p_cov
+    }
+
+    #[inline]
+    pub(crate) fn log10_lbd(&self) -> f64 {
+        self.log10_lbd
+    }
+
+    #[inline]
+    pub(crate) fn w1(&self) -> &[f64] {
+        &self.w1
+    }
+
+    #[inline]
+    pub(crate) fn w2(&self) -> &[f64] {
+        &self.w2
+    }
+
+    #[inline]
+    pub(crate) fn w3(&self) -> &[f64] {
+        &self.w3
+    }
+
+    #[inline]
+    pub(crate) fn weighted_xy_t(&self) -> &[f64] {
+        &self.weighted_xy_t
+    }
+
+    #[inline]
+    pub(crate) fn linear_stat_cols(&self) -> usize {
+        3 * (self.p_cov + 1)
+    }
+}
+
+/// Precomputed per-SNP sufficient statistics at `cache.log10_lbd` produced by
+/// a batched tile pass (`gg1..3` from fused `f32->f64` scan + `linear_stats`
+/// from BLAS-3 `dgemm(G_tile, cache.weighted_xy_t()^T)`).
+#[derive(Clone, Copy)]
+pub(crate) struct RemlNullPrecomputedRow<'a> {
+    pub(crate) gg1: f64,
+    pub(crate) gg2: f64,
+    pub(crate) gg3: f64,
+    pub(crate) linear_stats: &'a [f64],
 }
 
 #[derive(Clone, Copy)]
@@ -1362,6 +1457,162 @@ fn eval_reml_deriv_at_null_cache(
     )
 }
 
+/// Assemble the null-`lambda_0` sufficient statistics directly from a batched
+/// BLAS-3 row (zero `O(n)` sample pass) and evaluate exact REML derivatives.
+fn eval_reml_deriv_from_precomputed_null_row(
+    cache: &RemlNullLambdaCache,
+    precomp: RemlNullPrecomputedRow<'_>,
+    workspace: &mut RemlWorkspace,
+) -> Option<RemlDerivEval> {
+    let p_cov = cache.p_cov;
+    let dim = p_cov + 1;
+    if precomp.linear_stats.len() < 3 * dim {
+        return None;
+    }
+    workspace.last_log10_lbd = None;
+    workspace.residual_ss = f64::NAN;
+    workspace.ensure_newton_dim(dim);
+
+    for r in 0..p_cov {
+        workspace.rhs[r] = cache.x_w1_y[r];
+        workspace.rhs2[r] = cache.x_w2_y[r];
+        workspace.rhs3[r] = cache.x_w3_y[r];
+        let src_row = r * p_cov;
+        let dst_row = r * dim;
+        for c in 0..=r {
+            workspace.gram[dst_row + c] = cache.x_w1_x[src_row + c];
+            workspace.gram2[dst_row + c] = cache.x_w2_x[src_row + c];
+            workspace.gram3[dst_row + c] = cache.x_w3_x[src_row + c];
+        }
+    }
+
+    let snp_row = p_cov * dim;
+    let s1 = &precomp.linear_stats[0..dim];
+    let s2 = &precomp.linear_stats[dim..2 * dim];
+    let s3 = &precomp.linear_stats[2 * dim..3 * dim];
+    for c in 0..p_cov {
+        workspace.gram[snp_row + c] = s1[c];
+        workspace.gram2[snp_row + c] = s2[c];
+        workspace.gram3[snp_row + c] = s3[c];
+    }
+    workspace.gram[snp_row + p_cov] = precomp.gg1;
+    workspace.gram2[snp_row + p_cov] = precomp.gg2;
+    workspace.gram3[snp_row + p_cov] = precomp.gg3;
+    workspace.rhs[p_cov] = s1[p_cov];
+    workspace.rhs2[p_cov] = s2[p_cov];
+    workspace.rhs3[p_cov] = s3[p_cov];
+
+    eval_reml_deriv_from_workspace_stats(
+        cache.log10_lbd,
+        cache.lambda,
+        cache.n,
+        cache.p_cov,
+        cache.log_det_v,
+        cache.tr_w1,
+        cache.tr_w2,
+        cache.y_w1_y,
+        cache.y_w2_y,
+        cache.y_w3_y,
+        workspace,
+    )
+}
+
+#[inline]
+fn accumulate_reml_deriv_at_lambda_fixed<const P_COV: usize>(
+    s: &[f64],
+    xcov: &[f64],
+    y: &[f64],
+    snp: &[f64],
+    n: usize,
+    lambda: f64,
+    workspace: &mut RemlWorkspace,
+) -> Option<(f64, f64, f64, f64, f64)> {
+    let dim = P_COV + 1;
+    let snp_row = P_COV * dim;
+    let mut tr_w1 = 0.0_f64;
+    let mut tr_w2 = 0.0_f64;
+    let mut y1 = 0.0_f64;
+    let mut y2 = 0.0_f64;
+    let mut y3 = 0.0_f64;
+    let mut gg1 = 0.0_f64;
+    let mut gg2 = 0.0_f64;
+    let mut gg3 = 0.0_f64;
+    let mut gy1 = 0.0_f64;
+    let mut gy2 = 0.0_f64;
+    let mut gy3 = 0.0_f64;
+    let mut gx1 = [0.0_f64; P_COV];
+    let mut gx2 = [0.0_f64; P_COV];
+    let mut gx3 = [0.0_f64; P_COV];
+
+    for i in 0..n {
+        let variance = s[i] + lambda;
+        if !variance.is_finite() || variance <= 0.0 {
+            return None;
+        }
+        let w1 = 1.0 / variance;
+        let w2 = w1 * w1;
+        let w3 = w2 * w1;
+        if !w1.is_finite() || !w2.is_finite() || !w3.is_finite() {
+            return None;
+        }
+        tr_w1 += w1;
+        tr_w2 += w2;
+
+        let yi = y[i];
+        let yy = yi * yi;
+        y1 += w1 * yy;
+        y2 += w2 * yy;
+        y3 += w3 * yy;
+
+        let row = i * P_COV;
+        for r in 0..P_COV {
+            let xr = xcov[row + r];
+            let xry = xr * yi;
+            workspace.rhs[r] += w1 * xry;
+            workspace.rhs2[r] += w2 * xry;
+            workspace.rhs3[r] += w3 * xry;
+            let dst_row = r * dim;
+            for c in 0..=r {
+                let xrx = xr * xcov[row + c];
+                workspace.gram[dst_row + c] += w1 * xrx;
+                workspace.gram2[dst_row + c] += w2 * xrx;
+                workspace.gram3[dst_row + c] += w3 * xrx;
+            }
+        }
+
+        let g = snp[i];
+        let gw1 = g * w1;
+        let gw2 = g * w2;
+        let gw3 = g * w3;
+        gg1 += gw1 * g;
+        gg2 += gw2 * g;
+        gg3 += gw3 * g;
+        gy1 += gw1 * yi;
+        gy2 += gw2 * yi;
+        gy3 += gw3 * yi;
+        for c in 0..P_COV {
+            let xc = xcov[row + c];
+            gx1[c] += gw1 * xc;
+            gx2[c] += gw2 * xc;
+            gx3[c] += gw3 * xc;
+        }
+    }
+
+    for c in 0..P_COV {
+        workspace.gram[snp_row + c] = gx1[c];
+        workspace.gram2[snp_row + c] = gx2[c];
+        workspace.gram3[snp_row + c] = gx3[c];
+    }
+    workspace.gram[snp_row + P_COV] = gg1;
+    workspace.gram2[snp_row + P_COV] = gg2;
+    workspace.gram3[snp_row + P_COV] = gg3;
+    workspace.rhs[P_COV] = gy1;
+    workspace.rhs2[P_COV] = gy2;
+    workspace.rhs3[P_COV] = gy3;
+
+    Some((tr_w1, tr_w2, y1, y2, y3))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_reml_deriv_at_lambda(
     log10_lbd: f64,
@@ -1397,66 +1648,79 @@ fn eval_reml_deriv_at_lambda(
     workspace.rhs2.fill(0.0);
     workspace.rhs3.fill(0.0);
 
-    let mut tr_w1 = 0.0_f64;
-    let mut tr_w2 = 0.0_f64;
-    let mut y1 = 0.0_f64;
-    let mut y2 = 0.0_f64;
-    let mut y3 = 0.0_f64;
-    let snp_row = p_cov * dim;
+    let (tr_w1, tr_w2, y1, y2, y3) = match p_cov {
+        0 => accumulate_reml_deriv_at_lambda_fixed::<0>(s, xcov, y, snp, n, lambda, workspace)?,
+        1 => accumulate_reml_deriv_at_lambda_fixed::<1>(s, xcov, y, snp, n, lambda, workspace)?,
+        2 => accumulate_reml_deriv_at_lambda_fixed::<2>(s, xcov, y, snp, n, lambda, workspace)?,
+        3 => accumulate_reml_deriv_at_lambda_fixed::<3>(s, xcov, y, snp, n, lambda, workspace)?,
+        4 => accumulate_reml_deriv_at_lambda_fixed::<4>(s, xcov, y, snp, n, lambda, workspace)?,
+        5 => accumulate_reml_deriv_at_lambda_fixed::<5>(s, xcov, y, snp, n, lambda, workspace)?,
+        6 => accumulate_reml_deriv_at_lambda_fixed::<6>(s, xcov, y, snp, n, lambda, workspace)?,
+        7 => accumulate_reml_deriv_at_lambda_fixed::<7>(s, xcov, y, snp, n, lambda, workspace)?,
+        8 => accumulate_reml_deriv_at_lambda_fixed::<8>(s, xcov, y, snp, n, lambda, workspace)?,
+        _ => {
+            let mut tr_w1 = 0.0_f64;
+            let mut tr_w2 = 0.0_f64;
+            let mut y1 = 0.0_f64;
+            let mut y2 = 0.0_f64;
+            let mut y3 = 0.0_f64;
+            let snp_row = p_cov * dim;
+            for i in 0..n {
+                let variance = s[i] + lambda;
+                if !variance.is_finite() || variance <= 0.0 {
+                    return None;
+                }
+                let w1 = 1.0 / variance;
+                let w2 = w1 * w1;
+                let w3 = w2 * w1;
+                if !w1.is_finite() || !w2.is_finite() || !w3.is_finite() {
+                    return None;
+                }
+                tr_w1 += w1;
+                tr_w2 += w2;
 
-    for i in 0..n {
-        let variance = s[i] + lambda;
-        if !variance.is_finite() || variance <= 0.0 {
-            return None;
-        }
-        let w1 = 1.0 / variance;
-        let w2 = w1 * w1;
-        let w3 = w2 * w1;
-        if !w1.is_finite() || !w2.is_finite() || !w3.is_finite() {
-            return None;
-        }
-        tr_w1 += w1;
-        tr_w2 += w2;
+                let yi = y[i];
+                let yy = yi * yi;
+                y1 += w1 * yy;
+                y2 += w2 * yy;
+                y3 += w3 * yy;
 
-        let yi = y[i];
-        let yy = yi * yi;
-        y1 += w1 * yy;
-        y2 += w2 * yy;
-        y3 += w3 * yy;
+                let row = i * p_cov;
+                for r in 0..p_cov {
+                    let xr = xcov[row + r];
+                    let xry = xr * yi;
+                    workspace.rhs[r] += w1 * xry;
+                    workspace.rhs2[r] += w2 * xry;
+                    workspace.rhs3[r] += w3 * xry;
+                    let dst_row = r * dim;
+                    for c in 0..=r {
+                        let xrx = xr * xcov[row + c];
+                        workspace.gram[dst_row + c] += w1 * xrx;
+                        workspace.gram2[dst_row + c] += w2 * xrx;
+                        workspace.gram3[dst_row + c] += w3 * xrx;
+                    }
+                }
 
-        let row = i * p_cov;
-        for r in 0..p_cov {
-            let xr = xcov[row + r];
-            let xry = xr * yi;
-            workspace.rhs[r] += w1 * xry;
-            workspace.rhs2[r] += w2 * xry;
-            workspace.rhs3[r] += w3 * xry;
-            let dst_row = r * dim;
-            for c in 0..=r {
-                let xrx = xr * xcov[row + c];
-                workspace.gram[dst_row + c] += w1 * xrx;
-                workspace.gram2[dst_row + c] += w2 * xrx;
-                workspace.gram3[dst_row + c] += w3 * xrx;
+                let g = snp[i];
+                let gw1 = g * w1;
+                let gw2 = g * w2;
+                let gw3 = g * w3;
+                workspace.rhs[p_cov] += gw1 * yi;
+                workspace.rhs2[p_cov] += gw2 * yi;
+                workspace.rhs3[p_cov] += gw3 * yi;
+                for c in 0..p_cov {
+                    let xc = xcov[row + c];
+                    workspace.gram[snp_row + c] += gw1 * xc;
+                    workspace.gram2[snp_row + c] += gw2 * xc;
+                    workspace.gram3[snp_row + c] += gw3 * xc;
+                }
+                workspace.gram[snp_row + p_cov] += gw1 * g;
+                workspace.gram2[snp_row + p_cov] += gw2 * g;
+                workspace.gram3[snp_row + p_cov] += gw3 * g;
             }
+            (tr_w1, tr_w2, y1, y2, y3)
         }
-
-        let g = snp[i];
-        let gw1 = g * w1;
-        let gw2 = g * w2;
-        let gw3 = g * w3;
-        workspace.rhs[p_cov] += gw1 * yi;
-        workspace.rhs2[p_cov] += gw2 * yi;
-        workspace.rhs3[p_cov] += gw3 * yi;
-        for c in 0..p_cov {
-            let xc = xcov[row + c];
-            workspace.gram[snp_row + c] += gw1 * xc;
-            workspace.gram2[snp_row + c] += gw2 * xc;
-            workspace.gram3[snp_row + c] += gw3 * xc;
-        }
-        workspace.gram[snp_row + p_cov] += gw1 * g;
-        workspace.gram2[snp_row + p_cov] += gw2 * g;
-        workspace.gram3[snp_row + p_cov] += gw3 * g;
-    }
+    };
 
     eval_reml_deriv_from_workspace_stats(
         log10_lbd, lambda, n, p_cov, log_det_v, tr_w1, tr_w2, y1, y2, y3, workspace,
@@ -1513,6 +1777,140 @@ fn newton_stationary_at_point(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
+fn reml_newton_from_initial_eval(
+    mut u: f64,
+    mut ev: RemlDerivEval,
+    low: f64,
+    high: f64,
+    tol: f64,
+    s: &[f64],
+    xcov: &[f64],
+    y: &[f64],
+    snp: &[f64],
+    n: usize,
+    p_cov: usize,
+    workspace: &mut RemlWorkspace,
+) -> Option<(f64, f64, Option<f64>)> {
+    // Fast 1-pass accept when null lambda_0 is already within 0.25*tol
+    // of the exact per-SNP REML maximum (or strictly stationary on a bound).
+    if newton_stationary_at_point(u, low, high, tol, ev, 0.25) {
+        snapshot_newton_best_fit(u, ev, workspace);
+        return Some((u, -ev.reml, Some(u)));
+    }
+
+    const MAX_NEWTON_STEPS: usize = 6;
+    const MAX_NEWTON_STEP_LOG10: f64 = 1.5;
+    let mut converged = false;
+    for _ in 0..MAX_NEWTON_STEPS {
+        if ev.d2_u >= -1e-15 {
+            break;
+        }
+        let raw_step = -ev.d1_u / ev.d2_u;
+        if !raw_step.is_finite() {
+            break;
+        }
+        let step = raw_step.clamp(-MAX_NEWTON_STEP_LOG10, MAX_NEWTON_STEP_LOG10);
+        let u_cand = (u + step).clamp(low, high);
+        if (u_cand - u).abs() <= 1e-12 {
+            if ((u_cand - low).abs() <= 1e-12 && ev.d1_u <= 0.0)
+                || ((high - u_cand).abs() <= 1e-12 && ev.d1_u >= 0.0)
+            {
+                converged = true;
+            }
+            break;
+        }
+
+        let mut next_accept = None;
+        if let Some(ev_cand) = eval_reml_deriv_at_lambda(u_cand, s, xcov, y, snp, n, p_cov, workspace) {
+            if ev_cand.reml >= ev.reml - 1e-10 {
+                next_accept = Some((u_cand, ev_cand));
+            }
+        }
+        if next_accept.is_none() {
+            let u_half = 0.5 * (u + u_cand);
+            if (u_half - u).abs() > 1e-12 {
+                if let Some(ev_half) =
+                    eval_reml_deriv_at_lambda(u_half, s, xcov, y, snp, n, p_cov, workspace)
+                {
+                    if ev_half.reml >= ev.reml - 1e-10 {
+                        next_accept = Some((u_half, ev_half));
+                    }
+                }
+            }
+        }
+
+        let Some((u_next, ev_next)) = next_accept else {
+            break;
+        };
+        u = u_next;
+        ev = ev_next;
+
+        if newton_stationary_at_point(u, low, high, tol, ev, 0.5) {
+            converged = true;
+            break;
+        }
+    }
+
+    if converged {
+        snapshot_newton_best_fit(u, ev, workspace);
+        Some((u, -ev.reml, Some(u)))
+    } else {
+        None
+    }
+}
+
+/// Exact per-SNP REML optimizer using batched BLAS-3 precomputed sufficient
+/// statistics at `cache.log10_lbd` for the first analytical Newton evaluation,
+/// falling back seamlessly to `reml_brent_minimize_with_workspace` if needed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reml_newton_or_brent_with_precomputed_null(
+    low: f64,
+    high: f64,
+    tol: f64,
+    max_iter: usize,
+    init_log10_lbd: Option<f64>,
+    cache: &RemlNullLambdaCache,
+    precomp: RemlNullPrecomputedRow<'_>,
+    s: &[f64],
+    xcov: &[f64],
+    y: &[f64],
+    snp: &[f64],
+    n: usize,
+    p_cov: usize,
+    workspace: &mut RemlWorkspace,
+) -> (f64, f64, Option<f64>) {
+    if cache.n == n
+        && cache.p_cov == p_cov
+        && cache.log10_lbd >= low - 1e-12
+        && cache.log10_lbd <= high + 1e-12
+    {
+        let u = cache.log10_lbd.clamp(low, high);
+        if let Some(ev) = eval_reml_deriv_from_precomputed_null_row(cache, precomp, workspace) {
+            if let Some(res) = reml_newton_from_initial_eval(
+                u, ev, low, high, tol, s, xcov, y, snp, n, p_cov, workspace,
+            ) {
+                return res;
+            }
+        }
+    }
+
+    reml_brent_minimize_with_workspace(
+        low,
+        high,
+        tol,
+        max_iter,
+        init_log10_lbd,
+        s,
+        xcov,
+        y,
+        snp,
+        n,
+        p_cov,
+        workspace,
+    )
+}
+
 /// Exact per-SNP REML optimizer: starts from the trait-level null `lambda_0`
 /// cache with analytical 1D Newton-Raphson (0 divisions, 0 `ln()`, 0 covariate
 /// Gram recomputation on the first evaluation) and falls back seamlessly to
@@ -1542,75 +1940,12 @@ pub(crate) fn reml_newton_or_brent_minimize_with_workspace(
                 && cache.log10_lbd >= low - 1e-12
                 && cache.log10_lbd <= high + 1e-12
             {
-                let mut u = cache.log10_lbd.clamp(low, high);
-                if let Some(mut ev) =
-                    eval_reml_deriv_at_null_cache(cache, xcov, y, snp, workspace)
-                {
-                    // Fast 1-pass accept when null lambda_0 is already within 0.25*tol
-                    // of the exact per-SNP REML maximum (or strictly stationary on a bound).
-                    if newton_stationary_at_point(u, low, high, tol, ev, 0.25) {
-                        snapshot_newton_best_fit(u, ev, workspace);
-                        return (u, -ev.reml, Some(u));
-                    }
-
-                    const MAX_NEWTON_STEPS: usize = 6;
-                    const MAX_NEWTON_STEP_LOG10: f64 = 1.5;
-                    let mut converged = false;
-                    for _ in 0..MAX_NEWTON_STEPS {
-                        if ev.d2_u >= -1e-15 {
-                            break;
-                        }
-                        let raw_step = -ev.d1_u / ev.d2_u;
-                        if !raw_step.is_finite() {
-                            break;
-                        }
-                        let step = raw_step.clamp(-MAX_NEWTON_STEP_LOG10, MAX_NEWTON_STEP_LOG10);
-                        let u_cand = (u + step).clamp(low, high);
-                        if (u_cand - u).abs() <= 1e-12 {
-                            if ((u_cand - low).abs() <= 1e-12 && ev.d1_u <= 0.0)
-                                || ((high - u_cand).abs() <= 1e-12 && ev.d1_u >= 0.0)
-                            {
-                                converged = true;
-                            }
-                            break;
-                        }
-
-                        let mut next_accept = None;
-                        if let Some(ev_cand) = eval_reml_deriv_at_lambda(
-                            u_cand, s, xcov, y, snp, n, p_cov, workspace,
-                        ) {
-                            if ev_cand.reml >= ev.reml - 1e-10 {
-                                next_accept = Some((u_cand, ev_cand));
-                            }
-                        }
-                        if next_accept.is_none() {
-                            let u_half = 0.5 * (u + u_cand);
-                            if (u_half - u).abs() > 1e-12 {
-                                if let Some(ev_half) = eval_reml_deriv_at_lambda(
-                                    u_half, s, xcov, y, snp, n, p_cov, workspace,
-                                ) {
-                                    if ev_half.reml >= ev.reml - 1e-10 {
-                                        next_accept = Some((u_half, ev_half));
-                                    }
-                                }
-                            }
-                        }
-
-                        let Some((u_next, ev_next)) = next_accept else {
-                            break;
-                        };
-                        u = u_next;
-                        ev = ev_next;
-
-                        if newton_stationary_at_point(u, low, high, tol, ev, 0.5) {
-                            converged = true;
-                            break;
-                        }
-                    }
-
-                    if converged {
-                        snapshot_newton_best_fit(u, ev, workspace);
-                        return (u, -ev.reml, Some(u));
+                let u = cache.log10_lbd.clamp(low, high);
+                if let Some(ev) = eval_reml_deriv_at_null_cache(cache, xcov, y, snp, workspace) {
+                    if let Some(res) = reml_newton_from_initial_eval(
+                        u, ev, low, high, tol, s, xcov, y, snp, n, p_cov, workspace,
+                    ) {
+                        return res;
                     }
                 }
             }
@@ -3597,6 +3932,154 @@ mod reml_newton_tests {
                 assert!(
                     (se_n - se_b).abs() <= 1e-3 * (1.0 + se_b.abs()),
                     "p_cov={p_cov}, {label}: se mismatch newton={se_n} brent={se_b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reml_blas3_precomputed_null_matches_scalar_newton() {
+        use crate::blas::{
+            cblas_dgemm_dispatch, CblasInt, CBLAS_NO_TRANS, CBLAS_ROW_MAJOR, CBLAS_TRANS,
+        };
+
+        let mut rng = StdRng::seed_from_u64(424242);
+        let n = 96usize;
+        let m_snps = 20usize;
+        let s: Vec<f64> = (0..n)
+            .map(|i| 0.03 + ((i as f64) / (n as f64)).powi(2) * 4.0)
+            .collect();
+        let low = -5.0;
+        let high = 5.0;
+        let tol = 1e-2;
+        let max_iter = 30usize;
+
+        for &p_cov in &[0usize, 1, 4, 9] {
+            let xcov: Vec<f64> = (0..n * p_cov)
+                .map(|idx| {
+                    if idx % p_cov.max(1) == 0 {
+                        1.0
+                    } else {
+                        rng.random_range(-1.0..1.0)
+                    }
+                })
+                .collect();
+            let y: Vec<f64> = (0..n)
+                .map(|i| (s[i] + 0.5).sqrt() * rng.random_range(-1.0..1.0))
+                .collect();
+            let mut null_ws = RemlWorkspace::new(p_cov);
+            let (u_null, _) = brent_minimize(
+                |x| -reml_loglike_opt_snp_with_workspace(x, &s, &xcov, &y, None, n, p_cov, &mut null_ws),
+                low,
+                high,
+                1e-5,
+                50,
+            );
+            let cache = RemlNullLambdaCache::new(u_null, &s, &xcov, &y, n, p_cov)
+                .expect("null cache should build");
+
+            let mut tile_f64 = vec![0.0_f64; m_snps * n];
+            let mut quads = vec![[0.0_f64; 3]; m_snps];
+            for r in 0..m_snps {
+                let strong = r % 5 == 0;
+                for i in 0..n {
+                    let g = if strong {
+                        0.6 * y[i] + 0.4 * rng.random_range(-1.0..1.0)
+                    } else {
+                        rng.random_range(-1.0..1.0)
+                    };
+                    tile_f64[r * n + i] = g;
+                    let g2 = g * g;
+                    quads[r][0] += g2 * cache.w1()[i];
+                    quads[r][1] += g2 * cache.w2()[i];
+                    quads[r][2] += g2 * cache.w3()[i];
+                }
+            }
+
+            let k_cols = cache.linear_stat_cols();
+            let mut lin_stats = vec![0.0_f64; m_snps * k_cols];
+            unsafe {
+                cblas_dgemm_dispatch(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_NO_TRANS,
+                    CBLAS_TRANS,
+                    m_snps as CblasInt,
+                    k_cols as CblasInt,
+                    n as CblasInt,
+                    1.0_f64,
+                    tile_f64.as_ptr(),
+                    n as CblasInt,
+                    cache.weighted_xy_t().as_ptr(),
+                    n as CblasInt,
+                    0.0_f64,
+                    lin_stats.as_mut_ptr(),
+                    k_cols as CblasInt,
+                );
+            }
+
+            let mut ws_scalar = RemlWorkspace::new(p_cov + 1);
+            let mut ws_blas3 = RemlWorkspace::new(p_cov + 1);
+            for r in 0..m_snps {
+                let snp = &tile_f64[r * n..(r + 1) * n];
+                let (u_s, cost_s, last_s) = reml_newton_or_brent_minimize_with_workspace(
+                    low,
+                    high,
+                    tol,
+                    max_iter,
+                    Some(u_null),
+                    Some(&cache),
+                    true,
+                    &s,
+                    &xcov,
+                    &y,
+                    snp,
+                    n,
+                    p_cov,
+                    &mut ws_scalar,
+                );
+                let (beta_s, se_s, _, _) = final_beta_se_with_workspace(
+                    u_s, &s, &xcov, &y, snp, n, p_cov, last_s, &mut ws_scalar,
+                );
+
+                let precomp = RemlNullPrecomputedRow {
+                    gg1: quads[r][0],
+                    gg2: quads[r][1],
+                    gg3: quads[r][2],
+                    linear_stats: &lin_stats[r * k_cols..(r + 1) * k_cols],
+                };
+                let (u_b, cost_b, last_b) = reml_newton_or_brent_with_precomputed_null(
+                    low,
+                    high,
+                    tol,
+                    max_iter,
+                    Some(u_null),
+                    &cache,
+                    precomp,
+                    &s,
+                    &xcov,
+                    &y,
+                    snp,
+                    n,
+                    p_cov,
+                    &mut ws_blas3,
+                );
+                let (beta_b, se_b, _, reused_b) = final_beta_se_with_workspace(
+                    u_b, &s, &xcov, &y, snp, n, p_cov, last_b, &mut ws_blas3,
+                );
+
+                assert!(reused_b);
+                assert!((u_s - u_b).abs() <= 1e-11, "p_cov={p_cov} r={r}: u mismatch {u_s} vs {u_b}");
+                assert!(
+                    (cost_s - cost_b).abs() <= 1e-10,
+                    "p_cov={p_cov} r={r}: cost mismatch {cost_s} vs {cost_b}"
+                );
+                assert!(
+                    (beta_s - beta_b).abs() <= 1e-11 * (1.0 + beta_s.abs()),
+                    "p_cov={p_cov} r={r}: beta mismatch {beta_s} vs {beta_b}"
+                );
+                assert!(
+                    (se_s - se_b).abs() <= 1e-11 * (1.0 + se_s.abs()),
+                    "p_cov={p_cov} r={r}: se mismatch {se_s} vs {se_b}"
                 );
             }
         }

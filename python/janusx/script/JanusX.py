@@ -384,7 +384,12 @@ def _apply_early_thread_env_from_cli(module_name: str, argv_tail: list[str]) -> 
         os.environ["RAYON_NUM_THREADS"] = text
         os.environ["JX_MLM_RUST_THREADS"] = text
         return
-    _ = apply_outer_thread_cap(t, set_jx_threads=True, set_max_keys=True)
+    _ = apply_outer_thread_cap(
+        t,
+        set_jx_threads=True,
+        set_max_keys=True,
+        sync_rust_blas=False,
+    )
 
 def _load_script_module(name: str):
     target = _SCRIPT_MODULE_ALIASES.get(str(name), str(name))

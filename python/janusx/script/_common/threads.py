@@ -355,6 +355,7 @@ def apply_outer_thread_cap(
     *,
     set_jx_threads: bool = True,
     set_max_keys: bool = True,
+    sync_rust_blas: bool = True,
 ) -> int:
     """
     Apply a unified outer thread cap for both BLAS/OpenMP and Rust/Rayon.
@@ -370,6 +371,8 @@ def apply_outer_thread_cap(
     text = str(int(t))
     os.environ["RAYON_NUM_THREADS"] = text
     os.environ["JX_MLM_RUST_THREADS"] = text
+    if sync_rust_blas:
+        set_rust_blas_threads(t)
     return t
 
 

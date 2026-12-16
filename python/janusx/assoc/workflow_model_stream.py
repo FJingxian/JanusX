@@ -26,7 +26,6 @@ from .workflow import (
     LM,
     LMM,
     LMM2,
-    _GWAS_PROGRESS_BAR_WIDTH,
     _ProgressAdapter,
     _align_pheno_to_sample_order,
     _as_plink_input_path,
@@ -52,15 +51,11 @@ from .workflow import (
     _safe_trait_file_label,
     _stream_model_pve,
     _trait_values_and_mask,
-    build_rich_progress,
     detect_effective_threads,
     format_elapsed,
     jxrs,
-    rich_progress_available,
     run_lm_stream_bed_single_entry,
-    should_animate_status,
 )
-from .workflow_ui import _GwasProgressLog
 
 _WARNED_BED_MMAP_LIMIT_LEGACY = False
 

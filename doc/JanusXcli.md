@@ -168,8 +168,7 @@ Current model flags:
 - `-splmm-exact` for the exact sparse-Cholesky SparseLMM scan
 - `-farmcpu`
 
-`-splmm-approx` is a legacy spelling; use `-splmm` for new commands. GWAS
-genotype coding is additive across these models.
+GWAS genotype coding is additive across these models.
 
 Useful notes:
 

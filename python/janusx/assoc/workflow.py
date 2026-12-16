@@ -43,25 +43,20 @@ Citation
 """
 
 import os
-import hashlib
-import math
 import time
 import socket
 import argparse
 import logging
 import re
-import shlex
 import sys
 import threading
 import warnings
 import multiprocessing as mp
 import concurrent.futures as cf
 import textwrap
-import json
 from dataclasses import dataclass
 from shutil import get_terminal_size
 from datetime import datetime
-from pathlib import Path
 from typing import Any, Iterator, Union, Optional, Callable, Sequence
 import uuid
 from contextlib import contextmanager
@@ -95,7 +90,6 @@ from janusx.gfreader import (
     inspect_genotype_file,
     prepare_cli_input_cache,
 )
-from janusx.pyBLUP.QK2 import QK
 from janusx import janusx as jxrs
 from janusx.script._common.log import (
     create_local_log_spool,
@@ -146,27 +140,23 @@ from janusx.script._common.genoio import (
 )
 from janusx.script._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from janusx.script._common.outprefix import resolve_output_prefix
-from janusx.script._common.cli_ranges import normalize_chromosome_key, parse_cli_range, parse_cli_ranges
+from janusx.script._common.cli_ranges import normalize_chromosome_key, parse_cli_ranges
 from janusx.script._common.pathcheck import (
     ensure_all_true,
     ensure_file_exists,
     ensure_file_input_exists,
     ensure_plink_prefix_exists,
     safe_expanduser,
-    safe_resolve,
 )
 from janusx.script._common.phenotype import inverse_normal_transform
 from janusx.script._common.progress import (
     CliStatus,
-    is_skip_status_text,
     print_success,
     print_warning,
     format_elapsed,
     log_success,
-    should_animate_status,
     stdout_is_tty,
 )
-from janusx.script._common.progress import build_rich_progress, rich_progress_available
 from janusx.script._common.memory import (
     bed_block_target_env as _common_bed_block_target_env,
     decode_memory_gb_to_mb as _common_decode_memory_gb_to_mb,
@@ -177,14 +167,11 @@ from janusx.script._common.memory import (
 from janusx.script._common.threads import (
     apply_outer_thread_cap,
     detect_effective_threads,
-    detect_rust_blas_backend,
     detect_thread_budget_info,
     format_affinity_cpu_summary,
     format_requested_thread_usage,
     format_thread_budget_summary,
-    maybe_warn_non_openblas,
     runtime_thread_stage,
-    require_openblas_by_default,
 )
 
 DEFAULT_BED_MEMORY_GB = 1.0
@@ -261,7 +248,6 @@ farmcpu = _LazyPyBlupAssocSymbol("farmcpu")
 
 from janusx.assoc.workflow_ui import (
     _gwas_progress_enabled,
-    _format_progress_metric,
     _log_file_only,
     _log_info,
     _emit_plain_info_line,
@@ -272,7 +258,6 @@ from janusx.assoc.workflow_ui import (
     _progress_callback_step,
     _start_indeterminate_progress_bar,
     _stop_indeterminate_progress_bar,
-    fastplot,
     _run_fastplot_with_status,
     _run_fastplot_from_tsv_with_status,
     _run_result_write_with_status,
@@ -737,8 +722,6 @@ def _load_pca_cache_with_ids(
 
 _SECTION_WIDTH = 80
 _REPORT_RULE = "=" * _SECTION_WIDTH
-_REPORT_SUBRULE = "-" * _SECTION_WIDTH
-_GWAS_PROGRESS_BAR_WIDTH = 30
 _GWAS_PCA_GRM_EIGH_SAMPLE_THRESHOLD = 15_000
 
 
@@ -1213,137 +1196,6 @@ def _emit_trait_header(
                     lines = trait_lines + [n_line]
             for ln in lines:
                 stream_logger.info(ln)
-
-
-def _emit_gwas_summary_legacy(
-    logger: logging.Logger,
-    rows: list[dict[str, object]],
-) -> None:
-    if len(rows) == 0:
-        return
-
-    _section(logger, "Summary")
-    headers = [
-        "pheno",
-        "model",
-        "nidv",
-        "nsnp",
-        "pve(ph)",
-        "mem(G)",
-        "Ctime(s)",
-        "Vtime(s)",
-    ]
-
-    out_rows: list[list[str]] = []
-    for r in _ordered_gwas_summary_rows(rows):
-        model_text = _normalize_gwas_model_name(r.get("model", ""))
-        pve_raw = r.get("pve", None)
-        pve_text = "NA"
-        try:
-            if pve_raw is not None:
-                pve_val = float(pve_raw)
-                if np.isfinite(pve_val):
-                    pve_text = f"{pve_val:.3f}"
-        except Exception:
-            pve_text = "NA"
-        peak_rss = r.get("peak_rss_gb", None)
-        peak_footprint = r.get("peak_footprint_gb", None)
-        mem_gb = peak_footprint if peak_footprint is not None else peak_rss
-        out_rows.append(
-            [
-                str(r.get("phenotype", "")),
-                model_text,
-                f"{int(r.get('nidv', 0))}",
-                f"{int(r.get('eff_snp', 0))}",
-                pve_text,
-                (
-                    f"{float(mem_gb):.2f}"
-                    if mem_gb is not None and np.isfinite(float(mem_gb))
-                    else "NA"
-                ),
-                f"{float(r.get('gwas_time_s', 0.0)):.1f}",
-                f"{float(r.get('viz_time_s', 0.0)):.1f}",
-            ]
-        )
-
-    widths = [len(h) for h in headers]
-    for row in out_rows:
-        for i, v in enumerate(row):
-            widths[i] = max(widths[i], len(v))
-
-    header_line = "  ".join(headers[i].ljust(widths[i]) for i in range(len(headers)))
-    logger.info(header_line)
-    for row in out_rows:
-        logger.info("  ".join(row[i].ljust(widths[i]) for i in range(len(row))))
-
-
-def _emit_gwas_summary(
-    logger: logging.Logger,
-    rows: list[dict[str, object]],
-) -> None:
-    if len(rows) == 0:
-        return
-
-    report_logger = _gwas_report_logger(logger)
-    _emit_report_major_section(report_logger, "Summary Report")
-    headers = [
-        "Trait",
-        "Model",
-        "N_Indv",
-        "N_SNP",
-        "PVE(ph)",
-        "Mem(GB)",
-        "C-Time(s)",
-        "V-Time(s)",
-    ]
-
-    out_rows: list[list[str]] = []
-    for r in _ordered_gwas_summary_rows(rows):
-        model_text = _normalize_gwas_model_name(r.get("model", ""))
-        pve_raw = r.get("pve", None)
-        pve_text = "NA"
-        try:
-            if pve_raw is not None:
-                pve_val = float(pve_raw)
-                if np.isfinite(pve_val):
-                    pve_text = f"{pve_val:.3f}"
-        except Exception:
-            pve_text = "NA"
-        peak_rss = r.get("peak_rss_gb", None)
-        peak_footprint = r.get("peak_footprint_gb", None)
-        mem_gb = peak_footprint if peak_footprint is not None else peak_rss
-        out_rows.append(
-            [
-                str(r.get("phenotype", "")),
-                model_text,
-                f"{int(r.get('nidv', 0))}",
-                f"{int(r.get('eff_snp', 0))}",
-                pve_text,
-                (
-                    f"{float(mem_gb):.2f}"
-                    if mem_gb is not None and np.isfinite(float(mem_gb))
-                    else "NA"
-                ),
-                f"{float(r.get('gwas_time_s', 0.0)):.1f}",
-                f"{float(r.get('viz_time_s', 0.0)):.1f}",
-            ]
-        )
-
-    widths = [len(h) for h in headers]
-    for row in out_rows:
-        for i, v in enumerate(row):
-            widths[i] = max(widths[i], len(v))
-
-    header_line = "  ".join(headers[i].ljust(widths[i]) for i in range(len(headers)))
-    report_logger.info(header_line)
-    for row in out_rows:
-        report_logger.info("  ".join(row[i].ljust(widths[i]) for i in range(len(row))))
-    report_logger.info(_REPORT_SUBRULE)
-
-    if _gwas_terminal_rich(logger):
-        stream_logger = _gwas_stream_logger(logger)
-        if stream_logger is not None:
-            _emit_gwas_summary_legacy(stream_logger, rows)
 
 
 def _build_gwas_trait_summary_lines(
@@ -2034,11 +1886,6 @@ def _normalized_range_to_scan_tuple(parsed) -> tuple[str, int, int]:
     if parsed.start is None or parsed.end is None:
         return parsed.chrom_original, 0, _SCAN_BIMRANGE_WHOLE_CHROM_END_BP
     return parsed.chrom_original, int(parsed.start), int(parsed.end)
-
-
-def _parse_scan_bimrange(value: object) -> tuple[str, int, int]:
-    parsed = parse_cli_range(value, allow_chrom_only=True)
-    return _normalized_range_to_scan_tuple(parsed)
 
 
 def _parse_scan_bimranges(values: object) -> list[tuple[str, int, int]]:
@@ -4503,17 +4350,6 @@ def _as_plink_prefix(path_or_prefix: str) -> Union[str, None]:
         return None
     resolved = detect_existing_plink_kind(p)
     return resolved[1] if resolved is not None else None
-
-
-def _as_bfile_prefix(path_or_prefix: str) -> Union[str, None]:
-    """Resolve a BED source only when BED is the selected PLINK family."""
-    p = str(path_or_prefix).strip()
-    if p == "":
-        return None
-    resolved = detect_existing_plink_kind(p)
-    if resolved is None or resolved[0] != "bfile":
-        return None
-    return resolved[1]
 
 
 def _as_plink_input_path(path_or_prefix: str) -> Union[str, None]:
@@ -7801,10 +7637,6 @@ def _run_gwas_pipeline_impl(
             f"({thread_budget.get('scheduler_total_source') or 'NA'})."
         )
     apply_outer_thread_cap(int(args.thread))
-    # maybe_warn_non_openblas(
-    #     logger=logger,
-    #     strict=require_openblas_by_default(),
-    # )
     gwas_summary_rows: list[dict[str, object]] = []
     saved_result_paths: list[str] = []
     ordered_result_paths: list[str] = []

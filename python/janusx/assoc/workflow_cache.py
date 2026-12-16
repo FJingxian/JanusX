@@ -4,8 +4,7 @@
 from __future__ import annotations
 
 import logging
-import os
-from typing import Optional, Union
+from typing import Union
 
 from janusx.script._common.pathcheck import safe_resolve
 from janusx.script._common.grmio import (

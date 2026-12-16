@@ -261,23 +261,6 @@ def _progress_callback_step(total: int, *, updates: int = _GWAS_PROGRESS_BAR_WID
     return int(max(1, (tot + n_updates - 1) // n_updates))
 
 
-def _format_progress_metric(
-    done: int,
-    total: int,
-    memory_text: Optional[str] = None,
-) -> str:
-    tot = int(max(0, total))
-    dn = int(max(0, done))
-    if tot <= 0:
-        pct = 0.0
-    else:
-        pct = 100.0 * float(min(dn, tot)) / float(tot)
-    mem_raw = str(memory_text or "").strip()
-    if mem_raw != "":
-        return f"[{mem_raw:>7}]"
-    return f"[{pct:5.1f}% ]"
-
-
 def _log_file_only(logger: logging.Logger, level: int, message: str) -> None:
     """
     Log to file handlers only; avoid echoing to terminal stream handlers.

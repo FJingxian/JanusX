@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import concurrent.futures as cf
 from contextlib import contextmanager
-import gc
 import hashlib
 import logging
 import os
@@ -47,14 +46,11 @@ from janusx.gfreader.gfreader import (
 from .workflow import (
     _BimSiteColumns,
     CliStatus,
-    _TraitRef,
     _ProgressAdapter,
     _start_indeterminate_progress_bar,
     _stop_indeterminate_progress_bar,
     _align_pheno_to_sample_order,
-    _as_bfile_prefix,
     _as_plink_input_path,
-    _as_plink_prefix,
     _cleanup_gwas_result_tmp,
     _display_path,
     _emit_trait_header,
@@ -62,10 +58,7 @@ from .workflow import (
     _emit_warning_line,
     _finalize_gwas_result_tsv,
     _gwas_result_tmp_path,
-    _gwas_evd_stage_ctx,
-    _gwas_fvlmm_scan_stage_ctx,
     _gwas_scan_stage_ctx,
-    _is_full_identity_index,
     _log_file_only,
     _log_model_line,
     _make_deferred_bim_metadata,
@@ -85,12 +78,10 @@ from .workflow import (
     _splmm_fused_qc_source_available,
     _filter_trait_prepared_meta_by_bimranges,
     _site_tuple_parts,
-    _subset_square_matrix_identity_aware,
     _trait_values_and_mask,
     detect_effective_threads,
     format_elapsed,
     jxrs,
-    prepare_cli_input_cache,
 )
 
 _WARNED_LM_STREAM_MMAP_LEGACY = False

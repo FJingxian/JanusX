@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import logging
 import os
-import warnings
 from typing import Optional, Union
 
 from janusx.script._common.pathcheck import safe_resolve
@@ -22,26 +21,8 @@ from janusx.script._common.grmio import (
     resolve_genotype_cache_dir as _common_resolve_genotype_cache_dir,
 )
 
-
-_WARNED_GWAS_CACHE_FALLBACK_KEYS: set[str] = set()
-
-
 def _is_writable_dir(path: str) -> bool:
     return bool(_common_is_writable_dir(path))
-
-
-def _warn_gwas_cache_fallback_once(
-    key: str,
-    msg: str,
-    logger: Union[logging.Logger, None] = None,
-) -> None:
-    if key in _WARNED_GWAS_CACHE_FALLBACK_KEYS:
-        return
-    _WARNED_GWAS_CACHE_FALLBACK_KEYS.add(key)
-    if logger is not None:
-        logger.warning(msg)
-    else:
-        warnings.warn(msg, RuntimeWarning, stacklevel=2)
 
 
 def _normalize_cache_warning_message(msg: str) -> str:

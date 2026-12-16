@@ -84,15 +84,10 @@ from janusx._plink import (
     canonical_plink_input_path,
     detect_existing_plink_kind,
     explicit_plink_kind,
-    normalize_plink_prefix,
     open_text_auto,
     pvar_path_for_prefix,
 )
 import pandas as pd
-try:
-    from scipy.special import erfc as _sp_erfc
-except Exception:
-    _sp_erfc = None
 from janusx.script._common import sysinfo as psutil
 import janusx as jx_pkg
 from janusx.gfreader import (
@@ -117,7 +112,6 @@ from janusx.script._common.config_render import (
     emit_report_block as _common_emit_report_block,
     emit_report_kv as _common_emit_report_kv,
     emit_report_major_section as _common_emit_report_major_section,
-    format_cli_invocation_command as _common_format_cli_invocation_command,
     resolve_runtime_limit_displays,
     set_verbose_debug,
     should_display_device,
@@ -843,10 +837,6 @@ def _gwas_terminal_config_line_max_chars(default: int = 60) -> int:
     return int(max(40, min(120, cols - 10)))
 
 
-def _gwas_invocation_command(argv: Optional[list[str]] = None) -> str:
-    return _common_format_cli_invocation_command("jx gwas", argv=argv)
-
-
 def _emit_report_banner(logger: logging.Logger, title: str) -> None:
     _common_emit_report_banner(logger, title)
 
@@ -907,25 +897,6 @@ def _format_gwas_models_executed(args, *, show_device_candidate: bool = False) -
         _, _, mflmm_label = parse_mflmm_region_spec(getattr(args, "mflmm", None))
         models.append("MFLMM" if mflmm_label == "Global" else f"MFLMM({mflmm_label})")
     return ", ".join(models) if len(models) > 0 else "None"
-
-
-def _format_gwas_packed_route_status(
-    *,
-    gfile: str,
-    args,
-    farmcpu_auto_fast: bool,
-    algwas_auto_fast: bool,
-    requested_stream_models: list[str],
-    qtn_input_requested: bool,
-) -> str:
-    auto_tags: list[str] = []
-    if bool(farmcpu_auto_fast):
-        auto_tags.append("FarmCPU Auto-selected")
-    if bool(algwas_auto_fast):
-        auto_tags.append("ALGWAS Auto-selected")
-    if len(auto_tags) > 0:
-        return f"Enabled ({'; '.join(auto_tags)})"
-    return "Disabled"
 
 
 def _format_gwas_packed_route_resolution(
@@ -1181,39 +1152,6 @@ def _cleanup_gwas_result_tmp(tmp_tsv: str) -> None:
             os.remove(path)
     except OSError:
         pass
-
-
-def _chi2_sf_df1_vec(stat: np.ndarray) -> np.ndarray:
-    """
-    Survival function for Chi-square(df=1), vectorized.
-    """
-    x = np.asarray(stat, dtype=np.float64)
-    out = np.full(x.shape, np.nan, dtype=np.float64)
-    ok = np.isfinite(x) & (x >= 0.0)
-    if not np.any(ok):
-        return out
-    z = np.sqrt(0.5 * x[ok])
-    if _sp_erfc is not None:
-        p = np.asarray(_sp_erfc(z), dtype=np.float64)
-    else:
-        p = np.fromiter((math.erfc(float(v)) for v in np.asarray(z, dtype=np.float64)), dtype=np.float64)
-    out[ok] = np.clip(p, np.finfo(np.float64).tiny, 1.0)
-    return out
-
-def _gwas_use_packed_grm_build() -> bool:
-    """
-    Whether GRM construction should prefer packed BED + Rust CBLAS route.
-
-    Default is True. In current GWAS policy, packed GRM reuse is reserved for
-    packed-only model routes; standard LM/LMM/FvLMM/SparseLMM scans
-    stay on memmap/streaming backends.
-    """
-    raw = str(os.environ.get("JX_GWAS_USE_PACKED_GRM", "")).strip().lower()
-    if raw == "":
-        return True
-    if raw in {"0", "false", "no", "n", "off"}:
-        return False
-    return raw in {"1", "true", "yes", "y", "on"}
 
 
 def _emit_trait_header(
@@ -1725,122 +1663,6 @@ def _resolve_trait_iter(
     return resolved
 
 
-def _build_shared_trait_fast_context(
-    pheno_aligned: pd.DataFrame,
-    trait_names: list[object],
-    *,
-    ids_aligned: Optional[np.ndarray] = None,
-    id_to_full_index: Optional[dict[str, int]] = None,
-    qmatrix: Optional[np.ndarray] = None,
-    cov_all: Optional[np.ndarray] = None,
-) -> Optional[dict[str, object]]:
-    """
-    Build one shared trait-mask context for trait-level fast paths.
-    """
-    if len(trait_names) <= 1:
-        return None
-    trait_col_idx = [
-        int(tr.col_idx)
-        for tr in trait_names
-        if isinstance(tr, _TraitRef)
-    ]
-    if len(trait_col_idx) != len(trait_names):
-        return None
-    try:
-        pheno_block = pheno_aligned.iloc[:, trait_col_idx].to_numpy(
-            dtype=np.float64,
-            copy=False,
-        )
-    except Exception:
-        return None
-    pheno_block = np.asarray(pheno_block, dtype=np.float64)
-    if pheno_block.ndim != 2 or int(pheno_block.shape[1]) != len(trait_names):
-        return None
-
-    finite_mask = np.isfinite(pheno_block)
-    nonempty_trait_pos = np.flatnonzero(np.any(finite_mask, axis=0)).astype(
-        np.int64,
-        copy=False,
-    )
-    if int(nonempty_trait_pos.shape[0]) == 0:
-        return None
-    ref_trait_pos = int(nonempty_trait_pos[0])
-    shared_keep = np.ascontiguousarray(
-        np.asarray(finite_mask[:, ref_trait_pos], dtype=np.bool_).reshape(-1),
-        dtype=np.bool_,
-    )
-    shared_trait_mask = np.all(
-        finite_mask[:, nonempty_trait_pos] == shared_keep[:, None],
-        axis=0,
-    )
-    shared_trait_pos = np.ascontiguousarray(
-        nonempty_trait_pos[shared_trait_mask],
-        dtype=np.int64,
-    )
-    keep_idx_local = np.ascontiguousarray(
-        np.flatnonzero(shared_keep).astype(np.int64, copy=False),
-        dtype=np.int64,
-    )
-    if int(shared_trait_pos.shape[0]) <= 1 or int(keep_idx_local.shape[0]) == 0:
-        return None
-
-    trait_matrix_t = np.ascontiguousarray(
-        pheno_block[np.ix_(keep_idx_local, shared_trait_pos)].T,
-        dtype=np.float64,
-    )
-    trait_labels = [
-        str(trait_names[int(trait_pos)])
-        for trait_pos in shared_trait_pos.tolist()
-    ]
-    out: dict[str, object] = {
-        "trait_labels": trait_labels,
-        "trait_row_by_pos": {
-            int(trait_pos): int(row_idx)
-            for row_idx, trait_pos in enumerate(shared_trait_pos.tolist())
-        },
-        "trait_matrix_t": trait_matrix_t,
-        "keep_idx_local": keep_idx_local,
-        "n_idv": int(keep_idx_local.shape[0]),
-    }
-
-    if ids_aligned is not None and id_to_full_index is not None:
-        trait_ids = np.asarray(ids_aligned, dtype=str).reshape(-1)[keep_idx_local]
-        try:
-            out["sample_idx_full"] = np.ascontiguousarray(
-                np.asarray(
-                    [id_to_full_index[str(sid)] for sid in trait_ids],
-                    dtype=np.int64,
-                ),
-                dtype=np.int64,
-            )
-        except KeyError:
-            return None
-
-    if qmatrix is not None:
-        x_cov = np.ascontiguousarray(
-            np.asarray(qmatrix[keep_idx_local], dtype=np.float64),
-            dtype=np.float64,
-        )
-        if cov_all is not None:
-            x_cov = np.ascontiguousarray(
-                np.concatenate([x_cov, cov_all[keep_idx_local]], axis=1),
-                dtype=np.float64,
-            )
-        out["x_cov"] = x_cov
-        out["x_design"] = np.ascontiguousarray(
-            np.concatenate(
-                [
-                    np.ones((int(x_cov.shape[0]), 1), dtype=np.float64),
-                    x_cov,
-                ],
-                axis=1,
-            ),
-            dtype=np.float64,
-        )
-
-    return out
-
-
 def _safe_trait_file_label(label: object) -> str:
     """
     Convert phenotype labels to filesystem-safe filename tokens.
@@ -2162,27 +1984,6 @@ def _split_cov_sources(cov_inputs: list[str]) -> tuple[list[str], list[tuple[str
         else:
             cov_sites.append(parsed)
     return cov_files, cov_sites
-
-
-def _format_grm_display(grm_opt: object) -> str:
-    s = str(grm_opt if grm_opt is not None else "").strip()
-    if s == "1":
-        return "cGRM"
-    if s == "2":
-        return "sGRM"
-    if s == "":
-        return ""
-    return _basename_only(s)
-
-
-def _format_qcov_display(qcov_opt: object) -> str:
-    s = str(qcov_opt if qcov_opt is not None else "").strip()
-    if s == "":
-        return ""
-    try:
-        return str(_parse_qcov_dim(qcov_opt))
-    except Exception:
-        return s
 
 
 def _parse_qcov_dim(qcov_opt: object) -> int:
@@ -5574,172 +5375,6 @@ def _filter_trait_prepared_meta_by_bimranges(
     return out
 
 
-def _resolve_gwas_snp_bim_path(genofile: str) -> Union[str, None]:
-    """Resolve the selected PLINK family's variant table (BIM or PVAR)."""
-    path = str(safe_expanduser(str(genofile))).strip()
-    if path == "":
-        return None
-    low_path = path.lower()
-    if low_path.endswith((".bim", ".pvar", ".pvar.zst")) and os.path.isfile(path):
-        return path
-
-    selected_kind = explicit_plink_kind(path)
-    if selected_kind is not None:
-        plink_prefix = normalize_plink_prefix(path)
-        variant_path = (
-            pvar_path_for_prefix(plink_prefix)
-            if selected_kind == "pfile"
-            else f"{plink_prefix}.bim"
-        )
-        return variant_path if os.path.isfile(variant_path) else None
-
-    resolved = detect_existing_plink_kind(path)
-    if resolved is not None:
-        kind, plink_prefix = resolved
-        variant_path = (
-            pvar_path_for_prefix(plink_prefix)
-            if kind == "pfile"
-            else f"{plink_prefix}.bim"
-        )
-        if os.path.isfile(variant_path):
-            return variant_path
-
-    file_prefix, _matrix_path = _resolve_file_input_matrix(path)
-    if file_prefix:
-        bim_path = f"{file_prefix}.bim"
-        if os.path.isfile(bim_path):
-            return bim_path
-
-    return None
-
-
-def _iter_plink_variant_sites(
-    variant_path: str,
-) -> Iterator[tuple[str, int, str, str, str]]:
-    """Stream normalized marker records from a PLINK BIM or PVAR file."""
-    is_pvar = str(variant_path).lower().endswith((".pvar", ".pvar.zst"))
-    with open_text_auto(variant_path, errors="replace") as fh:
-        for line_no, raw in enumerate(fh, start=1):
-            line = raw.strip()
-            if line == "" or line.startswith("#"):
-                continue
-            toks = line.split()
-            min_fields = 5 if is_pvar else 6
-            if len(toks) < min_fields:
-                label = "PVAR" if is_pvar else "BIM"
-                raise ValueError(f"Malformed {label} line at {variant_path}:{line_no}")
-            chrom = str(toks[0]).strip()
-            if is_pvar:
-                pos = _coerce_site_pos(toks[1])
-                raw_name = toks[2]
-                allele0, allele1 = str(toks[3]), str(toks[4])
-            else:
-                pos = _coerce_site_pos(toks[3])
-                raw_name = toks[1]
-                allele0, allele1 = str(toks[4]), str(toks[5])
-            yield (
-                chrom,
-                pos,
-                _normalize_snp_name(raw_name, chrom, pos),
-                allele0,
-                allele1,
-            )
-
-
-def _iter_bim_named_sites(bim_path: str) -> Iterator[tuple[str, int, str]]:
-    for chrom, pos, snp, _allele0, _allele1 in _iter_plink_variant_sites(bim_path):
-        yield chrom, pos, snp
-
-
-
-def _augment_gwas_tsv_with_snp_names(
-    out_tsv: str,
-    genofile: str,
-    *,
-    logger: Union[logging.Logger, None] = None,
-) -> bool:
-    """
-    Ensure GWAS TSV contains an explicit `snp` column.
-
-    Naming rules:
-      1) Prefer BIM SNP ID when available
-      2) If BIM ID is blank / "." / NaN, fallback to "chr_pos"
-      3) If no BIM exists (e.g. txt/npy with only .site), fallback to "chr_pos"
-    """
-    path = str(out_tsv)
-    if not os.path.isfile(path):
-        return False
-
-    bim_path = _resolve_gwas_snp_bim_path(genofile)
-    tmp_path = f"{path}.snp.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fin:
-            header_raw = fin.readline()
-            if header_raw == "":
-                return False
-
-            header = header_raw.rstrip("\r\n")
-            cols = header.split("\t")
-            if "snp" in cols:
-                return False
-            if ("chrom" not in cols) or ("pos" not in cols):
-                return False
-
-            chrom_idx = cols.index("chrom")
-            pos_idx = cols.index("pos")
-            insert_idx = pos_idx + 1
-
-            bim_iter = _iter_bim_named_sites(bim_path) if bim_path is not None else None
-            bim_cur = next(bim_iter, None) if bim_iter is not None else None
-
-            with open(tmp_path, "w", encoding="utf-8", newline="") as fout:
-                out_cols = cols[:insert_idx] + ["snp"] + cols[insert_idx:]
-                fout.write("\t".join(out_cols) + "\n")
-
-                for raw in fin:
-                    line = raw.rstrip("\r\n")
-                    if line == "":
-                        fout.write("\n")
-                        continue
-
-                    parts = line.split("\t")
-                    if len(parts) <= max(chrom_idx, pos_idx):
-                        fout.write(line + "\n")
-                        continue
-
-                    chrom = str(parts[chrom_idx]).strip()
-                    pos = _coerce_site_pos(parts[pos_idx])
-                    snp_name = _fallback_snp_name(chrom, pos)
-
-                    while bim_cur is not None:
-                        bim_chrom, bim_pos, bim_name = bim_cur
-                        if bim_chrom == chrom and int(bim_pos) == int(pos):
-                            snp_name = str(bim_name)
-                            bim_cur = next(bim_iter, None) if bim_iter is not None else None
-                            break
-                        bim_cur = next(bim_iter, None) if bim_iter is not None else None
-
-                    out_parts = parts[:insert_idx] + [snp_name] + parts[insert_idx:]
-                    fout.write("\t".join(out_parts) + "\n")
-
-        _replace_file_with_retry(tmp_path, path)
-        return True
-    except Exception as ex:
-        try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except Exception:
-            pass
-        if logger is not None:
-            _log_file_only(
-                logger,
-                logging.WARNING,
-                f"Unable to add SNP names to {_display_path(path)}: {ex}",
-            )
-        return False
-
-
 def _finalize_gwas_result_tsv(
     tmp_tsv: str,
     out_tsv: str,
@@ -6021,14 +5656,6 @@ def _resolve_stream_scan_chunk_size(
             resolved = max(base, auto_rows)
 
     return min(n_snps, max(1, int(resolved)))
-
-
-def _status_stage_thread_budget(threads: int) -> int:
-    """
-    Reserve one logical core for UI/status refresh when possible.
-    """
-    t = max(1, int(threads))
-    return max(1, t - 1) if t > 1 else 1
 
 
 @contextmanager

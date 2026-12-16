@@ -62,7 +62,6 @@ from .workflow import (
     _emit_warning_line,
     _finalize_gwas_result_tsv,
     _gwas_result_tmp_path,
-    _gwas_eigh_from_grm,
     _gwas_evd_stage_ctx,
     _gwas_fvlmm_scan_stage_ctx,
     _gwas_scan_stage_ctx,
@@ -2951,30 +2950,6 @@ def _splmm_sparse_grm_diag_stats(
     }
 
 
-def _splmm_load_sparse_grm_subset_dense(
-    jxgrm_path: str,
-    sample_idx: Union[np.ndarray, None] = None,
-) -> np.ndarray:
-    if not hasattr(jxrs, "splmm_load_sparse_grm_subset_dense"):
-        raise RuntimeError(
-            "Rust extension missing splmm_load_sparse_grm_subset_dense required by SparseLMM verification helpers."
-        )
-    sample_idx_arg = None
-    if sample_idx is not None:
-        sample_idx_arg = np.ascontiguousarray(
-            np.asarray(sample_idx, dtype=np.int64).reshape(-1),
-            dtype=np.int64,
-        )
-    out = jxrs.splmm_load_sparse_grm_subset_dense(
-        str(jxgrm_path),
-        sample_indices=sample_idx_arg,
-    )
-    arr = np.ascontiguousarray(np.asarray(out, dtype=np.float64), dtype=np.float64)
-    if arr.ndim != 2 or int(arr.shape[0]) != int(arr.shape[1]):
-        raise ValueError(f"SparseLMM dense sparse-GRM subset must be square, got shape={arr.shape}")
-    return arr
-
-
 def _splmm_sparse_lambda_boundary_flag(
     log10_lambda: float,
     low: float,
@@ -3079,79 +3054,6 @@ def _write_splmm_assoc_tsv(
             fh.write("".join(chunk_text))
             written += end - start
     return int(written)
-
-
-def _splmm_exact_profile_vc(
-    *,
-    eigvals: np.ndarray,
-    utx: np.ndarray,
-    uty: np.ndarray,
-    lbd: float,
-) -> tuple[float, float]:
-    lbd_f = float(lbd)
-    if not np.isfinite(lbd_f) or lbd_f <= 0.0:
-        return float("nan"), float("nan")
-    s = np.ascontiguousarray(np.maximum(np.asarray(eigvals, dtype=np.float64).reshape(-1), 0.0), dtype=np.float64)
-    x = np.ascontiguousarray(np.asarray(utx, dtype=np.float64), dtype=np.float64)
-    y = np.ascontiguousarray(np.asarray(uty, dtype=np.float64).reshape(-1), dtype=np.float64)
-    if x.ndim != 2:
-        raise ValueError("SparseLMM exact profile VC expects 2D utx.")
-    n, p = int(x.shape[0]), int(x.shape[1])
-    if int(s.shape[0]) != n or int(y.shape[0]) != n:
-        raise ValueError(
-            f"SparseLMM exact profile VC spectral shape mismatch: len(s)={s.shape[0]}, utx={x.shape}, uty={y.shape}"
-        )
-    n_minus_p = n - p
-    if n_minus_p <= 0:
-        return float("nan"), float("nan")
-
-    v_inv = 1.0 / np.maximum(s + lbd_f, 1e-30)
-    xtv_inv_x = (x.T * v_inv) @ x
-    xtv_inv_y = (x.T * v_inv) @ y
-    beta = _splmm_solve_linear(xtv_inv_x, xtv_inv_y)
-    resid = y - (x @ beta)
-    rtv_invr = float(np.dot(v_inv, np.square(resid)))
-    if not np.isfinite(rtv_invr) or rtv_invr <= 0.0:
-        return float("nan"), float("nan")
-    sigma_g2 = float(rtv_invr / float(n_minus_p))
-    sigma_e2 = float(lbd_f * sigma_g2)
-    return sigma_g2, sigma_e2
-
-
-def _splmm_exact_reml_objective(
-    log10_lambda: float,
-    *,
-    eigvals: np.ndarray,
-    utx: np.ndarray,
-    uty: np.ndarray,
-) -> float:
-    lbd_f = float(10.0 ** float(log10_lambda))
-    if (not np.isfinite(lbd_f)) or lbd_f <= 0.0:
-        return float("inf")
-    s = np.ascontiguousarray(np.asarray(eigvals, dtype=np.float64).reshape(-1), dtype=np.float64)
-    x = np.ascontiguousarray(np.asarray(utx, dtype=np.float64), dtype=np.float64)
-    y = np.ascontiguousarray(np.asarray(uty, dtype=np.float64).reshape(-1), dtype=np.float64)
-    n, p = int(x.shape[0]), int(x.shape[1])
-    n_minus_p = n - p
-    if n_minus_p <= 0:
-        return float("inf")
-    v = np.maximum(s + lbd_f, 1e-30)
-    v_inv = 1.0 / v
-    xtv_inv_x = (x.T * v_inv) @ x
-    sign_xt, logdet_xt = np.linalg.slogdet(xtv_inv_x)
-    if sign_xt <= 0 or (not np.isfinite(logdet_xt)):
-        return float("inf")
-    xtv_inv_y = (x.T * v_inv) @ y
-    beta = _splmm_solve_linear(xtv_inv_x, xtv_inv_y)
-    resid = y - (x @ beta)
-    rtv_invr = float(np.dot(v_inv, np.square(resid)))
-    if (not np.isfinite(rtv_invr)) or rtv_invr <= 0.0:
-        return float("inf")
-    sigma_g2 = float(rtv_invr / float(n_minus_p))
-    if (not np.isfinite(sigma_g2)) or sigma_g2 <= 0.0:
-        return float("inf")
-    logdet_v = float(np.sum(np.log(v)))
-    return float(logdet_v + logdet_xt + float(n_minus_p) * np.log(sigma_g2))
 
 
 def _splmm_fastgwa_fixed_vp_prepare_response(
@@ -3301,127 +3203,6 @@ def _splmm_solve_linear(lhs: np.ndarray, rhs: np.ndarray, *, ridge: float = 1e-1
         except np.linalg.LinAlgError:
             return np.ascontiguousarray(np.linalg.lstsq(a_reg, b, rcond=None)[0], dtype=np.float64)
 
-
-def _splmm_exact_null_fit_from_grm(
-    *,
-    grm: np.ndarray,
-    y_vec: np.ndarray,
-    x_cov: Union[np.ndarray, None] = None,
-    low: float = -5.0,
-    high: float = 5.0,
-    threads: Union[int, None] = None,
-    stage_label: Optional[str] = None,
-    keep_buffers: bool = False,
-) -> dict[str, object]:
-    y = np.ascontiguousarray(np.asarray(y_vec, dtype=np.float64).reshape(-1), dtype=np.float64)
-    k = np.ascontiguousarray(np.asarray(grm, dtype=np.float64), dtype=np.float64)
-    if k.ndim != 2 or int(k.shape[0]) != int(k.shape[1]):
-        raise ValueError(f"SparseLMM exact null fit GRM must be square, got shape={k.shape}")
-    if int(k.shape[0]) != int(y.shape[0]):
-        raise ValueError(f"SparseLMM exact null fit GRM/y mismatch: grm={k.shape}, y={y.shape}")
-    if not np.all(np.isfinite(k)):
-        raise ValueError("SparseLMM exact null fit GRM contains NaN/Inf values.")
-    k = np.ascontiguousarray((k + k.T) * 0.5, dtype=np.float64)
-    n = int(y.shape[0])
-    x_design = _splmm_design_with_intercept(x_cov, n)
-    p = int(x_design.shape[1])
-    if n <= p:
-        raise ValueError(f"SparseLMM exact null fit requires n > p, got n={n}, p={p}")
-
-    threads_use = int(max(1, int(threads) if threads is not None and int(threads) > 0 else detect_effective_threads()))
-    evals, u, _evd_backend, _evd_secs = _gwas_eigh_from_grm(
-        k,
-        threads=threads_use,
-        logger=None,
-        stage_label=(str(stage_label) if stage_label else "SparseLMM exact null"),
-        require_rust=True,
-        diag_ridge=0.0,
-    )
-    evals = np.ascontiguousarray(np.maximum(evals, 0.0), dtype=np.float64)
-    utx = np.ascontiguousarray(u.T @ x_design, dtype=np.float64)
-    uty = np.ascontiguousarray(u.T @ y, dtype=np.float64)
-
-    best_log10 = float("nan")
-    best_reml = float("inf")
-    try:
-        from scipy.optimize import minimize_scalar  # type: ignore
-
-        opt = minimize_scalar(
-            lambda z: _splmm_exact_reml_objective(z, eigvals=evals, utx=utx, uty=uty),
-            bounds=(float(low), float(high)),
-            method="bounded",
-            options={"xatol": 1e-3, "maxiter": 200},
-        )
-        if bool(getattr(opt, "success", False)) and np.isfinite(float(opt.x)):
-            best_log10 = float(opt.x)
-            best_reml = float(opt.fun)
-    except Exception:
-        pass
-    if not np.isfinite(best_log10):
-        grid = np.linspace(float(low), float(high), 257, dtype=np.float64)
-        vals = np.asarray(
-            [_splmm_exact_reml_objective(z, eigvals=evals, utx=utx, uty=uty) for z in grid],
-            dtype=np.float64,
-        )
-        idx = int(np.nanargmin(vals))
-        best_log10 = float(grid[idx])
-        best_reml = float(vals[idx])
-
-    lbd = float(10.0 ** best_log10)
-    sigma_g2, sigma_e2 = _splmm_exact_profile_vc(
-        eigvals=evals,
-        utx=utx,
-        uty=uty,
-        lbd=lbd,
-    )
-    mean_diag_k = float(np.mean(evals)) if evals.size > 0 else float("nan")
-    pve_vc_ratio_raw, pve_pheno_scale = _splmm_pve_scales_from_components(
-        sigma_g2=sigma_g2,
-        sigma_e2=sigma_e2,
-        mean_diag_k=mean_diag_k,
-    )
-    out = {
-        "strategy": "dense_grm_exact_reml",
-        "backend": "dense_eigh",
-        "converged": bool(np.isfinite(best_log10) and np.isfinite(sigma_g2) and np.isfinite(sigma_e2)),
-        "used_iter": 0,
-        "lambda": lbd,
-        "log10_lambda": float(best_log10),
-        "sigma_g2": float(sigma_g2),
-        "sigma_e2": float(sigma_e2),
-        "pve": pve_pheno_scale,
-        "pve_pheno_scale": pve_pheno_scale,
-        "pve_vc_ratio_raw": pve_vc_ratio_raw,
-        "pve_component_ratio_raw": pve_vc_ratio_raw,
-        "pve_diag_scaled": pve_pheno_scale,
-        "mean_diag_k": mean_diag_k,
-        "grm_mean_diag": mean_diag_k,
-        "reml": float(best_reml),
-        "ml": float("nan"),
-        "lambda_boundary": _splmm_sparse_lambda_boundary_flag(float(best_log10), float(low), float(high)),
-    }
-    out.update(
-        _splmm_component_scale_reml(
-            y_vec=y,
-            x_cov=x_cov,
-            sigma_g2=sigma_g2,
-            sigma_e2=sigma_e2,
-        )
-    )
-    if keep_buffers:
-        out["eigvals"] = evals
-        out["utx"] = utx
-        out["uty"] = uty
-    if stage_label:
-        logging.getLogger(__name__).info(
-            "%s: lambda=%.6g sigma_g2=%.6g sigma_e2=%.6g reml=%.6g",
-            str(stage_label),
-            float(lbd),
-            float(sigma_g2),
-            float(sigma_e2),
-            float(best_reml),
-        )
-    return out
 
 def _splmm_sparse_null_fit(
     *,

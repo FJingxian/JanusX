@@ -423,18 +423,14 @@ def _pgen_stream_qc_bypasses_prepared_meta(
     """Use PGEN's in-scan QC instead of a separate trait metadata scan."""
     model_key = str(model_token).strip().lower()
     scan_binding_by_model = {
-        "lm": ("lm_pgen_to_tsv_f32", None),
-        "lmm": ("lmm_reml_assoc_bed_to_tsv_f32", "JX_DISABLE_LMM_UNIFIED"),
-        "lmm2": ("lmm_reml_lmm2_assoc_bed_to_tsv_f32", "JX_DISABLE_LMM2_UNIFIED"),
+        "lm": "lm_pgen_to_tsv_f32",
+        "lmm": "lmm_reml_assoc_bed_to_tsv_f32",
+        "lmm2": "lmm_reml_lmm2_assoc_bed_to_tsv_f32",
     }
     binding_spec = scan_binding_by_model.get(model_key)
-    binding_scan_available = False
-    if binding_spec is not None:
-        binding_name, disable_env = binding_spec
-        binding_scan_available = bool(
-            hasattr(rust_bindings, binding_name)
-            and (disable_env is None or os.environ.get(disable_env) != "1")
-        )
+    binding_scan_available = bool(
+        binding_spec is not None and hasattr(rust_bindings, binding_spec)
+    )
     reader_cls = getattr(rust_bindings, "BedChunkReader", None)
     chunk_scan_available = bool(
         reader_cls is not None and hasattr(reader_cls, "next_chunk_prepared")
@@ -7351,15 +7347,7 @@ def parse_args(argv: Optional[list[str]] = None):
         metavar="CUTOFF",
         help=argparse.SUPPRESS,
     )
-    models_group.add_argument(
-        "-splmm-approx", "--splmm-approx",
-        dest="splmm",
-        nargs="?",
-        const="__SELF__",
-        default=argparse.SUPPRESS,
-        metavar="CUTOFF",
-        help=argparse.SUPPRESS,
-    )
+
     models_group.add_argument(
         "-farmcpu", "--farmcpu",
         dest="farmcpu",
@@ -10056,7 +10044,6 @@ def _run_gwas_pipeline_impl(
                         elif model_key == "lmm":
                             binding_available = bool(
                                 hasattr(jxrs, "lmm_reml_assoc_bed_to_tsv_f32")
-                                and os.environ.get("JX_DISABLE_LMM_UNIFIED") != "1"
                             )
                             if scan_bimranges and binding_available:
                                 signature = getattr(
@@ -10068,7 +10055,6 @@ def _run_gwas_pipeline_impl(
                         elif model_key == "lmm2":
                             binding_available = bool(
                                 hasattr(jxrs, "lmm_reml_lmm2_assoc_bed_to_tsv_f32")
-                                and os.environ.get("JX_DISABLE_LMM2_UNIFIED") != "1"
                             )
                             if scan_bimranges and binding_available:
                                 signature = getattr(
@@ -10080,7 +10066,6 @@ def _run_gwas_pipeline_impl(
                         elif model_key == "fvlmm":
                             binding_available = bool(
                                 hasattr(jxrs, "fvlmm_assoc_bed_to_tsv_f32")
-                                and os.environ.get("JX_DISABLE_FVLMM_UNIFIED") != "1"
                             )
                             if scan_bimranges and binding_available:
                                 signature = getattr(

@@ -905,13 +905,11 @@ def run_chunked_gwas_lmm_lm(
         bed_prefix is not None
         and (not bool(bimranges) or trait_prepared_meta is not None or lmm_range_fused)
         and hasattr(jxrs, "lmm_reml_assoc_bed_to_tsv_f32")
-        and os.environ.get("JX_DISABLE_LMM_UNIFIED") != "1"
     )
     lmm2_has_dedicated_bed_fastpath = bool(
         bed_prefix is not None
         and (not bool(bimranges) or trait_prepared_meta is not None or lmm2_range_fused)
         and hasattr(jxrs, "lmm_reml_lmm2_assoc_bed_to_tsv_f32")
-        and os.environ.get("JX_DISABLE_LMM2_UNIFIED") != "1"
     )
     fvlmm_range_fused = bool(
         model_key == "fvlmm" and bimranges and fused_qc and trait_prepared_meta is None
@@ -920,7 +918,6 @@ def run_chunked_gwas_lmm_lm(
         bed_prefix is not None
         and (not bool(bimranges) or trait_prepared_meta is not None or fvlmm_range_fused)
         and hasattr(jxrs, "fvlmm_assoc_bed_to_tsv_f32")
-        and os.environ.get("JX_DISABLE_FVLMM_UNIFIED") != "1"
     )
     if model_key == "fvlmm" and fvlmm_has_dedicated_bed_fastpath:
         _log_file_only(
@@ -1133,13 +1130,11 @@ def run_chunked_gwas_lmm_lm(
                     str(effective_model_key).lower() == "lmm"
                     and (not bool(bimranges) or trait_prepared_meta is not None or lmm_range_fused)
                     and hasattr(jxrs, "lmm_reml_assoc_bed_to_tsv_f32")
-                    and os.environ.get("JX_DISABLE_LMM_UNIFIED") != "1"
                 )
                 or (
                     str(effective_model_key).lower() == "lmm2"
                     and (not bool(bimranges) or trait_prepared_meta is not None or lmm2_range_fused)
                     and hasattr(jxrs, "lmm_reml_lmm2_assoc_bed_to_tsv_f32")
-                    and os.environ.get("JX_DISABLE_LMM2_UNIFIED") != "1"
                 )
             )
         )
@@ -1186,19 +1181,16 @@ def run_chunked_gwas_lmm_lm(
             str(effective_model_key).lower() == "fvlmm"
             and (not bool(bimranges) or trait_prepared_meta is not None or fvlmm_range_fused)
             and hasattr(jxrs, "fvlmm_assoc_bed_to_tsv_f32")
-            and os.environ.get("JX_DISABLE_FVLMM_UNIFIED") != "1"
         )
         _use_lmm_unified = (
             str(effective_model_key).lower() == "lmm"
             and (not bool(bimranges) or trait_prepared_meta is not None or lmm_range_fused)
             and hasattr(jxrs, "lmm_reml_assoc_bed_to_tsv_f32")
-            and os.environ.get("JX_DISABLE_LMM_UNIFIED") != "1"
         )
         _use_lmm2_unified = (
             str(effective_model_key).lower() == "lmm2"
             and (not bool(bimranges) or trait_prepared_meta is not None or lmm2_range_fused)
             and hasattr(jxrs, "lmm_reml_lmm2_assoc_bed_to_tsv_f32")
-            and os.environ.get("JX_DISABLE_LMM2_UNIFIED") != "1"
         )
 
 

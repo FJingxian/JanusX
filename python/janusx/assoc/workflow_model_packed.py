@@ -14,7 +14,6 @@ import time
 import uuid
 import json
 import threading
-from bisect import bisect_right
 from typing import Optional, Union
 
 import numpy as np
@@ -402,40 +401,6 @@ def _splmm_meta_cache_prefix_for_gwas(
     return os.path.join(fallback_root, desired_base).replace("\\", "/")
 
 
-def _gwas_global_meta_cache_prefix(
-    prefix: str,
-    *,
-    maf_threshold: float,
-    max_missing_rate: float,
-    het_threshold: float,
-    snps_only: bool,
-    outprefix: Optional[str] = None,
-    logger: Optional[logging.Logger] = None,
-) -> str:
-    cache_tag = _splmm_meta_cache_tag(
-        maf_threshold=float(maf_threshold),
-        max_missing_rate=float(max_missing_rate),
-        het_threshold=float(het_threshold),
-        snps_only=bool(snps_only),
-    )
-    desired = f"{prefix}.gwas.scanmeta.global{cache_tag}"
-    desired_dir = os.path.abspath(os.path.dirname(str(desired)) or ".")
-    if _is_writable_dir(desired_dir):
-        return str(desired)
-    cache_dir = None
-    if outprefix is not None and str(outprefix).strip() != "":
-        cache_dir = os.path.abspath(os.path.dirname(str(outprefix)))
-    fallback_root = _resolve_gwas_cache_dir(
-        str(prefix),
-        cache_dir=cache_dir,
-        logger=logger,
-    )
-    desired_base = os.path.basename(str(desired).rstrip("/\\"))
-    if desired_base == "":
-        desired_base = os.path.basename(str(prefix).rstrip("/\\")) or "gwas_scanmeta"
-    return os.path.join(fallback_root, desired_base).replace("\\", "/")
-
-
 def _splmm_meta_cache_paths(cache_prefix: str) -> dict[str, str]:
     stem = f"{cache_prefix}.scanmeta"
     return {
@@ -451,20 +416,6 @@ def _splmm_meta_cache_paths(cache_prefix: str) -> dict[str, str]:
 
 def _scanmeta_single_cache_path(cache_prefix: str) -> str:
     return _splmm_meta_cache_paths(str(cache_prefix))["cache"]
-
-
-def _atomic_save_npy_local(path: str, arr: np.ndarray) -> None:
-    tmp = f"{path}.tmp.{os.getpid()}.{uuid.uuid4().hex}.npy"
-    np.save(tmp, np.asarray(arr))
-    os.replace(tmp, path)
-
-
-def _atomic_save_json_local(path: str, payload: dict[str, object]) -> None:
-    tmp = f"{path}.tmp.{os.getpid()}.{uuid.uuid4().hex}.json"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=True, sort_keys=True)
-        fh.write("\n")
-    os.replace(tmp, path)
 
 
 def _atomic_save_scanmeta_cache_local(
@@ -787,15 +738,6 @@ def _splmm_sparse_layout_rebuild_reason(sparse_path: str) -> Optional[str]:
         return "header/layout mismatch"
     except Exception as exc:
         return f"layout probe failed: {exc}"
-
-
-def _splmm_format_stage_times(stage_times: dict[str, float]) -> str:
-    parts: list[str] = []
-    for stage, secs in stage_times.items():
-        secs_f = float(secs)
-        if np.isfinite(secs_f) and secs_f > 0.0:
-            parts.append(f"{stage}={format_elapsed(secs_f)}")
-    return ", ".join(parts)
 
 
 def _splmm_sparse_spec(
@@ -1917,26 +1859,6 @@ def _packed_ctx_scan_meta_for_gwas(
     )
 
 
-def _resolve_packed_sites_all(
-    prefix: str,
-    packed_row_idx: np.ndarray,
-    sites_all: Union[_BimSiteColumns, dict[str, object], None],
-) -> _BimSiteColumns:
-    meta_obj = sites_all
-    if meta_obj is None:
-        meta_obj = _make_deferred_bim_metadata(
-            str(prefix),
-            packed_row_idx,
-            n_markers=int(packed_row_idx.shape[0]),
-        )
-    return _resolve_bim_site_columns_meta(
-        meta_obj,
-        prefix=str(prefix),
-        row_indices=packed_row_idx,
-        expected_rows=int(packed_row_idx.shape[0]),
-    )
-
-
 def _prepare_packed_bed_once_for_gwas(
     *,
     genofile: str,
@@ -2651,61 +2573,6 @@ def _qtn_exact_windows_from_meta(
     return windows
 
 
-def _active_segments_for_windows(
-    *,
-    main_prefix: str,
-    active_row_idx: np.ndarray,
-    windows: list[dict[str, object]],
-) -> list[tuple[int, int, int]]:
-    if len(windows) == 0:
-        return []
-    by_chrom: dict[str, dict[str, list[int]]] = {}
-    for win_idx, w in enumerate(windows):
-        chrom_w = str(w["chrom"])
-        by_chrom.setdefault(chrom_w, {"starts": [], "ends": [], "ctx": []})
-        by_chrom[chrom_w]["starts"].append(int(w["start"]))
-        by_chrom[chrom_w]["ends"].append(int(w["end"]))
-        by_chrom[chrom_w]["ctx"].append(int(win_idx) + 1)
-    for chrom_w, rec in by_chrom.items():
-        order = sorted(range(len(rec["starts"])), key=lambda i: (rec["starts"][i], rec["ends"][i]))
-        by_chrom[chrom_w] = {
-            "starts": [rec["starts"][i] for i in order],
-            "ends": [rec["ends"][i] for i in order],
-            "ctx": [rec["ctx"][i] for i in order],
-        }
-
-    bounds: dict[int, list[int]] = {}
-    for active_i, _source_i, chrom, pos, _snp, _a0, _a1 in _iter_bim_active_rows(main_prefix, active_row_idx):
-        rec = by_chrom.get(str(chrom))
-        if rec is None:
-            continue
-        p = bisect_right(rec["starts"], int(pos)) - 1
-        if p < 0 or int(pos) > int(rec["ends"][p]):
-            continue
-        ctx_id = int(rec["ctx"][p])
-        cur = bounds.get(ctx_id)
-        if cur is None:
-            bounds[ctx_id] = [int(active_i), int(active_i) + 1]
-        else:
-            cur[1] = int(active_i) + 1
-
-    window_ranges = [(start, end, ctx_id) for ctx_id, (start, end) in bounds.items() if start < end]
-    window_ranges.sort(key=lambda x: (x[0], x[1]))
-    segments: list[tuple[int, int, int]] = []
-    cursor = 0
-    for start, end, ctx_id in window_ranges:
-        if start > cursor:
-            segments.append((cursor, start, 0))
-        start_use = max(start, cursor)
-        if end > start_use:
-            segments.append((start_use, end, ctx_id))
-        cursor = max(cursor, end)
-    n_active = int(np.asarray(active_row_idx).shape[0])
-    if cursor < n_active:
-        segments.append((cursor, n_active, 0))
-    return segments
-
-
 def _plink_bed_n_snps_from_prefix(prefix: str, n_samples: int) -> int:
     if _is_pgen_prefix(str(prefix)):
         _sample_ids, n_snps = inspect_genotype_file(str(prefix))
@@ -3026,28 +2893,6 @@ def _splmm_null_components_valid(sigma_g2: float, sigma_e2: float) -> bool:
     )
 
 
-def _splmm_ols_residualize(y_vec: np.ndarray, x_cov: Union[np.ndarray, None]) -> np.ndarray:
-    y = np.ascontiguousarray(np.asarray(y_vec, dtype=np.float64).reshape(-1), dtype=np.float64)
-    n = int(y.shape[0])
-    if n == 0:
-        return y
-    if x_cov is None:
-        x_design = np.ones((n, 1), dtype=np.float64)
-    else:
-        x = np.ascontiguousarray(np.asarray(x_cov, dtype=np.float64), dtype=np.float64)
-        if x.ndim != 2 or int(x.shape[0]) != n:
-            raise ValueError(
-                f"SparseLMM covariate shape mismatch for residualization: got {x.shape}, expected ({n}, p)."
-            )
-        x_design = np.ascontiguousarray(
-            np.concatenate([np.ones((n, 1), dtype=np.float64), x], axis=1),
-            dtype=np.float64,
-        )
-    beta, *_rest = np.linalg.lstsq(x_design, y, rcond=None)
-    resid = y - x_design @ beta
-    return np.ascontiguousarray(resid, dtype=np.float64)
-
-
 def _splmm_component_ratio(sigma_g2: float, sigma_e2: float) -> float:
     denom = float(sigma_g2) + float(sigma_e2)
     if np.isfinite(denom) and denom > 0.0:
@@ -3307,129 +3152,6 @@ def _splmm_exact_reml_objective(
         return float("inf")
     logdet_v = float(np.sum(np.log(v)))
     return float(logdet_v + logdet_xt + float(n_minus_p) * np.log(sigma_g2))
-
-
-def _splmm_exact_fixed_vp_reml_h2_fit_from_grm(
-    *,
-    grm: np.ndarray,
-    y_vec: np.ndarray,
-    x_cov: Union[np.ndarray, None],
-    h2_limit: float = 1.6,
-    threads: Union[int, None] = None,
-) -> dict[str, float]:
-    y = np.ascontiguousarray(np.asarray(y_vec, dtype=np.float64).reshape(-1), dtype=np.float64)
-    k = np.ascontiguousarray(np.asarray(grm, dtype=np.float64), dtype=np.float64)
-    if k.ndim != 2 or int(k.shape[0]) != int(k.shape[1]):
-        raise ValueError(f"SparseLMM fixed-Vp exact fit expects square GRM, got {k.shape}")
-    if int(k.shape[0]) != int(y.shape[0]):
-        raise ValueError(f"SparseLMM fixed-Vp exact fit GRM/y mismatch: grm={k.shape}, y={y.shape}")
-    if not np.all(np.isfinite(k)):
-        raise ValueError("SparseLMM fixed-Vp exact fit GRM contains NaN/Inf values.")
-    k = np.ascontiguousarray((k + k.T) * 0.5, dtype=np.float64)
-    n = int(y.shape[0])
-    if n <= 1:
-        raise ValueError(f"SparseLMM fixed-Vp exact fit requires n > 1, got n={n}")
-    y_centered, vp = _splmm_fastgwa_fixed_vp_prepare_response(y, x_cov)
-
-    threads_use = int(max(1, int(threads) if threads is not None and int(threads) > 0 else detect_effective_threads()))
-    evals, u, _evd_backend, _evd_secs = _gwas_eigh_from_grm(
-        k,
-        threads=threads_use,
-        logger=None,
-        stage_label="SparseLMM fastgwa null",
-        require_rust=True,
-        diag_ridge=0.0,
-    )
-    evals = np.ascontiguousarray(np.asarray(evals, dtype=np.float64).reshape(-1), dtype=np.float64)
-    x_reml = np.ones((n, 1), dtype=np.float64)
-    utx = np.ascontiguousarray(u.T @ x_reml, dtype=np.float64)
-    uty = np.ascontiguousarray(u.T @ y_centered, dtype=np.float64)
-    max_vg = float(vp * max(float(h2_limit), 0.0))
-
-    def _loglik_for_vg(vg: float) -> float:
-        vg_f = float(vg)
-        if (not np.isfinite(vg_f)) or vg_f < 0.0:
-            return float("-inf")
-        ve = float(vp - vg_f)
-        v = np.ascontiguousarray(vg_f * evals + ve, dtype=np.float64)
-        if np.any(v <= 0.0) or (not np.all(np.isfinite(v))):
-            return float("-inf")
-        v_inv = np.ascontiguousarray(1.0 / v, dtype=np.float64)
-        xtv_inv_x = (utx.T * v_inv) @ utx
-        sign_xt, logdet_xt = np.linalg.slogdet(xtv_inv_x)
-        if sign_xt <= 0 or (not np.isfinite(logdet_xt)):
-            return float("-inf")
-        xtv_inv_y = (utx.T * v_inv) @ uty
-        beta = _splmm_solve_linear(xtv_inv_x, xtv_inv_y)
-        resid = uty - (utx @ beta)
-        ypy = float(np.dot(v_inv, np.square(resid)))
-        if (not np.isfinite(ypy)) or ypy <= 0.0:
-            return float("-inf")
-        logdet_v = float(np.sum(np.log(v)))
-        return float(-0.5 * (logdet_v + logdet_xt + ypy))
-
-    trails = [101] + [16] * 12
-    start = 0.0
-    end = max_vg
-    best_logl = float("-inf")
-    best_vg = 0.0
-    for n_trails in trails:
-        if n_trails < 2:
-            continue
-        if end < start:
-            start, end = end, start
-        if abs(end - start) <= 0.0:
-            best_vg = float(start)
-            best_logl = _loglik_for_vg(best_vg)
-            break
-        grid = np.linspace(float(start), float(end), int(n_trails), dtype=np.float64)
-        vals = np.asarray([_loglik_for_vg(vg) for vg in grid], dtype=np.float64)
-        idx = int(np.nanargmax(vals))
-        best_logl = float(vals[idx])
-        best_vg = float(grid[idx])
-        if idx <= 0:
-            start = float(grid[idx])
-            end = float(grid[min(idx + 1, len(grid) - 1)])
-        elif idx >= len(grid) - 1:
-            start = float(grid[max(idx - 1, 0)])
-            end = float(grid[idx])
-        else:
-            start = float(grid[idx - 1])
-            end = float(grid[idx + 1])
-
-    sigma_g2 = float(min(max((start + end) * 0.5, 0.0), max(vp - 1e-12, 0.0)))
-    sigma_e2 = float(vp - sigma_g2)
-    denom = sigma_g2 + sigma_e2
-    lambda_fit = float(sigma_e2 / sigma_g2) if sigma_g2 > 0.0 else float("inf")
-    final_logl = _loglik_for_vg(sigma_g2)
-    out = {
-        "strategy": "dense_grm_fixed_vp_fastgwa_grid",
-        "backend": "dense_eigh_fixed_vp",
-        "converged": bool(np.isfinite(sigma_g2) and np.isfinite(sigma_e2)),
-        "used_iter": float(len(trails)),
-        "h2": float(sigma_g2 / vp) if vp > 0.0 else float("nan"),
-        "pve": float(sigma_g2 / denom) if denom > 0.0 else float("nan"),
-        "lambda": lambda_fit,
-        "log10_lambda": (
-            float(np.log10(lambda_fit))
-            if np.isfinite(lambda_fit) and lambda_fit > 0.0
-            else float("nan")
-        ),
-        "sigma_g2": sigma_g2,
-        "sigma_e2": sigma_e2,
-        "vp_fixed": vp,
-        "reml": float(final_logl if np.isfinite(final_logl) else best_logl),
-        "ml": float("nan"),
-    }
-    out.update(
-        _splmm_component_scale_reml(
-            y_vec=y,
-            x_cov=x_cov,
-            sigma_g2=sigma_g2,
-            sigma_e2=sigma_e2,
-        )
-    )
-    return out
 
 
 def _splmm_fastgwa_fixed_vp_prepare_response(

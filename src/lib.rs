@@ -290,8 +290,8 @@ use ld::{
 use lm_trait::{lm_trait_assoc_bed_matrix_to_tsv, lm_trait_assoc_bed_to_tsv};
 use lmm::{
     lmm_assoc_chunk_f32, lmm_assoc_chunk_from_snp_f32, lmm_reml_assoc_bed_to_tsv_f32,
-    lmm_reml_assoc_packed_f32, lmm_reml_chunk_f32, lmm_reml_chunk_from_snp_f32,
-    lmm_reml_lmm2_assoc_bed_to_tsv_f32, lmm_reml_lmm2_chunk_from_snp_f32,
+    lmm_reml_chunk_f32, lmm_reml_chunk_from_snp_f32, lmm_reml_lmm2_assoc_bed_to_tsv_f32,
+    lmm_reml_lmm2_chunk_from_snp_f32,
 };
 use mixed_ld::fvlmm_effective_ld_spectral_f64;
 use mkblup::{
@@ -997,7 +997,7 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(lmm_rotate_y_with_ut_f64, m)?)?;
     m.add_function(wrap_pyfunction!(lmm_reml_assoc_bed_to_tsv_f32, m)?)?;
     m.add_function(wrap_pyfunction!(lmm_reml_lmm2_assoc_bed_to_tsv_f32, m)?)?;
-    m.add_function(wrap_pyfunction!(lmm_reml_assoc_packed_f32, m)?)?;
+
 
     m.add_function(wrap_pyfunction!(hgwas_inspect_jhibd, m)?)?;
     m.add_function(wrap_pyfunction!(hgwas_grm_from_jhibd_f64, m)?)?;

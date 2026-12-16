@@ -92,20 +92,6 @@ def _parse_farmcpu_rust_tsv_result(
     raise ValueError(f"Unexpected FarmCPU Rust result payload: {type(value).__name__}")
 
 
-def _format_chisq_scalar(value: float) -> str:
-    if np.isnan(value):
-        return "NaN"
-    if np.isposinf(value):
-        return "inf"
-    if np.isneginf(value):
-        return "-inf"
-    return f"{float(value):.4e}"
-
-
-def _format_chisq_output(values: np.ndarray) -> np.ndarray:
-    arr = np.asarray(values, dtype=np.float64).reshape(-1)
-    return np.asarray([_format_chisq_scalar(v) for v in arr], dtype=object)
-
 
 def _format_farmcpu_done_elapsed(seconds: float) -> str:
     s = float(max(0.0, seconds))

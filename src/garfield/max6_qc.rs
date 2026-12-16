@@ -1472,7 +1472,7 @@ impl Max6WindowRangeSource {
             )
         };
         if !bed.has_pgen_source() {
-            max_chunk_rows = max_chunk_rows.min(bed.mapped_contiguous_snps_from(0).max(1));
+            max_chunk_rows = max_chunk_rows.min(bed.max_contiguous_window_snps().max(1));
         }
         let scan_all = selected_chroms.is_empty();
         Ok(Self {

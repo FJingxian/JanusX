@@ -4688,6 +4688,18 @@ impl BedSnpIter {
         }
     }
 
+    /// Maximum contiguous SNPs that `ensure_window_cover_rows` can map in a
+    /// single window, valid even before the first mmap window is realized.
+    pub(crate) fn max_contiguous_window_snps(&self) -> usize {
+        if self.pgen_source.is_some() {
+            self.n_snps
+        } else if let Some(window_snps) = self.window_snps {
+            window_snps.min(self.n_snps).max(usize::from(self.n_snps > 0))
+        } else {
+            self.n_snps
+        }
+    }
+
     #[inline]
     pub(crate) fn packed_snp_bytes_at(&self, snp_idx: usize) -> Option<PackedRowBytes<'_>> {
         if snp_idx >= self.n_snps {
@@ -5913,6 +5925,42 @@ mod tests {
 
         assert_eq!(iter.packed_snp_bytes_at(0).unwrap().as_ref(), &[0x48, 0x02]);
         assert_eq!(iter.packed_snp_bytes_at(1).unwrap().as_ref(), &[0xff, 0x03]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windowed_bed_max_contiguous_window_snps_nonzero_before_first_remap() {
+        let dir = std::env::temp_dir().join(format!(
+            "janusx_bed_win_cap_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let prefix = dir.join("tiny_bed");
+        let n_snps = 12usize;
+        let mut bed = vec![0x6c_u8, 0x1b, 0x01];
+        bed.extend(std::iter::repeat_n(0x00_u8, n_snps));
+        fs::write(prefix.with_extension("bed"), bed).unwrap();
+        fs::write(
+            prefix.with_extension("fam"),
+            "f1 s1 0 0 0 -9\nf1 s2 0 0 0 -9\nf1 s3 0 0 0 -9\nf1 s4 0 0 0 -9\n",
+        )
+        .unwrap();
+        let mut bim = String::new();
+        for i in 0..n_snps {
+            bim.push_str(&format!("1\trs{i}\t0\t{}\tA\tG\n", (i + 1) * 100));
+        }
+        fs::write(prefix.with_extension("bim"), bim).unwrap();
+
+        let mut iter = BedSnpIter::new_for_grm_window(prefix.to_str().unwrap(), 1).unwrap();
+        iter.window_snps = Some(4);
+        iter.window_start_snp = 0;
+        iter.window_len_snps = 0;
+        assert_eq!(iter.mapped_contiguous_snps_from(0), 0);
+        assert_eq!(iter.max_contiguous_window_snps(), 4);
         let _ = fs::remove_dir_all(&dir);
     }
 

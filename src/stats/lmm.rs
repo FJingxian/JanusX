@@ -1957,15 +1957,7 @@ where
         chunk_start < total_scan_units
     };
 
-    let gpu_async = use_gpu_rot
-        && !matches!(
-            std::env::var("JX_LMM_GPU_ASYNC")
-                .ok()
-                .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .as_deref(),
-            Some("0" | "false" | "off" | "no")
-        );
+    let gpu_async = lmm_gpu_async_enabled(use_gpu_rot);
     let mut gpu_luts_buf = Vec::<f32>::new();
     let mut gpu_ridx_buf = Vec::<u32>::new();
     let mut project_chunk = |chunk: &mut StreamingChunk| {
@@ -3534,6 +3526,242 @@ pub fn lmm_reml_lmm2_assoc_bed_to_tsv_f32<'py>(
     .map_err(PyRuntimeError::new_err)
 }
 
+#[inline]
+fn lmm_gpu_async_enabled(use_gpu_rot: bool) -> bool {
+    use_gpu_rot
+        && !matches!(
+            std::env::var("JX_LMM_GPU_ASYNC")
+                .ok()
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+}
+
+struct PackedRotChunk {
+    start: usize,
+    rows: usize,
+    rot_buf: Vec<f32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_packed_lmm_block(
+    start: usize,
+    rows: usize,
+    rot_block: &mut [f32],
+    packed_flat: &[u8],
+    bytes_per_snp: usize,
+    row_flip: &[bool],
+    row_maf: &[f32],
+    row_idx: Option<&[usize]>,
+    n_samples: usize,
+    n: usize,
+    gm: PackedGeneticModel,
+    sample_identity: bool,
+    sample_idx: &[usize],
+    excluded_sample_idx: Option<&[usize]>,
+    sample_subset_plan: Option<&crate::bedmath::SubsetDecodePlan>,
+    dense_subset_pos: Option<&[isize]>,
+    ut_flat: &[f32],
+    threads: usize,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+    gpu_rot: Option<&(Arc<crate::bed2bit_gpu::Bed2BitGpuContext>, crate::bed2bit_gpu::Bed2BitRhsMatrix)>,
+    gpu_resident_mat: Option<&(crate::bed2bit_gpu::Bed2BitPackedMatrix, usize)>,
+    gpu_packed_buf: &mut Vec<u8>,
+    gpu_luts_buf: &mut Vec<f32>,
+    gpu_ridx_buf: &mut Vec<u32>,
+    snp_buf: &mut Vec<f32>,
+    gpu_ok_chunks: &AtomicU64,
+    gpu_fallback_chunks: &AtomicU64,
+    decode_nanos: &AtomicU64,
+    proj_nanos: &AtomicU64,
+) {
+    let mut gpu_done = false;
+    if let Some((ctx, rhs_ut)) = gpu_rot {
+        let pt0 = Instant::now();
+        let gpu_res = if let Some((mat, res_rows)) = gpu_resident_mat {
+            let res_rows = *res_rows;
+            if start < res_rows {
+                let res_cnt = (res_rows - start).min(rows);
+                let mut r = ctx.gemm_fwd_resident_slice_f32(
+                    mat,
+                    start,
+                    res_cnt,
+                    rhs_ut,
+                    &mut rot_block[..res_cnt * n],
+                );
+                if r.is_ok() && res_cnt < rows {
+                    let tail_start = start + res_cnt;
+                    let tail_rows = rows - res_cnt;
+                    let packed_slice = &packed_flat
+                        [tail_start * bytes_per_snp..(tail_start + tail_rows) * bytes_per_snp];
+                    r = crate::bed2bit_gpu::build_centered_additive_luts_f32(
+                        packed_slice,
+                        bytes_per_snp,
+                        &row_flip[tail_start..tail_start + tail_rows],
+                        &row_maf[tail_start..tail_start + tail_rows],
+                        None,
+                        0,
+                        tail_rows,
+                        n_samples,
+                        sample_identity,
+                        sample_idx,
+                        excluded_sample_idx,
+                        gpu_luts_buf,
+                        gpu_ridx_buf,
+                    )
+                    .and_then(|()| {
+                        ctx.gemm_fwd_f32(
+                            packed_slice,
+                            bytes_per_snp,
+                            None,
+                            gpu_luts_buf,
+                            tail_rows,
+                            n_samples,
+                            rhs_ut,
+                            &mut rot_block[res_cnt * n..rows * n],
+                        )
+                    });
+                }
+                r
+            } else {
+                let packed_slice =
+                    &packed_flat[start * bytes_per_snp..(start + rows) * bytes_per_snp];
+                crate::bed2bit_gpu::build_centered_additive_luts_f32(
+                    packed_slice,
+                    bytes_per_snp,
+                    &row_flip[start..start + rows],
+                    &row_maf[start..start + rows],
+                    None,
+                    0,
+                    rows,
+                    n_samples,
+                    sample_identity,
+                    sample_idx,
+                    excluded_sample_idx,
+                    gpu_luts_buf,
+                    gpu_ridx_buf,
+                )
+                .and_then(|()| {
+                    ctx.gemm_fwd_f32(
+                        packed_slice,
+                        bytes_per_snp,
+                        None,
+                        gpu_luts_buf,
+                        rows,
+                        n_samples,
+                        rhs_ut,
+                        rot_block,
+                    )
+                })
+            }
+        } else {
+            let packed_slice: &[u8] = if let Some(ridx) = row_idx {
+                let dst = &mut gpu_packed_buf[..rows * bytes_per_snp];
+                for (out_r, &src_r) in ridx[start..start + rows].iter().enumerate() {
+                    let src_off = src_r * bytes_per_snp;
+                    let dst_off = out_r * bytes_per_snp;
+                    dst[dst_off..dst_off + bytes_per_snp]
+                        .copy_from_slice(&packed_flat[src_off..src_off + bytes_per_snp]);
+                }
+                dst
+            } else {
+                &packed_flat[start * bytes_per_snp..(start + rows) * bytes_per_snp]
+            };
+            crate::bed2bit_gpu::build_centered_additive_luts_f32(
+                packed_slice,
+                bytes_per_snp,
+                &row_flip[start..start + rows],
+                &row_maf[start..start + rows],
+                None,
+                0,
+                rows,
+                n_samples,
+                sample_identity,
+                sample_idx,
+                excluded_sample_idx,
+                gpu_luts_buf,
+                gpu_ridx_buf,
+            )
+            .and_then(|()| {
+                ctx.gemm_fwd_f32(
+                    packed_slice,
+                    bytes_per_snp,
+                    None,
+                    gpu_luts_buf,
+                    rows,
+                    n_samples,
+                    rhs_ut,
+                    rot_block,
+                )
+            })
+        };
+        if gpu_res.is_ok() {
+            record_elapsed_nanos(proj_nanos, pt0);
+            gpu_ok_chunks.fetch_add(1, Ordering::Relaxed);
+            gpu_done = true;
+        } else {
+            gpu_fallback_chunks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    if !gpu_done {
+        if snp_buf.len() < rows * n {
+            snp_buf.resize(rows * n, 0.0_f32);
+        }
+        let snp_block = &mut snp_buf[..rows * n];
+        let dt0 = Instant::now();
+        decode_centered_block_packed_model_f32(
+            packed_flat,
+            bytes_per_snp,
+            row_flip,
+            row_maf,
+            row_idx,
+            start,
+            rows,
+            n,
+            gm,
+            sample_identity,
+            sample_subset_plan,
+            dense_subset_pos,
+            snp_block,
+        );
+        record_elapsed_nanos(decode_nanos, dt0);
+
+        let rotate_tile_rows = choose_rotate_tile_rows(
+            rows,
+            if threads > 0 {
+                threads
+            } else {
+                rayon::current_num_threads()
+            },
+        );
+        let pt0 = Instant::now();
+        if let Some(tp) = pool {
+            tp.install(|| {
+                rotate_snp_block_with_ut_parallel(
+                    snp_block,
+                    rows,
+                    n,
+                    ut_flat,
+                    rot_block,
+                    rotate_tile_rows,
+                );
+            });
+        } else {
+            rotate_snp_block_with_ut_parallel(
+                snp_block,
+                rows,
+                n,
+                ut_flat,
+                rot_block,
+                rotate_tile_rows,
+            );
+        }
+        record_elapsed_nanos(proj_nanos, pt0);
+    }
+}
+
 #[pyfunction]
 #[pyo3(signature = (
     packed,
@@ -3719,8 +3947,8 @@ pub fn lmm_reml_assoc_packed_f32<'py>(
 
     py.detach(move || -> PyResult<()> {
         let total_t0 = Instant::now();
-        let mut decode_secs = 0.0_f64;
-        let mut proj_secs = 0.0_f64;
+        let decode_nanos = AtomicU64::new(0);
+        let proj_nanos = AtomicU64::new(0);
         let mut assoc_secs = 0.0_f64;
 
         let excluded_sample_idx =
@@ -3746,6 +3974,7 @@ pub fn lmm_reml_assoc_packed_f32<'py>(
                 }
             }
         });
+        let gpu_async = lmm_gpu_async_enabled(gpu_rot.is_some());
         let mut gpu_packed_buf = if gpu_rot.is_some() && row_idx.is_some() {
             vec![0u8; block_rows.saturating_mul(bytes_per_snp)]
         } else {
@@ -3772,15 +4001,14 @@ pub fn lmm_reml_assoc_packed_f32<'py>(
         let gpu_resident_rows = gpu_resident_mat.as_ref().map(|(_, r)| *r).unwrap_or(0);
         let mut gpu_luts_buf = Vec::<f32>::new();
         let mut gpu_ridx_buf = Vec::<u32>::new();
-        let mut gpu_ok_chunks = 0u64;
-        let mut gpu_fallback_chunks = 0u64;
+        let gpu_ok_chunks = AtomicU64::new(0);
+        let gpu_fallback_chunks = AtomicU64::new(0);
 
         let mut snp_buf = if gpu_rot.is_some() {
             Vec::new()
         } else {
             vec![0.0_f32; block_rows * n]
         };
-        let mut rot_buf = vec![0.0_f32; block_rows * n];
         let mut warm_state = RotatedRemlWarmStartState::new(n, p_cov);
 
         let mut run_rows = |g_block: &[f32], out_block: &mut [f64]| {
@@ -3806,217 +4034,103 @@ pub fn lmm_reml_assoc_packed_f32<'py>(
             );
         };
 
-        for row_start in (0..m).step_by(progress_block) {
-            let row_end = (row_start + progress_block).min(m);
-            let mut start = row_start;
-            while start < row_end {
-                let rows = (row_end - start).min(block_rows);
-                let rot_block = &mut rot_buf[..rows * n];
+        if m > 0 {
+            let mut next_progress_emit = progress_block.min(m);
+            let mut prod_start = 0usize;
+            let mut producer = |chunk: &mut PackedRotChunk| -> bool {
+                let start = prod_start;
+                let rows = (m - start).min(block_rows);
+                project_packed_lmm_block(
+                    start,
+                    rows,
+                    &mut chunk.rot_buf[..rows * n],
+                    &packed_flat,
+                    bytes_per_snp,
+                    row_flip,
+                    row_maf,
+                    row_idx.as_deref(),
+                    n_samples,
+                    n,
+                    gm,
+                    sample_identity,
+                    &sample_idx,
+                    excluded_sample_idx.as_deref(),
+                    sample_subset_plan,
+                    dense_subset_pos,
+                    &ut_flat,
+                    threads,
+                    pool.as_ref(),
+                    gpu_rot.as_ref(),
+                    gpu_resident_mat.as_ref(),
+                    &mut gpu_packed_buf,
+                    &mut gpu_luts_buf,
+                    &mut gpu_ridx_buf,
+                    &mut snp_buf,
+                    &gpu_ok_chunks,
+                    &gpu_fallback_chunks,
+                    &decode_nanos,
+                    &proj_nanos,
+                );
+                chunk.start = start;
+                chunk.rows = rows;
+                prod_start = start + rows;
+                prod_start < m
+            };
+            let mut consumer = |chunk: &mut PackedRotChunk| -> PyResult<()> {
+                let start = chunk.start;
+                let rows = chunk.rows;
+                let rot_block = &chunk.rot_buf[..rows * n];
                 let out_block = &mut out_slice[start * out_cols..(start + rows) * out_cols];
-
-                let mut gpu_done = false;
-                if let Some((ref ctx, ref rhs_ut)) = gpu_rot {
-                    let pt0 = Instant::now();
-                    let gpu_res = if let Some((ref mat, res_rows)) = gpu_resident_mat {
-                        if start < res_rows {
-                            let res_cnt = (res_rows - start).min(rows);
-                            let mut r = ctx.gemm_fwd_resident_slice_f32(
-                                mat,
-                                start,
-                                res_cnt,
-                                rhs_ut,
-                                &mut rot_block[..res_cnt * n],
-                            );
-                            if r.is_ok() && res_cnt < rows {
-                                let tail_start = start + res_cnt;
-                                let tail_rows = rows - res_cnt;
-                                let packed_slice = &packed_flat[tail_start * bytes_per_snp
-                                    ..(tail_start + tail_rows) * bytes_per_snp];
-                                r = crate::bed2bit_gpu::build_centered_additive_luts_f32(
-                                    packed_slice,
-                                    bytes_per_snp,
-                                    &row_flip[tail_start..tail_start + tail_rows],
-                                    &row_maf[tail_start..tail_start + tail_rows],
-                                    None,
-                                    0,
-                                    tail_rows,
-                                    n_samples,
-                                    sample_identity,
-                                    &sample_idx,
-                                    excluded_sample_idx.as_deref(),
-                                    &mut gpu_luts_buf,
-                                    &mut gpu_ridx_buf,
-                                )
-                                .and_then(|()| {
-                                    ctx.gemm_fwd_f32(
-                                        packed_slice,
-                                        bytes_per_snp,
-                                        None,
-                                        &gpu_luts_buf,
-                                        tail_rows,
-                                        n_samples,
-                                        rhs_ut,
-                                        &mut rot_block[res_cnt * n..rows * n],
-                                    )
-                                });
-                            }
-                            r
-                        } else {
-                            let packed_slice =
-                                &packed_flat[start * bytes_per_snp..(start + rows) * bytes_per_snp];
-                            crate::bed2bit_gpu::build_centered_additive_luts_f32(
-                                packed_slice,
-                                bytes_per_snp,
-                                &row_flip[start..start + rows],
-                                &row_maf[start..start + rows],
-                                None,
-                                0,
-                                rows,
-                                n_samples,
-                                sample_identity,
-                                &sample_idx,
-                                excluded_sample_idx.as_deref(),
-                                &mut gpu_luts_buf,
-                                &mut gpu_ridx_buf,
-                            )
-                            .and_then(|()| {
-                                ctx.gemm_fwd_f32(
-                                    packed_slice,
-                                    bytes_per_snp,
-                                    None,
-                                    &gpu_luts_buf,
-                                    rows,
-                                    n_samples,
-                                    rhs_ut,
-                                    rot_block,
-                                )
-                            })
-                        }
-                    } else {
-                        let packed_slice: &[u8] = if let Some(ridx) = row_idx.as_deref() {
-                            let dst = &mut gpu_packed_buf[..rows * bytes_per_snp];
-                            for (out_r, &src_r) in ridx[start..start + rows].iter().enumerate() {
-                                let src_off = src_r * bytes_per_snp;
-                                let dst_off = out_r * bytes_per_snp;
-                                dst[dst_off..dst_off + bytes_per_snp].copy_from_slice(
-                                    &packed_flat[src_off..src_off + bytes_per_snp],
-                                );
-                            }
-                            dst
-                        } else {
-                            &packed_flat[start * bytes_per_snp..(start + rows) * bytes_per_snp]
-                        };
-                        crate::bed2bit_gpu::build_centered_additive_luts_f32(
-                            packed_slice,
-                            bytes_per_snp,
-                            &row_flip[start..start + rows],
-                            &row_maf[start..start + rows],
-                            None,
-                            0,
-                            rows,
-                            n_samples,
-                            sample_identity,
-                            &sample_idx,
-                            excluded_sample_idx.as_deref(),
-                            &mut gpu_luts_buf,
-                            &mut gpu_ridx_buf,
-                        )
-                        .and_then(|()| {
-                            ctx.gemm_fwd_f32(
-                                packed_slice,
-                                bytes_per_snp,
-                                None,
-                                &gpu_luts_buf,
-                                rows,
-                                n_samples,
-                                rhs_ut,
-                                rot_block,
-                            )
-                        })
-                    };
-                    if gpu_res.is_ok() {
-                        proj_secs += pt0.elapsed().as_secs_f64();
-                        gpu_ok_chunks += 1;
-                        gpu_done = true;
-                    } else {
-                        gpu_fallback_chunks += 1;
-                    }
-                }
-                if !gpu_done {
-                    if snp_buf.len() < rows * n {
-                        snp_buf.resize(rows * n, 0.0_f32);
-                    }
-                    let snp_block = &mut snp_buf[..rows * n];
-                    let dt0 = Instant::now();
-                    decode_centered_block_packed_model_f32(
-                        &packed_flat,
-                        bytes_per_snp,
-                        row_flip,
-                        row_maf,
-                        row_idx.as_deref(),
-                        start,
-                        rows,
-                        n,
-                        gm,
-                        sample_identity,
-                        sample_subset_plan,
-                        dense_subset_pos,
-                        snp_block,
-                    );
-                    decode_secs += dt0.elapsed().as_secs_f64();
-
-                    let rotate_tile_rows = choose_rotate_tile_rows(
-                        rows,
-                        if threads > 0 {
-                            threads
-                        } else {
-                            rayon::current_num_threads()
-                        },
-                    );
-                    let pt0 = Instant::now();
-                    if let Some(tp) = &pool {
-                        tp.install(|| {
-                            rotate_snp_block_with_ut_parallel(
-                                snp_block,
-                                rows,
-                                n,
-                                &ut_flat,
-                                rot_block,
-                                rotate_tile_rows,
-                            );
-                        });
-                    } else {
-                        rotate_snp_block_with_ut_parallel(
-                            snp_block,
-                            rows,
-                            n,
-                            &ut_flat,
-                            rot_block,
-                            rotate_tile_rows,
-                        );
-                    }
-                    proj_secs += pt0.elapsed().as_secs_f64();
-                }
-
                 let at0 = Instant::now();
-                if let Some(tp) = &pool {
-                    tp.install(|| run_rows(rot_block, out_block));
-                } else {
-                    run_rows(rot_block, out_block);
-                }
+                run_rows(rot_block, out_block);
                 assoc_secs += at0.elapsed().as_secs_f64();
-                start += rows;
-            }
+                let done = start + rows;
+                if done >= next_progress_emit {
+                    if let Some(cb) = progress_callback.as_ref() {
+                        Python::attach(|py2| -> PyResult<()> {
+                            py2.check_signals()?;
+                            cb.call1(py2, (done, m))?;
+                            Ok(())
+                        })?;
+                    }
+                    next_progress_emit = (done / progress_block + 1)
+                        .saturating_mul(progress_block)
+                        .min(m);
+                }
+                Ok(())
+            };
 
-            if let Some(cb) = progress_callback.as_ref() {
-                let done = row_end;
-                Python::attach(|py2| -> PyResult<()> {
-                    py2.check_signals()?;
-                    cb.call1(py2, (done, m))?;
-                    Ok(())
-                })?;
+            if gpu_async {
+                crate::pipeline::run_double_buffer(
+                    2,
+                    || PackedRotChunk {
+                        start: 0,
+                        rows: 0,
+                        rot_buf: vec![0.0_f32; block_rows * n],
+                    },
+                    producer,
+                    consumer,
+                )?;
+            } else {
+                let mut chunk = PackedRotChunk {
+                    start: 0,
+                    rows: 0,
+                    rot_buf: vec![0.0_f32; block_rows * n],
+                };
+                loop {
+                    let more = producer(&mut chunk);
+                    consumer(&mut chunk)?;
+                    if !more {
+                        break;
+                    }
+                }
             }
         }
+
+        let decode_secs = elapsed_nanos_to_secs(&decode_nanos);
+        let proj_secs = elapsed_nanos_to_secs(&proj_nanos);
+        let gpu_ok_chunks = gpu_ok_chunks.load(Ordering::Relaxed);
+        let gpu_fallback_chunks = gpu_fallback_chunks.load(Ordering::Relaxed);
         if stage_timing {
             let total_secs = total_t0.elapsed().as_secs_f64();
             let other_secs = (total_secs - decode_secs - proj_secs - assoc_secs).max(0.0_f64);
@@ -4065,7 +4179,7 @@ pub fn lmm_reml_assoc_packed_f32<'py>(
                     gpu_mode: &gpu_mode_str,
                     panel_mode: None,
                     io_async: false,
-                    gpu_async: false,
+                    gpu_async,
                     n,
                     m_scanned: m,
                     m_written: m,
@@ -4295,8 +4409,8 @@ pub fn lmm_reml_assoc_packed_f32_to_tsv<'py>(
 
     py.detach(move || -> PyResult<()> {
         let total_t0 = Instant::now();
-        let mut decode_secs = 0.0_f64;
-        let mut proj_secs = 0.0_f64;
+        let decode_nanos = AtomicU64::new(0);
+        let proj_nanos = AtomicU64::new(0);
         let mut assoc_secs = 0.0_f64;
         let mut tsv_secs = 0.0_f64;
 
@@ -4347,10 +4461,11 @@ pub fn lmm_reml_assoc_packed_f32_to_tsv<'py>(
             None
         };
         let gpu_resident_rows = gpu_resident_mat.as_ref().map(|(_, r)| *r).unwrap_or(0);
+        let gpu_async = lmm_gpu_async_enabled(gpu_rot.is_some());
         let mut gpu_luts_buf = Vec::<f32>::new();
         let mut gpu_ridx_buf = Vec::<u32>::new();
-        let mut gpu_ok_chunks = 0u64;
-        let mut gpu_fallback_chunks = 0u64;
+        let gpu_ok_chunks = AtomicU64::new(0);
+        let gpu_fallback_chunks = AtomicU64::new(0);
 
         let writer = AsyncTsvWriter::with_config(
             &out_tsv_path,
@@ -4371,7 +4486,6 @@ pub fn lmm_reml_assoc_packed_f32_to_tsv<'py>(
         } else {
             vec![0.0_f32; block_rows * n]
         };
-        let mut rot_buf = vec![0.0_f32; block_rows * n];
         let mut warm_state = RotatedRemlWarmStartState::new(n, p_cov);
         let mut out_block = vec![0.0_f64; block_rows * out_cols];
         let mut miss_block = vec![0usize; block_rows];
@@ -4400,13 +4514,52 @@ pub fn lmm_reml_assoc_packed_f32_to_tsv<'py>(
             );
         };
 
-        for row_start in (0..m).step_by(progress_block) {
-            let row_end = (row_start + progress_block).min(m);
-            let mut start = row_start;
-            while start < row_end {
-                let rows = (row_end - start).min(block_rows);
-                let rot_block = &mut rot_buf[..rows * n];
-
+        if m > 0 {
+            let mut next_progress_emit = progress_block.min(m);
+            let mut prod_start = 0usize;
+            let mut producer = |chunk: &mut PackedRotChunk| -> bool {
+                let start = prod_start;
+                let rows = (m - start).min(block_rows);
+                project_packed_lmm_block(
+                    start,
+                    rows,
+                    &mut chunk.rot_buf[..rows * n],
+                    &packed_flat,
+                    bytes_per_snp,
+                    row_flip,
+                    row_maf,
+                    row_idx.as_deref(),
+                    n_samples,
+                    n,
+                    gm,
+                    sample_identity,
+                    &sample_idx,
+                    excluded_sample_idx.as_deref(),
+                    sample_subset_plan,
+                    dense_subset_pos,
+                    &ut_flat,
+                    threads,
+                    pool.as_ref(),
+                    gpu_rot.as_ref(),
+                    gpu_resident_mat.as_ref(),
+                    &mut gpu_packed_buf,
+                    &mut gpu_luts_buf,
+                    &mut gpu_ridx_buf,
+                    &mut snp_buf,
+                    &gpu_ok_chunks,
+                    &gpu_fallback_chunks,
+                    &decode_nanos,
+                    &proj_nanos,
+                );
+                chunk.start = start;
+                chunk.rows = rows;
+                prod_start = start + rows;
+                prod_start < m
+            };
+            let mut consumer = |chunk: &mut PackedRotChunk| -> PyResult<()> {
+                let start = chunk.start;
+                let rows = chunk.rows;
+                let rot_block = &chunk.rot_buf[..rows * n];
                 let miss_sub = &mut miss_block[..rows];
                 fill_packed_missing_block(
                     miss_sub,
@@ -4420,190 +4573,6 @@ pub fn lmm_reml_assoc_packed_f32_to_tsv<'py>(
                     &sample_idx,
                     pool.as_ref(),
                 );
-
-                let mut gpu_done = false;
-                if let Some((ref ctx, ref rhs_ut)) = gpu_rot {
-                    let pt0 = Instant::now();
-                    let gpu_res = if let Some((ref mat, res_rows)) = gpu_resident_mat {
-                        if start < res_rows {
-                            let res_cnt = (res_rows - start).min(rows);
-                            let mut r = ctx.gemm_fwd_resident_slice_f32(
-                                mat,
-                                start,
-                                res_cnt,
-                                rhs_ut,
-                                &mut rot_block[..res_cnt * n],
-                            );
-                            if r.is_ok() && res_cnt < rows {
-                                let tail_start = start + res_cnt;
-                                let tail_rows = rows - res_cnt;
-                                let packed_slice = &packed_flat[tail_start * bytes_per_snp
-                                    ..(tail_start + tail_rows) * bytes_per_snp];
-                                r = crate::bed2bit_gpu::build_centered_additive_luts_f32(
-                                    packed_slice,
-                                    bytes_per_snp,
-                                    &row_flip[tail_start..tail_start + tail_rows],
-                                    &row_maf[tail_start..tail_start + tail_rows],
-                                    None,
-                                    0,
-                                    tail_rows,
-                                    n_samples,
-                                    sample_identity,
-                                    &sample_idx,
-                                    excluded_sample_idx.as_deref(),
-                                    &mut gpu_luts_buf,
-                                    &mut gpu_ridx_buf,
-                                )
-                                .and_then(|()| {
-                                    ctx.gemm_fwd_f32(
-                                        packed_slice,
-                                        bytes_per_snp,
-                                        None,
-                                        &gpu_luts_buf,
-                                        tail_rows,
-                                        n_samples,
-                                        rhs_ut,
-                                        &mut rot_block[res_cnt * n..rows * n],
-                                    )
-                                });
-                            }
-                            r
-                        } else {
-                            let packed_slice =
-                                &packed_flat[start * bytes_per_snp..(start + rows) * bytes_per_snp];
-                            crate::bed2bit_gpu::build_centered_additive_luts_f32(
-                                packed_slice,
-                                bytes_per_snp,
-                                &row_flip[start..start + rows],
-                                &row_maf[start..start + rows],
-                                None,
-                                0,
-                                rows,
-                                n_samples,
-                                sample_identity,
-                                &sample_idx,
-                                excluded_sample_idx.as_deref(),
-                                &mut gpu_luts_buf,
-                                &mut gpu_ridx_buf,
-                            )
-                            .and_then(|()| {
-                                ctx.gemm_fwd_f32(
-                                    packed_slice,
-                                    bytes_per_snp,
-                                    None,
-                                    &gpu_luts_buf,
-                                    rows,
-                                    n_samples,
-                                    rhs_ut,
-                                    rot_block,
-                                )
-                            })
-                        }
-                    } else {
-                        let packed_slice: &[u8] = if let Some(ridx) = row_idx.as_deref() {
-                            let dst = &mut gpu_packed_buf[..rows * bytes_per_snp];
-                            for (out_r, &src_r) in ridx[start..start + rows].iter().enumerate() {
-                                let src_off = src_r * bytes_per_snp;
-                                let dst_off = out_r * bytes_per_snp;
-                                dst[dst_off..dst_off + bytes_per_snp].copy_from_slice(
-                                    &packed_flat[src_off..src_off + bytes_per_snp],
-                                );
-                            }
-                            dst
-                        } else {
-                            &packed_flat[start * bytes_per_snp..(start + rows) * bytes_per_snp]
-                        };
-                        crate::bed2bit_gpu::build_centered_additive_luts_f32(
-                            packed_slice,
-                            bytes_per_snp,
-                            &row_flip[start..start + rows],
-                            &row_maf[start..start + rows],
-                            None,
-                            0,
-                            rows,
-                            n_samples,
-                            sample_identity,
-                            &sample_idx,
-                            excluded_sample_idx.as_deref(),
-                            &mut gpu_luts_buf,
-                            &mut gpu_ridx_buf,
-                        )
-                        .and_then(|()| {
-                            ctx.gemm_fwd_f32(
-                                packed_slice,
-                                bytes_per_snp,
-                                None,
-                                &gpu_luts_buf,
-                                rows,
-                                n_samples,
-                                rhs_ut,
-                                rot_block,
-                            )
-                        })
-                    };
-                    if gpu_res.is_ok() {
-                        proj_secs += pt0.elapsed().as_secs_f64();
-                        gpu_ok_chunks += 1;
-                        gpu_done = true;
-                    } else {
-                        gpu_fallback_chunks += 1;
-                    }
-                }
-                if !gpu_done {
-                    if snp_buf.len() < rows * n {
-                        snp_buf.resize(rows * n, 0.0_f32);
-                    }
-                    let snp_block = &mut snp_buf[..rows * n];
-                    let dt0 = Instant::now();
-                    decode_centered_block_packed_model_f32(
-                        &packed_flat,
-                        bytes_per_snp,
-                        row_flip,
-                        row_maf,
-                        row_idx.as_deref(),
-                        start,
-                        rows,
-                        n,
-                        gm,
-                        sample_identity,
-                        sample_subset_plan,
-                        dense_subset_pos,
-                        snp_block,
-                    );
-                    decode_secs += dt0.elapsed().as_secs_f64();
-
-                    let rotate_tile_rows = choose_rotate_tile_rows(
-                        rows,
-                        if threads > 0 {
-                            threads
-                        } else {
-                            rayon::current_num_threads()
-                        },
-                    );
-                    let pt0 = Instant::now();
-                    if let Some(tp) = &pool {
-                        tp.install(|| {
-                            rotate_snp_block_with_ut_parallel(
-                                snp_block,
-                                rows,
-                                n,
-                                &ut_flat,
-                                rot_block,
-                                rotate_tile_rows,
-                            );
-                        });
-                    } else {
-                        rotate_snp_block_with_ut_parallel(
-                            snp_block,
-                            rows,
-                            n,
-                            &ut_flat,
-                            rot_block,
-                            rotate_tile_rows,
-                        );
-                    }
-                    proj_secs += pt0.elapsed().as_secs_f64();
-                }
 
                 let out_sub = &mut out_block[..rows * out_cols];
                 let at0 = Instant::now();
@@ -4649,18 +4618,48 @@ pub fn lmm_reml_assoc_packed_f32_to_tsv<'py>(
                 send_text_buf(&writer, &mut text_buf).map_err(PyRuntimeError::new_err)?;
                 tsv_secs += tt0.elapsed().as_secs_f64();
 
-                start += rows;
-            }
+                let done = start + rows;
+                if done >= next_progress_emit {
+                    if let Some(cb) = progress_callback.as_ref() {
+                        Python::attach(|py2| -> PyResult<()> {
+                            py2.check_signals()?;
+                            cb.call1(py2, (done, m))?;
+                            Ok(())
+                        })?;
+                    } else {
+                        Python::attach(|py2| py2.check_signals())?;
+                    }
+                    next_progress_emit = (done / progress_block + 1)
+                        .saturating_mul(progress_block)
+                        .min(m);
+                }
+                Ok(())
+            };
 
-            if let Some(cb) = progress_callback.as_ref() {
-                let done = row_end;
-                Python::attach(|py2| -> PyResult<()> {
-                    py2.check_signals()?;
-                    cb.call1(py2, (done, m))?;
-                    Ok(())
-                })?;
+            if gpu_async {
+                crate::pipeline::run_double_buffer(
+                    2,
+                    || PackedRotChunk {
+                        start: 0,
+                        rows: 0,
+                        rot_buf: vec![0.0_f32; block_rows * n],
+                    },
+                    producer,
+                    consumer,
+                )?;
             } else {
-                Python::attach(|py2| py2.check_signals())?;
+                let mut chunk = PackedRotChunk {
+                    start: 0,
+                    rows: 0,
+                    rot_buf: vec![0.0_f32; block_rows * n],
+                };
+                loop {
+                    let more = producer(&mut chunk);
+                    consumer(&mut chunk)?;
+                    if !more {
+                        break;
+                    }
+                }
             }
         }
 
@@ -4669,6 +4668,10 @@ pub fn lmm_reml_assoc_packed_f32_to_tsv<'py>(
         tsv_secs += wt0.elapsed().as_secs_f64();
         writer_result?;
 
+        let decode_secs = elapsed_nanos_to_secs(&decode_nanos);
+        let proj_secs = elapsed_nanos_to_secs(&proj_nanos);
+        let gpu_ok_chunks = gpu_ok_chunks.load(Ordering::Relaxed);
+        let gpu_fallback_chunks = gpu_fallback_chunks.load(Ordering::Relaxed);
         if stage_timing {
             let total_secs = total_t0.elapsed().as_secs_f64();
             let other_secs =
@@ -4720,7 +4723,7 @@ pub fn lmm_reml_assoc_packed_f32_to_tsv<'py>(
                     gpu_mode: &gpu_mode_str,
                     panel_mode: None,
                     io_async: false,
-                    gpu_async: false,
+                    gpu_async,
                     n,
                     m_scanned: m,
                     m_written: m,

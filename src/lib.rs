@@ -216,9 +216,8 @@ use farmcpu::farmcpu_packed_to_tsv;
 use fst::fst_bed_window_to_tsv;
 use fvlmm::{
     fvlmm_assoc_bed_to_tsv_f32, fvlmm_assoc_chunk_f32, fvlmm_assoc_chunk_from_snp_f32,
-    fvlmm_assoc_chunk_from_snp_to_tsv_f32, fvlmm_assoc_chunk_from_snp_with_cache_f32,
-    fvlmm_assoc_chunk_with_cache_f32, fvlmm_assoc_packed_f32_to_tsv, fvlmm_assoc_prepare_cache_f32,
-    FvLmmAssocCache,
+    fvlmm_assoc_chunk_from_snp_with_cache_f32,
+    fvlmm_assoc_chunk_with_cache_f32, fvlmm_assoc_prepare_cache_f32, FvLmmAssocCache,
 };
 
 use garfield::{
@@ -242,7 +241,7 @@ use gfreader::{
     VcfChunkReader,
 };
 use glm::{
-    lm_block_assoc_f32, lm_block_assoc_packed, lm_block_assoc_packed_to_tsv, lm_pgen_to_tsv_f32,
+    lm_block_assoc_f32, lm_block_assoc_packed, lm_pgen_to_tsv_f32,
     lm_stream_bed_segments_compact_to_tsv, lm_stream_bed_to_tsv,
 };
 use gmerge::{convert_genotypes, merge_genotypes, PyConvertStats, PyMergeStats};
@@ -273,9 +272,7 @@ use gs_ml::{
 use gstats::{
     gstats_bed_individual_stats, gstats_bed_joint_stats, gstats_bed_ldscore, gstats_bed_site_stats,
 };
-use gwas_unified::{
-    gwas_packed_unified_to_tsv, gwas_trait_model_dispatch_v2, gwas_trait_model_schedule,
-};
+use gwas_unified::{gwas_trait_model_dispatch_v2, gwas_trait_model_schedule};
 
 use gwriter::{HmpStreamWriter, PgenStreamWriter, PlinkStreamWriter, VcfStreamWriter};
 use he::{he_pcg_bed, he_pcg_bed_batch};
@@ -293,9 +290,8 @@ use ld::{
 use lm_trait::{lm_trait_assoc_bed_matrix_to_tsv, lm_trait_assoc_bed_to_tsv};
 use lmm::{
     lmm_assoc_chunk_f32, lmm_assoc_chunk_from_snp_f32, lmm_reml_assoc_bed_to_tsv_f32,
-    lmm_reml_assoc_packed_f32, lmm_reml_assoc_packed_f32_to_tsv, lmm_reml_chunk_f32,
-    lmm_reml_chunk_from_snp_f32, lmm_reml_lmm2_assoc_bed_to_tsv_f32,
-    lmm_reml_lmm2_chunk_from_snp_f32,
+    lmm_reml_assoc_packed_f32, lmm_reml_chunk_f32, lmm_reml_chunk_from_snp_f32,
+    lmm_reml_lmm2_assoc_bed_to_tsv_f32, lmm_reml_lmm2_chunk_from_snp_f32,
 };
 use mixed_ld::fvlmm_effective_ld_spectral_f64;
 use mkblup::{
@@ -816,7 +812,7 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(lm_trait_assoc_bed_matrix_to_tsv, m)?)?;
     m.add_function(wrap_pyfunction!(lm_stream_bed_segments_compact_to_tsv, m)?)?;
     m.add_function(wrap_pyfunction!(lm_block_assoc_packed, m)?)?;
-    m.add_function(wrap_pyfunction!(lm_block_assoc_packed_to_tsv, m)?)?;
+
     m.add_function(wrap_pyfunction!(bed_packed_row_flip_mask, m)?)?;
     m.add_function(wrap_pyfunction!(bed_packed_decode_rows_f32, m)?)?;
     m.add_function(wrap_pyfunction!(bed_decode_rows_f32_from_meta, m)?)?;
@@ -972,7 +968,7 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(farmcpu_packed_to_tsv, m)?)?;
     m.add_function(wrap_pyfunction!(gwas_memload_register, m)?)?;
     m.add_function(wrap_pyfunction!(gwas_memload_clear, m)?)?;
-    m.add_function(wrap_pyfunction!(gwas_packed_unified_to_tsv, m)?)?;
+
     m.add_function(wrap_pyfunction!(gwas_trait_model_dispatch_v2, m)?)?;
     m.add_function(wrap_pyfunction!(gwas_trait_model_schedule, m)?)?;
     m.add_function(wrap_pyfunction!(lmm_reml_null_f32, m)?)?;
@@ -990,7 +986,6 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fvlmm_assoc_chunk_f32, m)?)?;
     m.add_function(wrap_pyfunction!(fvlmm_assoc_chunk_with_cache_f32, m)?)?;
     m.add_function(wrap_pyfunction!(fvlmm_assoc_chunk_from_snp_f32, m)?)?;
-    m.add_function(wrap_pyfunction!(fvlmm_assoc_chunk_from_snp_to_tsv_f32, m)?)?;
     m.add_function(wrap_pyfunction!(fvlmm_assoc_bed_to_tsv_f32, m)?)?;
     m.add_function(wrap_pyfunction!(fvlmm_assoc_prepare_cache_f32, m)?)?;
     m.add_function(wrap_pyfunction!(
@@ -1003,8 +998,7 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(lmm_reml_assoc_bed_to_tsv_f32, m)?)?;
     m.add_function(wrap_pyfunction!(lmm_reml_lmm2_assoc_bed_to_tsv_f32, m)?)?;
     m.add_function(wrap_pyfunction!(lmm_reml_assoc_packed_f32, m)?)?;
-    m.add_function(wrap_pyfunction!(lmm_reml_assoc_packed_f32_to_tsv, m)?)?;
-    m.add_function(wrap_pyfunction!(fvlmm_assoc_packed_f32_to_tsv, m)?)?;
+
     m.add_function(wrap_pyfunction!(hgwas_inspect_jhibd, m)?)?;
     m.add_function(wrap_pyfunction!(hgwas_grm_from_jhibd_f64, m)?)?;
     m.add_function(wrap_pyfunction!(hgwas_scan_jhibd_to_tsv_f64, m)?)?;

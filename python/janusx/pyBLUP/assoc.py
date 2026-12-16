@@ -361,7 +361,6 @@ _OPTIONAL_NATIVE = load_optional_native_symbols(
         "lmm_assoc_chunk_from_snp_f32",
         "fvlmm_assoc_chunk_f32",
         "fvlmm_assoc_chunk_from_snp_f32",
-        "fvlmm_assoc_chunk_from_snp_to_tsv_f32",
         "fvlmm_assoc_bed_to_tsv_f32",
         "fvlmm_assoc_prepare_cache_f32",
         "fvlmm_assoc_chunk_with_cache_f32",
@@ -376,9 +375,6 @@ _lmm_assoc_chunk_from_snp_f32 = _OPTIONAL_NATIVE["lmm_assoc_chunk_from_snp_f32"]
 _fvlmm_assoc_chunk_f32 = _OPTIONAL_NATIVE["fvlmm_assoc_chunk_f32"]
 _fvlmm_assoc_chunk_from_snp_f32 = _OPTIONAL_NATIVE[
     "fvlmm_assoc_chunk_from_snp_f32"
-]
-_fvlmm_assoc_chunk_from_snp_to_tsv_f32 = _OPTIONAL_NATIVE[
-    "fvlmm_assoc_chunk_from_snp_to_tsv_f32"
 ]
 _fvlmm_assoc_bed_to_tsv_f32 = _OPTIONAL_NATIVE["fvlmm_assoc_bed_to_tsv_f32"]
 _fvlmm_assoc_prepare_cache_f32 = _OPTIONAL_NATIVE["fvlmm_assoc_prepare_cache_f32"]

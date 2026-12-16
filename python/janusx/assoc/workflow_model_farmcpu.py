@@ -56,7 +56,6 @@ from .workflow import (
     _make_deferred_bim_metadata,
     _read_id_file,
     _resolve_trait_iter,
-    _resolve_ref_alt_columns,
     _replace_file_with_retry,
     _resolve_file_input_matrix,
     _rich_success,
@@ -280,20 +279,6 @@ def _normalize_packed_ctx_for_farmcpu_cache(
         "n_samples": packed_n,
         "source_prefix": packed_obj.get("source_prefix"),
     }
-
-def prepare_qk_and_filter(
-    geno: np.ndarray,
-    ref_alt: pd.DataFrame,
-    maf_threshold: float,
-    max_missing_rate: float,
-    logger,
-):
-    """
-    Legacy Python QK path is disabled in Rust-only GWAS mode.
-    """
-    raise RuntimeError(
-        "prepare_qk_and_filter (Python QK fallback) is disabled in Rust-only GWAS mode."
-    )
 
 
 def build_qmatrix_farmcpu(
@@ -1550,18 +1535,6 @@ def run_farmcpu_fullmem(
                 if not bed_prefix_meta:
                     raise ValueError("FarmCPU packed Rust path requires a non-empty PLINK bed_prefix for BIM metadata.")
 
-                fallback_meta_cols: Union[tuple[list[str], list[int], list[str], list[str], list[str]], None] = None
-
-                def _resolve_meta_columns_for_fallback() -> tuple[list[str], list[int], list[str], list[str], list[str]]:
-                    nonlocal fallback_meta_cols
-                    if fallback_meta_cols is None:
-                        fallback_meta_cols = _resolve_ref_alt_columns(
-                            ref_alt,
-                            expected_rows=meta_rows,
-                            prefix=str(bed_prefix_meta),
-                            row_indices=source_row_idx_arr,
-                        )
-                    return fallback_meta_cols
 
                 def _compact_packed_for_metadata_alignment() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
                     row_idx_local = np.ascontiguousarray(
@@ -1677,93 +1650,7 @@ def run_farmcpu_fullmem(
                             rust_stage1_secs,
                             rust_stage2_secs,
                         ) = _parse_farmcpu_rust_tsv_result(rust_result)
-                elif hasattr(jxrs, "gwas_packed_unified_to_tsv"):
-                    jobs = [
-                        {
-                            "model": "farmcpu",
-                            "trait": str(phename),
-                            "out_tsv": str(tmp_tsv),
-                            "y": np.ascontiguousarray(p_sub, dtype=np.float64).reshape(-1),
-                            "x_cov": np.ascontiguousarray(q_sub, dtype=np.float64),
-                            "sample_indices": sample_idx_use,
-                            "threshold": float(farm_threshold),
-                            "max_iter": int(farm_iter),
-                            "qtn_bound": farm_qtn_bound,
-                            "nbin": int(farm_nbin),
-                            "szbin": [float(x) for x in farm_szbin],
-                            "raw": True,
-                            "skip_main_scan": bool(skip_stage1_main_scan),
-                            "pseudo_tsv": str(pseudo_tsv_hint),
-                            "stage1_progress_callback": _farmcpu_stage1_progress,
-                            "scan_progress_callback": (None if skip_stage1_main_scan else _farmcpu_scan_progress),
-                        }
-                    ]
-                    chrom_col, pos_col, snp_col, allele0_col, allele1_col = _resolve_meta_columns_for_fallback()
-                    try:
-                        _res = jxrs.gwas_packed_unified_to_tsv(
-                            jobs,
-                            packed_arr,
-                            int(packed_payload["n_samples"]),
-                            row_flip_arr,
-                            maf_arr,
-                            miss_arr,
-                            chrom_col,
-                            pos_col,
-                            snp_col,
-                            allele0_col,
-                            allele1_col,
-                            int(max(1, int(getattr(args, "chunksize", 10000)))),
-                            int(args.thread),
-                            None,
-                            int(max(1, int(getattr(args, "chunksize", 10000)))),
-                            row_indices=row_idx_arr,
-                            bed_prefix=bed_prefix_meta,
-                        )
-                    except Exception as ex:
-                        msg = str(ex)
-                        compact_retry_candidate = (
-                            ("metadata length mismatch" in msg or "row metadata length mismatch" in msg or "row_indices[" in msg)
-                            and int(packed_rows) != int(meta_rows)
-                            and int(row_idx_arr.shape[0]) == int(meta_rows)
-                        )
-                        can_retry_compact = bool(
-                            compact_retry_candidate and _farmcpu_compact_retry_enabled()
-                        )
-                        if not can_retry_compact:
-                            if compact_retry_candidate:
-                                raise RuntimeError(
-                                    f"{msg} (FarmCPU compact packed retry is disabled to avoid duplicating the full BED payload; "
-                                    "set JX_FARMCPU_COMPACT_RETRY=1 to restore the old fallback.)"
-                                ) from ex
-                            raise
-                        packed_compact, row_flip_compact, maf_compact = _compact_packed_for_metadata_alignment()
-                        _res = jxrs.gwas_packed_unified_to_tsv(
-                            jobs,
-                            packed_compact,
-                            int(packed_payload["n_samples"]),
-                            row_flip_compact,
-                            maf_compact,
-                            miss_arr,
-                            chrom_col,
-                            pos_col,
-                            snp_col,
-                            allele0_col,
-                            allele1_col,
-                            int(max(1, int(getattr(args, "chunksize", 10000)))),
-                            int(args.thread),
-                            None,
-                            int(max(1, int(getattr(args, "chunksize", 10000)))),
-                            row_indices=None,
-                            bed_prefix=None,
-                        )
-                    r0 = _res[0]
-                    n_pseudo_qtn = int(r0.get("qtn_count", 0))
-                    rust_qtn_written = int(r0.get("pseudo_rows", 0))
-                    _m_written = int(r0.get("written_rows", 0))
-                    if "stage1_time_s" in r0:
-                        rust_stage1_secs = float(r0.get("stage1_time_s", 0.0))
-                    if "stage2_time_s" in r0:
-                        rust_stage2_secs = float(r0.get("stage2_time_s", 0.0))
+
                 else:
                     raise RuntimeError(
                         "Rust FarmCPU controller is unavailable: expected farmcpu_packed_to_tsv."
@@ -1860,8 +1747,7 @@ def run_farmcpu_fullmem(
             _close_farm_stage1(force_fill=False)
             _close_farm_scan(force_fill=False)
             raise RuntimeError(
-                "FarmCPU requires the Rust packed controller (`farmcpu_packed_to_tsv` "
-                "or `gwas_packed_unified_to_tsv`). Dense/Python fallback has been removed."
+                "FarmCPU requires the Rust packed controller (`farmcpu_packed_to_tsv`). Dense/Python fallback has been removed."
             )
 
         name_source = str(gfile)

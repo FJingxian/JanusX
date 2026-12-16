@@ -6607,20 +6607,8 @@ def prepare_memmap_filtered_bed_for_gwas(*args, **kwargs):
     from janusx.assoc.workflow_model_packed import prepare_memmap_filtered_bed_for_gwas as _impl
     return _impl(*args, **kwargs)
 
-def run_fvlmm_packed_fullrank(*args, **kwargs):
-    from janusx.assoc.workflow_model_packed import run_fvlmm_packed_fullrank as _impl
-    return _impl(*args, **kwargs)
-
-def run_lm_packed_fullrank(*args, **kwargs):
-    from janusx.assoc.workflow_model_packed import run_lm_packed_fullrank as _impl
-    return _impl(*args, **kwargs)
-
 def run_lm_stream_bed_single_entry(*args, **kwargs):
     from janusx.assoc.workflow_model_packed import run_lm_stream_bed_single_entry as _impl
-    return _impl(*args, **kwargs)
-
-def run_lmm_packed_fullrank(*args, **kwargs):
-    from janusx.assoc.workflow_model_packed import run_lmm_packed_fullrank as _impl
     return _impl(*args, **kwargs)
 
 def run_algwas_packed_fullrank(*args, **kwargs):
@@ -6663,9 +6651,6 @@ def run_chunked_gwas_ibd(*args, **kwargs):
     from janusx.assoc.workflow_model_stream import run_chunked_gwas_ibd as _impl
     return _impl(*args, **kwargs)
 
-def prepare_qk_and_filter(*args, **kwargs):
-    from janusx.assoc.workflow_model_farmcpu import prepare_qk_and_filter as _impl
-    return _impl(*args, **kwargs)
 
 
 def build_qmatrix_farmcpu(*args, **kwargs):

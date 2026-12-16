@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::bedmath::packed_row_missing_count_selected;
 use crate::blas::{
     cblas_sgemm_dispatch, rust_sgemm_backend_tag, BlasThreadGuard, CblasInt, CBLAS_NO_TRANS,
     CBLAS_ROW_MAJOR, CBLAS_TRANS,
@@ -803,56 +802,5 @@ pub(crate) fn missing_rate_from_count(v: usize, n_samples: usize) -> f32 {
         0.0_f32
     } else {
         (v as f32) / (n_samples as f32)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn fill_packed_missing_block(
-    miss_sub: &mut [usize],
-    sample_identity: bool,
-    row_missing: &[f32],
-    row_idx: Option<&[usize]>,
-    start: usize,
-    packed_flat: &[u8],
-    bytes_per_snp: usize,
-    n_samples: usize,
-    sample_idx: &[usize],
-    pool: Option<&Arc<rayon::ThreadPool>>,
-) {
-    if sample_identity {
-        if let Some(tp) = pool {
-            tp.install(|| {
-                miss_sub.par_iter_mut().enumerate().for_each(|(off, dst)| {
-                    let idx = start + off;
-                    // row_missing is aligned to the active/output row order; only packed
-                    // row fetches should use row_idx indirection.
-                    *dst = missing_count_from_rate(row_missing[idx], n_samples);
-                });
-            });
-        } else {
-            miss_sub.iter_mut().enumerate().for_each(|(off, dst)| {
-                let idx = start + off;
-                *dst = missing_count_from_rate(row_missing[idx], n_samples);
-            });
-        }
-        return;
-    }
-
-    if let Some(tp) = pool {
-        tp.install(|| {
-            miss_sub.par_iter_mut().enumerate().for_each(|(off, dst)| {
-                let idx = start + off;
-                let src_row = row_idx.map(|v| v[idx]).unwrap_or(idx);
-                let row = &packed_flat[src_row * bytes_per_snp..(src_row + 1) * bytes_per_snp];
-                *dst = packed_row_missing_count_selected(row, n_samples, sample_idx);
-            });
-        });
-    } else {
-        miss_sub.iter_mut().enumerate().for_each(|(off, dst)| {
-            let idx = start + off;
-            let src_row = row_idx.map(|v| v[idx]).unwrap_or(idx);
-            let row = &packed_flat[src_row * bytes_per_snp..(src_row + 1) * bytes_per_snp];
-            *dst = packed_row_missing_count_selected(row, n_samples, sample_idx);
-        });
     }
 }

@@ -7,7 +7,6 @@ Packed single-entry GWAS routes are no longer maintained here for LM/LMM/LMM2/Fv
 from __future__ import annotations
 
 import concurrent.futures as cf
-import io
 import logging
 import os
 import time
@@ -64,7 +63,6 @@ from .workflow import (
 from .workflow_ui import _GwasProgressLog
 
 _WARNED_BED_MMAP_LIMIT_LEGACY = False
-_WARNED_BED_PREPARED_SNPS_ONLY_LEGACY = False
 
 
 _GWAS_STREAM_MODEL_LABELS = {
@@ -335,60 +333,6 @@ def _resolve_stream_chunk_snp_names(sites: list[object]) -> list[str]:
     return snp_chunk
 
 
-def _chisq_from_gwas_results(results: np.ndarray) -> np.ndarray:
-    """Return the chi-square statistic aligned with GWAS TSV output semantics."""
-    res = np.asarray(results, dtype=np.float64)
-    chisq = np.full((int(res.shape[0]),), np.nan, dtype=np.float64)
-    if res.ndim != 2 or res.shape[1] < 2:
-        return chisq
-
-    beta = np.asarray(res[:, 0], dtype=np.float64)
-    se = np.asarray(res[:, 1], dtype=np.float64)
-    valid_wald = np.isfinite(beta) & np.isfinite(se) & (se > 0.0)
-    if np.any(valid_wald):
-        z = beta[valid_wald] / se[valid_wald]
-        chisq[valid_wald] = np.square(z)
-    return chisq
-
-
-def _gwas_result_header_and_extra_cols(res: np.ndarray) -> tuple[str, list[np.ndarray], int]:
-    arr = np.asarray(res, dtype=np.float64)
-    if arr.ndim != 2 or arr.shape[1] < 3:
-        raise ValueError(f"Unexpected GWAS result shape: {arr.shape}")
-    result_cols = int(arr.shape[1])
-    header = "chrom\tpos\tsnp\tallele0\tallele1\taf\tmiss\tbeta\tse\tchisq\tpwald"
-    extras: list[np.ndarray] = []
-    if result_cols == 6:
-        header += "\tlambda\tml\tplrt"
-        extras = [
-            np.char.mod("%.6e", arr[:, 3]),
-            np.char.mod("%.6e", arr[:, 4]),
-            np.char.mod("%.4e", arr[:, 5]),
-        ]
-    elif result_cols == 4:
-        header += "\tplrt"
-        extras = [np.char.mod("%.4e", arr[:, 3])]
-    elif result_cols != 3:
-        raise ValueError(
-            f"Unsupported GWAS result column count: {result_cols} (expected 3, 4, or 6)."
-        )
-    return header, extras, result_cols
-
-
-def _format_chisq_scalar(value: float) -> str:
-    if np.isnan(value):
-        return "NaN"
-    if np.isposinf(value):
-        return "inf"
-    if np.isneginf(value):
-        return "-inf"
-    return f"{float(value):.4e}"
-
-
-def _format_chisq_output(values: np.ndarray) -> np.ndarray:
-    arr = np.asarray(values, dtype=np.float64).reshape(-1)
-    return np.asarray([_format_chisq_scalar(v) for v in arr], dtype=object)
-
 
 def _new_bed_chunk_reader_for_stream(
     *,
@@ -489,52 +433,6 @@ def _new_bed_chunk_reader_from_meta_for_stream(
         kwargs["mmap_window_mb"] = int(max(1, int(mmap_window_mb)))
     return jxrs.BedChunkReaderFromMeta(**kwargs)
 
-
-def _bed_next_chunk_prepared_compat(
-    *,
-    bed_reader: object,
-    chunk_size: int,
-    coding: str,
-    snps_only: bool,
-    logger: logging.Logger,
-) -> tuple[object, bool]:
-    """
-    Call BedChunkReader.next_chunk_prepared with snps_only (strict Rust-only).
-
-    Returns (out, False). The second value is kept for API compatibility.
-    """
-    global _WARNED_BED_PREPARED_SNPS_ONLY_LEGACY
-    try:
-        out = bed_reader.next_chunk_prepared(
-            int(chunk_size),
-            coding=str(coding),
-            snps_only=bool(snps_only),
-        )
-        return out, False
-    except TypeError as ex:
-        msg = str(ex).lower()
-        kw_err = ("snps_only" in msg) and (
-            "unexpected keyword argument" in msg
-            or "got an unexpected keyword argument" in msg
-        )
-        if kw_err:
-            raise RuntimeError(
-                "Rust-only GWAS mode requires BedChunkReader.next_chunk_prepared(..., snps_only=...). "
-                "Rebuild/reinstall JanusX extension."
-            ) from ex
-        raise
-
-
-def _filter_snps_only_chunk_python_fallback(
-    *,
-    geno_center: np.ndarray,
-    maf_chunk: np.ndarray,
-    sites: list[object],
-) -> tuple[np.ndarray, np.ndarray, list[object]]:
-    """Reject the obsolete BED-side Python filtering compatibility path."""
-    raise RuntimeError(
-        "Rust-only GWAS mode disables Python snps_only chunk fallback."
-    )
 
 
 def run_chunked_gwas_ibd(
@@ -1020,18 +918,9 @@ def run_chunked_gwas_lmm_lm(
     )
     fvlmm_has_dedicated_bed_fastpath = bool(
         bed_prefix is not None
-        and (
-            (
-                not bool(bimranges)
-                and hasattr(jxrs, "fvlmm_assoc_chunk_from_snp_to_tsv_f32")
-                and os.environ.get("JX_DISABLE_FVLMM_TSV_FASTPATH") != "1"
-            )
-            or (
-                (not bool(bimranges) or trait_prepared_meta is not None or fvlmm_range_fused)
-                and hasattr(jxrs, "fvlmm_assoc_bed_to_tsv_f32")
-                and os.environ.get("JX_DISABLE_FVLMM_UNIFIED") != "1"
-            )
-        )
+        and (not bool(bimranges) or trait_prepared_meta is not None or fvlmm_range_fused)
+        and hasattr(jxrs, "fvlmm_assoc_bed_to_tsv_f32")
+        and os.environ.get("JX_DISABLE_FVLMM_UNIFIED") != "1"
     )
     if model_key == "fvlmm" and fvlmm_has_dedicated_bed_fastpath:
         _log_file_only(
@@ -1282,56 +1171,7 @@ def run_chunked_gwas_lmm_lm(
         chunk_seq = 0
         interrupted = False
 
-        class _ChunkBatchWriter:
-            """
-            Lightweight batch writer for GWAS TSV rows.
-            Buffers multiple chunks and flushes in one file append call.
-            """
-
-            def __init__(self, path: str, *, batch_chunks: int = 8) -> None:
-                self.path = str(path)
-                self.batch_chunks = max(1, int(batch_chunks))
-                self._parts: list[str] = []
-                self._result_cols: Optional[int] = None
-                self._wrote_header = False
-                self.rows_written = 0
-
-            def append(self, text: str, *, result_cols: int, rows: int) -> None:
-                n_rows = int(rows)
-                if n_rows <= 0:
-                    return
-                rc = int(result_cols)
-                if self._result_cols is None:
-                    self._result_cols = rc
-                elif self._result_cols != rc:
-                    raise ValueError(
-                        "Inconsistent result columns across chunks while writing GWAS TSV."
-                    )
-                self._parts.append(str(text))
-                self.rows_written += n_rows
-                if len(self._parts) >= self.batch_chunks:
-                    self.flush()
-
-            def flush(self) -> None:
-                if len(self._parts) == 0:
-                    return
-                mode = "a" if self._wrote_header else "w"
-                with open(self.path, mode, encoding="utf-8", newline="") as fh:
-                    if not self._wrote_header:
-                        header, _extras, _result_cols = _gwas_result_header_and_extra_cols(
-                            np.zeros((1, int(self._result_cols or 3)), dtype=np.float64)
-                        )
-                        fh.write(header + "\n")
-                        self._wrote_header = True
-                    fh.write("".join(self._parts))
-                self._parts.clear()
-
-            @property
-            def wrote_header(self) -> bool:
-                return bool(self._wrote_header)
-
-        use_rust_assoc_writer = bool(hasattr(jxrs, "GwasAssocTsvWriter"))
-        if not use_rust_assoc_writer:
+        if not hasattr(jxrs, "GwasAssocTsvWriter"):
             raise RuntimeError(
                 "Rust-only GWAS mode requires GwasAssocTsvWriter symbol. "
                 "Rebuild/reinstall JanusX extension."
@@ -1341,15 +1181,6 @@ def run_chunked_gwas_lmm_lm(
             genetic_model=str(genetic_model),
         )
         writer_closed = False
-
-        _use_fvlmm_tsv_fastpath = (
-            str(effective_model_key).lower() == "fvlmm"
-            and not bool(bimranges)
-            and hasattr(jxrs, "fvlmm_assoc_chunk_from_snp_to_tsv_f32")
-            and use_rust_assoc_writer
-            and hasattr(writer, "append_text")
-            and os.environ.get("JX_DISABLE_FVLMM_TSV_FASTPATH") != "1"
-        )
 
         _use_fvlmm_unified = (
             str(effective_model_key).lower() == "fvlmm"
@@ -1370,48 +1201,6 @@ def run_chunked_gwas_lmm_lm(
             and os.environ.get("JX_DISABLE_LMM2_UNIFIED") != "1"
         )
 
-        def _format_chunk_tsv_text(
-            results: np.ndarray,
-            info_chunk: list[tuple[str, int, str, str]],
-            snp_chunk: list[str],
-            maf_chunk: np.ndarray,
-            miss_chunk: np.ndarray,
-        ) -> tuple[str, int, int]:
-            if len(info_chunk) == 0:
-                return "", int(np.asarray(results).shape[1]), 0
-            if len(snp_chunk) != len(info_chunk):
-                raise ValueError(
-                    "SNP metadata length mismatch while formatting GWAS chunk."
-                )
-
-            chroms, poss, allele0, allele1 = zip(*info_chunk)
-            allele0_list = list(allele0)
-            allele1_list = list(allele1)
-            res = np.asarray(results, dtype=np.float64)
-            chisq = _chisq_from_gwas_results(res)
-            _header, extra_cols, result_cols = _gwas_result_header_and_extra_cols(res)
-            cols = [
-                np.asarray(chroms, dtype=object),
-                np.asarray(poss, dtype=np.int64).astype(str),
-                np.asarray(snp_chunk, dtype=object),
-                np.asarray(allele0_list, dtype=object),
-                np.asarray(allele1_list, dtype=object),
-                np.char.mod("%.4f", np.asarray(maf_chunk, dtype=np.float64)),
-                np.char.mod(
-                    "%.4f",
-                    np.asarray(miss_chunk, dtype=np.float64),
-                ),
-                np.char.mod("%.4f", res[:, 0]),
-                np.char.mod("%.4f", res[:, 1]),
-                _format_chisq_output(chisq),
-                np.char.mod("%.4e", res[:, 2]),
-            ]
-            cols.extend(extra_cols)
-            rows = np.column_stack(cols)
-            text = "\n".join("\t".join(map(str, row)) for row in rows)
-            if text:
-                text += "\n"
-            return text, result_cols, int(rows.shape[0])
 
         def _drain_completed(*, wait_for_one: bool) -> None:
             nonlocal done_snps, peak_rss, pbar, scan_warmup_active, scan_warmup_task
@@ -1431,23 +1220,13 @@ def run_chunked_gwas_lmm_lm(
             for seq in done_seq:
                 fut, m_chunk, meta_chunk, snp_chunk, maf_chunk, miss_chunk = inflight.pop(seq)
                 results = fut.result()
-                if use_rust_assoc_writer:
-                    writer.write_chunk(
-                        meta_chunk,
-                        snp_chunk,
-                        np.asarray(maf_chunk, dtype=np.float32),
-                        np.asarray(miss_chunk, dtype=np.float32),
-                        np.ascontiguousarray(results, dtype=np.float64),
-                    )
-                else:
-                    chunk_text, result_cols, n_rows = _format_chunk_tsv_text(
-                        results,
-                        meta_chunk,
-                        snp_chunk,
-                        maf_chunk,
-                        miss_chunk,
-                    )
-                    writer.append(chunk_text, result_cols=result_cols, rows=n_rows)
+                writer.write_chunk(
+                    meta_chunk,
+                    snp_chunk,
+                    np.asarray(maf_chunk, dtype=np.float32),
+                    np.asarray(miss_chunk, dtype=np.float32),
+                    np.ascontiguousarray(results, dtype=np.float64),
+                )
                 done_snps += int(m_chunk)
                 if pbar is None:
                     if scan_warmup_active and scan_warmup_task is not None:
@@ -1876,12 +1655,10 @@ def run_chunked_gwas_lmm_lm(
                             "Rust-only GWAS scan requires BedChunkReader.next_chunk_prepared."
                         )
                     while True:
-                        out, legacy_snps_only = _bed_next_chunk_prepared_compat(
-                            bed_reader=bed_reader,
-                            chunk_size=int(model_chunk_size),
+                        out = bed_reader.next_chunk_prepared(
+                            int(model_chunk_size),
                             coding=str(genetic_model),
                             snps_only=bool(snps_only),
-                            logger=logger,
                         )
                         if out is None:
                             break
@@ -1892,13 +1669,6 @@ def run_chunked_gwas_lmm_lm(
                         )
                         maf_chunk = np.asarray(maf_chunk_raw, dtype=np.float32).reshape(-1)
                         miss_chunk = np.asarray(miss_chunk_raw, dtype=np.float32).reshape(-1)
-                        if legacy_snps_only and bool(snps_only):
-                            geno_center, maf_chunk, sites = _filter_snps_only_chunk_python_fallback(
-                                geno_center=geno_center,
-                                maf_chunk=maf_chunk,
-                                sites=sites,
-                            )
-                            miss_chunk = miss_chunk[: int(maf_chunk.shape[0])]
 
                         m_chunk = int(geno_center.shape[0])
                         if m_chunk == 0:
@@ -1909,74 +1679,26 @@ def run_chunked_gwas_lmm_lm(
                         snp_chunk = _resolve_stream_chunk_snp_names(list(sites))
                         n_used = int(geno_center.shape[1])
                         miss_rate_chunk = _missing_rate_chunk(miss_chunk, n_used)
-                        meta_chunk: object
-                        if use_rust_assoc_writer:
-                            meta_chunk = sites
-                        else:
-                            raise RuntimeError("Rust-only GWAS mode requires Rust TSV writer path.")
+                        meta_chunk: object = sites
 
-                        if _use_fvlmm_tsv_fastpath:
-                            # All-Rust pipeline: rotate + assoc + TSV formatting in one call.
-                            # No ThreadPoolExecutor — internal BLAS + Rayon threads provide parallelism.
-                            chroms = [s.chrom for s in sites]
-                            poss = [s.pos for s in sites]
-                            allele0s = [s.ref_allele for s in sites]
-                            allele1s = [s.alt_allele for s in sites]
-                            blocks, n_rows = jxrs.fvlmm_assoc_chunk_from_snp_to_tsv_f32(
-                                np.ascontiguousarray(mod.S, dtype=np.float64),
-                                np.ascontiguousarray(mod.Xcov, dtype=np.float64),
-                                np.ascontiguousarray(mod.y, dtype=np.float64).ravel(),
-                                float(np.log10(float(mod.lbd_null))),
-                                geno_center,
-                                np.ascontiguousarray(mod.Dh, dtype=np.float32),
-                                chroms,
-                                poss,
-                                snp_chunk,
-                                allele0s,
-                                allele1s,
-                                np.asarray(maf_chunk, dtype=np.float32).ravel().tolist(),
-                                np.asarray(miss_rate_chunk, dtype=np.float32).ravel().tolist(),
-                                threads=scan_threads,
-                                nullml=None,
-                            )
-                            if blocks is not None and len(blocks) > 0:
-                                block0 = blocks[0]
-                                if isinstance(block0, memoryview):
-                                    block0 = bytes(block0)
-                                writer.append_text(
-                                    block0.decode("utf-8") if isinstance(block0, bytes) else block0,
-                                    has_plrt=False,
-                                    rows=int(n_rows),
-                                )
-                                for blk in blocks[1:]:
-                                    if isinstance(blk, memoryview):
-                                        blk = bytes(blk)
-                                    writer.send_block(blk if isinstance(blk, bytes) else blk.encode("utf-8"))
-                            done_snps += int(m_chunk)
-                            mem_info = process.memory_info()
-                            peak_rss = max(peak_rss, mem_info.rss)
-                            if pbar is not None:
-                                pbar.update(int(m_chunk))
-                        else:
-                            fut = ex.submit(mod.gwas, geno_center, threads=threads_per_worker)
-                            inflight[chunk_seq] = (
-                                fut,
-                                int(m_chunk),
-                                meta_chunk,
-                                snp_chunk,
-                                maf_chunk,
-                                miss_rate_chunk,
-                            )
-                            chunk_seq += 1
+                        fut = ex.submit(mod.gwas, geno_center, threads=threads_per_worker)
+                        inflight[chunk_seq] = (
+                            fut,
+                            int(m_chunk),
+                            meta_chunk,
+                            snp_chunk,
+                            maf_chunk,
+                            miss_rate_chunk,
+                        )
+                        chunk_seq += 1
 
-                            if len(inflight) >= max_inflight:
-                                _drain_completed(wait_for_one=True)
-                            else:
-                                _drain_completed(wait_for_one=False)
-
-                    if not _use_fvlmm_tsv_fastpath:
-                        while len(inflight) > 0:
+                        if len(inflight) >= max_inflight:
                             _drain_completed(wait_for_one=True)
+                        else:
+                            _drain_completed(wait_for_one=False)
+
+                    while len(inflight) > 0:
+                        _drain_completed(wait_for_one=True)
                     writer.flush()
                     # Drain the bounded asynchronous writer before marking
                     # the scan complete.  Previously close() ran only from
@@ -1984,12 +1706,8 @@ def run_chunked_gwas_lmm_lm(
                     # drain appear as an unexplained post-scan stall.
                     writer.close()
                     writer_closed = True
-                    if use_rust_assoc_writer:
-                        has_results = int(writer.rows_written) > 0
-                        wrote_header = bool(has_results)
-                    else:
-                        wrote_header = bool(writer.wrote_header)
-                        has_results = int(writer.rows_written) > 0
+                    has_results = int(writer.rows_written) > 0
+                    wrote_header = bool(has_results)
                     if pbar is not None:
                         pbar.finish()
                 except KeyboardInterrupt:

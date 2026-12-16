@@ -3626,14 +3626,14 @@ impl MflmmPreparedState {
         for &sid in sample_idx {
             if sid >= n_fam {
                 return Err(format!(
-                    "mflmm sample index {sid} out of bounds for .fam (n={n_fam})"
+                    "mflmm sample index {sid} out of bounds for .fam/.psam (n={n_fam})"
                 ));
             }
         }
         let bim: Vec<SiteInfo> = read_bim(bed_prefix)?;
         let m_total = bim.len();
         if m_total == 0 {
-            return Err("mflmm found 0 SNPs in .bim".to_string());
+            return Err("mflmm found 0 SNPs in .bim/.pvar".to_string());
         }
         if !bimranges.is_empty()
             && !bim
@@ -7638,7 +7638,7 @@ impl MflmmSharedModel {
     }
 }
 
-/// Matrix-Free Full-Rank LORO-LMM GWAS (`-mflmm`) over PLINK `.bed/.bim/.fam`.
+/// Matrix-Free Full-Rank LORO-LMM GWAS (`-mflmm`) over PLINK `.bed/.bim/.fam` or `.pgen/.pvar/.psam`.
 #[pyfunction]
 #[pyo3(signature = (
     bed_prefix,
@@ -9408,5 +9408,131 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mflmm_pgen_matches_bed_output_verbatim() {
+        let n = 48usize;
+        let m = 180usize;
+        let bytes_per_snp = n.div_ceil(4);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "janusx_mflmm_pgen_test_{}_{:x}",
+            std::process::id(),
+            0x9E37_u32
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let bed_prefix = tmp_dir.join("sim_bed");
+        let bed_prefix_str = bed_prefix.to_str().unwrap().to_string();
+        let pgen_prefix = tmp_dir.join("sim_pgen");
+        let pgen_prefix_str = pgen_prefix.to_str().unwrap().to_string();
+
+        let samples: Vec<String> = (0..n).map(|i| format!("I{i}")).collect();
+        {
+            let mut fam = File::create(format!("{bed_prefix_str}.fam")).unwrap();
+            for i in 0..n {
+                writeln!(fam, "I{i} I{i} 0 0 0 -9").unwrap();
+            }
+        }
+        {
+            let mut bim = File::create(format!("{bed_prefix_str}.bim")).unwrap();
+            for j in 0..m {
+                let chr = (j / 60) + 1;
+                let pos = ((j % 60) + 1) * 1000;
+                writeln!(bim, "{chr}\tsnp_{j}\t0\t{pos}\tA\tG").unwrap();
+            }
+        }
+
+        let mut state = 0x517C_C1B7_2722_0A95_u64;
+        let mut next_u01 = || -> f64 { ((splitmix64(&mut state) >> 11) as f64) / ((1u64 << 53) as f64) };
+        let mut pgen_writer =
+            crate::pgen_writer::PgenWriter::create(&pgen_prefix, &samples).unwrap();
+        let mut causal_g = vec![0.0_f64; n];
+        let causal_snp = 25usize;
+        {
+            let mut bed = File::create(format!("{bed_prefix_str}.bed")).unwrap();
+            bed.write_all(&[0x6c, 0x1b, 0x01]).unwrap();
+            let mut hc_row = vec![0i8; n];
+            for j in 0..m {
+                let chr = format!("{}", (j / 60) + 1);
+                let pos = (((j % 60) + 1) * 1000) as u64;
+                let p = 0.20 + 0.55 * next_u01();
+                let mut row_bytes = vec![0u8; bytes_per_snp];
+                for i in 0..n {
+                    let g = if next_u01() < 0.02 {
+                        -1i8
+                    } else {
+                        (i8::from(next_u01() < p)) + (i8::from(next_u01() < p))
+                    };
+                    hc_row[i] = g;
+                    if j == causal_snp && g >= 0 {
+                        causal_g[i] = g as f64;
+                    }
+                    let code: u8 = match g {
+                        0 => 0b00,
+                        1 => 0b10,
+                        2 => 0b11,
+                        _ => 0b01,
+                    };
+                    row_bytes[i / 4] |= code << ((i % 4) * 2);
+                }
+                bed.write_all(&row_bytes).unwrap();
+                pgen_writer
+                    .write_hardcall_row(&chr, pos, &format!("snp_{j}"), "A", "G", &hc_row)
+                    .unwrap();
+            }
+        }
+        pgen_writer.finish().unwrap();
+
+        let mut y = vec![0.0_f64; n];
+        for i in 0..n {
+            let noise = (next_u01() - 0.5) * 1.4;
+            y[i] = 1.2 * causal_g[i] + noise;
+        }
+        let sample_idx: Vec<usize> = (0..n).collect();
+        let x_cov = vec![1.0_f64; n];
+        let bed_tsv = tmp_dir.join("bed.mflmm.tsv");
+        let pgen_tsv = tmp_dir.join("pgen.mflmm.tsv");
+
+        run_mflmm_bed_to_tsv(
+            &bed_prefix_str,
+            &sample_idx,
+            &y,
+            &x_cov,
+            1,
+            bed_tsv.to_str().unwrap(),
+            0.02,
+            0.10,
+            1.0,
+            120,
+            1,
+            1e-5,
+            200,
+            1,
+        )
+        .expect("BED mflmm should succeed");
+
+        run_mflmm_bed_to_tsv(
+            &format!("{pgen_prefix_str}.pgen"),
+            &sample_idx,
+            &y,
+            &x_cov,
+            1,
+            pgen_tsv.to_str().unwrap(),
+            0.02,
+            0.10,
+            1.0,
+            120,
+            1,
+            1e-5,
+            200,
+            1,
+        )
+        .expect("PGEN mflmm should succeed");
+
+        let bed_text = fs::read_to_string(&bed_tsv).unwrap();
+        let pgen_text = fs::read_to_string(&pgen_tsv).unwrap();
+        assert_eq!(bed_text, pgen_text, "MFLMM PGEN TSV output must match BED TSV output");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

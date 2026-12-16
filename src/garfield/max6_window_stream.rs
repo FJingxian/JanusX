@@ -19,10 +19,17 @@ pub(super) struct Max6StreamWindowRow {
     pub(super) source_row: usize,
     pub(super) logic_site: GarfieldLogicSite,
     pub(super) snp_name_missing: bool,
+    pub(super) snp_hash: u64,
     pub(super) pos: i32,
     pub(super) logic_words: Option<Vec<u64>>,
+    pub(super) logic_hash: u64,
     pub(super) support: Option<u32>,
     pub(super) block_support: Option<Vec<u16>>,
+}
+
+thread_local! {
+    static STREAM_SNP_NAME_SLOTS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    static STREAM_EXACT_DEDUP_SLOTS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[inline]
@@ -39,10 +46,11 @@ pub(super) fn build_stream_window_logic_site(
     row_flip: bool,
     raw_chrom_pool: &mut HashSet<Arc<str>>,
     allele_pool: &mut HashSet<Arc<str>>,
-) -> (GarfieldLogicSite, bool) {
+) -> (GarfieldLogicSite, bool, u64) {
     let chrom = intern_logic_site_text_owned(raw_chrom_pool, site.chrom.as_str());
     let trimmed_snp = site.snp.trim();
     let snp_name_missing = garfield_snp_name_missing(trimmed_snp);
+    let snp_hash = hash_str_fast(trimmed_snp);
     let snp_name = Arc::<str>::from(trimmed_snp);
     let (ref_text, alt_text) = if row_flip {
         (site.alt_allele.as_str(), site.ref_allele.as_str())
@@ -61,17 +69,150 @@ pub(super) fn build_stream_window_logic_site(
             GarfieldLogicSiteMode::Bin,
         ),
         snp_name_missing,
+        snp_hash,
     )
+}
+
+fn stream_window_uses_inherited_snp_names(rows: &[Arc<Max6StreamWindowRow>]) -> bool {
+    if rows.is_empty() {
+        return false;
+    }
+    if rows.iter().any(|row| row.snp_name_missing) {
+        return false;
+    }
+    if rows.len() == 1 {
+        return true;
+    }
+    if rows.len() > u32::MAX as usize {
+        let mut seen = HashSet::<&str>::with_capacity(rows.len());
+        return rows.iter().all(|row| seen.insert(row.logic_site.snp()));
+    }
+    let cap = rows.len().saturating_mul(2).next_power_of_two().max(16);
+    let mask = cap - 1;
+    STREAM_SNP_NAME_SLOTS.with(|cell| {
+        let mut table = cell.borrow_mut();
+        if table.len() < cap {
+            table.resize(cap, u32::MAX);
+        }
+        let slots = &mut table[..cap];
+        slots.fill(u32::MAX);
+        for (idx, row) in rows.iter().enumerate() {
+            let hash = row.snp_hash;
+            let mut slot = (hash as usize) & mask;
+            loop {
+                let existing = slots[slot];
+                if existing == u32::MAX {
+                    slots[slot] = idx as u32;
+                    break;
+                }
+                let other = &rows[existing as usize];
+                if other.snp_hash == hash && other.logic_site.snp() == row.logic_site.snp() {
+                    return false;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        true
+    })
+}
+
+pub(super) fn dedup_stream_window_rows_exact(
+    rows: &[Arc<Max6StreamWindowRow>],
+    row_words: usize,
+    n_samples: usize,
+    unit_desc: &str,
+) -> Result<Vec<usize>, String> {
+    let n_rows = rows.len();
+    if n_rows == 0 {
+        return Ok(Vec::new());
+    }
+    let cap = n_rows.saturating_mul(2).next_power_of_two().max(16);
+    let mask = cap - 1;
+    let interrupt_interval = garfield_ld_interrupt_check_interval();
+    STREAM_EXACT_DEDUP_SLOTS.with(|cell| {
+        let mut table = cell.borrow_mut();
+        if table.len() < cap {
+            table.resize(cap, u32::MAX);
+        }
+        let slots = &mut table[..cap];
+        slots.fill(u32::MAX);
+        let mut selected = Vec::with_capacity(n_rows);
+        for (idx, row) in rows.iter().enumerate() {
+            check_garfield_ld_interrupt(idx, interrupt_interval)?;
+            let words = row.logic_words.as_ref().ok_or_else(|| {
+                format!(
+                    "streamed Max6 {} includes unpacked source row {}",
+                    unit_desc, row.source_row
+                )
+            })?;
+            if words.len() != row_words {
+                return Err(format!(
+                    "streamed Max6 {} contains inconsistent packed row width",
+                    unit_desc
+                ));
+            }
+            let support = match row.support {
+                Some(s) => s as usize,
+                None => words.iter().map(|w| w.count_ones() as usize).sum::<usize>(),
+            };
+            if support == 0 || support == n_samples {
+                continue;
+            }
+            let hash = row.logic_hash;
+            let mut slot = (hash as usize) & mask;
+            let mut duplicate = false;
+            loop {
+                let existing = slots[slot];
+                if existing == u32::MAX {
+                    slots[slot] = idx as u32;
+                    break;
+                }
+                let other = &rows[existing as usize];
+                if other.logic_hash == hash
+                    && other.logic_words.as_deref() == Some(words.as_slice())
+                {
+                    duplicate = true;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+            if !duplicate {
+                selected.push(idx);
+            }
+        }
+        Ok(selected)
+    })
+}
+
+fn resolve_stream_window_selected_logic_sites(
+    rows: &[Arc<Max6StreamWindowRow>],
+    selected_indices: &[usize],
+) -> Vec<GarfieldLogicSite> {
+    if stream_window_uses_inherited_snp_names(rows) {
+        return selected_indices
+            .iter()
+            .map(|&idx| rows[idx].logic_site.clone())
+            .collect();
+    }
+    let mut snp_pool = HashSet::<Arc<str>>::new();
+    selected_indices
+        .iter()
+        .map(|&idx| {
+            let mut site = rows[idx].logic_site.clone();
+            let GarfieldLogicSiteBacking::Owned { chrom, snp, .. } = &mut site.backing else {
+                unreachable!("streamed Max6 rows always use owned logic-site backing")
+            };
+            let fallback = format!("{}_{}", chrom, site.pos);
+            *snp = intern_logic_site_text_owned(&mut snp_pool, fallback.as_str());
+            site
+        })
+        .collect()
 }
 
 pub(super) fn resolve_stream_window_logic_sites(
     rows: &[Arc<Max6StreamWindowRow>],
 ) -> Vec<GarfieldLogicSite> {
-    let use_inherited = !rows.is_empty() && rows.iter().all(|row| !row.snp_name_missing) && {
-        let mut seen = HashSet::<&str>::with_capacity(rows.len());
-        rows.iter().all(|row| seen.insert(row.logic_site.snp()))
-    };
-    if use_inherited {
+    if stream_window_uses_inherited_snp_names(rows) {
         return rows.iter().map(|row| row.logic_site.clone()).collect();
     }
     let mut snp_pool = HashSet::<Arc<str>>::new();
@@ -248,7 +389,11 @@ pub(super) fn max6_stream_window_task_materialized_bytes(
     task.shared_rows.iter().fold(0usize, |total, row| {
         total
             .saturating_add(row_words.saturating_mul(std::mem::size_of::<u64>()))
-            .saturating_add(row.support.map_or(0, |_| std::mem::size_of::<u32>()))
+            .saturating_add(if row.block_support.is_some() {
+                std::mem::size_of::<u32>()
+            } else {
+                0
+            })
             .saturating_add(row.block_support.as_ref().map_or(0, |support| {
                 support.len().saturating_mul(std::mem::size_of::<u16>())
             }))
@@ -291,6 +436,79 @@ pub(super) fn select_max6_stream_window_task(
     } = task;
     let compact_selected_rows = !ld_tags_preselected;
     let n_rows = shared_rows.len();
+    if !ld_tags_preselected
+        && ld_tag_r2 == 1.0
+        && !(unit_kind == "geneset" && unit.spans.len() > 1)
+        && sample_indices_are_full_identity(sample_indices, n_samples)
+        && n_rows <= u32::MAX as usize
+    {
+        let unit_desc = format!("{} '{}'", unit_kind, unit.label);
+        let selected_local = dedup_stream_window_rows_exact(
+            shared_rows.as_slice(),
+            row_words,
+            n_samples,
+            unit_desc.as_str(),
+        )?;
+        let kept_n = selected_local.len();
+        let mut selected_source_rows = Vec::with_capacity(kept_n);
+        let mut selected_bits = Vec::with_capacity(kept_n.saturating_mul(row_words));
+        for &idx in selected_local.iter() {
+            let row = &shared_rows[idx];
+            selected_source_rows.push(row.source_row);
+            let words = row
+                .logic_words
+                .as_deref()
+                .expect("validated packed logic words in exact dedup");
+            selected_bits.extend_from_slice(words);
+        }
+        let selected_sites = resolve_stream_window_selected_logic_sites(
+            shared_rows.as_slice(),
+            selected_local.as_slice(),
+        );
+        drop(shared_rows);
+        let logic_bits = GarfieldLogicBits {
+            bits_flat: selected_bits,
+            bits_mmap: None,
+            bits_mmap_words: 0,
+            bits_mmap_owner: None,
+            bits_hi_flat: None,
+            row_words,
+            sample_ids: Vec::new(),
+            sites: selected_sites,
+            group_ids: build_logic_mode_group_ids(kept_n, GarfieldBinMode::Bin),
+            n_samples,
+        };
+        let prepared_local = Max6GrmMax6LdPreparedUnit {
+            selected_global_rows: (0..kept_n).collect(),
+            pair_groups: None,
+            ld_compression: Vec::new(),
+        };
+        let prepared_source = Max6GrmMax6LdPreparedUnit {
+            selected_global_rows: selected_source_rows,
+            pair_groups: None,
+            ld_compression: Vec::new(),
+        };
+        let unit_label = unit.label;
+        let unit_spans = unit.spans;
+        let unit = GarfieldLogicUnit {
+            label: unit_label.clone(),
+            indices: (0..kept_n).collect(),
+            spans: unit_spans.clone(),
+        };
+        let metadata = Max6PreparedUnitMetadata {
+            original_unit_index,
+            label: unit_label,
+            spans: unit_spans,
+        };
+        return Ok(Max6StreamWindowSelection {
+            metadata,
+            unit,
+            candidate_source_rows: None,
+            bits: logic_bits,
+            prepared_local,
+            prepared_source,
+        });
+    }
     let support_cache_required = ld_tag_r2 < 1.0 && !ld_tags_preselected;
     let block_words = garfield_ld_block_words();
     let block_count = row_words.div_ceil(block_words);
@@ -1050,12 +1268,12 @@ pub(super) fn prepare_max6_window_streamed_ld_with_callback(
                                 Some(blocks),
                             )
                         } else {
-                            (Some(words), None, None)
+                            (Some(words), Some(qc.logic_support), None)
                         }
                     } else {
                         (None, None, None)
                     };
-                    let (logic_site, snp_name_missing) = build_stream_window_logic_site(
+                    let (logic_site, snp_name_missing, snp_hash) = build_stream_window_logic_site(
                         site,
                         qc.row_flip,
                         &mut raw_chrom_pool,
@@ -1066,8 +1284,10 @@ pub(super) fn prepare_max6_window_streamed_ld_with_callback(
                         source_row,
                         logic_site,
                         snp_name_missing,
+                        snp_hash,
                         pos: site.pos,
                         logic_words,
+                        logic_hash: if is_in_scope { qc.logic_hash } else { 0 },
                         support,
                         block_support,
                     });

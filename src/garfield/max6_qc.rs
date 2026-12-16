@@ -9,6 +9,8 @@ pub(super) struct Max6FusedRowQc {
     pub(super) row_flip: bool,
     pub(super) has_het: bool,
     pub(super) has_raw_missing: bool,
+    pub(super) logic_support: u32,
+    pub(super) logic_hash: u64,
 }
 
 pub(super) const MAX6_FUSED_QC_KEEP: u8 = 0;
@@ -17,6 +19,44 @@ pub(super) const MAX6_FUSED_QC_FAIL_HET: u8 = 2;
 pub(super) const MAX6_FUSED_QC_FAIL_NO_HOMOZYGOUS: u8 = 3;
 pub(super) const MAX6_FUSED_QC_FAIL_MAF: u8 = 4;
 pub(super) const MAX6_FUSED_QC_FAIL_NON_SIMPLE_SNP: u8 = 5;
+
+#[inline]
+pub(super) fn hash_logic_words_fast(words: &[u64]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = (words.len() as u64).wrapping_mul(K) ^ 0x9e37_79b9_7f4a_7c15;
+    for &w in words {
+        h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+#[inline]
+pub(super) fn hash_str_fast(text: &str) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let bytes = text.as_bytes();
+    let mut h = (bytes.len() as u64).wrapping_mul(K) ^ 0x9e37_79b9_7f4a_7c15;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let w = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+        h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        let w = u64::from_le_bytes(tail);
+        h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
@@ -320,6 +360,8 @@ pub(super) fn scan_max6_row_qc_and_pack_logic(
         };
     let row_flip = alt_freq > 0.5_f32;
     let keep = reason == MAX6_FUSED_QC_KEEP;
+    let mut logic_support = 0u32;
+    let mut logic_hash = 0u64;
     if keep {
         if sample_identity {
             // Identity rows arrive in a fresh zeroed batch slice. Delay all
@@ -348,7 +390,9 @@ pub(super) fn scan_max6_row_qc_and_pack_logic(
                 }
             }
             dst_words[word_idx] = word;
+            logic_support = logic_support.saturating_add(word.count_ones());
         }
+        logic_hash = hash_logic_words_fast(dst_words);
     }
 
     Max6FusedRowQc {
@@ -357,6 +401,8 @@ pub(super) fn scan_max6_row_qc_and_pack_logic(
         row_flip,
         has_het,
         has_raw_missing,
+        logic_support,
+        logic_hash,
     }
 }
 
@@ -1260,18 +1306,34 @@ pub(super) fn scan_max6_row_qc_and_pack_logic_fast(
         };
     let row_flip = alt_freq > 0.5_f32;
     let keep = reason == MAX6_FUSED_QC_KEEP;
+    let mut logic_support = 0u32;
+    let mut logic_hash = 0u64;
     if keep && pack_logic && n_samples > 0 {
         let majority_is_one = if row_flip {
             hom_ref > hom_alt
         } else {
             hom_alt > hom_ref
         };
-        match (row_flip, majority_is_one) {
-            (false, false) => pack_max6_row_logic_fast_dispatch::<0>(row, plan, dst_words),
-            (false, true) => pack_max6_row_logic_fast_dispatch::<1>(row, plan, dst_words),
-            (true, false) => pack_max6_row_logic_fast_dispatch::<2>(row, plan, dst_words),
-            (true, true) => pack_max6_row_logic_fast_dispatch::<3>(row, plan, dst_words),
-        }
+        let support_usize = match (row_flip, majority_is_one) {
+            (false, false) => {
+                pack_max6_row_logic_fast_dispatch::<0>(row, plan, dst_words);
+                hom_alt
+            }
+            (false, true) => {
+                pack_max6_row_logic_fast_dispatch::<1>(row, plan, dst_words);
+                hom_alt.saturating_add(logic_missing)
+            }
+            (true, false) => {
+                pack_max6_row_logic_fast_dispatch::<2>(row, plan, dst_words);
+                hom_ref
+            }
+            (true, true) => {
+                pack_max6_row_logic_fast_dispatch::<3>(row, plan, dst_words);
+                hom_ref.saturating_add(logic_missing)
+            }
+        };
+        logic_support = u32::try_from(support_usize).unwrap_or(u32::MAX);
+        logic_hash = hash_logic_words_fast(dst_words);
     }
 
     Max6FusedRowQc {
@@ -1280,6 +1342,8 @@ pub(super) fn scan_max6_row_qc_and_pack_logic_fast(
         row_flip,
         has_het,
         has_raw_missing,
+        logic_support,
+        logic_hash,
     }
 }
 

@@ -470,6 +470,46 @@ pub(super) fn validate_max6_ld_tag_r2(value: f64) -> Result<(), String> {
     Ok(())
 }
 
+thread_local! {
+    static IDENTICAL_TAG_SLOTS: std::cell::RefCell<Vec<(u64, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static LD_CLUMP_WORKSPACE: std::cell::RefCell<LdClumpWorkspace> = std::cell::RefCell::new(LdClumpWorkspace::default());
+}
+
+#[derive(Default)]
+struct LdClumpWorkspace {
+    kept_by_support: Vec<Vec<usize>>,
+    touched_supports: Vec<usize>,
+    active_support_bits: Vec<u64>,
+    seen: Vec<bool>,
+}
+
+impl LdClumpWorkspace {
+    fn reset(&mut self, n_samples: usize, n_candidates: usize) {
+        for &s in self.touched_supports.iter() {
+            if let Some(bucket) = self.kept_by_support.get_mut(s) {
+                bucket.clear();
+            }
+            let word = s >> 6;
+            if let Some(slot) = self.active_support_bits.get_mut(word) {
+                *slot &= !(1u64 << (s & 63));
+            }
+        }
+        self.touched_supports.clear();
+        let needed_buckets = n_samples.saturating_add(1);
+        if self.kept_by_support.len() < needed_buckets {
+            self.kept_by_support.resize_with(needed_buckets, Vec::new);
+        }
+        let needed_words = needed_buckets.div_ceil(64);
+        if self.active_support_bits.len() < needed_words {
+            self.active_support_bits.resize(needed_words, 0);
+        }
+        if self.seen.len() < n_candidates {
+            self.seen.resize(n_candidates, false);
+        }
+        self.seen[..n_candidates].fill(false);
+    }
+}
+
 pub(super) fn select_max6_identical_tag_rows(
     candidates: &[usize],
     logic_bits: &GarfieldLogicBits,
@@ -493,36 +533,64 @@ pub(super) fn select_max6_identical_tag_rows(
     if tail_clean {
         let bits = logic_bits.bits();
         let row_words = logic_bits.row_words;
-        let mut representatives = HashMap::<&[u64], usize>::with_capacity(candidates.len());
-        let mut selected_global_rows = Vec::with_capacity(candidates.len());
+        let n_candidates = candidates.len();
+        let cap = n_candidates.saturating_mul(2).next_power_of_two().max(16);
+        let slot_mask = cap - 1;
+        let mut selected_global_rows = Vec::with_capacity(n_candidates);
         let mut compressed = Vec::new();
         let interrupt_interval = garfield_ld_interrupt_check_interval();
-        for (offset, row_index) in candidates.into_iter().enumerate() {
-            check_garfield_ld_interrupt(offset, interrupt_interval)?;
-            if row_index >= logic_bits.sites.len() {
-                return Err(format!("Max6 tag row {row_index} is out of range"));
+        IDENTICAL_TAG_SLOTS.with(|cell| -> Result<(), String> {
+            let mut table = cell.borrow_mut();
+            if table.len() < cap {
+                table.resize(cap, (0, usize::MAX));
             }
-            let encoded = &bits[row_index * row_words..row_index * row_words + words];
-            let support = encoded
-                .iter()
-                .map(|w| w.count_ones() as usize)
-                .sum::<usize>();
-            if support == 0 || support == samples.len() {
-                continue;
-            }
-            if let Some(&kept) = representatives.get(encoded) {
-                if record_compression {
-                    compressed.push(GarfieldLdCompressionRecord {
-                        kept_global_row: kept,
-                        dropped_global_row: row_index,
-                        r2: 1.0,
-                    });
+            let slots = &mut table[..cap];
+            slots.fill((0, usize::MAX));
+            for (offset, row_index) in candidates.into_iter().enumerate() {
+                check_garfield_ld_interrupt(offset, interrupt_interval)?;
+                if row_index >= logic_bits.sites.len() {
+                    return Err(format!("Max6 tag row {row_index} is out of range"));
                 }
-            } else {
-                representatives.insert(encoded, row_index);
-                selected_global_rows.push(row_index);
+                let encoded = &bits[row_index * row_words..row_index * row_words + words];
+                let support = encoded
+                    .iter()
+                    .map(|w| w.count_ones() as usize)
+                    .sum::<usize>();
+                if support == 0 || support == samples.len() {
+                    continue;
+                }
+                let hash = hash_logic_words_fast(encoded);
+                let mut slot = (hash as usize) & slot_mask;
+                let mut matched_kept = None;
+                loop {
+                    let (existing_hash, existing_row) = slots[slot];
+                    if existing_row == usize::MAX {
+                        slots[slot] = (hash, row_index);
+                        break;
+                    }
+                    if existing_hash == hash
+                        && &bits[existing_row * row_words..existing_row * row_words + words]
+                            == encoded
+                    {
+                        matched_kept = Some(existing_row);
+                        break;
+                    }
+                    slot = (slot + 1) & slot_mask;
+                }
+                if let Some(kept) = matched_kept {
+                    if record_compression {
+                        compressed.push(GarfieldLdCompressionRecord {
+                            kept_global_row: kept,
+                            dropped_global_row: row_index,
+                            r2: 1.0,
+                        });
+                    }
+                } else {
+                    selected_global_rows.push(row_index);
+                }
             }
-        }
+            Ok(())
+        })?;
         return Ok(GarfieldLdSelection {
             selected_global_rows,
             compressed,
@@ -835,75 +903,91 @@ pub(super) fn prune_candidate_rows_by_ld_priority_impl_trace_with_threshold(
 
     let mut kept_local = Vec::<usize>::with_capacity(priority_local_rows.len());
     let mut compressed = Vec::<GarfieldLdCompressionRecord>::new();
-    let mut kept_by_support = vec![Vec::<usize>::new(); n_samples + 1];
-    let mut seen = vec![false; candidate_global_rows.len()];
     let mut exact_pairs = 0u64;
     let interrupt_interval = garfield_ld_interrupt_check_interval();
-    for (candidate_offset, &local_idx) in priority_local_rows.iter().enumerate() {
-        check_garfield_ld_interrupt(candidate_offset, interrupt_interval)?;
-        if local_idx >= candidate_global_rows.len() || seen[local_idx] || !variable[local_idx] {
-            continue;
-        }
-        seen[local_idx] = true;
-        let row_i = row_slice(local_idx);
-        let support_i = support[local_idx];
-        let exact_bounds_i = &exact_bounds[support_i];
-        let mut has_conflict = false;
-        for &support_j in support_conflict_buckets[support_i].iter() {
-            let bounds = exact_bounds_i[support_j];
-            if bounds.low_max == GARFIELD_LD_NO_BOUND && bounds.high_min == GARFIELD_LD_NO_BOUND {
+    LD_CLUMP_WORKSPACE.with(|cell| -> Result<(), String> {
+        let mut ws_guard = cell.borrow_mut();
+        let ws = &mut *ws_guard;
+        ws.reset(n_samples, candidate_global_rows.len());
+        for (candidate_offset, &local_idx) in priority_local_rows.iter().enumerate() {
+            check_garfield_ld_interrupt(candidate_offset, interrupt_interval)?;
+            if local_idx >= candidate_global_rows.len()
+                || ws.seen[local_idx]
+                || !variable[local_idx]
+            {
                 continue;
             }
-            for &kept_idx in kept_by_support[support_j].iter() {
-                exact_pairs = exact_pairs.saturating_add(1);
-                let row_j = row_slice(kept_idx);
-                let block_start_i = local_idx * block_count;
-                let block_start_j = kept_idx * block_count;
-                if ld_bounds_match_blocks(
-                    row_i,
-                    row_j,
-                    &block_support[block_start_i..block_start_i + block_count],
-                    &block_support[block_start_j..block_start_j + block_count],
-                    support_i as u64,
-                    support[kept_idx] as u64,
-                    bounds,
-                    block_words,
-                    ld_backend,
-                ) {
-                    has_conflict = true;
-                    if record_compression {
-                        let both = and_popcount(row_i, row_j) as usize;
-                        let n = n_samples as f64;
-                        let pi = support_i as f64 / n;
-                        let pj = support[kept_idx] as f64 / n;
-                        let covariance = both as f64 / n - pi * pj;
-                        let variance_product = pi * (1.0 - pi) * pj * (1.0 - pj);
-                        let r2 = if variance_product > 0.0 {
-                            (covariance * covariance / variance_product).clamp(0.0, 1.0)
-                        } else {
-                            1.0
-                        };
-                        compressed.push(GarfieldLdCompressionRecord {
-                            kept_global_row: candidate_global_rows[kept_idx],
-                            dropped_global_row: candidate_global_rows[local_idx],
-                            r2,
-                        });
+            ws.seen[local_idx] = true;
+            let row_i = row_slice(local_idx);
+            let support_i = support[local_idx];
+            let exact_bounds_i = &exact_bounds[support_i];
+            let mut has_conflict = false;
+            for &support_j in support_conflict_buckets[support_i].iter() {
+                if (ws.active_support_bits[support_j >> 6] & (1u64 << (support_j & 63))) == 0 {
+                    continue;
+                }
+                let bounds = exact_bounds_i[support_j];
+                if bounds.low_max == GARFIELD_LD_NO_BOUND && bounds.high_min == GARFIELD_LD_NO_BOUND
+                {
+                    continue;
+                }
+                for &kept_idx in ws.kept_by_support[support_j].iter() {
+                    exact_pairs = exact_pairs.saturating_add(1);
+                    let row_j = row_slice(kept_idx);
+                    let block_start_i = local_idx * block_count;
+                    let block_start_j = kept_idx * block_count;
+                    if ld_bounds_match_blocks(
+                        row_i,
+                        row_j,
+                        &block_support[block_start_i..block_start_i + block_count],
+                        &block_support[block_start_j..block_start_j + block_count],
+                        support_i as u64,
+                        support[kept_idx] as u64,
+                        bounds,
+                        block_words,
+                        ld_backend,
+                    ) {
+                        has_conflict = true;
+                        if record_compression {
+                            let both = and_popcount(row_i, row_j) as usize;
+                            let n = n_samples as f64;
+                            let pi = support_i as f64 / n;
+                            let pj = support[kept_idx] as f64 / n;
+                            let covariance = both as f64 / n - pi * pj;
+                            let variance_product = pi * (1.0 - pi) * pj * (1.0 - pj);
+                            let r2 = if variance_product > 0.0 {
+                                (covariance * covariance / variance_product).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            compressed.push(GarfieldLdCompressionRecord {
+                                kept_global_row: candidate_global_rows[kept_idx],
+                                dropped_global_row: candidate_global_rows[local_idx],
+                                r2,
+                            });
+                        }
+                        break;
                     }
+                }
+                if has_conflict {
                     break;
                 }
             }
-            if has_conflict {
-                break;
+            if !has_conflict {
+                kept_local.push(local_idx);
+                let bucket = &mut ws.kept_by_support[support_i];
+                if bucket.is_empty() {
+                    ws.touched_supports.push(support_i);
+                    ws.active_support_bits[support_i >> 6] |= 1u64 << (support_i & 63);
+                }
+                bucket.push(local_idx);
+                if kept_local.len() >= max_kept {
+                    break;
+                }
             }
         }
-        if !has_conflict {
-            kept_local.push(local_idx);
-            kept_by_support[support_i].push(local_idx);
-            if kept_local.len() >= max_kept {
-                break;
-            }
-        }
-    }
+        Ok(())
+    })?;
     check_garfield_ld_interrupt(priority_local_rows.len(), interrupt_interval)?;
     let selected_global_rows = kept_local
         .into_iter()

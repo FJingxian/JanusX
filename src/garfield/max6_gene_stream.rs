@@ -525,6 +525,16 @@ fn prune_max6_geneset_span_rows(
     if rows.len() < 2 {
         return Ok(rows);
     }
+    if ld_tag_r2 == 1.0 && rows.len() <= u32::MAX as usize {
+        let selected_local =
+            dedup_stream_window_rows_exact(rows.as_slice(), row_words, n_samples, "geneset span")?;
+        let mut selected_rows = selected_local
+            .into_iter()
+            .map(|idx| rows[idx].clone())
+            .collect::<Vec<_>>();
+        selected_rows.sort_unstable_by_key(|row| row.source_row);
+        return Ok(selected_rows);
+    }
 
     let mut bits = Vec::with_capacity(rows.len().saturating_mul(row_words));
     let support_cache_required = ld_tag_r2 < 1.0;
@@ -1029,21 +1039,24 @@ pub(super) fn prepare_max6_interval_streamed_ld_with_callback(
                                 Some(blocks),
                             )
                         } else {
-                            (None, None)
+                            (Some(qc.logic_support), None)
                         };
-                        let (logic_site, snp_name_missing) = build_stream_window_logic_site(
-                            site,
-                            qc.row_flip,
-                            &mut raw_chrom_pool,
-                            &mut allele_pool,
-                        );
+                        let (logic_site, snp_name_missing, snp_hash) =
+                            build_stream_window_logic_site(
+                                site,
+                                qc.row_flip,
+                                &mut raw_chrom_pool,
+                                &mut allele_pool,
+                            );
                         sweep.push_current_row(Arc::new(Max6StreamWindowRow {
                             qc_index: next_qc_index,
                             source_row,
                             logic_site,
                             snp_name_missing,
+                            snp_hash,
                             pos: site.pos,
                             logic_words: Some(words),
+                            logic_hash: qc.logic_hash,
                             support,
                             block_support,
                         }));

@@ -75,6 +75,7 @@ _CLI_HELP_MAX_WIDTH = 100
 _CLI_HELP_KEY_WIDTH = 18
 _CLI_HELP_GAP = 2
 
+__BUILD_DATE_FALLBACK__ = "2026-12-16"
 _BUILD_INFO_CACHE: tuple[str, str] | None = None
 
 
@@ -95,7 +96,7 @@ def _resolve_build_info() -> tuple[str, str]:
     Preference order:
       1) compile-time metadata embedded in the native Rust extension
       2) local git repository HEAD (fallback when extension is older)
-      3) local current date (with empty git hash)
+      3) release-tag-updated __BUILD_DATE_FALLBACK__ / local current date
     """
     global _BUILD_INFO_CACHE
     if _BUILD_INFO_CACHE is not None:
@@ -124,7 +125,7 @@ def _resolve_build_info() -> tuple[str, str]:
             git_hash = _git_stdout(repo_root, ["rev-parse", "--short=7", "HEAD"])
 
     if not build_date:
-        build_date = date.today().isoformat()
+        build_date = __BUILD_DATE_FALLBACK__ or date.today().isoformat()
 
     _BUILD_INFO_CACHE = (build_date, git_hash)
     return _BUILD_INFO_CACHE

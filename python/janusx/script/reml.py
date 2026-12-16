@@ -4153,7 +4153,13 @@ def main(argv: list[str] | None = None) -> None:
     if gblup_out is not None:
         log_success(logger, f"GBLUP table saved: {format_path_for_display(f'{outprefix}.gblup.txt')}")
     log_success(logger, f"Summary table saved: {format_path_for_display(out_summary)}")
-    logger.info(f"Total elapsed: {format_elapsed(time.time() - t0)}")
+    lt = time.localtime()
+    log_success(
+        logger,
+        f"\nFinished. Total wall time: {max(time.time() - t0, 0.0):.2f} seconds\n"
+        f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
+        f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}",
+    )
 
 
 if __name__ == "__main__":

@@ -716,6 +716,8 @@ def build_parser() -> CliArgumentParser:
 
 
 def main() -> None:
+    import time
+    t_wall_start = time.monotonic()
     parser = build_parser()
     args = parser.parse_args()
 
@@ -825,9 +827,11 @@ def main() -> None:
         task.complete("Building hybrid genotypes ...Finished")
 
     print_success(
-        f"Hybrid build completed. Hybrids written: {len(hybrid_ids)}",
+        f"Hybrids written: {len(hybrid_ids)}",
         force_color=True,
     )
+    from ._common.config_render import format_cli_finished_message
+    print_success(format_cli_finished_message(time.monotonic() - t_wall_start), force_color=True)
 
 
 if __name__ == "__main__":

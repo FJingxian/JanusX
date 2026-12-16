@@ -66,7 +66,7 @@ from ._common.cli_args import add_common_verbose_arg
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.config_render import emit_cli_config_and_log
 from ._common.log import setup_logging
-from ._common.progress import CliStatus, format_elapsed, log_success
+from ._common.progress import CliStatus, log_success
 
 _SUPPORTED_FORMATS = ("png", "pdf", "svg", "tif")
 _UNCALLED_COLOR = "#FFFFFF"
@@ -2224,10 +2224,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     raise
                 task.complete("Rendering chromosome mosaic paintings ...Finished")
 
-    elapsed = time.perf_counter() - t0
+    elapsed = max(0.0, time.perf_counter() - t0)
+    lt = time.localtime()
     log_success(
         logger,
-        f"postibd completed in {format_elapsed(elapsed)} ({len(all_outputs)} output files).",
+        f"\nFinished. Total wall time: {elapsed:.2f} seconds\n"
+        f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
+        f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}",
     )
     return 0
 

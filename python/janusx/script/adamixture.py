@@ -815,10 +815,11 @@ def main() -> int:
         logger,
         "\n".join(saved_lines),
     )
+    lt = time.localtime()
     endinfo = (
-        f"\nTotal wall time: "
-        f"{round(total_elapsed, 2)} seconds\n"
-        f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())}"
+        f"\nFinished. Total wall time: {max(total_elapsed, 0.0):.2f} seconds\n"
+        f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
+        f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}"
     )
     log_success(logger, endinfo)
     if input_temp_dir is not None:

@@ -274,6 +274,8 @@ def build_parser():
 
 
 def main() -> int:
+    import time
+    t_wall_start = time.monotonic()
     parser = build_parser()
     args = parser.parse_args()
     rt = resolve_common_runtime(args, parser, apply_device=False)
@@ -436,6 +438,8 @@ def main() -> int:
     logger.info(f"  {format_path_for_display(summary['pvar'])}")
     logger.info(f"  {format_path_for_display(summary['psam'])}")
     logger.info(f"Log file: {format_path_for_display(log_path)}")
+    from ._common.config_render import format_cli_finished_message
+    log_success(logger, format_cli_finished_message(time.monotonic() - t_wall_start))
     return 0
 
 

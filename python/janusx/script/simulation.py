@@ -15,7 +15,6 @@ import os
 import re
 import socket
 import time
-from datetime import datetime
 from typing import Any, Callable, Literal, Optional
 
 import numpy as np
@@ -2693,11 +2692,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     if os.path.exists(random_effects_pdf):
         logger.info(f"  {format_path_for_display(random_effects_pdf)}")
     total_elapsed = max(0.0, time.time() - t_start)
-    logger.info("Finished, total time: %.2f secs", total_elapsed)
-    now = datetime.now()
-    logger.info(
-        f"{now.year}-{now.month}-{now.day} {now.hour:02d}:{now.minute:02d}:{now.second:02d}"
+    lt = time.localtime()
+    endinfo = (
+        f"\nFinished. Total wall time: {total_elapsed:.2f} seconds\n"
+        f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
+        f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}"
     )
+    log_success(logger, endinfo)
     return 0
 
 

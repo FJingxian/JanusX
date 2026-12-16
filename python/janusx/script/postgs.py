@@ -1248,6 +1248,7 @@ def _log_missing_effect_hint(logger: Any, summary: dict[str, Any]) -> None:
 
 
 def main() -> None:
+    t_wall_start = time.monotonic()
     parser = CliArgumentParser(
         prog="jx postgs",
         formatter_class=cli_help_formatter(),
@@ -1614,6 +1615,9 @@ def main() -> None:
         prefix=prefix,
         saved_paths=saved_paths,
     )
+    from ._common.config_render import format_cli_finished_message
+    from ._common.progress import log_success
+    log_success(logger, format_cli_finished_message(time.monotonic() - t_wall_start))
 
 
 if __name__ == "__main__":

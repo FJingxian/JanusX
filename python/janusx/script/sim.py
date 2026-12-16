@@ -1093,6 +1093,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[list[str]] = None) -> None:
+    import time
+    t_wall_start = time.monotonic()
     args = build_parser().parse_args(argv)
     cfg = _resolve_params(args)
 
@@ -1249,7 +1251,10 @@ def main(argv: Optional[list[str]] = None) -> None:
     if layout.n_families > 0:
         _write_family_map(outprefix, sample_ids, layout)
 
-    print(f"[DONE] Prefix: {outprefix} (fmt={fmt})")
+    print(f"Output prefix: {outprefix} (fmt={fmt})")
+    from ._common.config_render import format_cli_finished_message
+    from ._common.progress import print_success
+    print_success(format_cli_finished_message(time.monotonic() - t_wall_start), force_color=True)
 
 
 if __name__ == "__main__":

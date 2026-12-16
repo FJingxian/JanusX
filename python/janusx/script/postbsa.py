@@ -2026,8 +2026,8 @@ def main() -> None:
     lt = time.localtime()
     log_success(
         logger,
-        "\nFinished post-BSA analysis. Total wall time: "
-        f"{round(time.time() - t_start, 2)} seconds\n"
+        "\nFinished. Total wall time: "
+        f"{max(time.time() - t_start, 0.0):.2f} seconds\n"
         f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
         f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}"
     )

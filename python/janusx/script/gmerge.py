@@ -981,8 +981,8 @@ def main(log: bool = True) -> None:
     lt = time.localtime()
     log_success(
         logger,
-        "\nFinished genotype merge. Total wall time: "
-        f"{time.time() - t_start:.2f} seconds\n"
+        "\nFinished. Total wall time: "
+        f"{max(time.time() - t_start, 0.0):.2f} seconds\n"
         f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
         f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}",
     )

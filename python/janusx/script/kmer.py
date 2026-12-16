@@ -760,8 +760,8 @@ def main() -> int:
         )
         lt = time.localtime()
         endinfo = (
-            f"\nFinished k-mer counting. Total wall time: "
-            f"{round(time.monotonic() - t0, 2)} seconds\n"
+            f"\nFinished. Total wall time: "
+            f"{max(time.monotonic() - t0, 0.0):.2f} seconds\n"
             f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
             f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}"
         )

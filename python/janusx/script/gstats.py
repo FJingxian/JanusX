@@ -41,7 +41,7 @@ from ._common.pathcheck import (
     ensure_plink_prefix_exists,
     format_path_for_display,
 )
-from ._common.progress import CliStatus, format_elapsed, log_success
+from ._common.progress import CliStatus, log_success
 from ._common.threads import detect_effective_threads, format_requested_thread_usage
 
 try:
@@ -1242,12 +1242,18 @@ def main() -> None:
         log_success(logger, f"LD-score table saved: {format_path_for_display(ld_path)}")
         log_success(logger, f"LD-score PDF saved: {format_path_for_display(ld_pdf)}")
 
-    elapsed = max(0.0, time.monotonic() - t0)
-    log_success(logger, f"gstats finished [{format_elapsed(elapsed)}]")
     if outputs:
         logger.info("Outputs:")
         for path in outputs:
             logger.info(f"  {format_path_for_display(path)}")
+    elapsed = max(0.0, time.monotonic() - t0)
+    lt = time.localtime()
+    log_success(
+        logger,
+        f"\nFinished. Total wall time: {elapsed:.2f} seconds\n"
+        f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
+        f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}",
+    )
 
 
 if __name__ == "__main__":

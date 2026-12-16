@@ -10,7 +10,7 @@ import time
 from typing import Any, Optional, Sequence
 
 from .memory import format_memory_limit_display
-from .progress import format_elapsed, print_success, stdout_is_tty
+from .progress import print_success, stdout_is_tty
 from .threads import format_requested_thread_usage
 
 try:
@@ -1073,6 +1073,21 @@ def emit_cli_config_and_log(
         )
 
 
+def format_cli_finished_message(
+    elapsed_sec: float,
+    finished_unix: Optional[float] = None,
+) -> str:
+    """Format the canonical GWAS-style end-of-run wall time and timestamp text."""
+    elapsed = max(float(elapsed_sec), 0.0)
+    ts = time.time() if finished_unix is None else float(finished_unix)
+    lt = time.localtime(ts)
+    ts_str = (
+        f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
+        f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}"
+    )
+    return f"\nFinished. Total wall time: {elapsed:.2f} seconds\n{ts_str}"
+
+
 def format_cli_finished_footer(
     *,
     elapsed_sec: float,
@@ -1084,7 +1099,7 @@ def format_cli_finished_footer(
     ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
     return [
         "",
-        f"  {'Total Wall Time':<16} : {format_elapsed(elapsed)} ({elapsed:.2f}s)",
+        f"  {'Total Wall Time':<16} : {elapsed:.2f}s",
         f"  {'Finished At':<16} : {ts_str}",
         REPORT_RULE,
     ]
@@ -1105,20 +1120,11 @@ def emit_cli_finished_footer(
     for line in lines:
         _emit_info_to_file_handlers(logger, line)
     if emit_to_stdout:
-        elapsed = max(float(elapsed_sec), 0.0)
-        ts = time.time() if finished_unix is None else float(finished_unix)
-        ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+        msg = format_cli_finished_message(elapsed_sec, finished_unix=finished_unix)
         if stdout_is_tty():
-            print_success(
-                f"\nFinished. Total wall time: {format_elapsed(elapsed)} ({elapsed:.2f}s)\n{ts_str}",
-                force_color=True,
-            )
+            print_success(msg, force_color=True)
         else:
-            for line in (
-                "",
-                f"Finished. Total wall time: {format_elapsed(elapsed)} ({elapsed:.2f}s)",
-                ts_str,
-            ):
+            for line in msg.split("\n"):
                 _emit_info_to_stream_handlers(logger, line)
     for handler in getattr(logger, "handlers", []):
         if hasattr(handler, "_janusx_footer_emitted"):

@@ -18,7 +18,8 @@ from ._common.config_render import emit_cli_configuration
 from ._common.log import setup_logging
 from ._common.outprefix import apply_output_prefix_compat
 from ._common.pathcheck import format_path_for_display
-from ._common.progress import CliStatus, format_elapsed, log_success
+from ._common.config_render import format_cli_finished_message
+from ._common.progress import CliStatus, log_success
 from ._common.threads import detect_effective_threads
 from .population_progress import PopulationScanProgress
 
@@ -261,7 +262,6 @@ def main() -> int:
         )
         for warning_msg in map_report.get("warnings", []) or []:
             logger.warning("Genetic map: %s", str(warning_msg))
-    elapsed = max(0.0, time.monotonic() - start)
     # Import the plotting stack only after the Rust scan completes.  This
     # keeps ``jx xpclr -h`` and the population scan startup path lightweight.
     from janusx.assoc.workflow_ui import _run_fast_manhattan_from_tsv_with_status
@@ -273,14 +273,11 @@ def main() -> int:
         score_col="XPCLR",
         score_label="XP-CLR",
     )
-    log_success(
-        logger,
-        f"Windowed XP-CLR finished [{format_elapsed(elapsed)}]; "
-        f"windows={int(n_windows)}, valid={int(n_valid)}",
-    )
     log_success(logger, f"XP-CLR table saved: {format_path_for_display(output_path)}")
     for path in plot_paths:
         log_success(logger, f"XP-CLR Manhattan plot saved: {format_path_for_display(path)}")
+    elapsed = max(0.0, time.monotonic() - start)
+    log_success(logger, format_cli_finished_message(elapsed))
     return 0
 
 

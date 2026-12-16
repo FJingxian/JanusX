@@ -1857,9 +1857,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         terminal_logger.info(f"Saved IBD outputs:\n{saved_lines}")
         lt = time.localtime()
         endinfo = (
-            f"\nFinished IBD calculation. Total wall time: {elapsed_seconds:.2f} seconds\n"
-            f"{lt.tm_year}-{lt.tm_mon:02d}-{lt.tm_mday:02d} "
-            f"{lt.tm_hour:02d}:{lt.tm_min:02d}:{lt.tm_sec:02d}"
+            f"\nFinished. Total wall time: {max(elapsed_seconds, 0.0):.2f} seconds\n"
+            f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
+            f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}"
         )
         _emit_to_file_handlers(report_logger, logging.INFO, endinfo)
         log_success(terminal_logger, endinfo)

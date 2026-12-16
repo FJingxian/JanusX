@@ -2535,6 +2535,7 @@ def build_parser() -> CliArgumentParser:
 
 
 def main() -> None:
+    t_wall_start = time.monotonic()
     parser = build_parser()
     args, extras = parser.parse_known_args()
     if extras:
@@ -2860,8 +2861,9 @@ def main() -> None:
         _rewrite_plink_bim_snp_names(str(out_prefix), snp_name_template)
         print(f"Genotype source: {format_path_for_display(gfile)}")
         print(f"Samples: {int(out_n)}, sites: {selected_n_sites}")
-        log_success(logger, f"Format conversion completed in {rust_filter_direct_wall:.2f} s")
         log_success(logger, f"Output written: {output_display}")
+        from ._common.config_render import format_cli_finished_message
+        log_success(logger, format_cli_finished_message(time.monotonic() - t_wall_start))
         return
 
     inspect_desc = "Inspecting genotype metadata..."
@@ -3081,8 +3083,9 @@ def main() -> None:
             )
         print(f"Genotype source: {format_path_for_display(gfile)}")
         print(f"Samples: {out_n}, sites: {kept_n}")
-        log_success(logger, f"Format conversion completed in {time.time() - t_direct:.2f} s")
         log_success(logger, f"Output written: {output_display}")
+        from ._common.config_render import format_cli_finished_message
+        log_success(logger, format_cli_finished_message(time.monotonic() - t_wall_start))
         return
 
     def _make_chunks() -> Iterator[tuple[np.ndarray, list[SiteInfo]]]:
@@ -3720,8 +3723,9 @@ def main() -> None:
 
     if rust_prune_direct_done:
         _rewrite_plink_bim_snp_names(str(out_prefix), snp_name_template)
-        log_success(logger, f"Format conversion completed in {rust_prune_direct_wall:.2f} s")
         log_success(logger, f"Output written: {output_display}")
+        from ._common.config_render import format_cli_finished_message
+        log_success(logger, format_cli_finished_message(time.monotonic() - t_wall_start))
         return
 
     # Fast path for PLINK->PLINK when prune was done on packed BED:
@@ -3742,8 +3746,9 @@ def main() -> None:
             max_output_sites=output_site_limit,
         )
         _rewrite_plink_bim_snp_names(str(out_prefix), snp_name_template)
-        log_success(logger, f"Format conversion completed in {time.time() - t0:.2f} s")
         log_success(logger, f"Output written: {output_display}")
+        from ._common.config_render import format_cli_finished_message
+        log_success(logger, format_cli_finished_message(time.monotonic() - t_wall_start))
         return
 
     write_counted_sites = [0]
@@ -3818,8 +3823,9 @@ def main() -> None:
             raise ValueError("All variants were filtered out by filters (-extract/-chr/-from-bp/-to-bp/-maf/-geno/-het).")
         print(f"Samples: {len(out_sample_ids)}, sites: {int(selected_n_sites)}")
 
-    log_success(logger, f"Format conversion completed in {time.time() - t0:.2f} s")
     log_success(logger, f"Output written: {output_display}")
+    from ._common.config_render import format_cli_finished_message
+    log_success(logger, format_cli_finished_message(time.monotonic() - t_wall_start))
 
 
 if __name__ == "__main__":

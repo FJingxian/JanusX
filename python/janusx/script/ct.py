@@ -541,6 +541,8 @@ def _trait_output_prefix(
 
 
 def _run(args: argparse.Namespace, logger: logging.Logger) -> int:
+    import time
+    t_wall_start = time.monotonic()
     from janusx import janusx as jxrs
 
     source_args = _resolve_source_args(args)
@@ -615,12 +617,15 @@ def _run(args: argparse.Namespace, logger: logging.Logger) -> int:
             scan_mode="dxd" if args.dxd else "phase",
         )
         logger.info(
-            "CT complete: M=%s, rows=%s, TSV=%s, JSON=%s",
+            "CT summary: M=%s, rows=%s, TSV=%s, JSON=%s",
             result.get("M"),
             result.get("rows_written"),
             result.get("tsv_path"),
             result.get("json_path"),
         )
+    from ._common.config_render import format_cli_finished_message
+    from ._common.progress import log_success
+    log_success(logger, format_cli_finished_message(time.monotonic() - t_wall_start))
     return 0
 
 

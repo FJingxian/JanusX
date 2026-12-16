@@ -204,6 +204,35 @@ def _point_density_2d(x: np.ndarray, y: np.ndarray) -> np.ndarray:
     return np.clip((raw_d - d_min) / (d_max - d_min), 0.0, 1.0)
 
 
+def _dedup_scatter_grid(
+    x: np.ndarray,
+    y: np.ndarray,
+    *,
+    grid_size: int = 720,
+) -> np.ndarray:
+    """Return O(N) sub-pixel deduplicated indices preserving all outliers and cloud shape."""
+    n = int(x.size)
+    if n <= 20_000:
+        return np.arange(n, dtype=np.intp)
+    xmin, xmax = float(np.min(x)), float(np.max(x))
+    ymin, ymax = float(np.min(y)), float(np.max(y))
+    xspan = xmax - xmin
+    yspan = ymax - ymin
+    if xspan <= 1e-12 or yspan <= 1e-12:
+        step = max(1, n // 20_000)
+        return np.arange(0, n, step, dtype=np.intp)
+    g = int(max(64, grid_size))
+    scale_x = float(g - 1) / xspan
+    scale_y = float(g - 1) / yspan
+    ix = np.clip(((x - xmin) * scale_x).astype(np.int32), 0, g - 1)
+    iy = np.clip(((y - ymin) * scale_y).astype(np.int32), 0, g - 1)
+    cell_id = iy * g + ix
+    idx_grid = np.full(g * g, -1, dtype=np.int32)
+    idx_grid[cell_id] = np.arange(n, dtype=np.int32)
+    keep = idx_grid[idx_grid >= 0]
+    return keep.astype(np.intp, copy=False)
+
+
 def scatterh(
     ttest: np.ndarray,
     ttrain: np.ndarray = None,
@@ -256,9 +285,15 @@ def scatterh(
         ttrain = np.asarray(ttrain, dtype=float)
         ttrain_valid = np.isfinite(ttrain[:, 0]) & np.isfinite(ttrain[:, 1])
         if np.any(ttrain_valid):
+            tx = ttrain[ttrain_valid, 0]
+            ty = ttrain[ttrain_valid, 1]
+            if rasterized_flag and tx.size > 20_000:
+                tkeep = _dedup_scatter_grid(tx, ty)
+                tx = tx[tkeep]
+                ty = ty[tkeep]
             ax2.scatter(
-                ttrain[ttrain_valid, 0],
-                ttrain[ttrain_valid, 1],
+                tx,
+                ty,
                 color=color_set[1],
                 s=12.0,
                 alpha=0.35,
@@ -274,12 +309,22 @@ def scatterh(
         n_val = int(x_val.size)
         pt_size = 18.0 if n_val <= 250 else (12.0 if n_val <= 2000 else 7.0)
         if density_color and n_val >= 8:
+            # Compute exact 2D density across all N points before sub-pixel thinning.
             dens = _point_density_2d(x_val, y_val)
-            order = np.argsort(dens)
+            if rasterized_flag and n_val > 20_000:
+                keep = _dedup_scatter_grid(x_val, y_val)
+                x_draw = x_val[keep]
+                y_draw = y_val[keep]
+                dens_draw = dens[keep]
+            else:
+                x_draw = x_val
+                y_draw = y_val
+                dens_draw = dens
+            order = np.argsort(dens_draw)
             ax2.scatter(
-                x_val[order],
-                y_val[order],
-                c=dens[order],
+                x_draw[order],
+                y_draw[order],
+                c=dens_draw[order],
                 cmap=density_cmap,
                 vmin=0.0,
                 vmax=1.0,
@@ -301,9 +346,16 @@ def scatterh(
                 label=f"{test_label} (density)",
             )
         else:
+            if rasterized_flag and n_val > 20_000:
+                keep = _dedup_scatter_grid(x_val, y_val)
+                x_draw = x_val[keep]
+                y_draw = y_val[keep]
+            else:
+                x_draw = x_val
+                y_draw = y_val
             ax2.scatter(
-                x_val,
-                y_val,
+                x_draw,
+                y_draw,
                 color=hist_color,
                 s=pt_size,
                 alpha=0.85,

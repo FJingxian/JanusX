@@ -26087,7 +26087,7 @@ def _run_gs_pipeline_impl_body(
                         plot_train,
                         color_set=_color_set[0],
                         fig=fig,
-                        rasterized=False,
+                        rasterized=None,
                         test_label=test_label,
                         train_label=train_label,
                         metric_prefix=metric_prefix,
@@ -26111,6 +26111,7 @@ def _run_gs_pipeline_impl_body(
                         fig.savefig(
                             out_svg,
                             format="svg",
+                            dpi=300,
                             transparent=False,
                             facecolor="white",
                             bbox_inches="tight",

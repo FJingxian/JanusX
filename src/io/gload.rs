@@ -2577,6 +2577,39 @@ impl WindowedBedMatrix {
         let source_indices = stats.row_source_slice(row_start, rows_here);
         self.prepare_source_rows(source_indices, rel_indices_out)
     }
+
+    /// Return a contiguous `[source_indices.len() * bytes_per_snp]` 2-bit packed slice.
+    /// When `source_indices` is strictly contiguous (`i, i+1, ...`), this delegates to
+    /// `read_source_range` (zero-copy on `-pg` resident BED); otherwise it gathers
+    /// `prepare_source_rows` into `scratch`.
+    pub fn read_packed_rows_contiguous<'a>(
+        &'a mut self,
+        source_indices: &[usize],
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<&'a [u8], String> {
+        if source_indices.is_empty() {
+            return Ok(&[]);
+        }
+        let strictly_contiguous = source_indices.windows(2).all(|w| w[1] == w[0].saturating_add(1));
+        if strictly_contiguous {
+            let src_start = source_indices[0];
+            let src_end = source_indices[source_indices.len() - 1].saturating_add(1);
+            return self.read_source_range(src_start, src_end);
+        }
+        let bps = self.bytes_per_snp;
+        let need = source_indices.len().saturating_mul(bps);
+        if scratch.len() < need {
+            scratch.resize(need, 0);
+        }
+        let mut rel_indices = Vec::with_capacity(source_indices.len());
+        let src_buf = self.prepare_source_rows(source_indices, &mut rel_indices)?;
+        for (dst_idx, &rel) in rel_indices.iter().enumerate() {
+            let src_off = rel.saturating_mul(bps);
+            let dst_off = dst_idx.saturating_mul(bps);
+            scratch[dst_off..dst_off + bps].copy_from_slice(&src_buf[src_off..src_off + bps]);
+        }
+        Ok(&scratch[..need])
+    }
 }
 
 impl GenotypeMatrix for WindowedBedMatrix {

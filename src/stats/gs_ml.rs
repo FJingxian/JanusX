@@ -6,7 +6,7 @@ use pyo3::prelude::*;
 use pyo3::BoundObject;
 use rayon::prelude::*;
 
-use crate::farmcpu::FarmcpuPackedSource;
+use crate::gload::WindowedBedMatrix;
 use crate::gfcore::read_fam;
 use crate::stats_common::{get_cached_pool, parse_index_vec_i64};
 
@@ -1802,7 +1802,7 @@ pub fn gs_svm_cv_tune_from_gram_f64<'py>(
 fn normalize_plink_prefix_ml(prefix: &str) -> String {
     let trimmed = prefix.trim();
     if crate::pgen::path_uses_pgen(trimmed) {
-        return crate::pgen::normalize_pgen_prefix(trimmed);
+        return format!("{}.pgen", crate::pgen::normalize_pgen_prefix(trimmed));
     }
     for ext in [".bed", ".bim", ".fam"] {
         if let Some(stem) = trimmed.strip_suffix(ext) {
@@ -1866,9 +1866,9 @@ pub(crate) fn gs_bed_extract_rows_stats_and_packed_u8<'py>(
 
     let (packed_flat, row_mean, row_inv_sd, out_bps) = py
         .detach(move || -> Result<(Vec<u8>, Vec<f64>, Vec<f64>, usize), String> {
-            let source = FarmcpuPackedSource::stream(&bed_prefix, n_samples_full)?;
-            let m_packed = source.m_packed();
-            let bps_full = source.bytes_per_snp();
+            let mut matrix = WindowedBedMatrix::open_pread(&bed_prefix, 64)?;
+            let m_packed = matrix.n_source_snps();
+            let bps_full = matrix.bytes_per_snp();
             let mut src_rows = Vec::with_capacity(m);
             for &r in &src_rows_copy {
                 if r < 0 || (r as usize) >= m_packed {
@@ -1887,22 +1887,14 @@ pub(crate) fn gs_bed_extract_rows_stats_and_packed_u8<'py>(
             if m == 0 {
                 return Ok((out_packed, out_mean, out_inv_sd, out_bps));
             }
-            let mut scan_reader = source.open_scan_reader()?;
             let slab_rows = 4096usize.min(m).max(1);
-            let mut slab_buf = vec![0u8; slab_rows * bps_full];
+            let mut slab_buf: Vec<u8> = Vec::new();
 
             let mut start = 0usize;
             while start < m {
                 let end = (start + slab_rows).min(m);
-                let len = end - start;
-                let need_bytes = len * bps_full;
-                source.read_rows_packed_into(
-                    scan_reader.as_mut(),
-                    &src_rows[start..end],
-                    &mut slab_buf[..need_bytes],
-                )?;
-
-                let packed_slice = &slab_buf[..need_bytes];
+                let packed_slice =
+                    matrix.read_packed_rows_contiguous(&src_rows[start..end], &mut slab_buf)?;
                 let flips_chunk = &flips[start..end];
                 let out_packed_chunk = &mut out_packed[start * out_bps..end * out_bps];
                 let out_mean_chunk = &mut out_mean[start..end];
@@ -2055,9 +2047,9 @@ pub(crate) fn gs_bed_standardized_ztv_f64<'py>(
 
     let (beta_std, row_mean, row_inv_sd) = py
         .detach(move || -> Result<(Vec<f64>, Vec<f32>, Vec<f32>), String> {
-            let source = FarmcpuPackedSource::stream(&bed_prefix, n_samples_full)?;
-            let m_packed = source.m_packed();
-            let bps_full = source.bytes_per_snp();
+            let mut matrix = WindowedBedMatrix::open_pread(&bed_prefix, 64)?;
+            let m_packed = matrix.n_source_snps();
+            let bps_full = matrix.bytes_per_snp();
             let mut src_rows = Vec::with_capacity(m);
             for &r in &src_rows_copy {
                 if r < 0 || (r as usize) >= m_packed {
@@ -2072,22 +2064,14 @@ pub(crate) fn gs_bed_standardized_ztv_f64<'py>(
             let mut out_beta = vec![0.0_f64; m];
             let mut out_mean = vec![0.0_f32; m];
             let mut out_inv_sd = vec![0.0_f32; m];
-            let mut scan_reader = source.open_scan_reader()?;
             let slab_rows = 4096usize.min(m).max(1);
-            let mut slab_buf = vec![0u8; slab_rows * bps_full];
+            let mut slab_buf: Vec<u8> = Vec::new();
 
             let mut start = 0usize;
             while start < m {
                 let end = (start + slab_rows).min(m);
-                let len = end - start;
-                let need_bytes = len * bps_full;
-                source.read_rows_packed_into(
-                    scan_reader.as_mut(),
-                    &src_rows[start..end],
-                    &mut slab_buf[..need_bytes],
-                )?;
-
-                let packed_slice = &slab_buf[..need_bytes];
+                let packed_slice =
+                    matrix.read_packed_rows_contiguous(&src_rows[start..end], &mut slab_buf)?;
                 let flips_chunk = &flips[start..end];
                 let mafs_chunk = &mafs[start..end];
                 let out_beta_chunk = &mut out_beta[start..end];

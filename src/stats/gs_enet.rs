@@ -10,7 +10,7 @@ use crate::bed2bit_gpu::{
     build_standardized_luts_f32, Bed2BitGpuContext, Bit2SubsetCountPlan,
 };
 use crate::bedmath::is_identity_indices;
-use crate::farmcpu::FarmcpuPackedSource;
+use crate::gload::WindowedBedMatrix;
 use crate::gfcore::read_fam;
 use crate::stats_common::{get_cached_pool, parse_index_vec_i64};
 
@@ -93,7 +93,7 @@ fn run_with_pool<T: Send, F: FnOnce() -> T + Send>(
 fn normalize_plink_prefix_enet(prefix: &str) -> String {
     let trimmed = prefix.trim();
     if crate::pgen::path_uses_pgen(trimmed) {
-        return crate::pgen::normalize_pgen_prefix(trimmed);
+        return format!("{}.pgen", crate::pgen::normalize_pgen_prefix(trimmed));
     }
     for ext in [".bed", ".bim", ".fam"] {
         if let Some(stem) = trimmed.strip_suffix(ext) {
@@ -316,7 +316,7 @@ fn lut4_for_row(flip: bool, mean: f32, inv_sd: f32) -> [f32; 4] {
 /// Compute exact training-set (mean, inv_sd) for all active SNPs and optionally compute
 /// initial gradient g = (1/n) Z^T r in the same single streaming pass (GPU-accelerated if available).
 fn scan_ztr_and_optionally_stats(
-    source: &FarmcpuPackedSource,
+    matrix: &mut WindowedBedMatrix,
     n_samples_full: usize,
     row_indices: &[usize],
     row_flip: &[bool],
@@ -330,7 +330,7 @@ fn scan_ztr_and_optionally_stats(
 ) -> Result<Vec<f32>, String> {
     let m = row_indices.len();
     let n = sample_idx.len();
-    let bps = source.bytes_per_snp();
+    let bps = matrix.bytes_per_snp();
     if compute_stats {
         row_mean.resize(m, 0.0_f32);
         row_inv_sd.resize(m, 0.0_f32);
@@ -348,7 +348,7 @@ fn scan_ztr_and_optionally_stats(
         None
     };
     let slab_rows = enet_slab_rows(m, bps);
-    let mut slab_buf = vec![0u8; slab_rows.saturating_mul(bps)];
+    let mut slab_buf: Vec<u8> = Vec::new();
     let mut slab_luts: Vec<f32> = Vec::with_capacity(slab_rows.saturating_mul(4));
     let mut slab_out: Vec<f32> = vec![0.0_f32; slab_rows];
 
@@ -370,14 +370,12 @@ fn scan_ztr_and_optionally_stats(
     while start < m {
         let end = (start + slab_rows).min(m);
         let len = end - start;
-        let need_bytes = len * bps;
-        source.read_rows_packed_into(None, &row_indices[start..end], &mut slab_buf[..need_bytes])?;
+        let packed_slice = matrix.read_packed_rows_contiguous(&row_indices[start..end], &mut slab_buf)?;
 
         if compute_stats {
             let flips = &row_flip[start..end];
             let means_dst = &mut row_mean[start..end];
             let invsds_dst = &mut row_inv_sd[start..end];
-            let packed_slice = &slab_buf[..need_bytes];
             means_dst
                 .par_iter_mut()
                 .zip(invsds_dst.par_iter_mut())
@@ -405,7 +403,7 @@ fn scan_ztr_and_optionally_stats(
         let mut used_gpu = false;
         if let (Some(gpu), Some(ref rhs_dev)) = (gpu_ctx, &gpu_rhs) {
             match gpu.gemm_fwd_f32(
-                &slab_buf[..need_bytes],
+                packed_slice,
                 bps,
                 None,
                 &slab_luts[..len * 4],
@@ -430,7 +428,6 @@ fn scan_ztr_and_optionally_stats(
             }
         } else {
             diag.cpu_slabs += 1;
-            let packed_slice = &slab_buf[..need_bytes];
             let luts_slice = &slab_luts[..len * 4];
             out_grad[start..end]
                 .par_iter_mut()
@@ -462,7 +459,7 @@ fn scan_ztr_and_optionally_stats(
 /// carries its own `1/n_ftr` or `1/n` normalization factor).
 #[allow(clippy::too_many_arguments)]
 fn scan_ztr_multi_rhs_and_optionally_stats(
-    source: &FarmcpuPackedSource,
+    matrix: &mut WindowedBedMatrix,
     n_samples_full: usize,
     row_indices: &[usize],
     row_flip: &[bool],
@@ -477,7 +474,7 @@ fn scan_ztr_multi_rhs_and_optionally_stats(
 ) -> Result<Vec<Vec<f32>>, String> {
     let m = row_indices.len();
     let n = sample_idx.len();
-    let bps = source.bytes_per_snp();
+    let bps = matrix.bytes_per_snp();
     if compute_stats {
         row_mean.resize(m, 0.0_f32);
         row_inv_sd.resize(m, 0.0_f32);
@@ -495,7 +492,7 @@ fn scan_ztr_multi_rhs_and_optionally_stats(
         None
     };
     let slab_rows = enet_slab_rows(m, bps);
-    let mut slab_buf = vec![0u8; slab_rows.saturating_mul(bps)];
+    let mut slab_buf: Vec<u8> = Vec::new();
     let mut slab_luts: Vec<f32> = Vec::with_capacity(slab_rows.saturating_mul(4));
     let mut slab_out: Vec<f32> = vec![0.0_f32; slab_rows.saturating_mul(k_rhs)];
 
@@ -522,14 +519,12 @@ fn scan_ztr_multi_rhs_and_optionally_stats(
     while start < m {
         let end = (start + slab_rows).min(m);
         let len = end - start;
-        let need_bytes = len * bps;
-        source.read_rows_packed_into(None, &row_indices[start..end], &mut slab_buf[..need_bytes])?;
+        let packed_slice = matrix.read_packed_rows_contiguous(&row_indices[start..end], &mut slab_buf)?;
 
         if compute_stats {
             let flips = &row_flip[start..end];
             let means_dst = &mut row_mean[start..end];
             let invsds_dst = &mut row_inv_sd[start..end];
-            let packed_slice = &slab_buf[..need_bytes];
             means_dst
                 .par_iter_mut()
                 .zip(invsds_dst.par_iter_mut())
@@ -557,7 +552,7 @@ fn scan_ztr_multi_rhs_and_optionally_stats(
         let mut used_gpu = false;
         if let (Some(gpu), Some(ref rhs_dev)) = (gpu_ctx, &gpu_rhs) {
             match gpu.gemm_fwd_f32(
-                &slab_buf[..need_bytes],
+                packed_slice,
                 bps,
                 None,
                 &slab_luts[..len * 4],
@@ -578,7 +573,6 @@ fn scan_ztr_multi_rhs_and_optionally_stats(
 
         if !used_gpu {
             diag.cpu_slabs += 1;
-            let packed_slice = &slab_buf[..need_bytes];
             let luts_slice = &slab_luts[..len * 4];
             slab_out[..len * k_rhs]
                 .par_chunks_mut(k_rhs)
@@ -1383,7 +1377,7 @@ pub fn gs_enet_cv_tune_bed_f64<'py>(
                         }
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                let source = FarmcpuPackedSource::stream(&bed_prefix, n_samples_full)?;
+                let mut matrix = WindowedBedMatrix::open_pread(&bed_prefix, 64)?;
                 let m = row_idx.len();
                 let n = tr.len();
 
@@ -1419,7 +1413,7 @@ pub fn gs_enet_cv_tune_bed_f64<'py>(
                 let mut row_mean = Vec::new();
                 let mut row_inv_sd = Vec::new();
                 let grad_cols = scan_ztr_multi_rhs_and_optionally_stats(
-                    &source,
+                    &mut matrix,
                     n_samples_full,
                     &row_idx,
                     &row_flip_vec,
@@ -1463,9 +1457,9 @@ pub fn gs_enet_cv_tune_bed_f64<'py>(
                 let union_src: Vec<usize> = union_local.iter().map(|&j| row_idx[j]).collect();
 
                 // 3. Decode ONLY the union of fold-screened SNPs once
-                let bps = source.bytes_per_snp();
-                let mut packed_sel = vec![0u8; k_union * bps];
-                source.read_rows_packed_into(None, &union_src, &mut packed_sel)?;
+                let bps = matrix.bytes_per_snp();
+                let mut packed_sel_scratch = Vec::new();
+                let packed_sel = matrix.read_packed_rows_contiguous(&union_src, &mut packed_sel_scratch)?;
                 let mut x_union = vec![0.0_f32; k_union * n];
                 x_union
                     .par_chunks_mut(n)
@@ -1480,7 +1474,7 @@ pub fn gs_enet_cv_tune_bed_f64<'py>(
                             dst,
                         );
                     });
-                drop(packed_sel);
+                drop(packed_sel_scratch);
 
                 // 4. Leak-free, memory-budgeted parallel inner CV across (l1_ratio, fold)
                 let cv_budget = resolve_enet_cv_mem_budget_bytes();
@@ -1621,14 +1615,14 @@ pub fn gs_enet_fit_predict_bed_f64<'py>(
                         }
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                let source = FarmcpuPackedSource::stream(&bed_prefix, n_samples_full)?;
+                let mut matrix = WindowedBedMatrix::open_pread(&bed_prefix, 64)?;
                 let m = row_idx.len();
                 let gpu_ctx = Bed2BitGpuContext::maybe_for_workload(m, n_samples_full, 1)
                     .ok()
                     .flatten();
                 let mut diag = EnetScanDiag::default();
                 run_enet_active_set_fit(
-                    &source,
+                    &mut matrix,
                     n_samples_full,
                     &row_idx,
                     &row_flip_vec,
@@ -1664,7 +1658,7 @@ pub fn gs_enet_fit_predict_bed_f64<'py>(
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn run_enet_active_set_fit(
-    source: &FarmcpuPackedSource,
+    matrix: &mut WindowedBedMatrix,
     n_samples_full: usize,
     row_idx: &[usize],
     row_flip_vec: &[bool],
@@ -1697,7 +1691,7 @@ fn run_enet_active_set_fit(
     let m = row_idx.len();
     let n_tr = tr.len();
     let n_te = te.len();
-    let bps = source.bytes_per_snp();
+    let bps = matrix.bytes_per_snp();
 
     let y_mean = y_tr.iter().copied().sum::<f64>() / (n_tr as f64);
     let y_var = y_tr
@@ -1789,7 +1783,7 @@ fn run_enet_active_set_fit(
         let res_f32: Vec<f32> = residual.iter().map(|&v| v as f32).collect();
         let need_stats = !has_precomputed_stats && outer == 0;
         let grad = scan_ztr_and_optionally_stats(
-            source,
+            matrix,
             n_samples_full,
             row_idx,
             row_flip_vec,
@@ -1876,8 +1870,8 @@ fn run_enet_active_set_fit(
 
         let add_local: Vec<usize> = violators.iter().map(|&(j, _)| j).collect();
         let add_src: Vec<usize> = add_local.iter().map(|&j| row_idx[j]).collect();
-        let mut packed_add = vec![0u8; add_src.len() * bps];
-        source.read_rows_packed_into(None, &add_src, &mut packed_add)?;
+        let mut packed_add_scratch = Vec::new();
+        let packed_add = matrix.read_packed_rows_contiguous(&add_src, &mut packed_add_scratch)?;
 
         let old_k = active_local.len();
         let new_k = old_k + add_local.len();
@@ -1903,6 +1897,7 @@ fn run_enet_active_set_fit(
                 let ss: f64 = dst.iter().map(|&v| (v as f64) * (v as f64)).sum();
                 *d_out = ss * inv_ntr;
             });
+        drop(packed_add_scratch);
 
         for &j in &add_local {
             in_active[j] = true;
@@ -1965,8 +1960,8 @@ fn run_enet_active_set_fit(
     let mut yhat_te = vec![y_mean; n_te];
     if n_te > 0 && !nz_local.is_empty() {
         let nz_src: Vec<usize> = nz_local.iter().map(|&j| row_idx[j]).collect();
-        let mut packed_nz = vec![0u8; nz_src.len() * bps];
-        source.read_rows_packed_into(None, &nz_src, &mut packed_nz)?;
+        let mut packed_nz_scratch = Vec::new();
+        let packed_nz = matrix.read_packed_rows_contiguous(&nz_src, &mut packed_nz_scratch)?;
         let mut tmp_te = vec![0.0_f32; n_te];
         for (pos, &j) in nz_local.iter().enumerate() {
             let lut = lut4_for_row(row_flip_vec[j], row_mean[j], row_inv_sd[j]);
@@ -2138,7 +2133,7 @@ pub fn gs_enet_tune_and_fit_predict_bed_f64<'py>(
                         }
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                let source = FarmcpuPackedSource::stream(&bed_prefix, n_samples_full)?;
+                let mut matrix = WindowedBedMatrix::open_pread(&bed_prefix, 64)?;
                 let m = row_idx.len();
                 let n = tr.len();
                 let cap = resolve_enet_active_cap(active_cap, n, m)?;
@@ -2173,7 +2168,7 @@ pub fn gs_enet_tune_and_fit_predict_bed_f64<'py>(
                 let mut row_mean = Vec::new();
                 let mut row_inv_sd = Vec::new();
                 let grad_cols = scan_ztr_multi_rhs_and_optionally_stats(
-                    &source,
+                    &mut matrix,
                     n_samples_full,
                     &row_idx,
                     &row_flip_vec,
@@ -2231,9 +2226,9 @@ pub fn gs_enet_tune_and_fit_predict_bed_f64<'py>(
                 let union_src: Vec<usize> = union_local.iter().map(|&j| row_idx[j]).collect();
 
                 // 3. Decode union of screened SNPs once; reused for BOTH inner CV and warm-start fit.
-                let bps = source.bytes_per_snp();
-                let mut packed_sel = vec![0u8; k_union * bps];
-                source.read_rows_packed_into(None, &union_src, &mut packed_sel)?;
+                let bps = matrix.bytes_per_snp();
+                let mut packed_sel_scratch = Vec::new();
+                let packed_sel = matrix.read_packed_rows_contiguous(&union_src, &mut packed_sel_scratch)?;
                 let mut x_union = vec![0.0_f32; k_union * n];
                 x_union
                     .par_chunks_mut(n)
@@ -2248,7 +2243,7 @@ pub fn gs_enet_tune_and_fit_predict_bed_f64<'py>(
                             dst,
                         );
                     });
-                drop(packed_sel);
+                drop(packed_sel_scratch);
 
                 // 4. Leak-free, memory-budgeted parallel inner CV across (l1_ratio, fold)
                 let cv_budget = resolve_enet_cv_mem_budget_bytes();
@@ -2287,7 +2282,7 @@ pub fn gs_enet_tune_and_fit_predict_bed_f64<'py>(
                     kkt_violators_left,
                     max_kkt_violation,
                 ) = run_enet_active_set_fit(
-                    &source,
+                    &mut matrix,
                     n_samples_full,
                     &row_idx,
                     &row_flip_vec,

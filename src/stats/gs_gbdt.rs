@@ -32,7 +32,7 @@ use crate::bed2bit_gpu::{
     Bit2SubsetCountPlan,
 };
 use crate::bedmath::is_identity_indices;
-use crate::farmcpu::FarmcpuPackedSource;
+use crate::gload::WindowedBedMatrix;
 use crate::gfcore::read_fam;
 use crate::stats_common::{get_cached_pool, parse_index_vec_i64};
 
@@ -194,7 +194,7 @@ fn run_with_pool<T: Send, F: FnOnce() -> T + Send>(
 fn normalize_plink_prefix_gbdt(prefix: &str) -> String {
     let trimmed = prefix.trim();
     if crate::pgen::path_uses_pgen(trimmed) {
-        return crate::pgen::normalize_pgen_prefix(trimmed);
+        return format!("{}.pgen", crate::pgen::normalize_pgen_prefix(trimmed));
     }
     for ext in [".bed", ".bim", ".fam"] {
         if let Some(stem) = trimmed.strip_suffix(ext) {
@@ -370,7 +370,7 @@ fn count_c023_fallback(row: &[u8], sample_idx: &[usize]) -> (u64, u64, u64) {
 /// in a single streaming pass (`rhs_mat` is row-major `(n, k_rhs)`). Returns `k_rhs` vectors of length `m`.
 #[allow(clippy::too_many_arguments)]
 fn scan_ztr_multi_rhs_and_stats_gbdt(
-    source: &FarmcpuPackedSource,
+    matrix: &mut WindowedBedMatrix,
     n_samples_full: usize,
     row_indices: &[usize],
     row_flip: &[bool],
@@ -385,7 +385,7 @@ fn scan_ztr_multi_rhs_and_stats_gbdt(
 ) -> Result<Vec<Vec<f32>>, String> {
     let m = row_indices.len();
     let n = sample_idx.len();
-    let bps = source.bytes_per_snp();
+    let bps = matrix.bytes_per_snp();
     if compute_stats {
         row_mean.resize(m, 0.0_f32);
         row_inv_sd.resize(m, 0.0_f32);
@@ -411,7 +411,7 @@ fn scan_ztr_multi_rhs_and_stats_gbdt(
         None
     };
     let slab_rows = gbdt_slab_rows(m, bps);
-    let mut slab_buf = vec![0u8; slab_rows.saturating_mul(bps)];
+    let mut slab_buf: Vec<u8> = Vec::new();
     let mut slab_luts: Vec<f32> = Vec::with_capacity(slab_rows.saturating_mul(4));
     let mut slab_out: Vec<f32> = vec![0.0_f32; slab_rows.saturating_mul(k_rhs)];
 
@@ -438,14 +438,12 @@ fn scan_ztr_multi_rhs_and_stats_gbdt(
     while start < m {
         let end = (start + slab_rows).min(m);
         let len = end - start;
-        let need_bytes = len * bps;
-        source.read_rows_packed_into(None, &row_indices[start..end], &mut slab_buf[..need_bytes])?;
+        let packed_slice = matrix.read_packed_rows_contiguous(&row_indices[start..end], &mut slab_buf)?;
 
         if compute_stats {
             let flips = &row_flip[start..end];
             let means_dst = &mut row_mean[start..end];
             let invsds_dst = &mut row_inv_sd[start..end];
-            let packed_slice = &slab_buf[..need_bytes];
             means_dst
                 .par_iter_mut()
                 .zip(invsds_dst.par_iter_mut())
@@ -473,7 +471,7 @@ fn scan_ztr_multi_rhs_and_stats_gbdt(
         let mut used_gpu = false;
         if let (Some(gpu), Some(ref rhs_dev)) = (gpu_ctx, &gpu_rhs) {
             match gpu.gemm_fwd_f32(
-                &slab_buf[..need_bytes],
+                packed_slice,
                 bps,
                 None,
                 &slab_luts[..len * 4],
@@ -501,7 +499,6 @@ fn scan_ztr_multi_rhs_and_stats_gbdt(
             }
         } else {
             diag.scan_cpu_slabs += 1;
-            let packed_slice = &slab_buf[..need_bytes];
             let luts_slice = &slab_luts[..len * 4];
             slab_out[..len * k_rhs]
                 .par_chunks_mut(k_rhs)
@@ -558,7 +555,7 @@ struct PackedCandidates2Bit {
 
 impl PackedCandidates2Bit {
     fn from_source(
-        source: &FarmcpuPackedSource,
+        matrix: &mut WindowedBedMatrix,
         row_idx: &[usize],
         row_flip: &[bool],
         sel_local: &[usize],
@@ -566,7 +563,7 @@ impl PackedCandidates2Bit {
     ) -> Result<Self, String> {
         let k = sel_local.len();
         let n_tr = tr.len();
-        let bps_full = source.bytes_per_snp();
+        let bps_full = matrix.bytes_per_snp();
         let bps_tr = (n_tr + 3) / 4;
         let src_rows: Vec<usize> = sel_local.iter().map(|&j| row_idx[j]).collect();
         let flips: Vec<bool> = sel_local.iter().map(|&j| row_flip[j]).collect();
@@ -586,13 +583,11 @@ impl PackedCandidates2Bit {
         let tr_identity = is_identity_indices(tr, n_tr) && bps_tr == bps_full;
         // Stream in slabs so we never hold a second full-width copy in RAM.
         let slab_rows = 4096usize.min(k).max(1);
-        let mut raw_slab = vec![0u8; slab_rows * bps_full];
+        let mut raw_slab: Vec<u8> = Vec::new();
         let mut start = 0usize;
         while start < k {
             let end = (start + slab_rows).min(k);
-            let len = end - start;
-            let raw_slice = &mut raw_slab[..len * bps_full];
-            source.read_rows_packed_into(None, &src_rows[start..end], raw_slice)?;
+            let raw_slice = matrix.read_packed_rows_contiguous(&src_rows[start..end], &mut raw_slab)?;
 
             if tr_identity {
                 packed_tr[start * bps_tr..end * bps_tr].copy_from_slice(raw_slice);
@@ -1729,7 +1724,7 @@ fn run_gbdt_inner_cv(
 /// Evaluates trained GBDT trees directly on PLINK 2-bit bytes for `test_indices`
 /// by reading ONLY the unique SNPs actually used in tree splits.
 fn predict_gbdt_test_from_source(
-    source: &FarmcpuPackedSource,
+    matrix: &mut WindowedBedMatrix,
     cands: &PackedCandidates2Bit,
     trees: &[GbtTree],
     y_mean: f64,
@@ -1771,9 +1766,9 @@ fn predict_gbdt_test_from_source(
         return Ok((yhat_te, used_rows_i64, used_imp));
     }
 
-    let bps = source.bytes_per_snp();
-    let mut packed_used = vec![0u8; used_src_rows.len() * bps];
-    source.read_rows_packed_into(None, &used_src_rows, &mut packed_used)?;
+    let bps = matrix.bytes_per_snp();
+    let mut packed_used_scratch = Vec::new();
+    let packed_used = matrix.read_packed_rows_contiguous(&used_src_rows, &mut packed_used_scratch)?;
 
     // Remap tree nodes to compact used-feature indices for fast O(1) test traversal
     let remapped_trees: Vec<Vec<(bool, usize, u8, usize, usize, f64)>> = trees
@@ -2079,7 +2074,7 @@ pub fn gs_gbdt_cv_tune_bed_f64<'py>(
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 drop(row_idx64);
-                let source = FarmcpuPackedSource::stream(&bed_prefix, n_samples_full)?;
+                let mut matrix = WindowedBedMatrix::open_pread(&bed_prefix, 64)?;
                 let m = row_idx.len();
                 let n = tr.len();
                 let mem_budget = resolve_gbdt_mem_budget_bytes(mem_budget_bytes)?;
@@ -2107,7 +2102,7 @@ pub fn gs_gbdt_cv_tune_bed_f64<'py>(
                 let mut row_mean = Vec::new();
                 let mut row_inv_sd = Vec::new();
                 let grad_cols = scan_ztr_multi_rhs_and_stats_gbdt(
-                    &source,
+                    &mut matrix,
                     n_samples_full,
                     &row_idx,
                     &row_flip_vec,
@@ -2139,7 +2134,7 @@ pub fn gs_gbdt_cv_tune_bed_f64<'py>(
                 }
 
                 let cands = PackedCandidates2Bit::from_source(
-                    &source,
+                    &mut matrix,
                     &row_idx,
                     &row_flip_vec,
                     &union_local,
@@ -2294,7 +2289,7 @@ pub fn gs_gbdt_fit_predict_bed_f64<'py>(
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 drop(row_idx64);
-                let source = FarmcpuPackedSource::stream(&bed_prefix, n_samples_full)?;
+                let mut matrix = WindowedBedMatrix::open_pread(&bed_prefix, 64)?;
                 let m = row_idx.len();
                 let n = tr.len();
                 let mem_budget = resolve_gbdt_mem_budget_bytes(mem_budget_bytes)?;
@@ -2316,7 +2311,7 @@ pub fn gs_gbdt_fit_predict_bed_f64<'py>(
                 let mut row_mean = Vec::new();
                 let mut row_inv_sd = Vec::new();
                 let grad_cols = scan_ztr_multi_rhs_and_stats_gbdt(
-                    &source,
+                    &mut matrix,
                     n_samples_full,
                     &row_idx,
                     &row_flip_vec,
@@ -2349,7 +2344,7 @@ pub fn gs_gbdt_fit_predict_bed_f64<'py>(
                 }
 
                 let cands =
-                    PackedCandidates2Bit::from_source(&source, &row_idx, &row_flip_vec, &sel_local, &tr)?;
+                    PackedCandidates2Bit::from_source(&mut matrix, &row_idx, &row_flip_vec, &sel_local, &tr)?;
                 drop(row_idx);
                 drop(row_flip_vec);
                 let mut gpu_accel = gpu_ctx
@@ -2392,7 +2387,7 @@ pub fn gs_gbdt_fit_predict_bed_f64<'py>(
                 }
 
                 let (yhat_te, used_rows, used_imp) =
-                    predict_gbdt_test_from_source(&source, &cands, &trees, y_mean_fit, &te)?;
+                    predict_gbdt_test_from_source(&mut matrix, &cands, &trees, y_mean_fit, &te)?;
 
                 let backend_tag = diag.gpu_backend.clone().unwrap_or_else(|| "cpu".to_string());
                 if env_truthy_gbdt("JX_GS_GBDT_DEBUG") || env_truthy_gbdt("JX_GS_DEBUG") {
@@ -2588,7 +2583,7 @@ pub fn gs_gbdt_tune_and_fit_predict_bed_f64<'py>(
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 drop(row_idx64);
-                let source = FarmcpuPackedSource::stream(&bed_prefix, n_samples_full)?;
+                let mut matrix = WindowedBedMatrix::open_pread(&bed_prefix, 64)?;
                 let m = row_idx.len();
                 let n = tr.len();
                 let mem_budget = resolve_gbdt_mem_budget_bytes(mem_budget_bytes)?;
@@ -2622,7 +2617,7 @@ pub fn gs_gbdt_tune_and_fit_predict_bed_f64<'py>(
                 let mut row_mean = Vec::new();
                 let mut row_inv_sd = Vec::new();
                 let grad_cols = scan_ztr_multi_rhs_and_stats_gbdt(
-                    &source,
+                    &mut matrix,
                     n_samples_full,
                     &row_idx,
                     &row_flip_vec,
@@ -2670,7 +2665,7 @@ pub fn gs_gbdt_tune_and_fit_predict_bed_f64<'py>(
                 // 2. Pack deduplicated union once into compact 2-bit CPU buffer (GPU residency is
                 // allocated per-fold on compact sliced matrices so GPU never scans unused SNPs)
                 let union_cands = PackedCandidates2Bit::from_source(
-                    &source,
+                    &mut matrix,
                     &row_idx,
                     &row_flip_vec,
                     &union_local,
@@ -2744,7 +2739,7 @@ pub fn gs_gbdt_tune_and_fit_predict_bed_f64<'py>(
 
                 // 5. Test prediction reading ONLY used split SNPs
                 let (yhat_te, used_rows, used_imp) =
-                    predict_gbdt_test_from_source(&source, &cands, &trees, y_mean_fit, &te)?;
+                    predict_gbdt_test_from_source(&mut matrix, &cands, &trees, y_mean_fit, &te)?;
 
                 let backend_tag = diag.gpu_backend.clone().unwrap_or_else(|| "cpu".to_string());
                 if env_truthy_gbdt("JX_GS_GBDT_DEBUG") || env_truthy_gbdt("JX_GS_DEBUG") {
@@ -3009,7 +3004,7 @@ pub fn gs_gbdt_fit_export_bed_f64<'py>(
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 drop(row_idx64);
-                let source = FarmcpuPackedSource::stream(&bed_prefix, n_samples_full)?;
+                let mut matrix = WindowedBedMatrix::open_pread(&bed_prefix, 64)?;
                 let m = row_idx.len();
                 let n = tr.len();
                 let mem_budget = resolve_gbdt_mem_budget_bytes(mem_budget_bytes)?;
@@ -3032,7 +3027,7 @@ pub fn gs_gbdt_fit_export_bed_f64<'py>(
                 let mut row_mean = Vec::new();
                 let mut row_inv_sd = Vec::new();
                 let grad_cols = scan_ztr_multi_rhs_and_stats_gbdt(
-                    &source,
+                    &mut matrix,
                     n_samples_full,
                     &row_idx,
                     &row_flip_vec,
@@ -3069,7 +3064,7 @@ pub fn gs_gbdt_fit_export_bed_f64<'py>(
                 }
 
                 let cands = PackedCandidates2Bit::from_source(
-                    &source,
+                    &mut matrix,
                     &row_idx,
                     &row_flip_vec,
                     &sel_local,
@@ -3117,7 +3112,7 @@ pub fn gs_gbdt_fit_export_bed_f64<'py>(
                 }
 
                 let (yhat_te, _used_src_rows, _used_src_imp) =
-                    predict_gbdt_test_from_source(&source, &cands, &trees, y_mean_fit, &te)?;
+                    predict_gbdt_test_from_source(&mut matrix, &cands, &trees, y_mean_fit, &te)?;
 
                 // Summarize gain importance indexed by active marker index (0..m_active)
                 let mut imp_map: std::collections::BTreeMap<usize, f64> =

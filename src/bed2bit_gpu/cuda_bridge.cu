@@ -1624,6 +1624,31 @@ __device__ __forceinline__ int64_t garfield_accum_u32_lut4_sh_cuda(
     return acc;
 }
 
+__device__ __forceinline__ int64_t garfield_accum_u32_lut4_sh_half_cuda(
+    uint32_t w32,
+    uint32_t base,
+    const int32_t* lut_sh
+) {
+    // Bit-exact equivalent to garfield_accum_u32_lut4_sh_cuda (lut_sh[base + k*16 + 0] == 0),
+    // skipping zero 16-bit halves to halve shared-memory LUT lookups on sparse intersections.
+    int64_t acc = 0;
+    const uint32_t lo16 = w32 & 0xFFFFu;
+    if (lo16 != 0u) {
+        acc += static_cast<int64_t>(lut_sh[base +   0u + ( lo16         & 0xFu)]);
+        acc += static_cast<int64_t>(lut_sh[base +  16u + ((lo16 >>  4u) & 0xFu)]);
+        acc += static_cast<int64_t>(lut_sh[base +  32u + ((lo16 >>  8u) & 0xFu)]);
+        acc += static_cast<int64_t>(lut_sh[base +  48u + ( lo16 >> 12u        )]);
+    }
+    const uint32_t hi16 = w32 >> 16u;
+    if (hi16 != 0u) {
+        acc += static_cast<int64_t>(lut_sh[base +  64u + ( hi16         & 0xFu)]);
+        acc += static_cast<int64_t>(lut_sh[base +  80u + ((hi16 >>  4u) & 0xFu)]);
+        acc += static_cast<int64_t>(lut_sh[base +  96u + ((hi16 >>  8u) & 0xFu)]);
+        acc += static_cast<int64_t>(lut_sh[base + 112u + ( hi16 >> 12u        )]);
+    }
+    return acc;
+}
+
 __device__ __forceinline__ void garfield_max6_scan_words_sh_cuda(
     const uint64_t* __restrict__ bits_a,
     const uint64_t* __restrict__ bits_b,
@@ -2348,8 +2373,8 @@ __global__ void garfield_max6_bitset_blocks_reduce_f32(
     GarfieldMax6BitsetParams p
 ) {
     // 8x8 threadblock (64 threads = 2 warps): 2x2 pair reuse + 4-bit LUT.
-    // Each thread scores 4 pairs (r0/r1 x c0/c1), halving shared bitset loads
-    // per pair while scanning 8 u64 words (512 samples) per chunk.
+    // Total shared memory = 0.5 KB (a_sh) + 0.5 KB (b_sh) + 4.0 KB (lut_sh/reduce) = 5.0 KB,
+    // maximizing resident threadblock occupancy while scanning 4 u64 words (256 samples) per chunk.
     const uint32_t blk = blockIdx.x;
     if (blk >= p.m_b) return;
 
@@ -2387,34 +2412,39 @@ __global__ void garfield_max6_bitset_blocks_reduce_f32(
     bool act11 = garfield_init_pair_bounds_cuda(in_i1 && in_j1 && (gr_i1 < gr_j1), na1, nb1, p.n, p.min_cell, lo11, up11);
     bool any_act = act00 || act01 || act10 || act11;
 
-    __shared__ uint2 a_sh_v2[128];
-    __shared__ uint2 b_sh_v2[128];
-    __shared__ int4  lut_sh_v4[512];
+    constexpr uint32_t CHUNK_WORDS = 4u;
+
+    __shared__ uint2 a_sh_v2[64];
+    __shared__ uint2 b_sh_v2[64];
+    __shared__ int4  lut_sh_v4[256];
     uint32_t* a_sh = reinterpret_cast<uint32_t*>(a_sh_v2);
     uint32_t* b_sh = reinterpret_cast<uint32_t*>(b_sh_v2);
     const int32_t* lut_sh = reinterpret_cast<const int32_t*>(lut_sh_v4);
+    uint32_t* red_base = reinterpret_cast<uint32_t*>(lut_sh_v4);
 
-    constexpr uint32_t CHUNK_WORDS = 8u;
     uint32_t n11_00 = 0u, n11_01 = 0u, n11_10 = 0u, n11_11 = 0u;
     int64_t y11_00 = 0, y11_01 = 0, y11_10 = 0, y11_11 = 0;
+    const bool same_block = (bi == bj);
 
     if (p.min_cell > 0u) {
+        // Pass 1: popcount-only min_cell gate in 4-word (256-sample) 32-bit chunks.
         for (uint32_t w0 = 0u; w0 < p.needed_words; w0 += CHUNK_WORDS) {
             const uint32_t cw = (p.needed_words - w0 < CHUNK_WORDS) ? (p.needed_words - w0) : CHUNK_WORDS;
             const uint32_t total_elems = cw << 4u;
-            for (uint32_t idx = tid; idx < total_elems; idx += 64u) {
-                const uint32_t r = idx / cw;
-                const uint32_t w = idx - r * cw;
+            if (tid < total_elems) {
+                const uint32_t r = (cw == CHUNK_WORDS) ? (tid >> 2u) : (tid / cw);
+                const uint32_t w = (cw == CHUNK_WORDS) ? (tid & 3u) : (tid - r * cw);
                 const uint32_t gw = w0 + w;
                 const uint64_t mask = (gw + 1u == p.needed_words) ? p.tail_mask : ~0ull;
                 const uint32_t ga = i0 + r;
-                const uint32_t gb = j0 + r;
                 const uint64_t va = (ga < p.m_a)
                     ? (bits[static_cast<uint64_t>(ga) * static_cast<uint64_t>(p.row_words) + gw] & mask)
                     : 0ull;
-                const uint64_t vb = (gb < p.m_a)
-                    ? (bits[static_cast<uint64_t>(gb) * static_cast<uint64_t>(p.row_words) + gw] & mask)
-                    : 0ull;
+                const uint64_t vb = same_block
+                    ? va
+                    : (((j0 + r) < p.m_a)
+                        ? (bits[static_cast<uint64_t>(j0 + r) * static_cast<uint64_t>(p.row_words) + gw] & mask)
+                        : 0ull);
                 const uint32_t u0 = w << 1u;
                 a_sh[(u0 << 4u) | r] = static_cast<uint32_t>(va);
                 a_sh[((u0 + 1u) << 4u) | r] = static_cast<uint32_t>(va >> 32u);
@@ -2452,19 +2482,20 @@ __global__ void garfield_max6_bitset_blocks_reduce_f32(
             for (uint32_t w0 = 0u; w0 < p.needed_words; w0 += CHUNK_WORDS) {
                 const uint32_t cw = (p.needed_words - w0 < CHUNK_WORDS) ? (p.needed_words - w0) : CHUNK_WORDS;
                 const uint32_t total_elems = cw << 4u;
-                for (uint32_t idx = tid; idx < total_elems; idx += 64u) {
-                    const uint32_t r = idx / cw;
-                    const uint32_t w = idx - r * cw;
+                if (tid < total_elems) {
+                    const uint32_t r = (cw == CHUNK_WORDS) ? (tid >> 2u) : (tid / cw);
+                    const uint32_t w = (cw == CHUNK_WORDS) ? (tid & 3u) : (tid - r * cw);
                     const uint32_t gw = w0 + w;
                     const uint64_t mask = (gw + 1u == p.needed_words) ? p.tail_mask : ~0ull;
                     const uint32_t ga = i0 + r;
-                    const uint32_t gb = j0 + r;
                     const uint64_t va = (ga < p.m_a)
                         ? (bits[static_cast<uint64_t>(ga) * static_cast<uint64_t>(p.row_words) + gw] & mask)
                         : 0ull;
-                    const uint64_t vb = (gb < p.m_a)
-                        ? (bits[static_cast<uint64_t>(gb) * static_cast<uint64_t>(p.row_words) + gw] & mask)
-                        : 0ull;
+                    const uint64_t vb = same_block
+                        ? va
+                        : (((j0 + r) < p.m_a)
+                            ? (bits[static_cast<uint64_t>(j0 + r) * static_cast<uint64_t>(p.row_words) + gw] & mask)
+                            : 0ull);
                     const uint32_t u0 = w << 1u;
                     a_sh[(u0 << 4u) | r] = static_cast<uint32_t>(va);
                     a_sh[((u0 + 1u) << 4u) | r] = static_cast<uint32_t>(va >> 32u);
@@ -2485,19 +2516,19 @@ __global__ void garfield_max6_bitset_blocks_reduce_f32(
                         const uint32_t lut_base = u << 7u;
                         if (act00) {
                             const uint32_t inter = av.x & bv.x;
-                            if (inter != 0u) y11_00 += garfield_accum_u32_lut4_sh_cuda(inter, lut_base, lut_sh);
+                            if (inter != 0u) y11_00 += garfield_accum_u32_lut4_sh_half_cuda(inter, lut_base, lut_sh);
                         }
                         if (act01) {
                             const uint32_t inter = av.x & bv.y;
-                            if (inter != 0u) y11_01 += garfield_accum_u32_lut4_sh_cuda(inter, lut_base, lut_sh);
+                            if (inter != 0u) y11_01 += garfield_accum_u32_lut4_sh_half_cuda(inter, lut_base, lut_sh);
                         }
                         if (act10) {
                             const uint32_t inter = av.y & bv.x;
-                            if (inter != 0u) y11_10 += garfield_accum_u32_lut4_sh_cuda(inter, lut_base, lut_sh);
+                            if (inter != 0u) y11_10 += garfield_accum_u32_lut4_sh_half_cuda(inter, lut_base, lut_sh);
                         }
                         if (act11) {
                             const uint32_t inter = av.y & bv.y;
-                            if (inter != 0u) y11_11 += garfield_accum_u32_lut4_sh_cuda(inter, lut_base, lut_sh);
+                            if (inter != 0u) y11_11 += garfield_accum_u32_lut4_sh_half_cuda(inter, lut_base, lut_sh);
                         }
                     }
                 }
@@ -2508,19 +2539,20 @@ __global__ void garfield_max6_bitset_blocks_reduce_f32(
         for (uint32_t w0 = 0u; w0 < p.needed_words; w0 += CHUNK_WORDS) {
             const uint32_t cw = (p.needed_words - w0 < CHUNK_WORDS) ? (p.needed_words - w0) : CHUNK_WORDS;
             const uint32_t total_elems = cw << 4u;
-            for (uint32_t idx = tid; idx < total_elems; idx += 64u) {
-                const uint32_t r = idx / cw;
-                const uint32_t w = idx - r * cw;
+            if (tid < total_elems) {
+                const uint32_t r = (cw == CHUNK_WORDS) ? (tid >> 2u) : (tid / cw);
+                const uint32_t w = (cw == CHUNK_WORDS) ? (tid & 3u) : (tid - r * cw);
                 const uint32_t gw = w0 + w;
                 const uint64_t mask = (gw + 1u == p.needed_words) ? p.tail_mask : ~0ull;
                 const uint32_t ga = i0 + r;
-                const uint32_t gb = j0 + r;
                 const uint64_t va = (ga < p.m_a)
                     ? (bits[static_cast<uint64_t>(ga) * static_cast<uint64_t>(p.row_words) + gw] & mask)
                     : 0ull;
-                const uint64_t vb = (gb < p.m_a)
-                    ? (bits[static_cast<uint64_t>(gb) * static_cast<uint64_t>(p.row_words) + gw] & mask)
-                    : 0ull;
+                const uint64_t vb = same_block
+                    ? va
+                    : (((j0 + r) < p.m_a)
+                        ? (bits[static_cast<uint64_t>(j0 + r) * static_cast<uint64_t>(p.row_words) + gw] & mask)
+                        : 0ull);
                 const uint32_t u0 = w << 1u;
                 a_sh[(u0 << 4u) | r] = static_cast<uint32_t>(va);
                 a_sh[((u0 + 1u) << 4u) | r] = static_cast<uint32_t>(va >> 32u);
@@ -2543,28 +2575,28 @@ __global__ void garfield_max6_bitset_blocks_reduce_f32(
                         const uint32_t inter = av.x & bv.x;
                         if (inter != 0u) {
                             n11_00 += static_cast<uint32_t>(__popc(inter));
-                            y11_00 += garfield_accum_u32_lut4_sh_cuda(inter, lut_base, lut_sh);
+                            y11_00 += garfield_accum_u32_lut4_sh_half_cuda(inter, lut_base, lut_sh);
                         }
                     }
                     if (act01) {
                         const uint32_t inter = av.x & bv.y;
                         if (inter != 0u) {
                             n11_01 += static_cast<uint32_t>(__popc(inter));
-                            y11_01 += garfield_accum_u32_lut4_sh_cuda(inter, lut_base, lut_sh);
+                            y11_01 += garfield_accum_u32_lut4_sh_half_cuda(inter, lut_base, lut_sh);
                         }
                     }
                     if (act10) {
                         const uint32_t inter = av.y & bv.x;
                         if (inter != 0u) {
                             n11_10 += static_cast<uint32_t>(__popc(inter));
-                            y11_10 += garfield_accum_u32_lut4_sh_cuda(inter, lut_base, lut_sh);
+                            y11_10 += garfield_accum_u32_lut4_sh_half_cuda(inter, lut_base, lut_sh);
                         }
                     }
                     if (act11) {
                         const uint32_t inter = av.y & bv.y;
                         if (inter != 0u) {
                             n11_11 += static_cast<uint32_t>(__popc(inter));
-                            y11_11 += garfield_accum_u32_lut4_sh_cuda(inter, lut_base, lut_sh);
+                            y11_11 += garfield_accum_u32_lut4_sh_half_cuda(inter, lut_base, lut_sh);
                         }
                     }
                 }
@@ -2603,11 +2635,12 @@ __global__ void garfield_max6_bitset_blocks_reduce_f32(
     row1_bits |= __shfl_xor_sync(0xffffffffu, row1_bits, 2u);
     row1_bits |= __shfl_xor_sync(0xffffffffu, row1_bits, 1u);
 
-    __shared__ float sh_max1[64];
-    __shared__ float sh_max2[64];
-    __shared__ uint16_t sh_cell1[64];
-    __shared__ uint8_t sh_anom[64];
-    __shared__ uint16_t sh_vrows[16];
+    // Reuse lut_sh_v4 (4 KB) for final block reduction (736 B) to keep total shared memory at 5.0 KB.
+    float* sh_max1 = reinterpret_cast<float*>(red_base + 0u);
+    float* sh_max2 = reinterpret_cast<float*>(red_base + 64u);
+    uint16_t* sh_cell1 = reinterpret_cast<uint16_t*>(red_base + 128u);
+    uint8_t* sh_anom = reinterpret_cast<uint8_t*>(red_base + 160u);
+    uint16_t* sh_vrows = reinterpret_cast<uint16_t*>(red_base + 176u);
 
     if (tx == 0u) {
         sh_vrows[r0] = static_cast<uint16_t>(row0_bits);

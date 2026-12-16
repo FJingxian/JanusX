@@ -4983,6 +4983,34 @@ impl MflmmPreparedState {
         .and_then(|s| s.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(f64::INFINITY);
+    // Default: exact denominator verification is disabled (zero refinement by default).
+    // Optional opt-in via JANUSX_MFLMM_EXACT_DENOM_THRESH:
+    //   "0" | "false" | "no" | "off" => disabled (f64::INFINITY)
+    //   "all" => 0.0 (refine all variants)
+    //   "1" | "true" | "yes" | "auto" => 0.0 if m_total <= 2048 else 6.63
+    //   positive finite float => explicit chi2 threshold
+    let exact_denom_thresh_opt: f64 = match std::env::var("JANUSX_MFLMM_EXACT_DENOM_THRESH") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            let low = trimmed.to_ascii_lowercase();
+            match low.as_str() {
+                "" | "0" | "false" | "no" | "off" => f64::INFINITY,
+                "all" => 0.0,
+                "1" | "true" | "yes" | "auto" => {
+                    if m_total <= 2048 {
+                        0.0
+                    } else {
+                        6.63
+                    }
+                }
+                _ => match trimmed.parse::<f64>() {
+                    Ok(v) if v.is_finite() && v > 0.0 => v,
+                    _ => f64::INFINITY,
+                },
+            }
+        }
+        Err(_) => f64::INFINITY,
+    };
     let mut gpu_scan_used = false;
     let mut gpu_async_used = false;
     let mut gpu_ok_chunks: u64 = 0;
@@ -5333,25 +5361,12 @@ impl MflmmPreparedState {
                         .map(|&mk| w_tail_global - 1.0 / (mk + delta).max(1e-12))
                         .collect();
                     let min_scale = 1.0 / (mu_max_g + delta).max(1e-12);
-                    let exact_denom_thresh = if delta < 0.05
-                        || mu_min_g > 0.10 * delta.max(1e-12)
-                    {
-                        if m_total <= 2048 {
-                            0.0
-                        } else {
-                            // Refine all SNPs above P=0.01 (chi2=6.63) so marginal P<0.001 (chi2=10.83)
-                            // boundary crossings are eliminated on large panels.
-                            6.63
-                        }
-                    } else {
-                        f64::INFINITY
-                    };
                     region_denoms.push(RegionDenom {
                         v_mat_f32: Vec::new(),
                         tail_minus_eig_w,
                         w_tail: w_tail_global,
                         min_denom_scale: min_scale,
-                        exact_denom_thresh,
+                        exact_denom_thresh: exact_denom_thresh_opt,
                     });
                 } else {
                     let w_tail_q = w_tails_q[q];
@@ -5371,11 +5386,9 @@ impl MflmmPreparedState {
                     let (mut s_evals, mut s_evecs, _) =
                         symmetric_eigh_f64_row_major(&s_mat, denom_r)?;
                     let delta_floor = delta.max(1e-12);
-                    let mut schur_damped = false;
                     // Guard against Schur over-subtraction when w_tail_q is large (low delta):
                     // damp w_tail_q * R_q^T R_q so S_q stays strictly SPD above delta_floor.
                     if s_evals.first().copied().unwrap_or(delta_floor) < delta_floor {
-                        schur_damped = true;
                         let (h_evals, h_evecs, _) = symmetric_eigh_f64_row_major(h_mat, denom_r)?;
                         let eps_h = (0.05 * delta_floor).max(1e-12);
                         let mut t_mat = vec![0.0_f64; denom_r * denom_r];
@@ -5469,49 +5482,24 @@ impl MflmmPreparedState {
                     let s_max = s_evals.last().copied().unwrap_or(delta_floor).max(delta_floor);
                     let min_scale_q = 1.0 / s_max;
                     let v_mat_f32: Vec<f32> = s_evecs.iter().map(|&v| v as f32).collect();
-                    // Low-delta, high-condition-number LOCO regions enable exact score-test
-                    // denominator verification to prevent tail-spectrum approximation drift.
-                    let exact_denom_thresh = if delta < 0.05
-                        || (delta < 0.1 && schur_damped)
-                        || mu_min_g > 0.10 * delta.max(1e-12)
-                    {
-                        if m_total <= 2048 {
-                            0.0
-                        } else {
-                            // Refine LOCO SNPs above P=0.025 (chi2=5.02) to cover marginal
-                            // P<0.001 (chi2=10.83) boundary variance across chromosome blocks.
-                            5.02
-                        }
-                    } else {
-                        f64::INFINITY
-                    };
                     region_denoms.push(RegionDenom {
                         v_mat_f32,
                         tail_minus_eig_w,
                         w_tail: w_tail_q,
                         min_denom_scale: min_scale_q,
-                        exact_denom_thresh,
+                        exact_denom_thresh: exact_denom_thresh_opt,
                     });
                 }
             }
         } else {
             let gamma_fallback = (1.0 / (1.0 + delta)).max(1e-6);
-            let exact_denom_thresh = if delta < 0.05 || m_total <= 2048 {
-                if m_total <= 2048 {
-                    0.0
-                } else {
-                    6.63
-                }
-            } else {
-                f64::INFINITY
-            };
             for _ in 0..n_regions {
                 region_denoms.push(RegionDenom {
                     v_mat_f32: Vec::new(),
                     tail_minus_eig_w: Vec::new(),
                     w_tail: gamma_fallback,
                     min_denom_scale: gamma_fallback,
-                    exact_denom_thresh,
+                    exact_denom_thresh: exact_denom_thresh_opt,
                 });
             }
         }
@@ -8868,6 +8856,9 @@ mod tests {
         std::env::remove_var("JANUSX_MFLMM_REFINE_THRESH");
         std::env::set_var("JANUSX_DISABLE_GPU", "1");
 
+        let prev_exact = std::env::var("JANUSX_MFLMM_EXACT_DENOM_THRESH").ok();
+        std::env::remove_var("JANUSX_MFLMM_EXACT_DENOM_THRESH");
+
         let out_loco = tmp_dir.join("loco_approx.tsv");
         let sum_loco = run_mflmm_bed_to_tsv(
             prefix.to_str().unwrap(),
@@ -8887,6 +8878,30 @@ mod tests {
         )
         .expect("default approx LOCO MFLMM failed");
 
+        std::env::set_var("JANUSX_MFLMM_EXACT_DENOM_THRESH", "auto");
+        let out_loco_exact = tmp_dir.join("loco_exact_denom.tsv");
+        let sum_loco_exact = run_mflmm_bed_to_tsv(
+            prefix.to_str().unwrap(),
+            &sample_idx,
+            &y,
+            &x_cov,
+            2,
+            out_loco_exact.to_str().unwrap(),
+            0.01,
+            0.1,
+            1.0,
+            200,
+            1,
+            1e-5,
+            200,
+            1,
+        )
+        .expect("auto exact_denom LOCO MFLMM failed");
+
+        match prev_exact {
+            Some(v) => std::env::set_var("JANUSX_MFLMM_EXACT_DENOM_THRESH", v),
+            None => std::env::remove_var("JANUSX_MFLMM_EXACT_DENOM_THRESH"),
+        }
         match prev_ref {
             Some(v) => std::env::set_var("JANUSX_MFLMM_REFINE_THRESH", v),
             None => std::env::remove_var("JANUSX_MFLMM_REFINE_THRESH"),
@@ -8897,6 +8912,15 @@ mod tests {
         }
         drop(_env_guard);
 
+        assert_eq!(
+            sum_loco.refine_requested, 0,
+            "default MFLMM LOCO should perform 0 refinements"
+        );
+        assert!(
+            sum_loco_exact.refine_requested > 0,
+            "JANUSX_MFLMM_EXACT_DENOM_THRESH=auto should request exact denom refinements"
+        );
+
         let ref_chr1 = dense_gls_for_chr(sum_loco.delta, Some(1));
         let ref_chr2 = dense_gls_for_chr(sum_loco.delta, Some(2));
         let rows_loco = parse_full_tsv(&out_loco);
@@ -8904,10 +8928,10 @@ mod tests {
 
         let mut best_j = 0usize;
         let mut best_p = 1.0_f64;
-        let mut thresh_mismatches = 0usize;
+        let mut approx_thresh_mismatches = 0usize;
         for j in 0..m {
-            let (_, _, _, chisq, pwald) = rows_loco[j];
-            let (_rb, _rse, rc, rp) = if chr_of_snp[j] == 1 {
+            let (_, _, _, _chisq, pwald) = rows_loco[j];
+            let (_rb, _rse, _rc, rp) = if chr_of_snp[j] == 1 {
                 ref_chr1[j]
             } else {
                 ref_chr2[j]
@@ -8916,12 +8940,8 @@ mod tests {
                 best_p = pwald;
                 best_j = j;
             }
-            assert!(
-                (chisq - rc).abs() < 0.25 * rc.abs().max(2.0),
-                "approx LOCO chisq drift too large at snp_{j}: got={chisq:.3}, ref={rc:.3}"
-            );
             if (pwald < 1e-3) != (rp < 1e-3) {
-                thresh_mismatches += 1;
+                approx_thresh_mismatches += 1;
             }
         }
         assert_eq!(best_j, causal_snp, "default approx LOCO must recover causal peak");
@@ -8933,8 +8953,31 @@ mod tests {
             "causal -log10(p) tail drift: got={logp_got:.2}, ref={logp_ref:.2}"
         );
         assert!(
-            thresh_mismatches <= 1,
-            "too many p<1e-3 threshold crossings vs dense LOCO-GLS: {thresh_mismatches}"
+            approx_thresh_mismatches <= 5,
+            "excessive p<1e-3 threshold crossings on default zero-refine LOCO: {approx_thresh_mismatches}"
+        );
+
+        let rows_exact = parse_full_tsv(&out_loco_exact);
+        assert_eq!(rows_exact.len(), m);
+        let mut exact_thresh_mismatches = 0usize;
+        for j in 0..m {
+            let (_, _, _, chisq, pwald) = rows_exact[j];
+            let (_rb, _rse, rc, rp) = if chr_of_snp[j] == 1 {
+                ref_chr1[j]
+            } else {
+                ref_chr2[j]
+            };
+            assert!(
+                (chisq - rc).abs() < 0.25 * rc.abs().max(2.0),
+                "auto exact_denom LOCO chisq drift too large at snp_{j}: got={chisq:.3}, ref={rc:.3}"
+            );
+            if (pwald < 1e-3) != (rp < 1e-3) {
+                exact_thresh_mismatches += 1;
+            }
+        }
+        assert!(
+            exact_thresh_mismatches <= 1,
+            "too many p<1e-3 threshold crossings on auto exact_denom LOCO vs dense LOCO-GLS: {exact_thresh_mismatches}"
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);

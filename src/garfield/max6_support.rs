@@ -134,8 +134,9 @@ pub(super) fn build_max6_prepared_input_fingerprint(
     ordered_sample_ids: Vec<String>,
     config: &Max6PreparationConfigFingerprint,
 ) -> Result<Max6PreparedInputFingerprint, String> {
+    let is_pgen = crate::pgen::path_uses_pgen(prefix);
     let base = normalize_plink_prefix(prefix);
-    let input_paths = if crate::pgen::path_uses_pgen(base.as_str()) {
+    let input_paths = if is_pgen {
         vec![
             Path::new(&format!("{base}.pgen")).to_path_buf(),
             crate::pgen::pvar_path_for_prefix(&base),

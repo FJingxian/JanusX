@@ -28,7 +28,6 @@ pub(super) fn prepare_max6_genotype_tags_owned(
             sample_indices.len()
         ));
     }
-    let prefix = normalize_plink_prefix(&prefix);
     let fam_sample_ids = read_fam(prefix.as_str())?;
     let (resolved_sample_indices, resolved_sample_ids) =
         build_sample_selection(fam_sample_ids.as_slice(), Some(sample_ids.clone()), None)?;

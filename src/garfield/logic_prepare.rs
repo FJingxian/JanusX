@@ -794,7 +794,7 @@ pub(super) fn build_logic_sites_from_bim_owned_direct(
     let mut source_cursor = 0usize;
     let mut site_idx = 0usize;
     let chunk_rows = 131_072usize;
-    let mut bim = BimChunkReader::open(&normalize_plink_prefix(prefix))?;
+    let mut bim = BimChunkReader::open(prefix)?;
 
     let mut append_site = |site: SiteInfo| {
         let SiteInfo {

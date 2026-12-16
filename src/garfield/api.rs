@@ -156,8 +156,7 @@ pub fn garfield_debug_probe_single_group_from_files(
     logic_maf_threshold: f32,
     threads: usize,
 ) -> Result<String, String> {
-    let prefix_norm = normalize_plink_prefix(&prefix);
-    let fam_iids = read_fam(prefix_norm.as_str())?;
+    let fam_iids = read_fam(prefix.as_str())?;
     let y = read_single_trait_pheno_aligned(&pheno_path, fam_iids.as_slice())?;
     let (grm_vec, grm_n) = load_square_matrix_f64_from_file(&grm_path, 0.0)?;
     if grm_n != fam_iids.len() {
@@ -172,7 +171,7 @@ pub fn garfield_debug_probe_single_group_from_files(
         out_tsv: out_tsv.clone(),
     };
     let _ = garfield_logic_search_bed_owned(
-        prefix_norm,
+        prefix,
         y,
         Some(grm_vec),
         None,

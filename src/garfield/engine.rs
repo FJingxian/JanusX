@@ -308,7 +308,7 @@ pub(super) fn garfield_logic_search_bed_owned(
             return Err("pcg_small_n_max must be > 0 for rrblup_pcg residualization".to_string());
         }
     }
-    let fam_sample_ids = read_fam(normalize_plink_prefix(&prefix).as_str())?;
+    let fam_sample_ids = read_fam(prefix.as_str())?;
     let (selected_sample_indices, selected_sample_ids) =
         build_sample_selection(fam_sample_ids.as_slice(), sample_ids, sample_indices)?;
     match (
@@ -466,7 +466,7 @@ pub(super) fn garfield_logic_search_bed_owned(
         bytes_per_snp,
     ) = if fused_max6_grm_int_scan && (using_external_grm || use_lm_residualization) {
         let header = BedSnpIter::new_for_grm_window_header_count(
-            normalize_plink_prefix(&prefix).as_str(),
+            prefix.as_str(),
             garfield_logic_mmap_window_mb(),
         )?;
         (

@@ -604,10 +604,9 @@ pub(super) fn convert_bed_prefix_to_logic_bits(
     let sample_identity =
         sample_indices.len() == n_samples_total && sample_indices_are_identity(sample_indices);
     let sample_plan = build_logic_sample_plan(sample_indices);
-    let bed_prefix = normalize_plink_prefix(prefix);
     let bed_open_t0 = Instant::now();
     let mut bed_iter =
-        BedSnpIter::new_for_grm_window(bed_prefix.as_str(), garfield_logic_mmap_window_mb())?;
+        BedSnpIter::new_for_grm_window(prefix, garfield_logic_mmap_window_mb())?;
     let bed_open_secs = bed_open_t0.elapsed().as_secs_f64();
     if bed_iter.n_samples() != n_samples_total {
         return Err(format!(

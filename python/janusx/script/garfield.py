@@ -60,6 +60,7 @@ from janusx.script._common.config_render import (
 )
 from janusx.script._common.genoio import (
     determine_genotype_source_from_args as determine_genotype_source,
+    format_compact_snp_count,
     prepare_packed_ctx_from_plink,
 )
 from janusx.script._common.genocache import configure_genotype_cache_from_out
@@ -74,6 +75,7 @@ from janusx.script._common.cli_ranges import (
 )
 from janusx.script._common.log import setup_logging
 from janusx.script._common.memory import (
+    detect_available_host_memory_bytes,
     resolve_decode_mmap_window_mb as _common_resolve_decode_mmap_window_mb,
 )
 from janusx.script._common.max6_display import (
@@ -114,6 +116,8 @@ try:
         bed_packed_decode_rows_f32,
         finalize_max6_genotype_universe,
         garfield_logic_search_bed,
+        gwas_memload_clear,
+        gwas_memload_register,
         load_bim_columns,
         prepare_max6_genotype_tags,
     )
@@ -121,6 +125,8 @@ except Exception as _exc:  # pragma: no cover
     bed_packed_decode_rows_f32 = None  # type: ignore[assignment]
     garfield_logic_search_bed = None  # type: ignore[assignment]
     finalize_max6_genotype_universe = None  # type: ignore[assignment]
+    gwas_memload_clear = None  # type: ignore[assignment]
+    gwas_memload_register = None  # type: ignore[assignment]
     load_bim_columns = None  # type: ignore[assignment]
     prepare_max6_genotype_tags = None  # type: ignore[assignment]
     _RUST_IMPORT_ERROR = _exc
@@ -1946,7 +1952,164 @@ def _run_scan_with_progress(
     return out
 
 
+def _estimate_garfield_preload_bytes(
+    genotype_input: str,
+) -> tuple[Optional[str], Optional[int]]:
+    """Return ``(memload_src_path, estimated_resident_bytes)`` for PLINK BED/PGEN."""
+    resolved = detect_existing_plink_kind(str(genotype_input))
+    if resolved is None:
+        return None, None
+    ml_kind, ml_prefix = str(resolved[0]), str(resolved[1])
+    if ml_kind not in {"bfile", "pfile"}:
+        return None, None
+    memload_src = f"{ml_prefix}.pgen" if ml_kind == "pfile" else f"{ml_prefix}.bed"
+    if not os.path.isfile(memload_src):
+        return memload_src, None
+
+    est_packed_bytes: Optional[int] = None
+    try:
+        if ml_kind == "pfile":
+            with open(memload_src, "rb") as fh:
+                hdr = fh.read(3)
+            if len(hdr) >= 3 and hdr[0:2] == b"\x6c\x1b":
+                if hdr[2] == 0x01:
+                    est_packed_bytes = max(0, int(os.path.getsize(memload_src)) - 3)
+                elif hdr[2] in (0x02, 0x10):
+                    est_packed_bytes = int(os.path.getsize(memload_src))
+        else:
+            est_packed_bytes = max(0, int(os.path.getsize(memload_src)) - 3)
+    except OSError:
+        est_packed_bytes = None
+
+    if est_packed_bytes is None:
+        return memload_src, None
+
+    est_meta_bytes = 0
+    if ml_kind == "pfile":
+        for cand in (f"{ml_prefix}.pvar.zst", f"{ml_prefix}.pvar"):
+            if os.path.isfile(cand):
+                try:
+                    est_meta_bytes = int(os.path.getsize(cand))
+                except OSError:
+                    est_meta_bytes = 0
+                break
+    elif os.path.isfile(f"{ml_prefix}.bim"):
+        try:
+            est_meta_bytes = int(os.path.getsize(f"{ml_prefix}.bim"))
+        except OSError:
+            est_meta_bytes = 0
+    return memload_src, int(est_packed_bytes) + int(est_meta_bytes)
+
+
+def _try_preload_garfield_genotypes(
+    genotype_input: str,
+    *,
+    preload_genotypes: bool,
+    threads: int,
+    logger: logging.Logger,
+    use_spinner: bool,
+) -> Optional[int]:
+    if not bool(preload_genotypes) or gwas_memload_register is None:
+        return None
+    memload_src, est_total_bytes = _estimate_garfield_preload_bytes(genotype_input)
+    if memload_src is None:
+        return None
+
+    avail_ram_bytes, eff_limit_bytes, _rss_bytes = detect_available_host_memory_bytes()
+    try:
+        total_ram_bytes: Optional[int] = int(psutil.virtual_memory().total)
+    except Exception:
+        total_ram_bytes = None
+    if avail_ram_bytes is not None:
+        budget_base_bytes: Optional[int] = max(0, int(avail_ram_bytes))
+    elif total_ram_bytes is not None and int(total_ram_bytes) > 0:
+        budget_base_bytes = int(total_ram_bytes)
+    else:
+        budget_base_bytes = None
+    max_preload_bytes = (
+        max(0, (int(budget_base_bytes) * 95) // 100)
+        if budget_base_bytes is not None
+        else 0
+    )
+    if budget_base_bytes is None or (
+        est_total_bytes is not None
+        and (max_preload_bytes <= 0 or est_total_bytes > max_preload_bytes)
+    ):
+        if budget_base_bytes is None:
+            logger.warning(
+                "Skipping -pg/--preload-genotypes: host memory budget could not be determined; "
+                "falling back to streaming from disk."
+            )
+        else:
+            budget_label = (
+                "available/limited host memory"
+                if (eff_limit_bytes is not None or avail_ram_bytes is not None)
+                else "physical memory"
+            )
+            logger.warning(
+                "Skipping -pg/--preload-genotypes: estimated RAM (%.2f GiB) exceeds 95%% of %s "
+                "(%.2f / %.2f GiB); falling back to streaming from disk.",
+                float(est_total_bytes) / float(1024**3),
+                budget_label,
+                float(max_preload_bytes) / float(1024**3),
+                float(budget_base_bytes) / float(1024**3),
+            )
+        return None
+
+    src_label = os.path.basename(memload_src)
+    preload_open = f"Preloading genotype from {src_label}..."
+    preload_fail = f"Preloading genotype from {src_label} ...Failed"
+    preload_t0 = time.monotonic()
+    with CliStatus(
+        preload_open,
+        enabled=bool(use_spinner),
+        use_process=True,
+    ) as preload_task:
+        try:
+            ml_reg = gwas_memload_register(memload_src, int(max(1, int(threads))))
+        except Exception as exc:
+            preload_task.fail(preload_fail)
+            logger.warning(
+                "Resident genotype preload failed (%s); falling back to streaming from disk.",
+                exc,
+            )
+            return None
+        ml_samples, ml_snps, ml_bytes = int(ml_reg[0]), int(ml_reg[1]), int(ml_reg[2])
+        token = int(ml_reg[3]) if len(ml_reg) >= 4 else None
+        ml_elapsed = time.monotonic() - preload_t0
+        preload_done = (
+            f"Preloading genotype from {src_label} "
+            f"(n={ml_samples}, nSNP={format_compact_snp_count(ml_snps)}, {_format_mem_bytes(ml_bytes)})"
+        )
+        preload_task.complete(preload_done)
+    if bool(use_spinner):
+        _emit_garfield_file_only_line(
+            logger,
+            f"{preload_done} [{format_elapsed(ml_elapsed)}]",
+        )
+    else:
+        logger.info("%s [%s]", preload_done, format_elapsed(ml_elapsed))
+    return token
+
+
+def _release_garfield_preload_token(token: Optional[int]) -> None:
+    if token is None or gwas_memload_clear is None:
+        return
+    try:
+        gwas_memload_clear(int(token))
+    except Exception:
+        pass
+
+
 def main() -> None:
+    preload_token_box: list[Optional[int]] = [None]
+    try:
+        _main_impl(preload_token_box)
+    finally:
+        _release_garfield_preload_token(preload_token_box[0])
+
+
+def _main_impl(preload_token_box: list[Optional[int]]) -> None:
     _require_rust_backend()
 
     t_start = time.time()
@@ -2053,6 +2216,19 @@ def main() -> None:
             "when the decoded bitset exceeds this budget."
         ),
         show_dev_help=show_dev_help,
+    )
+    optional_group.add_argument(
+        "-pg",
+        "--preload-genotypes",
+        dest="preload_genotypes",
+        action="store_true",
+        default=False,
+        help=(
+            "Preload the full 2-bit packed genotype payload and variant metadata "
+            "(-bfile/.bed+.bim or -pfile/.pgen+.pvar) into RAM once and stream GARFIELD "
+            "from that single in-memory copy; automatically falls back to disk streaming "
+            "if estimated size exceeds 95%% of available/limited host memory."
+        ),
     )
     optional_group.add_argument(
         "-dev",
@@ -2942,14 +3118,24 @@ def main() -> None:
         use_spinner=use_spinner,
     )
 
+    preload_token = _try_preload_garfield_genotypes(
+        gfile,
+        preload_genotypes=bool(getattr(args, "preload_genotypes", False)),
+        threads=int(args.thread),
+        logger=logger,
+        use_spinner=use_spinner,
+    )
+    preload_token_box[0] = preload_token
+
     sample_ids, _n_snps = _inspect_genotype_with_status(
         gfile,
         logger,
-        use_spinner=use_spinner,
+        use_spinner=(use_spinner and preload_token is None),
         snps_only=False,
         maf_threshold=float(args.maf),
         max_missing_rate=float(args.geno),
         het_threshold=float(args.het),
+        emit_complete=(preload_token is None),
     )
     sample_ids = np.asarray(sample_ids, dtype=str)
     if len(sample_ids) == 0:

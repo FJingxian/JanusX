@@ -2584,6 +2584,95 @@ pub(crate) fn bayes_decode_mode(p: usize, block_rows: usize) -> BayesDecodeMode 
 /// marker residual and genotype buffers are f32 and all reductions remain f64.
 /// Resident packed BED, windowed BED, and dense inputs therefore share one
 /// compact marker path.
+#[inline]
+pub(crate) fn bayes_fused_2bit_enabled() -> bool {
+    match std::env::var("JX_BAYES_FUSED_2BIT") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off" | "n"
+        ),
+        Err(_) => true,
+    }
+}
+
+#[inline]
+pub(crate) fn bayes_2bit_value_lut(flip: bool, mean_g: f32, inv_sd: f32) -> [f32; 4] {
+    if flip {
+        [
+            (2.0_f32 - mean_g) * inv_sd,
+            0.0_f32,
+            (1.0_f32 - mean_g) * inv_sd,
+            (0.0_f32 - mean_g) * inv_sd,
+        ]
+    } else {
+        [
+            (0.0_f32 - mean_g) * inv_sd,
+            0.0_f32,
+            (1.0_f32 - mean_g) * inv_sd,
+            (2.0_f32 - mean_g) * inv_sd,
+        ]
+    }
+}
+
+pub(crate) struct Bayes2BitDirectSpec {
+    pub(crate) n_samples_total: usize,
+    pub(crate) padded_n: usize,
+    pub(crate) full_sample_fast: bool,
+    pub(crate) sample_indices: Vec<usize>,
+    pub(crate) non_train_indices: Vec<usize>,
+    pub(crate) luts: Vec<[f32; 4]>,
+}
+
+impl Bayes2BitDirectSpec {
+    #[inline]
+    pub(crate) fn load_residual_f32(&self, residual_f64: &[f64], padded_buf: &mut [f32]) {
+        debug_assert_eq!(padded_buf.len(), self.padded_n);
+        if self.full_sample_fast {
+            let n = self.n_samples_total;
+            for i in 0..n {
+                padded_buf[i] = residual_f64[i] as f32;
+            }
+            for slot in &mut padded_buf[n..self.padded_n] {
+                *slot = 0.0_f32;
+            }
+        } else {
+            padded_buf.fill(0.0_f32);
+            for (i, &s) in self.sample_indices.iter().enumerate() {
+                padded_buf[s] = residual_f64[i] as f32;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn store_residual_f64(&self, padded_buf: &[f32], residual_f64: &mut [f64]) {
+        debug_assert_eq!(padded_buf.len(), self.padded_n);
+        if self.full_sample_fast {
+            let n = self.n_samples_total;
+            for i in 0..n {
+                residual_f64[i] = padded_buf[i] as f64;
+            }
+        } else {
+            for (i, &s) in self.sample_indices.iter().enumerate() {
+                residual_f64[i] = padded_buf[s] as f64;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn zero_non_train(&self, padded_buf: &mut [f32]) {
+        debug_assert_eq!(padded_buf.len(), self.padded_n);
+        if self.full_sample_fast {
+            for slot in &mut padded_buf[self.n_samples_total..self.padded_n] {
+                *slot = 0.0_f32;
+            }
+        } else {
+            for &s in &self.non_train_indices {
+                padded_buf[s] = 0.0_f32;
+            }
+        }
+    }
+}
+
 pub(crate) trait BayesMarkerBackend {
     fn n_samples(&self) -> usize;
     fn n_markers(&self) -> usize;
@@ -2595,6 +2684,18 @@ pub(crate) trait BayesMarkerBackend {
         out_block: &mut [f32],
         n: usize,
     ) -> Result<(), String>;
+
+    fn fused_2bit_spec(&self) -> Option<Bayes2BitDirectSpec> {
+        None
+    }
+
+    fn for_each_packed_2bit_block<F>(&mut self, _f: F) -> Result<(), String>
+    where
+        F: FnMut(usize, usize, &[u8], usize) -> Result<(), String>,
+        Self: Sized,
+    {
+        Err("Backend does not support direct 2-bit block iteration".to_string())
+    }
 
     fn for_each_block<F>(&mut self, mut f: F) -> Result<(), String>
     where
@@ -2707,6 +2808,7 @@ pub(crate) struct PackedBayesBackend<'a, 'source> {
     block_rows: usize,
     pool: Option<&'a Arc<rayon::ThreadPool>>,
     scratch_f32: Vec<f32>,
+    scratch_u8: Vec<u8>,
     decode_mode: BayesDecodeMode,
 }
 
@@ -2766,6 +2868,7 @@ impl<'a, 'source> PackedBayesBackend<'a, 'source> {
             block_rows: resolved_block_rows,
             pool,
             scratch_f32: Vec::new(),
+            scratch_u8: Vec::new(),
             decode_mode,
         })
     }
@@ -2962,6 +3065,131 @@ impl BayesMarkerBackend for PackedBayesBackend<'_, '_> {
             &mut self.scratch_f32,
         )
     }
+
+    fn fused_2bit_spec(&self) -> Option<Bayes2BitDirectSpec> {
+        if !bayes_fused_2bit_enabled() || self.n_samples_total == 0 {
+            return None;
+        }
+        if self.n_samples_total > self.sample_indices.len().saturating_mul(4) {
+            return None;
+        }
+        let bps = self.n_samples_total.div_ceil(4);
+        let padded_n = bps.saturating_mul(4);
+        let non_train_indices = if self.full_sample_fast {
+            (self.n_samples_total..padded_n).collect()
+        } else {
+            let mut seen = vec![false; self.n_samples_total];
+            for &s in self.sample_indices {
+                if s >= self.n_samples_total || seen[s] {
+                    return None;
+                }
+                seen[s] = true;
+            }
+            let mut non_train = Vec::with_capacity(padded_n - self.sample_indices.len());
+            for (s, &present) in seen.iter().enumerate() {
+                if !present {
+                    non_train.push(s);
+                }
+            }
+            for s in self.n_samples_total..padded_n {
+                non_train.push(s);
+            }
+            non_train
+        };
+        let mut luts = Vec::with_capacity(self.p);
+        for j in 0..self.p {
+            luts.push(bayes_2bit_value_lut(
+                self.row_flip[j],
+                self.row_mean[j],
+                self.row_inv_sd[j],
+            ));
+        }
+        Some(Bayes2BitDirectSpec {
+            n_samples_total: self.n_samples_total,
+            padded_n,
+            full_sample_fast: self.full_sample_fast,
+            sample_indices: self.sample_indices.to_vec(),
+            non_train_indices,
+            luts,
+        })
+    }
+
+    fn for_each_packed_2bit_block<F>(&mut self, mut f: F) -> Result<(), String>
+    where
+        F: FnMut(usize, usize, &[u8], usize) -> Result<(), String>,
+        Self: Sized,
+    {
+        let p = self.p;
+        let block_rows = self.block_rows.max(1).min(p.max(1));
+        let bps = self.n_samples_total.div_ceil(4);
+        for row_start in (0..p).step_by(block_rows) {
+            let row_end = (row_start + block_rows).min(p);
+            let cur_rows = row_end - row_start;
+            match &mut self.source {
+                BayesPackedSource::Resident {
+                    packed_flat,
+                    bytes_per_snp,
+                } => {
+                    let src_bps = *bytes_per_snp;
+                    debug_assert_eq!(src_bps, bps);
+                    if let Some(indices) = self.packed_row_indices {
+                        let src_rows = &indices[row_start..row_end];
+                        let contiguous = src_rows
+                            .windows(2)
+                            .all(|w| w[1] == w[0].saturating_add(1));
+                        if contiguous && !src_rows.is_empty() {
+                            let s0 = src_rows[0];
+                            let s1 = s0 + cur_rows;
+                            let byte_end = s1.saturating_mul(src_bps);
+                            if byte_end > packed_flat.len() {
+                                return Err(
+                                    "Bayes resident packed row index out of bounds".to_string()
+                                );
+                            }
+                            f(row_start, row_end, &packed_flat[s0 * src_bps..byte_end], src_bps)?;
+                        } else {
+                            let need = cur_rows.saturating_mul(src_bps);
+                            if self.scratch_u8.len() < need {
+                                self.scratch_u8.resize(need, 0u8);
+                            }
+                            for (off, &src_row) in src_rows.iter().enumerate() {
+                                let byte_start = src_row.saturating_mul(src_bps);
+                                let byte_end = byte_start.saturating_add(src_bps);
+                                if byte_end > packed_flat.len() {
+                                    return Err(
+                                        "Bayes resident packed row index out of bounds".to_string()
+                                    );
+                                }
+                                self.scratch_u8[off * src_bps..(off + 1) * src_bps]
+                                    .copy_from_slice(&packed_flat[byte_start..byte_end]);
+                            }
+                            f(row_start, row_end, &self.scratch_u8[..need], src_bps)?;
+                        }
+                    } else {
+                        let byte_start = row_start.saturating_mul(src_bps);
+                        let byte_end = row_end.saturating_mul(src_bps);
+                        if byte_end > packed_flat.len() {
+                            return Err("Bayes resident packed slice out of bounds".to_string());
+                        }
+                        f(row_start, row_end, &packed_flat[byte_start..byte_end], src_bps)?;
+                    }
+                }
+                BayesPackedSource::Windowed(matrix) => {
+                    let src_bps = matrix.bytes_per_snp();
+                    let packed_slice = if let Some(indices) = self.packed_row_indices {
+                        matrix.read_packed_rows_contiguous(
+                            &indices[row_start..row_end],
+                            &mut self.scratch_u8,
+                        )?
+                    } else {
+                        matrix.read_source_range(row_start, row_end)?
+                    };
+                    f(row_start, row_end, packed_slice, src_bps)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn build_bayes_source<'a>(
@@ -3016,20 +3244,39 @@ pub(crate) fn decode_source_block_standardized_into(
             packed_flat,
             bytes_per_snp,
         } => {
-            decode_standardized_packed_block_f32(
-                packed_flat,
-                *bytes_per_snp,
-                n_samples,
-                row_flip,
-                row_mean,
-                row_inv_sd,
-                sample_idx,
-                full_sample_fast,
-                row_start,
-                tmp,
-                code4_lut,
-                pool,
-            )?;
+            if let Some(indices) = packed_row_indices {
+                decode_prepared_additive_block_packed_f32(
+                    packed_flat,
+                    *bytes_per_snp,
+                    n_samples,
+                    &row_flip[row_start..row_end],
+                    &row_mean[row_start..row_end],
+                    &row_inv_sd[row_start..row_end],
+                    sample_idx,
+                    full_sample_fast,
+                    None,
+                    Some(&indices[row_start..row_end]),
+                    0usize,
+                    block_rows,
+                    tmp,
+                    pool,
+                )?;
+            } else {
+                decode_standardized_packed_block_f32(
+                    packed_flat,
+                    *bytes_per_snp,
+                    n_samples,
+                    row_flip,
+                    row_mean,
+                    row_inv_sd,
+                    sample_idx,
+                    full_sample_fast,
+                    row_start,
+                    tmp,
+                    code4_lut,
+                    pool,
+                )?;
+            }
         }
         BayesPackedSource::Windowed(matrix) => {
             let cur_rows = row_end - row_start;

@@ -1262,21 +1262,11 @@ def maybe_emit_macos_eigh_fallback_hint(
             pass
 
     backend_line = "  backend: Accelerate LAPACK"
-    warning_body = (
-        "OpenBLAS LAPACK was unavailable or skipped due to a runtime conflict; "
-        "JanusX used Accelerate instead.\n"
-        "  Set JX_RUST_EIGH_LAPACK_BACKEND=accelerate to silence this fallback."
-    )
     _clear_current_stdout_line()
     if logger is not None and hasattr(logger, "info"):
         logger.info(backend_line)
-        if hasattr(logger, "warning"):
-            logger.warning(warning_body)
-        else:
-            logger.info(f"Warning: {warning_body}")
     else:
         sys.stderr.write(backend_line + "\n")
-        sys.stderr.write("Warning: " + warning_body + "\n")
         sys.stderr.flush()
     return True
 

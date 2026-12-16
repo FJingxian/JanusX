@@ -264,27 +264,45 @@ public:
                 ya_arr[r] = 0.0f;
                 yb_arr[r] = 0.0f;
             }
+            const bool same_block = (bi == bj);
             if (cur_a > 0u && cur_b > 0u) {
                 LoadMeta16(i0, cur_a, n1_a_queue_, y1_a_queue_);
-                LoadMeta16(j0, cur_b, n1_b_queue_, y1_b_queue_);
+                if (!same_block) {
+                    LoadMeta16(j0, cur_b, n1_b_queue_, y1_b_queue_);
+                }
                 AscendC::LocalTensor<uint32_t> n1_a_loc = n1_a_queue_.DeQue<uint32_t>();
                 AscendC::LocalTensor<float> y1_a_loc = y1_a_queue_.DeQue<float>();
-                AscendC::LocalTensor<uint32_t> n1_b_loc = n1_b_queue_.DeQue<uint32_t>();
-                AscendC::LocalTensor<float> y1_b_loc = y1_b_queue_.DeQue<float>();
-                AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
-                AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
-                for (uint32_t r = 0u; r < cur_a; ++r) {
-                    na_arr[r] = n1_a_loc.GetValue(r);
-                    ya_arr[r] = y1_a_loc.GetValue(r);
+                if (same_block) {
+                    AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+                    for (uint32_t r = 0u; r < cur_a; ++r) {
+                        const uint32_t nv = n1_a_loc.GetValue(r);
+                        const float yv = y1_a_loc.GetValue(r);
+                        na_arr[r] = nv;
+                        nb_arr[r] = nv;
+                        ya_arr[r] = yv;
+                        yb_arr[r] = yv;
+                    }
+                    n1_a_queue_.FreeTensor(n1_a_loc);
+                    y1_a_queue_.FreeTensor(y1_a_loc);
+                } else {
+                    AscendC::LocalTensor<uint32_t> n1_b_loc = n1_b_queue_.DeQue<uint32_t>();
+                    AscendC::LocalTensor<float> y1_b_loc = y1_b_queue_.DeQue<float>();
+                    AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+                    for (uint32_t r = 0u; r < cur_a; ++r) {
+                        na_arr[r] = n1_a_loc.GetValue(r);
+                        ya_arr[r] = y1_a_loc.GetValue(r);
+                    }
+                    for (uint32_t c = 0u; c < cur_b; ++c) {
+                        nb_arr[c] = n1_b_loc.GetValue(c);
+                        yb_arr[c] = y1_b_loc.GetValue(c);
+                    }
+                    n1_a_queue_.FreeTensor(n1_a_loc);
+                    y1_a_queue_.FreeTensor(y1_a_loc);
+                    n1_b_queue_.FreeTensor(n1_b_loc);
+                    y1_b_queue_.FreeTensor(y1_b_loc);
                 }
-                for (uint32_t c = 0u; c < cur_b; ++c) {
-                    nb_arr[c] = n1_b_loc.GetValue(c);
-                    yb_arr[c] = y1_b_loc.GetValue(c);
-                }
-                n1_a_queue_.FreeTensor(n1_a_loc);
-                y1_a_queue_.FreeTensor(y1_a_loc);
-                n1_b_queue_.FreeTensor(n1_b_loc);
-                y1_b_queue_.FreeTensor(y1_b_loc);
             }
 
             // 3. Pre-filter active pairs in this 16x16 block by margin bounds.
@@ -331,17 +349,22 @@ public:
             // 4. Vectorized bitset intersection + exact n11 & y11 accumulation.
             if (any_active) {
                 if (cache_all_) {
-                    // Load all needed_bytes_ for all 16 A-rows and 16 B-rows once.
+                    // Load all needed_bytes_ for all 16 A-rows (and B-rows when off-diagonal) once.
                     LoadBitsPanel16(i0, cur_a, 0u, needed_bytes_, bits_a_queue_);
-                    LoadBitsPanel16(j0, cur_b, 0u, needed_bytes_, bits_b_queue_);
+                    if (!same_block) {
+                        LoadBitsPanel16(j0, cur_b, 0u, needed_bytes_, bits_b_queue_);
+                    }
                     AscendC::LocalTensor<uint16_t> a_u16 = bits_a_queue_.DeQue<uint16_t>();
-                    AscendC::LocalTensor<uint16_t> b_u16 = bits_b_queue_.DeQue<uint16_t>();
+                    AscendC::LocalTensor<uint16_t> b_u16 = same_block
+                        ? a_u16
+                        : bits_b_queue_.DeQue<uint16_t>();
 
                     const uint32_t stride_u16 = bits_row_stride_ >> 1u;
 
                     // Pass 1: exact n11 popcount with min_cell early exit.
                     if (min_cell_ > 0u) {
-                        for (uint32_t ch = 0u; ch < n_chunks_; ++ch) {
+                        bool any_surviving = true;
+                        for (uint32_t ch = 0u; ch < n_chunks_ && any_surviving; ++ch) {
                             const uint32_t ch_start = ch * kChunkSamples;
                             const uint32_t ch_elems = (n_ - ch_start < kChunkSamples)
                                 ? (n_ - ch_start) : kChunkSamples;
@@ -353,6 +376,7 @@ public:
                             const AscendC::LocalTensor<half>& cur_ones =
                                 (ch_elems < kChunkSamples) ? ones_tail_f16 : ones_f16;
 
+                            any_surviving = false;
                             for (uint32_t lr = 0u; lr < cur_a; ++lr) {
                                 const uint32_t a_off = lr * stride_u16 + ch_u16_off;
                                 for (uint32_t lc = 0u; lc < cur_b; ++lc) {
@@ -377,36 +401,40 @@ public:
                                     n11_acc[cell] = cur_n11;
                                     if (cur_n11 > up[cell] || cur_n11 + rem < lo[cell]) {
                                         act[cell] = 0u;
+                                    } else {
+                                        any_surviving = true;
                                     }
                                 }
                             }
                         }
 
-                        // Pass 2: exact FP32 y11 only for surviving pairs.
-                        for (uint32_t ch = 0u; ch < n_chunks_; ++ch) {
-                            const uint32_t ch_start = ch * kChunkSamples;
-                            const uint32_t ch_elems = (n_ - ch_start < kChunkSamples)
-                                ? (n_ - ch_start) : kChunkSamples;
-                            const uint32_t ch_elems_pad = (ch_elems + 63u) & ~63u;
-                            const uint32_t ch_u16_off = ch * kChunkU16;
-                            for (uint32_t lr = 0u; lr < cur_a; ++lr) {
-                                const uint32_t a_off = lr * stride_u16 + ch_u16_off;
-                                for (uint32_t lc = 0u; lc < cur_b; ++lc) {
-                                    const uint32_t cell = (lr << 4u) | lc;
-                                    if (!act[cell]) continue;
-                                    const uint32_t b_off = lc * stride_u16 + ch_u16_off;
-                                    AscendC::And(inter_u16, a_u16[a_off], b_u16[b_off], static_cast<int32_t>(kChunkU16));
-                                    AscendC::PipeBarrier<PIPE_V>();
-                                    AscendC::Select(
-                                        tmp_f32, inter_u8, y_cached[ch_start], 0.0f,
-                                        AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE,
-                                        static_cast<int32_t>(ch_elems_pad)
-                                    );
-                                    AscendC::PipeBarrier<PIPE_V>();
-                                    AscendC::ReduceSum<float>(red_f32, tmp_f32, work_f32, static_cast<int32_t>(ch_elems_pad));
-                                    AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-                                    AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-                                    y11_acc[cell] += red_f32.GetValue(0u);
+                        // Pass 2: exact FP32 y11 only when at least one pair survived min_cell.
+                        if (any_surviving) {
+                            for (uint32_t ch = 0u; ch < n_chunks_; ++ch) {
+                                const uint32_t ch_start = ch * kChunkSamples;
+                                const uint32_t ch_elems = (n_ - ch_start < kChunkSamples)
+                                    ? (n_ - ch_start) : kChunkSamples;
+                                const uint32_t ch_elems_pad = (ch_elems + 63u) & ~63u;
+                                const uint32_t ch_u16_off = ch * kChunkU16;
+                                for (uint32_t lr = 0u; lr < cur_a; ++lr) {
+                                    const uint32_t a_off = lr * stride_u16 + ch_u16_off;
+                                    for (uint32_t lc = 0u; lc < cur_b; ++lc) {
+                                        const uint32_t cell = (lr << 4u) | lc;
+                                        if (!act[cell]) continue;
+                                        const uint32_t b_off = lc * stride_u16 + ch_u16_off;
+                                        AscendC::And(inter_u16, a_u16[a_off], b_u16[b_off], static_cast<int32_t>(kChunkU16));
+                                        AscendC::PipeBarrier<PIPE_V>();
+                                        AscendC::Select(
+                                            tmp_f32, inter_u8, y_cached[ch_start], 0.0f,
+                                            AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE,
+                                            static_cast<int32_t>(ch_elems_pad)
+                                        );
+                                        AscendC::PipeBarrier<PIPE_V>();
+                                        AscendC::ReduceSum<float>(red_f32, tmp_f32, work_f32, static_cast<int32_t>(ch_elems_pad));
+                                        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+                                        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+                                        y11_acc[cell] += red_f32.GetValue(0u);
+                                    }
                                 }
                             }
                         }
@@ -455,7 +483,9 @@ public:
                     }
 
                     bits_a_queue_.FreeTensor(a_u16);
-                    bits_b_queue_.FreeTensor(b_u16);
+                    if (!same_block) {
+                        bits_b_queue_.FreeTensor(b_u16);
+                    }
                 } else {
                     // Streaming path for n > 4096: stream 1024-sample chunks of bits & y_f32.
                     const uint32_t stride_u16 = kChunkU16;
@@ -470,15 +500,20 @@ public:
                         const uint32_t rem = (processed < n_) ? (n_ - processed) : 0u;
 
                         LoadBitsPanel16(i0, cur_a, ch * kChunkBytes, ch_bytes, bits_a_queue_);
-                        LoadBitsPanel16(j0, cur_b, ch * kChunkBytes, ch_bytes, bits_b_queue_);
+                        if (!same_block) {
+                            LoadBitsPanel16(j0, cur_b, ch * kChunkBytes, ch_bytes, bits_b_queue_);
+                        }
                         LoadYChunk(ch_start, ch_elems, kChunkSamples);
                         AscendC::LocalTensor<uint16_t> a_u16 = bits_a_queue_.DeQue<uint16_t>();
-                        AscendC::LocalTensor<uint16_t> b_u16 = bits_b_queue_.DeQue<uint16_t>();
+                        AscendC::LocalTensor<uint16_t> b_u16 = same_block
+                            ? a_u16
+                            : bits_b_queue_.DeQue<uint16_t>();
                         AscendC::LocalTensor<float> y_ch = y_queue_.DeQue<float>();
 
                         const AscendC::LocalTensor<half>& cur_ones =
                             (ch_elems < kChunkSamples) ? ones_tail_f16 : ones_f16;
 
+                        bool any_remaining = false;
                         for (uint32_t lr = 0u; lr < cur_a; ++lr) {
                             const uint32_t a_off = lr * stride_u16;
                             for (uint32_t lc = 0u; lc < cur_b; ++lc) {
@@ -510,13 +545,20 @@ public:
                                 y11_acc[cell] += red_f32.GetValue(0u);
                                 if (min_cell_ > 0u && (cur_n11 > up[cell] || cur_n11 + rem < lo[cell])) {
                                     act[cell] = 0u;
+                                } else {
+                                    any_remaining = true;
                                 }
                             }
                         }
 
                         bits_a_queue_.FreeTensor(a_u16);
-                        bits_b_queue_.FreeTensor(b_u16);
+                        if (!same_block) {
+                            bits_b_queue_.FreeTensor(b_u16);
+                        }
                         y_queue_.FreeTensor(y_ch);
+                        if (!any_remaining) {
+                            break;
+                        }
                     }
                 }
             }
@@ -1290,8 +1332,10 @@ public:
                     AscendC::LocalTensor<int32_t> meta_i32 = meta_u32.ReinterpretCast<int32_t>();
 
                     // Expand B-margins across all 16 rows in 4 Vector doubling steps (zero V_S/S_V).
-                    AscendC::Cast(nb_v, meta_i32[32], AscendC::RoundMode::CAST_NONE, 16);
-                    AscendC::Adds(yb_v, meta_f32[48], 0.0f, 16);
+                    const uint32_t b_n1_off = (gi0 == gj0) ? 0u : 32u;
+                    const uint32_t b_y1_off = (gi0 == gj0) ? 16u : 48u;
+                    AscendC::Cast(nb_v, meta_i32[b_n1_off], AscendC::RoundMode::CAST_NONE, 16);
+                    AscendC::Adds(yb_v, meta_f32[b_y1_off], 0.0f, 16);
                     AscendC::PipeBarrier<PIPE_V>();
                     AscendC::Adds(nb_v[16], nb_v, 0.0f, 16);
                     AscendC::Adds(yb_v[16], yb_v, 0.0f, 16);
@@ -1661,8 +1705,10 @@ private:
         AscendC::DataCopyPadExtParams<float> pad_f32{false, 0, 0, 0.0f};
         AscendC::DataCopyPad(meta_u32[0], n1_gm_[static_cast<uint64_t>(row_a)], cp_a, pad_u32);
         AscendC::DataCopyPad(meta_f32[16], y1_gm_[static_cast<uint64_t>(row_a)], cp_a, pad_f32);
-        AscendC::DataCopyPad(meta_u32[32], n1_gm_[static_cast<uint64_t>(row_b)], cp_b, pad_u32);
-        AscendC::DataCopyPad(meta_f32[48], y1_gm_[static_cast<uint64_t>(row_b)], cp_b, pad_f32);
+        if (row_a != row_b) {
+            AscendC::DataCopyPad(meta_u32[32], n1_gm_[static_cast<uint64_t>(row_b)], cp_b, pad_u32);
+            AscendC::DataCopyPad(meta_f32[48], y1_gm_[static_cast<uint64_t>(row_b)], cp_b, pad_f32);
+        }
         meta_ab_queue_.EnQue(meta_u32);
     }
 

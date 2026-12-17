@@ -2460,6 +2460,14 @@ impl WindowedBedMatrix {
             .saturating_div(self.bytes_per_snp.max(1))
     }
 
+    #[inline]
+    pub fn has_resident_packed_bed(&self) -> bool {
+        self.resident
+            .as_deref()
+            .and_then(ResidentPackedBed::packed_bed_bytes)
+            .is_some()
+    }
+
     pub fn read_source_range(&mut self, start: usize, end: usize) -> Result<&[u8], String> {
         if end <= start {
             return Ok(&[]);

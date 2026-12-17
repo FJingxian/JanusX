@@ -2696,12 +2696,241 @@ pub(crate) fn bayes_use_avx2() -> bool {
 }
 
 #[inline]
-pub(crate) fn bayes_prefer_fused_multi_col(
+pub(crate) fn bayes_fused_chain_groups(
     chains: usize,
-    n: usize,
     chain_pool: Option<&Arc<rayon::ThreadPool>>,
-) -> bool {
-    chain_pool.is_none() || (chains <= 4 && n <= 4096)
+) -> Vec<(usize, usize)> {
+    if chains == 0 {
+        return Vec::new();
+    }
+    let threads = chain_pool.map_or(1, |p| p.current_num_threads()).max(1);
+    if chains == 1 || threads <= 1 {
+        return vec![(0, chains)];
+    }
+    let n_groups = chains.min(threads);
+    let base = chains / n_groups;
+    let rem = chains % n_groups;
+    let mut groups = Vec::with_capacity(n_groups);
+    let mut start = 0usize;
+    for g in 0..n_groups {
+        let len = base + usize::from(g < rem);
+        groups.push((start, start + len));
+        start += len;
+    }
+    groups
+}
+
+#[inline]
+pub(crate) fn split_chain_groups_mut<'a, T>(
+    states: &'a mut [T],
+    groups: &[(usize, usize)],
+) -> Vec<&'a mut [T]> {
+    let mut out = Vec::with_capacity(groups.len());
+    let mut rest = states;
+    for &(start, end) in groups {
+        let len = end - start;
+        let (head, tail) = rest.split_at_mut(len);
+        out.push(head);
+        rest = tail;
+    }
+    out
+}
+
+#[inline]
+fn bayes_packed_2bit_cache_max_bytes() -> usize {
+    match std::env::var("JX_BAYES_PACKED_2BIT_CACHE_MB") {
+        Ok(val) => match val.trim().parse::<usize>() {
+            Ok(mb) => mb.saturating_mul(1024 * 1024),
+            Err(_) => 512 * 1024 * 1024,
+        },
+        Err(_) => 512 * 1024 * 1024,
+    }
+}
+
+const DEFAULT_BAYES_SAMPLE_SHARD_MIN_N: usize = 262_144;
+
+#[inline]
+fn bayes_sample_shard_min_n() -> usize {
+    match std::env::var("JX_BAYES_SAMPLE_SHARD_MIN_N") {
+        Ok(val) => match val.trim().parse::<usize>() {
+            Ok(0) => usize::MAX,
+            Ok(v) => v,
+            Err(_) => DEFAULT_BAYES_SAMPLE_SHARD_MIN_N,
+        },
+        Err(_) => DEFAULT_BAYES_SAMPLE_SHARD_MIN_N,
+    }
+}
+
+/// Resolve whether single-chain 2-bit dot/AXPY should shard samples across
+/// Rayon threads. Evaluated once outside the MCMC loop so the inner SNP sweep
+/// never queries environment variables or branches on threshold checks.
+#[inline]
+pub(crate) fn bayes_resolve_sample_shard_pool<'a>(
+    pool: Option<&'a Arc<rayon::ThreadPool>>,
+    spec: Option<&Bayes2BitDirectSpec>,
+) -> Option<&'a Arc<rayon::ThreadPool>> {
+    let spec = spec?;
+    let min_n = bayes_sample_shard_min_n();
+    pool.filter(|p| p.current_num_threads() > 1 && spec.padded_n >= min_n)
+}
+
+#[inline]
+pub(crate) fn bayes_2bit_dot_single(
+    row_bytes: &[u8],
+    padded_residual: &[f32],
+    padded_n: usize,
+    lut: &[f32; 4],
+    use_avx2: bool,
+    shard_pool: Option<&Arc<rayon::ThreadPool>>,
+) -> f64 {
+    if let Some(pool) = shard_pool {
+        let threads = pool.current_num_threads();
+        if threads > 1 && row_bytes.len() >= threads * 4 {
+            let bps = row_bytes.len();
+            let n_shards = threads.min(bps);
+            let shard_bytes = bps.div_ceil(n_shards);
+            if n_shards <= 64 {
+                let mut partials = [0.0_f64; 64];
+                pool.install(|| {
+                    partials[..n_shards]
+                        .par_iter_mut()
+                        .enumerate()
+                        .for_each(|(si, slot)| {
+                            let b0 = (si * shard_bytes).min(bps);
+                            let b1 = ((si + 1) * shard_bytes).min(bps);
+                            if b0 >= b1 {
+                                *slot = 0.0_f64;
+                                return;
+                            }
+                            let mut out = [0.0_f64; 1];
+                            row_2bit_tile_dot_soa_dispatch(
+                                &row_bytes[b0..b1],
+                                &padded_residual[b0 * 4..b1 * 4],
+                                (b1 - b0) * 4,
+                                1,
+                                lut,
+                                &mut out,
+                                use_avx2,
+                            );
+                            *slot = out[0];
+                        });
+                });
+                return partials[..n_shards].iter().sum();
+            }
+            let partials: Vec<f64> = pool.install(|| {
+                (0..n_shards)
+                    .into_par_iter()
+                    .map(|si| {
+                        let b0 = (si * shard_bytes).min(bps);
+                        let b1 = ((si + 1) * shard_bytes).min(bps);
+                        if b0 >= b1 {
+                            return 0.0_f64;
+                        }
+                        let mut out = [0.0_f64; 1];
+                        row_2bit_tile_dot_soa_dispatch(
+                            &row_bytes[b0..b1],
+                            &padded_residual[b0 * 4..b1 * 4],
+                            (b1 - b0) * 4,
+                            1,
+                            lut,
+                            &mut out,
+                            use_avx2,
+                        );
+                        out[0]
+                    })
+                    .collect()
+            });
+            return partials.into_iter().sum();
+        }
+    }
+    let mut dot_out = [0.0_f64; 1];
+    row_2bit_tile_dot_soa_dispatch(
+        row_bytes,
+        padded_residual,
+        padded_n,
+        1,
+        lut,
+        &mut dot_out,
+        use_avx2,
+    );
+    dot_out[0]
+}
+
+#[inline]
+pub(crate) fn bayes_2bit_axpy_single(
+    row_bytes: &[u8],
+    scale: f32,
+    lut: &[f32; 4],
+    padded_residual: &mut [f32],
+    spec: &Bayes2BitDirectSpec,
+    use_avx2: bool,
+    shard_pool: Option<&Arc<rayon::ThreadPool>>,
+) {
+    if scale == 0.0_f32 {
+        return;
+    }
+    let padded_n = spec.padded_n;
+    if let Some(pool) = shard_pool {
+        let threads = pool.current_num_threads();
+        if threads > 1 && row_bytes.len() >= threads * 4 {
+            let bps = row_bytes.len();
+            let n_shards = threads.min(bps);
+            let shard_bytes = bps.div_ceil(n_shards);
+            let shard_samples = shard_bytes * 4;
+            let scale_arr = [scale];
+            let use_mask = !spec.full_sample_fast && !spec.train_mask.is_empty();
+            pool.install(|| {
+                padded_residual
+                    .par_chunks_mut(shard_samples)
+                    .enumerate()
+                    .for_each(|(si, chunk)| {
+                        let b0 = si * shard_bytes;
+                        let b1 = (b0 + chunk.len() / 4).min(bps);
+                        if b0 >= b1 {
+                            return;
+                        }
+                        let s0 = b0 * 4;
+                        let s1 = b1 * 4;
+                        row_2bit_tile_axpy_soa_dispatch(
+                            &row_bytes[b0..b1],
+                            &scale_arr,
+                            lut,
+                            chunk,
+                            s1 - s0,
+                            1,
+                            use_avx2,
+                        );
+                        if spec.full_sample_fast {
+                            if s1 > spec.n_samples_total {
+                                let local_start = spec.n_samples_total.saturating_sub(s0);
+                                for slot in &mut chunk[local_start..] {
+                                    *slot = 0.0_f32;
+                                }
+                            }
+                        } else if use_mask {
+                            for (slot, &m) in chunk.iter_mut().zip(spec.train_mask[s0..s1].iter()) {
+                                *slot *= m;
+                            }
+                        }
+                    });
+            });
+            if !spec.full_sample_fast && !use_mask {
+                spec.zero_non_train(padded_residual);
+            }
+            return;
+        }
+    }
+    let scale_arr = [scale];
+    row_2bit_tile_axpy_soa_dispatch(
+        row_bytes,
+        &scale_arr,
+        lut,
+        padded_residual,
+        padded_n,
+        1,
+        use_avx2,
+    );
+    spec.zero_non_train(padded_residual);
 }
 
 pub(crate) fn compute_x2_mean_x_2bit<B: BayesMarkerBackend>(
@@ -2825,6 +3054,10 @@ pub(crate) trait BayesMarkerBackend {
         None
     }
 
+    fn thread_pool(&self) -> Option<&Arc<rayon::ThreadPool>> {
+        None
+    }
+
     fn for_each_packed_2bit_block<F>(&mut self, _f: F) -> Result<(), String>
     where
         F: FnMut(usize, usize, &[u8], usize) -> Result<(), String>,
@@ -2945,6 +3178,8 @@ pub(crate) struct PackedBayesBackend<'a, 'source> {
     pool: Option<&'a Arc<rayon::ThreadPool>>,
     scratch_f32: Vec<f32>,
     scratch_u8: Vec<u8>,
+    cached_packed_2bit: Option<Vec<u8>>,
+    cached_packed_2bit_checked: bool,
     decode_mode: BayesDecodeMode,
 }
 
@@ -3005,8 +3240,89 @@ impl<'a, 'source> PackedBayesBackend<'a, 'source> {
             pool,
             scratch_f32: Vec::new(),
             scratch_u8: Vec::new(),
+            cached_packed_2bit: None,
+            cached_packed_2bit_checked: false,
             decode_mode,
         })
+    }
+
+    fn maybe_materialize_packed_2bit(&mut self) -> Result<(), String> {
+        if self.cached_packed_2bit_checked {
+            return Ok(());
+        }
+        self.cached_packed_2bit_checked = true;
+        let is_contiguous_indices = match self.packed_row_indices {
+            None => true,
+            Some(indices) => indices.windows(2).all(|w| w[1] == w[0].saturating_add(1)),
+        };
+        let already_zero_copy = match &self.source {
+            BayesPackedSource::Resident { .. } => is_contiguous_indices,
+            BayesPackedSource::Windowed(matrix) => {
+                matrix.has_resident_packed_bed() && is_contiguous_indices
+            }
+        };
+        if already_zero_copy {
+            return Ok(());
+        }
+        let bps = self.n_samples_total.div_ceil(4);
+        let total_bytes = self.p.saturating_mul(bps);
+        let max_bytes = bayes_packed_2bit_cache_max_bytes();
+        if total_bytes == 0 || total_bytes > max_bytes {
+            return Ok(());
+        }
+        let p = self.p;
+        let block_rows = self.block_rows.max(1).min(p.max(1));
+        let mut buf = vec![0u8; total_bytes];
+        for row_start in (0..p).step_by(block_rows) {
+            let row_end = (row_start + block_rows).min(p);
+            let cur_rows = row_end - row_start;
+            let dst = &mut buf[row_start * bps..row_end * bps];
+            match &mut self.source {
+                BayesPackedSource::Resident {
+                    packed_flat,
+                    bytes_per_snp,
+                } => {
+                    let src_bps = *bytes_per_snp;
+                    debug_assert_eq!(src_bps, bps);
+                    if let Some(indices) = self.packed_row_indices {
+                        for (off, &src_row) in indices[row_start..row_end].iter().enumerate() {
+                            let byte_start = src_row.saturating_mul(src_bps);
+                            let byte_end = byte_start.saturating_add(src_bps);
+                            if byte_end > packed_flat.len() {
+                                return Err(
+                                    "Bayes resident packed row index out of bounds".to_string()
+                                );
+                            }
+                            dst[off * src_bps..(off + 1) * src_bps]
+                                .copy_from_slice(&packed_flat[byte_start..byte_end]);
+                        }
+                    } else {
+                        let byte_start = row_start.saturating_mul(src_bps);
+                        let byte_end = row_end.saturating_mul(src_bps);
+                        if byte_end > packed_flat.len() {
+                            return Err("Bayes resident packed slice out of bounds".to_string());
+                        }
+                        dst.copy_from_slice(&packed_flat[byte_start..byte_end]);
+                    }
+                }
+                BayesPackedSource::Windowed(matrix) => {
+                    let packed_slice = if let Some(indices) = self.packed_row_indices {
+                        matrix.read_packed_rows_contiguous(
+                            &indices[row_start..row_end],
+                            &mut self.scratch_u8,
+                        )?
+                    } else {
+                        matrix.read_source_range(row_start, row_end)?
+                    };
+                    if packed_slice.len() != cur_rows * bps {
+                        return Err("Bayes packed 2-bit cache block size mismatch".to_string());
+                    }
+                    dst.copy_from_slice(packed_slice);
+                }
+            }
+        }
+        self.cached_packed_2bit = Some(buf);
+        Ok(())
     }
 
     /// Materialize a packed source when the common predecode policy allows it.
@@ -3260,6 +3576,10 @@ impl BayesMarkerBackend for PackedBayesBackend<'_, '_> {
         })
     }
 
+    fn thread_pool(&self) -> Option<&Arc<rayon::ThreadPool>> {
+        self.pool
+    }
+
     fn for_each_packed_2bit_block<F>(&mut self, mut f: F) -> Result<(), String>
     where
         F: FnMut(usize, usize, &[u8], usize) -> Result<(), String>,
@@ -3268,6 +3588,14 @@ impl BayesMarkerBackend for PackedBayesBackend<'_, '_> {
         let p = self.p;
         let block_rows = self.block_rows.max(1).min(p.max(1));
         let bps = self.n_samples_total.div_ceil(4);
+        self.maybe_materialize_packed_2bit()?;
+        if let Some(ref cached) = self.cached_packed_2bit {
+            for row_start in (0..p).step_by(block_rows) {
+                let row_end = (row_start + block_rows).min(p);
+                f(row_start, row_end, &cached[row_start * bps..row_end * bps], bps)?;
+            }
+            return Ok(());
+        }
         for row_start in (0..p).step_by(block_rows) {
             let row_end = (row_start + block_rows).min(p);
             let cur_rows = row_end - row_start;
@@ -4928,18 +5256,14 @@ fn bayesa_lockstep_core_impl<B: BayesMarkerBackend>(
     let chi_b = ChiSquared::new(df0_b + 1.0).map_err(|error| error.to_string())?;
     let chi_e = ChiSquared::new(n as f64 + df0_e).map_err(|error| error.to_string())?;
     let var_b_fixed = 1.0e10_f64;
-    let full_sample_fast = fused_2bit_spec
-        .as_ref()
-        .map_or(true, |spec| spec.full_sample_fast);
-    let use_fused_multi_col = bayes_prefer_fused_multi_col(chains, n, chain_pool)
-        && (chain_pool.is_none() || full_sample_fast);
-    let mut padded_residuals_par: Vec<Vec<f32>> = match (&fused_2bit_spec, use_fused_multi_col) {
-        (Some(spec), false) => vec![vec![0.0_f32; spec.padded_n]; chains],
-        _ => Vec::new(),
-    };
-    let mut r_soa_seq: Vec<f32> = match (&fused_2bit_spec, use_fused_multi_col) {
-        (Some(spec), true) => vec![0.0_f32; chains.saturating_mul(spec.padded_n)],
-        _ => Vec::new(),
+    let group_ranges = bayes_fused_chain_groups(chains, chain_pool);
+    let mut group_r_soas: Vec<Vec<f32>> = if let Some(ref spec) = fused_2bit_spec {
+        group_ranges
+            .iter()
+            .map(|&(s, e)| vec![0.0_f32; (e - s).saturating_mul(spec.padded_n)])
+            .collect()
+    } else {
+        Vec::new()
     };
 
     while controller.should_run() {
@@ -4968,83 +5292,44 @@ fn bayesa_lockstep_core_impl<B: BayesMarkerBackend>(
         });
         if let Some(ref spec) = fused_2bit_spec {
             let padded_n = spec.padded_n;
-            if let Some(pool) = chain_pool.filter(|_| !use_fused_multi_col) {
+            let inv_var_es: Vec<f64> = states.iter().map(|s| 1.0 / s.var_e).collect();
+            if let Some(pool) = chain_pool.filter(|_| group_ranges.len() > 1) {
                 pool.install(|| {
-                    states
+                    group_ranges
                         .par_iter()
-                        .zip(padded_residuals_par.par_iter_mut())
-                        .for_each(|(state, buf)| {
-                            spec.load_residual_f32(&state.residual, buf);
+                        .zip(group_r_soas.par_iter_mut())
+                        .for_each(|(&(g_start, g_end), r_soa)| {
+                            for (local_c, ci) in (g_start..g_end).enumerate() {
+                                spec.load_residual_f32(
+                                    &states[ci].residual,
+                                    &mut r_soa[local_c * padded_n..(local_c + 1) * padded_n],
+                                );
+                            }
                         });
                 });
-                backend.for_each_packed_2bit_block(|row_start, row_end, packed_block, bps| {
-                    pool.install(|| {
-                        states
-                            .par_iter_mut()
-                            .zip(padded_residuals_par.par_iter_mut())
-                            .for_each(|(state, padded_res)| {
-                                let inv_var_e = 1.0 / state.var_e;
-                                for offset in 0..(row_end - row_start) {
-                                    let j = row_start + offset;
-                                    let row_bytes = &packed_block[offset * bps..(offset + 1) * bps];
-                                    let lut = &spec.luts[j];
-                                    let c = x2[j] * inv_var_e + 1.0 / state.var_b[j];
-                                    let z_beta: f64 = state.rng.sample(StandardNormal);
-                                    let old_beta = state.beta[j];
-                                    let mut dot_out = [0.0_f64; 1];
-                                    row_2bit_tile_dot_soa_dispatch(
-                                        row_bytes,
-                                        padded_res,
-                                        padded_n,
-                                        1,
-                                        lut,
-                                        &mut dot_out,
-                                        use_avx2,
-                                    );
-                                    let u = dot_out[0] + old_beta * x2[j];
-                                    let new_beta = u * inv_var_e / c + (1.0 / c).sqrt() * z_beta;
-                                    let delta = (old_beta - new_beta) as f32;
-                                    if delta != 0.0_f32 {
-                                        let scale = [delta];
-                                        row_2bit_tile_axpy_soa_dispatch(
-                                            row_bytes,
-                                            &scale,
-                                            lut,
-                                            padded_res,
-                                            padded_n,
-                                            1,
-                                            use_avx2,
-                                        );
-                                        spec.zero_non_train(padded_res);
-                                    }
-                                    state.beta[j] = new_beta;
-                                }
-                            });
-                    });
-                    Ok(())
-                })?;
             } else {
                 for (ci, state) in states.iter().enumerate() {
                     spec.load_residual_f32(
                         &state.residual,
-                        &mut r_soa_seq[ci * padded_n..(ci + 1) * padded_n],
+                        &mut group_r_soas[0][ci * padded_n..(ci + 1) * padded_n],
                     );
                 }
-                let inv_var_es: Vec<f64> = states.iter().map(|s| 1.0 / s.var_e).collect();
-                let n_chains = states.len();
-                backend.for_each_packed_2bit_block(|row_start, row_end, packed_block, bps| {
+            }
+            backend.for_each_packed_2bit_block(|row_start, row_end, packed_block, bps| {
+                let run_group = |g_start: usize, states_g: &mut [BayesAChainState], r_soa: &mut [f32]| {
+                    let g_chains = states_g.len();
                     for offset in 0..(row_end - row_start) {
                         let j = row_start + offset;
                         let row_bytes = &packed_block[offset * bps..(offset + 1) * bps];
                         let lut = &spec.luts[j];
                         let mut c_start = 0usize;
-                        while c_start < n_chains {
-                            let c_end = (c_start + 8).min(n_chains);
+                        while c_start < g_chains {
+                            let c_end = (c_start + 8).min(g_chains);
                             let c_len = c_end - c_start;
                             let mut dot_out = [0.0_f64; 8];
                             row_2bit_tile_dot_soa_dispatch(
                                 row_bytes,
-                                &r_soa_seq[c_start * padded_n..c_end * padded_n],
+                                &r_soa[c_start * padded_n..c_end * padded_n],
                                 padded_n,
                                 c_len,
                                 lut,
@@ -5055,8 +5340,9 @@ fn bayesa_lockstep_core_impl<B: BayesMarkerBackend>(
                             let mut nz_count = 0usize;
                             let mut last_nz = 0usize;
                             for local_c in 0..c_len {
-                                let ci = c_start + local_c;
-                                let state = &mut states[ci];
+                                let idx_g = c_start + local_c;
+                                let ci = g_start + idx_g;
+                                let state = &mut states_g[idx_g];
                                 let inv_var_e = inv_var_es[ci];
                                 let c = x2[j] * inv_var_e + 1.0 / state.var_b[j];
                                 let z_beta: f64 = state.rng.sample(StandardNormal);
@@ -5074,7 +5360,7 @@ fn bayesa_lockstep_core_impl<B: BayesMarkerBackend>(
                             bayes_2bit_axpy_multi_col(
                                 row_bytes,
                                 lut,
-                                &mut r_soa_seq[c_start * padded_n..c_end * padded_n],
+                                &mut r_soa[c_start * padded_n..c_end * padded_n],
                                 padded_n,
                                 c_len,
                                 &scales,
@@ -5086,9 +5372,23 @@ fn bayesa_lockstep_core_impl<B: BayesMarkerBackend>(
                             c_start = c_end;
                         }
                     }
-                    Ok(())
-                })?;
-            }
+                };
+                if let Some(pool) = chain_pool.filter(|_| group_ranges.len() > 1) {
+                    let mut state_groups = split_chain_groups_mut(&mut states, &group_ranges);
+                    pool.install(|| {
+                        state_groups
+                            .par_iter_mut()
+                            .zip(group_r_soas.par_iter_mut())
+                            .zip(group_ranges.par_iter())
+                            .for_each(|((sg, r_soa), &(g_start, _))| {
+                                run_group(g_start, sg, r_soa);
+                            });
+                    });
+                } else {
+                    run_group(0, &mut states, &mut group_r_soas[0]);
+                }
+                Ok(())
+            })?;
         } else {
             backend.for_each_block(|row_start, row_end, block| {
                 bayes_chain_for_each_mut(&mut states, chain_pool, |state| {
@@ -5128,19 +5428,25 @@ fn bayesa_lockstep_core_impl<B: BayesMarkerBackend>(
             recompute_residual_backend_multi_f64(y, x, q, backend, &mut chain_views)?;
         } else if let Some(ref spec) = fused_2bit_spec {
             let padded_n = spec.padded_n;
-            if let Some(pool) = chain_pool.filter(|_| !use_fused_multi_col) {
+            if let Some(pool) = chain_pool.filter(|_| group_ranges.len() > 1) {
+                let mut state_groups = split_chain_groups_mut(&mut states, &group_ranges);
                 pool.install(|| {
-                    states
+                    state_groups
                         .par_iter_mut()
-                        .zip(padded_residuals_par.par_iter())
-                        .for_each(|(state, buf)| {
-                            spec.store_residual_f64(buf, &mut state.residual);
+                        .zip(group_r_soas.par_iter())
+                        .for_each(|(sg, r_soa)| {
+                            for (local_c, state) in sg.iter_mut().enumerate() {
+                                spec.store_residual_f64(
+                                    &r_soa[local_c * padded_n..(local_c + 1) * padded_n],
+                                    &mut state.residual,
+                                );
+                            }
                         });
                 });
             } else {
                 for (ci, state) in states.iter_mut().enumerate() {
                     spec.store_residual_f64(
-                        &r_soa_seq[ci * padded_n..(ci + 1) * padded_n],
+                        &group_r_soas[0][ci * padded_n..(ci + 1) * padded_n],
                         &mut state.residual,
                     );
                 }
@@ -5416,14 +5722,14 @@ fn bayesb_lockstep_core_impl<B: BayesMarkerBackend>(
     let chi_b_inactive = ChiSquared::new(df0_b).map_err(|error| error.to_string())?;
     let chi_e = ChiSquared::new(n as f64 + df0_e).map_err(|error| error.to_string())?;
     let var_b_fixed = 1.0e10_f64;
-    let use_fused_multi_col = bayes_prefer_fused_multi_col(chains, n, chain_pool);
-    let mut padded_residuals_par: Vec<Vec<f32>> = match (&fused_2bit_spec, use_fused_multi_col) {
-        (Some(spec), false) => vec![vec![0.0_f32; spec.padded_n]; chains],
-        _ => Vec::new(),
-    };
-    let mut r_soa_seq: Vec<f32> = match (&fused_2bit_spec, use_fused_multi_col) {
-        (Some(spec), true) => vec![0.0_f32; chains.saturating_mul(spec.padded_n)],
-        _ => Vec::new(),
+    let group_ranges = bayes_fused_chain_groups(chains, chain_pool);
+    let mut group_r_soas: Vec<Vec<f32>> = if let Some(ref spec) = fused_2bit_spec {
+        group_ranges
+            .iter()
+            .map(|&(s, e)| vec![0.0_f32; (e - s).saturating_mul(spec.padded_n)])
+            .collect()
+    } else {
+        Vec::new()
     };
 
     while controller.should_run() {
@@ -5452,113 +5758,50 @@ fn bayesb_lockstep_core_impl<B: BayesMarkerBackend>(
         });
         if let Some(ref spec) = fused_2bit_spec {
             let padded_n = spec.padded_n;
-            if let Some(pool) = chain_pool.filter(|_| !use_fused_multi_col) {
+            let inv_var_es: Vec<f64> = states.iter().map(|s| 1.0 / s.var_e).collect();
+            let log_odds_priors: Vec<f64> = states
+                .iter()
+                .map(|s| (s.prob_in / (1.0 - s.prob_in)).ln())
+                .collect();
+            if let Some(pool) = chain_pool.filter(|_| group_ranges.len() > 1) {
                 pool.install(|| {
-                    states
+                    group_ranges
                         .par_iter()
-                        .zip(padded_residuals_par.par_iter_mut())
-                        .for_each(|(state, buf)| {
-                            spec.load_residual_f32(&state.residual, buf);
+                        .zip(group_r_soas.par_iter_mut())
+                        .for_each(|(&(g_start, g_end), r_soa)| {
+                            for (local_c, ci) in (g_start..g_end).enumerate() {
+                                spec.load_residual_f32(
+                                    &states[ci].residual,
+                                    &mut r_soa[local_c * padded_n..(local_c + 1) * padded_n],
+                                );
+                            }
                         });
                 });
-                backend.for_each_packed_2bit_block(|row_start, row_end, packed_block, bps| {
-                    pool.install(|| {
-                        states
-                            .par_iter_mut()
-                            .zip(padded_residuals_par.par_iter_mut())
-                            .try_for_each(|(state, padded_res)| -> Result<(), String> {
-                                let inv_var_e = 1.0 / state.var_e;
-                                let log_odds_prior = (state.prob_in / (1.0 - state.prob_in)).ln();
-                                for offset in 0..(row_end - row_start) {
-                                    let j = row_start + offset;
-                                    let row_bytes = &packed_block[offset * bps..(offset + 1) * bps];
-                                    let lut = &spec.luts[j];
-                                    let c = x2[j] * inv_var_e + 1.0 / state.var_b[j];
-                                    if !(c.is_finite() && c > 0.0) {
-                                        return Err(
-                                            "non-positive BayesB posterior precision".to_string(),
-                                        );
-                                    }
-                                    let old_beta = state.beta[j];
-                                    let mut dot_out = [0.0_f64; 1];
-                                    row_2bit_tile_dot_soa_dispatch(
-                                        row_bytes,
-                                        padded_res,
-                                        padded_n,
-                                        1,
-                                        lut,
-                                        &mut dot_out,
-                                        use_avx2,
-                                    );
-                                    let u = dot_out[0] + old_beta * x2[j];
-                                    let rhs = u * inv_var_e;
-                                    let log_bf10 =
-                                        0.5 * rhs * rhs / c - 0.5 * (state.var_b[j] * c).ln();
-                                    let log_odds = log_odds_prior + log_bf10;
-                                    let p_in = if log_odds >= 0.0 {
-                                        1.0 / (1.0 + (-log_odds).exp())
-                                    } else {
-                                        let e = log_odds.exp();
-                                        e / (1.0 + e)
-                                    };
-                                    let new_d = if state.rng.random::<f64>() < p_in {
-                                        1u8
-                                    } else {
-                                        0u8
-                                    };
-                                    let new_beta = if new_d == 1 {
-                                        let z: f64 = state.rng.sample(StandardNormal);
-                                        rhs / c + (1.0 / c).sqrt() * z
-                                    } else {
-                                        0.0
-                                    };
-                                    let delta = (old_beta - new_beta) as f32;
-                                    if delta != 0.0_f32 {
-                                        let scale = [delta];
-                                        row_2bit_tile_axpy_soa_dispatch(
-                                            row_bytes,
-                                            &scale,
-                                            lut,
-                                            padded_res,
-                                            padded_n,
-                                            1,
-                                            use_avx2,
-                                        );
-                                        spec.zero_non_train(padded_res);
-                                    }
-                                    state.d[j] = new_d;
-                                    state.beta[j] = new_beta;
-                                }
-                                Ok(())
-                            })
-                    })
-                })?;
             } else {
                 for (ci, state) in states.iter().enumerate() {
                     spec.load_residual_f32(
                         &state.residual,
-                        &mut r_soa_seq[ci * padded_n..(ci + 1) * padded_n],
+                        &mut group_r_soas[0][ci * padded_n..(ci + 1) * padded_n],
                     );
                 }
-                let inv_var_es: Vec<f64> = states.iter().map(|s| 1.0 / s.var_e).collect();
-                let log_odds_priors: Vec<f64> = states
-                    .iter()
-                    .map(|s| (s.prob_in / (1.0 - s.prob_in)).ln())
-                    .collect();
-                let n_chains = states.len();
-                backend.for_each_packed_2bit_block(|row_start, row_end, packed_block, bps| {
+            }
+            backend.for_each_packed_2bit_block(|row_start, row_end, packed_block, bps| {
+                let run_group = |g_start: usize,
+                                 states_g: &mut [BayesBChainState],
+                                 r_soa: &mut [f32]| -> Result<(), String> {
+                    let g_chains = states_g.len();
                     for offset in 0..(row_end - row_start) {
                         let j = row_start + offset;
                         let row_bytes = &packed_block[offset * bps..(offset + 1) * bps];
                         let lut = &spec.luts[j];
                         let mut c_start = 0usize;
-                        while c_start < n_chains {
-                            let c_end = (c_start + 8).min(n_chains);
+                        while c_start < g_chains {
+                            let c_end = (c_start + 8).min(g_chains);
                             let c_len = c_end - c_start;
                             let mut dot_out = [0.0_f64; 8];
                             row_2bit_tile_dot_soa_dispatch(
                                 row_bytes,
-                                &r_soa_seq[c_start * padded_n..c_end * padded_n],
+                                &r_soa[c_start * padded_n..c_end * padded_n],
                                 padded_n,
                                 c_len,
                                 lut,
@@ -5569,8 +5812,9 @@ fn bayesb_lockstep_core_impl<B: BayesMarkerBackend>(
                             let mut nz_count = 0usize;
                             let mut last_nz = 0usize;
                             for local_c in 0..c_len {
-                                let ci = c_start + local_c;
-                                let state = &mut states[ci];
+                                let idx_g = c_start + local_c;
+                                let ci = g_start + idx_g;
+                                let state = &mut states_g[idx_g];
                                 let inv_var_e = inv_var_es[ci];
                                 let c = x2[j] * inv_var_e + 1.0 / state.var_b[j];
                                 if !(c.is_finite() && c > 0.0) {
@@ -5613,7 +5857,7 @@ fn bayesb_lockstep_core_impl<B: BayesMarkerBackend>(
                             bayes_2bit_axpy_multi_col(
                                 row_bytes,
                                 lut,
-                                &mut r_soa_seq[c_start * padded_n..c_end * padded_n],
+                                &mut r_soa[c_start * padded_n..c_end * padded_n],
                                 padded_n,
                                 c_len,
                                 &scales,
@@ -5626,8 +5870,22 @@ fn bayesb_lockstep_core_impl<B: BayesMarkerBackend>(
                         }
                     }
                     Ok(())
-                })?;
-            }
+                };
+                if let Some(pool) = chain_pool.filter(|_| group_ranges.len() > 1) {
+                    let mut state_groups = split_chain_groups_mut(&mut states, &group_ranges);
+                    pool.install(|| {
+                        state_groups
+                            .par_iter_mut()
+                            .zip(group_r_soas.par_iter_mut())
+                            .zip(group_ranges.par_iter())
+                            .try_for_each(|((sg, r_soa), &(g_start, _))| {
+                                run_group(g_start, sg, r_soa)
+                            })
+                    })
+                } else {
+                    run_group(0, &mut states, &mut group_r_soas[0])
+                }
+            })?;
         } else {
             backend.for_each_block(|row_start, row_end, block| {
                 bayes_chain_try_for_each_mut(&mut states, chain_pool, |state| {
@@ -5694,19 +5952,25 @@ fn bayesb_lockstep_core_impl<B: BayesMarkerBackend>(
             recompute_residual_backend_multi_f64(y, x, q, backend, &mut chain_views)?;
         } else if let Some(ref spec) = fused_2bit_spec {
             let padded_n = spec.padded_n;
-            if let Some(pool) = chain_pool.filter(|_| !use_fused_multi_col) {
+            if let Some(pool) = chain_pool.filter(|_| group_ranges.len() > 1) {
+                let mut state_groups = split_chain_groups_mut(&mut states, &group_ranges);
                 pool.install(|| {
-                    states
+                    state_groups
                         .par_iter_mut()
-                        .zip(padded_residuals_par.par_iter())
-                        .for_each(|(state, buf)| {
-                            spec.store_residual_f64(buf, &mut state.residual);
+                        .zip(group_r_soas.par_iter())
+                        .for_each(|(sg, r_soa)| {
+                            for (local_c, state) in sg.iter_mut().enumerate() {
+                                spec.store_residual_f64(
+                                    &r_soa[local_c * padded_n..(local_c + 1) * padded_n],
+                                    &mut state.residual,
+                                );
+                            }
                         });
                 });
             } else {
                 for (ci, state) in states.iter_mut().enumerate() {
                     spec.store_residual_f64(
-                        &r_soa_seq[ci * padded_n..(ci + 1) * padded_n],
+                        &group_r_soas[0][ci * padded_n..(ci + 1) * padded_n],
                         &mut state.residual,
                     );
                 }
@@ -5994,14 +6258,14 @@ fn bayesc_lockstep_core_impl<B: BayesMarkerBackend>(
     )?;
     let chi_e = ChiSquared::new(n as f64 + df0_e).map_err(|error| error.to_string())?;
     let var_b_fixed = 1.0e10_f64;
-    let use_fused_multi_col = bayes_prefer_fused_multi_col(chains, n, chain_pool);
-    let mut padded_residuals_par: Vec<Vec<f32>> = match (&fused_2bit_spec, use_fused_multi_col) {
-        (Some(spec), false) => vec![vec![0.0_f32; spec.padded_n]; chains],
-        _ => Vec::new(),
-    };
-    let mut r_soa_seq: Vec<f32> = match (&fused_2bit_spec, use_fused_multi_col) {
-        (Some(spec), true) => vec![0.0_f32; chains.saturating_mul(spec.padded_n)],
-        _ => Vec::new(),
+    let group_ranges = bayes_fused_chain_groups(chains, chain_pool);
+    let mut group_r_soas: Vec<Vec<f32>> = if let Some(ref spec) = fused_2bit_spec {
+        group_ranges
+            .iter()
+            .map(|&(s, e)| vec![0.0_f32; (e - s).saturating_mul(spec.padded_n)])
+            .collect()
+    } else {
+        Vec::new()
     };
 
     while controller.should_run() {
@@ -6030,115 +6294,51 @@ fn bayesc_lockstep_core_impl<B: BayesMarkerBackend>(
         });
         if let Some(ref spec) = fused_2bit_spec {
             let padded_n = spec.padded_n;
-            if let Some(pool) = chain_pool.filter(|_| !use_fused_multi_col) {
+            let inv_var_es: Vec<f64> = states.iter().map(|s| 1.0 / s.var_e).collect();
+            let inv_var_bs: Vec<f64> = states.iter().map(|s| 1.0 / s.var_b).collect();
+            let log_odds_priors: Vec<f64> = states
+                .iter()
+                .map(|s| (s.prob_in / (1.0 - s.prob_in)).ln())
+                .collect();
+            if let Some(pool) = chain_pool.filter(|_| group_ranges.len() > 1) {
                 pool.install(|| {
-                    states
+                    group_ranges
                         .par_iter()
-                        .zip(padded_residuals_par.par_iter_mut())
-                        .for_each(|(state, buf)| {
-                            spec.load_residual_f32(&state.residual, buf);
+                        .zip(group_r_soas.par_iter_mut())
+                        .for_each(|(&(g_start, g_end), r_soa)| {
+                            for (local_c, ci) in (g_start..g_end).enumerate() {
+                                spec.load_residual_f32(
+                                    &states[ci].residual,
+                                    &mut r_soa[local_c * padded_n..(local_c + 1) * padded_n],
+                                );
+                            }
                         });
                 });
-                backend.for_each_packed_2bit_block(|row_start, row_end, packed_block, bps| {
-                    pool.install(|| {
-                        states
-                            .par_iter_mut()
-                            .zip(padded_residuals_par.par_iter_mut())
-                            .try_for_each(|(state, padded_res)| -> Result<(), String> {
-                                let inv_var_e = 1.0 / state.var_e;
-                                let log_odds_prior = (state.prob_in / (1.0 - state.prob_in)).ln();
-                                let inv_var_b = 1.0 / state.var_b;
-                                for offset in 0..(row_end - row_start) {
-                                    let j = row_start + offset;
-                                    let row_bytes = &packed_block[offset * bps..(offset + 1) * bps];
-                                    let lut = &spec.luts[j];
-                                    let c = x2[j] * inv_var_e + inv_var_b;
-                                    if !(c.is_finite() && c > 0.0) {
-                                        return Err(
-                                            "non-positive BayesC posterior precision".to_string(),
-                                        );
-                                    }
-                                    let old_beta = state.beta[j];
-                                    let mut dot_out = [0.0_f64; 1];
-                                    row_2bit_tile_dot_soa_dispatch(
-                                        row_bytes,
-                                        padded_res,
-                                        padded_n,
-                                        1,
-                                        lut,
-                                        &mut dot_out,
-                                        use_avx2,
-                                    );
-                                    let u = dot_out[0] + old_beta * x2[j];
-                                    let rhs = u * inv_var_e;
-                                    let log_bf10 =
-                                        0.5 * rhs * rhs / c - 0.5 * (state.var_b * c).ln();
-                                    let log_odds = log_odds_prior + log_bf10;
-                                    let p_in = if log_odds >= 0.0 {
-                                        1.0 / (1.0 + (-log_odds).exp())
-                                    } else {
-                                        let e = log_odds.exp();
-                                        e / (1.0 + e)
-                                    };
-                                    let new_d = if state.rng.random::<f64>() < p_in {
-                                        1u8
-                                    } else {
-                                        0u8
-                                    };
-                                    let new_beta = if new_d == 1 {
-                                        let z: f64 = state.rng.sample(StandardNormal);
-                                        rhs / c + (1.0 / c).sqrt() * z
-                                    } else {
-                                        0.0
-                                    };
-                                    let delta = (old_beta - new_beta) as f32;
-                                    if delta != 0.0_f32 {
-                                        let scale = [delta];
-                                        row_2bit_tile_axpy_soa_dispatch(
-                                            row_bytes,
-                                            &scale,
-                                            lut,
-                                            padded_res,
-                                            padded_n,
-                                            1,
-                                            use_avx2,
-                                        );
-                                        spec.zero_non_train(padded_res);
-                                    }
-                                    state.d[j] = new_d;
-                                    state.beta[j] = new_beta;
-                                }
-                                Ok(())
-                            })
-                    })
-                })?;
             } else {
                 for (ci, state) in states.iter().enumerate() {
                     spec.load_residual_f32(
                         &state.residual,
-                        &mut r_soa_seq[ci * padded_n..(ci + 1) * padded_n],
+                        &mut group_r_soas[0][ci * padded_n..(ci + 1) * padded_n],
                     );
                 }
-                let inv_var_es: Vec<f64> = states.iter().map(|s| 1.0 / s.var_e).collect();
-                let inv_var_bs: Vec<f64> = states.iter().map(|s| 1.0 / s.var_b).collect();
-                let log_odds_priors: Vec<f64> = states
-                    .iter()
-                    .map(|s| (s.prob_in / (1.0 - s.prob_in)).ln())
-                    .collect();
-                let n_chains = states.len();
-                backend.for_each_packed_2bit_block(|row_start, row_end, packed_block, bps| {
+            }
+            backend.for_each_packed_2bit_block(|row_start, row_end, packed_block, bps| {
+                let run_group = |g_start: usize,
+                                 states_g: &mut [BayesCChainState],
+                                 r_soa: &mut [f32]| -> Result<(), String> {
+                    let g_chains = states_g.len();
                     for offset in 0..(row_end - row_start) {
                         let j = row_start + offset;
                         let row_bytes = &packed_block[offset * bps..(offset + 1) * bps];
                         let lut = &spec.luts[j];
                         let mut c_start = 0usize;
-                        while c_start < n_chains {
-                            let c_end = (c_start + 8).min(n_chains);
+                        while c_start < g_chains {
+                            let c_end = (c_start + 8).min(g_chains);
                             let c_len = c_end - c_start;
                             let mut dot_out = [0.0_f64; 8];
                             row_2bit_tile_dot_soa_dispatch(
                                 row_bytes,
-                                &r_soa_seq[c_start * padded_n..c_end * padded_n],
+                                &r_soa[c_start * padded_n..c_end * padded_n],
                                 padded_n,
                                 c_len,
                                 lut,
@@ -6149,8 +6349,9 @@ fn bayesc_lockstep_core_impl<B: BayesMarkerBackend>(
                             let mut nz_count = 0usize;
                             let mut last_nz = 0usize;
                             for local_c in 0..c_len {
-                                let ci = c_start + local_c;
-                                let state = &mut states[ci];
+                                let idx_g = c_start + local_c;
+                                let ci = g_start + idx_g;
+                                let state = &mut states_g[idx_g];
                                 let inv_var_e = inv_var_es[ci];
                                 let c = x2[j] * inv_var_e + inv_var_bs[ci];
                                 if !(c.is_finite() && c > 0.0) {
@@ -6193,7 +6394,7 @@ fn bayesc_lockstep_core_impl<B: BayesMarkerBackend>(
                             bayes_2bit_axpy_multi_col(
                                 row_bytes,
                                 lut,
-                                &mut r_soa_seq[c_start * padded_n..c_end * padded_n],
+                                &mut r_soa[c_start * padded_n..c_end * padded_n],
                                 padded_n,
                                 c_len,
                                 &scales,
@@ -6206,8 +6407,22 @@ fn bayesc_lockstep_core_impl<B: BayesMarkerBackend>(
                         }
                     }
                     Ok(())
-                })?;
-            }
+                };
+                if let Some(pool) = chain_pool.filter(|_| group_ranges.len() > 1) {
+                    let mut state_groups = split_chain_groups_mut(&mut states, &group_ranges);
+                    pool.install(|| {
+                        state_groups
+                            .par_iter_mut()
+                            .zip(group_r_soas.par_iter_mut())
+                            .zip(group_ranges.par_iter())
+                            .try_for_each(|((sg, r_soa), &(g_start, _))| {
+                                run_group(g_start, sg, r_soa)
+                            })
+                    })
+                } else {
+                    run_group(0, &mut states, &mut group_r_soas[0])
+                }
+            })?;
         } else {
             backend.for_each_block(|row_start, row_end, block| {
                 bayes_chain_try_for_each_mut(&mut states, chain_pool, |state| {
@@ -6272,19 +6487,25 @@ fn bayesc_lockstep_core_impl<B: BayesMarkerBackend>(
             recompute_residual_backend_multi_f64(y, x, q, backend, &mut chain_views)?;
         } else if let Some(ref spec) = fused_2bit_spec {
             let padded_n = spec.padded_n;
-            if let Some(pool) = chain_pool.filter(|_| !use_fused_multi_col) {
+            if let Some(pool) = chain_pool.filter(|_| group_ranges.len() > 1) {
+                let mut state_groups = split_chain_groups_mut(&mut states, &group_ranges);
                 pool.install(|| {
-                    states
+                    state_groups
                         .par_iter_mut()
-                        .zip(padded_residuals_par.par_iter())
-                        .for_each(|(state, buf)| {
-                            spec.store_residual_f64(buf, &mut state.residual);
+                        .zip(group_r_soas.par_iter())
+                        .for_each(|(sg, r_soa)| {
+                            for (local_c, state) in sg.iter_mut().enumerate() {
+                                spec.store_residual_f64(
+                                    &r_soa[local_c * padded_n..(local_c + 1) * padded_n],
+                                    &mut state.residual,
+                                );
+                            }
                         });
                 });
             } else {
                 for (ci, state) in states.iter_mut().enumerate() {
                     spec.store_residual_f64(
-                        &r_soa_seq[ci * padded_n..(ci + 1) * padded_n],
+                        &group_r_soas[0][ci * padded_n..(ci + 1) * padded_n],
                         &mut state.residual,
                     );
                 }
@@ -6814,6 +7035,7 @@ fn bayesa_packed_core_impl(
 
     let chi_b = ChiSquared::new(df0_b + 1.0).map_err(|e| e.to_string())?;
     let chi_e = ChiSquared::new(n_f + df0_e).map_err(|e| e.to_string())?;
+    let shard_pool = bayes_resolve_sample_shard_pool(pool, fused_2bit_spec.as_ref());
 
     while schedule.should_run() {
         let retain_sample = schedule.begin_iteration();
@@ -6848,32 +7070,26 @@ fn bayesa_packed_core_impl(
                     let c = x2[j] * inv_var_e + 1.0 / var_b[j];
                     let z_beta: f64 = rng.sample(StandardNormal);
                     let old_beta = beta[j];
-                    let mut dot_out = [0.0_f64; 1];
-                    row_2bit_tile_dot_soa_dispatch(
+                    let dot = bayes_2bit_dot_single(
                         row_bytes,
                         &padded_residual,
                         padded_n,
-                        1,
                         lut,
-                        &mut dot_out,
                         use_avx2,
+                        shard_pool,
                     );
-                    let u = dot_out[0] + old_beta * x2[j];
+                    let u = dot + old_beta * x2[j];
                     let new_beta = u * inv_var_e / c + (1.0 / c).sqrt() * z_beta;
                     let delta = (old_beta - new_beta) as f32;
-                    if delta != 0.0_f32 {
-                        let scale = [delta];
-                        row_2bit_tile_axpy_soa_dispatch(
-                            row_bytes,
-                            &scale,
-                            lut,
-                            &mut padded_residual,
-                            padded_n,
-                            1,
-                            use_avx2,
-                        );
-                        spec.zero_non_train(&mut padded_residual);
-                    }
+                    bayes_2bit_axpy_single(
+                        row_bytes,
+                        delta,
+                        lut,
+                        &mut padded_residual,
+                        spec,
+                        use_avx2,
+                        shard_pool,
+                    );
                     beta[j] = new_beta;
                 }
                 Ok(())
@@ -7191,6 +7407,7 @@ fn bayesb_packed_core_impl(
     let chi_b_active = ChiSquared::new(df0_b + 1.0).map_err(|e| e.to_string())?;
     let chi_b_inactive = ChiSquared::new(df0_b).map_err(|e| e.to_string())?;
     let chi_e = ChiSquared::new(n_f + df0_e).map_err(|e| e.to_string())?;
+    let shard_pool = bayes_resolve_sample_shard_pool(pool, fused_2bit_spec.as_ref());
 
     while schedule.should_run() {
         let retain_sample = schedule.begin_iteration();
@@ -7231,17 +7448,15 @@ fn bayesb_packed_core_impl(
                                 .to_string(),
                         );
                     }
-                    let mut dot_out = [0.0_f64; 1];
-                    row_2bit_tile_dot_soa_dispatch(
+                    let dot = bayes_2bit_dot_single(
                         row_bytes,
                         &padded_residual,
                         padded_n,
-                        1,
                         lut,
-                        &mut dot_out,
                         use_avx2,
+                        shard_pool,
                     );
-                    let xe = dot_out[0] + b_old * x2[j];
+                    let xe = dot + b_old * x2[j];
                     let rhs = xe * inv_var_e;
                     let log_bf10 = 0.5 * rhs * rhs / c - 0.5 * (var_b[j] * c).ln();
                     let log_odds = log_odds_prior + log_bf10;
@@ -7259,19 +7474,15 @@ fn bayesb_packed_core_impl(
                         0.0
                     };
                     let delta = (b_old - new_beta) as f32;
-                    if delta != 0.0_f32 {
-                        let scale = [delta];
-                        row_2bit_tile_axpy_soa_dispatch(
-                            row_bytes,
-                            &scale,
-                            lut,
-                            &mut padded_residual,
-                            padded_n,
-                            1,
-                            use_avx2,
-                        );
-                        spec.zero_non_train(&mut padded_residual);
-                    }
+                    bayes_2bit_axpy_single(
+                        row_bytes,
+                        delta,
+                        lut,
+                        &mut padded_residual,
+                        spec,
+                        use_avx2,
+                        shard_pool,
+                    );
                     d[j] = new_d;
                     beta[j] = new_beta;
                 }
@@ -7639,6 +7850,7 @@ fn bayesc_packed_core_impl(
 
     let chi_e = ChiSquared::new(n_f + df0_e).map_err(|e| e.to_string())?;
     let mut chi_b_cache: HashMap<usize, ChiSquared<f64>> = HashMap::new();
+    let shard_pool = bayes_resolve_sample_shard_pool(pool, fused_2bit_spec.as_ref());
 
     while schedule.should_run() {
         let retain_sample = schedule.begin_iteration();
@@ -7680,17 +7892,15 @@ fn bayesc_packed_core_impl(
                                 .to_string(),
                         );
                     }
-                    let mut dot_out = [0.0_f64; 1];
-                    row_2bit_tile_dot_soa_dispatch(
+                    let dot = bayes_2bit_dot_single(
                         row_bytes,
                         &padded_residual,
                         padded_n,
-                        1,
                         lut,
-                        &mut dot_out,
                         use_avx2,
+                        shard_pool,
                     );
-                    let xe = dot_out[0] + b_old * x2[j];
+                    let xe = dot + b_old * x2[j];
                     let rhs = xe * inv_var_e;
                     let log_bf10 = 0.5 * rhs * rhs / c - 0.5 * (var_b * c).ln();
                     let log_odds = log_odds_prior + log_bf10;
@@ -7708,19 +7918,15 @@ fn bayesc_packed_core_impl(
                         0.0
                     };
                     let delta = (b_old - new_beta) as f32;
-                    if delta != 0.0_f32 {
-                        let scale = [delta];
-                        row_2bit_tile_axpy_soa_dispatch(
-                            row_bytes,
-                            &scale,
-                            lut,
-                            &mut padded_residual,
-                            padded_n,
-                            1,
-                            use_avx2,
-                        );
-                        spec.zero_non_train(&mut padded_residual);
-                    }
+                    bayes_2bit_axpy_single(
+                        row_bytes,
+                        delta,
+                        lut,
+                        &mut padded_residual,
+                        spec,
+                        use_avx2,
+                        shard_pool,
+                    );
                     d[j] = new_d;
                     beta[j] = new_beta;
                 }
@@ -11166,16 +11372,172 @@ mod backend_tests {
     }
 
     #[test]
-    fn bayes_prefer_fused_multi_col_policy() {
-        let pool = crate::stats_common::get_cached_pool(2).expect("pool");
+    fn bayes_fused_chain_groups_policy() {
+        let pool4 = crate::stats_common::get_cached_pool(4).expect("pool");
+        let p4 = pool4.as_ref();
+        assert!(p4.is_some());
+        assert_eq!(super::bayes_fused_chain_groups(4, None), vec![(0, 4)]);
+        assert_eq!(super::bayes_fused_chain_groups(1, p4), vec![(0, 1)]);
+        assert_eq!(super::bayes_fused_chain_groups(2, p4), vec![(0, 1), (1, 2)]);
+        assert_eq!(
+            super::bayes_fused_chain_groups(4, p4),
+            vec![(0, 1), (1, 2), (2, 3), (3, 4)]
+        );
+        assert_eq!(
+            super::bayes_fused_chain_groups(6, p4),
+            vec![(0, 2), (2, 4), (4, 5), (5, 6)]
+        );
+        assert_eq!(
+            super::bayes_fused_chain_groups(8, p4),
+            vec![(0, 2), (2, 4), (4, 6), (6, 8)]
+        );
+    }
+
+    #[test]
+    fn bayes_sample_sharded_dot_axpy_matches_scalar() {
+        let _guard = super::BAYES_FUSED_2BIT_ENV_TEST_LOCK.lock().expect("lock");
+        let pool = crate::stats_common::get_cached_pool(4).expect("pool");
         let pool_ref = pool.as_ref();
         assert!(pool_ref.is_some());
-        assert!(super::bayes_prefer_fused_multi_col(8, 10000, None));
-        assert!(super::bayes_prefer_fused_multi_col(1, 4096, pool_ref));
-        assert!(super::bayes_prefer_fused_multi_col(4, 4096, pool_ref));
-        assert!(!super::bayes_prefer_fused_multi_col(5, 4096, pool_ref));
-        assert!(!super::bayes_prefer_fused_multi_col(4, 4097, pool_ref));
-        assert!(!super::bayes_prefer_fused_multi_col(8, 8192, pool_ref));
+        let n_total = 131usize;
+        let bps = n_total.div_ceil(4);
+        let padded_n = bps * 4;
+        let row_bytes: Vec<u8> = (0..bps).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+        let lut = super::bayes_2bit_value_lut(false, 0.85, 1.35);
+        let full_idx: Vec<usize> = (0..n_total).collect();
+        let sub_idx: Vec<usize> = (0..n_total).filter(|i| i % 5 != 2).collect();
+        for (sample_idx, full_fast) in [(&full_idx, true), (&sub_idx, false)] {
+            let mut non_train = Vec::new();
+            let mut mask = Vec::new();
+            if !full_fast {
+                let mut seen = vec![false; n_total];
+                for &s in sample_idx {
+                    seen[s] = true;
+                }
+                for (s, &present) in seen.iter().enumerate() {
+                    if !present {
+                        non_train.push(s);
+                    }
+                }
+                for s in n_total..padded_n {
+                    non_train.push(s);
+                }
+                mask = vec![0.0_f32; padded_n];
+                for &s in sample_idx {
+                    mask[s] = 1.0_f32;
+                }
+            }
+            let spec = super::Bayes2BitDirectSpec {
+                n_samples_total: n_total,
+                padded_n,
+                full_sample_fast: full_fast,
+                sample_indices: sample_idx.clone(),
+                non_train_indices: non_train,
+                train_mask: mask,
+                luts: vec![lut],
+            };
+            std::env::remove_var("JX_BAYES_SAMPLE_SHARD_MIN_N");
+            assert!(super::bayes_resolve_sample_shard_pool(pool_ref, Some(&spec)).is_none());
+            std::env::set_var("JX_BAYES_SAMPLE_SHARD_MIN_N", "16");
+            let resolved = super::bayes_resolve_sample_shard_pool(pool_ref, Some(&spec));
+            assert!(resolved.is_some());
+            let resid_f64: Vec<f64> = (0..sample_idx.len())
+                .map(|i| ((i as f64) * 0.13).sin())
+                .collect();
+            let mut r_scalar = vec![0.0_f32; padded_n];
+            let mut r_sharded = vec![0.0_f32; padded_n];
+            spec.load_residual_f32(&resid_f64, &mut r_scalar);
+            spec.load_residual_f32(&resid_f64, &mut r_sharded);
+            let d_scalar = super::bayes_2bit_dot_single(
+                &row_bytes,
+                &r_scalar,
+                padded_n,
+                &lut,
+                super::bayes_use_avx2(),
+                None,
+            );
+            let d_sharded = super::bayes_2bit_dot_single(
+                &row_bytes,
+                &r_sharded,
+                padded_n,
+                &lut,
+                super::bayes_use_avx2(),
+                resolved,
+            );
+            assert!((d_scalar - d_sharded).abs() < 1e-5, "dot mismatch: {d_scalar} vs {d_sharded}");
+            super::bayes_2bit_axpy_single(
+                &row_bytes,
+                -0.37_f32,
+                &lut,
+                &mut r_scalar,
+                &spec,
+                super::bayes_use_avx2(),
+                None,
+            );
+            super::bayes_2bit_axpy_single(
+                &row_bytes,
+                -0.37_f32,
+                &lut,
+                &mut r_sharded,
+                &spec,
+                super::bayes_use_avx2(),
+                resolved,
+            );
+            for i in 0..padded_n {
+                assert!(
+                    (r_scalar[i] - r_sharded[i]).abs() < 1e-6,
+                    "axpy mismatch at {i}: {} vs {}",
+                    r_scalar[i],
+                    r_sharded[i]
+                );
+            }
+        }
+        std::env::remove_var("JX_BAYES_SAMPLE_SHARD_MIN_N");
+    }
+
+    #[test]
+    fn packed_backend_materializes_non_contiguous_2bit_cache() {
+        let packed = [
+            0b00_11_10_00_u8,
+            0b11_00_10_11_u8,
+            0b10_10_10_10_u8,
+            0b00_00_11_11_u8,
+        ];
+        let mut source = BayesPackedSource::Resident {
+            packed_flat: &packed,
+            bytes_per_snp: 1,
+        };
+        let row_idx = [3usize, 1usize, 0usize];
+        let mut backend = PackedBayesBackend::new(
+            &mut source,
+            4,
+            3,
+            &[false, false, false],
+            &[0.0, 0.0, 0.0],
+            &[1.0, 1.0, 1.0],
+            Some(&row_idx),
+            &[0, 1, 2, 3],
+            Some(2),
+            None,
+        )
+        .expect("valid packed backend");
+        let mut collected = Vec::new();
+        backend
+            .for_each_packed_2bit_block(|_, _, block, _| {
+                collected.extend_from_slice(block);
+                Ok(())
+            })
+            .expect("first scan populates cache");
+        assert!(backend.cached_packed_2bit.is_some());
+        assert_eq!(collected, vec![packed[3], packed[1], packed[0]]);
+        let mut second = Vec::new();
+        backend
+            .for_each_packed_2bit_block(|_, _, block, _| {
+                second.extend_from_slice(block);
+                Ok(())
+            })
+            .expect("second scan reads cache");
+        assert_eq!(second, collected);
     }
 
     #[test]

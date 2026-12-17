@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ctypes
+import gc
 import math
 import os
 import sys
@@ -767,3 +768,46 @@ def bytes_to_gib(value: Optional[int]) -> Optional[float]:
     if value is None:
         return None
     return float(value) / (1024.0 ** 3)
+
+
+_MALLOC_RELIEF_FN = None
+_MALLOC_RELIEF_INITIALIZED = False
+
+
+def reclaim_process_memory() -> None:
+    """Best-effort release of Python objects and freed C/Rust heap arenas back to the OS.
+
+    On macOS, ``libmalloc`` retains freed small/medium magazines across GWAS models unless
+    ``malloc_zone_pressure_relief(NULL, 0)`` is invoked; on glibc Linux, ``malloc_trim(0)``
+    returns freed heap pages. Safe no-op on other platforms or if symbols are absent.
+    """
+    global _MALLOC_RELIEF_FN, _MALLOC_RELIEF_INITIALIZED
+    try:
+        gc.collect()
+    except Exception:
+        pass
+    try:
+        if not _MALLOC_RELIEF_INITIALIZED:
+            _MALLOC_RELIEF_INITIALIZED = True
+            if sys.platform == "darwin":
+                lib = ctypes.CDLL(None)
+                fn = getattr(lib, "malloc_zone_pressure_relief", None)
+                if fn is not None:
+                    fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+                    fn.restype = ctypes.c_size_t
+                    _MALLOC_RELIEF_FN = ("darwin", fn)
+            elif sys.platform.startswith("linux"):
+                lib = ctypes.CDLL("libc.so.6")
+                fn = getattr(lib, "malloc_trim", None)
+                if fn is not None:
+                    fn.argtypes = [ctypes.c_size_t]
+                    fn.restype = ctypes.c_int
+                    _MALLOC_RELIEF_FN = ("linux", fn)
+        if _MALLOC_RELIEF_FN is not None:
+            kind, fn = _MALLOC_RELIEF_FN
+            if kind == "darwin":
+                fn(None, 0)
+            elif kind == "linux":
+                fn(0)
+    except Exception:
+        pass

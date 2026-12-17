@@ -162,6 +162,7 @@ from janusx.script._common.memory import (
     bed_block_target_env as _common_bed_block_target_env,
     decode_memory_gb_to_mb as _common_decode_memory_gb_to_mb,
     normalize_decode_memory_gb as _common_normalize_decode_memory_gb,
+    reclaim_process_memory as _common_reclaim_process_memory,
     resolve_decode_block_rows as _common_resolve_decode_block_rows,
     resolve_decode_mmap_window_mb as _common_resolve_decode_mmap_window_mb,
 )
@@ -9892,6 +9893,7 @@ def _run_gwas_pipeline_impl(
                             task_idx + 1, trait_token_use
                         ) and gwas_row_stat_mode == "strict-train":
                             trait_shared_meta_cache.pop(trait_token_use, None)
+                        _common_reclaim_process_memory()
                         task_idx += 1
             else:
                 raise RuntimeError(

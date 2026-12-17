@@ -3335,17 +3335,26 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
                     if allow_full {
                         if let RrblupPcgSource::Windowed { matrix, .. } = &source {
                             if let Some(res_bed) = matrix.resident_packed_bed() {
-                                let (_, compact_ztz_gpu, _, _) =
-                                    ctx.rsvd_resident_peaks(0, m, padded_n, 1, false);
-                                nocopy_resident = ctx.try_create_packed_matrix_from_resident_nocopy(
-                                    &res_bed,
-                                    bytes_per_snp,
-                                    packed_row_indices,
-                                    Some(&gpu_luts[..m.saturating_mul(4)]),
-                                    m,
-                                    padded_n,
-                                    compact_ztz_gpu,
-                                );
+                                if ctx.backend_tag().eq_ignore_ascii_case("metal") {
+                                    let (_, compact_ztz_gpu, _, _) =
+                                        ctx.rsvd_resident_peaks(0, m, padded_n, 1, false);
+                                    let mat = ctx
+                                        .create_packed_matrix_from_resident_nocopy(
+                                            &res_bed,
+                                            bytes_per_snp,
+                                            packed_row_indices,
+                                            Some(&gpu_luts[..m.saturating_mul(4)]),
+                                            m,
+                                            padded_n,
+                                            compact_ztz_gpu,
+                                        )
+                                        .map_err(|e| {
+                                            format!(
+                                                "rrBLUP PCG Metal -pg zero-copy resident creation failed (no copy fallback): {e}"
+                                            )
+                                        })?;
+                                    nocopy_resident = Some(mat);
+                                }
                             }
                         }
                     }
@@ -12260,13 +12269,14 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
         // GPU memory on CUDA/Ascend so fresh planning sees the full reclaimed budget.
         clear_rrblup_gpu_resident_cache();
 
-        if allow_full {
+        if allow_full && ctx.backend_tag().eq_ignore_ascii_case("metal") {
             if let Some(res_bed) = matrix.resident_packed_bed() {
                 let mut cand_k = tasks.len().min(32);
+                let mut last_nocopy_err: Option<String> = None;
                 while cand_k >= 1 {
                     let (_, compact_ztz_gpu, _, _) =
                         ctx.rsvd_resident_peaks(0, m, padded_n, cand_k, false);
-                    if let Some(mat) = ctx.try_create_packed_matrix_from_resident_nocopy(
+                    match ctx.create_packed_matrix_from_resident_nocopy(
                         &res_bed,
                         bytes_per_snp,
                         packed_row_indices,
@@ -12275,39 +12285,51 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
                         padded_n,
                         compact_ztz_gpu,
                     ) {
-                        ctx.set_packed_matrix_dense_materialize(&mat, false);
-                        let mat_arc = Arc::new(mat);
-                        if let Some(fp) = source_fp_owned.as_ref() {
-                            let cache_key = crate::bed2bit_gpu::SharedGpuResidentCacheKey {
-                                backend_tag: ctx.backend_tag().to_string(),
-                                source_fingerprint: fp.clone(),
-                                bytes_per_snp,
-                                padded_n,
-                                m_total: m,
-                                resident_rows: m,
-                                row_indices_digest: crate::bed2bit_gpu::digest_u64_pair_opt_usize(
-                                    packed_row_indices,
-                                ),
-                                luts_digest: crate::bed2bit_gpu::digest_u64_pair_f32(
-                                    &gpu_luts[..m.saturating_mul(4)],
-                                ),
-                            };
-                            crate::bed2bit_gpu::store_shared_gpu_resident(
-                                cache_key,
-                                Arc::clone(&mat_arc),
-                            );
+                        Ok(mat) => {
+                            ctx.set_packed_matrix_dense_materialize(&mat, false);
+                            let mat_arc = Arc::new(mat);
+                            if let Some(fp) = source_fp_owned.as_ref() {
+                                let cache_key = crate::bed2bit_gpu::SharedGpuResidentCacheKey {
+                                    backend_tag: ctx.backend_tag().to_string(),
+                                    source_fingerprint: fp.clone(),
+                                    bytes_per_snp,
+                                    padded_n,
+                                    m_total: m,
+                                    resident_rows: m,
+                                    row_indices_digest:
+                                        crate::bed2bit_gpu::digest_u64_pair_opt_usize(
+                                            packed_row_indices,
+                                        ),
+                                    luts_digest: crate::bed2bit_gpu::digest_u64_pair_f32(
+                                        &gpu_luts[..m.saturating_mul(4)],
+                                    ),
+                                };
+                                crate::bed2bit_gpu::store_shared_gpu_resident(
+                                    cache_key,
+                                    Arc::clone(&mat_arc),
+                                );
+                            }
+                            planned_k = cand_k;
+                            target_rows = m;
+                            approve_dense = false;
+                            resident_arc = Some(mat_arc);
+                            resident_rows = m;
+                            break;
                         }
-                        planned_k = cand_k;
-                        target_rows = m;
-                        approve_dense = false;
-                        resident_arc = Some(mat_arc);
-                        resident_rows = m;
-                        break;
+                        Err(err) => {
+                            last_nocopy_err = Some(err);
+                        }
                     }
                     if cand_k == 1 {
                         break;
                     }
                     cand_k = (cand_k / 2).max(1);
+                }
+                if resident_arc.is_none() {
+                    return Err(format!(
+                        "rrBLUP batch PCG Metal -pg zero-copy resident creation failed at cand_k=1 (no copy fallback): {}",
+                        last_nocopy_err.unwrap_or_else(|| "unknown error".to_string())
+                    ));
                 }
             }
         }
@@ -14414,6 +14436,7 @@ impl PlannedGrmResidentCache {
 fn plan_rrblup_grm_shared_resident_cache(
     ctx: &crate::bed2bit_gpu::Bed2BitGpuContext,
     source_fp: &str,
+    resident_bed: Option<&Arc<crate::gload::ResidentPackedBed>>,
     row_indices: &[usize],
     row_flip: &[bool],
     row_mean: &[f32],
@@ -14421,10 +14444,10 @@ fn plan_rrblup_grm_shared_resident_cache(
     bytes_per_snp: usize,
     chunk_rows: usize,
     extra_gpu_peak: u64,
-) -> Option<PlannedGrmResidentCache> {
+) -> Result<Option<PlannedGrmResidentCache>, String> {
     let m = row_indices.len();
     if m == 0 || bytes_per_snp == 0 {
-        return None;
+        return Ok(None);
     }
     let allow_resident = !matches!(
         std::env::var("JX_BED2BIT_GPU_RESIDENT")
@@ -14438,7 +14461,7 @@ fn plan_rrblup_grm_shared_resident_cache(
         || !crate::bed2bit_gpu::resident_cache_enabled()
         || !crate::bed2bit_gpu::has_active_shared_gpu_resident_cache_scope()
     {
-        return None;
+        return Ok(None);
     }
     let padded_n = bytes_per_snp.saturating_mul(4);
     let backend_tag = ctx.backend_tag();
@@ -14448,7 +14471,47 @@ fn plan_rrblup_grm_shared_resident_cache(
     let allow_partial =
         crate::bed2bit_gpu::partial_resident_enabled() && m > 1 && max_res_override != Some(0);
     let allow_full = max_res_override.map_or(true, |cap| cap >= m);
-    let is_metal = backend_tag == "metal";
+    let is_metal = backend_tag.eq_ignore_ascii_case("metal");
+    if is_metal && allow_full {
+        if let Some(res_bed) = resident_bed {
+            let mut pcg_luts = Vec::new();
+            crate::bed2bit_gpu::build_standardized_luts_f32(
+                row_flip,
+                row_mean,
+                row_inv_sd,
+                &mut pcg_luts,
+            );
+            let mat = ctx
+                .create_packed_matrix_from_resident_nocopy(
+                    res_bed,
+                    bytes_per_snp,
+                    Some(row_indices),
+                    Some(&pcg_luts),
+                    m,
+                    padded_n,
+                    extra_gpu_peak,
+                )
+                .map_err(|e| {
+                    format!(
+                        "rrBLUP GRM Metal -pg zero-copy shared resident cache failed (no copy fallback): {e}"
+                    )
+                })?;
+            let key = crate::bed2bit_gpu::SharedGpuResidentCacheKey {
+                backend_tag: backend_tag.to_string(),
+                source_fingerprint: source_fp.to_string(),
+                bytes_per_snp,
+                padded_n,
+                m_total: m,
+                resident_rows: m,
+                row_indices_digest: crate::bed2bit_gpu::digest_u64_pair_opt_usize(Some(
+                    row_indices,
+                )),
+                luts_digest: crate::bed2bit_gpu::digest_u64_pair_f32(&pcg_luts),
+            };
+            crate::bed2bit_gpu::store_shared_gpu_resident(key, Arc::new(mat));
+            return Ok(None);
+        }
+    }
     let full_packed_bytes = m.saturating_mul(bytes_per_snp);
     let full_res_bytes = (full_packed_bytes as u64).saturating_add((m as u64).saturating_mul(16));
 
@@ -14478,7 +14541,7 @@ fn plan_rrblup_grm_shared_resident_cache(
         .unwrap_or(0);
     }
     if target_rows == 0 {
-        return None;
+        return Ok(None);
     }
 
     let mut pcg_luts = Vec::new();
@@ -14488,11 +14551,11 @@ fn plan_rrblup_grm_shared_resident_cache(
         &row_inv_sd[..target_rows],
         &mut pcg_luts,
     );
-    let mat = ctx
-        .create_packed_matrix_streaming(bytes_per_snp, &pcg_luts, target_rows, padded_n)
-        .ok()?;
+    let Ok(mat) = ctx.create_packed_matrix_streaming(bytes_per_snp, &pcg_luts, target_rows, padded_n) else {
+        return Ok(None);
+    };
     if target_rows < m && !ctx.packed_matrix_is_device_resident(&mat) {
-        return None;
+        return Ok(None);
     }
     let key = crate::bed2bit_gpu::SharedGpuResidentCacheKey {
         backend_tag: backend_tag.to_string(),
@@ -14506,13 +14569,13 @@ fn plan_rrblup_grm_shared_resident_cache(
         )),
         luts_digest: crate::bed2bit_gpu::digest_u64_pair_f32(&pcg_luts),
     };
-    Some(PlannedGrmResidentCache {
+    Ok(Some(PlannedGrmResidentCache {
         mat,
         key,
         target_rows,
         written_rows: 0,
         write_secs: 0.0,
-    })
+    }))
 }
 
 /// Builds the standardized rrBLUP GRM on GPU via `Bed2BitGrmAccum` (full-sample
@@ -14655,6 +14718,7 @@ fn try_rrblup_standardized_grm_gpu(
     }
     let grm_extra_peak = grm_extra_peak_for_rows(chunk_rows);
 
+    let res_bed = matrix.as_deref().and_then(|mat| mat.resident_packed_bed());
     let mut planned_cache = matrix
         .as_deref()
         .and_then(|mat| mat.source_fingerprint().map(str::to_string))
@@ -14662,6 +14726,7 @@ fn try_rrblup_standardized_grm_gpu(
             plan_rrblup_grm_shared_resident_cache(
                 &ctx,
                 &fp,
+                res_bed.as_ref(),
                 row_indices,
                 row_flip,
                 row_mean,
@@ -14670,6 +14735,8 @@ fn try_rrblup_standardized_grm_gpu(
                 chunk_rows,
                 grm_extra_peak,
             )
+            .ok()
+            .flatten()
         });
 
     let t_total = stage_timing.then(Instant::now);
@@ -15021,20 +15088,21 @@ pub fn rrblup_standardized_grm_from_source<'py>(
             // active, so subsequent rrBLUP-PCG skips re-reading and uploading the packed BED.
             let cpu_t0 = stage_timing.then(Instant::now);
             let mut cpu_planned_cache = if m_effective == m {
-                matrix
+                if let Some(fp) = matrix
                     .as_ref()
                     .and_then(|mat| mat.source_fingerprint().map(str::to_string))
-                    .and_then(|fp| {
-                        let padded_n = packed_bytes_per_row.saturating_mul(4);
-                        let ctx = crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(
-                            m, padded_n, 1,
-                        )
-                        .ok()??;
+                {
+                    let padded_n = packed_bytes_per_row.saturating_mul(4);
+                    if let Some(ctx) = crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(
+                        m, padded_n, 1,
+                    )? {
                         let (_, ztz_scratch) =
                             ctx.rsvd_gpu_scratch_peaks(0, row_step.min(m), padded_n, 1, true);
+                        let res_bed = matrix.as_ref().and_then(|mat| mat.resident_packed_bed());
                         plan_rrblup_grm_shared_resident_cache(
                             &ctx,
                             &fp,
+                            res_bed.as_ref(),
                             row_indices_vec.as_slice(),
                             row_flip_vec.as_slice(),
                             row_mean_vec.as_slice(),
@@ -15042,8 +15110,13 @@ pub fn rrblup_standardized_grm_from_source<'py>(
                             packed_bytes_per_row,
                             row_step,
                             ztz_scratch,
-                        )
-                    })
+                        )?
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             } else {
                 None
             };

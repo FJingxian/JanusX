@@ -37,7 +37,7 @@ use crate::blas::{
 use crate::cholesky::dense_cholesky_lower_col_major_inplace;
 use crate::eigh::symmetric_eigh_f64_row_major;
 use crate::gfcore::{
-    normalize_bimranges, read_bim, read_fam, site_matches_bimranges, NormalizedBimRange, SiteInfo,
+    normalize_bimranges, read_fam, site_matches_bimranges, BimChunkReader, NormalizedBimRange,
 };
 use crate::gfreader::is_simple_snp_allele;
 use crate::gload::WindowedBedMatrix;
@@ -3522,6 +3522,127 @@ pub(crate) struct MflmmWarmBasis {
     eff_r: usize,
 }
 
+/// Flat, dictionary-encoded variant metadata store for `-mflmm`.
+///
+/// Replaces `Vec<SiteInfo>` (~48M small heap `String` allocations for 12M SNPs,
+/// which traps ~0.7–1.2 GiB in macOS `libmalloc` small-object magazines even
+/// after `drop`) with contiguous large `Vec`s that return directly to the OS on
+/// `drop`.
+struct MflmmCompactBim {
+    chrom_names: Vec<String>,
+    chrom_ids: Vec<u32>,
+    pos: Vec<i32>,
+    allele_names: Vec<String>,
+    ref_ids: Vec<u32>,
+    alt_ids: Vec<u32>,
+    snp_bytes: Vec<u8>,
+    snp_offsets: Vec<u64>,
+}
+
+impl MflmmCompactBim {
+    fn load(prefix: &str) -> Result<Self, String> {
+        let mut reader = BimChunkReader::open(prefix)?;
+        let mut chrom_names: Vec<String> = Vec::new();
+        let mut chrom_map: HashMap<String, u32> = HashMap::new();
+        let mut chrom_ids: Vec<u32> = Vec::new();
+        let mut pos: Vec<i32> = Vec::new();
+        let mut allele_names: Vec<String> = Vec::new();
+        let mut allele_map: HashMap<String, u32> = HashMap::new();
+        let mut ref_ids: Vec<u32> = Vec::new();
+        let mut alt_ids: Vec<u32> = Vec::new();
+        let mut snp_bytes: Vec<u8> = Vec::new();
+        let mut snp_offsets: Vec<u64> = vec![0u64];
+
+        #[inline]
+        fn intern(names: &mut Vec<String>, map: &mut HashMap<String, u32>, s: &str) -> u32 {
+            if let Some(&id) = map.get(s) {
+                id
+            } else {
+                let id = names.len() as u32;
+                let owned = s.to_owned();
+                names.push(owned.clone());
+                map.insert(owned, id);
+                id
+            }
+        }
+
+        reader.for_each_site_borrowed(|chrom, bp, snp, ref_allele, alt_allele| {
+            let cid = intern(&mut chrom_names, &mut chrom_map, chrom);
+            let rid = intern(&mut allele_names, &mut allele_map, ref_allele);
+            let aid = intern(&mut allele_names, &mut allele_map, alt_allele);
+            chrom_ids.push(cid);
+            pos.push(bp);
+            ref_ids.push(rid);
+            alt_ids.push(aid);
+            snp_bytes.extend_from_slice(snp.as_bytes());
+            snp_offsets.push(snp_bytes.len() as u64);
+        })?;
+
+        Ok(Self {
+            chrom_names,
+            chrom_ids,
+            pos,
+            allele_names,
+            ref_ids,
+            alt_ids,
+            snp_bytes,
+            snp_offsets,
+        })
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.pos.len()
+    }
+
+    #[inline]
+    fn chrom(&self, idx: usize) -> &str {
+        &self.chrom_names[self.chrom_ids[idx] as usize]
+    }
+
+    #[inline]
+    fn pos(&self, idx: usize) -> i32 {
+        self.pos[idx]
+    }
+
+    #[inline]
+    fn snp(&self, idx: usize) -> &str {
+        let start = self.snp_offsets[idx] as usize;
+        let end = self.snp_offsets[idx + 1] as usize;
+        // SAFETY: `snp_bytes` is only populated via valid `&str::as_bytes()` slices
+        // and `snp_offsets` records exact boundaries between those slices.
+        unsafe { std::str::from_utf8_unchecked(&self.snp_bytes[start..end]) }
+    }
+
+    #[inline]
+    fn ref_allele(&self, idx: usize) -> &str {
+        &self.allele_names[self.ref_ids[idx] as usize]
+    }
+
+    #[inline]
+    fn alt_allele(&self, idx: usize) -> &str {
+        &self.allele_names[self.alt_ids[idx] as usize]
+    }
+
+    #[inline]
+    fn matches_bimranges(&self, idx: usize, ranges: &[NormalizedBimRange]) -> bool {
+        site_matches_bimranges(self.chrom(idx), self.pos[idx], ranges)
+    }
+
+    fn any_matches_bimranges(&self, ranges: &[NormalizedBimRange]) -> bool {
+        (0..self.len()).any(|idx| self.matches_bimranges(idx, ranges))
+    }
+
+    fn range_matches_bimranges(
+        &self,
+        start: usize,
+        end: usize,
+        ranges: &[NormalizedBimRange],
+    ) -> bool {
+        (start..end).any(|idx| self.matches_bimranges(idx, ranges))
+    }
+}
+
 /// Precomputed genotype-panel + covariate + Nyström spectral state shared across all
 /// traits that have an identical non-missing sample subset and covariate matrix.
 pub(crate) struct MflmmPreparedState {
@@ -3530,7 +3651,7 @@ pub(crate) struct MflmmPreparedState {
     n: usize,
     n_fam: usize,
     bytes_per_snp: usize,
-    bim: Vec<SiteInfo>,
+    bim: MflmmCompactBim,
     m_total: usize,
     q_t_f64: Vec<f64>,
     q_t_f32: Vec<f32>,
@@ -3630,16 +3751,12 @@ impl MflmmPreparedState {
                 ));
             }
         }
-        let bim: Vec<SiteInfo> = read_bim(bed_prefix)?;
+        let bim = MflmmCompactBim::load(bed_prefix)?;
         let m_total = bim.len();
         if m_total == 0 {
             return Err("mflmm found 0 SNPs in .bim/.pvar".to_string());
         }
-        if !bimranges.is_empty()
-            && !bim
-                .iter()
-                .any(|s| site_matches_bimranges(&s.chrom, s.pos, bimranges))
-        {
+        if !bimranges.is_empty() && !bim.any_matches_bimranges(bimranges) {
             return Err("No SNPs match -bimrange/--bimrange.".to_string());
         }
 
@@ -3751,7 +3868,7 @@ impl MflmmPreparedState {
                     &packed_slice[rel_row * bytes_per_snp..(rel_row + 1) * bytes_per_snp];
                 sum_panel_var += var;
                 panel_row_ss.push(row_ss);
-                panel_sites.push((bim[bim_idx].chrom.clone(), bim[bim_idx].pos));
+                panel_sites.push((bim.chrom(bim_idx).to_string(), bim.pos(bim_idx)));
                 panel_packed.extend_from_slice(packed_row);
                 panel_luts.extend_from_slice(&lut);
             }
@@ -4230,12 +4347,7 @@ impl MflmmPreparedState {
             return Err(format!("mflmm requires 0 < pcg_tol < 1, got {pcg_tol}"));
         }
         let has_bimranges = !bimranges.is_empty();
-        if has_bimranges
-            && !self
-                .bim
-                .iter()
-                .any(|s| site_matches_bimranges(&s.chrom, s.pos, bimranges))
-        {
+        if has_bimranges && !self.bim.any_matches_bimranges(bimranges) {
             return Err("No SNPs match -bimrange/--bimrange.".to_string());
         }
 
@@ -4245,7 +4357,7 @@ impl MflmmPreparedState {
             let sample_idx = self.sample_idx.as_slice();
             let n_fam = self.n_fam;
             let bytes_per_snp = self.bytes_per_snp;
-            let bim = self.bim.as_slice();
+            let bim = &self.bim;
             let m_total = self.m_total;
             let q_t_f64 = self.q_t_f64.as_slice();
             let q_t_f32 = self.q_t_f32.as_slice();
@@ -5868,17 +5980,18 @@ impl MflmmPreparedState {
                 let chisq = (c.g_dot_u * c.g_dot_u) / (s2_use * d_exact);
                 if chisq.is_finite() && chisq >= 0.0 {
                     let pwald = chi2_sf_df1(chisq);
-                    let site = &bim[c.bim_idx];
-                    let snp_name = resolve_snp_name(&site.snp, &site.chrom, site.pos);
+                    let chrom = bim.chrom(c.bim_idx);
+                    let pos = bim.pos(c.bim_idx);
+                    let snp_name = resolve_snp_name(bim.snp(c.bim_idx), chrom, pos);
                     refine_line_buf.clear();
                     let _ = write!(
                         refine_line_buf,
                         "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.8e}\t{:.8e}\t{:.4e}\t{:.4e}\n",
-                        site.chrom,
-                        site.pos,
+                        chrom,
+                        pos,
                         snp_name,
-                        site.ref_allele,
-                        site.alt_allele,
+                        bim.ref_allele(c.bim_idx),
+                        bim.alt_allele(c.bim_idx),
                         c.af,
                         c.miss,
                         beta,
@@ -5898,10 +6011,10 @@ impl MflmmPreparedState {
             } else {
                 refine_stats.failed += 1;
                 if refine_strict {
-                    let site = &bim[c.bim_idx];
                     return Err(format!(
                         "mflmm strict refinement failed for {}:{}" ,
-                        site.chrom, site.pos
+                        bim.chrom(c.bim_idx),
+                        bim.pos(c.bim_idx)
                     ));
                 }
                 out_buf.extend_from_slice(&pending_text[c.byte_start..c.byte_end]);
@@ -6092,17 +6205,18 @@ impl MflmmPreparedState {
                                 let beta = (g_dot_u / eff_denom) * y_scale;
                                 let se = (s2_q / eff_denom).sqrt() * y_scale;
                                 let pwald = chi2_sf_df1(chisq);
-                                let site = &bim[bim_idx];
-                                let snp_name = resolve_snp_name(&site.snp, &site.chrom, site.pos);
+                                let chrom = bim.chrom(bim_idx);
+                                let pos = bim.pos(bim_idx);
+                                let snp_name = resolve_snp_name(bim.snp(bim_idx), chrom, pos);
                                 let line_start = buf.len();
                                 let _ = write!(
                                     buf,
                                     "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.8e}\t{:.8e}\t{:.4e}\t{:.4e}\n",
-                                    site.chrom,
-                                    site.pos,
+                                    chrom,
+                                    pos,
                                     snp_name,
-                                    site.ref_allele,
-                                    site.alt_allele,
+                                    bim.ref_allele(bim_idx),
+                                    bim.alt_allele(bim_idx),
                                     af,
                                     miss,
                                     beta,
@@ -6242,11 +6356,7 @@ impl MflmmPreparedState {
                 check_ctrlc()?;
                 let row_end = (row_start + gpu_scan_block).min(m_total);
                 let cur_rows = row_end - row_start;
-                if has_bimranges
-                    && !bim[row_start..row_end]
-                        .iter()
-                        .any(|s| site_matches_bimranges(&s.chrom, s.pos, bimranges))
-                {
+                if has_bimranges && !bim.range_matches_bimranges(row_start, row_end, bimranges) {
                     row_start = row_end;
                     if pending_gpu.is_none() {
                         emit_progress(row_start)?;
@@ -6261,15 +6371,12 @@ impl MflmmPreparedState {
                         .into_par_iter()
                         .map(|local_i| {
                             let bim_idx = row_start + local_i;
-                            let site = &bim[bim_idx];
-                            if has_bimranges
-                                && !site_matches_bimranges(&site.chrom, site.pos, bimranges)
-                            {
+                            if has_bimranges && !bim.matches_bimranges(bim_idx, bimranges) {
                                 return None;
                             }
                             if snps_only
-                                && (!is_simple_snp_allele(&site.ref_allele)
-                                    || !is_simple_snp_allele(&site.alt_allele))
+                                && (!is_simple_snp_allele(bim.ref_allele(bim_idx))
+                                    || !is_simple_snp_allele(bim.alt_allele(bim_idx)))
                             {
                                 return None;
                             }
@@ -6314,8 +6421,8 @@ impl MflmmPreparedState {
                             } else {
                                 resolve_loro_region(
                                     &region_lookup,
-                                    &site.chrom,
-                                    site.pos,
+                                    bim.chrom(bim_idx),
+                                    bim.pos(bim_idx),
                                     fallback_region_id,
                                 )
                             };
@@ -6794,11 +6901,7 @@ impl MflmmPreparedState {
             check_ctrlc()?;
             let row_end = (row_start + scan_block).min(m_total);
             let cur_rows = row_end - row_start;
-            if has_bimranges
-                && !bim[row_start..row_end]
-                    .iter()
-                    .any(|s| site_matches_bimranges(&s.chrom, s.pos, bimranges))
-            {
+            if has_bimranges && !bim.range_matches_bimranges(row_start, row_end, bimranges) {
                 row_start = row_end;
                 emit_progress(row_start)?;
                 continue;
@@ -6814,15 +6917,12 @@ impl MflmmPreparedState {
                     .enumerate()
                     .map(|(local_i, g_buf)| {
                         let bim_idx = row_start + local_i;
-                        let site = &bim[bim_idx];
-                        if has_bimranges
-                            && !site_matches_bimranges(&site.chrom, site.pos, bimranges)
-                        {
+                        if has_bimranges && !bim.matches_bimranges(bim_idx, bimranges) {
                             return None;
                         }
                         if snps_only
-                            && (!is_simple_snp_allele(&site.ref_allele)
-                                || !is_simple_snp_allele(&site.alt_allele))
+                            && (!is_simple_snp_allele(bim.ref_allele(bim_idx))
+                                || !is_simple_snp_allele(bim.alt_allele(bim_idx)))
                         {
                             return None;
                         }
@@ -6838,8 +6938,8 @@ impl MflmmPreparedState {
                         )?;
                         let q = resolve_loro_region(
                             &region_lookup,
-                            &site.chrom,
-                            site.pos,
+                            bim.chrom(bim_idx),
+                            bim.pos(bim_idx),
                             fallback_region_id,
                         );
                         let u_q = &u_regions_f64[q];
@@ -7000,7 +7100,6 @@ impl MflmmPreparedState {
                         let mut local_tested = 0usize;
                         for idx in st..ed {
                             let (bim_idx, q, af, miss, g_perp_ss, g_dot_u) = kept_meta[idx];
-                            let site = &bim[bim_idx];
                             let s2_q = sigma2_regions[q];
                             let rd = &region_denoms[q];
                             let d_ny = if denom_r > 0 {
@@ -7022,16 +7121,18 @@ impl MflmmPreparedState {
                             let beta = (g_dot_u / eff_denom) * y_scale;
                             let se = (s2_q / eff_denom).sqrt() * y_scale;
                             let pwald = chi2_sf_df1(chisq);
-                            let snp_name = resolve_snp_name(&site.snp, &site.chrom, site.pos);
+                            let chrom = bim.chrom(bim_idx);
+                            let pos = bim.pos(bim_idx);
+                            let snp_name = resolve_snp_name(bim.snp(bim_idx), chrom, pos);
                             let line_start = buf.len();
                             let _ = write!(
                                 buf,
                                 "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.8e}\t{:.8e}\t{:.4e}\t{:.4e}\n",
-                                site.chrom,
-                                site.pos,
+                                chrom,
+                                pos,
                                 snp_name,
-                                site.ref_allele,
-                                site.alt_allele,
+                                bim.ref_allele(bim_idx),
+                                bim.alt_allele(bim_idx),
                                 af,
                                 miss,
                                 beta,

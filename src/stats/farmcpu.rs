@@ -377,7 +377,7 @@ fn farmcpu_debug_format_idx_list_1based(idx: &[usize], row_idx: Option<&[usize]>
 fn farmcpu_debug_format_marker_list(
     idx: &[usize],
     row_idx: Option<&[usize]>,
-    chrom: &[String],
+    chrom: &CompactChromTable,
     pos: &[i64],
     prior: &FarmcpuStage1Prior,
 ) -> String {
@@ -393,10 +393,7 @@ fn farmcpu_debug_format_marker_list(
             .and_then(|rows| rows.get(marker_idx).copied())
             .unwrap_or(marker_idx)
             .saturating_add(1);
-        let chrom_name = chrom
-            .get(marker_idx)
-            .map(|v| v.as_str())
-            .unwrap_or("<missing_chr>");
+        let chrom_name = chrom.get(marker_idx).unwrap_or("<missing_chr>");
         let pos_bp = pos.get(marker_idx).copied().unwrap_or(-1_i64);
         let p = prior.p_value(marker_idx);
         if p.is_finite() {
@@ -411,7 +408,7 @@ fn farmcpu_debug_format_marker_list(
 fn farmcpu_debug_format_marker_names(
     idx: &[usize],
     row_idx: Option<&[usize]>,
-    chrom: &[String],
+    chrom: &CompactChromTable,
     pos: &[i64],
 ) -> String {
     if idx.is_empty() {
@@ -426,10 +423,7 @@ fn farmcpu_debug_format_marker_names(
             .and_then(|rows| rows.get(marker_idx).copied())
             .unwrap_or(marker_idx)
             .saturating_add(1);
-        let chrom_name = chrom
-            .get(marker_idx)
-            .map(|v| v.as_str())
-            .unwrap_or("<missing_chr>");
+        let chrom_name = chrom.get(marker_idx).unwrap_or("<missing_chr>");
         let pos_bp = pos.get(marker_idx).copied().unwrap_or(-1_i64);
         let _ = write!(out, "{src1}|{chrom_name}:{pos_bp}");
     }
@@ -471,7 +465,7 @@ fn farmcpu_stage1_emit_rem_combo_debug(
     iter_idx1: usize,
     rem_result: &FarmcpuRemLeadSearchResult,
     row_idx: Option<&[usize]>,
-    chrom: &[String],
+    chrom: &CompactChromTable,
     pos: &[i64],
     prior: &FarmcpuStage1Prior,
 ) -> Result<(), String> {
@@ -813,6 +807,311 @@ pub(crate) fn resolve_assoc_chrom_pos_metadata(
         ));
     }
     Ok((chrom_out, pos_out))
+}
+
+/// Dictionary-encoded chromosome label table for FarmCPU.
+///
+/// Replaces `Vec<String>` (millions of individual heap `String` allocations)
+/// with one contiguous `Vec<u32>` (~4 bytes/marker) plus a small `names`
+/// dictionary, cutting ~400–500 MB of RSS and avoiding `libmalloc` small-object
+/// fragmentation.
+#[derive(Clone, Debug, Default)]
+struct CompactChromTable {
+    names: Vec<String>,
+    ids: Vec<u32>,
+}
+
+impl CompactChromTable {
+    #[inline]
+    fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    #[inline]
+    fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    #[inline]
+    fn id_at(&self, idx: usize) -> usize {
+        self.ids[idx] as usize
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> Option<&str> {
+        self.ids
+            .get(idx)
+            .map(|&id| self.names[id as usize].as_str())
+    }
+
+    #[inline]
+    fn as_str(&self, idx: usize) -> &str {
+        &self.names[self.ids[idx] as usize]
+    }
+
+    #[inline]
+    fn intern(names: &mut Vec<String>, map: &mut HashMap<String, u32>, label: &str) -> u32 {
+        if let Some(&id) = map.get(label) {
+            id
+        } else {
+            let id = names.len() as u32;
+            let owned = label.to_owned();
+            names.push(owned.clone());
+            map.insert(owned, id);
+            id
+        }
+    }
+
+    fn from_strings(chrom: Vec<String>) -> Self {
+        let mut names = Vec::new();
+        let mut map: HashMap<String, u32> = HashMap::new();
+        let mut ids = Vec::with_capacity(chrom.len());
+        for label in chrom {
+            let id = Self::intern(&mut names, &mut map, &label);
+            ids.push(id);
+        }
+        Self { names, ids }
+    }
+}
+
+fn read_pvar_chrom_pos_compact(
+    prefix: &str,
+    row_indices: Option<&[usize]>,
+    expected_len: usize,
+) -> Result<(CompactChromTable, Vec<i64>), String> {
+    let raw_prefix = prefix;
+    let prefix = crate::pgen::normalize_pgen_prefix(prefix);
+    let path = crate::pgen::pvar_path_for_prefix(&prefix)
+        .to_string_lossy()
+        .into_owned();
+    let mut reader = if let Some(resident_reader) =
+        crate::gload::open_resident_variant_meta_reader(raw_prefix)?
+    {
+        resident_reader
+    } else {
+        crate::pgen::open_text_reader(std::path::Path::new(&path))?
+    };
+    let (columns, mut line_no) = read_pvar_header(&mut reader, &path)?;
+
+    let mut requested = row_indices
+        .map(|indices| {
+            indices
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(out_idx, source_idx)| (source_idx, out_idx))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    requested.sort_unstable_by_key(|&(source_idx, _)| source_idx);
+
+    let mut names = Vec::<String>::new();
+    let mut name_map = HashMap::<String, u32>::new();
+    let mut chrom_ids = if row_indices.is_some() {
+        vec![0u32; expected_len]
+    } else {
+        Vec::with_capacity(expected_len)
+    };
+    let mut pos_out = if row_indices.is_some() {
+        vec![0i64; expected_len]
+    } else {
+        Vec::with_capacity(expected_len)
+    };
+    let mut requested_ptr = 0usize;
+    let mut variant_idx = 0usize;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n_read = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("{path}:{}: {e}", line_no + 1))?;
+        if n_read == 0 {
+            break;
+        }
+        line_no += 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("##") || trimmed.starts_with('#') {
+            continue;
+        }
+
+        let selected_here = if row_indices.is_some() {
+            requested_ptr < requested.len() && requested[requested_ptr].0 == variant_idx
+        } else {
+            true
+        };
+        if selected_here {
+            let fields = trimmed.split_whitespace().collect::<Vec<_>>();
+            let needed = [columns.chrom, columns.pos].into_iter().max().unwrap_or(0);
+            if fields.len() <= needed {
+                return Err(format!("{path}:{line_no}: malformed PVAR row"));
+            }
+            let cid = CompactChromTable::intern(&mut names, &mut name_map, fields[columns.chrom]);
+            let pos = fields[columns.pos].parse::<i64>().map_err(|e| {
+                format!(
+                    "{path}:{line_no}: invalid POS '{}': {e}",
+                    fields[columns.pos]
+                )
+            })?;
+            if row_indices.is_some() {
+                while requested_ptr < requested.len() && requested[requested_ptr].0 == variant_idx {
+                    let out_idx = requested[requested_ptr].1;
+                    chrom_ids[out_idx] = cid;
+                    pos_out[out_idx] = pos;
+                    requested_ptr += 1;
+                }
+            } else {
+                chrom_ids.push(cid);
+                pos_out.push(pos);
+            }
+        }
+        variant_idx = variant_idx.saturating_add(1);
+        if row_indices.is_some() && requested_ptr == requested.len() {
+            break;
+        }
+    }
+
+    if row_indices.is_some() && requested_ptr != requested.len() {
+        return Err(format!(
+            "PVAR ended early: needed row {} but only resolved {} selected rows from {path}",
+            requested[requested_ptr].0, requested_ptr
+        ));
+    }
+    if chrom_ids.len() != expected_len || pos_out.len() != expected_len {
+        return Err(format!(
+            "PVAR chrom/pos metadata length mismatch: expected={expected_len}, chrom={}, pos={}",
+            chrom_ids.len(),
+            pos_out.len(),
+        ));
+    }
+    Ok((
+        CompactChromTable {
+            names,
+            ids: chrom_ids,
+        },
+        pos_out,
+    ))
+}
+
+fn resolve_assoc_chrom_pos_compact(
+    bed_prefix: Option<&str>,
+    row_indices: Option<&[usize]>,
+    expected_len: usize,
+) -> Result<(CompactChromTable, Vec<i64>), String> {
+    let prefix = bed_prefix
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "empty chrom/pos metadata requires non-empty bed_prefix".to_string())?;
+    if crate::pgen::path_uses_pgen(prefix) {
+        return read_pvar_chrom_pos_compact(prefix, row_indices, expected_len);
+    }
+    let bim_prefix = normalize_farmcpu_prefix(prefix);
+    let bim_path = format!("{bim_prefix}.bim");
+    let select = match row_indices {
+        Some(idx) if idx.is_empty() => return Ok((CompactChromTable::default(), Vec::new())),
+        Some(idx) => Some(idx),
+        None => None,
+    };
+    if let Some(idx) = select {
+        if !idx.windows(2).all(|w| w[0] <= w[1]) {
+            let (chrom2, pos2, _snp2, _allele02, _allele12) =
+                crate::gfcore::read_bim_columns(&bim_prefix, Some(idx))?;
+            let pos64 = pos2.into_iter().map(|v| v as i64).collect::<Vec<i64>>();
+            if chrom2.len() != expected_len || pos64.len() != expected_len {
+                return Err(format!(
+                    "BIM chrom/pos metadata length mismatch: expected={expected_len}, chrom={}, pos={}",
+                    chrom2.len(),
+                    pos64.len(),
+                ));
+            }
+            return Ok((CompactChromTable::from_strings(chrom2), pos64));
+        }
+    }
+
+    let mut reader: Box<dyn BufRead + Send> =
+        if let Some(resident_reader) = crate::gload::open_resident_variant_meta_reader(prefix)? {
+            resident_reader
+        } else {
+            let file = File::open(&bim_path).map_err(|e| format!("{bim_path}: {e}"))?;
+            Box::new(BufReader::with_capacity(8 * 1024 * 1024, file))
+        };
+    let mut names = Vec::<String>::new();
+    let mut name_map = HashMap::<String, u32>::new();
+    let mut chrom_ids = Vec::<u32>::with_capacity(expected_len);
+    let mut pos_out = Vec::<i64>::with_capacity(expected_len);
+    let mut want_ptr = 0usize;
+    let mut line_no = 0usize;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n_read = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("{bim_path}:{}: {e}", line_no + 1))?;
+        if n_read == 0 {
+            break;
+        }
+        if let Some(idx) = select {
+            if want_ptr >= idx.len() {
+                break;
+            }
+            if line_no != idx[want_ptr] {
+                line_no += 1;
+                continue;
+            }
+        }
+        let mut toks = line.split_whitespace();
+        let chrom_tok = toks.next();
+        let _snp_tok = toks.next();
+        let _cm_tok = toks.next();
+        let pos_tok = toks.next();
+        let (Some(chrom_tok), Some(pos_tok)) = (chrom_tok, pos_tok) else {
+            return Err(format!(
+                "{bim_path}:{}: malformed BIM row (need >=4 columns)",
+                line_no + 1
+            ));
+        };
+        let pos_val = pos_tok.parse::<i64>().map_err(|_| {
+            format!(
+                "{bim_path}:{}: invalid POS column '{}'",
+                line_no + 1,
+                pos_tok
+            )
+        })?;
+        let cid = CompactChromTable::intern(&mut names, &mut name_map, chrom_tok);
+        if let Some(idx) = select {
+            while want_ptr < idx.len() && line_no == idx[want_ptr] {
+                chrom_ids.push(cid);
+                pos_out.push(pos_val);
+                want_ptr += 1;
+            }
+        } else {
+            chrom_ids.push(cid);
+            pos_out.push(pos_val);
+        }
+        line_no += 1;
+    }
+
+    if let Some(idx) = select {
+        if want_ptr != idx.len() {
+            return Err(format!(
+                "BIM ended early: needed row {} but only resolved {} selected rows from {}",
+                idx[want_ptr], want_ptr, bim_path
+            ));
+        }
+    }
+    if chrom_ids.len() != expected_len || pos_out.len() != expected_len {
+        return Err(format!(
+            "BIM chrom/pos metadata length mismatch: expected={expected_len}, chrom={}, pos={}",
+            chrom_ids.len(),
+            pos_out.len(),
+        ));
+    }
+    Ok((
+        CompactChromTable {
+            names,
+            ids: chrom_ids,
+        },
+        pos_out,
+    ))
 }
 
 pub(crate) struct BimSelectedFieldStream {
@@ -2215,17 +2514,19 @@ fn build_farmcpu_gpu_resident_cache(
     sample_idx: &[usize],
     pool: Option<&std::sync::Arc<rayon::ThreadPool>>,
     telemetry: &mut FarmcpuGpuTelemetry,
-) -> Option<FarmcpuGpuResidentCache> {
+) -> Result<Option<FarmcpuGpuResidentCache>, String> {
     let m = row_flip.len();
     let n = sample_idx.len();
     if m == 0 || n == 0 || n_samples == 0 {
-        return None;
+        return Ok(None);
     }
     let bytes_per_snp = (n_samples + 3) / 4;
     if bytes_per_snp == 0 || packed_source.bytes_per_snp() != bytes_per_snp {
-        return None;
+        return Ok(None);
     }
-    let count_plan = crate::bed2bit_gpu::Bit2SubsetCountPlan::new(bytes_per_snp, sample_idx)?;
+    let Some(count_plan) = crate::bed2bit_gpu::Bit2SubsetCountPlan::new(bytes_per_snp, sample_idx) else {
+        return Ok(None);
+    };
     let sample_identity = is_identity_indices(sample_idx, n_samples);
     let impute_major = farmcpu_raw_major_impute_enabled();
     let force_stream = env_truthy("JX_FARMCPU_GPU_STREAM");
@@ -2234,126 +2535,174 @@ fn build_farmcpu_gpu_resident_cache(
         && !force_stream
     {
         if let Some(res_bed) = packed_source.resident_packed_bed() {
-            if res_bed.bytes_per_snp == bytes_per_snp {
-                if let (Some((packed_ptr, packed_aligned_bytes)), Some(packed_ref)) = (
-                    res_bed.packed_bed_page_aligned(),
-                    res_bed.packed_bed_bytes(),
-                ) {
-                    let row_indices_u32_opt: Option<Option<Vec<u32>>> = if let Some(ridx) = row_indices {
-                        if m <= res_bed.n_snps && ridx.iter().enumerate().all(|(i, &r)| r == i) {
-                            Some(None)
-                        } else {
-                            ridx.iter()
-                                .map(|&r| {
-                                    if r < res_bed.n_snps {
-                                        u32::try_from(r).ok()
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect::<Option<Vec<u32>>>()
-                                .map(Some)
-                        }
-                    } else if m <= res_bed.n_snps {
-                        Some(None)
-                    } else {
-                        None
-                    };
-                    if let Some(row_indices_u32) = row_indices_u32_opt {
-                        let extra_bytes = (m as u64)
-                            .saturating_mul(16)
-                            .saturating_add(
-                                row_indices_u32
-                                    .as_ref()
-                                    .map_or(0, |v| (v.len() as u64).saturating_mul(4)),
-                            )
-                            .saturating_add((m as u64).saturating_mul(12))
-                            .saturating_add(256 * 1024 * 1024);
-                        if ctx.can_hold_peak_bytes(extra_bytes) {
-                            let preload_t0 = Instant::now();
-                            let mut lut4 = vec![0.0_f32; m.saturating_mul(4)];
-                            let mut ss_centered_f64 = vec![0.0_f64; m];
-                            let mut miss_count = vec![0u32; m];
-                            let n_u64 = n as u64;
-                            let inv_n = 1.0_f64 / (n as f64);
-                            let mut fill_stats = || {
-                                ss_centered_f64
-                                    .par_iter_mut()
-                                    .zip(miss_count.par_iter_mut())
-                                    .zip(lut4.par_chunks_mut(4))
-                                    .enumerate()
-                                    .for_each(|(idx, ((ss_dst, miss_dst), lut_dst))| {
-                                        let src_row = row_indices.map_or(idx, |v| v[idx]);
-                                        let row_off = src_row * bytes_per_snp;
-                                        let row = &packed_ref[row_off..row_off + bytes_per_snp];
-                                        let (c0, c2, c3) = count_plan.count_c023(row);
-                                        let c1 = n_u64.saturating_sub(c0 + c2 + c3);
-                                        let mean_g = (2.0_f64 * row_maf[idx] as f64)
-                                            .clamp(0.0_f64, 2.0_f64);
-                                        let missing_g =
-                                            additive_missing_impute_value(mean_g, impute_major);
-                                        let (v0, v3) = if row_flip[idx] {
-                                            (2.0_f64, 0.0_f64)
-                                        } else {
-                                            (0.0_f64, 2.0_f64)
-                                        };
-                                        let v1 = missing_g;
-                                        let v2 = 1.0_f64;
-                                        let g_bar = ((c0 as f64) * v0
-                                            + (c1 as f64) * v1
-                                            + (c2 as f64) * v2
-                                            + (c3 as f64) * v3)
-                                            * inv_n;
-                                        let d0 = v0 - g_bar;
-                                        let d1 = v1 - g_bar;
-                                        let d2 = v2 - g_bar;
-                                        let d3 = v3 - g_bar;
-                                        lut_dst[0] = d0 as f32;
-                                        lut_dst[1] = d1 as f32;
-                                        lut_dst[2] = d2 as f32;
-                                        lut_dst[3] = d3 as f32;
-                                        *ss_dst = (c0 as f64) * (d0 * d0)
-                                            + (c1 as f64) * (d1 * d1)
-                                            + (c2 as f64) * (d2 * d2)
-                                            + (c3 as f64) * (d3 * d3);
-                                        *miss_dst = c1.min(u32::MAX as u64) as u32;
-                                    });
-                            };
-                            if let Some(p) = pool {
-                                p.install(fill_stats);
-                            } else {
-                                fill_stats();
-                            }
-                            if let Ok(mat) = ctx.create_packed_matrix_nocopy(
-                                Arc::clone(&res_bed) as Arc<dyn std::any::Any + Send + Sync>,
-                                packed_ptr,
-                                packed_aligned_bytes,
-                                bytes_per_snp,
-                                row_indices_u32.as_deref(),
-                                Some(&lut4),
-                                m,
-                                n_samples,
-                            ) {
-                                telemetry.backend =
-                                    Some(format!("{}:resident_nocopy", ctx.backend_tag()));
-                                telemetry.preload_secs = preload_t0.elapsed().as_secs_f64();
-                                return Some(FarmcpuGpuResidentCache {
-                                    ctx,
-                                    mat: Some(mat),
-                                    ss_centered_f64,
-                                    miss_count,
-                                    n_samples,
-                                    sample_identity,
-                                    bytes_per_snp,
-                                    n_active: n,
-                                    impute_major,
-                                    count_plan: Some(count_plan),
-                                });
-                            }
-                        }
-                    }
-                }
+            let fail_nocopy = |reason: String| -> Result<Option<FarmcpuGpuResidentCache>, String> {
+                let msg = format!(
+                    "[FarmCPU Metal -pg zero-copy] failed (no copy fallback): {reason} (m={m}, n_samples={n_samples}, bytes_per_snp={bytes_per_snp}, resident_n_snps={}, resident_bytes_per_snp={})",
+                    res_bed.n_snps, res_bed.bytes_per_snp
+                );
+                eprintln!("{msg}");
+                Err(msg)
+            };
+            if !res_bed.is_active() {
+                return fail_nocopy("resident packed BED is no longer active".to_string());
             }
+            if res_bed.bytes_per_snp != bytes_per_snp {
+                return fail_nocopy(format!(
+                    "bytes_per_snp mismatch (resident={} expected={bytes_per_snp})",
+                    res_bed.bytes_per_snp
+                ));
+            }
+            let (packed_ptr, packed_aligned_bytes) = match res_bed.packed_bed_page_aligned() {
+                Some(pair) => pair,
+                None => {
+                    return fail_nocopy(
+                        "resident packed BED is not page-aligned or unavailable".to_string(),
+                    );
+                }
+            };
+            let packed_ref = match res_bed.packed_bed_bytes() {
+                Some(bytes) => bytes,
+                None => {
+                    return fail_nocopy("resident packed BED bytes slice is unavailable".to_string());
+                }
+            };
+            let row_indices_u32: Option<Vec<u32>> = if let Some(ridx) = row_indices {
+                if ridx.len() < m {
+                    return fail_nocopy(format!(
+                        "row_indices length {} < m {m}",
+                        ridx.len()
+                    ));
+                }
+                let ridx = &ridx[..m];
+                if m <= res_bed.n_snps && ridx.iter().enumerate().all(|(i, &r)| r == i) {
+                    None
+                } else {
+                    let mut mapped = Vec::with_capacity(m);
+                    for &r in ridx {
+                        if r >= res_bed.n_snps {
+                            return fail_nocopy(format!(
+                                "row index {r} out of range for resident n_snps={}",
+                                res_bed.n_snps
+                            ));
+                        }
+                        let r_u32 = match u32::try_from(r) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                return fail_nocopy(format!(
+                                    "row index {r} exceeds u32::MAX"
+                                ));
+                            }
+                        };
+                        mapped.push(r_u32);
+                    }
+                    Some(mapped)
+                }
+            } else if m <= res_bed.n_snps {
+                None
+            } else {
+                return fail_nocopy(format!(
+                    "m {m} exceeds resident n_snps {}",
+                    res_bed.n_snps
+                ));
+            };
+            let extra_bytes = (m as u64)
+                .saturating_mul(16)
+                .saturating_add(
+                    row_indices_u32
+                        .as_ref()
+                        .map_or(0, |v| (v.len() as u64).saturating_mul(4)),
+                )
+                .saturating_add((m as u64).saturating_mul(12))
+                .saturating_add(256 * 1024 * 1024);
+            if !ctx.can_hold_peak_bytes(extra_bytes) {
+                return fail_nocopy(format!(
+                    "GPU peak memory budget check failed: extra_bytes={extra_bytes} packed_aligned_bytes={packed_aligned_bytes}"
+                ));
+            }
+            let preload_t0 = Instant::now();
+            let mut lut4 = vec![0.0_f32; m.saturating_mul(4)];
+            let mut ss_centered_f64 = vec![0.0_f64; m];
+            let mut miss_count = vec![0u32; m];
+            let n_u64 = n as u64;
+            let inv_n = 1.0_f64 / (n as f64);
+            let mut fill_stats = || {
+                ss_centered_f64
+                    .par_iter_mut()
+                    .zip(miss_count.par_iter_mut())
+                    .zip(lut4.par_chunks_mut(4))
+                    .enumerate()
+                    .for_each(|(idx, ((ss_dst, miss_dst), lut_dst))| {
+                        let src_row = row_indices.map_or(idx, |v| v[idx]);
+                        let row_off = src_row * bytes_per_snp;
+                        let row = &packed_ref[row_off..row_off + bytes_per_snp];
+                        let (c0, c2, c3) = count_plan.count_c023(row);
+                        let c1 = n_u64.saturating_sub(c0 + c2 + c3);
+                        let mean_g = (2.0_f64 * row_maf[idx] as f64).clamp(0.0_f64, 2.0_f64);
+                        let missing_g = additive_missing_impute_value(mean_g, impute_major);
+                        let (v0, v3) = if row_flip[idx] {
+                            (2.0_f64, 0.0_f64)
+                        } else {
+                            (0.0_f64, 2.0_f64)
+                        };
+                        let v1 = missing_g;
+                        let v2 = 1.0_f64;
+                        let g_bar = ((c0 as f64) * v0
+                            + (c1 as f64) * v1
+                            + (c2 as f64) * v2
+                            + (c3 as f64) * v3)
+                            * inv_n;
+                        let d0 = v0 - g_bar;
+                        let d1 = v1 - g_bar;
+                        let d2 = v2 - g_bar;
+                        let d3 = v3 - g_bar;
+                        lut_dst[0] = d0 as f32;
+                        lut_dst[1] = d1 as f32;
+                        lut_dst[2] = d2 as f32;
+                        lut_dst[3] = d3 as f32;
+                        *ss_dst = (c0 as f64) * (d0 * d0)
+                            + (c1 as f64) * (d1 * d1)
+                            + (c2 as f64) * (d2 * d2)
+                            + (c3 as f64) * (d3 * d3);
+                        *miss_dst = c1.min(u32::MAX as u64) as u32;
+                    });
+            };
+            if let Some(p) = pool {
+                p.install(fill_stats);
+            } else {
+                fill_stats();
+            }
+            let mat = match ctx.create_packed_matrix_nocopy(
+                Arc::clone(&res_bed) as Arc<dyn std::any::Any + Send + Sync>,
+                packed_ptr,
+                packed_aligned_bytes,
+                bytes_per_snp,
+                row_indices_u32.as_deref(),
+                Some(&lut4),
+                m,
+                n_samples,
+            ) {
+                Ok(mat) => mat,
+                Err(err) => {
+                    return fail_nocopy(format!(
+                        "create_packed_matrix_nocopy error (packed_aligned_bytes={packed_aligned_bytes}, has_row_indices={}): {err}",
+                        row_indices_u32.is_some()
+                    ));
+                }
+            };
+            telemetry.backend = Some(format!("{}:resident_nocopy", ctx.backend_tag()));
+            telemetry.preload_secs = preload_t0.elapsed().as_secs_f64();
+            return Ok(Some(FarmcpuGpuResidentCache {
+                ctx,
+                mat: Some(mat),
+                ss_centered_f64,
+                miss_count,
+                n_samples,
+                sample_identity,
+                bytes_per_snp,
+                n_active: n,
+                impute_major,
+                count_plan: Some(count_plan),
+            }));
         }
     }
     let packed_bytes = m.checked_mul(bytes_per_snp);
@@ -2418,7 +2767,7 @@ fn build_farmcpu_gpu_resident_cache(
             if preload_ok {
                 telemetry.backend = Some(format!("{}:resident", ctx.backend_tag()));
                 telemetry.preload_secs = preload_t0.elapsed().as_secs_f64();
-                return Some(FarmcpuGpuResidentCache {
+                return Ok(Some(FarmcpuGpuResidentCache {
                     ctx,
                     mat: Some(mat),
                     ss_centered_f64,
@@ -2429,16 +2778,18 @@ fn build_farmcpu_gpu_resident_cache(
                     n_active: n,
                     impute_major,
                     count_plan: Some(count_plan),
-                });
+                }));
             }
         }
     }
 
     // Verify 80% GPU budget can accommodate at least the minimum 2-slot streaming chunk.
-    plan_farmcpu_gpu_stream_rows(&ctx, bytes_per_snp, n_samples, 8, m)?;
+    if plan_farmcpu_gpu_stream_rows(&ctx, bytes_per_snp, n_samples, 8, m).is_none() {
+        return Ok(None);
+    }
     telemetry.backend = Some(format!("{}:stream", ctx.backend_tag()));
     telemetry.preload_secs = 0.0;
-    Some(FarmcpuGpuResidentCache {
+    Ok(Some(FarmcpuGpuResidentCache {
         ctx,
         mat: None,
         ss_centered_f64: Vec::new(),
@@ -2449,7 +2800,7 @@ fn build_farmcpu_gpu_resident_cache(
         n_active: n,
         impute_major,
         count_plan: Some(count_plan),
-    })
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4014,18 +4365,17 @@ impl FarmcpuQtnColumnCache {
     }
 }
 
-fn farmcpu_chromosome_blocks(chrom: &[String]) -> HashMap<&str, i64> {
-    // Preserve lexicographic chromosome ranks while borrowing labels instead
-    // of cloning one owned String for every marker.
-    let mut unique_chrom: HashSet<&str> = chrom.iter().map(String::as_str).collect();
-    let mut ordered_chrom: Vec<&str> = unique_chrom.drain().collect();
-    ordered_chrom.sort_unstable();
-
-    ordered_chrom
-        .into_iter()
-        .enumerate()
-        .map(|(idx, label)| (label, idx as i64))
-        .collect()
+fn farmcpu_chromosome_blocks(chrom: &CompactChromTable) -> Vec<i64> {
+    // Preserve lexicographic chromosome ranks while operating only on the
+    // compact dictionary of unique chromosome names (O(C log C) instead of O(M)).
+    let names = chrom.names();
+    let mut order: Vec<usize> = (0..names.len()).collect();
+    order.sort_unstable_by(|&a, &b| names[a].as_str().cmp(names[b].as_str()));
+    let mut rank_by_id = vec![0_i64; names.len()];
+    for (rank, id) in order.into_iter().enumerate() {
+        rank_by_id[id] = rank as i64;
+    }
+    rank_by_id
 }
 
 fn pinv_xtx_with_rank(xtx: &[f64], q: usize) -> Result<(Vec<f64>, usize), String> {
@@ -5579,7 +5929,7 @@ fn write_farmcpu_packed_main_scan(
     sample_idx: &[usize],
     threads: usize,
     scan_progress_callback: Option<&Py<PyAny>>,
-    chrom: &[String],
+    chrom: &CompactChromTable,
     pos: &[i64],
     q_base: usize,
     rank_x: usize,
@@ -5852,7 +6202,7 @@ fn write_farmcpu_packed_main_scan(
                                     append_farmcpu_output_row(
                                         &mut part,
                                         None,
-                                        &chrom[i],
+                                        chrom.as_str(i),
                                         pos[i],
                                         &block.snp[local_idx],
                                         &block.allele0[local_idx],
@@ -5902,7 +6252,7 @@ fn write_farmcpu_packed_main_scan(
                             append_farmcpu_output_row(
                                 &mut qtn_dummy_main,
                                 Some(qtn_text_buf),
-                                &chrom[i],
+                                chrom.as_str(i),
                                 pos[i],
                                 &block.snp[local_idx],
                                 &block.allele0[local_idx],
@@ -6569,7 +6919,7 @@ fn write_farmcpu_packed_main_scan(
                     append_farmcpu_output_row(
                         &mut text_buf,
                         qtn_text_buf_opt.as_mut(),
-                        &chrom[i],
+                        chrom.as_str(i),
                         pos[i],
                         &block.snp[local_idx],
                         &block.allele0[local_idx],
@@ -6952,9 +7302,8 @@ pub fn farmcpu_packed_to_tsv(
         }
     }
     let meta_row_idx = source_row_idx.as_deref().or(row_idx.as_deref());
-    let (chrom, pos) =
-        resolve_assoc_chrom_pos_metadata(bed_prefix, Vec::new(), Vec::new(), meta_row_idx, m)
-            .map_err(PyRuntimeError::new_err)?;
+    let (chrom, pos) = resolve_assoc_chrom_pos_compact(bed_prefix, meta_row_idx, m)
+        .map_err(PyRuntimeError::new_err)?;
     let row_flip = row_flip.as_slice()?;
     let row_maf = row_maf.as_slice()?;
     let row_missing = row_missing.as_slice()?;
@@ -6982,7 +7331,7 @@ pub fn farmcpu_packed_to_tsv(
     let chr_block = farmcpu_chromosome_blocks(&chrom);
     let global_pos: Vec<i64> = (0..m)
         .map(|i| {
-            let block = *chr_block.get(chrom[i].as_str()).unwrap_or(&0_i64);
+            let block = *chr_block.get(chrom.id_at(i)).unwrap_or(&0_i64);
             pos[i].saturating_add(block.saturating_mul(1_000_000_000_000_i64))
         })
         .collect();
@@ -7034,17 +7383,21 @@ pub fn farmcpu_packed_to_tsv(
         let gpu_ctx =
             crate::bed2bit_gpu::Bed2BitGpuContext::maybe_for_workload(row_flip.len(), n_samples, 8)
                 .map_err(PyRuntimeError::new_err)?;
-        let gpu_cache = gpu_ctx.and_then(|ctx| build_farmcpu_gpu_resident_cache(
-            ctx,
-            &packed_source,
-            n_samples,
-            row_flip,
-            row_maf,
-            row_idx.as_deref(),
-            &sample_idx,
-            pool.as_ref(),
-            &mut gpu_telemetry,
-        ));
+        let gpu_cache = match gpu_ctx {
+            Some(ctx) => build_farmcpu_gpu_resident_cache(
+                ctx,
+                &packed_source,
+                n_samples,
+                row_flip,
+                row_maf,
+                row_idx.as_deref(),
+                &sample_idx,
+                pool.as_ref(),
+                &mut gpu_telemetry,
+            )
+            .map_err(PyRuntimeError::new_err)?,
+            None => None,
+        };
         let mut final_model_cache: Option<(Vec<f64>, usize, Vec<f64>, usize, Vec<bool>)> = None;
         let mut qtn_cache = FarmcpuQtnColumnCache::new(n);
         let stage1_timing = farmcpu_stage1_timing_enabled();

@@ -572,6 +572,39 @@ impl BimChunkReader {
         Ok(matched)
     }
 
+    /// Stream every site in `.bim`/`.pvar` (including resident variant metadata)
+    /// into `on_site` using a single reusable line buffer, avoiding per-row
+    /// `String` / `SiteInfo` heap allocations.
+    pub(crate) fn for_each_site_borrowed<F>(&mut self, mut on_site: F) -> Result<(), String>
+    where
+        F: FnMut(&str, i32, &str, &str, &str),
+    {
+        let mut line = String::new();
+        while let Some(row_idx) = self.read_next_line_into(&mut line)? {
+            let trimmed = line.trim_end();
+            if let Some(columns) = self.pvar_columns {
+                let fields = parse_pvar_fields(&self.path, row_idx + 1, trimmed, columns)?;
+                on_site(
+                    fields.chrom,
+                    fields.pos,
+                    fields.snp,
+                    fields.ref_allele,
+                    fields.alt_allele,
+                );
+            } else {
+                let fields = parse_bim_fields(&self.path, row_idx + 1, trimmed)?;
+                on_site(
+                    fields.chrom,
+                    fields.pos,
+                    fields.snp,
+                    fields.ref_allele,
+                    fields.alt_allele,
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Read a sequential BIM range while materializing only rows selected by
     /// `keep`. Unselected rows are still checked for the six required BIM
     /// fields, but their String payload is never allocated.

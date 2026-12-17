@@ -3148,6 +3148,117 @@ impl Bed2BitGpuContext {
         }
     }
 
+    /// Wraps a `-pg` `ResidentPackedBed` directly into a Metal `MTLBuffer`
+    /// with `newBufferWithBytesNoCopy` (zero packed-BED memory duplication),
+    /// returning a descriptive error on any precondition or Metal allocation failure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_packed_matrix_from_resident_nocopy(
+        &self,
+        res_bed: &Arc<crate::gload::ResidentPackedBed>,
+        bytes_per_snp: usize,
+        row_indices: Option<&[usize]>,
+        lut4: Option<&[f32]>,
+        m_rows: usize,
+        n: usize,
+        extra_peak_bytes: u64,
+    ) -> Result<Bed2BitPackedMatrix, String> {
+        if !self.backend_tag().eq_ignore_ascii_case("metal") {
+            return Err(format!(
+                "resident nocopy is only supported on metal backend (got {})",
+                self.backend_tag()
+            ));
+        }
+        if m_rows == 0 || n == 0 {
+            return Err(format!(
+                "invalid resident nocopy matrix dimensions (m_rows={m_rows}, n={n})"
+            ));
+        }
+        // Capture cache epoch BEFORE checking res_bed.is_active() so any concurrent
+        // clear_resident_packed_bed() (which sets active=false then bumps epoch)
+        // guarantees created_epoch < new_epoch and blocks stale publish.
+        let created_epoch = shared_gpu_resident_cache_epoch();
+        if !res_bed.is_active() {
+            return Err("resident packed BED is no longer active".to_string());
+        }
+        if res_bed.bytes_per_snp != bytes_per_snp {
+            return Err(format!(
+                "resident packed BED bytes_per_snp mismatch: resident={} expected={bytes_per_snp}",
+                res_bed.bytes_per_snp
+            ));
+        }
+        let Some((packed_ptr, packed_aligned_bytes)) = res_bed.packed_bed_page_aligned() else {
+            return Err(format!(
+                "resident packed BED is not page-aligned or unavailable (n_snps={}, bytes_per_snp={})",
+                res_bed.n_snps, res_bed.bytes_per_snp
+            ));
+        };
+        let row_indices_u32: Option<Vec<u32>> = if let Some(ridx) = row_indices {
+            if ridx.len() < m_rows {
+                return Err(format!(
+                    "row_indices length {} < m_rows {m_rows}",
+                    ridx.len()
+                ));
+            }
+            let ridx = &ridx[..m_rows];
+            if m_rows <= res_bed.n_snps && ridx.iter().enumerate().all(|(i, &r)| r == i) {
+                None
+            } else {
+                let mut mapped = Vec::with_capacity(m_rows);
+                for &r in ridx {
+                    if r >= res_bed.n_snps {
+                        return Err(format!(
+                            "row index {r} out of range for resident packed BED (n_snps={})",
+                            res_bed.n_snps
+                        ));
+                    }
+                    let r_u32 = u32::try_from(r).map_err(|_| {
+                        format!("row index {r} exceeds u32::MAX for resident nocopy")
+                    })?;
+                    mapped.push(r_u32);
+                }
+                Some(mapped)
+            }
+        } else if m_rows <= res_bed.n_snps {
+            None
+        } else {
+            return Err(format!(
+                "m_rows {m_rows} exceeds resident packed BED n_snps {}",
+                res_bed.n_snps
+            ));
+        };
+        let lut_bytes = (m_rows as u64).saturating_mul(16);
+        let ridx_bytes = row_indices_u32
+            .as_ref()
+            .map_or(0, |v| (v.len() as u64).saturating_mul(4));
+        let need_bytes = lut_bytes
+            .saturating_add(ridx_bytes)
+            .saturating_add(extra_peak_bytes);
+        if !self.can_hold_peak_bytes(need_bytes) {
+            return Err(format!(
+                "GPU peak memory budget check failed for resident nocopy: need_bytes={need_bytes} (lut_bytes={lut_bytes}, ridx_bytes={ridx_bytes}, extra_peak_bytes={extra_peak_bytes}, m_rows={m_rows}, n={n}, packed_aligned_bytes={packed_aligned_bytes})"
+            ));
+        }
+        let mut mat = self
+            .create_packed_matrix_nocopy(
+                Arc::clone(res_bed) as Arc<dyn std::any::Any + Send + Sync>,
+                packed_ptr,
+                packed_aligned_bytes,
+                bytes_per_snp,
+                row_indices_u32.as_deref(),
+                lut4,
+                m_rows,
+                n,
+            )
+            .map_err(|e| {
+                format!(
+                    "create_packed_matrix_nocopy failed (m_rows={m_rows}, n={n}, bytes_per_snp={bytes_per_snp}, packed_aligned_bytes={packed_aligned_bytes}, has_row_indices={}): {e}",
+                    row_indices_u32.is_some()
+                )
+            })?;
+        mat.created_epoch = created_epoch;
+        Ok(mat)
+    }
+
     /// Attempts to wrap a `-pg` `ResidentPackedBed` directly into a Metal `MTLBuffer`
     /// with `newBufferWithBytesNoCopy` (zero packed-BED memory duplication).
     #[allow(clippy::too_many_arguments)]
@@ -3161,69 +3272,16 @@ impl Bed2BitGpuContext {
         n: usize,
         extra_peak_bytes: u64,
     ) -> Option<Bed2BitPackedMatrix> {
-        if !self.backend_tag().eq_ignore_ascii_case("metal") || m_rows == 0 || n == 0 {
-            return None;
-        }
-        // Capture cache epoch BEFORE checking res_bed.is_active() so any concurrent
-        // clear_resident_packed_bed() (which sets active=false then bumps epoch)
-        // guarantees created_epoch < new_epoch and blocks stale publish.
-        let created_epoch = shared_gpu_resident_cache_epoch();
-        if !res_bed.is_active() {
-            return None;
-        }
-        if res_bed.bytes_per_snp != bytes_per_snp {
-            return None;
-        }
-        let (packed_ptr, packed_aligned_bytes) = res_bed.packed_bed_page_aligned()?;
-        let row_indices_u32: Option<Vec<u32>> = if let Some(ridx) = row_indices {
-            if ridx.len() < m_rows {
-                return None;
-            }
-            let ridx = &ridx[..m_rows];
-            if m_rows <= res_bed.n_snps && ridx.iter().enumerate().all(|(i, &r)| r == i) {
-                None
-            } else {
-                Some(
-                    ridx.iter()
-                        .map(|&r| {
-                            if r < res_bed.n_snps {
-                                u32::try_from(r).ok()
-                            } else {
-                                None
-                            }
-                        })
-                        .collect::<Option<Vec<u32>>>()?,
-                )
-            }
-        } else if m_rows <= res_bed.n_snps {
-            None
-        } else {
-            return None;
-        };
-        let lut_bytes = (m_rows as u64).saturating_mul(16);
-        let ridx_bytes = row_indices_u32
-            .as_ref()
-            .map_or(0, |v| (v.len() as u64).saturating_mul(4));
-        let need_bytes = lut_bytes
-            .saturating_add(ridx_bytes)
-            .saturating_add(extra_peak_bytes);
-        if !self.can_hold_peak_bytes(need_bytes) {
-            return None;
-        }
-        let mut mat = self
-            .create_packed_matrix_nocopy(
-                Arc::clone(res_bed) as Arc<dyn std::any::Any + Send + Sync>,
-                packed_ptr,
-                packed_aligned_bytes,
-                bytes_per_snp,
-                row_indices_u32.as_deref(),
-                lut4,
-                m_rows,
-                n,
-            )
-            .ok()?;
-        mat.created_epoch = created_epoch;
-        Some(mat)
+        self.create_packed_matrix_from_resident_nocopy(
+            res_bed,
+            bytes_per_snp,
+            row_indices,
+            lut4,
+            m_rows,
+            n,
+            extra_peak_bytes,
+        )
+        .ok()
     }
 
     /// Computes the total sum-of-squares across all rows of a resident 2-bit GPU matrix

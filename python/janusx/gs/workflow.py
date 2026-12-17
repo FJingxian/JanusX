@@ -3459,71 +3459,6 @@ def _resolve_top_bundle_model_file(
     )
 
 
-@dataclass
-class _GsLdPruneSpec:
-    window_variants: int | None
-    window_bp: int | None
-    step_variants: int
-    r2_threshold: float
-
-    def label(self) -> str:
-        if self.window_bp is not None:
-            return (
-                f"window={int(self.window_bp)}bp, "
-                f"step={int(self.step_variants)}, r2={float(self.r2_threshold):.4f}"
-            )
-        return (
-            f"window={int(self.window_variants or 0)} variants, "
-            f"step={int(self.step_variants)}, r2={float(self.r2_threshold):.4f}"
-        )
-
-
-def _parse_ld_prune_window(token: str) -> tuple[int | None, int | None]:
-    t = str(token).strip().lower()
-    if t == "":
-        raise ValueError("Empty LD prune window token.")
-    if t.endswith("kb"):
-        v = float(t[:-2].strip())
-        if not np.isfinite(v) or v <= 0:
-            raise ValueError(f"Invalid LD prune window (kb): {token}")
-        return None, int(max(1, round(v * 1000.0)))
-    if t.endswith("bp"):
-        v = float(t[:-2].strip())
-        if not np.isfinite(v) or v <= 0:
-            raise ValueError(f"Invalid LD prune window (bp): {token}")
-        return None, int(max(1, round(v)))
-    v = float(t)
-    if not np.isfinite(v) or v <= 0:
-        raise ValueError(f"Invalid LD prune window: {token}")
-    # Keep gformat-compatible semantics: numeric window defaults to kb.
-    return None, int(max(1, round(v * 1000.0)))
-
-
-def _parse_ld_prune_args(values: list[str] | None) -> _GsLdPruneSpec | None:
-    if values is None:
-        return None
-    if len(values) != 3:
-        raise ValueError(
-            "Invalid --ldprune usage. Expected 3 values: "
-            "--ldprune <window size[kb|bp]> <step size (variant ct)> <r^2 threshold>"
-        )
-    w_var, w_bp = _parse_ld_prune_window(values[0])
-    step = int(float(str(values[1]).strip()))
-    if step <= 0:
-        raise ValueError(f"--ldprune step must be > 0, got {values[1]!r}")
-    r2 = float(str(values[2]).strip())
-    if (not np.isfinite(r2)) or (r2 <= 0.0) or (r2 > 1.0):
-        raise ValueError(
-            f"--ldprune r^2 threshold must be in (0, 1], got {values[2]!r}"
-        )
-    return _GsLdPruneSpec(
-        window_variants=w_var,
-        window_bp=w_bp,
-        step_variants=int(step),
-        r2_threshold=float(r2),
-    )
-
-
 def _is_plink_prefix(path_or_prefix: str) -> bool:
     return detect_existing_plink_kind(str(path_or_prefix)) is not None
 
@@ -3668,7 +3603,7 @@ def _check_ml_dense_memory_guard(n_rows_total: int, n_markers: int) -> None:
             f"ML dense genotype matrix requires ~{est_gb:.2f} GiB working RAM "
             f"(n={n_rows_total}, m={n_markers}, float32 x2), exceeding available memory "
             f"({avail_gb:.2f} GiB). Use --hash-dim (e.g. --hash-dim 4096), stricter "
-            "-maf / --ld-prune filtering, or streaming models (-BLUP / -BayesA/B/C/R)."
+            "-maf filtering, or streaming models (-BLUP / -BayesA/B/C/R)."
         )
 
 
@@ -19127,272 +19062,6 @@ def _load_plink_stats_for_lmm(
     return sample_ids_arr, packed_ctx
 
 
-def _decode_packed_ctx_to_dense(
-    packed_ctx: dict[str, typing.Any],
-) -> np.ndarray:
-    """
-    Decode packed BED payload to dense float32 genotype matrix (m, n).
-    """
-    if _jxrs is None or (not hasattr(_jxrs, "bed_packed_decode_rows_f32")):
-        raise RuntimeError(
-            "Rust packed BED decode helper is unavailable. Rebuild/install JanusX extension."
-        )
-    if _jxrs is None or (not hasattr(_jxrs, "bed_packed_row_flip_mask")):
-        raise RuntimeError(
-            "Rust packed row-flip kernel is unavailable. Rebuild/install JanusX extension."
-        )
-
-    packed = np.ascontiguousarray(np.asarray(packed_ctx["packed"], dtype=np.uint8))
-    n_samples = int(packed_ctx["n_samples"])
-    if packed.ndim != 2:
-        raise ValueError("Invalid packed payload: packed must be 2D.")
-    active_row_idx = _packed_ctx_active_row_idx(packed_ctx)
-    ridx = np.ascontiguousarray(
-        np.arange(int(active_row_idx.shape[0]), dtype=np.int64), dtype=np.int64
-    )
-    ridx_decode, row_flip, maf, _ridx = _resolve_packed_decode_rows_and_metadata(
-        packed_ctx,
-        ridx,
-    )
-    decoded = _jxrs.bed_packed_decode_rows_f32(
-        packed,
-        int(n_samples),
-        ridx_decode,
-        row_flip,
-        maf,
-        None,
-    )
-    dense = np.ascontiguousarray(np.asarray(decoded, dtype=np.float32), dtype=np.float32)
-    expected_rows = int(active_row_idx.shape[0])
-    if dense.ndim != 2 or dense.shape != (expected_rows, int(n_samples)):
-        raise ValueError(
-            "Packed decode shape mismatch: "
-            f"expected ({expected_rows},{int(n_samples)}), got {dense.shape}"
-        )
-    return dense
-
-
-def _read_plink_bim_chrom_pos(prefix: str) -> tuple[np.ndarray, np.ndarray]:
-    bim_path = f"{normalize_plink_prefix(str(prefix))}.bim"
-    if not os.path.isfile(bim_path):
-        raise ValueError(f"Cannot find BIM file for PLINK prefix: {prefix}")
-
-    chrom_codes: list[int] = []
-    positions: list[int] = []
-    code_map: dict[str, int] = {}
-    next_code = 0
-    with open(bim_path, "r", encoding="utf-8", errors="replace") as fh:
-        for line_no, line in enumerate(fh, start=1):
-            s = str(line).strip()
-            if s == "" or s.startswith("#"):
-                continue
-            parts = s.split()
-            if len(parts) < 6:
-                raise ValueError(
-                    f"Invalid BIM row at {bim_path}:{line_no} (expected >= 6 columns)."
-                )
-            chrom = str(parts[0]).strip()
-            if chrom not in code_map:
-                code_map[chrom] = int(next_code)
-                next_code += 1
-            chrom_codes.append(int(code_map[chrom]))
-            try:
-                pos = int(parts[3])
-            except Exception:
-                try:
-                    pos = int(float(parts[3]))
-                except Exception as ex:
-                    raise ValueError(
-                        f"Invalid BIM position at {bim_path}:{line_no}: {parts[3]!r}"
-                    ) from ex
-            positions.append(int(pos))
-    if len(chrom_codes) == 0:
-        raise ValueError(f"No SNP rows found in BIM: {bim_path}")
-    return (
-        np.ascontiguousarray(np.asarray(chrom_codes, dtype=np.int32)),
-        np.ascontiguousarray(np.asarray(positions, dtype=np.int64)),
-    )
-
-
-@trace_preparation("LD prune")
-def _apply_packed_ld_prune_for_gs(
-    *,
-    packed_ctx: dict[str, typing.Any],
-    genotype_prefix: str,
-    spec: _GsLdPruneSpec,
-    n_jobs: int,
-) -> dict[str, typing.Any]:
-    if _jxrs is None or (not hasattr(_jxrs, "bed_packed_ld_prune_maf_priority")):
-        raise RuntimeError(
-            "Rust packed LD prune kernel is unavailable. Rebuild/install JanusX extension."
-        )
-    if not hasattr(_jxrs, "bed_fam_founder_indices"):
-        raise RuntimeError(
-            "Rust FAM founder-index helper is unavailable. Rebuild/install JanusX extension."
-        )
-    packed = np.ascontiguousarray(np.asarray(packed_ctx["packed"], dtype=np.uint8))
-    maf = np.ascontiguousarray(np.asarray(packed_ctx["maf"], dtype=np.float32).reshape(-1))
-    miss = np.ascontiguousarray(
-        np.asarray(packed_ctx["missing_rate"], dtype=np.float32).reshape(-1)
-    )
-    n_samples = int(packed_ctx["n_samples"])
-    founder_indices = np.asarray(
-        _jxrs.bed_fam_founder_indices(str(genotype_prefix)), dtype=np.int64
-    )
-    if packed.ndim != 2:
-        raise ValueError("Invalid packed payload: packed must be 2D.")
-    if int(packed.shape[0]) != int(maf.shape[0]) or int(packed.shape[0]) != int(miss.shape[0]):
-        raise ValueError("Packed payload shape mismatch among packed/maf/missing_rate.")
-
-    chrom_codes_full, positions_full = _read_plink_bim_chrom_pos(str(genotype_prefix))
-    n_full = int(chrom_codes_full.shape[0])
-    if int(positions_full.shape[0]) != n_full:
-        raise ValueError("BIM chrom/position arrays length mismatch.")
-    site_keep_raw = packed_ctx.get("site_keep", None)
-    if site_keep_raw is not None:
-        site_keep = np.ascontiguousarray(
-            np.asarray(site_keep_raw, dtype=np.bool_).reshape(-1), dtype=np.bool_
-        )
-        if int(site_keep.shape[0]) != n_full:
-            raise ValueError(
-                "Packed payload mismatch: site_keep length does not match BIM row count."
-            )
-        chrom_codes = np.ascontiguousarray(chrom_codes_full[site_keep], dtype=np.int32)
-        positions = np.ascontiguousarray(positions_full[site_keep], dtype=np.int64)
-    else:
-        chrom_codes = chrom_codes_full
-        positions = positions_full
-
-    m = int(packed.shape[0])
-    if int(chrom_codes.shape[0]) != m or int(positions.shape[0]) != m:
-        raise ValueError(
-            f"Packed/BIM row mismatch for LD prune: packed={m}, bim_aligned={chrom_codes.shape[0]}"
-        )
-
-    keep = np.asarray(
-        _jxrs.bed_packed_ld_prune_maf_priority(
-            packed=packed,
-            n_samples=int(n_samples),
-            chrom_codes=chrom_codes,
-            positions=positions,
-            window_bp=(
-                int(spec.window_bp)
-                if spec.window_bp is not None
-                else None
-            ),
-            window_variants=(
-                int(spec.window_variants)
-                if spec.window_variants is not None
-                else None
-            ),
-            step_variants=int(spec.step_variants),
-            r2_threshold=float(spec.r2_threshold),
-            threads=max(1, int(n_jobs)),
-            founder_indices=founder_indices,
-        ),
-        dtype=np.bool_,
-    ).reshape(-1)
-    if int(keep.shape[0]) != m:
-        raise ValueError(
-            f"LD prune keep-mask mismatch: got {keep.shape[0]}, expected {m}"
-        )
-    if not np.any(keep):
-        raise ValueError(
-            "All SNPs were filtered out by LD prune; loosen --ldprune thresholds."
-        )
-    if np.all(keep):
-        return packed_ctx
-
-    n_kept = int(np.count_nonzero(keep))
-    packed_ctx["packed"] = np.ascontiguousarray(packed[keep], dtype=np.uint8)
-    packed_ctx["maf"] = np.ascontiguousarray(maf[keep], dtype=np.float32)
-    packed_ctx["missing_rate"] = np.ascontiguousarray(miss[keep], dtype=np.float32)
-
-    af_raw = packed_ctx.get("af", None)
-    if af_raw is not None:
-        af_arr = np.ascontiguousarray(
-            np.asarray(af_raw, dtype=np.float32).reshape(-1), dtype=np.float32
-        )
-        if int(af_arr.shape[0]) == m:
-            packed_ctx["af"] = np.ascontiguousarray(af_arr[keep], dtype=np.float32)
-        else:
-            packed_ctx["af"] = packed_ctx["maf"]
-
-    row_flip_raw = packed_ctx.get("row_flip", None)
-    if row_flip_raw is not None:
-        row_flip = np.ascontiguousarray(
-            np.asarray(row_flip_raw, dtype=np.bool_).reshape(-1), dtype=np.bool_
-        )
-        if int(row_flip.shape[0]) != m:
-            raise ValueError("Packed payload mismatch: row_flip length does not match packed rows.")
-        packed_ctx["row_flip"] = np.ascontiguousarray(row_flip[keep], dtype=np.bool_)
-
-    active_row_idx_new: np.ndarray | None = None
-    active_raw = packed_ctx.get("active_row_idx", None)
-    if active_raw is not None:
-        active_arr = np.ascontiguousarray(
-            np.asarray(active_raw, dtype=np.int64).reshape(-1), dtype=np.int64
-        )
-        if int(active_arr.shape[0]) != m:
-            raise ValueError(
-                "Packed payload mismatch: active_row_idx length does not match packed rows."
-            )
-        active_row_idx_new = np.ascontiguousarray(active_arr[keep], dtype=np.int64)
-
-    if site_keep_raw is not None:
-        site_keep = np.ascontiguousarray(
-            np.asarray(site_keep_raw, dtype=np.bool_).reshape(-1), dtype=np.bool_
-        )
-        idx_kept = np.flatnonzero(site_keep).astype(np.int64, copy=False)
-        if int(idx_kept.shape[0]) != m:
-            raise ValueError("Packed payload mismatch: site_keep true-count does not match packed rows.")
-        kept_source = np.ascontiguousarray(idx_kept[keep], dtype=np.int64)
-        site_keep_new = np.zeros_like(site_keep, dtype=np.bool_)
-        site_keep_new[kept_source] = True
-        packed_ctx["site_keep"] = np.ascontiguousarray(site_keep_new, dtype=np.bool_)
-        if active_row_idx_new is None:
-            active_row_idx_new = kept_source
-
-    if active_row_idx_new is not None:
-        packed_ctx["active_row_idx"] = active_row_idx_new
-
-    row_indices_raw = packed_ctx.get("row_indices", None)
-    if row_indices_raw is not None:
-        row_indices_arr = np.ascontiguousarray(
-            np.asarray(row_indices_raw, dtype=np.int64).reshape(-1), dtype=np.int64
-        )
-        if int(row_indices_arr.shape[0]) == m:
-            packed_ctx["row_indices"] = np.ascontiguousarray(
-                row_indices_arr[keep], dtype=np.int64
-            )
-        elif active_row_idx_new is not None:
-            packed_ctx["row_indices"] = active_row_idx_new
-    elif active_row_idx_new is not None:
-        packed_ctx["row_indices"] = active_row_idx_new
-
-    packed_ctx["n_active_sites"] = int(n_kept)
-
-    for opt_key in (
-        "row_mean",
-        "row_inv_sd",
-        "row_source_indices",
-        "__emp_sum_f64__",
-        "__emp_sq_f64__",
-    ):
-        opt_raw = packed_ctx.get(opt_key, None)
-        if opt_raw is not None:
-            opt_arr = np.asarray(opt_raw)
-            if opt_arr.ndim >= 1 and int(opt_arr.shape[0]) == m:
-                packed_ctx[opt_key] = np.ascontiguousarray(opt_arr[keep])
-            else:
-                packed_ctx.pop(opt_key, None)
-
-    for cache_key in ("__gs_ml_std_gram_cache__", "__rrblup_std_grm_cache__"):
-        packed_ctx.pop(cache_key, None)
-
-    return packed_ctx
-
-
 @trace_preparation("Hash", counted=True)
 def _hash_packed_for_gs(
     *,
@@ -19835,32 +19504,19 @@ def _hash_kernel_sanity_check(
         raise RuntimeError("Hash QC failed to build full GRM from packed genotype.")
     k_full = np.ascontiguousarray(0.5 * (k_full + k_full.T), dtype=np.float64)
 
-    mode = "ldprune"
-    if hash_dim is not None:
-        mode = "hash"
-        if int(proc_snp) < int(full_snp):
-            mode = "ldprune+hash"
-        k_proc, _cross, kept_snp = _hash_packed_kernels_for_gblup(
-            packed_ctx=packed_ctx,
-            hash_dim=int(hash_dim),
-            hash_seed=int(hash_seed),
-            standardize=bool(standardize),
-            n_jobs=max(1, int(n_jobs)),
-            train_sample_indices=sub_idx,
-            test_sample_indices=np.zeros((0,), dtype=np.int64),
-        )
-        k_proc = np.ascontiguousarray(0.5 * (k_proc + k_proc.T), dtype=np.float64)
-    else:
-        k_proc_tmp = _build_gblup_cv_grm_once(
-            train_snp=None,
-            packed_ctx=packed_ctx,
-            train_sample_indices=sub_idx,
-            n_jobs=max(1, int(n_jobs)),
-        )
-        if k_proc_tmp is None:
-            raise RuntimeError("Kernel QC failed to build post-prune GRM from packed genotype.")
-        k_proc = np.ascontiguousarray(0.5 * (k_proc_tmp + k_proc_tmp.T), dtype=np.float64)
-        kept_snp = int(proc_snp)
+    if hash_dim is None:
+        raise ValueError("Hash QC requires hash_dim.")
+    mode = "hash"
+    k_proc, _cross, kept_snp = _hash_packed_kernels_for_gblup(
+        packed_ctx=packed_ctx,
+        hash_dim=int(hash_dim),
+        hash_seed=int(hash_seed),
+        standardize=bool(standardize),
+        n_jobs=max(1, int(n_jobs)),
+        train_sample_indices=sub_idx,
+        test_sample_indices=np.zeros((0,), dtype=np.int64),
+    )
+    k_proc = np.ascontiguousarray(0.5 * (k_proc + k_proc.T), dtype=np.float64)
 
     off_full = _upper_offdiag_values(k_full)
     off_proc = _upper_offdiag_values(k_proc)
@@ -20697,17 +20353,6 @@ def parse_args(argv: typing.Optional[list[str]] = None):
         help=argparse.SUPPRESS,
     )
     optional_group.add_argument(
-        "-ldprune", "--ldprune",
-        nargs=3,
-        default=None,
-        metavar=("WINDOW", "STEP", "R2"),
-        help=(
-            "Apply packed BED LD prune before GS model fitting. "
-            "Usage: --ldprune <window> <step(variant_ct)> <r^2 threshold>. "
-            "Numeric window defaults to kb (e.g., 1=1kb, 0.1=100bp)."
-        ),
-    )
-    optional_group.add_argument(
         "-hash", "--hash",
         nargs="*",
         default=None,
@@ -20919,10 +20564,6 @@ def parse_args(argv: typing.Optional[list[str]] = None):
         parser.error("--bayes-r2-subsample-max-n must be > 1.")
     if int(args.bayes_r2_subsample_repeats) <= 0:
         parser.error("--bayes-r2-subsample-repeats must be > 0.")
-    try:
-        args.ldprune_spec = _parse_ld_prune_args(args.ldprune)
-    except ValueError as e:
-        parser.error(str(e))
     hash_default_dim = 2048
     hash_default_seed = 520
     hash_tokens = typing.cast(list[str] | None, getattr(args, "hash", None))
@@ -21999,9 +21640,7 @@ def _run_gs_pipeline_impl_body(
             f"({thread_budget.get('scheduler_total_source') or 'NA'})."
         )
 
-    manual_packed_preprocess_requested = bool(
-        (args.hash_dim is not None) or (getattr(args, "ldprune_spec", None) is not None)
-    )
+    manual_packed_preprocess_requested = bool(args.hash_dim is not None)
     ibd_mode = bool(getattr(args, "ibd", None))
     rr_solver_mode = str(rrblup_solver).strip().lower()
     gfile_is_plink = False if ibd_mode else _is_plink_prefix(str(gfile))
@@ -22271,16 +21910,11 @@ def _run_gs_pipeline_impl_body(
             )
         if getattr(args, "hash_dim", None) is not None:
             raise ValueError("jx gs -ibd does not support --hash.")
-        if getattr(args, "ldprune_spec", None) is not None:
-            raise ValueError("jx gs -ibd does not support --ldprune.")
         if bool(getattr(args, "save_model", False)):
             raise ValueError("jx gs -ibd does not support --save-model yet.")
     if args.BLUP and (not model_mode):
         if getattr(args, "hash_dim", None) is not None:
             logger.error("GS BLUP no longer supports --hash. Use the direct packed path instead.")
-            raise SystemExit(1)
-        if getattr(args, "ldprune_spec", None) is not None:
-            logger.error("GS BLUP no longer supports --ldprune. Use the direct packed path instead.")
             raise SystemExit(1)
     if model_mode:
         bundle_model_loaded = bool(
@@ -22333,7 +21967,6 @@ def _run_gs_pipeline_impl_body(
         logger.error("Rust backend missing top_fit_model export. Please rebuild JanusX.")
         raise SystemExit(1)
     ml_methods = {"GBDT", "SVM", "ENET", "PLS", "KRR"}
-    _early_ldprune_spec = getattr(args, "ldprune_spec", None)
     _packed_rust_ml_early = {
         str(m)
         for m in methods
@@ -22341,7 +21974,6 @@ def _run_gs_pipeline_impl_body(
         and gfile_is_plink
         and (not model_mode)
         and (args.hash_dim is None)
-        and (_early_ldprune_spec is None)
         and _can_use_packed_kernel_ml(
             str(m),
             {"source_prefix": str(gfile)},
@@ -22531,9 +22163,6 @@ def _run_gs_pipeline_impl_body(
                 ("MAF", float(args.maf)),
                 ("Missing", float(args.geno)),
             ]
-            ldprune_config = getattr(args, "ldprune_spec", None)
-            if ldprune_config is not None:
-                filter_rows.append(("LD prune", ldprune_config.label()))
             if args.hash_dim is not None:
                 filter_rows.append(
                     (
@@ -22729,7 +22358,7 @@ def _run_gs_pipeline_impl_body(
                             )
                             raise SystemExit(1)
                         logger.error(
-                            "--hash/--ldprune require PLINK BED input. "
+                            "--hash requires PLINK BED input. "
                             "Auto-cache to PLINK is supported for -vcf/-hmp and for -file "
                             "when source resolves to VCF/HMP/TXT/NPY/BIN. "
                             f"Current input could not be converted to BED: {cached_prefix}."
@@ -22749,7 +22378,7 @@ def _run_gs_pipeline_impl_body(
                     )
                     raise SystemExit(1)
                 logger.error(
-                    "--hash/--ldprune require PLINK BED input. "
+                    "--hash requires PLINK BED input. "
                     "Auto-cache to PLINK is supported for -vcf/-hmp/-file when convertible."
                 )
                 raise SystemExit(1)
@@ -22868,10 +22497,6 @@ def _run_gs_pipeline_impl_body(
     # ------------------------------------------------------------------
     gsrc = os.path.basename(str(gfile).rstrip("/\\")) or str(gfile)
     use_packed_lmm = bool((not model_mode) and gfile_is_plink and len(methods) > 0)
-    ldprune_spec = typing.cast(
-        _GsLdPruneSpec | None,
-        getattr(args, "ldprune_spec", None),
-    )
     bayes_requested = bool(
         any(str(m) in {"BayesA", "BayesB", "BayesC", "BayesR"} for m in methods)
     )
@@ -22881,7 +22506,6 @@ def _run_gs_pipeline_impl_body(
         if gfile_is_plink
         and (not model_mode)
         and (args.hash_dim is None)
-        and (ldprune_spec is None)
         and _can_use_packed_kernel_ml(
             str(m),
             {"source_prefix": str(gfile)},
@@ -22905,15 +22529,12 @@ def _run_gs_pipeline_impl_body(
     packed_meta_only_main_requested = bool(
         gfile_is_plink
         and (args.hash_dim is None)
-        and (ldprune_spec is None)
         and (not ml_requested)
         and len(methods) > 0
         and all(str(m) in stream_meta_method_set for m in methods)
     )
     packed_meta_layer = "basic"
-    preprocess_qc_requested = bool(
-        (args.hash_dim is not None) or (ldprune_spec is not None)
-    )
+    preprocess_qc_requested = bool(args.hash_dim is not None)
     packed_lmm_ctx: dict[str, typing.Any] | None = None
     # BLUP always owns the metadata/source-prefix context.  Bayes may receive
     # a separate resident promotion without changing the BLUP route.
@@ -23140,52 +22761,6 @@ def _run_gs_pipeline_impl_body(
             )
         if preprocess_qc_requested:
             packed_qc_baseline_ctx = _snapshot_packed_ctx_for_qc(packed_lmm_ctx)
-        if ldprune_spec is not None:
-            if use_spinner:
-                t_ld = time.monotonic()
-                try:
-                    packed_lmm_ctx = _run_indeterminate_task_with_progress_bar(
-                        desc="LD prune",
-                        enabled=True,
-                        runner=lambda: _apply_packed_ld_prune_for_gs(
-                            progress_logger=logger,
-                            packed_ctx=typing.cast(dict[str, typing.Any], packed_lmm_ctx),
-                            genotype_prefix=str(gfile),
-                            spec=ldprune_spec,
-                            n_jobs=max(1, int(args.thread)),
-                        ),
-                    )
-                except Exception:
-                    print_failure("LD prune ...Failed", force_color=True)
-                    raise
-                m_after = int(packed_lmm_ctx["packed"].shape[0]) if packed_lmm_ctx is not None else 0
-                msg = _compact_done_message(
-                    "LD prune",
-                    [f"kept={m_after}", f"spec={ldprune_spec.label()}"],
-                )
-                print_success(f"{msg} [{format_elapsed(time.monotonic() - t_ld)}]", force_color=True)
-            else:
-                with CliStatus("Applying LD prune...", enabled=use_spinner) as task:
-                    try:
-                        packed_lmm_ctx = _apply_packed_ld_prune_for_gs(
-                            progress_logger=logger,
-                            packed_ctx=typing.cast(dict[str, typing.Any], packed_lmm_ctx),
-                            genotype_prefix=str(gfile),
-                            spec=ldprune_spec,
-                            n_jobs=max(1, int(args.thread)),
-                        )
-                    except Exception:
-                        task.fail("LD prune ...Failed")
-                        raise
-                    m_after = int(packed_lmm_ctx["packed"].shape[0]) if packed_lmm_ctx is not None else 0
-                    task.complete(
-                        _compact_done_message(
-                            "LD prune",
-                            [f"kept={m_after}", f"spec={ldprune_spec.label()}"],
-                        )
-                    )
-
-        if preprocess_qc_requested:
             _report_hash_kernel_sanity_check(
                 packed_ctx=packed_lmm_ctx,
                 sample_ids=sample_ids,
@@ -23295,7 +22870,7 @@ def _run_gs_pipeline_impl_body(
             geno_ml_raw = None
     elif gfile_is_plink and (args.hash_dim is not None):
         # Global hash path for non-packed-model sets:
-        # load packed BED -> optional LD prune -> hash projection -> dense hashed matrix.
+        # load packed BED -> hash projection -> dense hashed matrix.
         with CliStatus(
             genotype_load_status_open(gsrc),
             enabled=bool(use_spinner),
@@ -23325,52 +22900,6 @@ def _run_gs_pipeline_impl_body(
         )
         _ensure_gs_memory_and_config(int(n), int(m))
         packed_qc_baseline_ctx = _snapshot_packed_ctx_for_qc(packed_lmm_ctx)
-
-        if ldprune_spec is not None:
-            _spec = typing.cast(_GsLdPruneSpec, ldprune_spec)
-            if use_spinner:
-                t_ld = time.monotonic()
-                try:
-                    packed_lmm_ctx = _run_indeterminate_task_with_progress_bar(
-                        desc="LD prune",
-                        enabled=True,
-                        runner=lambda: _apply_packed_ld_prune_for_gs(
-                            progress_logger=logger,
-                            packed_ctx=typing.cast(dict[str, typing.Any], packed_lmm_ctx),
-                            genotype_prefix=str(gfile),
-                            spec=_spec,
-                            n_jobs=max(1, int(args.thread)),
-                        ),
-                    )
-                except Exception:
-                    print_failure("LD prune ...Failed", force_color=True)
-                    raise
-                m_after = int(packed_lmm_ctx["packed"].shape[0]) if packed_lmm_ctx is not None else 0
-                msg = _compact_done_message(
-                    "LD prune",
-                    [f"kept={m_after}", f"spec={_spec.label()}"],
-                )
-                print_success(f"{msg} [{format_elapsed(time.monotonic() - t_ld)}]", force_color=True)
-            else:
-                with CliStatus("Applying LD prune...", enabled=use_spinner) as task:
-                    try:
-                        packed_lmm_ctx = _apply_packed_ld_prune_for_gs(
-                            progress_logger=logger,
-                            packed_ctx=typing.cast(dict[str, typing.Any], packed_lmm_ctx),
-                            genotype_prefix=str(gfile),
-                            spec=_spec,
-                            n_jobs=max(1, int(args.thread)),
-                        )
-                    except Exception:
-                        task.fail("LD prune ...Failed")
-                        raise
-                    m_after = int(packed_lmm_ctx["packed"].shape[0]) if packed_lmm_ctx is not None else 0
-                    task.complete(
-                        _compact_done_message(
-                            "LD prune",
-                            [f"kept={m_after}", f"spec={_spec.label()}"],
-                        )
-                    )
 
         _report_hash_kernel_sanity_check(
             packed_ctx=packed_lmm_ctx,
@@ -23462,127 +22991,6 @@ def _run_gs_pipeline_impl_body(
                 dtype=np.float32,
                 copy=bool(need_std_geno and (not geno_is_memmap)),
             )
-            if need_raw_geno
-            else None
-        )
-        geno_add_raw = geno_raw if need_add_raw else None
-        geno_ml_raw = geno_raw if any(m in ml_methods for m in methods) else None
-        if need_std_geno:
-            geno = _standardize_dense_geno_inplace(geno)
-    elif gfile_is_plink and (ldprune_spec is not None):
-        # For non-GBLUP/rrBLUP model sets, allow global LD prune by
-        # pruning on packed BED first, then decoding once to dense matrix.
-        with CliStatus(
-            genotype_load_status_open(gsrc),
-            enabled=bool(use_spinner),
-            use_process=True,
-        ) as task:
-            try:
-                sample_ids, packed_lmm_ctx = _load_plink_packed_for_lmm(
-                    str(gfile),
-                    maf=float(args.maf),
-                    missing_rate=float(args.geno),
-                    het_threshold=float(args.het),
-                    filter_mode="compact",
-                )
-            except Exception:
-                task.fail(genotype_load_status_fail(gsrc))
-                raise
-            n = int(sample_ids.shape[0])
-            m = (
-                _packed_ctx_active_rows(packed_lmm_ctx)
-                if packed_lmm_ctx is not None
-                else 0
-            )
-        _emit_packed_load_debug(
-            packed_lmm_ctx,
-            label="ldprune",
-            enabled=bool(debug_mode),
-        )
-        _ensure_gs_memory_and_config(int(n), int(m))
-        packed_qc_baseline_ctx = _snapshot_packed_ctx_for_qc(packed_lmm_ctx)
-
-        _spec = typing.cast(_GsLdPruneSpec, ldprune_spec)
-        if use_spinner:
-            t_ld = time.monotonic()
-            try:
-                packed_lmm_ctx = _run_indeterminate_task_with_progress_bar(
-                    desc="LD prune",
-                    enabled=True,
-                    runner=lambda: _apply_packed_ld_prune_for_gs(
-                        progress_logger=logger,
-                        packed_ctx=typing.cast(dict[str, typing.Any], packed_lmm_ctx),
-                        genotype_prefix=str(gfile),
-                        spec=_spec,
-                        n_jobs=max(1, int(args.thread)),
-                    ),
-                )
-            except Exception:
-                print_failure("LD prune ...Failed", force_color=True)
-                raise
-            m_after = int(packed_lmm_ctx["packed"].shape[0]) if packed_lmm_ctx is not None else 0
-            msg = _compact_done_message(
-                "LD prune",
-                [f"kept={m_after}", f"spec={_spec.label()}"],
-            )
-            print_success(f"{msg} [{format_elapsed(time.monotonic() - t_ld)}]", force_color=True)
-        else:
-            with CliStatus("Applying LD prune...", enabled=use_spinner) as task:
-                try:
-                    packed_lmm_ctx = _apply_packed_ld_prune_for_gs(
-                        progress_logger=logger,
-                        packed_ctx=typing.cast(dict[str, typing.Any], packed_lmm_ctx),
-                        genotype_prefix=str(gfile),
-                        spec=_spec,
-                        n_jobs=max(1, int(args.thread)),
-                    )
-                except Exception:
-                    task.fail("LD prune ...Failed")
-                    raise
-                m_after = int(packed_lmm_ctx["packed"].shape[0]) if packed_lmm_ctx is not None else 0
-                task.complete(
-                    _compact_done_message(
-                        "LD prune",
-                        [f"kept={m_after}", f"spec={_spec.label()}"],
-                    )
-                )
-
-        _report_hash_kernel_sanity_check(
-            packed_ctx=packed_lmm_ctx,
-            sample_ids=sample_ids,
-            pheno=pheno,
-            hash_dim=None,
-            hash_seed=int(args.hash_seed),
-            hash_standardize=(not bool(args.hash_raw)),
-            n_jobs=max(1, int(args.thread)),
-            use_spinner=bool(use_spinner),
-            logger=logger,
-            baseline_packed_ctx=packed_qc_baseline_ctx,
-            debug_mode=bool(debug_mode),
-        )
-
-        with CliStatus("Decoding packed genotype after LD prune...", enabled=use_spinner) as task:
-            try:
-                geno = _decode_packed_ctx_to_dense(
-                    typing.cast(dict[str, typing.Any], packed_lmm_ctx)
-                )
-            except Exception:
-                task.fail("Decoding packed genotype after LD prune ...Failed")
-                raise
-            task.complete(
-                "Decoding packed genotype after LD prune ...Finished "
-                f"(n={int(geno.shape[1])}, nSNP={int(geno.shape[0])})"
-            )
-
-        samples = np.asarray(sample_ids, dtype=str)
-        packed_lmm_ctx = None
-        use_packed_lmm = False
-
-        need_std_geno = bool(_methods_need_rrblup_standardization(methods))
-        need_add_raw = _methods_need_raw_additive_dense(methods)
-        need_raw_geno = bool(need_add_raw or any(m in ml_methods for m in methods))
-        geno_raw = (
-            np.asarray(geno, dtype=np.float32, copy=need_std_geno)
             if need_raw_geno
             else None
         )
@@ -24074,8 +23482,6 @@ def _run_gs_pipeline_impl_body(
             backend_tags.append("dense")
         else:
             backend_tags.append("unknown")
-        if ldprune_spec is not None:
-            backend_tags.append(f"ldprune={ldprune_spec.label()}")
         if geno_ml_raw is not None and packed_lmm_ctx is not None:
             backend_tags.append("ml-dense-preload")
         report_logger.info("")

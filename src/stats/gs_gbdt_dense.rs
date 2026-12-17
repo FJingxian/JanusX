@@ -1,5 +1,5 @@
 //! Native Rust continuous-feature histogram Gradient Boosted Decision Trees (GBDT)
-//! for non-packed Genomic Selection inputs (VCF, TSV, HapMap, `--hash-dim`, `--ldprune`,
+//! for non-packed Genomic Selection inputs (VCF, TSV, HapMap, `--hash-dim`,
 //! and direct `GSapi` dense matrices).
 //!
 //! Design highlights:

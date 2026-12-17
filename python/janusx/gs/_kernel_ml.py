@@ -1134,7 +1134,7 @@ def _resolve_enet_active_set_limits(n_train: int, n_markers: int) -> tuple[int, 
             f"Insufficient memory budget for ENET active set: n_train={n}, "
             f"row_bytes={row_bytes}, budget={budget_bytes / (1024 ** 2):.1f} MiB "
             f"({avail_msg}), max_rows={mem_cap} < min_required={min_required}. "
-            "Reduce sample/marker size (--hash-dim / -maf / --ldprune) or set "
+            "Reduce sample/marker size (--hash / -maf) or set "
             "JX_GS_ENET_ACTIVE_MEM_MB explicitly."
         )
     upper = min(m, 131_072)

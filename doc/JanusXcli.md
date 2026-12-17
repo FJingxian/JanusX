@@ -216,7 +216,7 @@ sampling does not expose a thinning option.
 Useful notes:
 
 - `jx gs -model saved.jxmodel ...` reuses a saved model artifact for prediction or evaluation
-- `-ldprune` and `-hash` are available for preprocessing before GS model fitting
+- `-hash` is available for preprocessing before GS model fitting (use `jx gformat --prune` beforehand if LD pruning is needed)
 - `-debug` prints thread and backend diagnostics for GS
 
 REML uses the first phenotype-table column as the sample/line ID. Fixed effects

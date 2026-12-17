@@ -2967,7 +2967,7 @@ fn rrblup_effective_host_budget_bytes() -> Option<u64> {
     let (_total, avail) = crate::sysinfo::sysinfo_virtual_memory_bytes();
     let (rss, _vms) = crate::sysinfo::sysinfo_process_memory_bytes(None);
     let mut effective = if avail > 0 { Some(avail) } else { None };
-    if let Some(limit) = std::env::var("JX_MEM_LIMIT_BYTES")
+    if let Some(limit) = std::env::var("JX_RAM_LIMIT_BYTES")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&v| v > 0)

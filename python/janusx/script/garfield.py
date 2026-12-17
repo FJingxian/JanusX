@@ -39,19 +39,17 @@ from janusx.assoc.workflow_cache import _gwas_cache_prefix_with_params
 from janusx.gfreader import prepare_bed_logic_keep_mask_pure_line
 from janusx.script._common.cli_args import (
     add_common_covariate_file_or_site_arg,
-    add_common_device_arg,
     add_common_genotype_source_args,
     add_common_grm_file_arg,
-    add_common_out_arg,
     add_common_pheno_arg,
     add_common_prefix_arg,
     add_common_runtime_args,
-    add_common_thread_arg,
     add_common_trait_selector_args,
     add_common_variant_filter_args,
     resolve_common_runtime,
     describe_compute_device_status,
     parse_trait_selector_specs,
+    validate_mem_decode_gb,
 )
 from janusx.script._common.config_render import (
     emit_cli_config_and_log,
@@ -2205,6 +2203,14 @@ def _main_impl(preload_token_box: list[Optional[int]]) -> None:
     )
     add_common_runtime_args(
         optional_group,
+        out=True,
+        out_default=".",
+        out_help_profile="simple",
+        thread=True,
+        default_threads=detect_effective_threads(),
+        thread_help_profile="cpu_short",
+        thread_aliases=("--threads",),
+        device=True,
         memory=True,
         vram=True,
         decode=True,
@@ -2620,10 +2626,7 @@ def _main_impl(preload_token_box: list[Optional[int]]) -> None:
         ),
     )
     optional_group.add_argument("--seed", type=int, default=42, help="Random seed.")
-    add_common_thread_arg(optional_group, default_threads=detect_effective_threads(), help_profile="cpu_short")
-    optional_group.add_argument("--threads", dest="thread", type=int, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
-    add_common_device_arg(optional_group)
-    add_common_out_arg(optional_group, default=".", help_profile="simple")
+
     add_common_prefix_arg(optional_group, default=None, help_profile="simple")
     optional_group.add_argument(
         "-simbench",
@@ -2900,8 +2903,7 @@ def _main_impl(preload_token_box: list[Optional[int]]) -> None:
     args.width = int(args.width) if args.width is not None else 100
     if int(args.width) <= 0:
         parser.error("-width/--width must be > 0")
-    if not np.isfinite(float(args.logic_memory_mb)) or float(args.logic_memory_mb) < 0.0:
-        parser.error("-mem-decode/--mem-decode must be >= 0")
+    validate_mem_decode_gb(float(args.logic_memory_mb), parser, allow_zero=True)
     args.beam_width = int(args.width)
 
     args.layer = (

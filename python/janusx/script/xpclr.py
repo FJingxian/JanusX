@@ -12,7 +12,7 @@ from pathlib import Path
 
 from janusx._plink import normalize_plink_prefix, pvar_path_for_prefix
 
-from ._common.cli_args import add_common_out_arg, add_common_prefix_arg, add_common_thread_arg
+from ._common.cli_args import add_common_prefix_arg, add_common_runtime_args, resolve_common_runtime
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.config_render import emit_cli_configuration
 from ._common.log import setup_logging
@@ -92,19 +92,24 @@ def build_parser() -> argparse.ArgumentParser:
     advanced.add_argument("-seed", "--seed", type=int, default=42, help="Seed for max-SNP window sampling (default: 42).")
 
     output = parser.add_argument_group("Output / runtime")
-    add_common_out_arg(output, default=".", help_profile="current_dir")
-    add_common_prefix_arg(output, default=None, help_profile="input_basename")
-    add_common_thread_arg(
+    add_common_runtime_args(
         output,
+        out=True,
+        out_default=".",
+        out_help_profile="current_dir",
+        thread=True,
         default_threads=max(1, int(detect_effective_threads())),
-        help_profile="rust_auto",
+        thread_help_profile="rust_auto",
+        memory=True,
     )
+    add_common_prefix_arg(output, default=None, help_profile="input_basename")
     return parser
 
 
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    resolve_common_runtime(args, parser, apply_device=False)
     _require_backend()
     if int(args.window) <= 0 or int(args.step) <= 0:
         parser.error("-window and -step must be positive")

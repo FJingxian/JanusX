@@ -37,10 +37,9 @@ from typing import Any, Optional
 from janusx.gtools.cleaner import chrom_sort_key as _chrom_sort_key
 
 from ._common.cli_args import (
-    add_common_out_arg,
     add_common_prefix_arg,
-    add_common_thread_arg,
-    add_common_verbose_arg,
+    add_common_runtime_args,
+    resolve_common_runtime,
 )
 from ._common.log import setup_logging
 from ._common.outprefix import apply_output_prefix_compat
@@ -1765,14 +1764,18 @@ def build_parser() -> argparse.ArgumentParser:
             "A single color is auto-expanded to a two-color style."
         ),
     )
-    add_common_out_arg(optional_group, default=".", help_profile="default")
-    add_common_prefix_arg(optional_group, default=None, help_profile="input_filename_stem")
-    add_common_thread_arg(
+    add_common_runtime_args(
         optional_group,
+        out=True,
+        out_default=".",
+        out_help_profile="default",
+        thread=True,
         default_threads=detect_effective_threads(),
-        help_profile="glob_jobs",
+        thread_help_profile="glob_jobs",
+        memory=True,
+        verbose=True,
     )
-    add_common_verbose_arg(optional_group)
+    add_common_prefix_arg(optional_group, default=None, help_profile="input_filename_stem")
     return parser
 
 
@@ -1781,6 +1784,7 @@ def main() -> None:
     use_spinner = bool(getattr(sys.stdout, "isatty", lambda: False)())
     parser = build_parser()
     args = parser.parse_args()
+    resolve_common_runtime(args, parser, apply_device=False)
 
     args.format = str(args.format).lower()
     if not (0.0 <= args.ref_allele_freq <= 0.5):

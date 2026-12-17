@@ -16,11 +16,11 @@ from janusx._plink import normalize_plink_prefix
 from ._common.cli_args import (
     add_common_covariate_file_or_site_arg,
     add_common_grm_file_arg,
-    add_common_out_arg,
     add_common_pheno_arg,
-    add_common_thread_arg,
+    add_common_runtime_args,
     add_common_trait_selector_args,
     parse_trait_selector_specs,
+    resolve_common_runtime,
 )
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.outprefix import validate_output_prefix_arg
@@ -163,18 +163,18 @@ def build_parser() -> CliArgumentParser:
     )
 
     runtime = parser.add_argument_group("Runtime and Output")
-    add_common_thread_arg(
+    add_common_runtime_args(
         runtime,
-        default_threads=1,
-        help_text="Threads for the global FvLMM null fit, window screening, and conditional candidate fits.",
-    )
-    add_common_out_arg(
-        runtime,
-        default="ct",
-        help_text=(
+        out=True,
+        out_default="ct",
+        out_help_text=(
             "Phase mode writes <prefix>.ct.tsv/.ct.json; --dxd writes "
             "<prefix>.dxd.tsv/.dxd.json. Multiple traits add a numbered trait suffix."
         ),
+        thread=True,
+        default_threads=1,
+        thread_help_text="Threads for the global FvLMM null fit, window screening, and conditional candidate fits.",
+        memory=True,
     )
     return parser
 
@@ -632,6 +632,7 @@ def _run(args: argparse.Namespace, logger: logging.Logger) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    resolve_common_runtime(args, parser, apply_device=False)
     try:
         validate_args(args)
     except ValueError as error:

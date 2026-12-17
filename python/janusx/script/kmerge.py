@@ -7,12 +7,11 @@ from pathlib import Path
 from janusx import janusx as jxrs
 
 from ._common.cli_args import (
+    MEM_DECODE_FLAGS,
+    add_common_prefix_arg,
     add_common_runtime_args,
     cap_working_budget_gb,
     resolve_common_runtime,
-    add_common_out_arg,
-    add_common_prefix_arg,
-    add_common_thread_arg,
 )
 from ._common.config_render import emit_cli_config_and_log
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
@@ -30,7 +29,7 @@ def _normalize_memory_gb(memory_gb: float | int | None) -> float:
         return float(DEFAULT_MEMORY_GB)
     gb = float(memory_gb)
     if gb <= 0.0:
-        raise ValueError(f"--mem-decode must be > 0 GB, got {memory_gb}")
+        raise ValueError(f"{MEM_DECODE_FLAGS[1]} must be > 0 GB, got {memory_gb}")
     return gb
 
 
@@ -186,15 +185,14 @@ def build_parser():
         default=None,
         help="Optional sample IDs in the same order as -db.",
     )
-    add_common_out_arg(basic, default=".", help_profile="default")
-    add_common_prefix_arg(basic, default="kmerge", help_profile="simple")
-    add_common_thread_arg(
-        basic,
-        default_threads=8,
-        help_text="Number of worker threads (default: %(default)s).",
-    )
     add_common_runtime_args(
         basic,
+        out=True,
+        out_default=".",
+        out_help_profile="default",
+        thread=True,
+        default_threads=8,
+        thread_help_text="Number of worker threads (default: %(default)s).",
         memory=True,
         vram=False,
         decode=True,
@@ -206,6 +204,7 @@ def build_parser():
             "Larger values reduce temp-run fragmentation (default: %(default)s)."
         ),
     )
+    add_common_prefix_arg(basic, default="kmerge", help_profile="simple")
     basic.add_argument(
         "-freq",
         "--freq",
@@ -284,8 +283,6 @@ def main() -> int:
         part_spec = _parse_part_spec(args.part)
     except ValueError as exc:
         parser.error(str(exc))
-    if rt.available_host_bytes == 0:
-        parser.error("Available host memory budget is exhausted under -mem-limit.")
     eff_mem_gb, _capped = cap_working_budget_gb(
         float(args.memory),
         available_bytes=rt.available_host_bytes,

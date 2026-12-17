@@ -22,7 +22,7 @@ from pathlib import Path
 
 from janusx import janusx as jxrs
 from janusx._plink import open_text_auto, pvar_path_for_prefix
-from ._common.cli_args import add_common_verbose_arg
+from ._common.cli_args import add_common_runtime_args, resolve_common_runtime
 from ._common.cli_core import (
     CliArgumentParser,
     cli_help_formatter,
@@ -1601,13 +1601,14 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
     )
 
     runtime = parser.add_argument_group("Runtime Arguments")
-    runtime.add_argument(
-        "-t",
-        "--thread",
-        dest="threads",
-        type=int,
-        default=None,
-        help="Number of CPU threads (default: auto-detected).",
+    add_common_runtime_args(
+        runtime,
+        thread=True,
+        default_threads=None,
+        thread_dest="threads",
+        thread_help_text="Number of CPU threads (default: auto-detected).",
+        memory=True,
+        verbose=True,
     )
     runtime.add_argument(
         "-seed",
@@ -1615,7 +1616,6 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
         default=-99_999,
         help=help_text("Random seed (default: %(default)s).", advanced=True),
     )
-    add_common_verbose_arg(runtime)
     diagnostics = parser.add_argument_group("Diagnostics")
     diagnostics.add_argument(
         "--trace-site",
@@ -1636,6 +1636,7 @@ def main() -> int:
     wall_started = time.monotonic()
     parser = build_parser()
     args = parser.parse_args()
+    resolve_common_runtime(args, parser, apply_device=False)
     set_verbose_debug(bool(getattr(args, "verbose", False)))
     if args.threads is None:
         args.threads = max(1, int(detect_effective_threads()))

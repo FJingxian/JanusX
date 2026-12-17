@@ -41,8 +41,8 @@ from ._common.cli_args import (
     add_common_genotype_source_args,
     add_common_out_arg,
     add_common_prefix_arg,
-    add_common_thread_arg,
-    add_common_verbose_arg,
+    add_common_runtime_args,
+    resolve_common_runtime,
 )
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.config_render import emit_cli_config_and_log
@@ -520,7 +520,14 @@ def _build_parser() -> CliArgumentParser:
     output.add_argument("--no-plot", action="store_true", help="Skip JanusX structure plot rendering.")
 
     runtime = parser.add_argument_group("ADAMIXTURE runtime")
-    add_common_thread_arg(runtime, default_threads=max(1, int(detect_effective_threads())), dest="thread")
+    add_common_runtime_args(
+        runtime,
+        thread=True,
+        default_threads=max(1, int(detect_effective_threads())),
+        thread_dest="thread",
+        memory=True,
+        verbose=True,
+    )
     runtime.add_argument("-seed", "--seed", type=int, default=42)
     runtime.add_argument("--algorithm", choices=("brqn", "adamem"), default="adamem")
     runtime.add_argument("--device", choices=("cpu", "mps", "gpu"), default="cpu")
@@ -531,13 +538,13 @@ def _build_parser() -> CliArgumentParser:
         "-cv", "--cv", nargs="?", const=str(_DEFAULT_CV_FOLDS), default=None, metavar="N",
         help="Delegate N-fold cross-validation to ADAMIXTURE (default 5 when omitted).",
     )
-    add_common_verbose_arg(runtime)
     return parser
 
 
 def main() -> int:
     parser = _build_parser()
     args = parser.parse_args()
+    resolve_common_runtime(args, parser, apply_device=False)
     if int(args.thread) <= 0:
         parser.error("-t/--thread must be positive")
     if int(args.max_iter) <= 0:

@@ -26,7 +26,7 @@ import numpy as np
 import pandas as pd
 
 from janusx.bioplotkit import gsplot
-from janusx.script._common.cli_args import add_common_out_arg, add_common_prefix_arg
+from janusx.script._common.cli_args import add_common_prefix_arg, add_common_runtime_args, resolve_common_runtime
 from janusx.script._common.cli_core import (
     CliArgumentParser,
     cli_help_formatter,
@@ -1269,7 +1269,13 @@ def main() -> None:
     )
 
     opt = parser.add_argument_group("Optional Arguments")
-    add_common_out_arg(opt, default=".", help_profile="default")
+    add_common_runtime_args(
+        opt,
+        out=True,
+        out_default=".",
+        out_help_profile="default",
+        memory=True,
+    )
     add_common_prefix_arg(opt, default=None, help_profile="inferred_input")
     opt.add_argument(
         "-fmt",
@@ -1358,6 +1364,7 @@ def main() -> None:
     args, extras = parser.parse_known_args()
     if len(extras) > 0:
         parser.error("unrecognized arguments: " + " ".join(extras))
+    resolve_common_runtime(args, parser, apply_device=False)
 
     check_logger: Any = _SilentLogger()
     if args.effect is not None:

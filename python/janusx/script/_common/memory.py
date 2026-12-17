@@ -168,7 +168,13 @@ _MEM_UNIT_FACTORS: dict[str, int] = {
     "ti": 1024**4,
     "tib": 1024**4,
 }
-_MEM_LIMIT_ENV_KEY = "JX_MEM_LIMIT_BYTES"
+RAM_LIMIT_FLAG = "-ram-limit"
+RAM_LIMIT_FLAGS = ("-ram-limit", "--ram-limit")
+VRAM_LIMIT_FLAG = "-vram-limit"
+VRAM_LIMIT_FLAGS = ("-vram-limit", "--vram-limit")
+MEM_DECODE_FLAG = "-mem-decode"
+MEM_DECODE_FLAGS = ("-mem-decode", "--mem-decode")
+_RAM_LIMIT_ENV_KEY = "JX_RAM_LIMIT_BYTES"
 _VRAM_LIMIT_ENV_KEY = "JX_VRAM_LIMIT_BYTES"
 
 
@@ -176,7 +182,7 @@ def parse_memory_limit_bytes(
     raw: Union[str, int, float, None],
     *,
     default_unit: str = "gb",
-    arg_name: str = "-mem-limit",
+    arg_name: str = RAM_LIMIT_FLAG,
 ) -> Optional[int]:
     """Parse a memory/VRAM limit string (e.g. ``auto``, ``16``, ``16G``, ``8192M``) into bytes.
 
@@ -307,64 +313,64 @@ def _detect_scheduler_and_cgroup_limit_bytes() -> Optional[int]:
 
 
 def apply_memory_limit_env(
-    mem_limit: Union[str, int, float, None] = None,
+    ram_limit: Union[str, int, float, None] = None,
     vram_limit: Union[str, int, float, None] = None,
 ) -> tuple[Optional[int], Optional[int]]:
-    """Validate and export ``-mem-limit`` / ``-vram-limit`` to ``JX_MEM_LIMIT_BYTES`` / ``JX_VRAM_LIMIT_BYTES``.
+    """Validate and export ``-ram-limit`` / ``-vram-limit`` to ``JX_RAM_LIMIT_BYTES`` / ``JX_VRAM_LIMIT_BYTES``.
 
     - Explicit values write the limit into the environment.
     - ``auto`` / ``None`` restores any pre-existing external environment value (clearing
       previous in-process overrides so repeated runs do not pollute each other) and,
       when a scheduler/cgroup host limit is detected, exports that tightest limit to
-      ``JX_MEM_LIMIT_BYTES`` so Rust kernels honor container/scheduler ceilings too.
+      ``JX_RAM_LIMIT_BYTES`` so Rust kernels honor container/scheduler ceilings too.
     """
-    mem_bytes = parse_memory_limit_bytes(
-        mem_limit,
+    ram_bytes = parse_memory_limit_bytes(
+        ram_limit,
         default_unit="gb",
-        arg_name="-mem-limit/--mem-limit",
+        arg_name="/".join(RAM_LIMIT_FLAGS),
     )
     vram_bytes = parse_memory_limit_bytes(
         vram_limit,
         default_unit="gb",
-        arg_name="-vram-limit/--vram-limit",
+        arg_name="/".join(VRAM_LIMIT_FLAGS),
     )
 
-    if mem_bytes is not None:
+    if ram_bytes is not None:
         sched_limit = _detect_scheduler_and_cgroup_limit_bytes()
-        effective_mem = min(mem_bytes, sched_limit) if sched_limit is not None else mem_bytes
-        _restore_or_set_managed_env(_MEM_LIMIT_ENV_KEY, str(int(effective_mem)), is_vram=False)
+        effective_ram = min(ram_bytes, sched_limit) if sched_limit is not None else ram_bytes
+        _restore_or_set_managed_env(_RAM_LIMIT_ENV_KEY, str(int(effective_ram)), is_vram=False)
     else:
-        _restore_or_set_managed_env(_MEM_LIMIT_ENV_KEY, None, is_vram=False)
+        _restore_or_set_managed_env(_RAM_LIMIT_ENV_KEY, None, is_vram=False)
         # Propagate detected scheduler/cgroup limit to Rust when no tighter env override exists.
         sched_limit = _detect_scheduler_and_cgroup_limit_bytes()
         if sched_limit is not None:
-            existing = _parse_optional_env_bytes(os.environ.get(_MEM_LIMIT_ENV_KEY), default_unit="bytes")
+            existing = _parse_optional_env_bytes(os.environ.get(_RAM_LIMIT_ENV_KEY), default_unit="bytes")
             if existing is None or sched_limit < existing:
-                os.environ[_MEM_LIMIT_ENV_KEY] = str(int(sched_limit))
+                os.environ[_RAM_LIMIT_ENV_KEY] = str(int(sched_limit))
 
     if vram_bytes is not None:
         _restore_or_set_managed_env(_VRAM_LIMIT_ENV_KEY, str(int(vram_bytes)), is_vram=True)
     else:
         _restore_or_set_managed_env(_VRAM_LIMIT_ENV_KEY, None, is_vram=True)
 
-    return mem_bytes, vram_bytes
+    return ram_bytes, vram_bytes
 
 
 @contextmanager
 def memory_limit_scope(
-    mem_limit: Union[str, int, float, None] = None,
+    ram_limit: Union[str, int, float, None] = None,
     vram_limit: Union[str, int, float, None] = None,
 ):
-    """Context manager applying ``-mem-limit`` / ``-vram-limit`` and restoring prior env on exit."""
-    prev_mem = os.environ.get(_MEM_LIMIT_ENV_KEY)
+    """Context manager applying ``-ram-limit`` / ``-vram-limit`` and restoring prior env on exit."""
+    prev_mem = os.environ.get(_RAM_LIMIT_ENV_KEY)
     prev_vram = os.environ.get(_VRAM_LIMIT_ENV_KEY)
     try:
-        yield apply_memory_limit_env(mem_limit=mem_limit, vram_limit=vram_limit)
+        yield apply_memory_limit_env(ram_limit=ram_limit, vram_limit=vram_limit)
     finally:
         if prev_mem is None:
-            os.environ.pop(_MEM_LIMIT_ENV_KEY, None)
+            os.environ.pop(_RAM_LIMIT_ENV_KEY, None)
         else:
-            os.environ[_MEM_LIMIT_ENV_KEY] = prev_mem
+            os.environ[_RAM_LIMIT_ENV_KEY] = prev_mem
         if prev_vram is None:
             os.environ.pop(_VRAM_LIMIT_ENV_KEY, None)
         else:
@@ -375,7 +381,7 @@ def detect_host_memory_limit_bytes() -> Optional[int]:
     """Return the tightest explicit/scheduler/container host memory limit in bytes."""
     candidates: list[int] = []
 
-    explicit = _parse_optional_env_bytes(os.environ.get(_MEM_LIMIT_ENV_KEY), default_unit="bytes")
+    explicit = _parse_optional_env_bytes(os.environ.get(_RAM_LIMIT_ENV_KEY), default_unit="bytes")
     if explicit is not None:
         candidates.append(int(explicit))
 
@@ -528,8 +534,8 @@ def format_memory_limit_display(
     *,
     kind: str = "ram",
 ) -> str:
-    """Format a concise config-table display string for ``-mem-limit`` / ``-vram-limit``."""
-    arg_name = "-vram-limit" if kind == "vram" else "-mem-limit"
+    """Format a concise config-table display string for ``-ram-limit`` / ``-vram-limit``."""
+    arg_name = VRAM_LIMIT_FLAG if kind == "vram" else RAM_LIMIT_FLAG
     try:
         explicit_bytes = parse_memory_limit_bytes(raw_limit, default_unit="gb", arg_name=arg_name)
     except ValueError:
@@ -607,7 +613,7 @@ def normalize_decode_memory_gb(
     memory_gb: Union[int, float, None],
     *,
     default_gb: float = DEFAULT_DECODE_MEMORY_GB,
-    arg_name: str = "--mem-decode",
+    arg_name: str = MEM_DECODE_FLAGS[1],
 ) -> float:
     if memory_gb is None:
         return float(default_gb)
@@ -621,7 +627,7 @@ def decode_memory_gb_to_mb(
     memory_gb: Union[int, float, None],
     *,
     default_gb: float = DEFAULT_DECODE_MEMORY_GB,
-    arg_name: str = "--mem-decode",
+    arg_name: str = MEM_DECODE_FLAGS[1],
 ) -> float:
     return float(
         normalize_decode_memory_gb(

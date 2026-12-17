@@ -2702,7 +2702,7 @@ impl Bed2BitGpuContext {
     /// staging buffers) under the 95% live available memory ceiling, subtracting
     /// already-allocated JanusX resident matrices from explicit `JX_VRAM_LIMIT_BYTES`
     /// (`-vram-limit`) and, on unified-memory Metal devices, accounting for live
-    /// host RSS against `JX_MEM_LIMIT_BYTES` (`-mem-limit`) without double-counting
+    /// host RSS against `JX_RAM_LIMIT_BYTES` (`-ram-limit`) without double-counting
     /// shared resident buffers.
     pub(crate) fn gpu_budget_bytes(&self) -> u64 {
         #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
@@ -2723,7 +2723,7 @@ impl Bed2BitGpuContext {
             budget = budget.min(vram_remaining);
         }
         if self.backend_tag().eq_ignore_ascii_case("metal") {
-            if let Some(host_lim) = std::env::var("JX_MEM_LIMIT_BYTES")
+            if let Some(host_lim) = std::env::var("JX_RAM_LIMIT_BYTES")
                 .ok()
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .filter(|&v| v > 0)

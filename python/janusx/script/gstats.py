@@ -24,9 +24,9 @@ from janusx._plink import (
 )
 from ._common.cli_args import (
     add_common_genotype_source_args,
-    add_common_out_arg,
     add_common_prefix_arg,
-    add_common_thread_arg,
+    add_common_runtime_args,
+    resolve_common_runtime,
 )
 from ._common.config_render import emit_cli_configuration
 from ._common.genoio import determine_genotype_source
@@ -934,22 +934,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     out = parser.add_argument_group("Output / runtime")
-    add_common_out_arg(out, default=".", help_profile="current_dir")
-    add_common_prefix_arg(out, default=None, help_profile="inferred_input")
-    add_common_thread_arg(
+    add_common_runtime_args(
         out,
+        out=True,
+        out_default=".",
+        out_help_profile="current_dir",
+        thread=True,
         default_threads=max(1, int(detect_effective_threads())),
-        dest="threads",
-        help_profile="rust_auto",
+        thread_dest="threads",
+        thread_help_profile="rust_auto",
+        thread_aliases=("--threads", "-threads"),
+        memory=True,
     )
-    out.add_argument(
-        "--threads",
-        "-threads",
-        dest="threads",
-        type=int,
-        default=argparse.SUPPRESS,
-        help=argparse.SUPPRESS,
-    )
+    add_common_prefix_arg(out, default=None, help_profile="inferred_input")
     return parser
 
 
@@ -957,6 +954,7 @@ def main() -> None:
     _require_rust_backend()
     parser = build_parser()
     args = parser.parse_args()
+    resolve_common_runtime(args, parser, apply_device=False)
 
     if not any((args.bfile, args.pfile, args.vcf, args.hmp, args.file)):
         parser.error("one genotype input is required: -bfile / -vcf / -hmp / -file")

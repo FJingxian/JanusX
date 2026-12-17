@@ -36,10 +36,9 @@ import pandas as pd
 from janusx._plink import normalize_plink_prefix
 
 from ._common.cli_args import (
-    add_common_out_arg,
     add_common_prefix_arg,
-    add_common_thread_arg,
-    add_common_verbose_arg,
+    add_common_runtime_args,
+    resolve_common_runtime,
 )
 from ._common.config_render import emit_cli_config_and_log
 from ._common.genoio import (
@@ -687,7 +686,21 @@ def build_parser() -> CliArgumentParser:
         default="vcf",
         help="Output genotype format: plink, vcf, txt, npy (default: vcf.gz).",
     )
-    add_common_out_arg(opt, default=".", help_profile="default")
+    add_common_runtime_args(
+        opt,
+        out=True,
+        out_default=".",
+        out_help_profile="default",
+        thread=True,
+        default_threads=0,
+        thread_help_text=(
+            "Threads used while preparing reusable PLINK caches for VCF/HMP inputs "
+            "(default: %(default)s)."
+        ),
+        thread_aliases=("-thread",),
+        memory=True,
+        verbose=True,
+    )
     add_common_prefix_arg(opt, default=None, help_profile="first_input")
     opt.add_argument(
         "-sample-prefix",
@@ -710,22 +723,6 @@ def build_parser() -> CliArgumentParser:
         default=1.0,
         help="Drop merged sites with missing rate above this threshold (range: 0-1; default: %(default)s).",
     )
-    add_common_thread_arg(
-        opt,
-        default_threads=0,
-        help_text=(
-            "Threads used while preparing reusable PLINK caches for VCF/HMP inputs "
-            "(default: %(default)s)."
-        ),
-    )
-    opt.add_argument(
-        "-thread",
-        dest="thread",
-        type=int,
-        default=argparse.SUPPRESS,
-        help=argparse.SUPPRESS,
-    )
-    add_common_verbose_arg(opt)
     return parser
 
 
@@ -743,6 +740,7 @@ def main(log: bool = True) -> None:
     use_spinner = stdout_is_tty()
     parser = build_parser()
     args = parser.parse_args()
+    resolve_common_runtime(args, parser, apply_device=False)
     try:
         _validate_gmerge_args(args)
     except ValueError as exc:

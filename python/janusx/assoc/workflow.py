@@ -113,14 +113,15 @@ from janusx.script._common.config_render import (
 )
 from janusx.script._common.cli_args import (
     add_common_covariate_file_or_site_arg,
-    add_common_device_arg,
     add_common_genotype_source_args,
     add_common_grm_option_arg,
     add_common_pheno_arg,
     add_common_runtime_args,
-    add_common_thread_arg,
     add_common_trait_selector_args,
     add_common_variant_filter_args,
+    decode_budget_override_hint,
+    format_decode_budget_tightened_message,
+    mem_decode_option_present,
     resolve_common_runtime,
     parse_trait_selector_specs,
     resolve_trait_selectors,
@@ -1842,17 +1843,17 @@ def _parse_qcov_dim(qcov_opt: object) -> int:
     s = str(qcov_opt if qcov_opt is not None else "").strip()
     if s == "":
         raise ValueError(
-            "Invalid -q/--qcov: empty value. Use an integer PC dimension (>=0)."
+            "Invalid -pc/--pc: empty value. Use an integer PC count (>=0)."
         )
     try:
         q = int(s)
     except Exception:
         raise ValueError(
-            "External Q matrix via -q/--qcov is no longer supported. "
-            "Use -q <int> for PCA dimension, and pass external covariate files via -c."
+            "External Q/PC matrix via -pc/--pc is not supported. "
+            "Use -pc <int> for the number of principal components, and pass external covariate files via -c."
         ) from None
     if q < 0:
-        raise ValueError(f"Invalid -q/--qcov: {q}. Q/PC dimension must be >= 0.")
+        raise ValueError(f"Invalid -pc/--pc: {q}. PC count must be >= 0.")
     return int(q)
 
 
@@ -3613,7 +3614,7 @@ def load_or_build_q_with_cache(
 ) -> tuple[np.ndarray, Union[np.ndarray, None]]:
     """
     Load or build Q matrix (PCs) with caching for streaming LMM/LM.
-    Note: external Q file via -q is no longer supported; pass external
+    Note: external Q/PC file via -pc is not supported; pass external
     covariate matrices via -c.
 
     GWAS policy:
@@ -3795,8 +3796,8 @@ def load_or_build_q_with_cache(
         q_ids = ids
     else:
         raise ValueError(
-            "External Q matrix via -q/--qcov is no longer supported. "
-            "Use -q <int> and provide external covariates via -c."
+            "External Q/PC matrix via -pc/--pc is not supported. "
+            "Use -pc <int> and provide external covariates via -c."
         )
 
     if _gwas_logger_verbose(logger):
@@ -6849,10 +6850,14 @@ def parse_args(argv: Optional[list[str]] = None):
              "(.spgrm/.jxgrm or GCTA/fastGWA prefix/.grm.sp; default: %(default)s).",
     )
     optional_group.add_argument(
-        "-q", "--qcov", type=str, default="0",
+        "-pc", "--pc",
+        dest="qcov",
+        type=str,
+        default="0",
+        metavar="NUM",
         help=(
-            "Number of principal components for Q matrix (integer >= 0). "
-            "For external covariates, use -c <file> (default: %(default)s)."
+            "Number of principal components to include as population-structure covariates "
+            "(integer >= 0). For external covariates, use -c <file> (default: %(default)s)."
         ),
     )
     add_common_covariate_file_or_site_arg(optional_group, dest="cov", default=None)
@@ -6951,6 +6956,15 @@ def parse_args(argv: Optional[list[str]] = None):
     )
     add_common_runtime_args(
         optional_group,
+        out=True,
+        out_default=None,
+        out_help_text=(
+            "Output prefix. Use PREFIX or DIR/PREFIX; when omitted, "
+            "GWAS uses the genotype basename in the current directory."
+        ),
+        thread=True,
+        default_threads=detect_effective_threads(),
+        device=True,
         memory=True,
         vram=True,
         decode=True,
@@ -6958,9 +6972,11 @@ def parse_args(argv: Optional[list[str]] = None):
         decode_dest="memory",
         decode_help_text=(
             "Advanced decode block memory budget in GB for BED GWAS kernels. "
-            "When omitted, GWAS chooses a route-aware default from loaded sample/marker counts; "
-            "overall RAM/VRAM caps are governed by -mem-limit and -vram-limit."
+            "When omitted, GWAS chooses a route-aware default from loaded sample/marker counts."
         ),
+        decode_append_caps_note=True,
+        verbose=True,
+        verbose_help_text="Show advanced diagnostics and configuration details at the end of the report.",
         show_dev_help=show_dev_help,
     )
     optional_group.add_argument(
@@ -6994,17 +7010,6 @@ def parse_args(argv: Optional[list[str]] = None):
         default=False,
         help=argparse.SUPPRESS,
     )
-    add_common_thread_arg(optional_group, default_threads=detect_effective_threads())
-    add_common_device_arg(optional_group)
-    optional_group.add_argument(
-        "-o", "--out",
-        type=str,
-        default=None,
-        help=(
-            "Output prefix. Use PREFIX or DIR/PREFIX; when omitted, "
-            "GWAS uses the genotype basename in the current directory."
-        ),
-    )
     optional_group.add_argument(
         "-prefix", "--prefix",
         type=str,
@@ -7017,10 +7022,6 @@ def parse_args(argv: Optional[list[str]] = None):
         action="store_true",
         default=False,
         help="Disable Manhattan/QQ plot generation after GWAS (default: %(default)s).",
-    )
-    optional_group.add_argument(
-        "-v", "--verbose", action="store_true", default=False,
-        help="Show advanced diagnostics and configuration details at the end of the report.",
     )
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -7126,7 +7127,7 @@ def parse_args(argv: Optional[list[str]] = None):
         )
     except ValueError as e:
         parser.error(str(e))
-    args._memory_user_set = bool(_option_present(argv, "-mem-decode", "--mem-decode"))
+    args._memory_user_set = bool(mem_decode_option_present(argv))
     try:
         args.memory = _normalize_bed_memory_gb(getattr(args, "memory", None))
     except ValueError as e:
@@ -7808,7 +7809,7 @@ def _run_gwas_pipeline_impl(
                 "GWAS decode memory auto: "
                 f"{float(args.memory):.2f} GB "
                 f"(reason: {str(auto_memory_reason).strip() or 'route-aware default'}). "
-                "Override with -mem-decode/--mem-decode (dev) or -mem-limit/--mem-limit."
+                + decode_budget_override_hint()
             )
             if _gwas_logger_verbose(logger):
                 logger.info(auto_memory_msg)
@@ -7859,9 +7860,8 @@ def _run_gwas_pipeline_impl(
             args._memory_mb = _bed_memory_gb_to_mb(args.memory)
             if not bool(getattr(args, "_memory_auto_requested", False)):
                 logger.warning(
-                    "Requested -mem-decode %.2f GB exceeds effective host memory budget; tightened to %.2f GB.",
-                    requested_decode_gb,
-                    float(args.memory),
+                    "%s",
+                    format_decode_budget_tightened_message(requested_decode_gb, float(args.memory)),
                 )
 
     if log:

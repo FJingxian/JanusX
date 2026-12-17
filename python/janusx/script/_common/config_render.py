@@ -643,7 +643,7 @@ _REPRO_ENV_WHITELIST: tuple[str, ...] = (
     "JANUSX_MFLMM_REFINE_THRESH",
     "JX_DEVICE",
     "JX_BED2BIT_GPU",
-    "JX_MEM_LIMIT_BYTES",
+    "JX_RAM_LIMIT_BYTES",
     "JX_VRAM_LIMIT_BYTES",
     "JX_THREAD_POLICY",
     "JX_GS_HE_THREAD_POLICY",
@@ -877,7 +877,7 @@ def resolve_runtime_limit_displays(
         dev_disp = None if dev_raw is None or str(dev_raw).strip() == "" else str(dev_raw).strip()
         return ram_disp, vram_disp, dev_disp
 
-    ram_raw = getattr(args, "mem_limit", None) if args is not None else None
+    ram_raw = getattr(args, "ram_limit", None) if args is not None else None
     vram_raw = getattr(args, "vram_limit", None) if args is not None else None
     dev_raw = getattr(args, "device", None) if args is not None else None
     ram_disp = format_memory_limit_display(ram_raw, kind="ram")

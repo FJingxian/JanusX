@@ -17,7 +17,7 @@ from pathlib import Path
 
 from janusx import janusx as jxrs
 from janusx._plink import open_text_auto, pvar_path_for_prefix
-from ._common.cli_args import add_common_verbose_arg
+from ._common.cli_args import add_common_runtime_args, resolve_common_runtime
 from ._common.cli_core import (
     CliArgumentParser,
     cli_help_formatter,
@@ -947,15 +947,15 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
     )
 
     runtime = parser.add_argument_group("Runtime Arguments")
-    runtime.add_argument(
-        "-t",
-        "--thread",
-        dest="threads",
-        type=int,
-        default=None,
-        help="Number of CPU threads (default: auto-detected).",
+    add_common_runtime_args(
+        runtime,
+        thread=True,
+        default_threads=None,
+        thread_dest="threads",
+        thread_help_text="Number of CPU threads (default: auto-detected).",
+        memory=True,
+        verbose=True,
     )
-    add_common_verbose_arg(runtime)
     return parser
 
 
@@ -1347,6 +1347,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     argv_tokens = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser(argv_tokens)
     args = parser.parse_args(argv_tokens)
+    resolve_common_runtime(args, parser, apply_device=False)
     set_verbose_debug(bool(getattr(args, "verbose", False)))
     ancestry_model_explicit = _flag_explicitly_passed(argv_tokens, "--ancestry-model")
     if args.threads is None:

@@ -37,6 +37,12 @@ import sys
 from typing import Sequence
 
 from .memory import (
+    MEM_DECODE_FLAG,
+    MEM_DECODE_FLAGS,
+    RAM_LIMIT_FLAG,
+    RAM_LIMIT_FLAGS,
+    VRAM_LIMIT_FLAG,
+    VRAM_LIMIT_FLAGS,
     apply_memory_limit_env,
     cap_working_budget_gb,
     detect_available_host_memory_bytes,
@@ -49,6 +55,12 @@ _TRAIT_RANGE_RE = re.compile(r"^\s*(\d+)\s*([:-])\s*(\d+)\s*$")
 
 __all__ = [
     "CommonRuntimeConfig",
+    "MEM_DECODE_FLAG",
+    "MEM_DECODE_FLAGS",
+    "RAM_LIMIT_FLAG",
+    "RAM_LIMIT_FLAGS",
+    "VRAM_LIMIT_FLAG",
+    "VRAM_LIMIT_FLAGS",
     "add_common_covariate_file_arg",
     "add_common_covariate_file_or_site_arg",
     "add_common_device_arg",
@@ -60,8 +72,8 @@ __all__ = [
     "add_common_input_args",
     "add_common_maf_arg",
     "add_common_mem_decode_arg",
-    "add_common_mem_limit_arg",
     "add_common_memory_arg",
+    "add_common_ram_limit_arg",
     "add_common_out_arg",
     "add_common_pheno_arg",
     "add_common_prefix_arg",
@@ -76,15 +88,20 @@ __all__ = [
     "apply_memory_limit_env",
     "cap_working_budget_gb",
     "collect_device_env_overrides",
+    "decode_budget_override_hint",
     "describe_compute_device_status",
     "dev_help_requested",
+    "format_decode_budget_tightened_message",
+    "format_decode_help",
     "format_gpu_device_tag",
     "is_explicit_accelerator_device",
+    "mem_decode_option_present",
     "memory_limit_scope",
     "normalize_device_spec",
     "parse_memory_limit_bytes",
     "resolve_active_gpu_device_tag",
     "resolve_common_runtime",
+    "validate_mem_decode_gb",
     "covariate_file_help_text",
     "covariate_file_or_site_help_text",
     "grm_option_help_text",
@@ -566,14 +583,75 @@ def add_common_mem_decode_arg(
         )
     )
     group.add_argument(
-        "-mem-decode",
-        "--mem-decode",
+        *MEM_DECODE_FLAGS,
         type=float,
         default=(None if default is None else float(default)),
         dest=str(dest),
         metavar=metavar,
         help=(resolved_help if show else argparse.SUPPRESS),
     )
+
+
+def format_decode_help(base_text: str, *, include_caps_note: bool = True) -> str:
+    """Format decode-budget help text using the canonical RAM/VRAM limit flags."""
+    text = str(base_text).strip()
+    if not include_caps_note:
+        return text
+    if text and text[-1] not in ".!?;:":
+        text += "."
+    return (
+        f"{text} Overall RAM/VRAM caps are governed by "
+        f"{RAM_LIMIT_FLAG} and {VRAM_LIMIT_FLAG}."
+    ).strip()
+
+
+def decode_budget_override_hint() -> str:
+    """Return canonical user hint for overriding decode/RAM budget."""
+    return (
+        f"Override with {'/'.join(MEM_DECODE_FLAGS)} (dev) "
+        f"or {'/'.join(RAM_LIMIT_FLAGS)}."
+    )
+
+
+def format_decode_budget_tightened_message(requested_gb: float, effective_gb: float) -> str:
+    """Return canonical warning when decode budget is tightened to host budget."""
+    return (
+        f"Requested {MEM_DECODE_FLAG} {float(requested_gb):.2f} GB exceeds "
+        f"effective host memory budget; tightened to {float(effective_gb):.2f} GB."
+    )
+
+
+def validate_mem_decode_gb(
+    value: float,
+    parser: argparse.ArgumentParser | None = None,
+    *,
+    allow_zero: bool = False,
+) -> float:
+    """Validate a ``-mem-decode`` value (GB) using canonical flag names."""
+    import math
+
+    val = float(value)
+    label = "/".join(MEM_DECODE_FLAGS)
+    ok = math.isfinite(val) and (val >= 0.0 if allow_zero else val > 0.0)
+    if not ok:
+        cond = ">= 0" if allow_zero else "> 0"
+        msg = f"{label} must be a finite number {cond} (GB)."
+        if parser is not None:
+            parser.error(msg)
+        raise ValueError(msg)
+    return val
+
+
+def mem_decode_option_present(argv: Sequence[str] | None) -> bool:
+    """Return True when any canonical decode-budget flag appears in ``argv``."""
+    if not argv:
+        return False
+    for raw in argv:
+        tok = str(raw).strip()
+        for opt in MEM_DECODE_FLAGS:
+            if tok == opt or tok.startswith(f"{opt}="):
+                return True
+    return False
 
 
 def add_common_memory_arg(
@@ -600,17 +678,16 @@ def add_common_memory_arg(
     )
 
 
-def add_common_mem_limit_arg(
+def add_common_ram_limit_arg(
     group: argparse._ArgumentGroup,
     *,
     default: str = "auto",
-    dest: str = "mem_limit",
+    dest: str = "ram_limit",
     help_text: str | None = None,
 ) -> None:
-    """Register ``-mem-limit`` / ``--mem-limit`` (host RAM cap; default: ``auto``)."""
+    """Register ``-ram-limit`` / ``--ram-limit`` (host RAM cap; default: ``auto``)."""
     group.add_argument(
-        "-mem-limit",
-        "--mem-limit",
+        *RAM_LIMIT_FLAGS,
         type=str,
         default=str(default),
         dest=str(dest),
@@ -635,8 +712,7 @@ def add_common_vram_limit_arg(
 ) -> None:
     """Register ``-vram-limit`` / ``--vram-limit`` (GPU/NPU VRAM cap; default: ``auto``)."""
     group.add_argument(
-        "-vram-limit",
-        "--vram-limit",
+        *VRAM_LIMIT_FLAGS,
         type=str,
         default=str(default),
         dest=str(dest),
@@ -1197,16 +1273,17 @@ def add_common_device_arg(
 def add_common_thread_arg(
     group: argparse._ArgumentGroup,
     *,
-    default_threads: int,
+    default_threads: int | None,
     dest: str = "thread",
     help_profile: str = "default",
     help_text: str | None = None,
+    extra_aliases: Sequence[str] = (),
 ) -> None:
     group.add_argument(
         "-t",
         "--thread",
         type=int,
-        default=int(default_threads),
+        default=(None if default_threads is None else int(default_threads)),
         dest=str(dest),
         help=(
             str(help_text)
@@ -1214,12 +1291,20 @@ def add_common_thread_arg(
             else _resolve_thread_help(help_profile)
         ),
     )
+    if extra_aliases:
+        group.add_argument(
+            *tuple(str(alias) for alias in extra_aliases),
+            dest=str(dest),
+            type=int,
+            default=argparse.SUPPRESS,
+            help=argparse.SUPPRESS,
+        )
 
 
 def add_common_out_arg(
     group: argparse._ArgumentGroup,
     *,
-    default: str = ".",
+    default: str | None = ".",
     help_profile: str = "default",
     help_text: str | None = None,
 ) -> None:
@@ -1227,7 +1312,7 @@ def add_common_out_arg(
         "-o",
         "--out",
         type=str,
-        default=str(default),
+        default=(None if default is None else str(default)),
         help=(
             str(help_text)
             if help_text is not None
@@ -1311,10 +1396,19 @@ def add_common_runtime_args(
     group: argparse._ArgumentGroup,
     *,
     out: bool = False,
-    out_default: str = ".",
+    out_default: str | None = ".",
+    out_help_profile: str = "default",
+    out_help_text: str | None = None,
     thread: bool = False,
-    default_threads: int = 1,
+    default_threads: int | None = 1,
+    thread_dest: str = "thread",
+    thread_help_profile: str = "default",
+    thread_help_text: str | None = None,
+    thread_aliases: Sequence[str] = (),
     device: bool = False,
+    device_default: str | None = None,
+    device_dest: str = "device",
+    device_help_text: str | None = None,
     memory: bool = True,
     vram: bool = False,
     decode: bool = False,
@@ -1323,32 +1417,56 @@ def add_common_runtime_args(
     decode_metavar: str | None = None,
     decode_help_profile: str | None = None,
     decode_help_text: str | None = None,
+    decode_append_caps_note: bool = False,
     verbose: bool = False,
+    verbose_help_text: str | None = None,
     show_dev_help: bool | None = None,
 ) -> None:
     """Register shared runtime execution and memory-control CLI flags."""
     if bool(out):
-        add_common_out_arg(group, default=out_default)
+        add_common_out_arg(
+            group,
+            default=out_default,
+            help_profile=out_help_profile,
+            help_text=out_help_text,
+        )
     if bool(thread):
-        add_common_thread_arg(group, default_threads=default_threads)
+        add_common_thread_arg(
+            group,
+            default_threads=default_threads,
+            dest=thread_dest,
+            help_profile=thread_help_profile,
+            help_text=thread_help_text,
+            extra_aliases=thread_aliases,
+        )
     if bool(device):
-        add_common_device_arg(group)
+        add_common_device_arg(
+            group,
+            default=device_default,
+            dest=device_dest,
+            help_text=device_help_text,
+        )
     if bool(memory):
-        add_common_mem_limit_arg(group)
+        add_common_ram_limit_arg(group)
     if bool(vram):
         add_common_vram_limit_arg(group)
     if bool(decode):
+        resolved_decode_help = (
+            format_decode_help(decode_help_text, include_caps_note=True)
+            if (decode_help_text is not None and bool(decode_append_caps_note))
+            else decode_help_text
+        )
         add_common_mem_decode_arg(
             group,
             default=decode_default,
             help_profile=decode_help_profile,
-            help_text=decode_help_text,
+            help_text=resolved_decode_help,
             dest=decode_dest,
             metavar=decode_metavar,
             show_dev_help=show_dev_help,
         )
     if bool(verbose):
-        add_common_verbose_arg(group)
+        add_common_verbose_arg(group, help_text=verbose_help_text)
 
 
 @dataclass(frozen=True)
@@ -1356,7 +1474,7 @@ class CommonRuntimeConfig:
     """Resolved runtime device and memory/VRAM budget settings for a CLI invocation."""
 
     device_spec: str
-    mem_limit_bytes: int | None
+    ram_limit_bytes: int | None
     vram_limit_bytes: int | None
     available_host_bytes: int | None
     effective_host_limit_bytes: int | None
@@ -1373,29 +1491,29 @@ def resolve_common_runtime(
     apply_memory: bool = True,
     validate_device: bool = True,
 ) -> CommonRuntimeConfig:
-    """Validate and apply shared ``-device``, ``-mem-limit``, and ``-vram-limit`` settings.
+    """Validate and apply shared ``-device``, ``-ram-limit``, and ``-vram-limit`` settings.
 
     Raises ``ValueError`` (or calls ``parser.error(...)`` when ``parser`` is provided)
-    on invalid values, synchronizes ``JX_BED2BIT_GPU`` / ``JX_MEM_LIMIT_BYTES`` /
+    on invalid values, synchronizes ``JX_BED2BIT_GPU`` / ``JX_RAM_LIMIT_BYTES`` /
     ``JX_VRAM_LIMIT_BYTES``, and returns a :class:`CommonRuntimeConfig` snapshot.
     """
     raw_device = getattr(args, "device", None)
-    raw_mem = getattr(args, "mem_limit", None)
+    raw_ram = getattr(args, "ram_limit", None)
     raw_vram = getattr(args, "vram_limit", None)
     try:
         device_spec = (
             apply_device_env(raw_device, validate=validate_device)
             if bool(apply_device)
-            else normalize_device_spec(raw_device)
+            else "auto"
         )
         if bool(apply_memory):
-            mem_bytes, vram_bytes = apply_memory_limit_env(raw_mem, raw_vram)
+            ram_bytes, vram_bytes = apply_memory_limit_env(raw_ram, raw_vram)
         else:
-            mem_bytes = parse_memory_limit_bytes(
-                raw_mem, default_unit="gb", arg_name="-mem-limit/--mem-limit"
+            ram_bytes = parse_memory_limit_bytes(
+                raw_ram, default_unit="gb", arg_name="/".join(RAM_LIMIT_FLAGS)
             )
             vram_bytes = parse_memory_limit_bytes(
-                raw_vram, default_unit="gb", arg_name="-vram-limit/--vram-limit"
+                raw_vram, default_unit="gb", arg_name="/".join(VRAM_LIMIT_FLAGS)
             )
     except ValueError as exc:
         if parser is not None:
@@ -1406,7 +1524,7 @@ def resolve_common_runtime(
     if bool(apply_memory) and avail_bytes is not None and int(avail_bytes) <= 0:
         msg = (
             "Host memory budget exhausted before computation "
-            f"(limit={format_memory_limit_display(raw_mem, kind='ram')}, "
+            f"(limit={format_memory_limit_display(raw_ram, kind='ram')}, "
             f"rss={(rss_bytes or 0) / (1024.0 ** 3):.2f} GiB)."
         )
         if parser is not None:
@@ -1414,12 +1532,12 @@ def resolve_common_runtime(
         raise MemoryError(msg)
     cfg = CommonRuntimeConfig(
         device_spec=device_spec,
-        mem_limit_bytes=mem_bytes,
+        ram_limit_bytes=ram_bytes,
         vram_limit_bytes=vram_bytes,
         available_host_bytes=avail_bytes,
         effective_host_limit_bytes=eff_limit_bytes,
         current_rss_bytes=rss_bytes,
-        ram_limit_display=format_memory_limit_display(raw_mem, kind="ram"),
+        ram_limit_display=format_memory_limit_display(raw_ram, kind="ram"),
         vram_limit_display=format_memory_limit_display(raw_vram, kind="vram"),
     )
     setattr(args, "_common_runtime", cfg)

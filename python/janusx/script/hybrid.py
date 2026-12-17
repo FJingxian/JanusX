@@ -37,8 +37,9 @@ from janusx.gfreader import SiteInfo, inspect_genotype_file, load_genotype_chunk
 
 from ._common.cli_args import (
     add_common_genotype_source_args,
-    add_common_out_arg,
     add_common_prefix_arg,
+    add_common_runtime_args,
+    resolve_common_runtime,
 )
 from ._common.genoio import (
     GENOTYPE_SUFFIXES,
@@ -692,7 +693,13 @@ def build_parser() -> CliArgumentParser:
     req.add_argument("-p2", "--p2", required=True, type=str, help="Parent-2 sample list (one ID per line).")
 
     opt = parser.add_argument_group("Optional Arguments")
-    add_common_out_arg(opt, default=".", help_profile="current_dir")
+    add_common_runtime_args(
+        opt,
+        out=True,
+        out_default=".",
+        out_help_profile="current_dir",
+        memory=True,
+    )
     add_common_prefix_arg(opt, default=None, help_profile="inferred_genotype_input")
     opt.add_argument(
         "-fmt",
@@ -720,6 +727,7 @@ def main() -> None:
     t_wall_start = time.monotonic()
     parser = build_parser()
     args = parser.parse_args()
+    resolve_common_runtime(args, parser, apply_device=False)
 
     if int(args.chunksize) <= 0:
         raise ValueError("--chunksize must be > 0")

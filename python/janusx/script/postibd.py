@@ -62,7 +62,7 @@ import numpy as np
 
 from janusx import janusx as jxrs
 from janusx.gtools.cleaner import chrom_sort_key
-from ._common.cli_args import add_common_verbose_arg
+from ._common.cli_args import add_common_runtime_args, resolve_common_runtime
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.config_render import emit_cli_config_and_log
 from ._common.log import setup_logging
@@ -1915,13 +1915,14 @@ def build_parser() -> CliArgumentParser:
         default=None,
         help="Optional comma-separated sample ID(s) zoomed in --paper-style panels a and c (defaults to --samples).",
     )
-    add_common_verbose_arg(opt_group)
+    add_common_runtime_args(opt_group, memory=True, verbose=True)
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    resolve_common_runtime(args, parser, apply_device=False)
     use_spinner = bool(getattr(sys.stdout, "isatty", lambda: False)())
 
     if args.window_mb <= 0.0 or not math.isfinite(args.window_mb):

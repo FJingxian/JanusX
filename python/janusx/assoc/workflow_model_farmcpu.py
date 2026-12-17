@@ -289,7 +289,7 @@ def build_qmatrix_farmcpu(
 ) -> Union[np.ndarray, tuple[np.ndarray, np.ndarray]]:
     """
     Build or load Q matrix for FarmCPU (PCs + optional covariates).
-    Note: external Q file via -q is no longer supported; pass external
+    Note: external Q/PC file via -pc is not supported; pass external
     covariate matrices via -c.
     """
     def _farm_log(msg: str) -> None:

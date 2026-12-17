@@ -43,12 +43,9 @@ from janusx.assoc.workflow_model_packed import (
 )
 from janusx.pyBLUP.blup import BLUP
 from ._common.cli_args import (
-    add_common_device_arg,
-    add_common_out_arg,
     add_common_prefix_arg,
-    add_common_thread_arg,
-    add_common_verbose_arg,
-    apply_device_env,
+    add_common_runtime_args,
+    resolve_common_runtime,
 )
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.log import setup_logging
@@ -3195,15 +3192,20 @@ def build_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
             "matched to GCTA fastGWA-REML behavior (default: %(default)s)."
         ) if show_dev_help else argparse.SUPPRESS,
     )
-    add_common_out_arg(opt, default=".", help_profile="current_dir")
-    add_common_prefix_arg(opt, default=None, help_profile="inferred_input_filename")
-    add_common_thread_arg(
+    add_common_runtime_args(
         opt,
+        out=True,
+        out_default=".",
+        out_help_profile="current_dir",
+        thread=True,
         default_threads=detect_effective_threads(),
-        help_profile="default",
+        thread_help_profile="default",
+        device=True,
+        memory=True,
+        vram=True,
+        verbose=True,
     )
-    add_common_device_arg(opt)
-    add_common_verbose_arg(opt)
+    add_common_prefix_arg(opt, default=None, help_profile="inferred_input_filename")
     opt.add_argument(
         "-maxiter",
         "--maxiter",
@@ -3218,10 +3220,7 @@ def main(argv: list[str] | None = None) -> None:
     t0 = time.time()
     parser = build_parser(argv)
     args = parser.parse_args(argv)
-    try:
-        apply_device_env(getattr(args, "device", None))
-    except ValueError as ex:
-        parser.error(str(ex))
+    resolve_common_runtime(args, parser)
     if int(args.thread) <= 0:
         raise ValueError("-t/--thread must be a positive integer.")
     requested_threads = int(args.thread)

@@ -110,10 +110,9 @@ except Exception:
 from ._common.config_render import emit_cli_config_and_log
 from ._common.cli_args import (
     add_common_genotype_source_args,
-    add_common_out_arg,
     add_common_prefix_arg,
-    add_common_thread_arg,
-    add_common_verbose_arg,
+    add_common_runtime_args,
+    resolve_common_runtime,
 )
 from ._common.genoio import (
     GENOTYPE_TEXT_SUFFIXES,
@@ -2402,12 +2401,19 @@ def build_parser() -> CliArgumentParser:
     )
 
     opt = parser.add_argument_group("Optional Arguments")
-    add_common_thread_arg(
+    add_common_runtime_args(
         opt,
+        out=True,
+        out_default=".",
+        out_help_profile="converted_results",
+        thread=True,
         default_threads=detect_effective_threads(),
-        help_profile="packed_rust",
+        thread_help_profile="packed_rust",
+        thread_aliases=("--threads",),
+        memory=True,
+        verbose=True,
     )
-    opt.add_argument("--threads", dest="thread", type=int, help=argparse.SUPPRESS)
+    add_common_prefix_arg(opt, default=None, help_profile="input_basename")
     opt.add_argument(
         "-fmt",
         "--fmt",
@@ -2416,9 +2422,6 @@ def build_parser() -> CliArgumentParser:
         default="bfile",
         help="Output genotype format: bfile (BED), pfile (PGEN), vcf, hmp (.hmp.gz), txt, npy (default: bfile).",
     )
-    add_common_out_arg(opt, default=".", help_profile="converted_results")
-    add_common_prefix_arg(opt, default=None, help_profile="input_basename")
-    add_common_verbose_arg(opt)
     opt.add_argument(
         "-maf",
         "--maf",
@@ -2540,6 +2543,7 @@ def main() -> None:
     args, extras = parser.parse_known_args()
     if extras:
         parser.error("unrecognized arguments: " + " ".join(extras))
+    resolve_common_runtime(args, parser, apply_device=False)
     pgen_input = bool(getattr(args, "pfile", None))
     if not (0.0 <= float(args.maf) <= 0.5):
         parser.error("-maf must be within [0, 0.5].")

@@ -167,15 +167,15 @@ from janusx.script._common.config_render import (
     should_display_vram,
 )
 from janusx.script._common.cli_args import (
-    add_common_device_arg,
+    RAM_LIMIT_FLAG,
     add_common_genotype_source_args,
-    add_common_out_arg,
     add_common_pheno_arg,
     add_common_runtime_args,
-    add_common_thread_arg,
     add_common_trait_selector_args,
     add_common_variant_filter_args,
+    decode_budget_override_hint,
     dev_help_requested,
+    format_decode_budget_tightened_message,
     is_explicit_accelerator_device,
     parse_trait_selector_specs,
     resolve_common_runtime,
@@ -583,7 +583,7 @@ def _gs_route_budget_bytes(
 
     Strictly distinguishes ``None`` (memory undetectable -> fallback floor) from
     explicit ``0`` (budget/limit exhausted -> returns ``0``).
-    Controlled solely by host available memory and ``-mem-limit``/cgroup limits
+    Controlled solely by host available memory and ``-ram-limit``/cgroup limits
     (never capped by or falling back to ``-mem-decode``).
     """
     gib = float(1024**3)
@@ -611,7 +611,7 @@ def _gs_route_budget_bytes(
     else:
         source = "detected available" if detected else "provided available"
         if memory_limit_bytes is not None:
-            source += " constrained by -mem-limit/limit"
+            source += f" constrained by {RAM_LIMIT_FLAG}/limit"
         reason = f"{source} x0.95"
         budget = max(1, (int(effective_available) * 95) // 100)
 
@@ -20727,8 +20727,6 @@ def parse_args(argv: typing.Optional[list[str]] = None):
         geno_default=0.05,
         het_default=1.0,
     )
-    add_common_thread_arg(optional_group, default_threads=detect_effective_threads())
-    add_common_device_arg(optional_group)
     optional_group.add_argument(
         "-chains", "--chains",
         type=int,
@@ -20764,6 +20762,11 @@ def parse_args(argv: typing.Optional[list[str]] = None):
     )
     add_common_runtime_args(
         optional_group,
+        out=True,
+        out_default=".",
+        thread=True,
+        default_threads=detect_effective_threads(),
+        device=True,
         memory=True,
         vram=True,
         decode=True,
@@ -20771,10 +20774,11 @@ def parse_args(argv: typing.Optional[list[str]] = None):
         decode_dest="memory",
         decode_help_text=(
             "Advanced decode block memory budget in GB for packed/streamed BED "
-            "kernels in GS. Controls reusable single/double decode buffers; "
-            "overall process RAM and GPU VRAM ceilings are governed by "
-            "-mem-limit and -vram-limit."
+            "kernels in GS. Controls reusable single/double decode buffers."
         ),
+        decode_append_caps_note=True,
+        verbose=True,
+        verbose_help_text="Show advanced diagnostics and configuration details at the end of the report.",
         show_dev_help=show_dev_help,
     )
     optional_group.add_argument(
@@ -20804,21 +20808,11 @@ def parse_args(argv: typing.Optional[list[str]] = None):
         default=False,
         help=argparse.SUPPRESS,
     )
-    add_common_out_arg(
-        optional_group,
-        default=".",
-    )
     optional_group.add_argument(
         "-prefix", "--prefix",
         type=str,
         default=None,
         help=argparse.SUPPRESS,
-    )
-    optional_group.add_argument(
-        "-v", "--verbose",
-        action="store_true",
-        default=False,
-        help="Show advanced diagnostics and configuration details at the end of the report.",
     )
 
     args, extras = parser.parse_known_args(argv)
@@ -22651,7 +22645,7 @@ def _run_gs_pipeline_impl_body(
                 "GS decode memory auto: "
                 f"{float(args.memory):.2f} GB "
                 f"(reason: {str(auto_memory_reason).strip() or 'route-aware default'}). "
-                "Override with -mem-decode/--mem-decode (dev) or -mem-limit/--mem-limit."
+                + decode_budget_override_hint()
             )
             if bool(debug_mode):
                 logger.info(auto_memory_msg)
@@ -22668,9 +22662,8 @@ def _run_gs_pipeline_impl_body(
             if was_decode_capped:
                 args.memory = max(1.0 / 1024.0, float(capped_decode_gb))
                 logger.warning(
-                    "Requested -mem-decode %.2f GB exceeds effective host memory budget; tightened to %.2f GB.",
-                    requested_decode_gb,
-                    float(args.memory),
+                    "%s",
+                    format_decode_budget_tightened_message(requested_decode_gb, float(args.memory)),
                 )
         gs_route_budget_bytes, gs_route_budget_reason = _gs_route_budget_bytes(
             available_bytes=None,

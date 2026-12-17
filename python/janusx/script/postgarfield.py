@@ -33,10 +33,9 @@ from janusx.assoc.workflow import (
 )
 from janusx.assoc.workflow_ui import _rich_success
 from janusx.script._common.cli_args import (
-    add_common_out_arg,
     add_common_prefix_arg,
-    add_common_thread_arg,
-    add_common_verbose_arg,
+    add_common_runtime_args,
+    resolve_common_runtime,
 )
 from janusx.script._common.cli_core import (
     CliArgumentParser,
@@ -1089,12 +1088,20 @@ def main(argv: Optional[list[str]] = None) -> None:
         "-fmt", "--fmt", dest="format", type=str, default="png",
         help="Output figure format: pdf, png, svg, tif (default: %(default)s).",
     )
-    add_common_out_arg(optional_group, default=".", help_profile="plot_annotation")
+    add_common_runtime_args(
+        optional_group,
+        out=True,
+        out_default=".",
+        out_help_profile="plot_annotation",
+        thread=True,
+        default_threads=detect_effective_threads(),
+        memory=True,
+        verbose=True,
+    )
     add_common_prefix_arg(optional_group, default=None, help_profile="inferred_input")
-    add_common_thread_arg(optional_group, default_threads=detect_effective_threads())
-    add_common_verbose_arg(optional_group)
 
     args = parser.parse_args(argv)
+    resolve_common_runtime(args, parser, apply_device=False)
     args.anno_file = _resolve_postgwas_annotation_file(args)
     args._postgarfield_annotation_kind = _resolve_postgwas_annotation_kind(
         gff=getattr(args, "gff", None),

@@ -19,12 +19,11 @@ except Exception:
     jxrs = None
 
 from ._common.cli_args import (
+    add_common_prefix_arg,
     add_common_runtime_args,
     cap_working_budget_gb,
     resolve_common_runtime,
-    add_common_out_arg,
-    add_common_prefix_arg,
-    add_common_thread_arg,
+    validate_mem_decode_gb,
 )
 from ._common.config_render import emit_cli_config_and_log
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
@@ -442,18 +441,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Single-end or paired-end FASTQ(.gz/.zst) reads (1 or 2 files max) to count into one .jxk database.",
     )
 
-    add_common_thread_arg(common_group, default_threads=8, help_profile="default")
-    add_common_out_arg(common_group, default=".", help_profile="default")
-    add_common_prefix_arg(common_group, default=None, help_profile="first_input")
-    common_group.add_argument(
-        "-k",
-        "--kmer-len",
-        type=int,
-        default=19,
-        help=f"K-mer length (1..31, default: 19). For k > 31, use KFC ({KFC_URL}).",
-    )
     add_common_runtime_args(
         common_group,
+        out=True,
+        out_default=".",
+        out_help_profile="default",
+        thread=True,
+        default_threads=8,
+        thread_help_profile="default",
         memory=True,
         vram=False,
         decode=True,
@@ -464,6 +459,14 @@ def build_parser() -> argparse.ArgumentParser:
             "Advanced runtime spill memory budget in GB before spilling bucket runs to disk "
             "(default: %(default)s)."
         ),
+    )
+    add_common_prefix_arg(common_group, default=None, help_profile="first_input")
+    common_group.add_argument(
+        "-k",
+        "--kmer-len",
+        type=int,
+        default=19,
+        help=f"K-mer length (1..31, default: 19). For k > 31, use KFC ({KFC_URL}).",
     )
     common_group.add_argument(
         "-limit-mem",
@@ -533,8 +536,7 @@ def main() -> int:
     args = parser.parse_args()
     rt = resolve_common_runtime(args, parser, apply_device=False)
 
-    if float(args.limit_mem_gb) <= 0.0:
-        parser.error("-mem-decode/--mem-decode must be > 0 GB.")
+    validate_mem_decode_gb(float(args.limit_mem_gb), parser)
     eff_mem_gb, _capped = cap_working_budget_gb(
         float(args.limit_mem_gb),
         available_bytes=rt.available_host_bytes,

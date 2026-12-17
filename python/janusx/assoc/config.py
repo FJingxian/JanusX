@@ -6,6 +6,7 @@ from typing import Any, Iterable, Optional, Sequence
 import os
 import numpy as np
 from janusx._plink import detect_existing_plink_kind
+from janusx.script._common.cli_args import MEM_DECODE_FLAG
 
 
 def _normalize_path_text(path: str) -> str:
@@ -149,9 +150,9 @@ class AssociationConfig:
         argv.extend(["-maf", str(float(self.maf))])
         argv.extend(["-geno", str(float(self.geno))])
         argv.extend(["-het", str(float(self.het))])
-        argv.extend(["-mem-decode", str(float(self.memory))])
+        argv.extend([MEM_DECODE_FLAG, str(float(self.memory))])
         argv.extend(["-k", str(self.grm)])
-        argv.extend(["-q", str(int(self.qcov))])
+        argv.extend(["-pc", str(int(self.qcov))])
         if bool(self.snps_only):
             argv.append("-snps-only")
         if bool(self.noplot):

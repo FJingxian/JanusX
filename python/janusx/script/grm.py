@@ -44,13 +44,12 @@ from janusx.gfreader import (
 )
 from ._common.log import setup_logging
 from ._common.cli_args import (
-    add_common_device_arg,
     add_common_genotype_source_args,
-    add_common_out_arg,
     add_common_prefix_arg,
     add_common_runtime_args,
-    add_common_thread_arg,
     add_common_variant_filter_args,
+    decode_budget_override_hint,
+    format_decode_budget_tightened_message,
     resolve_common_runtime,
 )
 from ._common.config_render import emit_cli_config_and_log
@@ -2426,9 +2425,23 @@ def main(log: bool = True):
     # Optional arguments
     # ------------------------------------------------------------------
     optional_group = parser.add_argument_group("Optional Arguments")
-    add_common_thread_arg(optional_group, default_threads=detect_effective_threads())
-    add_common_device_arg(optional_group)
-    add_common_out_arg(optional_group, default=".", help_profile="current_dir")
+    add_common_runtime_args(
+        optional_group,
+        out=True,
+        out_default=".",
+        out_help_profile="current_dir",
+        thread=True,
+        default_threads=detect_effective_threads(),
+        device=True,
+        memory=True,
+        vram=True,
+        decode=True,
+        decode_default=None,
+        decode_dest="memory",
+        decode_help_text="Advanced decode block memory budget in GB for BED GRM kernels.",
+        decode_append_caps_note=True,
+        verbose=True,
+    )
     add_common_prefix_arg(optional_group, default=None, help_profile="inferred_input_filename")
     optional_group.add_argument(
         "-m", "--method", type=int, default=1,
@@ -2454,22 +2467,6 @@ def main(log: bool = True):
         maf_default=0.02,
         geno_default=0.05,
         het_default=1.0,
-    )
-    add_common_runtime_args(
-        optional_group,
-        memory=True,
-        vram=True,
-        decode=True,
-        decode_default=None,
-        decode_dest="memory",
-        decode_help_text=(
-            "Advanced decode block memory budget in GB for BED GRM kernels. "
-            "Overall RAM/VRAM caps are governed by -mem-limit and -vram-limit."
-        ),
-    )
-    optional_group.add_argument(
-        "-v", "--verbose", action="store_true", default=False,
-        help="Show advanced backend and thread diagnostics.",
     )
     optional_group.add_argument(
         "--stage-timing", action="store_true", default=False,
@@ -2621,9 +2618,8 @@ def main(log: bool = True):
         if was_decode_capped:
             args.memory = max(1.0 / 1024.0, float(capped_decode_gb))
             logger.warning(
-                "Requested -mem-decode %.2f GB exceeds effective host memory budget; tightened to %.2f GB.",
-                float(requested_decode_gb),
-                float(args.memory),
+                "%s",
+                format_decode_budget_tightened_message(float(requested_decode_gb), float(args.memory)),
             )
         else:
             args.memory = float(requested_decode_gb)
@@ -2888,7 +2884,7 @@ def main(log: bool = True):
                 "GRM decode memory auto: "
                 f"{float(args.memory):.2f} GB "
                 f"(reason: {str(auto_memory_reason).strip() or 'route-aware default'}). "
-                "Override with -mem-decode/--mem-decode (dev) or -mem-limit/--mem-limit."
+                + decode_budget_override_hint()
             ),
         )
     _flush_preconfig_successes()

@@ -29,12 +29,11 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from ._common.cli_args import (
+    add_common_prefix_arg,
     add_common_runtime_args,
     cap_working_budget_gb,
     resolve_common_runtime,
-    add_common_out_arg,
-    add_common_prefix_arg,
-    add_common_thread_arg,
+    validate_mem_decode_gb,
 )
 from ._common.log import (
     attach_worker_log_handler,
@@ -3864,8 +3863,7 @@ def _validate_postgwas_finemap_args(
     if not np.isfinite(purity_r2) or not 0.0 <= purity_r2 <= 1.0:
         parser.error("finemap-purity-r2 must be a finite number in [0, 1].")
     args.finemap_purity_r2 = purity_r2
-    if not np.isfinite(float(args.memory)) or float(args.memory) <= 0.0:
-        parser.error("-mem-decode must be a finite number > 0 (GB).")
+    validate_mem_decode_gb(float(args.memory), parser)
     args.finemap_memory_bytes = int(round(float(args.memory) * 1024**3))
 
 
@@ -16637,7 +16635,16 @@ def main(argv: Optional[list[str]] = None):
         "-fmt", "--fmt", dest="format", type=str, default="png",
         help="Output figure format: pdf, png, svg, tif (default: %(default)s).",
     )
-    add_common_out_arg(common_group, default=".", help_profile="plot_annotation")
+    add_common_runtime_args(
+        common_group,
+        out=True,
+        out_default=".",
+        out_help_profile="plot_annotation",
+        thread=True,
+        default_threads=detect_effective_threads(),
+        thread_help_profile="default",
+        memory=False,
+    )
     add_common_prefix_arg(
         common_group,
         default=None,
@@ -16647,16 +16654,9 @@ def main(argv: Optional[list[str]] = None):
             "The same prefix is also used for the run log stem."
         ),
     )
-    add_common_thread_arg(
-        common_group,
-        default_threads=detect_effective_threads(),
-        help_profile="default",
-    )
 
     args = parser.parse_args(argv)
     rt = resolve_common_runtime(args, parser, apply_device=False)
-    if rt.available_host_bytes == 0:
-        parser.error("Available host memory budget is exhausted under -mem-limit.")
     if getattr(args, "memory", None) is not None and float(args.memory) > 0.0:
         eff_mem_gb, _capped = cap_working_budget_gb(
             float(args.memory),

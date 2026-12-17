@@ -65,12 +65,9 @@ from janusx.gfreader import (
 )
 from ._common.log import setup_logging
 from ._common.cli_args import (
-    add_common_device_arg,
     add_common_genotype_source_args,
-    add_common_out_arg,
     add_common_prefix_arg,
     add_common_runtime_args,
-    add_common_thread_arg,
     add_common_variant_filter_args,
     resolve_common_runtime,
 )
@@ -1175,7 +1172,22 @@ def main(log: bool = True):
 
     # ------------------------- Optional arguments -------------------------
     optional_group = parser.add_argument_group("Optional Arguments")
-    add_common_out_arg(optional_group, default=".", help_profile="pca_results")
+    add_common_runtime_args(
+        optional_group,
+        out=True,
+        out_default=".",
+        out_help_profile="pca_results",
+        thread=True,
+        default_threads=detect_effective_threads(),
+        device=True,
+        memory=True,
+        vram=True,
+        decode=True,
+        decode_default=DEFAULT_BED_MEMORY_GB,
+        decode_help_text="Advanced decode block memory budget in GB for PCA BED/GRM kernels.",
+        decode_append_caps_note=True,
+        verbose=True,
+    )
     add_common_prefix_arg(
         optional_group,
         default=None,
@@ -1192,23 +1204,6 @@ def main(log: bool = True):
         maf_default=0.02,
         geno_default=0.05,
     )
-    add_common_runtime_args(
-        optional_group,
-        memory=True,
-        vram=True,
-        decode=True,
-        decode_default=DEFAULT_BED_MEMORY_GB,
-        decode_help_text=(
-            "Advanced decode block memory budget in GB for PCA BED/GRM kernels. "
-            "Overall RAM/VRAM caps are governed by -mem-limit and -vram-limit."
-        ),
-    )
-    optional_group.add_argument(
-        "-v", "--verbose", action="store_true", default=False,
-        help="Show advanced backend and thread diagnostics.",
-    )
-    add_common_thread_arg(optional_group, default_threads=detect_effective_threads())
-    add_common_device_arg(optional_group)
     optional_group.add_argument(
         "-plot", "--plot", action="store_true", default=False,
         help="Generate 2D scatter plots for PC1 vs PC2 and PC1 vs PC3 "

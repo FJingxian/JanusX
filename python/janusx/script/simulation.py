@@ -37,10 +37,10 @@ from janusx.janusx import g2p_simulate
 from ._common.cli_args import (
     add_common_genotype_source_args,
     add_common_grm_file_arg,
-    add_common_out_arg,
     add_common_prefix_arg,
+    add_common_runtime_args,
     add_common_variant_filter_args,
-    add_common_verbose_arg,
+    resolve_common_runtime,
 )
 from ._common.config_render import emit_cli_config_and_log
 from ._common.genocache import configure_genotype_cache_from_out
@@ -1772,9 +1772,14 @@ def build_parser() -> argparse.ArgumentParser:
     geno_group = required_group.add_mutually_exclusive_group(required=True)
     add_common_genotype_source_args(geno_group, include_file=True, help_profile="default")
 
-    add_common_out_arg(optional_group, default=".")
+    add_common_runtime_args(
+        optional_group,
+        out=True,
+        out_default=".",
+        memory=True,
+        verbose=True,
+    )
     add_common_prefix_arg(optional_group, default=None)
-    add_common_verbose_arg(optional_group)
     add_common_grm_file_arg(
         optional_group,
         default=None,
@@ -1966,7 +1971,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    resolve_common_runtime(args, parser, apply_device=False)
 
     gfile, prefix = determine_genotype_source(args)
     out_dir, outprefix, outstem = apply_output_prefix_compat(args, prefix, argv=argv)

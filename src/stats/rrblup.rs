@@ -2234,6 +2234,310 @@ pub(crate) fn row_2bit_tile_axpy_soa_dispatch(
     }
 }
 
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn row_2bit_tile_axpy_soa_masked_scalar_const_k<const K: usize>(
+    row_tile: &[u8],
+    scale: &[f32],
+    v_lut: &[f32; 4],
+    mask: &[f32],
+    u_soa: &mut [f32],
+    s_len: usize,
+) {
+    debug_assert_eq!(s_len, row_tile.len() * 4);
+    debug_assert_eq!(mask.len(), s_len);
+    debug_assert!(u_soa.len() >= K * s_len);
+    debug_assert!(scale.len() >= K);
+    let lut = *v_lut;
+    let mut sc = [0.0_f32; K];
+    sc.copy_from_slice(&scale[..K]);
+    for (b, &byte_u8) in row_tile.iter().enumerate() {
+        let byte = byte_u8 as usize;
+        let s = b * 4;
+        let m = &mask[s..s + 4];
+        let v0 = lut[byte & 3] * m[0];
+        let v1 = lut[(byte >> 2) & 3] * m[1];
+        let v2 = lut[(byte >> 4) & 3] * m[2];
+        let v3 = lut[byte >> 6] * m[3];
+        for c in 0..K {
+            let s_c = sc[c];
+            let u = &mut u_soa[c * s_len + s..c * s_len + s + 4];
+            u[0] += s_c * v0;
+            u[1] += s_c * v1;
+            u[2] += s_c * v2;
+            u[3] += s_c * v3;
+        }
+    }
+}
+
+#[inline]
+fn row_2bit_tile_axpy_soa_masked_scalar_dyn_k(
+    row_tile: &[u8],
+    scale: &[f32],
+    v_lut: &[f32; 4],
+    mask: &[f32],
+    u_soa: &mut [f32],
+    s_len: usize,
+    k_act: usize,
+) {
+    debug_assert_eq!(s_len, row_tile.len() * 4);
+    debug_assert_eq!(mask.len(), s_len);
+    let lut = *v_lut;
+    for c in 0..k_act {
+        let s_c = scale[c];
+        if s_c == 0.0_f32 {
+            continue;
+        }
+        let tv = [s_c * lut[0], 0.0_f32, s_c * lut[2], s_c * lut[3]];
+        let u_col = &mut u_soa[c * s_len..(c + 1) * s_len];
+        for (b, &byte_u8) in row_tile.iter().enumerate() {
+            let byte = byte_u8 as usize;
+            let s = b * 4;
+            u_col[s] += tv[byte & 3] * mask[s];
+            u_col[s + 1] += tv[(byte >> 2) & 3] * mask[s + 1];
+            u_col[s + 2] += tv[(byte >> 4) & 3] * mask[s + 2];
+            u_col[s + 3] += tv[byte >> 6] * mask[s + 3];
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn row_2bit_tile_axpy_soa_masked_avx2_const_k<const K: usize>(
+    row_tile: &[u8],
+    scale: &[f32],
+    v_lut: &[f32; 4],
+    mask: &[f32],
+    u_soa: &mut [f32],
+    s_len: usize,
+) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(s_len, row_tile.len() * 4);
+    debug_assert_eq!(mask.len(), s_len);
+    let lut = *v_lut;
+    let mut sc_vec = [_mm256_setzero_ps(); K];
+    for c in 0..K {
+        sc_vec[c] = _mm256_set1_ps(*scale.get_unchecked(c));
+    }
+    let u_base = u_soa.as_mut_ptr();
+    let m_base = mask.as_ptr();
+    let pairs = row_tile.len() / 2;
+    for p in 0..pairs {
+        let b0 = *row_tile.get_unchecked(p * 2) as usize;
+        let b1 = *row_tile.get_unchecked(p * 2 + 1) as usize;
+        let vals = [
+            lut[b0 & 3],
+            lut[(b0 >> 2) & 3],
+            lut[(b0 >> 4) & 3],
+            lut[b0 >> 6],
+            lut[b1 & 3],
+            lut[(b1 >> 2) & 3],
+            lut[(b1 >> 4) & 3],
+            lut[b1 >> 6],
+        ];
+        let s = p * 8;
+        let v_vec = _mm256_mul_ps(_mm256_loadu_ps(vals.as_ptr()), _mm256_loadu_ps(m_base.add(s)));
+        for c in 0..K {
+            let up = u_base.add(c * s_len + s);
+            let u_vec = _mm256_loadu_ps(up);
+            let res = _mm256_fmadd_ps(v_vec, sc_vec[c], u_vec);
+            _mm256_storeu_ps(up, res);
+        }
+    }
+    if row_tile.len() & 1 == 1 {
+        let b = row_tile.len() - 1;
+        let byte = *row_tile.get_unchecked(b) as usize;
+        let s = b * 4;
+        let mp = m_base.add(s);
+        let v0 = lut[byte & 3] * *mp;
+        let v1 = lut[(byte >> 2) & 3] * *mp.add(1);
+        let v2 = lut[(byte >> 4) & 3] * *mp.add(2);
+        let v3 = lut[byte >> 6] * *mp.add(3);
+        for c in 0..K {
+            let sc = *scale.get_unchecked(c);
+            let up = u_base.add(c * s_len + s);
+            *up += sc * v0;
+            *up.add(1) += sc * v1;
+            *up.add(2) += sc * v2;
+            *up.add(3) += sc * v3;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn row_2bit_tile_axpy_soa_masked_neon_const_k<const K: usize>(
+    row_tile: &[u8],
+    scale: &[f32],
+    v_lut: &[f32; 4],
+    mask: &[f32],
+    u_soa: &mut [f32],
+    s_len: usize,
+) {
+    use std::arch::aarch64::*;
+    debug_assert_eq!(s_len, row_tile.len() * 4);
+    debug_assert_eq!(mask.len(), s_len);
+    debug_assert!(u_soa.len() >= K * s_len);
+    debug_assert!(scale.len() >= K);
+    let lut_bytes = vreinterpretq_u8_f32(vld1q_f32(v_lut.as_ptr()));
+    let mut sc_vec = [vdupq_n_f32(0.0); K];
+    for c in 0..K {
+        sc_vec[c] = vdupq_n_f32(*scale.get_unchecked(c));
+    }
+    let u_base = u_soa.as_mut_ptr();
+    let m_base = mask.as_ptr();
+    let pairs = row_tile.len() / 2;
+    for p in 0..pairs {
+        let b0 = *row_tile.get_unchecked(p * 2) as usize;
+        let b1 = *row_tile.get_unchecked(p * 2 + 1) as usize;
+        let idx0 = vld1q_u8(BED2BIT_NEON_TBL_IDX.get_unchecked(b0).as_ptr());
+        let idx1 = vld1q_u8(BED2BIT_NEON_TBL_IDX.get_unchecked(b1).as_ptr());
+        let s = p * 8;
+        let mp = m_base.add(s);
+        let m0 = vld1q_f32(mp);
+        let m1 = vld1q_f32(mp.add(4));
+        let v0 = vmulq_f32(vreinterpretq_f32_u8(vqtbl1q_u8(lut_bytes, idx0)), m0);
+        let v1 = vmulq_f32(vreinterpretq_f32_u8(vqtbl1q_u8(lut_bytes, idx1)), m1);
+        for c in 0..K {
+            let up = u_base.add(c * s_len + s);
+            let u0 = vld1q_f32(up);
+            let u1 = vld1q_f32(up.add(4));
+            vst1q_f32(up, vfmaq_f32(u0, v0, sc_vec[c]));
+            vst1q_f32(up.add(4), vfmaq_f32(u1, v1, sc_vec[c]));
+        }
+    }
+    if row_tile.len() & 1 == 1 {
+        let b = row_tile.len() - 1;
+        let byte = *row_tile.get_unchecked(b) as usize;
+        let idx = vld1q_u8(BED2BIT_NEON_TBL_IDX.get_unchecked(byte).as_ptr());
+        let s = b * 4;
+        let m_vec = vld1q_f32(m_base.add(s));
+        let v_vec = vmulq_f32(vreinterpretq_f32_u8(vqtbl1q_u8(lut_bytes, idx)), m_vec);
+        for c in 0..K {
+            let up = u_base.add(c * s_len + s);
+            let u_vec = vld1q_f32(up);
+            vst1q_f32(up, vfmaq_f32(u_vec, v_vec, sc_vec[c]));
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn row_2bit_tile_axpy_soa_masked_dispatch(
+    row_tile: &[u8],
+    scale: &[f32],
+    v_lut: &[f32; 4],
+    mask: &[f32],
+    u_soa: &mut [f32],
+    s_len: usize,
+    k_act: usize,
+    use_avx2: bool,
+) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = use_avx2;
+        unsafe {
+            match k_act {
+                1 => row_2bit_tile_axpy_soa_masked_neon_const_k::<1>(
+                    row_tile, scale, v_lut, mask, u_soa, s_len,
+                ),
+                2 => row_2bit_tile_axpy_soa_masked_neon_const_k::<2>(
+                    row_tile, scale, v_lut, mask, u_soa, s_len,
+                ),
+                3 => row_2bit_tile_axpy_soa_masked_neon_const_k::<3>(
+                    row_tile, scale, v_lut, mask, u_soa, s_len,
+                ),
+                4 => row_2bit_tile_axpy_soa_masked_neon_const_k::<4>(
+                    row_tile, scale, v_lut, mask, u_soa, s_len,
+                ),
+                5 => row_2bit_tile_axpy_soa_masked_neon_const_k::<5>(
+                    row_tile, scale, v_lut, mask, u_soa, s_len,
+                ),
+                6 => row_2bit_tile_axpy_soa_masked_neon_const_k::<6>(
+                    row_tile, scale, v_lut, mask, u_soa, s_len,
+                ),
+                7 => row_2bit_tile_axpy_soa_masked_neon_const_k::<7>(
+                    row_tile, scale, v_lut, mask, u_soa, s_len,
+                ),
+                8 => row_2bit_tile_axpy_soa_masked_neon_const_k::<8>(
+                    row_tile, scale, v_lut, mask, u_soa, s_len,
+                ),
+                _ => row_2bit_tile_axpy_soa_masked_scalar_dyn_k(
+                    row_tile, scale, v_lut, mask, u_soa, s_len, k_act,
+                ),
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            unsafe {
+                match k_act {
+                    1 => row_2bit_tile_axpy_soa_masked_avx2_const_k::<1>(
+                        row_tile, scale, v_lut, mask, u_soa, s_len,
+                    ),
+                    2 => row_2bit_tile_axpy_soa_masked_avx2_const_k::<2>(
+                        row_tile, scale, v_lut, mask, u_soa, s_len,
+                    ),
+                    3 => row_2bit_tile_axpy_soa_masked_avx2_const_k::<3>(
+                        row_tile, scale, v_lut, mask, u_soa, s_len,
+                    ),
+                    4 => row_2bit_tile_axpy_soa_masked_avx2_const_k::<4>(
+                        row_tile, scale, v_lut, mask, u_soa, s_len,
+                    ),
+                    5 => row_2bit_tile_axpy_soa_masked_avx2_const_k::<5>(
+                        row_tile, scale, v_lut, mask, u_soa, s_len,
+                    ),
+                    6 => row_2bit_tile_axpy_soa_masked_avx2_const_k::<6>(
+                        row_tile, scale, v_lut, mask, u_soa, s_len,
+                    ),
+                    7 => row_2bit_tile_axpy_soa_masked_avx2_const_k::<7>(
+                        row_tile, scale, v_lut, mask, u_soa, s_len,
+                    ),
+                    8 => row_2bit_tile_axpy_soa_masked_avx2_const_k::<8>(
+                        row_tile, scale, v_lut, mask, u_soa, s_len,
+                    ),
+                    _ => row_2bit_tile_axpy_soa_masked_scalar_dyn_k(
+                        row_tile, scale, v_lut, mask, u_soa, s_len, k_act,
+                    ),
+                }
+            }
+            return;
+        }
+        let _ = use_avx2;
+        match k_act {
+            1 => row_2bit_tile_axpy_soa_masked_scalar_const_k::<1>(
+                row_tile, scale, v_lut, mask, u_soa, s_len,
+            ),
+            2 => row_2bit_tile_axpy_soa_masked_scalar_const_k::<2>(
+                row_tile, scale, v_lut, mask, u_soa, s_len,
+            ),
+            3 => row_2bit_tile_axpy_soa_masked_scalar_const_k::<3>(
+                row_tile, scale, v_lut, mask, u_soa, s_len,
+            ),
+            4 => row_2bit_tile_axpy_soa_masked_scalar_const_k::<4>(
+                row_tile, scale, v_lut, mask, u_soa, s_len,
+            ),
+            5 => row_2bit_tile_axpy_soa_masked_scalar_const_k::<5>(
+                row_tile, scale, v_lut, mask, u_soa, s_len,
+            ),
+            6 => row_2bit_tile_axpy_soa_masked_scalar_const_k::<6>(
+                row_tile, scale, v_lut, mask, u_soa, s_len,
+            ),
+            7 => row_2bit_tile_axpy_soa_masked_scalar_const_k::<7>(
+                row_tile, scale, v_lut, mask, u_soa, s_len,
+            ),
+            8 => row_2bit_tile_axpy_soa_masked_scalar_const_k::<8>(
+                row_tile, scale, v_lut, mask, u_soa, s_len,
+            ),
+            _ => row_2bit_tile_axpy_soa_masked_scalar_dyn_k(
+                row_tile, scale, v_lut, mask, u_soa, s_len, k_act,
+            ),
+        }
+    }
+}
+
 /// Applies `U += Z_chunk^T (Z_chunk * Q)` directly on 2-bit packed genotype rows for `k_act`
 /// active RHS columns (`Q` and `U` laid out row-major as `padded_n x k_act`).
 ///
@@ -10117,8 +10421,8 @@ fn vec_dot_f32_f64(a: &[f32], b: &[f32]) -> f64 {
         .sum()
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
 fn solve_single_batch_task_fallback(
     prefix: &str,
     n_samples: usize,
@@ -10415,8 +10719,8 @@ fn accumulate_batch_tail_ss_chunk(
 /// fused sweep per PCG iteration (with active-column shrinking as individual folds/traits
 /// converge), capturing iter-0 `sum_ss` during the first sweep and recovering marker effects
 /// and test predictions for all columns in a single batched pass.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
 fn rrblup_dual_fused_pcg_cpu_batch_solve(
     prefix: &str,
     n_samples: usize,
@@ -11494,8 +11798,8 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve_with_meta(
     Ok((all_results, exec_meta))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
 fn rrblup_dual_fused_pcg_batch_solve(
     prefix: &str,
     n_samples: usize,
@@ -11583,8 +11887,8 @@ fn rrblup_dual_fused_pcg_batch_solve_with_meta(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
 fn rrblup_dual_fused_pcg_batch_solve_with_cap(
     prefix: &str,
     n_samples: usize,

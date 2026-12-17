@@ -67,7 +67,10 @@ use crate::blas::{
 };
 use crate::decode::decode_prepared_additive_block_packed_f32;
 use crate::gload::WindowedBedMatrix;
-use crate::rrblup::{row_2bit_tile_axpy_soa_dispatch, row_2bit_tile_dot_soa_dispatch};
+use crate::rrblup::{
+    row_2bit_tile_axpy_soa_dispatch, row_2bit_tile_axpy_soa_masked_dispatch,
+    row_2bit_tile_dot_soa_dispatch,
+};
 use crate::stats_common::{get_cached_pool, parse_index_vec_i64_value_error};
 
 /// Dense marker input held for the duration of a native sampler call.
@@ -2232,6 +2235,52 @@ pub(crate) fn recompute_residual_backend_multi_f64<B: BayesMarkerBackend>(
             r[i] = y[i] - xa;
         }
     }
+    if let Some(spec) = backend.fused_2bit_spec() {
+        return backend.for_each_packed_2bit_block(|st, ed, packed_block, bps| {
+            let br = ed - st;
+            let full_bytes = n / 4;
+            let tail_start = full_bytes * 4;
+            for off in 0..br {
+                let j = st + off;
+                if chains.iter().all(|(_alpha, beta, _r)| beta[j] == 0.0) {
+                    continue;
+                }
+                let row_bytes = &packed_block[off * bps..(off + 1) * bps];
+                let lut = &spec.luts[j];
+                let v0 = lut[0] as f64;
+                let v1 = lut[1] as f64;
+                let v2 = lut[2] as f64;
+                let v3 = lut[3] as f64;
+                for (_alpha, beta, r) in chains.iter_mut() {
+                    let bj = beta[j];
+                    if bj == 0.0 {
+                        continue;
+                    }
+                    let lut_b = [v0 * bj, v1 * bj, v2 * bj, v3 * bj];
+                    if spec.full_sample_fast {
+                        for (b, &byte_u8) in row_bytes[..full_bytes].iter().enumerate() {
+                            let byte = byte_u8 as usize;
+                            let base = b * 4;
+                            r[base] -= lut_b[byte & 3];
+                            r[base + 1] -= lut_b[(byte >> 2) & 3];
+                            r[base + 2] -= lut_b[(byte >> 4) & 3];
+                            r[base + 3] -= lut_b[byte >> 6];
+                        }
+                        for i in tail_start..n {
+                            let code = ((row_bytes[i >> 2] >> ((i & 3) << 1)) & 3) as usize;
+                            r[i] -= lut_b[code];
+                        }
+                    } else {
+                        for (i, &s) in spec.sample_indices.iter().enumerate() {
+                            let code = ((row_bytes[s >> 2] >> ((s & 3) << 1)) & 3) as usize;
+                            r[i] -= lut_b[code];
+                        }
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
     backend.for_each_block(|st, ed, m_block| {
         let br = ed - st;
         for off in 0..br {
@@ -2870,6 +2919,7 @@ pub(crate) fn bayes_2bit_axpy_single(
         return;
     }
     let padded_n = spec.padded_n;
+    let use_mask = !spec.full_sample_fast && !spec.train_mask.is_empty();
     if let Some(pool) = shard_pool {
         let threads = pool.current_num_threads();
         if threads > 1 && row_bytes.len() >= threads * 4 {
@@ -2878,7 +2928,6 @@ pub(crate) fn bayes_2bit_axpy_single(
             let shard_bytes = bps.div_ceil(n_shards);
             let shard_samples = shard_bytes * 4;
             let scale_arr = [scale];
-            let use_mask = !spec.full_sample_fast && !spec.train_mask.is_empty();
             pool.install(|| {
                 padded_residual
                     .par_chunks_mut(shard_samples)
@@ -2891,25 +2940,32 @@ pub(crate) fn bayes_2bit_axpy_single(
                         }
                         let s0 = b0 * 4;
                         let s1 = b1 * 4;
-                        row_2bit_tile_axpy_soa_dispatch(
-                            &row_bytes[b0..b1],
-                            &scale_arr,
-                            lut,
-                            chunk,
-                            s1 - s0,
-                            1,
-                            use_avx2,
-                        );
-                        if spec.full_sample_fast {
-                            if s1 > spec.n_samples_total {
+                        if use_mask {
+                            row_2bit_tile_axpy_soa_masked_dispatch(
+                                &row_bytes[b0..b1],
+                                &scale_arr,
+                                lut,
+                                &spec.train_mask[s0..s1],
+                                chunk,
+                                s1 - s0,
+                                1,
+                                use_avx2,
+                            );
+                        } else {
+                            row_2bit_tile_axpy_soa_dispatch(
+                                &row_bytes[b0..b1],
+                                &scale_arr,
+                                lut,
+                                chunk,
+                                s1 - s0,
+                                1,
+                                use_avx2,
+                            );
+                            if spec.full_sample_fast && s1 > spec.n_samples_total {
                                 let local_start = spec.n_samples_total.saturating_sub(s0);
                                 for slot in &mut chunk[local_start..] {
                                     *slot = 0.0_f32;
                                 }
-                            }
-                        } else if use_mask {
-                            for (slot, &m) in chunk.iter_mut().zip(spec.train_mask[s0..s1].iter()) {
-                                *slot *= m;
                             }
                         }
                     });
@@ -2921,16 +2977,29 @@ pub(crate) fn bayes_2bit_axpy_single(
         }
     }
     let scale_arr = [scale];
-    row_2bit_tile_axpy_soa_dispatch(
-        row_bytes,
-        &scale_arr,
-        lut,
-        padded_residual,
-        padded_n,
-        1,
-        use_avx2,
-    );
-    spec.zero_non_train(padded_residual);
+    if use_mask {
+        row_2bit_tile_axpy_soa_masked_dispatch(
+            row_bytes,
+            &scale_arr,
+            lut,
+            &spec.train_mask,
+            padded_residual,
+            padded_n,
+            1,
+            use_avx2,
+        );
+    } else {
+        row_2bit_tile_axpy_soa_dispatch(
+            row_bytes,
+            &scale_arr,
+            lut,
+            padded_residual,
+            padded_n,
+            1,
+            use_avx2,
+        );
+        spec.zero_non_train(padded_residual);
+    }
 }
 
 pub(crate) fn compute_x2_mean_x_2bit<B: BayesMarkerBackend>(
@@ -3015,25 +3084,54 @@ pub(crate) fn bayes_2bit_axpy_multi_col(
     if nz_count == 0 {
         return;
     }
+    let use_mask = !spec.full_sample_fast && !spec.train_mask.is_empty();
     if nz_count == 1 {
         let scale = [scales[last_nz]];
         let res_slice = &mut r_soa_slice[last_nz * padded_n..(last_nz + 1) * padded_n];
-        row_2bit_tile_axpy_soa_dispatch(packed_row, &scale, lut, res_slice, padded_n, 1, use_avx2);
-        spec.zero_non_train(res_slice);
+        if use_mask {
+            row_2bit_tile_axpy_soa_masked_dispatch(
+                packed_row,
+                &scale,
+                lut,
+                &spec.train_mask,
+                res_slice,
+                padded_n,
+                1,
+                use_avx2,
+            );
+        } else {
+            row_2bit_tile_axpy_soa_dispatch(
+                packed_row, &scale, lut, res_slice, padded_n, 1, use_avx2,
+            );
+            spec.zero_non_train(res_slice);
+        }
         return;
     }
-    row_2bit_tile_axpy_soa_dispatch(
-        packed_row,
-        &scales[..c_len],
-        lut,
-        r_soa_slice,
-        padded_n,
-        c_len,
-        use_avx2,
-    );
-    for local_c in 0..c_len {
-        if scales[local_c] != 0.0_f32 {
-            spec.zero_non_train(&mut r_soa_slice[local_c * padded_n..(local_c + 1) * padded_n]);
+    if use_mask {
+        row_2bit_tile_axpy_soa_masked_dispatch(
+            packed_row,
+            &scales[..c_len],
+            lut,
+            &spec.train_mask,
+            r_soa_slice,
+            padded_n,
+            c_len,
+            use_avx2,
+        );
+    } else {
+        row_2bit_tile_axpy_soa_dispatch(
+            packed_row,
+            &scales[..c_len],
+            lut,
+            r_soa_slice,
+            padded_n,
+            c_len,
+            use_avx2,
+        );
+        for local_c in 0..c_len {
+            if scales[local_c] != 0.0_f32 {
+                spec.zero_non_train(&mut r_soa_slice[local_c * padded_n..(local_c + 1) * padded_n]);
+            }
         }
     }
 }
@@ -11984,6 +12082,174 @@ mod backend_tests {
                     ref_c.8[j],
                     fused_c.8[j]
                 );
+            }
+        }
+        std::env::remove_var("JX_BAYES_FUSED_2BIT");
+    }
+
+    #[test]
+    fn row_2bit_tile_axpy_soa_masked_matches_unmasked_plus_mask() {
+        use crate::rrblup::{
+            row_2bit_tile_axpy_soa_dispatch, row_2bit_tile_axpy_soa_masked_dispatch,
+        };
+        let lut = [-0.73_f32, 0.0_f32, 0.19_f32, 1.11_f32];
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
+
+        for n_bytes in [5usize, 6usize] {
+            let s_len = n_bytes * 4;
+            let row_tile: Vec<u8> = (0..n_bytes)
+                .map(|b| ((b * 37 + 13) & 0xff) as u8)
+                .collect();
+            let mask: Vec<f32> = (0..s_len)
+                .map(|s| if s % 5 == 1 || s >= s_len - 2 { 0.0_f32 } else { 1.0_f32 })
+                .collect();
+            for k_act in [1usize, 3, 4, 9] {
+                let scales: Vec<f32> = (0..k_act)
+                    .map(|c| if c == 2 { 0.0_f32 } else { (c as f32 + 1.0) * 0.27 - 0.8 })
+                    .collect();
+                let mut base = vec![0.0_f32; k_act * s_len];
+                for c in 0..k_act {
+                    for s in 0..s_len {
+                        if mask[s] != 0.0_f32 {
+                            base[c * s_len + s] = ((c * 19 + s * 7) as f32 * 0.031).sin();
+                        }
+                    }
+                }
+                let mut u_ref = base.clone();
+                row_2bit_tile_axpy_soa_dispatch(
+                    &row_tile, &scales, &lut, &mut u_ref, s_len, k_act, use_avx2,
+                );
+                for c in 0..k_act {
+                    for s in 0..s_len {
+                        u_ref[c * s_len + s] *= mask[s];
+                    }
+                }
+                let mut u_masked = base;
+                row_2bit_tile_axpy_soa_masked_dispatch(
+                    &row_tile, &scales, &lut, &mask, &mut u_masked, s_len, k_act, use_avx2,
+                );
+                for c in 0..k_act {
+                    for s in 0..s_len {
+                        let idx = c * s_len + s;
+                        if mask[s] == 0.0_f32 {
+                            assert_eq!(
+                                u_masked[idx], 0.0_f32,
+                                "non-train slot not zero (n_bytes={n_bytes}, k_act={k_act}, c={c}, s={s})"
+                            );
+                        } else {
+                            assert!(
+                                (u_ref[idx] - u_masked[idx]).abs() < 1e-6,
+                                "masked AXPY mismatch (n_bytes={n_bytes}, k_act={k_act}, c={c}, s={s}): ref={} masked={}",
+                                u_ref[idx],
+                                u_masked[idx]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recompute_residual_2bit_direct_matches_f32_reference() {
+        let _guard = super::BAYES_FUSED_2BIT_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let n_total = 37usize;
+        let p = 24usize;
+        let bps = n_total.div_ceil(4);
+        let mut packed = vec![0u8; p * bps];
+        for j in 0..p {
+            for b in 0..bps {
+                packed[j * bps + b] = ((j * 53 + b * 29 + 7) & 0xff) as u8;
+            }
+        }
+        let row_flip: Vec<bool> = (0..p).map(|j| j % 3 == 0).collect();
+        let row_mean: Vec<f32> = (0..p).map(|j| 0.35 + (j % 5) as f32 * 0.17).collect();
+        let row_inv_sd: Vec<f32> = (0..p).map(|j| 0.8 + (j % 4) as f32 * 0.25).collect();
+
+        let full_idx: Vec<usize> = (0..n_total).collect();
+        let cv_idx: Vec<usize> = (0..n_total).filter(|i| i % 4 != 2).collect();
+
+        for (is_full, sample_idx) in [(true, &full_idx), (false, &cv_idx)] {
+            let n_sub = sample_idx.len();
+            let q = 2usize;
+            let y: Vec<f64> = (0..n_sub).map(|i| (i as f64 * 0.23).sin() * 2.0 + 1.5).collect();
+            let mut x = vec![0.0_f64; n_sub * q];
+            for i in 0..n_sub {
+                x[i * q] = 1.0;
+                x[i * q + 1] = (i as f64 - n_sub as f64 * 0.5) * 0.05;
+            }
+            let alphas = [vec![0.4, -0.2], vec![-0.1, 0.35], vec![0.0, 0.15]];
+            let betas: Vec<Vec<f64>> = (0..3)
+                .map(|c| {
+                    (0..p)
+                        .map(|j| {
+                            if (j + c) % 3 == 0 {
+                                0.0
+                            } else {
+                                ((j * 7 + c * 11) as f64 * 0.13).cos() * 0.3
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+
+            let run = |fused: bool| -> Vec<Vec<f64>> {
+                std::env::set_var("JX_BAYES_FUSED_2BIT", if fused { "1" } else { "0" });
+                let mut src = BayesPackedSource::Resident {
+                    packed_flat: &packed,
+                    bytes_per_snp: bps,
+                };
+                let mut backend = PackedBayesBackend::new(
+                    &mut src,
+                    n_total,
+                    p,
+                    &row_flip,
+                    &row_mean,
+                    &row_inv_sd,
+                    None,
+                    sample_idx,
+                    Some(8),
+                    None,
+                )
+                .expect("packed backend");
+                assert_eq!(backend.fused_2bit_spec().is_some(), fused);
+                let mut r0 = vec![0.0_f64; n_sub];
+                let mut r1 = vec![0.0_f64; n_sub];
+                let mut r2 = vec![0.0_f64; n_sub];
+                {
+                    let mut chains: [(&[f64], &[f64], &mut [f64]); 3] = [
+                        (&alphas[0], &betas[0], &mut r0),
+                        (&alphas[1], &betas[1], &mut r1),
+                        (&alphas[2], &betas[2], &mut r2),
+                    ];
+                    super::recompute_residual_backend_multi_f64(
+                        &y,
+                        &x,
+                        q,
+                        &mut backend,
+                        &mut chains,
+                    )
+                    .expect("recompute residual");
+                }
+                vec![r0, r1, r2]
+            };
+
+            let ref_r = run(false);
+            let direct_r = run(true);
+            for c in 0..3 {
+                for i in 0..n_sub {
+                    assert!(
+                        (ref_r[c][i] - direct_r[c][i]).abs() < 1e-12,
+                        "recompute_residual mismatch (is_full={is_full}, chain={c}, i={i}): ref={} direct={}",
+                        ref_r[c][i],
+                        direct_r[c][i]
+                    );
+                }
             }
         }
         std::env::remove_var("JX_BAYES_FUSED_2BIT");

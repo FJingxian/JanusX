@@ -355,15 +355,24 @@ fn py_usize_item(py: Python<'_>, value: usize) -> Py<PyAny> {
     PyInt::new(py, value as u64).into_any().unbind()
 }
 
-/// Resolve the native multi-chain budget. Chains are capped at half of the
-/// requested worker budget so marker decoding/BLAS work still has room to run;
-/// a one-thread caller always gets one chain.
-pub(crate) fn effective_bayes_chains(chains: usize, threads: usize) -> Result<usize, String> {
-    if chains == 0 {
-        return Err("chains must be > 0".to_string());
-    }
+/// Default upper cap for automatically selected Bayesian chains.
+pub(crate) const BAYES_DEFAULT_AUTO_MAX_CHAINS: usize = 4;
+
+/// Resolve the native multi-chain budget. When `chains` is `None` (auto),
+/// selects `min(max(1, threads / 2), BAYES_DEFAULT_AUTO_MAX_CHAINS)`. When an
+/// explicit chain count is requested, caps it at `max(1, threads / 2)` so
+/// marker decoding/BLAS work still has room to run.
+pub(crate) fn effective_bayes_chains(
+    chains: Option<usize>,
+    threads: usize,
+) -> Result<usize, String> {
     let thread_budget = threads.max(1);
-    Ok(chains.min((thread_budget / 2).max(1)))
+    let half_threads = (thread_budget / 2).max(1);
+    match chains {
+        None => Ok(half_threads.min(BAYES_DEFAULT_AUTO_MAX_CHAINS)),
+        Some(0) => Err("chains must be > 0".to_string()),
+        Some(requested) => Ok(requested.min(half_threads)),
+    }
 }
 
 /// Build the native chain scheduler. The pool is deliberately separate from
@@ -6739,7 +6748,7 @@ fn bayesa_multi_core_impl(
     prior_ss_e_opt: Option<f64>,
     min_abs_beta: f64,
     seed: Option<u64>,
-    chains: usize,
+    chains: Option<usize>,
     threads: usize,
 ) -> Result<BayesAResult, String> {
     let effective = effective_bayes_chains(chains, threads)?;
@@ -6815,7 +6824,7 @@ fn bayesb_multi_core_impl(
     df0_e: f64,
     prior_ss_e_opt: Option<f64>,
     seed: Option<u64>,
-    chains: usize,
+    chains: Option<usize>,
     threads: usize,
 ) -> Result<BayesBCResult, String> {
     let effective = effective_bayes_chains(chains, threads)?;
@@ -6894,7 +6903,7 @@ fn bayesc_multi_core_impl(
     df0_e: f64,
     prior_ss_e_opt: Option<f64>,
     seed: Option<u64>,
-    chains: usize,
+    chains: Option<usize>,
     threads: usize,
 ) -> Result<BayesCResult, String> {
     let effective = effective_bayes_chains(chains, threads)?;
@@ -8237,7 +8246,7 @@ fn bayesa_packed_multi_core_impl<'a>(
     seed: Option<u64>,
     backend_block_rows: Option<usize>,
     pool: Option<&Arc<rayon::ThreadPool>>,
-    chains: usize,
+    chains: Option<usize>,
     threads: usize,
 ) -> Result<BayesAResult, String> {
     let effective = effective_bayes_chains(chains, threads)?;
@@ -8364,7 +8373,7 @@ fn bayesb_packed_multi_core_impl<'a>(
     seed: Option<u64>,
     backend_block_rows: Option<usize>,
     pool: Option<&Arc<rayon::ThreadPool>>,
-    chains: usize,
+    chains: Option<usize>,
     threads: usize,
 ) -> Result<BayesBCResult, String> {
     let effective = effective_bayes_chains(chains, threads)?;
@@ -8497,7 +8506,7 @@ fn bayesc_packed_multi_core_impl<'a>(
     seed: Option<u64>,
     backend_block_rows: Option<usize>,
     pool: Option<&Arc<rayon::ThreadPool>>,
-    chains: usize,
+    chains: Option<usize>,
     threads: usize,
 ) -> Result<BayesCResult, String> {
     let effective = effective_bayes_chains(chains, threads)?;
@@ -8612,7 +8621,7 @@ fn bayesc_packed_multi_core_impl<'a>(
     prior_ss_e = None,
     min_abs_beta = 1e-9,
     seed = None,
-    chains = 1,
+    chains = None,
     threads = 1,
     adaptive_burnin = false,
     posterior_samples = 1000
@@ -8634,7 +8643,7 @@ pub fn bayesa(
     prior_ss_e: Option<f64>,
     min_abs_beta: f64,
     seed: Option<u64>,
-    chains: usize,
+    chains: Option<usize>,
     threads: usize,
     adaptive_burnin: bool,
     posterior_samples: usize,
@@ -8772,7 +8781,7 @@ pub fn bayesa(
     df0_e = 5.0,
     prior_ss_e = None,
     seed = None,
-    chains = 1,
+    chains = None,
     threads = 1,
     adaptive_burnin = false,
     posterior_samples = 1000
@@ -8796,7 +8805,7 @@ pub fn bayesb(
     df0_e: f64,
     prior_ss_e: Option<f64>,
     seed: Option<u64>,
-    chains: usize,
+    chains: Option<usize>,
     threads: usize,
     adaptive_burnin: bool,
     posterior_samples: usize,
@@ -8945,7 +8954,7 @@ pub fn bayesb(
     df0_e = 5.0,
     prior_ss_e = None,
     seed = None,
-    chains = 1,
+    chains = None,
     threads = 1,
     adaptive_burnin = false,
     posterior_samples = 1000
@@ -8967,7 +8976,7 @@ pub fn bayesc(
     df0_e: f64,
     prior_ss_e: Option<f64>,
     seed: Option<u64>,
-    chains: usize,
+    chains: Option<usize>,
     threads: usize,
     adaptive_burnin: bool,
     posterior_samples: usize,
@@ -9122,7 +9131,7 @@ pub fn bayesc(
     prior_ss_e = None,
     min_abs_beta = 1e-9,
     threads = 0,
-    chains = 1,
+    chains = None,
     seed = None,
     block_rows = None,
     adaptive_burnin = false,
@@ -9151,7 +9160,7 @@ pub fn bayesa_packed(
     prior_ss_e: Option<f64>,
     min_abs_beta: f64,
     threads: usize,
-    chains: usize,
+    chains: Option<usize>,
     seed: Option<u64>,
     block_rows: Option<usize>,
     adaptive_burnin: bool,
@@ -9371,7 +9380,7 @@ pub fn bayesa_packed(
     df0_e = 5.0,
     prior_ss_e = None,
     threads = 0,
-    chains = 1,
+    chains = None,
     seed = None,
     block_rows = None,
     adaptive_burnin = false,
@@ -9402,7 +9411,7 @@ pub fn bayesb_packed(
     df0_e: f64,
     prior_ss_e: Option<f64>,
     threads: usize,
-    chains: usize,
+    chains: Option<usize>,
     seed: Option<u64>,
     block_rows: Option<usize>,
     adaptive_burnin: bool,
@@ -9631,7 +9640,7 @@ pub fn bayesb_packed(
     df0_e = 5.0,
     prior_ss_e = None,
     threads = 0,
-    chains = 1,
+    chains = None,
     seed = None,
     block_rows = None,
     adaptive_burnin = false,
@@ -9660,7 +9669,7 @@ pub fn bayesc_packed(
     df0_e: f64,
     prior_ss_e: Option<f64>,
     threads: usize,
-    chains: usize,
+    chains: Option<usize>,
     seed: Option<u64>,
     block_rows: Option<usize>,
     adaptive_burnin: bool,
@@ -9892,7 +9901,7 @@ pub fn bayesc_packed(
     prior_ss_e = None,
     min_abs_beta = 1e-9,
     threads = 0,
-    chains = 1,
+    chains = None,
     seed = None,
     block_rows = None,
     mmap_window_mb = None,
@@ -9923,7 +9932,7 @@ pub fn bayesa_stream_bed(
     prior_ss_e: Option<f64>,
     min_abs_beta: f64,
     threads: usize,
-    chains: usize,
+    chains: Option<usize>,
     seed: Option<u64>,
     block_rows: Option<usize>,
     mmap_window_mb: Option<usize>,
@@ -10135,7 +10144,7 @@ pub fn bayesa_stream_bed(
     df0_e = 5.0,
     prior_ss_e = None,
     threads = 0,
-    chains = 1,
+    chains = None,
     seed = None,
     block_rows = None,
     mmap_window_mb = None,
@@ -10168,7 +10177,7 @@ pub fn bayesb_stream_bed(
     df0_e: f64,
     prior_ss_e: Option<f64>,
     threads: usize,
-    chains: usize,
+    chains: Option<usize>,
     seed: Option<u64>,
     block_rows: Option<usize>,
     mmap_window_mb: Option<usize>,
@@ -10389,7 +10398,7 @@ pub fn bayesb_stream_bed(
     df0_e = 5.0,
     prior_ss_e = None,
     threads = 0,
-    chains = 1,
+    chains = None,
     seed = None,
     block_rows = None,
     mmap_window_mb = None,
@@ -10420,7 +10429,7 @@ pub fn bayesc_stream_bed(
     df0_e: f64,
     prior_ss_e: Option<f64>,
     threads: usize,
-    chains: usize,
+    chains: Option<usize>,
     seed: Option<u64>,
     block_rows: Option<usize>,
     mmap_window_mb: Option<usize>,
@@ -10625,9 +10634,16 @@ mod backend_tests {
 
     #[test]
     fn native_chain_cap_and_seed_derivation_are_stable() {
-        assert_eq!(effective_bayes_chains(8, 8).unwrap(), 4);
-        assert_eq!(effective_bayes_chains(8, 3).unwrap(), 1);
-        assert!(effective_bayes_chains(0, 8).is_err());
+        assert_eq!(effective_bayes_chains(None, 1).unwrap(), 1);
+        assert_eq!(effective_bayes_chains(None, 3).unwrap(), 1);
+        assert_eq!(effective_bayes_chains(None, 4).unwrap(), 2);
+        assert_eq!(effective_bayes_chains(None, 6).unwrap(), 3);
+        assert_eq!(effective_bayes_chains(None, 8).unwrap(), 4);
+        assert_eq!(effective_bayes_chains(None, 64).unwrap(), 4);
+        assert_eq!(effective_bayes_chains(Some(8), 8).unwrap(), 4);
+        assert_eq!(effective_bayes_chains(Some(8), 16).unwrap(), 8);
+        assert_eq!(effective_bayes_chains(Some(8), 3).unwrap(), 1);
+        assert!(effective_bayes_chains(Some(0), 8).is_err());
         let first = bayes_chain_seeds(Some(123), 4);
         let second = bayes_chain_seeds(Some(123), 4);
         assert_eq!(first, second);

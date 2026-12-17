@@ -8642,7 +8642,7 @@ def GSapi(
     bayes_pi: float | None = None,
     bayes_runtime_state: dict[str, typing.Any] | None = None,
     bayes_auto_cfg: dict[str, typing.Any] | None = None,
-    bayes_chains: int = 1,
+    bayes_chains: int | None = None,
     bayes_burnin: int | None = None,
     bayes_posterior: int = 1000,
     model_state: dict[str, typing.Any] | None = None,
@@ -8699,8 +8699,9 @@ def GSapi(
         Bayes auto-r2 configuration. Supports optional BLUP subsampling on
         large sample sizes to reduce memory usage.
     bayes_chains : int, optional
-        Number of independent Bayesian chains. The effective count is capped
-        at ``max(1, n_jobs // 2)`` and scheduled inside one native call.
+        Number of independent Bayesian chains. ``None`` (default) auto-selects
+        ``min(max(1, n_jobs // 2), 4)``; explicit values are capped at
+        ``max(1, n_jobs // 2)`` and scheduled inside one native call.
     bayes_burnin : int, optional
         Bayesian warm-up iterations. ``None`` selects the adaptive default
         with a minimum 500-update warm-up; an integer keeps adaptive R-hat
@@ -11085,8 +11086,17 @@ def GSapi(
                     "posterior_samples": int(bayes_posterior_target),
                     "r2": float(r2_used),
                     "threads": int(max(0, int(n_jobs))),
-                    "chains": int(max(1, int(bayes_chains))),
-                    "seed": (int(seed) if int(bayes_chains) > 1 else None),
+                    "chains": (
+                        None if bayes_chains is None else int(max(1, int(bayes_chains)))
+                    ),
+                    "seed": (
+                        int(seed)
+                        if _resolve_bayes_chain_count(
+                            None if bayes_chains is None else int(max(1, int(bayes_chains))),
+                            int(max(1, int(n_jobs))),
+                        ) > 1
+                        else None
+                    ),
                 }
                 if use_packed_resident_native:
                     packed_kwargs["packed"] = typing.cast(np.ndarray, packed_payload_arg)
@@ -11120,7 +11130,9 @@ def GSapi(
 
                 packed_threads_compat_fallback = False
                 packed_fit_ret = packed_fit_fn(**packed_kwargs)
-                requested_chains = int(max(1, int(bayes_chains)))
+                requested_chains = (
+                    None if bayes_chains is None else int(max(1, int(bayes_chains)))
+                )
                 thread_budget = int(max(1, int(n_jobs)))
                 effective_chains = _resolve_bayes_chain_count(
                     requested_chains, thread_budget
@@ -11232,8 +11244,9 @@ def GSapi(
                     bayes_runtime_state["threads_compat_fallback"] = bool(
                         packed_threads_compat_fallback
                     )
-                    bayes_runtime_state["chains_requested"] = int(
-                        bayes_chain_meta.get("chains_requested", 1)
+                    _req_c = bayes_chain_meta.get("chains_requested", None)
+                    bayes_runtime_state["chains_requested"] = (
+                        None if _req_c is None else int(_req_c)
                     )
                     bayes_runtime_state["chains_effective"] = int(
                         bayes_chain_meta.get("chains_effective", 1)
@@ -11367,8 +11380,9 @@ def GSapi(
                     model_state["posterior_samples"] = int(
                         bayes_posterior_samples
                     )
-                    model_state["chains_requested"] = int(
-                        bayes_chain_meta.get("chains_requested", 1)
+                    _req_c = bayes_chain_meta.get("chains_requested", None)
+                    model_state["chains_requested"] = (
+                        None if _req_c is None else int(_req_c)
                     )
                     model_state["chains_effective"] = int(
                         bayes_chain_meta.get("chains_effective", 1)
@@ -11416,8 +11430,15 @@ def GSapi(
             # Keep the historical OS-random single-chain behavior. An
             # explicit multi-chain run derives stable chain seeds from GS's
             # seed value and shares the requested thread budget.
-            seed=(int(seed) if int(bayes_chains) > 1 else None),
-            chains=int(max(1, int(bayes_chains))),
+            seed=(
+                int(seed)
+                if _resolve_bayes_chain_count(
+                    None if bayes_chains is None else int(max(1, int(bayes_chains))),
+                    int(max(1, int(n_jobs))),
+                ) > 1
+                else None
+            ),
+            chains=(None if bayes_chains is None else int(max(1, int(bayes_chains)))),
             threads=int(max(1, int(n_jobs))),
             burnin=(None if bayes_burnin is None else int(bayes_burnin)),
             adaptive_burnin=True,
@@ -11466,11 +11487,18 @@ def GSapi(
             bayes_runtime_state["posterior_samples"] = int(
                 getattr(model, "posterior_samples", 0)
             )
-            bayes_runtime_state["chains_requested"] = int(
-                getattr(model, "chains_requested", max(1, int(bayes_chains)))
+            _fallback_req_chains = (
+                None if bayes_chains is None else int(max(1, int(bayes_chains)))
+            )
+            _fallback_eff_chains = _resolve_bayes_chain_count(
+                _fallback_req_chains, max(1, int(n_jobs))
+            )
+            _model_req_chains = getattr(model, "chains_requested", _fallback_req_chains)
+            bayes_runtime_state["chains_requested"] = (
+                None if _model_req_chains is None else int(_model_req_chains)
             )
             bayes_runtime_state["chains_effective"] = int(
-                getattr(model, "chains_effective", max(1, int(bayes_chains)))
+                getattr(model, "chains_effective", _fallback_eff_chains)
             )
             bayes_runtime_state["threads_per_chain"] = int(
                 getattr(model, "threads_per_chain", max(1, int(n_jobs)))
@@ -11557,11 +11585,18 @@ def GSapi(
             model_state["posterior_samples"] = int(
                 getattr(model, "posterior_samples", 0)
             )
-            model_state["chains_requested"] = int(
-                getattr(model, "chains_requested", max(1, int(bayes_chains)))
+            _fallback_req_chains = (
+                None if bayes_chains is None else int(max(1, int(bayes_chains)))
+            )
+            _fallback_eff_chains = _resolve_bayes_chain_count(
+                _fallback_req_chains, max(1, int(n_jobs))
+            )
+            _model_req_chains = getattr(model, "chains_requested", _fallback_req_chains)
+            model_state["chains_requested"] = (
+                None if _model_req_chains is None else int(_model_req_chains)
             )
             model_state["chains_effective"] = int(
-                getattr(model, "chains_effective", max(1, int(bayes_chains)))
+                getattr(model, "chains_effective", _fallback_eff_chains)
             )
             model_state["threads_requested"] = int(max(1, int(n_jobs)))
             model_state["threads_per_chain"] = int(
@@ -11743,7 +11778,7 @@ def _run_method_task(
     bayes_auto_r2_cache: dict[str, float] | None = None,
     bayes_auto_r2_cfg: dict[str, typing.Any] | None = None,
     bayes_pi: float | None = None,
-    bayes_chains: int = 1,
+    bayes_chains: int | None = None,
     bayes_burnin: int | None = None,
     bayes_posterior: int = 1000,
     save_model_artifact: bool = False,
@@ -14050,11 +14085,27 @@ def _run_method_task(
         "bayes_actual_iterations_final": int(bayes_actual_iterations_final),
         "bayes_convergence_iteration_final": int(bayes_convergence_iteration_final),
         "bayes_posterior_samples_final": int(bayes_posterior_samples_final),
-        "bayes_chains_requested": int(
-            _bayes_meta_state.get("chains_requested", max(1, int(bayes_chains)))
+        "bayes_chains_requested": (
+            None
+            if _bayes_meta_state.get(
+                "chains_requested",
+                None if bayes_chains is None else max(1, int(bayes_chains)),
+            ) is None
+            else int(
+                _bayes_meta_state.get(
+                    "chains_requested",
+                    None if bayes_chains is None else max(1, int(bayes_chains)),
+                )
+            )
         ),
         "bayes_chains_effective": int(
-            _bayes_meta_state.get("chains_effective", max(1, int(bayes_chains)))
+            _bayes_meta_state.get(
+                "chains_effective",
+                _resolve_bayes_chain_count(
+                    None if bayes_chains is None else max(1, int(bayes_chains)),
+                    max(1, int(n_jobs)),
+                ),
+            )
         ),
         "bayes_threads_requested": int(
             _bayes_meta_state.get("threads_requested", max(1, int(n_jobs)))
@@ -15739,7 +15790,7 @@ def _run_methods_parallel(
     rrblup_cfg: dict[str, typing.Any] | None = None,
     bayes_auto_r2_cfg: dict[str, typing.Any] | None = None,
     bayes_pi_by_method: dict[str, float | None] | None = None,
-    bayes_chains: int = 1,
+    bayes_chains: int | None = None,
     bayes_burnin: int | None = None,
     bayes_posterior: int = 1000,
     save_model_artifact: bool = False,
@@ -16080,10 +16131,14 @@ def _run_methods_parallel(
             )
             rows.append(("actual_iterations", str(actual_iterations) if actual_iterations > 0 else "NA"))
             chains_effective = int(result.get("bayes_chains_effective", 1) or 1)
-            chains_requested = int(
-                result.get("bayes_chains_requested", chains_effective) or chains_effective
+            chains_requested_raw = result.get("bayes_chains_requested", None)
+            chains_requested_int = (
+                None if chains_requested_raw is None else int(chains_requested_raw)
             )
-            if chains_effective > 1 or chains_requested > 1:
+            chains_requested_label = (
+                "auto" if chains_requested_int is None else str(chains_requested_int)
+            )
+            if chains_effective > 1 or (chains_requested_int is not None and chains_requested_int > 1):
                 threads_per_chain = int(
                     result.get("bayes_threads_per_chain", 1) or 1
                 )
@@ -16100,7 +16155,7 @@ def _run_methods_parallel(
                 rows.append(
                     (
                         "chains",
-                        f"{chains_requested}->{chains_effective} (pool={threads_requested}, "
+                        f"{chains_requested_label}->{chains_effective} (pool={threads_requested}, "
                         f"active={chains_effective}, budget/chain={threads_per_chain})",
                     )
                 )
@@ -20677,9 +20732,10 @@ def parse_args(argv: typing.Optional[list[str]] = None):
     optional_group.add_argument(
         "-chains", "--chains",
         type=int,
-        default=1,
+        default=None,
         help=(
-            "Run this many independent Bayesian chains; effective count is capped by threads/2."
+            "Number of independent Bayesian chains (default: auto, min(max(1, threads//2), 4); "
+            "explicit values are capped by threads/2)."
             if show_dev_help else argparse.SUPPRESS
         ),
     )
@@ -20833,7 +20889,7 @@ def parse_args(argv: typing.Optional[list[str]] = None):
         args.memory = _normalize_memory_gb(args.memory)
     except ValueError as e:
         parser.error(str(e))
-    if int(args.chains) <= 0:
+    if args.chains is not None and int(args.chains) <= 0:
         parser.error("--chains must be > 0.")
     if args.bayes_burnin is not None and int(args.bayes_burnin) < 0:
         parser.error("--Bayes-burnin must be >= 0.")
@@ -25159,11 +25215,16 @@ def _run_gs_pipeline_impl_body(
                         )
                     )
                     chains_effective = int(res_obj.get("bayes_chains_effective", 1) or 1)
-                    chains_requested = int(
-                        res_obj.get("bayes_chains_requested", chains_effective)
-                        or chains_effective
+                    chains_requested_raw = res_obj.get("bayes_chains_requested", None)
+                    chains_requested_int = (
+                        None if chains_requested_raw is None else int(chains_requested_raw)
                     )
-                    if chains_effective > 1 or chains_requested > 1:
+                    chains_requested_label = (
+                        "auto" if chains_requested_int is None else str(chains_requested_int)
+                    )
+                    if chains_effective > 1 or (
+                        chains_requested_int is not None and chains_requested_int > 1
+                    ):
                         threads_per_chain = int(
                             res_obj.get("bayes_threads_per_chain", 1) or 1
                         )
@@ -25180,7 +25241,7 @@ def _run_gs_pipeline_impl_body(
                         rows.append(
                             (
                                 "chains",
-                                f"{chains_requested}->{chains_effective} (pool={threads_requested}, "
+                                f"{chains_requested_label}->{chains_effective} (pool={threads_requested}, "
                                 f"active={chains_effective}, budget/chain={threads_per_chain})",
                             )
                         )
@@ -25901,7 +25962,11 @@ def _run_gs_pipeline_impl_body(
                 rrblup_cfg=rrblup_cfg,
                 bayes_auto_r2_cfg=bayes_auto_r2_cfg,
                 bayes_pi_by_method=bayes_pi_by_method,
-                bayes_chains=int(getattr(args, "chains", 1)),
+                bayes_chains=(
+                    None
+                    if getattr(args, "chains", None) is None
+                    else int(getattr(args, "chains"))
+                ),
                 bayes_burnin=getattr(args, "bayes_burnin", None),
                 bayes_posterior=int(getattr(args, "bayes_posterior", 1000)),
                 save_model_artifact=bool(args.save_model),

@@ -23,19 +23,31 @@ BAYES_AUTO_BURNIN_MIN = 500
 # half of a genome-wide SNP panel as active by default.
 BAYES_DEFAULT_PROB_IN = 0.05
 
-def _resolve_bayes_chain_count(chains: int, threads: int) -> int:
-    """Resolve the native chain cap (at most half of the worker budget)."""
+BAYES_DEFAULT_MAX_AUTO_CHAINS = 4
+
+
+def _resolve_bayes_chain_count(chains: Optional[int], threads: int) -> int:
+    """Resolve the native chain count.
+
+    When ``chains`` is ``None`` (auto), returns
+    ``min(max(1, threads // 2), BAYES_DEFAULT_MAX_AUTO_CHAINS)``.
+    When an explicit positive integer is given, caps it at
+    ``max(1, threads // 2)``.
+    """
+    try:
+        thread_budget = max(1, int(threads))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("threads must be a non-negative integer") from exc
+    half_threads = max(1, thread_budget // 2)
+    if chains is None:
+        return min(half_threads, BAYES_DEFAULT_MAX_AUTO_CHAINS)
     try:
         requested = int(chains)
     except (TypeError, ValueError) as exc:
         raise ValueError("chains must be a positive integer") from exc
     if requested <= 0:
         raise ValueError("chains must be > 0")
-    try:
-        thread_budget = max(1, int(threads))
-    except (TypeError, ValueError) as exc:
-        raise ValueError("threads must be a non-negative integer") from exc
-    return min(requested, max(1, thread_budget // 2))
+    return min(requested, half_threads)
 
 
 BAYES_MCMC_DEFAULTS: dict[str, tuple[int, int]] = {
@@ -272,7 +284,7 @@ def _call_bayesa(
     prior_ss_e: Optional[float],
     min_abs_beta: float,
     seed: Optional[int],
-    chains: int = 1,
+    chains: Optional[int] = None,
     threads: int = 1,
     adaptive_burnin: bool = False,
     posterior_samples: int = BAYES_POSTERIOR_SAMPLE_TARGET,
@@ -338,7 +350,7 @@ def _call_bayesa(
         prior_ss_e=prior_ss_e,
         min_abs_beta=float(min_abs_beta),
         seed=seed,
-        chains=int(chains),
+        chains=(None if chains is None else int(chains)),
         threads=int(threads),
         adaptive_burnin=bool(adaptive_burnin),
         posterior_samples=posterior_samples,
@@ -378,7 +390,7 @@ def _call_bayesb(
     df0_e: float,
     prior_ss_e: Optional[float],
     seed: Optional[int],
-    chains: int = 1,
+    chains: Optional[int] = None,
     threads: int = 1,
     adaptive_burnin: bool = False,
     posterior_samples: int = BAYES_POSTERIOR_SAMPLE_TARGET,
@@ -448,7 +460,7 @@ def _call_bayesb(
         df0_e=float(df0_e),
         prior_ss_e=prior_ss_e,
         seed=seed,
-        chains=int(chains),
+        chains=(None if chains is None else int(chains)),
         threads=int(threads),
         adaptive_burnin=bool(adaptive_burnin),
         posterior_samples=posterior_samples,
@@ -473,7 +485,7 @@ def _call_bayesc(
     df0_e: float,
     prior_ss_e: Optional[float],
     seed: Optional[int],
-    chains: int = 1,
+    chains: Optional[int] = None,
     threads: int = 1,
     adaptive_burnin: bool = False,
     posterior_samples: int = BAYES_POSTERIOR_SAMPLE_TARGET,
@@ -533,7 +545,7 @@ def _call_bayesc(
         df0_e=float(df0_e),
         prior_ss_e=prior_ss_e,
         seed=seed,
-        chains=int(chains),
+        chains=(None if chains is None else int(chains)),
         threads=int(threads),
         adaptive_burnin=bool(adaptive_burnin),
         posterior_samples=posterior_samples,
@@ -556,7 +568,7 @@ def _call_bayesr(
     df0_lambda: float,
     s0_lambda2: Optional[float],
     seed: Optional[int],
-    chains: int = 1,
+    chains: Optional[int] = None,
     threads: int = 1,
     adaptive_burnin: bool = False,
     posterior_samples: int = BAYES_POSTERIOR_SAMPLE_TARGET,
@@ -612,7 +624,7 @@ def _call_bayesr(
             df0_lambda=float(df0_lambda),
             s0_lambda2=(None if s0_lambda2 is None else float(s0_lambda2)),
             seed=seed,
-            chains=int(chains),
+            chains=(None if chains is None else int(chains)),
             threads=int(threads),
             adaptive_burnin=bool(adaptive_burnin),
             posterior_samples=posterior_samples,
@@ -638,7 +650,7 @@ def BayesA(
     prior_ss_e: Optional[float] = None,
     min_abs_beta: float = 1e-9,
     seed: Optional[int] = None,
-    chains: int = 1,
+    chains: Optional[int] = None,
     threads: int = 1,
     adaptive_burnin: bool = False,
     posterior_samples: int = BAYES_POSTERIOR_SAMPLE_TARGET,
@@ -704,7 +716,7 @@ def BayesA(
         Deprecated and ignored by Rust backend (kept for API compatibility).
     seed : int, optional
         RNG seed for reproducibility.
-    chains : int, default=1
+    chains : int, optional
         Number of independent chains. The effective count is capped at
         ``max(1, threads // 2)``.
     threads : int, default=1
@@ -793,7 +805,7 @@ def BayesB(
     df0_e: float = 5.0,
     prior_ss_e: Optional[float] = None,
     seed: Optional[int] = None,
-    chains: int = 1,
+    chains: Optional[int] = None,
     threads: int = 1,
     adaptive_burnin: bool = False,
     posterior_samples: int = BAYES_POSTERIOR_SAMPLE_TARGET,
@@ -858,7 +870,7 @@ def BayesB(
         data. This is not ``S_0^2`` alone.
     seed : int, optional
         RNG seed for reproducibility.
-    chains : int, default=1
+    chains : int, optional
         Number of independent chains. The effective count is capped at
         ``max(1, threads // 2)``.
     threads : int, default=1
@@ -944,7 +956,7 @@ def BayesC(
     df0_e: float = 5.0,
     prior_ss_e: Optional[float] = None,
     seed: Optional[int] = None,
-    chains: int = 1,
+    chains: Optional[int] = None,
     threads: int = 1,
     adaptive_burnin: bool = False,
     posterior_samples: int = BAYES_POSTERIOR_SAMPLE_TARGET,
@@ -1005,7 +1017,7 @@ def BayesC(
         data. This is not ``S_0^2`` alone.
     seed : int, optional
         RNG seed for reproducibility.
-    chains : int, default=1
+    chains : int, optional
         Number of independent chains. The effective count is capped at
         ``max(1, threads // 2)``.
     threads : int, default=1
@@ -1088,7 +1100,7 @@ def BayesR(
     df0_e: float = 5.0,
     prior_ss_e: Optional[float] = None,
     seed: Optional[int] = None,
-    chains: int = 1,
+    chains: Optional[int] = None,
     threads: int = 1,
     adaptive_burnin: bool = False,
     posterior_samples: int = BAYES_POSTERIOR_SAMPLE_TARGET,
@@ -1194,7 +1206,7 @@ class BAYES:
         pi: Optional[float | np.ndarray] = None,
         gamma: Optional[np.ndarray] = None,
         seed: Optional[int] = None,
-        chains: int = 1,
+        chains: Optional[int] = None,
         threads: int = 1,
         adaptive_burnin: bool = False,
         posterior_samples: int = BAYES_POSTERIOR_SAMPLE_TARGET,
@@ -1234,7 +1246,7 @@ class BAYES:
             ``(.95,.03,.01,.01)``.
         gamma : array-like, optional
             BayesR component variance multipliers. Defaults to ``(0,.01,.1,1)``.
-        chains : int, default=1
+        chains : int, optional
             Number of independent chains. The effective count is capped at
             ``max(1, threads // 2)``.
         threads : int, default=1
@@ -1278,7 +1290,7 @@ class BAYES:
         }
         if method not in method_map:
             raise ValueError(f"Unsupported Bayes method: {method}")
-        requested_chains = int(chains)
+        requested_chains: int | None = None if chains is None else int(chains)
         effective_chains = _resolve_bayes_chain_count(requested_chains, threads)
         default_n_iter, _ = bayes_mcmc_defaults(method)
         if n_iter is None:
@@ -1334,7 +1346,7 @@ class BAYES:
         self.convergence_iteration: int = 0
         self.posterior_samples: int = 0
         self.threads_requested: int = max(1, int(threads))
-        self.chains_requested: int = int(requested_chains)
+        self.chains_requested: int | None = requested_chains
         self.chains_effective: int = int(effective_chains)
         self.threads_per_chain: int = max(1, int(max(1, int(threads)) // effective_chains))
         self.posterior_samples_total: int = 0

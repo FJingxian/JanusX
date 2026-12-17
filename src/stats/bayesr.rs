@@ -1467,7 +1467,7 @@ fn bayesr_dense_multi_core_impl(
     df0_lambda: f64,
     s0_lambda2_opt: Option<f64>,
     seed: Option<u64>,
-    chains: usize,
+    chains: Option<usize>,
     threads: usize,
 ) -> Result<BayesRResult, String> {
     let effective = effective_bayes_chains(chains, threads)?;
@@ -1554,7 +1554,7 @@ fn bayesr_packed_multi_core_impl<'a>(
     seed: Option<u64>,
     block_rows: Option<usize>,
     pool: Option<&Arc<rayon::ThreadPool>>,
-    chains: usize,
+    chains: Option<usize>,
     threads: usize,
 ) -> Result<BayesRResult, String> {
     let effective = effective_bayes_chains(chains, threads)?;
@@ -1766,7 +1766,7 @@ fn bayesr_result_to_pydict<'py>(
     df0_lambda = 4.0,
     s0_lambda2 = None,
     seed = None,
-    chains = 1,
+    chains = None,
     threads = 1,
     adaptive_burnin = false,
     posterior_samples = 1000
@@ -1787,7 +1787,7 @@ pub fn bayesr<'py>(
     df0_lambda: f64,
     s0_lambda2: Option<f64>,
     seed: Option<u64>,
-    chains: usize,
+    chains: Option<usize>,
     threads: usize,
     adaptive_burnin: bool,
     posterior_samples: usize,
@@ -1928,7 +1928,7 @@ fn bayesr_packed_core_impl<'a>(
     df0_lambda = 4.0,
     s0_lambda2 = None,
     threads = 0,
-    chains = 1,
+    chains = None,
     seed = None,
     block_rows = None,
     adaptive_burnin = false,
@@ -1956,7 +1956,7 @@ pub fn bayesr_packed<'py>(
     df0_lambda: f64,
     s0_lambda2: Option<f64>,
     threads: usize,
-    chains: usize,
+    chains: Option<usize>,
     seed: Option<u64>,
     block_rows: Option<usize>,
     adaptive_burnin: bool,
@@ -2082,7 +2082,7 @@ pub fn bayesr_packed<'py>(
     df0_lambda = 4.0,
     s0_lambda2 = None,
     threads = 0,
-    chains = 1,
+    chains = None,
     seed = None,
     block_rows = None,
     mmap_window_mb = None,
@@ -2112,7 +2112,7 @@ pub fn bayesr_stream_bed<'py>(
     df0_lambda: f64,
     s0_lambda2: Option<f64>,
     threads: usize,
-    chains: usize,
+    chains: Option<usize>,
     seed: Option<u64>,
     block_rows: Option<usize>,
     mmap_window_mb: Option<usize>,
@@ -2388,7 +2388,7 @@ mod tests {
             1.0,
             Some(1.0),
             Some(17),
-            2,
+            Some(2),
             4,
         )
         .expect("native BayesR lockstep should finish its posterior window");

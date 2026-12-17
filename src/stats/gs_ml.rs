@@ -1,4 +1,4 @@
-use nalgebra::{DMatrix, DVector, SymmetricEigen};
+use nalgebra::{DMatrix, DVector};
 use numpy::ndarray::{Array1, Array2};
 use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -6,6 +6,11 @@ use pyo3::prelude::*;
 use pyo3::BoundObject;
 use rayon::prelude::*;
 
+use crate::blas::{
+    cblas_dgemm_dispatch, BlasThreadGuard, CblasInt, CBLAS_NO_TRANS, CBLAS_ROW_MAJOR, CBLAS_TRANS,
+};
+use crate::cholesky::dense_cholesky_solve_col_major_vec;
+use crate::eigh::symmetric_eigh_f64_row_major;
 use crate::gload::WindowedBedMatrix;
 use crate::gfcore::read_fam;
 use crate::stats_common::{get_cached_pool, parse_index_vec_i64};
@@ -205,6 +210,49 @@ pub(crate) fn build_rbf_kernels_from_gram(
     (k_tr, k_te)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn dgemm_row_major_f64(
+    trans_a: bool,
+    trans_b: bool,
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f64],
+    b: &[f64],
+    c: &mut [f64],
+) {
+    if m == 0 || n == 0 || k == 0 {
+        c.fill(0.0);
+        return;
+    }
+    let ta = if trans_a { CBLAS_TRANS } else { CBLAS_NO_TRANS };
+    let tb = if trans_b { CBLAS_TRANS } else { CBLAS_NO_TRANS };
+    let lda = (if trans_a { m } else { k }) as CblasInt;
+    let ldb = (if trans_b { k } else { n }) as CblasInt;
+    let ldc = n as CblasInt;
+    debug_assert!(a.len() >= m * k);
+    debug_assert!(b.len() >= k * n);
+    debug_assert!(c.len() >= m * n);
+    unsafe {
+        cblas_dgemm_dispatch(
+            CBLAS_ROW_MAJOR,
+            ta,
+            tb,
+            m as CblasInt,
+            n as CblasInt,
+            k as CblasInt,
+            1.0,
+            a.as_ptr(),
+            lda,
+            b.as_ptr(),
+            ldb,
+            0.0,
+            c.as_mut_ptr(),
+            ldc,
+        );
+    }
+}
+
 /// Fit exact Kernel Ridge Regression on precomputed RBF kernel K_tr and predict on K_te.
 /// Returns (yhat_train, yhat_test, dual_coef, y_mean).
 fn fit_predict_krr_from_kernels(
@@ -214,56 +262,59 @@ fn fit_predict_krr_from_kernels(
     n_tr: usize,
     n_te: usize,
     alpha: f64,
+    pool: Option<&rayon::ThreadPool>,
+    threads: usize,
 ) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>, f64), String> {
     if n_tr == 0 {
         return Err("KRR requires at least 1 training sample".to_string());
     }
     let y_mean = y_tr.iter().copied().sum::<f64>() / (n_tr as f64);
-    let mut y_c = DVector::from_fn(n_tr, |i, _| y_tr[i] - y_mean);
+    let y_c: Vec<f64> = y_tr.iter().map(|&v| v - y_mean).collect();
 
-    // Solve (K_tr + alpha * I) c = y_c using Cholesky with SymmetricEigen fallback.
-    let mut a_mat = DMatrix::from_row_slice(n_tr, n_tr, k_tr);
+    // Solve (K_tr + alpha * I) c = y_c using blocked BLAS Cholesky (K_tr is symmetric,
+    // so row-major == col-major) with LAPACK symmetric_eigh_f64_row_major fallback.
+    let mut a_mat = k_tr.to_vec();
     let reg = alpha.max(1e-12);
     for i in 0..n_tr {
-        a_mat[(i, i)] += reg;
+        a_mat[i * n_tr + i] += reg;
     }
 
-    let coef: DVector<f64> = if let Some(chol) = a_mat.clone().cholesky() {
-        chol.solve(&y_c)
-    } else {
-        let k_sym = DMatrix::from_row_slice(n_tr, n_tr, k_tr);
-        let eig = SymmetricEigen::new(k_sym);
-        let qty = eig.eigenvectors.tr_mul(&y_c);
-        let scaled = DVector::from_fn(n_tr, |i, _| {
-            let ev = eig.eigenvalues[i].max(0.0);
-            qty[i] / (ev + reg)
-        });
-        &eig.eigenvectors * scaled
-    };
-    let _ = &mut y_c;
-
-    let coef_slice = coef.as_slice();
-    let mut yhat_tr = vec![0.0_f64; n_tr];
-    for r in 0..n_tr {
-        let row = &k_tr[r * n_tr..(r + 1) * n_tr];
-        let mut acc = y_mean;
-        for c in 0..n_tr {
-            acc += row[c] * coef_slice[c];
+    let coef: Vec<f64> = match dense_cholesky_solve_col_major_vec(
+        &mut a_mat,
+        n_tr,
+        &y_c,
+        pool,
+        threads.max(1),
+    ) {
+        Ok(c) => c,
+        Err(_) => {
+            let (evals, q_row, _backend) = symmetric_eigh_f64_row_major(k_tr, n_tr)?;
+            let mut qty = vec![0.0_f64; n_tr];
+            dgemm_row_major_f64(true, false, n_tr, 1, n_tr, &q_row, &y_c, &mut qty);
+            let scaled: Vec<f64> = (0..n_tr)
+                .map(|i| qty[i] / (evals[i].max(0.0) + reg))
+                .collect();
+            let mut c = vec![0.0_f64; n_tr];
+            dgemm_row_major_f64(false, false, n_tr, 1, n_tr, &q_row, &scaled, &mut c);
+            c
         }
-        yhat_tr[r] = acc;
+    };
+
+    let mut yhat_tr = vec![0.0_f64; n_tr];
+    dgemm_row_major_f64(false, false, n_tr, 1, n_tr, k_tr, &coef, &mut yhat_tr);
+    for v in &mut yhat_tr {
+        *v += y_mean;
     }
 
     let mut yhat_te = vec![0.0_f64; n_te];
-    for r in 0..n_te {
-        let row = &k_te[r * n_tr..(r + 1) * n_tr];
-        let mut acc = y_mean;
-        for c in 0..n_tr {
-            acc += row[c] * coef_slice[c];
+    if n_te > 0 {
+        dgemm_row_major_f64(false, false, n_te, 1, n_tr, k_te, &coef, &mut yhat_te);
+        for v in &mut yhat_te {
+            *v += y_mean;
         }
-        yhat_te[r] = acc;
     }
 
-    Ok((yhat_tr, yhat_te, coef_slice.to_vec(), y_mean))
+    Ok((yhat_tr, yhat_te, coef, y_mean))
 }
 
 /// Deterministic K-fold split (shuffled with LCG seeded by `seed`).
@@ -322,6 +373,14 @@ fn eval_krr_grid_cv(
         .flat_map(|gi| (0..n_folds).map(move |fi| (gi, fi)))
         .collect();
 
+    // Guard BLAS/LAPACK to 1 thread per Rayon worker to avoid oversubscription across
+    // parallel (gamma, fold) eigendecompositions.
+    let _blas_guard = if rayon::current_num_threads() > 1 {
+        Some(BlasThreadGuard::enter(1))
+    } else {
+        None
+    };
+
     // For each (gamma_idx, fold_idx), compute validation predictions for every alpha
     let fold_preds: Vec<(usize, usize, Vec<Vec<f64>>)> = tasks
         .par_iter()
@@ -336,28 +395,43 @@ fn eval_krr_grid_cv(
             let (k_ftr, k_fva) =
                 build_rbf_kernels_from_gram(gram, n_all, &f_tr_glob, &f_va_glob, gamma_s);
             let y_mean = f_tr_loc.iter().map(|&i| y_tr[i]).sum::<f64>() / (n_ftr as f64);
-            let y_c = DVector::from_fn(n_ftr, |i, _| y_tr[f_tr_loc[i]] - y_mean);
+            let y_c: Vec<f64> = f_tr_loc.iter().map(|&i| y_tr[i] - y_mean).collect();
 
-            let k_mat = DMatrix::from_row_slice(n_ftr, n_ftr, &k_ftr);
-            let eig = SymmetricEigen::new(k_mat);
-            let qty = eig.eigenvectors.tr_mul(&y_c);
-            let k_va_mat = DMatrix::from_row_slice(n_fva, n_ftr, &k_fva);
+            let (evals, q_row, _backend) = symmetric_eigh_f64_row_major(&k_ftr, n_ftr)
+                .expect("KRR symmetric_eigh_f64_row_major failed");
+            let mut qty = vec![0.0_f64; n_ftr];
+            dgemm_row_major_f64(true, false, n_ftr, 1, n_ftr, &q_row, &y_c, &mut qty);
             // Precompute K_va * Q once -> shape (n_fva x n_ftr)
-            let k_va_q = &k_va_mat * &eig.eigenvectors;
+            let mut k_va_q = vec![0.0_f64; n_fva * n_ftr];
+            dgemm_row_major_f64(false, false, n_fva, n_ftr, n_ftr, &k_fva, &q_row, &mut k_va_q);
 
-            let mut preds_per_alpha = Vec::with_capacity(n_alphas);
-            for &alpha in alphas {
-                let reg = alpha.max(1e-12);
-                let w = DVector::from_fn(n_ftr, |i, _| {
-                    let ev = eig.eigenvalues[i].max(0.0);
-                    qty[i] / (ev + reg)
-                });
-                let pred = &k_va_q * w;
-                let mut v = Vec::with_capacity(n_fva);
-                for r in 0..n_fva {
-                    v.push(y_mean + pred[r]);
+            // Batch all alphas into one BLAS-3 dgemm: (n_fva x n_ftr) * (n_ftr x n_alphas)
+            let mut w_mat = vec![0.0_f64; n_ftr * n_alphas];
+            for i in 0..n_ftr {
+                let ev = evals[i].max(0.0);
+                let qi = qty[i];
+                let row = &mut w_mat[i * n_alphas..(i + 1) * n_alphas];
+                for (ai, &alpha) in alphas.iter().enumerate() {
+                    row[ai] = qi / (ev + alpha.max(1e-12));
                 }
-                preds_per_alpha.push(v);
+            }
+            let mut pred_mat = vec![0.0_f64; n_fva * n_alphas];
+            dgemm_row_major_f64(
+                false,
+                false,
+                n_fva,
+                n_alphas,
+                n_ftr,
+                &k_va_q,
+                &w_mat,
+                &mut pred_mat,
+            );
+            let mut preds_per_alpha = vec![Vec::with_capacity(n_fva); n_alphas];
+            for r in 0..n_fva {
+                let row = &pred_mat[r * n_alphas..(r + 1) * n_alphas];
+                for ai in 0..n_alphas {
+                    preds_per_alpha[ai].push(y_mean + row[ai]);
+                }
             }
             (gi, fi, preds_per_alpha)
         })
@@ -733,12 +807,22 @@ pub fn gs_krr_fit_predict_from_gram_f64<'py>(
     }
 
     let pool = get_cached_pool(threads)?;
+    let eff_threads = pool.as_ref().map_or_else(rayon::current_num_threads, |p| p.current_num_threads());
     let (yhat_tr, yhat_te, coef, y_mean) = py
         .detach(|| -> Result<_, String> {
             run_with_pool(&pool, || {
                 let (k_tr, k_te) =
                     build_rbf_kernels_from_gram(gram_slice, n_all, &tr, &te, gamma_scaled);
-                fit_predict_krr_from_kernels(&k_tr, &k_te, y_tr, tr.len(), te.len(), alpha)
+                fit_predict_krr_from_kernels(
+                    &k_tr,
+                    &k_te,
+                    y_tr,
+                    tr.len(),
+                    te.len(),
+                    alpha,
+                    pool.as_deref(),
+                    eff_threads,
+                )
             })
         })
         .map_err(PyRuntimeError::new_err)?;
@@ -2349,6 +2433,54 @@ mod tests {
         assert!(bg > 0.0 && ba > 0.0);
         assert!(bp > 0.5, "expected positive pearson, got {bp}");
         assert!(br2 > 0.2, "expected positive r2, got {br2}");
+    }
+
+    #[test]
+    fn krr_fit_predict_blas_lapack_satisfies_exact_normal_equations() {
+        let n = 44;
+        let p = 50;
+        let (z, gram) = synthetic_standardized_z_and_gram(n, p, 123);
+        let tr: Vec<usize> = (0..32).collect();
+        let te: Vec<usize> = (32..n).collect();
+        let y_all: Vec<f64> = (0..n)
+            .map(|i| 1.1 * z[i * p] - 0.8 * z[i * p + 1] + 0.4 * z[i * p + 2])
+            .collect();
+        let y_tr: Vec<f64> = tr.iter().map(|&i| y_all[i]).collect();
+        let alpha = 0.25;
+        let (k_tr, k_te) = build_rbf_kernels_from_gram(&gram, n, &tr, &te, 0.8);
+        let (yhat_tr, yhat_te, coef, y_mean) =
+            fit_predict_krr_from_kernels(&k_tr, &k_te, &y_tr, tr.len(), te.len(), alpha, None, 1)
+                .expect("KRR fit_predict failed");
+
+        for r in 0..tr.len() {
+            let mut lhs = alpha * coef[r];
+            let mut pred = y_mean;
+            for c in 0..tr.len() {
+                lhs += k_tr[r * tr.len() + c] * coef[c];
+                pred += k_tr[r * tr.len() + c] * coef[c];
+            }
+            let rhs = y_tr[r] - y_mean;
+            assert!(
+                (lhs - rhs).abs() < 1e-10,
+                "normal eq mismatch at {r}: lhs={lhs} rhs={rhs}"
+            );
+            assert!(
+                (pred - yhat_tr[r]).abs() < 1e-10,
+                "yhat_tr mismatch at {r}: expected={pred} got={}",
+                yhat_tr[r]
+            );
+        }
+        for r in 0..te.len() {
+            let mut pred = y_mean;
+            for c in 0..tr.len() {
+                pred += k_te[r * tr.len() + c] * coef[c];
+            }
+            assert!(
+                (pred - yhat_te[r]).abs() < 1e-10,
+                "yhat_te mismatch at {r}: expected={pred} got={}",
+                yhat_te[r]
+            );
+        }
     }
 
     #[test]

@@ -104,6 +104,8 @@ mod breader;
 mod gfcore;
 #[path = "io/gffanno.rs"]
 mod gffanno;
+#[path = "io/gwas_reader.rs"]
+mod gwas_reader;
 #[path = "io/gfreader.rs"]
 mod gfreader;
 #[path = "io/gload.rs"]
@@ -231,6 +233,7 @@ use gblup::{
     gblup_reml_npy_grm, gblup_reml_packed_bed, packed_mtm_f64,
 };
 use gffanno::GffAnnotationIndex;
+use gwas_reader::read_gwas_tsv_rust;
 use gfreader::{
     bed_filter_to_plink_rust, bed_mmap_filter_to_plink_rust, count_bimrange_sites, count_hmp_snps,
     count_vcf_snps, load_bed_2bit_packed, load_bim_columns, prepare_bed_2bit_packed,
@@ -753,6 +756,7 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sysinfo_path_is_remote_fs, m)?)?;
     m.add_function(wrap_pyfunction!(sysinfo_terminate_descendants, m)?)?;
     m.add_class::<GffAnnotationIndex>()?;
+    m.add_function(wrap_pyfunction!(read_gwas_tsv_rust, m)?)?;
     m.add_class::<FvLmmAssocCache>()?;
     m.add_class::<MflmmSharedModel>()?;
     m.add_class::<RrblupExactSnpCache>()?;

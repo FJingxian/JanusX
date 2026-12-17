@@ -672,16 +672,19 @@ class GWASPLOT:
 
                 if n_chunks > 0:
                     n_take = n_chunks * chunk_size
-                    large_vals = pvals[idx_large]
-                    # Select the least significant values first, then retain
-                    # the most significant value within each original chunk.
-                    if self.pvalue_is_log10:
-                        ord_candidate = np.argsort(large_vals, kind="mergesort")
+                    if n_take >= n_large:
+                        idx_take = idx_large
                     else:
-                        ord_candidate = np.argsort(-large_vals, kind="mergesort")
-                    idx_take = idx_large[ord_candidate[:n_take]]
-                    # Reorder by original row index (equivalent to previous sort_index()).
-                    idx_take.sort()
+                        large_vals = pvals[idx_large]
+                        # Select the n_take least significant values in O(N) via
+                        # argpartition, then retain the most significant value
+                        # within each original genomic chunk.
+                        if self.pvalue_is_log10:
+                            part_idx = np.argpartition(large_vals, n_take - 1)[:n_take]
+                        else:
+                            part_idx = np.argpartition(-large_vals, n_take - 1)[:n_take]
+                        idx_take = idx_large[part_idx]
+                        idx_take.sort()
                     p_take = pvals[idx_take].reshape(n_chunks, chunk_size)
                     local_min_pos = (
                         np.argmax(p_take, axis=1)
@@ -701,14 +704,30 @@ class GWASPLOT:
                     np.int64,
                     copy=False,
                 )
+            self._minidx_is_full = False
         else:
             self.minidx = df.index.to_numpy(dtype=np.int64, copy=False)
+            self._minidx_is_full = True
 
         # ---- (2) Core columns copy to avoid side effects ----
         df = df[[chr, pos, pvalue]].copy()
 
         # ---- (3) Map chromosome labels to integers 1..K ----
-        observed_labels = df[chr].drop_duplicates().tolist()
+        chr_series = df[chr]
+        is_cat_chr = isinstance(chr_series.dtype, pd.CategoricalDtype)
+        if is_cat_chr:
+            cat_codes = chr_series.cat.codes.to_numpy(copy=False)
+            cat_labels = list(chr_series.cat.categories)
+            if df.shape[0] > 0:
+                used_mask = np.zeros(len(cat_labels), dtype=bool)
+                valid_codes = cat_codes[cat_codes >= 0]
+                if valid_codes.size > 0:
+                    used_mask[valid_codes] = True
+                observed_labels = [lbl for lbl, used in zip(cat_labels, used_mask) if used]
+            else:
+                observed_labels = []
+        else:
+            observed_labels = chr_series.drop_duplicates().tolist()
 
         if chr_order is None:
             self.chr_labels = sorted(observed_labels, key=chrom_sort_key)
@@ -720,7 +739,12 @@ class GWASPLOT:
             self.chr_labels = ordered_present + sorted(missing, key=chrom_sort_key)
 
         chr_map = dict(zip(self.chr_labels, range(1, 1 + len(self.chr_labels))))
-        df[chr] = df[chr].map(chr_map).astype(int)
+        if is_cat_chr:
+            lut = np.array([chr_map.get(lbl, 0) for lbl in cat_labels], dtype=np.int64)
+            mapped_chr = np.where(cat_codes >= 0, lut[np.maximum(cat_codes, 0)], 0)
+            df[chr] = mapped_chr
+        else:
+            df[chr] = chr_series.map(chr_map).astype(int)
         self._chr_label_lookup = {
             _normalize_chrom_token(label): int(code)
             for label, code in chr_map.items()
@@ -730,16 +754,33 @@ class GWASPLOT:
             for label, code in chr_map.items()
         }
 
-        # Sort by chromosome and position
-        df = df.sort_values(by=[chr, pos])
-        # Remap kept-row labels -> positional indices in sorted df to avoid
-        # iloc selecting wrong rows after sorting.
-        if len(self.minidx) > 0:
-            orig_labels = np.asarray(self.minidx, dtype=np.int64)
-            label_to_pos = np.empty(df.shape[0], dtype=np.int64)
-            sorted_labels = df.index.to_numpy(dtype=np.int64, copy=False)
-            label_to_pos[sorted_labels] = np.arange(df.shape[0], dtype=np.int64)
-            self.minidx = label_to_pos[orig_labels]
+        # Sort by chromosome and position (skip O(N log N) sort when already ordered)
+        need_sort = True
+        if df.shape[0] <= 1:
+            need_sort = False
+        else:
+            chr_check = df[chr].to_numpy(dtype=np.int64, copy=False)
+            pos_check = df[pos].to_numpy(copy=False)
+            if np.issubdtype(pos_check.dtype, np.number):
+                if not (np.issubdtype(pos_check.dtype, np.floating) and np.isnan(pos_check).any()):
+                    already_sorted = bool(
+                        np.all(
+                            (chr_check[:-1] < chr_check[1:])
+                            | ((chr_check[:-1] == chr_check[1:]) & (pos_check[:-1] <= pos_check[1:]))
+                        )
+                    )
+                    if already_sorted:
+                        need_sort = False
+        if need_sort:
+            df = df.sort_values(by=[chr, pos])
+            # Remap kept-row labels -> positional indices in sorted df to avoid
+            # iloc selecting wrong rows after sorting.
+            if len(self.minidx) > 0:
+                orig_labels = np.asarray(self.minidx, dtype=np.int64)
+                label_to_pos = np.empty(df.shape[0], dtype=np.int64)
+                sorted_labels = df.index.to_numpy(dtype=np.int64, copy=False)
+                label_to_pos[sorted_labels] = np.arange(df.shape[0], dtype=np.int64)
+                self.minidx = label_to_pos[orig_labels]
         self.chr_ids = df[chr].unique()
 
         # ---- (4) Build cumulative genomic x-coordinate (vectorized) ----
@@ -914,20 +955,49 @@ class GWASPLOT:
             ignore = []
         axis_y_label = "-log10(p-value)" if y_label is None else str(y_label)
 
-        # subset to plotting SNPs
-        df = self.df.iloc[self.minidx, -3:].copy()
-        df["y"] = self._to_logp(df["y"])
+        # Extract plotting arrays directly in NumPy to avoid multi-million-row
+        # DataFrame/MultiIndex copies.
+        n_total = int(self.df.shape[0])
+        use_full_view = (
+            bool(getattr(self, "_minidx_is_full", False))
+            and int(self.minidx.size) == n_total
+        )
+        x_all = self.df["x"].to_numpy(copy=False)
+        y_raw_all = self.df["y"].to_numpy(copy=False)
+        z_all = self.df["z"].to_numpy(copy=False)
+        if use_full_view:
+            x_arr = x_all
+            y_arr = self._to_logp(y_raw_all)
+            z_arr = z_all
+            z_is_sorted = True
+        else:
+            idx_sub = self.minidx
+            x_arr = x_all[idx_sub]
+            y_arr = self._to_logp(y_raw_all[idx_sub])
+            z_arr = z_all[idx_sub]
+            z_is_sorted = bool(z_arr.size <= 1 or np.all(z_arr[:-1] <= z_arr[1:]))
+
+        keep_mask: Union[np.ndarray, None] = None
         if min_logp is not None:
-            df = df[df["y"] >= float(min_logp)]
+            min_thr = float(min_logp)
+            if min_thr > 0.0 or (y_arr.size > 0 and bool(np.any(y_arr < min_thr))):
+                keep_mask = y_arr >= min_thr
         if max_logp is not None:
-            df = df[df["y"] <= float(max_logp)]
+            max_thr = float(max_logp)
+            m_hi = y_arr <= max_thr
+            keep_mask = m_hi if keep_mask is None else (keep_mask & m_hi)
+
+        if keep_mask is not None:
+            x_arr = x_arr[keep_mask]
+            y_arr = y_arr[keep_mask]
+            z_arr = z_arr[keep_mask]
 
         if ax is None:
             fig = plt.figure(figsize=[12, 6], dpi=300)
             gs = GridSpec(12, 1, figure=fig)
             ax = fig.add_subplot(gs[0:12, 0])
 
-        if df.shape[0] == 0:
+        if x_arr.size == 0:
             ax.text(0.5, 0.5, "No SNPs", ha="center", va="center", transform=ax.transAxes)
             ax.set_xticks(self.ticks_loc, self.chr_labels)
             ax.set_xlabel("Chromosome")
@@ -943,38 +1013,111 @@ class GWASPLOT:
         )
         plot_kwargs = dict(kwargs)
         plot_kwargs.setdefault("alpha", 0.78)
-        for key, value in _marker_scatter_style(str(marker)).items():
+        marker_style = _marker_scatter_style(str(marker))
+        for key, value in marker_style.items():
             plot_kwargs.setdefault(key, value)
 
-        mask_ignore = ~df.index.isin(ignore)
-        draw_df = df.loc[mask_ignore, ["x", "y", "z"]]
-        for chr_id in self.chr_ids:
-            chr_mask = draw_df["z"] == chr_id
-            if not bool(np.any(chr_mask)):
-                continue
-            ax.scatter(
-                draw_df.loc[chr_mask, "x"],
-                draw_df.loc[chr_mask, "y"],
-                color=chr_color_map[chr_id],
-                marker=str(marker),
-                **plot_kwargs,
-            )
+        has_ignore = len(ignore) > 0
+        if has_ignore:
+            base_index = self.df.index if use_full_view else self.df.index[self.minidx]
+            if keep_mask is not None:
+                base_index = base_index[keep_mask]
+            mask_ignore = ~base_index.isin(ignore)
+            x_draw = x_arr[mask_ignore]
+            y_draw = y_arr[mask_ignore]
+            z_draw = z_arr[mask_ignore]
+        else:
+            x_draw = x_arr
+            y_draw = y_arr
+            z_draw = z_arr
+
+        # Use Line2D marker-blitting fast path (3-5x faster than PathCollection
+        # on millions of uniform points in Agg/SVG rasterized rendering).
+        s_val = plot_kwargs.get("s", 36.0)
+        can_use_line_fastpath = (
+            np.isscalar(s_val)
+            and not any(k in plot_kwargs for k in ("c", "cmap", "norm", "facecolors", "vmin", "vmax"))
+        )
+        if can_use_line_fastpath:
+            ms = float(np.sqrt(max(0.0, float(s_val))))
+            lw = float(plot_kwargs.get("linewidths", 0.0))
+            ec_opt = plot_kwargs.get("edgecolors", None)
+            alpha_val = plot_kwargs.get("alpha", 0.78)
+            rast_val = plot_kwargs.get("rasterized", None)
+            zorder_val = plot_kwargs.get("zorder", None)
+            extra_line_kw: dict[str, object] = {
+                "linestyle": "none",
+                "marker": str(marker),
+                "markersize": ms,
+                "markeredgewidth": lw,
+                "alpha": alpha_val,
+            }
+            if rast_val is not None:
+                extra_line_kw["rasterized"] = bool(rast_val)
+            if zorder_val is not None:
+                extra_line_kw["zorder"] = zorder_val
+            for chr_id in self.chr_ids:
+                if z_is_sorted:
+                    lo = int(np.searchsorted(z_draw, chr_id, side="left"))
+                    hi = int(np.searchsorted(z_draw, chr_id, side="right"))
+                    if hi <= lo:
+                        continue
+                    x_chr = x_draw[lo:hi]
+                    y_chr = y_draw[lo:hi]
+                else:
+                    chr_mask = z_draw == chr_id
+                    if not bool(np.any(chr_mask)):
+                        continue
+                    x_chr = x_draw[chr_mask]
+                    y_chr = y_draw[chr_mask]
+                col = chr_color_map[chr_id]
+                mec = "none" if ec_opt == "none" else (col if ec_opt is None else ec_opt)
+                ax.plot(
+                    x_chr,
+                    y_chr,
+                    markerfacecolor=col,
+                    markeredgecolor=mec,
+                    **extra_line_kw,
+                )
+        else:
+            for chr_id in self.chr_ids:
+                if z_is_sorted:
+                    lo = int(np.searchsorted(z_draw, chr_id, side="left"))
+                    hi = int(np.searchsorted(z_draw, chr_id, side="right"))
+                    if hi <= lo:
+                        continue
+                    x_chr = x_draw[lo:hi]
+                    y_chr = y_draw[lo:hi]
+                else:
+                    chr_mask = z_draw == chr_id
+                    if not bool(np.any(chr_mask)):
+                        continue
+                    x_chr = x_draw[chr_mask]
+                    y_chr = y_draw[chr_mask]
+                ax.scatter(
+                    x_chr,
+                    y_chr,
+                    color=chr_color_map[chr_id],
+                    marker=str(marker),
+                    **plot_kwargs,
+                )
 
         # Highlight SNPs above genome-wide threshold
-        if threshold is not None and df["y"].max() >= threshold:
-            df_sig = df[df["y"] >= threshold]
-            sig_mask = ~df_sig.index.isin(ignore)
+        ymax = float(np.nanmax(y_arr)) if y_arr.size > 0 else 0.0
+        if threshold is not None and ymax >= float(threshold):
+            sig_thr_mask = y_draw >= float(threshold)
             sig_kwargs = dict(kwargs)
             sig_kwargs.setdefault("alpha", 0.9)
-            for key, value in _marker_scatter_style(str(marker)).items():
+            for key, value in marker_style.items():
                 sig_kwargs.setdefault(key, value)
-            ax.scatter(
-                df_sig.loc[sig_mask, "x"],
-                df_sig.loc[sig_mask, "y"],
-                color="red",
-                marker=str(marker),
-                **sig_kwargs,
-            )
+            if bool(np.any(sig_thr_mask)):
+                ax.scatter(
+                    x_draw[sig_thr_mask],
+                    y_draw[sig_thr_mask],
+                    color="red",
+                    marker=str(marker),
+                    **sig_kwargs,
+                )
             ax.axhline(
                 y=threshold,
                 color="grey",
@@ -1002,15 +1145,14 @@ class GWASPLOT:
             xmin = float(self._chr_bounds_min[0]) - float(self._edge_padding_x)
             xmax = float(self._chr_bounds_max[-1]) + float(self._edge_padding_x)
         else:
-            xmin = float(df["x"].min())
-            xmax = float(df["x"].max())
+            xmin = float(np.nanmin(x_arr))
+            xmax = float(np.nanmax(x_arr))
         if xmax > xmin:
             ax.set_xlim(xmin, xmax)
         else:
             eps = max(1e-9, abs(xmin) * 1e-9)
             ax.set_xlim(xmin - eps, xmax + eps)
         ax.margins(x=0.0)
-        ymax = df["y"].max()
         base_ymin = float(min_logp) if min_logp is not None else 0.0
         if y_min is not None:
             base_ymin = float(y_min)

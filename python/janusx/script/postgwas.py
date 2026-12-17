@@ -192,11 +192,8 @@ _POSTGWAS_TOP_LD_REFERENCE_PALETTE = (
     "#D73027",  # red, 0.8-1.0
 )
 _POSTGWAS_REFERENCE_PALETTE = (
-    "#2f6690",  # deep blue
-    "#4f86a6",  # blue
-    "#6aaec2",  # cyan
-    "#f2c15b",  # yellow
-    "#d95b50",  # red
+    "black",
+    "grey",
 )
 _PANEL_WIDTH_IN = 8.0
 _PANEL_LEFT_IN = 0.95
@@ -1422,7 +1419,7 @@ def _resolve_postgwas_gene_feature_colors(
                 continue
 
     if base_color is None:
-        base_color = str(_POSTGWAS_REFERENCE_PALETTE[0])
+        base_color = str(_POSTGWAS_REFERENCE_PALETTE[1])
 
     # Use moderate, neutral shades.  For the reference GWAS gray
     # (#aeb3b8), this produces a light gray CDS and a deep gray UTR instead
@@ -1503,6 +1500,8 @@ def _resolve_merge_series_colors(
 
 
 def _resolve_qq_point_color(spec: Optional[Tuple[str, Any]]) -> str:
+    if spec is None:
+        return "black"
     colors = _resolve_merge_series_colors(spec, 1)
     if len(colors) == 0:
         return "black"
@@ -9702,6 +9701,73 @@ def _finalize_annotation_output_df(
     return df_out.loc[:, orig_cols + remain_cols + append_cols]
 
 
+def _get_rust_gwas_tsv_reader():
+    try:
+        from janusx.janusx import read_gwas_tsv_rust
+        return read_gwas_tsv_rust
+    except Exception:
+        return None
+
+
+def _postgwas_pvalue_candidates(requested_p_col: object) -> list[str]:
+    requested = str(requested_p_col).strip()
+    raw_candidates = [
+        requested,
+        "pwald",
+        # CT emits separate contrast and joint tests. Preserve the former
+        # default behavior by preferring the joint test when pwald is absent.
+        "pwald2",
+        "pwald1",
+        "padj",
+        "p",
+        "P",
+        "pvalue",
+        "Pvalue",
+        "pval",
+        "Pval",
+        "P_Wald",
+        "P_wald",
+        "p_wald",
+    ]
+    return list(dict.fromkeys([c for c in raw_candidates if str(c).strip() != ""]))
+
+
+def _build_df_from_rust_gwas_result(
+    res: dict[str, object],
+    *,
+    chr_col: str,
+    pos_col: str,
+    p_col: str,
+) -> tuple[pd.DataFrame, list[object]]:
+    resolved_p_col = str(res["resolved_p_col"])
+    chr_codes = np.asarray(res["chr_codes"], dtype=np.int32)
+    chr_categories = list(res["chr_categories"])
+    chr_cat = pd.Categorical.from_codes(chr_codes, categories=chr_categories)
+    data: dict[str, object] = {
+        chr_col: chr_cat,
+        pos_col: res["pos"],
+        resolved_p_col: res["p"],
+    }
+    for col_name, arr in dict(res.get("extra_float", {})).items():
+        data[str(col_name)] = arr
+    for col_name, (codes, cats) in dict(res.get("extra_cat", {})).items():
+        data[str(col_name)] = pd.Categorical.from_codes(
+            np.asarray(codes, dtype=np.int32),
+            categories=list(cats),
+        )
+    for col_name, values in dict(res.get("extra_str", {})).items():
+        data[str(col_name)] = values
+    df_all = pd.DataFrame(data, copy=False)
+    requested_p_col = str(p_col).strip()
+    if (
+        requested_p_col != ""
+        and requested_p_col not in df_all.columns
+        and resolved_p_col in df_all.columns
+    ):
+        df_all[requested_p_col] = df_all[resolved_p_col]
+    return df_all, chr_categories
+
+
 def _load_postgwas_input_table(
     file: str,
     *,
@@ -9709,7 +9775,61 @@ def _load_postgwas_input_table(
     pos_col: str,
     p_col: str,
     keep_all_columns: bool = False,
+    capture_sig_threshold: Optional[float] = None,
+    pvalue_is_log10: bool = False,
 ) -> tuple[pd.DataFrame, list[object]]:
+    rust_reader = None if bool(keep_all_columns) else _get_rust_gwas_tsv_reader()
+    if rust_reader is not None:
+        p_candidates = _postgwas_pvalue_candidates(p_col)
+        sig_thr_arg = (
+            float(capture_sig_threshold)
+            if capture_sig_threshold is not None
+            else None
+        )
+        res = rust_reader(
+            str(file),
+            str(chr_col),
+            str(pos_col),
+            p_candidates,
+            extra_float_cols=["padj"],
+            extra_cat_cols=["row_role"],
+            extra_str_cols=None,
+            filter_valid_p=False,
+            pvalue_is_log10=bool(pvalue_is_log10),
+            capture_sig_threshold=sig_thr_arg,
+        )
+        header_set = set(res.get("header_cols", []))
+        # Legacy GARFIELD interaction tables may carry padj + snp without row_role.
+        if "padj" in header_set and "row_role" not in header_set and "snp" in header_set:
+            res = rust_reader(
+                str(file),
+                str(chr_col),
+                str(pos_col),
+                p_candidates,
+                extra_float_cols=["padj"],
+                extra_cat_cols=None,
+                extra_str_cols=["snp"],
+                filter_valid_p=False,
+                pvalue_is_log10=bool(pvalue_is_log10),
+                capture_sig_threshold=sig_thr_arg,
+            )
+        df_all, chr_categories = _build_df_from_rust_gwas_result(
+            res,
+            chr_col=chr_col,
+            pos_col=pos_col,
+            p_col=p_col,
+        )
+        if sig_thr_arg is not None:
+            df_all.attrs["_postgwas_sig_capture"] = {
+                "header_line": str(res.get("header_line", "")),
+                "header_cols": list(res.get("header_cols", [])),
+                "resolved_p_col": str(res.get("resolved_p_col", p_col)),
+                "sig_lines": list(res.get("sig_lines", [])),
+                "capture_threshold": sig_thr_arg,
+                "pvalue_is_log10": bool(pvalue_is_log10),
+            }
+        return df_all, chr_categories
+
     try:
         header_cols = pd.read_csv(file, sep="\t", nrows=0).columns.tolist()
     except Exception:
@@ -12606,7 +12726,36 @@ def _resolve_postgwas_anno_cli(raw_anno: object) -> tuple[bool, Optional[float]]
     return True, float(broaden_kb)
 
 
-def GWASplot(file: str, args, logger:logging.Logger) -> None:
+def _load_postgwas_table_for_args(file: str, args) -> tuple[pd.DataFrame, list[object]]:
+    chr_col, pos_col, p_col = args.chr, args.pos, args.pvalue
+    no_logtrans = bool(getattr(args, "no_logtrans", False))
+    need_full_cols_upfront = bool(args.circle_size is not None)
+    anno_capture_thr: Optional[float] = None
+    if bool(args.anno) and not need_full_cols_upfront:
+        if args.thr is not None:
+            anno_capture_thr = float(args.thr)
+        else:
+            # Conservative pre-filter covering Bonferroni (1/N) for any N >= 1000.
+            anno_capture_thr = 2.0 if no_logtrans else 1e-3
+    return _load_postgwas_input_table(
+        str(file),
+        chr_col=chr_col,
+        pos_col=pos_col,
+        p_col=p_col,
+        keep_all_columns=need_full_cols_upfront,
+        capture_sig_threshold=anno_capture_thr,
+        pvalue_is_log10=no_logtrans,
+    )
+
+
+def GWASplot(
+    file: str,
+    args,
+    logger: logging.Logger,
+    *,
+    prefetched_future: Optional[Any] = None,
+    on_loaded: Optional[Any] = None,
+) -> None:
     """
     Plot Manhattan/QQ figures and optionally annotate significant hits
     for a single GWAS result file.
@@ -12659,13 +12808,10 @@ def GWASplot(file: str, args, logger:logging.Logger) -> None:
         enabled=status_enabled,
     ) as load_status:
         try:
-            df_all, full_chr_labels = _load_postgwas_input_table(
-                str(file),
-                chr_col=chr_col,
-                pos_col=pos_col,
-                p_col=p_col,
-                keep_all_columns=bool(args.anno or (args.circle_size is not None)),
-            )
+            if prefetched_future is not None:
+                df_all, full_chr_labels = prefetched_future.result()
+            else:
+                df_all, full_chr_labels = _load_postgwas_table_for_args(str(file), args)
             df = df_all
         except Exception:
             load_status.fail(f"Loading GWAS results from {src} ...Failed")
@@ -12673,6 +12819,8 @@ def GWASplot(file: str, args, logger:logging.Logger) -> None:
         load_status.complete(
             f"Loading GWAS results from {src} (nSNP={int(df_all.shape[0])})"
         )
+    if on_loaded is not None:
+        on_loaded()
     if status_enabled:
         logger.info(f"* {task_label} (nSNP={int(df_all.shape[0])})")
 
@@ -12764,23 +12912,16 @@ def GWASplot(file: str, args, logger:logging.Logger) -> None:
                 pos_col,
                 p_col,
                 float(args.interval),
-                compression=(not args.disable_compression),
+                compression=(need_manh_panel and (not args.disable_compression)),
                 pvalue_is_log10=no_logtrans,
             )
             if args.bimrange_tuples is not None and len(bim_layout) > 1:
                 _apply_segmented_x_to_plotmodel(plotmodel, df, chr_col, pos_col, bim_layout)
             if args.qq_ratio is not None:
-                # Keep QQ tied to the same filtered row universe as Manhattan,
-                # including both singleton and combo rows from GARFIELD FvLMM tables.
-                plotmodel_qq = GWASPLOT(
-                    df,
-                    chr_col,
-                    pos_col,
-                    p_col,
-                    float(args.interval),
-                    compression=False,
-                    pvalue_is_log10=no_logtrans,
-                )
+                # GWASPLOT retains the full uncompressed self.df and qq() never uses
+                # Manhattan compression (minidx), so reusing plotmodel avoids doubling
+                # DataFrame sorting and peak memory.
+                plotmodel_qq = plotmodel
         width_in = float(_PANEL_WIDTH_IN)
         dpi = 300
         rasterized = _postgwas_should_rasterize_dense_layers(
@@ -14096,14 +14237,61 @@ def GWASplot(file: str, args, logger:logging.Logger) -> None:
                     bed_annotation_ctx: Optional[dict[str, object]] = None
                     use_gff_batch_annotation = False
 
-                    # Keep SNPs passing threshold
-                    df_filter_raw = df.loc[
-                        _postgwas_significant_p_mask(
-                            df[p_col],
-                            threshold,
-                            no_logtrans=no_logtrans,
+                    # Keep SNPs passing threshold (rehydrate full columns from Rust-captured
+                    # significant lines when available so -a avoids loading all columns for
+                    # millions of non-significant SNPs).
+                    sig_capture = df_all.attrs.get("_postgwas_sig_capture")
+                    if isinstance(sig_capture, dict):
+                        cap_thr = float(sig_capture["capture_threshold"])
+                        cap_covers = (
+                            (float(threshold) >= cap_thr)
+                            if no_logtrans
+                            else (float(threshold) <= cap_thr)
                         )
-                    ].copy()
+                        if cap_covers:
+                            import io as _io
+                            sig_lines = list(sig_capture.get("sig_lines", []))
+                            header_line = str(sig_capture.get("header_line", ""))
+                            header_cols = list(sig_capture.get("header_cols", []))
+                            if len(sig_lines) > 0 and header_line != "":
+                                sig_df = pd.read_csv(
+                                    _io.StringIO(header_line + "\n" + "\n".join(sig_lines) + "\n"),
+                                    sep="\t",
+                                )
+                            else:
+                                sig_df = pd.DataFrame(columns=header_cols)
+                        else:
+                            sig_df = pd.read_csv(str(file), sep="\t")
+                        resolved_cap_p = str(sig_capture.get("resolved_p_col", p_col))
+                        req_p = str(p_col).strip()
+                        if req_p != "" and req_p not in sig_df.columns and resolved_cap_p in sig_df.columns:
+                            sig_df[req_p] = sig_df[resolved_cap_p]
+                        if args.bimrange_tuples is not None and sig_df.shape[0] > 0:
+                            sig_df, _, _ = _filter_df_by_bimranges(
+                                sig_df,
+                                chr_col,
+                                pos_col,
+                                args.bimrange_tuples,
+                                logger,
+                                file,
+                            )
+                            if "__seg_id" in sig_df.columns:
+                                sig_df = sig_df.drop(columns=["__seg_id"])
+                        df_filter_raw = sig_df.loc[
+                            _postgwas_significant_p_mask(
+                                sig_df[p_col],
+                                threshold,
+                                no_logtrans=no_logtrans,
+                            )
+                        ].copy()
+                    else:
+                        df_filter_raw = df.loc[
+                            _postgwas_significant_p_mask(
+                                df[p_col],
+                                threshold,
+                                no_logtrans=no_logtrans,
+                            )
+                        ].copy()
                     original_columns = df_filter_raw.columns.tolist()
                     annotation_col_map = _resolve_annotation_append_colnames(
                         [str(col) for col in original_columns]
@@ -14271,6 +14459,34 @@ def _read_merge_gwas_table(
     logger: logging.Logger,
     pvalue_is_log10: bool = False,
 ) -> pd.DataFrame:
+    rust_reader = _get_rust_gwas_tsv_reader()
+    if rust_reader is not None:
+        try:
+            res = rust_reader(
+                str(file),
+                str(chr_col),
+                str(pos_col),
+                [str(p_col)],
+                extra_float_cols=None,
+                extra_cat_cols=None,
+                extra_str_cols=None,
+                filter_valid_p=True,
+                pvalue_is_log10=bool(pvalue_is_log10),
+            )
+        except Exception as e:
+            logger.error(
+                f"Failed to read required columns from {file}: "
+                f"{chr_col}, {pos_col}, {p_col}"
+            )
+            raise SystemExit(1) from e
+        df, _ = _build_df_from_rust_gwas_result(
+            res,
+            chr_col=chr_col,
+            pos_col=pos_col,
+            p_col=p_col,
+        )
+        return df
+
     try:
         df = pd.read_csv(file, sep="\t", usecols=[chr_col, pos_col, p_col])
     except Exception as e:
@@ -15748,21 +15964,53 @@ def _run_postgwas_tasks_serial(
     skip = {str(x) for x in (skip_files or set())}
     setattr(args, "_postgwas_job_workers", 1)
     setattr(args, "_postgwas_worker_mute_stream", False)
-    for file_path in files:
-        if file_path in skip:
-            continue
-        idx = idx_map.get(file_path, 0)
-        task_start_ts = time.monotonic()
-        try:
-            GWASplot(file_path, args, logger)
-        except Exception:
-            elapsed = format_elapsed(time.monotonic() - task_start_ts)
-            print_failure(
-                f"Task {idx}/{n_total}: "
-                f"{os.path.basename(file_path)} ...Failed [{elapsed}]"
+    pending_files = [str(f) for f in files if str(f) not in skip]
+    # Overlap next file's GIL-free Rust streaming load with current file's plotting/annotation
+    # without duplicating the shared GFF index or allowing >1 prefetched table in flight.
+    use_prefetch = (len(pending_files) > 1) and (_get_rust_gwas_tsv_reader() is not None)
+    prefetch_pool: Optional[cf.ThreadPoolExecutor] = (
+        cf.ThreadPoolExecutor(max_workers=1) if use_prefetch else None
+    )
+    next_future: Optional[cf.Future] = None
+    try:
+        for pos_idx, file_path in enumerate(pending_files):
+            idx = idx_map.get(file_path, 0)
+            task_start_ts = time.monotonic()
+            cur_future = next_future
+            next_future = None
+            next_path = (
+                pending_files[pos_idx + 1]
+                if (prefetch_pool is not None and pos_idx + 1 < len(pending_files))
+                else None
             )
-            raise
-        done_count += 1
+
+            def _trigger_next_prefetch(
+                _path: Optional[str] = next_path,
+                _pool: Optional[cf.ThreadPoolExecutor] = prefetch_pool,
+            ) -> None:
+                nonlocal next_future
+                if _path is not None and _pool is not None and next_future is None:
+                    next_future = _pool.submit(_load_postgwas_table_for_args, _path, args)
+
+            try:
+                GWASplot(
+                    file_path,
+                    args,
+                    logger,
+                    prefetched_future=cur_future,
+                    on_loaded=(_trigger_next_prefetch if next_path is not None else None),
+                )
+            except Exception:
+                elapsed = format_elapsed(time.monotonic() - task_start_ts)
+                print_failure(
+                    f"Task {idx}/{n_total}: "
+                    f"{os.path.basename(file_path)} ...Failed [{elapsed}]"
+                )
+                raise
+            done_count += 1
+    finally:
+        if prefetch_pool is not None:
+            prefetch_pool.shutdown(wait=False, cancel_futures=True)
     if emit_final_success:
         total_elapsed = format_elapsed(time.monotonic() - total_start_ts)
         print_success(

@@ -583,9 +583,15 @@ def build_qmatrix_farmcpu(
                             use_spinner=bool(use_spinner),
                         )
                     if cache_ready:
-                        task.complete(
-                            f"Loading Q matrix from {q_src} (n={qmatrix.shape[0]}, nPC={qmatrix.shape[1]}) ...Finished"
-                        )
+                        _q_dt = task.clear()
+                        _q_msg = f"Loaded Q matrix: {q_src} (n={int(qmatrix.shape[0]):,}, nPC={int(qmatrix.shape[1])})"
+                        if _q_dt is not None:
+                            _q_msg = f"{_q_msg} [{format_elapsed(_q_dt)}]"
+                        _q_rep = getattr(logger, "_janusx_run_reporter", None) if logger is not None else None
+                        if _q_rep is not None and not getattr(_q_rep, "_task_phase_active", False):
+                            _q_rep.prep(_q_msg)
+                        elif logger is not None:
+                            _log_file_only(logger, logging.INFO, _q_msg)
             if not cache_ready:
                 _farm_log(f"* PCA dimension for FarmCPU Q matrix: {q_int}")
                 grm = _load_or_build_grm_cache_for_pca()
@@ -927,10 +933,12 @@ def run_farmcpu_fullmem(
             )
         else:
             if not bool(context_prepared):
-                with CliStatus("Loading phenotype from dataframe...", enabled=bool(use_spinner)) as task:
-                    task.complete(
-                        f"Loading phenotype from dataframe (n={pheno.shape[0]}, npheno={pheno.shape[1]})"
-                    )
+                _ph_rep = getattr(logger, "_janusx_run_reporter", None) if logger is not None else None
+                _ph_msg = f"Loaded phenotype from dataframe (n={pheno.shape[0]:,}, traits={pheno.shape[1]})"
+                if _ph_rep is not None and not getattr(_ph_rep, "_task_phase_active", False):
+                    _ph_rep.prep(_ph_msg)
+                elif logger is not None:
+                    _log_file_only(logger, logging.INFO, _ph_msg)
 
         preloaded_packed_ready = (
             preloaded_packed if packed_preload_is_ready(preloaded_packed) else None

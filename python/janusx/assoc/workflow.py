@@ -166,10 +166,8 @@ from janusx.script._common.pathcheck import (
 from janusx.script._common.phenotype import inverse_normal_transform
 from janusx.script._common.progress import (
     CliStatus,
-    print_success,
     print_warning,
     format_elapsed,
-    log_success,
     stdout_is_tty,
 )
 from janusx.script._common.memory import (
@@ -989,21 +987,19 @@ def _gwas_complete_prep(
     reporter: Optional[RunReporter] = (
         getattr(logger, "_janusx_run_reporter", None) if logger is not None else None
     )
+    task_elapsed = task.clear() if task is not None else None
+    dt = elapsed_s if elapsed_s is not None else task_elapsed
+    text = f"{message} [{format_elapsed(dt)}]" if dt is not None else message
+    log_text = (
+        (f"{log_message} [{format_elapsed(dt)}]" if dt is not None else log_message)
+        if log_message
+        else None
+    )
     if reporter is not None:
-        task_elapsed = task.clear() if task is not None else None
-        dt = elapsed_s if elapsed_s is not None else task_elapsed
-        text = f"{message} [{format_elapsed(dt)}]" if dt is not None else message
-        log_text = (
-            (f"{log_message} [{format_elapsed(dt)}]" if dt is not None else log_message)
-            if log_message
-            else None
-        )
         reporter.prep(text, detail=detail, log_message=log_text)
         return
-    if task is not None:
-        task.complete(fallback_msg or message)
-    elif logger is not None:
-        log_success(logger, fallback_msg or message, force_color=bool(use_spinner))
+    if logger is not None:
+        logger.info(log_text or text)
 
 
 def _gwas_prep_stage(
@@ -1248,7 +1244,7 @@ _GWAS_REPORT_COLUMNS: tuple[Column, ...] = (
     Column("n_snp", "SNPs", align="right", fmt="int", min_width=10),
     Column("pve", "PVE", align="right", fmt=".3f", min_width=6, missing="—"),
     Column("time_s", "Time", unit="s", align="right", fmt=".1f", min_width=7, agg="sum"),
-    Column("rss_bytes", "PeakRSS", unit="GiB", align="right", fmt="gib", min_width=12, agg="max"),
+    Column("rss_bytes", "Mem", unit="GiB", align="right", fmt="gib", min_width=8, agg="max"),
 )
 
 
@@ -4013,12 +4009,14 @@ def load_or_build_grm_with_cache(
                     preloaded_packed=preloaded_packed,
                     cache_write_path=(tmp_grm if stream_direct_cache else None),
                 )
-                grm_msg = (
-                    f"Calculating GRM from genotype (n={int(n_samples)}) "
-                    f"...Finished [{format_elapsed(time.monotonic() - grm_calc_t0)}]"
+                grm_elapsed = max(0.0, time.monotonic() - grm_calc_t0)
+                _gwas_complete_prep(
+                    logger,
+                    None,
+                    f"Calculated GRM: {_basename_only(grm_path)} (n={int(n_samples):,})",
+                    elapsed_s=grm_elapsed,
+                    use_spinner=bool(use_spinner),
                 )
-                _log_file_only(logger, logging.INFO, grm_msg)
-                print_success(grm_msg, force_color=bool(use_spinner))
                 if not os.path.exists(tmp_grm):
                     if stream_direct_cache:
                         raise RuntimeError(
@@ -4487,12 +4485,14 @@ def load_or_build_q_with_cache(
                     raise ValueError(
                         f"PCA build shape mismatch: expected ({n},{dim}), got {qmatrix.shape}"
                     )
-                pc_msg = (
-                    f"Calculating PCs via {_gwas_pca_backend_display_name(pc_backend)} "
-                    f"(n={qmatrix.shape[0]}, nPC={qmatrix.shape[1]}) "
-                    f"...Finished [{format_elapsed(time.monotonic() - pc_calc_t0)}]"
+                pc_elapsed = max(0.0, time.monotonic() - pc_calc_t0)
+                _gwas_complete_prep(
+                    logger,
+                    None,
+                    f"Calculated PCs: {_gwas_pca_backend_display_name(pc_backend)} (n={int(qmatrix.shape[0]):,}, nPC={int(qmatrix.shape[1])})",
+                    elapsed_s=pc_elapsed,
+                    use_spinner=bool(use_spinner),
                 )
-                _log_file_only(logger, logging.INFO, pc_msg)
                 tmp_q = f"{q_path}.tmp.{os.getpid()}"
                 _write_pca_cache_with_ids(tmp_q, np.asarray(q_ids, dtype=str), qmatrix)
                 _replace_file_with_retry(tmp_q, q_path)
@@ -8011,8 +8011,11 @@ def _prepare_qtn_packed_preload(
             site_keep = packed_ctx.get("site_keep")
             row_idx = np.flatnonzero(np.asarray(site_keep, dtype=np.bool_).reshape(-1)) if site_keep is not None else []
         n_active = int(np.asarray(row_idx, dtype=np.int64).reshape(-1).shape[0])
-        task.complete(
-            f"Loading QTN genotype (Full packed) ...Finished (n={len(full_ids)}, nSNP={n_active})"
+        _gwas_complete_prep(
+            logger,
+            task,
+            f"Loaded QTN genotype (Full packed): n={len(full_ids):,}, nSNP={n_active:,}",
+            use_spinner=bool(use_spinner),
         )
     _log_file_only(
         logger,
@@ -10589,9 +10592,9 @@ def _run_gwas_pipeline_impl(
                                     use_cache=False,
                                 )
                             except Exception:
-                                task.fail("Computing trait-subset row statistics ...Failed")
+                                task.clear()
                                 raise
-                            task.complete("Computing trait-subset row statistics ...Finished")
+                            task.clear()
                         cached_meta = _filter_trait_prepared_meta_by_bimranges(
                             cached_meta,
                             prefix=str(prefix_meta),
@@ -11010,13 +11013,9 @@ def _run_gwas_pipeline_impl(
                                         use_cache=False,
                                     )
                                 except Exception:
-                                    task.fail(
-                                        "Computing trait-subset row statistics ...Failed"
-                                    )
+                                    task.clear()
                                     raise
-                                task.complete(
-                                    "Computing trait-subset row statistics ...Finished"
-                                )
+                                task.clear()
                             trait_meta_single = _filter_trait_prepared_meta_by_bimranges(
                                 trait_meta_single,
                                 prefix=str(strict_prefix_meta),
@@ -11173,14 +11172,6 @@ def _run_gwas_pipeline_impl(
             extra_stats=extra_stats,
         )
     else:
-        if terminal_rich and run_status == "done":
-            lt = time.localtime()
-            endinfo = (
-                f"\nFinished. Total wall time: {max(time.perf_counter() - t_start, 0.0):.2f} seconds\n"
-                f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
-                f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}"
-            )
-            _rich_success(terminal_logger, endinfo)
         report_logger.info("")
         _emit_report_kv(report_logger, "Total Wall Time", f"{max(time.monotonic() - t_start, 0.0):.2f}s")
         _emit_report_kv(report_logger, "Finished At", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))

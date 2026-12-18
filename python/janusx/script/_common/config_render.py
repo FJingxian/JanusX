@@ -1247,10 +1247,7 @@ def build_common_runtime_rows(
         else bool(include_device or (effective_device is not None))
     )
     if show_vram and should_display_vram(effective_device, vram_disp):
-        vram_out = str(vram_disp)
-        if sys.platform == "darwin" and "unified" not in vram_out.lower():
-            vram_out = f"{vram_out} (unified memory budget)"
-        rows.append(("VRAM limit", vram_out))
+        rows.append(("VRAM limit", str(vram_disp)))
 
     _ = decode_memory
 

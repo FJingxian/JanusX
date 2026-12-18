@@ -162,7 +162,6 @@ from janusx.script._common.reporting import (
 )
 from janusx.script._common.config_render import (
     emit_cli_config_and_log,
-    emit_cli_finished_footer as _common_emit_cli_finished_footer,
     emit_command_to_log,
     emit_report_banner as _common_emit_report_banner,
     emit_report_block as _common_emit_report_block,
@@ -219,14 +218,12 @@ from janusx.script._common.progress import (
     failed_status_text,
     failure_symbol,
     finished_status_text,
-    print_failure,
-    print_skipped,
     format_elapsed,
     stdout_is_tty,
     success_symbol,
 )
 from janusx.gs.progress import (
-    GSProgressAdapter as ProgressAdapter, GSProgressLog, log_success, print_success,
+    GSProgressAdapter as ProgressAdapter, GSProgressLog,
     trace_preparation,
 )
 from janusx.script._common.genocache import configure_genotype_cache_from_out
@@ -3959,7 +3956,7 @@ def _build_gs_report_columns(*, cv_enabled: bool = True) -> tuple[Column, ...]:
         [
             Column("pve", "PVE", align="left", fmt=".3f", min_width=5, optional=True),
             Column("time_s", "Time(s)", align="left", fmt=".1f", min_width=7, agg="sum"),
-            Column("rss_bytes", "PeakRSS", unit="GiB", align="left", fmt="gib", min_width=12, optional=False, agg="max"),
+            Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
         ]
     )
     return tuple(cols)
@@ -4539,12 +4536,8 @@ def _emit_gs_finished_lines(
     elapsed_sec: float,
     finished_unix: float | None = None,
 ) -> None:
-    _common_emit_cli_finished_footer(
-        logger,
-        elapsed_sec=float(max(elapsed_sec, 0.0)),
-        finished_unix=finished_unix,
-        emit_to_stdout=bool(_gs_terminal_rich(logger)),
-    )
+    _ = (finished_unix,)
+    logger.info("Total wall time: %.2fs", float(max(elapsed_sec, 0.0)))
 
 
 def _gs_terminal_rule_width(
@@ -16254,9 +16247,11 @@ def _run_gs_model_only_prediction(
             else raw_genotype.shape[0]
         )
         if reporter is None:
-            task.complete(
-                f"Loaded raw genotype (n={int(sample_ids.size)}, m={raw_markers}); "
-                "training marker mask/statistics will be applied"
+            task.clear()
+            logger.info(
+                "Loaded raw genotype (n=%d, m=%d); training marker mask/statistics will be applied",
+                int(sample_ids.size),
+                int(raw_markers),
             )
     if reporter is not None:
         gsrc_label = os.path.basename(str(gfile).rstrip("/\\")) or str(gfile)
@@ -16441,7 +16436,7 @@ def _run_gs_model_only_prediction(
                 f"Saved predictions to {format_path_for_display(out_tsv)}",
             )
         else:
-            log_success(logger, f"Saved predictions to {format_path_for_display(out_tsv)}")
+            logger.info("Saved predictions to %s", format_path_for_display(out_tsv))
 
     summary_out = os.path.join(gs_model_dir, "summary.json")
     summary_paths = _order_gs_saved_result_paths(saved_result_paths + [summary_out])
@@ -17075,11 +17070,8 @@ def _run_methods_parallel(
         for m in methods
     }
 
-    reporter_active = getattr(progress_logger, "_janusx_run_reporter", None) is not None
-
     def _print_stage_success(msg: str) -> None:
-        if not reporter_active:
-            print_success(msg, force_color=True)
+        _ = msg
 
     show_method_progress = (cv_splits is not None) and bool(emit_cv_progress_bar)
     # Force serial execution for all GS methods to avoid cross-method contention
@@ -18318,7 +18310,7 @@ def _run_methods_parallel(
                         cv_bar.close(show_done=False)
                         cv_bar = None
                     elapsed = format_elapsed(time.monotonic() - t0)
-                    print_failure(f"{m_disp} ...Failed [{elapsed}]", force_color=True)
+                    logger.error("%s failed [%s]", m_disp, elapsed)
                     raise
                 _close_search_bar()
                 _close_rr_phase()
@@ -18333,16 +18325,14 @@ def _run_methods_parallel(
                 if res is not None and cv_line_emitted:
                     res["__cv_line_emitted"] = True
                 if emit_method_summary and res is not None:
-                    elapsed = format_elapsed(time.monotonic() - t0)
-                    print_success(f"{m_disp} ...Finished [{elapsed}]", force_color=True)
                     _emit_method_skipped_stage_lines_plain(
                         res,
-                        line_printer=lambda s: print_skipped(s, force_color=True),
+                        line_printer=lambda s: logger.info("%s", s),
                     )
                     _emit_method_details_plain(
                         m,
                         res,
-                        line_printer=lambda s: print(s, flush=True),
+                        line_printer=lambda s: logger.info("%s", s),
                     )
 
                 if res is None:
@@ -19165,9 +19155,8 @@ def _run_methods_parallel(
                     _fail_predict_status()
                     elapsed = format_elapsed((time.monotonic() - t0) + method_offset)
                     if method_status is not None:
-                        method_status.fail(f"{m_disp} ...Failed")
-                    else:
-                        print_failure(f"{m_disp} ...Failed [{elapsed}]", force_color=True)
+                        method_status.clear()
+                    logger.error("%s failed [%s]", m_disp, elapsed)
                     raise
 
                 _close_search_bar()
@@ -19205,17 +19194,15 @@ def _run_methods_parallel(
                 elapsed = format_elapsed((time.monotonic() - t0) + method_offset)
                 if emit_method_summary:
                     if method_status is not None:
-                        method_status.complete(f"{m_disp} ...Finished")
-                    else:
-                        print_success(f"{m_disp} ...Finished [{elapsed}]", force_color=True)
+                        method_status.clear()
                     _emit_method_skipped_stage_lines_plain(
                         res,
-                        line_printer=lambda s: print_skipped(s, force_color=True),
+                        line_printer=lambda s: logger.info("%s", s),
                     )
                     _emit_method_details_plain(
                         m,
                         res,
-                        line_printer=lambda s: print(s, flush=True),
+                        line_printer=lambda s: logger.info("%s", s),
                     )
             finally:
                 if method_status is not None:
@@ -19249,10 +19236,7 @@ def _run_methods_parallel(
                         + _method_offset(str(method))
                     )
                     method_disp = _method_display(str(method))
-                    print_failure(
-                        f"{method_disp} ...Failed [{elapsed}]",
-                        force_color=True,
-                    )
+                    logger.error("%s failed [%s]", method_disp, elapsed)
                     raise
                 _attach_method_detail_rows(str(method), typing.cast(dict[str, typing.Any], res_obj))
                 results_by_method[method] = typing.cast(dict[str, typing.Any], res_obj)
@@ -19270,20 +19254,19 @@ def _run_methods_parallel(
                 )
                 method_disp = _method_display(str(method))
                 if emit_method_summary:
-                    print_success(
-                        f"{method_disp} ...Finished [{elapsed}]",
-                        force_color=True,
-                    )
+                    _ = (method_disp, elapsed)
                     _emit_method_skipped_stage_lines_plain(
                         results_by_method[method],
-                        line_printer=lambda s: print_skipped(s, force_color=True),
+                        line_printer=lambda s: logger.info("%s", s),
                     )
                     _emit_method_details_plain(
                         method,
                         results_by_method[method],
-                        line_printer=lambda s: print(s, flush=True),
+                        line_printer=lambda s: logger.info("%s", s),
                     )
-    elif bool(show_method_progress and rich_progress_available()):
+    elif bool(show_method_progress and rich_progress_available() and not (
+        __import__("janusx.script._common.reporting", fromlist=["has_active_run_reporter"]).has_active_run_reporter()
+    )):
         progress = build_rich_progress(
             description_template="{task.fields[method]}",
             field_templates=["{task.fields[suffix]}"],
@@ -19296,14 +19279,10 @@ def _run_methods_parallel(
         assert progress is not None
         with progress:
             def _rich_print_success(method_name: str, elapsed_text: str) -> None:
-                progress.console.print(
-                    f"[green]{success_symbol()} {method_name} ...Finished [{elapsed_text}][/green]"
-                )
+                _ = (method_name, elapsed_text)
 
             def _rich_print_failure(method_name: str, elapsed_text: str) -> None:
-                progress.console.print(
-                    f"[red]{failure_symbol()} {method_name} ...Failed [{elapsed_text}][/red]"
-                )
+                logger.error("%s failed [%s]", method_name, elapsed_text)
 
             task_map: dict[str, int] = {}
             method_start_ts: dict[str, float] = {}
@@ -19379,20 +19358,14 @@ def _run_methods_parallel(
                                 + _method_offset(str(method))
                             )
                             if emit_method_summary:
-                                _rich_print_success(_method_display(str(method)), elapsed)
                                 _emit_method_skipped_stage_lines_plain(
                                     res,
-                                    line_printer=lambda s: progress.console.print(
-                                        f"{success_symbol()} {s}",
-                                        style="yellow",
-                                        highlight=False,
-                                        markup=False,
-                                    ),
+                                    line_printer=lambda s: logger.info("%s", s),
                                 )
                                 _emit_method_details_plain(
                                     method,
                                     res,
-                                    line_printer=lambda s: progress.console.print(s, highlight=False),
+                                    line_printer=lambda s: logger.info("%s", s),
                                 )
             except Exception:
                 for method, tid in task_map.items():
@@ -19950,19 +19923,24 @@ def _maybe_preload_gs_pgen_resident(
             try:
                 reg = _jxrs.gwas_memload_register(src_path, int(max(1, int(threads))))
             except Exception as exc:
-                preload_task.fail(preload_fail)
+                preload_task.clear()
                 logger.warning(
                     "[GS] Resident genotype preload failed (%s); falling back to streaming from disk.",
                     exc,
                 )
                 return None
+            preload_elapsed = preload_task.clear()
             preload_done = (
-                f"Preloading genotype from {src_label} "
-                f"(n={int(reg[0])}, nSNP={int(reg[1])}, {_format_debug_bytes(int(reg[2]))})"
+                f"Preloaded genotype: {src_label} "
+                f"(n={int(reg[0]):,}, SNPs={format_compact_snp_count(int(reg[1]))}, {_format_debug_bytes(int(reg[2]))})"
             )
-            preload_task.complete(preload_done)
-        if not bool(use_spinner):
-            logger.info(preload_done)
+            if preload_elapsed is not None:
+                preload_done = f"{preload_done} [{format_elapsed(preload_elapsed)}]"
+            _pre_rep = getattr(logger, "_janusx_run_reporter", None) if logger is not None else None
+            if _pre_rep is not None and not getattr(_pre_rep, "_task_phase_active", False):
+                _pre_rep.prep(preload_done)
+            else:
+                logger.info(preload_done)
     else:
         try:
             reg = _jxrs.gwas_memload_register(src_path, int(max(1, int(threads))))
@@ -20608,11 +20586,12 @@ def _report_hash_kernel_sanity_check(
                     sample_n=int(_HASH_KERNEL_QC_SAMPLE_N),
                 ),
             )
-            msg = _compact_done_message("Estimate", _estimate_details(qc))
-            print_success(
-                f"{msg} [{format_elapsed(time.monotonic() - t0)}]",
-                force_color=True,
-            )
+            _est_msg = f"Estimated hash kernel QC ({', '.join(_estimate_details(qc))}) [{format_elapsed(time.monotonic() - t0)}]"
+            _est_rep = getattr(logger, "_janusx_run_reporter", None) if logger is not None else None
+            if _est_rep is not None and not getattr(_est_rep, "_task_phase_active", False):
+                _est_rep.prep(_est_msg)
+            elif logger is not None:
+                logger.info(_est_msg)
         else:
             with CliStatus("Running estimate...", enabled=use_spinner) as task:
                 qc = _hash_kernel_sanity_check(
@@ -20626,7 +20605,13 @@ def _report_hash_kernel_sanity_check(
                     baseline_packed_ctx=baseline_packed_ctx,
                     sample_n=int(_HASH_KERNEL_QC_SAMPLE_N),
                 )
-                task.complete(_compact_done_message("Estimate", _estimate_details(qc)))
+                _est_dt = task.clear()
+                _est_msg = f"Estimated hash kernel QC ({', '.join(_estimate_details(qc))})" + (f" [{format_elapsed(_est_dt)}]" if _est_dt is not None else "")
+                _est_rep = getattr(logger, "_janusx_run_reporter", None) if logger is not None else None
+                if _est_rep is not None and not getattr(_est_rep, "_task_phase_active", False):
+                    _est_rep.prep(_est_msg)
+                elif logger is not None:
+                    logger.info(_est_msg)
         if bool(debug_mode):
             logger.info(
                 "Estimate details: "
@@ -23354,10 +23339,9 @@ def _run_gs_pipeline_impl_body(
                         threads=int(args.thread),
                     )
                 except Exception as ex:
+                    task.clear()
                     if hard_packed_preprocess_requested:
-                        task.fail("Preparing PLINK cache for packed GS ...Failed")
                         raise
-                    task.complete("Preparing PLINK cache for packed GS ...Skipped (fallback dense)")
                     logger.warning(
                         "Auto packed LMM cache was requested but failed; fallback to dense path. "
                         f"reason: {ex}"
@@ -23382,7 +23366,7 @@ def _run_gs_pipeline_impl_body(
                             f"Current input could not be converted to BED: {cached_prefix}."
                         )
                         raise SystemExit(1)
-                    task.complete("Preparing PLINK cache for packed GS ...Skipped (fallback dense)")
+                    task.clear()
                     logger.warning(
                         "Auto packed LMM cache produced non-PLINK output; fallback to dense path. "
                         f"resolved={cached_prefix}"
@@ -23845,13 +23829,12 @@ def _run_gs_pipeline_impl_body(
                             runner=_run_hash,
                         )
                     except Exception:
-                        print_failure("Hash ...Failed", force_color=True)
+                        logger.error("Hash failed")
                         raise
-                    msg = _compact_done_message(
-                        "Hash",
-                        [f"k={hash_dim}", f"kept_snp={hash_kept}", f"scale={hash_scale:.6g}"],
+                    _hash_dt = max(0.0, time.monotonic() - t_hash)
+                    gs_reporter.prep(
+                        f"Hashed genotype (k={hash_dim}, SNPs={int(hash_kept):,}) [{format_elapsed(_hash_dt)}]"
                     )
-                    print_success(f"{msg} [{format_elapsed(time.monotonic() - t_hash)}]", force_color=True)
                 else:
                     with CliStatus(
                         f"Hash (k={hash_dim})...",
@@ -23867,12 +23850,13 @@ def _run_gs_pipeline_impl_body(
                                 n_jobs=max(1, int(args.thread)),
                             )
                         except Exception:
-                            task.fail("Hash ...Failed")
+                            task.clear()
+                            logger.error("Hash failed")
                             raise
-                        task.complete(_compact_done_message(
-                            "Hash",
-                            [f"k={hash_dim}", f"kept_snp={hash_kept}", f"scale={hash_scale:.6g}"],
-                        ))
+                        _hash_dt = task.clear()
+                        gs_reporter.prep(
+                            f"Hashed genotype (k={hash_dim}, SNPs={int(hash_kept):,})" + (f" [{format_elapsed(_hash_dt)}]" if _hash_dt is not None else "")
+                        )
 
                 samples = np.asarray(sample_ids, dtype=str)
                 geno = np.ascontiguousarray(np.asarray(geno_h, dtype=np.float32))
@@ -23980,13 +23964,12 @@ def _run_gs_pipeline_impl_body(
                     runner=_run_hash,
                 )
             except Exception:
-                print_failure("Hash ...Failed", force_color=True)
+                logger.error("Hash failed")
                 raise
-            msg = _compact_done_message(
-                "Hash",
-                [f"k={hash_dim}", f"kept_snp={hash_kept}", f"scale={hash_scale:.6g}"],
+            _hash_dt = max(0.0, time.monotonic() - t_hash)
+            gs_reporter.prep(
+                f"Hashed genotype (k={hash_dim}, SNPs={int(hash_kept):,}) [{format_elapsed(_hash_dt)}]"
             )
-            print_success(f"{msg} [{format_elapsed(time.monotonic() - t_hash)}]", force_color=True)
         else:
             with CliStatus(
                 f"Hash (k={hash_dim})...",
@@ -24002,12 +23985,13 @@ def _run_gs_pipeline_impl_body(
                         n_jobs=max(1, int(args.thread)),
                     )
                 except Exception:
-                    task.fail("Hash ...Failed")
+                    task.clear()
+                    logger.error("Hash failed")
                     raise
-                task.complete(_compact_done_message(
-                    "Hash",
-                    [f"k={hash_dim}", f"kept_snp={hash_kept}", f"scale={hash_scale:.6g}"],
-                ))
+                _hash_dt = task.clear()
+                gs_reporter.prep(
+                    f"Hashed genotype (k={hash_dim}, SNPs={int(hash_kept):,})" + (f" [{format_elapsed(_hash_dt)}]" if _hash_dt is not None else "")
+                )
 
         samples = np.asarray(sample_ids, dtype=str)
         geno = np.ascontiguousarray(np.asarray(geno_h, dtype=np.float32))
@@ -24109,27 +24093,20 @@ def _run_gs_pipeline_impl_body(
         n_all = int(packed_payload_for_ml["n_samples"])
         _check_ml_dense_memory_guard(n_all, active_m)
         dense_est = _estimate_dense_f32_bytes(active_m, n_all, copies=1)
+        _ml_dense_t0 = time.monotonic()
         with gs_reporter.prep_stage(
             "Materializing dense genotype for ML methods "
             f"(est={_format_debug_bytes(dense_est)})",
             kind="indeterminate",
-        ), CliStatus(
-            "Materializing dense genotype for ML methods "
-            f"(est={_format_debug_bytes(dense_est)})...",
-            enabled=False,
-        ) as task:
-            try:
-                geno_ml_raw = _decode_packed_subset_to_dense_raw_f32(
-                    packed_payload_for_ml,
-                    np.ascontiguousarray(np.arange(n_all, dtype=np.int64), dtype=np.int64),
-                )
-            except Exception:
-                task.fail("Materializing dense genotype for ML methods ...Failed")
-                raise
-            task.complete(
-                "Materializing dense genotype for ML methods ...Finished "
-                f"(n={n_all}, nSNP={active_m}, est={_format_debug_bytes(dense_est)})"
+        ):
+            geno_ml_raw = _decode_packed_subset_to_dense_raw_f32(
+                packed_payload_for_ml,
+                np.ascontiguousarray(np.arange(n_all, dtype=np.int64), dtype=np.int64),
             )
+        gs_reporter.prep(
+            f"Materialized dense genotype for ML (n={int(n_all):,}, SNPs={int(active_m):,}) "
+            f"[{format_elapsed(time.monotonic() - _ml_dense_t0)}]"
+        )
         if bool(debug_mode):
             logger.info(
                 "[GS-DEBUG] ML dense preload "
@@ -24269,13 +24246,12 @@ def _run_gs_pipeline_impl_body(
                                 runner=_run_hash_kernels_shared,
                             )
                         except Exception:
-                            print_failure("Hash ...Failed", force_color=True)
+                            logger.error("Hash failed")
                             raise
-                        msg = _compact_done_message(
-                            "Hash",
-                            [f"k={hash_dim}", f"kept_snp={hash_kept_c}", "gram-only"],
+                        _hash_dt = max(0.0, time.monotonic() - t_hash)
+                        gs_reporter.prep(
+                            f"Hashed GBLUP kernels (k={hash_dim}, SNPs={int(hash_kept_c):,}) [{format_elapsed(_hash_dt)}]"
                         )
-                        print_success(f"{msg} [{format_elapsed(time.monotonic() - t_hash)}]", force_color=True)
                     else:
                         with CliStatus(
                             f"Hash (k={hash_dim})...",
@@ -24293,12 +24269,13 @@ def _run_gs_pipeline_impl_body(
                                     test_sample_indices=np.ascontiguousarray(test_idx_common, dtype=np.int64),
                                 )
                             except Exception:
-                                task.fail("Hash ...Failed")
+                                task.clear()
+                                logger.error("Hash failed")
                                 raise
-                            task.complete(_compact_done_message(
-                                "Hash",
-                                [f"k={hash_dim}", f"kept_snp={hash_kept_c}", "gram-only"],
-                            ))
+                            _hash_dt = task.clear()
+                            gs_reporter.prep(
+                                f"Hashed GBLUP kernels (k={hash_dim}, SNPs={int(hash_kept_c):,})" + (f" [{format_elapsed(_hash_dt)}]" if _hash_dt is not None else "")
+                            )
                     hash_kernel_cache[key_common] = (
                         np.ascontiguousarray(train_grm_c, dtype=np.float64),
                         np.ascontiguousarray(test_train_grm_c, dtype=np.float64),
@@ -24796,15 +24773,13 @@ def _run_gs_pipeline_impl_body(
                                     runner=_run_hash_kernels_trait,
                                 )
                             except Exception:
-                                print_failure("Hash ...Failed", force_color=True)
+                                logger.error("Hash failed")
                                 raise
-                            msg = _compact_done_message(
-                                "Hash",
-                                [f"k={hash_dim}", f"kept_snp={hash_kept}", "gram-only"],
-                            )
-                            print_success(
-                                f"{msg} [{format_elapsed(time.monotonic() - t_hash)}]",
-                                force_color=True,
+                            logger.info(
+                                "Hashed trait GBLUP kernels (k=%d, SNPs=%d, gram-only) [%s]",
+                                int(hash_dim),
+                                int(hash_kept),
+                                format_elapsed(time.monotonic() - t_hash),
                             )
                         else:
                             with CliStatus(
@@ -24823,12 +24798,16 @@ def _run_gs_pipeline_impl_body(
                                         test_sample_indices=np.ascontiguousarray(test_sample_idx, dtype=np.int64),
                                     )
                                 except Exception:
-                                    task.fail("Hash ...Failed")
+                                    task.clear()
+                                    logger.error("Hash failed")
                                     raise
-                                task.complete(_compact_done_message(
-                                    "Hash",
-                                    [f"k={hash_dim}", f"kept_snp={hash_kept}", "gram-only"],
-                                ))
+                                _hash_dt = task.clear()
+                                logger.info(
+                                    "Hashed trait genotype (k=%d, SNPs=%d, gram-only) [%s]",
+                                    int(hash_dim),
+                                    int(hash_kept),
+                                    format_elapsed(_hash_dt if _hash_dt is not None else 0.0),
+                                )
                         train_grm = np.ascontiguousarray(train_grm, dtype=np.float64)
                         test_train_grm = np.ascontiguousarray(test_train_grm, dtype=np.float64)
                         hash_kernel_cache[key_kin] = (train_grm, test_train_grm, int(hash_kept))
@@ -24898,15 +24877,14 @@ def _run_gs_pipeline_impl_body(
                             else:
                                 z_test = np.zeros((hash_dim, 0), dtype=np.float32)
                         except Exception:
-                            print_failure("Hash ...Failed", force_color=True)
+                            logger.error("Hash failed")
                             raise
-                        msg = _compact_done_message(
-                            "Hash",
-                            [f"k={hash_dim}", f"kept_snp={hash_kept}", f"scale={hash_scale:.6g}"],
-                        )
-                        print_success(
-                            f"{msg} [{format_elapsed(time.monotonic() - t_hash)}]",
-                            force_color=True,
+                        logger.info(
+                            "Hashed trait genotype (k=%d, SNPs=%d, scale=%.6g) [%s]",
+                            int(hash_dim),
+                            int(hash_kept),
+                            float(hash_scale),
+                            format_elapsed(time.monotonic() - t_hash),
                         )
                     else:
                         with CliStatus(
@@ -24936,12 +24914,17 @@ def _run_gs_pipeline_impl_body(
                                 else:
                                     z_test = np.zeros((hash_dim, 0), dtype=np.float32)
                             except Exception:
-                                task.fail("Hash ...Failed")
+                                task.clear()
+                                logger.error("Hash failed")
                                 raise
-                            task.complete(_compact_done_message(
-                                "Hash",
-                                [f"k={hash_dim}", f"kept_snp={hash_kept}", f"scale={hash_scale:.6g}"],
-                            ))
+                            _hash_dt = task.clear()
+                            logger.info(
+                                "Hashed trait genotype (k=%d, SNPs=%d, scale=%.6g) [%s]",
+                                int(hash_dim),
+                                int(hash_kept),
+                                float(hash_scale),
+                                format_elapsed(_hash_dt if _hash_dt is not None else 0.0),
+                            )
                     with CliStatus(
                         "Building hashed GBLUP kinship kernels...",
                         enabled=use_spinner,
@@ -24961,7 +24944,7 @@ def _run_gs_pipeline_impl_body(
                         except Exception:
                             task.fail("Building hashed GBLUP kinship kernels ...Failed")
                             raise
-                        task.complete("Building hashed GBLUP kinship kernels ...Finished")
+                        task.clear()
                     train_snp = None
                     test_snp = None
                     trait_packed_ctx = {
@@ -25025,15 +25008,14 @@ def _run_gs_pipeline_impl_body(
                                 runner=_run_hash_ztz,
                             )
                         except Exception:
-                            print_failure("Hash ...Failed", force_color=True)
+                            logger.error("Hash failed")
                             raise
-                        msg = _compact_done_message(
-                            "Hash",
-                            [f"k={hash_dim}", f"kept_snp={hash_kept}", f"scale={hash_scale:.6g}"],
-                        )
-                        print_success(
-                            f"{msg} [{format_elapsed(time.monotonic() - t_hash)}]",
-                            force_color=True,
+                        logger.info(
+                            "Hashed trait ZtZ stats (k=%d, SNPs=%d, scale=%.6g) [%s]",
+                            int(hash_dim),
+                            int(hash_kept),
+                            float(hash_scale),
+                            format_elapsed(time.monotonic() - t_hash),
                         )
                     else:
                         with CliStatus(
@@ -25054,12 +25036,17 @@ def _run_gs_pipeline_impl_body(
                                     )
                                 )
                             except Exception:
-                                task.fail("Hash ...Failed")
+                                task.clear()
+                                logger.error("Hash failed")
                                 raise
-                            task.complete(_compact_done_message(
-                                "Hash",
-                                [f"k={hash_dim}", f"kept_snp={hash_kept}", f"scale={hash_scale:.6g}"],
-                            ))
+                            _hash_dt = task.clear()
+                            logger.info(
+                                "Hashed trait ZtZ stats (k=%d, SNPs=%d, scale=%.6g) [%s]",
+                                int(hash_dim),
+                                int(hash_kept),
+                                float(hash_scale),
+                                format_elapsed(_hash_dt if _hash_dt is not None else 0.0),
+                            )
 
                     try:
                         fit_fast = _fit_gblup_reml_from_hash_ztz_stats(
@@ -25086,7 +25073,7 @@ def _run_gs_pipeline_impl_body(
                         )
                     except Exception:
                         if bool(debug_mode):
-                            print_failure("GBLUP compact solve ...Failed", force_color=True)
+                            logger.error("GBLUP compact solve failed")
                         raise
 
                     train_snp = None
@@ -25157,15 +25144,14 @@ def _run_gs_pipeline_impl_body(
                             else:
                                 z_test = np.zeros((hash_dim, 0), dtype=np.float32)
                         except Exception:
-                            print_failure("Hash ...Failed", force_color=True)
+                            logger.error("Hash failed")
                             raise
-                        msg = _compact_done_message(
-                            "Hash",
-                            [f"k={hash_dim}", f"kept_snp={hash_kept}", f"scale={hash_scale:.6g}"],
-                        )
-                        print_success(
-                            f"{msg} [{format_elapsed(time.monotonic() - t_hash)}]",
-                            force_color=True,
+                        logger.info(
+                            "Hashed trait genotype (k=%d, SNPs=%d, scale=%.6g) [%s]",
+                            int(hash_dim),
+                            int(hash_kept),
+                            float(hash_scale),
+                            format_elapsed(time.monotonic() - t_hash),
                         )
                     else:
                         with CliStatus(
@@ -25195,12 +25181,17 @@ def _run_gs_pipeline_impl_body(
                                 else:
                                     z_test = np.zeros((hash_dim, 0), dtype=np.float32)
                             except Exception:
-                                task.fail("Hash ...Failed")
+                                task.clear()
+                                logger.error("Hash failed")
                                 raise
-                            task.complete(_compact_done_message(
-                                "Hash",
-                                [f"k={hash_dim}", f"kept_snp={hash_kept}", f"scale={hash_scale:.6g}"],
-                            ))
+                            _hash_dt = task.clear()
+                            logger.info(
+                                "Hashed trait genotype (k=%d, SNPs=%d, scale=%.6g) [%s]",
+                                int(hash_dim),
+                                int(hash_kept),
+                                float(hash_scale),
+                                format_elapsed(_hash_dt if _hash_dt is not None else 0.0),
+                            )
                     train_snp = np.ascontiguousarray(np.asarray(z_train, dtype=np.float32))
                     test_snp = np.ascontiguousarray(np.asarray(z_test, dtype=np.float32))
                     trait_packed_ctx = None
@@ -25762,7 +25753,7 @@ def _run_gs_pipeline_impl_body(
                 joint_pcg_tasks=_jpcg_emit_tasks,
                 terminal_columns=int(_terminal_columns()),
                 format_elapsed=format_elapsed,
-                log_success=log_success,
+                log_success=lambda *a, **kw: None,
             )
 
             cv_mode_row = str(res_obj.get("cv_mode", "train_cv")).strip().lower()
@@ -27161,10 +27152,13 @@ def _run_gs_pipeline_impl_body(
                             calibration_mode=str(args.top_calibration),
                         )
                     except Exception:
-                        task.fail("Fitting TOP model ...Failed")
+                        task.clear()
                         raise
-                    task.complete(
-                        f"Fitting TOP model (n={int(y_true_full.shape[0])}, k={int(y_true_full.shape[1])})"
+                    task.clear()
+                    logger.info(
+                        "Fitted TOP model (n=%d, k=%d)",
+                        int(y_true_full.shape[0]),
+                        int(y_true_full.shape[1]),
                     )
 
         if top_model_payload is not None:
@@ -27219,7 +27213,7 @@ def _run_gs_pipeline_impl_body(
                 float_format="%.6g",
             )
             saved_result_paths.append(str(top_weights_out))
-            log_success(logger, f"Saved TOP weights to {format_path_for_display(top_weights_out)}")
+            logger.info("Saved TOP weights to %s", format_path_for_display(top_weights_out))
 
             if not model_mode:
                 top_model_out = os.path.join(gs_model_dir, f"{args.prefix}.gs.TOP.jxmodel")
@@ -27244,7 +27238,7 @@ def _run_gs_pipeline_impl_body(
                     },
                 )
                 saved_result_paths.append(str(top_model_out))
-                log_success(logger, f"Saved TOP bundle model to {format_path_for_display(top_model_out)}")
+                logger.info("Saved TOP bundle model to %s", format_path_for_display(top_model_out))
 
             pred_full_df = pd.DataFrame(
                 {
@@ -27279,9 +27273,10 @@ def _run_gs_pipeline_impl_body(
                                 np.asarray(target_values, dtype=np.float64).reshape(-1),
                             )
                         except Exception:
-                            task.fail("Ranking candidates by TOP ...Failed")
+                            task.clear()
                             raise
-                        task.complete(f"Ranking candidates by TOP (n={int(candidate_df.shape[0])})")
+                        task.clear()
+                        logger.info("Ranked candidates by TOP (n=%d)", int(candidate_df.shape[0]))
 
                     rank_rows: list[dict[str, typing.Any]] = []
                     for rec in list(rank_payload.get("records", [])):
@@ -27305,7 +27300,7 @@ def _run_gs_pipeline_impl_body(
                     top_rank_out = f"{outprefix}.top.rank.tsv"
                     rank_df.to_csv(top_rank_out, sep="\t", index=False, float_format="%.6g")
                     saved_result_paths.append(str(top_rank_out))
-                    log_success(logger, f"Saved TOP rank to {format_path_for_display(top_rank_out)}")
+                    logger.info("Saved TOP rank to %s", format_path_for_display(top_rank_out))
 
     resource_metrics = _collect_gs_resource_metrics()
     run_finished_unix = float(time.time())

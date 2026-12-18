@@ -1216,16 +1216,24 @@ class _InlineSpinner:
 class _ConsoleLogGuard(logging.Filter):
     """Suppress noisy INFO/DEBUG console logs during active task execution.
 
-    FileHandlers are untouched so `.log` retains full traceability. WARNING and
-    above still reach the console after clearing the live spinner line.
+    FileHandlers are untouched so `.log` retains full traceability. WARNING
+    records are buffered into the reporter's deferred `Warnings` block so they
+    never break the live TaskTable; ERROR/CRITICAL still print immediately.
     """
 
-    def __init__(self, spinner: _InlineSpinner) -> None:
+    def __init__(self, spinner: _InlineSpinner, on_warning: Any = None) -> None:
         super().__init__()
         self._spinner = spinner
+        self._on_warning = on_warning
 
     def filter(self, record: logging.LogRecord) -> bool:
         if record.levelno < logging.WARNING:
+            return False
+        if record.levelno < logging.ERROR and self._on_warning is not None:
+            try:
+                self._on_warning(record.getMessage())
+            except Exception:
+                pass
             return False
         self._spinner.clear_line()
         return True
@@ -1526,6 +1534,16 @@ _ACTIVE_RUN_REPORTERS_LOCK = threading.Lock()
 _ACTIVE_RUN_REPORTERS: list[weakref.ref["RunReporter"]] = []
 
 
+def has_active_run_reporter() -> bool:
+    """Return True if any unfinished RunReporter is active (prep or task phase)."""
+    with _ACTIVE_RUN_REPORTERS_LOCK:
+        for ref in _ACTIVE_RUN_REPORTERS:
+            rep = ref()
+            if rep is not None and not rep._finished:
+                return True
+        return False
+
+
 def get_active_run_reporter() -> Optional["RunReporter"]:
     """Return the innermost RunReporter currently active in task-execution phase."""
     with _ACTIVE_RUN_REPORTERS_LOCK:
@@ -1626,6 +1644,8 @@ class RunReporter:
         self._current_stage_name: Optional[str] = None
         self._pending_diagnostics: list[tuple[str, Any]] = []
         self._pending_diagnostic_sections: list[DiagnosticSection] = []
+        self._warnings: list[str] = []
+        self._warnings_seen: set[str] = set()
         self._tasks_lock = threading.RLock()
         self._column_hints: dict[str, list[Any]] = {}
         self._console_sep: str = "  "
@@ -1652,7 +1672,7 @@ class RunReporter:
             poll_interval_s=progress_poll_interval_s,
         )
         self._console_columns, self._console_widths = self._resolve_console_layout()
-        self._console_guard = _ConsoleLogGuard(self._spinner)
+        self._console_guard = _ConsoleLogGuard(self._spinner, on_warning=self._record_console_warning)
         self._guarded_handlers: list[logging.Handler] = []
         self._structured_log_flag = threading.local()
         self._file_guard = _StructuredFileLogGuard(self._structured_log_flag)
@@ -1672,6 +1692,34 @@ class RunReporter:
         text = str(message or "").strip()
         if text:
             self._write_log(f"  INFO  {text}")
+
+    @staticmethod
+    def _normalize_warning_text(message: Any) -> str:
+        text = str(message or "").strip()
+        if not text:
+            return ""
+        if text.startswith("! "):
+            text = text[2:].strip()
+        if text.lower().startswith("warning:"):
+            text = text[len("warning:"):].strip()
+        return text
+
+    def _record_console_warning(self, message: Any) -> None:
+        text = self._normalize_warning_text(message)
+        if not text:
+            return
+        with self._tasks_lock:
+            if text not in self._warnings_seen:
+                self._warnings_seen.add(text)
+                self._warnings.append(text)
+
+    def warn(self, message: str) -> None:
+        """Record a deferred warning for the end-of-run Warnings block and write to log."""
+        text = self._normalize_warning_text(message)
+        if not text:
+            return
+        self._record_console_warning(text)
+        self._write_log(f"  WARN  {text}", level=logging.WARNING)
 
     def _target_console_stream(self) -> Any:
         if self._console_stream is not None:
@@ -2086,6 +2134,7 @@ class RunReporter:
         if self._task_start_ts is None:
             self._task_start_ts = time.monotonic()
         self._attach_file_guard()
+        self._attach_console_guard()
         self._register_active()
         if self.interactive:
             self._table_header_printed = True
@@ -2350,7 +2399,6 @@ class RunReporter:
 
             if self.interactive:
                 self._spinner.stop()
-                self._detach_console_guard()
                 row_vals = self._task_row_values(rec)
                 line = self._format_row(
                     row_vals,
@@ -2360,7 +2408,6 @@ class RunReporter:
                 )
                 self._write_console(line)
             else:
-                self._detach_console_guard()
                 self._progress_mgr.end_task(
                     eff_tag,
                     name=rec.name,
@@ -2691,6 +2738,18 @@ class RunReporter:
                 self._write_console(table_text)
                 rule_w = max(56, display_width(table_text.splitlines()[0]))
                 self._write_console("-" * rule_w)
+
+        if self._warnings:
+            if self.interactive:
+                self._write_console(f"\n{_ANSI_BOLD}Warnings{_ANSI_RESET}")
+                self._write_console("─" * 56)
+                for wmsg in self._warnings:
+                    self._write_console(f"{_ANSI_YELLOW}!{_ANSI_RESET} {wmsg}")
+            else:
+                self._write_console("\nWarnings")
+                self._write_console("-" * 56)
+                for wmsg in self._warnings:
+                    self._write_console(f"  WARN  {wmsg}")
 
         # Build Console summary rows.
         summary_rows: list[tuple[str, str]] = [

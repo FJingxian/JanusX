@@ -31,6 +31,9 @@ def format_completion(message: str) -> str:
 
 
 def print_success(message: str, *, force_color=False):
+    from janusx.script._common.reporting import get_active_run_reporter
+    if get_active_run_reporter() is not None:
+        return
     rendered = str(message) if stdout_is_tty() else format_completion(message)
     _base_print_success(rendered, force_color=bool(force_color and stdout_is_tty()))
 

@@ -22,7 +22,7 @@ from janusx.script._common.progress import (
     CliStatus,
     format_elapsed,
     is_skip_status_text,
-    print_success,
+
     print_warning,
     stdout_is_tty,
 )
@@ -349,18 +349,13 @@ def _emit_warning_line(
     *,
     use_spinner: bool = False,
 ) -> None:
+    _ = use_spinner
     msg = str(message)
     reporter = getattr(logger, "_janusx_run_reporter", None)
-    if reporter is not None:
-        try:
-            reporter._spinner.clear_line()
-        except Exception:
-            pass
-    if use_spinner or stdout_is_tty():
-        _log_file_only(logger, logging.WARNING, msg)
-        print_warning(msg, force_color=bool(use_spinner))
-    else:
-        logger.warning(msg)
+    if reporter is not None and not getattr(reporter, "_finished", False):
+        reporter.warn(msg)
+        return
+    logger.warning(msg)
 
 
 def _log_model_line(
@@ -390,25 +385,23 @@ def _rich_success(
     msg = str(message)
     file_msg = str(msg if log_message is None else log_message)
     model_line = _format_gwas_model_completion_line(msg)
-    if getattr(logger, "_janusx_run_reporter", None) is not None and model_line is not None:
-        _log_file_only(logger, logging.INFO, file_msg)
+    reporter = getattr(logger, "_janusx_run_reporter", None)
+    if reporter is not None:
+        if model_line is not None or getattr(reporter, "_task_phase_active", False):
+            if is_skip_status_text(msg) and not getattr(reporter, "_finished", False):
+                reporter.warn(file_msg)
+            else:
+                _log_file_only(logger, logging.INFO, file_msg)
+            return
+        if is_skip_status_text(msg):
+            reporter.warn(file_msg)
+            return
+        reporter.prep(msg, log_message=file_msg)
         return
-    if model_line is not None and (not use_spinner) and (not stdout_is_tty()):
-        logger.info(model_line)
-        return
-    force_color = bool(use_spinner)
     if is_skip_status_text(msg):
-        if use_spinner or stdout_is_tty():
-            _log_file_only(logger, logging.WARNING, file_msg)
-            print_warning(msg, force_color=force_color)
-        else:
-            logger.warning(file_msg)
+        logger.warning(file_msg)
         return
-    if use_spinner or stdout_is_tty():
-        _log_file_only(logger, logging.INFO, file_msg)
-        print_success(msg, force_color=force_color)
-    else:
-        logger.info(file_msg)
+    logger.info(file_msg)
 
 
 class _ProgressAdapter(_BaseProgressAdapter):
@@ -687,10 +680,9 @@ def _run_fastplot_with_status(
                         plot_style=str(plot_style),
                     )
             except Exception:
-                task.fail("Visualizing ...Failed")
+                task.clear()
                 raise
-            if bool(emit_done_line):
-                task.complete("Visualizing ...Finished")
+            task.clear()
     else:
         with runtime_thread_stage(blas_threads=1, rayon_threads=1):
             fastplot(
@@ -967,9 +959,9 @@ def _run_fast_manhattan_from_tsv_with_status(
                         title=title,
                     )
         except Exception:
-            task.fail("Rendering Manhattan plot ...Failed")
+            task.clear()
             raise
-        task.complete("Rendering Manhattan plot ...Finished")
+        task.clear()
     return max(time.time() - viz_t0, 0.0), [path for _group, path, _title in jobs]
 
 
@@ -1000,10 +992,9 @@ def _run_fastplot_from_tsv_with_status(
                         plot_style=plot_style_norm,
                     )
             except Exception:
-                task.fail("Visualizing ...Failed")
+                task.clear()
                 raise
-            if bool(emit_done_line):
-                task.complete("Visualizing ...Finished")
+            task.clear()
     else:
         plot_df = _read_fastplot_tsv(out_tsv)
         with runtime_thread_stage(blas_threads=1, rayon_threads=1):
@@ -1030,10 +1021,9 @@ def _run_result_write_with_status(
             try:
                 write_fn()
             except Exception:
-                task.fail("Writing results ...Failed")
+                task.clear()
                 raise
-            if bool(emit_done_line):
-                task.complete("Writing results ...Finished")
+            task.clear()
     else:
         write_fn()
     return max(time.time() - w_t0, 0.0)

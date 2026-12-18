@@ -54,11 +54,6 @@ from ._common.pathcheck import (
 )
 from ._common.progress import (
     CliStatus,
-    log_saved_output,
-    log_success,
-    print_success,
-    print_failure,
-    print_warning,
     format_elapsed,
     should_animate_status,
     stdout_is_tty,
@@ -67,10 +62,12 @@ from ._common.progress import (
 from ._common.progress import build_rich_progress, rich_progress_available
 from ._common.genocache import configure_genotype_cache_from_out
 from ._common.outprefix import apply_output_prefix_compat
-from ._common.config_render import emit_cli_config_and_log, emit_cli_finished_footer
+from ._common.config_render import emit_cli_config_and_log
 from ._common.reporting import (
     Column,
+    DiagnosticSection,
     RunReporter,
+    StageRecord,
     TaskReporter,
     build_rss_stats,
     bytes_to_gib,
@@ -10465,7 +10462,13 @@ def _ldclump_significant_snps(
     warn_count = 0
     warn_limit = 5
     animate_progress = bool(show_progress and should_animate_status("LD clumping..."))
-    use_rich_progress = bool(animate_progress and rich_progress_available())
+    try:
+        from ._common.reporting import has_active_run_reporter as _has_active_rep
+
+        _rep_active = bool(_has_active_rep())
+    except Exception:
+        _rep_active = False
+    use_rich_progress = bool(animate_progress and rich_progress_available() and not _rep_active)
     progress = None
     task_id = None
     clump_start_ts = time.monotonic()
@@ -10658,11 +10661,7 @@ def _ldclump_significant_snps(
             pass
         clump_success = True
     clump_elapsed = format_elapsed(time.monotonic() - clump_start_ts)
-    if bool(show_progress):
-        if clump_success:
-            print_success(f"LD clumping ...Finished [{clump_elapsed}]", force_color=True)
-        else:
-            print_failure(f"LD clumping ...Failed [{clump_elapsed}]")
+    logger.info("LD clumping completed [%s]", clump_elapsed)
 
     if warn_count > warn_limit:
         logger.warning(
@@ -12823,24 +12822,12 @@ def GWASplot(
             df = df_all
             load_stage.metric(nSNP=int(df_all.shape[0]))
     else:
-        if not status_enabled:
-            logger.info(f"Loading GWAS results from {src}... [{format_elapsed(0.0)}]")
-        with CliStatus(
-            f"Loading GWAS results from {src}...",
-            enabled=status_enabled,
-        ) as load_status:
-            try:
-                if prefetched_future is not None:
-                    df_all, full_chr_labels = prefetched_future.result()
-                else:
-                    df_all, full_chr_labels = _load_postgwas_table_for_args(str(file), args)
-                df = df_all
-            except Exception:
-                load_status.fail(f"Loading GWAS results from {src} ...Failed")
-                raise
-            load_status.complete(
-                f"Loading GWAS results from {src} (nSNP={int(df_all.shape[0])})"
-            )
+        if prefetched_future is not None:
+            df_all, full_chr_labels = prefetched_future.result()
+        else:
+            df_all, full_chr_labels = _load_postgwas_table_for_args(str(file), args)
+        df = df_all
+        logger.info("Loaded GWAS results from %s (nSNP=%d)", src, int(df_all.shape[0]))
     if on_loaded is not None:
         on_loaded()
 
@@ -14249,18 +14236,13 @@ def GWASplot(
                 task_reporter.artifact(out_p, f"{kind_name} plot")
         else:
             assert vis_status is not None
-            vis_status.complete(f"Visualizing GWAS results from {src}")
+            vis_status.clear()
             vis_status.__exit__(None, None, None)
-            if not status_enabled:
-                log_success(
-                    logger,
-                    f"Visualizing GWAS results from {src} [{format_elapsed(time.time() - t_plot)}]",
-                )
-            if len(saved_paths) == 1:
-                log_saved_output(logger, f"{saved_paths[0][0]} plot", saved_paths[0][1])
-            elif len(saved_paths) > 1:
-                title = ", ".join([x[0] for x in saved_paths])
-                log_saved_output(logger, f"{title} plots", [x[1] for x in saved_paths])
+            logger.info(
+                "Visualized GWAS results from %s [%s]",
+                src,
+                format_elapsed(time.time() - t_plot),
+            )
 
     # ------------------------------------------------------------------
     # 2. Annotation of significant loci
@@ -14289,9 +14271,8 @@ def GWASplot(
                 if anno_stage is not None:
                     anno_stage.metric(status="skipped")
                 elif anno_status is not None:
-                    anno_status.complete(
-                        "Annotating significant SNPs ...Skipped (annotation file not found)"
-                    )
+                    anno_status.clear()
+                    logger.info("Skipped annotation (annotation file not found)")
             else:
                 gff_annotation_ctx: Optional[dict[str, object]] = None
                 bed_annotation_ctx: Optional[dict[str, object]] = None
@@ -14524,15 +14505,18 @@ def GWASplot(
                     anno_stage.metric(nSig=n_sig_reported, nLead=n_lead_reported)
                     task_reporter.artifact(anno_path, "Annotation table")
                 elif anno_status is not None:
-                    anno_status.complete(
-                        f"Annotating significant SNPs from {src} (nLead={n_lead_reported})"
+                    anno_status.clear()
+                    logger.info(
+                        "Annotated significant SNPs from %s (nLead=%s) -> %s",
+                        src,
+                        n_lead_reported,
+                        anno_path,
                     )
-                    log_saved_output(logger, "annotation table", anno_path)
         except Exception as exc:
             if anno_stage is not None:
                 anno_stage.__exit__(type(exc), exc, exc.__traceback__)
             elif anno_status is not None:
-                anno_status.fail(f"Annotating significant SNPs from {src} ...Failed")
+                anno_status.clear()
                 anno_status.__exit__(type(exc), exc, exc.__traceback__)
             raise
         else:
@@ -15803,23 +15787,73 @@ def _run_postgwas_merge_manhattan(args, logger: logging.Logger) -> None:
     if manhld_path is not None:
         saved_paths.append(("Merged Manhattan+LD", manhld_path))
 
-    log_success(
-        logger,
-        f"Visualizing merged post-GWAS results [{format_elapsed(time.time() - t_merge)}]",
+    logger.info(
+        "Visualized merged post-GWAS results [%s]",
+        format_elapsed(time.time() - t_merge),
     )
     if len(saved_paths) == 0:
         logger.warning("Warning: no merged figure was generated (both --manh and --qq are off).")
-    elif len(saved_paths) == 1:
-        log_saved_output(logger, f"{saved_paths[0][0]} plot", saved_paths[0][1])
     else:
-        title = ", ".join([x[0] for x in saved_paths])
-        log_saved_output(logger, f"{title} plots", [x[1] for x in saved_paths])
+        _rep_m = getattr(logger, "_janusx_run_reporter", None)
+        for _label, _p in saved_paths:
+            if _rep_m is not None:
+                _rep_m.artifact(_p, f"{_label} plot")
+            logger.info("Saved %s plot: %s", _label, _p)
 
 
-def _run_one_postgwas_task(file: str, args, logger: logging.Logger) -> str:
+class _PostGWASWorkerStage:
+    def __init__(self, collector: "_PostGWASWorkerCollector", name: str, metric_key: Optional[str] = None) -> None:
+        self._collector = collector
+        self._name = str(name)
+        self._metric_key = metric_key
+        self._t0 = 0.0
+
+    def __enter__(self) -> "_PostGWASWorkerStage":
+        self._t0 = time.monotonic()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        el = float(max(0.0, time.monotonic() - self._t0))
+        st = "FAILED" if exc_type is not None else "SUCCESS"
+        self._collector._record.stages.append(StageRecord(name=self._name, elapsed_s=el, status=st))
+        if self._metric_key:
+            self._collector.metrics[self._metric_key] = el
+        return False
+
+
+class _PostGWASWorkerCollector:
+    """Lightweight TaskReporter-compatible collector for parallel PostGWAS worker processes."""
+
+    def __init__(self) -> None:
+        self.metrics: dict[str, object] = {}
+        self.artifacts: list[tuple[str, str]] = []
+        self.diagnostic_sections: list[tuple[str, list[tuple[str, object]]]] = []
+        self._record = type("_Rec", (), {"stages": []})()
+
+    def stage(self, name: str, *, metric_key: Optional[str] = None) -> _PostGWASWorkerStage:
+        return _PostGWASWorkerStage(self, name, metric_key=metric_key)
+
+    def result(self, **metrics: object) -> None:
+        for k, v in metrics.items():
+            self.metrics[str(k)] = v
+
+    def artifact(self, path: object, kind: str) -> None:
+        if path is None or str(os.fspath(path)).strip() == "":
+            return
+        self.artifacts.append((str(kind), str(os.fspath(path))))
+
+    def diagnostic_section(self, title: str, fields) -> None:
+        clean = [(str(k).strip(), v) for k, v in (fields or []) if v is not None and str(v).strip() != ""]
+        if clean:
+            self.diagnostic_sections.append((str(title).strip(), clean))
+
+
+def _run_one_postgwas_task(file: str, args, logger: logging.Logger) -> dict[str, object]:
+    t0 = time.monotonic()
     logger = _ensure_postgwas_worker_file_logging(args, logger)
     mute_stream = bool(getattr(args, "_postgwas_worker_mute_stream", False))
     detached_handlers: list[logging.Handler] = []
+    collector = _PostGWASWorkerCollector()
     thread_ctx = (
         runtime_thread_stage(blas_threads=1, rayon_threads=1)
         if int(getattr(args, "_postgwas_job_workers", 1)) > 1
@@ -15834,13 +15868,24 @@ def _run_one_postgwas_task(file: str, args, logger: logging.Logger) -> str:
                 # avoid corrupting parent-side progress/spinner rendering.
                 with open(os.devnull, "w", encoding="utf-8") as devnull:
                     with redirect_stdout(devnull), redirect_stderr(devnull):
-                        GWASplot(file, args, logger)
+                        GWASplot(file, args, logger, task_reporter=collector)
             else:
-                GWASplot(file, args, logger)
+                GWASplot(file, args, logger, task_reporter=collector)
     finally:
         if mute_stream:
             _restore_handlers(logger, detached_handlers)
-    return str(file)
+    elapsed_s = float(max(0.0, time.monotonic() - t0))
+    cur_rss, peak_rss = get_process_rss_bytes()
+    rss_val = peak_rss if (peak_rss is not None and peak_rss > 0) else cur_rss
+    if rss_val is not None and rss_val > 0:
+        collector.metrics.setdefault("rss_bytes", int(rss_val))
+    return {
+        "file": str(file),
+        "elapsed_s": elapsed_s,
+        "metrics": dict(collector.metrics),
+        "artifacts": list(collector.artifacts),
+        "diagnostic_sections": list(collector.diagnostic_sections),
+    }
 
 
 def _run_postgwas_ldblock_only(args, logger: logging.Logger) -> None:
@@ -16062,11 +16107,14 @@ def _run_postgwas_ldblock_only(args, logger: logging.Logger) -> None:
 
     ld_path = os.path.join(args.out, f"{args.prefix}.ldblock.{args.format}")
     _save_figure_and_close(fig_ld, ld_path)
-    log_success(
-        logger,
-        f"Visualizing LD block [{format_elapsed(time.time() - t_ld)}]",
+    _rep_ld = getattr(logger, "_janusx_run_reporter", None)
+    if _rep_ld is not None:
+        _rep_ld.artifact(ld_path, "LD block plot")
+    logger.info(
+        "Visualized LD block [%s] -> %s",
+        format_elapsed(time.time() - t_ld),
+        ld_path,
     )
-    log_saved_output(logger, "LD block plot", ld_path)
 
 
 def _build_postgwas_report_columns(args) -> list[Column]:
@@ -16150,7 +16198,14 @@ def _run_postgwas_tasks_serial(
         run_start_ts=getattr(args, "_postgwas_run_start_ts", total_start_ts),
         started_at=getattr(args, "_postgwas_started_at", None),
     )
-    report.set_column_hints({"dataset": [os.path.basename(str(p)) for p in pending_files]})
+    report.set_column_hints(
+        {
+            "dataset": [
+                _resolve_postgwas_output_stem(p, getattr(args, "_postgwas_plot_prefix", None))
+                for p in pending_files
+            ]
+        }
+    )
     _emit_postgwas_prep_notes(report, args, serial_reason=serial_reason)
 
     def _postgwas_rss_stats() -> list[tuple[str, object]]:
@@ -16286,330 +16341,146 @@ def _run_postgwas_tasks(args, logger: logging.Logger) -> bool:
         )
         return True
 
-    # In parallel mode, keep worker logs in file only to avoid spinner/pbar corruption.
+    # In parallel mode, keep worker logs in file only and route all console/log reporting through RunReporter.
     setattr(args, "_postgwas_worker_mute_stream", True)
-
-    if rich_progress_available():
-        n_total = len(files)
-        basenames = [os.path.basename(f) for f in files]
-        name_width = max((len(x) for x in basenames), default=0)
-        idx_width = len(str(n_total))
-        max_visible = min(5, n_total)
-        n_workers = int(logical_workers)
-        setattr(args, "_postgwas_job_workers", int(n_workers))
-        file_to_idx = {f: i for i, f in enumerate(files, start=1)}
-        progress = build_rich_progress(
-            description_template="Task {task.fields[task_label]}: {task.fields[file_pad]}",
-            show_bar=False,
-            show_percentage=False,
-            show_elapsed=False,
-            show_remaining=False,
-            finished_text=" ",
-            transient=True,
-        ) if should_animate_status("Loading merged post-GWAS tasks...") else None
-        with (progress if progress is not None else nullcontext()):
-            task_start_ts: dict[str, float] = {}
-            task_map: dict[str, int] = {}
-            future_map: dict[cf.Future[str], str] = {}
-            completed_files: set[str] = set()
-            pending_iter = iter(files)
-
-            def _add_visible_task(file_path: str) -> None:
-                if file_path in task_map:
-                    return
-                if len(task_map) >= max_visible:
-                    return
-                idx = file_to_idx[file_path]
-                if progress is None:
-                    return
-                task_map[file_path] = progress.add_task(
-                    description="",
-                    total=None,
-                    task_label=f"{idx:>{idx_width}}/{n_total}",
-                    file_pad=os.path.basename(file_path).ljust(name_width),
-                )
-
-            def _submit_next(executor: cf.ProcessPoolExecutor) -> bool:
-                try:
-                    f_next = next(pending_iter)
-                except StopIteration:
-                    return False
-                fut = executor.submit(_run_one_postgwas_task, f_next, args, logger)
-                future_map[fut] = f_next
-                task_start_ts[f_next] = time.monotonic()
-                return True
-
-            def _fill_visible_from_running() -> None:
-                if len(task_map) >= max_visible:
-                    return
-                for running_file in list(future_map.values()):
-                    if len(task_map) >= max_visible:
-                        break
-                    _add_visible_task(running_file)
-
-            try:
-                with _build_postgwas_process_pool(n_workers) as ex:
-                    for _ in range(min(n_workers, n_total)):
-                        if not _submit_next(ex):
-                            break
-                    _fill_visible_from_running()
-
-                    while len(future_map) > 0:
-                        done, _ = cf.wait(
-                            list(future_map.keys()),
-                            timeout=0.1,
-                            return_when=cf.FIRST_COMPLETED,
-                        )
-                        if len(done) == 0:
-                            _fill_visible_from_running()
-                            continue
-                        fut = min(
-                            done,
-                            key=lambda x: file_to_idx.get(
-                                future_map.get(x, ""),
-                                10**9,
-                            ),
-                        )
-                        file_path = future_map.pop(fut)
-                        tid = task_map.pop(file_path, None)
-                        if tid is not None:
-                            try:
-                                progress.remove_task(tid)
-                            except Exception:
-                                pass
-                        elapsed = format_elapsed(
-                            time.monotonic()
-                            - task_start_ts.get(file_path, time.monotonic())
-                        )
-                        try:
-                            done_file = str(fut.result())
-                        except BrokenProcessPool:
-                            raise
-                        except Exception:
-                            idx = file_to_idx.get(file_path, 0)
-                            print_failure(
-                                f"Task {idx}/{n_total}: "
-                                f"{os.path.basename(file_path)} ...Failed [{elapsed}]"
-                            )
-                            raise
-                        _ = done_file
-                        completed_files.add(file_path)
-                        done_count += 1
-                        _submit_next(ex)
-                        _fill_visible_from_running()
-            except BrokenProcessPool:
-                _log_postgwas_broken_pool_hint(
-                    logger,
-                    n_workers=n_workers,
-                    req_threads=req_threads,
-                    n_files=n_total,
-                )
-                print_warning(
-                    f"PostGWAS worker pool broke after {done_count}/{n_total} tasks; "
-                    "retrying remaining tasks serially."
-                )
-                for f, tid in list(task_map.items()):
-                    try:
-                        progress.remove_task(tid)
-                    except Exception:
-                        pass
-                    task_map.pop(f, None)
-                _run_postgwas_tasks_serial(
-                    files,
-                    args,
-                    logger,
-                    total_start_ts=total_start_ts,
-                    done_count=done_count,
-                    file_to_idx=file_to_idx,
-                    skip_files=completed_files,
-                )
-                return
-            except PermissionError as exc:
-                print_warning(
-                    "PostGWAS worker pool is unavailable in this environment; "
-                    f"retrying serially ({exc})."
-                )
-                for f, tid in list(task_map.items()):
-                    try:
-                        progress.remove_task(tid)
-                    except Exception:
-                        pass
-                    task_map.pop(f, None)
-                _run_postgwas_tasks_serial(
-                    files,
-                    args,
-                    logger,
-                    total_start_ts=total_start_ts,
-                    done_count=done_count,
-                    file_to_idx=file_to_idx,
-                    skip_files=completed_files,
-                )
-                return
-            except Exception:
-                for f, tid in list(task_map.items()):
-                    try:
-                        progress.remove_task(tid)
-                    except Exception:
-                        pass
-                    task_map.pop(f, None)
-                raise
-        total_elapsed = format_elapsed(time.monotonic() - total_start_ts)
-        print_success(f"Task {done_count}/{n_total} ...Finished [{total_elapsed}]", force_color=True)
-        return
-
-    if rich_progress_available() and should_animate_status("Loading merged post-GWAS tasks..."):
-        from janusx.script._common.progress import ProgressBarAdapter
-
-        setattr(args, "_postgwas_job_workers", int(logical_workers))
-        pbar = ProgressBarAdapter(
-            total=len(files),
-            desc="PostGWAS tasks",
-            show_postfix=True,
-            keep_display=False,
-            show_remaining=True,
-            emit_done=False,
-            force_animate=True,
-        )
-        task_start_ts: dict[str, float] = {}
-        file_to_idx = {f: i for i, f in enumerate(files, start=1)}
-        completed_files: set[str] = set()
-        try:
-            future_map: dict[cf.Future[str], str] = {}
-            with _build_postgwas_process_pool(logical_workers) as ex:
-                for file_path in files:
-                    future_map[ex.submit(_run_one_postgwas_task, file_path, args, logger)] = file_path
-                    task_start_ts[file_path] = time.monotonic()
-                for fut in cf.as_completed(future_map):
-                    file_path = future_map[fut]
-                    elapsed = format_elapsed(
-                        time.monotonic()
-                        - task_start_ts.get(file_path, time.monotonic())
-                    )
-                    try:
-                        done_file = str(fut.result())
-                    except BrokenProcessPool:
-                        raise
-                    except Exception:
-                        idx = file_to_idx.get(file_path, 0)
-                        print_failure(
-                            f"Task {idx}/{len(files)}: "
-                            f"{os.path.basename(file_path)} ...Failed [{elapsed}]"
-                        )
-                        raise
-                    pbar.update(1)
-                    pbar.set_postfix(file=os.path.basename(str(done_file)))
-                    completed_files.add(file_path)
-                    done_count += 1
-        except BrokenProcessPool:
-            _log_postgwas_broken_pool_hint(
-                logger,
-                n_workers=logical_workers,
-                req_threads=req_threads,
-                n_files=len(files),
-            )
-            print_warning(
-                f"PostGWAS worker pool broke after {done_count}/{len(files)} tasks; "
-                "retrying remaining tasks serially."
-            )
-            _run_postgwas_tasks_serial(
-                files,
-                args,
-                logger,
-                total_start_ts=total_start_ts,
-                done_count=done_count,
-                file_to_idx=file_to_idx,
-                skip_files=completed_files,
-            )
-            return
-        except PermissionError as exc:
-            print_warning(
-                "PostGWAS worker pool is unavailable in this environment; "
-                f"retrying serially ({exc})."
-            )
-            _run_postgwas_tasks_serial(
-                files,
-                args,
-                logger,
-                total_start_ts=total_start_ts,
-                done_count=done_count,
-                file_to_idx=file_to_idx,
-                skip_files=completed_files,
-            )
-            return
-        finally:
-            pbar.close()
-        total_elapsed = format_elapsed(time.monotonic() - total_start_ts)
-        print_success(f"Task {done_count}/{len(files)} ...Finished [{total_elapsed}]", force_color=True)
-        return
-
     setattr(args, "_postgwas_job_workers", int(logical_workers))
-    task_start_ts: dict[str, float] = {}
+    n_total = len(files)
     file_to_idx = {f: i for i, f in enumerate(files, start=1)}
-    future_map: dict[cf.Future[str], str] = {}
     completed_files: set[str] = set()
+    task_names = {
+        f: _resolve_postgwas_output_stem(f, getattr(args, "_postgwas_plot_prefix", None))
+        for f in files
+    }
+
+    report = RunReporter(
+        module="PostGWAS",
+        logger=logger,
+        columns=_build_postgwas_report_columns(args),
+        total_tasks=n_total,
+        output_dir=getattr(args, "out", None),
+        output_prefix=getattr(args, "_postgwas_plot_prefix", None),
+        log_path=get_log_path(logger),
+        table_title="PostGWAS tasks",
+        task_unit="files",
+        progress_mode=getattr(args, "progress", None),
+        verbose=bool(getattr(args, "verbose", False)),
+        run_start_ts=getattr(args, "_postgwas_run_start_ts", total_start_ts),
+        started_at=getattr(args, "_postgwas_started_at", None),
+    )
+    report.set_column_hints({"dataset": [task_names[f] for f in files]})
+    _emit_postgwas_prep_notes(report, args, serial_reason=serial_reason)
+    report.begin_tasks()
+
+    def _postgwas_parallel_rss_stats() -> list[tuple[str, object]]:
+        cur_b, peak_b = get_process_rss_bytes()
+        sampled_peaks = [
+            int(t.metrics["rss_bytes"])
+            for t in getattr(report, "tasks", ())
+            if t.metrics.get("rss_bytes") is not None and int(t.metrics["rss_bytes"]) > 0
+        ]
+        return list(
+            build_rss_stats(
+                task_sampled_peak_bytes=(max(sampled_peaks) if sampled_peaks else None),
+                current_rss_bytes=cur_b,
+                process_peak_rss_bytes=peak_b,
+            )
+        )
+
+    def _run_remaining_serially_into_report() -> None:
+        nonlocal done_count
+        setattr(args, "_postgwas_worker_mute_stream", False)
+        setattr(args, "_postgwas_job_workers", 1)
+        remaining = [f for f in files if f not in completed_files]
+        for file_path in remaining:
+            idx = file_to_idx[file_path]
+            with report.task(task_names[file_path], index=idx, total=n_total) as task_rep:
+                GWASplot(file_path, args, logger, task_reporter=task_rep)
+            completed_files.add(file_path)
+            done_count += 1
+
+    stage_label = f"Running ({logical_workers} workers)"
     try:
         with _build_postgwas_process_pool(logical_workers) as ex:
+            future_map: dict[cf.Future[object], str] = {}
             for file_path in files:
                 future_map[ex.submit(_run_one_postgwas_task, file_path, args, logger)] = file_path
-                task_start_ts[file_path] = time.monotonic()
+            report.live_stage_progress(0, n_total, stage=stage_label)
             for fut in cf.as_completed(future_map):
                 file_path = future_map[fut]
-                elapsed = format_elapsed(
-                    time.monotonic()
-                    - task_start_ts.get(file_path, time.monotonic())
-                )
+                idx = file_to_idx[file_path]
+                tname = task_names[file_path]
                 try:
-                    _ = str(fut.result())
+                    payload = fut.result()
                 except BrokenProcessPool:
                     raise
-                except Exception:
-                    idx = file_to_idx.get(file_path, 0)
-                    print_failure(
-                        f"Task {idx}/{len(files)}: "
-                        f"{os.path.basename(file_path)} ...Failed [{elapsed}]"
+                except Exception as exc:
+                    report.record_task(
+                        name=tname,
+                        status="FAILED",
+                        elapsed_s=0.0,
+                        index=idx,
+                        total=n_total,
+                        metrics={"dataset": tname},
+                        error=str(exc),
                     )
                     raise
+                metrics = dict(payload.get("metrics") or {}) if isinstance(payload, dict) else {}
+                metrics.setdefault("dataset", tname)
+                t_elapsed = float(payload.get("elapsed_s", 0.0) or 0.0) if isinstance(payload, dict) else 0.0
+                diag_secs = [
+                    DiagnosticSection(title=str(t), fields=tuple(fs))
+                    for t, fs in (payload.get("diagnostic_sections") or [])
+                ] if isinstance(payload, dict) else []
+                report.record_task(
+                    name=tname,
+                    status=str(metrics.get("status", "SUCCESS")),
+                    elapsed_s=t_elapsed,
+                    index=idx,
+                    total=n_total,
+                    metrics=metrics,
+                    artifacts=(payload.get("artifacts") or None) if isinstance(payload, dict) else None,
+                    diagnostic_sections=diag_secs or None,
+                )
                 completed_files.add(file_path)
                 done_count += 1
+                if done_count < n_total:
+                    report.live_stage_progress(done_count, n_total, stage=stage_label)
     except BrokenProcessPool:
         _log_postgwas_broken_pool_hint(
             logger,
             n_workers=logical_workers,
             req_threads=req_threads,
-            n_files=len(files),
+            n_files=n_total,
         )
-        print_warning(
-            f"PostGWAS worker pool broke after {done_count}/{len(files)} tasks; "
+        report.warn(
+            f"PostGWAS worker pool broke after {done_count}/{n_total} tasks; "
             "retrying remaining tasks serially."
         )
-        _run_postgwas_tasks_serial(
-            files,
-            args,
-            logger,
-            total_start_ts=total_start_ts,
-            done_count=done_count,
-            file_to_idx=file_to_idx,
-            skip_files=completed_files,
-        )
-        return True
+        _run_remaining_serially_into_report()
     except PermissionError as exc:
-        print_warning(
+        report.warn(
             "PostGWAS worker pool is unavailable in this environment; "
             f"retrying serially ({exc})."
         )
-        _run_postgwas_tasks_serial(
-            files,
-            args,
-            logger,
-            total_start_ts=total_start_ts,
-            done_count=done_count,
-            file_to_idx=file_to_idx,
-            skip_files=completed_files,
+        _run_remaining_serially_into_report()
+    except KeyboardInterrupt:
+        report.finish(
+            status="CANCELLED",
+            error="Interrupted by user (Ctrl+C)",
+            extra_stats=_postgwas_parallel_rss_stats(),
         )
-        return True
-    total_elapsed = format_elapsed(time.monotonic() - total_start_ts)
-    print_success(f"Task {done_count}/{len(files)} ...Finished [{total_elapsed}]", force_color=True)
-    return False
+        raise SystemExit(130)
+    except Exception as exc:
+        fail_status = "PARTIAL_FAILURE" if done_count > 0 else "FAILED"
+        report.finish(
+            status=fail_status,
+            error=str(exc),
+            extra_stats=_postgwas_parallel_rss_stats(),
+        )
+        raise
+
+    report.finish(extra_stats=_postgwas_parallel_rss_stats())
+    return True
 
 
 def main(argv: Optional[list[str]] = None):
@@ -18081,41 +17952,84 @@ def main(argv: Optional[list[str]] = None):
             _postgwas_get_shared_gff_query(args.anno_file)
         gff_elapsed = format_elapsed(time.monotonic() - t_gff)
         gff_display = format_path_for_display(args.anno_file)
-        if single_plot_requested and not bool(getattr(args, "ldblock_only_mode", False)):
-            prep_notes.append(
-                (
-                    "prep",
-                    f"Loaded shared GFF index: {os.path.basename(str(args.anno_file))} [{gff_elapsed}]",
-                    f"Path: {gff_display}",
-                )
+        prep_notes.append(
+            (
+                "prep",
+                f"Loaded shared GFF index: {os.path.basename(str(args.anno_file))} [{gff_elapsed}]",
+                f"Path: {gff_display}",
             )
-        else:
-            logger.info(
-                f"Preloaded shared GFF annotation index: {gff_display} [{gff_elapsed}]"
-            )
+        )
     setattr(args, "_postgwas_prep_notes", prep_notes)
 
     # ------------------------------------------------------------------
     # Parallel processing of all input files
     # ------------------------------------------------------------------
-    footer_emitted = False
     if bool(getattr(args, "ldblock_only_mode", False)):
-        _run_postgwas_ldblock_only(args, logger)
-    else:
-        if merge_plot_requested:
-            _run_postgwas_merge_manhattan(args, logger)
-        if single_plot_requested:
-            footer_emitted = bool(_run_postgwas_tasks(args, logger))
-
-    # ------------------------------------------------------------------
-    # Final logging
-    # ------------------------------------------------------------------
-    if not footer_emitted:
-        emit_cli_finished_footer(
-            logger,
-            elapsed_sec=max(time.perf_counter() - t_start, 0.0),
-            emit_to_stdout=True,
+        _ld_cols = [
+            Column("file", "Task", align="left", min_width=10, max_width=28),
+            Column("time_s", "Time(s)", align="left", fmt=".1f", min_width=7, agg="sum"),
+            Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
+        ]
+        _ld_rep = RunReporter(
+            module="PostGWAS",
+            logger=logger,
+            out_dir=str(getattr(args, "out", ".") or "."),
+            prefix=str(getattr(args, "prefix", "") or ""),
+            log_path=str(get_log_path(logger) or ""),
+            columns=_ld_cols,
+            subtitle="LD block",
+            total_tasks=1,
+            wall_start=t_start,
         )
+        for _kind, _msg, _detail in prep_notes:
+            _ld_rep.prep(_msg, detail=_detail)
+        _ld_rep.begin_tasks(total=1)
+        _ld_err: Optional[str] = None
+        try:
+            with _ld_rep.task("ldblock", label=str(getattr(args, "prefix", "ldblock") or "ldblock")) as _t:
+                _t.metric(file=str(getattr(args, "prefix", "ldblock") or "ldblock"))
+                _run_postgwas_ldblock_only(args, logger)
+                _t.metric(rss_bytes=_get_live_process_rss_bytes())
+        except Exception as _exc:
+            _ld_err = str(_exc)
+            _ld_rep.finish(status="FAILED", error=_ld_err)
+            raise
+        _ld_rep.finish(status="SUCCESS")
+    else:
+        if merge_plot_requested and not single_plot_requested:
+            _mg_cols = [
+                Column("file", "Task", align="left", min_width=10, max_width=28),
+                Column("time_s", "Time(s)", align="left", fmt=".1f", min_width=7, agg="sum"),
+                Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
+            ]
+            _mg_rep = RunReporter(
+                module="PostGWAS",
+                logger=logger,
+                out_dir=str(getattr(args, "out", ".") or "."),
+                prefix=str(getattr(args, "prefix", "") or ""),
+                log_path=str(get_log_path(logger) or ""),
+                columns=_mg_cols,
+                subtitle=f"merged ({len(getattr(args, 'files', []) or [])} files)",
+                total_tasks=1,
+                wall_start=t_start,
+            )
+            for _kind, _msg, _detail in prep_notes:
+                _mg_rep.prep(_msg, detail=_detail)
+            _mg_rep.begin_tasks(total=1)
+            try:
+                with _mg_rep.task("merged", label=str(getattr(args, "prefix", "merged") or "merged")) as _t:
+                    _t.metric(file=str(getattr(args, "prefix", "merged") or "merged"))
+                    _run_postgwas_merge_manhattan(args, logger)
+                    _t.metric(rss_bytes=_get_live_process_rss_bytes())
+            except Exception as _exc:
+                _mg_rep.finish(status="FAILED", error=str(_exc))
+                raise
+            _mg_rep.finish(status="SUCCESS")
+        else:
+            if merge_plot_requested:
+                _run_postgwas_merge_manhattan(args, logger)
+            if single_plot_requested:
+                _run_postgwas_tasks(args, logger)
 
 
 if __name__ == "__main__":

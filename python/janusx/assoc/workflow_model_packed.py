@@ -832,11 +832,9 @@ def _ensure_splmm_sparse_grm(
             if _rep is not None:
                 _rep.prep(f"Loaded sparse GRM: {src}", detail=_display_path(sparse_path))
             else:
-                with CliStatus(
-                    f"Loading sparse GRM from {src}...",
-                    enabled=bool(use_spinner),
-                ) as task:
-                    task.complete(f"Loading sparse GRM from {src}...")
+                _rep_grm = getattr(logger, "_janusx_run_reporter", None) if logger is not None else None
+                if _rep_grm is not None and not getattr(_rep_grm, "_task_phase_active", False):
+                    _rep_grm.prep(f"Loaded sparse GRM: {src}")
                 _log_file_only(
                     logger,
                     logging.INFO,
@@ -1124,13 +1122,12 @@ def _ensure_splmm_sparse_grm(
             f"time={format_elapsed(build_secs)})"
         ),
     )
-    if bool(use_spinner):
-        prefix_name = os.path.basename(str(prefix))
-        _rich_success(
-            logger,
-            f"Calculating sparse GRM from {prefix_name} (n={built_n_samples or 'all'}) "
-            f"...Finished [{format_elapsed(build_secs)}]",
-            use_spinner=True,
+    prefix_name = os.path.basename(str(prefix))
+    _sparse_reporter = getattr(logger, "_janusx_run_reporter", None) if logger is not None else None
+    if _sparse_reporter is not None:
+        n_disp = f"{int(built_n_samples):,}" if built_n_samples else "all"
+        _sparse_reporter.prep(
+            f"Calculated sparse GRM: {prefix_name} (n={n_disp}) [{format_elapsed(build_secs)}]"
         )
     return sparse_path
 
@@ -1500,13 +1497,16 @@ def _gwas_logic_meta_global_cached(
                     "meta": built,
                 }
             except Exception:
-                task.fail("Preparing GWAS global scan metadata ...Failed")
+                task.clear()
                 raise
+            _meta_dt = task.clear()
             if bool(emit_status):
-                task.complete(
-                    f"Preparing GWAS global scan metadata from {os.path.basename(str(prefix))} "
-                    f"...Finished (nSNP={int(np.asarray(built['row_indices']).shape[0])})"
-                )
+                _meta_rep = getattr(logger, "_janusx_run_reporter", None) if logger is not None else None
+                _meta_msg = f"Prepared GWAS scan metadata: {os.path.basename(str(prefix))} (nSNP={int(np.asarray(built['row_indices']).shape[0]):,})"
+                if _meta_rep is not None and not getattr(_meta_rep, "_task_phase_active", False):
+                    _meta_rep.prep(f"{_meta_msg} [{format_elapsed(_meta_dt)}]" if _meta_dt is not None else _meta_msg)
+                elif logger is not None:
+                    _log_file_only(logger, logging.INFO, _meta_msg)
     return _gwas_logic_meta_with_missing_count(
         built,
         n_samples_used=int(built.get("n_samples_full", 0) or 0),
@@ -1944,9 +1944,12 @@ def _prepare_packed_bed_once_for_gwas(
                         ],
                     )
                 except Exception:
-                    task.fail(f"{status_label} (fused QC) ...Failed")
+                    task.clear()
                     raise
-                task.complete(f"{status_label} (fused QC) ...Finished")
+                _p_dt = task.clear()
+                _p_rep = getattr(logger, "_janusx_run_reporter", None) if logger is not None else None
+                if _p_rep is not None and not getattr(_p_rep, "_task_phase_active", False):
+                    _p_rep.prep(f"{status_label} (fused QC) [{format_elapsed(_p_dt)}]" if _p_dt is not None else f"{status_label} (fused QC)")
         packed_raw, row_idx_raw, miss_raw, maf_raw, row_flip_raw, n_samples_raw, n_snps_raw = fused_result
         full_ids = _read_bed_fam_iids(str(prefix))
         packed_payload = np.asarray(packed_raw, dtype=np.uint8)
@@ -2031,9 +2034,12 @@ def _prepare_packed_bed_once_for_gwas(
                     )
                     packed_payload = packed_memmap
                 except Exception:
-                    task.fail(f"{status_label} ...Failed")
+                    task.clear()
                     raise
-                task.complete(f"{status_label} ...Finished")
+                _p_dt = task.clear()
+                _p_rep = getattr(logger, "_janusx_run_reporter", None) if logger is not None else None
+                if _p_rep is not None and not getattr(_p_rep, "_task_phase_active", False):
+                    _p_rep.prep(f"{status_label} [{format_elapsed(_p_dt)}]" if _p_dt is not None else f"{status_label}")
         else:
             packed_payload = open_plink_bed_payload_memmap(
                 str(prefix),
@@ -2162,9 +2168,12 @@ def _prepare_packed_bed_once_for_gwas(
                         filter_mode="lazy_owned",
                     )
                 except Exception:
-                    task.fail(f"{status_label} ...Failed")
+                    task.clear()
                     raise
-                task.complete(f"{status_label} ...Finished")
+                _p_dt = task.clear()
+                _p_rep = getattr(logger, "_janusx_run_reporter", None) if logger is not None else None
+                if _p_rep is not None and not getattr(_p_rep, "_task_phase_active", False):
+                    _p_rep.prep(f"{status_label} [{format_elapsed(_p_dt)}]" if _p_dt is not None else f"{status_label}")
         else:
             full_ids, packed_ctx = prepare_packed_ctx_from_plink(
                 str(prefix),
@@ -2674,7 +2683,7 @@ def run_qtn_segmented_lm_stage2(
 
     def _status_complete(task: Optional[CliStatus], message: str) -> None:
         if task is not None:
-            task.complete(message)
+            task.clear()
         if logger is not None:
             _log_file_only(logger, logging.INFO, message)
 
@@ -3547,7 +3556,16 @@ def prepare_memmap_filtered_bed_for_gwas(
         except Exception:
             task.fail("Preparing memmap BED cache ...Failed")
             raise
-        task.complete("Preparing memmap BED cache ...Finished")
+        _mm_dt = task.clear()
+        _mm_text = f"Prepared memmap BED cache (SNPs={int(kept):,})"
+        if _mm_dt is not None:
+            _mm_text = f"{_mm_text} [{format_elapsed(_mm_dt)}]"
+        _mm_reporter = getattr(logger, "_janusx_run_reporter", None) if logger is not None else None
+        if _mm_reporter is not None:
+            if not getattr(_mm_reporter, "_task_phase_active", False):
+                _mm_reporter.prep(_mm_text)
+        elif logger is not None:
+            _log_file_only(logger, logging.INFO, _mm_text)
 
     kept_i = int(kept)
     if kept_i <= 0:

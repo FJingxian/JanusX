@@ -948,6 +948,14 @@ class CliStatus:
         if self._backend in ("plain", "process") and self._stdout_is_tty:
             # Keep failure output aligned with complete(): remove stale spinner line.
             _clear_current_console_line(assume_tty=True)
+        try:
+            from .reporting import has_active_run_reporter
+
+            if has_active_run_reporter():
+                self._done = True
+                return
+        except Exception:
+            pass
         if is_skip_status_text(message):
             plain = str(message)
             if self.show_elapsed:

@@ -489,18 +489,19 @@ def run_mflmm_bed_route(
         gwas_total = max(1, int(n_bim_snps))
         progress_every = int(max(1, _progress_callback_step(gwas_total)))
         spin_handle = (
-            _start_indeterminate_progress_bar("MFLMM")
+            _start_indeterminate_progress_bar("PCG")
             if bool(use_spinner)
             else None
         )
         gwas_pbar: Optional[_ProgressAdapter] = None
         gwas_last_done = 0
         gwas_ok = False
+        _mflmm_rep = getattr(logger, "_janusx_run_reporter", None)
         def _pcg_progress(
             it: int, max_it: int, conv: int, total_reg: int, max_res: float
         ) -> None:
             msg = (
-                f"MFLMM Stage 1 PCG (iter {int(it)}/{int(max_it)}, "
+                f"PCG (iter {int(it)}/{int(max_it)}, "
                 f"reg {int(conv)}/{int(total_reg)}, res={float(max_res):.2e})"
             )
             if spin_handle is not None and hasattr(spin_handle, "set_desc"):
@@ -535,9 +536,10 @@ def run_mflmm_bed_route(
             if gwas_pbar is None:
                 gwas_pbar = _ProgressAdapter(
                     total=max(1, gwas_total),
-                    desc="MFLMM",
+                    desc="Scan",
                     force_animate=True,
                     logger=logger,
+                    trait=str(trait),
                 )
                 gwas_last_done = 0
             d = int(max(0, min(int(done), max(1, gwas_total))))
@@ -673,24 +675,52 @@ def run_mflmm_bed_route(
         avg_cpu = 100.0 * cpu_used / (wall * n_cores)
         peak_rss_gb = float(peak_rss) / (1024.0**3)
         h2_hat = float(stats["h2_hat"])
+        delta_reml_val = stats.get("delta_reml", stats.get("delta", None))
 
         if summary_rows is not None:
             summary_rows.append(
                 {
                     "phenotype": trait,
-                    "model": "MFLMM",
+                    "model": "mflmm",
                     "nidv": int(stats["n_samples"]),
+                    "input_snp": int(n_bim_snps),
                     "eff_snp": int(stats["n_snps_tested"]),
+                    "output_snp": int(stats["n_snps_tested"]),
                     "pve": h2_hat,
+                    "h2_hat": h2_hat,
+                    "sigma_g2": float(stats.get("sigma_g2", float("nan"))) if stats.get("sigma_g2") is not None else None,
+                    "sigma_e2": float(stats.get("sigma_e2", float("nan"))) if stats.get("sigma_e2") is not None else None,
+                    "lambda_ve_vg": float(delta_reml_val) if delta_reml_val is not None else None,
+                    "association_test": "Score/Wald (spectral + exact PCG refine)",
+                    "mflmm_mode_label": str(mflmm_mode_label),
+                    "n_panel_snps": int(stats["n_panel_snps"]),
+                    "n_regions": int(stats["n_regions"]),
+                    "vc_method": str(stats.get("vc_method", "unknown")),
+                    "nystrom_rank": int(stats["nystrom_rank"]),
+                    "nystrom_build_ms": float(stats["nystrom_build_ms"]),
+                    "pcg_tol": float(pcg_tol),
+                    "pcg_max_iters": int(stats.get("pcg_max_iters", 0)),
+                    "pcg_max_iter_limit": int(pcg_max_iter),
+                    "pcg_avg_iters": float(stats["pcg_avg_iters"]),
+                    "pcg_solve_secs": float(stats["pcg_solve_secs"]),
+                    "cal_trim": float(stats["cal_trim"]),
+                    "lambda_gc_raw": float(stats["lambda_gc_raw"]),
+                    "lambda_gc_cal": float(stats["lambda_gc_cal"]),
+                    "fit_time_s": float(fit_secs),
+                    "scan_time_s": float(scan_secs),
                     "avg_cpu": float(avg_cpu),
                     "peak_rss_gb": peak_rss_gb,
                     "gwas_time_s": float(gwas_secs),
                     "viz_time_s": float(viz_secs),
+                    "refine_req": refine_req,
+                    "refine_ok": refine_ok,
+                    "refine_fail": refine_fail,
+                    "refine_avg_it": f"{refine_avg_it:.1f}",
+                    "refine_secs": f"{refine_secs:.2f}",
                     "refine_requested": refine_req,
                     "refine_succeeded": refine_ok,
                     "refine_failed": refine_fail,
                     "refine_avg_iters": refine_avg_it,
-                    "refine_secs": refine_secs,
                     "result_file": str(out_tsv),
                 }
             )

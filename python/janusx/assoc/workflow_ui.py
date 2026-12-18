@@ -41,8 +41,19 @@ _GWAS_MODEL_LABELS = {
     "LMM2",
     "FvLMM",
     "SparseLMM",
+    "SparseLMM2",
+    "MFLMM",
     "ALGWAS",
     "FarmCPU",
+    "lm",
+    "lmm",
+    "lmm2",
+    "fvlmm",
+    "splmm",
+    "splmm2",
+    "mflmm",
+    "algwas",
+    "farmcpu",
 }
 _FASTPLOT_FIGSIZE = (16.0, 4.0)
 # The GWAS fastplot Manhattan panel occupies two of the four mosaic columns
@@ -184,6 +195,8 @@ class _GwasProgressLog:
     def update(self, done: int, *, total=None, memory: str = "", force: bool = False):
         if self.finished or self.logger is None:
             return
+        if getattr(self.logger, "_janusx_run_reporter", None) is not None:
+            return
         if total is not None:
             self.total = max(0, int(total))
         done = max(0, int(done))
@@ -312,12 +325,20 @@ def _emit_plain_info_line(
 ) -> None:
     """
     Emit a plain (non-success-styled) info line.
-    In spinner mode we print to terminal and also keep file logging.
+    When a shared RunReporter is active, route INFO lines to the file log only
+    so they never collide with the unified TaskTable / live progress line.
     """
     msg = str(message)
+    if getattr(logger, "_janusx_run_reporter", None) is not None:
+        _log_file_only(logger, logging.INFO, msg)
+        return
     if use_spinner:
         _log_file_only(logger, logging.INFO, msg)
-        print(msg, flush=True)
+        try:
+            sys.stdout.write(msg + "\n")
+            sys.stdout.flush()
+        except Exception:
+            pass
     else:
         logger.info(msg)
 
@@ -329,6 +350,12 @@ def _emit_warning_line(
     use_spinner: bool = False,
 ) -> None:
     msg = str(message)
+    reporter = getattr(logger, "_janusx_run_reporter", None)
+    if reporter is not None:
+        try:
+            reporter._spinner.clear_line()
+        except Exception:
+            pass
     if use_spinner or stdout_is_tty():
         _log_file_only(logger, logging.WARNING, msg)
         print_warning(msg, force_color=bool(use_spinner))
@@ -344,6 +371,9 @@ def _log_model_line(
     use_spinner: bool = False,
 ) -> None:
     msg = f"{str(model_label)}: {str(message)}"
+    if getattr(logger, "_janusx_run_reporter", None) is not None:
+        _log_file_only(logger, logging.INFO, msg)
+        return
     if (not _gwas_verbose_enabled(logger)) and (not use_spinner) and (not stdout_is_tty()):
         _log_file_only(logger, logging.INFO, msg)
         return
@@ -360,6 +390,9 @@ def _rich_success(
     msg = str(message)
     file_msg = str(msg if log_message is None else log_message)
     model_line = _format_gwas_model_completion_line(msg)
+    if getattr(logger, "_janusx_run_reporter", None) is not None and model_line is not None:
+        _log_file_only(logger, logging.INFO, file_msg)
+        return
     if model_line is not None and (not use_spinner) and (not stdout_is_tty()):
         logger.info(model_line)
         return
@@ -391,6 +424,7 @@ class _ProgressAdapter(_BaseProgressAdapter):
         log_unit: str = "SNP",
         trait: str = "",
         progress_log: Optional[_GwasProgressLog] = None,
+        kind: Optional[str] = None,
     ) -> None:
         self._done = 0
         self._tick = 0
@@ -413,6 +447,8 @@ class _ProgressAdapter(_BaseProgressAdapter):
             logger=logger,
             log_unit=log_unit,
             description_template="[green]{task.description:<10}",
+            trait=trait,
+            kind=kind,
         )
 
     def _active_memory_text(self) -> str:

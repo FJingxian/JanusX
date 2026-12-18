@@ -52,7 +52,7 @@ def process_ru_maxrss_bytes() -> Optional[int]:
     return raw * 1024
 
 
-def process_peak_footprint_bytes() -> Optional[int]:
+def _read_mac_rusage_info_v4():
     if sys.platform != "darwin":
         return None
     global _MAC_PROC_PID_RUSAGE, _MAC_RUSAGE_INFO_V4
@@ -109,16 +109,32 @@ def process_peak_footprint_bytes() -> Optional[int]:
         rc = int(_MAC_PROC_PID_RUSAGE(int(os.getpid()), 4, ctypes.byref(info)))
         if rc != 0:
             return None
-        for name in (
-            "ri_lifetime_max_phys_footprint",
-            "ri_interval_max_phys_footprint",
-            "ri_phys_footprint",
-        ):
-            value = int(getattr(info, name, 0) or 0)
-            if value > 0:
-                return value
+        return info
     except Exception:
         return None
+
+
+def process_current_footprint_bytes() -> Optional[int]:
+    """Return current live physical memory footprint on macOS (ri_phys_footprint)."""
+    info = _read_mac_rusage_info_v4()
+    if info is None:
+        return None
+    val = int(getattr(info, "ri_phys_footprint", 0) or 0)
+    return val if val > 0 else None
+
+
+def process_peak_footprint_bytes() -> Optional[int]:
+    info = _read_mac_rusage_info_v4()
+    if info is None:
+        return None
+    for name in (
+        "ri_lifetime_max_phys_footprint",
+        "ri_interval_max_phys_footprint",
+        "ri_phys_footprint",
+    ):
+        value = int(getattr(info, name, 0) or 0)
+        if value > 0:
+            return value
     return None
 
 

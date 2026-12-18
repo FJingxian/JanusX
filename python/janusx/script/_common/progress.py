@@ -27,6 +27,7 @@ try:
     from rich.progress import (
         BarColumn,
         Progress,
+        ProgressColumn,
         SpinnerColumn,
         Task,
         TextColumn,
@@ -38,6 +39,7 @@ try:
     _HAS_RICH_PROGRESS = True
 except Exception:
     Progress = None  # type: ignore[assignment]
+    ProgressColumn = None  # type: ignore[assignment]
     SpinnerColumn = None  # type: ignore[assignment]
     BarColumn = None  # type: ignore[assignment]
     Task = None  # type: ignore[assignment]
@@ -252,16 +254,46 @@ def format_elapsed(seconds: Optional[float]) -> str:
     if seconds is None:
         return "0.0s"
     s = float(max(0.0, seconds))
-    if s < 60.0:
-        tenths = math.floor(s * 10.0) / 10.0
-        return f"{tenths:.1f}s"
-    total_seconds = int(math.floor(s))
+    if s < 59.95:
+        return f"{s:.1f}s"
+    total_seconds = int(round(s))
     if total_seconds < 3600:
         minutes, rem = divmod(total_seconds, 60)
         return f"{minutes}m{rem:02d}s"
-    total_minutes = int(math.floor(s / 60.0))
+    total_minutes = int(total_seconds // 60)
     hours, mins = divmod(total_minutes, 60)
     return f"{hours}h{mins:02d}m"
+
+
+def format_progress_indicator(done: int | float, total: int | float) -> str:
+    """Format compact live progress: ``done/total`` for total < 10 (up to x/9), else ``pct%``."""
+    tot = max(0, int(round(float(total))))
+    if tot <= 0:
+        return ""
+    cur = min(max(0, int(round(float(done)))), tot)
+    if tot < 10:
+        return f"{cur}/{tot}"
+    pct = int(round(100.0 * float(cur) / float(tot)))
+    return f"{pct:3d}%"
+
+
+def format_progress_bar(
+    done: int | float,
+    total: int | float,
+    *,
+    bar_width: int = 16,
+) -> str:
+    """Render a compact Unicode progress bar paired with a single progress indicator."""
+    tot = max(0, int(round(float(total))))
+    if tot <= 0:
+        return ""
+    cur = min(max(0, int(round(float(done)))), tot)
+    frac = min(1.0, max(0.0, float(cur) / float(tot)))
+    width = max(1, int(bar_width))
+    filled = int(round(frac * width))
+    bar = ("━" * filled) + ("░" * (width - filled))
+    indicator = format_progress_indicator(cur, tot)
+    return f"{bar} {indicator}" if indicator else bar
 
 
 def format_elapsed_parts(
@@ -484,6 +516,35 @@ def log_success(
         logger.info(file_msg)
 
 
+def log_saved_output(
+    logger,
+    label: str,
+    paths: str | os.PathLike[str] | Iterable[str | os.PathLike[str]],
+    *,
+    force_color: bool = False,
+) -> None:
+    """Emit a uniform saved-output confirmation line (or indented list) to console and log."""
+    from .pathcheck import format_path_for_display
+
+    if isinstance(paths, (str, os.PathLike)):
+        items = [format_path_for_display(os.fspath(paths))]
+    else:
+        items = [
+            format_path_for_display(os.fspath(p))
+            for p in paths
+            if p is not None and str(p).strip() != ""
+        ]
+    if not items:
+        return
+    lbl = str(label).strip()
+    if len(items) == 1:
+        msg = f"Saved {lbl}: {items[0]}"
+    else:
+        body = "\n".join(f"  {item}" for item in items)
+        msg = f"Saved {lbl}:\n{body}"
+    log_success(logger, msg, force_color=bool(force_color))
+
+
 def warn_deprecated_alias_usage(
     aliases: Iterable[str],
     *,
@@ -560,6 +621,27 @@ def _animate_plain_process(
         sleep(max(float(timeout), spinner_refresh_interval(elapsed)))
 
 
+def _resolve_active_task_reporter(logger=None):
+    """Return the active task-phase RunReporter (if any) to unify progress rendering."""
+    if logger is not None:
+        rep = getattr(logger, "_janusx_run_reporter", None)
+        if (
+            rep is not None
+            and (
+                getattr(rep, "_task_phase_active", False)
+                or getattr(rep, "_table_header_printed", False)
+            )
+            and not getattr(rep, "_finished", False)
+        ):
+            return rep
+    try:
+        from .reporting import get_active_run_reporter
+
+        return get_active_run_reporter()
+    except Exception:
+        return None
+
+
 class CliStatus:
     """CLI status helper with rich-first spinner and plain fallback."""
 
@@ -593,6 +675,7 @@ class CliStatus:
             and (bool(force_animate) or should_animate_status(self.desc))
         )
         self._backend = "none"
+        self._reporter = None
         self._done = False
         self._thread: Optional[Thread] = None
         self._proc = None
@@ -625,6 +708,12 @@ class CliStatus:
 
     def __enter__(self) -> "CliStatus":
         self._start_ts = monotonic()
+        rep = _resolve_active_task_reporter()
+        if rep is not None:
+            self._reporter = rep
+            self._backend = "reporter"
+            rep.live_stage_start(self.desc)
+            return self
         if not self._animate:
             self._backend = "none"
             return self
@@ -702,6 +791,9 @@ class CliStatus:
 
     def set_desc(self, desc: str) -> None:
         self.desc = str(desc)
+        if self._backend == "reporter" and self._reporter is not None:
+            self._reporter.live_stage_update(self.desc)
+            return
         if (
             self._backend == "rich"
             and self._rich_progress is not None
@@ -712,6 +804,10 @@ class CliStatus:
             )
 
     def _stop_spinner(self) -> None:
+        if self._backend == "reporter":
+            if self._reporter is not None:
+                self._reporter.live_stage_end()
+            return
         self._plain_done = True
         if self._thread is not None:
             self._thread.join(timeout=self.timeout * 4)
@@ -778,6 +874,17 @@ class CliStatus:
             return self.desc
         return f"{self.desc} [{self._format_elapsed(self._elapsed_seconds())}]"
 
+    def clear(self) -> Optional[float]:
+        """Stop spinner and clear the active line without printing a completion row."""
+        elapsed = self._elapsed_seconds()
+        if self._done:
+            return elapsed
+        self._stop_spinner()
+        if self._backend in ("plain", "process") and self._stdout_is_tty:
+            _clear_current_console_line(assume_tty=True)
+        self._done = True
+        return elapsed
+
     def complete(
         self,
         message: str,
@@ -785,6 +892,10 @@ class CliStatus:
         elapsed_parts: Optional[Iterable[object]] = None,
     ) -> None:
         if self._done:
+            return
+        if self._backend == "reporter":
+            self._stop_spinner()
+            self._done = True
             return
         self._stop_spinner()
         if self._backend in ("plain", "process") and self._stdout_is_tty:
@@ -828,6 +939,10 @@ class CliStatus:
         elapsed_parts: Optional[Iterable[object]] = None,
     ) -> None:
         if self._done:
+            return
+        if self._backend == "reporter":
+            self._stop_spinner()
+            self._done = True
             return
         self._stop_spinner()
         if self._backend in ("plain", "process") and self._stdout_is_tty:
@@ -918,6 +1033,17 @@ class MaybeHiddenBarColumn(BarColumn if BarColumn is not None else object):  # t
         return super().render(task)
 
 
+class CompactProgressColumn(ProgressColumn if ProgressColumn is not None else object):  # type: ignore[misc]
+    """Rich progress column showing ``done/total`` for total < 10 and ``pct%`` for total >= 10."""
+
+    def render(self, task: "Task"):  # type: ignore[override]
+        assert Text is not None
+        if task.total is None or float(task.total) <= 0:
+            return Text("")
+        label = format_progress_indicator(task.completed, task.total)
+        return Text(label, style="progress.percentage")
+
+
 class FixedRateSpinnerColumn(SpinnerColumn if SpinnerColumn is not None else object):  # type: ignore[misc]
     """Spinner column with a fixed wall-clock animation cadence."""
 
@@ -999,7 +1125,7 @@ def build_rich_progress(
             else MaybeHiddenBarColumn()
         )
     if show_percentage:
-        columns.append(TextColumn("{task.percentage:>6.1f}%"))
+        columns.append(CompactProgressColumn())
     for template in (field_templates_before_elapsed or []):
         columns.append(TextColumn(str(template)))
     if show_elapsed:
@@ -1136,12 +1262,27 @@ class ProgressBarAdapter:
         description_template: str = "[green]{task.description}",
         show_bar: bool = True,
         show_percentage: bool = True,
+        trait: str = "",
+        kind: Optional[str] = None,
     ) -> None:
         self.total: Optional[int] = None if total is None else int(max(0, total))
         self.desc = _normalize_status_base(desc)
         self.emit_done = bool(emit_done)
         self.logger = logger
         self.log_unit = str(log_unit).strip() or "item"
+        self._trait = str(trait or "").strip()
+        if kind is not None and str(kind).strip().lower() in {"determinate", "bounded", "indeterminate"}:
+            self._progress_kind = str(kind).strip().lower()
+        elif self.total is None or self.total <= 0:
+            self._progress_kind = "indeterminate"
+        elif (self.log_unit.lower() in {"iter", "iters", "iteration", "iterations"}) or any(
+            tok in self.desc.lower() for tok in ("stage1", "pcg", "reml", " em", "em ", "iter")
+        ):
+            self._progress_kind = "bounded"
+        else:
+            self._progress_kind = "determinate"
+        self._completed: int = 0
+        self._reporter = None
         self._progress = None
         self._task_id = None
         self._backend = "none"
@@ -1157,7 +1298,16 @@ class ProgressBarAdapter:
         self._done_message: Optional[str] = None
         self._done_elapsed_parts: Optional[list[object]] = None
 
-        if self._animate:
+        rep = _resolve_active_task_reporter(logger)
+        if rep is not None:
+            self._reporter = rep
+            self._backend = "reporter"
+            rep.live_stage_start(self.desc, trait=self._trait)
+            if self.total is not None and self.total > 0:
+                rep.live_stage_progress(
+                    0, self.total, stage=self.desc, trait=self._trait, kind=self._progress_kind
+                )
+        elif self._animate:
             determinate = self.total is not None
             progress = build_rich_progress(
                 description_template=description_template,
@@ -1189,12 +1339,28 @@ class ProgressBarAdapter:
         step = int(max(0, n))
         if step == 0:
             return
+        self._completed += step
+        if self.total is not None:
+            self._completed = min(self.total, self._completed)
+        if self._backend == "reporter" and self._reporter is not None:
+            self._reporter.live_stage_progress(
+                self._completed, self.total or 0, stage=self.desc, trait=self._trait, kind=self._progress_kind
+            )
+            return
         if self._backend == "rich" and self._progress is not None and self._task_id is not None:
             self._progress.update(self._task_id, advance=step)
 
     def set_progress(self, completed: int, total: Optional[int] = None) -> None:
         if total is not None:
             self.total = int(max(0, total))
+        self._completed = int(max(0, completed))
+        if self.total is not None:
+            self._completed = min(self.total, self._completed)
+        if self._backend == "reporter" and self._reporter is not None:
+            self._reporter.live_stage_progress(
+                self._completed, self.total or 0, stage=self.desc, trait=self._trait, kind=self._progress_kind
+            )
+            return
         if self._backend == "rich" and self._progress is not None and self._task_id is not None:
             kwargs: dict[str, object] = {"completed": int(max(0, completed))}
             if total is not None:
@@ -1217,6 +1383,11 @@ class ProgressBarAdapter:
 
     def set_desc(self, desc: str) -> None:
         self.desc = _normalize_status_base(desc)
+        if self._backend == "reporter" and self._reporter is not None:
+            self._reporter.live_stage_update(
+                self.desc, done=self._completed, total=(self.total or 0), trait=self._trait
+            )
+            return
         if self._backend == "rich" and self._progress is not None and self._task_id is not None:
             self._progress.update(self._task_id, description=self.desc)
 
@@ -1230,6 +1401,13 @@ class ProgressBarAdapter:
     def set_total(self, total: int) -> None:
         new_total = int(max(0, total))
         self.total = new_total
+        if self._completed > new_total:
+            self._completed = new_total
+        if self._backend == "reporter" and self._reporter is not None:
+            self._reporter.live_stage_progress(
+                self._completed, self.total, stage=self.desc, trait=self._trait
+            )
+            return
         if self._backend == "rich" and self._progress is not None and self._task_id is not None:
             self._progress.update(self._task_id, total=self.total)
 
@@ -1248,6 +1426,8 @@ class ProgressBarAdapter:
         status line to the progress row.  Use the renderer's own console so it
         temporarily removes and redraws the live row around the message.
         """
+        if self._backend == "reporter":
+            return
 
         text = str(message)
         line = f"{_SUCCESS_SYMBOL} {text}" if success and text else text
@@ -1269,7 +1449,12 @@ class ProgressBarAdapter:
         message: Optional[str] = None,
         elapsed_parts: Optional[Iterable[object]] = None,
     ) -> None:
-        if (
+        if self._backend == "reporter" and self._reporter is not None and self.total is not None:
+            self._completed = self.total
+            self._reporter.live_stage_progress(
+                self.total, self.total, stage=self.desc, trait=self._trait
+            )
+        elif (
             self._backend == "rich"
             and self._progress is not None
             and self._task_id is not None
@@ -1299,6 +1484,12 @@ class ProgressBarAdapter:
         elapsed_parts: Optional[Iterable[object]] = None,
     ) -> None:
         elapsed_total = time.monotonic() - self._start_ts
+        if self._backend == "reporter":
+            if self._reporter is not None:
+                self._reporter.live_stage_end()
+            self._reporter = None
+            self._backend = "none"
+            return
         if self._backend == "rich" and self._progress is not None:
             self._progress.stop()
             self._progress = None
@@ -1336,6 +1527,7 @@ ProgressAdapter = ProgressBarAdapter
 
 __all__ = [
     "CliStatus",
+    "CompactProgressColumn",
     "JANUSX_SPINNER_NAME",
     "MaybeHiddenBarColumn",
     "ProgressAdapter",
@@ -1348,6 +1540,8 @@ __all__ = [
     "failure_symbol",
     "format_elapsed",
     "format_elapsed_parts",
+    "format_progress_bar",
+    "format_progress_indicator",
     "get_rich_spinner_name",
     "is_completed_status_text",
     "is_loading_status_text",

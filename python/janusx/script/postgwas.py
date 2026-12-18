@@ -37,6 +37,7 @@ from ._common.cli_args import (
 )
 from ._common.log import (
     attach_worker_log_handler,
+    get_log_path,
     get_log_process_lock_path,
     get_log_spool_path,
     setup_logging,
@@ -53,6 +54,7 @@ from ._common.pathcheck import (
 )
 from ._common.progress import (
     CliStatus,
+    log_saved_output,
     log_success,
     print_success,
     print_failure,
@@ -66,6 +68,14 @@ from ._common.progress import build_rich_progress, rich_progress_available
 from ._common.genocache import configure_genotype_cache_from_out
 from ._common.outprefix import apply_output_prefix_compat
 from ._common.config_render import emit_cli_config_and_log, emit_cli_finished_footer
+from ._common.reporting import (
+    Column,
+    RunReporter,
+    TaskReporter,
+    build_rss_stats,
+    bytes_to_gib,
+    get_process_rss_bytes,
+)
 from ._common.threads import (
     apply_blas_thread_env,
     detect_effective_threads,
@@ -729,6 +739,8 @@ def _resolve_postgwas_output_stem(file: str, plot_prefix: object | None) -> str:
     base_stem = _strip_postgwas_input_suffix(file)
     prefix_text = str(plot_prefix).strip() if plot_prefix is not None else ""
     if prefix_text == "":
+        return base_stem
+    if base_stem == prefix_text or base_stem.startswith(f"{prefix_text}."):
         return base_stem
     return f"{prefix_text}.{base_stem}"
 
@@ -12755,6 +12767,7 @@ def GWASplot(
     *,
     prefetched_future: Optional[Any] = None,
     on_loaded: Optional[Any] = None,
+    task_reporter: Optional[TaskReporter] = None,
 ) -> None:
     """
     Plot Manhattan/QQ figures and optionally annotate significant hits
@@ -12801,28 +12814,35 @@ def GWASplot(
     highlight_color = str(getattr(args, "highlight_color", "red"))
     highlight_marker = str(getattr(args, "highlight_marker", "D"))
 
-    if not status_enabled:
-        logger.info(f"Loading GWAS results from {src}... [{format_elapsed(0.0)}]")
-    with CliStatus(
-        f"Loading GWAS results from {src}...",
-        enabled=status_enabled,
-    ) as load_status:
-        try:
+    if task_reporter is not None:
+        with task_reporter.stage("Loading", metric_key="load_s") as load_stage:
             if prefetched_future is not None:
                 df_all, full_chr_labels = prefetched_future.result()
             else:
                 df_all, full_chr_labels = _load_postgwas_table_for_args(str(file), args)
             df = df_all
-        except Exception:
-            load_status.fail(f"Loading GWAS results from {src} ...Failed")
-            raise
-        load_status.complete(
-            f"Loading GWAS results from {src} (nSNP={int(df_all.shape[0])})"
-        )
+            load_stage.metric(nSNP=int(df_all.shape[0]))
+    else:
+        if not status_enabled:
+            logger.info(f"Loading GWAS results from {src}... [{format_elapsed(0.0)}]")
+        with CliStatus(
+            f"Loading GWAS results from {src}...",
+            enabled=status_enabled,
+        ) as load_status:
+            try:
+                if prefetched_future is not None:
+                    df_all, full_chr_labels = prefetched_future.result()
+                else:
+                    df_all, full_chr_labels = _load_postgwas_table_for_args(str(file), args)
+                df = df_all
+            except Exception:
+                load_status.fail(f"Loading GWAS results from {src} ...Failed")
+                raise
+            load_status.complete(
+                f"Loading GWAS results from {src} (nSNP={int(df_all.shape[0])})"
+            )
     if on_loaded is not None:
         on_loaded()
-    if status_enabled:
-        logger.info(f"* {task_label} (nSNP={int(df_all.shape[0])})")
 
     bim_layout: list[dict[str, object]] = []
     if args.bimrange_tuples is not None:
@@ -12846,6 +12866,8 @@ def GWASplot(
                 and args.manh_ratio is None
                 and args.qq_ratio is None
             ):
+                if task_reporter is not None:
+                    task_reporter.result(dataset=task_label, n_snp=0, status="SKIP")
                 return
             df = df_sel
         else:
@@ -12895,7 +12917,22 @@ def GWASplot(
         or effective_ldblock_ratio is not None
     ):
         t_plot = time.time()
-        logger.info(f"Visualizing GWAS results from {src}...")
+        vis_stage = (
+            task_reporter.stage("Plotting", metric_key="plot_s")
+            if task_reporter is not None
+            else None
+        )
+        vis_status = None
+        if vis_stage is not None:
+            vis_stage.__enter__()
+        else:
+            if not status_enabled:
+                logger.info(f"Visualizing GWAS results from {src}... [{format_elapsed(0.0)}]")
+            vis_status = CliStatus(
+                f"Visualizing GWAS results from {src}...",
+                enabled=status_enabled,
+            )
+            vis_status.__enter__()
         ld_use_all_sites = bool(args.ldblock_all is not None)
 
         need_manh_panel = (
@@ -14206,108 +14243,147 @@ def GWASplot(
         if manhgene_path is not None:
             saved_paths.append(("Manhattan+gene", manhgene_path))
 
-        if len(saved_paths) == 1:
-            log_success(
-                logger,
-                f"{saved_paths[0][0]} plot saved to:\n  {format_path_for_display(saved_paths[0][1])}",
-            )
-        elif len(saved_paths) > 1:
-            title = ", ".join([x[0] for x in saved_paths])
-            body = "\n".join([f"  {format_path_for_display(x[1])}" for x in saved_paths])
-            log_success(logger, f"{title} plots saved to:\n{body}")
-        log_success(logger, f"Visualizing GWAS results from {src} ...Finished [{format_elapsed(time.time() - t_plot)}]")
+        if vis_stage is not None:
+            vis_stage.__exit__(None, None, None)
+            for kind_name, out_p in saved_paths:
+                task_reporter.artifact(out_p, f"{kind_name} plot")
+        else:
+            assert vis_status is not None
+            vis_status.complete(f"Visualizing GWAS results from {src}")
+            vis_status.__exit__(None, None, None)
+            if not status_enabled:
+                log_success(
+                    logger,
+                    f"Visualizing GWAS results from {src} [{format_elapsed(time.time() - t_plot)}]",
+                )
+            if len(saved_paths) == 1:
+                log_saved_output(logger, f"{saved_paths[0][0]} plot", saved_paths[0][1])
+            elif len(saved_paths) > 1:
+                title = ", ".join([x[0] for x in saved_paths])
+                log_saved_output(logger, f"{title} plots", [x[1] for x in saved_paths])
 
     # ------------------------------------------------------------------
     # 2. Annotation of significant loci
     # ------------------------------------------------------------------
+    n_sig_reported: Optional[int] = None
+    n_lead_reported: Optional[int] = None
     if args.anno and args.thr is not None:
-        if not status_enabled:
-            logger.info(f"Annotating significant SNPs from {src}... [{format_elapsed(0.0)}]")
-        with CliStatus(
-            f"Annotating significant SNPs from {src}...",
-            enabled=status_enabled,
-        ) as anno_status:
+        anno_stage = (
+            task_reporter.stage("Annotating", metric_key="anno_s")
+            if task_reporter is not None
+            else None
+        )
+        anno_status = None
+        if anno_stage is not None:
+            anno_stage.__enter__()
+        else:
+            if not status_enabled:
+                logger.info(f"Annotating significant SNPs from {src}... [{format_elapsed(0.0)}]")
+            anno_status = CliStatus(
+                f"Annotating significant SNPs from {src}...",
+                enabled=status_enabled,
+            )
+            anno_status.__enter__()
+        try:
             if not args.anno_file or (not os.path.exists(args.anno_file)):
-                anno_status.complete(
-                    "Annotating significant SNPs ...Skipped (annotation file not found)"
-                )
+                if anno_stage is not None:
+                    anno_stage.metric(status="skipped")
+                elif anno_status is not None:
+                    anno_status.complete(
+                        "Annotating significant SNPs ...Skipped (annotation file not found)"
+                    )
             else:
-                try:
-                    gff_annotation_ctx: Optional[dict[str, object]] = None
-                    bed_annotation_ctx: Optional[dict[str, object]] = None
-                    use_gff_batch_annotation = False
+                gff_annotation_ctx: Optional[dict[str, object]] = None
+                bed_annotation_ctx: Optional[dict[str, object]] = None
+                use_gff_batch_annotation = False
 
-                    # Keep SNPs passing threshold (rehydrate full columns from Rust-captured
-                    # significant lines when available so -a avoids loading all columns for
-                    # millions of non-significant SNPs).
-                    sig_capture = df_all.attrs.get("_postgwas_sig_capture")
-                    if isinstance(sig_capture, dict):
-                        cap_thr = float(sig_capture["capture_threshold"])
-                        cap_covers = (
-                            (float(threshold) >= cap_thr)
-                            if no_logtrans
-                            else (float(threshold) <= cap_thr)
-                        )
-                        if cap_covers:
-                            import io as _io
-                            sig_lines = list(sig_capture.get("sig_lines", []))
-                            header_line = str(sig_capture.get("header_line", ""))
-                            header_cols = list(sig_capture.get("header_cols", []))
-                            if len(sig_lines) > 0 and header_line != "":
-                                sig_df = pd.read_csv(
-                                    _io.StringIO(header_line + "\n" + "\n".join(sig_lines) + "\n"),
-                                    sep="\t",
-                                )
-                            else:
-                                sig_df = pd.DataFrame(columns=header_cols)
+                # Keep SNPs passing threshold (rehydrate full columns from Rust-captured
+                # significant lines when available so -a avoids loading all columns for
+                # millions of non-significant SNPs).
+                sig_capture = df_all.attrs.get("_postgwas_sig_capture")
+                if isinstance(sig_capture, dict):
+                    cap_thr = float(sig_capture["capture_threshold"])
+                    cap_covers = (
+                        (float(threshold) >= cap_thr)
+                        if no_logtrans
+                        else (float(threshold) <= cap_thr)
+                    )
+                    if cap_covers:
+                        import io as _io
+                        sig_lines = list(sig_capture.get("sig_lines", []))
+                        header_line = str(sig_capture.get("header_line", ""))
+                        header_cols = list(sig_capture.get("header_cols", []))
+                        if len(sig_lines) > 0 and header_line != "":
+                            sig_df = pd.read_csv(
+                                _io.StringIO(header_line + "\n" + "\n".join(sig_lines) + "\n"),
+                                sep="\t",
+                            )
                         else:
-                            sig_df = pd.read_csv(str(file), sep="\t")
-                        resolved_cap_p = str(sig_capture.get("resolved_p_col", p_col))
-                        req_p = str(p_col).strip()
-                        if req_p != "" and req_p not in sig_df.columns and resolved_cap_p in sig_df.columns:
-                            sig_df[req_p] = sig_df[resolved_cap_p]
-                        if args.bimrange_tuples is not None and sig_df.shape[0] > 0:
-                            sig_df, _, _ = _filter_df_by_bimranges(
-                                sig_df,
-                                chr_col,
-                                pos_col,
-                                args.bimrange_tuples,
-                                logger,
-                                file,
-                            )
-                            if "__seg_id" in sig_df.columns:
-                                sig_df = sig_df.drop(columns=["__seg_id"])
-                        df_filter_raw = sig_df.loc[
-                            _postgwas_significant_p_mask(
-                                sig_df[p_col],
-                                threshold,
-                                no_logtrans=no_logtrans,
-                            )
-                        ].copy()
+                            sig_df = pd.DataFrame(columns=header_cols)
                     else:
-                        df_filter_raw = df.loc[
-                            _postgwas_significant_p_mask(
-                                df[p_col],
-                                threshold,
-                                no_logtrans=no_logtrans,
-                            )
-                        ].copy()
-                    original_columns = df_filter_raw.columns.tolist()
-                    annotation_col_map = _resolve_annotation_append_colnames(
-                        [str(col) for col in original_columns]
-                    )
-                    df_filter = _prepare_annotation_base_rows(
-                        df_filter_raw,
-                        chr_col=chr_col,
-                        pos_col=pos_col,
-                    )
+                        sig_df = pd.read_csv(str(file), sep="\t")
+                    resolved_cap_p = str(sig_capture.get("resolved_p_col", p_col))
+                    req_p = str(p_col).strip()
+                    if req_p != "" and req_p not in sig_df.columns and resolved_cap_p in sig_df.columns:
+                        sig_df[req_p] = sig_df[resolved_cap_p]
+                    if args.bimrange_tuples is not None and sig_df.shape[0] > 0:
+                        sig_df, _, _ = _filter_df_by_bimranges(
+                            sig_df,
+                            chr_col,
+                            pos_col,
+                            args.bimrange_tuples,
+                            logger,
+                            file,
+                        )
+                        if "__seg_id" in sig_df.columns:
+                            sig_df = sig_df.drop(columns=["__seg_id"])
+                    df_filter_raw = sig_df.loc[
+                        _postgwas_significant_p_mask(
+                            sig_df[p_col],
+                            threshold,
+                            no_logtrans=no_logtrans,
+                        )
+                    ].copy()
+                else:
+                    df_filter_raw = df.loc[
+                        _postgwas_significant_p_mask(
+                            df[p_col],
+                            threshold,
+                            no_logtrans=no_logtrans,
+                        )
+                    ].copy()
+                original_columns = df_filter_raw.columns.tolist()
+                annotation_col_map = _resolve_annotation_append_colnames(
+                    [str(col) for col in original_columns]
+                )
+                df_filter = _prepare_annotation_base_rows(
+                    df_filter_raw,
+                    chr_col=chr_col,
+                    pos_col=pos_col,
+                )
+                n_sig_reported = int(df_filter_raw.shape[0])
 
+                if n_sig_reported == 0:
+                    # Skip LD clumping and GFF/BED annotation lookups when zero SNPs
+                    # pass threshold, while still emitting a header-consistent empty TSV.
+                    if args.ldclump_window_bp is not None:
+                        for src_col in ("start", "end", "nsnps", "MeanR2", "LDclump"):
+                            df_filter[annotation_col_map[src_col]] = pd.Series(dtype="object")
+                    df_filter[annotation_col_map["desc"]] = pd.Series(dtype="object")
+                    if args.annobroaden is not None:
+                        df_filter[annotation_col_map["broaden"]] = pd.Series(dtype="object")
+                    else:
+                        broaden_col = annotation_col_map["broaden"]
+                        if broaden_col in df_filter.columns:
+                            df_filter = df_filter.drop(columns=[broaden_col])
+                else:
                     if args.ldclump_window_bp is not None:
                         n_before = int(df_filter_raw.shape[0])
-                        logger.info(
-                            "Applying LD clump on threshold-passing SNPs for annotation: "
-                            f"window={args.ldclump_window_bp} bp, r2>={args.ldclump_r2:g}"
-                        )
+                        if task_reporter is None:
+                            logger.info(
+                                "Applying LD clump on threshold-passing SNPs for annotation: "
+                                f"window={args.ldclump_window_bp} bp, r2>={args.ldclump_r2:g}"
+                            )
                         df_clump_meta, _clump_dict = _ldclump_significant_snps(
                             df_filter_raw.loc[:, [chr_col, pos_col, p_col]].copy(),
                             chr_col=chr_col,
@@ -14317,7 +14393,7 @@ def GWASplot(
                             window_bp=int(args.ldclump_window_bp),
                             r2_thr=float(args.ldclump_r2),
                             logger=logger,
-                            show_progress=(len(args.gwasfile) == 1),
+                            show_progress=(len(args.gwasfile) == 1 and task_reporter is None),
                             pvalue_is_log10=no_logtrans,
                         )
                         idx_chr = pd.Index(df_clump_meta.index.get_level_values(0).astype(str))
@@ -14334,9 +14410,10 @@ def GWASplot(
                             if src_col in df_clump_meta.columns:
                                 df_filter[annotation_col_map[src_col]] = df_clump_meta[src_col].values
                         n_after = int(df_filter.shape[0])
-                        logger.info(
-                            f"LD clump completed: kept {n_after}/{n_before} threshold-passing SNPs."
-                        )
+                        if task_reporter is None:
+                            logger.info(
+                                f"LD clump completed: kept {n_after}/{n_before} threshold-passing SNPs."
+                            )
 
                     if anno_is_gff and int(df_filter.shape[0]) > 0:
                         if gff_rust_index_cache is None:
@@ -14388,7 +14465,7 @@ def GWASplot(
                             annotation_ctx=bed_annotation_ctx,
                         )
 
-                    # Optional broadened window around SNP (卤 annobroaden kb)
+                    # Optional broadened window around SNP (± annobroaden kb)
                     if args.annobroaden is not None:
                         kb = args.annobroaden * 1_000
                         if anno_is_gff and gff_rust_index_cache is not None:
@@ -14432,23 +14509,78 @@ def GWASplot(
                         if broaden_col in df_filter.columns:
                             df_filter = df_filter.drop(columns=[broaden_col])
 
-                    df_out = _finalize_annotation_output_df(
-                        df_filter,
-                        chr_col=chr_col,
-                        pos_col=pos_col,
-                        original_columns=[str(col) for col in original_columns],
-                        annotation_col_map=annotation_col_map,
-                    )
-
-                    anno_path = os.path.join(args.out, f"{output_stem}.{threshold}.anno.tsv")
-                    df_out.to_csv(anno_path, sep="\t", index=False)
-                except Exception:
-                    anno_status.fail(f"Annotating significant SNPs from {src} ...Failed")
-                    raise
-                anno_status.complete(
-                    f"Annotating significant SNPs from {src} ...Finished (nLead={int(df_out.shape[0])})"
+                df_out = _finalize_annotation_output_df(
+                    df_filter,
+                    chr_col=chr_col,
+                    pos_col=pos_col,
+                    original_columns=[str(col) for col in original_columns],
+                    annotation_col_map=annotation_col_map,
                 )
-                log_success(logger, f"Annotation table saved to {format_path_for_display(anno_path)}")
+                n_lead_reported = int(df_out.shape[0])
+
+                anno_path = os.path.join(args.out, f"{output_stem}.{threshold}.anno.tsv")
+                df_out.to_csv(anno_path, sep="\t", index=False)
+                if anno_stage is not None:
+                    anno_stage.metric(nSig=n_sig_reported, nLead=n_lead_reported)
+                    task_reporter.artifact(anno_path, "Annotation table")
+                elif anno_status is not None:
+                    anno_status.complete(
+                        f"Annotating significant SNPs from {src} (nLead={n_lead_reported})"
+                    )
+                    log_saved_output(logger, "annotation table", anno_path)
+        except Exception as exc:
+            if anno_stage is not None:
+                anno_stage.__exit__(type(exc), exc, exc.__traceback__)
+            elif anno_status is not None:
+                anno_status.fail(f"Annotating significant SNPs from {src} ...Failed")
+                anno_status.__exit__(type(exc), exc, exc.__traceback__)
+            raise
+        else:
+            if anno_stage is not None:
+                anno_stage.__exit__(None, None, None)
+            elif anno_status is not None:
+                anno_status.__exit__(None, None, None)
+
+    if task_reporter is not None:
+        _pg_cur_rss, _ = get_process_rss_bytes()
+        res_kwargs: dict[str, object] = {
+            "dataset": task_label,
+            "n_snp": int(df_all.shape[0]),
+        }
+        if n_sig_reported is not None:
+            res_kwargs["n_sig"] = int(n_sig_reported)
+        if n_lead_reported is not None:
+            res_kwargs["n_lead"] = int(n_lead_reported)
+        if _pg_cur_rss is not None and _pg_cur_rss > 0:
+            res_kwargs["rss_bytes"] = int(_pg_cur_rss)
+        task_reporter.diagnostic_section(
+            "Input",
+            [
+                ("Dataset", str(task_label)),
+                ("Source", str(file)),
+                ("Format", str(getattr(args, "format", "png"))),
+            ],
+        )
+        _pg_metric_fields: list[tuple[str, object]] = [("SNPs", f"{int(df_all.shape[0]):,}")]
+        if n_sig_reported is not None:
+            _pg_metric_fields.append(("Significant SNPs", f"{int(n_sig_reported):,}"))
+        if n_lead_reported is not None:
+            _pg_metric_fields.append(("Lead SNPs", f"{int(n_lead_reported):,}"))
+        task_reporter.diagnostic_section("Metrics", _pg_metric_fields)
+        _pg_perf_fields: list[tuple[str, object]] = []
+        _pg_stage_parts = [
+            f"{st.name}={st.elapsed_s:.2f}s"
+            for st in getattr(task_reporter._record, "stages", ())
+            if st.elapsed_s > 0.0
+        ]
+        if _pg_stage_parts:
+            _pg_perf_fields.append(("Stage Timing", ", ".join(_pg_stage_parts)))
+        _pg_rss_gib = bytes_to_gib(_pg_cur_rss)
+        if _pg_rss_gib is not None:
+            _pg_perf_fields.append(("Task Sampled Peak RSS", f"{_pg_rss_gib:.2f} GiB"))
+        if _pg_perf_fields:
+            task_reporter.diagnostic_section("Performance", _pg_perf_fields)
+        task_reporter.result(**res_kwargs)
 
 
 def _read_merge_gwas_table(
@@ -15671,21 +15803,17 @@ def _run_postgwas_merge_manhattan(args, logger: logging.Logger) -> None:
     if manhld_path is not None:
         saved_paths.append(("Merged Manhattan+LD", manhld_path))
 
+    log_success(
+        logger,
+        f"Visualizing merged post-GWAS results [{format_elapsed(time.time() - t_merge)}]",
+    )
     if len(saved_paths) == 0:
         logger.warning("Warning: no merged figure was generated (both --manh and --qq are off).")
     elif len(saved_paths) == 1:
-        log_success(
-            logger,
-            f"{saved_paths[0][0]} plot saved to:\n  {format_path_for_display(saved_paths[0][1])}\n",
-        )
+        log_saved_output(logger, f"{saved_paths[0][0]} plot", saved_paths[0][1])
     else:
         title = ", ".join([x[0] for x in saved_paths])
-        body = "\n".join([f"  {format_path_for_display(x[1])}" for x in saved_paths])
-        log_success(logger, f"{title} plots saved to:\n{body}\n")
-    log_success(
-        logger,
-        f"Visualizing merged post-GWAS results ...Finished [{format_elapsed(time.time() - t_merge)}]",
-    )
+        log_saved_output(logger, f"{title} plots", [x[1] for x in saved_paths])
 
 
 def _run_one_postgwas_task(file: str, args, logger: logging.Logger) -> str:
@@ -15936,12 +16064,45 @@ def _run_postgwas_ldblock_only(args, logger: logging.Logger) -> None:
     _save_figure_and_close(fig_ld, ld_path)
     log_success(
         logger,
-        f"LD block plot saved to:\n  {format_path_for_display(ld_path)}\n",
+        f"Visualizing LD block [{format_elapsed(time.time() - t_ld)}]",
     )
-    log_success(
-        logger,
-        f"Visualizing LD block ...Finished [{format_elapsed(time.time() - t_ld)}]",
+    log_saved_output(logger, "LD block plot", ld_path)
+
+
+def _build_postgwas_report_columns(args) -> list[Column]:
+    cols: list[Column] = [
+        Column("dataset", "Dataset", align="left", fmt="str", min_width=14, max_width=28),
+        Column("n_snp", "SNPs", align="right", fmt="int", min_width=9),
+    ]
+    has_anno = bool(getattr(args, "anno", False)) and (getattr(args, "thr", None) is not None)
+    has_plot = (
+        getattr(args, "manh_ratio", None) is not None
+        or getattr(args, "circle_size", None) is not None
+        or getattr(args, "qq_ratio", None) is not None
+        or bool(getattr(args, "_postgwas_single_ldblock_requested", False))
     )
+    if has_anno:
+        cols.append(Column("n_sig", "Sig", align="right", fmt="int", min_width=6, sum_in_total=True))
+        cols.append(Column("n_lead", "Lead", align="right", fmt="int", min_width=6, sum_in_total=True))
+    cols.append(Column("load_s", "Load", unit="s", align="right", fmt=".1f", min_width=7, optional=True, agg="sum"))
+    if has_plot:
+        cols.append(Column("plot_s", "Plot", unit="s", align="right", fmt=".1f", min_width=7, optional=True, agg="sum"))
+    if has_anno:
+        cols.append(Column("anno_s", "Anno", unit="s", align="right", fmt=".1f", min_width=7, optional=True, agg="sum"))
+    cols.append(Column("time_s", "Time", unit="s", align="right", fmt=".1f", min_width=7, agg="sum"))
+    return cols
+
+
+def _emit_postgwas_prep_notes(report: RunReporter, args, *, serial_reason: str = "") -> None:
+    prep_notes = list(getattr(args, "_postgwas_prep_notes", []) or [])
+    setattr(args, "_postgwas_prep_notes", [])
+    for kind, msg, detail in prep_notes:
+        if kind == "prep":
+            report.prep(msg, detail=detail)
+        else:
+            report.prep_info(msg, detail=detail)
+    if serial_reason != "":
+        report.prep_info("Execution: serial shared-GFF mode", detail=serial_reason)
 
 
 def _run_postgwas_tasks_serial(
@@ -15954,6 +16115,7 @@ def _run_postgwas_tasks_serial(
     file_to_idx: Optional[dict[str, int]] = None,
     skip_files: Optional[set[str]] = None,
     emit_final_success: bool = True,
+    serial_reason: str = "",
 ) -> int:
     n_total = len(files)
     idx_map = (
@@ -15972,10 +16134,43 @@ def _run_postgwas_tasks_serial(
         cf.ThreadPoolExecutor(max_workers=1) if use_prefetch else None
     )
     next_future: Optional[cf.Future] = None
+
+    report = RunReporter(
+        module="PostGWAS",
+        logger=logger,
+        columns=_build_postgwas_report_columns(args),
+        total_tasks=n_total,
+        output_dir=getattr(args, "out", None),
+        output_prefix=getattr(args, "_postgwas_plot_prefix", None),
+        log_path=get_log_path(logger),
+        table_title="PostGWAS tasks",
+        task_unit="files",
+        progress_mode=getattr(args, "progress", None),
+        verbose=bool(getattr(args, "verbose", False)),
+        run_start_ts=getattr(args, "_postgwas_run_start_ts", total_start_ts),
+        started_at=getattr(args, "_postgwas_started_at", None),
+    )
+    report.set_column_hints({"dataset": [os.path.basename(str(p)) for p in pending_files]})
+    _emit_postgwas_prep_notes(report, args, serial_reason=serial_reason)
+
+    def _postgwas_rss_stats() -> list[tuple[str, object]]:
+        cur_b, peak_b = get_process_rss_bytes()
+        sampled_peaks = [
+            int(t.metrics["rss_bytes"])
+            for t in getattr(report, "tasks", ())
+            if t.metrics.get("rss_bytes") is not None and int(t.metrics["rss_bytes"]) > 0
+        ]
+        return list(
+            build_rss_stats(
+                task_sampled_peak_bytes=(max(sampled_peaks) if sampled_peaks else None),
+                current_rss_bytes=cur_b,
+                process_peak_rss_bytes=peak_b,
+            )
+        )
+
     try:
         for pos_idx, file_path in enumerate(pending_files):
-            idx = idx_map.get(file_path, 0)
-            task_start_ts = time.monotonic()
+            idx = idx_map.get(file_path, pos_idx + 1)
             cur_future = next_future
             next_future = None
             next_path = (
@@ -15992,45 +16187,61 @@ def _run_postgwas_tasks_serial(
                 if _path is not None and _pool is not None and next_future is None:
                     next_future = _pool.submit(_load_postgwas_table_for_args, _path, args)
 
-            try:
+            task_name = _resolve_postgwas_output_stem(
+                file_path,
+                getattr(args, "_postgwas_plot_prefix", None),
+            )
+            with report.task(task_name, index=idx, total=n_total) as task_rep:
                 GWASplot(
                     file_path,
                     args,
                     logger,
                     prefetched_future=cur_future,
                     on_loaded=(_trigger_next_prefetch if next_path is not None else None),
+                    task_reporter=task_rep,
                 )
-            except Exception:
-                elapsed = format_elapsed(time.monotonic() - task_start_ts)
-                print_failure(
-                    f"Task {idx}/{n_total}: "
-                    f"{os.path.basename(file_path)} ...Failed [{elapsed}]"
-                )
-                raise
             done_count += 1
+    except KeyboardInterrupt:
+        if emit_final_success:
+            report.finish(
+                status="CANCELLED",
+                error="Interrupted by user (Ctrl+C)",
+                extra_stats=_postgwas_rss_stats(),
+            )
+        raise SystemExit(130)
+    except Exception as exc:
+        if emit_final_success:
+            fail_status = "PARTIAL_FAILURE" if done_count > 0 else "FAILED"
+            report.finish(
+                status=fail_status,
+                error=str(exc),
+                extra_stats=_postgwas_rss_stats(),
+            )
+        raise
     finally:
         if prefetch_pool is not None:
             prefetch_pool.shutdown(wait=False, cancel_futures=True)
     if emit_final_success:
-        total_elapsed = format_elapsed(time.monotonic() - total_start_ts)
-        print_success(
-            f"Task {done_count}/{n_total} ...Finished [{total_elapsed}]",
-            force_color=True,
-        )
+        report.finish(extra_stats=_postgwas_rss_stats())
     return int(done_count)
 
 
-def _run_postgwas_tasks(args, logger: logging.Logger) -> None:
+def _run_postgwas_tasks(args, logger: logging.Logger) -> bool:
     files = [str(f) for f in args.gwasfile]
     if len(files) == 0:
-        return
-    if len(files) == 1:
-        setattr(args, "_postgwas_job_workers", 1)
-        setattr(args, "_postgwas_worker_mute_stream", False)
-        GWASplot(files[0], args, logger)
-        return
-
+        return False
     total_start_ts = time.monotonic()
+    if len(files) == 1:
+        _run_postgwas_tasks_serial(
+            files,
+            args,
+            logger,
+            total_start_ts=total_start_ts,
+            done_count=0,
+            emit_final_success=True,
+        )
+        return True
+
     done_count = 0
     req_threads = int(args.thread)
     logical_workers = int(
@@ -16060,20 +16271,20 @@ def _run_postgwas_tasks(args, logger: logging.Logger) -> None:
             logger,
             total_start_ts=total_start_ts,
             done_count=done_count,
+            serial_reason=serial_reason,
         )
-        return
+        return True
 
     if logical_workers <= 1:
-        if serial_reason != "":
-            logger.info(serial_reason)
         _run_postgwas_tasks_serial(
             files,
             args,
             logger,
             total_start_ts=total_start_ts,
             done_count=done_count,
+            serial_reason=serial_reason,
         )
-        return
+        return True
 
     # In parallel mode, keep worker logs in file only to avoid spinner/pbar corruption.
     setattr(args, "_postgwas_worker_mute_stream", True)
@@ -16380,7 +16591,7 @@ def _run_postgwas_tasks(args, logger: logging.Logger) -> None:
             file_to_idx=file_to_idx,
             skip_files=completed_files,
         )
-        return
+        return True
     except PermissionError as exc:
         print_warning(
             "PostGWAS worker pool is unavailable in this environment; "
@@ -16395,14 +16606,19 @@ def _run_postgwas_tasks(args, logger: logging.Logger) -> None:
             file_to_idx=file_to_idx,
             skip_files=completed_files,
         )
-        return
+        return True
     total_elapsed = format_elapsed(time.monotonic() - total_start_ts)
     print_success(f"Task {done_count}/{len(files)} ...Finished [{total_elapsed}]", force_color=True)
+    return False
 
 
 def main(argv: Optional[list[str]] = None):
+    from datetime import datetime as _dt
+
     warn_deprecated_alias_usage(("-threshold", "--threshold"), replacement="-thr/--thr")
-    t_start = time.time()
+    from janusx import consume_cli_start_time
+
+    t_start, run_started_at = consume_cli_start_time()
     show_dev_help = _postgwas_dev_help_requested(argv)
 
     parser = CliArgumentParser(
@@ -16458,6 +16674,7 @@ def main(argv: Optional[list[str]] = None):
             "Advanced dense signed-LD fine-mapping decode memory budget in GB "
             "(default: %(default)s)."
         ),
+        progress=False,
         show_dev_help=show_dev_help,
     )
     finemap_group.add_argument(
@@ -16904,6 +17121,8 @@ def main(argv: Optional[list[str]] = None):
     )
 
     args = parser.parse_args(argv)
+    setattr(args, "_postgwas_run_start_ts", t_start)
+    setattr(args, "_postgwas_started_at", run_started_at)
     rt = resolve_common_runtime(args, parser, apply_device=False)
     if getattr(args, "memory", None) is not None and float(args.memory) > 0.0:
         eff_mem_gb, _capped = cap_working_budget_gb(
@@ -16952,6 +17171,7 @@ def main(argv: Optional[list[str]] = None):
     configure_genotype_cache_from_out(out_dir)
     log_path = f"{outprefix_base}.postGWAS.log"
     logger = setup_logging(log_path)
+    log_path = str(get_log_path(logger) or log_path)
     args._postgwas_log_spool_path = get_log_spool_path(logger)
     args._postgwas_log_process_lock_path = get_log_process_lock_path(logger)
     try:
@@ -17517,7 +17737,7 @@ def main(argv: Optional[list[str]] = None):
     # ------------------------------------------------------------------
     # Configuration summary
     # ------------------------------------------------------------------
-    config_title = "JanusX - Post-GWAS"
+    config_title = "JanusX - PostGWAS"
     host_text = socket.gethostname()
     input_files = list(args.gwasfile or [])
     input_files_text = _format_input_files(input_files)
@@ -17529,7 +17749,7 @@ def main(argv: Optional[list[str]] = None):
         mode_text = "merge"
     else:
         mode_text = "single-file" if len(input_files) <= 1 else "multi-file"
-    threshold_text = str(args.thr if args.thr is not None else "no line (annotation output skipped)")
+    threshold_text = str(args.thr) if args.thr is not None else "none"
     finemap_requested = bool(getattr(args, "finemap_requested", False))
     combined_finemap_range_work = bool(
         finemap_requested and (merge_plot_requested or single_plot_requested)
@@ -17550,16 +17770,23 @@ def main(argv: Optional[list[str]] = None):
         detected_threads=int(detected_threads),
     )
 
+    active_bimrange_tuples = (
+        args.bimrange_tuples
+        if (not finemap_requested or combined_finemap_range_work)
+        else args.finemap_bimrange_tuples
+    )
     base_rows: list[tuple[str, str]] = [
         ("Mode", mode_text),
         ("GWAS files", input_files_text),
         ("Chr|Pos|Pvalue", f"{args.chr}|{args.pos}|{args.pvalue}"),
-        ("Genotype file", str(args.genofile) if args.genofile is not None else "NA"),
-        ("Threshold", threshold_text),
-        ("Bimrange", bimrange_text),
     ]
+    if args.genofile is not None:
+        base_rows.append(("Genotype file", str(args.genofile)))
     if bool(getattr(args, "no_logtrans", False)):
-        base_rows.insert(4, ("P-value scale", "precomputed -log10(p)"))
+        base_rows.append(("P-value scale", "precomputed -log10(p)"))
+    base_rows.append(("Threshold", threshold_text))
+    if active_bimrange_tuples:
+        base_rows.append(("Bimrange", bimrange_text))
     if finemap_requested:
         if combined_finemap_range_work:
             base_rows.append(
@@ -17646,7 +17873,7 @@ def main(argv: Optional[list[str]] = None):
         if args.manh_ratio is not None:
             vis_rows.append(
                 (
-                    "Single Manhattan",
+                    "Manhattan",
                     f"ratio={args.manh_ratio}, palette={single_manh_pal_text}, "
                     f"interval={args.interval:g}, "
                     f"ylim={args.ylim if args.ylim is not None else 'auto'}, "
@@ -17684,7 +17911,12 @@ def main(argv: Optional[list[str]] = None):
                     f"ylim={args.ylim if args.ylim is not None else 'auto'}",
                 )
             )
-        if args.manh_ratio is not None or args.qq_ratio is not None:
+        _scatter_customized = bool(
+            getattr(args, "scatter_size_spec", None) is not None
+            or getattr(args, "_postgwas_single_alpha", None) is not None
+            or getattr(args, "marker_spec", None) is not None
+        )
+        if (args.manh_ratio is not None or args.qq_ratio is not None) and _scatter_customized:
             vis_rows.append(
                 (
                     "Single Scatter",
@@ -17709,7 +17941,7 @@ def main(argv: Optional[list[str]] = None):
                     f"ylim={args.ylim if args.ylim is not None else 'auto'}",
                 )
             )
-        if merge_plot_requested:
+        if merge_plot_requested and _scatter_customized:
             vis_rows.append(
                 (
                     "Merged Scatter",
@@ -17717,9 +17949,7 @@ def main(argv: Optional[list[str]] = None):
                     f"markers={','.join(args._postgwas_merge_markers)}",
                 )
             )
-        if args.ldblock_ratio is None:
-            vis_rows.append(("LDBlock", "off"))
-        else:
+        if args.ldblock_ratio is not None:
             ld_mode_text = "all SNPs" if args.ldblock_mode == "all" else "threshold SNPs"
             ld_xspan_text = (
                 "full width (default)"
@@ -17741,13 +17971,15 @@ def main(argv: Optional[list[str]] = None):
     anno_rows: Optional[list[tuple[str, str]]] = None
     if bool(args.anno) or args.anno_file is not None:
         anno_rows = [
-            ("Variant annotation", "on" if bool(args.anno) else "off"),
-            ("Annotation source", str(args.anno_file) if args.anno_file is not None else "NA"),
-            ("Window (kb)", str(args.annobroaden)),
+            (
+                "Variant annotation",
+                ("on" if args.thr is not None else "skipped (no threshold)") if bool(args.anno) else "off",
+            ),
         ]
-        if (not bool(args.anno)) or args.ldclump_window_bp is None:
-            anno_rows.append(("LD clump", "off"))
-        else:
+        if args.anno_file is not None:
+            anno_rows.append(("Annotation source", str(args.anno_file)))
+        anno_rows.append(("Window (kb)", str(args.annobroaden)))
+        if bool(args.anno) and args.ldclump_window_bp is not None:
             anno_rows.append(
                 (
                     "LD clump",
@@ -17758,17 +17990,15 @@ def main(argv: Optional[list[str]] = None):
     sections: list[tuple[str, list[tuple[str, object]]]] = [("Input", base_rows)]
     if len(merge_map_rows) > 0:
         sections.append(("Merge files", merge_map_rows))
-    if vis_rows is None:
-        sections.append(("Visualization", [("Status", "disabled")]))
-    else:
+    if vis_rows is not None:
         sections.append(("Visualization", vis_rows))
     if anno_rows is not None:
         sections.append(("Annotation", anno_rows))
     emit_cli_config_and_log(
         logger,
-        module_name="POST-GWAS",
+        module_name="PostGWAS",
         app_title=config_title,
-        config_title="POST-GWAS CONFIG",
+        config_title="PostGWAS CONFIG",
         host=host_text,
         sections=sections,
         args=args,
@@ -17776,7 +18006,8 @@ def main(argv: Optional[list[str]] = None):
         runtime_extra_rows=[
             ("PostGWAS workers", int(getattr(args, "_postgwas_outer_workers", 1))),
         ],
-        output_path=getattr(args, "out", None),
+        output_dir=getattr(args, "out", None),
+        output_prefix=getattr(args, "_postgwas_plot_prefix", None),
         command_argv=argv,
         default_prog="jx postgwas",
         emit_to_stdout=True,
@@ -17833,6 +18064,7 @@ def main(argv: Optional[list[str]] = None):
             logger.error("SuSiE fine-mapping failed: %s", exc)
             raise SystemExit(1) from exc
 
+    prep_notes: list[tuple[str, str, Optional[str]]] = []
     if (
         bool(getattr(args, "_postgwas_use_shared_gff", False))
         and args.anno_file is not None
@@ -17843,33 +18075,47 @@ def main(argv: Optional[list[str]] = None):
             or (args.ldblock_ratio is not None)
         )
     ):
+        t_gff = time.monotonic()
         preloaded = _postgwas_get_shared_gff_rust_index(args.anno_file)
         if preloaded is None:
             _postgwas_get_shared_gff_query(args.anno_file)
-        logger.info(
-            "Preloaded shared GFF annotation index: "
-            f"{format_path_for_display(args.anno_file)}"
-        )
+        gff_elapsed = format_elapsed(time.monotonic() - t_gff)
+        gff_display = format_path_for_display(args.anno_file)
+        if single_plot_requested and not bool(getattr(args, "ldblock_only_mode", False)):
+            prep_notes.append(
+                (
+                    "prep",
+                    f"Loaded shared GFF index: {os.path.basename(str(args.anno_file))} [{gff_elapsed}]",
+                    f"Path: {gff_display}",
+                )
+            )
+        else:
+            logger.info(
+                f"Preloaded shared GFF annotation index: {gff_display} [{gff_elapsed}]"
+            )
+    setattr(args, "_postgwas_prep_notes", prep_notes)
 
     # ------------------------------------------------------------------
     # Parallel processing of all input files
     # ------------------------------------------------------------------
+    footer_emitted = False
     if bool(getattr(args, "ldblock_only_mode", False)):
         _run_postgwas_ldblock_only(args, logger)
     else:
         if merge_plot_requested:
             _run_postgwas_merge_manhattan(args, logger)
         if single_plot_requested:
-            _run_postgwas_tasks(args, logger)
+            footer_emitted = bool(_run_postgwas_tasks(args, logger))
 
     # ------------------------------------------------------------------
     # Final logging
     # ------------------------------------------------------------------
-    emit_cli_finished_footer(
-        logger,
-        elapsed_sec=max(time.time() - t_start, 0.0),
-        emit_to_stdout=True,
-    )
+    if not footer_emitted:
+        emit_cli_finished_footer(
+            logger,
+            elapsed_sec=max(time.perf_counter() - t_start, 0.0),
+            emit_to_stdout=True,
+        )
 
 
 if __name__ == "__main__":

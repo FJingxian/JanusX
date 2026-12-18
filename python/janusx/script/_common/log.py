@@ -947,6 +947,21 @@ class NfsSafeFileHandler(logging.FileHandler):
                 f"the local log is preserved at {self.spool_path} ({exc})."
             )
 
+    def publish_now(self) -> None:
+        """Force-flush the local spool and publish a fresh snapshot to live_path."""
+        if self.janusx_publish_failed or self.janusx_io_failed or not self.snapshot_enabled:
+            return
+        try:
+            with _process_file_lock(self.process_lock_path):
+                super().flush()
+                self._publish_if_due_locked(force=True)
+        except Exception as exc:
+            self.janusx_publish_failed = True
+            self._warn_once(
+                "NFS log snapshot failed; further publishing is disabled and "
+                f"the local log is preserved at {self.spool_path} ({exc})."
+            )
+
     def _publish_if_due_locked(self, *, force: bool = False) -> None:
         if (
             not self.snapshot_enabled

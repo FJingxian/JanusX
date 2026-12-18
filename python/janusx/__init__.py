@@ -1,12 +1,55 @@
 from __future__ import annotations
 
+import time
+from datetime import datetime
+
+# Earliest monotonic/wall timestamps captured before runtime library discovery,
+# Rust native extension prewarm, and heavy scientific imports (numpy/pandas/rich).
+_PROCESS_IMPORT_MONOTONIC: float = time.monotonic()
+_PROCESS_IMPORT_WALL: datetime = datetime.now().astimezone()
+_CLI_START_MONOTONIC: float | None = None
+_CLI_STARTED_AT: datetime | None = None
+_CLI_ENTRYPOINT_USED: bool = False
+
+
+def mark_cli_entrypoint() -> tuple[float, datetime]:
+    """Anchor a CLI run's start time to the earliest monotonic clock possible.
+
+    On the first CLI invocation in a process, reuses `_PROCESS_IMPORT_MONOTONIC`
+    so package import, Rust extension load, and CLI init are included in Startup.
+    Subsequent in-process invocations (e.g. unit tests) start a fresh monotonic timer.
+    """
+    global _CLI_START_MONOTONIC, _CLI_STARTED_AT, _CLI_ENTRYPOINT_USED
+    if not _CLI_ENTRYPOINT_USED:
+        _CLI_ENTRYPOINT_USED = True
+        _CLI_START_MONOTONIC = _PROCESS_IMPORT_MONOTONIC
+        _CLI_STARTED_AT = _PROCESS_IMPORT_WALL
+    else:
+        _CLI_START_MONOTONIC = time.monotonic()
+        _CLI_STARTED_AT = datetime.now().astimezone()
+    return _CLI_START_MONOTONIC, _CLI_STARTED_AT
+
+
+def consume_cli_start_time() -> tuple[float, datetime]:
+    """Consume and return the active CLI `(monotonic_ts, started_at)` if set,
+    otherwise return the current `(time.monotonic(), datetime.now().astimezone())`.
+    """
+    global _CLI_START_MONOTONIC, _CLI_STARTED_AT
+    if _CLI_START_MONOTONIC is not None:
+        ts = float(_CLI_START_MONOTONIC)
+        dt = _CLI_STARTED_AT if _CLI_STARTED_AT is not None else datetime.now().astimezone()
+        _CLI_START_MONOTONIC = None
+        _CLI_STARTED_AT = None
+        return ts, dt
+    return time.monotonic(), datetime.now().astimezone()
+
+
 import fnmatch
 import os
 import site
 import struct
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 
@@ -1262,6 +1305,15 @@ def maybe_emit_macos_eigh_fallback_hint(
             pass
 
     backend_line = "  backend: Accelerate LAPACK"
+    try:
+        from janusx.script._common.reporting import get_active_run_reporter
+
+        active_rep = get_active_run_reporter()
+        if active_rep is not None:
+            active_rep.record_diagnostic("EVD Backend", "Accelerate LAPACK")
+            return True
+    except Exception:
+        pass
     _clear_current_stdout_line()
     if logger is not None and hasattr(logger, "info"):
         logger.info(backend_line)

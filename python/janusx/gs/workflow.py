@@ -54,6 +54,7 @@ Citation
   https://github.com/FJingxian/JanusX/
 """
 
+import contextlib
 import logging
 import typing
 import os
@@ -148,7 +149,17 @@ from janusx.pyBLUP.bayes import (
     _resolve_bayes_chain_count,
     bayes_mcmc_defaults as _bayes_mcmc_defaults,
 )
+from datetime import datetime
+from janusx.script._common.genoio import format_compact_snp_count
+from janusx.script._common.progress import _emit_to_file_handlers
 from janusx.script._common.log import get_log_path, setup_logging
+from janusx.script._common.reporting import (
+    Column,
+    DiagnosticSection,
+    RunReporter,
+    build_rss_stats,
+    get_process_rss_bytes,
+)
 from janusx.script._common.config_render import (
     emit_cli_config_and_log,
     emit_cli_finished_footer as _common_emit_cli_finished_footer,
@@ -3920,6 +3931,606 @@ def _summarize_gs_output_entries(
     if str(log_path).strip():
         _add(_format_entry_path(str(log_path).strip()))
     return entries
+
+
+def _build_gs_report_columns(*, cv_enabled: bool = True) -> tuple[Column, ...]:
+    cols: list[Column] = [
+        Column("trait", "Trait", align="left", min_width=5, max_width=20),
+        Column("model", "Model", align="left", min_width=5, max_width=14),
+    ]
+    if cv_enabled:
+        cols.append(Column("fold", "Fold", align="left", min_width=6, max_width=10))
+    cols.extend(
+        [
+            Column("n_train", "N_Train", align="left", fmt="int", min_width=7),
+            Column("n_predict", "N_Target", align="left", fmt="int", min_width=8),
+            Column("snps", "SNPs", align="left", fmt="int", min_width=5),
+        ]
+    )
+    if cv_enabled:
+        cols.extend(
+            [
+                Column("pearson", "CV-r", align="left", fmt=".3f", min_width=5),
+                Column("rmse", "CV-RMSE", align="left", fmt=".3f", min_width=7, log_only=True),
+                Column("r2", "CV-R2", align="left", fmt=".3f", min_width=6, log_only=True),
+            ]
+        )
+    cols.extend(
+        [
+            Column("pve", "PVE", align="left", fmt=".3f", min_width=5, optional=True),
+            Column("time_s", "Time(s)", align="left", fmt=".1f", min_width=7, agg="sum"),
+            Column("rss_bytes", "PeakRSS", unit="GiB", align="left", fmt="gib", min_width=12, optional=False, agg="max"),
+        ]
+    )
+    return tuple(cols)
+
+
+def _build_gs_cv_fold_subrows(
+    *,
+    trait_name: str,
+    model_disp: str,
+    eff_snp: int,
+    cv_stats: dict[str, typing.Any],
+    fold_meta_by_id: dict[int, dict[str, typing.Any]] | None = None,
+) -> list[dict[str, typing.Any]]:
+    """Build one TaskTable subrow per CV fold so cv=K outputs K fold rows + 1 Final row."""
+    rows: list[dict[str, typing.Any]] = []
+    meta_map = fold_meta_by_id if isinstance(fold_meta_by_id, dict) else {}
+    for f in (cv_stats.get("folds") or []):
+        fid = f.get("fold")
+        fmeta = meta_map.get(int(fid), {}) if fid is not None else {}
+        rows.append(
+            {
+                "trait": str(trait_name),
+                "model": str(model_disp),
+                "fold": f"Fold {fid}",
+                "n_train": f.get("n_train"),
+                "n_predict": f.get("n_valid"),
+                "snps": int(eff_snp),
+                "pearson": f.get("pearson"),
+                "rmse": f.get("rmse"),
+                "r2": f.get("r2"),
+                "pve": f.get("pve"),
+                "time_s": f.get("elapsed_sec"),
+                "rss_bytes": fmeta.get("rss_bytes"),
+            }
+        )
+    return rows
+
+
+_GS_REPORT_COLUMNS: tuple[Column, ...] = _build_gs_report_columns(cv_enabled=True)
+
+
+def _get_live_process_rss_bytes() -> int | None:
+    """Return live physical memory usage (macOS phys_footprint; current RSS elsewhere)."""
+    if sys.platform == "darwin":
+        try:
+            from janusx.script._common.memory import process_current_footprint_bytes
+
+            fp = process_current_footprint_bytes()
+            if fp is not None and fp > 0:
+                return int(fp)
+        except Exception:
+            pass
+    cur_rss, _ = get_process_rss_bytes()
+    if cur_rss is not None and cur_rss > 0:
+        return int(cur_rss)
+    return _get_process_rss_bytes()
+
+
+def _format_gs_task_subtitle(n_traits: int, n_models: int) -> str:
+    nt = max(0, int(n_traits))
+    nm = max(0, int(n_models))
+    t_unit = "trait" if nt == 1 else "traits"
+    m_unit = "model" if nm == 1 else "models"
+    return f"{nt} {t_unit} × {nm} {m_unit}"
+
+
+def _gs_finite_or_none(value: typing.Any) -> float | None:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _gs_mean_sd(values: typing.Sequence[typing.Any]) -> tuple[float | None, float | None]:
+    finite = [v for v in (_gs_finite_or_none(x) for x in values) if v is not None]
+    if not finite:
+        return None, None
+    arr = np.asarray(finite, dtype=np.float64)
+    mean_v = float(np.mean(arr))
+    sd_v = float(np.std(arr, ddof=1)) if arr.size >= 2 else 0.0
+    return mean_v, sd_v
+
+
+def _compute_gs_cv_stats(
+    res_obj: typing.Mapping[str, typing.Any],
+    *,
+    fold_meta_by_id: typing.Mapping[int, typing.Mapping[str, typing.Any]] | None = None,
+) -> dict[str, typing.Any]:
+    """Single-source CV statistics shared across Console, Log, and Summary JSON."""
+    frows = list(res_obj.get("fold_rows", []) or [])
+    is_shared_all = bool(res_obj.get("cv_shared_solve", False))
+    shared_fids = {int(x) for x in list(res_obj.get("cv_shared_folds", []) or [])}
+    meta_map = fold_meta_by_id if isinstance(fold_meta_by_id, typing.Mapping) else {}
+
+    pear_vals: list[float] = []
+    spear_vals: list[float] = []
+    r2_vals: list[float] = []
+    rmse_vals: list[float] = []
+    mse_vals: list[float] = []
+    mae_vals: list[float] = []
+    pve_vals: list[float] = []
+    fold_entries: list[dict[str, typing.Any]] = []
+    for row in frows:
+        if len(row) < 7:
+            continue
+        fid = int(row[1])
+        fm = meta_map.get(fid, {})
+        p_v = _gs_finite_or_none(row[2])
+        s_v = _gs_finite_or_none(row[3])
+        r2_v = _gs_finite_or_none(row[4])
+        pve_v = _gs_finite_or_none(row[5])
+        raw_t = _gs_finite_or_none(row[6])
+        mse_v = _gs_finite_or_none(row[7]) if len(row) > 7 else None
+        mae_v = _gs_finite_or_none(row[8]) if len(row) > 8 else None
+        rmse_v = float(math.sqrt(mse_v)) if (mse_v is not None and mse_v >= 0.0) else None
+        is_shared_fold = bool(is_shared_all or (fid in shared_fids))
+        if p_v is not None:
+            pear_vals.append(p_v)
+        if s_v is not None:
+            spear_vals.append(s_v)
+        if r2_v is not None:
+            r2_vals.append(r2_v)
+        if rmse_v is not None:
+            rmse_vals.append(rmse_v)
+        if mse_v is not None:
+            mse_vals.append(mse_v)
+        if mae_v is not None:
+            mae_vals.append(mae_v)
+        if pve_v is not None:
+            pve_vals.append(pve_v)
+        fold_entries.append(
+            {
+                "fold": fid,
+                "n_train": fm.get("n_train"),
+                "n_valid": fm.get("n_valid"),
+                "pearson": p_v,
+                "spearman": s_v,
+                "r2": r2_v,
+                "rmse": rmse_v,
+                "mse": mse_v,
+                "mae": mae_v,
+                "pve": pve_v,
+                "elapsed_sec": (None if is_shared_fold else raw_t),
+                "postprocess_sec": (raw_t if is_shared_fold else None),
+                "shared_solve": is_shared_fold,
+            }
+        )
+
+    pear_m, pear_sd = _gs_mean_sd(pear_vals)
+    spear_m, spear_sd = _gs_mean_sd(spear_vals)
+    r2_m, r2_sd = _gs_mean_sd(r2_vals)
+    rmse_m, rmse_sd = _gs_mean_sd(rmse_vals)
+    mse_m, mse_sd = _gs_mean_sd(mse_vals)
+    mae_m, mae_sd = _gs_mean_sd(mae_vals)
+    cv_pve_m, cv_pve_sd = _gs_mean_sd(pve_vals)
+
+    oof_metrics: dict[str, typing.Any] = {
+        "n": 0,
+        "pearson": None,
+        "spearman": None,
+        "r2": None,
+        "rmse": None,
+        "mse": None,
+        "mae": None,
+    }
+    oof_pred = res_obj.get("oof_pred")
+    oof_truth = res_obj.get("oof_truth")
+    if oof_pred is not None and oof_truth is not None:
+        try:
+            yt = np.asarray(oof_truth, dtype=np.float64).reshape(-1)
+            yp = np.asarray(oof_pred, dtype=np.float64).reshape(-1)
+            if yt.shape[0] == yp.shape[0] and yt.shape[0] > 1:
+                mask = np.isfinite(yt) & np.isfinite(yp)
+                n_oof = int(np.sum(mask))
+                if n_oof > 1:
+                    mp = _regression_metric_pack(yt[mask], yp[mask])
+                    o_mse = _gs_finite_or_none(mp.get("mse"))
+                    oof_metrics = {
+                        "n": n_oof,
+                        "pearson": _gs_finite_or_none(mp.get("pearson")),
+                        "spearman": _gs_finite_or_none(mp.get("spearman")),
+                        "r2": _gs_finite_or_none(mp.get("r2")),
+                        "rmse": (float(math.sqrt(o_mse)) if (o_mse is not None and o_mse >= 0.0) else None),
+                        "mse": o_mse,
+                        "mae": _gs_finite_or_none(mp.get("mae")),
+                    }
+        except Exception:
+            pass
+
+    return {
+        "n_folds": len(fold_entries),
+        "folds": fold_entries,
+        "fold_mean": {
+            "pearson": pear_m,
+            "spearman": spear_m,
+            "r2": r2_m,
+            "rmse": rmse_m,
+            "mse": mse_m,
+            "mae": mae_m,
+            "pve": cv_pve_m,
+        },
+        "fold_sd": {
+            "pearson": pear_sd,
+            "spearman": spear_sd,
+            "r2": r2_sd,
+            "rmse": rmse_sd,
+            "mse": mse_sd,
+            "mae": mae_sd,
+            "pve": cv_pve_sd,
+        },
+        "oof": oof_metrics,
+    }
+
+
+def _build_gs_task_diagnostic_sections(
+    *,
+    trait: str,
+    model: str,
+    n_train: int | None,
+    n_predict: int | None,
+    snps: int | None,
+    cv_mode: str,
+    seed: int | None,
+    cv_stats: typing.Mapping[str, typing.Any],
+    res_obj: typing.Mapping[str, typing.Any],
+    detail_rows: typing.Sequence[typing.Any],
+    task_peak_rss_bytes: int | None,
+    artifacts: typing.Sequence[tuple[str, str]] = (),
+    n_models_in_run: int = 1,
+    is_selected_best: bool = False,
+) -> list[DiagnosticSection]:
+    """Build the 7 unified GS Log DiagnosticSections reusing shared DiagnosticSection."""
+    def _fmt_ms(mean_v: float | None, sd_v: float | None, prec: int = 4) -> str | None:
+        if mean_v is None:
+            return None
+        if sd_v is not None:
+            return f"{mean_v:.{prec}f} ± {sd_v:.{prec}f}"
+        return f"{mean_v:.{prec}f}"
+
+    sections: list[DiagnosticSection] = []
+
+    # 1. Input
+    in_fields: list[tuple[str, typing.Any]] = [
+        ("Trait", str(trait)),
+        ("Model", str(model)),
+    ]
+    if n_train is not None and n_predict is not None:
+        in_fields.append(
+            (
+                "Samples Matched",
+                f"{int(n_train) + int(n_predict):,} (train={int(n_train):,}, target/missing_pheno={int(n_predict):,})",
+            )
+        )
+    if n_train is not None:
+        in_fields.append(("N_Train", f"{int(n_train):,}"))
+    if n_predict is not None:
+        in_fields.append(("N_Target", f"{int(n_predict):,}"))
+    if snps is not None:
+        in_fields.append(("SNPs", f"{int(snps):,}"))
+    if cv_mode:
+        in_fields.append(("CV Mode", str(cv_mode)))
+    n_folds = int(cv_stats.get("n_folds", 0) or 0)
+    if n_folds > 0:
+        in_fields.append(("CV Folds", str(n_folds)))
+    if seed is not None:
+        in_fields.append(("Seed", str(int(seed))))
+    sections.append(DiagnosticSection("Input", tuple(in_fields)))
+
+    # 2. Computation (exclude PVE keys; PVE lives strictly in Cross Validation and Final Model)
+    comp_fields: list[tuple[str, typing.Any]] = []
+    for item in detail_rows:
+        if isinstance(item, dict):
+            dk = str(item.get("name", item.get("key", ""))).strip()
+            dv = str(item.get("value", "")).strip()
+            if dk and dv and not dk.lower().startswith("pve"):
+                comp_fields.append((dk, dv))
+        elif isinstance(item, (tuple, list)) and len(item) == 2:
+            dk = str(item[0]).strip()
+            dv = str(item[1]).strip()
+            if dk and dv and not dk.lower().startswith("pve"):
+                comp_fields.append((dk, dv))
+    _vc_est = res_obj.get("vc_estimation_mode")
+    if _vc_est:
+        comp_fields.append(("VC Estimation", str(_vc_est)))
+    if comp_fields:
+        sections.append(DiagnosticSection("Computation", tuple(comp_fields)))
+
+    # 3. Cross Validation
+    if n_folds > 0:
+        fm = cv_stats.get("fold_mean", {})
+        fs = cv_stats.get("fold_sd", {})
+        oof = cv_stats.get("oof", {})
+        cv_fields: list[tuple[str, typing.Any]] = []
+        if _vc_est:
+            cv_fields.append(("VC Estimation", str(_vc_est)))
+        cv_fields.append(("Metric Definitions", "CV-r=Pearson, CV-R2=1-SS_res/SS_tot, SD=ddof=1, Pooled OOF=concatenated folds"))
+        for label, key, prec in (
+            ("Fold Mean (CV-r)", "pearson", 4),
+            ("Fold Mean (Spearman)", "spearman", 4),
+            ("Fold Mean (CV-R2)", "r2", 4),
+            ("Fold Mean (CV-RMSE)", "rmse", 4),
+            ("Fold Mean (MSE)", "mse", 4),
+            ("Fold Mean (MAE)", "mae", 4),
+            ("CV PVE (mean ± SD)", "pve", 4),
+        ):
+            s = _fmt_ms(fm.get(key), fs.get(key), prec)
+            if s is not None:
+                cv_fields.append((label, s))
+        oof_n = int(oof.get("n", 0) or 0)
+        if oof_n > 0:
+            oof_parts: list[str] = [f"n={oof_n:,}"]
+            if oof.get("pearson") is not None:
+                oof_parts.append(f"r={float(oof['pearson']):.4f}")
+            if oof.get("spearman") is not None:
+                oof_parts.append(f"Spearman={float(oof['spearman']):.4f}")
+            if oof.get("r2") is not None:
+                oof_parts.append(f"R2={float(oof['r2']):.4f}")
+            if oof.get("rmse") is not None:
+                oof_parts.append(f"RMSE={float(oof['rmse']):.4f}")
+            if oof.get("mse") is not None:
+                oof_parts.append(f"MSE={float(oof['mse']):.4f}")
+            if oof.get("mae") is not None:
+                oof_parts.append(f"MAE={float(oof['mae']):.4f}")
+            cv_fields.append(("Pooled OOF", ", ".join(oof_parts)))
+        # Per-fold breakdown rendered as one aligned table inside Cross Validation
+        fold_list = list(cv_stats.get("folds", []) or [])
+        if fold_list:
+            tbl_headers = [
+                "Fold", "N_Train", "N_Valid", "Pearson", "Spearman",
+                "R2", "RMSE", "MSE", "MAE", "PVE", "Time",
+            ]
+            tbl_rows: list[list[str]] = []
+            for fe in fold_list:
+                fid = int(fe.get("fold", 0))
+                ntr = fe.get("n_train")
+                nval = fe.get("n_valid")
+                if fe.get("shared_solve"):
+                    ps = fe.get("postprocess_sec")
+                    t_s = f"shared(post={float(ps):.2f}s)" if ps is not None else "shared"
+                else:
+                    el = fe.get("elapsed_sec")
+                    if el is None:
+                        t_s = "NA"
+                    elif float(el) > 0.0 and float(el) < 0.01:
+                        t_s = "<0.01s"
+                    else:
+                        t_s = f"{float(el):.2f}s"
+                tbl_rows.append(
+                    [
+                        f"{fid}/{n_folds}",
+                        f"{int(ntr):,}" if ntr is not None else "NA",
+                        f"{int(nval):,}" if nval is not None else "NA",
+                        f"{float(fe['pearson']):.4f}" if fe.get("pearson") is not None else "NA",
+                        f"{float(fe['spearman']):.4f}" if fe.get("spearman") is not None else "NA",
+                        f"{float(fe['r2']):.4f}" if fe.get("r2") is not None else "NA",
+                        f"{float(fe['rmse']):.4f}" if fe.get("rmse") is not None else "NA",
+                        f"{float(fe['mse']):.4f}" if fe.get("mse") is not None else "NA",
+                        f"{float(fe['mae']):.4f}" if fe.get("mae") is not None else "NA",
+                        f"{float(fe['pve']):.4f}" if fe.get("pve") is not None else "NA",
+                        t_s,
+                    ]
+                )
+            col_ws = [
+                max(len(h), *(len(r[ci]) for r in tbl_rows))
+                for ci, h in enumerate(tbl_headers)
+            ]
+            def _fmt_cv_tbl_row(cells: list[str]) -> str:
+                out_c: list[str] = []
+                for ci, val in enumerate(cells):
+                    if ci == 0 or ci == len(cells) - 1:
+                        out_c.append(val.ljust(col_ws[ci]) if ci == 0 else val)
+                    else:
+                        out_c.append(val.rjust(col_ws[ci]))
+                return "  ".join(out_c)
+            hdr_line = _fmt_cv_tbl_row(tbl_headers)
+            sep_line = "-" * len(hdr_line)
+            tbl_lines = [hdr_line, sep_line] + [_fmt_cv_tbl_row(r) for r in tbl_rows]
+            cv_fields.append(("", "\n".join(tbl_lines)))
+        sections.append(DiagnosticSection("Cross Validation", tuple(cv_fields)))
+
+    # 4. Final Model
+    final_fields: list[tuple[str, typing.Any]] = []
+    pve_fin = _gs_finite_or_none(res_obj.get("pve_final"))
+    if pve_fin is not None:
+        final_fields.append(("Final Model PVE", f"{pve_fin:.4f}"))
+    gstate = res_obj.get("gblup_final_state")
+    if isinstance(gstate, typing.Mapping):
+        vg = _gs_finite_or_none(gstate.get("sigma_g2", gstate.get("vg")))
+        ve = _gs_finite_or_none(gstate.get("sigma_e2", gstate.get("ve")))
+        lbd = _gs_finite_or_none(
+            gstate.get("lambda_reml", gstate.get("lambda", gstate.get("lbd")))
+        )
+        if vg is not None:
+            final_fields.append(("Sigma_g2 (Vg)", f"{vg:.6g}"))
+        if ve is not None:
+            final_fields.append(("Sigma_e2 (Ve)", f"{ve:.6g}"))
+        if lbd is not None:
+            final_fields.append(("Lambda (Ve/Vg)", f"{lbd:.6g}"))
+    rrpve = res_obj.get("rrblup_pve_final")
+    if isinstance(rrpve, typing.Mapping):
+        if pve_fin is None:
+            rp = _gs_finite_or_none(rrpve.get("pve"))
+            if rp is not None:
+                final_fields.append(("Final Model PVE", f"{rp:.4f}"))
+        lam_rr = _gs_finite_or_none(rrpve.get("lambda", rrpve.get("lambda_value")))
+        if lam_rr is not None:
+            final_fields.append(("rrBLUP Lambda", f"{lam_rr:.6g}"))
+    if n_predict is not None:
+        final_fields.append(("Output Predictions", f"{int(n_predict):,} target samples"))
+    if int(n_models_in_run) > 1 and is_selected_best:
+        final_fields.append(("Model Selection", "Selected best (CV-r)"))
+    if final_fields:
+        sections.append(DiagnosticSection("Final Model", tuple(final_fields)))
+
+    # 5. Diagnostics (Joint PCG timing lives exclusively in Performance)
+    diag_fields: list[tuple[str, typing.Any]] = []
+    jpcg = res_obj.get("joint_pcg_summary")
+    if isinstance(jpcg, typing.Mapping):
+        _sys_n = jpcg.get("systems_solved", jpcg.get("tasks"))
+        _sys_conv = jpcg.get("systems_converged")
+        _sys_fail = jpcg.get("systems_failed")
+        if _sys_n is not None and _sys_conv is not None and _sys_fail is not None:
+            diag_fields.append(
+                (
+                    "Joint PCG Systems",
+                    f"{int(_sys_n)} (converged={int(_sys_conv)}, failed={int(_sys_fail)})",
+                )
+            )
+        elif _sys_n is not None:
+            diag_fields.append(("Joint PCG Systems", str(int(_sys_n))))
+        if jpcg.get("iters_min") is not None and jpcg.get("iters_max") is not None:
+            _it_lim = jpcg.get("max_iter_limit")
+            _it_avg = _gs_finite_or_none(jpcg.get("iters_avg"))
+            _it_s = f"min={int(jpcg['iters_min'])}, max={int(jpcg['iters_max'])}" + (
+                f"/{int(_it_lim)}" if _it_lim is not None else ""
+            )
+            if _it_avg is not None:
+                _it_s += f", avg={_it_avg:.1f}"
+            diag_fields.append(("Joint PCG Iters", _it_s))
+        _mres = _gs_finite_or_none(jpcg.get("max_rel_res"))
+        if _mres is not None:
+            _jtol = _gs_finite_or_none(jpcg.get("tol"))
+            diag_fields.append(
+                (
+                    "Joint PCG Residual",
+                    f"max_rel_res={_mres:.3e}" + (f" (tol={_jtol:.1e})" if _jtol is not None else ""),
+                )
+            )
+        if jpcg.get("stop_reason"):
+            diag_fields.append(("Joint PCG Stop", str(jpcg["stop_reason"])))
+        _em = jpcg.get("exec_meta")
+        if isinstance(_em, typing.Mapping):
+            _fb_cnt = int(_em.get("fallback_count", 0) or 0)
+            _cpu_fb = int(_em.get("cpu_fallback_tasks", 0) or 0)
+            _backend = str(_em.get("backend", "") or "").strip()
+            _fb_txt = (
+                f"cpu_fallback_tasks={_cpu_fb}, fallback_count={_fb_cnt}"
+                if (_fb_cnt > 0 or _cpu_fb > 0)
+                else "none"
+            )
+            if _backend:
+                _fb_txt = f"{_fb_txt} (backend={_backend})"
+            diag_fields.append(("Joint PCG Fallback", _fb_txt))
+    wsum = res_obj.get("wave_summary")
+    if isinstance(wsum, typing.Mapping):
+        wt = _gs_finite_or_none(wsum.get("wave_total_sec"))
+        if wt is not None:
+            diag_fields.append(("Shared Wave", f"total={wt:.2f}s, traits={wsum.get('traits_in_wave', '')}"))
+    if diag_fields:
+        sections.append(DiagnosticSection("Diagnostics", tuple(diag_fields)))
+
+    # 6. Performance
+    perf_fields: list[tuple[str, typing.Any]] = []
+    st_parts: list[str] = []
+    _jpcg_sec = _gs_finite_or_none(res_obj.get("elapsed_joint_pcg_sec"))
+    if _jpcg_sec is None and isinstance(jpcg, typing.Mapping):
+        _jpcg_sec = _gs_finite_or_none(jpcg.get("elapsed_sec"))
+    if _jpcg_sec is not None and _jpcg_sec > 0.0:
+        st_parts.append(f"Joint PCG={_jpcg_sec:.2f}s")
+    _cv_lbl = "CV (post)" if bool(res_obj.get("cv_shared_solve", False)) else "CV"
+    _fit_lbl = "Fit (post)" if bool(res_obj.get("final_fit_shared_solve", False)) else "Fit"
+    for k, label in (
+        ("elapsed_cv_sec", _cv_lbl),
+        ("elapsed_fit_sec", _fit_lbl),
+        ("elapsed_predict_sec", "Predict"),
+        ("elapsed_overhead_sec", "Overhead"),
+    ):
+        fv = _gs_finite_or_none(res_obj.get(k))
+        if fv is not None and fv >= 0.005:
+            st_parts.append(f"{label}={fv:.2f}s")
+    if st_parts:
+        perf_fields.append(("Stage Timing", ", ".join(st_parts)))
+    if task_peak_rss_bytes is not None and int(task_peak_rss_bytes) > 0:
+        perf_fields.append(("Task Sampled Peak RSS", f"{int(task_peak_rss_bytes) / (1024.0 ** 3):.2f} GiB"))
+    if perf_fields:
+        sections.append(DiagnosticSection("Performance", tuple(perf_fields)))
+
+    # 7. Outputs (when explicitly passed; RunReporter renders task.artifacts from ArtifactRegistry)
+    out_fields: list[tuple[str, typing.Any]] = []
+    for kind, path in artifacts:
+        if path and str(path).strip():
+            out_fields.append((str(kind), str(path).strip()))
+    if out_fields:
+        sections.append(DiagnosticSection("Outputs", tuple(out_fields)))
+
+    return sections
+
+
+def _gs_classify_result_artifacts(
+    saved_paths: typing.Sequence[str],
+    *,
+    log_path: str = "",
+) -> list[tuple[str, str]]:
+    seen: set[str] = set()
+    items: list[tuple[str, str]] = []
+    for raw_path in saved_paths:
+        path = str(raw_path or "").strip()
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        lower = path.lower()
+        if lower.endswith(".jxmodel"):
+            kind = "Model"
+        elif ".cv" in os.path.basename(lower) and lower.endswith(".gebv.tsv"):
+            kind = "CV prediction"
+        elif lower.endswith(".gebv.tsv"):
+            kind = "Prediction"
+        elif lower.endswith("summary.json"):
+            kind = "Summary"
+        elif lower.endswith((".png", ".pdf", ".svg")):
+            kind = "Plot"
+        elif lower.endswith(".log"):
+            kind = "Log file"
+        else:
+            kind = "Result"
+        items.append((kind, path))
+    if log_path and str(log_path).strip() and str(log_path).strip() not in seen:
+        items.append(("Log file", str(log_path).strip()))
+    return items
+
+
+def _gs_build_extra_stats_for_reporter(
+    resource_metrics: typing.Mapping[str, typing.Any] | None = None,
+    *,
+    reporter: RunReporter | None = None,
+    task_sampled_peak_bytes: int | None = None,
+) -> list[tuple[str, str]]:
+    cur_rss, peak_rss = get_process_rss_bytes()
+    sampled_peak = task_sampled_peak_bytes
+    if sampled_peak is None and reporter is not None:
+        peaks: list[int] = []
+        for _t in getattr(reporter, "tasks", ()):
+            _rb = getattr(_t, "metrics", {}).get("rss_bytes")
+            if _rb is not None:
+                try:
+                    _iv = int(_rb)
+                    if _iv > 0:
+                        peaks.append(_iv)
+                except (TypeError, ValueError):
+                    pass
+        if peaks:
+            sampled_peak = max(peaks)
+    stats: list[tuple[str, str]] = list(
+        build_rss_stats(
+            task_sampled_peak_bytes=sampled_peak,
+            current_rss_bytes=cur_rss,
+            process_peak_rss_bytes=peak_rss,
+        )
+    )
+    return stats
 
 
 def _emit_gs_finished_lines(
@@ -11719,7 +12330,9 @@ def _run_method_task(
     save_model_artifact: bool = False,
     stage_hook: typing.Callable[[str, dict[str, typing.Any]], None] | None = None,
 ) -> dict[str, typing.Any]:
-    _t_method_begin = time.time()
+    _t_method_begin = time.perf_counter()
+    _measured_fit_elapsed: float | None = None
+    _measured_predict_elapsed: float | None = None
     def _emit_stage(event: str, **payload: typing.Any) -> None:
         if stage_hook is None:
             return
@@ -11727,7 +12340,13 @@ def _run_method_task(
             stage_hook(str(event), dict(payload))
         except Exception:
             return
-    def _stage_elapsed_metrics(elapsed_total: float) -> tuple[float, float, float]:
+    def _stage_elapsed_metrics(
+        elapsed_total: float,
+        *,
+        joint_pcg_elapsed: float = 0.0,
+        measured_fit_elapsed: float | None = None,
+        measured_predict_elapsed: float | None = None,
+    ) -> tuple[float, float, float, float]:
         cv_elapsed = float(
             np.nansum(
                 np.asarray(
@@ -11737,10 +12356,18 @@ def _run_method_task(
             )
         ) if len(fold_rows) > 0 else 0.0
         cv_elapsed = float(max(0.0, cv_elapsed))
-        fit_elapsed = float(max(0.0, float(elapsed_total) - cv_elapsed))
-        # Predict is included in final fit/inference stage for current kernels.
-        predict_elapsed = 0.0
-        return cv_elapsed, fit_elapsed, predict_elapsed
+        jpcg_el = float(max(0.0, float(joint_pcg_elapsed)))
+        if measured_fit_elapsed is not None:
+            fit_elapsed = float(max(0.0, float(measured_fit_elapsed)))
+            predict_elapsed = float(max(0.0, float(measured_predict_elapsed or 0.0)))
+            overhead_elapsed = float(
+                max(0.0, float(elapsed_total) - cv_elapsed - jpcg_el - fit_elapsed - predict_elapsed)
+            )
+        else:
+            fit_elapsed = float(max(0.0, float(elapsed_total) - cv_elapsed - jpcg_el))
+            predict_elapsed = 0.0
+            overhead_elapsed = 0.0
+        return cv_elapsed, fit_elapsed, predict_elapsed, overhead_elapsed
 
     fold_rows: list[tuple[str, int, float, float, float, float, float, float, float]] = []
     oof_pred: np.ndarray | None = None
@@ -12111,8 +12738,12 @@ def _run_method_task(
         and cv_splits is None
         and precomputed_hash_ztz_test_pred is not None
     ):
-        _elapsed_total = float(max(0.0, time.time() - _t_method_begin))
-        _cv_elapsed, _fit_elapsed, _predict_elapsed = _stage_elapsed_metrics(_elapsed_total)
+        _elapsed_total = float(max(0.0, time.perf_counter() - _t_method_begin))
+        _cv_elapsed, _fit_elapsed, _predict_elapsed, _overhead_elapsed = _stage_elapsed_metrics(
+            _elapsed_total,
+            measured_fit_elapsed=0.0,
+            measured_predict_elapsed=0.0,
+        )
         pred = np.ascontiguousarray(
             np.asarray(precomputed_hash_ztz_test_pred, dtype=np.float64).reshape(-1, 1),
             dtype=np.float64,
@@ -12147,6 +12778,7 @@ def _run_method_task(
             "elapsed_cv_sec": _cv_elapsed,
             "elapsed_fit_sec": _fit_elapsed,
             "elapsed_predict_sec": _predict_elapsed,
+            "elapsed_overhead_sec": _overhead_elapsed,
             "cv_skipped": bool(cv_skipped),
             "final_fit_skipped": False,
             "final_predict_skipped": False,
@@ -12581,9 +13213,28 @@ def _run_method_task(
                     tasks=int(len(task_keys)),
                     elapsed=jpcg_elapsed,
                 )
+                _jpcg_convs = [bool(it[3]) for it in batch_outs if len(it) >= 6]
+                _jpcg_iters = [int(it[4]) for it in batch_outs if len(it) >= 6]
+                _jpcg_res = [float(it[5]) for it in batch_outs if len(it) >= 6 and np.isfinite(float(it[5]))]
+                _jpcg_n_conv = int(sum(1 for c in _jpcg_convs if c))
+                _jpcg_n_fail = int(len(_jpcg_convs) - _jpcg_n_conv)
                 rrblup_joint_pcg_summary = {
                     "scope": "single_trait",
                     "tasks": int(len(task_keys)),
+                    "systems_solved": int(len(batch_outs)),
+                    "systems_converged": _jpcg_n_conv,
+                    "systems_failed": _jpcg_n_fail,
+                    "iters_min": (int(min(_jpcg_iters)) if _jpcg_iters else None),
+                    "iters_max": (int(max(_jpcg_iters)) if _jpcg_iters else None),
+                    "iters_avg": (float(np.mean(_jpcg_iters)) if _jpcg_iters else None),
+                    "max_rel_res": (float(max(_jpcg_res)) if _jpcg_res else None),
+                    "tol": float(batch_kwargs.get("tol", 1e-6)),
+                    "max_iter_limit": int(batch_kwargs.get("max_iter", 200)),
+                    "stop_reason": (
+                        "converged"
+                        if _jpcg_n_fail == 0
+                        else f"max_iter_reached ({_jpcg_n_fail} failed)"
+                    ),
                     "folds": sorted(int(fid) for (kind, fid) in task_keys if kind == "fold"),
                     "includes_final_fit": bool(("final", 0) in rrblup_batch_precomputed),
                     "elapsed_sec": float(jpcg_elapsed),
@@ -13205,6 +13856,21 @@ def _run_method_task(
             mae = float(fold_metrics.get("mae", np.nan))
             elapsed = float(time.time() - t_fold)
             fold_rows.append((method, int(fold_id), pear, spear, r2, float(pve), elapsed, mse, mae))
+            _emit_stage(
+                "cv_fold_end",
+                method=str(method),
+                fold=int(fold_id),
+                total=int(cv_total),
+                n_train=int(fold_train_idx.shape[0]),
+                n_test=int(fold_test_idx.shape[0]),
+                pearson=float(pear),
+                spearman=float(spear),
+                r2=float(r2),
+                mse=float(mse),
+                mae=float(mae),
+                pve=float(pve),
+                elapsed=float(max(0.0, elapsed)),
+            )
             if progress_queue is not None:
                 try:
                     progress_queue.put((method, 1))
@@ -13234,8 +13900,6 @@ def _run_method_task(
         )
 
     if use_hash_cv_compact:
-        _elapsed_total = float(max(0.0, time.time() - _t_method_begin))
-        _cv_elapsed, _fit_elapsed, _predict_elapsed = _stage_elapsed_metrics(_elapsed_total)
         if train_sample_indices is None:
             raise ValueError(
                 "Compact hash+CV mode requires train_sample_indices for final fit."
@@ -13286,6 +13950,8 @@ def _run_method_task(
                     mean_sq=float(fit_final["mean_sq"]),
                     mean_malpha=float(fit_final["mean_malpha"]),
                 )
+        _elapsed_total = float(max(0.0, time.perf_counter() - _t_method_begin))
+        _cv_elapsed, _fit_elapsed, _predict_elapsed, _overhead_elapsed = _stage_elapsed_metrics(_elapsed_total)
         return {
             "method": method,
             "method_display": _method_display_name(method),
@@ -13319,6 +13985,7 @@ def _run_method_task(
             "elapsed_cv_sec": _cv_elapsed,
             "elapsed_fit_sec": _fit_elapsed,
             "elapsed_predict_sec": _predict_elapsed,
+            "elapsed_overhead_sec": _overhead_elapsed,
             "cv_skipped": bool(cv_skipped),
             "final_fit_skipped": False,
             "final_predict_skipped": False,
@@ -13394,6 +14061,8 @@ def _run_method_task(
     if skip_final_fit:
         final_fit_skipped = True
         final_predict_skipped = True
+        _measured_fit_elapsed = 0.0
+        _measured_predict_elapsed = 0.0
         _emit_stage("fit_start", method=str(method))
         _emit_stage("fit_end", method=str(method), elapsed=0.0, skipped=True)
         _emit_stage("predict_start", method=str(method))
@@ -13520,7 +14189,7 @@ def _run_method_task(
                 rrblup_final_state["solver_fallback_reason"] = str(solver_reason_final)
     elif use_custom_gblup_final:
         _emit_stage("fit_start", method=str(method))
-        _t_fit_stage = time.time()
+        _t_fit_stage = time.perf_counter()
         backend_label = (
             "packed active"
             if _looks_like_packed_payload(packed_method_ctx)
@@ -13530,9 +14199,10 @@ def _run_method_task(
             np.asarray(train_pheno, dtype=np.float64).reshape(-1),
             np.asarray(gblup_cv_grm_full, dtype=np.float64),
         )
-        _emit_stage("fit_end", method=str(method), elapsed=float(max(0.0, time.time() - _t_fit_stage)))
+        _measured_fit_elapsed = float(max(0.0, time.perf_counter() - _t_fit_stage))
+        _emit_stage("fit_end", method=str(method), elapsed=_measured_fit_elapsed)
         _emit_stage("predict_start", method=str(method))
-        _t_pred_stage = time.time()
+        _t_pred_stage = time.perf_counter()
         dense_add_marker: np.ndarray | None = None
         if (
             want_export_state
@@ -13635,7 +14305,8 @@ def _run_method_task(
             gblup_final_state["lambda_reml"] = float(lambda_reml_fit)
         if np.isfinite(h2_fit):
             gblup_final_state["h2"] = float(h2_fit)
-        _emit_stage("predict_end", method=str(method), elapsed=float(max(0.0, time.time() - _t_pred_stage)))
+        _measured_predict_elapsed = float(max(0.0, time.perf_counter() - _t_pred_stage))
+        _emit_stage("predict_end", method=str(method), elapsed=_measured_predict_elapsed)
     else:
         rr_cfg_final: dict[str, typing.Any] | None = rrblup_cfg
         rr_state_final: dict[str, typing.Any] | None = None
@@ -13674,7 +14345,7 @@ def _run_method_task(
         if want_export_state:
             model_state_call = {}
         _emit_stage("fit_start", method=str(method))
-        _t_fit_stage = time.time()
+        _t_fit_stage = time.perf_counter()
         _, test_pred, pve_final = GSapi(
             train_pheno,
             final_train,
@@ -13704,10 +14375,12 @@ def _run_method_task(
             _rrblup_lambda_auto_precomputed=final_lambda_auto_precomputed,
         )
         _fit_shared_solve = bool(("final", 0) in rrblup_batch_precomputed)
+        _measured_fit_elapsed = float(max(0.0, time.perf_counter() - _t_fit_stage))
+        _measured_predict_elapsed = 0.0
         _emit_stage(
             "fit_end",
             method=str(method),
-            elapsed=float(max(0.0, time.time() - _t_fit_stage)),
+            elapsed=_measured_fit_elapsed,
             shared_solve=_fit_shared_solve,
         )
         _emit_stage("predict_start", method=str(method))
@@ -13981,8 +14654,18 @@ def _run_method_task(
     if packed_method_ctx is not None:
         packed_method_ctx.pop("__rrblup_exact_raw_full_cache__", None)
         packed_method_ctx.pop("__rrblup_exact_raw_full_indices__", None)
-    _elapsed_total = float(max(0.0, time.time() - _t_method_begin))
-    _cv_elapsed, _fit_elapsed, _predict_elapsed = _stage_elapsed_metrics(_elapsed_total)
+    _elapsed_total = float(max(0.0, time.perf_counter() - _t_method_begin))
+    _jpcg_elapsed = (
+        float(max(0.0, float(rrblup_joint_pcg_summary.get("elapsed_sec", 0.0) or 0.0)))
+        if isinstance(rrblup_joint_pcg_summary, dict)
+        else 0.0
+    )
+    _cv_elapsed, _fit_elapsed, _predict_elapsed, _overhead_elapsed = _stage_elapsed_metrics(
+        _elapsed_total,
+        joint_pcg_elapsed=_jpcg_elapsed,
+        measured_fit_elapsed=_measured_fit_elapsed,
+        measured_predict_elapsed=_measured_predict_elapsed,
+    )
     _bayes_meta_state = dict(bayes_state_final or {})
     if not _bayes_meta_state and isinstance(model_state_final, dict):
         _bayes_meta_state = dict(model_state_final)
@@ -14068,9 +14751,11 @@ def _run_method_task(
         "model_state": model_state_final,
         "cv_mode": "train_cv",
         "elapsed_total_sec": _elapsed_total,
+        "elapsed_joint_pcg_sec": (_jpcg_elapsed if _jpcg_elapsed > 0.0 else None),
         "elapsed_cv_sec": _cv_elapsed,
         "elapsed_fit_sec": _fit_elapsed,
         "elapsed_predict_sec": _predict_elapsed,
+        "elapsed_overhead_sec": _overhead_elapsed,
         "cv_skipped": bool(cv_skipped),
         "final_fit_skipped": bool(final_fit_skipped),
         "final_predict_skipped": bool(final_predict_skipped),
@@ -14088,6 +14773,15 @@ def _run_method_task(
             and (("final", 0) in rrblup_batch_precomputed)
         ),
         "multi_trait_shared_solve": bool(rrblup_multi_trait_shared),
+        "vc_estimation_mode": (
+            ("fixed (lambda_auto=off)" if not _cfg_truthy(rrblup_cfg_base.get("lambda_auto", "on"), default=True) else (
+                "shared (Fold 1 train REML, reused across folds & final)"
+                if (cv_splits is not None and rrblup_cv_reuse_enabled and rrblup_cv_selected is not None)
+                else ("per-fold (independent)" if cv_splits is not None else "final-train REML")
+            ))
+            if method == "rrBLUP"
+            else ("per-fold (independent)" if cv_splits is not None else None)
+        ),
         "joint_pcg_summary": (dict(rrblup_joint_pcg_summary) if isinstance(rrblup_joint_pcg_summary, dict) else None),
         "wave_summary": (dict(rrblup_wave_summary) if isinstance(rrblup_wave_summary, dict) else None),
     }
@@ -15444,6 +16138,8 @@ def _run_gs_model_only_prediction(
     logger: logging.Logger,
     t_start: float,
     return_result: bool,
+    reporter: RunReporter | None = None,
+    argv: typing.Optional[list[str]] = None,
 ) -> typing.Optional[dict[str, typing.Any]]:
     model_files = _expand_model_only_paths(_gs_model_paths_from_args(args))
     loaded: list[dict[str, typing.Any]] = []
@@ -15503,26 +16199,79 @@ def _run_gs_model_only_prediction(
     if not genotype_ok:
         raise SystemExit(1)
 
-    logger.info(
-        "Model-only prediction: loading all source markers for %d saved model(s); "
-        "prediction-side QC is disabled.",
-        int(len(loaded)),
-    )
-    with CliStatus("Loading genotype for model-only prediction...", enabled=stdout_is_tty()) as task:
+    if reporter is not None:
+        gsrc_label = os.path.basename(str(gfile).rstrip("/\\")) or str(gfile)
+        emit_cli_config_and_log(
+            reporter._console_logger,
+            module_name="GS",
+            sections=[
+                (
+                    "Input",
+                    [
+                        ("Genotype", gsrc_label),
+                        ("Mode", f"Model-only prediction ({len(loaded)} model(s))"),
+                    ],
+                ),
+            ],
+            args=args,
+            requested_threads=int(getattr(args, "thread", 1) or 1),
+            using_threads=int(getattr(args, "thread", 1) or 1),
+            detected_threads=int(getattr(args, "thread", 1) or 1),
+            log_logger=reporter._log_logger,
+            output_dir=str(getattr(args, "out", ".") or "."),
+            output_prefix=os.path.basename(str(outprefix)),
+            emit_command_to_log_file=True,
+            command_argv=argv,
+            default_prog="jx gs",
+            line_max_chars=62,
+        )
+        reporter.begin_preparation()
+        _emit_to_file_handlers(
+            logger,
+            logging.INFO,
+            f"Model-only prediction: loading all source markers for {int(len(loaded))} saved model(s); "
+            "prediction-side QC is disabled.",
+        )
+    else:
+        logger.info(
+            "Model-only prediction: loading all source markers for %d saved model(s); "
+            "prediction-side QC is disabled.",
+            int(len(loaded)),
+        )
+    t_geno_mo = time.perf_counter()
+    with (
+        reporter.prep_stage("Loading genotype for model-only prediction", kind="indeterminate")
+        if reporter is not None
+        else contextlib.nullcontext()
+    ), CliStatus(
+        "Loading genotype for model-only prediction...",
+        enabled=stdout_is_tty() and (reporter is None),
+    ) as task:
         sample_ids, raw_genotype, packed_genotype, source_meta = _load_model_only_raw_genotype(str(gfile))
         raw_markers = int(
             packed_genotype.shape[0]
             if packed_genotype is not None
             else raw_genotype.shape[0]
         )
-        task.complete(
-            f"Loaded raw genotype (n={int(sample_ids.size)}, m={raw_markers}); "
-            "training marker mask/statistics will be applied"
+        if reporter is None:
+            task.complete(
+                f"Loaded raw genotype (n={int(sample_ids.size)}, m={raw_markers}); "
+                "training marker mask/statistics will be applied"
+            )
+    if reporter is not None:
+        gsrc_label = os.path.basename(str(gfile).rstrip("/\\")) or str(gfile)
+        reporter.prep(
+            f"Loaded genotype: {gsrc_label} (n={int(sample_ids.size):,}, "
+            f"SNPs={format_compact_snp_count(int(raw_markers))}) "
+            f"[{format_elapsed(max(time.perf_counter() - t_geno_mo, 0.0))}]"
         )
+        reporter.prep(f"Loaded models: {int(len(loaded))} saved .jxmodel artifact(s)")
+        reporter.set_table_subtitle(f"{int(len(loaded))} model(s) (predict-only)")
 
     observed_markers = int(raw_markers)
     predictions: list[dict[str, typing.Any]] = []
     for item in loaded:
+        t_pred_item = time.perf_counter()
         model_file = str(item["path"])
         model_state = typing.cast(typing.Mapping[str, typing.Any], item["state"])
         marker_table = item["payload"].get("_jxmodel_marker_table", None)
@@ -15594,7 +16343,8 @@ def _run_gs_model_only_prediction(
         except Exception:
             telemetry.finish(failed=True)
             raise
-        predictions.append({**item, "prediction": pred})
+        pred_elapsed_s = max(time.perf_counter() - t_pred_item, 0.0)
+        predictions.append({**item, "prediction": pred, "elapsed_s": pred_elapsed_s})
         telemetry.update("Predict", status="finished")
         telemetry.finish()
 
@@ -15635,10 +16385,47 @@ def _run_gs_model_only_prediction(
                     "cv_mode": "predict_only",
                     "n_train": 0,
                     "n_test": int(sample_ids.size),
-            "n_markers": int(item["expected_markers"]),
+                    "n_markers": int(item["expected_markers"]),
                     "pve_final": pve_value,
                 }
             )
+            if reporter is not None:
+                item_elapsed_s = float(item.get("elapsed_s", 0.0) or 0.0)
+                _item_proc_rss = _get_live_process_rss_bytes()
+                _pred_sections = _build_gs_task_diagnostic_sections(
+                    trait=str(trait),
+                    model=str(item["method_display"]),
+                    n_train=None,
+                    n_predict=int(sample_ids.size),
+                    snps=int(item["expected_markers"]),
+                    cv_mode="predict_only",
+                    seed=None,
+                    cv_stats={"n_folds": 0, "folds": [], "fold_mean": {}, "fold_sd": {}, "oof": {}},
+                    res_obj={"pve_final": pve_value, "elapsed_predict_sec": item_elapsed_s},
+                    detail_rows=[("Mode", "predict_only")],
+                    task_peak_rss_bytes=_item_proc_rss,
+                    artifacts=[("Model", str(item["path"]))],
+                    n_models_in_run=len(loaded),
+                )
+                reporter.record_task(
+                    name=f"{trait} / {item['method_display']}",
+                    status="SUCCESS",
+                    elapsed_s=item_elapsed_s,
+                    metrics={
+                        "trait": str(trait),
+                        "model": str(item["method_display"]),
+                        "n_train": None,
+                        "n_predict": int(sample_ids.size),
+                        "snps": int(item["expected_markers"]),
+                        "pearson": None,
+                        "rmse": None,
+                        "r2": None,
+                        "pve": _gs_finite_or_none(pve_value),
+                        "time_s": item_elapsed_s,
+                        "rss_bytes": _item_proc_rss,
+                    },
+                    diagnostic_sections=_pred_sections,
+                )
         out_tsv = f"{outprefix}.{model_only_trait_stems[str(trait)]}.gebv.tsv"
         pd.DataFrame(columns, index=np.asarray(sample_ids, dtype=str)).to_csv(
             out_tsv,
@@ -15647,10 +16434,18 @@ def _run_gs_model_only_prediction(
             index_label="sample_id",
         )
         saved_result_paths.append(str(out_tsv))
-        log_success(logger, f"Saved predictions to {format_path_for_display(out_tsv)}")
+        if reporter is not None:
+            _emit_to_file_handlers(
+                logger,
+                logging.INFO,
+                f"Saved predictions to {format_path_for_display(out_tsv)}",
+            )
+        else:
+            log_success(logger, f"Saved predictions to {format_path_for_display(out_tsv)}")
 
     summary_out = os.path.join(gs_model_dir, "summary.json")
     summary_paths = _order_gs_saved_result_paths(saved_result_paths + [summary_out])
+    elapsed_total_s = float(max(time.perf_counter() - t_start, 0.0))
     summary_payload = {
         "format": "janusx.gs.summary.v1",
         "status": "done",
@@ -15670,18 +16465,37 @@ def _run_gs_model_only_prediction(
             "reason": "prediction uses frozen training marker mask, allele orientation, "
             "and imputation/standardization statistics",
         },
-        "elapsed_sec": float(max(time.time() - t_start, 0.0)),
+        "elapsed_sec": elapsed_total_s,
     }
     with open(summary_out, "w", encoding="utf-8") as sfh:
         json.dump(_json_safe(summary_payload), sfh, indent=2, ensure_ascii=False)
     resource_metrics = _collect_gs_resource_metrics()
-    _emit_gs_resource_report(logger, resource_metrics)
-    _emit_gs_finished_lines(
-        logger,
-        elapsed_sec=float(max(time.time() - t_start, 0.0)),
-        finished_unix=float(time.time()),
-    )
-    logger.info("Model-only prediction completed for %d model(s).", int(len(loaded)))
+    if reporter is not None:
+        _pred_log_path = str(get_log_path(logger) or log_path or "").strip()
+        if _pred_log_path:
+            reporter.log_path = _pred_log_path
+        for _art_kind, _art_path in _gs_classify_result_artifacts(
+            summary_paths,
+            log_path="",
+        ):
+            reporter.artifacts.add(_art_path, _art_kind)
+        reporter.log_info(
+            f"Model-only prediction completed for {int(len(loaded))} model(s)."
+        )
+        reporter.finish(
+            status="SUCCESS",
+            extra_stats=_gs_build_extra_stats_for_reporter(
+                resource_metrics, reporter=reporter
+            ),
+        )
+    else:
+        _emit_gs_resource_report(logger, resource_metrics)
+        _emit_gs_finished_lines(
+            logger,
+            elapsed_sec=elapsed_total_s,
+            finished_unix=float(time.time()),
+        )
+        logger.info("Model-only prediction completed for %d model(s).", int(len(loaded)))
     if not bool(return_result):
         return None
     return {
@@ -15694,7 +16508,7 @@ def _run_gs_model_only_prediction(
         "log_file": str(log_path),
         "summary_rows": [dict(x) for x in summary_rows],
         "result_files": [str(x) for x in summary_paths],
-        "elapsed_sec": float(max(time.time() - t_start, 0.0)),
+        "elapsed_sec": elapsed_total_s,
         "traits": [str(x) for x in grouped.keys()],
         "methods": [str(x["method_display"]) for x in loaded],
         "resource": dict(resource_metrics),
@@ -15735,6 +16549,7 @@ def _run_methods_parallel(
     on_method_complete: typing.Callable[[str, dict[str, typing.Any]], None] | None = None,
     progress_logger: logging.Logger | None = None,
     progress_trait: str = "",
+    progress_snps: int | None = None,
 ) -> list[dict[str, typing.Any]]:
     if len(methods) == 0:
         return []
@@ -16260,6 +17075,12 @@ def _run_methods_parallel(
         for m in methods
     }
 
+    reporter_active = getattr(progress_logger, "_janusx_run_reporter", None) is not None
+
+    def _print_stage_success(msg: str) -> None:
+        if not reporter_active:
+            print_success(msg, force_color=True)
+
     show_method_progress = (cv_splits is not None) and bool(emit_cv_progress_bar)
     # Force serial execution for all GS methods to avoid cross-method contention
     # and keep runtime behavior consistent.
@@ -16569,6 +17390,200 @@ def _run_methods_parallel(
             m: (int(len(cv_splits)) if cv_splits is not None else 1)
             for m in methods
         }
+        active_reporter = (
+            getattr(progress_logger, "_janusx_run_reporter", None)
+            if progress_logger is not None
+            else None
+        )
+        if active_reporter is not None:
+            for m in methods:
+                m_disp = _method_display(str(m))
+                if on_method_start is not None:
+                    try:
+                        on_method_start(str(m))
+                    except Exception:
+                        pass
+                cv_total = int(len(cv_splits)) if cv_splits is not None else 0
+                task_label = f"{progress_trait} / {m_disp}" if str(progress_trait).strip() else m_disp
+                with active_reporter.task(task_label) as task_rep:
+                    task_rep.result(trait=str(progress_trait), model=m_disp)
+                    cv_done_folds = 0
+                    search_done = 0
+                    search_total = 0
+                    search_stage = "Search"
+                    stage_starts: dict[str, float] = {}
+                    cv_fold_meta: dict[int, dict[str, typing.Any]] = {}
+                    task_peak_rss_bytes: int | None = _get_live_process_rss_bytes()
+
+                    def _sample_task_rss() -> int | None:
+                        nonlocal task_peak_rss_bytes
+                        cur = _get_live_process_rss_bytes()
+                        if cur is not None and cur > 0:
+                            if task_peak_rss_bytes is None or cur > task_peak_rss_bytes:
+                                task_peak_rss_bytes = int(cur)
+                        return cur
+
+                    def _rep_stage_hook(event: str, payload: dict[str, typing.Any]) -> None:
+                        ev = str(event)
+                        cur_rss = _sample_task_rss()
+                        if ev == "cv_fold_end":
+                            fold_id = int(payload.get("fold", 0) or 0)
+                            cv_fold_meta[fold_id] = {
+                                "n_train": payload.get("n_train"),
+                                "n_valid": payload.get("n_test"),
+                                "elapsed": _gs_finite_or_none(payload.get("elapsed")),
+                                "rss_bytes": cur_rss,
+                            }
+                            return
+                        stage_key, _, action = ev.rpartition("_")
+                        stage_names = {
+                            "cv": "CV",
+                            "fit": "Fit",
+                            "predict": "Predict",
+                            "joint_pcg": "Joint PCG",
+                        }
+                        sname = stage_names.get(stage_key)
+                        if sname is None:
+                            return
+                        if action == "start":
+                            stage_starts[stage_key] = time.perf_counter()
+                            if stage_key == "cv" and cv_total > 0:
+                                task_rep.progress(cv_done_folds, cv_total, stage=sname)
+                            else:
+                                task_rep.begin_stage(sname)
+                        elif action == "end":
+                            raw_el = payload.get("elapsed")
+                            if raw_el is not None and np.isfinite(float(raw_el)):
+                                el_s = float(max(0.0, float(raw_el)))
+                            else:
+                                st0 = stage_starts.get(stage_key)
+                                el_s = float(max(0.0, time.perf_counter() - st0)) if st0 is not None else 0.0
+                            st_status = "SKIPPED" if bool(payload.get("skipped", False)) else "SUCCESS"
+                            st_metrics: dict[str, typing.Any] = {}
+                            if stage_key == "cv" and cv_total > 0:
+                                st_metrics["Folds"] = f"{cv_total}/{cv_total}"
+                            if bool(payload.get("shared_solve", False)):
+                                st_metrics["Mode"] = "shared solve"
+                            task_rep.record_stage(
+                                sname,
+                                el_s,
+                                status=st_status,
+                                metrics=st_metrics,
+                                metric_key=f"{stage_key}_s",
+                            )
+
+                    def _rep_cv_hook(method: str, increment: int) -> None:
+                        nonlocal cv_done_folds
+                        _ = method
+                        if cv_total <= 0:
+                            return
+                        cv_done_folds = min(cv_total, cv_done_folds + max(0, int(increment)))
+                        task_rep.progress(cv_done_folds, cv_total, stage="CV")
+
+                    def _rep_search_hook(event: str, payload: dict[str, typing.Any]) -> None:
+                        nonlocal search_done, search_total, search_stage
+                        if event == "search_plan":
+                            search_total = max(0, int(payload.get("count", 0) or 0))
+                            search_done = 0
+                            st = str(payload.get("stage", "configs") or "configs").strip()
+                            search_stage = f"Search ({st})" if st else "Search"
+                            if search_total > 0:
+                                task_rep.progress(0, search_total, stage=search_stage)
+                            else:
+                                task_rep.begin_stage(search_stage)
+                        elif event == "search_advance":
+                            search_done += max(0, int(payload.get("inc", 0) or 0))
+                            if search_total > 0:
+                                task_rep.progress(min(search_done, search_total), search_total, stage=search_stage)
+
+                    def _rep_iter_hook(event: str, payload: dict[str, typing.Any]) -> None:
+                        ev = str(event)
+                        if ev in {"pcg_start", "pcg_iter"}:
+                            it = int(payload.get("iter", payload.get("iters", 0)) or 0)
+                            tot = int(payload.get("total", payload.get("max_iter", 0)) or 0)
+                            if tot > 0:
+                                task_rep.progress(min(it, tot), tot, stage="Joint PCG", kind="bounded")
+                            else:
+                                task_rep.begin_stage("Joint PCG")
+                        elif ev in {"lambda_start", "lambda_iter"}:
+                            it = int(payload.get("iter", 0) or 0)
+                            tot = int(payload.get("total", 0) or 0)
+                            if tot > 0:
+                                task_rep.progress(min(it, tot), tot, stage="Lambda", kind="bounded")
+                            else:
+                                task_rep.begin_stage("Lambda")
+
+                    (
+                        method_call,
+                        blup_dispatch_cur,
+                        train_snp_cur,
+                        test_snp_cur,
+                        train_snp_add_cur,
+                        test_snp_add_cur,
+                        train_snp_ml_cur,
+                        test_snp_ml_cur,
+                        rr_solver_cur,
+                        rr_cfg_cur,
+                    ) = _method_call_spec(str(m))
+                    res = _run_method_task(
+                        method_call,
+                        train_pheno,
+                        train_snp_cur,
+                        test_snp_cur,
+                        train_snp_add_cur,
+                        test_snp_add_cur,
+                        train_snp_ml_cur,
+                        test_snp_ml_cur,
+                        cv_splits,
+                        model_n_jobs,
+                        seed,
+                        force_fast,
+                        packed_ctx=_select_gs_packed_context(
+                            str(m), packed_ctx, bayes_packed_ctx
+                        ),
+                        train_sample_indices=train_sample_indices,
+                        test_sample_indices=test_sample_indices,
+                        train_sample_ids=train_sample_ids,
+                        progress_queue=None,
+                        progress_hook=_rep_cv_hook,
+                        search_progress_hook=_rep_search_hook,
+                        rrblup_progress_hook=_rep_iter_hook,
+                        limit_predtrain=limit_predtrain,
+                        rrblup_solver=rr_solver_cur,
+                        rrblup_cfg=rr_cfg_cur,
+                        bayes_auto_r2_cache=bayes_auto_r2_cache_shared,
+                        bayes_auto_r2_cfg=bayes_auto_r2_cfg,
+                        bayes_pi=(
+                            None
+                            if bayes_pi_by_method is None
+                            else bayes_pi_by_method.get(str(m))
+                        ),
+                        bayes_chains=bayes_chains,
+                        bayes_burnin=bayes_burnin,
+                        bayes_posterior=bayes_posterior,
+                        save_model_artifact=save_model_artifact,
+                        stage_hook=_rep_stage_hook,
+                    )
+                    res = _finalize_method_result(
+                        str(m),
+                        typing.cast(dict[str, typing.Any], res),
+                        blup_dispatch_cur,
+                        call_method=str(method_call),
+                    )
+                    _attach_method_detail_rows(str(m), res)
+                    _sample_task_rss()
+                    res["__stage_lines_emitted"] = True
+                    res["__cv_line_emitted"] = True
+                    res["__cv_fold_meta"] = dict(cv_fold_meta)
+                    res["__task_peak_rss_bytes"] = task_peak_rss_bytes
+                    res["__active_task_reporter"] = task_rep
+                    out.append(res)
+                    if on_method_complete is not None:
+                        on_method_complete(str(m), res)
+                    res.pop("__active_task_reporter", None)
+                gc.collect()
+            return out
+
         animate_method_progress = bool(
             show_method_progress
             or any(rrblup_progress_enabled_by_method.values())
@@ -16737,7 +17752,7 @@ def _run_methods_parallel(
                                 msg = f"{msg} [{cv_total}/{cv_total} folds | shared solve]"
                             elif cv_elapsed is not None:
                                 msg = f"{msg} [{cv_total}/{cv_total} folds | {format_elapsed(cv_elapsed)}]"
-                            print_success(msg, force_color=True)
+                            _print_stage_success(msg)
                             cv_line_emitted = True
                     cv_stage_closed = True
 
@@ -16775,7 +17790,7 @@ def _run_methods_parallel(
                             msg = f"{msg} [shared solve]"
                         elif elapsed_parts is not None:
                             msg = f"{msg} [{format_elapsed(float(elapsed_payload))}]"
-                        print_success(msg, force_color=True)
+                        _print_stage_success(msg)
                         stage_lines_emitted = True
                         return
                     if fit_status is None:
@@ -16786,7 +17801,7 @@ def _run_methods_parallel(
                         msg += " [shared solve]"
                     elif elapsed_parts is not None:
                         msg += f" [{format_elapsed(float(elapsed_payload))}]"
-                    print_success(msg, force_color=True)
+                    _print_stage_success(msg)
                     fit_status = None
                     stage_lines_emitted = True
 
@@ -16824,7 +17839,7 @@ def _run_methods_parallel(
                             msg = f"{msg} [shared solve]"
                         elif elapsed_parts is not None:
                             msg = f"{msg} [{format_elapsed(float(elapsed_payload))}]"
-                        print_success(msg, force_color=True)
+                        _print_stage_success(msg)
                         stage_lines_emitted = True
                         return
                     if pred_status is None:
@@ -16835,7 +17850,7 @@ def _run_methods_parallel(
                         msg += " [shared solve]"
                     elif elapsed_parts is not None:
                         msg += f" [{format_elapsed(float(elapsed_payload))}]"
-                    print_success(msg, force_color=True)
+                    _print_stage_success(msg)
                     pred_status = None
                     stage_lines_emitted = True
 
@@ -17639,7 +18654,7 @@ def _run_methods_parallel(
                         msg = f"{msg} [shared solve]"
                     elif elapsed_parts is not None:
                         msg = f"{msg} [{format_elapsed(float(elapsed))}]"
-                    print_success(msg, force_color=True)
+                    _print_stage_success(msg)
                     stage_lines_emitted = True
                     return
                 if fit_status is None:
@@ -17652,7 +18667,7 @@ def _run_methods_parallel(
                     elapsed_parts = None
                 fit_status.close(show_done=False)
                 fit_status.__exit__(None, None, None)
-                print_success(msg, force_color=True)
+                _print_stage_success(msg)
                 fit_status = None
                 stage_lines_emitted = True
 
@@ -17706,7 +18721,7 @@ def _run_methods_parallel(
                     elapsed_parts = None
                 pred_status.close(show_done=False)
                 pred_status.__exit__(None, None, None)
-                print_success(msg, force_color=True)
+                _print_stage_success(msg)
                 pred_status = None
                 stage_lines_emitted = True
 
@@ -20916,7 +21931,7 @@ def _precompute_rrblup_multi_trait_batch(
     wave_label = f"Wave {wave_index}/{wave_total}" if wave_total > 1 else f"Wave {wave_index}"
     live_label = f"BLUP {wave_index}/{wave_total}" if wave_total > 1 else "BLUP"
     he_status_ctx = CliStatus(
-        f"{live_label} · Variance estimation...",
+        f"{live_label} / Variance estimation...",
         enabled=bool(stdout_is_tty() and len(he_groups) > 0),
         show_elapsed=True,
         force_animate=True,
@@ -21243,7 +22258,7 @@ def _precompute_rrblup_multi_trait_batch(
             tty_pcg_live = bool(stdout_is_tty())
             n_tasks_live = int(len(task_meta))
             with CliStatus(
-                f"{live_label} · PCG ({n_tasks_live}t)...",
+                f"{live_label} / PCG ({n_tasks_live}t)...",
                 enabled=tty_pcg_live,
                 show_elapsed=True,
                 force_animate=True,
@@ -21268,11 +22283,11 @@ def _precompute_rrblup_multi_trait_batch(
                             res_f = float(rel_res_now)
                             if np.isfinite(res_f):
                                 pcg_status.set_desc(
-                                    f"{live_label} · PCG ({n_tasks_live}t) · it {it_now} · {res_f:.1e}"
+                                    f"{live_label} / PCG ({n_tasks_live}t) / it {it_now} / {res_f:.1e}"
                                 )
                             else:
                                 pcg_status.set_desc(
-                                    f"{live_label} · PCG ({n_tasks_live}t) · it {it_now}"
+                                    f"{live_label} / PCG ({n_tasks_live}t) / it {it_now}"
                                 )
                         except Exception:
                             return
@@ -21435,6 +22450,9 @@ def _run_gs_pipeline_impl(
     argv: typing.Optional[list[str]] = None,
     log: bool = True,
     return_result: bool = False,
+    _run_start_ts: float | None = None,
+    _started_at: typing.Any = None,
+    _runlog_context: dict[str, typing.Any] | None = None,
 ) -> typing.Optional[dict[str, typing.Any]]:
     resident_tokens: list[int] = []
     gpu_cache_scope_token: typing.Optional[int] = None
@@ -21450,6 +22468,9 @@ def _run_gs_pipeline_impl(
             log=log,
             return_result=return_result,
             _resident_tokens=resident_tokens,
+            _run_start_ts=_run_start_ts,
+            _started_at=_started_at,
+            _runlog_context=_runlog_context,
         )
     finally:
         if (
@@ -21477,8 +22498,12 @@ def _run_gs_pipeline_impl_body(
     log: bool = True,
     return_result: bool = False,
     _resident_tokens: list[int] | None = None,
+    _run_start_ts: float | None = None,
+    _started_at: typing.Any = None,
+    _runlog_context: dict[str, typing.Any] | None = None,
 ) -> typing.Optional[dict[str, typing.Any]]:
-    t_start = time.time()
+    t_start = float(_run_start_ts) if _run_start_ts is not None else time.monotonic()
+    run_started_at = _started_at if _started_at is not None else datetime.now().astimezone()
     use_spinner = stdout_is_tty()
     if args is None:
         args = parse_args(argv)
@@ -21576,6 +22601,7 @@ def _run_gs_pipeline_impl_body(
     os.makedirs(gs_model_dir, 0o755, exist_ok=True)
     configure_genotype_cache_from_out(args.out)
     logger = setup_logging(log_path)
+    log_path = str(get_log_path(logger) or log_path)
     _file_only_logger = logging.getLogger("janusx.gs.file_only")
     _file_only_logger.handlers.clear()
     _file_only_logger.setLevel(logging.INFO)
@@ -21590,20 +22616,48 @@ def _run_gs_pipeline_impl_body(
         elif isinstance(_h, logging.StreamHandler):
             _stream_only_logger.addHandler(_h)
     terminal_rich = bool(use_spinner)
-    report_logger = _file_only_logger if terminal_rich else logger
-    terminal_logger = _stream_only_logger if terminal_rich else logger
+    report_logger = _file_only_logger if len(_file_only_logger.handlers) > 0 else logger
+    terminal_logger = _stream_only_logger if len(_stream_only_logger.handlers) > 0 else logger
+    _gs_model_only_req = bool((len(_gs_model_paths_from_args(args)) > 0) and (not bool(args.pheno)))
+    _gs_cv_enabled = bool(
+        (not _gs_model_only_req)
+        and (getattr(args, "cv", None) is not None)
+        and int(getattr(args, "cv", 0) or 0) > 1
+    )
+    gs_reporter = RunReporter(
+        module="GS",
+        logger=terminal_logger,
+        log_logger=report_logger,
+        columns=_build_gs_report_columns(cv_enabled=_gs_cv_enabled),
+        output_dir=str(args.out),
+        output_prefix=os.path.basename(str(outprefix)) or str(getattr(args, "prefix", "")),
+        show_artifacts_in_results=True,
+        progress_mode=getattr(args, "progress", None),
+        verbose=bool(debug_mode),
+        log_path=str(log_path) if bool(log) else None,
+        run_start_ts=t_start,
+        started_at=run_started_at,
+    )
     for _lg in {logger, _file_only_logger, _stream_only_logger, report_logger, terminal_logger}:
         try:
             setattr(_lg, "_janusx_gs_verbose", bool(getattr(args, "verbose", False)))
             setattr(_lg, "_janusx_gs_terminal_rich", terminal_rich)
             setattr(_lg, "_janusx_gs_report_logger", report_logger)
-            setattr(_lg, "_janusx_gs_stream_logger", terminal_logger if terminal_rich else None)
+            setattr(_lg, "_janusx_gs_stream_logger", terminal_logger)
+            setattr(_lg, "_janusx_run_reporter", gs_reporter)
         except Exception:
             continue
+    if isinstance(_runlog_context, dict):
+        _runlog_context["reporter"] = gs_reporter
+        _runlog_context["logger"] = logger
+        _runlog_context["terminal_logger"] = terminal_logger
+        _runlog_context["report_logger"] = report_logger
+        _runlog_context["out_dir"] = str(args.out)
+        _runlog_context["log_path"] = str(log_path)
 
     def _log_file_only(msg: str) -> None:
-        text = str(msg).strip()
-        if text != "":
+        text = str(msg).rstrip()
+        if text.strip() != "":
             _file_only_logger.info(text)
 
     model_only_paths = _gs_model_paths_from_args(args)
@@ -21624,6 +22678,8 @@ def _run_gs_pipeline_impl_body(
                 logger=logger,
                 t_start=float(t_start),
                 return_result=bool(return_result),
+                reporter=gs_reporter,
+                argv=argv,
             )
 
     if bool(getattr(args, "verbose", False)):
@@ -22104,7 +23160,7 @@ def _run_gs_pipeline_impl_body(
             else ",".join(str(x) for x in args.ncol)
         )
         cv_cfg = (
-            f"{int(args.cv)}-fold, seed={int(args.seed)}"
+            f"{int(args.cv)}-fold"
             if cv_enabled
             else (
                 "off (--model: predict-only)"
@@ -22112,7 +23168,8 @@ def _run_gs_pipeline_impl_body(
                 else "off"
             )
         )
-        model_rows: list[tuple[str, object]] = []
+        model_detail_rows: list[tuple[str, str]] = []
+        model_names: list[str] = []
         for i, m in enumerate(methods, start=1):
             detail = ""
             if _is_blup_method(str(m)):
@@ -22140,7 +23197,8 @@ def _run_gs_pipeline_impl_body(
             elif str(m) in {"BayesA", "BayesB", "BayesC", "BayesR"}:
                 detail = "bayesian marker model"
             model_disp = _method_display_name(str(m))
-            model_rows.append((f"{i}. {model_disp}", detail))
+            model_names.append(str(model_disp))
+            model_detail_rows.append((f"{i}. {model_disp}", detail))
         memory_cfg = _format_gs_memory_cfg(
             args.memory,
             auto_requested=bool(gs_memory_auto_requested),
@@ -22151,107 +23209,67 @@ def _run_gs_pipeline_impl_body(
             if top_enabled
             else None
         )
-        if terminal_rich:
-            input_rows = [
-                ("Genotype", gfile),
-                ("Phenotype", args.pheno),
-                ("Trait/Pcol", ncol_cfg),
-            ]
-            if args.intrans:
-                input_rows.append(("Phenotype transform", "inverse-normal"))
-            filter_rows: list[tuple[str, object]] = [
-                ("MAF", float(args.maf)),
-                ("Missing", float(args.geno)),
-            ]
-            if args.hash_dim is not None:
-                filter_rows.append(
-                    (
-                        "Hash",
-                        f"k={int(args.hash_dim)}, seed={int(args.hash_seed)}, "
-                        f"std={'off' if args.hash_raw else 'on'}",
-                    )
-                )
-            runtime_extra_rows: list[tuple[str, object]] = [
-                ("CV", cv_cfg),
-                (
-                    "Train prediction",
-                    "All" if args.limit_predtrain is None else int(args.limit_predtrain),
-                ),
-            ]
-            if model_mode:
-                runtime_extra_rows.append(("Model mode", "on"))
-            if top_cfg is not None:
-                runtime_extra_rows.append(("TOP", top_cfg))
-            emit_cli_config_and_log(
-                terminal_logger,
-                module_name="GS",
-                sections=[
-                    ("Input", input_rows),
-                    ("Data filters", filter_rows),
-                    ("Runtime", runtime_extra_rows),
-                    ("Enabled models", model_rows),
-                ],
-                args=args,
-                requested_threads=int(requested_threads),
-                using_threads=int(args.thread),
-                detected_threads=int(detected_threads),
-                include_device=True,
-                include_vram_limit=True,
-                decode_memory=memory_cfg,
-                output_prefix=outprefix,
-                emit_command_to_log_file=False,
-                line_max_chars=62,
-            )
-
-        ram_limit_disp, vram_limit_disp, dev_disp = resolve_runtime_limit_displays(args)
-        _emit_report_banner(report_logger, "JanusX - GS Pipeline Analysis")
-        _emit_report_block(report_logger, "System Context")
-        _emit_report_kv(report_logger, "Host", socket.gethostname())
-        _emit_report_kv(
-            report_logger,
-            "Threads",
-            format_requested_thread_usage(
-                int(requested_threads),
-                int(args.thread),
-                int(detected_threads),
-            ),
-        )
-        _emit_report_kv(
-            report_logger,
-            "Thread Detect",
-            format_thread_budget_summary(thread_budget),
-        )
-        if should_display_device(dev_disp):
-            _emit_report_kv(report_logger, "Device", str(dev_disp).strip())
-        _emit_report_kv(report_logger, "RAM Limit", ram_limit_disp)
-        if should_display_vram(dev_disp, vram_limit_disp):
-            _emit_report_kv(report_logger, "VRAM Limit", vram_limit_disp)
-        for _rk, _rv in build_repro_log_rows():
-            _emit_report_kv(report_logger, _rk, _rv)
-        report_logger.info("")
-        _emit_report_block(report_logger, "Configuration")
-        _emit_report_kv(report_logger, "Genotype File", format_config_value_for_display("Genotype File", gfile))
-        _emit_report_kv(report_logger, "Phenotype File", format_config_value_for_display("Phenotype File", args.pheno))
-        _emit_report_kv(report_logger, "Trait Cols", ncol_cfg)
+        input_rows: list[tuple[str, object]] = [
+            ("Genotype", gfile),
+            ("Phenotype", args.pheno),
+            ("Traits", ncol_cfg),
+        ]
         if args.intrans:
-            _emit_report_kv(report_logger, "Phenotype Transform", "Inverse-normal rank transform")
-        _emit_report_kv(report_logger, "Models Executed", _format_gs_models_executed(methods))
-        _emit_report_kv(
-            report_logger,
-            "Thresholds",
-            f"MAF={float(args.maf):g} | Missing={float(args.geno):g}",
-        )
-        _emit_report_kv(report_logger, "CV Mode", cv_cfg)
-        if top_cfg is not None:
-            _emit_report_kv(report_logger, "TOP", top_cfg)
-        if model_mode:
-            _emit_report_kv(
-                report_logger,
-                "Loaded Model",
-                format_config_value_for_display("Loaded Model", loaded_bundle_file or args.model),
+            input_rows.append(("Phenotype transform", "inverse-normal"))
+        filter_rows: list[tuple[str, object]] = [
+            ("MAF", float(args.maf)),
+            ("Missing", float(args.geno)),
+        ]
+        if args.hash_dim is not None:
+            filter_rows.append(
+                (
+                    "Hash",
+                    f"k={int(args.hash_dim)}, seed={int(args.hash_seed)}, "
+                    f"std={'off' if args.hash_raw else 'on'}",
+                )
             )
-        _emit_report_kv(report_logger, "Output Prefix", format_config_value_for_display("Output Prefix", outprefix))
-        emit_command_to_log(report_logger, default_prog="jx gs", argv=argv)
+        analysis_rows: list[tuple[str, object]] = [
+            ("Models", ", ".join(model_names) if model_names else "None"),
+            ("CV", cv_cfg),
+            ("Seed", int(args.seed)),
+            (
+                "Train prediction",
+                "All" if args.limit_predtrain is None else int(args.limit_predtrain),
+            ),
+        ]
+        if model_mode:
+            analysis_rows.append(("Model mode", "on"))
+        if top_cfg is not None:
+            analysis_rows.append(("TOP", top_cfg))
+        emit_cli_config_and_log(
+            terminal_logger,
+            module_name="GS",
+            sections=[
+                ("Input", input_rows),
+                ("Data filters", filter_rows),
+                ("Analysis", analysis_rows),
+                ("Runtime", []),
+            ],
+            args=args,
+            requested_threads=int(requested_threads),
+            using_threads=int(args.thread),
+            detected_threads=int(detected_threads),
+            include_device=True,
+            include_vram_limit=True,
+            decode_memory=memory_cfg,
+            log_logger=report_logger,
+            output_dir=str(args.out),
+            output_prefix=os.path.basename(str(outprefix)) or str(getattr(args, "prefix", "")),
+            emit_command_to_log_file=True,
+            command_argv=argv,
+            default_prog="jx gs",
+            line_max_chars=62,
+        )
+        if model_detail_rows:
+            _log_file_only("  -- Model details --")
+            for m_label, m_detail in model_detail_rows:
+                _log_file_only(f"  {m_label:<16} : {m_detail}")
+        gs_reporter.begin_preparation()
         gs_config_emitted = True
 
     def _ensure_gs_memory_and_config(
@@ -22279,7 +23297,7 @@ def _run_gs_pipeline_impl_body(
             if bool(debug_mode):
                 logger.info(auto_memory_msg)
             else:
-                _log_file_only(auto_memory_msg)
+                _log_file_only(f"  INFO  {auto_memory_msg}")
         else:
             from janusx.script._common.memory import cap_working_budget_gb as _cap_working_budget_gb
 
@@ -22307,7 +23325,7 @@ def _run_gs_pipeline_impl_body(
         if bool(debug_mode):
             logger.info(route_memory_msg)
         else:
-            _log_file_only(route_memory_msg)
+            _log_file_only(f"  INFO  {route_memory_msg}")
         _emit_gs_configuration()
 
     if log:
@@ -22551,9 +23569,12 @@ def _run_gs_pipeline_impl_body(
     if ibd_mode:
         if _jxrs is None or not hasattr(_jxrs, "hgwas_inspect_jhibd"):
             raise RuntimeError("Rust extension with hgwas_inspect_jhibd is required for jx gs -ibd.")
-        with CliStatus(
+        with gs_reporter.prep_stage(
+            genotype_load_status_open(gsrc).rstrip("."),
+            kind="indeterminate",
+        ), CliStatus(
             genotype_load_status_open(gsrc),
-            enabled=bool(use_spinner),
+            enabled=False,
             use_process=True,
         ) as task:
             try:
@@ -22653,9 +23674,12 @@ def _run_gs_pipeline_impl_body(
         )
         if pgen_tok is not None and _resident_tokens is not None:
             _resident_tokens.append(int(pgen_tok))
-        with CliStatus(
+        with gs_reporter.prep_stage(
+            genotype_load_status_open(gsrc).rstrip("."),
+            kind="indeterminate",
+        ), CliStatus(
             genotype_load_status_open(gsrc),
-            enabled=bool(use_spinner),
+            enabled=False,
             use_process=True,
         ) as task:
             try:
@@ -22723,12 +23747,18 @@ def _run_gs_pipeline_impl_body(
             resident_est_bytes = _packed_ctx_source_payload_bytes(
                 typing.cast(dict[str, typing.Any], packed_lmm_ctx)
             )
-            with CliStatus(
+            with gs_reporter.prep_stage(
+                (
+                    "Promoting resident packed payload for Bayes "
+                    f"({_format_debug_bytes(resident_est_bytes)})"
+                ),
+                kind="indeterminate",
+            ), CliStatus(
                 (
                     "Promoting resident packed payload for Bayes "
                     f"({_format_debug_bytes(resident_est_bytes)})..."
                 ),
-                enabled=use_spinner,
+                enabled=False,
             ) as task:
                 try:
                     sample_ids_reload, packed_bayes_ctx = _load_plink_packed_for_lmm(
@@ -22748,12 +23778,11 @@ def _run_gs_pipeline_impl_body(
                         failed_status_text("Promoting resident packed payload for Bayes")
                     )
                     raise
-                task.complete(
-                    finished_status_text(
-                        "Promoting resident packed payload for Bayes "
-                        f"({_format_debug_bytes(resident_est_bytes)})"
-                    )
-                )
+                task.close()
+            gs_reporter.prep(
+                "Prepared resident packed payload for Bayes "
+                f"({_format_debug_bytes(resident_est_bytes)})"
+            )
             _emit_packed_load_debug(
                 packed_bayes_ctx,
                 label="bayes-promoted",
@@ -22871,9 +23900,12 @@ def _run_gs_pipeline_impl_body(
     elif gfile_is_plink and (args.hash_dim is not None):
         # Global hash path for non-packed-model sets:
         # load packed BED -> hash projection -> dense hashed matrix.
-        with CliStatus(
+        with gs_reporter.prep_stage(
+            genotype_load_status_open(gsrc).rstrip("."),
+            kind="indeterminate",
+        ), CliStatus(
             genotype_load_status_open(gsrc),
-            enabled=bool(use_spinner),
+            enabled=False,
             use_process=True,
         ) as task:
             try:
@@ -22999,9 +24031,12 @@ def _run_gs_pipeline_impl_body(
         if need_std_geno:
             geno = _standardize_dense_geno_inplace(geno)
     else:
-        with CliStatus(
+        with gs_reporter.prep_stage(
+            genotype_load_status_open(gsrc).rstrip("."),
+            kind="indeterminate",
+        ), CliStatus(
             genotype_load_status_open(gsrc),
-            enabled=bool(use_spinner),
+            enabled=False,
             use_process=True,
         ) as task:
             try:
@@ -23074,10 +24109,14 @@ def _run_gs_pipeline_impl_body(
         n_all = int(packed_payload_for_ml["n_samples"])
         _check_ml_dense_memory_guard(n_all, active_m)
         dense_est = _estimate_dense_f32_bytes(active_m, n_all, copies=1)
-        with CliStatus(
+        with gs_reporter.prep_stage(
+            "Materializing dense genotype for ML methods "
+            f"(est={_format_debug_bytes(dense_est)})",
+            kind="indeterminate",
+        ), CliStatus(
             "Materializing dense genotype for ML methods "
             f"(est={_format_debug_bytes(dense_est)})...",
-            enabled=use_spinner,
+            enabled=False,
         ) as task:
             try:
                 geno_ml_raw = _decode_packed_subset_to_dense_raw_f32(
@@ -23307,9 +24346,12 @@ def _run_gs_pipeline_impl_body(
     if ibd_mode and len(shared_additive_gblup_pending_traits) > 0:
         if _jxrs is None or not hasattr(_jxrs, "hgwas_grm_from_jhibd_f64"):
             raise RuntimeError("Rust extension with hgwas_grm_from_jhibd_f64 is required for jx gs -ibd.")
-        with CliStatus(
+        with gs_reporter.prep_stage(
+            f"Building haplotype-IBD GRM from {gsrc} (n={int(len(samples))}, bins={int(ibd_n_bins)})",
+            kind="indeterminate",
+        ), CliStatus(
             f"Building haplotype-IBD GRM from {gsrc} (n={int(len(samples))}, bins={int(ibd_n_bins)})...",
-            enabled=use_spinner,
+            enabled=False,
             force_animate=True,
         ) as task:
             try:
@@ -23334,7 +24376,7 @@ def _run_gs_pipeline_impl_body(
             except Exception:
                 task.fail(failed_status_text("Building haplotype-IBD GRM"))
                 raise
-            task.complete(finished_status_text("Building haplotype-IBD GRM"))
+            task.close()
         if bool(debug_mode):
             logger.info(
                 "[GS-DEBUG] haplotype-IBD full-GRM ready "
@@ -23404,9 +24446,12 @@ def _run_gs_pipeline_impl_body(
                 f"cache={'hit' if shared_cache_hit else 'miss'})..."
             )
         )
-        with CliStatus(
+        with gs_reporter.prep_stage(
+            shared_grm_load_msg.rstrip("."),
+            kind="indeterminate",
+        ), CliStatus(
             shared_grm_load_msg,
-            enabled=use_spinner,
+            enabled=False,
             force_animate=True,
         ) as task:
             try:
@@ -23433,10 +24478,7 @@ def _run_gs_pipeline_impl_body(
                     else failed_status_text("Prebuilding shared additive GBLUP full GRM")
                 )
                 raise
-            if str(shared_additive_gblup_cache.storage) != "memmap-cache-miss":
-                task.close()
-            else:
-                task.complete(finished_status_text("Prebuilding shared additive GBLUP full GRM"))
+            task.close()
         if bool(debug_mode):
             logger.info(
                 "[GS-DEBUG] shared additive GBLUP full-GRM ready "
@@ -23484,28 +24526,44 @@ def _run_gs_pipeline_impl_body(
             backend_tags.append("unknown")
         if geno_ml_raw is not None and packed_lmm_ctx is not None:
             backend_tags.append("ml-dense-preload")
-        report_logger.info("")
-        _emit_report_block(report_logger, "Input Summary")
-        _emit_report_kv(
-            report_logger,
-            "Genotype Loaded",
-            f"n={int(len(samples))} | nSNP={int(loaded_marker_count)} | backend={' | '.join(backend_tags)}",
+        gs_reporter.prep(
+            f"Loaded phenotype: {psrc} (n={int(pheno.shape[0]):,}, traits={int(pheno.shape[1])})"
         )
-        _emit_report_kv(
-            report_logger,
-            "Phenotypes Loaded",
-            f"n={int(pheno.shape[0])} | traits={int(pheno.shape[1])}",
+        gs_reporter.prep(
+            f"Loaded genotype: {gsrc} (n={int(len(samples)):,}, "
+            f"SNPs={format_compact_snp_count(int(loaded_marker_count))})",
+            detail=f"n={int(len(samples))} | nSNP={int(loaded_marker_count)} | backend={' | '.join(backend_tags)}",
         )
-        _emit_report_kv(
-            report_logger,
-            "Trait Plan",
-            f"{int(pheno.shape[1])} traits | models={_format_gs_models_executed(methods)}",
-        )
-        _emit_report_kv(
-            report_logger,
-            "Resource Note",
-            "Final resource block records process-level peak RSS and, on macOS, peak footprint.",
-        )
+        if ibd_mode:
+            gs_reporter.prep(f"Prepared haplotype-IBD GRM (n={int(len(samples)):,})")
+        elif shared_additive_gblup_cache is not None:
+            gs_reporter.prep(
+                f"Prepared shared additive GRM (n={int(shared_additive_gblup_cache.n_samples):,}, "
+                f"m={int(shared_additive_gblup_cache.n_markers):,})"
+            )
+    gs_reporter.total_tasks = max(1, int(pheno.shape[1]) * int(len(methods)))
+    gs_reporter.set_table_subtitle(_format_gs_task_subtitle(int(pheno.shape[1]), int(len(methods))))
+    _hint_snps: list[int] = []
+    try:
+        if shared_additive_gblup_cache is not None and int(shared_additive_gblup_cache.n_markers) > 0:
+            _hint_snps.append(int(shared_additive_gblup_cache.n_markers))
+        elif packed_ctx is not None:
+            _hint_snps.append(int(_packed_ctx_active_rows(packed_ctx)))
+        elif geno is not None:
+            _hint_snps.append(int(geno.shape[0]))
+    except Exception:
+        pass
+    gs_reporter.set_column_hints(
+        {
+            "trait": [str(c) for c in pheno.columns],
+            "model": [_method_display_name(str(m)) for m in methods],
+            "fold": (["Fold 10", "Final"] if _gs_cv_enabled else []),
+            "n_train": [int(pheno.shape[0])],
+            "n_predict": [int(pheno.shape[0])],
+            "snps": _hint_snps,
+        }
+    )
+    gs_reporter.begin_tasks()
     gs_summary_rows: list[dict[str, typing.Any]] = []
     saved_result_paths: list[str] = []
     exported_model_artifacts: list[dict[str, typing.Any]] = []
@@ -24227,19 +25285,20 @@ def _run_gs_pipeline_impl_body(
                 else max(40, min(60, _terminal_columns()))
             ),
         )
-        gs_output.emit_trait_header(
-            terminal_logger if terminal_rich else logger,
-            trait_name=str(trait_name),
-            train_size=int(np.sum(trainmask)),
-            test_size=int(np.sum(testmask)),
-            eff_snp=int(eff_snp),
-            sep_width=int(sep_w),
-            debug_mode=bool(debug_mode),
-            gblup_backend_label=gblup_backend_label,
-            gblup_backend_n=gblup_backend_n,
-            gblup_backend_m=gblup_backend_m,
-            tty_style=bool(terminal_rich),
-        )
+        if gs_reporter is None:
+            gs_output.emit_trait_header(
+                terminal_logger if terminal_rich else logger,
+                trait_name=str(trait_name),
+                train_size=int(np.sum(trainmask)),
+                test_size=int(np.sum(testmask)),
+                eff_snp=int(eff_snp),
+                sep_width=int(sep_w),
+                debug_mode=bool(debug_mode),
+                gblup_backend_label=gblup_backend_label,
+                gblup_backend_n=gblup_backend_n,
+                gblup_backend_m=gblup_backend_m,
+                tty_style=bool(terminal_rich),
+            )
         bundle_mode = bool(
             model_mode
             and (loaded_bundle_payload is not None)
@@ -24262,16 +25321,17 @@ def _run_gs_pipeline_impl_body(
                 continue
             trait_methods = [sel_from_bundle]
 
-        _emit_gs_trait_header(
-            logger,
-            trait_name=str(trait_name),
-            train_size=int(np.sum(trainmask)),
-            test_size=int(np.sum(testmask)),
-            methods=trait_methods,
-            cv_enabled=bool(cv_enabled),
-            model_mode=bool(model_mode),
-            top_enabled=bool(top_enabled),
-        )
+        if gs_reporter is None:
+            _emit_gs_trait_header(
+                logger,
+                trait_name=str(trait_name),
+                train_size=int(np.sum(trainmask)),
+                test_size=int(np.sum(testmask)),
+                methods=trait_methods,
+                cv_enabled=bool(cv_enabled),
+                model_mode=bool(model_mode),
+                top_enabled=bool(top_enabled),
+            )
         method_display_map = {str(m): _method_display_name(str(m)) for m in trait_methods}
         trait_file_stem = trait_file_stem_map[str(trait_name)]
         out_tsv = f"{outprefix}.{trait_file_stem}.gebv.tsv"
@@ -25123,15 +26183,27 @@ def _run_gs_pipeline_impl_body(
             _raw_cv_sec = float(res_obj.get("elapsed_cv_sec", np.nan))
             _raw_fit_sec = float(res_obj.get("elapsed_fit_sec", np.nan))
             _raw_pred_sec = float(res_obj.get("elapsed_predict_sec", np.nan))
+            _cv_stats_shared = _compute_gs_cv_stats(
+                res_obj,
+                fold_meta_by_id=res_obj.get("__cv_fold_meta"),
+            )
             _summary_entry: dict[str, typing.Any] = {
                 "method_display": str(m_disp),
                 "cv_mode": str(res_obj.get("cv_mode", "train_cv")),
+                "n_train": int(np.sum(trainmask)),
+                "n_predict": int(expected_test_n),
                 "shared_solve": bool(_is_shared_any),
                 "elapsed_total_sec": (None if _is_multi_trait_shared else _raw_total_sec),
                 "elapsed_cv_sec": (None if _is_shared_cv_sum else _raw_cv_sec),
                 "elapsed_fit_sec": (None if _is_shared_fit_sum else _raw_fit_sec),
                 "elapsed_predict_sec": (None if _is_shared_fit_sum else _raw_pred_sec),
                 "pve_final": float(res_obj.get("pve_final", np.nan)),
+                "cv_summary": {
+                    "n_folds": _cv_stats_shared["n_folds"],
+                    "fold_mean": _cv_stats_shared["fold_mean"],
+                    "fold_sd": _cv_stats_shared["fold_sd"],
+                    "oof": _cv_stats_shared["oof"],
+                },
                 "gblup_final_state": dict(
                     typing.cast(dict[str, typing.Any] | None, res_obj.get("gblup_final_state")) or {}
                 ),
@@ -25158,6 +26230,94 @@ def _run_gs_pipeline_impl_body(
                 _summary_entry["wave_id"] = _wave_sum.get("wave_id")
                 _summary_entry["wave_timing"] = _wave_sum
             trait_method_summary[str(trait_name)][str(m_key)] = _summary_entry
+            if gs_reporter is not None and not bool(res_obj.get("__reporter_recorded", False)):
+                _fm_cv = _cv_stats_shared["fold_mean"]
+                _pve_m = _gs_finite_or_none(res_obj.get("pve_final"))
+                _t_s = _gs_finite_or_none(res_obj.get("elapsed_total_sec"))
+                if _t_s is None:
+                    _parts = [
+                        _gs_finite_or_none(res_obj.get("elapsed_cv_sec")),
+                        _gs_finite_or_none(res_obj.get("elapsed_fit_sec")),
+                        _gs_finite_or_none(res_obj.get("elapsed_predict_sec")),
+                    ]
+                    _fparts = [p for p in _parts if p is not None and p >= 0.0]
+                    if _fparts:
+                        _t_s = float(sum(_fparts))
+                    else:
+                        _t_s = 0.0
+                _proc_rss_now = _get_live_process_rss_bytes()
+                _peak_rss_task = res_obj.get("__task_peak_rss_bytes")
+                if _proc_rss_now is not None and _proc_rss_now > 0:
+                    if _peak_rss_task is None or int(_proc_rss_now) > int(_peak_rss_task):
+                        _peak_rss_task = int(_proc_rss_now)
+                _task_label = f"{trait_name} / {m_disp}"
+                if expected_test_n > 0 and str(out_tsv).strip():
+                    gs_reporter.artifacts.add(str(out_tsv), "GEBV", task=_task_label)
+                if model_out_export is not None and str(model_out_export).strip():
+                    gs_reporter.artifacts.add(str(model_out_export), "Model", task=_task_label)
+                if (
+                    effect_out_export is not None
+                    and str(effect_out_export).strip()
+                    and str(effect_out_export).strip() != str(model_out_export or "").strip()
+                ):
+                    gs_reporter.artifacts.add(str(effect_out_export), "Effect", task=_task_label)
+                _task_arts_list = gs_reporter.artifacts.for_task(_task_label)
+                _gs_sections = _build_gs_task_diagnostic_sections(
+                    trait=str(trait_name),
+                    model=m_disp,
+                    n_train=int(np.sum(trainmask)),
+                    n_predict=int(expected_test_n),
+                    snps=int(eff_snp),
+                    cv_mode=str(res_obj.get("cv_mode", "train_cv")),
+                    seed=(int(args.seed) if getattr(args, "seed", None) is not None else None),
+                    cv_stats=_cv_stats_shared,
+                    res_obj=res_obj,
+                    detail_rows=detail_rows_safe,
+                    task_peak_rss_bytes=_peak_rss_task,
+                    artifacts=(),
+                    n_models_in_run=len(trait_methods),
+                )
+                _fold_subrows = _build_gs_cv_fold_subrows(
+                    trait_name=str(trait_name),
+                    model_disp=m_disp,
+                    eff_snp=int(eff_snp),
+                    cv_stats=_cv_stats_shared,
+                    fold_meta_by_id=res_obj.get("__cv_fold_meta"),
+                )
+                _task_metrics = {
+                    "trait": str(trait_name),
+                    "model": m_disp,
+                    "fold": ("Final" if _fold_subrows else None),
+                    "n_train": int(np.sum(trainmask)),
+                    "n_predict": int(expected_test_n),
+                    "snps": int(eff_snp),
+                    "pearson": _fm_cv.get("pearson"),
+                    "rmse": _fm_cv.get("rmse"),
+                    "r2": _fm_cv.get("r2"),
+                    "pve": _pve_m,
+                    "time_s": float(max(_t_s, 0.0)),
+                    "rss_bytes": _peak_rss_task,
+                }
+                _active_task_rep = res_obj.pop("__active_task_reporter", None)
+                if _active_task_rep is not None:
+                    for _sr in _fold_subrows:
+                        _active_task_rep.emit_subrow(**_sr)
+                    _active_task_rep.result(**_task_metrics)
+                    for _sec in _gs_sections:
+                        _active_task_rep.diagnostic_section(_sec.title, _sec.fields)
+                    for _ak, _ap in _task_arts_list:
+                        _active_task_rep.artifact(_ap, _ak)
+                else:
+                    gs_reporter.record_task(
+                        name=_task_label,
+                        status="SUCCESS",
+                        elapsed_s=float(max(_t_s, 0.0)),
+                        metrics=_task_metrics,
+                        subrows=_fold_subrows,
+                        artifacts=(_task_arts_list if _task_arts_list else None),
+                        diagnostic_sections=_gs_sections,
+                    )
+                res_obj["__reporter_recorded"] = True
 
         method_train_sample_idx = np.ascontiguousarray(train_sample_idx, dtype=np.int64)
         method_test_sample_idx = np.ascontiguousarray(test_sample_idx, dtype=np.int64)
@@ -25375,6 +26535,7 @@ def _run_gs_pipeline_impl_body(
                 on_method_complete=_emit_method_block_and_artifacts,
                 progress_logger=logger,
                 progress_trait=str(trait_name),
+                progress_snps=int(eff_snp),
             )
         if _GS_DEBUG_STAGE:
             logger.info(
@@ -25646,22 +26807,6 @@ def _run_gs_pipeline_impl_body(
                 method_display_map=method_display_map,
             )
             saved_result_paths.extend(cv_fold_paths)
-            gs_output.emit_cv_fold_table(
-                (_stream_only_logger if len(_stream_only_logger.handlers) > 0 else logger),
-                all_rows=all_rows,
-                method_result_map=typing.cast(dict[str, dict[str, typing.Any]], method_result_map),
-                method_display_map=method_display_map,
-                sep_width=int(sep_w),
-            )
-            if len(_file_only_logger.handlers) > 0:
-                gs_output.emit_cv_fold_table(
-                    _file_only_logger,
-                    all_rows=all_rows,
-                    method_result_map=typing.cast(dict[str, dict[str, typing.Any]], method_result_map),
-                    method_display_map=method_display_map,
-                    extended_metrics=True,
-                    section_title="Detailed CV fold metrics (log only)",
-                )
         else:
             _cleanup_stale_cv_fold_gebv_tables(
                 gs_model_dir=gs_model_dir,
@@ -25715,10 +26860,30 @@ def _run_gs_pipeline_impl_body(
                     pve_val = float("nan")
             except Exception:
                 pve_val = float("nan")
+            model_disp = str(method_display_map.get(str(m), str(m)))
+            rmse_val = (
+                math.sqrt(mse_mean)
+                if (np.isfinite(mse_mean) and mse_mean >= 0.0)
+                else None
+            )
+            task_elapsed_s = _gs_finite_or_none(res.get("elapsed_total_sec"))
+            if task_elapsed_s is None:
+                parts = [
+                    _gs_finite_or_none(res.get("elapsed_cv_sec")),
+                    _gs_finite_or_none(res.get("elapsed_fit_sec")),
+                    _gs_finite_or_none(res.get("elapsed_predict_sec")),
+                ]
+                finite_parts = [p for p in parts if p is not None and p >= 0.0]
+                if finite_parts:
+                    task_elapsed_s = float(sum(finite_parts))
+                elif np.isfinite(elapsed_mean) and len(fold_rows) > 0:
+                    task_elapsed_s = float(elapsed_mean * len(fold_rows))
+                else:
+                    task_elapsed_s = 0.0
             gs_summary_rows.append(
                 {
                     "trait": str(trait_name),
-                    "model": str(method_display_map.get(str(m), str(m))),
+                    "model": model_disp,
                     "cv_mode": str(res.get("cv_mode", "train_cv")),
                     "n_train": int(np.sum(trainmask)),
                     "n_test": int(expected_test_n),
@@ -25731,18 +26896,72 @@ def _run_gs_pipeline_impl_body(
                     "time_cv_mean_sec": elapsed_mean,
                 }
             )
-        if cv_splits is not None:
-            logger.info(f"-"*60)
+            proc_cur_rss = _get_live_process_rss_bytes()
+            _peak_rss_fb = res.get("__task_peak_rss_bytes")
+            if proc_cur_rss is not None and proc_cur_rss > 0:
+                if _peak_rss_fb is None or int(proc_cur_rss) > int(_peak_rss_fb):
+                    _peak_rss_fb = int(proc_cur_rss)
+            if not bool(res.get("__reporter_recorded", False)):
+                _cv_stats_fb = _compute_gs_cv_stats(
+                    res,
+                    fold_meta_by_id=res.get("__cv_fold_meta"),
+                )
+                _fm_fb = _cv_stats_fb["fold_mean"]
+                _gs_sections_fb = _build_gs_task_diagnostic_sections(
+                    trait=str(trait_name),
+                    model=model_disp,
+                    n_train=int(np.sum(trainmask)),
+                    n_predict=int(expected_test_n),
+                    snps=int(eff_snp),
+                    cv_mode=str(res.get("cv_mode", "train_cv")),
+                    seed=(int(args.seed) if getattr(args, "seed", None) is not None else None),
+                    cv_stats=_cv_stats_fb,
+                    res_obj=res,
+                    detail_rows=[],
+                    task_peak_rss_bytes=_peak_rss_fb,
+                    n_models_in_run=len(trait_methods),
+                )
+                _fold_subrows_fb = _build_gs_cv_fold_subrows(
+                    trait_name=str(trait_name),
+                    model_disp=model_disp,
+                    eff_snp=int(eff_snp),
+                    cv_stats=_cv_stats_fb,
+                    fold_meta_by_id=res.get("__cv_fold_meta"),
+                )
+                gs_reporter.record_task(
+                    name=f"{trait_name} / {model_disp}",
+                    status="SUCCESS",
+                    elapsed_s=float(max(task_elapsed_s, 0.0)),
+                    metrics={
+                        "trait": str(trait_name),
+                        "model": model_disp,
+                        "fold": ("Final" if _fold_subrows_fb else None),
+                        "n_train": int(np.sum(trainmask)),
+                        "n_predict": int(expected_test_n),
+                        "snps": int(eff_snp),
+                        "pearson": _fm_fb.get("pearson"),
+                        "rmse": _fm_fb.get("rmse"),
+                        "r2": _fm_fb.get("r2"),
+                        "pve": _gs_finite_or_none(pve_val),
+                        "time_s": float(max(task_elapsed_s, 0.0)),
+                        "rss_bytes": _peak_rss_fb,
+                    },
+                    subrows=_fold_subrows_fb,
+                    diagnostic_sections=_gs_sections_fb,
+                )
+                res["__reporter_recorded"] = True
+        if cv_splits is not None and len(trait_methods) > 1:
             selected_cv_model_key = gs_output.select_cv_best_model(
                 all_rows=all_rows,
                 method_order={str(m): i for i, m in enumerate(trait_methods)},
             )
             if selected_cv_model_key is not None and str(selected_cv_model_key).strip() != "":
-                logger.info(
-                    "Selected model: %s",
-                    method_display_map.get(str(selected_cv_model_key), str(selected_cv_model_key)),
-                )
-        # log_success(logger, f"Saved predictions to {format_path_for_display(out_tsv)}")
+                _sel_disp = method_display_map.get(str(selected_cv_model_key), str(selected_cv_model_key))
+                if gs_reporter is not None:
+                    gs_reporter.log_info(f"Model selection ({trait_name}): {_sel_disp} (best CV-r)")
+                else:
+                    _log_file_only("-" * 60)
+                    _log_file_only(f"Selected model: {_sel_disp}")
         trait_post_sec = max(float(time.time() - t_trait), 0.0)
         seen_wave_ids: set[int] = set()
         wave_share_sec = 0.0
@@ -25760,14 +26979,23 @@ def _run_gs_pipeline_impl_body(
             if np.isfinite(_wtot) and _wtot > 0.0 and _wtr > 0:
                 seen_wave_ids.add(_wid)
                 wave_share_sec += _wtot / float(_wtr)
-        if wave_share_sec > 0.0:
-            log_success(
-                logger,
-                f"Trait {trait_name} finished in {(trait_post_sec + wave_share_sec):.2f} secs "
-                f"(local {trait_post_sec:.2f}s + shared wave {wave_share_sec:.2f}s)",
-            )
-        else:
-            log_success(logger, f"Trait {trait_name} finished in {trait_post_sec:.2f} secs")
+        if gs_reporter is None:
+            if wave_share_sec > 0.0:
+                _log_file_only(
+                    f"Trait {trait_name} finished in {(trait_post_sec + wave_share_sec):.2f} secs "
+                    f"(local {trait_post_sec:.2f}s + shared wave {wave_share_sec:.2f}s)"
+                )
+            else:
+                _log_file_only(f"Trait {trait_name} finished in {trait_post_sec:.2f} secs")
+        train_snp = None
+        test_snp = None
+        train_snp_add = None
+        test_snp_add = None
+        train_snp_ml = None
+        test_snp_ml = None
+        method_results = []
+        method_result_map = {}
+        gc.collect()
         if str(trait_name) in shared_additive_gblup_pending_traits:
             shared_additive_gblup_pending_traits.discard(str(trait_name))
             if shared_additive_gblup_cache is not None:
@@ -26093,7 +27321,7 @@ def _run_gs_pipeline_impl_body(
         "created_at_local": time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(run_finished_unix)),
         "started_at_unix": float(run_started_unix),
         "started_at_local": time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(run_started_unix)),
-        "elapsed_sec": float(max(run_finished_unix - t_start, 0.0)),
+        "elapsed_sec": float(max(time.perf_counter() - t_start, 0.0)),
         "prefix": str(args.prefix),
         "output_dir": str(args.out),
         "outprefix": str(outprefix),
@@ -26128,30 +27356,23 @@ def _run_gs_pipeline_impl_body(
         with open(summary_out, "w", encoding="utf-8") as sfh:
             json.dump(_json_safe(summary_payload), sfh, indent=2, ensure_ascii=False)
         saved_result_paths = list(result_files_for_summary)
-        # log_success(logger, f"Saved GS summary to {format_path_for_display(summary_out)}")
     except Exception as ex:
         logger.warning(f"Failed to write GS summary.json: {ex}")
     saved_result_paths = _order_gs_saved_result_paths([str(x) for x in saved_result_paths])
-    _emit_gs_resource_report(logger, resource_metrics)
     effective_log_path = str(get_log_path(logger) or log_path or "").strip()
-    output_display_entries = _summarize_gs_output_entries(
+    gs_reporter.log_path = effective_log_path if (bool(log) and effective_log_path) else None
+    for _art_kind, _art_path in _gs_classify_result_artifacts(
         saved_result_paths,
-        model_dir=str(gs_model_dir),
-        log_path=effective_log_path,
+        log_path="",
+    ):
+        gs_reporter.artifacts.add(_art_path, _art_kind)
+    gs_reporter.finish(
+        status="SUCCESS",
+        extra_stats=_gs_build_extra_stats_for_reporter(
+            resource_metrics, reporter=gs_reporter
+        ),
     )
-    if len(output_display_entries) > 0:
-        report_logger.info("")
-        _emit_report_block(report_logger, "Outputs Generated")
-        for entry in output_display_entries:
-            report_logger.info(f"  * {entry}")
-        if _gs_terminal_rich(logger):
-            saved_body = "\n".join(f"  {entry}" for entry in output_display_entries)
-            print_success(f"\nResults saved:\n{saved_body}", force_color=True)
-    _emit_gs_finished_lines(
-        logger,
-        elapsed_sec=float(max(time.time() - t_start, 0.0)),
-        finished_unix=float(time.time()),
-    )
+    elapsed_total_s = float(max(time.perf_counter() - t_start, 0.0))
     if bool(return_result):
         return {
             "status": "done",
@@ -26160,10 +27381,10 @@ def _run_gs_pipeline_impl_body(
             "outprefix": str(outprefix),
             "model_dir": str(gs_model_dir),
             "summary_json": str(summary_out),
-            "log_file": str(log_path),
+            "log_file": str(effective_log_path),
             "summary_rows": [dict(x) for x in gs_summary_rows],
             "result_files": [str(x) for x in saved_result_paths],
-            "elapsed_sec": float(max(time.time() - t_start, 0.0)),
+            "elapsed_sec": elapsed_total_s,
             "traits": [str(x) for x in trait_order],
             "methods": [str(_method_display_name(str(x))) for x in methods],
             "resource": dict(resource_metrics),
@@ -26179,16 +27400,22 @@ def _run_gs_pipeline(
 ) -> typing.Optional[dict[str, typing.Any]]:
     if args is None:
         args = parse_args(argv)
-    t_start = time.time()
+    from janusx import consume_cli_start_time
+
+    t_start, run_started_at = consume_cli_start_time()
+    runlog_context: dict[str, typing.Any] = {}
     try:
         return _run_gs_pipeline_impl(
             args=args,
             argv=argv,
             log=log,
             return_result=return_result,
+            _run_start_ts=t_start,
+            _started_at=run_started_at,
+            _runlog_context=runlog_context,
         )
     except KeyboardInterrupt:
-        run_status = "failed"
+        run_status = "cancelled"
         run_error = "Interrupted by user (Ctrl+C)."
         exc: Exception | None = None
     except Exception as e:
@@ -26199,53 +27426,88 @@ def _run_gs_pipeline(
     gfile = ""
     outprefix = ""
     gs_model_dir = ""
-    log_path = ""
+    log_path = str(runlog_context.get("log_path", "") or "")
     try:
-        gfile, outprefix, gs_model_dir, log_path = _resolve_gs_pipeline_paths(args)
+        gfile, outprefix, gs_model_dir, resolved_log_path = _resolve_gs_pipeline_paths(args)
+        if not log_path:
+            log_path = str(resolved_log_path)
     except Exception:
         pass
 
-    logger: logging.Logger = logging.getLogger(__name__)
-    if bool(log) and log_path.strip() != "":
+    logger: logging.Logger = runlog_context.get("logger") or logging.getLogger(__name__)
+    active_reporter: RunReporter | None = runlog_context.get("reporter")
+    if active_reporter is None and bool(log) and log_path.strip() != "":
         try:
             out_dir = str(getattr(args, "out", ".") or ".")
             os.makedirs(out_dir, 0o755, exist_ok=True)
             if gs_model_dir.strip() != "":
                 os.makedirs(gs_model_dir, 0o755, exist_ok=True)
             logger = setup_logging(log_path)
+            log_path = str(get_log_path(logger) or log_path)
         except Exception:
             logger = logging.getLogger(__name__)
 
     if exc is None:
-        logger.info("Interrupted by user (Ctrl+C).")
+        _emit_to_file_handlers(logger, logging.INFO, "Interrupted by user (Ctrl+C).")
         if os.name == "nt":
             try:
-                logger.info("Terminating all GS workers immediately on Windows.")
+                _emit_to_file_handlers(
+                    logger, logging.INFO, "Terminating all GS workers immediately on Windows."
+                )
             except Exception:
                 pass
-            try:
-                from janusx.script._common.log import finalize_logging
-
-                finalize_logging(success=False)
-            except Exception:
-                pass
-            try:
-                logging.shutdown()
-            finally:
-                os._exit(130)
     else:
-        logger.exception(f"Error in JanusX GS pipeline: {exc}")
+        report_lg = runlog_context.get("report_logger") or logger
+        report_lg.exception(f"Error in JanusX GS pipeline: {exc}")
 
     resource_metrics = _collect_gs_resource_metrics()
     try:
-        _emit_gs_resource_report(logger, resource_metrics)
-        _emit_gs_finished_lines(
-            logger,
-            elapsed_sec=float(max(time.time() - t_start, 0.0)),
-            finished_unix=float(time.time()),
-        )
+        if active_reporter is None:
+            active_reporter = RunReporter(
+                module="GS",
+                logger=logger,
+                log_logger=logger,
+                columns=_build_gs_report_columns(
+                    cv_enabled=bool(
+                        getattr(args, "cv", None) is not None
+                        and int(getattr(args, "cv", 0) or 0) > 1
+                    )
+                ),
+                output_dir=str(getattr(args, "out", ".") or "."),
+                output_prefix=(os.path.basename(str(outprefix)) if outprefix else None),
+                show_artifacts_in_results=True,
+                progress_mode=getattr(args, "progress", None),
+                verbose=bool(getattr(args, "verbose", False)),
+                log_path=str(log_path) if bool(log) and log_path else None,
+                run_start_ts=t_start,
+                started_at=run_started_at,
+            )
+        if not getattr(active_reporter, "_finished", False):
+            active_reporter.finish(
+                status=("CANCELLED" if exc is None else "FAILED"),
+                extra_stats=_gs_build_extra_stats_for_reporter(
+                    resource_metrics, reporter=active_reporter
+                ),
+                error=(None if exc is None else str(run_error)),
+            )
     except Exception:
         pass
+    for _h in list(getattr(logger, "handlers", [])):  # flush before exit
+        try:
+            _h.flush()
+        except Exception:
+            pass
+    if exc is None and os.name == "nt":
+        try:
+            from janusx.script._common.log import finalize_logging
+
+            finalize_logging(success=False)
+        except Exception:
+            pass
+        try:
+            logging.shutdown()
+        finally:
+            os._exit(130)
 
     if bool(return_result):
         return {
@@ -26262,7 +27524,7 @@ def _run_gs_pipeline(
             "log_file": str(log_path),
             "summary_rows": [],
             "result_files": [],
-            "elapsed_sec": float(max(time.time() - t_start, 0.0)),
+            "elapsed_sec": float(max(time.perf_counter() - t_start, 0.0)),
             "traits": [],
             "methods": [],
             "resource": dict(resource_metrics),

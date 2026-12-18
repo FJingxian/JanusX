@@ -59,6 +59,7 @@ from shutil import get_terminal_size
 from datetime import datetime
 from typing import Any, Iterator, Union, Optional, Callable, Sequence
 import uuid
+import contextlib
 from contextlib import contextmanager
 
 # ---- Matplotlib backend configuration (non-interactive, server-safe) ----
@@ -99,6 +100,7 @@ from janusx.script._common.log import (
     setup_logging,
 )
 from janusx.script._common.config_render import (
+    ConfigField,
     emit_cli_config_and_log,
     emit_command_to_log,
     emit_report_banner as _common_emit_report_banner,
@@ -110,6 +112,18 @@ from janusx.script._common.config_render import (
     set_verbose_debug,
     should_display_device,
     should_display_vram,
+)
+from janusx import consume_cli_start_time
+from janusx.script._common.reporting import (
+    BYTES_PER_GIB,
+    Column,
+    DiagnosticSection,
+    RunReporter,
+    build_rss_stats,
+    bytes_to_gib,
+    canonical_model_name,
+    get_process_rss_bytes,
+    normalize_task_status,
 )
 from janusx.script._common.cli_args import (
     add_common_covariate_file_or_site_arg,
@@ -839,7 +853,7 @@ def _emit_report_kv(logger: logging.Logger, key: str, value: object, *, key_widt
 
 
 def _normalize_gwas_model_name(model_name: object) -> str:
-    return str(model_name or "").strip()
+    return canonical_model_name(model_name)
 
 
 def _gwas_splmm_run_configs(args) -> list[dict[str, object]]:
@@ -862,25 +876,29 @@ def _format_gwas_models_executed(args, *, show_device_candidate: bool = False) -
     _ = show_device_candidate
     models: list[str] = []
     if bool(args.lm):
-        models.append("LM")
+        models.append(canonical_model_name("lm"))
     if bool(args.lmm):
-        models.append("LMM")
+        models.append(canonical_model_name("lmm"))
     if bool(getattr(args, "lmm2", False)):
-        models.append("LMM2")
+        models.append(canonical_model_name("lmm2"))
     if bool(args.fvlmm):
-        models.append("FvLMM")
+        models.append(canonical_model_name("fvlmm"))
     for splmm_cfg in _gwas_splmm_run_configs(args):
-        label = str(splmm_cfg.get("model_label", "")).strip()
+        label = _normalize_gwas_model_name(splmm_cfg.get("model_label", ""))
         if label != "":
             models.append(label)
-    if bool(args.farmcpu):
-        models.append("FarmCPU")
     if bool(args.algwas):
-        models.append("ALGWAS")
+        models.append(canonical_model_name("algwas"))
     if _gwas_mflmm_requested(args):
         from janusx.assoc.workflow_model_mflmm import parse_mflmm_region_spec
         _, _, mflmm_label = parse_mflmm_region_spec(getattr(args, "mflmm", None))
-        models.append("MFLMM" if mflmm_label == "Global" else f"MFLMM({mflmm_label})")
+        models.append(
+            canonical_model_name("mflmm")
+            if mflmm_label == "Global"
+            else f"{canonical_model_name('mflmm')}({mflmm_label})"
+        )
+    if bool(args.farmcpu):
+        models.append(canonical_model_name("farmcpu"))
     return ", ".join(models) if len(models) > 0 else "None"
 
 
@@ -926,6 +944,82 @@ def _format_gwas_grm_status(grm, grm_arg: object) -> str:
     else:
         src = "Reused"
     return f"{shape_text} ({src})"
+
+
+def _format_gwas_grm_option_display(grm_opt: object) -> str:
+    """Format GRM option with actual method name rather than internal numeric code."""
+    raw = str(grm_opt or "").strip()
+    if raw == "1":
+        return "Centered GRM"
+    if raw == "2":
+        return "Standardized GRM"
+    return _display_filename(grm_opt)
+
+
+def _flush_gwas_preconfig_successes(
+    logger: logging.Logger,
+    pending: list[str],
+    *,
+    terminal_rich: bool = False,
+) -> None:
+    if len(pending) <= 0:
+        return
+    items = list(pending)
+    pending.clear()
+    _rep = getattr(logger, "_janusx_run_reporter", None)
+    for msg in items:
+        if _rep is not None:
+            _rep.prep(msg)
+        else:
+            _rich_success(logger, msg, use_spinner=bool(terminal_rich))
+
+
+def _gwas_complete_prep(
+    logger: Optional[logging.Logger],
+    task: Optional[CliStatus],
+    message: str,
+    *,
+    elapsed_s: Optional[float] = None,
+    detail: Optional[str] = None,
+    log_message: Optional[str] = None,
+    fallback_msg: Optional[str] = None,
+    use_spinner: bool = False,
+) -> None:
+    """Route preparation completion through RunReporter.prep() when active."""
+    reporter: Optional[RunReporter] = (
+        getattr(logger, "_janusx_run_reporter", None) if logger is not None else None
+    )
+    if reporter is not None:
+        task_elapsed = task.clear() if task is not None else None
+        dt = elapsed_s if elapsed_s is not None else task_elapsed
+        text = f"{message} [{format_elapsed(dt)}]" if dt is not None else message
+        log_text = (
+            (f"{log_message} [{format_elapsed(dt)}]" if dt is not None else log_message)
+            if log_message
+            else None
+        )
+        reporter.prep(text, detail=detail, log_message=log_text)
+        return
+    if task is not None:
+        task.complete(fallback_msg or message)
+    elif logger is not None:
+        log_success(logger, fallback_msg or message, force_color=bool(use_spinner))
+
+
+def _gwas_prep_stage(
+    logger: Optional[logging.Logger],
+    name: str,
+    *,
+    kind: str = "indeterminate",
+    total: Optional[int] = None,
+):
+    """Return a public `StageReporter` for a long Preparation step when `RunReporter` is active."""
+    reporter: Optional[RunReporter] = (
+        getattr(logger, "_janusx_run_reporter", None) if logger is not None else None
+    )
+    if reporter is not None:
+        return reporter.prep_stage(name, kind=kind, total=total)
+    return contextlib.nullcontext(None)
 
 
 def _format_gwas_q_status(qmatrix) -> str:
@@ -1013,6 +1107,8 @@ def _format_gwas_thread_plan(
 
 def _section(logger:logging.Logger, title: str) -> None:
     """Emit a formatted log section header with a leading blank line."""
+    if getattr(logger, "_janusx_run_reporter", None) is not None:
+        return
     rule = "=" * _gwas_terminal_rule_width(_SECTION_WIDTH, logger=logger)
     logger.info("")
     logger.info(rule)
@@ -1022,6 +1118,8 @@ def _section(logger:logging.Logger, title: str) -> None:
 
 def _phase_split(logger: logging.Logger) -> None:
     """Visual separator between loading stage and compute stage."""
+    if getattr(logger, "_janusx_run_reporter", None) is not None:
+        return
     logger.info("-" * _gwas_terminal_rule_width(_SECTION_WIDTH, logger=logger))
 
 
@@ -1055,12 +1153,16 @@ def _flush_pending_gwas_overlap_line(
     if not line:
         return
     line_text = str(line)
-    stream_logger = _gwas_stream_logger(logger)
-    if bool(use_spinner) and _gwas_terminal_rich(logger) and stream_logger is not None:
-        _log_file_only(logger, logging.INFO, line_text)
-        stream_logger.info(line_text)
+    reporter = getattr(logger, "_janusx_run_reporter", None)
+    if reporter is not None:
+        reporter.prep_info(line_text)
     else:
-        _emit_plain_info_line(logger, line_text, use_spinner=bool(use_spinner))
+        stream_logger = _gwas_stream_logger(logger)
+        if bool(use_spinner) and _gwas_terminal_rich(logger) and stream_logger is not None:
+            _log_file_only(logger, logging.INFO, line_text)
+            stream_logger.info(line_text)
+        else:
+            _emit_plain_info_line(logger, line_text, use_spinner=bool(use_spinner))
     _set_pending_gwas_overlap_line(logger, None)
 
 
@@ -1139,6 +1241,484 @@ def _cleanup_gwas_result_tmp(tmp_tsv: str) -> None:
         pass
 
 
+_GWAS_REPORT_COLUMNS: tuple[Column, ...] = (
+    Column("trait", "Trait", align="left", fmt="str", min_width=10, max_width=24),
+    Column("model", "Model", align="left", fmt="str", min_width=7, max_width=14),
+    Column("n_indv", "N_Indv", align="right", fmt="int", min_width=7),
+    Column("n_snp", "SNPs", align="right", fmt="int", min_width=10),
+    Column("pve", "PVE", align="right", fmt=".3f", min_width=6, missing="—"),
+    Column("time_s", "Time", unit="s", align="right", fmt=".1f", min_width=7, agg="sum"),
+    Column("rss_bytes", "PeakRSS", unit="GiB", align="right", fmt="gib", min_width=12, agg="max"),
+)
+
+
+def _gwas_row_rss_bytes(row: dict[str, object]) -> Optional[int]:
+    """Extract canonical memory footprint in bytes (converting legacy GiB fields)."""
+    for bkey in ("peak_footprint_bytes", "peak_rss_bytes"):
+        raw = row.get(bkey)
+        if raw is not None:
+            try:
+                val = float(raw)
+                if np.isfinite(val) and val >= 0.0:
+                    return int(round(val))
+            except Exception:
+                pass
+    for gkey in ("peak_footprint_gb", "peak_rss_gb"):
+        raw = row.get(gkey)
+        if raw is not None:
+            try:
+                val = float(raw)
+                if np.isfinite(val) and val >= 0.0:
+                    return int(round(val * BYTES_PER_GIB))
+            except Exception:
+                pass
+    return None
+
+
+def _classify_gwas_artifact(path: str) -> str:
+    low = str(path).lower()
+    base = os.path.basename(low)
+    if low.endswith((".svg", ".png", ".pdf", ".jpg", ".jpeg")):
+        return "GWAS plot"
+    if base.endswith(".qtn") or ".qtn." in base or "pseudo" in base:
+        return "QTN table"
+    if low.endswith(".tsv") or low.endswith(".tsv.gz") or low.endswith(".txt"):
+        return "GWAS result"
+    if low.endswith(".json") or low.endswith(".npz"):
+        return "Model sidecar"
+    return "Output"
+
+
+def _build_gwas_task_diagnostics(row: dict[str, object], rss_bytes: Optional[int]) -> list[tuple[str, object]]:
+    diag: list[tuple[str, object]] = []
+    pve_raw = row.get("pve")
+    pve_se_raw = row.get("pve_se")
+    pve_val: Optional[float] = None
+    if pve_raw is not None:
+        try:
+            tmp = float(pve_raw)
+            if np.isfinite(tmp):
+                pve_val = tmp
+        except Exception:
+            pve_val = None
+    if pve_val is not None:
+        pve_str = f"{pve_val:.4f}"
+        if pve_se_raw is not None:
+            try:
+                se_val = float(pve_se_raw)
+                if np.isfinite(se_val):
+                    pve_str = f"{pve_val:.4f} ± {se_val:.4f} (SE)"
+            except Exception:
+                pass
+        diag.append(("PVE (pheno-scale)", pve_str))
+    else:
+        diag.append(("PVE (pheno-scale)", "NA"))
+
+    for k, label in (
+        ("input_snp", "SNPs Input"),
+        ("scanned_snp", "SNPs Scanned"),
+        ("eff_snp", "SNPs Tested"),
+        ("output_snp", "SNPs Written"),
+    ):
+        if row.get(k) is not None:
+            try:
+                diag.append((label, f"{int(row[k]):,}"))
+            except Exception:
+                pass
+
+    if row.get("n_qtn") is not None:
+        try:
+            diag.append(("QTNs", str(int(row["n_qtn"]))))
+        except Exception:
+            pass
+    if row.get("n_iter") is not None:
+        try:
+            n_it = int(row["n_iter"])
+            max_it = row.get("max_iter")
+            if max_it is not None:
+                diag.append(("Iterations", f"{n_it}/{int(max_it)}"))
+            else:
+                diag.append(("Iterations", str(n_it)))
+        except Exception:
+            pass
+    if row.get("stop_reason"):
+        diag.append(("Stop Reason", str(row["stop_reason"])))
+
+    substage_parts: list[str] = []
+    for k, label in (
+        ("evd_time_s", "EVD"),
+        ("null_time_s", "Null"),
+        ("splmm_prepare_wall_s", "Prepare"),
+        ("splmm_scan_s", "Scan"),
+        ("scan_time_s", "Scan"),
+        ("stage1_time_s", "Stage1"),
+        ("stage2_time_s", "Stage2"),
+        ("viz_time_s", "Plot"),
+    ):
+        val = row.get(k)
+        if val is not None:
+            try:
+                fv = float(val)
+                if np.isfinite(fv) and fv > 0.0:
+                    substage_parts.append(f"{label}={fv:.2f}s")
+            except Exception:
+                pass
+    if substage_parts:
+        diag.append(("Stage Timing", ", ".join(substage_parts)))
+    else:
+        gwas_t = row.get("gwas_time_s")
+        if gwas_t is not None:
+            try:
+                fv = float(gwas_t)
+                if np.isfinite(fv) and fv > 0.0:
+                    diag.append(("Stage Timing", f"GWAS={fv:.2f}s"))
+            except Exception:
+                pass
+
+    avg_cpu = row.get("avg_cpu")
+    if avg_cpu is not None:
+        try:
+            fc = float(avg_cpu)
+            if np.isfinite(fc):
+                diag.append(("Avg CPU (all-core)", f"{fc:.1f}%"))
+        except Exception:
+            pass
+    rss_gib = bytes_to_gib(rss_bytes)
+    if rss_gib is not None:
+        diag.append(("Task Sampled Peak RSS", f"{rss_gib:.2f} GiB"))
+    return diag
+
+
+def _build_gwas_task_diagnostic_sections(
+    row: dict[str, object],
+    rss_bytes: Optional[int],
+) -> list[DiagnosticSection]:
+    """Build structured `.log` diagnostic sections directly from computed row variables."""
+    def _finite_float(val: object) -> Optional[float]:
+        if val is None:
+            return None
+        try:
+            fv = float(val)
+            return fv if np.isfinite(fv) else None
+        except Exception:
+            return None
+
+    def _int_val(val: object) -> Optional[int]:
+        if val is None:
+            return None
+        try:
+            return int(val)
+        except Exception:
+            return None
+
+    sections: list[DiagnosticSection] = []
+
+    # 1. Null Model (strict statistical semantics verified against underlying model math)
+    null_fields: list[tuple[str, object]] = []
+    pve_val = _finite_float(row.get("pve"))
+    pve_se = _finite_float(row.get("pve_se"))
+    pve_p = _finite_float(row.get("pve_p"))
+    if pve_val is not None:
+        pve_str = f"{pve_val:.4f}"
+        if pve_se is not None:
+            pve_str = f"{pve_val:.4f} ± {pve_se:.4f} (SE)"
+        if pve_p is not None:
+            pve_str = f"{pve_str} (p={pve_p:.3e})"
+        null_fields.append(("PVE (pheno-scale)", pve_str))
+    pve_raw_vc = _finite_float(row.get("pve_vc_ratio_raw"))
+    if pve_raw_vc is not None:
+        null_fields.append(("PVE (VC ratio, unscaled)", f"{pve_raw_vc:.4f}"))
+    sg2 = _finite_float(row.get("sigma_g2"))
+    if sg2 is None:
+        sg2 = _finite_float(row.get("vg"))
+    if sg2 is not None:
+        null_fields.append(("Sigma_g2 (Vg)", f"{sg2:.6g}"))
+    se2 = _finite_float(row.get("sigma_e2"))
+    if se2 is None:
+        se2 = _finite_float(row.get("ve"))
+    if se2 is not None:
+        null_fields.append(("Sigma_e2 (Ve)", f"{se2:.6g}"))
+    lbd_ve_vg = _finite_float(row.get("lambda_ve_vg"))
+    if lbd_ve_vg is not None:
+        null_fields.append(("Lambda (Ve/Vg)", f"{lbd_ve_vg:.6g}"))
+    h2_hat = _finite_float(row.get("h2_hat"))
+    if h2_hat is not None:
+        null_fields.append(("h2_hat (RHE)", f"{h2_hat:.4f}"))
+    reml_ll = _finite_float(row.get("reml_loglik"))
+    if reml_ll is not None:
+        null_fields.append(("REML LogLik", f"{reml_ll:.4f}"))
+    df_reml = _int_val(row.get("df_reml"))
+    if df_reml is not None and df_reml > 0:
+        null_fields.append(("df (REML)", f"{df_reml:,}"))
+    if row.get("vc_method"):
+        null_fields.append(("VC Method", str(row["vc_method"])))
+    if row.get("null_objective_label"):
+        null_fields.append(("REML Objective", str(row["null_objective_label"])))
+    if row.get("null_strategy"):
+        null_fields.append(("Null Strategy", str(row["null_strategy"])))
+    if row.get("null_backend"):
+        null_fields.append(("Null Backend", str(row["null_backend"])))
+    if row.get("reml_status"):
+        null_fields.append(("REML Status", str(row["reml_status"])))
+    if row.get("null_lambda_boundary"):
+        null_fields.append(("Lambda Boundary", str(row["null_lambda_boundary"])))
+    s_prof = _finite_float(row.get("sigma2_profile_reml"))
+    if s_prof is not None:
+        null_fields.append(("Profile Sigma2 (y'P0y/df)", f"{s_prof:.6g}"))
+    s_mx = _finite_float(row.get("sigma2_mx_reml"))
+    if s_mx is not None:
+        null_fields.append(("OLS Resid Var (y'M_Xy/df)", f"{s_mx:.6g}"))
+    s_scale = _finite_float(row.get("sigma_scale_reml"))
+    if s_scale is not None:
+        null_fields.append(("Sigma Scale (OLS/Total)", f"{s_scale:.6g}"))
+    yv = _finite_float(row.get("ypy_reml"))
+    if yv is not None:
+        null_fields.append(("y'P0y (REML)", f"{yv:.6g}"))
+    if null_fields:
+        sections.append(DiagnosticSection("Null Model", tuple(null_fields)))
+
+    # 2. Computation
+    comp_fields: list[tuple[str, object]] = []
+    if row.get("association_test"):
+        comp_fields.append(("Association Test", str(row["association_test"])))
+    if row.get("mflmm_mode_label"):
+        comp_fields.append(("Mode", str(row["mflmm_mode_label"])))
+    if row.get("scan_mode_desc"):
+        comp_fields.append(("Scan Mode", str(row["scan_mode_desc"])))
+    if row.get("scan_route_desc"):
+        comp_fields.append(("Scan Route", str(row["scan_route_desc"])))
+    if row.get("evd_backend"):
+        comp_fields.append(("EVD Backend", str(row["evd_backend"])))
+    if row.get("null_mean_diag_k") is not None:
+        mdk = _finite_float(row.get("null_mean_diag_k"))
+        if mdk is not None:
+            comp_fields.append(("GRM Mean Diag(K)", f"{mdk:.4g}"))
+    if row.get("null_nnz_k") is not None:
+        nnzk = _int_val(row.get("null_nnz_k"))
+        if nnzk is not None:
+            comp_fields.append(("GRM nnz(K)", f"{nnzk:,}"))
+    if row.get("null_offdiag_density_k") is not None:
+        odk = _finite_float(row.get("null_offdiag_density_k"))
+        if odk is not None:
+            comp_fields.append(("GRM Offdiag Density", f"{odk:.4g}"))
+    if row.get("sparse_cutoff_log"):
+        comp_fields.append(("Sparse Cutoff", str(row["sparse_cutoff_log"])))
+    if row.get("n_panel_snps") is not None:
+        iv = _int_val(row.get("n_panel_snps"))
+        if iv is not None:
+            comp_fields.append(("Panel SNPs", f"{iv:,}"))
+    if row.get("n_regions") is not None:
+        iv = _int_val(row.get("n_regions"))
+        if iv is not None:
+            comp_fields.append(("Regions", f"{iv:,}"))
+    if row.get("factor_nnz") is not None:
+        iv = _int_val(row.get("factor_nnz"))
+        if iv is not None:
+            comp_fields.append(("Cholesky nnz", f"{iv:,}"))
+    if row.get("r_hat") is not None:
+        rv = _finite_float(row.get("r_hat"))
+        if rv is not None:
+            r_used = row.get("rhat_used")
+            r_req = row.get("rhat_requested")
+            suffix = ""
+            if r_used is not None and r_req is not None:
+                suffix = f" (used={r_used}/{r_req})"
+            comp_fields.append(("Gamma (r_hat)", f"{rv:.6f}{suffix}"))
+    if row.get("nystrom_rank") is not None:
+        rk = _int_val(row.get("nystrom_rank"))
+        ms = _finite_float(row.get("nystrom_build_ms"))
+        if rk is not None:
+            comp_fields.append(
+                ("Nystrom", f"rank={rk}" + (f", build={ms:.1f}ms" if ms is not None else ""))
+            )
+    if row.get("pcg_avg_iters") is not None:
+        it = _finite_float(row.get("pcg_avg_iters"))
+        ps = _finite_float(row.get("pcg_solve_secs"))
+        ptol = _finite_float(row.get("pcg_tol"))
+        pmax_obs = _int_val(row.get("pcg_max_iters"))
+        pmax_lim = _int_val(row.get("pcg_max_iter_limit"))
+        if it is not None:
+            pcg_parts = [f"avg_iters={it:.1f}"]
+            if pmax_obs is not None:
+                if pmax_lim is not None:
+                    pcg_parts.append(f"max_iters={pmax_obs}/{pmax_lim}")
+                    pcg_parts.append("status=converged" if pmax_obs < pmax_lim else "status=hit_max_iter")
+                else:
+                    pcg_parts.append(f"max_iters={pmax_obs}")
+            if ptol is not None:
+                pcg_parts.append(f"tol={ptol:.1e}")
+            if ps is not None:
+                pcg_parts.append(f"solve={ps:.2f}s")
+            comp_fields.append(("PCG", ", ".join(pcg_parts)))
+    if row.get("farm_threshold") is not None:
+        fparts = [f"threshold={row['farm_threshold']}"]
+        if row.get("farm_nbin") is not None:
+            fparts.append(f"nbin={row['farm_nbin']}")
+        if row.get("farm_qtn_bound") is not None:
+            fparts.append(f"qtn_bound={row['farm_qtn_bound']}")
+        comp_fields.append(("FarmCPU Params", ", ".join(fparts)))
+    if comp_fields:
+        sections.append(DiagnosticSection("Computation", tuple(comp_fields)))
+
+    # 3. Diagnostics
+    diag_fields: list[tuple[str, object]] = []
+    if row.get("y_conv") is not None:
+        diag_fields.append(
+            (
+                "y-solve",
+                f"conv={row.get('y_conv')}, iters={row.get('y_iters')}, rel_res={row.get('y_rel_res')}",
+            )
+        )
+    if row.get("x_conv_all") is not None:
+        diag_fields.append(
+            (
+                "X-solve",
+                f"conv_all={row.get('x_conv_all')}, max_iters={row.get('x_max_iters')}, max_rel_res={row.get('x_max_rel_res')}",
+            )
+        )
+    if row.get("cal_trim") is not None:
+        fv = _finite_float(row.get("cal_trim"))
+        if fv is not None:
+            diag_fields.append(("Calibration Trim", f"{fv:.4f}"))
+    if row.get("lambda_gc_raw") is not None or row.get("lambda_gc_cal") is not None:
+        lraw = _finite_float(row.get("lambda_gc_raw"))
+        lcal = _finite_float(row.get("lambda_gc_cal"))
+        lparts = []
+        if lraw is not None:
+            lparts.append(f"raw={lraw:.4f}")
+        if lcal is not None:
+            lparts.append(f"calibrated={lcal:.4f}")
+        if lparts:
+            diag_fields.append(("Lambda GC", ", ".join(lparts)))
+    if row.get("refine_req") is not None:
+        _rreq = _int_val(row.get("refine_req")) or 0
+        if _rreq > 0 or str(row.get("model", "")).upper() == "MFLMM":
+            diag_fields.append(
+                (
+                    "Refine",
+                    f"ok={row.get('refine_ok', 0)}/{_rreq}, fail={row.get('refine_fail', 0)}, avg_it={row.get('refine_avg_it', '0.0')}, time={row.get('refine_secs', '0.00')}s",
+                )
+            )
+    if row.get("n_qtn") is not None:
+        iv = _int_val(row.get("n_qtn"))
+        if iv is not None:
+            diag_fields.append(("QTNs", str(iv)))
+    if row.get("n_iter") is not None:
+        n_it = _int_val(row.get("n_iter"))
+        max_it = _int_val(row.get("max_iter"))
+        if n_it is not None:
+            diag_fields.append(("Iterations", f"{n_it}/{max_it}" if max_it is not None else str(n_it)))
+    if row.get("stop_reason"):
+        diag_fields.append(("Stop Reason", str(row["stop_reason"])))
+    if diag_fields:
+        sections.append(DiagnosticSection("Diagnostics", tuple(diag_fields)))
+
+    # 4. Metrics (only emit genuinely measured counts; never fabricate aliases)
+    metric_fields: list[tuple[str, object]] = []
+    if row.get("nidv") is not None:
+        iv = _int_val(row.get("nidv"))
+        if iv is not None:
+            metric_fields.append(("Samples", f"{iv:,}"))
+    for k, label in (
+        ("input_snp", "SNPs Input"),
+        ("model_input_snp", "SNPs Model Input"),
+        ("scanned_snp", "SNPs Scanned"),
+        ("passed_qc_snp", "SNPs Passed QC"),
+        ("eff_snp", "SNPs Tested"),
+        ("output_snp", "SNPs Written"),
+    ):
+        iv = _int_val(row.get(k))
+        if iv is not None:
+            metric_fields.append((label, f"{iv:,}"))
+    if metric_fields:
+        sections.append(DiagnosticSection("Metrics", tuple(metric_fields)))
+
+    # 5. Performance (mutually exclusive top-level stages vs nested/kernel breakdowns)
+    perf_fields: list[tuple[str, object]] = []
+    exclusive_parts: list[str] = []
+    if row.get("splmm_null_prep_s") is not None:
+        for k, label in (
+            ("splmm_null_prep_s", "Null/Prep"),
+            ("gamma_time_s", "Gamma"),
+            ("splmm_scan_s", "Scan"),
+            ("viz_time_s", "Plot"),
+        ):
+            fv = _finite_float(row.get(k))
+            if fv is not None and fv > 0.0:
+                exclusive_parts.append(f"{label}={fv:.2f}s")
+    elif row.get("stage1_wall_s") is not None:
+        for k, label in (
+            ("stage1_wall_s", "QTN selection"),
+            ("stage2_wall_s", "Scan"),
+            ("viz_time_s", "Plot"),
+        ):
+            fv = _finite_float(row.get(k))
+            if fv is not None and fv > 0.0:
+                exclusive_parts.append(f"{label}={fv:.2f}s")
+    else:
+        for k, label in (
+            ("evd_time_s", "EVD"),
+            ("fit_time_s", "Fit"),
+            ("scan_time_s", "Scan"),
+            ("stage1_time_s", "QTN selection"),
+            ("stage2_time_s", "Scan"),
+            ("viz_time_s", "Plot"),
+        ):
+            fv = _finite_float(row.get(k))
+            if fv is not None and fv > 0.0:
+                exclusive_parts.append(f"{label}={fv:.2f}s")
+    _stage_timing_label = "Stage Timing (wall)" if row.get("stage1_wall_s") is not None else "Stage Timing"
+    if exclusive_parts:
+        perf_fields.append((_stage_timing_label, ", ".join(exclusive_parts)))
+    else:
+        fv = _finite_float(row.get("gwas_time_s"))
+        if fv is not None and fv > 0.0:
+            perf_fields.append(("Stage Timing", f"GWAS={fv:.2f}s"))
+    if row.get("stage1_wall_s") is not None:
+        kparts: list[str] = []
+        for k, wk, label in (
+            ("stage1_time_s", "stage1_wall_s", "QTN selection"),
+            ("stage2_time_s", "stage2_wall_s", "Scan"),
+        ):
+            fv = _finite_float(row.get(k))
+            wv = _finite_float(row.get(wk))
+            if fv is not None and fv > 0.0 and wv is not None and fv <= wv + 1e-6 and (wv - fv) >= 0.005:
+                kparts.append(f"{label}={fv:.2f}s")
+        if kparts:
+            perf_fields.append(("Kernel Timing (nested)", ", ".join(kparts)))
+    nested_parts: list[str] = []
+    for k, label in (("splmm_null_fit_s", "null_fit"), ("splmm_scan_meta_s", "scan_meta")):
+        fv = _finite_float(row.get(k))
+        if fv is not None and fv > 0.0:
+            nested_parts.append(f"{label}={fv:.2f}s")
+    if nested_parts:
+        perf_fields.append(("Sub-stage (nested)", ", ".join(nested_parts)))
+    rust_parts: list[str] = []
+    for k, label in (
+        ("rust_prepare_inputs_secs", "prepare"),
+        ("rust_bim_meta_secs", "bim_meta"),
+        ("rust_null_scan_core_secs", "core"),
+        ("rust_writer_wait_secs", "writer_wait"),
+        ("rust_detach_wall_secs", "detach"),
+        ("rust_total_secs", "total"),
+    ):
+        fv = _finite_float(row.get(k))
+        if fv is not None and fv > 0.0:
+            rust_parts.append(f"{label}={fv:.2f}s")
+    if rust_parts:
+        perf_fields.append(("Rust Breakdown", ", ".join(rust_parts)))
+    fc = _finite_float(row.get("avg_cpu"))
+    if fc is not None:
+        perf_fields.append(("Avg CPU (all-core)", f"{fc:.1f}%"))
+    rss_gib = bytes_to_gib(rss_bytes)
+    if rss_gib is not None:
+        perf_fields.append(("Task Sampled Peak RSS", f"{rss_gib:.2f} GiB"))
+    if perf_fields:
+        sections.append(DiagnosticSection("Performance", tuple(perf_fields)))
+
+    return sections
+
+
 def _emit_trait_header(
     logger: logging.Logger,
     trait_name: str,
@@ -1157,6 +1737,24 @@ def _emit_trait_header(
                 pve_val = pve_tmp
         except Exception:
             pve_val = None
+
+    reporter: Optional[RunReporter] = getattr(logger, "_janusx_run_reporter", None)
+    if reporter is not None:
+        reporter._ensure_table_header()
+        reporter.set_live_task_context(trait)
+        if reporter.verbose:
+            context_rows = getattr(logger, "_janusx_gwas_task_context_rows", None)
+            if isinstance(context_rows, list) and len(context_rows) > 0:
+                norm_ctx = tuple((str(it[0]), str(it[1])) for it in context_rows if isinstance(it, tuple) and len(it) == 2)
+                last_ctx = getattr(logger, "_janusx_gwas_last_logged_ctx", None)
+                if norm_ctx and norm_ctx != last_ctx:
+                    setattr(logger, "_janusx_gwas_last_logged_ctx", norm_ctx)
+                    ctx_lines = [f"  INFO  Compute route ({trait}):"] + [
+                        f"        {k:<18}: {v}" for k, v in norm_ctx
+                    ]
+                    reporter._write_log("\n".join(ctx_lines))
+        return
+
     report_logger = _gwas_report_logger(logger)
     _emit_report_major_section(report_logger, f"Task Execution: {trait}")
     sample_text = f"{int(n_idv)}"
@@ -1205,7 +1803,7 @@ def _build_gwas_trait_summary_lines(
 ) -> list[str]:
     if len(rows) == 0:
         return []
-    headers = ["Model", "N_Indv", "N_SNP", "PVE(ph)", "time(s)", "Mem(GB)"]
+    headers = ["Model", "N_Indv", "N_SNP", "PVE(ph)", "time(s)", "RSS(GiB)"]
     out_rows: list[list[str]] = []
     for r in sorted(list(rows), key=lambda x: _gwas_model_sort_key(x.get("model", ""))):
         model_text = _normalize_gwas_model_name(r.get("model", ""))
@@ -1218,9 +1816,7 @@ def _build_gwas_trait_summary_lines(
                     pve_text = f"{pve_val:.3f}"
         except Exception:
             pve_text = "NA"
-        peak_rss = r.get("peak_rss_gb", None)
-        peak_footprint = r.get("peak_footprint_gb", None)
-        mem_gb = peak_footprint if peak_footprint is not None else peak_rss
+        rss_gib = bytes_to_gib(_gwas_row_rss_bytes(r))
         total_time = float(r.get("gwas_time_s", 0.0)) + float(r.get("viz_time_s", 0.0))
         out_rows.append(
             [
@@ -1229,11 +1825,7 @@ def _build_gwas_trait_summary_lines(
                 f"{int(r.get('eff_snp', 0))}",
                 str(pve_text),
                 f"{float(total_time):.1f}",
-                (
-                    f"{float(mem_gb):.2f}"
-                    if mem_gb is not None and np.isfinite(float(mem_gb))
-                    else "NA"
-                ),
+                (f"{rss_gib:.2f}" if rss_gib is not None else "NA"),
             ]
         )
     widths = [len(h) for h in headers]
@@ -1254,6 +1846,52 @@ def _emit_gwas_trait_summary(
     *,
     trait_label: Optional[str] = None,
 ) -> None:
+    if len(rows) == 0:
+        return
+    reporter: Optional[RunReporter] = getattr(logger, "_janusx_run_reporter", None)
+    if reporter is not None:
+        for r in sorted(list(rows), key=lambda x: _gwas_model_sort_key(x.get("model", ""))):
+            trait_text = str(r.get("phenotype", trait_label or "")).strip() or "Trait"
+            model_text = _normalize_gwas_model_name(r.get("model", ""))
+            pve_val: Optional[float] = None
+            pve_raw = r.get("pve", None)
+            if pve_raw is not None:
+                try:
+                    tmp = float(pve_raw)
+                    if np.isfinite(tmp):
+                        pve_val = tmp
+                except Exception:
+                    pve_val = None
+            total_time = float(r.get("gwas_time_s", 0.0)) + float(r.get("viz_time_s", 0.0))
+            rss_bytes = _gwas_row_rss_bytes(r)
+            artifacts: list[tuple[str, str]] = []
+            rf = r.get("result_file")
+            if rf is not None and str(rf).strip() != "" and os.path.exists(str(rf)):
+                artifacts.append((_classify_gwas_artifact(str(rf)), str(rf)))
+            qf = r.get("qtn_file")
+            if qf is not None and str(qf).strip() != "" and os.path.exists(str(qf)):
+                artifacts.append((_classify_gwas_artifact(str(qf)), str(qf)))
+            status_val = str(r.get("status", "SUCCESS"))
+            reporter.record_task(
+                f"{trait_text} / {model_text}",
+                metrics={
+                    "trait": trait_text,
+                    "model": model_text,
+                    "n_indv": int(r.get("nidv", 0)),
+                    "n_snp": int(r.get("eff_snp", 0)),
+                    "pve": pve_val,
+                    "time_s": total_time,
+                    "rss_bytes": rss_bytes,
+                },
+                elapsed_s=total_time,
+                status=status_val,
+                artifacts=artifacts,
+                diagnostics=None,
+                diagnostic_sections=_build_gwas_task_diagnostic_sections(r, rss_bytes),
+                error=(str(r.get("error")) if r.get("error") else None),
+            )
+        return
+
     lines = _build_gwas_trait_summary_lines(rows)
     if len(lines) == 0:
         return
@@ -1533,19 +2171,21 @@ def _safe_trait_file_label(label: object) -> str:
 
 
 def _gwas_model_sort_key(model_name: object) -> tuple[int, str]:
-    model = str(model_name or "").strip()
+    model = _normalize_gwas_model_name(model_name)
     order = {
-        "LM": 0,
-        "LMM": 1,
-        "LMM2": 2,
-        "FvLMM": 3,
-        "SparseLMM": 4,
-        "Farm": 5,
-        "FarmCPU": 5,
-        "ALGWAS": 6,
-        "MFLMM": 7,
+        "lm": 0,
+        "lmm": 1,
+        "lmm2": 2,
+        "fvlmm": 3,
+        "splmm": 4,
+        "splmm2": 4,
+        "sparselmm": 4,
+        "algwas": 5,
+        "mflmm": 6,
+        "farmcpu": 7,
     }
-    return (order.get(model, 99), model.lower())
+    base = model.split("(", 1)[0].strip().lower()
+    return (order.get(base, 99), model)
 
 
 def _ordered_gwas_summary_rows(
@@ -2101,11 +2741,10 @@ def _load_covariates_for_models(
 ) -> tuple[Union[np.ndarray, None], Union[np.ndarray, None]]:
     inputs = _normalize_cov_inputs(cov_inputs)
     if len(inputs) == 0:
-        _rich_success(
+        _log_file_only(
             logger,
-            f"Loading covariates ({context}) ...Skipped (none)",
-            use_spinner=use_spinner,
-            log_message=f"No covariate input provided for {context}; skipping covariates.",
+            logging.INFO,
+            f"No covariate input provided for {context}; skipping covariates.",
         )
         return None, None
 
@@ -2133,8 +2772,12 @@ def _load_covariates_for_models(
             except Exception:
                 task.fail(f"Loading covariate from {src} ...Failed")
                 raise
-            task.complete(
-                f"Loading covariate from {src} (n={cov_i.shape[0]}, ncov={cov_i.shape[1]}) ...Finished"
+            _gwas_complete_prep(
+                logger,
+                task,
+                f"Loaded covariate: {src} (n={cov_i.shape[0]:,}, cols={cov_i.shape[1]})",
+                fallback_msg=f"Loading covariate from {src} (n={cov_i.shape[0]}, ncov={cov_i.shape[1]}) ...Finished",
+                use_spinner=bool(use_spinner),
             )
         parts.append((np.asarray(ids_i, dtype=str), np.asarray(cov_i, dtype=value_dtype), src))
 
@@ -2163,8 +2806,12 @@ def _load_covariates_for_models(
                 except Exception:
                     task.fail(f"Loading covariate from {token} ...Failed")
                     raise
-                task.complete(
-                    f"Loading covariate from {token} (n={cov_site.shape[0]}, ncov={cov_site.shape[1]}) ...Finished"
+                _gwas_complete_prep(
+                    logger,
+                    task,
+                    f"Loaded covariate site: {token} (n={cov_site.shape[0]:,}, cols={cov_site.shape[1]})",
+                    fallback_msg=f"Loading covariate from {token} (n={cov_site.shape[0]}, ncov={cov_site.shape[1]}) ...Finished",
+                    use_spinner=bool(use_spinner),
                 )
             parts.append((np.asarray(sample_ids, dtype=str), np.asarray(cov_site, dtype=value_dtype), token))
 
@@ -2420,11 +3067,12 @@ def load_phenotype(
                 "Ignoring unknown phenotype selectors: "
                 f"{invalid_specs}. valid_index=[0..{max_idx}]"
             )
-        _log_info(
-            logger,
-            "Phenotypes to be analyzed: " + "\t".join(map(str, pheno.columns[ncol_take])),
-            use_spinner=use_spinner,
-        )
+        if getattr(logger, "_janusx_run_reporter", None) is None:
+            _log_info(
+                logger,
+                "Phenotypes to be analyzed: " + "\t".join(map(str, pheno.columns[ncol_take])),
+                use_spinner=use_spinner,
+            )
         pheno = pheno.iloc[:, ncol_take]
     else:
         selected_ncol = list(range(pheno.shape[1]))
@@ -2537,7 +3185,8 @@ def _load_phenotype_with_status(
     Load phenotype with rich/plain CLI status.
     """
     src = _basename_only(phenofile)
-    if not bool(use_spinner):
+    _rep = getattr(logger, "_janusx_run_reporter", None)
+    if (not bool(use_spinner)) and (_rep is None):
         logger.info(f"Loading phenotype from {src}... [{format_elapsed(0.0)}]")
     with CliStatus(f"Loading phenotype from {src}...", enabled=bool(use_spinner)) as task:
         try:
@@ -2551,9 +3200,21 @@ def _load_phenotype_with_status(
         except Exception:
             task.fail(f"Loading phenotype from {src} ...Failed")
             raise
+        if _rep is not None:
+            _n_traits = int(pheno.shape[1])
+            _n_models = max(1, int(getattr(_rep, "_gwas_model_count", 1)))
+            _rep.total_tasks = max(1, _n_traits * _n_models)
+            _t_unit = "trait" if _n_traits == 1 else "traits"
+            _m_unit = "model" if _n_models == 1 else "models"
+            _rep.set_table_subtitle(f"{_n_traits} {_t_unit} × {_n_models} {_m_unit}")
+            _rep.set_column_hints({"trait": [str(c) for c in pheno.columns]})
         if bool(emit_complete):
-            task.complete(
-                f"Loading phenotype from {src} (n={pheno.shape[0]}, npheno={pheno.shape[1]})"
+            _gwas_complete_prep(
+                logger,
+                task,
+                f"Loaded phenotype: {src} (n={pheno.shape[0]:,}, traits={pheno.shape[1]})",
+                fallback_msg=f"Loading phenotype from {src} (n={pheno.shape[0]}, npheno={pheno.shape[1]})",
+                use_spinner=bool(use_spinner),
             )
     return pheno
 
@@ -2659,12 +3320,16 @@ def _inspect_genotype_with_status(
                 task.fail(genotype_load_status_fail(src))
                 raise
             if bool(emit_complete):
-                task.complete(
-                    genotype_load_status_done(
+                _gwas_complete_prep(
+                    logger,
+                    task,
+                    f"Loaded genotype: {src} (n={len(ids):,}, SNPs={format_compact_snp_count(int(n_snps))})",
+                    fallback_msg=genotype_load_status_done(
                         src,
                         n_samples=len(ids),
                         n_snps=int(n_snps),
-                    )
+                    ),
+                    use_spinner=bool(use_spinner),
                 )
         return np.asarray(ids, dtype=str), int(n_snps)
 
@@ -2871,12 +3536,16 @@ def _inspect_genotype_with_status(
                 logger.warning(wmsg)
         task.desc = genotype_load_status_progress(src, f"SNP={n_snps}")
         if bool(emit_complete):
-            task.complete(
-                genotype_load_status_done(
+            _gwas_complete_prep(
+                logger,
+                task,
+                f"Loaded genotype: {src} (n={len(ids):,}, SNPs={format_compact_snp_count(int(n_snps))})",
+                fallback_msg=genotype_load_status_done(
                     src,
                     n_samples=len(ids),
                     n_snps=int(n_snps),
-                )
+                ),
+                use_spinner=bool(use_spinner),
             )
         if _gwas_logger_verbose(logger):
             _log_info(logger, f"Genotype sites cached: {n_snps}", use_spinner=use_spinner)
@@ -2979,11 +3648,18 @@ def build_grm_streaming(
             ),
             use_spinner=use_spinner,
         )
-    pbar = _ProgressAdapter(
-        total=n_snps,
-        desc=("GRM (rust-memmap)" if backend_kind == "memmap-bed" else "GRM (rust-bed)"),
-        force_animate=True,
-        logger=logger,
+    _grm_prep_label = "Building GRM (rust-memmap)" if backend_kind == "memmap-bed" else "Building GRM (rust-bed)"
+    _grm_prep_cm = _gwas_prep_stage(logger, _grm_prep_label, kind="determinate", total=int(n_snps))
+    _grm_prep_st = _grm_prep_cm.__enter__()
+    pbar = (
+        None
+        if _grm_prep_st is not None
+        else _ProgressAdapter(
+            total=n_snps,
+            desc=("GRM (rust-memmap)" if backend_kind == "memmap-bed" else "GRM (rust-bed)"),
+            force_animate=True,
+            logger=logger,
+        )
     )
     last_done = 0
 
@@ -2991,7 +3667,10 @@ def build_grm_streaming(
         nonlocal last_done
         d = int(done)
         if d > last_done:
-            pbar.update(d - last_done)
+            if _grm_prep_st is not None:
+                _grm_prep_st.progress(d, int(n_snps), kind="determinate")
+            elif pbar is not None:
+                pbar.update(d - last_done)
             last_done = d
 
     try:
@@ -3123,9 +3802,12 @@ def build_grm_streaming(
 
         if grm is None:
             grm = np.ascontiguousarray(np.asarray(grm_raw, dtype=np.float32))
-        pbar.finish()
+        if pbar is not None:
+            pbar.finish()
     finally:
-        pbar.close(show_done=False)
+        if pbar is not None:
+            pbar.close(show_done=False)
+        _grm_prep_cm.__exit__(None, None, None)
 
     if _gwas_logger_verbose(logger):
         _log_info(logger, "GRM construction finished.", use_spinner=use_spinner)
@@ -3283,7 +3965,13 @@ def load_or_build_grm_with_cache(
                     except Exception:
                         task.fail(grm_load_status_fail(grm_path))
                         raise
-                    task.complete(grm_load_status_done(grm_path, int(grm.shape[0])))
+                    _gwas_complete_prep(
+                        logger,
+                        task,
+                        f"Loaded GRM: {_basename_only(grm_path)} (n={int(grm.shape[0]):,})",
+                        fallback_msg=grm_load_status_done(grm_path, int(grm.shape[0])),
+                        use_spinner=bool(use_spinner),
+                    )
                 if str(grm_cache_source) == "txt->npy":
                     _log_file_only(
                         logger,
@@ -3390,7 +4078,13 @@ def load_or_build_grm_with_cache(
             except Exception:
                 task.fail(grm_load_status_fail(mgrm))
                 raise
-            task.complete(grm_load_status_done(mgrm, int(grm.shape[0])))
+            _gwas_complete_prep(
+                logger,
+                task,
+                f"Loaded GRM: {_basename_only(mgrm)} (n={int(grm.shape[0]):,})",
+                fallback_msg=grm_load_status_done(mgrm, int(grm.shape[0])),
+                use_spinner=bool(use_spinner),
+            )
 
     if _gwas_logger_verbose(logger):
         _log_info(logger, f"GRM shape: {grm.shape}", use_spinner=use_spinner)
@@ -3410,9 +4104,11 @@ def build_pcs_from_grm(
 
     GWAS policy: enforce Rust eigh backend for PCA construction.
     """
-    with CliStatus(
-        f"Calculating PCs via GRM + eigh (n={int(grm.shape[0])}, nPC={int(dim)})...",
-        enabled=bool(use_spinner),
+    _pca_eigh_desc = f"Calculating PCs via GRM + eigh (n={int(grm.shape[0])}, nPC={int(dim)})"
+    _pca_eigh_has_rep = getattr(logger, "_janusx_run_reporter", None) is not None
+    with _gwas_prep_stage(logger, _pca_eigh_desc, kind="indeterminate"), CliStatus(
+        f"{_pca_eigh_desc}...",
+        enabled=bool(use_spinner) and (not _pca_eigh_has_rep),
         use_process=True,
     ) as task:
         try:
@@ -3427,8 +4123,12 @@ def build_pcs_from_grm(
         except Exception:
             task.fail("Calculating PCs via GRM + eigh ...Failed")
             raise
-        task.complete(
-            f"Calculating PCs via GRM + eigh (n={pcs.shape[0]}, nPC={pcs.shape[1]})"
+        _gwas_complete_prep(
+            logger,
+            task,
+            f"Prepared PCA via GRM + eigh (n={pcs.shape[0]:,}, nPC={pcs.shape[1]})",
+            fallback_msg=f"Calculating PCs via GRM + eigh (n={pcs.shape[0]}, nPC={pcs.shape[1]})",
+            use_spinner=bool(use_spinner),
         )
     return pcs
 
@@ -3475,9 +4175,11 @@ def build_pcs_from_genotype_rsvd(
                 )
             sample_idx = np.arange(packed_n, dtype=np.int64)
             with runtime_thread_stage(rayon_threads=int(threads_use)):
-                with CliStatus(
-                    f"Calculating PCs via RSVD packed preload (n={packed_n}, nPC={dim_use})...",
-                    enabled=bool(use_spinner),
+                _pca_rsvd_p_desc = f"Calculating PCs via RSVD packed preload (n={packed_n}, nPC={dim_use})"
+                _pca_rsvd_p_has_rep = getattr(logger, "_janusx_run_reporter", None) is not None
+                with _gwas_prep_stage(logger, _pca_rsvd_p_desc, kind="indeterminate"), CliStatus(
+                    f"{_pca_rsvd_p_desc}...",
+                    enabled=bool(use_spinner) and (not _pca_rsvd_p_has_rep),
                     use_process=True,
                 ) as task:
                     try:
@@ -3496,8 +4198,12 @@ def build_pcs_from_genotype_rsvd(
                     qmatrix = np.ascontiguousarray(np.asarray(evec_raw, dtype="float32"), dtype="float32")
                     if qmatrix.ndim == 1:
                         qmatrix = qmatrix.reshape(-1, 1)
-                    task.complete(
-                        f"Calculating PCs via RSVD packed preload (n={qmatrix.shape[0]}, nPC={qmatrix.shape[1]})"
+                    _gwas_complete_prep(
+                        logger,
+                        task,
+                        f"Prepared PCA via RSVD packed preload (n={qmatrix.shape[0]:,}, nPC={qmatrix.shape[1]})",
+                        fallback_msg=f"Calculating PCs via RSVD packed preload (n={qmatrix.shape[0]}, nPC={qmatrix.shape[1]})",
+                        use_spinner=bool(use_spinner),
                     )
             return qmatrix, full_ids, "rsvd_packed_preload"
 
@@ -3533,9 +4239,11 @@ def build_pcs_from_genotype_rsvd(
         needs_copy=False,
     )
     with runtime_thread_stage(rayon_threads=int(threads_use)):
-        with CliStatus(
-            f"Calculating PCs via RSVD stream (n={samples.shape[0]}, nPC={dim_use})...",
-            enabled=bool(use_spinner),
+        _pca_rsvd_s_desc = f"Calculating PCs via RSVD stream (n={samples.shape[0]}, nPC={dim_use})"
+        _pca_rsvd_s_has_rep = getattr(logger, "_janusx_run_reporter", None) is not None
+        with _gwas_prep_stage(logger, _pca_rsvd_s_desc, kind="indeterminate"), CliStatus(
+            f"{_pca_rsvd_s_desc}...",
+            enabled=bool(use_spinner) and (not _pca_rsvd_s_has_rep),
             use_process=True,
         ) as task:
             try:
@@ -3564,8 +4272,12 @@ def build_pcs_from_genotype_rsvd(
             qmatrix = np.ascontiguousarray(np.asarray(evec_raw, dtype="float32"), dtype="float32")
             if qmatrix.ndim == 1:
                 qmatrix = qmatrix.reshape(-1, 1)
-            task.complete(
-                f"Calculating PCs via RSVD stream (n={qmatrix.shape[0]}, nPC={qmatrix.shape[1]})"
+            _gwas_complete_prep(
+                logger,
+                task,
+                f"Prepared PCA via RSVD stream (n={qmatrix.shape[0]:,}, nPC={qmatrix.shape[1]})",
+                fallback_msg=f"Calculating PCs via RSVD stream (n={qmatrix.shape[0]}, nPC={qmatrix.shape[1]})",
+                use_spinner=bool(use_spinner),
             )
     return qmatrix, samples, "rsvd_stream"
 
@@ -3708,8 +4420,12 @@ def load_or_build_q_with_cache(
                     if not cache_ready:
                         pass
                     else:
-                        task.complete(
-                            f"Loading Q matrix from {src} (n={qmatrix.shape[0]}, nPC={qmatrix.shape[1]}) ...Finished"
+                        _gwas_complete_prep(
+                            logger,
+                            task,
+                            f"Loaded PCA: {src} (n={qmatrix.shape[0]:,}, nPC={qmatrix.shape[1]})",
+                            fallback_msg=f"Loading Q matrix from {src} (n={qmatrix.shape[0]}, nPC={qmatrix.shape[1]}) ...Finished",
+                            use_spinner=bool(use_spinner),
                         )
             if not cache_ready:
                 pc_calc_t0 = time.monotonic()
@@ -3787,12 +4503,11 @@ def load_or_build_q_with_cache(
                     f"Cached PCA written to {q_path}",
                 )
     elif qdim == 0:
-        pc_warn_msg = "PC dimension set to 0; using empty Q matrix."
-        if use_spinner or stdout_is_tty():
-            _log_file_only(logger, logging.WARNING, pc_warn_msg)
-            print_warning(pc_warn_msg, force_color=bool(use_spinner))
-        else:
-            logger.warning(pc_warn_msg)
+        _log_file_only(
+            logger,
+            logging.INFO,
+            "PCA not requested (nPC=0); using empty Q matrix.",
+        )
         qmatrix = np.zeros((n, 0), dtype="float32")
         q_ids = ids
     else:
@@ -4068,23 +4783,31 @@ def prepare_streaming_context(
             )
             prewarm_scanmeta_secs = max(time.monotonic() - scanmeta_t0, 0.0)
     if delay_genotype_complete and not bool(suppress_genotype_status):
-        log_success(
+        _g_dt = float(genotype_elapsed_secs) + float(prewarm_scanmeta_secs)
+        _gwas_complete_prep(
             logger,
-            (
+            None,
+            f"Loaded genotype: {genotype_src} (n={len(ids):,}, SNPs={format_compact_snp_count(int(n_snps))})",
+            elapsed_s=_g_dt,
+            fallback_msg=(
                 f"{genotype_load_status_done(genotype_src, n_samples=len(ids), n_snps=int(n_snps))} "
-                f"[{format_elapsed(float(genotype_elapsed_secs) + float(prewarm_scanmeta_secs))}]"
+                f"[{format_elapsed(_g_dt)}]"
             ),
-            force_color=bool(use_spinner),
+            use_spinner=bool(use_spinner),
         )
     if delay_pheno_complete:
-        log_success(
+        _p_dt = None if pheno_t0 is None else (time.monotonic() - pheno_t0)
+        _gwas_complete_prep(
             logger,
-            (
+            None,
+            f"Loaded phenotype: {pheno_src} (n={pheno.shape[0]:,}, traits={pheno.shape[1]})",
+            elapsed_s=_p_dt,
+            fallback_msg=(
                 f"Loading phenotype from {pheno_src} "
                 f"(n={pheno.shape[0]}, npheno={pheno.shape[1]}) "
-                f"[{format_elapsed(None if pheno_t0 is None else (time.monotonic() - pheno_t0))}]"
+                f"[{format_elapsed(_p_dt)}]"
             ),
-            force_color=bool(use_spinner),
+            use_spinner=bool(use_spinner),
         )
 
     need_grm = bool(require_kinship)
@@ -4326,10 +5049,23 @@ def prepare_streaming_context(
     pheno = pheno.loc[ids]
     if bool(inverse_normal):
         pheno = inverse_normal_transform(pheno, logger=logger)
-        logger.info(
-            "Phenotype transform: inverse-normal rank transform "
-            "(average ties; finite values only; transformed scale)."
+        _pt_detail = (
+            "inverse-normal rank transform "
+            "(average ties; finite values only; transformed scale)"
         )
+        _pt_reporter = getattr(logger, "_janusx_run_reporter", None)
+        if _pt_reporter is not None:
+            if not getattr(_pt_reporter, "_gwas_intrans_logged", False):
+                setattr(_pt_reporter, "_gwas_intrans_logged", True)
+                if getattr(_pt_reporter, "_table_header_printed", False):
+                    _pt_reporter._write_log(f"  INFO  Phenotype transform: {_pt_detail}")
+                else:
+                    _pt_reporter.prep_info(
+                        "Phenotype transform: inverse-normal",
+                        detail=_pt_detail,
+                    )
+        else:
+            logger.info(f"Phenotype transform: {_pt_detail}.")
 
     if grm is not None:
         grm_idx = np.ascontiguousarray([grm_index[sid] for sid in ids], dtype=np.int64)
@@ -4509,10 +5245,23 @@ def _prepare_ibd_stream_context(
     )
     if bool(inverse_normal):
         pheno = inverse_normal_transform(pheno, logger=logger)
-        logger.info(
-            "Phenotype transform: inverse-normal rank transform "
-            "(average ties; finite values only; transformed scale)."
+        _pt_detail = (
+            "inverse-normal rank transform "
+            "(average ties; finite values only; transformed scale)"
         )
+        _pt_reporter = getattr(logger, "_janusx_run_reporter", None)
+        if _pt_reporter is not None:
+            if not getattr(_pt_reporter, "_gwas_intrans_logged", False):
+                setattr(_pt_reporter, "_gwas_intrans_logged", True)
+                if getattr(_pt_reporter, "_table_header_printed", False):
+                    _pt_reporter._write_log(f"  INFO  Phenotype transform: {_pt_detail}")
+                else:
+                    _pt_reporter.prep_info(
+                        "Phenotype transform: inverse-normal",
+                        detail=_pt_detail,
+                    )
+        else:
+            logger.info(f"Phenotype transform: {_pt_detail}.")
 
     qdim = _parse_qcov_dim(qcov)
     _validate_qcov_dim_for_n(qdim, int(len(ids)))
@@ -4529,11 +5278,17 @@ def _prepare_ibd_stream_context(
             except Exception:
                 task.fail(grm_load_status_fail(grm_option_text))
                 raise
-            task.complete(grm_load_status_done(grm_option_text, int(grm.shape[0])))
+            _gwas_complete_prep(
+                logger,
+                task,
+                f"Loaded GRM: {_basename_only(grm_option_text)} (n={int(grm.shape[0]):,})",
+                fallback_msg=grm_load_status_done(grm_option_text, int(grm.shape[0])),
+                use_spinner=bool(use_spinner),
+            )
         _log_file_only(
             logger,
             logging.INFO,
-            f"Loading GRM from {_basename_only(grm_option_text)} "
+            f"Loaded GRM: {_basename_only(grm_option_text)} "
             f"(n={int(grm.shape[0])}) [{format_elapsed(time.monotonic() - grm_t0)}]",
         )
     else:
@@ -4567,14 +5322,20 @@ def _prepare_ibd_stream_context(
             except Exception:
                 task.fail("Calculating ancestry GRM ...Failed")
                 raise
-            task.complete(
-                f"Calculating ancestry GRM from {_basename_only(ibd_path)} "
-                f"(n={int(grm.shape[0])}, bins={eff_m})"
+            _gwas_complete_prep(
+                logger,
+                task,
+                f"Prepared ancestry GRM: {_basename_only(ibd_path)} (n={int(grm.shape[0]):,}, bins={eff_m:,})",
+                fallback_msg=(
+                    f"Calculating ancestry GRM from {_basename_only(ibd_path)} "
+                    f"(n={int(grm.shape[0])}, bins={eff_m})"
+                ),
+                use_spinner=bool(use_spinner),
             )
         _log_file_only(
             logger,
             logging.INFO,
-            f"Calculating ancestry GRM from {_basename_only(ibd_path)} "
+            f"Prepared ancestry GRM: {_basename_only(ibd_path)} "
             f"(n={int(grm.shape[0])}, bins={eff_m}) "
             f"[{format_elapsed(time.monotonic() - grm_t0)}]",
         )
@@ -4590,10 +5351,10 @@ def _prepare_ibd_stream_context(
         )
         qmatrix = np.asarray(eigvec[:, -int(qdim):], dtype=np.float32)
     else:
-        _emit_warning_line(
+        _log_file_only(
             logger,
-            "PC dimension set to 0; using empty Q matrix.",
-            use_spinner=bool(use_spinner),
+            logging.INFO,
+            "PCA not requested (nPC=0); using empty Q matrix.",
         )
 
     return (
@@ -6017,9 +6778,14 @@ def _gwas_eigh_from_grm(
     eigvals = np.asarray(eval_raw, dtype=np.float64).reshape(-1)
     eigvecs = np.asarray(evec_raw, dtype=np.float64)
     backend = str(evd_backend)
+    eigh_hint_logger = (
+        _gwas_report_logger(logger)
+        if (logger is not None and getattr(logger, "_janusx_run_reporter", None) is not None)
+        else logger
+    )
     jx_pkg.maybe_emit_macos_eigh_fallback_hint(
         evd_backend=backend,
-        logger=logger,
+        logger=eigh_hint_logger,
     )
     if logger is not None and _gwas_logger_verbose(logger):
         subset_desc = (
@@ -6287,7 +7053,7 @@ def _run_file_dense_fast_once(
                 preloaded_packed=None,
             )
             _emit_gwas_trait_summary(logger, summary_rows[trait_summary_start:])
-            if multi_trait_mode and trait_idx != (len(trait_iter) - 1):
+            if multi_trait_mode and trait_idx != (len(trait_iter) - 1) and getattr(logger, "_janusx_run_reporter", None) is None:
                 logger.info("")
         _ = farmcpu_cache_runtime
         return pheno_aligned, ids, n_snps
@@ -6299,7 +7065,7 @@ def _run_file_dense_fast_once(
         n_idv = int(keep_idx.shape[0])
         if n_idv == 0:
             logger.warning(f"{pname}: no overlapping samples, skipped.")
-            if multi_trait_mode and trait_idx != (len(trait_iter) - 1):
+            if multi_trait_mode and trait_idx != (len(trait_iter) - 1) and getattr(logger, "_janusx_run_reporter", None) is None:
                 logger.info("")
             continue
 
@@ -6370,7 +7136,7 @@ def _run_file_dense_fast_once(
                     preloaded_packed=None,
                 )
             _emit_gwas_trait_summary(logger, summary_rows[trait_summary_start:])
-            if multi_trait_mode and trait_idx != (len(trait_iter) - 1):
+            if multi_trait_mode and trait_idx != (len(trait_iter) - 1) and getattr(logger, "_janusx_run_reporter", None) is None:
                 logger.info("")
             continue
 
@@ -6647,7 +7413,7 @@ def _run_file_dense_fast_once(
                 preloaded_packed=None,
             )
         _emit_gwas_trait_summary(logger, summary_rows[trait_summary_start:])
-        if multi_trait_mode and trait_idx != (len(trait_iter) - 1):
+        if multi_trait_mode and trait_idx != (len(trait_iter) - 1) and getattr(logger, "_janusx_run_reporter", None) is None:
             logger.info("")
 
     return pheno_aligned, ids, n_snps
@@ -7093,7 +7859,7 @@ def parse_args(argv: Optional[list[str]] = None):
                 "cli_flag": "splmm",
                 "model_token": "splmm",
                 "result_stem": "splmm",
-                "model_label": "SparseLMM",
+                "model_label": "splmm",
                 "scan_mode": "approx",
                 "null_objective_mode": "fastgwa",
                 "source": args.splmm,
@@ -7105,7 +7871,7 @@ def parse_args(argv: Optional[list[str]] = None):
                 "cli_flag": "splmm_exact",
                 "model_token": "splmm2",
                 "result_stem": "splmm2",
-                "model_label": "SparseLMM2",
+                "model_label": "splmm2",
                 "scan_mode": "exact",
                 "null_objective_mode": "raw",
                 "source": getattr(args, "splmm_exact", None),
@@ -7466,7 +8232,7 @@ def _run_gwas_pipeline_impl(
     return_result: bool = False,
     _runlog_context: dict[str, Any],
 ):
-    t_start = time.time()
+    t_start, run_started_at = consume_cli_start_time()
     use_spinner = bool(stdout_is_tty())
     run_status = "done"
     run_error = ""
@@ -7591,10 +8357,11 @@ def _run_gwas_pipeline_impl(
         nonlocal preconfig_successes_flushed
         if len(preconfig_terminal_successes) <= 0:
             return
-        pending = list(preconfig_terminal_successes)
-        preconfig_terminal_successes.clear()
-        for msg in pending:
-            _rich_success(logger, msg, use_spinner=bool(terminal_rich))
+        _flush_gwas_preconfig_successes(
+            logger,
+            preconfig_terminal_successes,
+            terminal_rich=bool(terminal_rich),
+        )
         preconfig_successes_flushed = True
 
     fvlmm_scan_spec: dict[str, int] | None = None
@@ -7794,7 +8561,7 @@ def _run_gwas_pipeline_impl(
             preload_genotypes_requested = bool(getattr(args, "preload_genotypes", False))
             if not bool(defer_genotype_success_until_scanmeta) and not bool(preload_genotypes_requested):
                 _queue_preconfig_success(
-                    f"{genotype_load_status_done(preinspect_src, n_samples=len(preinspect_ids), n_snps=int(preinspect_n_snps))} "
+                    f"Loaded genotype: {preinspect_src} (n={len(preinspect_ids):,}, SNPs={format_compact_snp_count(int(preinspect_n_snps))}) "
                     f"[{format_elapsed(preinspect_elapsed_secs)}]"
                 )
             auto_memory_gb, auto_memory_reason = _resolve_gwas_auto_decode_memory_gb(
@@ -7814,8 +8581,6 @@ def _run_gwas_pipeline_impl(
             )
             if _gwas_logger_verbose(logger):
                 logger.info(auto_memory_msg)
-            else:
-                _log_file_only(logger, logging.INFO, auto_memory_msg)
     elif ibd_mode:
         preinspect_t0 = time.monotonic()
         try:
@@ -7872,15 +8637,36 @@ def _run_gwas_pipeline_impl(
         )
         covariates_cfg = _format_gwas_covariates_display(args.cov, args.qcov)
         input_rows: list[tuple[str, object]] = [
-            ("Genotype", _display_filename(gfile)),
-            ("Phenotype", _display_filename(args.pheno)),
-            ("Trait/Pcol", args.ncol if args.ncol is not None else "All"),
+            ("Genotype", str(gfile)),
+            ("Phenotype", str(args.pheno)),
+            ("Trait selector", args.ncol if args.ncol is not None else "All"),
         ]
+        try:
+            _p_hdr = pd.read_csv(args.pheno, sep=r"\s+", nrows=0, index_col=0)
+            _p_cols = [str(c) for c in _p_hdr.columns]
+            if _p_cols:
+                if args.ncol is None:
+                    _resolved_traits = _p_cols
+                else:
+                    _resolved_traits = []
+                    for _tok in (args.ncol if isinstance(args.ncol, (list, tuple)) else [args.ncol]):
+                        _ts = str(_tok).strip()
+                        if _ts.isdigit():
+                            _idx = int(_ts)
+                            if 0 <= _idx < len(_p_cols):
+                                _resolved_traits.append(_p_cols[_idx])
+                        elif _ts in _p_cols:
+                            _resolved_traits.append(_ts)
+                if _resolved_traits:
+                    _t_disp = ", ".join(_resolved_traits[:8]) + (f", ... ({len(_resolved_traits)} total)" if len(_resolved_traits) > 8 else "")
+                    input_rows.append(("Traits", _t_disp))
+        except Exception:
+            pass
         if bool(getattr(args, "intrans", False)):
             input_rows.append(("Phenotype transform", "inverse-normal"))
         if qtn_input_requested and (args.farmcpu or args.algwas):
             _qtn_kind, _qtn_path, _ = _qtn_source_from_args(args) or ("", "", None)
-            input_rows.append(("QTN stage1 input", f"{_qtn_kind}:{_display_filename(_qtn_path)}"))
+            input_rows.append(("QTN stage1 input", f"{_qtn_kind}:{_qtn_path}"))
 
         filter_rows: list[tuple[str, object]] = [
             ("MAF", args.maf),
@@ -7893,7 +8679,7 @@ def _run_gwas_pipeline_impl(
 
         analysis_rows: list[tuple[str, object]] = [
             ("Models", _format_gwas_models_executed(args, show_device_candidate=True)),
-            ("GRM option", _display_filename(args.grm)),
+            ("GRM option", _format_gwas_grm_option_display(args.grm)),
         ]
         if covariates_cfg:
             analysis_rows.append(("Covariates", covariates_cfg))
@@ -7911,84 +8697,70 @@ def _run_gwas_pipeline_impl(
         if _gwas_splmm_requested(args):
             analysis_rows.append(("SparseLMM sparse", True))
 
-        if terminal_rich:
-            emit_cli_config_and_log(
-                terminal_logger,
-                module_name="GWAS",
-                sections=[
-                    ("Input", input_rows),
-                    ("Data filters", filter_rows),
-                    ("Analysis", analysis_rows),
-                ],
-                args=args,
-                requested_threads=int(requested_threads),
-                using_threads=int(args.thread),
-                detected_threads=int(detected_threads),
-                include_device=True,
-                include_vram_limit=True,
-                decode_memory=memory_cfg,
-                output_prefix=_display_filename(outprefix),
-                emit_command_to_log_file=False,
-                line_max_chars=_gwas_terminal_config_line_max_chars(60),
-            )
-        if not bool(terminal_rich):
-            _flush_preconfig_successes()
+        log_only_analysis: list[object] = []
+        emit_cli_config_and_log(
+            terminal_logger,
+            module_name="GWAS",
+            app_title="JanusX - GWAS",
+            sections=[
+                ("Input", input_rows),
+                ("Data filters", filter_rows),
+                ("Analysis", list(analysis_rows) + log_only_analysis),
+            ],
+            args=args,
+            requested_threads=int(requested_threads),
+            using_threads=int(args.thread),
+            detected_threads=int(detected_threads),
+            runtime_extra_rows=[
+                ConfigField(
+                    "Thread Plan",
+                    _format_gwas_thread_plan(args, fvlmm_scan_spec),
+                    visibility="log",
+                ),
+            ],
+            include_device=True,
+            include_vram_limit=True,
+            decode_memory=memory_cfg,
+            output_dir=out_dir,
+            output_prefix=_display_filename(outprefix),
+            emit_command_to_log_file=True,
+            command_argv=argv,
+            default_prog="jx gwas",
+            emit_to_stdout=True,
+            line_max_chars=_gwas_terminal_config_line_max_chars(60),
+            log_logger=report_logger,
+        )
 
-        ram_limit_disp, vram_limit_disp, dev_disp = resolve_runtime_limit_displays(args)
-        _emit_report_banner(report_logger, "JanusX - GWAS Pipeline Analysis")
-        _emit_report_block(report_logger, "System Context")
-        _emit_report_kv(report_logger, "Host", socket.gethostname())
-        _emit_report_kv(
-            report_logger,
-            "Threads",
-            format_requested_thread_usage(
-                int(requested_threads),
-                int(args.thread),
-                int(detected_threads),
-            ),
+        _selected_models_list = [
+            m for m in _format_gwas_models_executed(args, show_device_candidate=False).split(", ")
+            if m and m != "None"
+        ]
+        gwas_reporter = RunReporter(
+            module="GWAS",
+            logger=terminal_logger,
+            log_logger=report_logger,
+            columns=_GWAS_REPORT_COLUMNS,
+            total_tasks=0,
+            output_dir=out_dir,
+            output_prefix=_display_filename(outprefix),
+            log_path=log_path,
+            table_title="GWAS tasks",
+            task_unit="tasks",
+            suppress_legacy_file_info=True,
+            interactive=bool(terminal_rich and use_spinner),
+            progress_mode=getattr(args, "progress", None),
+            verbose=bool(getattr(args, "verbose", False)),
+            run_start_ts=t_start,
+            started_at=run_started_at,
         )
-        _emit_report_kv(
-            report_logger,
-            "Thread Plan",
-            _format_gwas_thread_plan(args, fvlmm_scan_spec),
-        )
-        if should_display_device(dev_disp):
-            _emit_report_kv(report_logger, "Device", str(dev_disp).strip())
-        _emit_report_kv(report_logger, "RAM Limit", ram_limit_disp)
-        if should_display_vram(dev_disp, vram_limit_disp):
-            _emit_report_kv(report_logger, "VRAM Limit", vram_limit_disp)
-        for _rk, _rv in build_repro_log_rows():
-            _emit_report_kv(report_logger, _rk, _rv)
-        report_logger.info("")
-        _emit_report_block(report_logger, "Configuration")
-        _emit_report_kv(report_logger, "Genotype File", _display_filename(gfile))
-        _emit_report_kv(report_logger, "Phenotype File", _display_filename(args.pheno))
-        _emit_report_kv(
-            report_logger,
-            "Phenotype Cols",
-            args.ncol if args.ncol is not None else "All",
-        )
-        _emit_report_kv(
-            report_logger,
-            "Phenotype Transform",
-            (
-                "Inverse-normal rank transform"
-                if bool(getattr(args, "intrans", False))
-                else "None"
-            ),
-        )
-        _emit_report_kv(report_logger, "Models Executed", _format_gwas_models_executed(args))
-        if covariates_cfg:
-            _emit_report_kv(report_logger, "Covariates", covariates_cfg)
-        _emit_report_kv(
-            report_logger,
-            "Thresholds",
-            f"MAF={float(args.maf):g} | Miss={float(args.geno):g}",
-        )
-        _emit_report_kv(report_logger, "Output Prefix", _display_filename(outprefix))
-        emit_command_to_log(report_logger, default_prog="jx gwas", argv=argv)
+        setattr(gwas_reporter, "_gwas_model_count", max(1, len(_selected_models_list)))
+        gwas_reporter.set_column_hints({"model": _selected_models_list})
+        setattr(logger, "_janusx_run_reporter", gwas_reporter)
+        setattr(terminal_logger, "_janusx_run_reporter", gwas_reporter)
+        setattr(report_logger, "_janusx_run_reporter", gwas_reporter)
+        gwas_reporter.begin_preparation()
         advanced_config_rows: list[tuple[str, object]] = [
-            ("GRM Option", _display_filename(args.grm)),
+            ("GRM Option", _format_gwas_grm_option_display(args.grm)),
         ]
         if covariates_cfg:
             advanced_config_rows.append(("Covariates", covariates_cfg))
@@ -8277,7 +9049,13 @@ def _run_gwas_pipeline_impl(
                             f"Loading sparse GRM from {src}...",
                             enabled=bool(use_spinner),
                         ) as task:
-                            task.complete(f"Loading sparse GRM from {src}...")
+                            _gwas_complete_prep(
+                                logger,
+                                task,
+                                f"Loaded sparse GRM: {src}",
+                                fallback_msg=f"Loading sparse GRM from {src}...",
+                                use_spinner=bool(use_spinner),
+                            )
 
                     splmm_post_grm_hook = _prepare_splmm_sparse_after_grm
                 else:
@@ -8541,22 +9319,27 @@ def _run_gwas_pipeline_impl(
                                 and preinspect_src_for_merge is not None
                                 and not bool(defer_genotype_success_until_scanmeta)
                             ):
-                                log_success(
+                                _pre_dt = float(preinspect_elapsed_secs or 0.0)
+                                _gwas_complete_prep(
                                     logger,
-                                    (
+                                    None,
+                                    f"Loaded genotype: {preinspect_src_for_merge} (n={len(preinspect_ids):,}, SNPs={format_compact_snp_count(int(preinspect_n_snps))})",
+                                    elapsed_s=_pre_dt,
+                                    fallback_msg=(
                                         f"{genotype_load_status_done(preinspect_src_for_merge, n_samples=len(preinspect_ids), n_snps=int(preinspect_n_snps))} "
-                                        f"[{format_elapsed(float(preinspect_elapsed_secs or 0.0))}]"
+                                        f"[{format_elapsed(_pre_dt)}]"
                                     ),
-                                    force_color=bool(use_spinner),
+                                    use_spinner=bool(use_spinner),
                                 )
                         else:
                             memload_label = _basename_only(memload_src)
                             memload_open = f"Preloading genotype from {memload_label}..."
                             memload_fail = f"Preloading genotype from {memload_label} ...Failed"
                             memload_t0 = time.monotonic()
-                            with CliStatus(
+                            _memload_has_rep = getattr(logger, "_janusx_run_reporter", None) is not None
+                            with _gwas_prep_stage(logger, f"Preloading genotype: {memload_label}", kind="indeterminate"), CliStatus(
                                 memload_open,
-                                enabled=bool(terminal_rich),
+                                enabled=bool(terminal_rich) and (not _memload_has_rep),
                                 use_process=True,
                             ) as preload_task:
                                 try:
@@ -8575,12 +9358,21 @@ def _run_gwas_pipeline_impl(
                                     f"Preloading genotype from {memload_label} "
                                     f"(n={ml_samples}, nSNP={format_compact_snp_count(ml_snps)})"
                                 )
-                                preload_task.complete(memload_done)
-                            _log_file_only(
-                                logger,
-                                logging.INFO,
-                                f"{memload_done} [{format_elapsed(ml_elapsed)}]",
-                            )
+                                _gwas_complete_prep(
+                                    logger,
+                                    preload_task,
+                                    f"Preloaded genotype: {memload_label} (n={ml_samples:,}, SNPs={format_compact_snp_count(ml_snps)})",
+                                    log_message=f"Preloaded genotype: {memload_label} (n={ml_samples:,}, SNPs={ml_snps:,})",
+                                    elapsed_s=ml_elapsed,
+                                    fallback_msg=memload_done,
+                                    use_spinner=bool(terminal_rich),
+                                )
+                            if getattr(logger, "_janusx_run_reporter", None) is None:
+                                _log_file_only(
+                                    logger,
+                                    logging.INFO,
+                                    f"{memload_done} [{format_elapsed(ml_elapsed)}]",
+                                )
                             preload_genotypes_active = True
                 _append_advanced_note("Prepare shared context (phenotype/genotype meta/GRM/Q/cov)")
                 pheno, ids, n_snps, grm, qmatrix, cov_all, eff_m, genofile_stream, preloaded_packed = prepare_streaming_context(
@@ -9898,8 +10690,14 @@ def _run_gwas_pipeline_impl(
                         )
 
                         trait_one = [trait_name_use]
+                        task_summary_start = len(gwas_summary_rows)
                         route_handler = route_handlers.get(route)
                         if route_handler is not None:
+                            _active_rep = getattr(logger, "_janusx_run_reporter", None)
+                            if _active_rep is not None:
+                                _active_rep.begin_task_log(
+                                    f"{trait_label_use} / {_normalize_gwas_model_name(mk)}"
+                                )
                             if route == "splmm":
                                 route_handler(
                                     trait_one,
@@ -9964,12 +10762,17 @@ def _run_gwas_pipeline_impl(
                             next_idx >= len(normalized_tasks)
                             or str(normalized_tasks[next_idx].get("trait_token", "")) != trait_token_use
                         )
-                        if trait_done:
+                        if getattr(logger, "_janusx_run_reporter", None) is not None:
+                            _emit_gwas_trait_summary(
+                                logger,
+                                gwas_summary_rows[task_summary_start:],
+                            )
+                        elif trait_done:
                             _emit_gwas_trait_summary(
                                 logger,
                                 gwas_summary_rows[current_trait_summary_start:],
                             )
-                        if emit_blank_after:
+                        if emit_blank_after and getattr(logger, "_janusx_run_reporter", None) is None:
                             logger.info("")
                         if not _trait_meta_needed_later(
                             task_idx + 1, trait_token_use
@@ -10251,7 +11054,7 @@ def _run_gwas_pipeline_impl(
                         logger,
                         gwas_summary_rows[trait_summary_start:],
                     )
-                    if trait_idx_use < (len(trait_names_seq) - 1):
+                    if trait_idx_use < (len(trait_names_seq) - 1) and getattr(logger, "_janusx_run_reporter", None) is None:
                         logger.info("")
             else:
                 trait_names_seq = [] if trait_names_full is None else list(trait_names_full)
@@ -10284,7 +11087,7 @@ def _run_gwas_pipeline_impl(
                         logger,
                         gwas_summary_rows[trait_summary_start:],
                     )
-                    if trait_idx_use < (len(trait_names_seq) - 1):
+                    if trait_idx_use < (len(trait_names_seq) - 1) and getattr(logger, "_janusx_run_reporter", None) is None:
                         logger.info("")
 
         if len(gwas_summary_rows) > 0:
@@ -10295,16 +11098,6 @@ def _run_gwas_pipeline_impl(
             gwas_summary_rows,
             saved_result_paths,
         )
-        if len(ordered_result_paths) > 0:
-            report_logger.info("")
-            _emit_report_block(report_logger, "Outputs Generated")
-            for p in ordered_result_paths:
-                report_logger.info(f"  * {_display_path(p)}")
-            if terminal_rich:
-                terminal_result_paths = _terminal_saved_result_paths(ordered_result_paths)
-                if len(terminal_result_paths) > 0:
-                    saved_body = "\n".join([f"  {_display_path(p)}" for p in terminal_result_paths])
-                    _rich_success(terminal_logger, f"Results saved:\n{saved_body}")
         if bool(getattr(args, "verbose", False)):
             report_logger.info("")
             _emit_report_block(report_logger, "Advanced Parameters")
@@ -10314,7 +11107,8 @@ def _run_gwas_pipeline_impl(
                 report_logger.info(f"  Note             : {note}")
 
     except KeyboardInterrupt:
-        run_status = "failed"
+        run_status = "cancelled"
+        run_error = "Interrupted by user (Ctrl+C)"
         logger.info("Interrupted by user (Ctrl+C).")
         # On Windows, worker threads/native kernels can continue briefly after
         # KeyboardInterrupt. Force-exit the Python process to prevent lingering
@@ -10342,33 +11136,70 @@ def _run_gwas_pipeline_impl(
         else:
             os.environ["JX_ALGWAS_XTX_CACHE_LOG"] = _prev_algwas_xtx_cache_log
 
-    if terminal_rich and run_status == "done":
-        lt = time.localtime()
-        endinfo = (
-            f"\nFinished. Total wall time: {max(time.time() - t_start, 0.0):.2f} seconds\n"
-            f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
-            f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}"
+    # Recompute ordered_result_paths even on partial/cancelled/failed runs.
+    ordered_result_paths = _ordered_saved_result_paths(
+        gwas_summary_rows,
+        saved_result_paths,
+    )
+    active_reporter: Optional[RunReporter] = getattr(logger, "_janusx_run_reporter", None)
+    if active_reporter is not None:
+        for p in ordered_result_paths:
+            if os.path.exists(str(p)):
+                active_reporter.artifacts.add(str(p), _classify_gwas_artifact(str(p)))
+        cur_rss_b, proc_peak_rss_b = get_process_rss_bytes()
+        task_peak_candidates = [
+            b for b in (_gwas_row_rss_bytes(r) for r in gwas_summary_rows) if b is not None
+        ]
+        task_sampled_peak_b = max(task_peak_candidates) if task_peak_candidates else None
+        extra_stats: list[tuple[str, object]] = list(
+            build_rss_stats(
+                task_sampled_peak_bytes=task_sampled_peak_b,
+                current_rss_bytes=cur_rss_b,
+                process_peak_rss_bytes=proc_peak_rss_b,
+            )
         )
-        _rich_success(terminal_logger, endinfo)
+        if run_status == "cancelled":
+            final_rep_status: Optional[str] = "CANCELLED"
+        elif run_status == "failed":
+            has_any_success = any(
+                normalize_task_status(t.status) == "SUCCESS" for t in active_reporter.tasks
+            )
+            final_rep_status = "PARTIAL_FAILURE" if has_any_success else "FAILED"
+        else:
+            final_rep_status = None
+        active_reporter.finish(
+            status=final_rep_status,
+            error=(run_error if run_error else None),
+            extra_stats=extra_stats,
+        )
+    else:
+        if terminal_rich and run_status == "done":
+            lt = time.localtime()
+            endinfo = (
+                f"\nFinished. Total wall time: {max(time.perf_counter() - t_start, 0.0):.2f} seconds\n"
+                f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
+                f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}"
+            )
+            _rich_success(terminal_logger, endinfo)
+        report_logger.info("")
+        _emit_report_kv(report_logger, "Total Wall Time", f"{max(time.monotonic() - t_start, 0.0):.2f}s")
+        _emit_report_kv(report_logger, "Finished At", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        report_logger.info(_REPORT_RULE)
 
-    report_logger.info("")
-    _emit_report_kv(report_logger, "Total Wall Time", f"{max(time.time() - t_start, 0.0):.2f}s")
-    _emit_report_kv(report_logger, "Finished At", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-    report_logger.info(_REPORT_RULE)
     if bool(return_result):
         return {
-            "status": str(run_status),
+            "status": ("done" if run_status == "done" else "failed"),
             "error": str(run_error),
             "genofile": str(gfile),
             "outprefix": str(outprefix),
             "log_file": str(log_path),
             "summary_rows": [dict(x) for x in _ordered_gwas_summary_rows(gwas_summary_rows)],
             "result_files": [str(x) for x in ordered_result_paths],
-            "elapsed_sec": float(max(time.time() - t_start, 0.0)),
+            "elapsed_sec": float(max(time.monotonic() - t_start, 0.0)),
             "traits": [str(x) for x in trait_order],
         }
     if run_status != "done":
-        raise SystemExit(1)
+        raise SystemExit(130 if run_status == "cancelled" else 1)
 
 
 def main(

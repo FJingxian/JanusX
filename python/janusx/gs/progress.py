@@ -65,8 +65,16 @@ class GSProgressLog:
     def __init__(self, logger, model: str, trait: str, folds: int, *, start_method=True):
         self.logger = logger
         # Keep the run's console mode even if live rendering wraps stdout.
+        # When RunReporter owns console + structured log reporting, suppress
+        # duplicate legacy `GS [...]` progress lines so .log stays clean.
+        has_reporter = getattr(logger, "_janusx_run_reporter", None) is not None
+        self._suppressed = bool(has_reporter)
         terminal_rich = getattr(logger, "_janusx_gs_terminal_rich", None)
-        self._file_only = stdout_is_tty() if terminal_rich is None else bool(terminal_rich)
+        self._file_only = (
+            True
+            if has_reporter
+            else (stdout_is_tty() if terminal_rich is None else bool(terminal_rich))
+        )
         self.model = " ".join(str(model).split())
         self.trait = " ".join(str(trait).split())
         self.folds = max(0, int(folds))
@@ -81,7 +89,7 @@ class GSProgressLog:
             self.update("Method", status="started")
 
     def update(self, stage, *, done=None, total=None, status="running", eta=True):
-        if self.logger is None:
+        if self.logger is None or getattr(self, "_suppressed", False):
             return
         now = time.monotonic()
         state = self.states.get(stage)

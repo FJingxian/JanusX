@@ -565,6 +565,9 @@ def _configure_stdio_utf8() -> None:
 
 
 def main():
+    from janusx import mark_cli_entrypoint
+
+    mark_cli_entrypoint()
     _configure_stdio_utf8()
     install_interrupt_handlers()
     if sys.version_info < (3, 10):

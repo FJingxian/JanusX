@@ -1171,10 +1171,23 @@ def run_farmcpu_fullmem(
         if bool(getattr(args, "intrans", False)):
             pheno = pheno.reindex(np.asarray(famid, dtype=str))
             pheno = inverse_normal_transform(pheno, logger=logger)
-            logger.info(
-                "Phenotype transform: inverse-normal rank transform "
-                "(average ties; finite values only; transformed scale)."
+            _pt_detail = (
+                "inverse-normal rank transform "
+                "(average ties; finite values only; transformed scale)"
             )
+            _pt_reporter = getattr(logger, "_janusx_run_reporter", None)
+            if _pt_reporter is not None:
+                if not getattr(_pt_reporter, "_gwas_intrans_logged", False):
+                    setattr(_pt_reporter, "_gwas_intrans_logged", True)
+                    if getattr(_pt_reporter, "_table_header_printed", False):
+                        _pt_reporter._write_log(f"  INFO  Phenotype transform: {_pt_detail}")
+                    else:
+                        _pt_reporter.prep_info(
+                            "Phenotype transform: inverse-normal",
+                            detail=_pt_detail,
+                        )
+            else:
+                logger.info(f"Phenotype transform: {_pt_detail}.")
         farmcpu_cache = {
             "pheno": pheno,
             "famid": famid,
@@ -1185,6 +1198,8 @@ def run_farmcpu_fullmem(
             "packed_sample_idx": packed_sample_idx,
             "packed_prefix": str(packed_prefix),
             "packed_full_ids": famid_full,
+            "n_snps_full": (int(n_snps_full) if n_snps_full is not None else None),
+            "n_snps": int(n_snps),
             "_defer_packed_trait_load": bool(defer_packed_trait_load),
         }
         if effective_qtn_preloaded_packed is not None:
@@ -1228,6 +1243,14 @@ def run_farmcpu_fullmem(
                 )
         ref_alt = farmcpu_cache.get("ref_alt")
         qmatrix = np.asarray(farmcpu_cache["qmatrix"], dtype="float32")
+        n_snps_full_obj = farmcpu_cache.get("n_snps_full")
+        n_snps_full = int(n_snps_full_obj) if n_snps_full_obj is not None else None
+        n_snps_obj = farmcpu_cache.get("n_snps")
+        n_snps = (
+            int(n_snps_obj)
+            if n_snps_obj is not None
+            else (int(n_snps_preloaded) if n_snps_preloaded is not None else int(n_snps_full or 0))
+        )
     if farmcpu_cache is None:
         packed_sample_idx = None
         defer_packed_trait_load = False
@@ -1320,8 +1343,9 @@ def run_farmcpu_fullmem(
             )
 
         cpu_t0 = process.cpu_times()
-        t0 = time.time()
-        gwas_t0 = time.time()
+        t0 = time.monotonic()
+        gwas_t0 = time.monotonic()
+        _split_stage2_ran = False
         rss0, _ = process_memory_info_bytes(process)
         peak_rss = int(rss0 or 0)
         farm_iter = max(1, int(getattr(args, "farmcpu_iter", 30)))
@@ -1337,26 +1361,36 @@ def run_farmcpu_fullmem(
         farm_szbin = [float(x) for x in getattr(args, "farmcpu_bin_size", [5e5, 5e6, 5e7])]
         farm_stage1_pbar = _ProgressAdapter(
             total=farm_iter,
-            desc="FarmCPU stage1",
+            desc="QTN selection",
             force_animate=bool(use_spinner),
             logger=logger,
+            trait=str(phename),
             log_unit="iter",
+            kind="bounded",
         )
-        farm_stage1_state = {"done": 0}
+        farm_stage1_state = {"done": 0, "actual_iters": 0, "t0": time.monotonic(), "wall_s": None}
         farm_scan_pbar = None
-        farm_scan_state = {"done": 0}
+        farm_scan_state = {"done": 0, "t0": None, "wall_s": None}
         farm_scan_total_hint = int(max(1, int(eff_snp)))
 
         def _close_farm_stage1(*, force_fill: bool = False) -> None:
             nonlocal farm_stage1_pbar
             if farm_stage1_pbar is None:
                 return
+            _ = force_fill
+            if farm_stage1_state.get("wall_s") is None:
+                farm_stage1_state["wall_s"] = max(time.monotonic() - float(farm_stage1_state["t0"]), 0.0)
             try:
-                total_now = int(max(1, int(farm_stage1_pbar.total)))
-                if force_fill and int(farm_stage1_state["done"]) < total_now:
-                    farm_stage1_pbar.update(total_now - int(farm_stage1_state["done"]))
-                    farm_stage1_state["done"] = total_now
-                farm_stage1_pbar.finish()
+                _act = int(farm_stage1_state.get("actual_iters", 0))
+                _sr = (
+                    "max_iter"
+                    if (_act >= int(farm_iter) and _act > 0)
+                    else ("converged" if _act > 0 else None)
+                )
+                _rep = getattr(logger, "_janusx_run_reporter", None)
+                if _rep is not None and _act > 0:
+                    _detail = f"iter={_act}/{int(farm_iter)}" + (f", reason={_sr}" if _sr else "")
+                    _rep.live_stage_end(stage="QTN selection", detail=_detail)
             except Exception:
                 pass
             try:
@@ -1369,6 +1403,8 @@ def run_farmcpu_fullmem(
             nonlocal farm_scan_pbar
             if farm_scan_pbar is None:
                 return
+            if farm_scan_state.get("t0") is not None and farm_scan_state.get("wall_s") is None:
+                farm_scan_state["wall_s"] = max(time.monotonic() - float(farm_scan_state["t0"]), 0.0)
             try:
                 total_now = int(max(1, int(farm_scan_pbar.total)))
                 if force_fill and int(farm_scan_state["done"]) < total_now:
@@ -1395,6 +1431,7 @@ def run_farmcpu_fullmem(
             if delta > 0:
                 farm_stage1_pbar.update(delta)
                 farm_stage1_state["done"] = target
+                farm_stage1_state["actual_iters"] = max(int(farm_stage1_state["actual_iters"]), target)
             if int(total) > 0 and int(done) >= int(total):
                 _close_farm_stage1(force_fill=False)
             try:
@@ -1406,14 +1443,16 @@ def run_farmcpu_fullmem(
         def _farmcpu_scan_progress(done: int, total: int) -> None:
             nonlocal peak_rss, farm_scan_pbar
             if farm_stage1_pbar is not None:
-                _close_farm_stage1(force_fill=True)
+                _close_farm_stage1(force_fill=False)
             total_use = int(max(1, int(total) if int(total) > 0 else farm_scan_total_hint))
             if farm_scan_pbar is None:
+                farm_scan_state["t0"] = time.monotonic()
                 farm_scan_pbar = _ProgressAdapter(
                     total=total_use,
-                    desc="FarmCPU stage2",
+                    desc="Scan",
                     force_animate=bool(use_spinner),
                     logger=logger,
+                    trait=str(phename),
                 )
             elif int(farm_scan_pbar.total) != total_use:
                 farm_scan_pbar.set_total(total_use)
@@ -1658,6 +1697,7 @@ def run_farmcpu_fullmem(
                     "FarmCPU stage1 selected pseudo-QTNs but did not produce a readable pseudo-QTN TSV for stage2."
                 )
             if bool(farmcpu_cache.get("_qtn_stage_mode", False)) and int(n_pseudo_qtn) > 0:
+                _split_stage2_ran = True
                 if not isinstance(effective_qtn_preloaded_packed, dict):
                     raise ValueError("FarmCPU QTN stage2 payload is missing.")
                 main_prefix = _as_plink_input_path(gfile)
@@ -1669,9 +1709,10 @@ def run_farmcpu_fullmem(
                 stage2_total_hint = int(max(1, int(n_snps_preloaded or eff_snp or 1)))
                 stage2_pbar = _ProgressAdapter(
                     total=stage2_total_hint,
-                    desc="FarmCPU stage2",
+                    desc="Scan",
                     force_animate=bool(use_spinner),
                     logger=logger,
+                    trait=str(phename),
                 )
 
                 def _farmcpu_stage2_progress(done: int, total: int) -> None:
@@ -1742,15 +1783,18 @@ def run_farmcpu_fullmem(
 
         _finalize_gwas_result_tsv(tmp_tsv, out_tsv, name_source, logger=logger)
 
-        gwas_secs = max(stage1_secs + stage2_secs, 0.0)
+        if _split_stage2_ran:
+            gwas_secs = max(float(stage1_total_secs) + float(stage2_secs), 0.0)
+        else:
+            gwas_secs = max(float(stage1_total_secs), float(stage1_secs) + float(stage2_secs), 0.0)
         if gwas_secs <= 0.0:
-            gwas_secs = max(time.time() - gwas_t0, 0.0)
+            gwas_secs = max(time.monotonic() - gwas_t0, 0.0)
         mem_metrics = finalize_peak_memory_metrics(
             process,
             sampled_peak_rss_bytes=peak_rss,
         )
         cpu_t1 = process.cpu_times()
-        wall = max(time.time() - t0, 1e-9)
+        wall = max(time.monotonic() - t0, 1e-9)
         cpu_used = (cpu_t1.user + cpu_t1.system) - (cpu_t0.user + cpu_t0.system)
         avg_cpu = 100.0 * cpu_used / (wall * max(1, n_cores))
         peak_rss_gb = float(bytes_to_gib(mem_metrics.get("peak_rss_bytes")) or 0.0)
@@ -1766,23 +1810,64 @@ def run_farmcpu_fullmem(
                 use_spinner=bool(use_spinner),
                 emit_done_line=False,
             )
+        _actual_iters = int(farm_stage1_state.get("actual_iters", 0))
+        _stop_reason = (
+            "max_iter"
+            if (_actual_iters >= int(farm_iter) and _actual_iters > 0)
+            else ("converged" if _actual_iters > 0 else None)
+        )
+        _raw_in_snps = (
+            int(n_snps_full)
+            if (n_snps_full is not None and int(n_snps_full) > 0)
+            else (int(n_snps) if int(n_snps) > 0 else int(eff_snp))
+        )
+        _model_in_snps = int(n_snps) if (int(n_snps) > 0 and int(n_snps) != _raw_in_snps) else None
+        _written_snps = int(_m_written) if ("_m_written" in locals() and _m_written is not None and int(_m_written) > 0) else int(eff_snp)
+        if _split_stage2_ran:
+            _s1_wall = float(stage1_total_secs)
+            _s2_wall = float(stage2_secs)
+        else:
+            _s1_raw_wall = farm_stage1_state.get("wall_s")
+            _s1_wall = (
+                float(_s1_raw_wall)
+                if (_s1_raw_wall is not None and float(_s1_raw_wall) > 0.0)
+                else (float(stage1_total_secs) if float(stage1_total_secs) > 0.0 else None)
+            )
+            _s2_wall = None
         summary_rows.append(
             {
                 "phenotype": str(phename),
-                "model": "Farm",
+                "model": "farmcpu",
                 "nidv": int(n_idv),
+                "input_snp": int(_raw_in_snps),
+                "model_input_snp": _model_in_snps,
                 "eff_snp": int(eff_snp),
+                "output_snp": int(_written_snps),
                 "pve": None,
+                "n_qtn": int(n_pseudo_qtn),
+                "n_iter": (_actual_iters if _actual_iters > 0 else None),
+                "max_iter": int(farm_iter),
+                "stop_reason": _stop_reason,
+                "farm_threshold": f"{float(farm_threshold):.3e}",
+                "farm_nbin": int(farm_nbin),
+                "farm_qtn_bound": farm_qtn_bound,
                 "avg_cpu": float(avg_cpu),
                 "peak_rss_gb": float(peak_rss_gb),
                 "peak_footprint_gb": (
                     float(peak_footprint_gb) if peak_footprint_gb is not None else None
                 ),
+                "stage1_wall_s": (float(_s1_wall) if _s1_wall is not None else None),
+                "stage2_wall_s": (float(_s2_wall) if _s2_wall is not None else None),
                 "stage1_time_s": float(stage1_secs),
                 "stage2_time_s": float(stage2_secs),
                 "gwas_time_s": float(gwas_secs),
                 "viz_time_s": float(viz_secs),
                 "result_file": str(out_tsv),
+                "qtn_file": (
+                    str(pseudo_tsv)
+                    if pseudo_tsv is not None and os.path.exists(pseudo_tsv)
+                    else None
+                ),
             }
         )
         saved_paths.append(str(out_tsv))

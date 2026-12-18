@@ -2,16 +2,40 @@ import importlib.metadata
 import logging
 import os
 import platform
+import re
 import shlex
 import socket
 import sys
 import textwrap
 import time
+import unicodedata
+from dataclasses import dataclass
 from typing import Any, Optional, Sequence
 
 from .memory import format_memory_limit_display
 from .progress import print_success, stdout_is_tty
+from .reporting import canonical_module_name
 from .threads import format_requested_thread_usage
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def _strip_ansi(text: object) -> str:
+    return _ANSI_ESCAPE_RE.sub("", str(text))
+
+
+def _char_display_width(ch: str) -> int:
+    if not ch:
+        return 0
+    if unicodedata.combining(ch) or unicodedata.category(ch) in {"Cf", "Mn", "Me"}:
+        return 0
+    if unicodedata.east_asian_width(ch) in {"W", "F"}:
+        return 2
+    return 1
+
+
+def _display_width(text: object) -> int:
+    return sum(_char_display_width(ch) for ch in _strip_ansi(text))
 
 try:
     from rich.console import Console, Group
@@ -132,9 +156,17 @@ def _emit_info_to_stream_handlers(logger: logging.Logger, message: str) -> None:
         args=(),
         exc_info=None,
     )
+    emitted = False
     for handler in logger.handlers:
         if not isinstance(handler, logging.FileHandler):
             handler.handle(record)
+            emitted = True
+    if not emitted:
+        try:
+            sys.stdout.write(str(message) + "\n")
+            sys.stdout.flush()
+        except Exception:
+            pass
 
 
 def truncate_line(
@@ -156,38 +188,57 @@ def truncate_line(
     return s[: (max_chars - len(mark))] + mark
 
 
-def _wrap_config_value(value: object, *, width: int) -> list[str]:
-    """Wrap a config value without losing long path-like tokens.
+def _wrap_line_display_width(line: str, max_width: int) -> list[str]:
+    """Wrap a single line by Unicode display width, splitting long paths cleanly."""
+    clean = _strip_ansi(line)
+    if clean == "":
+        return [""]
+    if _display_width(clean) <= max_width:
+        return [clean]
+    out: list[str] = []
+    cur: list[str] = []
+    cur_w = 0
+    for token in re.findall(r"\S+|\s+", clean):
+        tok_w = _display_width(token)
+        if token.isspace():
+            if cur and cur_w + tok_w <= max_width:
+                cur.append(token)
+                cur_w += tok_w
+            continue
+        if cur and cur_w + tok_w > max_width:
+            out.append("".join(cur).rstrip())
+            cur = []
+            cur_w = 0
+        if tok_w <= max_width:
+            cur.append(token)
+            cur_w += tok_w
+        else:
+            for ch in token:
+                cw = _char_display_width(ch)
+                if cur and cur_w + cw > max_width:
+                    out.append("".join(cur))
+                    cur = [ch]
+                    cur_w = cw
+                else:
+                    cur.append(ch)
+                    cur_w += cw
+    if cur:
+        out.append("".join(cur).rstrip())
+    return out or [""]
 
-    Config values are displayed in a fixed-width value column.  ``textwrap``
-    normally keeps long words intact, which is not useful for paths and other
-    identifier-like values, so long words are deliberately split at the
-    display boundary.  Existing newlines are kept as separate visual lines.
-    """
+
+def _wrap_config_value(value: object, *, width: int) -> list[str]:
+    """Wrap a config value by Unicode display width without ANSI leakage."""
     max_width = max(1, int(width))
-    text = str(value)
+    text = _strip_ansi(value)
     raw_lines = text.splitlines()
     if len(raw_lines) == 0:
         raw_lines = [""]
 
     wrapped: list[str] = []
     for raw_line in raw_lines:
-        if raw_line == "":
-            wrapped.append("")
-            continue
-        parts = textwrap.wrap(
-            raw_line,
-            width=max_width,
-            break_long_words=True,
-            break_on_hyphens=False,
-            replace_whitespace=False,
-            drop_whitespace=True,
-        )
-        wrapped.extend(parts or [""])
+        wrapped.extend(_wrap_line_display_width(raw_line, max_width))
 
-    # ``splitlines`` omits a trailing newline; retain the corresponding blank
-    # continuation line so an explicitly multiline value is not silently
-    # collapsed.
     if text.endswith(("\n", "\r")):
         wrapped.append("")
     return wrapped
@@ -364,23 +415,116 @@ def _format_sequence_config_value(key: str, value: object) -> Optional[str]:
     return ", ".join(format_config_value_for_display(key, item) for item in items)
 
 
-def format_config_value_for_display(key: str, value: object) -> str:
-    seq_text = _format_sequence_config_value(key, value)
-    if seq_text is not None:
-        return seq_text
+def _abs_single_path(token: str) -> str:
+    s = str(token).strip()
+    if s == "" or s.lower() in {"none", "auto", "off", "on", "-", "na"}:
+        return s
+    suffix = ""
+    if s.endswith(")"):
+        idx = s.rfind(" (")
+        if idx > 0:
+            suffix = s[idx:]
+            s = s[:idx]
+    prefix = ""
+    colon_idx = s.find(":")
+    if colon_idx > 0:
+        head = s[:colon_idx]
+        tail = s[colon_idx + 1 :]
+        if (
+            len(head) > 1
+            and "/" not in head
+            and "\\" not in head
+            and " " not in head
+            and ("/" in tail or "\\" in tail or tail.strip() != "")
+        ):
+            prefix = head + ":"
+            s = tail.strip()
+    if s == "" or "://" in s:
+        return prefix + s + suffix
+    if "/" in s or "\\" in s or os.path.exists(os.path.expanduser(s)):
+        return prefix + os.path.abspath(os.path.expanduser(s)) + suffix
+    return prefix + s + suffix
+
+
+def _abs_paths_in_value(value: str) -> str:
+    s = str(value).strip()
+    if s == "" or "://" in s or " / " in s:
+        return s
+    for sep in ("; ", ", "):
+        if sep in s:
+            parts = s.split(sep)
+            return sep.join(_abs_single_path(p) for p in parts)
+    return _abs_single_path(s)
+
+
+def format_config_value_for_display(
+    key: str,
+    value: object,
+    *,
+    strip_paths: bool = True,
+    resolve_abs_paths: bool = False,
+) -> str:
+    if isinstance(value, (list, tuple, set)):
+        items = sorted(value, key=lambda x: str(x)) if isinstance(value, set) else list(value)
+        if len(items) == 0:
+            return "None"
+        return ", ".join(
+            format_config_value_for_display(
+                key,
+                item,
+                strip_paths=strip_paths,
+                resolve_abs_paths=resolve_abs_paths,
+            )
+            for item in items
+        )
     if _is_memory_budget_key(key) and isinstance(value, (int, float)) and not isinstance(value, bool):
         try:
             return f"{float(value):.2f}"
         except Exception:
             pass
     s = str(value)
+    key_low = str(key).strip().lower()
+    if not strip_paths:
+        if resolve_abs_paths and key_low != "prefix" and (
+            key_low in {"directory", "output directory", "working dir", "output prefix"}
+            or _is_path_like_key(key)
+            or _looks_like_unambiguous_path(s)
+        ):
+            return _abs_paths_in_value(s)
+        return s
+    if key_low in {"directory", "output directory", "working dir", "prefix", "output prefix"}:
+        return s
+    if key_low == "log file":
+        from .reporting import _format_relative_path
+        return _format_relative_path(s)
     if _is_path_like_key(key) or _looks_like_unambiguous_path(s):
         return _strip_path_dirs_in_value(s)
     return s
 
 
-def _format_config_value_for_display(key: str, value: object) -> str:
-    return format_config_value_for_display(key, value)
+def _format_config_value_for_display(
+    key: str,
+    value: object,
+    *,
+    strip_paths: bool = True,
+    resolve_abs_paths: bool = False,
+) -> str:
+    return format_config_value_for_display(
+        key,
+        value,
+        strip_paths=strip_paths,
+        resolve_abs_paths=resolve_abs_paths,
+    )
+
+
+def _resolve_console_stream(logger: logging.Logger) -> tuple[Any, bool]:
+    for handler in getattr(logger, "handlers", ()):
+        if isinstance(handler, logging.FileHandler):
+            continue
+        stream = getattr(handler, "stream", None)
+        if stream is not None:
+            return stream, bool(getattr(stream, "isatty", lambda: False)())
+    return sys.stdout, stdout_is_tty()
 
 
 def _render_rich_panel(
@@ -388,13 +532,16 @@ def _render_rich_panel(
     app_title: str,
     config_title: str,
     host: str,
+    version_text: Optional[str] = None,
     sections: Sequence[tuple[str, Sequence[tuple[str, str]]]],
     footer_rows: Sequence[tuple[str, str]],
     key_width: int,
     line_max_chars: int,
     overflow_mark: str,
+    stream: Any = None,
 ) -> int:
-    if not (_HAS_RICH and stdout_is_tty()):
+    target_stream = stream if stream is not None else sys.stdout
+    if not (_HAS_RICH and bool(getattr(target_stream, "isatty", lambda: False)())):
         return 0
 
     try:
@@ -407,17 +554,22 @@ def _render_rich_panel(
         assert box is not None
 
         styles = get_config_color_styles()
+        console = Console(markup=False, file=target_stream)
+        # Keep panel strictly inside the actual terminal width so right borders
+        # never wrap or misalign.
+        effective_max = min(max(40, int(line_max_chars)), max(40, int(console.width) - 4))
 
         def _kv_table(rows: Sequence[tuple[str, str]]) -> Any:
             table = Table(
                 show_header=False,
                 box=None,
                 pad_edge=False,
+                padding=(0, 1, 0, 0),
                 expand=False,
             )
             key_w = max(8, int(key_width))
             table.add_column(style=styles["key"], no_wrap=True, width=key_w, justify="left")
-            val_max = max(1, int(line_max_chars) - key_w - 2)
+            val_max = max(12, effective_max - key_w - 3)
             table.add_column(
                 style=styles["value"],
                 no_wrap=False,
@@ -426,8 +578,8 @@ def _render_rich_panel(
                 justify="left",
             )
             for key, val in rows:
-                key_txt = str(key)
-                table.add_row(Text(key_txt), Text(str(val)))
+                key_txt = _strip_ansi(key)
+                table.add_row(Text(key_txt), Text(_strip_ansi(val)))
             return table
 
         # Rich handles wrapping of these text elements itself.  Do not inject
@@ -437,9 +589,11 @@ def _render_rich_panel(
         panel_title_txt = str(config_title)
         parts: list[Any] = [
             Text(app_title_txt, style=styles["title"]),
-            Text(host_txt),
-            Text(""),
         ]
+        if version_text and str(version_text).strip() and str(version_text).strip().lower() != "unknown":
+            parts.append(Text(f"Version: {version_text}"))
+        parts.append(Text(host_txt))
+        parts.append(Text(""))
         for sec_name, sec_rows in sections:
             parts.append(Text(str(sec_name), style=styles["section"]))
             parts.append(_kv_table(sec_rows))
@@ -449,18 +603,41 @@ def _render_rich_panel(
             parts.append(Text("Output", style=styles["section"]))
             parts.append(_kv_table(footer_rows))
 
-        console = Console(markup=False)
         panel = Panel(
             Group(*parts),
             title=Text(panel_title_txt),
+            box=box.ROUNDED,
+            padding=(0, 1),
             border_style=styles["border"],
             expand=False,
         )
-        panel_width = int(max(1, Measurement.get(console, console.options, panel).maximum))
+        panel_width = int(max(1, min(console.width, Measurement.get(console, console.options, panel).maximum)))
         console.print(panel)
         return panel_width
     except Exception:
         return 0
+
+
+@dataclass(frozen=True)
+class ConfigField:
+    """Declarative config row with optional console/log visibility."""
+
+    key: str
+    value: object
+    visibility: str = "both"  # "both" | "console" | "log"
+
+
+def _normalize_config_row(item: object) -> Optional[tuple[str, object, str]]:
+    if isinstance(item, ConfigField):
+        vis = str(item.visibility or "both").strip().lower()
+        return (str(item.key), item.value, vis if vis in {"both", "console", "log"} else "both")
+    if isinstance(item, tuple):
+        if len(item) == 2:
+            return (str(item[0]), item[1], "both")
+        if len(item) >= 3:
+            vis = str(item[2] or "both").strip().lower()
+            return (str(item[0]), item[1], vis if vis in {"both", "console", "log"} else "both")
+    return None
 
 
 def emit_cli_configuration(
@@ -469,16 +646,27 @@ def emit_cli_configuration(
     app_title: str,
     config_title: str,
     host: str,
-    sections: Sequence[tuple[str, Sequence[tuple[str, object]]]],
-    footer_rows: Optional[Sequence[tuple[str, object]]] = None,
+    sections: Sequence[tuple[str, Sequence[object]]],
+    footer_rows: Optional[Sequence[object]] = None,
     emit_to_stdout: bool = True,
     line_max_chars: int = 60,
     overflow_mark: str = "***",
+    log_logger: Optional[logging.Logger] = None,
 ) -> None:
-    def _dedupe_rows(rows: Sequence[tuple[str, object]]) -> list[tuple[str, object]]:
+    def _dedupe_rows(rows: Sequence[object], *, target: str) -> list[tuple[str, object]]:
         out: list[tuple[str, object]] = []
         seen: set[tuple[str, str]] = set()
-        for key, val in rows:
+        for raw in rows:
+            parsed = _normalize_config_row(raw)
+            if parsed is None:
+                continue
+            key, val, vis = parsed
+            if val is None:
+                continue
+            if target == "console" and vis == "log":
+                continue
+            if target == "log" and vis == "console":
+                continue
             pair = (str(key), str(val))
             if pair in seen:
                 continue
@@ -486,71 +674,118 @@ def emit_cli_configuration(
             out.append((str(key), val))
         return out
 
-    sec_norm: list[tuple[str, list[tuple[str, str]]]] = []
+    _, console_is_tty = _resolve_console_stream(logger)
+    console_sec_norm: list[tuple[str, list[tuple[str, str]]]] = []
+    log_sec_norm: list[tuple[str, list[tuple[str, str]]]] = []
     for sec_name, sec_rows in sections:
-        sec_rows = _dedupe_rows(sec_rows)
-        rows_str = [
-            (str(k), _format_config_value_for_display(str(k), v))
-            for k, v in sec_rows
+        c_rows = [
+            (str(k), _format_config_value_for_display(str(k), v, strip_paths=True))
+            for k, v in _dedupe_rows(sec_rows, target="console")
         ]
-        if len(rows_str) > 0:
-            sec_norm.append((str(sec_name), rows_str))
+        l_rows = [
+            (str(k), _format_config_value_for_display(str(k), v, strip_paths=False, resolve_abs_paths=True))
+            for k, v in _dedupe_rows(sec_rows, target="log")
+        ]
+        if len(c_rows) > 0:
+            console_sec_norm.append((str(sec_name), c_rows))
+        if len(l_rows) > 0:
+            log_sec_norm.append((str(sec_name), l_rows))
 
-    footer_norm = [
-        (str(k), _format_config_value_for_display(str(k), v))
-        for k, v in (footer_rows or [])
+    console_footer_norm = [
+        (str(k), _format_config_value_for_display(str(k), v, strip_paths=True))
+        for k, v in _dedupe_rows(footer_rows or [], target="console")
     ]
-    key_width = 8
-    for _, rows in sec_norm:
+    log_footer_norm = [
+        (str(k), _format_config_value_for_display(str(k), v, strip_paths=False, resolve_abs_paths=True))
+        for k, v in _dedupe_rows(footer_rows or [], target="log")
+    ]
+
+    console_key_width = 8
+    for _, rows in console_sec_norm:
         for k, _ in rows:
-            key_width = max(key_width, len(str(k)))
-    for k, _ in footer_norm:
-        key_width = max(key_width, len(str(k)))
+            console_key_width = max(console_key_width, _display_width(str(k)))
+    for k, _ in console_footer_norm:
+        console_key_width = max(console_key_width, _display_width(str(k)))
 
-    def _fmt_kv(key: str, val: str, *, truncate: bool) -> list[str]:
-        pad = max(1, key_width - len(key))
+    log_key_width = 16
+    for _, rows in log_sec_norm:
+        for k, _ in rows:
+            log_key_width = max(log_key_width, _display_width(str(k)))
+    for k, _ in log_footer_norm:
+        log_key_width = max(log_key_width, _display_width(str(k)))
+
+    def _fmt_kv(key: str, val: str, *, width: int, truncate: bool, style: str = "log") -> list[str]:
+        key_w = _display_width(key)
+        if style == "log":
+            pad_log = max(0, width - key_w)
+            return [f"  {key}{' ' * pad_log} : {val}"]
+
+        pad = max(1, width - key_w + 1)
         prefix = f"  {key}:{' ' * pad}"
-        if not truncate:
-            return [prefix + val]
-
-        value_width = max(1, int(line_max_chars) - len(prefix))
+        if (not truncate) or (str(key).strip().lower() in {"directory", "prefix", "output prefix", "log file"}):
+            return [f"{prefix}{val}"]
+        prefix_w = _display_width(prefix)
+        value_width = max(1, int(line_max_chars) - prefix_w)
         value_lines = _wrap_config_value(val, width=value_width)
-        continuation_prefix = " " * len(prefix)
+        continuation_prefix = " " * prefix_w
         return [
             (prefix if index == 0 else continuation_prefix) + value_line
             for index, value_line in enumerate(value_lines)
         ]
 
-    divider_full = "*" * 60
-    divider_terminal = "*" * max(1, int(line_max_chars))
+    divider_terminal = "-" * 56
 
-    full_lines: list[str] = [divider_full, str(config_title), divider_full]
-    terminal_lines: list[str] = [divider_terminal, str(config_title), divider_terminal]
-    for sec_name, sec_rows in sec_norm:
-        full_lines.append(f"{sec_name}:")
+    version_text = detect_janusx_version()
+    show_version = bool(version_text and version_text.strip() and version_text.strip().lower() != "unknown")
+
+    full_lines: list[str] = [
+        "=" * 80,
+        str(app_title),
+        "=" * 80,
+        "",
+        "[ Configuration ]",
+    ]
+    if show_version:
+        full_lines.append(f"  {'Version':<{log_key_width}} : {version_text}")
+    full_lines.append(f"  {'Host':<{log_key_width}} : {host}")
+    for sec_name, sec_rows in log_sec_norm:
+        full_lines.append(f"  -- {sec_name} --")
+        for key, val in sec_rows:
+            full_lines.extend(_fmt_kv(key, val, width=log_key_width, truncate=False, style="log"))
+    if len(log_footer_norm) > 0:
+        full_lines.append("  -- Output --")
+        for key, val in log_footer_norm:
+            full_lines.extend(_fmt_kv(key, val, width=log_key_width, truncate=False, style="log"))
+    full_lines.append("")
+
+    terminal_lines: list[str] = [str(config_title), divider_terminal]
+    for sec_name, sec_rows in console_sec_norm:
         terminal_lines.append(f"{sec_name}:")
         for key, val in sec_rows:
-            full_lines.extend(_fmt_kv(key, val, truncate=False))
-            terminal_lines.extend(_fmt_kv(key, val, truncate=True))
-    if len(footer_norm) > 0:
-        full_lines.append("Output:")
+            terminal_lines.extend(
+                _fmt_kv(key, val, width=console_key_width, truncate=bool(console_is_tty), style="console")
+            )
+    if len(console_footer_norm) > 0:
         terminal_lines.append("Output:")
-        for key, val in footer_norm:
-            full_lines.extend(_fmt_kv(key, val, truncate=False))
-            terminal_lines.extend(_fmt_kv(key, val, truncate=True))
-    full_lines.append(divider_full + "\n")
-    terminal_lines.append(divider_terminal + "\n")
+        for key, val in console_footer_norm:
+            terminal_lines.extend(
+                _fmt_kv(key, val, width=console_key_width, truncate=bool(console_is_tty), style="console")
+            )
+    terminal_lines.append("")
 
     if bool(emit_to_stdout):
+        console_stream, _ = _resolve_console_stream(logger)
         rich_panel_width = _render_rich_panel(
             app_title=str(app_title),
             config_title=str(config_title),
             host=str(host),
-            sections=sec_norm,
-            footer_rows=footer_norm,
-            key_width=key_width,
+            version_text=(version_text if show_version else None),
+            sections=console_sec_norm,
+            footer_rows=console_footer_norm,
+            key_width=console_key_width,
             line_max_chars=line_max_chars,
             overflow_mark=overflow_mark,
+            stream=console_stream,
         )
         if int(rich_panel_width) > 0:
             try:
@@ -564,14 +799,15 @@ def emit_cli_configuration(
             except Exception:
                 pass
             _emit_info_to_stream_handlers(logger, str(app_title))
+            if show_version:
+                _emit_info_to_stream_handlers(logger, f"Version: {version_text}")
             _emit_info_to_stream_handlers(logger, f"Host: {host}\n")
             for line in terminal_lines:
                 _emit_info_to_stream_handlers(logger, line)
 
-    _emit_info_to_file_handlers(logger, str(app_title))
-    _emit_info_to_file_handlers(logger, f"Host: {host}\n")
+    file_target = log_logger if log_logger is not None else logger
     for line in full_lines:
-        _emit_info_to_file_handlers(logger, line)
+        _emit_info_to_file_handlers(file_target, line)
 
 
 REPORT_SECTION_WIDTH = 80
@@ -670,12 +906,16 @@ def should_display_vram(
     device_spec: Optional[object],
     vram_disp: Optional[object],
 ) -> bool:
-    """Return False in CPU-only mode or when VRAM is explicitly disabled."""
+    """Return False in CPU-only mode or when VRAM is explicitly disabled/unavailable."""
     dev_txt = "" if device_spec is None else str(device_spec).strip().lower()
-    if dev_txt == "cpu":
+    if dev_txt == "cpu" or dev_txt.startswith("cpu"):
         return False
     vram_txt = "" if vram_disp is None else str(vram_disp).strip().lower()
-    if vram_txt == "" or vram_txt.startswith("off"):
+    if (
+        vram_txt == ""
+        or vram_txt.startswith(("off", "none", "no gpu", "n/a"))
+        or "no gpu" in vram_txt
+    ):
         return False
     return True
 
@@ -747,8 +987,74 @@ def _detect_git_short_commit() -> Optional[str]:
     return None
 
 
+_JANUSX_BUILD_INFO_CACHE: Optional[tuple[Optional[str], Optional[str]]] = None
+
+
+def detect_janusx_build_info() -> tuple[Optional[str], Optional[str]]:
+    """Return ``(build_date, git_short_hash)`` from native extension or git metadata."""
+    global _JANUSX_BUILD_INFO_CACHE
+    if _JANUSX_BUILD_INFO_CACHE is not None:
+        return _JANUSX_BUILD_INFO_CACHE
+
+    build_date: Optional[str] = None
+    git_hash: Optional[str] = None
+    try:
+        from janusx import janusx as _native_jx  # type: ignore
+
+        probe = getattr(_native_jx, "build_info", None)
+        if callable(probe):
+            native_date, native_hash = probe()
+            if native_date and str(native_date).strip():
+                build_date = str(native_date).strip()
+            if native_hash and str(native_hash).strip():
+                git_hash = str(native_hash).strip()
+    except Exception:
+        pass
+
+    if not git_hash:
+        git_hash = _detect_git_short_commit()
+
+    if not build_date:
+        try:
+            import subprocess
+            from pathlib import Path
+
+            repo_root = Path(__file__).resolve().parents[4]
+            if (repo_root / ".git").exists():
+                out = subprocess.check_output(
+                    ["git", "-C", str(repo_root), "log", "-1", "--date=format:%Y-%m-%d", "--format=%cd"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.5,
+                ).strip()
+                if out:
+                    build_date = out
+        except Exception:
+            pass
+
+    _JANUSX_BUILD_INFO_CACHE = (build_date, git_hash)
+    return _JANUSX_BUILD_INFO_CACHE
+
+
+def _detect_pyproject_version() -> Optional[str]:
+    try:
+        from pathlib import Path
+
+        pyproject = Path(__file__).resolve().parents[4] / "pyproject.toml"
+        if pyproject.is_file():
+            for line in pyproject.read_text(encoding="utf-8", errors="ignore").splitlines()[:40]:
+                s = line.strip()
+                if s.startswith("version") and "=" in s:
+                    val = s.split("=", 1)[1].strip().strip('"').strip("'")
+                    if val:
+                        return val
+    except Exception:
+        pass
+    return None
+
+
 def detect_janusx_version() -> str:
-    """Return installed JanusX version string (with short git SHA in source checkouts)."""
+    """Return unified JanusX version string with build date and short git hash if available."""
     ver_str = "unknown"
     try:
         import janusx  # type: ignore
@@ -765,13 +1071,21 @@ def detect_janusx_version() -> str:
                 ver_str = str(ver).strip()
         except Exception:
             pass
-    sha = _detect_git_short_commit()
-    if sha:
-        if ver_str == "unknown":
-            return sha
-        if sha not in ver_str:
-            return f"{ver_str} ({sha})"
-    return ver_str
+    if ver_str == "unknown":
+        pyproj_ver = _detect_pyproject_version()
+        if pyproj_ver:
+            ver_str = pyproj_ver
+
+    build_date, sha = detect_janusx_build_info()
+    meta_parts = [p for p in (build_date, sha) if p and p not in ver_str]
+    if ver_str != "unknown":
+        base = ver_str if ver_str.startswith("v") else f"v{ver_str}"
+        if meta_parts:
+            return f"{base} ({', '.join(meta_parts)})"
+        return base
+    if meta_parts:
+        return ", ".join(meta_parts)
+    return "unknown"
 
 
 def detect_platform_label() -> str:
@@ -820,7 +1134,6 @@ def build_repro_log_rows(
 ) -> list[tuple[str, str]]:
     """Build reproducible system context rows for `.log` headers."""
     rows: list[tuple[str, str]] = [
-        ("JanusX Version", detect_janusx_version()),
         ("Platform", detect_platform_label()),
         ("BLAS Backend", detect_blas_backend()),
     ]
@@ -846,9 +1159,10 @@ def emit_repro_context_to_log(
     rows = build_repro_log_rows(env=env)
     if len(rows) == 0:
         return
+    eff_w = max(int(key_width), max((_display_width(str(k)) for k, _ in rows), default=int(key_width)))
     _emit_info_to_file_handlers(logger, "[ Environment ]")
     for k, v in rows:
-        _emit_info_to_file_handlers(logger, f"  {str(k):<{int(key_width)}} : {v}")
+        _emit_info_to_file_handlers(logger, f"  {str(k):<{eff_w}} : {v}")
 
 
 def emit_command_to_log(
@@ -899,10 +1213,10 @@ def build_common_runtime_rows(
     include_vram_limit: Optional[bool] = None,
     decode_memory: Optional[object] = None,
     working_budget: Optional[object] = None,
-    extra_rows: Optional[Sequence[tuple[str, object]]] = None,
-) -> list[tuple[str, object]]:
+    extra_rows: Optional[Sequence[object]] = None,
+) -> list[object]:
     """Build standardized ``Runtime`` section rows for CLI CONFIG panels."""
-    rows: list[tuple[str, object]] = []
+    rows: list[object] = []
     if threads_text is not None and str(threads_text).strip() != "":
         rows.append(("Threads", str(threads_text)))
     elif using_threads is not None:
@@ -933,7 +1247,10 @@ def build_common_runtime_rows(
         else bool(include_device or (effective_device is not None))
     )
     if show_vram and should_display_vram(effective_device, vram_disp):
-        rows.append(("VRAM limit", vram_disp))
+        vram_out = str(vram_disp)
+        if sys.platform == "darwin" and "unified" not in vram_out.lower():
+            vram_out = f"{vram_out} (unified memory budget)"
+        rows.append(("VRAM limit", vram_out))
 
     _ = decode_memory
 
@@ -944,30 +1261,39 @@ def build_common_runtime_rows(
             rows.append(("Working budget", str(working_budget).replace(" GB", " GiB")))
 
     if extra_rows:
-        for key, val in extra_rows:
-            if val is None:
+        for item in extra_rows:
+            parsed = _normalize_config_row(item)
+            if parsed is None or parsed[1] is None:
                 continue
-            rows.append((str(key), val))
+            rows.append(item)
     return rows
 
 
 def build_common_output_rows(
     *,
+    output_dir: Optional[object] = None,
     output_prefix: Optional[object] = None,
     output_path: Optional[object] = None,
-    extra_rows: Optional[Sequence[tuple[str, object]]] = None,
-) -> list[tuple[str, object]]:
-    """Build standardized ``Output`` footer rows for CLI CONFIG panels."""
-    rows: list[tuple[str, object]] = []
-    if output_prefix is not None and str(output_prefix).strip() != "":
-        rows.append(("Output prefix", output_prefix))
-    if output_path is not None and str(output_path).strip() != "":
-        rows.append(("Output", output_path))
+    extra_rows: Optional[Sequence[object]] = None,
+) -> list[object]:
+    """Build standardized ``Output`` footer rows (unified Output prefix) via shared OutputSpec."""
+    from .reporting import resolve_output_spec
+
+    rows: list[object] = []
+    spec = resolve_output_spec(
+        output_dir=output_dir,
+        output_prefix=output_prefix,
+        output_path=output_path,
+    )
+    combined = spec.combined_prefix()
+    if combined:
+        rows.append(("Output prefix", combined))
     if extra_rows:
-        for key, val in extra_rows:
-            if val is None:
+        for item in extra_rows:
+            parsed = _normalize_config_row(item)
+            if parsed is None or parsed[1] is None:
                 continue
-            rows.append((str(key), val))
+            rows.append(item)
     return rows
 
 
@@ -975,12 +1301,13 @@ def emit_cli_config_and_log(
     logger: logging.Logger,
     *,
     module_name: str,
-    sections: Sequence[tuple[str, Sequence[tuple[str, object]]]],
+    sections: Sequence[tuple[str, Sequence[object]]],
     args: Any = None,
-    runtime_rows: Optional[Sequence[tuple[str, object]]] = None,
+    runtime_rows: Optional[Sequence[object]] = None,
+    output_dir: Optional[object] = None,
     output_prefix: Optional[object] = None,
     output_path: Optional[object] = None,
-    output_extra_rows: Optional[Sequence[tuple[str, object]]] = None,
+    output_extra_rows: Optional[Sequence[object]] = None,
     requested_threads: Optional[int] = None,
     using_threads: Optional[int] = None,
     detected_threads: Optional[int] = None,
@@ -991,7 +1318,7 @@ def emit_cli_config_and_log(
     include_vram_limit: Optional[bool] = None,
     decode_memory: Optional[object] = None,
     working_budget: Optional[object] = None,
-    runtime_extra_rows: Optional[Sequence[tuple[str, object]]] = None,
+    runtime_extra_rows: Optional[Sequence[object]] = None,
     command_argv: Optional[Sequence[str]] = None,
     default_prog: Optional[str] = None,
     emit_command_to_log_file: bool = True,
@@ -1001,39 +1328,46 @@ def emit_cli_config_and_log(
     app_title: Optional[str] = None,
     config_title: Optional[str] = None,
     host: Optional[str] = None,
+    log_logger: Optional[logging.Logger] = None,
 ) -> None:
     """Unified entry point for CLI CONFIG panel + `.log` command header."""
     if args is not None and hasattr(args, "verbose"):
         set_verbose_debug(bool(getattr(args, "verbose", False)))
-    mod_label = str(module_name).strip()
+    mod_label = canonical_module_name(module_name)
     resolved_app_title = str(app_title) if app_title else f"JanusX - {mod_label}"
     resolved_config_title = str(config_title) if config_title else f"{mod_label} CONFIG"
     resolved_host = str(host) if host else socket.gethostname()
 
-    built_runtime = (
+    built_runtime: list[object] = (
         list(runtime_rows)
         if runtime_rows is not None
-        else build_common_runtime_rows(
-            args,
-            requested_threads=requested_threads,
-            using_threads=using_threads,
-            detected_threads=detected_threads,
-            threads_text=threads_text,
-            device=device,
-            include_device=include_device,
-            include_ram_limit=include_ram_limit,
-            include_vram_limit=include_vram_limit,
-            decode_memory=decode_memory,
-            working_budget=working_budget,
-            extra_rows=runtime_extra_rows,
+        else list(
+            build_common_runtime_rows(
+                args,
+                requested_threads=requested_threads,
+                using_threads=using_threads,
+                detected_threads=detected_threads,
+                threads_text=threads_text,
+                device=device,
+                include_device=include_device,
+                include_ram_limit=include_ram_limit,
+                include_vram_limit=include_vram_limit,
+                decode_memory=decode_memory,
+                working_budget=working_budget,
+                extra_rows=runtime_extra_rows,
+            )
         )
     )
 
-    merged_sections: list[tuple[str, list[tuple[str, object]]]] = []
+    merged_sections: list[tuple[str, list[object]]] = []
     runtime_inserted = False
     for sec_name, sec_rows in sections:
         sec_title = str(sec_name)
-        filtered_rows = [(str(k), v) for k, v in sec_rows if v is not None]
+        filtered_rows: list[object] = []
+        for item in sec_rows:
+            parsed = _normalize_config_row(item)
+            if parsed is not None and parsed[1] is not None:
+                filtered_rows.append(item)
         if sec_title.strip().lower() == "runtime":
             combined = list(built_runtime) + filtered_rows
             if len(combined) > 0:
@@ -1046,6 +1380,7 @@ def emit_cli_config_and_log(
         merged_sections.append(("Runtime", built_runtime))
 
     footer_rows = build_common_output_rows(
+        output_dir=output_dir,
         output_prefix=output_prefix,
         output_path=output_path,
         extra_rows=output_extra_rows,
@@ -1061,13 +1396,15 @@ def emit_cli_config_and_log(
         emit_to_stdout=emit_to_stdout,
         line_max_chars=line_max_chars,
         overflow_mark=overflow_mark,
+        log_logger=log_logger,
     )
 
+    file_target = log_logger if log_logger is not None else logger
     if emit_command_to_log_file:
-        emit_repro_context_to_log(logger)
+        emit_repro_context_to_log(file_target)
         prog_name = default_prog or f"jx {mod_label.lower().replace('-', '')}"
         emit_command_to_log(
-            logger,
+            file_target,
             default_prog=prog_name,
             argv=command_argv,
         )

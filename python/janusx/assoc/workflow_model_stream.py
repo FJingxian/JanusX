@@ -61,19 +61,19 @@ _WARNED_BED_MMAP_LIMIT_LEGACY = False
 
 
 _GWAS_STREAM_MODEL_LABELS = {
-    "lm": "LM",
-    "lmm": "LMM",
-    "lmm2": "LMM2",
-    "fvlmm": "FvLMM",
-    "splmm": "SparseLMM",
-    "splmm2": "SparseLMM2",
+    "lm": "lm",
+    "lmm": "lmm",
+    "lmm2": "lmm2",
+    "fvlmm": "fvlmm",
+    "splmm": "splmm",
+    "splmm2": "splmm2",
 }
 
 
 def _gwas_stream_model_label(model_key: object) -> str:
-    """Return the public model label for GWAS streaming routes."""
+    """Return the public CLI model label for GWAS streaming routes."""
     key = str(model_key).strip().lower()
-    return str(_GWAS_STREAM_MODEL_LABELS.get(key, key.upper()))
+    return str(_GWAS_STREAM_MODEL_LABELS.get(key, key))
 
 
 def _close_assoc_models(models: list[tuple[str, object]]) -> None:
@@ -758,10 +758,10 @@ def run_chunked_gwas_lmm_lm(
     model_key = model_name.lower()
     ModelCls = model_map[model_key]
     base_model_label = {
-        "lmm": "LMM",
-        "lmm2": "LMM2",
-        "lm": "LM",
-        "fvlmm": "FvLMM",
+        "lmm": "lmm",
+        "lmm2": "lmm2",
+        "lm": "lm",
+        "fvlmm": "fvlmm",
     }[model_key]
     # Keep output file suffixes consistent and lowercase.
     base_model_tag = base_model_label.lower()
@@ -777,10 +777,13 @@ def run_chunked_gwas_lmm_lm(
 
     # FvLMM route: reuse prepared streaming GRM and slice to trait samples.
     # Do NOT rebuild packed GRM here.
+    _stream_route_parts: list[str] = []
+    _stream_rep_init = getattr(logger, "_janusx_run_reporter", None)
     if model_key == "fvlmm":
+        _stream_route_parts.append("prepared streaming GRM + trait slicing (packed GRM rebuild disabled)")
         _log_file_only(
             logger,
-            logging.INFO,
+            logging.DEBUG if _stream_rep_init is not None else logging.INFO,
             f"{base_model_label} route: using prepared streaming GRM + trait slicing (packed GRM rebuild disabled).",
         )
     _ = bool(prefer_packed_fullrust)
@@ -915,23 +918,27 @@ def run_chunked_gwas_lmm_lm(
         and hasattr(jxrs, "fvlmm_assoc_bed_to_tsv_f32")
     )
     if model_key == "fvlmm" and fvlmm_has_dedicated_bed_fastpath:
+        _stream_route_parts.append("dedicated single-model Rust PLINK fastpath")
         _log_file_only(
             logger,
-            logging.INFO,
+            logging.DEBUG if _stream_rep_init is not None else logging.INFO,
             "FvLMM route: using dedicated single-model Rust PLINK fastpath.",
         )
     if model_key == "lmm" and lmm_has_dedicated_bed_fastpath:
+        _stream_route_parts.append("dedicated single-model Rust PLINK fastpath")
         _log_file_only(
             logger,
-            logging.INFO,
+            logging.DEBUG if _stream_rep_init is not None else logging.INFO,
             "LMM route: using dedicated single-model Rust PLINK fastpath.",
         )
     if model_key == "lmm2" and lmm2_has_dedicated_bed_fastpath:
+        _stream_route_parts.append("dedicated single-model Rust PLINK fastpath")
         _log_file_only(
             logger,
-            logging.INFO,
+            logging.DEBUG if _stream_rep_init is not None else logging.INFO,
             "LMM2 route: using dedicated single-model Rust PLINK fastpath.",
         )
+    _stream_scan_route_desc = "; ".join(_stream_route_parts) if _stream_route_parts else None
 
     for trait_idx, pname in enumerate(trait_iter):
         cpu_t0 = process.cpu_times()
@@ -1000,6 +1007,15 @@ def run_chunked_gwas_lmm_lm(
             )
 
         header_pve: Optional[float] = None
+        header_pve_se: Optional[float] = None
+        header_pve_p: Optional[float] = None
+        header_pve_vc_raw: Optional[float] = None
+        header_mean_diag_k: Optional[float] = None
+        header_vg: Optional[float] = None
+        header_ve: Optional[float] = None
+        header_lbd: Optional[float] = None
+        header_lbd: Optional[float] = None
+        header_evd_backend: Optional[str] = None
         init_log_message: Optional[str] = None
         effective_model_key = str(model_key)
         effective_model_label = str(base_model_label)
@@ -1009,10 +1025,9 @@ def run_chunked_gwas_lmm_lm(
             if grm is None:
                 raise ValueError("LMM/LMM2/FvLMM requires GRM, but GRM was not prepared.")
             evd_t0 = time.monotonic()
-            evd_label = base_model_label
-            evd_desc = f"{evd_label} Eigen-Decomposition"
+            evd_desc = "EVD"
             with CliStatus(
-                f"Running {evd_desc}...",
+                evd_desc,
                 enabled=bool(use_spinner),
                 use_process=True,
             ) as task:
@@ -1028,6 +1043,7 @@ def run_chunked_gwas_lmm_lm(
                             diag_ridge=1e-6,
                             subset_idx=keep_idx,
                         )
+                        header_evd_backend = str(_evd_backend) if _evd_backend else None
                         base_lmm = LMM.from_spectral(
                             y=y_vec,
                             X=X_cov,
@@ -1044,11 +1060,46 @@ def run_chunked_gwas_lmm_lm(
                     task.fail(f"{evd_desc} ...Failed")
                     raise
             try:
-                pve_tmp = float(mod.pve)
-                if np.isfinite(pve_tmp):
-                    header_pve = pve_tmp
+                _pve_v, _pve_se_v, _pve_p_v = _mixed_model_null_pve_stats(mod)
+                if _pve_v is not None and np.isfinite(float(_pve_v)):
+                    header_pve = float(_pve_v)
+                else:
+                    pve_tmp = float(mod.pve)
+                    if np.isfinite(pve_tmp):
+                        header_pve = pve_tmp
+                if _pve_se_v is not None and np.isfinite(float(_pve_se_v)):
+                    header_pve_se = float(_pve_se_v)
+                if _pve_p_v is not None and np.isfinite(float(_pve_p_v)):
+                    header_pve_p = float(_pve_p_v)
             except Exception:
                 header_pve = None
+            for _attr, _target in (
+                ("sigma_g2_null", "vg"),
+                ("vg", "vg"),
+                ("sigma_e2_null", "ve"),
+                ("ve", "ve"),
+                ("lbd_null", "lbd"),
+                ("lbd", "lbd"),
+                ("pve_vc_ratio_raw", "pve_vc_raw"),
+                ("trace_mean", "mean_diag_k"),
+            ):
+                _v = getattr(mod, _attr, None)
+                if _v is not None:
+                    try:
+                        _fv = float(_v)
+                        if np.isfinite(_fv):
+                            if _target == "vg" and header_vg is None:
+                                header_vg = _fv
+                            elif _target == "ve" and header_ve is None:
+                                header_ve = _fv
+                            elif _target == "lbd" and header_lbd is None:
+                                header_lbd = _fv
+                            elif _target == "pve_vc_raw" and header_pve_vc_raw is None:
+                                header_pve_vc_raw = _fv
+                            elif _target == "mean_diag_k" and header_mean_diag_k is None:
+                                header_mean_diag_k = _fv
+                    except Exception:
+                        pass
             evd_secs = time.monotonic() - evd_t0
             evd_elapsed = format_elapsed(evd_secs)
             init_log_message = None
@@ -1064,12 +1115,15 @@ def run_chunked_gwas_lmm_lm(
             mod = ModelCls(y=y_vec, X=X_cov)
             init_log_message = "streaming scan initialized"
         if init_log_message is not None:
-            _log_model_line(
-                logger,
-                effective_model_label,
-                init_log_message,
-                use_spinner=bool(use_spinner),
-            )
+            if getattr(logger, "_janusx_run_reporter", None) is not None:
+                _log_file_only(logger, logging.DEBUG, f"{effective_model_label}: {init_log_message}")
+            else:
+                _log_model_line(
+                    logger,
+                    effective_model_label,
+                    init_log_message,
+                    use_spinner=bool(use_spinner),
+                )
 
         done_snps = 0
         has_results = False
@@ -1114,7 +1168,7 @@ def run_chunked_gwas_lmm_lm(
         process.cpu_percent(interval=None)
         scan_t0 = time.time()
         pbar_total = int(eff_snp_by_trait.get(pname, n_snps))
-        pbar_desc = f"{effective_model_label}"
+        pbar_desc = "Scan"
         # Unified LMM/LMM2 may spend noticeable time in the first large Rust
         # block before the first progress callback arrives; show 0%
         # immediately instead of a "Waiting ..." warmup spinner.
@@ -1738,12 +1792,20 @@ def run_chunked_gwas_lmm_lm(
 
         avg_cpu_pct = 100.0 * total_cpu / wall / (n_cores or 1) if wall > 0 else 0.0
         peak_rss_gb = peak_rss / 1024**3
-        _log_model_line(
-            logger,
-            effective_model_label,
-            f"avg CPU ~ {avg_cpu_pct:.1f}% of {n_cores} c, peak RSS ~ {peak_rss_gb:.2f} G",
-            use_spinner=bool(use_spinner),
-        )
+        _stream_rep = getattr(logger, "_janusx_run_reporter", None)
+        if _stream_rep is not None:
+            _log_file_only(
+                logger,
+                logging.DEBUG,
+                f"{effective_model_label}: avg CPU ~ {avg_cpu_pct:.1f}% of {n_cores} c, peak RSS ~ {peak_rss_gb:.2f} G",
+            )
+        else:
+            _log_model_line(
+                logger,
+                effective_model_label,
+                f"avg CPU ~ {avg_cpu_pct:.1f}% of {n_cores} c, peak RSS ~ {peak_rss_gb:.2f} G",
+                use_spinner=bool(use_spinner),
+            )
 
         if not has_results:
             logger.info(f"{effective_model_label}: no SNPs passed filters for trait {pname}.")
@@ -1754,8 +1816,29 @@ def run_chunked_gwas_lmm_lm(
                     "phenotype": str(pname),
                     "model": effective_model_label,
                     "nidv": int(n_idv),
+                    "input_snp": int(n_snps),
                     "eff_snp": int(done_snps),
+                    "output_snp": 0,
                     "pve": (float(header_pve) if header_pve is not None else None),
+                    "pve_se": header_pve_se,
+                    "pve_p": header_pve_p,
+                    "pve_vc_ratio_raw": header_pve_vc_raw,
+                    "null_mean_diag_k": header_mean_diag_k,
+                    "vg": header_vg,
+                    "ve": header_ve,
+                    "lambda_ve_vg": header_lbd,
+                    "reml_status": (
+                        "converged" if (header_pve is not None and header_lbd is not None) else None
+                    ),
+                    "association_test": (
+                        "Wald + ML/PLRT"
+                        if str(effective_model_label).upper() == "LMM2"
+                        else "Wald chi^2(1)"
+                    ),
+                    "scan_route_desc": _stream_scan_route_desc,
+                    "evd_backend": header_evd_backend,
+                    "evd_time_s": float(evd_secs),
+                    "scan_time_s": float(scan_secs),
                     "avg_cpu": float(avg_cpu_pct),
                     "peak_rss_gb": float(peak_rss_gb),
                     "gwas_time_s": float(evd_secs + scan_secs),
@@ -1774,12 +1857,19 @@ def run_chunked_gwas_lmm_lm(
             emit_done_line=False,
         )
         saved_paths.append(str(out_tsv))
-        _log_model_line(
-            logger,
-            effective_model_label,
-            f"Results saved to {_display_path(str(out_tsv))}",
-            use_spinner=bool(use_spinner),
-        )
+        if _stream_rep is not None:
+            _log_file_only(
+                logger,
+                logging.DEBUG,
+                f"{effective_model_label}: Results saved to {_display_path(str(out_tsv))}",
+            )
+        else:
+            _log_model_line(
+                logger,
+                effective_model_label,
+                f"Results saved to {_display_path(str(out_tsv))}",
+                use_spinner=bool(use_spinner),
+            )
         viz_secs = 0.0
         if plot:
             viz_secs = _run_fastplot_from_tsv_with_status(
@@ -1797,8 +1887,29 @@ def run_chunked_gwas_lmm_lm(
                 "phenotype": str(pname),
                 "model": effective_model_label,
                 "nidv": int(n_idv),
+                "input_snp": int(n_snps),
                 "eff_snp": int(done_snps),
+                "output_snp": int(done_snps),
                 "pve": (float(header_pve) if header_pve is not None else None),
+                "pve_se": header_pve_se,
+                "pve_p": header_pve_p,
+                "pve_vc_ratio_raw": header_pve_vc_raw,
+                "null_mean_diag_k": header_mean_diag_k,
+                "vg": header_vg,
+                "ve": header_ve,
+                "lambda_ve_vg": header_lbd,
+                "reml_status": (
+                    "converged" if (header_pve is not None and header_lbd is not None) else None
+                ),
+                "association_test": (
+                    "Wald + ML/PLRT"
+                    if str(effective_model_label).upper() == "LMM2"
+                    else "Wald chi^2(1)"
+                ),
+                "scan_route_desc": _stream_scan_route_desc,
+                "evd_backend": header_evd_backend,
+                "evd_time_s": float(evd_secs),
+                "scan_time_s": float(scan_secs),
                 "avg_cpu": float(avg_cpu_pct),
                 "peak_rss_gb": float(peak_rss_gb),
                 "gwas_time_s": float(evd_secs + scan_secs),

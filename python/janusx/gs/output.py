@@ -194,6 +194,8 @@ def emit_method_header(
     *,
     terminal_logger: logging.Logger | None = None,
 ) -> None:
+    if getattr(logger, "_janusx_run_reporter", None) is not None:
+        return
     method = str(method_display)
     if terminal_logger is None:
         logger.info(f"** {method}")
@@ -226,6 +228,9 @@ def emit_method_stage_lines(
     joint_pcg_elapsed_sec: float | None = None,
     joint_pcg_tasks: int | None = None,
 ) -> None:
+    if getattr(logger, "_janusx_run_reporter", None) is not None:
+        return
+
     def emit(message: str, *, terminal_message: str | None = None, file_only=False):
         formatted_message = format_completion(message)
         if file_only:
@@ -342,17 +347,22 @@ def emit_method_detail_lines(
     gblup_pve: float | None = None,
 ) -> None:
     _ = cv_mode
+    if getattr(logger, "_janusx_run_reporter", None) is not None:
+        return
+
+    def _emit_line(text: str) -> None:
+        logger.info(text)
 
     rows = list(detail_rows or [])
     if len(rows) > 0:
         key_w = max(8, max(len(str(k)) for k, _ in rows))
         for k, v in rows:
-            logger.info(f"{str(k):<{key_w}}  {str(v)}")
+            _emit_line(f"{str(k):<{key_w}}  {str(v)}")
         return
 
     if is_gblup:
-        logger.info(f"kernel              {str(gblup_kernel_label or 'additive')}")
-        logger.info(f"vc                  {str(gblup_variance_component or 'GRMreml')}")
+        _emit_line(f"kernel              {str(gblup_kernel_label or 'additive')}")
+        _emit_line(f"vc                  {str(gblup_variance_component or 'GRMreml')}")
         pve_val = float("nan")
         try:
             if gblup_pve is not None:
@@ -360,7 +370,7 @@ def emit_method_detail_lines(
         except Exception:
             pve_val = float("nan")
         if math.isfinite(pve_val):
-            logger.info(f"PVE                 {pve_val:.3f}")
+            _emit_line(f"PVE                 {pve_val:.3f}")
 
 
 def amortize_shared_fold_time(

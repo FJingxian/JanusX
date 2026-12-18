@@ -828,16 +828,20 @@ def _ensure_splmm_sparse_grm(
         layout_reason = _splmm_sparse_layout_rebuild_reason(sparse_path)
         if existing_spec == spec and layout_reason is None:
             src = os.path.basename(str(sparse_path))
-            with CliStatus(
-                f"Loading sparse GRM from {src}...",
-                enabled=bool(use_spinner),
-            ) as task:
-                task.complete(f"Loading sparse GRM from {src}...")
-            _log_file_only(
-                logger,
-                logging.INFO,
-                f"SparseLMM sparse GRM reused: {_display_path(sparse_path)}",
-            )
+            _rep = getattr(logger, "_janusx_run_reporter", None)
+            if _rep is not None:
+                _rep.prep(f"Loaded sparse GRM: {src}", detail=_display_path(sparse_path))
+            else:
+                with CliStatus(
+                    f"Loading sparse GRM from {src}...",
+                    enabled=bool(use_spinner),
+                ) as task:
+                    task.complete(f"Loading sparse GRM from {src}...")
+                _log_file_only(
+                    logger,
+                    logging.INFO,
+                    f"SparseLMM sparse GRM reused: {_display_path(sparse_path)}",
+                )
             return sparse_path
         if layout_reason is not None:
             reason = layout_reason
@@ -4303,7 +4307,7 @@ def run_algwas_packed_fullrank(
                 gwas_total = total_use
                 gwas_pbar = _ProgressAdapter(
                     total=total_use,
-                    desc="ALGWAS scan",
+                    desc="Scan",
                     force_animate=True,
                     logger=logger,
                 )
@@ -5154,7 +5158,10 @@ def run_splmm_windowed_fullrank(
             else f"{null_strategy} null fit objective={null_objective_label}, sigma_g2={sigma_g2:.4g}, sigma_e2={sigma_e2:.4g}, "
             f"backend={null_backend} [null_fit={format_elapsed(null_fit_secs)}]"
         )
-        if bool(use_spinner):
+        _splmm_rep_null = getattr(logger, "_janusx_run_reporter", None)
+        if _splmm_rep_null is not None:
+            _log_file_only(logger, logging.DEBUG, f"{model_label_norm}: {_null_fit_msg}")
+        elif bool(use_spinner):
             _log_file_only(logger, logging.INFO, f"{model_label_norm}: {_null_fit_msg}")
         else:
             _log_model_line(
@@ -5165,7 +5172,13 @@ def run_splmm_windowed_fullrank(
             )
         grid_local_summary = _splmm_sparse_grid_local_summary(null_fit, window=2)
         if grid_local_summary is not None:
-            if bool(use_spinner):
+            if _splmm_rep_null is not None:
+                _log_file_only(
+                    logger,
+                    logging.DEBUG,
+                    f"{model_label_norm}: sparse REML grid local log10(lambda): {grid_local_summary}",
+                )
+            elif bool(use_spinner):
                 _log_file_only(
                     logger,
                     logging.INFO,
@@ -5276,7 +5289,7 @@ def run_splmm_windowed_fullrank(
                     _stop_prepare_handle()
                     state["pbar"] = _ProgressAdapter(
                         total=total_use,
-                        desc=f"{model_label_norm} gamma",
+                        desc="Gamma",
                         force_animate=True,
                         logger=logger,
                     )
@@ -5334,7 +5347,7 @@ def run_splmm_windowed_fullrank(
                     current_total = total_use
                     current_pbar = _ProgressAdapter(
                         total=total_use,
-                        desc=model_label_norm,
+                        desc="Scan",
                         force_animate=True,
                         logger=logger,
                     )
@@ -5909,76 +5922,114 @@ def run_splmm_windowed_fullrank(
             "association test uses Wald chi^2(1): chisq=(beta/se)^2, "
             "pwald=Pr[Chi^2_1>=chisq]; SparseLMM does not currently emit a PLRT/LRT column."
         )
-        if _rust_top_level_timing_msg is not None:
-            if bool(use_spinner):
+        _splmm_rep = getattr(logger, "_janusx_run_reporter", None)
+        if _splmm_rep is None:
+            if _rust_top_level_timing_msg is not None:
+                if bool(use_spinner):
                     _log_file_only(
                         logger,
                         logging.INFO,
                         f"{model_label_norm}: {_rust_top_level_timing_msg}",
                     )
+                else:
+                    _emit_plain_info_line(
+                        logger,
+                        f"{model_label_norm}: {_rust_top_level_timing_msg}",
+                        use_spinner=False,
+                    )
+            if _factor_nnz_msg is not None:
+                if bool(use_spinner):
+                    _log_file_only(
+                        logger,
+                        logging.INFO,
+                        f"{model_label_norm}: {_factor_nnz_msg}",
+                    )
+                else:
+                    _log_model_line(
+                        logger,
+                        model_label_norm,
+                        _factor_nnz_msg,
+                        use_spinner=False,
+                    )
+            if bool(use_spinner):
+                _log_file_only(logger, logging.INFO, f"{model_label_norm}: {_timing_diag_msg}")
+                _log_file_only(logger, logging.INFO, f"{model_label_norm}: {_scan_diag_msg}")
+                _log_file_only(logger, logging.INFO, f"{model_label_norm}: {_assoc_test_msg}")
             else:
-                _emit_plain_info_line(
+                _log_model_line(
                     logger,
-                    f"{model_label_norm}: {_rust_top_level_timing_msg}",
+                    model_label_norm,
+                    _timing_diag_msg,
                     use_spinner=False,
                 )
-        if _factor_nnz_msg is not None:
+                _log_model_line(
+                    logger,
+                    model_label_norm,
+                    _scan_diag_msg,
+                    use_spinner=False,
+                )
+                _log_model_line(
+                    logger,
+                    model_label_norm,
+                    _assoc_test_msg,
+                    use_spinner=False,
+                )
             if bool(use_spinner):
                 _log_file_only(
                     logger,
                     logging.INFO,
-                    f"{model_label_norm}: {_factor_nnz_msg}",
+                    f"{model_label_norm}: avg CPU ~ {avg_cpu:.1f}% of {n_cores} c, peak RSS ~ {peak_rss_gb:.2f} G",
                 )
             else:
                 _log_model_line(
                     logger,
                     model_label_norm,
-                    _factor_nnz_msg,
+                    f"avg CPU ~ {avg_cpu:.1f}% of {n_cores} c, peak RSS ~ {peak_rss_gb:.2f} G",
                     use_spinner=False,
                 )
-        if bool(use_spinner):
-            _log_file_only(logger, logging.INFO, f"{model_label_norm}: {_timing_diag_msg}")
-            _log_file_only(logger, logging.INFO, f"{model_label_norm}: {_scan_diag_msg}")
-            _log_file_only(logger, logging.INFO, f"{model_label_norm}: {_assoc_test_msg}")
+            _log_model_line(
+                logger,
+                model_label_norm,
+                f"Results saved to {_display_path(str(out_tsv))}",
+                use_spinner=bool(use_spinner),
+            )
         else:
-            _log_model_line(
-                logger,
-                model_label_norm,
-                _timing_diag_msg,
-                use_spinner=False,
-            )
-            _log_model_line(
-                logger,
-                model_label_norm,
-                _scan_diag_msg,
-                use_spinner=False,
-            )
-            _log_model_line(
-                logger,
-                model_label_norm,
-                _assoc_test_msg,
-                use_spinner=False,
-            )
-        if bool(use_spinner):
+            if _rust_top_level_timing_msg is not None:
+                _log_file_only(logger, logging.DEBUG, f"{model_label_norm}: {_rust_top_level_timing_msg}")
+            if _factor_nnz_msg is not None:
+                _log_file_only(logger, logging.DEBUG, f"{model_label_norm}: {_factor_nnz_msg}")
+            _log_file_only(logger, logging.DEBUG, f"{model_label_norm}: {_timing_diag_msg}")
+            _log_file_only(logger, logging.DEBUG, f"{model_label_norm}: {_scan_diag_msg}")
+            _log_file_only(logger, logging.DEBUG, f"{model_label_norm}: {_assoc_test_msg}")
             _log_file_only(
                 logger,
-                logging.INFO,
+                logging.DEBUG,
                 f"{model_label_norm}: avg CPU ~ {avg_cpu:.1f}% of {n_cores} c, peak RSS ~ {peak_rss_gb:.2f} G",
             )
-        else:
-            _log_model_line(
-                logger,
-                model_label_norm,
-                f"avg CPU ~ {avg_cpu:.1f}% of {n_cores} c, peak RSS ~ {peak_rss_gb:.2f} G",
-                use_spinner=False,
-            )
-        _log_model_line(
-            logger,
-            model_label_norm,
-            f"Results saved to {_display_path(str(out_tsv))}",
-            use_spinner=bool(use_spinner),
-        )
 
+        _raw_bim_snps = None
+        if not fused_qc_raw_requested:
+            try:
+                _raw_bim_snps = int(_plink_bed_n_snps_from_prefix(str(prefix), len(full_geno_ids)))
+            except Exception:
+                _raw_bim_snps = None
+        _splmm_input_snp = (
+            int(_raw_bim_snps)
+            if (_raw_bim_snps is not None and int(_raw_bim_snps) > 0)
+            else int(n_scan_sites_hint)
+        )
+        _splmm_passed_qc_snp = (
+            int(n_scan_sites_hint)
+            if (_raw_bim_snps is not None and int(_raw_bim_snps) != int(n_scan_sites_hint))
+            else None
+        )
+        _pve_vc_raw = float(null_fit.get("pve_vc_ratio_raw", float("nan")))
+        _reml_ll = float(
+            null_fit.get("reml", null_fit.get("reml_loglik", null_fit.get("loglik", float("nan"))))
+        )
+        _reml_conv = bool(null_fit.get("converged", False)) or (
+            np.isfinite(_reml_ll) and np.isfinite(scan_lbd_arg)
+        )
         eff_snp = int(n_trait_sites)
         eff_snp_by_trait[str(pname)] = eff_snp
         summary_rows.append(
@@ -5986,8 +6037,71 @@ def run_splmm_windowed_fullrank(
                 "phenotype": str(pname),
                 "model": str(model_label_norm),
                 "nidv": int(n_idv),
+                "input_snp": int(_splmm_input_snp),
+                "passed_qc_snp": _splmm_passed_qc_snp,
                 "eff_snp": int(eff_snp),
+                "output_snp": int(written_rows),
                 "pve": (float(null_pve) if np.isfinite(null_pve) else None),
+                "pve_vc_ratio_raw": (float(_pve_vc_raw) if np.isfinite(_pve_vc_raw) else None),
+                "sigma_g2": (float(sigma_g2) if np.isfinite(sigma_g2) else None),
+                "sigma_e2": (float(sigma_e2) if np.isfinite(sigma_e2) else None),
+                "lambda_ve_vg": (float(scan_lbd_arg) if np.isfinite(scan_lbd_arg) else None),
+                "reml_loglik": (float(_reml_ll) if np.isfinite(_reml_ll) else None),
+                "df_reml": (int(round(df_reml)) if np.isfinite(df_reml) and df_reml > 0 else None),
+                "null_objective_label": str(null_objective_label),
+                "null_strategy": str(null_strategy),
+                "null_backend": str(null_backend),
+                "reml_status": (
+                    f"boundary ({null_lambda_boundary})"
+                    if null_lambda_boundary in {"low", "high"}
+                    else ("converged (interior)" if _reml_conv else "unknown")
+                ),
+                "null_lambda_boundary": str(null_lambda_boundary or "interior"),
+                "association_test": "Wald chi^2(1)",
+                "null_mean_diag_k": (float(null_mean_diag_k) if np.isfinite(null_mean_diag_k) else None),
+                "null_nnz_k": (int(null_nnz_k) if int(null_nnz_k) > 0 else None),
+                "null_offdiag_density_k": (
+                    float(null_offdiag_density_k) if np.isfinite(null_offdiag_density_k) else None
+                ),
+                "sparse_cutoff_log": (str(sparse_cutoff_log) if sparse_cutoff_log else None),
+                "sigma_scale_reml": (
+                    None if residualized_approx_null else (
+                        float(sigma_scale_reml) if np.isfinite(sigma_scale_reml) else None
+                    )
+                ),
+                "sigma2_profile_reml": (
+                    float(sigma2_profile_reml) if np.isfinite(sigma2_profile_reml) else None
+                ),
+                "sigma2_mx_reml": (
+                    float(sigma2_mx_reml) if np.isfinite(sigma2_mx_reml) else None
+                ),
+                "resid_var_reml": (
+                    float(resid_var_reml) if np.isfinite(resid_var_reml) else None
+                ),
+                "resid_var_mx_reml": (
+                    float(resid_var_mx_reml) if np.isfinite(resid_var_mx_reml) else None
+                ),
+                "ypy_reml": (float(ypy_reml) if np.isfinite(ypy_reml) else None),
+                "scan_route_desc": str(scan_route_desc),
+                "scan_mode_desc": str(_scan_mode_desc),
+                "factor_nnz": (int(factor_nnz) if factor_nnz is not None else None),
+                "r_hat": (float(r_hat) if int(rhat_requested) > 0 and np.isfinite(r_hat) else None),
+                "rhat_used": (int(rhat_used) if int(rhat_requested) > 0 else None),
+                "rhat_requested": (int(rhat_requested) if int(rhat_requested) > 0 else None),
+                "y_conv": str(y_conv).lower(),
+                "y_iters": int(y_iters),
+                "y_rel_res": f"{float(y_rel_res):.2e}",
+                "x_conv_all": str(x_conv_all).lower(),
+                "x_max_iters": int(x_max_iters),
+                "x_max_rel_res": f"{float(x_max_rel_res):.2e}",
+                "splmm_null_prep_s": float(null_secs),
+                "gamma_time_s": float(gamma_secs),
+                "rust_prepare_inputs_secs": float(rust_prepare_inputs_secs),
+                "rust_bim_meta_secs": float(rust_bim_meta_secs),
+                "rust_null_scan_core_secs": float(rust_null_scan_core_secs),
+                "rust_writer_wait_secs": float(rust_writer_wait_secs),
+                "rust_detach_wall_secs": float(rust_detach_wall_secs),
+                "rust_total_secs": float(rust_total_secs),
                 "avg_cpu": float(avg_cpu),
                 "peak_rss_gb": float(peak_rss_gb),
                 "gwas_time_s": float(null_stage_secs + scan_secs),

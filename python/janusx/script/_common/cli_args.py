@@ -1368,6 +1368,30 @@ def add_common_verbose_arg(
     )
 
 
+def add_common_progress_arg(
+    group: argparse._ArgumentGroup,
+    *,
+    default: str = "auto",
+    dest: str = "progress",
+    help_text: str | None = None,
+) -> None:
+    """Register ``--progress {auto,live,plain,off}`` console progress control."""
+    group.add_argument(
+        "--progress",
+        choices=("auto", "live", "plain", "off"),
+        default=str(default),
+        dest=str(dest),
+        help=(
+            str(help_text)
+            if help_text is not None
+            else (
+                "Console progress mode: auto (TTY-aware, default), live (TTY spinner), "
+                "plain (throttled newline events), or off (start/done/error only)."
+            )
+        ),
+    )
+
+
 def add_common_input_args(
     group: argparse._MutuallyExclusiveGroup | argparse._ArgumentGroup,
     *,
@@ -1420,6 +1444,8 @@ def add_common_runtime_args(
     decode_append_caps_note: bool = False,
     verbose: bool = False,
     verbose_help_text: str | None = None,
+    progress: bool = True,
+    progress_help_text: str | None = None,
     show_dev_help: bool | None = None,
 ) -> None:
     """Register shared runtime execution and memory-control CLI flags."""
@@ -1467,6 +1493,8 @@ def add_common_runtime_args(
         )
     if bool(verbose):
         add_common_verbose_arg(group, help_text=verbose_help_text)
+    if bool(progress):
+        add_common_progress_arg(group, help_text=progress_help_text)
 
 
 @dataclass(frozen=True)

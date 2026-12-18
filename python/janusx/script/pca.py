@@ -78,24 +78,18 @@ from ._common.pathcheck import (
     ensure_file_exists,
     ensure_file_input_exists,
     ensure_plink_prefix_exists,
-    format_path_for_display,
 )
-from ._common.progress import (
-    CliStatus,
-    ProgressAdapter,
-    format_elapsed,
-    log_success,
-    plain_spinner_frames,
-    stdout_is_tty,
+from ._common.reporting import (
+    Column,
+    RunReporter,
+    build_rss_stats,
+    get_process_rss_bytes,
 )
 from ._common.outprefix import apply_output_prefix_compat
 from ._common.genocache import configure_genotype_cache_from_out
 from ._common.grmio import resolve_grm_id_path
 from ._common.genoio import (
     determine_genotype_source as _determine_genotype_source,
-    genotype_load_status_done,
-    genotype_load_status_fail,
-    genotype_load_status_open,
     read_id_file as _read_id_file,
     read_matrix_with_ids as _read_matrix_with_ids,
     strip_default_prefix_suffix,
@@ -103,7 +97,6 @@ from ._common.genoio import (
 from ._common.threads import (
     apply_blas_thread_env,
     detect_effective_threads,
-    format_requested_thread_usage,
     set_rust_blas_threads,
 )
 from ._common.memory import (
@@ -698,103 +691,7 @@ def _use_rsvd_subprocess() -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
-def _algo_spinner_symbol(elapsed_s: float) -> str:
-    frames = plain_spinner_frames()
-    idx = int(max(0.0, float(elapsed_s)) * 10.0) % len(frames)
-    return frames[idx]
 
-
-def _algo_metrics_suffix(
-    n_samples: Optional[int] = None,
-    n_snps: Optional[int] = None,
-) -> str:
-    if n_samples is None or n_snps is None:
-        return ""
-    return f" (n={int(n_samples)}, snp={int(n_snps)})"
-
-
-def _algo_progress_text(
-    algo_name: str,
-    elapsed_s: float,
-    n_samples: Optional[int] = None,
-    n_snps: Optional[int] = None,
-) -> str:
-    symbol = _algo_spinner_symbol(elapsed_s)
-    suffix = _algo_metrics_suffix(n_samples=n_samples, n_snps=n_snps)
-    return f"{symbol} Process of {algo_name}{suffix} ... [{format_elapsed(elapsed_s)}]"
-
-
-def _print_algo_progress(
-    algo_name: str,
-    elapsed_s: float,
-    n_samples: Optional[int] = None,
-    n_snps: Optional[int] = None,
-) -> None:
-    if not stdout_is_tty():
-        return
-    text = _algo_progress_text(
-        algo_name,
-        elapsed_s,
-        n_samples=n_samples,
-        n_snps=n_snps,
-    )
-    sys.stdout.write("\r" + text)
-    sys.stdout.flush()
-
-
-def _clear_algo_progress_line() -> None:
-    if not stdout_is_tty():
-        return
-    cols = shutil.get_terminal_size((80, 20)).columns
-    sys.stdout.write("\r" + (" " * cols) + "\r")
-    sys.stdout.flush()
-
-
-def _run_with_algo_progress(
-    algo_name: str,
-    fn,
-    logger=None,
-    n_samples: Optional[int] = None,
-    n_snps: Optional[int] = None,
-):
-    t0 = time.monotonic()
-    is_tty = stdout_is_tty()
-    suffix = _algo_metrics_suffix(n_samples=n_samples, n_snps=n_snps)
-    # CliStatus animates only for loading/computing-like prefixes.
-    status_desc_raw = f"Computing {algo_name}{suffix} ..."
-    status_desc = status_desc_raw
-    if is_tty:
-        try:
-            cols = int(shutil.get_terminal_size((80, 20)).columns)
-        except Exception:
-            cols = 80
-        # Keep room for spinner frame + elapsed suffix to avoid hard wraps.
-        max_desc = max(24, int(cols) - 18)
-        if len(status_desc_raw) > max_desc:
-            if max_desc <= 3:
-                status_desc = status_desc_raw[:max_desc]
-            else:
-                status_desc = status_desc_raw[: max_desc - 3] + "..."
-
-    if is_tty:
-        with CliStatus(status_desc, enabled=True, use_process=True) as task:
-            try:
-                result = fn()
-            except Exception:
-                task.fail(f"Computing {algo_name}{suffix} ...Failed")
-                raise
-    else:
-        result = fn()
-    return result, max(0.0, time.monotonic() - t0)
-
-
-def _log_saved_eigen_results(logger, outprefix: str) -> None:
-    log_success(
-        logger,
-        "Results saved:\n"
-        f"   {str(outprefix)}.eigenvec\n"
-        f"   {str(outprefix)}.eigenval",
-    )
 
 
 def _compute_explained_ratio(
@@ -861,11 +758,13 @@ def build_grm_streaming_for_pca(
     emit_progress_done: bool = True,
     snps_only: bool = False,
     threads: int = 0,
+    progress_callback=None,
 ) -> tuple[np.ndarray, np.ndarray, int]:
     """
     Construct the GRM in memmap mode via Rust BED kernel
     and return (GRM, sample_ids, effective_snp_count).
     """
+    del emit_progress_done
     if not hasattr(jxrs, "grm_stream_bed_f32"):
         raise RuntimeError(
             "Rust extension is missing grm_stream_bed_f32. "
@@ -897,26 +796,13 @@ def build_grm_streaming_for_pca(
         buffers=_PCA_WORKING_BUFFERS_STREAM,
     )
     block_rows = max(1, int(block_rows))
-    pbar = ProgressAdapter(
-        total=n_snps,
-        desc="GRM (rust-memmap)",
-        emit_done=bool(emit_progress_done),
-        force_animate=True,
-    )
-    process = psutil.Process()
-
-    mem_tick_span = max(1, 10 * int(block_rows))
-    last_done = 0
 
     def _progress_cb(done: int, _total: int) -> None:
-        nonlocal last_done
-        d = int(done)
-        if d > last_done:
-            pbar.update(d - last_done)
-            last_done = d
-        if d % mem_tick_span == 0:
-            mem = process.memory_info().rss / 1024**3
-            pbar.set_postfix(memory=f"{mem:.2f} GB")
+        if progress_callback is not None:
+            try:
+                progress_callback(int(done), int(n_snps))
+            except Exception:
+                pass
 
     mmap_window_mb = _common_resolve_decode_mmap_window_mb(
         rust_input,
@@ -925,22 +811,18 @@ def build_grm_streaming_for_pca(
         float(memory_mb),
         buffers=_PCA_WORKING_BUFFERS_STREAM,
     )
-    try:
-        with _bed_block_target_env(memory_mb):
-            grm_raw, eff_m_raw, stream_n_raw = jxrs.grm_stream_bed_f32(
-                str(rust_input),
-                method=1,
-                maf_threshold=float(maf_threshold),
-                max_missing_rate=float(max_missing_rate),
-                block_cols=max(1, int(block_rows)),
-                threads=max(1, int(threads)) if int(threads) > 0 else 0,
-                progress_callback=_progress_cb,
-                progress_every=max(1, int(block_rows)),
-                mmap_window_mb=(int(mmap_window_mb) if mmap_window_mb is not None else None),
-            )
-    finally:
-        pbar.finish()
-        pbar.close()
+    with _bed_block_target_env(memory_mb):
+        grm_raw, eff_m_raw, stream_n_raw = jxrs.grm_stream_bed_f32(
+            str(rust_input),
+            method=1,
+            maf_threshold=float(maf_threshold),
+            max_missing_rate=float(max_missing_rate),
+            block_cols=max(1, int(block_rows)),
+            threads=max(1, int(threads)) if int(threads) > 0 else 0,
+            progress_callback=_progress_cb if progress_callback is not None else None,
+            progress_every=max(1, int(block_rows)),
+            mmap_window_mb=(int(mmap_window_mb) if mmap_window_mb is not None else None),
+        )
 
     if int(stream_n_raw) != int(n_samples):
         raise RuntimeError(
@@ -1349,11 +1231,6 @@ def main(log: bool = True):
     log_path = f"{outprefix}.pca.log"
     logger = setup_logging(log_path)
     setattr(logger, "_janusx_pca_verbose", bool(getattr(args, "verbose", False)))
-    if thread_capped:
-        logger.warning(
-            f"Requested threads={requested_threads} exceeds detected available={detected_threads}; "
-            f"using {int(args.thread)}."
-        )
     apply_blas_thread_env(int(args.thread))
     set_rust_blas_threads(int(args.thread))
     if hasattr(jxrs, "admx_set_threads"):
@@ -1361,8 +1238,6 @@ def main(log: bool = True):
             jxrs.admx_set_threads(int(args.thread))
         except Exception:
             pass
-    # Keep algorithm status visible immediately.
-    use_spinner = True
     # if genotype_input_mode and (not bool(args.mmap_limit)):
     #     logger.info("PCA backend policy: memmap (default).")
 
@@ -1394,7 +1269,6 @@ def main(log: bool = True):
             input_rows.append(("Genotype", gfile))
             filter_rows.extend([("MAF", args.maf), ("Missing", args.geno)])
             decode_mem_val = args.memory
-            include_vram = True
             analysis_rows.extend(
                 [
                     ("Output PCs", f"top {args.dim}"),
@@ -1494,64 +1368,106 @@ def main(log: bool = True):
         raise SystemExit(1)
 
     # ------------------------- PCA core logic -------------------------
-    t_loading = time.time()
+    total_tasks = (0 if args.qcov else 1) + (1 if args.plot else 0) + (1 if args.plot3D else 0)
+    pca_columns = [
+        Column("task", "Task", align="left", min_width=14, max_width=24, optional=False),
+        Column("samples", "Samples", align="left", fmt="int", min_width=7, optional=False),
+        Column("snps", "SNPs", align="left", fmt="int", min_width=7, optional=True),
+        Column("pcs", "PCs", align="left", fmt="int", min_width=4, optional=False),
+        Column("time_s", "Time", unit="s", align="left", fmt=".1f", min_width=6, optional=False, agg="sum"),
+        Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
+    ]
+    reporter = RunReporter(
+        module="PCA",
+        logger=logger,
+        columns=pca_columns,
+        total_tasks=max(1, total_tasks),
+        output_dir=out_dir,
+        output_prefix=out_stem,
+        log_path=log_path,
+        task_unit="tasks",
+        suppress_legacy_file_info=True,
+        run_start_ts=t_start,
+    )
+    if thread_capped:
+        reporter.warn(
+            f"Requested threads={requested_threads} exceeds detected available={detected_threads}; "
+            f"using {int(args.thread)}."
+        )
+    reporter.begin_preparation()
+    peak_rss_bytes: Optional[int] = None
+    tasks_started = False
+
+    def _ensure_tasks_started() -> None:
+        nonlocal tasks_started
+        if not tasks_started:
+            reporter.begin_tasks()
+            tasks_started = True
+
+    def _sample_rss() -> Optional[int]:
+        nonlocal peak_rss_bytes
+        cur_rss, _ = get_process_rss_bytes()
+        if cur_rss is not None:
+            peak_rss_bytes = cur_rss if peak_rss_bytes is None else max(peak_rss_bytes, cur_rss)
+        return cur_rss
 
     eigenvec = None
     eigenval = None
     explained_ratio = None
     samples = None
 
-    # --- Case 1: VCF / BFILE -> memmap GRM -> PCA (aligned with GWAS) ---
-    if args.vcf or args.hmp or args.file or args.bfile or args.pfile:
-        rsvd_total_variance = None
-        load_src_disp = os.path.basename(str(gfile).rstrip("/\\")) or format_path_for_display(str(gfile))
-        if bool(args.rsvd):
-            rsvd_input = str(gfile)
-            txt_force_eig = False
-            txt_delim = "," if str(gfile).lower().endswith(".csv") else None
-            if args.file and _is_txt_like_input_path(gfile):
-                txt_matrix_path = _resolve_txt_matrix_path(gfile)
-                txt_is_012 = bool(
-                    txt_matrix_path is not None and _txt_is_discrete_012_matrix(txt_matrix_path)
+    try:
+        # --- Case 1: VCF / BFILE -> memmap GRM -> PCA (aligned with GWAS) ---
+        if args.vcf or args.hmp or args.file or args.bfile or args.pfile:
+            rsvd_total_variance = None
+            load_src_disp = os.path.basename(str(gfile).rstrip("/\\")) or str(gfile)
+            if bool(args.rsvd):
+                rsvd_input = str(gfile)
+                txt_force_eig = False
+                txt_delim = "," if str(gfile).lower().endswith(".csv") else None
+                if args.file and _is_txt_like_input_path(gfile):
+                    txt_matrix_path = _resolve_txt_matrix_path(gfile)
+                    txt_is_012 = bool(
+                        txt_matrix_path is not None and _txt_is_discrete_012_matrix(txt_matrix_path)
+                    )
+                    if not txt_is_012:
+                        txt_force_eig = True
+                        rsvd_input = prepare_cli_input_cache(
+                            str(gfile),
+                            snps_only=bool(rsvd_snps_only),
+                            delimiter=txt_delim,
+                            prefer_plink_for_txt=False,
+                            threads=int(args.thread),
+                        )
+
+                force_cache_bed = bool(
+                    args.vcf or args.hmp or (args.file and _is_txt_like_input_path(gfile) and not txt_force_eig)
                 )
-                if not txt_is_012:
-                    txt_force_eig = True
+                if force_cache_bed:
                     rsvd_input = prepare_cli_input_cache(
                         str(gfile),
                         snps_only=bool(rsvd_snps_only),
                         delimiter=txt_delim,
-                        prefer_plink_for_txt=False,
+                        prefer_plink_for_txt=True,
                         threads=int(args.thread),
                     )
 
-            force_cache_bed = bool(args.vcf or args.hmp or (args.file and _is_txt_like_input_path(gfile) and not txt_force_eig))
-            if force_cache_bed:
-                rsvd_input = prepare_cli_input_cache(
-                    str(gfile),
-                    snps_only=bool(rsvd_snps_only),
-                    delimiter=txt_delim,
-                    prefer_plink_for_txt=True,
-                    threads=int(args.thread),
-                )
-
-            algo_name = "Eigen-Decomposition" if txt_force_eig else "Random-SVD"
-            if txt_force_eig:
-                meta_sample_ids, meta_n_snps = inspect_genotype_file(
-                    rsvd_input,
-                    snps_only=bool(rsvd_snps_only),
-                    maf=float(args.maf),
-                    missing_rate=float(args.geno),
-                )
-                with CliStatus(
-                    genotype_load_status_open(load_src_disp),
-                    # GRM construction owns a detailed ProgressAdapter. Keep
-                    # its live renderer as the only TTY writer; otherwise the
-                    # outer process spinner races the progress-bar redraws.
-                    enabled=use_spinner,
-                    animate=False,
-                    use_process=True,
-                ) as task:
-                    try:
+                algo_name = "Eigen-Decomposition" if txt_force_eig else "Random-SVD"
+                if txt_force_eig:
+                    t_p0 = time.monotonic()
+                    meta_sample_ids, meta_n_snps = inspect_genotype_file(
+                        rsvd_input,
+                        snps_only=bool(rsvd_snps_only),
+                        maf=float(args.maf),
+                        missing_rate=float(args.geno),
+                    )
+                    reporter.prep(
+                        f"Loaded genotype: {load_src_disp} (n={len(meta_sample_ids):,}, SNPs={int(meta_n_snps):,}) "
+                        f"[{time.monotonic() - t_p0:.1f}s]"
+                    )
+                    _ensure_tasks_started()
+                    with reporter.task(algo_name) as task:
+                        t_task = time.monotonic()
                         grm, samples, algo_snp = build_grm_streaming_for_pca(
                             genofile=rsvd_input,
                             maf_threshold=args.maf,
@@ -1559,260 +1475,265 @@ def main(log: bool = True):
                             memory_mb=memory_mb,
                             inspected_meta=(meta_sample_ids, meta_n_snps),
                             logger=None,
-                            emit_progress_done=False,
                             snps_only=bool(rsvd_snps_only),
                             threads=int(args.thread),
+                            progress_callback=lambda d, t: task.progress(d, t, stage="GRM"),
                         )
-                    except Exception:
-                        task.fail(genotype_load_status_fail(load_src_disp))
-                        raise
-                    algo_n = int(len(samples))
-                    task.complete(
-                        genotype_load_status_done(
-                            load_src_disp,
-                            n_samples=algo_n,
-                            n_snps=int(algo_snp),
+                        algo_n = int(len(samples))
+                        task.begin_stage("EIGH")
+                        eigenvec, eigenval, evd_backend = eigendecompose_grm(
+                            grm,
+                            logger=None,
+                            threads=int(args.thread),
                         )
+                        jx_pkg.maybe_emit_macos_eigh_fallback_hint(
+                            evd_backend=str(evd_backend),
+                            logger=logger,
+                        )
+                        _log_pca_eigh_backend(logger, str(evd_backend))
+                        out_vec = f"{outprefix}.eigenvec"
+                        out_val = f"{outprefix}.eigenval"
+                        df_vec = pd.DataFrame(
+                            np.column_stack([samples.astype(str), eigenvec[:, : args.dim]])
+                        )
+                        df_vec.to_csv(
+                            out_vec,
+                            sep="\t",
+                            header=False,
+                            index=False,
+                            float_format="%.6f",
+                        )
+                        explained_ratio = _compute_explained_ratio(
+                            eigenval,
+                            total_variance=rsvd_total_variance,
+                        )
+                        _write_eigenval_table(
+                            out_val,
+                            eigenval,
+                            total_variance=rsvd_total_variance,
+                        )
+                        task.artifact(out_vec, "Eigenvec")
+                        task.artifact(out_val, "Eigenval")
+                        task.result(
+                            task=algo_name,
+                            samples=algo_n,
+                            snps=int(algo_snp),
+                            pcs=int(args.dim),
+                            time_s=max(0.0, time.monotonic() - t_task),
+                            rss_bytes=_sample_rss(),
+                        )
+                else:
+                    if not hasattr(jxrs, "admx_rsvd_stream_sample"):
+                        raise RuntimeError(
+                            "Rust extension is missing admx_rsvd_stream_sample. "
+                            "Rebuild/install JanusX extension first."
+                        )
+                    t_p0 = time.monotonic()
+                    sample_ids, algo_snp = inspect_genotype_file(
+                        rsvd_input,
+                        snps_only=bool(rsvd_snps_only),
+                        maf=float(args.maf),
+                        missing_rate=float(args.geno),
                     )
-
-                def _run_txt_force_eig_only():
-                    eigenvec_local, eigenval_local, evd_backend_local = eigendecompose_grm(
+                    samples = np.asarray(sample_ids, dtype=str)
+                    algo_n = int(samples.shape[0])
+                    reporter.prep(
+                        f"Loaded genotype: {load_src_disp} (n={algo_n:,}, SNPs={int(algo_snp):,}) "
+                        f"[{time.monotonic() - t_p0:.1f}s]"
+                    )
+                    mmap_window_mb = _common_resolve_decode_mmap_window_mb(
+                        rsvd_input,
+                        len(samples),
+                        int(algo_snp),
+                        memory_mb,
+                        buffers=_PCA_WORKING_BUFFERS_STREAM,
+                    )
+                    rsvd_memory_mb = (
+                        max(1, int(round(float(memory_mb))))
+                        if (memory_mb is not None and float(memory_mb) > 0.0)
+                        else 0
+                    )
+                    _ensure_tasks_started()
+                    with reporter.task(algo_name) as task:
+                        t_task = time.monotonic()
+                        task.begin_stage("RSVD")
+                        with _bed_block_target_env(memory_mb):
+                            run_fn = _run_rsvd_subprocess if _use_rsvd_subprocess() else _run_rsvd_direct
+                            call_kwargs = dict(
+                                genotype_path=str(rsvd_input),
+                                dim=int(args.dim),
+                                seed=int(args.rsvd_seed),
+                                power=int(args.rsvd_power),
+                                tol=float(args.rsvd_tol),
+                                snps_only=bool(rsvd_snps_only),
+                                maf=float(args.maf),
+                                missing_rate=float(args.geno),
+                                mmap_window_mb=int(mmap_window_mb) if mmap_window_mb is not None else 0,
+                                memory_mb=int(rsvd_memory_mb),
+                                force_packed_bed=bool(_is_plink_prefix_path(rsvd_input)),
+                                threads=int(args.thread),
+                            )
+                            if run_fn is _run_rsvd_subprocess:
+                                call_kwargs["progress_callback"] = None
+                            eigenval, eigenvec, rsvd_total_variance = run_fn(**call_kwargs)
+                        if eigenvec.shape[0] != samples.shape[0]:
+                            samples = samples[: eigenvec.shape[0]]
+                        algo_n = int(samples.shape[0])
+                        out_vec = f"{outprefix}.eigenvec"
+                        out_val = f"{outprefix}.eigenval"
+                        df_vec = pd.DataFrame(
+                            np.column_stack([samples.astype(str), eigenvec[:, : args.dim]])
+                        )
+                        df_vec.to_csv(
+                            out_vec,
+                            sep="\t",
+                            header=False,
+                            index=False,
+                            float_format="%.6f",
+                        )
+                        explained_ratio = _compute_explained_ratio(
+                            eigenval,
+                            total_variance=rsvd_total_variance,
+                        )
+                        _write_eigenval_table(
+                            out_val,
+                            eigenval,
+                            total_variance=rsvd_total_variance,
+                        )
+                        task.artifact(out_vec, "Eigenvec")
+                        task.artifact(out_val, "Eigenval")
+                        task.result(
+                            task=algo_name,
+                            samples=algo_n,
+                            snps=int(algo_snp),
+                            pcs=int(args.dim),
+                            time_s=max(0.0, time.monotonic() - t_task),
+                            rss_bytes=_sample_rss(),
+                        )
+            else:
+                t_p0 = time.monotonic()
+                rust_input = _resolve_rust_grm_input_for_pca(
+                    str(gfile),
+                    snps_only=bool(args.vcf),
+                    threads=int(args.thread),
+                )
+                meta_sample_ids, meta_n_snps = inspect_genotype_file(
+                    rust_input,
+                    snps_only=bool(args.vcf),
+                    maf=float(args.maf),
+                    missing_rate=float(args.geno),
+                )
+                reporter.prep(
+                    f"Loaded genotype: {load_src_disp} (n={len(meta_sample_ids):,}, SNPs={int(meta_n_snps):,}) "
+                    f"[{time.monotonic() - t_p0:.1f}s]"
+                )
+                _ensure_tasks_started()
+                with reporter.task("Eigen-Decomposition") as task:
+                    t_task = time.monotonic()
+                    grm, samples, algo_snp = build_grm_streaming_for_pca(
+                        genofile=rust_input,
+                        maf_threshold=args.maf,
+                        max_missing_rate=args.geno,
+                        memory_mb=memory_mb,
+                        inspected_meta=(meta_sample_ids, meta_n_snps),
+                        logger=None,
+                        snps_only=bool(args.vcf),
+                        threads=int(args.thread),
+                        progress_callback=lambda d, t: task.progress(d, t, stage="GRM"),
+                    )
+                    algo_n = int(len(samples))
+                    task.begin_stage("EIGH")
+                    eigenvec, eigenval, evd_backend = eigendecompose_grm(
                         grm,
                         logger=None,
                         threads=int(args.thread),
                     )
-                    return eigenvec_local, eigenval_local, evd_backend_local
+                    jx_pkg.maybe_emit_macos_eigh_fallback_hint(
+                        evd_backend=str(evd_backend),
+                        logger=logger,
+                    )
+                    _log_pca_eigh_backend(logger, str(evd_backend))
+                    out_vec = f"{outprefix}.eigenvec"
+                    out_val = f"{outprefix}.eigenval"
+                    df_vec = pd.DataFrame(
+                        np.column_stack([samples.astype(str), eigenvec[:, : args.dim]])
+                    )
+                    df_vec.to_csv(
+                        out_vec,
+                        sep="\t",
+                        header=False,
+                        index=False,
+                        float_format="%.6f",
+                    )
+                    explained_ratio = _compute_explained_ratio(
+                        eigenval,
+                        total_variance=rsvd_total_variance,
+                    )
+                    _write_eigenval_table(
+                        out_val,
+                        eigenval,
+                        total_variance=rsvd_total_variance,
+                    )
+                    task.artifact(out_vec, "Eigenvec")
+                    task.artifact(out_val, "Eigenval")
+                    task.result(
+                        task="Eigen-Decomposition",
+                        samples=algo_n,
+                        snps=int(algo_snp),
+                        pcs=int(args.dim),
+                        time_s=max(0.0, time.monotonic() - t_task),
+                        rss_bytes=_sample_rss(),
+                    )
 
-                (eigenvec, eigenval, evd_backend), algo_elapsed_s = _run_with_algo_progress(
-                    algo_name,
-                    _run_txt_force_eig_only,
-                    logger=logger,
-                    n_samples=algo_n,
-                    n_snps=int(algo_snp),
-                )
-                jx_pkg.maybe_emit_macos_eigh_fallback_hint(
-                    evd_backend=str(evd_backend),
-                    logger=logger,
-                )
-                _log_pca_eigh_backend(logger, str(evd_backend))
+        # --- Case 2: GRM prefix -> load GRM -> PCA ---
+        elif args.grm:
+            logger.info("* PCA from precomputed GRM.")
+            grm_file = None
+            if os.path.isfile(gfile):
+                grm_file = gfile
             else:
-                if not hasattr(jxrs, "admx_rsvd_stream_sample"):
-                    raise RuntimeError(
-                        "Rust extension is missing admx_rsvd_stream_sample. "
-                        "Rebuild/install JanusX extension first."
+                for cand in (
+                    f"{gfile}.cGRM.txt",
+                    f"{gfile}.sGRM.txt",
+                    f"{gfile}.cGRM.npy",
+                    f"{gfile}.sGRM.npy",
+                    f"{gfile}.grm.txt",
+                    f"{gfile}.grm.npy",
+                ):
+                    if os.path.exists(cand):
+                        grm_file = cand
+                        break
+
+            if grm_file is None:
+                raise ValueError(
+                    "GRM matrix (.cGRM/.sGRM/.grm with .txt/.npy, or direct path) not found."
+                )
+
+            grm_src = os.path.basename(str(grm_file).rstrip("/\\")) or str(grm_file)
+            use_rust_file_eigh = bool(hasattr(jxrs, "rust_eigh_from_matrix_file_f64"))
+            grm = None
+            t_p0 = time.monotonic()
+            id_path = resolve_grm_id_path(grm_file) or f"{grm_file}.id"
+            samples = _read_id_file(id_path, logger, "GRM", show_status=False)
+            if samples is None:
+                raise ValueError(f"GRM ID file not found: {id_path}")
+            if not use_rust_file_eigh:
+                if grm_file.endswith(".npy"):
+                    grm = np.load(grm_file)
+                else:
+                    grm = np.genfromtxt(grm_file)
+                if grm.shape[0] != len(samples):
+                    raise ValueError(
+                        f"GRM size mismatch: {grm.shape[0]} != {len(samples)} (ID count)."
                     )
-                with CliStatus(
-                    genotype_load_status_open(load_src_disp),
-                    enabled=use_spinner,
-                    use_process=True,
-                ) as task:
-                    try:
-                        sample_ids, algo_snp = inspect_genotype_file(
-                            rsvd_input,
-                            snps_only=bool(rsvd_snps_only),
-                            maf=float(args.maf),
-                            missing_rate=float(args.geno),
-                        )
-                        samples = np.asarray(sample_ids, dtype=str)
-                    except Exception:
-                        task.fail(genotype_load_status_fail(load_src_disp))
-                        raise
-                    algo_n = int(samples.shape[0])
-                    task.complete(
-                        genotype_load_status_done(
-                            load_src_disp,
-                            n_samples=algo_n,
-                            n_snps=int(algo_snp),
-                        )
-                    )
-
-                mmap_window_mb = _common_resolve_decode_mmap_window_mb(
-                    rsvd_input,
-                    len(samples),
-                    int(algo_snp),
-                    memory_mb,
-                    buffers=_PCA_WORKING_BUFFERS_STREAM,
-                )
-
-                rsvd_memory_mb = (
-                    max(1, int(round(float(memory_mb))))
-                    if (memory_mb is not None and float(memory_mb) > 0.0)
-                    else 0
-                )
-
-                def _run_rsvd_only():
-                    with _bed_block_target_env(memory_mb):
-                        run_fn = _run_rsvd_subprocess if _use_rsvd_subprocess() else _run_rsvd_direct
-                        call_kwargs = dict(
-                            genotype_path=str(rsvd_input),
-                            dim=int(args.dim),
-                            seed=int(args.rsvd_seed),
-                            power=int(args.rsvd_power),
-                            tol=float(args.rsvd_tol),
-                            snps_only=bool(rsvd_snps_only),
-                            maf=float(args.maf),
-                            missing_rate=float(args.geno),
-                            mmap_window_mb=int(mmap_window_mb) if mmap_window_mb is not None else 0,
-                            memory_mb=int(rsvd_memory_mb),
-                            force_packed_bed=bool(_is_plink_prefix_path(rsvd_input)),
-                            threads=int(args.thread),
-                        )
-                        if run_fn is _run_rsvd_subprocess:
-                            call_kwargs["progress_callback"] = None
-                        return run_fn(**call_kwargs)
-
-                (eigenval, eigenvec, rsvd_total_variance), algo_elapsed_s = _run_with_algo_progress(
-                    algo_name,
-                    _run_rsvd_only,
-                    logger=logger,
-                    n_samples=algo_n,
-                    n_snps=int(algo_snp),
-                )
-                if eigenvec.shape[0] != samples.shape[0]:
-                    samples = samples[: eigenvec.shape[0]]
-            log_success(
-                logger,
-                f"{algo_name} (n={algo_n}, snp={int(algo_snp)}) "
-                f"...Finished [{format_elapsed(algo_elapsed_s)}]",
-                force_color=True,
-            )
-        else:
-            with CliStatus(
-                genotype_load_status_open(load_src_disp),
-                # build_grm_streaming_for_pca renders its own live progress
-                # bar in a TTY, so avoid a second concurrent status renderer.
-                enabled=use_spinner,
-                animate=False,
-                use_process=True,
-            ) as task:
-                try:
-                    grm, samples, algo_snp = build_grm_streaming_for_pca(
-                        genofile=gfile,
-                        maf_threshold=args.maf,
-                        max_missing_rate=args.geno,
-                        memory_mb=memory_mb,
-                        inspected_meta=None,
-                        logger=None,
-                        emit_progress_done=False,
-                        snps_only=bool(args.vcf),
-                        threads=int(args.thread),
-                    )
-                except Exception:
-                    task.fail(genotype_load_status_fail(load_src_disp))
-                    raise
-                algo_n = int(len(samples))
-                task.complete(
-                    genotype_load_status_done(
-                        load_src_disp,
-                        n_samples=algo_n,
-                        n_snps=int(algo_snp),
-                    )
-                )
-
-            def _run_memmap_eig_only():
-                eigenvec_local, eigenval_local, evd_backend_local = eigendecompose_grm(
-                    grm,
-                    logger=None,
-                    threads=int(args.thread),
-                )
-                return eigenvec_local, eigenval_local, evd_backend_local
-
-            (eigenvec, eigenval, evd_backend), algo_elapsed_s = _run_with_algo_progress(
-                "Eigen-Decomposition",
-                _run_memmap_eig_only,
-                logger=logger,
-                n_samples=algo_n,
-                n_snps=int(algo_snp),
-            )
-            jx_pkg.maybe_emit_macos_eigh_fallback_hint(
-                evd_backend=str(evd_backend),
-                logger=logger,
-            )
-            _log_pca_eigh_backend(logger, str(evd_backend))
-            log_success(
-                logger,
-                f"Eigen-Decomposition (n={algo_n}, snp={int(algo_snp)}) "
-                f"...Finished [{format_elapsed(algo_elapsed_s)}]",
-                force_color=True,
+            reporter.prep(
+                f"Loaded GRM: {grm_src} (n={len(samples):,}) [{time.monotonic() - t_p0:.1f}s]"
             )
 
-        # Save core PCA results
-        df_vec = pd.DataFrame(
-            np.column_stack([samples.astype(str), eigenvec[:, : args.dim]])
-        )
-        df_vec.to_csv(
-            f"{outprefix}.eigenvec",
-            sep="\t",
-            header=False,
-            index=False,
-            float_format="%.6f",
-        )
-        explained_ratio = _compute_explained_ratio(
-            eigenval,
-            total_variance=rsvd_total_variance,
-        )
-        _write_eigenval_table(
-            f"{outprefix}.eigenval",
-            eigenval,
-            total_variance=rsvd_total_variance,
-        )
-        _log_saved_eigen_results(logger, outprefix)
-
-    # --- Case 2: GRM prefix -> load GRM -> PCA ---
-    elif args.grm:
-        logger.info("* PCA from precomputed GRM.")
-        # Support both prefix-based GRM and direct GRM file paths
-        grm_file = None
-        if os.path.isfile(gfile):
-            grm_file = gfile
-        else:
-            for cand in (
-                f"{gfile}.cGRM.txt",
-                f"{gfile}.sGRM.txt",
-                f"{gfile}.cGRM.npy",
-                f"{gfile}.sGRM.npy",
-                f"{gfile}.grm.txt",
-                f"{gfile}.grm.npy",
-            ):
-                if os.path.exists(cand):
-                    grm_file = cand
-                    break
-
-        if grm_file is None:
-            raise ValueError(
-                "GRM matrix (.cGRM/.sGRM/.grm with .txt/.npy, or direct path) not found."
-            )
-
-        grm_src = os.path.basename(str(grm_file).rstrip("/\\")) or str(grm_file)
-        use_rust_file_eigh = bool(hasattr(jxrs, "rust_eigh_from_matrix_file_f64"))
-        grm = None
-        with CliStatus(f"Loading GRM from {grm_src}...", enabled=use_spinner) as task:
-            try:
-                id_path = resolve_grm_id_path(grm_file) or f"{grm_file}.id"
-                samples = _read_id_file(id_path, logger, "GRM", show_status=False)
-                if samples is None:
-                    raise ValueError(f"GRM ID file not found: {id_path}")
-                if not use_rust_file_eigh:
-                    if grm_file.endswith(".npy"):
-                        grm = np.load(grm_file)
-                    else:
-                        grm = np.genfromtxt(grm_file)
-                    if grm.shape[0] != len(samples):
-                        raise ValueError(
-                            f"GRM size mismatch: {grm.shape[0]} != {len(samples)} (ID count)."
-                        )
-            except Exception:
-                task.fail(f"Loading GRM from {grm_src} ...Failed")
-                raise
-            task.complete(f"Loading GRM from {grm_src} (n={len(samples)})")
-
-        # Eigen decomposition: keep one dynamic progress line only.
-        with CliStatus(
-            "Computing Eigen-Decomposition...",
-            enabled=use_spinner,
-            use_process=True,
-        ) as task:
-            try:
+            _ensure_tasks_started()
+            with reporter.task("Eigen-Decomposition") as task:
+                t_task = time.monotonic()
+                task.begin_stage("EIGH")
                 if use_rust_file_eigh:
                     eigenvec, eigenval, evd_backend, n_rust = eigendecompose_grm_file(
                         grm_file,
@@ -1831,144 +1752,170 @@ def main(log: bool = True):
                         logger=None,
                         threads=int(args.thread),
                     )
-            except Exception:
-                task.fail("Computing Eigen-Decomposition ...Failed")
-                raise
-            task.complete("Computing Eigen-Decomposition ...Finished")
-        jx_pkg.maybe_emit_macos_eigh_fallback_hint(
-            evd_backend=str(evd_backend),
-            logger=logger,
-        )
-        _log_pca_eigh_backend(logger, str(evd_backend))
+                jx_pkg.maybe_emit_macos_eigh_fallback_hint(
+                    evd_backend=str(evd_backend),
+                    logger=logger,
+                )
+                _log_pca_eigh_backend(logger, str(evd_backend))
+                out_vec = f"{outprefix}.eigenvec"
+                out_val = f"{outprefix}.eigenval"
+                df_vec = pd.DataFrame(
+                    np.column_stack([samples.astype(str), eigenvec[:, : args.dim]])
+                )
+                df_vec.to_csv(
+                    out_vec,
+                    sep="\t",
+                    header=False,
+                    index=False,
+                    float_format="%.6f",
+                )
+                explained_ratio = _compute_explained_ratio(eigenval)
+                _write_eigenval_table(out_val, eigenval)
+                task.artifact(out_vec, "Eigenvec")
+                task.artifact(out_val, "Eigenval")
+                task.result(
+                    task="Eigen-Decomposition",
+                    samples=int(len(samples)),
+                    snps=None,
+                    pcs=int(args.dim),
+                    time_s=max(0.0, time.monotonic() - t_task),
+                    rss_bytes=_sample_rss(),
+                )
 
-        # Save core PCA results
-        df_vec = pd.DataFrame(
-            np.column_stack([samples.astype(str), eigenvec[:, : args.dim]])
-        )
-        df_vec.to_csv(
-            f"{outprefix}.eigenvec",
-            sep="\t",
-            header=False,
-            index=False,
-            float_format="%.6f",
-        )
-        explained_ratio = _compute_explained_ratio(eigenval)
-        _write_eigenval_table(f"{outprefix}.eigenval", eigenval)
-        _log_saved_eigen_results(logger, outprefix)
-
-    # --- Case 3: qcov prefix -> load PC results only for plotting ---
-    elif args.qcov:
-        logger.info("* Using existing PC results for visualization only.")
-        qsrc = os.path.basename(str(gfile).rstrip("/\\")) or str(gfile)
-        with CliStatus(f"Loading existing PC results from {qsrc}...", enabled=use_spinner) as task:
-            try:
-                samples, eigenvec = _read_matrix_with_ids(f"{gfile}.eigenvec", logger, "Eigenvec")
-                eigenval, explained_ratio = _load_eigenval_table(f"{gfile}.eigenval")
-            except Exception:
-                task.fail(f"Loading existing PC results from {qsrc} ...Failed")
-                raise
+        # --- Case 3: qcov prefix -> load PC results only for plotting ---
+        elif args.qcov:
+            logger.info("* Using existing PC results for visualization only.")
+            qsrc = os.path.basename(str(gfile).rstrip("/\\")) or str(gfile)
+            t_p0 = time.monotonic()
+            samples, eigenvec = _read_matrix_with_ids(f"{gfile}.eigenvec", logger, "Eigenvec")
+            eigenval, explained_ratio = _load_eigenval_table(f"{gfile}.eigenval")
             n_samples = int(eigenvec.shape[0]) if isinstance(eigenvec, np.ndarray) else 0
             n_comp = int(eigenvec.shape[1]) if isinstance(eigenvec, np.ndarray) and eigenvec.ndim >= 2 else 0
-            task.complete(
-                f"Loading existing PC results from {qsrc} (n={n_samples}, nPC={n_comp})"
-            )
-        logger.info(
-            f"Loaded PC results from {gfile}.eigenvec(.id/.eigenval) in "
-            f"{round(time.time() - t_loading, 3)} seconds"
-        )
-
-    # Safety check
-    if eigenvec is None or eigenval is None or samples is None:
-        raise RuntimeError("PCA results are not available; check input arguments.")
-
-    # ------------------------- Visualization -------------------------
-    if args.plot or args.plot3D:
-        _, plt, PCSHOW, _legacy_color_set = _get_pca_plot_backend()
-        if explained_ratio is None:
-            explained_ratio = _compute_explained_ratio(eigenval)
-        exp = 100.0 * np.asarray(explained_ratio, dtype=np.float64).reshape(-1)
-        df_pc = pd.DataFrame(
-            eigenvec[:, :3],
-            index=samples,
-            columns=[
-                f"PC{i + 1}({round(float(exp[i]), 2)}%)" for i in range(3)
-            ],
-        )
-
-        group = None
-        group_order = None
-        textanno = None
-        plot_colors = None
-        if args.group:
-            group_df, group, textanno = load_group_table(args.group)
-            group_order = extract_group_order(group_df, group)
-            df_pc = df_pc.join(group_df, how="left")
-            plot_colors = _resolve_palette_colors(
-                args.palette_spec,
-                len(resolve_group_levels(df_pc, group, group_order)),
+            reporter.prep(
+                f"Loaded PC results: {qsrc} (n={n_samples:,}, PCs={n_comp:,}) [{time.monotonic() - t_p0:.1f}s]"
             )
 
-    if args.plot:
-        logger.info("* Generating 2D PCA scatter plots...")
+        # Safety check
+        if eigenvec is None or eigenval is None or samples is None:
+            raise RuntimeError("PCA results are not available; check input arguments.")
 
-        pcshow = PCSHOW(df_pc)
-        fig = plt.figure(figsize=(10, 4), dpi=300)
-        ax1 = fig.add_subplot(121)
-        ax1.set_xlabel(df_pc.columns[0])
-        ax1.set_ylabel(df_pc.columns[1])
-        ax2 = fig.add_subplot(122)
-        ax2.set_xlabel(df_pc.columns[0])
-        ax2.set_ylabel(df_pc.columns[2])
+        # ------------------------- Visualization -------------------------
+        if args.plot or args.plot3D:
+            _, plt, PCSHOW, _legacy_color_set = _get_pca_plot_backend()
+            if explained_ratio is None:
+                explained_ratio = _compute_explained_ratio(eigenval)
+            exp = 100.0 * np.asarray(explained_ratio, dtype=np.float64).reshape(-1)
+            df_pc = pd.DataFrame(
+                eigenvec[:, :3],
+                index=samples,
+                columns=[
+                    f"PC{i + 1}({round(float(exp[i]), 2)}%)" for i in range(3)
+                ],
+            )
 
-        pcshow.pcplot(
-            df_pc.columns[0],
-            df_pc.columns[1],
-            group=group,
-            group_order=group_order,
-            ax=ax1,
-            color_set=plot_colors,
-            anno_tag=textanno,
+            group = None
+            group_order = None
+            textanno = None
+            plot_colors = None
+            if args.group:
+                group_df, group, textanno = load_group_table(args.group)
+                group_order = extract_group_order(group_df, group)
+                df_pc = df_pc.join(group_df, how="left")
+                plot_colors = _resolve_palette_colors(
+                    args.palette_spec,
+                    len(resolve_group_levels(df_pc, group, group_order)),
+                )
+
+        if args.plot:
+            _ensure_tasks_started()
+            with reporter.task("2D PCA plot") as task:
+                t_task = time.monotonic()
+                pcshow = PCSHOW(df_pc)
+                fig = plt.figure(figsize=(10, 4), dpi=300)
+                ax1 = fig.add_subplot(121)
+                ax1.set_xlabel(df_pc.columns[0])
+                ax1.set_ylabel(df_pc.columns[1])
+                ax2 = fig.add_subplot(122)
+                ax2.set_xlabel(df_pc.columns[0])
+                ax2.set_ylabel(df_pc.columns[2])
+
+                pcshow.pcplot(
+                    df_pc.columns[0],
+                    df_pc.columns[1],
+                    group=group,
+                    group_order=group_order,
+                    ax=ax1,
+                    color_set=plot_colors,
+                    anno_tag=textanno,
+                )
+                pcshow.pcplot(
+                    df_pc.columns[0],
+                    df_pc.columns[2],
+                    group=group,
+                    group_order=group_order,
+                    ax=ax2,
+                    color_set=plot_colors,
+                    anno_tag=textanno,
+                )
+
+                plt.tight_layout()
+                out_pdf = f"{outprefix}.eigenvec.2D.pdf"
+                plt.savefig(out_pdf, transparent=True)
+                plt.close()
+                task.artifact(out_pdf, "2D PCA plot")
+                task.result(
+                    task="2D PCA plot",
+                    samples=int(len(samples)),
+                    snps=None,
+                    pcs=min(3, int(eigenvec.shape[1])),
+                    time_s=max(0.0, time.monotonic() - t_task),
+                    rss_bytes=_sample_rss(),
+                )
+
+        if args.plot3D:
+            _ensure_tasks_started()
+            with reporter.task("3D PCA GIF") as task:
+                t_task = time.monotonic()
+                pcshow = PCSHOW(df_pc)
+                out_gif = f"{outprefix}.eigenvec.3D.gif"
+                pcshow.pcplot3D_gif(
+                    df_pc.columns[0],
+                    df_pc.columns[1],
+                    df_pc.columns[2],
+                    group=group,
+                    group_order=group_order,
+                    anno_tag=textanno,
+                    color_set=plot_colors,
+                    out_gif=out_gif,
+                )
+                task.artifact(out_gif, "3D PCA GIF")
+                task.result(
+                    task="3D PCA GIF",
+                    samples=int(len(samples)),
+                    snps=None,
+                    pcs=min(3, int(eigenvec.shape[1])),
+                    time_s=max(0.0, time.monotonic() - t_task),
+                    rss_bytes=_sample_rss(),
+                )
+    except KeyboardInterrupt:
+        reporter.finish(
+            status="CANCELLED",
+            error="Interrupted by user (Ctrl-C)",
+            extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
         )
-        pcshow.pcplot(
-            df_pc.columns[0],
-            df_pc.columns[2],
-            group=group,
-            group_order=group_order,
-            ax=ax2,
-            color_set=plot_colors,
-            anno_tag=textanno,
+        raise
+    except Exception as exc:
+        reporter.finish(
+            status="FAILED",
+            error=str(exc),
+            extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
         )
+        raise
 
-        plt.tight_layout()
-        out_pdf = f"{outprefix}.eigenvec.2D.pdf"
-        plt.savefig(out_pdf, transparent=True)
-        plt.close()
-        log_success(logger, f"2D PCA figure saved to {format_path_for_display(out_pdf)}")
-
-    if args.plot3D:
-        logger.info("* Generating 3D PCA rotating GIF...")
-        pcshow = PCSHOW(df_pc)
-        out_gif = f"{outprefix}.eigenvec.3D.gif"
-        pcshow.pcplot3D_gif(
-            df_pc.columns[0],
-            df_pc.columns[1],
-            df_pc.columns[2],
-            group=group,
-            group_order=group_order,
-            anno_tag=textanno,
-            color_set=plot_colors,
-            out_gif=out_gif,
-        )
-        log_success(logger, f"3D PCA GIF saved to {format_path_for_display(out_gif)}")
-
-    # ------------------------- Final logging -------------------------
-    lt = time.localtime()
-    endinfo = (
-        f"\nFinished. Total wall time: {max(time.time() - t_start, 0.0):.2f} seconds\n"
-        f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
-        f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}"
+    reporter.finish(
+        status="SUCCESS",
+        extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
     )
-    log_success(logger, endinfo)
 
 
 if __name__ == "__main__":

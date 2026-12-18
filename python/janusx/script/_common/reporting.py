@@ -63,6 +63,8 @@ _CANONICAL_MODULES: dict[str, str] = {
     "gs": "GS",
     "grm": "GRM",
     "pca": "PCA",
+    "reml": "REML",
+    "gstats": "GStats",
     "ibd": "IBD",
     "phasing": "Phasing",
     "imputation": "Imputation",

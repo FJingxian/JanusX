@@ -28,7 +28,7 @@ from ._common.cli_args import (
     add_common_runtime_args,
     resolve_common_runtime,
 )
-from ._common.config_render import emit_cli_configuration
+from ._common.config_render import emit_cli_config_and_log
 from ._common.genoio import determine_genotype_source
 from ._common.outprefix import apply_output_prefix_compat
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
@@ -39,10 +39,15 @@ from ._common.pathcheck import (
     ensure_file_input_exists,
     ensure_file_input_site_metadata_exists,
     ensure_plink_prefix_exists,
-    format_path_for_display,
 )
-from ._common.progress import CliStatus, log_success
-from ._common.threads import detect_effective_threads, format_requested_thread_usage
+from ._common.progress import format_elapsed
+from ._common.reporting import (
+    Column,
+    RunReporter,
+    build_rss_stats,
+    get_process_rss_bytes,
+)
+from ._common.threads import detect_effective_threads
 
 try:
     from janusx import janusx as jxrs
@@ -995,263 +1000,325 @@ def main() -> None:
         raise FileNotFoundError(gfile)
 
     ldsc_spec = _parse_ldsc_window(args.ldsc) if args.ldsc is not None else None
+    run_start_ts = time.monotonic()
 
-    emit_cli_configuration(
+    if args.bfile:
+        input_format = "bfile"
+    elif args.pfile:
+        input_format = "pfile"
+    elif args.vcf:
+        input_format = "vcf"
+    elif args.hmp:
+        input_format = "hmp"
+    else:
+        input_format = "file"
+
+    config_sections: list[tuple[str, list[tuple[str, object]]]] = [
+        (
+            "Input",
+            [
+                ("Genotype", gfile),
+                ("Format", input_format),
+            ],
+        ),
+        (
+            "Statistics",
+            [
+                ("MAF (-freq)", bool(args.freq)),
+                ("Missing (-miss)", bool(args.miss)),
+                ("Heterozygosity (-het)", bool(args.het)),
+                ("LD score (-ldsc)", ldsc_spec.label if ldsc_spec is not None else "off"),
+            ],
+        ),
+    ]
+    filter_rows: list[tuple[str, object]] = []
+    if args.keep:
+        filter_rows.append(("Keep", args.keep))
+    if args.extract:
+        filter_rows.append(("Extract", " ".join(args.extract)))
+    if args.chr_filter:
+        filter_rows.append(("Chromosome", " ".join(args.chr_filter)))
+    if args.from_bp is not None:
+        filter_rows.append(("From BP", args.from_bp))
+    if args.to_bp is not None:
+        filter_rows.append(("To BP", args.to_bp))
+    if filter_rows:
+        config_sections.append(("Input filters", filter_rows))
+
+    emit_cli_config_and_log(
         logger,
-        app_title="JanusX gstats",
-        config_title="Genotype basic statistics",
-        host=socket.gethostname(),
-        sections=[
-            (
-                "Input",
-                [
-                    ("Source", gfile),
-                    ("BFILE", bool(args.bfile)),
-                    ("PFILE", bool(args.pfile)),
-                    ("VCF", bool(args.vcf)),
-                    ("HMP", bool(args.hmp)),
-                    ("FILE", bool(args.file)),
-                ],
-            ),
-            (
-                "Statistics",
-                [
-                    ("MAF (-freq)", bool(args.freq)),
-                    ("Missing (-miss)", bool(args.miss)),
-                    ("Heterozygosity (-het)", bool(args.het)),
-                    ("LD score (-ldsc)", ldsc_spec.label if ldsc_spec is not None else "off"),
-                ],
-            ),
-            (
-                "Input filters",
-                [
-                    ("Keep", args.keep or "off"),
-                    ("Extract", " ".join(args.extract) if args.extract else "off"),
-                    ("Chromosome", " ".join(args.chr_filter) if args.chr_filter else "all"),
-                    ("From BP", args.from_bp if args.from_bp is not None else "off"),
-                    ("To BP", args.to_bp if args.to_bp is not None else "off"),
-                ],
-            ),
-            (
-                "Runtime",
-                [
-                    (
-                        "Threads",
-                        format_requested_thread_usage(
-                            requested_threads=int(requested_threads),
-                            using_threads=int(args.threads),
-                            detected_threads=int(detected_threads),
-                        ),
-                    ),
-                    ("BED-cache for non-bfile", True),
-                    ("Log file", log_path),
-                ],
-            ),
-        ],
-        footer_rows=[("Output prefix", outprefix)],
+        module_name="GStats",
+        sections=config_sections,
+        args=args,
+        requested_threads=int(requested_threads),
+        using_threads=int(args.threads),
+        detected_threads=int(detected_threads),
+        include_device=False,
+        include_vram_limit=False,
+        output_prefix=outprefix,
+        default_prog="jx gstats",
+        line_max_chars=60,
     )
 
-    t0 = time.monotonic()
-    plink_input_path = str(gfile)
-    if not (args.bfile or args.pfile):
-        cache_msg = "Caching genotype as PLINK BED..."
-        delim = "," if (args.file and str(gfile).lower().endswith(".csv")) else None
-        with CliStatus(cache_msg, enabled=True) as task:
-            cache_path = prepare_cli_input_cache(
-                str(gfile),
-                snps_only=False,
-                delimiter=delim,
-                prefer_plink_for_txt=True,
-                threads=int(args.threads),
+    has_basic_stats = bool(args.freq or args.miss or args.het)
+    has_ldsc = ldsc_spec is not None
+    total_tasks = int(has_basic_stats) + int(has_ldsc)
+
+    columns = [
+        Column("task", "Task", align="left", fmt="str", min_width=14, max_width=24),
+        Column("samples", "Samples", align="left", fmt="int", min_width=8),
+        Column("sites", "Sites", align="left", fmt="int", min_width=10),
+        Column("time_s", "Time", unit="s", align="left", fmt=".1f", min_width=8, agg="sum"),
+        Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
+    ]
+
+    reporter = RunReporter(
+        module="GStats",
+        logger=logger,
+        columns=columns,
+        total_tasks=total_tasks,
+        output_dir=out_dir,
+        output_prefix=out_stem,
+        log_path=log_path,
+        task_unit="tasks",
+        suppress_legacy_file_info=True,
+        run_start_ts=run_start_ts,
+    )
+
+    task_sampled_peak_bytes: int | None = None
+    run_status: str | None = None
+    run_error: str | None = None
+
+    def _sample_rss() -> int | None:
+        nonlocal task_sampled_peak_bytes
+        cur_rss, _ = get_process_rss_bytes()
+        if cur_rss is not None:
+            task_sampled_peak_bytes = (
+                cur_rss if task_sampled_peak_bytes is None else max(task_sampled_peak_bytes, cur_rss)
             )
-            task.complete("Caching genotype as PLINK BED ...Finished")
-        plink_input_path = canonical_plink_input_path(str(cache_path), "bfile")
-        log_success(
-            logger,
-            f"Statistics backend input switched to BED cache: {format_path_for_display(plink_input_path)}",
-        )
+        return cur_rss
 
-    if not ensure_plink_prefix_exists(logger, plink_input_path, "Statistics PLINK input"):
-        raise FileNotFoundError(plink_input_path)
-
-    selection = _resolve_gstats_selection(
-        plink_input_path,
-        keep_path=args.keep,
-        extract_tokens=args.extract,
-        chr_values=args.chr_filter,
-        from_bp=args.from_bp,
-        to_bp=args.to_bp,
-    )
-    if selection.selected_fam is not None:
-        logger.info(
-            "Sample selection: %s/%s",
-            f"{selection.n_samples_selected:,}",
-            f"{selection.n_samples_total:,}",
-        )
-    if selection.selected_bim is not None:
-        logger.info(
-            "Variant selection: %s/%s",
-            f"{selection.n_sites_selected:,}",
-            f"{selection.n_sites_total:,}",
-        )
-    selection_kwargs = {
-        "sample_indices": selection.sample_indices,
-        "site_indices": selection.site_indices,
-    }
-
-    outputs: list[str] = []
-
-    individual_stats = None
-    site_stats = None
-    if args.freq or args.miss or args.het:
-        with CliStatus("Computing genotype statistics...", enabled=True) as task:
-            if args.freq and not args.miss and not args.het:
-                maf_raw, lmiss_raw, lhet_raw, n_samples = jxrs.gstats_bed_site_stats(
-                    plink_input_path,
+    try:
+        reporter.begin_preparation()
+        plink_input_path = str(gfile)
+        if not (args.bfile or args.pfile):
+            delim = "," if (args.file and str(gfile).lower().endswith(".csv")) else None
+            t_cache = time.monotonic()
+            with reporter.prep_stage("Caching genotype as PLINK BED"):
+                cache_path = prepare_cli_input_cache(
+                    str(gfile),
+                    snps_only=False,
+                    delimiter=delim,
+                    prefer_plink_for_txt=True,
                     threads=int(args.threads),
-                    **selection_kwargs,
                 )
-                imiss_raw = None
-                ihet_raw = None
-                n_sites = int(np.asarray(maf_raw).size)
-            else:
-                maf_raw, lmiss_raw, lhet_raw, imiss_raw, ihet_raw, n_samples, n_sites = jxrs.gstats_bed_joint_stats(
-                    plink_input_path,
-                    site_maf=bool(args.freq),
-                    site_miss=bool(args.miss),
-                    site_het=bool(args.het),
-                    individual_miss=bool(args.miss),
-                    individual_het=bool(args.het),
-                    threads=int(args.threads),
-                    **selection_kwargs,
-                )
-            task.complete("Computing genotype statistics ...Finished")
-        site_stats = {
-            "maf": None if maf_raw is None else np.asarray(maf_raw, dtype=np.float32).reshape(-1),
-            "miss": None if lmiss_raw is None else np.asarray(lmiss_raw, dtype=np.float32).reshape(-1),
-            "het": None if lhet_raw is None else np.asarray(lhet_raw, dtype=np.float32).reshape(-1),
-            "n_samples": int(n_samples),
-        }
-        individual_stats = {
-            "miss": None if imiss_raw is None else np.asarray(imiss_raw, dtype=np.float32).reshape(-1),
-            "het": None if ihet_raw is None else np.asarray(ihet_raw, dtype=np.float32).reshape(-1),
-            "n_sites": int(n_sites),
-        }
+            plink_input_path = canonical_plink_input_path(str(cache_path), "bfile")
+            reporter.prep(
+                f"Cached genotype as PLINK BED: {os.path.basename(plink_input_path)} "
+                f"[{format_elapsed(time.monotonic() - t_cache)}]"
+            )
+        else:
+            reporter.prep(f"Input ready: {os.path.basename(plink_input_path)}")
 
-    if args.freq or args.miss or args.het:
-        assert site_stats is not None
-        site_outputs = _write_site_tables_from_bim(
-            selection.selected_bim
-            if selection.selected_bim is not None
-            else plink_input_path,
-            outprefix=outprefix,
-            freq=site_stats["maf"] if args.freq else None,
-            miss=site_stats["miss"] if args.miss else None,
-            het=site_stats["het"] if args.het else None,
-        )
-        outputs.extend(site_outputs)
+        if not ensure_plink_prefix_exists(logger, plink_input_path, "Statistics PLINK input"):
+            raise FileNotFoundError(plink_input_path)
 
-    if args.miss or args.het:
-        assert site_stats is not None and individual_stats is not None
-        sample_outputs = _write_individual_tables_from_fam(
-            selection.selected_fam
-            if selection.selected_fam is not None
-            else plink_input_path,
-            outprefix=outprefix,
-            miss=individual_stats["miss"] if args.miss else None,
-            het=individual_stats["het"] if args.het else None,
-        )
-        outputs.extend(sample_outputs)
-
-    if args.freq:
-        assert site_stats is not None and site_stats["maf"] is not None
-        freq_path = f"{outprefix}.freq"
-        freq_pdf = f"{outprefix}.freq.pdf"
-        _plot_freq_pdf(np.asarray(site_stats["maf"], dtype=np.float64), freq_pdf)
-        outputs.append(freq_pdf)
-        log_success(logger, f"MAF table saved: {format_path_for_display(freq_path)}")
-        log_success(logger, f"MAF PDF saved: {format_path_for_display(freq_pdf)}")
-
-    if args.miss:
-        assert site_stats is not None and individual_stats is not None
-        miss_pdf = f"{outprefix}.miss.pdf"
-        _plot_dual_rate_pdf(
-            np.asarray(individual_stats["miss"], dtype=np.float64),
-            np.asarray(site_stats["miss"], dtype=np.float64),
-            left_title="Individual missing rate",
-            right_title="Locus missing rate",
-            xlabel="Missing rate",
-            out_pdf=miss_pdf,
-        )
-        outputs.append(miss_pdf)
-        imiss_path = f"{outprefix}.imiss"
-        lmiss_path = f"{outprefix}.lmiss"
-        log_success(logger, f"Individual missing table saved: {format_path_for_display(imiss_path)}")
-        log_success(logger, f"Locus missing table saved: {format_path_for_display(lmiss_path)}")
-        log_success(logger, f"Missing-rate PDF saved: {format_path_for_display(miss_pdf)}")
-
-    if args.het:
-        assert site_stats is not None and individual_stats is not None
-        het_pdf = f"{outprefix}.het.pdf"
-        _plot_dual_rate_pdf(
-            np.asarray(individual_stats["het"], dtype=np.float64),
-            np.asarray(site_stats["het"], dtype=np.float64),
-            left_title="Individual heterozygosity rate",
-            right_title="Locus heterozygosity rate",
-            xlabel="Heterozygosity rate",
-            out_pdf=het_pdf,
-        )
-        outputs.append(het_pdf)
-        ihet_path = f"{outprefix}.ihet"
-        lhet_path = f"{outprefix}.lhet"
-        log_success(logger, f"Individual heterozygosity table saved: {format_path_for_display(ihet_path)}")
-        log_success(logger, f"Locus heterozygosity table saved: {format_path_for_display(lhet_path)}")
-        log_success(logger, f"Heterozygosity PDF saved: {format_path_for_display(het_pdf)}")
-
-    if ldsc_spec is not None:
-        bim_df = (
-            selection.selected_bim
-            if selection.selected_bim is not None
-            else _read_bim_table(plink_input_path)
-        )
-        with CliStatus("Computing LD scores...", enabled=True) as task:
-            m_raw, ld_raw, ld_n_samples = jxrs.gstats_bed_ldscore(
+        with warnings.catch_warnings(record=True) as caught_warnings:
+            warnings.simplefilter("always")
+            selection = _resolve_gstats_selection(
                 plink_input_path,
-                str(ldsc_spec.kind),
-                float(ldsc_spec.value),
-                threads=int(args.threads),
-                **selection_kwargs,
+                keep_path=args.keep,
+                extract_tokens=args.extract,
+                chr_values=args.chr_filter,
+                from_bp=args.from_bp,
+                to_bp=args.to_bp,
             )
-            task.complete("Computing LD scores ...Finished")
-        ld_df = bim_df.copy()
-        m_arr = np.asarray(m_raw, dtype=np.int64).reshape(-1)
-        ld_arr = np.asarray(ld_raw, dtype=np.float64).reshape(-1)
-        if len(ld_df) != int(m_arr.shape[0]) or len(ld_df) != int(ld_arr.shape[0]):
-            raise ValueError(
-                f"BIM/ldscore length mismatch: bim={len(ld_df)}, M={int(m_arr.shape[0])}, ldsc={int(ld_arr.shape[0])}"
-            )
-        ld_df["M"] = m_arr
-        ld_df["ldsc"] = ld_arr
-        ld_path = f"{outprefix}.{int(ld_n_samples)}.{ldsc_spec.label}.ldsc"
-        ld_pdf = f"{ld_path}.pdf"
-        ld_df.to_csv(ld_path, sep="\t", index=False, float_format="%.6f")
-        _plot_ldsc_pdf(ld_df, ld_pdf, window_label=ldsc_spec.label, n_samples=int(ld_n_samples))
-        outputs.extend([ld_path, ld_pdf])
-        log_success(logger, f"LD-score table saved: {format_path_for_display(ld_path)}")
-        log_success(logger, f"LD-score PDF saved: {format_path_for_display(ld_pdf)}")
+        for w in caught_warnings:
+            reporter.warn(str(w.message))
 
-    if outputs:
-        logger.info("Outputs:")
-        for path in outputs:
-            logger.info(f"  {format_path_for_display(path)}")
-    elapsed = max(0.0, time.monotonic() - t0)
-    lt = time.localtime()
-    log_success(
-        logger,
-        f"\nFinished. Total wall time: {elapsed:.2f} seconds\n"
-        f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
-        f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}",
-    )
+        if selection.selected_fam is not None:
+            reporter.prep_info(
+                f"Sample selection: {selection.n_samples_selected:,}/{selection.n_samples_total:,}"
+            )
+        if selection.selected_bim is not None:
+            reporter.prep_info(
+                f"Variant selection: {selection.n_sites_selected:,}/{selection.n_sites_total:,}"
+            )
+        selection_kwargs = {
+            "sample_indices": selection.sample_indices,
+            "site_indices": selection.site_indices,
+        }
+
+        basic_parts = [
+            name
+            for flag, name in ((args.freq, "freq"), (args.miss, "miss"), (args.het, "het"))
+            if flag
+        ]
+        hint_tasks: list[str] = []
+        if has_basic_stats:
+            hint_tasks.append("+".join(basic_parts))
+        if ldsc_spec is not None:
+            hint_tasks.append(f"ldsc ({ldsc_spec.label})")
+        if hint_tasks:
+            reporter.set_column_hints({"task": hint_tasks})
+        reporter.begin_tasks()
+
+        if has_basic_stats:
+            task_name = "+".join(basic_parts)
+            with reporter.task(task_name) as task:
+                t_task = time.monotonic()
+                with task.stage("Computing genotype statistics"):
+                    if args.freq and not args.miss and not args.het:
+                        maf_raw, lmiss_raw, lhet_raw, n_samples = jxrs.gstats_bed_site_stats(
+                            plink_input_path,
+                            threads=int(args.threads),
+                            **selection_kwargs,
+                        )
+                        imiss_raw = None
+                        ihet_raw = None
+                        n_sites = int(np.asarray(maf_raw).size)
+                    else:
+                        maf_raw, lmiss_raw, lhet_raw, imiss_raw, ihet_raw, n_samples, n_sites = (
+                            jxrs.gstats_bed_joint_stats(
+                                plink_input_path,
+                                site_maf=bool(args.freq),
+                                site_miss=bool(args.miss),
+                                site_het=bool(args.het),
+                                individual_miss=bool(args.miss),
+                                individual_het=bool(args.het),
+                                threads=int(args.threads),
+                                **selection_kwargs,
+                            )
+                        )
+                site_stats = {
+                    "maf": None if maf_raw is None else np.asarray(maf_raw, dtype=np.float32).reshape(-1),
+                    "miss": None if lmiss_raw is None else np.asarray(lmiss_raw, dtype=np.float32).reshape(-1),
+                    "het": None if lhet_raw is None else np.asarray(lhet_raw, dtype=np.float32).reshape(-1),
+                    "n_samples": int(n_samples),
+                }
+                individual_stats = {
+                    "miss": None if imiss_raw is None else np.asarray(imiss_raw, dtype=np.float32).reshape(-1),
+                    "het": None if ihet_raw is None else np.asarray(ihet_raw, dtype=np.float32).reshape(-1),
+                    "n_sites": int(n_sites),
+                }
+
+                with task.stage("Writing tables & plots"):
+                    _write_site_tables_from_bim(
+                        selection.selected_bim
+                        if selection.selected_bim is not None
+                        else plink_input_path,
+                        outprefix=outprefix,
+                        freq=site_stats["maf"] if args.freq else None,
+                        miss=site_stats["miss"] if args.miss else None,
+                        het=site_stats["het"] if args.het else None,
+                    )
+                    if args.miss or args.het:
+                        _write_individual_tables_from_fam(
+                            selection.selected_fam
+                            if selection.selected_fam is not None
+                            else plink_input_path,
+                            outprefix=outprefix,
+                            miss=individual_stats["miss"] if args.miss else None,
+                            het=individual_stats["het"] if args.het else None,
+                        )
+                    if args.freq:
+                        assert site_stats["maf"] is not None
+                        freq_path = f"{outprefix}.freq"
+                        freq_pdf = f"{outprefix}.freq.pdf"
+                        _plot_freq_pdf(np.asarray(site_stats["maf"], dtype=np.float64), freq_pdf)
+                        task.artifact(freq_path, "MAF table")
+                        task.artifact(freq_pdf, "MAF plot")
+                    if args.miss:
+                        miss_pdf = f"{outprefix}.miss.pdf"
+                        _plot_dual_rate_pdf(
+                            np.asarray(individual_stats["miss"], dtype=np.float64),
+                            np.asarray(site_stats["miss"], dtype=np.float64),
+                            left_title="Individual missing rate",
+                            right_title="Locus missing rate",
+                            xlabel="Missing rate",
+                            out_pdf=miss_pdf,
+                        )
+                        task.artifact(f"{outprefix}.imiss", "Missing table")
+                        task.artifact(f"{outprefix}.lmiss", "Missing table")
+                        task.artifact(miss_pdf, "Missing plot")
+                    if args.het:
+                        het_pdf = f"{outprefix}.het.pdf"
+                        _plot_dual_rate_pdf(
+                            np.asarray(individual_stats["het"], dtype=np.float64),
+                            np.asarray(site_stats["het"], dtype=np.float64),
+                            left_title="Individual heterozygosity rate",
+                            right_title="Locus heterozygosity rate",
+                            xlabel="Heterozygosity rate",
+                            out_pdf=het_pdf,
+                        )
+                        task.artifact(f"{outprefix}.ihet", "Heterozygosity table")
+                        task.artifact(f"{outprefix}.lhet", "Heterozygosity table")
+                        task.artifact(het_pdf, "Heterozygosity plot")
+
+                rss_now = _sample_rss()
+                task.result(
+                    task=task_name,
+                    samples=int(n_samples),
+                    sites=int(n_sites),
+                    time_s=max(0.0, time.monotonic() - t_task),
+                    rss_bytes=rss_now,
+                )
+
+        if ldsc_spec is not None:
+            ld_task_name = f"ldsc ({ldsc_spec.label})"
+            with reporter.task(ld_task_name) as task:
+                t_task = time.monotonic()
+                bim_df = (
+                    selection.selected_bim
+                    if selection.selected_bim is not None
+                    else _read_bim_table(plink_input_path)
+                )
+                with task.stage("Computing LD scores"):
+                    m_raw, ld_raw, ld_n_samples = jxrs.gstats_bed_ldscore(
+                        plink_input_path,
+                        str(ldsc_spec.kind),
+                        float(ldsc_spec.value),
+                        threads=int(args.threads),
+                        **selection_kwargs,
+                    )
+                ld_df = bim_df.copy()
+                m_arr = np.asarray(m_raw, dtype=np.int64).reshape(-1)
+                ld_arr = np.asarray(ld_raw, dtype=np.float64).reshape(-1)
+                if len(ld_df) != int(m_arr.shape[0]) or len(ld_df) != int(ld_arr.shape[0]):
+                    raise ValueError(
+                        f"BIM/ldscore length mismatch: bim={len(ld_df)}, M={int(m_arr.shape[0])}, ldsc={int(ld_arr.shape[0])}"
+                    )
+                ld_df["M"] = m_arr
+                ld_df["ldsc"] = ld_arr
+                ld_path = f"{outprefix}.{int(ld_n_samples)}.{ldsc_spec.label}.ldsc"
+                ld_pdf = f"{ld_path}.pdf"
+                with task.stage("Writing LD-score table & plot"):
+                    ld_df.to_csv(ld_path, sep="\t", index=False, float_format="%.6f")
+                    _plot_ldsc_pdf(ld_df, ld_pdf, window_label=ldsc_spec.label, n_samples=int(ld_n_samples))
+                task.artifact(ld_path, "LD-score table")
+                task.artifact(ld_pdf, "LD-score plot")
+                rss_now = _sample_rss()
+                task.result(
+                    task=ld_task_name,
+                    samples=int(ld_n_samples),
+                    sites=int(len(ld_df)),
+                    time_s=max(0.0, time.monotonic() - t_task),
+                    rss_bytes=rss_now,
+                )
+    except KeyboardInterrupt:
+        run_status = "CANCELLED"
+        run_error = "Interrupted by user (Ctrl+C)"
+        raise
+    except Exception as exc:
+        run_status = "FAILED"
+        run_error = str(exc) or exc.__class__.__name__
+        raise
+    finally:
+        reporter.finish(
+            status=run_status,
+            error=run_error,
+            extra_stats=build_rss_stats(task_sampled_peak_bytes=task_sampled_peak_bytes),
+        )
 
 
 if __name__ == "__main__":

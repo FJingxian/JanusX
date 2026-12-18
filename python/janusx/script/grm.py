@@ -61,15 +61,17 @@ from ._common.pathcheck import (
     format_path_for_display,
     ensure_plink_prefix_exists,
 )
-from ._common.progress import CliStatus, ProgressAdapter, format_elapsed, log_success
+from ._common.reporting import (
+    Column,
+    RunReporter,
+    build_rss_stats,
+    get_process_rss_bytes,
+)
 from ._common.genocache import configure_genotype_cache_from_out
 from ._common.outprefix import apply_output_prefix_compat
 from ._common.genoio import (
     build_packed_meta_basic_uncached,
     determine_genotype_source as _determine_genotype_source,
-    genotype_load_status_done,
-    genotype_load_status_fail,
-    genotype_load_status_open,
     packed_meta_active_row_idx,
 )
 from ._common.threads import (
@@ -394,7 +396,7 @@ def _emit_grm_configuration(
         using_threads=int(args.thread),
         detected_threads=int(detected_threads),
         include_device=True,
-        include_vram_limit=include_vram,
+        include_vram_limit=False,
         decode_memory=decode_mem_val,
         output_prefix=outprefix,
         output_extra_rows=[("Save as text", args.txt)],
@@ -784,23 +786,16 @@ def _prepare_grm_stats_meta_ctx(
     mmap_window_mb: Union[int, None],
     threads: int,
 ) -> dict[str, object]:
-    status_desc = "Computing GRM row statistics..."
-    with CliStatus(status_desc, enabled=True, use_process=True) as task:
-        try:
-            _sample_ids_meta, packed_meta_ctx = build_packed_meta_basic_uncached(
-                str(genofile),
-                maf=float(maf_threshold),
-                missing_rate=float(max_missing_rate),
-                het_threshold=float(het_threshold),
-                snps_only=bool(snps_only),
-                expected_n_samples=int(n_samples),
-                mmap_window_mb=mmap_window_mb,
-                threads=max(1, int(threads)),
-            )
-        except Exception:
-            task.fail(status_desc)
-            raise
-        task.complete(status_desc)
+    _sample_ids_meta, packed_meta_ctx = build_packed_meta_basic_uncached(
+        str(genofile),
+        maf=float(maf_threshold),
+        missing_rate=float(max_missing_rate),
+        het_threshold=float(het_threshold),
+        snps_only=bool(snps_only),
+        expected_n_samples=int(n_samples),
+        mmap_window_mb=mmap_window_mb,
+        threads=max(1, int(threads)),
+    )
     return packed_meta_ctx
 
 
@@ -831,73 +826,58 @@ def build_grm_row_band_from_meta_payload(
     stage_timing: bool,
     desc: str,
     logger,
+    progress_callback=None,
 ) -> tuple[np.ndarray, int]:
     if _grm_bed_f32_row_band_from_meta is None:
         raise RuntimeError(
             "Rust GRM part meta kernel is unavailable. Rebuild JanusX extension to export "
             "`grm_bed_f32_row_band_from_meta`."
         )
-    eff_m_hint = int(payload["eff_m_hint"])
-    pbar = ProgressAdapter(
-        total=max(1, eff_m_hint),
-        desc=str(desc),
-        emit_done=False,
-        force_animate=True,
-    )
     build_t0 = time.monotonic()
-    last_done = 0
-    last_total = max(1, eff_m_hint)
 
     def _progress_cb(done: int, total: int) -> None:
-        nonlocal last_done, last_total
-        d = max(0, int(done))
-        t = max(1, int(total))
-        if t != last_total:
-            pbar.set_total(t)
-            last_total = t
-        d = min(d, t)
-        if d > last_done:
-            pbar.update(d - last_done)
-            last_done = d
+        if progress_callback is not None:
+            try:
+                progress_callback(max(0, int(done)), max(1, int(total)))
+            except Exception:
+                pass
 
-    try:
-        with _spgrm_timing_env(bool(stage_timing)):
-            part_raw, eff_m_raw, n_use = _grm_bed_f32_row_band_from_meta(
-                str(payload["source_prefix"]),
-                np.asarray(payload["row_source_indices"], dtype=np.int64),
-                np.asarray(payload["row_flip"], dtype=np.bool_),
-                np.asarray(payload["row_maf"], dtype=np.float32),
-                int(payload["n_total_sites"]),
-                int(row_start),
-                int(row_end),
-                sample_indices=(
-                    None
-                    if sample_indices is None
-                    else np.ascontiguousarray(
-                        np.asarray(sample_indices, dtype=np.int64).reshape(-1),
-                        dtype=np.int64,
-                    )
-                ),
-                method=int(method),
-                block_rows=max(1, int(block_rows)),
-                sample_block=0,
-                threads=max(1, int(threads)),
-                mmap_window_mb=int(payload["mmap_window_mb"]),
-                progress_callback=_progress_cb,
-                progress_every=max(1, int(block_rows)),
-            )
-    finally:
-        pbar.finish()
-        pbar.close()
+    with _spgrm_timing_env(bool(stage_timing)):
+        part_raw, eff_m_raw, n_use = _grm_bed_f32_row_band_from_meta(
+            str(payload["source_prefix"]),
+            np.asarray(payload["row_source_indices"], dtype=np.int64),
+            np.asarray(payload["row_flip"], dtype=np.bool_),
+            np.asarray(payload["row_maf"], dtype=np.float32),
+            int(payload["n_total_sites"]),
+            int(row_start),
+            int(row_end),
+            sample_indices=(
+                None
+                if sample_indices is None
+                else np.ascontiguousarray(
+                    np.asarray(sample_indices, dtype=np.int64).reshape(-1),
+                    dtype=np.int64,
+                )
+            ),
+            method=int(method),
+            block_rows=max(1, int(block_rows)),
+            sample_block=0,
+            threads=max(1, int(threads)),
+            mmap_window_mb=int(payload["mmap_window_mb"]),
+            progress_callback=_progress_cb if progress_callback is not None else None,
+            progress_every=max(1, int(block_rows)),
+        )
     build_elapsed = max(0.0, time.monotonic() - build_t0)
     part_arr = np.ascontiguousarray(np.asarray(part_raw, dtype=np.float32))
     eff_m = int(eff_m_raw)
-    log_success(
-        logger,
-        f"{str(desc)} (Effective SNPs: {eff_m}, n={int(n_use)}) ...Finished "
-        f"[{format_elapsed(build_elapsed)}]",
-        force_color=True,
-    )
+    if logger is not None:
+        logger.info(
+            "%s (Effective SNPs: %d, n=%d) finished in %.2fs",
+            str(desc),
+            eff_m,
+            int(n_use),
+            build_elapsed,
+        )
     return part_arr, eff_m
 
 
@@ -915,73 +895,58 @@ def build_grm_row_band_to_npy_from_meta_payload(
     stage_timing: bool,
     desc: str,
     logger,
+    progress_callback=None,
 ) -> int:
     if _grm_bed_f32_row_band_from_meta_to_npy is None:
         raise RuntimeError(
             "Rust GRM part NPY kernel is unavailable. Rebuild JanusX extension to export "
             "`grm_bed_f32_row_band_from_meta_to_npy`."
         )
-    eff_m_hint = int(payload["eff_m_hint"])
-    pbar = ProgressAdapter(
-        total=max(1, eff_m_hint),
-        desc=str(desc),
-        emit_done=False,
-        force_animate=True,
-    )
     build_t0 = time.monotonic()
-    last_done = 0
-    last_total = max(1, eff_m_hint)
 
     def _progress_cb(done: int, total: int) -> None:
-        nonlocal last_done, last_total
-        d = max(0, int(done))
-        t = max(1, int(total))
-        if t != last_total:
-            pbar.set_total(t)
-            last_total = t
-        d = min(d, t)
-        if d > last_done:
-            pbar.update(d - last_done)
-            last_done = d
+        if progress_callback is not None:
+            try:
+                progress_callback(max(0, int(done)), max(1, int(total)))
+            except Exception:
+                pass
 
-    try:
-        with _spgrm_timing_env(bool(stage_timing)):
-            eff_m_raw, n_use = _grm_bed_f32_row_band_from_meta_to_npy(
-                str(payload["source_prefix"]),
-                str(out_npy_path),
-                np.asarray(payload["row_source_indices"], dtype=np.int64),
-                np.asarray(payload["row_flip"], dtype=np.bool_),
-                np.asarray(payload["row_maf"], dtype=np.float32),
-                int(payload["n_total_sites"]),
-                int(row_start),
-                int(row_end),
-                sample_indices=(
-                    None
-                    if sample_indices is None
-                    else np.ascontiguousarray(
-                        np.asarray(sample_indices, dtype=np.int64).reshape(-1),
-                        dtype=np.int64,
-                    )
-                ),
-                method=int(method),
-                block_rows=max(1, int(block_rows)),
-                sample_block=max(1, int(sample_block)),
-                threads=max(1, int(threads)),
-                mmap_window_mb=int(payload["mmap_window_mb"]),
-                progress_callback=_progress_cb,
-                progress_every=max(1, int(block_rows)),
-            )
-    finally:
-        pbar.finish()
-        pbar.close()
+    with _spgrm_timing_env(bool(stage_timing)):
+        eff_m_raw, n_use = _grm_bed_f32_row_band_from_meta_to_npy(
+            str(payload["source_prefix"]),
+            str(out_npy_path),
+            np.asarray(payload["row_source_indices"], dtype=np.int64),
+            np.asarray(payload["row_flip"], dtype=np.bool_),
+            np.asarray(payload["row_maf"], dtype=np.float32),
+            int(payload["n_total_sites"]),
+            int(row_start),
+            int(row_end),
+            sample_indices=(
+                None
+                if sample_indices is None
+                else np.ascontiguousarray(
+                    np.asarray(sample_indices, dtype=np.int64).reshape(-1),
+                    dtype=np.int64,
+                )
+            ),
+            method=int(method),
+            block_rows=max(1, int(block_rows)),
+            sample_block=max(1, int(sample_block)),
+            threads=max(1, int(threads)),
+            mmap_window_mb=int(payload["mmap_window_mb"]),
+            progress_callback=_progress_cb if progress_callback is not None else None,
+            progress_every=max(1, int(block_rows)),
+        )
     build_elapsed = max(0.0, time.monotonic() - build_t0)
     eff_m = int(eff_m_raw)
-    log_success(
-        logger,
-        f"{str(desc)} (Effective SNPs: {eff_m}, n={int(n_use)}) ...Finished "
-        f"[{format_elapsed(build_elapsed)}]",
-        force_color=True,
-    )
+    if logger is not None:
+        logger.info(
+            "%s (Effective SNPs: %d, n=%d) finished in %.2fs",
+            str(desc),
+            eff_m,
+            int(n_use),
+            build_elapsed,
+        )
     return eff_m
 
 
@@ -997,71 +962,56 @@ def build_grm_tiled_to_npy_from_meta_payload(
     stage_timing: bool,
     desc: str,
     logger,
+    progress_callback=None,
 ) -> int:
     if _grm_bed_f32_tiled_from_meta_to_npy is None:
         raise RuntimeError(
             "Rust GRM tiled NPY kernel is unavailable. Rebuild JanusX extension to export "
             "`grm_bed_f32_tiled_from_meta_to_npy`."
         )
-    eff_m_hint = int(payload["eff_m_hint"])
-    pbar = ProgressAdapter(
-        total=max(1, eff_m_hint),
-        desc=str(desc),
-        emit_done=False,
-        force_animate=True,
-    )
     build_t0 = time.monotonic()
-    last_done = 0
-    last_total = max(1, eff_m_hint)
 
     def _progress_cb(done: int, total: int) -> None:
-        nonlocal last_done, last_total
-        d = max(0, int(done))
-        t = max(1, int(total))
-        if t != last_total:
-            pbar.set_total(t)
-            last_total = t
-        d = min(d, t)
-        if d > last_done:
-            pbar.update(d - last_done)
-            last_done = d
+        if progress_callback is not None:
+            try:
+                progress_callback(max(0, int(done)), max(1, int(total)))
+            except Exception:
+                pass
 
-    try:
-        with _spgrm_timing_env(bool(stage_timing)):
-            eff_m_raw, n_use = _grm_bed_f32_tiled_from_meta_to_npy(
-                str(payload["source_prefix"]),
-                str(out_npy_path),
-                np.asarray(payload["row_source_indices"], dtype=np.int64),
-                np.asarray(payload["row_flip"], dtype=np.bool_),
-                np.asarray(payload["row_maf"], dtype=np.float32),
-                int(payload["n_total_sites"]),
-                sample_indices=(
-                    None
-                    if sample_indices is None
-                    else np.ascontiguousarray(
-                        np.asarray(sample_indices, dtype=np.int64).reshape(-1),
-                        dtype=np.int64,
-                    )
-                ),
-                method=int(method),
-                block_rows=max(1, int(block_rows)),
-                sample_block=max(1, int(sample_block)),
-                threads=max(1, int(threads)),
-                mmap_window_mb=int(payload["mmap_window_mb"]),
-                progress_callback=_progress_cb,
-                progress_every=max(1, int(block_rows)),
-            )
-    finally:
-        pbar.finish()
-        pbar.close()
+    with _spgrm_timing_env(bool(stage_timing)):
+        eff_m_raw, n_use = _grm_bed_f32_tiled_from_meta_to_npy(
+            str(payload["source_prefix"]),
+            str(out_npy_path),
+            np.asarray(payload["row_source_indices"], dtype=np.int64),
+            np.asarray(payload["row_flip"], dtype=np.bool_),
+            np.asarray(payload["row_maf"], dtype=np.float32),
+            int(payload["n_total_sites"]),
+            sample_indices=(
+                None
+                if sample_indices is None
+                else np.ascontiguousarray(
+                    np.asarray(sample_indices, dtype=np.int64).reshape(-1),
+                    dtype=np.int64,
+                )
+            ),
+            method=int(method),
+            block_rows=max(1, int(block_rows)),
+            sample_block=max(1, int(sample_block)),
+            threads=max(1, int(threads)),
+            mmap_window_mb=int(payload["mmap_window_mb"]),
+            progress_callback=_progress_cb if progress_callback is not None else None,
+            progress_every=max(1, int(block_rows)),
+        )
     build_elapsed = max(0.0, time.monotonic() - build_t0)
     eff_m = int(eff_m_raw)
-    log_success(
-        logger,
-        f"{str(desc)} (Effective SNPs: {eff_m}, n={int(n_use)}) ...Finished "
-        f"[{format_elapsed(build_elapsed)}]",
-        force_color=True,
-    )
+    if logger is not None:
+        logger.info(
+            "%s (Effective SNPs: %d, n=%d) finished in %.2fs",
+            str(desc),
+            eff_m,
+            int(n_use),
+            build_elapsed,
+        )
     return eff_m
 
 
@@ -1136,26 +1086,7 @@ def _write_sparse_grm_meta(
         json.dump(meta, fh, ensure_ascii=True, sort_keys=True)
 
 
-def _native_progress_adapter(total: int, desc: str):
-    pbar = ProgressAdapter(
-        total=max(1, int(total)),
-        desc=str(desc),
-        emit_done=False,
-        force_animate=True,
-    )
-    state = {"done": 0, "total": max(1, int(total))}
 
-    def callback(done: int, callback_total: int) -> None:
-        new_total = max(1, int(callback_total))
-        if new_total != state["total"]:
-            pbar.set_total(new_total)
-            state["total"] = new_total
-        current = min(max(0, int(done)), new_total)
-        if current > state["done"]:
-            pbar.update(current - state["done"])
-            state["done"] = current
-
-    return pbar, callback
 
 
 def _jhibd_auto_prefix(path: str) -> str:
@@ -1268,6 +1199,7 @@ def _build_grm_from_jhibd(
     threads: int,
     stage_timing: bool,
     logger,
+    progress_callback=None,
 ) -> tuple[str, np.ndarray, int, int | None]:
     """Build a physical-span-weighted dense or sparse ancestry GRM from `.jhibd`."""
     if _hgwas_inspect_jhibd is None:
@@ -1288,6 +1220,13 @@ def _build_grm_from_jhibd(
     output_base = f"{outprefix}.{method_tag}"
     created_temps: list[str] = []
 
+    def _progress_cb(done: int, total: int) -> None:
+        if progress_callback is not None:
+            try:
+                progress_callback(max(0, int(done)), max(1, int(total)))
+            except Exception:
+                pass
+
     if sparse_cutoff is not None:
         if not np.isfinite(float(sparse_cutoff)):
             raise ValueError(f"Sparse GRM cutoff must be finite, got {sparse_cutoff}")
@@ -1306,7 +1245,6 @@ def _build_grm_from_jhibd(
         tmp_id_path = f"{tmp_spgrm_path}.id"
         created_temps.extend([tmp_spgrm_path, tmp_meta_path, tmp_id_path])
 
-        pbar, progress_cb = _native_progress_adapter(n_bins, "Sparse GRM (jhibd span-weighted)")
         started = time.monotonic()
         try:
             matrix, effective_bins, native_ids = _grm_jhibd_f32(
@@ -1315,7 +1253,7 @@ def _build_grm_from_jhibd(
                 block_cols=max(1, int(block_cols)),
                 threads=max(1, int(threads)),
                 stage_timing=bool(stage_timing),
-                progress_callback=progress_cb,
+                progress_callback=_progress_cb if progress_callback is not None else None,
             )
             native_ids = np.asarray(native_ids, dtype=str).reshape(-1)
             if native_ids.tolist() != sample_ids.tolist():
@@ -1366,27 +1304,17 @@ def _build_grm_from_jhibd(
                 (f"{written_tmp_path}.meta.json", final_meta_path),
                 (tmp_id_path, final_id_path),
             ])
-            log_success(
-                logger,
-                f"Sparse GRM (jhibd, weighting=physical_span_bp, Effective bins: {int(effective_bins)}, "
-                f"NNZ: {int(sparse_nnz)}) ...Finished "
-                f"[{format_elapsed(max(0.0, time.monotonic() - started))}]",
-                force_color=True,
-            )
-            log_success(
-                logger,
-                f"Saved sparse GRM in CSC format (NNZ={int(sparse_nnz)}):\n"
-                f"  {format_path_for_display(final_id_path)}\n"
-                f"  {format_path_for_display(final_spgrm_path)}\n"
-                f"  {format_path_for_display(final_meta_path)}",
-            )
+            if logger is not None:
+                logger.info(
+                    "Sparse GRM (jhibd, Effective bins: %d, NNZ: %d) finished in %.2fs",
+                    int(effective_bins),
+                    int(sparse_nnz),
+                    max(0.0, time.monotonic() - started),
+                )
             return final_spgrm_path, sample_ids, int(effective_bins), int(sparse_nnz)
         except Exception:
             _cleanup_temp_files(created_temps)
             raise
-        finally:
-            pbar.finish()
-            pbar.close()
 
     if _grm_jhibd_f32 is None or _grm_jhibd_f32_to_npy is None:
         raise RuntimeError(
@@ -1398,7 +1326,6 @@ def _build_grm_from_jhibd(
     tmp_id_path = _stage_temp_path_beside(id_path, "stage")
     created_temps.extend([tmp_matrix_path, tmp_id_path])
 
-    pbar, progress_cb = _native_progress_adapter(n_bins, "GRM (jhibd span-weighted)")
     started = time.monotonic()
     try:
         if bool(txt):
@@ -1408,7 +1335,7 @@ def _build_grm_from_jhibd(
                 block_cols=max(1, int(block_cols)),
                 threads=max(1, int(threads)),
                 stage_timing=bool(stage_timing),
-                progress_callback=progress_cb,
+                progress_callback=_progress_cb if progress_callback is not None else None,
             )
             native_ids = np.asarray(native_ids, dtype=str).reshape(-1)
             matrix_array = np.ascontiguousarray(np.asarray(matrix, dtype=np.float32))
@@ -1429,7 +1356,7 @@ def _build_grm_from_jhibd(
                 block_cols=max(1, int(block_cols)),
                 threads=max(1, int(threads)),
                 stage_timing=bool(stage_timing),
-                progress_callback=progress_cb,
+                progress_callback=_progress_cb if progress_callback is not None else None,
             )
             native_ids = np.asarray(native_ids, dtype=str).reshape(-1)
             if int(n_samples) != int(sample_ids.size) or native_ids.tolist() != sample_ids.tolist():
@@ -1442,22 +1369,12 @@ def _build_grm_from_jhibd(
     except Exception:
         _cleanup_temp_files(created_temps)
         raise
-    finally:
-        pbar.finish()
-        pbar.close()
-    log_success(
-        logger,
-        f"GRM (jhibd, weighting=physical_span_bp, Effective bins: {int(effective_bins)}) ...Finished "
-        f"[{format_elapsed(max(0.0, time.monotonic() - started))}]",
-        force_color=True,
-    )
-    fmt_label = "text" if bool(txt) else "NPY"
-    log_success(
-        logger,
-        f"Saved GRM in {fmt_label} format (weighting=physical_span_bp):\n"
-        f"  {format_path_for_display(id_path)}\n"
-        f"  {format_path_for_display(matrix_path)}",
-    )
+    if logger is not None:
+        logger.info(
+            "GRM (jhibd, Effective bins: %d) finished in %.2fs",
+            int(effective_bins),
+            max(0.0, time.monotonic() - started),
+        )
     return str(matrix_path), sample_ids, int(effective_bins), None
 
 
@@ -1487,6 +1404,7 @@ def build_grm_streaming(
     memory_mb: Union[float, None],
     stage_timing: bool,
     logger,
+    progress_callback=None,
 ) -> tuple[np.ndarray, int]:
     """
     Build the GRM in memmap mode using Rust single-entry BED kernel.
@@ -1524,27 +1442,19 @@ def build_grm_streaming(
             "Rust memmap GRM kernel is unavailable. Rebuild JanusX extension to export "
             "`grm_stream_bed_f32`."
         )
-    pbar = ProgressAdapter(
-        total=n_snps,
-        desc="GRM (rust-memmap)",
-        emit_done=False,
-        force_animate=True,
-    )
-    stream_t0 = time.monotonic()
-    last_done = 0
-
-    def _progress_cb(done: int, _total: int) -> None:
-        nonlocal last_done
-        d = int(done)
-        if d > last_done:
-            pbar.update(d - last_done)
-            last_done = d
+    def _progress_cb(done: int, total: int) -> None:
+        if progress_callback is not None:
+            try:
+                progress_callback(max(0, int(done)), max(1, int(total)))
+            except Exception:
+                pass
     prev_stage_timing = os.environ.get("JX_GRM_STREAM_STAGE_TIMING")
     stage_timing_set = False
     if bool(stage_timing):
         os.environ["JX_GRM_STREAM_STAGE_TIMING"] = "1"
         stage_timing_set = True
 
+    stream_t0 = time.monotonic()
     try:
         try:
             with _bed_block_target_env(memory_mb):
@@ -1568,8 +1478,7 @@ def build_grm_streaming(
                 else:
                     os.environ["JX_GRM_STREAM_STAGE_TIMING"] = prev_stage_timing
     finally:
-        pbar.finish()
-        pbar.close()
+        pass
     stream_elapsed = max(0.0, time.monotonic() - stream_t0)
     if int(stream_n) != int(n_samples):
         raise RuntimeError(
@@ -1578,11 +1487,10 @@ def build_grm_streaming(
     grm = np.ascontiguousarray(np.asarray(grm_raw, dtype=np.float32))
     eff_m = int(eff_m)
 
-    log_success(
-        logger,
-        f"GRM (Effective SNPs: {eff_m}, rust-memmap kernel) ...Finished [{format_elapsed(stream_elapsed)}]",
-        force_color=True,
-    )
+    if logger is not None:
+        logger.info(
+            f"GRM built (Effective SNPs: {eff_m}, rust-memmap kernel) [{stream_elapsed:.2f}s]"
+        )
     return grm, eff_m
 
 
@@ -1602,6 +1510,7 @@ def build_grm_streaming_to_npy(
     memory_mb: Union[float, None],
     stage_timing: bool,
     logger,
+    progress_callback=None,
 ) -> int:
     """
     Build the GRM in memmap mode and stream the final dense matrix directly to NPY.
@@ -1614,27 +1523,19 @@ def build_grm_streaming_to_npy(
             "`grm_stream_bed_f32_to_npy`."
         )
 
-    pbar = ProgressAdapter(
-        total=n_snps,
-        desc="GRM (rust-memmap)",
-        emit_done=False,
-        force_animate=True,
-    )
-    stream_t0 = time.monotonic()
-    last_done = 0
-
-    def _progress_cb(done: int, _total: int) -> None:
-        nonlocal last_done
-        d = int(done)
-        if d > last_done:
-            pbar.update(d - last_done)
-            last_done = d
+    def _progress_cb(done: int, total: int) -> None:
+        if progress_callback is not None:
+            try:
+                progress_callback(max(0, int(done)), max(1, int(total)))
+            except Exception:
+                pass
     prev_stage_timing = os.environ.get("JX_GRM_STREAM_STAGE_TIMING")
     stage_timing_set = False
     if bool(stage_timing):
         os.environ["JX_GRM_STREAM_STAGE_TIMING"] = "1"
         stage_timing_set = True
 
+    stream_t0 = time.monotonic()
     try:
         try:
             with _bed_block_target_env(memory_mb):
@@ -1659,8 +1560,7 @@ def build_grm_streaming_to_npy(
                 else:
                     os.environ["JX_GRM_STREAM_STAGE_TIMING"] = prev_stage_timing
     finally:
-        pbar.finish()
-        pbar.close()
+        pass
     stream_elapsed = max(0.0, time.monotonic() - stream_t0)
     if int(stream_n) != int(n_samples):
         raise RuntimeError(
@@ -1668,11 +1568,10 @@ def build_grm_streaming_to_npy(
         )
     eff_m = int(eff_m)
 
-    log_success(
-        logger,
-        f"GRM (Effective SNPs: {eff_m}, rust-memmap kernel -> npy) ...Finished [{format_elapsed(stream_elapsed)}]",
-        force_color=True,
-    )
+    if logger is not None:
+        logger.info(
+            f"GRM built (Effective SNPs: {eff_m}, rust-memmap kernel -> npy) [{stream_elapsed:.2f}s]"
+        )
     return eff_m
 
 
@@ -1688,6 +1587,7 @@ def build_grm_streaming_from_meta(
     mmap_window_mb: Union[int, None],
     threads: int,
     logger,
+    progress_callback=None,
 ) -> tuple[np.ndarray, int]:
     if int(method) not in (1, 2):
         raise RuntimeError(
@@ -1720,27 +1620,13 @@ def build_grm_streaming_from_meta(
         mmap_window_mb=mmap_window_mb,
     )
     eff_m_hint = int(row_source_indices.shape[0])
-    pbar = ProgressAdapter(
-        total=max(1, eff_m_hint),
-        desc="GRM (rust-meta)",
-        emit_done=False,
-        force_animate=True,
-    )
-    stream_t0 = time.monotonic()
-    last_done = 0
-    last_total = max(1, eff_m_hint)
-
     def _progress_cb(done: int, total: int) -> None:
-        nonlocal last_done, last_total
-        d = max(0, int(done))
-        t = max(1, int(total))
-        if t != last_total:
-            pbar.set_total(t)
-            last_total = t
-        d = min(d, t)
-        if d > last_done:
-            pbar.update(d - last_done)
-            last_done = d
+        if progress_callback is not None:
+            try:
+                progress_callback(max(0, int(done)), max(1, int(total)))
+            except Exception:
+                pass
+    stream_t0 = time.monotonic()
     try:
         grm_raw = _grm_bed_f64_from_meta(
             str(source_prefix),
@@ -1756,16 +1642,13 @@ def build_grm_streaming_from_meta(
             mmap_window_mb=int(mmap_window_mb_resolved),
         )
     finally:
-        pbar.finish()
-        pbar.close()
+        pass
     stream_elapsed = max(0.0, time.monotonic() - stream_t0)
     grm = np.ascontiguousarray(np.asarray(grm_raw, dtype=np.float32))
-    log_success(
-        logger,
-        f"GRM (Effective SNPs: {eff_m_hint}, rust-meta kernel) ...Finished "
-        f"[{format_elapsed(stream_elapsed)}]",
-        force_color=True,
-    )
+    if logger is not None:
+        logger.info(
+            f"GRM built (Effective SNPs: {eff_m_hint}, rust-meta kernel) [{stream_elapsed:.2f}s]"
+        )
     return grm, eff_m_hint
 
 
@@ -1782,6 +1665,7 @@ def build_grm_streaming_from_meta_to_npy(
     mmap_window_mb: Union[int, None],
     threads: int,
     logger,
+    progress_callback=None,
 ) -> int:
     if int(method) not in (1, 2):
         raise RuntimeError(
@@ -1814,27 +1698,13 @@ def build_grm_streaming_from_meta_to_npy(
         mmap_window_mb=mmap_window_mb,
     )
     eff_m_hint = int(row_source_indices.shape[0])
-    pbar = ProgressAdapter(
-        total=max(1, eff_m_hint),
-        desc="GRM (rust-meta)",
-        emit_done=False,
-        force_animate=True,
-    )
-    stream_t0 = time.monotonic()
-    last_done = 0
-    last_total = max(1, eff_m_hint)
-
     def _progress_cb(done: int, total: int) -> None:
-        nonlocal last_done, last_total
-        d = max(0, int(done))
-        t = max(1, int(total))
-        if t != last_total:
-            pbar.set_total(t)
-            last_total = t
-        d = min(d, t)
-        if d > last_done:
-            pbar.update(d - last_done)
-            last_done = d
+        if progress_callback is not None:
+            try:
+                progress_callback(max(0, int(done)), max(1, int(total)))
+            except Exception:
+                pass
+    stream_t0 = time.monotonic()
     try:
         eff_m_raw, meta_n = _gblup_grm_from_meta_to_npy(
             str(source_prefix),
@@ -1851,20 +1721,17 @@ def build_grm_streaming_from_meta_to_npy(
             mmap_window_mb=int(mmap_window_mb_resolved),
         )
     finally:
-        pbar.finish()
-        pbar.close()
+        pass
     stream_elapsed = max(0.0, time.monotonic() - stream_t0)
     if int(meta_n) != int(n_samples):
         raise RuntimeError(
             f"Meta GRM sample count mismatch: meta={int(meta_n)}, expected={int(n_samples)}"
         )
     eff_m = int(eff_m_raw)
-    log_success(
-        logger,
-        f"GRM (Effective SNPs: {eff_m}, rust-meta kernel -> npy) ...Finished "
-        f"[{format_elapsed(stream_elapsed)}]",
-        force_color=True,
-    )
+    if logger is not None:
+        logger.info(
+            f"GRM built (Effective SNPs: {eff_m}, rust-meta kernel -> npy) [{stream_elapsed:.2f}s]"
+        )
     return eff_m
 
 
@@ -1882,6 +1749,7 @@ def build_grm_packed_bed(
     memory_mb: Union[float, None],
     stage_timing: bool,
     logger,
+    progress_callback=None,
 ) -> tuple[np.ndarray, int]:
     if _grm_packed_bed_f32 is None:
         raise RuntimeError(
@@ -1889,27 +1757,19 @@ def build_grm_packed_bed(
             "`grm_packed_bed_f32`."
         )
 
-    pbar = ProgressAdapter(
-        total=n_snps,
-        desc="GRM (packed-bed)",
-        emit_done=False,
-        force_animate=True,
-    )
-    stream_t0 = time.monotonic()
-    last_done = 0
-
-    def _progress_cb(done: int, _total: int) -> None:
-        nonlocal last_done
-        d = int(done)
-        if d > last_done:
-            pbar.update(d - last_done)
-            last_done = d
+    def _progress_cb(done: int, total: int) -> None:
+        if progress_callback is not None:
+            try:
+                progress_callback(max(0, int(done)), max(1, int(total)))
+            except Exception:
+                pass
     prev_stage_timing = os.environ.get("JX_GRM_PACKED_STAGE_TIMING")
     stage_timing_set = False
     if bool(stage_timing):
         os.environ["JX_GRM_PACKED_STAGE_TIMING"] = "1"
         stage_timing_set = True
 
+    stream_t0 = time.monotonic()
     try:
         try:
             with _bed_block_target_env(memory_mb):
@@ -1938,16 +1798,13 @@ def build_grm_packed_bed(
                 else:
                     os.environ["JX_GRM_PACKED_STAGE_TIMING"] = prev_stage_timing
     finally:
-        pbar.finish()
-        pbar.close()
+        pass
 
     stream_elapsed = max(0.0, time.monotonic() - stream_t0)
-    log_success(
-        logger,
-        f"GRM (Effective SNPs: {eff_m}) ...Finished "
-        f"[{format_elapsed(stream_elapsed)}]",
-        force_color=True,
-    )
+    if logger is not None:
+        logger.info(
+            f"GRM built (Effective SNPs: {eff_m}) [{stream_elapsed:.2f}s]"
+        )
     return grm, eff_m
 
 
@@ -1969,6 +1826,7 @@ def build_sparse_grm_packed_bed(
     stage_timing: bool,
     verbose: bool,
     logger,
+    progress_callback=None,
 ) -> tuple[str, int, int]:
     if _spgrm_bed_to_jxgrm is None:
         raise RuntimeError(
@@ -1997,27 +1855,13 @@ def build_sparse_grm_packed_bed(
             ("auto" if mmap_window_mb is None else int(mmap_window_mb)),
         ),
     )
-    pbar = ProgressAdapter(
-        total=1,
-        desc="Sparse GRM (stream-bed)",
-        emit_done=False,
-        force_animate=True,
-    )
     build_t0 = time.monotonic()
-    last_done = 0
-    last_total = 1
-
     def _progress_cb(done: int, total: int) -> None:
-        nonlocal last_done, last_total
-        d = max(0, int(done))
-        t = max(1, int(total))
-        if t != last_total:
-            pbar.set_total(t)
-            last_total = t
-        d = min(d, t)
-        if d > last_done:
-            pbar.update(d - last_done)
-            last_done = d
+        if progress_callback is not None:
+            try:
+                progress_callback(max(0, int(done)), max(1, int(total)))
+            except Exception:
+                pass
     try:
         with _bed_block_target_env(block_target_mb):
             with _spgrm_memory_budget_env(block_target_mb):
@@ -2038,20 +1882,17 @@ def build_sparse_grm_packed_bed(
                     progress_every=1,
                 )
     finally:
-        pbar.finish()
-        pbar.close()
+        pass
 
     build_elapsed = max(0.0, time.monotonic() - build_t0)
     if int(sparse_n) != int(n_samples):
         raise RuntimeError(
             f"Sparse GRM sample count mismatch: sparse={int(sparse_n)}, expected={int(n_samples)}"
         )
-    log_success(
-        logger,
-        f"Sparse GRM (NNZ: {int(sparse_nnz)}) ...Finished "
-        f"[{format_elapsed(build_elapsed)}]",
-        force_color=True,
-    )
+    if logger is not None:
+        logger.info(
+            f"Sparse GRM built (NNZ: {int(sparse_nnz)}) [{build_elapsed:.2f}s]"
+        )
     return str(sparse_path), int(sparse_n), int(sparse_nnz)
 
 
@@ -2110,6 +1951,7 @@ def build_sparse_grm_fused_stream_bed(
     stage_timing: bool,
     verbose: bool,
     logger,
+    progress_callback=None,
 ) -> tuple[str, int, int]:
     if _grm_stream_bed_f32 is None:
         raise RuntimeError("Fused BED GRM kernel is unavailable.")
@@ -2152,20 +1994,12 @@ def build_sparse_grm_fused_stream_bed(
             f"expected ({int(n_samples)}, {int(n_samples)})"
         )
 
-    write_pbar = ProgressAdapter(
-        total=max(1, int(n_samples)),
-        desc="Sparse GRM (CSC write)",
-        emit_done=False,
-        force_animate=True,
-    )
-    last_write_done = 0
-
-    def _write_progress_cb(done: int, _total: int) -> None:
-        nonlocal last_write_done
-        d = max(0, min(int(done), max(1, int(n_samples))))
-        if d > last_write_done:
-            write_pbar.update(d - last_write_done)
-            last_write_done = d
+    def _write_progress_cb(done: int, total: int) -> None:
+        if progress_callback is not None:
+            try:
+                progress_callback(max(0, int(done)), max(1, int(total)))
+            except Exception:
+                pass
 
     try:
         sparse_path, sparse_n, sparse_nnz = _spgrm_dense_f32_to_jxgrm(
@@ -2177,8 +2011,7 @@ def build_sparse_grm_fused_stream_bed(
             1,
         )
     finally:
-        write_pbar.finish()
-        write_pbar.close()
+        pass
 
     if int(sparse_n) != int(n_samples):
         raise RuntimeError(
@@ -2186,12 +2019,10 @@ def build_sparse_grm_fused_stream_bed(
             f"expected {int(n_samples)}"
         )
     elapsed = max(0.0, time.monotonic() - scan_t0)
-    log_success(
-        logger,
-        f"Sparse GRM fused scan (Effective SNPs: {int(eff_m)}, NNZ: {int(sparse_nnz)}) "
-        f"...Finished [{format_elapsed(elapsed)}]",
-        force_color=True,
-    )
+    if logger is not None:
+        logger.info(
+            f"Sparse GRM fused scan (Effective SNPs: {int(eff_m)}, NNZ: {int(sparse_nnz)}) [{elapsed:.2f}s]"
+        )
     return str(sparse_path), int(sparse_n), int(sparse_nnz)
 
 
@@ -2211,6 +2042,7 @@ def build_sparse_grm_from_meta(
     block_target_mb: Union[float, None],
     verbose: bool,
     logger,
+    progress_callback=None,
 ) -> tuple[str, int, int]:
     if _spgrm_bed_to_jxgrm_from_meta is None:
         raise RuntimeError(
@@ -2264,27 +2096,13 @@ def build_sparse_grm_from_meta(
             int(mmap_window_mb_resolved),
         ),
     )
-    pbar = ProgressAdapter(
-        total=max(1, int(row_source_indices.shape[0])),
-        desc="Sparse GRM (meta-stream)",
-        emit_done=False,
-        force_animate=True,
-    )
     build_t0 = time.monotonic()
-    last_done = 0
-    last_total = max(1, int(row_source_indices.shape[0]))
-
     def _progress_cb(done: int, total: int) -> None:
-        nonlocal last_done, last_total
-        d = max(0, int(done))
-        t = max(1, int(total))
-        if t != last_total:
-            pbar.set_total(t)
-            last_total = t
-        d = min(d, t)
-        if d > last_done:
-            pbar.update(d - last_done)
-            last_done = d
+        if progress_callback is not None:
+            try:
+                progress_callback(max(0, int(done)), max(1, int(total)))
+            except Exception:
+                pass
     try:
         with _bed_block_target_env(block_target_mb):
             with _spgrm_memory_budget_env(block_target_mb):
@@ -2307,20 +2125,17 @@ def build_sparse_grm_from_meta(
                     progress_every=max(1, int(chunk_size)),
                 )
     finally:
-        pbar.finish()
-        pbar.close()
+        pass
 
     build_elapsed = max(0.0, time.monotonic() - build_t0)
     if int(sparse_n) != int(n_samples):
         raise RuntimeError(
             f"Sparse GRM sample count mismatch: sparse={int(sparse_n)}, expected={int(n_samples)}"
         )
-    log_success(
-        logger,
-        f"Sparse GRM (NNZ: {int(sparse_nnz)}, rust-meta kernel) ...Finished "
-        f"[{format_elapsed(build_elapsed)}]",
-        force_color=True,
-    )
+    if logger is not None:
+        logger.info(
+            f"Sparse GRM built (NNZ: {int(sparse_nnz)}, rust-meta kernel) [{build_elapsed:.2f}s]"
+        )
     return str(sparse_path), int(sparse_n), int(sparse_nnz)
 
 
@@ -2330,6 +2145,7 @@ def build_sparse_grm_dense_npy(
     n_samples: int,
     kinship_cutoff: float,
     logger,
+    progress_callback=None,
 ) -> tuple[str, int, int]:
     if _spgrm_dense_npy_to_jxgrm is None:
         raise RuntimeError(
@@ -2340,27 +2156,13 @@ def build_sparse_grm_dense_npy(
         "Sparse GRM route selected dense-grm-npy: "
         f"n={n_samples}, threshold-only extraction from precomputed dense GRM."
     )
-    pbar = ProgressAdapter(
-        total=1,
-        desc="Sparse GRM (dense-grm-npy)",
-        emit_done=False,
-        force_animate=True,
-    )
     build_t0 = time.monotonic()
-    last_done = 0
-    last_total = 1
-
     def _progress_cb(done: int, total: int) -> None:
-        nonlocal last_done, last_total
-        d = max(0, int(done))
-        t = max(1, int(total))
-        if t != last_total:
-            pbar.set_total(t)
-            last_total = t
-        d = min(d, t)
-        if d > last_done:
-            pbar.update(d - last_done)
-            last_done = d
+        if progress_callback is not None:
+            try:
+                progress_callback(max(0, int(done)), max(1, int(total)))
+            except Exception:
+                pass
     try:
         sparse_path, sparse_n, sparse_nnz = _spgrm_dense_npy_to_jxgrm(
             str(dense_grm_path),
@@ -2371,20 +2173,17 @@ def build_sparse_grm_dense_npy(
             progress_every=1,
         )
     finally:
-        pbar.finish()
-        pbar.close()
+        pass
 
     build_elapsed = max(0.0, time.monotonic() - build_t0)
     if int(sparse_n) != int(n_samples):
         raise RuntimeError(
             f"Sparse GRM sample count mismatch: sparse={int(sparse_n)}, expected={int(n_samples)}"
         )
-    log_success(
-        logger,
-        f"Sparse GRM (NNZ: {int(sparse_nnz)}) ...Finished "
-        f"[{format_elapsed(build_elapsed)}]",
-        force_color=True,
-    )
+    if logger is not None:
+        logger.info(
+            f"Sparse GRM built (NNZ: {int(sparse_nnz)}) [{build_elapsed:.2f}s]"
+        )
     return str(sparse_path), int(sparse_n), int(sparse_nnz)
 
 
@@ -2594,20 +2393,7 @@ def main(log: bool = True):
     #     strict=require_openblas_by_default(),
     # )
 
-    preconfig_terminal_successes: list[str] = []
-
-    def _queue_preconfig_success(message: str) -> None:
-        text = str(message).strip()
-        if text != "":
-            preconfig_terminal_successes.append(text)
-
-    def _flush_preconfig_successes() -> None:
-        if len(preconfig_terminal_successes) <= 0:
-            return
-        pending = list(preconfig_terminal_successes)
-        preconfig_terminal_successes.clear()
-        for msg in pending:
-            log_success(logger, msg, force_color=True)
+    deferred_warnings: list[str] = []
 
     if args.memory is not None:
         requested_decode_gb = _normalize_memory_gb(args.memory)
@@ -2617,9 +2403,8 @@ def main(log: bool = True):
         )
         if was_decode_capped:
             args.memory = max(1.0 / 1024.0, float(capped_decode_gb))
-            logger.warning(
-                "%s",
-                format_decode_budget_tightened_message(float(requested_decode_gb), float(args.memory)),
+            deferred_warnings.append(
+                format_decode_budget_tightened_message(float(requested_decode_gb), float(args.memory))
             )
         else:
             args.memory = float(requested_decode_gb)
@@ -2653,104 +2438,270 @@ def main(log: bool = True):
     if not ensure_all_true(checks):
         raise SystemExit(1)
 
-    if getattr(args, "dense_grm", None):
-        if args.sparse is None:
-            raise RuntimeError("Dense GRM input requires `-sparse <cutoff>` to emit `.spgrm`.")
-        sparse_cutoff = float(args.sparse)
-        if not np.isfinite(sparse_cutoff):
-            raise RuntimeError(
-                f"Sparse GRM cutoff must be finite; negative disables off-diagonal thresholding, got {args.sparse}"
-            )
-        if args.txt:
-            logger.warning("`--txt` is ignored for sparse GRM output; writing `.spgrm` CSC.")
-        dense_id_path = resolve_grm_id_path(gfile)
-        if dense_id_path is None:
-            raise RuntimeError(
-                "Dense GRM input requires sibling sample IDs in `<grm>.id`."
-            )
-        sample_ids = np.asarray(read_id_file(dense_id_path), dtype=str)
-        if int(sample_ids.shape[0]) <= 0:
-            raise RuntimeError("Dense GRM ID file is empty.")
-        dense_arr = np.load(gfile, mmap_mode="r")
-        if np.asarray(dense_arr).ndim != 2 or int(dense_arr.shape[0]) != int(dense_arr.shape[1]):
-            raise RuntimeError(
-                f"Dense GRM must be a square `.npy` matrix, got shape={np.asarray(dense_arr).shape}"
-            )
-        n_samples = int(dense_arr.shape[0])
-        if n_samples != int(sample_ids.shape[0]):
-            raise RuntimeError(
-                f"Dense GRM ID count mismatch: matrix n={n_samples}, id={int(sample_ids.shape[0])}"
-            )
-        method_tag = _infer_dense_grm_method_tag(gfile, args.method)
-        sparse_prefix = f"{outprefix}.{method_tag}"
-        grm_path, sparse_n, sparse_nnz = build_sparse_grm_dense_npy(
-            dense_grm_path=gfile,
-            out_prefix=sparse_prefix,
-            n_samples=n_samples,
-            kinship_cutoff=sparse_cutoff,
-            logger=logger,
-        )
-        _write_sparse_grm_meta(
-            grm_path,
-            cutoff=sparse_cutoff,
-            source="dense_grm_npy",
-            method=None,
-            maf_threshold=None,
-            max_missing_rate=None,
-            het_threshold=None,
-            snps_only=False,
-            dense_grm_path=gfile,
-        )
-        id_path = f"{grm_path}.id"
-        np.savetxt(id_path, sample_ids, fmt="%s")
-        log_success(
-            logger,
-            f"Saved sparse GRM in CSC format (NNZ={int(sparse_nnz)}):\n"
-            f"  {format_path_for_display(id_path)}\n"
-            f"  {format_path_for_display(grm_path)}\n"
-            f"  {format_path_for_display(f'{grm_path}.meta.json')}",
-        )
-        lt = time.localtime()
-        endinfo = (
-            f"\nFinished. Total wall time: "
-            f"{max(time.time() - t_start, 0.0):.2f} seconds\n"
-            f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
-            f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}"
-        )
-        log_success(logger, endinfo)
-        return
+    grm_columns = [
+        Column("task", "Task", align="left", min_width=14, max_width=26, optional=False),
+        Column("samples", "Samples", align="left", fmt="int", min_width=7, optional=False),
+        Column("snps", "SNPs", align="left", fmt="int", min_width=7, optional=True),
+        Column("nnz", "NNZ", align="left", fmt="int", min_width=7, optional=True),
+        Column("time_s", "Time", unit="s", align="left", fmt=".1f", min_width=6, optional=False, agg="sum"),
+        Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
+    ]
+    reporter: Union[RunReporter, None] = None
+    peak_rss_bytes: Union[int, None] = None
 
-    # ------------------------------------------------------------------
-    # Native .jhibd ancestry GRM route (physical-span-weighted dense/sparse)
-    # ------------------------------------------------------------------
-    if getattr(args, "ibd", None):
-        if int(args.method) not in (1, 2):
-            raise RuntimeError(f"GRM method must be 1 or 2, got {args.method}")
-        if _hgwas_inspect_jhibd is None:
-            raise RuntimeError(
-                "Native .jhibd inspection is unavailable. Rebuild/reinstall JanusX."
+    def _sample_rss() -> Union[int, None]:
+        nonlocal peak_rss_bytes
+        cur_rss, _ = get_process_rss_bytes()
+        if cur_rss is not None:
+            peak_rss_bytes = cur_rss if peak_rss_bytes is None else max(peak_rss_bytes, cur_rss)
+        return cur_rss
+
+    def _ensure_reporter() -> RunReporter:
+        nonlocal reporter
+        if reporter is None:
+            reporter = RunReporter(
+                module="GRM",
+                logger=logger,
+                columns=grm_columns,
+                total_tasks=1,
+                output_dir=out_dir,
+                output_prefix=out_stem,
+                log_path=log_path,
+                task_unit="tasks",
+                suppress_legacy_file_info=True,
+                run_start_ts=t_start,
             )
-        ibd_info = dict(_hgwas_inspect_jhibd(str(gfile)))
-        n_samples_ibd = len(ibd_info.get("sample_ids", []))
-        n_bins_ibd = int(ibd_info.get("n_bins", 0))
-        if n_samples_ibd <= 0 or n_bins_ibd <= 0:
-            raise RuntimeError(".jhibd archive contains no target samples or ancestry bins")
+            for msg in deferred_warnings:
+                reporter.warn(msg)
+            deferred_warnings.clear()
+            reporter.begin_preparation()
+        return reporter
+
+    try:
+        if getattr(args, "dense_grm", None):
+            if args.sparse is None:
+                raise RuntimeError("Dense GRM input requires `-sparse <cutoff>` to emit `.spgrm`.")
+            sparse_cutoff = float(args.sparse)
+            if not np.isfinite(sparse_cutoff):
+                raise RuntimeError(
+                    f"Sparse GRM cutoff must be finite; negative disables off-diagonal thresholding, got {args.sparse}"
+                )
+            rep = _ensure_reporter()
+            if args.txt:
+                rep.warn("`--txt` is ignored for sparse GRM output; writing `.spgrm` CSC.")
+            t_load0 = time.monotonic()
+            dense_id_path = resolve_grm_id_path(gfile)
+            if dense_id_path is None:
+                raise RuntimeError(
+                    "Dense GRM input requires sibling sample IDs in `<grm>.id`."
+                )
+            sample_ids = np.asarray(read_id_file(dense_id_path), dtype=str)
+            if int(sample_ids.shape[0]) <= 0:
+                raise RuntimeError("Dense GRM ID file is empty.")
+            dense_arr = np.load(gfile, mmap_mode="r")
+            if np.asarray(dense_arr).ndim != 2 or int(dense_arr.shape[0]) != int(dense_arr.shape[1]):
+                raise RuntimeError(
+                    f"Dense GRM must be a square `.npy` matrix, got shape={np.asarray(dense_arr).shape}"
+                )
+            n_samples = int(dense_arr.shape[0])
+            if n_samples != int(sample_ids.shape[0]):
+                raise RuntimeError(
+                    f"Dense GRM ID count mismatch: matrix n={n_samples}, id={int(sample_ids.shape[0])}"
+                )
+            rep.prep(
+                f"Loaded dense GRM: {os.path.basename(str(gfile))} (n={n_samples:,}) [{time.monotonic() - t_load0:.1f}s]"
+            )
+            method_tag = _infer_dense_grm_method_tag(gfile, args.method)
+            sparse_prefix = f"{outprefix}.{method_tag}"
+            rep.begin_tasks()
+            with rep.task("Sparse GRM") as task:
+                t_task = time.monotonic()
+                grm_path, sparse_n, sparse_nnz = build_sparse_grm_dense_npy(
+                    dense_grm_path=gfile,
+                    out_prefix=sparse_prefix,
+                    n_samples=n_samples,
+                    kinship_cutoff=sparse_cutoff,
+                    logger=logger,
+                    progress_callback=lambda d, t: task.progress(d, t, stage="CSC"),
+                )
+                _write_sparse_grm_meta(
+                    grm_path,
+                    cutoff=sparse_cutoff,
+                    source="dense_grm_npy",
+                    method=None,
+                    maf_threshold=None,
+                    max_missing_rate=None,
+                    het_threshold=None,
+                    snps_only=False,
+                    dense_grm_path=gfile,
+                )
+                id_path = f"{grm_path}.id"
+                np.savetxt(id_path, sample_ids, fmt="%s")
+                task.artifact(grm_path, "Sparse GRM")
+                task.artifact(id_path, "Sample IDs")
+                task.artifact(f"{grm_path}.meta.json", "Metadata")
+                task.result(
+                    task="Sparse GRM",
+                    samples=int(sparse_n),
+                    snps=None,
+                    nnz=int(sparse_nnz),
+                    time_s=max(0.0, time.monotonic() - t_task),
+                    rss_bytes=_sample_rss(),
+                )
+            rep.finish(
+                status="SUCCESS",
+                extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
+            )
+            return
+
+        # ------------------------------------------------------------------
+        # Native .jhibd ancestry GRM route (physical-span-weighted dense/sparse)
+        # ------------------------------------------------------------------
+        if getattr(args, "ibd", None):
+            if int(args.method) not in (1, 2):
+                raise RuntimeError(f"GRM method must be 1 or 2, got {args.method}")
+            if _hgwas_inspect_jhibd is None:
+                raise RuntimeError(
+                    "Native .jhibd inspection is unavailable. Rebuild/reinstall JanusX."
+                )
+            t_load0 = time.monotonic()
+            ibd_info = dict(_hgwas_inspect_jhibd(str(gfile)))
+            n_samples_ibd = len(ibd_info.get("sample_ids", []))
+            n_bins_ibd = int(ibd_info.get("n_bins", 0))
+            if n_samples_ibd <= 0 or n_bins_ibd <= 0:
+                raise RuntimeError(".jhibd archive contains no target samples or ancestry bins")
+            ibd_inspect_elapsed = max(0.0, time.monotonic() - t_load0)
+            if args.memory is None:
+                auto_memory_gb = _memory_gb_for_target_decode_shape(
+                    n_samples_ibd,
+                    4096,
+                    elem_bytes=4,
+                    buffers=1,
+                )
+                capped_ibd_gb, was_ibd_capped = _common_cap_working_budget_gb(
+                    float(auto_memory_gb),
+                    fraction=0.25,
+                )
+                args.memory = (
+                    max(1.0 / 1024.0, float(capped_ibd_gb))
+                    if was_ibd_capped
+                    else float(auto_memory_gb)
+                )
+                if defer_config_emit:
+                    _emit_grm_configuration(
+                        logger=logger,
+                        gfile=gfile,
+                        args=args,
+                        requested_threads=int(requested_threads),
+                        detected_threads=int(detected_threads),
+                        outprefix=outprefix,
+                        auto_memory_requested=bool(memory_auto_requested),
+                        memory_resolved=True,
+                    )
+            rep = _ensure_reporter()
+            rep.prep(
+                f"Loaded IBD archive: {os.path.basename(str(gfile))} (n={n_samples_ibd:,}, bins={n_bins_ibd:,}) [{ibd_inspect_elapsed:.1f}s]"
+            )
+            args.memory = _normalize_memory_gb(args.memory)
+            memory_mb = _memory_gb_to_mb(args.memory)
+            ibd_block_cols = _resolve_ibd_block_cols(n_samples_ibd, memory_mb)
+            _log_verbose_or_file_only(
+                logger,
+                verbose=bool(getattr(args, "verbose", False)),
+                msg=(
+                    "Resolved .jhibd GRM plan: block_cols=%s, n_samples=%s, "
+                    "n_bins=%s, weighting=physical_span_bp."
+                ),
+                args=(int(ibd_block_cols), int(n_samples_ibd), int(n_bins_ibd)),
+            )
+            ibd_task_label = "Sparse GRM (IBD)" if args.sparse is not None else "Dense GRM (IBD)"
+            rep.begin_tasks()
+            with rep.task(ibd_task_label) as task:
+                t_task = time.monotonic()
+                ibd_out_path, ibd_sample_ids, ibd_eff_bins, ibd_nnz = _build_grm_from_jhibd(
+                    ibd_path=str(gfile),
+                    outprefix=str(outprefix),
+                    method=int(args.method),
+                    sparse_cutoff=(None if args.sparse is None else float(args.sparse)),
+                    txt=bool(args.txt),
+                    block_cols=int(ibd_block_cols),
+                    threads=int(args.thread),
+                    stage_timing=bool(args.stage_timing),
+                    logger=logger,
+                    progress_callback=lambda d, t: task.progress(d, t, stage="IBD"),
+                )
+                task.artifact(ibd_out_path, "Sparse GRM" if args.sparse is not None else "Dense GRM")
+                task.artifact(f"{ibd_out_path}.id", "Sample IDs")
+                if args.sparse is not None:
+                    task.artifact(f"{ibd_out_path}.meta.json", "Metadata")
+                task.result(
+                    task=ibd_task_label,
+                    samples=int(len(ibd_sample_ids)),
+                    snps=int(ibd_eff_bins),
+                    nnz=(int(ibd_nnz) if ibd_nnz is not None else None),
+                    time_s=max(0.0, time.monotonic() - t_task),
+                    rss_bytes=_sample_rss(),
+                )
+            rep.finish(
+                status="SUCCESS",
+                extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
+            )
+            return
+
+        # ------------------------------------------------------------------
+        # Resolve Rust GRM input (PLINK BED/PGEN or cache-converted BED)
+        # ------------------------------------------------------------------
+        grm_input = str(gfile)
+        if (_grm_stream_bed_f32 is not None) or (_grm_packed_bed_f32 is not None):
+            try:
+                grm_input = _resolve_rust_grm_input(
+                    str(gfile),
+                    from_vcf=bool(args.vcf),
+                    from_hmp=bool(args.hmp),
+                    from_file=bool(args.file),
+                    snps_only=bool(args.snps_only),
+                    threads=int(args.thread),
+                )
+                if str(grm_input) != str(gfile):
+                    _log_file_only(
+                        logger,
+                        logging.INFO,
+                        f"GRM backend input switched to cache BED prefix: "
+                        f"{format_path_for_display(str(grm_input))}",
+                    )
+            except Exception as ex:
+                raise RuntimeError(
+                    "Unable to route GRM build to Rust PLINK backend. "
+                    f"source={gfile}; reason={ex}"
+                ) from ex
+
+        # ------------------------------------------------------------------
+        # Inspect genotype and build GRM
+        # ------------------------------------------------------------------
+        genotype_src = os.path.basename(str(gfile).rstrip("/\\")) or str(gfile)
+        inspect_t0 = time.monotonic()
+        sample_ids, n_snps = inspect_genotype_file(
+            grm_input,
+            snps_only=bool(args.snps_only),
+            maf=float(args.maf),
+            missing_rate=float(args.geno),
+            het=float(args.het),
+        )
+        sample_ids = np.array(sample_ids, dtype=str)
+        n_samples = len(sample_ids)
+        inspect_elapsed = max(0.0, time.monotonic() - inspect_t0)
+
+        # Defaults match GWAS; can be overridden via CLI.
+        maf_threshold = args.maf
+        max_missing_rate = args.geno
+        het_threshold = float(args.het)
         if args.memory is None:
-            auto_memory_gb = _memory_gb_for_target_decode_shape(
-                n_samples_ibd,
-                4096,
-                elem_bytes=4,
-                buffers=1,
+            auto_memory_gb, auto_memory_reason = _resolve_grm_auto_decode_memory_gb(
+                n_samples_total=int(n_samples),
+                n_markers_total=int(n_snps),
+                sparse=(args.sparse is not None),
             )
-            capped_ibd_gb, was_ibd_capped = _common_cap_working_budget_gb(
-                float(auto_memory_gb),
-                fraction=0.25,
-            )
-            args.memory = (
-                max(1.0 / 1024.0, float(capped_ibd_gb))
-                if was_ibd_capped
-                else float(auto_memory_gb)
-            )
+            args.memory = float(auto_memory_gb)
             if defer_config_emit:
                 _emit_grm_configuration(
                     logger=logger,
@@ -2762,625 +2713,555 @@ def main(log: bool = True):
                     auto_memory_requested=bool(memory_auto_requested),
                     memory_resolved=True,
                 )
-        args.memory = _normalize_memory_gb(args.memory)
-        memory_mb = _memory_gb_to_mb(args.memory)
-        ibd_block_cols = _resolve_ibd_block_cols(n_samples_ibd, memory_mb)
-        _log_verbose_or_file_only(
-            logger,
-            verbose=bool(getattr(args, "verbose", False)),
-            msg=(
-                "Resolved .jhibd GRM plan: block_cols=%s, n_samples=%s, "
-                "n_bins=%s, weighting=physical_span_bp."
-            ),
-            args=(int(ibd_block_cols), int(n_samples_ibd), int(n_bins_ibd)),
-        )
-        _build_grm_from_jhibd(
-            ibd_path=str(gfile),
-            outprefix=str(outprefix),
-            method=int(args.method),
-            sparse_cutoff=(None if args.sparse is None else float(args.sparse)),
-            txt=bool(args.txt),
-            block_cols=int(ibd_block_cols),
-            threads=int(args.thread),
-            stage_timing=bool(args.stage_timing),
-            logger=logger,
-        )
-        lt = time.localtime()
-        log_success(
-            logger,
-            f"\nFinished. Total wall time: {max(time.time() - t_start, 0.0):.2f} seconds\n"
-            f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} {lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}",
-        )
-        return
-
-    # ------------------------------------------------------------------
-    # Resolve Rust GRM input (PLINK BED/PGEN or cache-converted BED)
-    # ------------------------------------------------------------------
-    grm_input = str(gfile)
-    if (_grm_stream_bed_f32 is not None) or (_grm_packed_bed_f32 is not None):
-        try:
-            grm_input = _resolve_rust_grm_input(
-                str(gfile),
-                from_vcf=bool(args.vcf),
-                from_hmp=bool(args.hmp),
-                from_file=bool(args.file),
-                snps_only=bool(args.snps_only),
-                threads=int(args.thread),
-            )
-            if str(grm_input) != str(gfile):
-                logger.info(
-                    f"GRM backend input switched to cache BED prefix: "
-                    f"{format_path_for_display(str(grm_input))}"
-                )
-        except Exception as ex:
-            raise RuntimeError(
-                "Unable to route GRM build to Rust PLINK backend. "
-                f"source={gfile}; reason={ex}"
-            ) from ex
-
-    # ------------------------------------------------------------------
-    # Inspect genotype and build GRM
-    # ------------------------------------------------------------------
-    genotype_src = format_path_for_display(str(gfile))
-    preconfig_inspect_deferred = bool(defer_config_emit)
-    inspect_t0 = time.monotonic()
-    with CliStatus(
-        genotype_load_status_open(genotype_src),
-        enabled=(not bool(preconfig_inspect_deferred)),
-        use_process=True,
-    ) as task:
-        try:
-            sample_ids, n_snps = inspect_genotype_file(
-                grm_input,
-                snps_only=bool(args.snps_only),
-                maf=float(args.maf),
-                missing_rate=float(args.geno),
-                het=float(args.het),
-            )
-        except Exception:
-            task.fail(genotype_load_status_fail(genotype_src))
-            raise
-        sample_ids = np.array(sample_ids, dtype=str)
-        n_samples = len(sample_ids)
-        inspect_done_msg = genotype_load_status_done(
-            genotype_src,
-            n_samples=n_samples,
-            n_snps=int(n_snps),
-        )
-        if bool(preconfig_inspect_deferred):
-            _queue_preconfig_success(
-                f"{inspect_done_msg} [{format_elapsed(time.monotonic() - inspect_t0)}]"
-            )
-        else:
-            task.complete(inspect_done_msg)
-
-    # Defaults match GWAS; can be overridden via CLI.
-    maf_threshold = args.maf
-    max_missing_rate = args.geno
-    het_threshold = float(args.het)
-    if args.memory is None:
-        auto_memory_gb, auto_memory_reason = _resolve_grm_auto_decode_memory_gb(
-            n_samples_total=int(n_samples),
-            n_markers_total=int(n_snps),
-            sparse=(args.sparse is not None),
-        )
-        args.memory = float(auto_memory_gb)
-        if defer_config_emit:
-            _emit_grm_configuration(
-                logger=logger,
-                gfile=gfile,
-                args=args,
-                requested_threads=int(requested_threads),
-                detected_threads=int(detected_threads),
-                outprefix=outprefix,
-                auto_memory_requested=bool(memory_auto_requested),
-                memory_resolved=True,
-            )
-            _flush_preconfig_successes()
-        _log_verbose_or_file_only(
-            logger,
-            verbose=bool(getattr(args, "verbose", False)),
-            msg=(
-                "GRM decode memory auto: "
-                f"{float(args.memory):.2f} GB "
-                f"(reason: {str(auto_memory_reason).strip() or 'route-aware default'}). "
-                + decode_budget_override_hint()
-            ),
-        )
-    _flush_preconfig_successes()
-    args.memory = _normalize_memory_gb(args.memory)
-    memory_mb = _memory_gb_to_mb(args.memory)
-    stream_block_rows = _decode_block_rows_from_memory_mb(
-        n_samples,
-        n_snps,
-        memory_mb,
-        streaming=True,
-    )
-    packed_block_rows = _decode_block_rows_from_memory_mb(
-        n_samples,
-        n_snps,
-        memory_mb,
-        streaming=False,
-    )
-    mmap_window_mb = _common_resolve_decode_mmap_window_mb(
-        grm_input,
-        n_samples,
-        n_snps,
-        memory_mb,
-        needs_copy=False,
-        buffers=_GRM_WORKING_BUFFERS_DENSE,
-    )
-    _log_verbose_or_file_only(
-        logger,
-        verbose=bool(getattr(args, "verbose", False)),
-        msg="Resolved GRM decode plan: stream_block_rows=%s, packed_block_rows=%s, mmap_window_mb=%s.",
-        args=(
-            int(stream_block_rows),
-            int(packed_block_rows),
-            ("auto" if mmap_window_mb is None else int(mmap_window_mb)),
-        ),
-    )
-
-    if args.part_group is not None or args.part is not None:
-        _log_verbose_or_file_only(
-            logger,
-            verbose=bool(getattr(args, "verbose", False)),
-            msg=(
-                "GRM experimental part route selected backend: dense-meta-row-band "
-                "(in-memory row statistics + stream-batch/tile lower-triangle rows)."
-            ),
-        )
-        payload = _prepare_grm_part_meta_payload(
-            genofile=grm_input,
-            n_samples=n_samples,
-            maf_threshold=maf_threshold,
-            max_missing_rate=max_missing_rate,
-            het_threshold=het_threshold,
-            snps_only=bool(args.snps_only),
-            block_rows=stream_block_rows,
-            mmap_window_mb=mmap_window_mb,
-            threads=int(args.thread),
-        )
-        method_tag = _grm_method_tag(args.method)
-
-        if args.part_group is not None:
-            groups_path, group_part_idx = args.part_group
-            ordered_ids, sample_perm, row_ranges, sorted_groups = _load_group_part_order(
-                str(groups_path),
-                sample_ids,
-            )
-            if group_part_idx > len(row_ranges):
-                raise RuntimeError(
-                    f"`-part-group` index {group_part_idx} exceeds group strip count {len(row_ranges)}."
-                )
-            row_start, row_end = row_ranges[group_part_idx - 1]
-            part_path = (
-                f"{outprefix}.{method_tag}.partgroup{len(row_ranges)}.{group_part_idx}.lower.npy"
-            )
-            part_desc = f"GRM group-part {group_part_idx}/{len(row_ranges)}"
-            eff_m = build_grm_row_band_to_npy_from_meta_payload(
-                payload=payload,
-                out_npy_path=part_path,
-                row_start=row_start,
-                row_end=row_end,
-                sample_indices=sample_perm,
-                method=args.method,
-                block_rows=stream_block_rows,
-                sample_block=(row_end - row_start),
-                threads=int(args.thread),
-                stage_timing=bool(args.stage_timing),
-                desc=part_desc,
-                logger=logger,
-            )
-            np.savetxt(f"{part_path}.id", ordered_ids, fmt="%s")
-            log_success(
-                logger,
-                f"Saved dense GRM lower-row part (Effective SNPs: {int(eff_m)}):\n"
-                f"  {format_path_for_display(f'{part_path}.id')}\n"
-                f"  {format_path_for_display(part_path)}",
-            )
-            lt = time.localtime()
-            endinfo = (
-                f"\nFinished. Total wall time: "
-                f"{max(time.time() - t_start, 0.0):.2f} seconds\n"
-                f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
-                f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}"
-            )
-            log_success(logger, endinfo)
-            return
-
-        n_parts, selected_part_idx = args.part
-        row_ranges = _equal_work_row_ranges(n_samples, n_parts)
-        if selected_part_idx is not None and selected_part_idx > len(row_ranges):
-            raise RuntimeError(
-                f"`-part` index {selected_part_idx} exceeds part count {len(row_ranges)}."
-            )
-
-        if selected_part_idx is not None:
-            row_start, row_end = row_ranges[selected_part_idx - 1]
-            part_path = f"{outprefix}.{method_tag}.part{n_parts}.{selected_part_idx}.lower.npy"
-            part_desc = f"GRM part {selected_part_idx}/{n_parts}"
-            eff_m = build_grm_row_band_to_npy_from_meta_payload(
-                payload=payload,
-                out_npy_path=part_path,
-                row_start=row_start,
-                row_end=row_end,
-                sample_indices=None,
-                method=args.method,
-                block_rows=stream_block_rows,
-                sample_block=(row_end - row_start),
-                threads=int(args.thread),
-                stage_timing=bool(args.stage_timing),
-                desc=part_desc,
-                logger=logger,
-            )
-            np.savetxt(f"{part_path}.id", sample_ids, fmt="%s")
-            log_success(
-                logger,
-                f"Saved dense GRM lower-row part (Effective SNPs: {int(eff_m)}):\n"
-                f"  {format_path_for_display(f'{part_path}.id')}\n"
-                f"  {format_path_for_display(part_path)}",
-            )
-            lt = time.localtime()
-            endinfo = (
-                f"\nFinished. Total wall time: "
-                f"{max(time.time() - t_start, 0.0):.2f} seconds\n"
-                f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
-                f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}"
-            )
-            log_success(logger, endinfo)
-            return
-
-        grm_path = f"{outprefix}.{method_tag}.npy"
-        eff_m_final = build_grm_tiled_to_npy_from_meta_payload(
-            payload=payload,
-            out_npy_path=grm_path,
-            sample_indices=None,
-            method=args.method,
-            block_rows=stream_block_rows,
-            sample_block=0,
-            threads=int(args.thread),
-            stage_timing=bool(args.stage_timing),
-            desc=f"GRM part 1..{n_parts} (single-pass)",
-            logger=logger,
-        )
-        np.savetxt(f"{grm_path}.id", sample_ids, fmt="%s")
-        log_success(
-            logger,
-            f"Saved GRM in NPY format (single-pass streamed `-part {int(n_parts)}` merge; Effective SNPs: {int(eff_m_final or 0)}):\n"
-            f"  {format_path_for_display(f'{grm_path}.id')}\n"
-            f"  {format_path_for_display(grm_path)}",
-        )
-        lt = time.localtime()
-        endinfo = (
-            f"\nFinished. Total wall time: "
-            f"{max(time.time() - t_start, 0.0):.2f} seconds\n"
-            f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
-            f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}"
-        )
-        log_success(logger, endinfo)
-        return
-
-    if args.sparse is not None:
-        sparse_cutoff = float(args.sparse)
-        if not np.isfinite(sparse_cutoff):
-            raise RuntimeError(
-                f"Sparse GRM cutoff must be finite; negative disables off-diagonal thresholding, got {args.sparse}"
-            )
-        if args.txt:
-            logger.warning("`--txt` is ignored for sparse GRM output; writing `.spgrm` CSC.")
-        sparse_prefix = f"{outprefix}.{_grm_method_tag(args.method)}"
-        sparse_meta_source = "bed"
-        sparse_built = False
-        use_sparse_fused_stream = _sparse_fused_stream_eligible(
-            n_samples=int(n_samples),
-            method=int(args.method),
-            het_threshold=float(het_threshold),
-            snps_only=bool(args.snps_only),
-            block_target_mb=float(memory_mb),
-        )
-        if use_sparse_fused_stream:
-            try:
-                grm_path, sparse_n, sparse_nnz = build_sparse_grm_fused_stream_bed(
-                    genofile=grm_input,
-                    out_prefix=sparse_prefix,
-                    n_samples=n_samples,
-                    n_snps=n_snps,
-                    method=args.method,
-                    kinship_cutoff=sparse_cutoff,
-                    maf_threshold=maf_threshold,
-                    max_missing_rate=max_missing_rate,
-                    het_threshold=het_threshold,
-                    snps_only=bool(args.snps_only),
-                    chunk_size=stream_block_rows,
-                    mmap_window_mb=mmap_window_mb,
-                    threads=int(args.thread),
-                    block_target_mb=memory_mb,
-                    stage_timing=bool(args.stage_timing),
-                    verbose=bool(getattr(args, "verbose", False)),
-                    logger=logger,
-                )
-                sparse_meta_source = "bed_fused_stream"
-                sparse_built = True
-            except Exception as ex:
-                logger.warning(
-                    "Sparse GRM fused stream failed; falling back to metadata route. "
-                    f"reason={ex}"
-                )
-
-        if not sparse_built:
             _log_verbose_or_file_only(
                 logger,
                 verbose=bool(getattr(args, "verbose", False)),
                 msg=(
-                    "GRM auto route selected backend: sparse-meta-stream "
-                    "(in-memory row statistics + blockwise streaming sparse CSC writer)."
+                    "GRM decode memory auto: "
+                    f"{float(args.memory):.2f} GB "
+                    f"(reason: {str(auto_memory_reason).strip() or 'route-aware default'}). "
+                    + decode_budget_override_hint()
                 ),
             )
-            try:
-                grm_path, sparse_n, sparse_nnz = build_sparse_grm_from_meta(
-                    genofile=grm_input,
-                    out_prefix=sparse_prefix,
-                    n_samples=n_samples,
-                    method=args.method,
-                    kinship_cutoff=sparse_cutoff,
-                    maf_threshold=maf_threshold,
-                    max_missing_rate=max_missing_rate,
-                    het_threshold=het_threshold,
-                    snps_only=bool(args.snps_only),
-                    chunk_size=stream_block_rows,
-                    mmap_window_mb=mmap_window_mb,
-                    threads=int(args.thread),
-                    block_target_mb=memory_mb,
-                    verbose=bool(getattr(args, "verbose", False)),
-                    logger=logger,
-                )
-                sparse_meta_source = "bed_meta"
-            except Exception as ex:
-                logger.warning(
-                    "Sparse GRM meta kernel failed; fallback to BED prepare route. "
-                    f"reason={ex}"
-                )
-                grm_path, sparse_n, sparse_nnz = build_sparse_grm_packed_bed(
-                    genofile=grm_input,
-                    out_prefix=sparse_prefix,
-                    n_samples=n_samples,
-                    n_snps=n_snps,
-                    method=args.method,
-                    kinship_cutoff=sparse_cutoff,
-                    maf_threshold=maf_threshold,
-                    max_missing_rate=max_missing_rate,
-                    het_threshold=het_threshold,
-                    snps_only=bool(args.snps_only),
-                    chunk_size=stream_block_rows,
-                    mmap_window_mb=mmap_window_mb,
-                    threads=int(args.thread),
-                    block_target_mb=memory_mb,
-                    stage_timing=bool(args.stage_timing),
-                    verbose=bool(getattr(args, "verbose", False)),
-                    logger=logger,
-                )
-        _write_sparse_grm_meta(
-            grm_path,
-            cutoff=sparse_cutoff,
-            source=str(sparse_meta_source),
-            method=int(args.method),
-            maf_threshold=maf_threshold,
-            max_missing_rate=max_missing_rate,
-            het_threshold=het_threshold,
-            snps_only=bool(args.snps_only),
-            dense_grm_path=None,
+
+        rep = _ensure_reporter()
+        rep.prep(
+            f"Loaded genotype: {genotype_src} (n={n_samples:,}, SNPs={int(n_snps):,}) [{inspect_elapsed:.1f}s]"
         )
-        id_path = f"{grm_path}.id"
-        np.savetxt(id_path, sample_ids, fmt="%s")
-        log_success(
-            logger,
-            f"Saved sparse GRM in CSC format (NNZ={int(sparse_nnz)}):\n"
-            f"  {format_path_for_display(id_path)}\n"
-            f"  {format_path_for_display(grm_path)}\n"
-            f"  {format_path_for_display(f'{grm_path}.meta.json')}",
+
+        args.memory = _normalize_memory_gb(args.memory)
+        memory_mb = _memory_gb_to_mb(args.memory)
+        stream_block_rows = _decode_block_rows_from_memory_mb(
+            n_samples,
+            n_snps,
+            memory_mb,
+            streaming=True,
         )
-    else:
-        selected_backend, backend_reason = _select_cli_grm_backend()
+        packed_block_rows = _decode_block_rows_from_memory_mb(
+            n_samples,
+            n_snps,
+            memory_mb,
+            streaming=False,
+        )
+        mmap_window_mb = _common_resolve_decode_mmap_window_mb(
+            grm_input,
+            n_samples,
+            n_snps,
+            memory_mb,
+            needs_copy=False,
+            buffers=_GRM_WORKING_BUFFERS_DENSE,
+        )
         _log_verbose_or_file_only(
             logger,
             verbose=bool(getattr(args, "verbose", False)),
-            msg=f"GRM auto route selected backend: {selected_backend} ({backend_reason}).",
-        )
-        method_tag = _grm_method_tag(args.method)
-        direct_npy_path = (
-            f"{outprefix}.{method_tag}.npy"
-            if ((not args.txt) and selected_backend == "memmap-bed")
-            else None
-        )
-        grm = None
-        grm_path = None
-        dense_saved_direct = False
-        # Keep the established metadata route for explicit SNP-only or strict
-        # heterozygosity filters. The default het=1.0 is a no-op and can use
-        # the fused streaming route without materializing per-row statistics.
-        requires_extra_filter_metadata = bool(args.snps_only) or (
-            0.0 < het_threshold < 1.0
-        )
-        prefer_meta_stream = bool(
-            int(args.method) in (1, 2)
-            and not bool(args.stage_timing)
-            and requires_extra_filter_metadata
+            msg="Resolved GRM decode plan: stream_block_rows=%s, packed_block_rows=%s, mmap_window_mb=%s.",
+            args=(
+                int(stream_block_rows),
+                int(packed_block_rows),
+                ("auto" if mmap_window_mb is None else int(mmap_window_mb)),
+            ),
         )
 
-        if prefer_meta_stream:
-            try:
-                if not args.txt:
-                    direct_npy_path = f"{outprefix}.{method_tag}.npy"
-                    eff_m = build_grm_streaming_from_meta_to_npy(
-                        genofile=grm_input,
-                        out_npy_path=direct_npy_path,
-                        n_samples=n_samples,
-                        method=args.method,
-                        maf_threshold=maf_threshold,
-                        max_missing_rate=max_missing_rate,
-                        het_threshold=het_threshold,
-                        snps_only=bool(args.snps_only),
-                        block_rows=stream_block_rows,
-                        mmap_window_mb=mmap_window_mb,
-                        threads=int(args.thread),
-                        logger=logger,
-                    )
-                    grm_path = direct_npy_path
-                    dense_saved_direct = True
-                else:
-                    grm, eff_m = build_grm_streaming_from_meta(
-                        genofile=grm_input,
-                        n_samples=n_samples,
-                        method=args.method,
-                        maf_threshold=maf_threshold,
-                        max_missing_rate=max_missing_rate,
-                        het_threshold=het_threshold,
-                        snps_only=bool(args.snps_only),
-                        block_rows=stream_block_rows,
-                        mmap_window_mb=mmap_window_mb,
-                        threads=int(args.thread),
-                        logger=logger,
-                    )
-            except Exception as ex:
-                logger.warning(
-                    "GRM meta kernel failed; fallback to existing memmap/packed backends. "
-                    f"reason={ex}"
-                )
-                grm = None
-                grm_path = None
-                dense_saved_direct = False
-
-        if (grm is None) and (grm_path is None) and selected_backend == "memmap-bed":
-            if bool(args.stage_timing):
-                logger.info("Memmap GRM stage timing is enabled (decode/GEMM/other).")
-            try:
-                if direct_npy_path is not None:
-                    eff_m = build_grm_streaming_to_npy(
-                        genofile=grm_input,
-                        out_npy_path=direct_npy_path,
-                        n_samples=n_samples,
-                        n_snps=n_snps,
-                        method=args.method,
-                        maf_threshold=maf_threshold,
-                        max_missing_rate=max_missing_rate,
-                        het_threshold=het_threshold,
-                        snps_only=bool(args.snps_only),
-                        block_rows=stream_block_rows,
-                        mmap_window_mb=mmap_window_mb,
-                        threads=int(args.thread),
-                        memory_mb=memory_mb,
-                        stage_timing=bool(args.stage_timing),
-                        logger=logger,
-                    )
-                    grm_path = direct_npy_path
-                    dense_saved_direct = True
-                else:
-                    grm, eff_m = build_grm_streaming(
-                        genofile=grm_input,
-                        n_samples=n_samples,
-                        n_snps=n_snps,
-                        method=args.method,
-                        maf_threshold=maf_threshold,
-                        max_missing_rate=max_missing_rate,
-                        het_threshold=het_threshold,
-                        snps_only=bool(args.snps_only),
-                        block_rows=stream_block_rows,
-                        mmap_window_mb=mmap_window_mb,
-                        threads=int(args.thread),
-                        memory_mb=memory_mb,
-                        stage_timing=bool(args.stage_timing),
-                        logger=logger,
-                    )
-            except _Bed2BitGpuInitError as ex:
-                parser.error(str(ex))
-            except Exception as ex:
-                logger.warning(
-                    "Memmap GRM kernel failed; fallback to Packed backend. "
-                    f"reason={ex}"
-                )
-                grm, eff_m = build_grm_packed_bed(
-                    genofile=grm_input,
-                    n_samples=n_samples,
-                    n_snps=n_snps,
-                    method=args.method,
-                    maf_threshold=maf_threshold,
-                    max_missing_rate=max_missing_rate,
-                    het_threshold=het_threshold,
-                    snps_only=bool(args.snps_only),
-                    block_rows=packed_block_rows,
-                    threads=int(args.thread),
-                    memory_mb=memory_mb,
-                    stage_timing=bool(args.stage_timing),
-                    logger=logger,
-                )
-        elif (grm is None) and (grm_path is None):
-            logger.info("Memmap GRM kernel unavailable; using Rust packed PLINK backend.")
-            grm, eff_m = build_grm_packed_bed(
+        if args.part_group is not None or args.part is not None:
+            _log_verbose_or_file_only(
+                logger,
+                verbose=bool(getattr(args, "verbose", False)),
+                msg=(
+                    "GRM experimental part route selected backend: dense-meta-row-band "
+                    "(in-memory row statistics + stream-batch/tile lower-triangle rows)."
+                ),
+            )
+            t_stats0 = time.monotonic()
+            payload = _prepare_grm_part_meta_payload(
                 genofile=grm_input,
                 n_samples=n_samples,
-                n_snps=n_snps,
-                method=args.method,
                 maf_threshold=maf_threshold,
                 max_missing_rate=max_missing_rate,
                 het_threshold=het_threshold,
                 snps_only=bool(args.snps_only),
-                block_rows=packed_block_rows,
+                block_rows=stream_block_rows,
+                mmap_window_mb=mmap_window_mb,
                 threads=int(args.thread),
-                memory_mb=memory_mb,
-                stage_timing=bool(args.stage_timing),
-                logger=logger,
             )
+            rep.prep(
+                f"Computed GRM row statistics (effective SNPs={int(payload['eff_m_hint']):,}) [{time.monotonic() - t_stats0:.1f}s]"
+            )
+            method_tag = _grm_method_tag(args.method)
 
-    # ------------------------------------------------------------------
-    # Save results
-    # ------------------------------------------------------------------
-    if args.sparse is None:
-        method_tag = _grm_method_tag(args.method)
-        if not args.txt:
-            if grm_path is None:
-                grm_path = f"{outprefix}.{method_tag}.npy"
-            if not dense_saved_direct:
-                if grm is None:
-                    raise RuntimeError("Dense GRM is missing before NPY save.")
-                save_grm_npy_blocked(
-                    grm_path,
-                    grm,
-                    dtype=np.float32,
+            if args.part_group is not None:
+                groups_path, group_part_idx = args.part_group
+                ordered_ids, sample_perm, row_ranges, sorted_groups = _load_group_part_order(
+                    str(groups_path),
+                    sample_ids,
                 )
-            id_path = f"{grm_path}.id"
-            np.savetxt(id_path, sample_ids, fmt="%s")
-            log_success(
-                logger,
-                f"Saved GRM in NPY format:\n"
-                f"  {format_path_for_display(id_path)}\n"
-                f"  {format_path_for_display(grm_path)}",
+                if group_part_idx > len(row_ranges):
+                    raise RuntimeError(
+                        f"`-part-group` index {group_part_idx} exceeds group strip count {len(row_ranges)}."
+                    )
+                row_start, row_end = row_ranges[group_part_idx - 1]
+                part_path = (
+                    f"{outprefix}.{method_tag}.partgroup{len(row_ranges)}.{group_part_idx}.lower.npy"
+                )
+                part_desc = f"GRM group-part {group_part_idx}/{len(row_ranges)}"
+                rep.begin_tasks()
+                with rep.task(part_desc) as task:
+                    t_task = time.monotonic()
+                    eff_m = build_grm_row_band_to_npy_from_meta_payload(
+                        payload=payload,
+                        out_npy_path=part_path,
+                        row_start=row_start,
+                        row_end=row_end,
+                        sample_indices=sample_perm,
+                        method=args.method,
+                        block_rows=stream_block_rows,
+                        sample_block=(row_end - row_start),
+                        threads=int(args.thread),
+                        stage_timing=bool(args.stage_timing),
+                        desc=part_desc,
+                        logger=logger,
+                        progress_callback=lambda d, t: task.progress(d, t, stage="GRM"),
+                    )
+                    np.savetxt(f"{part_path}.id", ordered_ids, fmt="%s")
+                    task.artifact(part_path, "Dense GRM part")
+                    task.artifact(f"{part_path}.id", "Sample IDs")
+                    task.result(
+                        task=part_desc,
+                        samples=int(len(ordered_ids)),
+                        snps=int(eff_m),
+                        nnz=None,
+                        time_s=max(0.0, time.monotonic() - t_task),
+                        rss_bytes=_sample_rss(),
+                    )
+                rep.finish(
+                    status="SUCCESS",
+                    extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
+                )
+                return
+
+            n_parts, selected_part_idx = args.part
+            row_ranges = _equal_work_row_ranges(n_samples, n_parts)
+            if selected_part_idx is not None and selected_part_idx > len(row_ranges):
+                raise RuntimeError(
+                    f"`-part` index {selected_part_idx} exceeds part count {len(row_ranges)}."
+                )
+
+            if selected_part_idx is not None:
+                row_start, row_end = row_ranges[selected_part_idx - 1]
+                part_path = f"{outprefix}.{method_tag}.part{n_parts}.{selected_part_idx}.lower.npy"
+                part_desc = f"GRM part {selected_part_idx}/{n_parts}"
+                rep.begin_tasks()
+                with rep.task(part_desc) as task:
+                    t_task = time.monotonic()
+                    eff_m = build_grm_row_band_to_npy_from_meta_payload(
+                        payload=payload,
+                        out_npy_path=part_path,
+                        row_start=row_start,
+                        row_end=row_end,
+                        sample_indices=None,
+                        method=args.method,
+                        block_rows=stream_block_rows,
+                        sample_block=(row_end - row_start),
+                        threads=int(args.thread),
+                        stage_timing=bool(args.stage_timing),
+                        desc=part_desc,
+                        logger=logger,
+                        progress_callback=lambda d, t: task.progress(d, t, stage="GRM"),
+                    )
+                    np.savetxt(f"{part_path}.id", sample_ids, fmt="%s")
+                    task.artifact(part_path, "Dense GRM part")
+                    task.artifact(f"{part_path}.id", "Sample IDs")
+                    task.result(
+                        task=part_desc,
+                        samples=int(n_samples),
+                        snps=int(eff_m),
+                        nnz=None,
+                        time_s=max(0.0, time.monotonic() - t_task),
+                        rss_bytes=_sample_rss(),
+                    )
+                rep.finish(
+                    status="SUCCESS",
+                    extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
+                )
+                return
+
+            grm_path = f"{outprefix}.{method_tag}.npy"
+            part_desc = f"GRM tiled ({n_parts} parts)"
+            rep.begin_tasks()
+            with rep.task(part_desc) as task:
+                t_task = time.monotonic()
+                eff_m_final = build_grm_tiled_to_npy_from_meta_payload(
+                    payload=payload,
+                    out_npy_path=grm_path,
+                    sample_indices=None,
+                    method=args.method,
+                    block_rows=stream_block_rows,
+                    sample_block=0,
+                    threads=int(args.thread),
+                    stage_timing=bool(args.stage_timing),
+                    desc=f"GRM part 1..{n_parts} (single-pass)",
+                    logger=logger,
+                    progress_callback=lambda d, t: task.progress(d, t, stage="GRM"),
+                )
+                np.savetxt(f"{grm_path}.id", sample_ids, fmt="%s")
+                task.artifact(grm_path, "Dense GRM")
+                task.artifact(f"{grm_path}.id", "Sample IDs")
+                task.result(
+                    task=part_desc,
+                    samples=int(n_samples),
+                    snps=int(eff_m_final or 0),
+                    nnz=None,
+                    time_s=max(0.0, time.monotonic() - t_task),
+                    rss_bytes=_sample_rss(),
+                )
+            rep.finish(
+                status="SUCCESS",
+                extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
             )
+            return
+
+        if args.sparse is not None:
+            sparse_cutoff = float(args.sparse)
+            if not np.isfinite(sparse_cutoff):
+                raise RuntimeError(
+                    f"Sparse GRM cutoff must be finite; negative disables off-diagonal thresholding, got {args.sparse}"
+                )
+            if args.txt:
+                rep.warn("`--txt` is ignored for sparse GRM output; writing `.spgrm` CSC.")
+            sparse_prefix = f"{outprefix}.{_grm_method_tag(args.method)}"
+            sparse_meta_source = "bed"
+            sparse_built = False
+            use_sparse_fused_stream = _sparse_fused_stream_eligible(
+                n_samples=int(n_samples),
+                method=int(args.method),
+                het_threshold=float(het_threshold),
+                snps_only=bool(args.snps_only),
+                block_target_mb=float(memory_mb),
+            )
+            rep.begin_tasks()
+            with rep.task("Sparse GRM") as task:
+                t_task = time.monotonic()
+                _cb = lambda d, t: task.progress(d, t, stage="Sparse")
+                if use_sparse_fused_stream:
+                    try:
+                        grm_path, sparse_n, sparse_nnz = build_sparse_grm_fused_stream_bed(
+                            genofile=grm_input,
+                            out_prefix=sparse_prefix,
+                            n_samples=n_samples,
+                            n_snps=n_snps,
+                            method=args.method,
+                            kinship_cutoff=sparse_cutoff,
+                            maf_threshold=maf_threshold,
+                            max_missing_rate=max_missing_rate,
+                            het_threshold=het_threshold,
+                            snps_only=bool(args.snps_only),
+                            chunk_size=stream_block_rows,
+                            mmap_window_mb=mmap_window_mb,
+                            threads=int(args.thread),
+                            block_target_mb=memory_mb,
+                            stage_timing=bool(args.stage_timing),
+                            verbose=bool(getattr(args, "verbose", False)),
+                            logger=logger,
+                            progress_callback=_cb,
+                        )
+                        sparse_meta_source = "bed_fused_stream"
+                        sparse_built = True
+                    except Exception as ex:
+                        logger.warning(
+                            "Sparse GRM fused stream failed; falling back to metadata route. "
+                            f"reason={ex}"
+                        )
+
+                if not sparse_built:
+                    _log_verbose_or_file_only(
+                        logger,
+                        verbose=bool(getattr(args, "verbose", False)),
+                        msg=(
+                            "GRM auto route selected backend: sparse-meta-stream "
+                            "(in-memory row statistics + blockwise streaming sparse CSC writer)."
+                        ),
+                    )
+                    try:
+                        grm_path, sparse_n, sparse_nnz = build_sparse_grm_from_meta(
+                            genofile=grm_input,
+                            out_prefix=sparse_prefix,
+                            n_samples=n_samples,
+                            method=args.method,
+                            kinship_cutoff=sparse_cutoff,
+                            maf_threshold=maf_threshold,
+                            max_missing_rate=max_missing_rate,
+                            het_threshold=het_threshold,
+                            snps_only=bool(args.snps_only),
+                            chunk_size=stream_block_rows,
+                            mmap_window_mb=mmap_window_mb,
+                            threads=int(args.thread),
+                            block_target_mb=memory_mb,
+                            verbose=bool(getattr(args, "verbose", False)),
+                            logger=logger,
+                            progress_callback=_cb,
+                        )
+                        sparse_meta_source = "bed_meta"
+                    except Exception as ex:
+                        logger.warning(
+                            "Sparse GRM meta kernel failed; fallback to BED prepare route. "
+                            f"reason={ex}"
+                        )
+                        grm_path, sparse_n, sparse_nnz = build_sparse_grm_packed_bed(
+                            genofile=grm_input,
+                            out_prefix=sparse_prefix,
+                            n_samples=n_samples,
+                            n_snps=n_snps,
+                            method=args.method,
+                            kinship_cutoff=sparse_cutoff,
+                            maf_threshold=maf_threshold,
+                            max_missing_rate=max_missing_rate,
+                            het_threshold=het_threshold,
+                            snps_only=bool(args.snps_only),
+                            chunk_size=stream_block_rows,
+                            mmap_window_mb=mmap_window_mb,
+                            threads=int(args.thread),
+                            block_target_mb=memory_mb,
+                            stage_timing=bool(args.stage_timing),
+                            verbose=bool(getattr(args, "verbose", False)),
+                            logger=logger,
+                            progress_callback=_cb,
+                        )
+                _write_sparse_grm_meta(
+                    grm_path,
+                    cutoff=sparse_cutoff,
+                    source=str(sparse_meta_source),
+                    method=int(args.method),
+                    maf_threshold=maf_threshold,
+                    max_missing_rate=max_missing_rate,
+                    het_threshold=het_threshold,
+                    snps_only=bool(args.snps_only),
+                    dense_grm_path=None,
+                )
+                id_path = f"{grm_path}.id"
+                np.savetxt(id_path, sample_ids, fmt="%s")
+                task.artifact(grm_path, "Sparse GRM")
+                task.artifact(id_path, "Sample IDs")
+                task.artifact(f"{grm_path}.meta.json", "Metadata")
+                task.result(
+                    task="Sparse GRM",
+                    samples=int(sparse_n),
+                    snps=int(n_snps),
+                    nnz=int(sparse_nnz),
+                    time_s=max(0.0, time.monotonic() - t_task),
+                    rss_bytes=_sample_rss(),
+                )
         else:
-            grm_path = f"{outprefix}.{method_tag}.txt"
-            if grm is None:
-                raise RuntimeError("Dense GRM is missing before text save.")
-            np.savetxt(grm_path, grm, fmt="%.6f")
-            id_path = f"{grm_path}.id"
-            np.savetxt(id_path, sample_ids, fmt="%s")
-            log_success(
+            selected_backend, backend_reason = _select_cli_grm_backend()
+            _log_verbose_or_file_only(
                 logger,
-                f"Saved GRM in text format:\n"
-                f"  {format_path_for_display(id_path)}\n"
-                f"  {format_path_for_display(grm_path)}",
+                verbose=bool(getattr(args, "verbose", False)),
+                msg=f"GRM auto route selected backend: {selected_backend} ({backend_reason}).",
+            )
+            method_tag = _grm_method_tag(args.method)
+            direct_npy_path = (
+                f"{outprefix}.{method_tag}.npy"
+                if ((not args.txt) and selected_backend == "memmap-bed")
+                else None
+            )
+            grm = None
+            grm_path = None
+            dense_saved_direct = False
+            eff_m = 0
+            requires_extra_filter_metadata = bool(args.snps_only) or (
+                0.0 < het_threshold < 1.0
+            )
+            prefer_meta_stream = bool(
+                int(args.method) in (1, 2)
+                and not bool(args.stage_timing)
+                and requires_extra_filter_metadata
             )
 
-    # ------------------------------------------------------------------
-    # Final logging
-    # ------------------------------------------------------------------
-    lt = time.localtime()
-    endinfo = (
-        f"\nFinished. Total wall time: "
-        f"{max(time.time() - t_start, 0.0):.2f} seconds\n"
-        f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
-        f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}"
-    )
-    log_success(logger, endinfo)
+            rep.begin_tasks()
+            with rep.task("Dense GRM") as task:
+                t_task = time.monotonic()
+                _cb = lambda d, t: task.progress(d, t, stage="GRM")
+                if prefer_meta_stream:
+                    try:
+                        if not args.txt:
+                            direct_npy_path = f"{outprefix}.{method_tag}.npy"
+                            eff_m = build_grm_streaming_from_meta_to_npy(
+                                genofile=grm_input,
+                                out_npy_path=direct_npy_path,
+                                n_samples=n_samples,
+                                method=args.method,
+                                maf_threshold=maf_threshold,
+                                max_missing_rate=max_missing_rate,
+                                het_threshold=het_threshold,
+                                snps_only=bool(args.snps_only),
+                                block_rows=stream_block_rows,
+                                mmap_window_mb=mmap_window_mb,
+                                threads=int(args.thread),
+                                logger=logger,
+                                progress_callback=_cb,
+                            )
+                            grm_path = direct_npy_path
+                            dense_saved_direct = True
+                        else:
+                            grm, eff_m = build_grm_streaming_from_meta(
+                                genofile=grm_input,
+                                n_samples=n_samples,
+                                method=args.method,
+                                maf_threshold=maf_threshold,
+                                max_missing_rate=max_missing_rate,
+                                het_threshold=het_threshold,
+                                snps_only=bool(args.snps_only),
+                                block_rows=stream_block_rows,
+                                mmap_window_mb=mmap_window_mb,
+                                threads=int(args.thread),
+                                logger=logger,
+                                progress_callback=_cb,
+                            )
+                    except Exception as ex:
+                        logger.warning(
+                            "GRM meta kernel failed; fallback to existing memmap/packed backends. "
+                            f"reason={ex}"
+                        )
+                        grm = None
+                        grm_path = None
+                        dense_saved_direct = False
+
+                if (grm is None) and (grm_path is None) and selected_backend == "memmap-bed":
+                    if bool(args.stage_timing):
+                        logger.info("Memmap GRM stage timing is enabled (decode/GEMM/other).")
+                    try:
+                        if direct_npy_path is not None:
+                            eff_m = build_grm_streaming_to_npy(
+                                genofile=grm_input,
+                                out_npy_path=direct_npy_path,
+                                n_samples=n_samples,
+                                n_snps=n_snps,
+                                method=args.method,
+                                maf_threshold=maf_threshold,
+                                max_missing_rate=max_missing_rate,
+                                het_threshold=het_threshold,
+                                snps_only=bool(args.snps_only),
+                                block_rows=stream_block_rows,
+                                mmap_window_mb=mmap_window_mb,
+                                threads=int(args.thread),
+                                memory_mb=memory_mb,
+                                stage_timing=bool(args.stage_timing),
+                                logger=logger,
+                                progress_callback=_cb,
+                            )
+                            grm_path = direct_npy_path
+                            dense_saved_direct = True
+                        else:
+                            grm, eff_m = build_grm_streaming(
+                                genofile=grm_input,
+                                n_samples=n_samples,
+                                n_snps=n_snps,
+                                method=args.method,
+                                maf_threshold=maf_threshold,
+                                max_missing_rate=max_missing_rate,
+                                het_threshold=het_threshold,
+                                snps_only=bool(args.snps_only),
+                                block_rows=stream_block_rows,
+                                mmap_window_mb=mmap_window_mb,
+                                threads=int(args.thread),
+                                memory_mb=memory_mb,
+                                stage_timing=bool(args.stage_timing),
+                                logger=logger,
+                                progress_callback=_cb,
+                            )
+                    except _Bed2BitGpuInitError as ex:
+                        parser.error(str(ex))
+                    except Exception as ex:
+                        logger.warning(
+                            "Memmap GRM kernel failed; fallback to Packed backend. "
+                            f"reason={ex}"
+                        )
+                        grm, eff_m = build_grm_packed_bed(
+                            genofile=grm_input,
+                            n_samples=n_samples,
+                            n_snps=n_snps,
+                            method=args.method,
+                            maf_threshold=maf_threshold,
+                            max_missing_rate=max_missing_rate,
+                            het_threshold=het_threshold,
+                            snps_only=bool(args.snps_only),
+                            block_rows=packed_block_rows,
+                            threads=int(args.thread),
+                            memory_mb=memory_mb,
+                            stage_timing=bool(args.stage_timing),
+                            logger=logger,
+                            progress_callback=_cb,
+                        )
+                elif (grm is None) and (grm_path is None):
+                    logger.info("Memmap GRM kernel unavailable; using Rust packed PLINK backend.")
+                    grm, eff_m = build_grm_packed_bed(
+                        genofile=grm_input,
+                        n_samples=n_samples,
+                        n_snps=n_snps,
+                        method=args.method,
+                        maf_threshold=maf_threshold,
+                        max_missing_rate=max_missing_rate,
+                        het_threshold=het_threshold,
+                        snps_only=bool(args.snps_only),
+                        block_rows=packed_block_rows,
+                        threads=int(args.thread),
+                        memory_mb=memory_mb,
+                        stage_timing=bool(args.stage_timing),
+                        logger=logger,
+                        progress_callback=_cb,
+                    )
+
+                if not args.txt:
+                    if grm_path is None:
+                        grm_path = f"{outprefix}.{method_tag}.npy"
+                    if not dense_saved_direct:
+                        if grm is None:
+                            raise RuntimeError("Dense GRM is missing before NPY save.")
+                        save_grm_npy_blocked(
+                            grm_path,
+                            grm,
+                            dtype=np.float32,
+                        )
+                    id_path = f"{grm_path}.id"
+                    np.savetxt(id_path, sample_ids, fmt="%s")
+                else:
+                    grm_path = f"{outprefix}.{method_tag}.txt"
+                    if grm is None:
+                        raise RuntimeError("Dense GRM is missing before text save.")
+                    np.savetxt(grm_path, grm, fmt="%.6f")
+                    id_path = f"{grm_path}.id"
+                    np.savetxt(id_path, sample_ids, fmt="%s")
+
+                task.artifact(grm_path, "Dense GRM")
+                task.artifact(id_path, "Sample IDs")
+                task.result(
+                    task="Dense GRM",
+                    samples=int(n_samples),
+                    snps=int(eff_m or n_snps),
+                    nnz=None,
+                    time_s=max(0.0, time.monotonic() - t_task),
+                    rss_bytes=_sample_rss(),
+                )
+    except KeyboardInterrupt:
+        if reporter is not None:
+            reporter.finish(
+                status="CANCELLED",
+                error="Interrupted by user (Ctrl-C)",
+                extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
+            )
+        raise
+    except Exception as exc:
+        if reporter is not None:
+            reporter.finish(
+                status="FAILED",
+                error=str(exc),
+                extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
+            )
+        raise
+
+    if reporter is not None:
+        reporter.finish(
+            status="SUCCESS",
+            extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
+        )
 
 
 if __name__ == "__main__":

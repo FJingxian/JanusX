@@ -52,9 +52,14 @@ from ._common.log import setup_logging
 from ._common.outprefix import apply_output_prefix_compat
 from ._common.config_render import emit_cli_config_and_log
 from ._common.grmio import load_grm_matrix, read_id_file, resolve_grm_id_path
-from ._common.pathcheck import ensure_file_exists, format_path_for_display
+from ._common.pathcheck import ensure_file_exists
 from ._common.genoio import strip_default_prefix_suffix
-from ._common.progress import log_success, print_failure, format_elapsed, success_symbol
+from ._common.reporting import (
+    Column,
+    RunReporter,
+    build_rss_stats,
+    get_process_rss_bytes,
+)
 from ._common.threads import apply_outer_thread_cap, detect_effective_threads
 
 
@@ -3217,7 +3222,7 @@ def build_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> None:
-    t0 = time.time()
+    t0 = time.monotonic()
     parser = build_parser(argv)
     args = parser.parse_args(argv)
     resolve_common_runtime(args, parser)
@@ -3252,7 +3257,8 @@ def main(argv: list[str] | None = None) -> None:
         df = _read_table_with_optional_header(str(args.pheno))
     except Exception:
         raise
-    load_elapsed = format_elapsed(time.time() - load_t0)
+    load_elapsed_s = max(0.0, time.time() - load_t0)
+    load_elapsed = f"{load_elapsed_s:.2f}s"
 
     if df.shape[1] < 2:
         raise ValueError("Input file must contain at least 2 columns.")
@@ -3348,22 +3354,26 @@ def main(argv: list[str] | None = None) -> None:
 
     grm_ctx: _GrmContext | None = None
     sparse_grm_ctx: _SparseGrmContext | None = None
+    grm_load_elapsed_s = 0.0
+    sparse_grm_no_id_warning = False
     if args.grm is not None:
+        grm_t0 = time.monotonic()
         grm_ctx = _load_grm_context(
             str(args.grm),
             None,
             unique_lines.astype(str).tolist(),
         )
+        grm_load_elapsed_s = max(0.0, time.monotonic() - grm_t0)
     if args.grm_sparse is not None:
+        grm_t0 = time.monotonic()
         sparse_grm_ctx = _load_sparse_grm_context(
             str(args.grm_sparse),
             None,
             unique_lines.astype(str).tolist(),
         )
+        grm_load_elapsed_s = max(0.0, time.monotonic() - grm_t0)
         if sparse_grm_ctx.id_path is None:
-            logger.warning(
-                "Sparse GRM has no sibling ID file; REML is assuming the phenotype unique-line order matches the Sparse GRM sample order."
-            )
+            sparse_grm_no_id_warning = True
 
     narrow_path_label = "None"
     if grm_ctx is not None:
@@ -3415,10 +3425,9 @@ def main(argv: list[str] | None = None) -> None:
                 ],
             ),
         ],
-        output_extra_rows=[
-            ("Out dir", outdir),
-            ("Prefix", prefix),
-        ],
+        include_device=False,
+        include_vram_limit=False,
+        output_prefix=outprefix,
         requested_threads=requested_threads,
         using_threads=int(args.thread),
         detected_threads=int(detect_effective_threads()),
@@ -3426,39 +3435,762 @@ def main(argv: list[str] | None = None) -> None:
         default_prog="jx reml",
     )
 
-    blue_out = pd.DataFrame({line_col: unique_lines.to_numpy(dtype=object)})
-    blup_out = pd.DataFrame({line_col: unique_lines.to_numpy(dtype=object)})
-    gblup_out = (
-        pd.DataFrame({line_col: unique_lines.to_numpy(dtype=object)})
-        if grm_ctx is not None or sparse_grm_ctx is not None
-        else None
+    reml_columns = [
+        Column("trait", "Trait", align="left", min_width=10, max_width=24, optional=False),
+        Column("obs", "Obs", align="left", fmt="int", min_width=6, optional=False),
+        Column("lines", "Lines", align="left", fmt="int", min_width=6, optional=False),
+        Column("H2", "H2", align="left", fmt=".3f", min_width=6, optional=False),
+        Column("h2", "h2", align="left", fmt=".3f", min_width=6, optional=True),
+        Column("time_s", "Time", unit="s", align="left", fmt=".1f", min_width=6, optional=False, agg="sum"),
+        Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
+    ]
+    reporter = RunReporter(
+        module="REML",
+        logger=logger,
+        columns=reml_columns,
+        total_tasks=len(trait_cols),
+        output_dir=outdir,
+        output_prefix=prefix,
+        log_path=log_path,
+        task_unit="traits",
+        suppress_legacy_file_info=True,
+        run_start_ts=t0,
     )
-    summary_rows: list[dict[str, typing.Any]] = []
+    peak_rss_bytes: int | None = None
 
-    for trait in trait_cols:
-        step_t0 = time.time()
-        try:
-            y_all = pd.to_numeric(df[trait], errors="coerce")
-            mask = y_all.notna() & np.isfinite(y_all)
-            all_effect_specs = fixed_specs + random_specs + gxe_specs + gxc_specs
-            mask &= _collect_numeric_required_mask_specs(df, all_effect_specs)
+    def _sample_rss() -> int | None:
+        nonlocal peak_rss_bytes
+        cur_rss, _ = get_process_rss_bytes()
+        if cur_rss is not None:
+            peak_rss_bytes = cur_rss if peak_rss_bytes is None else max(peak_rss_bytes, cur_rss)
+        return cur_rss
 
-            used_obs = int(mask.sum())
-            used_lines = int(df.loc[mask, line_col].astype(str).nunique(dropna=False))
-            blue_out[trait] = np.nan
-            blup_out[trait] = np.nan
-            if gblup_out is not None:
-                gblup_out[trait] = np.nan
+    try:
+        reporter.begin_preparation()
+        reporter.prep(
+            f"Loaded phenotype: {os.path.basename(str(args.pheno))} "
+            f"(obs={n_obs_total:,}, lines={n_lines_total:,}, traits={len(trait_cols)}) [{load_elapsed_s:.1f}s]"
+        )
+        if grm_ctx is not None:
+            reporter.prep(
+                f"Loaded GRM: {os.path.basename(str(args.grm))} (n={int(grm_ctx.matrix.shape[0]):,}) [{grm_load_elapsed_s:.1f}s]"
+            )
+        if sparse_grm_ctx is not None:
+            reporter.prep(
+                f"Loaded sparse GRM: {os.path.basename(str(args.grm_sparse))} (n={int(sparse_grm_ctx.n_samples):,}) [{grm_load_elapsed_s:.1f}s]"
+            )
+        if sparse_grm_no_id_warning:
+            reporter.warn(
+                "Sparse GRM has no sibling ID file; REML is assuming the phenotype unique-line order matches the Sparse GRM sample order."
+            )
+        reporter.begin_tasks()
+        blue_out = pd.DataFrame({line_col: unique_lines.to_numpy(dtype=object)})
+        blup_out = pd.DataFrame({line_col: unique_lines.to_numpy(dtype=object)})
+        gblup_out = (
+            pd.DataFrame({line_col: unique_lines.to_numpy(dtype=object)})
+            if grm_ctx is not None or sparse_grm_ctx is not None
+            else None
+        )
+        summary_rows: list[dict[str, typing.Any]] = []
+        failed_traits = 0
 
-            if used_obs <= 2 or used_lines <= 1:
-                logger.warning(
-                    f"Trait {trait}: too few observations after filtering (obs={used_obs}, lines={used_lines}); skipped."
+        for trait in trait_cols:
+            step_t0 = time.time()
+            task = reporter.task(str(trait))
+            task.__enter__()
+            try:
+                y_all = pd.to_numeric(df[trait], errors="coerce")
+                mask = y_all.notna() & np.isfinite(y_all)
+                all_effect_specs = fixed_specs + random_specs + gxe_specs + gxc_specs
+                mask &= _collect_numeric_required_mask_specs(df, all_effect_specs)
+
+                used_obs = int(mask.sum())
+                used_lines = int(df.loc[mask, line_col].astype(str).nunique(dropna=False))
+                blue_out[trait] = np.nan
+                blup_out[trait] = np.nan
+                if gblup_out is not None:
+                    gblup_out[trait] = np.nan
+
+                if used_obs <= 2 or used_lines <= 1:
+                    logger.warning(
+                        f"Trait {trait}: too few observations after filtering (obs={used_obs}, lines={used_lines}); skipped."
+                    )
+                    summary_rows.append(
+                        {
+                            "trait": trait,
+                            "used_obs": used_obs,
+                            "used_lines": used_lines,
+                            "total_obs": n_obs_total,
+                            "total_lines": n_lines_total,
+                            "env_fixed_label": env_fixed_label,
+                            "random_label": random_label,
+                            "hsqr": np.nan,
+                            "h2_narrow": np.nan,
+                            "h2_narrow_vc_ratio_raw": np.nan,
+                            "va_joint": np.nan,
+                            "vresidual_joint": np.nan,
+                            "noise_mean_joint": np.nan,
+                            "pve": np.nan,
+                            "lambda": np.nan,
+                            "vg": np.nan,
+                            "vge": np.nan,
+                            "ve": np.nan,
+                            "h_env": np.nan,
+                            "h_plot": np.nan,
+                            "blue_n": np.nan,
+                            "missing_grm": np.nan,
+                            "narrow_lambda": np.nan,
+                            "narrow_sigma_g2": np.nan,
+                            "narrow_sigma_e2": np.nan,
+                            "narrow_grm_mean_diag": np.nan,
+                            "narrow_nnz_k": np.nan,
+                            "narrow_offdiag_density_k": np.nan,
+                            "narrow_method": "skipped",
+                            "elapsed_sec": float(time.time() - step_t0),
+                            "status": "skipped_too_few_observations",
+                        }
+                    )
+                    task.result(
+                        trait=str(trait),
+                        obs=int(used_obs),
+                        lines=int(used_lines),
+                        H2=None,
+                        h2=None,
+                        time_s=max(0.0, float(time.time() - step_t0)),
+                        rss_bytes=_sample_rss(),
+                        status="SKIPPED",
+                    )
+                    task.__exit__(None, None, None)
+                    continue
+
+                source_cols = [
+                    source
+                    for specs in (fixed_specs, random_specs, gxe_specs, gxc_specs)
+                    for spec in specs
+                    for source in spec.sources
+                ]
+                sub_cols = _unique_preserve([line_col, trait, *source_cols])
+                sub = df.loc[mask, sub_cols].copy()
+                y = pd.to_numeric(sub[trait], errors="coerce").to_numpy(dtype=float).reshape(-1, 1)
+                line_ids_sub = sub[line_col].astype("string").fillna("NA").astype(str)
+
+                compiled = _compile_model_terms(
+                    sub,
+                    line_col=line_col,
+                    fixed_specs=fixed_specs,
+                    random_specs=random_specs,
+                    gxe_specs=gxe_specs,
+                    gxc_specs=gxc_specs,
                 )
+                gxe_env_infos = _build_gxe_environment_infos(
+                    sub,
+                    line_col=line_col,
+                    gxe_specs=gxe_specs,
+                )
+                if gxe_env_infos:
+                    logger.info(
+                        "Trait %s: GxE environment metadata: %s",
+                        trait,
+                        "; ".join(
+                            f"{info.label}(levels={info.n_levels}, h_env={_fmt_metric(info.h_env)}, "
+                            f"cell_n={info.min_cell_n}-{info.max_cell_n})"
+                            for info in gxe_env_infos
+                        ),
+                    )
+                    if _gxe_terms_are_unreplicated(gxe_env_infos):
+                        logger.warning(
+                            "Trait %s: all requested GxE terms have one observation per line×environment cell; "
+                            "GxE and residual are not separately identifiable. Stage-1 BLUE will use a sparse WLS "
+                            "path with their combined observation noise.",
+                            trait,
+                        )
+                    elif any(int(info.max_cell_n) <= 1 for info in gxe_env_infos):
+                        logger.warning(
+                            "Trait %s: GxE terms have mixed replication; the unreplicated terms cannot be separated "
+                            "from residual, so the exact high-dimensional stage-1 random design is retained for the "
+                            "replicated terms. Consider fitting those GxE terms separately if this is slow.",
+                            trait,
+                        )
+                x_broad = compiled.fixed_matrix
+                line_z = compiled.line_z
+                z_list = [line_z, *compiled.random_matrices]
+                z_names = [line_col, *compiled.random_names]
+
+                broad_model = BLUP(
+                    y=y,
+                    X=x_broad,
+                    Z=z_list if len(z_list) > 0 else None,
+                    maxiter=int(args.maxiter),
+                    progress=False,
+                )
+
+                hsqr = np.nan
+                pve_line = np.nan
+                lbd = np.nan
+                vg = np.nan
+                vge = 0.0
+                ve = np.nan
+                pve_e = np.nan
+                h_env = 1.0
+                h_plot = 1.0
+                r_eff = 1.0
+                status = "ok"
+                random_variances: OrderedDict[str, float] = OrderedDict()
+                single_obs_per_line = bool(int(line_ids_sub.shape[0]) == int(line_ids_sub.nunique(dropna=False)))
+                line_idx = z_names.index(line_col) if line_col in z_names else -1
+                gxe_labels = {f"{line_col}×{spec.label}" for spec in gxe_specs}
+                gxe_indices = [
+                    idx for idx, name in enumerate(z_names) if name in gxe_labels
+                ]
+                gxe_variance_terms: list[tuple[_GxeEnvironmentInfo, float]] = []
+                gxe_adjusted = 0.0
+                if getattr(broad_model, "var", None) is not None and len(z_names) > 0:
+                    var_all = np.asarray(broad_model.var, dtype=float).reshape(-1)
+                    if var_all.size >= (len(z_names) + 1):
+                        rand_var = var_all[: len(z_names)]
+                        ve = float(var_all[-1])
+                        for term_name, term_var in zip(z_names, rand_var):
+                            random_variances[str(term_name)] = float(term_var)
+                            logger.info(
+                                "Trait %s: random variance [%s] = %s",
+                                trait,
+                                term_name,
+                                _fmt_metric(term_var),
+                            )
+                            if np.isfinite(term_var) and float(term_var) <= 1e-9:
+                                logger.warning(
+                                    "Trait %s: variance component [%s] is at/near the non-negative boundary (%s).",
+                                    trait,
+                                    term_name,
+                                    _fmt_metric(term_var),
+                                )
+                        logger.info(
+                            "Trait %s: residual variance = %s",
+                            trait,
+                            _fmt_metric(ve),
+                        )
+                        if np.isfinite(ve) and float(ve) <= 1e-9:
+                            logger.warning(
+                                "Trait %s: residual variance is at/near the non-negative boundary (%s).",
+                                trait,
+                                _fmt_metric(ve),
+                            )
+                        total_var = float(np.sum(rand_var) + ve)
+                        vg = float(rand_var[line_idx]) if line_idx >= 0 else np.nan
+                        vge = float(np.sum(rand_var[gxe_indices])) if gxe_indices else 0.0
+                        info_by_label = {info.label: info for info in gxe_env_infos}
+                        for spec in gxe_specs:
+                            term_name = f"{line_col}×{spec.label}"
+                            if term_name not in z_names:
+                                continue
+                            info = info_by_label.get(spec.label)
+                            if info is None:
+                                continue
+                            term_idx = z_names.index(term_name)
+                            gxe_variance_terms.append((info, float(rand_var[term_idx])))
+                        gxe_adjusted, effective_gxe_h_env = _adjust_gxe_variance_components(
+                            gxe_variance_terms
+                        )
+                        if gxe_variance_terms:
+                            logger.info(
+                                "Trait %s: GxE variance correction = %s (raw=%s, effective h_env=%s)",
+                                trait,
+                                _fmt_metric(gxe_adjusted),
+                                _fmt_metric(vge),
+                                _fmt_metric(effective_gxe_h_env),
+                            )
+                        if total_var > 0.0 and line_idx >= 0:
+                            pve_line = float(rand_var[line_idx] / total_var)
+                            pve_e = float(ve / total_var)
+                        lbd = (
+                            float(ve / vg)
+                            if np.isfinite(ve) and np.isfinite(vg) and vg > 0.0
+                            else np.nan
+                        )
+                        h_env, h_plot, r_eff = _effective_env_plot_counts(
+                            line_ids_sub,
+                            sub,
+                            env_cols,
+                            [],
+                        )
+                        if gxe_variance_terms:
+                            h_env = float(effective_gxe_h_env)
+                            r_eff = max(1.0, float(h_plot / h_env))
+                        denom = vg + gxe_adjusted + (ve / h_plot)
+                        if np.isfinite(vg) and np.isfinite(denom) and denom > 0.0:
+                            hsqr = float(vg / denom)
+
+                if single_obs_per_line and z_names == [line_col]:
+                    hsqr = np.nan
+                    pve_line = np.nan
+                    lbd = np.nan
+                    vg = np.nan
+                    status = "warning_single_obs_nonidentifiable_h2"
+                    logger.warning(
+                        f"Trait {trait}: only one observation per line and no ENV/random replication; broad-sense H2 is non-identifiable."
+                    )
+
+                blup_map = _line_level_blup_from_broad_model(
+                    broad_model,
+                    sub,
+                    line_col=line_col,
+                    line_z=line_z,
+                    line_term_idx=line_idx,
+                )
+                blup_out[trait] = (
+                    blup_out[line_col]
+                    .astype(str)
+                    .map(blup_map)
+                    .to_numpy(dtype=float)
+                )
+
+                stage1_blue = _fit_stage1_blue(
+                    y_obs=y.reshape(-1),
+                    sub=sub,
+                    line_col=line_col,
+                    trait=trait,
+                    gxe_var=vge,
+                    gxe_variance_terms=gxe_variance_terms,
+                    resid_var=ve,
+                    maxiter=int(args.maxiter),
+                    logger=logger,
+                    compiled=compiled,
+                    random_variances=dict(random_variances),
+                )
+                if stage1_blue.solver != "generic":
+                    logger.info(
+                        "Trait %s: stage-1 BLUE solver = %s",
+                        trait,
+                        stage1_blue.solver,
+                    )
+                blue_map = {
+                    str(sid): float(val)
+                    for sid, val in zip(stage1_blue.sample_ids, stage1_blue.values)
+                }
+                blue_out[trait] = (
+                    blue_out[line_col]
+                    .astype(str)
+                    .map(blue_map)
+                    .to_numpy(dtype=float)
+                )
+
+                h2_narrow = np.nan
+                h2_narrow_vc_ratio_raw = np.nan
+                va_joint = np.nan
+                vresidual_joint = np.nan
+                noise_mean_joint = np.nan
+                missing_grm = np.nan
+                narrow_lambda = np.nan
+                narrow_sigma_g2 = np.nan
+                narrow_sigma_e2 = np.nan
+                narrow_grm_mean_diag = np.nan
+                narrow_nnz_k = np.nan
+                narrow_offdiag_density_k = np.nan
+                narrow_method = "none"
+                blue_n = int(len(stage1_blue.sample_ids))
+                if grm_ctx is not None or sparse_grm_ctx is not None:
+                    blue_trait_df = pd.DataFrame(
+                        {
+                            line_col: np.asarray(stage1_blue.sample_ids, dtype=object),
+                            trait: np.asarray(stage1_blue.values, dtype=float),
+                        }
+                    )
+
+                    sid_series = blue_trait_df[line_col].astype(str)
+                    kinship_index = grm_ctx.index if grm_ctx is not None else sparse_grm_ctx.index
+                    keep_mask = sid_series.isin(set(kinship_index.keys()))
+                    missing_grm = int((~keep_mask).sum())
+                    if missing_grm > 0:
+                        logger.warning(
+                            f"Trait {trait}: dropped {missing_grm} BLUE lines absent from kinship input."
+                        )
+                    if int(keep_mask.sum()) > 2:
+                        kept = blue_trait_df.loc[keep_mask].reset_index(drop=True)
+                        kept_ids = kept[line_col].astype(str).tolist()
+                        x_stage2 = None
+                        if stage1_blue.noise_diag is not None:
+                            blue_noise_map = {
+                                str(sid): float(value)
+                                for sid, value in zip(
+                                    stage1_blue.sample_ids,
+                                    np.asarray(stage1_blue.noise_diag, dtype=float),
+                                )
+                            }
+                            noise_diag = np.asarray(
+                                [blue_noise_map.get(sid, np.nan) for sid in kept_ids],
+                                dtype=float,
+                            )
+                            if not np.all(np.isfinite(noise_diag) & (noise_diag >= 0.0)):
+                                logger.warning(
+                                    f"Trait {trait}: BLUE covariance diagonal was incomplete; using conservative line-level fallback for invalid entries."
+                                )
+                                fallback_noise = (
+                                    _line_level_noise_diag_gxe(
+                                        sub,
+                                        line_col=line_col,
+                                        line_ids=kept_ids,
+                                        gxe_terms=_gxe_specs_with_variances(
+                                            gxe_specs,
+                                            gxe_variance_terms,
+                                        ),
+                                        resid_var=ve,
+                                    )
+                                    if gxe_variance_terms
+                                    else _line_level_noise_diag(
+                                        sub,
+                                        line_col=line_col,
+                                        env_cols=env_cols,
+                                        line_ids=kept_ids,
+                                        vge=vge,
+                                        ve=ve,
+                                    )
+                                )
+                                noise_diag = np.where(
+                                    np.isfinite(noise_diag) & (noise_diag >= 0.0),
+                                    noise_diag,
+                                    fallback_noise,
+                                )
+                        else:
+                            noise_diag = (
+                                _line_level_noise_diag_gxe(
+                                    sub,
+                                    line_col=line_col,
+                                    line_ids=kept_ids,
+                                    gxe_terms=_gxe_specs_with_variances(
+                                        gxe_specs,
+                                        gxe_variance_terms,
+                                    ),
+                                    resid_var=ve,
+                                )
+                                if gxe_variance_terms
+                                else _line_level_noise_diag(
+                                    sub,
+                                    line_col=line_col,
+                                    env_cols=env_cols,
+                                    line_ids=kept_ids,
+                                    vge=vge,
+                                    ve=ve,
+                                )
+                            )
+                        try:
+                            noise_mean_joint = float(np.mean(noise_diag)) if noise_diag.size > 0 else np.nan
+                            if noise_diag.size > 0 and np.all(np.isfinite(noise_diag) & (noise_diag >= 0.0)):
+                                logger.info(
+                                    "Trait %s: stage1 BLUE uncertainty diag min=%s | median=%s | mean=%s | max=%s",
+                                    trait,
+                                    _fmt_metric(np.min(noise_diag)),
+                                    _fmt_metric(np.median(noise_diag)),
+                                    _fmt_metric(np.mean(noise_diag)),
+                                    _fmt_metric(np.max(noise_diag)),
+                                )
+                            if grm_ctx is not None:
+                                grm_idx = [grm_ctx.index[sid] for sid in kept_ids]
+                                kinship = grm_ctx.matrix[np.ix_(grm_idx, grm_idx)]
+                                exact_observation_path = not (
+                                    compiled.random_specs
+                                    or compiled.gxe_specs
+                                    or compiled.gxc_specs
+                                )
+                                if exact_observation_path:
+                                    kept_set = set(kept_ids)
+                                    observation_ids = (
+                                        sub[line_col]
+                                        .astype("string")
+                                        .fillna("NA")
+                                        .astype(str)
+                                    )
+                                    observation_mask = observation_ids.isin(kept_set).to_numpy()
+                                    observation_fixed = (
+                                        None
+                                        if compiled.fixed_matrix is None
+                                        else np.asarray(compiled.fixed_matrix, dtype=float)[
+                                            observation_mask, :
+                                        ]
+                                    )
+                                    joint_state = _fit_dense_observation_reml(
+                                        y.reshape(-1)[observation_mask],
+                                        observation_ids.loc[observation_mask].to_numpy(dtype=object),
+                                        sample_ids=kept_ids,
+                                        kinship=kinship,
+                                        x_fixed=observation_fixed,
+                                        maxiter=int(args.maxiter),
+                                        initial_va=vg,
+                                        initial_ve=ve,
+                                    )
+                                    narrow_method = "exact_dense_observation_reml"
+                                    logger.info(
+                                        "Trait %s: exact dense observation-level REML residual variance = %s",
+                                        trait,
+                                        _fmt_metric(joint_state.observation_residual),
+                                    )
+                                    narrow_sigma_g2 = float(joint_state.va)
+                                    narrow_sigma_e2 = float(joint_state.observation_residual)
+                                    narrow_lambda = (
+                                        float(narrow_sigma_e2 / narrow_sigma_g2)
+                                        if narrow_sigma_g2 > 0.0
+                                        else np.nan
+                                    )
+                                    narrow_grm_mean_diag = float(np.mean(np.diag(kinship)))
+                                else:
+                                    joint_state = _fit_dense_narrow_corrected(
+                                        kept[trait].to_numpy(dtype=float),
+                                        kinship=kinship,
+                                        noise_diag=noise_diag,
+                                        x_fixed=x_stage2,
+                                        maxiter=int(args.maxiter),
+                                    )
+                                    narrow_method = "joint_dense_corrected_reml"
+                                va_joint = float(joint_state.va)
+                                vresidual_joint = float(joint_state.vresidual)
+                                noise_mean_joint = float(joint_state.noise_mean)
+                                h2_narrow = float(joint_state.h2_raw)
+                                latent_denom = float(joint_state.va + joint_state.vresidual)
+                                h2_narrow_vc_ratio_raw = (
+                                    float(joint_state.va / latent_denom)
+                                    if latent_denom > 0.0
+                                    else np.nan
+                                )
+                                if va_joint <= 1e-9 or (
+                                    not exact_observation_path and vresidual_joint <= 1e-9
+                                ):
+                                    logger.warning(
+                                        "Trait %s: dense variance component is at/near the non-negative boundary (Va=%s, Vresidual=%s).",
+                                        trait,
+                                        _fmt_metric(va_joint),
+                                        _fmt_metric(vresidual_joint),
+                                    )
+                                if np.isfinite(hsqr) and np.isfinite(h2_narrow) and (h2_narrow > hsqr * 1.02):
+                                    logger.warning(
+                                        f"Trait {trait}: corrected narrow h2 ({h2_narrow:.6g}) exceeds broad H2 ({hsqr:.6g}); broad and narrow estimators are on different effective scales."
+                                    )
+                                g_map = {
+                                    kept_ids[i]: float(joint_state.add_blup[i])
+                                    for i in range(len(kept_ids))
+                                }
+                                assert gblup_out is not None
+                                gblup_out[trait] = (
+                                    gblup_out[line_col]
+                                    .astype(str)
+                                    .map(g_map)
+                                    .to_numpy(dtype=float)
+                                )
+                            else:
+                                sparse_idx = np.ascontiguousarray(
+                                    np.asarray([sparse_grm_ctx.index[sid] for sid in kept_ids], dtype=np.int64),
+                                    dtype=np.int64,
+                                )
+                                sparse_null = _fit_sparse_narrow_corrected(
+                                    jxgrm_path=str(sparse_grm_ctx.path),
+                                    sample_idx=sparse_idx,
+                                    y_vec=kept[trait].to_numpy(dtype=float),
+                                    x_cov=x_stage2,
+                                    noise_diag=noise_diag,
+                                    objective_mode=str(args.grm_sparse_mode),
+                                    threads=int(args.thread),
+                                )
+                                h2_narrow = float(sparse_null.get("pve", float("nan")))
+                                h2_narrow_vc_ratio_raw = float(
+                                    sparse_null.get(
+                                        "pve_vc_ratio_raw",
+                                        sparse_null.get("pve", float("nan")),
+                                    )
+                                )
+                                narrow_lambda = float(sparse_null.get("lambda", float("nan")))
+                                narrow_sigma_g2 = float(sparse_null.get("sigma_g2", float("nan")))
+                                narrow_sigma_e2 = float(sparse_null.get("sigma_e2", float("nan")))
+                                if (
+                                    (np.isfinite(narrow_sigma_g2) and narrow_sigma_g2 <= 1e-9)
+                                    or (np.isfinite(narrow_sigma_e2) and narrow_sigma_e2 <= 1e-9)
+                                ):
+                                    logger.warning(
+                                        "Trait %s: sparse variance component is at/near the non-negative boundary (sigma_g2=%s, sigma_e2=%s).",
+                                        trait,
+                                        _fmt_metric(narrow_sigma_g2),
+                                        _fmt_metric(narrow_sigma_e2),
+                                    )
+                                narrow_grm_mean_diag = float(
+                                    sparse_null.get(
+                                        "grm_mean_diag",
+                                        sparse_null.get("mean_diag_k", float("nan")),
+                                    )
+                                )
+                                narrow_nnz_k = float(sparse_null.get("nnz_k", float("nan")))
+                                narrow_offdiag_density_k = float(sparse_null.get("offdiag_density_k", float("nan")))
+                                narrow_method = (
+                                    "blue_corrected_sparse_reml_fastgwa"
+                                    if str(args.grm_sparse_mode) == "fastgwa"
+                                    else "blue_corrected_sparse_reml"
+                                )
+                                noise_mean_joint = float(
+                                    sparse_null.get("stage1_noise_mean", noise_mean_joint)
+                                )
+                                if np.isfinite(hsqr) and np.isfinite(h2_narrow) and (h2_narrow > hsqr * 1.02):
+                                    logger.warning(
+                                        f"Trait {trait}: corrected sparse narrow h2 ({h2_narrow:.6g}) exceeds broad H2 ({hsqr:.6g}); broad and narrow estimators are on different effective scales."
+                                    )
+                                if gblup_out is not None:
+                                    sparse_g = _sparse_additive_blup_from_subset(
+                                        jxgrm_path=str(sparse_grm_ctx.path),
+                                        sample_idx=sparse_idx,
+                                        y_vec=kept[trait].to_numpy(dtype=float),
+                                        noise_diag=noise_diag,
+                                        sigma_g2=narrow_sigma_g2,
+                                        sigma_e2=narrow_sigma_e2,
+                                        x_cov=x_stage2,
+                                    )
+                                    sparse_g_map = {
+                                        kept_ids[i]: float(sparse_g[i])
+                                        for i in range(len(kept_ids))
+                                    }
+                                    gblup_out[trait] = (
+                                        gblup_out[line_col]
+                                        .astype(str)
+                                        .map(sparse_g_map)
+                                        .to_numpy(dtype=float)
+                                    )
+                        except Exception as narrow_exc:
+                            if grm_ctx is not None:
+                                logger.warning(
+                                    f"Trait {trait}: corrected dense narrow REML failed ({type(narrow_exc).__name__}: {narrow_exc}); narrow-sense h2 skipped."
+                                )
+                                narrow_method = "failed_corrected_dense_reml"
+                            else:
+                                logger.warning(
+                                    f"Trait {trait}: corrected Sparse REML failed ({type(narrow_exc).__name__}: {narrow_exc}); narrow-sense h2 skipped."
+                                )
+                                narrow_method = "failed_corrected_sparse_reml"
+                    else:
+                        logger.warning(
+                            f"Trait {trait}: too few lines overlap with kinship input after filtering; narrow-sense h2 skipped."
+                        )
+                        narrow_method = "skipped_grm_overlap" if grm_ctx is not None else "skipped_sparse_grm_overlap"
+
+
+                if np.isfinite(h2_narrow):
+                    logger.info(
+                        f"  narrow(h2)={_fmt_metric(h2_narrow)}"
+                    )
+                if np.isfinite(h2_narrow_vc_ratio_raw) and np.isfinite(h2_narrow):
+                    logger.info(
+                        "  narrow(latent_vc_ratio_raw)=%s%s",
+                        _fmt_metric(h2_narrow_vc_ratio_raw),
+                        (
+                            f" | grm_mean_diag={_fmt_metric(narrow_grm_mean_diag)}"
+                            if np.isfinite(narrow_grm_mean_diag)
+                            else ""
+                        ),
+                    )
+                if np.isfinite(narrow_grm_mean_diag) or np.isfinite(narrow_sigma_g2) or np.isfinite(narrow_sigma_e2):
+                    logger.info(
+                        "  sparse lambda=%s | sigma_g2=%s | sigma_e2=%s | h2=%s | nnz(K)=%s | offdiag_density=%s",
+                        _fmt_metric(narrow_lambda),
+                        _fmt_metric(narrow_sigma_g2),
+                        _fmt_metric(narrow_sigma_e2),
+                        _fmt_metric(h2_narrow),
+                        _fmt_metric(narrow_nnz_k),
+                        _fmt_metric(narrow_offdiag_density_k),
+                    )
+                if np.isfinite(noise_mean_joint) and sparse_grm_ctx is not None:
+                    logger.info(
+                        "  sparse stage1_noise_mean=%s | corrected phenotype-scale h2=%s",
+                        _fmt_metric(noise_mean_joint),
+                        _fmt_metric(h2_narrow),
+                    )
+                if np.isfinite(va_joint):
+                    if narrow_method == "exact_dense_observation_reml":
+                        logger.info(
+                            "  exact dense additive=%s | observation residual=%s | line-mean noise=%s",
+                            _fmt_metric(va_joint),
+                            _fmt_metric(
+                                getattr(joint_state, "observation_residual", np.nan)
+                            ),
+                            _fmt_metric(noise_mean_joint),
+                        )
+                    else:
+                        logger.info(
+                            f"  joint additive={_fmt_metric(va_joint)} | joint residual={_fmt_metric(vresidual_joint)} | joint noise_mean={_fmt_metric(noise_mean_joint)}"
+                        )
+
                 summary_rows.append(
                     {
                         "trait": trait,
                         "used_obs": used_obs,
                         "used_lines": used_lines,
+                        "total_obs": n_obs_total,
+                        "total_lines": n_lines_total,
+                        "env_fixed_label": env_fixed_label,
+                        "random_label": random_label,
+                        "hsqr": float(hsqr) if np.isfinite(hsqr) else np.nan,
+                        "h2_narrow": float(h2_narrow) if np.isfinite(h2_narrow) else np.nan,
+                        "h2_narrow_vc_ratio_raw": (
+                            float(h2_narrow_vc_ratio_raw)
+                            if np.isfinite(h2_narrow_vc_ratio_raw)
+                            else np.nan
+                        ),
+                        "va_joint": float(va_joint) if np.isfinite(va_joint) else np.nan,
+                        # Renamed from the historical ``vline_joint`` field; the estimate is unchanged.
+                        "vresidual_joint": float(vresidual_joint) if np.isfinite(vresidual_joint) else np.nan,
+                        "noise_mean_joint": float(noise_mean_joint) if np.isfinite(noise_mean_joint) else np.nan,
+                        "pve": float(pve_line) if np.isfinite(pve_line) else np.nan,
+                        "lambda": float(lbd) if np.isfinite(lbd) else np.nan,
+                        "vg": float(vg) if np.isfinite(vg) else np.nan,
+                        "vge": float(vge) if np.isfinite(vge) else np.nan,
+                        "ve": float(ve) if np.isfinite(ve) else np.nan,
+                        "h_env": float(h_env),
+                        "h_plot": float(h_plot),
+                        "r": float(r_eff),
+                        "blue_n": float(blue_n),
+                        "missing_grm": float(missing_grm) if np.isfinite(missing_grm) else np.nan,
+                        "narrow_lambda": float(narrow_lambda) if np.isfinite(narrow_lambda) else np.nan,
+                        "narrow_sigma_g2": float(narrow_sigma_g2) if np.isfinite(narrow_sigma_g2) else np.nan,
+                        "narrow_sigma_e2": float(narrow_sigma_e2) if np.isfinite(narrow_sigma_e2) else np.nan,
+                        "narrow_grm_mean_diag": (
+                            float(narrow_grm_mean_diag)
+                            if np.isfinite(narrow_grm_mean_diag)
+                            else np.nan
+                        ),
+                        "narrow_nnz_k": float(narrow_nnz_k) if np.isfinite(narrow_nnz_k) else np.nan,
+                        "narrow_offdiag_density_k": float(narrow_offdiag_density_k) if np.isfinite(narrow_offdiag_density_k) else np.nan,
+                        "narrow_method": narrow_method,
+                        "elapsed_sec": float(time.time() - step_t0),
+                        "status": status,
+                    }
+                )
+                task.result(
+                    trait=str(trait),
+                    obs=int(used_obs),
+                    lines=int(used_lines),
+                    H2=(float(hsqr) if np.isfinite(hsqr) else None),
+                    h2=(float(h2_narrow) if np.isfinite(h2_narrow) else None),
+                    time_s=max(0.0, float(time.time() - step_t0)),
+                    rss_bytes=_sample_rss(),
+                )
+                task.__exit__(None, None, None)
+            except KeyboardInterrupt as kbi:
+                task.__exit__(type(kbi), kbi, kbi.__traceback__)
+                raise
+            except Exception as exc:
+                failed_traits += 1
+                logger.exception(f"Trait {trait}: REML failed: {exc}")
+                task.result(
+                    trait=str(trait),
+                    obs=None,
+                    lines=None,
+                    H2=None,
+                    h2=None,
+                    time_s=max(0.0, float(time.time() - step_t0)),
+                    rss_bytes=_sample_rss(),
+                )
+                task.__exit__(type(exc), exc, exc.__traceback__)
+                blue_out[trait] = np.nan
+                blup_out[trait] = np.nan
+                if gblup_out is not None:
+                    gblup_out[trait] = np.nan
+                summary_rows.append(
+                    {
+                        "trait": trait,
+                        "used_obs": np.nan,
+                        "used_lines": np.nan,
                         "total_obs": n_obs_total,
                         "total_lines": n_lines_total,
                         "env_fixed_label": env_fixed_label,
@@ -3484,681 +4216,54 @@ def main(argv: list[str] | None = None) -> None:
                         "narrow_grm_mean_diag": np.nan,
                         "narrow_nnz_k": np.nan,
                         "narrow_offdiag_density_k": np.nan,
-                        "narrow_method": "skipped",
+                        "narrow_method": "failed",
                         "elapsed_sec": float(time.time() - step_t0),
-                        "status": "skipped_too_few_observations",
-                    }
-                )
-                continue
-
-            source_cols = [
-                source
-                for specs in (fixed_specs, random_specs, gxe_specs, gxc_specs)
-                for spec in specs
-                for source in spec.sources
-            ]
-            sub_cols = _unique_preserve([line_col, trait, *source_cols])
-            sub = df.loc[mask, sub_cols].copy()
-            y = pd.to_numeric(sub[trait], errors="coerce").to_numpy(dtype=float).reshape(-1, 1)
-            line_ids_sub = sub[line_col].astype("string").fillna("NA").astype(str)
-
-            compiled = _compile_model_terms(
-                sub,
-                line_col=line_col,
-                fixed_specs=fixed_specs,
-                random_specs=random_specs,
-                gxe_specs=gxe_specs,
-                gxc_specs=gxc_specs,
-            )
-            gxe_env_infos = _build_gxe_environment_infos(
-                sub,
-                line_col=line_col,
-                gxe_specs=gxe_specs,
-            )
-            if gxe_env_infos:
-                logger.info(
-                    "Trait %s: GxE environment metadata: %s",
-                    trait,
-                    "; ".join(
-                        f"{info.label}(levels={info.n_levels}, h_env={_fmt_metric(info.h_env)}, "
-                        f"cell_n={info.min_cell_n}-{info.max_cell_n})"
-                        for info in gxe_env_infos
-                    ),
-                )
-                if _gxe_terms_are_unreplicated(gxe_env_infos):
-                    logger.warning(
-                        "Trait %s: all requested GxE terms have one observation per line×environment cell; "
-                        "GxE and residual are not separately identifiable. Stage-1 BLUE will use a sparse WLS "
-                        "path with their combined observation noise.",
-                        trait,
-                    )
-                elif any(int(info.max_cell_n) <= 1 for info in gxe_env_infos):
-                    logger.warning(
-                        "Trait %s: GxE terms have mixed replication; the unreplicated terms cannot be separated "
-                        "from residual, so the exact high-dimensional stage-1 random design is retained for the "
-                        "replicated terms. Consider fitting those GxE terms separately if this is slow.",
-                        trait,
-                    )
-            x_broad = compiled.fixed_matrix
-            line_z = compiled.line_z
-            z_list = [line_z, *compiled.random_matrices]
-            z_names = [line_col, *compiled.random_names]
-
-            broad_model = BLUP(
-                y=y,
-                X=x_broad,
-                Z=z_list if len(z_list) > 0 else None,
-                maxiter=int(args.maxiter),
-                progress=False,
-            )
-
-            hsqr = np.nan
-            pve_line = np.nan
-            lbd = np.nan
-            vg = np.nan
-            vge = 0.0
-            ve = np.nan
-            pve_e = np.nan
-            h_env = 1.0
-            h_plot = 1.0
-            r_eff = 1.0
-            status = "ok"
-            random_variances: OrderedDict[str, float] = OrderedDict()
-            single_obs_per_line = bool(int(line_ids_sub.shape[0]) == int(line_ids_sub.nunique(dropna=False)))
-            line_idx = z_names.index(line_col) if line_col in z_names else -1
-            gxe_labels = {f"{line_col}×{spec.label}" for spec in gxe_specs}
-            gxe_indices = [
-                idx for idx, name in enumerate(z_names) if name in gxe_labels
-            ]
-            gxe_variance_terms: list[tuple[_GxeEnvironmentInfo, float]] = []
-            gxe_adjusted = 0.0
-            if getattr(broad_model, "var", None) is not None and len(z_names) > 0:
-                var_all = np.asarray(broad_model.var, dtype=float).reshape(-1)
-                if var_all.size >= (len(z_names) + 1):
-                    rand_var = var_all[: len(z_names)]
-                    ve = float(var_all[-1])
-                    for term_name, term_var in zip(z_names, rand_var):
-                        random_variances[str(term_name)] = float(term_var)
-                        logger.info(
-                            "Trait %s: random variance [%s] = %s",
-                            trait,
-                            term_name,
-                            _fmt_metric(term_var),
-                        )
-                        if np.isfinite(term_var) and float(term_var) <= 1e-9:
-                            logger.warning(
-                                "Trait %s: variance component [%s] is at/near the non-negative boundary (%s).",
-                                trait,
-                                term_name,
-                                _fmt_metric(term_var),
-                            )
-                    logger.info(
-                        "Trait %s: residual variance = %s",
-                        trait,
-                        _fmt_metric(ve),
-                    )
-                    if np.isfinite(ve) and float(ve) <= 1e-9:
-                        logger.warning(
-                            "Trait %s: residual variance is at/near the non-negative boundary (%s).",
-                            trait,
-                            _fmt_metric(ve),
-                        )
-                    total_var = float(np.sum(rand_var) + ve)
-                    vg = float(rand_var[line_idx]) if line_idx >= 0 else np.nan
-                    vge = float(np.sum(rand_var[gxe_indices])) if gxe_indices else 0.0
-                    info_by_label = {info.label: info for info in gxe_env_infos}
-                    for spec in gxe_specs:
-                        term_name = f"{line_col}×{spec.label}"
-                        if term_name not in z_names:
-                            continue
-                        info = info_by_label.get(spec.label)
-                        if info is None:
-                            continue
-                        term_idx = z_names.index(term_name)
-                        gxe_variance_terms.append((info, float(rand_var[term_idx])))
-                    gxe_adjusted, effective_gxe_h_env = _adjust_gxe_variance_components(
-                        gxe_variance_terms
-                    )
-                    if gxe_variance_terms:
-                        logger.info(
-                            "Trait %s: GxE variance correction = %s (raw=%s, effective h_env=%s)",
-                            trait,
-                            _fmt_metric(gxe_adjusted),
-                            _fmt_metric(vge),
-                            _fmt_metric(effective_gxe_h_env),
-                        )
-                    if total_var > 0.0 and line_idx >= 0:
-                        pve_line = float(rand_var[line_idx] / total_var)
-                        pve_e = float(ve / total_var)
-                    lbd = (
-                        float(ve / vg)
-                        if np.isfinite(ve) and np.isfinite(vg) and vg > 0.0
-                        else np.nan
-                    )
-                    h_env, h_plot, r_eff = _effective_env_plot_counts(
-                        line_ids_sub,
-                        sub,
-                        env_cols,
-                        [],
-                    )
-                    if gxe_variance_terms:
-                        h_env = float(effective_gxe_h_env)
-                        r_eff = max(1.0, float(h_plot / h_env))
-                    denom = vg + gxe_adjusted + (ve / h_plot)
-                    if np.isfinite(vg) and np.isfinite(denom) and denom > 0.0:
-                        hsqr = float(vg / denom)
-
-            if single_obs_per_line and z_names == [line_col]:
-                hsqr = np.nan
-                pve_line = np.nan
-                lbd = np.nan
-                vg = np.nan
-                status = "warning_single_obs_nonidentifiable_h2"
-                logger.warning(
-                    f"Trait {trait}: only one observation per line and no ENV/random replication; broad-sense H2 is non-identifiable."
-                )
-
-            blup_map = _line_level_blup_from_broad_model(
-                broad_model,
-                sub,
-                line_col=line_col,
-                line_z=line_z,
-                line_term_idx=line_idx,
-            )
-            blup_out[trait] = (
-                blup_out[line_col]
-                .astype(str)
-                .map(blup_map)
-                .to_numpy(dtype=float)
-            )
-
-            stage1_blue = _fit_stage1_blue(
-                y_obs=y.reshape(-1),
-                sub=sub,
-                line_col=line_col,
-                trait=trait,
-                gxe_var=vge,
-                gxe_variance_terms=gxe_variance_terms,
-                resid_var=ve,
-                maxiter=int(args.maxiter),
-                logger=logger,
-                compiled=compiled,
-                random_variances=dict(random_variances),
-            )
-            if stage1_blue.solver != "generic":
-                logger.info(
-                    "Trait %s: stage-1 BLUE solver = %s",
-                    trait,
-                    stage1_blue.solver,
-                )
-            blue_map = {
-                str(sid): float(val)
-                for sid, val in zip(stage1_blue.sample_ids, stage1_blue.values)
-            }
-            blue_out[trait] = (
-                blue_out[line_col]
-                .astype(str)
-                .map(blue_map)
-                .to_numpy(dtype=float)
-            )
-
-            h2_narrow = np.nan
-            h2_narrow_vc_ratio_raw = np.nan
-            va_joint = np.nan
-            vresidual_joint = np.nan
-            noise_mean_joint = np.nan
-            missing_grm = np.nan
-            narrow_lambda = np.nan
-            narrow_sigma_g2 = np.nan
-            narrow_sigma_e2 = np.nan
-            narrow_grm_mean_diag = np.nan
-            narrow_nnz_k = np.nan
-            narrow_offdiag_density_k = np.nan
-            narrow_method = "none"
-            blue_n = int(len(stage1_blue.sample_ids))
-            if grm_ctx is not None or sparse_grm_ctx is not None:
-                blue_trait_df = pd.DataFrame(
-                    {
-                        line_col: np.asarray(stage1_blue.sample_ids, dtype=object),
-                        trait: np.asarray(stage1_blue.values, dtype=float),
+                        "status": f"failed:{type(exc).__name__}",
                     }
                 )
 
-                sid_series = blue_trait_df[line_col].astype(str)
-                kinship_index = grm_ctx.index if grm_ctx is not None else sparse_grm_ctx.index
-                keep_mask = sid_series.isin(set(kinship_index.keys()))
-                missing_grm = int((~keep_mask).sum())
-                if missing_grm > 0:
-                    logger.warning(
-                        f"Trait {trait}: dropped {missing_grm} BLUE lines absent from kinship input."
-                    )
-                if int(keep_mask.sum()) > 2:
-                    kept = blue_trait_df.loc[keep_mask].reset_index(drop=True)
-                    kept_ids = kept[line_col].astype(str).tolist()
-                    x_stage2 = None
-                    if stage1_blue.noise_diag is not None:
-                        blue_noise_map = {
-                            str(sid): float(value)
-                            for sid, value in zip(
-                                stage1_blue.sample_ids,
-                                np.asarray(stage1_blue.noise_diag, dtype=float),
-                            )
-                        }
-                        noise_diag = np.asarray(
-                            [blue_noise_map.get(sid, np.nan) for sid in kept_ids],
-                            dtype=float,
-                        )
-                        if not np.all(np.isfinite(noise_diag) & (noise_diag >= 0.0)):
-                            logger.warning(
-                                f"Trait {trait}: BLUE covariance diagonal was incomplete; using conservative line-level fallback for invalid entries."
-                            )
-                            fallback_noise = (
-                                _line_level_noise_diag_gxe(
-                                    sub,
-                                    line_col=line_col,
-                                    line_ids=kept_ids,
-                                    gxe_terms=_gxe_specs_with_variances(
-                                        gxe_specs,
-                                        gxe_variance_terms,
-                                    ),
-                                    resid_var=ve,
-                                )
-                                if gxe_variance_terms
-                                else _line_level_noise_diag(
-                                    sub,
-                                    line_col=line_col,
-                                    env_cols=env_cols,
-                                    line_ids=kept_ids,
-                                    vge=vge,
-                                    ve=ve,
-                                )
-                            )
-                            noise_diag = np.where(
-                                np.isfinite(noise_diag) & (noise_diag >= 0.0),
-                                noise_diag,
-                                fallback_noise,
-                            )
-                    else:
-                        noise_diag = (
-                            _line_level_noise_diag_gxe(
-                                sub,
-                                line_col=line_col,
-                                line_ids=kept_ids,
-                                gxe_terms=_gxe_specs_with_variances(
-                                    gxe_specs,
-                                    gxe_variance_terms,
-                                ),
-                                resid_var=ve,
-                            )
-                            if gxe_variance_terms
-                            else _line_level_noise_diag(
-                                sub,
-                                line_col=line_col,
-                                env_cols=env_cols,
-                                line_ids=kept_ids,
-                                vge=vge,
-                                ve=ve,
-                            )
-                        )
-                    try:
-                        noise_mean_joint = float(np.mean(noise_diag)) if noise_diag.size > 0 else np.nan
-                        if noise_diag.size > 0 and np.all(np.isfinite(noise_diag) & (noise_diag >= 0.0)):
-                            logger.info(
-                                "Trait %s: stage1 BLUE uncertainty diag min=%s | median=%s | mean=%s | max=%s",
-                                trait,
-                                _fmt_metric(np.min(noise_diag)),
-                                _fmt_metric(np.median(noise_diag)),
-                                _fmt_metric(np.mean(noise_diag)),
-                                _fmt_metric(np.max(noise_diag)),
-                            )
-                        if grm_ctx is not None:
-                            grm_idx = [grm_ctx.index[sid] for sid in kept_ids]
-                            kinship = grm_ctx.matrix[np.ix_(grm_idx, grm_idx)]
-                            exact_observation_path = not (
-                                compiled.random_specs
-                                or compiled.gxe_specs
-                                or compiled.gxc_specs
-                            )
-                            if exact_observation_path:
-                                kept_set = set(kept_ids)
-                                observation_ids = (
-                                    sub[line_col]
-                                    .astype("string")
-                                    .fillna("NA")
-                                    .astype(str)
-                                )
-                                observation_mask = observation_ids.isin(kept_set).to_numpy()
-                                observation_fixed = (
-                                    None
-                                    if compiled.fixed_matrix is None
-                                    else np.asarray(compiled.fixed_matrix, dtype=float)[
-                                        observation_mask, :
-                                    ]
-                                )
-                                joint_state = _fit_dense_observation_reml(
-                                    y.reshape(-1)[observation_mask],
-                                    observation_ids.loc[observation_mask].to_numpy(dtype=object),
-                                    sample_ids=kept_ids,
-                                    kinship=kinship,
-                                    x_fixed=observation_fixed,
-                                    maxiter=int(args.maxiter),
-                                    initial_va=vg,
-                                    initial_ve=ve,
-                                )
-                                narrow_method = "exact_dense_observation_reml"
-                                logger.info(
-                                    "Trait %s: exact dense observation-level REML residual variance = %s",
-                                    trait,
-                                    _fmt_metric(joint_state.observation_residual),
-                                )
-                                narrow_sigma_g2 = float(joint_state.va)
-                                narrow_sigma_e2 = float(joint_state.observation_residual)
-                                narrow_lambda = (
-                                    float(narrow_sigma_e2 / narrow_sigma_g2)
-                                    if narrow_sigma_g2 > 0.0
-                                    else np.nan
-                                )
-                                narrow_grm_mean_diag = float(np.mean(np.diag(kinship)))
-                            else:
-                                joint_state = _fit_dense_narrow_corrected(
-                                    kept[trait].to_numpy(dtype=float),
-                                    kinship=kinship,
-                                    noise_diag=noise_diag,
-                                    x_fixed=x_stage2,
-                                    maxiter=int(args.maxiter),
-                                )
-                                narrow_method = "joint_dense_corrected_reml"
-                            va_joint = float(joint_state.va)
-                            vresidual_joint = float(joint_state.vresidual)
-                            noise_mean_joint = float(joint_state.noise_mean)
-                            h2_narrow = float(joint_state.h2_raw)
-                            latent_denom = float(joint_state.va + joint_state.vresidual)
-                            h2_narrow_vc_ratio_raw = (
-                                float(joint_state.va / latent_denom)
-                                if latent_denom > 0.0
-                                else np.nan
-                            )
-                            if va_joint <= 1e-9 or (
-                                not exact_observation_path and vresidual_joint <= 1e-9
-                            ):
-                                logger.warning(
-                                    "Trait %s: dense variance component is at/near the non-negative boundary (Va=%s, Vresidual=%s).",
-                                    trait,
-                                    _fmt_metric(va_joint),
-                                    _fmt_metric(vresidual_joint),
-                                )
-                            if np.isfinite(hsqr) and np.isfinite(h2_narrow) and (h2_narrow > hsqr * 1.02):
-                                logger.warning(
-                                    f"Trait {trait}: corrected narrow h2 ({h2_narrow:.6g}) exceeds broad H2 ({hsqr:.6g}); broad and narrow estimators are on different effective scales."
-                                )
-                            g_map = {
-                                kept_ids[i]: float(joint_state.add_blup[i])
-                                for i in range(len(kept_ids))
-                            }
-                            assert gblup_out is not None
-                            gblup_out[trait] = (
-                                gblup_out[line_col]
-                                .astype(str)
-                                .map(g_map)
-                                .to_numpy(dtype=float)
-                            )
-                        else:
-                            sparse_idx = np.ascontiguousarray(
-                                np.asarray([sparse_grm_ctx.index[sid] for sid in kept_ids], dtype=np.int64),
-                                dtype=np.int64,
-                            )
-                            sparse_null = _fit_sparse_narrow_corrected(
-                                jxgrm_path=str(sparse_grm_ctx.path),
-                                sample_idx=sparse_idx,
-                                y_vec=kept[trait].to_numpy(dtype=float),
-                                x_cov=x_stage2,
-                                noise_diag=noise_diag,
-                                objective_mode=str(args.grm_sparse_mode),
-                                threads=int(args.thread),
-                            )
-                            h2_narrow = float(sparse_null.get("pve", float("nan")))
-                            h2_narrow_vc_ratio_raw = float(
-                                sparse_null.get(
-                                    "pve_vc_ratio_raw",
-                                    sparse_null.get("pve", float("nan")),
-                                )
-                            )
-                            narrow_lambda = float(sparse_null.get("lambda", float("nan")))
-                            narrow_sigma_g2 = float(sparse_null.get("sigma_g2", float("nan")))
-                            narrow_sigma_e2 = float(sparse_null.get("sigma_e2", float("nan")))
-                            if (
-                                (np.isfinite(narrow_sigma_g2) and narrow_sigma_g2 <= 1e-9)
-                                or (np.isfinite(narrow_sigma_e2) and narrow_sigma_e2 <= 1e-9)
-                            ):
-                                logger.warning(
-                                    "Trait %s: sparse variance component is at/near the non-negative boundary (sigma_g2=%s, sigma_e2=%s).",
-                                    trait,
-                                    _fmt_metric(narrow_sigma_g2),
-                                    _fmt_metric(narrow_sigma_e2),
-                                )
-                            narrow_grm_mean_diag = float(
-                                sparse_null.get(
-                                    "grm_mean_diag",
-                                    sparse_null.get("mean_diag_k", float("nan")),
-                                )
-                            )
-                            narrow_nnz_k = float(sparse_null.get("nnz_k", float("nan")))
-                            narrow_offdiag_density_k = float(sparse_null.get("offdiag_density_k", float("nan")))
-                            narrow_method = (
-                                "blue_corrected_sparse_reml_fastgwa"
-                                if str(args.grm_sparse_mode) == "fastgwa"
-                                else "blue_corrected_sparse_reml"
-                            )
-                            noise_mean_joint = float(
-                                sparse_null.get("stage1_noise_mean", noise_mean_joint)
-                            )
-                            if np.isfinite(hsqr) and np.isfinite(h2_narrow) and (h2_narrow > hsqr * 1.02):
-                                logger.warning(
-                                    f"Trait {trait}: corrected sparse narrow h2 ({h2_narrow:.6g}) exceeds broad H2 ({hsqr:.6g}); broad and narrow estimators are on different effective scales."
-                                )
-                            if gblup_out is not None:
-                                sparse_g = _sparse_additive_blup_from_subset(
-                                    jxgrm_path=str(sparse_grm_ctx.path),
-                                    sample_idx=sparse_idx,
-                                    y_vec=kept[trait].to_numpy(dtype=float),
-                                    noise_diag=noise_diag,
-                                    sigma_g2=narrow_sigma_g2,
-                                    sigma_e2=narrow_sigma_e2,
-                                    x_cov=x_stage2,
-                                )
-                                sparse_g_map = {
-                                    kept_ids[i]: float(sparse_g[i])
-                                    for i in range(len(kept_ids))
-                                }
-                                gblup_out[trait] = (
-                                    gblup_out[line_col]
-                                    .astype(str)
-                                    .map(sparse_g_map)
-                                    .to_numpy(dtype=float)
-                                )
-                    except Exception as narrow_exc:
-                        if grm_ctx is not None:
-                            logger.warning(
-                                f"Trait {trait}: corrected dense narrow REML failed ({type(narrow_exc).__name__}: {narrow_exc}); narrow-sense h2 skipped."
-                            )
-                            narrow_method = "failed_corrected_dense_reml"
-                        else:
-                            logger.warning(
-                                f"Trait {trait}: corrected Sparse REML failed ({type(narrow_exc).__name__}: {narrow_exc}); narrow-sense h2 skipped."
-                            )
-                            narrow_method = "failed_corrected_sparse_reml"
-                else:
-                    logger.warning(
-                        f"Trait {trait}: too few lines overlap with kinship input after filtering; narrow-sense h2 skipped."
-                    )
-                    narrow_method = "skipped_grm_overlap" if grm_ctx is not None else "skipped_sparse_grm_overlap"
+        out_blue = f"{outprefix}.blue.txt"
+        out_blup = f"{outprefix}.blup.txt"
+        out_summary = f"{outprefix}.reml.summary.tsv"
+        blue_out.to_csv(out_blue, sep="\t", index=False)
+        blup_out.to_csv(out_blup, sep="\t", index=False)
+        reporter.artifacts.add(out_blue, "BLUE table")
+        reporter.artifacts.add(out_blup, "BLUP table")
+        if gblup_out is not None:
+            out_gblup = f"{outprefix}.gblup.txt"
+            gblup_out.to_csv(out_gblup, sep="\t", index=False)
+            reporter.artifacts.add(out_gblup, "GBLUP table")
+        summary_df = pd.DataFrame(summary_rows)
+        summary_df.to_csv(out_summary, sep="\t", index=False)
+        reporter.artifacts.add(out_summary, "Summary table")
 
-            # logger.info("-" * 72)
-            # logger.info(
-            #     f"{success_symbol()} Trait={trait} | obs={used_obs} | lines={used_lines} | H2={_fmt_metric(hsqr)} | h2={_fmt_metric(h2_narrow)} | method={narrow_method} | elapsed={format_elapsed(time.time() - step_t0)}"
-            # )
-            if np.isfinite(h2_narrow):
-                logger.info(
-                    f"  narrow(h2)={_fmt_metric(h2_narrow)}"
-                )
-            if np.isfinite(h2_narrow_vc_ratio_raw) and np.isfinite(h2_narrow):
-                logger.info(
-                    "  narrow(latent_vc_ratio_raw)=%s%s",
-                    _fmt_metric(h2_narrow_vc_ratio_raw),
-                    (
-                        f" | grm_mean_diag={_fmt_metric(narrow_grm_mean_diag)}"
-                        if np.isfinite(narrow_grm_mean_diag)
-                        else ""
-                    ),
-                )
-            if np.isfinite(narrow_grm_mean_diag) or np.isfinite(narrow_sigma_g2) or np.isfinite(narrow_sigma_e2):
-                logger.info(
-                    "  sparse lambda=%s | sigma_g2=%s | sigma_e2=%s | h2=%s | nnz(K)=%s | offdiag_density=%s",
-                    _fmt_metric(narrow_lambda),
-                    _fmt_metric(narrow_sigma_g2),
-                    _fmt_metric(narrow_sigma_e2),
-                    _fmt_metric(h2_narrow),
-                    _fmt_metric(narrow_nnz_k),
-                    _fmt_metric(narrow_offdiag_density_k),
-                )
-            if np.isfinite(noise_mean_joint) and sparse_grm_ctx is not None:
-                logger.info(
-                    "  sparse stage1_noise_mean=%s | corrected phenotype-scale h2=%s",
-                    _fmt_metric(noise_mean_joint),
-                    _fmt_metric(h2_narrow),
-                )
-            if np.isfinite(va_joint):
-                if narrow_method == "exact_dense_observation_reml":
-                    logger.info(
-                        "  exact dense additive=%s | observation residual=%s | line-mean noise=%s",
-                        _fmt_metric(va_joint),
-                        _fmt_metric(
-                            getattr(joint_state, "observation_residual", np.nan)
-                        ),
-                        _fmt_metric(noise_mean_joint),
-                    )
-                else:
-                    logger.info(
-                        f"  joint additive={_fmt_metric(va_joint)} | joint residual={_fmt_metric(vresidual_joint)} | joint noise_mean={_fmt_metric(noise_mean_joint)}"
-                    )
-
-            summary_rows.append(
-                {
-                    "trait": trait,
-                    "used_obs": used_obs,
-                    "used_lines": used_lines,
-                    "total_obs": n_obs_total,
-                    "total_lines": n_lines_total,
-                    "env_fixed_label": env_fixed_label,
-                    "random_label": random_label,
-                    "hsqr": float(hsqr) if np.isfinite(hsqr) else np.nan,
-                    "h2_narrow": float(h2_narrow) if np.isfinite(h2_narrow) else np.nan,
-                    "h2_narrow_vc_ratio_raw": (
-                        float(h2_narrow_vc_ratio_raw)
-                        if np.isfinite(h2_narrow_vc_ratio_raw)
-                        else np.nan
-                    ),
-                    "va_joint": float(va_joint) if np.isfinite(va_joint) else np.nan,
-                    # Renamed from the historical ``vline_joint`` field; the estimate is unchanged.
-                    "vresidual_joint": float(vresidual_joint) if np.isfinite(vresidual_joint) else np.nan,
-                    "noise_mean_joint": float(noise_mean_joint) if np.isfinite(noise_mean_joint) else np.nan,
-                    "pve": float(pve_line) if np.isfinite(pve_line) else np.nan,
-                    "lambda": float(lbd) if np.isfinite(lbd) else np.nan,
-                    "vg": float(vg) if np.isfinite(vg) else np.nan,
-                    "vge": float(vge) if np.isfinite(vge) else np.nan,
-                    "ve": float(ve) if np.isfinite(ve) else np.nan,
-                    "h_env": float(h_env),
-                    "h_plot": float(h_plot),
-                    "r": float(r_eff),
-                    "blue_n": float(blue_n),
-                    "missing_grm": float(missing_grm) if np.isfinite(missing_grm) else np.nan,
-                    "narrow_lambda": float(narrow_lambda) if np.isfinite(narrow_lambda) else np.nan,
-                    "narrow_sigma_g2": float(narrow_sigma_g2) if np.isfinite(narrow_sigma_g2) else np.nan,
-                    "narrow_sigma_e2": float(narrow_sigma_e2) if np.isfinite(narrow_sigma_e2) else np.nan,
-                    "narrow_grm_mean_diag": (
-                        float(narrow_grm_mean_diag)
-                        if np.isfinite(narrow_grm_mean_diag)
-                        else np.nan
-                    ),
-                    "narrow_nnz_k": float(narrow_nnz_k) if np.isfinite(narrow_nnz_k) else np.nan,
-                    "narrow_offdiag_density_k": float(narrow_offdiag_density_k) if np.isfinite(narrow_offdiag_density_k) else np.nan,
-                    "narrow_method": narrow_method,
-                    "elapsed_sec": float(time.time() - step_t0),
-                    "status": status,
-                }
-            )
-        except Exception as exc:
-            logger.exception(f"Trait {trait}: REML failed: {exc}")
-            blue_out[trait] = np.nan
-            blup_out[trait] = np.nan
-            if gblup_out is not None:
-                gblup_out[trait] = np.nan
-            summary_rows.append(
-                {
-                    "trait": trait,
-                    "used_obs": np.nan,
-                    "used_lines": np.nan,
-                    "total_obs": n_obs_total,
-                    "total_lines": n_lines_total,
-                    "env_fixed_label": env_fixed_label,
-                    "random_label": random_label,
-                    "hsqr": np.nan,
-                    "h2_narrow": np.nan,
-                    "h2_narrow_vc_ratio_raw": np.nan,
-                    "va_joint": np.nan,
-                    "vresidual_joint": np.nan,
-                    "noise_mean_joint": np.nan,
-                    "pve": np.nan,
-                    "lambda": np.nan,
-                    "vg": np.nan,
-                    "vge": np.nan,
-                    "ve": np.nan,
-                    "h_env": np.nan,
-                    "h_plot": np.nan,
-                    "blue_n": np.nan,
-                    "missing_grm": np.nan,
-                    "narrow_lambda": np.nan,
-                    "narrow_sigma_g2": np.nan,
-                    "narrow_sigma_e2": np.nan,
-                    "narrow_grm_mean_diag": np.nan,
-                    "narrow_nnz_k": np.nan,
-                    "narrow_offdiag_density_k": np.nan,
-                    "narrow_method": "failed",
-                    "elapsed_sec": float(time.time() - step_t0),
-                    "status": f"failed:{type(exc).__name__}",
-                }
-            )
-
-    out_blue = f"{outprefix}.blue.txt"
-    out_blup = f"{outprefix}.blup.txt"
-    out_summary = f"{outprefix}.reml.summary.tsv"
-    blue_out.to_csv(out_blue, sep="\t", index=False)
-    blup_out.to_csv(out_blup, sep="\t", index=False)
-    if gblup_out is not None:
-        out_gblup = f"{outprefix}.gblup.txt"
-        gblup_out.to_csv(out_gblup, sep="\t", index=False)
-    summary_df = pd.DataFrame(summary_rows)
-    summary_df.to_csv(out_summary, sep="\t", index=False)
-
-    summary_console = _render_summary_table(summary_rows, log_style=False)
-    summary_log = _render_summary_table(summary_rows, log_style=True)
-    # if summary_console != "":
-    #     print(summary_console)
-    if summary_log != "":
-        logger.info(summary_log)
-    # logger.info("=" * 60)
-    log_success(logger, f"BLUE table saved: {format_path_for_display(out_blue)}")
-    log_success(logger, f"BLUP table saved: {format_path_for_display(out_blup)}")
-    if gblup_out is not None:
-        log_success(logger, f"GBLUP table saved: {format_path_for_display(f'{outprefix}.gblup.txt')}")
-    log_success(logger, f"Summary table saved: {format_path_for_display(out_summary)}")
-    lt = time.localtime()
-    log_success(
-        logger,
-        f"\nFinished. Total wall time: {max(time.time() - t0, 0.0):.2f} seconds\n"
-        f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
-        f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}",
-    )
+        summary_log = _render_summary_table(summary_rows, log_style=True)
+        if summary_log != "":
+            logger.info(summary_log)
+        run_status = "SUCCESS" if failed_traits == 0 else ("FAILED" if failed_traits >= len(trait_cols) else "PARTIAL_FAILURE")
+        reporter.finish(
+            status=run_status,
+            extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
+        )
+        if run_status == "FAILED":
+            raise SystemExit(1)
+    except KeyboardInterrupt:
+        reporter.finish(
+            status="CANCELLED",
+            error="Interrupted by user (Ctrl+C).",
+            extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
+        )
+        raise
+    except SystemExit:
+        raise
+    except Exception as exc:
+        logger.exception(f"REML failed: {exc}")
+        reporter.finish(
+            status="FAILED",
+            error=str(exc),
+            extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
+        )
+        raise
 
 
 if __name__ == "__main__":
@@ -4168,7 +4273,5 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         force_exit(130, "Interrupted by user (Ctrl+C).")
-    except Exception as exc:
-        print_failure("REML ...Failed")
-        print(f"Error: {exc}")
+    except Exception:
         raise

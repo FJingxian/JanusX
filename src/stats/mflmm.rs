@@ -62,8 +62,15 @@ struct LoroRegion {
     panel_end: usize,
 }
 
+/// Default sample-size threshold separating exact REML variance-component
+/// estimation (`N <= 15,000`, aligned with GS BLUP / SparseLMM / GWAS PCA)
+/// from large-N RHE-reg (`N > 15,000`).
+const MFLMM_DEFAULT_EXACT_VC_MAX_N: usize = 15_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MflmmVcMethod {
+    GrmReml,
+    PanelExactReml,
     RheReg,
     RheRegRemlGuard,
     MatrixFreeReml,
@@ -74,6 +81,8 @@ impl MflmmVcMethod {
     #[inline]
     fn as_str(self) -> &'static str {
         match self {
+            Self::GrmReml => "grm_reml",
+            Self::PanelExactReml => "panel_exact_reml",
             Self::RheReg => "rhe_reg",
             Self::RheRegRemlGuard => "rhe_reg+mf_reml",
             Self::MatrixFreeReml => "matrix_free_reml",
@@ -82,16 +91,127 @@ impl MflmmVcMethod {
     }
 }
 
-fn mflmm_vc_method_from_env() -> MflmmVcMethod {
+fn mflmm_vc_method_from_env() -> Option<MflmmVcMethod> {
     match std::env::var("JANUSX_MFLMM_VC_METHOD")
         .ok()
         .map(|s| s.trim().to_ascii_lowercase())
         .as_deref()
     {
-        Some("spectral_reml" | "spectral" | "reml_spectral") => MflmmVcMethod::SpectralReml,
-        Some("matrix_free_reml" | "mf_reml" | "reml") => MflmmVcMethod::MatrixFreeReml,
-        _ => MflmmVcMethod::RheReg,
+        Some("spectral_reml" | "spectral" | "reml_spectral") => Some(MflmmVcMethod::SpectralReml),
+        Some("matrix_free_reml" | "mf_reml" | "reml") => Some(MflmmVcMethod::MatrixFreeReml),
+        Some("panel_exact_reml" | "exact_reml" | "panel_reml") => {
+            Some(MflmmVcMethod::PanelExactReml)
+        }
+        Some("rhe_reg" | "rhe") => Some(MflmmVcMethod::RheReg),
+        _ => None,
     }
+}
+
+fn mflmm_exact_vc_max_n() -> usize {
+    std::env::var("JANUSX_MFLMM_EXACT_VC_MAX_N")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(MFLMM_DEFAULT_EXACT_VC_MAX_N)
+}
+
+fn mflmm_exact_vc_max_mb_override_bytes() -> Option<u64> {
+    std::env::var("JANUSX_MFLMM_EXACT_VC_MAX_MB")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&mb| mb > 0)
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+}
+
+/// Estimate peak host RAM required for dense `n x n` symmetric EVD.
+/// - `DSYEVR`: input matrix + eigenvectors + ~1*n^2 workspace (~3 * n^2 * f64)
+/// - `DSYEVD` (default): input matrix + eigenvectors + ~2*n^2 workspace (~4 * n^2 * f64)
+fn mflmm_exact_vc_peak_bytes(n: usize) -> u64 {
+    let driver_env = std::env::var("JX_EIGH_DRIVER")
+        .or_else(|_| std::env::var("JX_GWAS_EIGH_DRIVER"))
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase());
+    let mult: u64 = match driver_env.as_deref() {
+        Some("dsyevr" | "syevr" | "evr") => 3,
+        _ => 4,
+    };
+    (n as u64)
+        .saturating_mul(n as u64)
+        .saturating_mul(std::mem::size_of::<f64>() as u64)
+        .saturating_mul(mult)
+}
+
+/// Combine host virtual memory, process `-ram-limit`, and cgroup limits into a single
+/// remaining host RAM budget in bytes, strictly distinguishing `Some(0)` (exhausted) from
+/// `None` (undetectable).
+fn mflmm_combine_host_budget_bytes(
+    total: u64,
+    avail: u64,
+    rss: u64,
+    ram_limit: Option<u64>,
+    cg_limit: u64,
+    cg_current: u64,
+) -> Option<u64> {
+    let mut effective = if avail > 0 {
+        Some(avail)
+    } else if total > 0 {
+        Some(0)
+    } else {
+        None
+    };
+    if let Some(limit) = ram_limit.filter(|&v| v > 0) {
+        let limit_avail = limit.saturating_sub(rss);
+        effective = Some(match effective {
+            Some(cur) => cur.min(limit_avail),
+            None => limit_avail,
+        });
+    }
+    if cg_limit > 0 {
+        let cg_avail = cg_limit.saturating_sub(cg_current);
+        effective = Some(match effective {
+            Some(cur) => cur.min(cg_avail),
+            None => cg_avail,
+        });
+    }
+    effective
+}
+
+/// Effective remaining host RAM budget in bytes, combining OS available RAM,
+/// `-mem-limit` (`JX_RAM_LIMIT_BYTES - rss`), and cgroup limits.
+fn mflmm_effective_host_budget_bytes() -> Option<u64> {
+    let (total, avail) = crate::sysinfo::sysinfo_virtual_memory_bytes();
+    let (rss, _vms) = crate::sysinfo::sysinfo_process_memory_bytes(None);
+    let ram_limit = std::env::var("JX_RAM_LIMIT_BYTES")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0);
+    let (cg_limit, cg_current) = crate::sysinfo::sysinfo_cgroup_memory_bytes();
+    mflmm_combine_host_budget_bytes(total, avail, rss, ram_limit, cg_limit, cg_current)
+}
+
+/// Returns `Ok(())` if dense exact REML EVD of size `n` fits within both explicit
+/// `JANUSX_MFLMM_EXACT_VC_MAX_MB` and 85% of live remaining host memory.
+fn mflmm_exact_vc_within_budget(n: usize) -> Result<(), String> {
+    let est = mflmm_exact_vc_peak_bytes(n);
+    if let Some(max_bytes) = mflmm_exact_vc_max_mb_override_bytes() {
+        if est > max_bytes {
+            return Err(format!(
+                "panel_exact_reml peak {:.2} GiB exceeds JANUSX_MFLMM_EXACT_VC_MAX_MB ({:.2} GiB)",
+                (est as f64) / (1024.0 * 1024.0 * 1024.0),
+                (max_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+            ));
+        }
+    }
+    if let Some(avail) = mflmm_effective_host_budget_bytes() {
+        let safe_budget = avail.saturating_mul(85) / 100;
+        if est > safe_budget {
+            return Err(format!(
+                "panel_exact_reml peak {:.2} GiB exceeds 85% of remaining RAM budget ({:.2} GiB)",
+                (est as f64) / (1024.0 * 1024.0 * 1024.0),
+                (safe_budget as f64) / (1024.0 * 1024.0 * 1024.0),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn mflmm_rhe_probes_from_env() -> usize {
@@ -112,6 +232,8 @@ pub(crate) struct MflmmSummary {
     pub vc_method: &'static str,
     pub h2_hat: f64,
     pub delta: f64,
+    pub delta_reml: f64,
+    pub delta_clamped: bool,
     pub sigma_g2: f64,
     pub sigma_e2: f64,
     pub nystrom_rank: usize,
@@ -1948,6 +2070,249 @@ fn estimate_h2_matrix_free_reml(
     Ok((h2, delta, sigma_g2, sigma_e2))
 }
 
+/// Cached restricted spectral decomposition of `P_X K_panel P_X` for a trait group,
+/// enabling multi-trait reuse of `panel_exact_reml` without rebuilding `K_panel` or EVD.
+struct PanelExactVcEvd {
+    n: usize,
+    mean_diag_k: f64,
+    mu: Vec<f64>,        // length n_eff = n - c_eff (restricted eigenvalues >= 0)
+    evecs_eff: Vec<f64>, // n_eff x n row-major: row k is restricted eigenvector k
+}
+
+/// Build the restricted spectral decomposition of `K_panel = (1 / m1) G_panel^T G_panel`
+/// using `P_X K_panel P_X - alpha Q Q^T` so covariate eigenvectors strictly separate into
+/// `evals[0..c_eff]` and restricted eigenvalues of `Q_perp^T K_panel Q_perp` occupy `evals[c_eff..n]`.
+fn build_panel_exact_vc_evd(
+    panel: &PackedPanel,
+    m1: usize,
+    n: usize,
+    q_t_f64: &[f64],
+    c_eff: usize,
+    pool: &Option<Arc<rayon::ThreadPool>>,
+) -> Result<PanelExactVcEvd, String> {
+    if m1 == 0 || n <= c_eff {
+        return Err("panel_exact_reml requires m1 > 0 and n > c_eff".to_string());
+    }
+    let mut gram_lower = vec![0.0_f64; n * n];
+    let mut tile_scratch: Vec<f32> = Vec::new();
+    let mut tile_gram_f32: Vec<f32> = Vec::new();
+    ExactRefineCholeskyCache::accumulate_panel_gram_lower_f64(
+        panel,
+        0,
+        m1,
+        n,
+        pool,
+        &mut tile_scratch,
+        &mut tile_gram_f32,
+        &mut gram_lower,
+    );
+    drop(tile_scratch);
+    drop(tile_gram_f32);
+
+    let inv_m = 1.0_f64 / (m1 as f64);
+    let mut diag_sum = 0.0_f64;
+    let mut max_diag = 0.0_f64;
+    for j in 0..n {
+        let jn = j * n;
+        let d = (gram_lower[jn + j] * inv_m).max(0.0);
+        diag_sum += d;
+        if d > max_diag {
+            max_diag = d;
+        }
+        gram_lower[jn + j] = d;
+        for i in (j + 1)..n {
+            let val = gram_lower[jn + i] * inv_m;
+            gram_lower[jn + i] = val;
+            gram_lower[i * n + j] = val;
+        }
+    }
+    let mean_diag_k = (diag_sum / (n as f64)).max(1e-12);
+
+    // Form symmetric A = P_X K_panel P_X - alpha * Q Q^T in-place.
+    // Since gram_lower is symmetric, col-major and row-major layouts are identical.
+    if c_eff > 0 {
+        let mut b_t = vec![0.0_f64; c_eff * n];
+        unsafe {
+            cblas_dgemm_dispatch(
+                CBLAS_COL_MAJOR,
+                CBLAS_NO_TRANS,
+                CBLAS_NO_TRANS,
+                n as CblasInt,
+                c_eff as CblasInt,
+                n as CblasInt,
+                1.0_f64,
+                gram_lower.as_ptr(),
+                n as CblasInt,
+                q_t_f64.as_ptr(),
+                n as CblasInt,
+                0.0_f64,
+                b_t.as_mut_ptr(),
+                n as CblasInt,
+            );
+        }
+        let mut c_mat = vec![0.0_f64; c_eff * c_eff];
+        for r in 0..c_eff {
+            let qr = &q_t_f64[r * n..(r + 1) * n];
+            for s in 0..c_eff {
+                let bs = &b_t[s * n..(s + 1) * n];
+                let mut acc = 0.0_f64;
+                for i in 0..n {
+                    acc += qr[i] * bs[i];
+                }
+                c_mat[r * c_eff + s] = acc;
+            }
+        }
+        let mut w_t = b_t;
+        for r in 0..c_eff {
+            let wr = &mut w_t[r * n..(r + 1) * n];
+            for s in 0..c_eff {
+                let coef = 0.5_f64 * c_mat[s * c_eff + r];
+                if coef != 0.0 {
+                    let qs = &q_t_f64[s * n..(s + 1) * n];
+                    for i in 0..n {
+                        wr[i] -= coef * qs[i];
+                    }
+                }
+            }
+        }
+        let alpha_shift = max_diag.max(1.0) * 1e3 + 1e6;
+        let mut apply_proj = || {
+            gram_lower.par_chunks_mut(n).enumerate().for_each(|(j, col_j)| {
+                for i in 0..n {
+                    let mut sub = 0.0_f64;
+                    for r in 0..c_eff {
+                        let rn = r * n;
+                        let qri = q_t_f64[rn + i];
+                        let qrj = q_t_f64[rn + j];
+                        sub += qri * w_t[rn + j] + w_t[rn + i] * qrj + alpha_shift * qri * qrj;
+                    }
+                    col_j[i] -= sub;
+                }
+            });
+        };
+        if let Some(ref tp) = pool {
+            tp.install(apply_proj);
+        } else {
+            apply_proj();
+        }
+    }
+
+    let (evals, evecs, _) = symmetric_eigh_f64_row_major(&gram_lower, n)?;
+    drop(gram_lower);
+
+    let n_eff = n - c_eff;
+    let mut mu = Vec::with_capacity(n_eff);
+    let mut evecs_eff = vec![0.0_f64; n_eff * n];
+    for (row_idx, k) in (c_eff..n).enumerate() {
+        mu.push(evals[k].max(0.0));
+        let dst = &mut evecs_eff[row_idx * n..(row_idx + 1) * n];
+        for i in 0..n {
+            dst[i] = evecs[i * n + k];
+        }
+    }
+    Ok(PanelExactVcEvd {
+        n,
+        mean_diag_k,
+        mu,
+        evecs_eff,
+    })
+}
+
+/// Solve exact 1D profile REML from a cached `PanelExactVcEvd`.
+/// Returns `(h2_report, delta_pcg, delta_raw, sigma_g2, sigma_e2)` where `sigma_g2`/`sigma_e2`
+/// and `delta_raw` are strictly at the REML optimum, while `delta_pcg` is clamped for PCG stability.
+fn solve_h2_from_panel_exact_vc_evd(
+    evd: &PanelExactVcEvd,
+    y_perp: &[f64],
+    df: f64,
+) -> (f64, f64, f64, f64, f64) {
+    let y_norm2: f64 = y_perp.iter().map(|&v| v * v).sum();
+    let total_var = (y_norm2 / df.max(1.0)).max(1e-12);
+    let n_eff = evd.mu.len();
+    if n_eff == 0 || !y_norm2.is_finite() || y_norm2 <= 1e-20 {
+        return (0.5, evd.mean_diag_k, evd.mean_diag_k, 0.5 * total_var, 0.5 * total_var);
+    }
+    let n = evd.n;
+    let mut y_tilde_sq = Vec::with_capacity(n_eff);
+    for k in 0..n_eff {
+        let row = &evd.evecs_eff[k * n..(k + 1) * n];
+        let mut dot = 0.0_f64;
+        for i in 0..n {
+            dot += row[i] * y_perp[i];
+        }
+        y_tilde_sq.push(dot * dot);
+    }
+
+    let eval_nll = |log10_delta: f64| -> (f64, f64) {
+        let delta = 10.0_f64.powf(log10_delta);
+        let mut log_det = 0.0_f64;
+        let mut quad = 0.0_f64;
+        for j in 0..n_eff {
+            let denom = (evd.mu[j] + delta).max(1e-15);
+            log_det += denom.ln();
+            quad += y_tilde_sq[j] / denom;
+        }
+        let quad_safe = quad.max(1e-30);
+        (log_det + df * quad_safe.ln(), quad_safe)
+    };
+
+    // 61-point global grid over log10(delta) in [-5, 5] + 50 golden-section steps.
+    let lo_bound = -5.0_f64;
+    let hi_bound = 5.0_f64;
+    const N_GRID: usize = 61;
+    let step = (hi_bound - lo_bound) / ((N_GRID - 1) as f64);
+    let mut best_idx = 0usize;
+    let mut best_val = f64::INFINITY;
+    for i in 0..N_GRID {
+        let ld = lo_bound + (i as f64) * step;
+        let (val, _) = eval_nll(ld);
+        if val.is_finite() && val < best_val {
+            best_val = val;
+            best_idx = i;
+        }
+    }
+    let mut a = if best_idx == 0 {
+        lo_bound
+    } else {
+        lo_bound + ((best_idx - 1) as f64) * step
+    };
+    let mut b = if best_idx + 1 >= N_GRID {
+        hi_bound
+    } else {
+        lo_bound + ((best_idx + 1) as f64) * step
+    };
+    const INV_PHI: f64 = 0.618_033_988_749_894_9;
+    let mut c = b - INV_PHI * (b - a);
+    let mut d = a + INV_PHI * (b - a);
+    let mut fc = eval_nll(c).0;
+    let mut fd = eval_nll(d).0;
+    for _ in 0..50 {
+        if fc < fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - INV_PHI * (b - a);
+            fc = eval_nll(c).0;
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + INV_PHI * (b - a);
+            fd = eval_nll(d).0;
+        }
+    }
+    let log10_opt = 0.5 * (a + b);
+    let delta_raw = 10.0_f64.powf(log10_opt);
+    let h2_raw = evd.mean_diag_k / (evd.mean_diag_k + delta_raw);
+    let h2_report = h2_raw.clamp(0.0, 0.99999);
+    let h2_pcg = h2_raw.clamp(1e-4, 0.99);
+    let delta_pcg = evd.mean_diag_k * (1.0 - h2_pcg) / h2_pcg;
+    let (_, quad_opt) = eval_nll(delta_raw.log10());
+    let sigma_g2 = (quad_opt / df.max(1.0)).max(1e-12);
+    let sigma_e2 = (delta_raw * sigma_g2).max(1e-12);
+    (h2_report, delta_pcg, delta_raw, sigma_g2, sigma_e2)
+}
+
 const MFLMM_MIN_WINDOW_BP: usize = 100_000;
 const MFLMM_DEFAULT_MAX_REGIONS: usize = 128;
 
@@ -3509,6 +3874,7 @@ pub(crate) fn run_mflmm_bed_to_tsv(
         None,
         0,
         None,
+        None,
     )
 }
 
@@ -3676,7 +4042,9 @@ pub(crate) struct MflmmPreparedState {
     fallback_region_id: usize,
     g1_frob2: f64,
     tr_k: f64,
+    mean_diag_k_raw: f64,
     precond: Option<NystromPreconditioner>,
+    panel_exact_vc_evd: Option<PanelExactVcEvd>,
     denom_u_t_owned: Vec<f32>,
     panel_secs: f64,
     nystrom_build_ms: f64,
@@ -3690,6 +4058,7 @@ impl MflmmPreparedState {
     /// `(sample_idx, U_r^T)` basis for warm-starting the next missingness group.
     pub(crate) fn take_warm_basis(mut self) -> Option<MflmmWarmBasis> {
         self.gpu_panel.take();
+        self.panel_exact_vc_evd.take();
         let p = self.precond.take()?;
         let eff_r = p.eff_rank();
         if eff_r == 0 {
@@ -3814,6 +4183,7 @@ impl MflmmPreparedState {
     // Align panel kinship matrix K with JanusX default centered GRM (`-grm 1`, cGRM):
     // K = (1 / sum_j var_j) G_c^T G_c = (1 / m1) (G_c / sqrt(mean_var))^T (G_c / sqrt(mean_var)).
     let mut sum_panel_var = 0.0_f64;
+    let mut sum_panel_raw_ss = 0.0_f64;
 
     for chunk in cand_indices.chunks(512) {
         check_ctrlc()?;
@@ -3821,7 +4191,7 @@ impl MflmmPreparedState {
         let packed_slice = matrix.prepare_source_rows(chunk, &mut rel_indices)?;
         let rel_ref = &rel_indices[..chunk.len()];
         let q_ref = &q_t_f32;
-        let qc_chunk = || -> Vec<Option<(f64, f64, [f32; 4])>> {
+        let qc_chunk = || -> Vec<Option<(f64, f64, f64, [f32; 4])>> {
             chunk
                 .par_iter()
                 .enumerate()
@@ -3840,6 +4210,8 @@ impl MflmmPreparedState {
                             scratch,
                         )
                         .map(|(af, _miss, _het, var)| {
+                            let raw_row_ss: f64 =
+                                scratch.iter().map(|&v| (v as f64) * (v as f64)).sum();
                             project_out_f32(q_ref, c_eff, n, scratch);
                             let row_ss: f64 =
                                 scratch.iter().map(|&v| (v as f64) * (v as f64)).sum();
@@ -3850,7 +4222,7 @@ impl MflmmPreparedState {
                                 (1.0 - mean) as f32,
                                 (2.0 - mean) as f32,
                             ];
-                            (var, row_ss, lut)
+                            (var, raw_row_ss, row_ss, lut)
                         })
                     },
                 )
@@ -3862,11 +4234,12 @@ impl MflmmPreparedState {
             qc_chunk()
         };
         for (local_i, (&bim_idx, res)) in chunk.iter().zip(qc_res.into_iter()).enumerate() {
-            if let Some((var, row_ss, lut)) = res {
+            if let Some((var, raw_row_ss, row_ss, lut)) = res {
                 let rel_row = rel_indices[local_i];
                 let packed_row =
                     &packed_slice[rel_row * bytes_per_snp..(rel_row + 1) * bytes_per_snp];
                 sum_panel_var += var;
+                sum_panel_raw_ss += raw_row_ss;
                 panel_row_ss.push(row_ss);
                 panel_sites.push((bim.chrom(bim_idx).to_string(), bim.pos(bim_idx)));
                 panel_packed.extend_from_slice(packed_row);
@@ -3883,6 +4256,7 @@ impl MflmmPreparedState {
     let inv_rms_f64 = 1.0 / (sum_panel_var / (m1 as f64)).max(1e-12).sqrt();
     let inv_rms = inv_rms_f64 as f32;
     let inv_rms_sq = inv_rms_f64 * inv_rms_f64;
+    let mean_diag_k_raw = ((sum_panel_raw_ss * inv_rms_sq) / ((m1 as f64) * (n.max(1) as f64))).max(1e-12);
     for v in panel_luts.iter_mut() {
         *v *= inv_rms;
     }
@@ -4302,7 +4676,9 @@ impl MflmmPreparedState {
         fallback_region_id,
         g1_frob2,
         tr_k,
+        mean_diag_k_raw,
         precond,
+        panel_exact_vc_evd: None,
         denom_u_t_owned,
         panel_secs,
         nystrom_build_ms,
@@ -4330,6 +4706,7 @@ impl MflmmPreparedState {
         pcg_progress_cb: Option<
             &(dyn Fn(usize, usize, usize, usize, f64) -> Result<(), String> + Sync),
         >,
+        fixed_h2: Option<f64>,
     ) -> Result<MflmmSummary, String> {
         let t_total = Instant::now();
         let stage_timing = gwas_stage_timing_enabled(&["JANUSX_MFLMM_STAGE_TIMING"]);
@@ -4352,6 +4729,7 @@ impl MflmmPreparedState {
         }
 
         let mut precond = self.precond.take();
+        let mut panel_exact_vc_evd = self.panel_exact_vc_evd.take();
         let mut denom_u_t_owned = std::mem::take(&mut self.denom_u_t_owned);
         let res = (|| -> Result<MflmmSummary, String> {
             let sample_idx = self.sample_idx.as_slice();
@@ -4459,13 +4837,24 @@ impl MflmmPreparedState {
             let y_perp_f32: Vec<f32> = y_perp.iter().map(|&v| v as f32).collect();
             let y_norm = y_perp.iter().map(|&v| v * v).sum::<f64>().sqrt();
 
-    // Step 3: Variance-component estimation. Defaults to full-spectrum RHE-reg so h2 is
-    // decoupled from Nyström rank (which stays strictly for PCG preconditioning + scan
-    // denominator approximation); legacy spectral REML remains opt-in via JANUSX_MFLMM_VC_METHOD.
+    // Step 3: Variance-component estimation.
+    // Auto policy (aligned with GS BLUP / SparseLMM / GWAS PCA 15,000-sample threshold):
+    //   1) Explicit JANUSX_MFLMM_VC_METHOD env override always takes precedence (still
+    //      memory-guarded for `panel_exact_reml`).
+    //   2) If Python supplied an exact GRM REML phenotype-scale PVE (`fixed_h2`), reuse it
+    //      directly (`grm_reml`) with scale-aligned delta = mean_diag_k * (1 - h2) / h2.
+    //   3) Otherwise, if N <= 15,000 (overridable via JANUSX_MFLMM_EXACT_VC_MAX_N), run exact
+    //      full-rank profile REML on K_panel (`panel_exact_reml`, caching the EVD across traits
+    //      in the same group) when within live RAM / `-mem-limit` budget, falling back cleanly
+    //      to `matrix_free_reml` if memory-constrained.
+    //   4) For N > 15,000, use full-spectrum RHE-reg (`rhe_reg`) with `matrix_free_reml` guard.
     let t_vc = Instant::now();
+    // Use pre-projection mean diagonal of K_panel so `fixed_h2` delta scaling matches
+    // `PanelExactReml` identically even under strong population-structure covariates.
+    let mean_diag_k_panel = self.mean_diag_k_raw;
     let requested_vc_method = mflmm_vc_method_from_env();
     let (vc_method_used, h2_hat, delta, sigma_g2_std, sigma_e2_std) = match requested_vc_method {
-        MflmmVcMethod::MatrixFreeReml => {
+        Some(MflmmVcMethod::MatrixFreeReml) => {
             let (h2, d, sg, se) = estimate_h2_matrix_free_reml(
                 &panel,
                 m1,
@@ -4480,7 +4869,7 @@ impl MflmmPreparedState {
             )?;
             (MflmmVcMethod::MatrixFreeReml, h2, d, sg, se)
         }
-        MflmmVcMethod::SpectralReml if precond.is_some() => {
+        Some(MflmmVcMethod::SpectralReml) if precond.is_some() => {
             let p = precond.as_ref().expect("checked is_some");
             let (h2, d, sg, se) = estimate_h2_spectral_reml(
                 p.eigenvectors_t_f32(),
@@ -4492,7 +4881,34 @@ impl MflmmPreparedState {
             );
             (MflmmVcMethod::SpectralReml, h2, d, sg, se)
         }
-        _ => {
+        Some(MflmmVcMethod::PanelExactReml) => {
+            if panel_exact_vc_evd.is_none() {
+                if mflmm_exact_vc_within_budget(n).is_ok() {
+                    if let Ok(evd) = build_panel_exact_vc_evd(&panel, m1, n, q_t_f64, c_eff, &pool) {
+                        panel_exact_vc_evd = Some(evd);
+                    }
+                }
+            }
+            if let Some(ref evd) = panel_exact_vc_evd {
+                let (h2, d_pcg, _d_raw, sg, se) = solve_h2_from_panel_exact_vc_evd(evd, &y_perp, df);
+                (MflmmVcMethod::PanelExactReml, h2, d_pcg, sg, se)
+            } else {
+                let (h2, d, sg, se) = estimate_h2_matrix_free_reml(
+                    &panel,
+                    m1,
+                    n,
+                    &y_perp,
+                    &q_t_f32,
+                    c_eff,
+                    &mut precond,
+                    gpu_panel_arg,
+                    &pool,
+                    0.5,
+                )?;
+                (MflmmVcMethod::MatrixFreeReml, h2, d, sg, se)
+            }
+        }
+        Some(MflmmVcMethod::RheReg) => {
             let (h2, d, sg, se, _, hit_boundary) = estimate_h2_rhe_reg(
                 &panel,
                 m1,
@@ -4521,6 +4937,76 @@ impl MflmmPreparedState {
                 (MflmmVcMethod::RheReg, h2, d, sg, se)
             }
         }
+        _ => {
+            if let Some(h2_ext) = fixed_h2.filter(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0) {
+                let h2_report = h2_ext.clamp(0.0, 0.99999);
+                let h2_pcg = h2_ext.clamp(1e-4, 0.99);
+                let d_pcg = mean_diag_k_panel * (1.0 - h2_pcg) / h2_pcg;
+                let total_var = (y_norm * y_norm / df).max(1e-12);
+                let sg_panel = (h2_report * total_var / mean_diag_k_panel).max(1e-12);
+                let se_panel = ((1.0 - h2_report) * total_var).max(1e-12);
+                (
+                    MflmmVcMethod::GrmReml,
+                    h2_report,
+                    d_pcg,
+                    sg_panel,
+                    se_panel,
+                )
+            } else if n <= mflmm_exact_vc_max_n() {
+                if panel_exact_vc_evd.is_none() && mflmm_exact_vc_within_budget(n).is_ok() {
+                    if let Ok(evd) = build_panel_exact_vc_evd(&panel, m1, n, q_t_f64, c_eff, &pool) {
+                        panel_exact_vc_evd = Some(evd);
+                    }
+                }
+                if let Some(ref evd) = panel_exact_vc_evd {
+                    let (h2, d_pcg, _d_raw, sg, se) =
+                        solve_h2_from_panel_exact_vc_evd(evd, &y_perp, df);
+                    (MflmmVcMethod::PanelExactReml, h2, d_pcg, sg, se)
+                } else {
+                    let (h2, d, sg, se) = estimate_h2_matrix_free_reml(
+                        &panel,
+                        m1,
+                        n,
+                        &y_perp,
+                        &q_t_f32,
+                        c_eff,
+                        &mut precond,
+                        gpu_panel_arg,
+                        &pool,
+                        0.5,
+                    )?;
+                    (MflmmVcMethod::MatrixFreeReml, h2, d, sg, se)
+                }
+            } else {
+                let (h2, d, sg, se, _, hit_boundary) = estimate_h2_rhe_reg(
+                    &panel,
+                    m1,
+                    n,
+                    &y_perp,
+                    &q_t_f32,
+                    c_eff,
+                    gpu_panel_arg,
+                    &pool,
+                );
+                if hit_boundary {
+                    let (h2_r, d_r, sg_r, se_r) = estimate_h2_matrix_free_reml(
+                        &panel,
+                        m1,
+                        n,
+                        &y_perp,
+                        &q_t_f32,
+                        c_eff,
+                        &mut precond,
+                        gpu_panel_arg,
+                        &pool,
+                        h2,
+                    )?;
+                    (MflmmVcMethod::RheRegRemlGuard, h2_r, d_r, sg_r, se_r)
+                } else {
+                    (MflmmVcMethod::RheReg, h2, d, sg, se)
+                }
+            }
+        }
     };
     if let Some(ref mut p) = precond {
         p.update_lambda(delta)?;
@@ -4528,6 +5014,12 @@ impl MflmmPreparedState {
     let y_scale2 = y_scale * y_scale;
     let sigma_g2 = sigma_g2_std * y_scale2;
     let sigma_e2 = sigma_e2_std * y_scale2;
+    let delta_reml = if sigma_g2 > 0.0 && sigma_e2.is_finite() {
+        sigma_e2 / sigma_g2
+    } else {
+        delta
+    };
+    let delta_clamped = (delta - delta_reml).abs() > 1e-6 * delta.max(delta_reml).max(1.0);
     let vc_secs = t_vc.elapsed().as_secs_f64();
 
     // Step 4: Batched Full-Rank LORO-PCG across ALL R regions simultaneously (BLAS-3 SGEMM).
@@ -7384,6 +7876,8 @@ impl MflmmPreparedState {
         vc_method: vc_method_used.as_str(),
         h2_hat,
         delta,
+        delta_reml,
+        delta_clamped,
         sigma_g2,
         sigma_e2,
         nystrom_rank,
@@ -7404,6 +7898,7 @@ impl MflmmPreparedState {
     })
         })();
         self.precond = precond;
+        self.panel_exact_vc_evd = panel_exact_vc_evd;
         self.denom_u_t_owned = denom_u_t_owned;
         if res.is_ok() {
             self.traits_solved += 1;
@@ -7436,6 +7931,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
     pcg_progress_cb: Option<
         &(dyn Fn(usize, usize, usize, usize, f64) -> Result<(), String> + Sync),
     >,
+    fixed_h2: Option<f64>,
 ) -> Result<MflmmSummary, String> {
     let n = sample_idx.len();
     if n < 4 {
@@ -7475,6 +7971,7 @@ pub(crate) fn run_mflmm_bed_to_tsv_with_progress(
         progress_cb,
         progress_every,
         pcg_progress_cb,
+        fixed_h2,
     )
 }
 
@@ -7488,6 +7985,8 @@ fn mflmm_summary_to_pydict<'py>(py: Python<'py>, summary: &MflmmSummary) -> PyRe
     d.set_item("vc_method", summary.vc_method)?;
     d.set_item("h2_hat", summary.h2_hat)?;
     d.set_item("delta", summary.delta)?;
+    d.set_item("delta_reml", summary.delta_reml)?;
+    d.set_item("delta_clamped", summary.delta_clamped)?;
     d.set_item("sigma_g2", summary.sigma_g2)?;
     d.set_item("sigma_e2", summary.sigma_e2)?;
     d.set_item("nystrom_rank", summary.nystrom_rank)?;
@@ -7611,7 +8110,8 @@ impl MflmmSharedModel {
         progress_every=0,
         pcg_progress_callback=None,
         snps_only=false,
-        bimranges=None
+        bimranges=None,
+        fixed_h2=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn run_trait<'py>(
@@ -7626,6 +8126,7 @@ impl MflmmSharedModel {
         pcg_progress_callback: Option<Py<PyAny>>,
         snps_only: bool,
         bimranges: Option<Vec<(String, i64, i64)>>,
+        fixed_h2: Option<f64>,
     ) -> PyResult<Py<PyDict>> {
         let y_slice = y.as_slice().map_err(|_| {
             pyo3::exceptions::PyValueError::new_err("mflmm y must be contiguous float64")
@@ -7685,6 +8186,7 @@ impl MflmmSharedModel {
                 cb_opt,
                 progress_every,
                 pcg_cb_opt,
+                fixed_h2,
             );
             (state, r)
         });
@@ -7748,7 +8250,8 @@ impl MflmmSharedModel {
     pcg_progress_callback=None,
     region_window_bp=0,
     snps_only=false,
-    bimranges=None
+    bimranges=None,
+    fixed_h2=None
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn mflmm_assoc_bed_to_tsv<'py>(
@@ -7772,6 +8275,7 @@ pub fn mflmm_assoc_bed_to_tsv<'py>(
     region_window_bp: usize,
     snps_only: bool,
     bimranges: Option<Vec<(String, i64, i64)>>,
+    fixed_h2: Option<f64>,
 ) -> PyResult<Py<PyDict>> {
     let idx_slice = sample_indices.as_slice().map_err(|_| {
         pyo3::exceptions::PyValueError::new_err("mflmm sample_indices must be contiguous int64")
@@ -7856,6 +8360,7 @@ pub fn mflmm_assoc_bed_to_tsv<'py>(
                 cb_opt,
                 progress_every,
                 pcg_cb_opt,
+                fixed_h2,
             )
         })
         .map_err(map_err_string_to_py)?;
@@ -9676,6 +10181,215 @@ mod tests {
         let bed_text = fs::read_to_string(&bed_tsv).unwrap();
         let pgen_text = fs::read_to_string(&pgen_tsv).unwrap();
         assert_eq!(bed_text, pgen_text, "MFLMM PGEN TSV output must match BED TSV output");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_mflmm_combine_host_budget_bytes_zero_avail_and_cgroup() {
+        let gib: u64 = 1024 * 1024 * 1024;
+        // avail == 0 with total > 0 must return Some(0), NOT None (undetectable)
+        assert_eq!(
+            mflmm_combine_host_budget_bytes(16 * gib, 0, gib, None, 0, 0),
+            Some(0)
+        );
+        // total == 0 && avail == 0 without explicit limits -> None (undetectable)
+        assert_eq!(
+            mflmm_combine_host_budget_bytes(0, 0, 0, None, 0, 0),
+            None
+        );
+        // cgroup limit 16 GiB with 15 GiB used must cap remaining budget to 1 GiB
+        assert_eq!(
+            mflmm_combine_host_budget_bytes(
+                64 * gib,
+                32 * gib,
+                2 * gib,
+                None,
+                16 * gib,
+                15 * gib,
+            ),
+            Some(1 * gib)
+        );
+        // explicit JX_RAM_LIMIT_BYTES minus RSS also caps budget
+        assert_eq!(
+            mflmm_combine_host_budget_bytes(
+                64 * gib,
+                32 * gib,
+                14 * gib,
+                Some(16 * gib),
+                0,
+                0,
+            ),
+            Some(2 * gib)
+        );
+    }
+
+    #[test]
+    fn test_mflmm_fixed_h2_delta_matches_panel_exact_under_strong_covariate_and_zero_h2() {
+        let n = 128usize;
+        let m = 256usize;
+        let mut seed: u64 = 0x51a7_2026_u64;
+        let mut next_u01 = || -> f64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+
+        // Construct strong population structure correlated with covariate pc1
+        let mut pc1 = vec![0.0_f64; n];
+        for i in 0..n {
+            pc1[i] = if i < n / 2 { -1.0 } else { 1.0 };
+        }
+        let mut x_cov = vec![0.0_f64; n * 2];
+        for i in 0..n {
+            x_cov[i * 2] = 1.0;
+            x_cov[i * 2 + 1] = pc1[i];
+        }
+
+        let mut g_mat = vec![0.0_f64; m * n];
+        let mut u_true = vec![0.0_f64; n];
+        for j in 0..m {
+            let p0 = 0.15 + 0.15 * next_u01();
+            let p1 = 0.70 + 0.15 * next_u01();
+            let beta_j = (next_u01() - 0.5) * 0.2;
+            for i in 0..n {
+                let p = if i < n / 2 { p0 } else { p1 };
+                let g = (if next_u01() < p { 1.0 } else { 0.0 })
+                    + (if next_u01() < p { 1.0 } else { 0.0 });
+                g_mat[j * n + i] = g;
+                u_true[i] += g * beta_j;
+            }
+        }
+
+        // Write synthetic PLINK BED/BIM/FAM
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "janusx_mflmm_delta_consistency_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let prefix = tmp_dir.join("cohort");
+        let prefix_str = prefix.to_str().unwrap().to_string();
+
+        {
+            let mut fam = fs::File::create(format!("{prefix_str}.fam")).unwrap();
+            for i in 0..n {
+                writeln!(fam, "F{i} S{i} 0 0 1 -9").unwrap();
+            }
+            let mut bim = fs::File::create(format!("{prefix_str}.bim")).unwrap();
+            for j in 0..m {
+                writeln!(bim, "1\tsnp_{j}\t0\t{}\tA\tG", (j + 1) * 1000).unwrap();
+            }
+            let mut bed = fs::File::create(format!("{prefix_str}.bed")).unwrap();
+            bed.write_all(&[0x6c, 0x1b, 0x01]).unwrap();
+            let bytes_per_snp = (n + 3) / 4;
+            for j in 0..m {
+                let mut row_bytes = vec![0u8; bytes_per_snp];
+                for i in 0..n {
+                    let g = g_mat[j * n + i] as i8;
+                    let code: u8 = match g {
+                        0 => 0b00,
+                        1 => 0b10,
+                        2 => 0b11,
+                        _ => 0b01,
+                    };
+                    row_bytes[i / 4] |= code << ((i % 4) * 2);
+                }
+                bed.write_all(&row_bytes).unwrap();
+            }
+        }
+
+        let mut y = vec![0.0_f64; n];
+        for i in 0..n {
+            y[i] = 1.5 * pc1[i] + u_true[i] + (next_u01() - 0.5) * 0.5;
+        }
+        let sample_idx: Vec<usize> = (0..n).collect();
+        let mut state = MflmmPreparedState::build(
+            &prefix_str,
+            &sample_idx,
+            &x_cov,
+            2,
+            0.01,
+            0.10,
+            1.0,
+            m,
+            0,
+            0,
+            1,
+            None,
+            &[],
+        )
+        .expect("MflmmPreparedState::build should succeed");
+
+        // 1) Solve with exact Panel REML
+        let out_exact = tmp_dir.join("exact.tsv");
+        let stats_exact = state
+            .solve_trait(
+                &y,
+                out_exact.to_str().unwrap(),
+                1e-5,
+                200,
+                false,
+                &[],
+                None,
+                1,
+                None,
+                None,
+            )
+            .expect("PanelExactReml solve should succeed");
+        assert_eq!(stats_exact.vc_method, "panel_exact_reml");
+
+        // 2) Solve with fixed_h2 = Some(stats_exact.h2_hat) -> delta must match!
+        let out_fixed = tmp_dir.join("fixed.tsv");
+        let stats_fixed = state
+            .solve_trait(
+                &y,
+                out_fixed.to_str().unwrap(),
+                1e-5,
+                200,
+                false,
+                &[],
+                None,
+                1,
+                None,
+                Some(stats_exact.h2_hat),
+            )
+            .expect("fixed_h2 solve should succeed");
+        assert_eq!(stats_fixed.vc_method, "grm_reml");
+        assert!(
+            (stats_fixed.delta - stats_exact.delta).abs() <= 1e-6 * stats_exact.delta.max(1.0),
+            "fixed_h2 delta ({}) must match panel_exact_reml delta ({}) under strong covariates",
+            stats_fixed.delta,
+            stats_exact.delta
+        );
+
+        // 3) Solve with fixed_h2 = Some(0.0) -> delta_reml must equal sigma_e2 / sigma_g2 and delta_clamped == true
+        let out_zero = tmp_dir.join("zero.tsv");
+        let stats_zero = state
+            .solve_trait(
+                &y,
+                out_zero.to_str().unwrap(),
+                1e-5,
+                200,
+                false,
+                &[],
+                None,
+                1,
+                None,
+                Some(0.0),
+            )
+            .expect("fixed_h2=0.0 solve should succeed");
+        let ratio = stats_zero.sigma_e2 / stats_zero.sigma_g2;
+        assert!(
+            (stats_zero.delta_reml - ratio).abs() <= 1e-6 * ratio.max(1.0),
+            "delta_reml ({}) must match sigma_e2 / sigma_g2 ({}) when fixed_h2=0.0",
+            stats_zero.delta_reml,
+            ratio
+        );
+        assert!(
+            stats_zero.delta_clamped,
+            "delta_clamped must be true when fixed_h2=0.0 clamps delta to d_pcg"
+        );
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

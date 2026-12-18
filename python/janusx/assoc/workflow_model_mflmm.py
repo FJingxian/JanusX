@@ -8,10 +8,11 @@ import math
 import os
 import re
 import time
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 MFLMM_MIN_WINDOW_BP = 100_000
 MFLMM_DEFAULT_MAX_REGIONS = 128
+MFLMM_EXACT_VC_N_MAX = 15_000
 _MFLMM_MAX_SPEC_INT = (1 << 63) - 1
 _MFLMM_INT_RE = re.compile(r"^[+-]?\d+$")
 _MFLMM_DIST_RE = re.compile(
@@ -201,6 +202,139 @@ def _prepare_trait_samples_and_covariates(
     return valid_mask, np.ascontiguousarray(x, dtype=np.float64)
 
 
+def _mflmm_exact_vc_max_n() -> int:
+    raw = os.environ.get("JANUSX_MFLMM_EXACT_VC_MAX_N", "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    return MFLMM_EXACT_VC_N_MAX
+
+
+def _mflmm_allow_grm_reml_vc() -> bool:
+    """Return True unless the user explicitly forced another Rust VC method via env."""
+    override = os.environ.get("JANUSX_MFLMM_VC_METHOD", "").strip().lower()
+    if override and override not in {"auto", "grm_reml"}:
+        return False
+    return True
+
+
+def _mflmm_exact_vc_peak_bytes(n: int) -> int:
+    """Estimate peak host RAM for dense n x n symmetric EVD (DSYEVD: ~4*n^2*f64; DSYEVR: ~3*n^2*f64)."""
+    driver = (
+        os.environ.get("JX_EIGH_DRIVER", "").strip().lower()
+        or os.environ.get("JX_GWAS_EIGH_DRIVER", "").strip().lower()
+    )
+    mult = 3 if driver in {"dsyevr", "syevr", "evr"} else 4
+    return int(n) * int(n) * 8 * mult
+
+
+def _mflmm_exact_vc_budget_reason(n: int) -> Optional[str]:
+    """Return None if dense exact EVD fits within explicit cap and 85% of live remaining RAM."""
+    est = _mflmm_exact_vc_peak_bytes(n)
+    gib = 1024.0 ** 3
+    max_mb_raw = os.environ.get("JANUSX_MFLMM_EXACT_VC_MAX_MB", "").strip()
+    if max_mb_raw:
+        try:
+            max_mb = int(max_mb_raw)
+            if max_mb > 0 and est > max_mb * 1024 * 1024:
+                return (
+                    f"estimated EVD peak {est / gib:.2f} GiB exceeds "
+                    f"JANUSX_MFLMM_EXACT_VC_MAX_MB ({max_mb / 1024.0:.2f} GiB)"
+                )
+        except ValueError:
+            pass
+    from janusx.script._common.memory import detect_available_host_memory_bytes
+
+    avail_bytes, _, _ = detect_available_host_memory_bytes()
+    if avail_bytes is not None:
+        safe_budget = int(max(0, int(avail_bytes)) * 0.85)
+        if est > safe_budget:
+            return (
+                f"estimated EVD peak {est / gib:.2f} GiB exceeds 85% of remaining RAM "
+                f"budget ({safe_budget / gib:.2f} GiB)"
+            )
+    return None
+
+
+def _estimate_mflmm_h2_from_grm_reml(
+    *,
+    grm: Optional[np.ndarray],
+    keep_idx: Optional[np.ndarray],
+    y_valid: np.ndarray,
+    x_cov: np.ndarray,
+    threads: int,
+    logger: logging.Logger,
+    trait: str,
+    group_evd_cache: Optional[dict[str, tuple[np.ndarray, np.ndarray]]] = None,
+) -> Optional[float]:
+    """Reuse an already-loaded GRM (when N <= 15,000 and within RAM budget) for exact Profile REML PVE."""
+    if grm is None or keep_idx is None:
+        return None
+    if not _mflmm_allow_grm_reml_vc():
+        return None
+    n_valid = int(y_valid.shape[0])
+    max_n = _mflmm_exact_vc_max_n()
+    if n_valid < 4 or n_valid > max_n:
+        return None
+    try:
+        from janusx.assoc.workflow import LMM, _gwas_eigh_from_grm, _log_file_only
+
+        t0 = time.monotonic()
+        cached = group_evd_cache.get("evd") if group_evd_cache is not None else None
+        if cached is not None:
+            eigvals, eigvecs = cached
+            evd_secs = 0.0
+        else:
+            budget_reason = _mflmm_exact_vc_budget_reason(n_valid)
+            if budget_reason is not None:
+                _log_file_only(
+                    logger,
+                    logging.INFO,
+                    f"MFLMM[{trait}] skipping GRM REML VC reuse ({budget_reason}); "
+                    f"falling back to memory-safe internal VC.",
+                )
+                return None
+            eigvals, eigvecs, _evd_backend, evd_secs = _gwas_eigh_from_grm(
+                grm,
+                threads=int(threads),
+                logger=logger,
+                stage_label="MFLMM-VC",
+                require_rust=True,
+                diag_ridge=1e-6,
+                subset_idx=keep_idx,
+            )
+            if group_evd_cache is not None:
+                group_evd_cache["evd"] = (eigvals, eigvecs)
+        x_no_intercept = x_cov[:, 1:] if (x_cov.ndim == 2 and x_cov.shape[1] > 1) else None
+        base_lmm = LMM.from_spectral(
+            y=np.asarray(y_valid, dtype=np.float64),
+            X=x_no_intercept,
+            eigvals=eigvals,
+            eigvecs=eigvecs,
+            evd_secs=float(evd_secs),
+        )
+        pve = float(getattr(base_lmm, "pve", float("nan")))
+        if not math.isfinite(pve):
+            return None
+        pve = min(max(pve, 0.0), 1.0)
+        elapsed = max(time.monotonic() - t0, 0.0)
+        _log_file_only(
+            logger,
+            logging.INFO,
+            f"MFLMM[{trait}] VC reused loaded GRM via exact Profile REML: "
+            f"pve={pve:.4f} (N={n_valid}, {elapsed:.2f}s, cached_evd={cached is not None})",
+        )
+        return pve
+    except Exception as exc:
+        logger.warning(
+            f"[MFLMM] Trait {trait}: GRM REML VC reuse failed ({exc}); "
+            f"falling back to internal MFLMM VC estimation."
+        )
+        return None
+
+
 def run_mflmm_bed_route(
     *,
     genofile: str,
@@ -212,6 +346,7 @@ def run_mflmm_bed_route(
     het_threshold: float,
     qmatrix: Optional[np.ndarray],
     cov_all: Optional[np.ndarray],
+    grm: Optional[np.ndarray] = None,
     threads: int,
     logger: logging.Logger,
     max_panel_snps: int = 50000,
@@ -228,6 +363,8 @@ def run_mflmm_bed_route(
     saved_paths: Optional[list[str]] = None,
     trait_names: Optional[Sequence[str]] = None,
     emit_trait_header: bool = True,
+    on_trait_start: Optional[Callable[[str], None]] = None,
+    on_trait_finish: Optional[Callable[[str, int], None]] = None,
 ) -> None:
     """Runs Matrix-Free Full-Rank LMM (`-mflmm`) per trait on each trait's
     exact non-missing sample subset without allocating an N x N GRM."""
@@ -324,9 +461,14 @@ def run_mflmm_bed_route(
         sample_indices: np.ndarray,
         y_valid: np.ndarray,
         x_cov: np.ndarray,
+        keep_idx: Optional[np.ndarray] = None,
+        group_evd_cache: Optional[dict[str, tuple[np.ndarray, np.ndarray]]] = None,
         shared_model: Any = None,
         amortized_prep_secs: float = 0.0,
     ) -> None:
+        row_start = len(summary_rows) if summary_rows is not None else 0
+        if on_trait_start is not None:
+            on_trait_start(trait)
         t0 = time.monotonic()
         cpu_t0 = process.cpu_times()
         peak_rss = process.memory_info().rss
@@ -366,7 +508,18 @@ def run_mflmm_bed_route(
                     spin_handle.set_desc(msg)
                 except Exception:
                     pass
-            if conv >= total_reg or it in (1, max_it) or it % 5 == 0:
+            if _mflmm_rep is not None:
+                try:
+                    _mflmm_rep.live_stage_progress(
+                        int(it),
+                        int(max_it),
+                        stage="PCG",
+                        trait=str(trait),
+                        kind="bounded",
+                    )
+                except Exception:
+                    pass
+            elif conv >= total_reg or it in (1, max_it) or it % 5 == 0:
                 _log_file_only(logger, logging.INFO, f"[{trait}] {msg}")
 
         def _scan_progress(done: int, total: int) -> None:
@@ -393,6 +546,16 @@ def run_mflmm_bed_route(
                 gwas_pbar.update(step)
                 gwas_last_done = d
 
+        fixed_h2_arg = _estimate_mflmm_h2_from_grm_reml(
+            grm=grm,
+            keep_idx=keep_idx,
+            y_valid=y_valid,
+            x_cov=x_cov,
+            threads=int(threads),
+            logger=logger,
+            trait=trait,
+            group_evd_cache=group_evd_cache,
+        )
         try:
             if shared_model is not None:
                 stats = shared_model.run_trait(
@@ -405,6 +568,7 @@ def run_mflmm_bed_route(
                     pcg_progress_callback=_pcg_progress,
                     snps_only=snps_only_flag,
                     bimranges=bimranges_arg,
+                    fixed_h2=fixed_h2_arg,
                 )
             else:
                 stats = jxrs.mflmm_assoc_bed_to_tsv(
@@ -427,6 +591,7 @@ def run_mflmm_bed_route(
                     region_window_bp=region_window_bp_i,
                     snps_only=snps_only_flag,
                     bimranges=bimranges_arg,
+                    fixed_h2=fixed_h2_arg,
                 )
             gwas_ok = True
         finally:
@@ -461,13 +626,19 @@ def run_mflmm_bed_route(
 
         _log_file_only(
             logger,
-            logging.INFO,
+            (logging.DEBUG if _mflmm_rep is not None else logging.INFO),
             (
                 f"MFLMM[{trait}] ({mflmm_mode_label}) done in {gwas_secs:.2f}s | "
                 f"N={int(stats['n_samples'])}, SNPs={int(stats['n_snps_tested'])}, "
                 f"panel={int(stats['n_panel_snps'])}, regions={int(stats['n_regions'])}, "
                 f"vc={stats.get('vc_method', 'unknown')}, "
-                f"h2={float(stats['h2_hat']):.3f}, nystrom_r={int(stats['nystrom_rank'])} "
+                f"h2={float(stats['h2_hat']):.3f}, "
+                + (
+                    f"delta_pcg={float(stats['delta']):.4g} (clamped from reml={float(stats.get('delta_reml', stats['delta'])):.4g}), "
+                    if bool(stats.get("delta_clamped", False))
+                    else ""
+                )
+                + f"nystrom_r={int(stats['nystrom_rank'])} "
                 f"({float(stats['nystrom_build_ms']):.1f}ms), "
                 f"pcg_avg={float(stats['pcg_avg_iters']):.1f} it ({float(stats['pcg_solve_secs']):.2f}s), "
                 f"refine={refine_ok}/{refine_req} (fail={refine_fail}, {refine_avg_it:.1f}it, {refine_secs:.2f}s), "
@@ -544,7 +715,9 @@ def run_mflmm_bed_route(
             ),
             use_spinner=bool(use_spinner),
         )
-        if multi_trait_mode:
+        if on_trait_finish is not None:
+            on_trait_finish(trait, row_start)
+        elif multi_trait_mode and getattr(logger, "_janusx_run_reporter", None) is None:
             logger.info("")
 
     use_shared_multi = multi_trait_mode and hasattr(jxrs, "MflmmSharedModel")
@@ -573,6 +746,7 @@ def run_mflmm_bed_route(
             sample_indices = np.ascontiguousarray(
                 aligned_fam_idx[valid_mask], dtype=np.int64
             )
+            keep_idx = np.flatnonzero(valid_mask).astype(np.int64, copy=False)
             y_valid = np.ascontiguousarray(y_raw[valid_mask], dtype=np.float64)
             _run_one_trait(
                 trait=trait,
@@ -580,12 +754,14 @@ def run_mflmm_bed_route(
                 sample_indices=sample_indices,
                 y_valid=y_valid,
                 x_cov=x_cov,
+                keep_idx=keep_idx,
             )
         return
 
     # Multi-trait zero-imputation scheduler: group traits by identical non-missing sample
-    # mask + covariate matrix so each group shares one genotype panel and Nyström basis,
-    # ordered by descending N so subsequent groups warm-start from the largest subset.
+    # mask + covariate matrix so each group shares one genotype panel, GRM EVD, and Nyström
+    # basis; distinct groups build independent Nyström bases (no cross-group warm-start) so
+    # multi-trait results match single-trait runs bit-for-bit.
     groups: dict[tuple[bytes, bytes], dict[str, Any]] = {}
     n_valid_traits = 0
     for order_idx, pname in enumerate(trait_iter):
@@ -684,7 +860,7 @@ def run_mflmm_bed_route(
                     int(max_panel_snps),
                     regions_per_chr_i,
                     int(threads),
-                    warm_from=shared_model,
+                    warm_from=None,
                     region_window_bp=region_window_bp_i,
                 )
             finally:
@@ -705,18 +881,31 @@ def run_mflmm_bed_route(
                     f"warm_start={bool(shared_model.warm_started)})"
                 ),
             )
-            for local_idx, pname in enumerate(grp["traits"]):
-                y_raw, _ = _trait_values_and_mask(pheno_aligned, pname)
-                y_valid = np.ascontiguousarray(y_raw[valid0], dtype=np.float64)
-                _run_one_trait(
-                    trait=str(pname),
-                    n_valid=int(grp["n_valid"]),
-                    sample_indices=sample_indices0,
-                    y_valid=y_valid,
-                    x_cov=x_cov0,
-                    shared_model=shared_model,
-                    amortized_prep_secs=(prep_secs if local_idx == 0 else 0.0),
-                )
+            keep_idx0 = np.flatnonzero(valid0).astype(np.int64, copy=False)
+            group_evd_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+            try:
+                for local_idx, pname in enumerate(grp["traits"]):
+                    y_raw, _ = _trait_values_and_mask(pheno_aligned, pname)
+                    y_valid = np.ascontiguousarray(y_raw[valid0], dtype=np.float64)
+                    _run_one_trait(
+                        trait=str(pname),
+                        n_valid=int(grp["n_valid"]),
+                        sample_indices=sample_indices0,
+                        y_valid=y_valid,
+                        x_cov=x_cov0,
+                        keep_idx=keep_idx0,
+                        group_evd_cache=group_evd_cache,
+                        shared_model=shared_model,
+                        amortized_prep_secs=(prep_secs if local_idx == 0 else 0.0),
+                    )
+            finally:
+                group_evd_cache.clear()
+                if shared_model is not None:
+                    try:
+                        shared_model.close()
+                    except Exception:
+                        pass
+                    shared_model = None
     finally:
         if shared_model is not None:
             try:

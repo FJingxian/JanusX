@@ -8602,6 +8602,10 @@ def _run_gwas_pipeline_impl(
                         or getattr(args, "lmm2", False)
                         or args.fvlmm
                         or _gwas_splmm_requested(args)
+                        or (
+                            _gwas_mflmm_requested(args)
+                            and str(args.grm).strip() not in {"", "1", "2"}
+                        )
                     ),
                     logger=logger,
                     use_spinner=use_spinner,
@@ -9210,6 +9214,8 @@ def _run_gwas_pipeline_impl(
                         trait_prepared_meta: Union[dict[str, object], None] = None,
                         fused_qc_load: bool = False,
                         fused_qc_sample_indices: Union[np.ndarray, None] = None,
+                        on_trait_start: Optional[Any] = None,
+                        on_trait_finish: Optional[Any] = None,
                     ) -> None:
                         from janusx.assoc.workflow_model_mflmm import (
                             parse_mflmm_region_spec,
@@ -9229,6 +9235,7 @@ def _run_gwas_pipeline_impl(
                             het_threshold=het_threshold_scan,
                             qmatrix=qmatrix,
                             cov_all=cov_all,
+                            grm=grm,
                             threads=args.thread,
                             logger=logger,
                             max_panel_snps=int(getattr(args, "mflmm_panel", 50000)),
@@ -9243,6 +9250,8 @@ def _run_gwas_pipeline_impl(
                             saved_paths=saved_result_paths,
                             trait_names=trait_one,
                             emit_trait_header=bool(emit_trait_header_model),
+                            on_trait_start=on_trait_start,
+                            on_trait_finish=on_trait_finish,
                         )
 
                     route_handlers = {
@@ -9320,6 +9329,37 @@ def _run_gwas_pipeline_impl(
                         normalized_tasks,
                         has_farmcpu=bool(has_farmcpu),
                     )
+                    # Group multi-trait MFLMM tasks into one contiguous batch so
+                    # run_mflmm_bed_route can share MflmmSharedModel / GRM EVD / Nyström
+                    # across traits with identical missingness & covariates.
+                    mflmm_task_indices = [
+                        idx
+                        for idx, t in enumerate(normalized_tasks)
+                        if str(t.get("route", "")).lower().strip() == "mflmm"
+                    ]
+                    if len(mflmm_task_indices) >= 2:
+                        non_mflmm_tasks = [
+                            dict(t)
+                            for t in normalized_tasks
+                            if str(t.get("route", "")).lower().strip() != "mflmm"
+                        ]
+                        mflmm_tasks_grouped = [
+                            dict(t)
+                            for t in normalized_tasks
+                            if str(t.get("route", "")).lower().strip() == "mflmm"
+                        ]
+                        for idx_nm, t_nm in enumerate(non_mflmm_tasks):
+                            next_tok = (
+                                str(non_mflmm_tasks[idx_nm + 1].get("trait_token", ""))
+                                if idx_nm + 1 < len(non_mflmm_tasks)
+                                else ""
+                            )
+                            if str(t_nm.get("trait_token", "")) != next_tok:
+                                t_nm["emit_blank_after"] = True
+                        for idx_mf, t_mf in enumerate(mflmm_tasks_grouped):
+                            t_mf["emit_trait_header"] = True
+                            t_mf["emit_blank_after"] = idx_mf + 1 < len(mflmm_tasks_grouped)
+                        normalized_tasks = non_mflmm_tasks + mflmm_tasks_grouped
                     prefix_meta = (
                         _as_plink_input_path(genofile_stream)
                         if (
@@ -9777,6 +9817,48 @@ def _run_gwas_pipeline_impl(
                         task_item = normalized_tasks[task_idx]
                         mk = str(task_item.get("model", "")).lower().strip()
                         route = str(task_item.get("route", "")).lower().strip()
+                        if route == "mflmm":
+                            mflmm_batch_end = task_idx + 1
+                            while (
+                                mflmm_batch_end < len(normalized_tasks)
+                                and str(normalized_tasks[mflmm_batch_end].get("route", "")).lower().strip() == "mflmm"
+                            ):
+                                mflmm_batch_end += 1
+                            if mflmm_batch_end > task_idx + 1:
+                                batch_tasks = normalized_tasks[task_idx:mflmm_batch_end]
+                                trait_batch = [t.get("trait", "") for t in batch_tasks]
+                                route_handler = route_handlers.get("mflmm")
+                                if route_handler is None:
+                                    raise RuntimeError(
+                                        "Rust-only GWAS mode received unsupported task route: route=mflmm, model=mflmm"
+                                    )
+
+                                def _on_mflmm_trait_start(_tname: str) -> None:
+                                    _rep = getattr(logger, "_janusx_run_reporter", None)
+                                    if _rep is not None:
+                                        _rep.begin_task_log(
+                                            f"{_tname} / {_normalize_gwas_model_name('mflmm')}"
+                                        )
+
+                                def _on_mflmm_trait_finish(_tname: str, _row_start: int) -> None:
+                                    _emit_gwas_trait_summary(
+                                        logger,
+                                        gwas_summary_rows[_row_start:],
+                                    )
+                                    if getattr(logger, "_janusx_run_reporter", None) is None:
+                                        logger.info("")
+
+                                route_handler(
+                                    trait_batch,
+                                    True,
+                                    on_trait_start=_on_mflmm_trait_start,
+                                    on_trait_finish=_on_mflmm_trait_finish,
+                                )
+                                _common_reclaim_process_memory()
+                                current_trait_summary_name = ""
+                                current_trait_summary_start = len(gwas_summary_rows)
+                                task_idx = mflmm_batch_end
+                                continue
                         trait_name_use = task_item.get("trait", "")
                         trait_token_use = str(task_item.get("trait_token", ""))
                         trait_label_use = str(task_item.get("trait_label", trait_name_use))

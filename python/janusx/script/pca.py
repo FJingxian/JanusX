@@ -509,7 +509,9 @@ def _rsvd_worker(
         np.save(eval_path, eval_np)
         np.save(evec_path, evec_np)
         np.save(trace_path, np.asarray([float(total_variance)], dtype=np.float64))
-        q.put(("ok", ""))
+        cur_rss, peak_rss = get_process_rss_bytes()
+        worker_rss = max(int(cur_rss or 0), int(peak_rss or 0))
+        q.put(("ok", str(worker_rss)))
     except Exception as e:
         q.put(("err", str(e)))
         raise
@@ -552,6 +554,7 @@ def _run_rsvd_subprocess(
     force_packed_bed: bool,
     threads: int,
     progress_callback=None,
+    rss_out: list[int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     ctx = _select_rsvd_mp_context()
     q = ctx.Queue(maxsize=1)
@@ -607,6 +610,13 @@ def _run_rsvd_subprocess(
             raise RuntimeError("Random-SVD worker failed or was interrupted.")
         if state != "ok":
             raise RuntimeError("Random-SVD worker did not return completion state.")
+        if rss_out is not None and msg:
+            try:
+                worker_rss = int(msg)
+                if worker_rss > 0:
+                    rss_out.append(worker_rss)
+            except ValueError:
+                pass
         eval_np = np.load(eval_path)
         evec_np = np.load(evec_path)
         trace_np = np.asarray(np.load(trace_path), dtype=np.float64).reshape(-1)
@@ -681,14 +691,24 @@ def _run_rsvd_direct(
     )
 
 
-def _use_rsvd_subprocess() -> bool:
+def _use_rsvd_subprocess(*, interactive: bool = False) -> bool:
     raw = str(
         os.environ.get(
             "JX_PCA_RSVD_SUBPROCESS",
             os.environ.get("JANUSX_PCA_RSVD_SUBPROCESS", ""),
         )
     ).strip().lower()
-    return raw in {"1", "true", "yes", "on"}
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    if interactive and jxrs is not None:
+        import inspect
+
+        fn = getattr(jxrs, "admx_rsvd_stream_sample", None)
+        if fn is not None and not inspect.isfunction(fn):
+            return True
+    return False
 
 
 
@@ -1016,7 +1036,7 @@ def _normalize_pca_prefix(path_or_prefix: str) -> str:
 # ======================================================================
 
 def main(log: bool = True):
-    t_start = time.time()
+    t_start = time.monotonic()
 
     parser = CliArgumentParser(
         prog="jx pca",
@@ -1371,8 +1391,8 @@ def main(log: bool = True):
     total_tasks = (0 if args.qcov else 1) + (1 if args.plot else 0) + (1 if args.plot3D else 0)
     pca_columns = [
         Column("task", "Task", align="left", min_width=14, max_width=24, optional=False),
-        Column("samples", "Samples", align="left", fmt="int", min_width=7, optional=False),
-        Column("snps", "SNPs", align="left", fmt="int", min_width=7, optional=True),
+        Column("samples", "Samples", align="left", fmt="int", min_width=9, optional=False),
+        Column("snps", "SNPs", align="left", fmt="int", min_width=11, optional=True),
         Column("pcs", "PCs", align="left", fmt="int", min_width=4, optional=False),
         Column("time_s", "Time", unit="s", align="left", fmt=".1f", min_width=6, optional=False, agg="sum"),
         Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
@@ -1388,6 +1408,7 @@ def main(log: bool = True):
         task_unit="tasks",
         suppress_legacy_file_info=True,
         run_start_ts=t_start,
+        progress_mode=getattr(args, "progress", None),
     )
     if thread_capped:
         reporter.warn(
@@ -1465,6 +1486,9 @@ def main(log: bool = True):
                         f"Loaded genotype: {load_src_disp} (n={len(meta_sample_ids):,}, SNPs={int(meta_n_snps):,}) "
                         f"[{time.monotonic() - t_p0:.1f}s]"
                     )
+                    reporter.set_column_hints(
+                        {"task": [algo_name], "samples": [int(len(meta_sample_ids))], "snps": [int(meta_n_snps)]}
+                    )
                     _ensure_tasks_started()
                     with reporter.task(algo_name) as task:
                         t_task = time.monotonic()
@@ -1541,6 +1565,9 @@ def main(log: bool = True):
                         f"Loaded genotype: {load_src_disp} (n={algo_n:,}, SNPs={int(algo_snp):,}) "
                         f"[{time.monotonic() - t_p0:.1f}s]"
                     )
+                    reporter.set_column_hints(
+                        {"task": [algo_name], "samples": [int(algo_n)], "snps": [int(algo_snp)]}
+                    )
                     mmap_window_mb = _common_resolve_decode_mmap_window_mb(
                         rsvd_input,
                         len(samples),
@@ -1558,7 +1585,10 @@ def main(log: bool = True):
                         t_task = time.monotonic()
                         task.begin_stage("RSVD")
                         with _bed_block_target_env(memory_mb):
-                            run_fn = _run_rsvd_subprocess if _use_rsvd_subprocess() else _run_rsvd_direct
+                            use_subproc = _use_rsvd_subprocess(
+                                interactive=bool(reporter.interactive and reporter.progress_mode == "live")
+                            )
+                            run_fn = _run_rsvd_subprocess if use_subproc else _run_rsvd_direct
                             call_kwargs = dict(
                                 genotype_path=str(rsvd_input),
                                 dim=int(args.dim),
@@ -1573,8 +1603,10 @@ def main(log: bool = True):
                                 force_packed_bed=bool(_is_plink_prefix_path(rsvd_input)),
                                 threads=int(args.thread),
                             )
+                            rsvd_worker_rss: list[int] = []
                             if run_fn is _run_rsvd_subprocess:
                                 call_kwargs["progress_callback"] = None
+                                call_kwargs["rss_out"] = rsvd_worker_rss
                             eigenval, eigenvec, rsvd_total_variance = run_fn(**call_kwargs)
                         if eigenvec.shape[0] != samples.shape[0]:
                             samples = samples[: eigenvec.shape[0]]
@@ -1602,13 +1634,23 @@ def main(log: bool = True):
                         )
                         task.artifact(out_vec, "Eigenvec")
                         task.artifact(out_val, "Eigenval")
+                        rss_now = _sample_rss()
+                        if rsvd_worker_rss:
+                            worker_peak = max(rsvd_worker_rss)
+                            combined_rss = int(rss_now or 0) + worker_peak
+                            peak_rss_bytes = (
+                                combined_rss
+                                if peak_rss_bytes is None
+                                else max(peak_rss_bytes, combined_rss)
+                            )
+                            rss_now = combined_rss
                         task.result(
                             task=algo_name,
                             samples=algo_n,
                             snps=int(algo_snp),
                             pcs=int(args.dim),
                             time_s=max(0.0, time.monotonic() - t_task),
-                            rss_bytes=_sample_rss(),
+                            rss_bytes=rss_now,
                         )
             else:
                 t_p0 = time.monotonic()
@@ -1626,6 +1668,9 @@ def main(log: bool = True):
                 reporter.prep(
                     f"Loaded genotype: {load_src_disp} (n={len(meta_sample_ids):,}, SNPs={int(meta_n_snps):,}) "
                     f"[{time.monotonic() - t_p0:.1f}s]"
+                )
+                reporter.set_column_hints(
+                    {"task": ["Eigen-Decomposition"], "samples": [int(len(meta_sample_ids))], "snps": [int(meta_n_snps)]}
                 )
                 _ensure_tasks_started()
                 with reporter.task("Eigen-Decomposition") as task:
@@ -1729,6 +1774,7 @@ def main(log: bool = True):
             reporter.prep(
                 f"Loaded GRM: {grm_src} (n={len(samples):,}) [{time.monotonic() - t_p0:.1f}s]"
             )
+            reporter.set_column_hints({"task": ["Eigen-Decomposition"], "samples": [int(len(samples))]})
 
             _ensure_tasks_started()
             with reporter.task("Eigen-Decomposition") as task:

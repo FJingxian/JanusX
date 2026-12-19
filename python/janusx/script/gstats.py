@@ -583,6 +583,7 @@ def _write_site_tables_from_bim(
     freq: np.ndarray | None = None,
     miss: np.ndarray | None = None,
     het: np.ndarray | None = None,
+    progress_callback=None,
 ) -> list[str]:
     freq_arr = None if freq is None else np.asarray(freq, dtype=np.float32).reshape(-1)
     miss_arr = None if miss is None else np.asarray(miss, dtype=np.float32).reshape(-1)
@@ -618,6 +619,8 @@ def _write_site_tables_from_bim(
             outputs.append(het_path)
 
         row_count = 0
+        prog_step = 65536
+        total_rows = max(1, int(expected))
         for row_idx, (chrom, pos) in enumerate(_iter_bim_output_rows(bim)):
             if row_idx >= int(expected):
                 raise ValueError("BIM/site-stat length mismatch: BIM has more rows than stats")
@@ -628,8 +631,18 @@ def _write_site_tables_from_bim(
             if het_fh is not None:
                 het_fh.write(f"{chrom}\t{pos}\t{float(het_arr[row_idx]):.6f}\n")
             row_count += 1
+            if progress_callback is not None and (row_count % prog_step == 0):
+                try:
+                    progress_callback(row_count, total_rows)
+                except Exception:
+                    pass
         if row_count != int(expected):
             raise ValueError(f"BIM/site-stat length mismatch: bim={row_count}, stats={expected}")
+        if progress_callback is not None:
+            try:
+                progress_callback(row_count, total_rows)
+            except Exception:
+                pass
 
     return outputs
 
@@ -1066,8 +1079,8 @@ def main() -> None:
 
     columns = [
         Column("task", "Task", align="left", fmt="str", min_width=14, max_width=24),
-        Column("samples", "Samples", align="left", fmt="int", min_width=8),
-        Column("sites", "Sites", align="left", fmt="int", min_width=10),
+        Column("samples", "Samples", align="left", fmt="int", min_width=9),
+        Column("sites", "Sites", align="left", fmt="int", min_width=11),
         Column("time_s", "Time", unit="s", align="left", fmt=".1f", min_width=8, agg="sum"),
         Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
     ]
@@ -1083,6 +1096,7 @@ def main() -> None:
         task_unit="tasks",
         suppress_legacy_file_info=True,
         run_start_ts=run_start_ts,
+        progress_mode=getattr(args, "progress", None),
     )
 
     task_sampled_peak_bytes: int | None = None
@@ -1202,7 +1216,7 @@ def main() -> None:
                     "n_sites": int(n_sites),
                 }
 
-                with task.stage("Writing tables & plots"):
+                with task.stage("Writing tables"):
                     _write_site_tables_from_bim(
                         selection.selected_bim
                         if selection.selected_bim is not None
@@ -1211,6 +1225,7 @@ def main() -> None:
                         freq=site_stats["maf"] if args.freq else None,
                         miss=site_stats["miss"] if args.miss else None,
                         het=site_stats["het"] if args.het else None,
+                        progress_callback=lambda d, t: task.progress(d, t, stage="Writing tables"),
                     )
                     if args.miss or args.het:
                         _write_individual_tables_from_fam(
@@ -1221,6 +1236,7 @@ def main() -> None:
                             miss=individual_stats["miss"] if args.miss else None,
                             het=individual_stats["het"] if args.het else None,
                         )
+                with task.stage("Plotting"):
                     if args.freq:
                         assert site_stats["maf"] is not None
                         freq_path = f"{outprefix}.freq"
@@ -1292,8 +1308,9 @@ def main() -> None:
                 ld_df["ldsc"] = ld_arr
                 ld_path = f"{outprefix}.{int(ld_n_samples)}.{ldsc_spec.label}.ldsc"
                 ld_pdf = f"{ld_path}.pdf"
-                with task.stage("Writing LD-score table & plot"):
+                with task.stage("Writing LD-score table"):
                     ld_df.to_csv(ld_path, sep="\t", index=False, float_format="%.6f")
+                with task.stage("Plotting LD scores"):
                     _plot_ldsc_pdf(ld_df, ld_pdf, window_label=ldsc_spec.label, n_samples=int(ld_n_samples))
                 task.artifact(ld_path, "LD-score table")
                 task.artifact(ld_pdf, "LD-score plot")

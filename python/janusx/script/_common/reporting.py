@@ -1080,6 +1080,7 @@ class _InlineSpinner:
         self._thread: Optional[threading.Thread] = None
         self._text = ""
         self._start_ts = 0.0
+        self._stage_start_ts = 0.0
         self._last_len = 0
         self._prog_done: int = 0
         self._prog_total: int = 0
@@ -1091,9 +1092,11 @@ class _InlineSpinner:
     def start(self, text: str) -> None:
         if not self._enabled:
             return
+        now = time.monotonic()
         with self._lock:
             self._text = str(text)
-            self._start_ts = time.monotonic()
+            self._start_ts = now
+            self._stage_start_ts = now
             self._prog_done = 0
             self._prog_total = 0
             self._prog_kind = "determinate"
@@ -1105,8 +1108,10 @@ class _InlineSpinner:
     def update(self, text: str) -> None:
         if not self._enabled:
             return
+        now = time.monotonic()
         with self._lock:
             self._text = str(text)
+            self._stage_start_ts = now
             self._prog_done = 0
             self._prog_total = 0
             self._prog_kind = "determinate"
@@ -1121,12 +1126,23 @@ class _InlineSpinner:
         """Low-overhead progress update (rendered on throttled 10Hz spinner tick)."""
         if not self._enabled:
             return
-        self._prog_done = max(0, int(done))
-        self._prog_total = max(0, int(total or 0))
-        if kind is not None:
-            self._prog_kind = str(kind)
-        if text is not None:
-            self._text = str(text)
+        new_done = max(0, int(done))
+        new_total = max(0, int(total or 0))
+        with self._lock:
+            stage_changed = False
+            if text is not None:
+                new_text = str(text)
+                if new_text != self._text:
+                    self._text = new_text
+                    stage_changed = True
+            if (self._prog_total == 0 and new_total > 0) or (new_done < self._prog_done):
+                stage_changed = True
+            if stage_changed:
+                self._stage_start_ts = time.monotonic()
+            self._prog_done = new_done
+            self._prog_total = new_total
+            if kind is not None:
+                self._prog_kind = str(kind)
 
     def is_running(self) -> bool:
         return bool(
@@ -1179,32 +1195,76 @@ class _InlineSpinner:
             except Exception:
                 pass
 
+    def _format_spinner_line(
+        self,
+        frame: str,
+        cols: int,
+        *,
+        now_ts: Optional[float] = None,
+    ) -> str:
+        """Format a single-line TTY spinner string within `cols - 1` display cells.
+
+        Preserves trailing percentage, elapsed time, and ETA by shrinking the
+        progress bar and truncating the task description before ever clipping
+        the right-hand timing/progress suffix.
+        """
+        now = time.monotonic() if now_ts is None else float(now_ts)
+        elapsed_s = max(0.0, now - self._start_ts)
+        stage_base = self._stage_start_ts if self._stage_start_ts > 0.0 else self._start_ts
+        stage_elapsed_s = max(0.0, now - stage_base)
+        elapsed = format_elapsed(elapsed_s)
+        done = self._prog_done
+        total = self._prog_total
+        prog_kind = self._prog_kind
+        max_w = max(1, int(cols) - 1)
+        frame_w = display_width(frame)
+
+        if total > 0:
+            if prog_kind != "bounded" and 0 < done < total and stage_elapsed_s > 0.0:
+                eta_s = float(total - done) / (float(done) / stage_elapsed_s)
+                time_str = f"[{elapsed}/{format_elapsed(eta_s)}]"
+            else:
+                time_str = f"[{elapsed}]"
+            pct = min(100.0, max(0.0, 100.0 * float(done) / float(total)))
+            candidates: list[tuple[str, str, int]] = [
+                ("  ", format_progress_bar(done, total, bar_width=16), 8),
+                ("  ", format_progress_bar(done, total, bar_width=10), 8),
+                (" ", format_progress_bar(done, total, bar_width=6), 6),
+                (" ", f"{pct:.0f}% {done}/{total}", 4),
+                (" ", f"{pct:.0f}%", 0),
+            ]
+            for gap_str, prog_str, min_text_w in candidates:
+                suffix = f"{gap_str}{prog_str} {time_str}"
+                suffix_w = display_width(suffix)
+                avail = max_w - frame_w - 1 - suffix_w
+                if avail >= min_text_w:
+                    if avail > 0 and self._text:
+                        text_part = truncate_display(self._text, avail)
+                        return f"{frame} {text_part}{suffix}"
+                    compact = f"{frame} {prog_str} {time_str}"
+                    if display_width(compact) <= max_w:
+                        return compact
+            fallback = f"{frame} {pct:.0f}% {time_str}"
+            return truncate_display(fallback, max_w)
+
+        suffix = f" [{elapsed}]"
+        avail = max_w - frame_w - 1 - display_width(suffix)
+        if avail >= 1 and self._text:
+            text_part = truncate_display(self._text, avail)
+            return f"{frame} {text_part}{suffix}"
+        return truncate_display(f"{frame}{suffix}", max_w)
+
     def _run(self) -> None:
         idx = 0
         while not self._stop_evt.is_set():
             stream = self._target_stream()
             with self._lock:
                 frame = _SPINNER_FRAMES[idx % len(_SPINNER_FRAMES)]
-                elapsed_s = max(0.0, time.monotonic() - self._start_ts)
-                elapsed = format_elapsed(elapsed_s)
-                done = self._prog_done
-                total = self._prog_total
-                prog_kind = self._prog_kind
-                if total > 0:
-                    prog = format_progress_bar(done, total, bar_width=16)
-                    if prog_kind != "bounded" and 0 < done < total and elapsed_s > 0.0:
-                        eta_s = float(total - done) / (float(done) / elapsed_s)
-                        time_str = f"[{elapsed}/{format_elapsed(eta_s)}]"
-                    else:
-                        time_str = f"[{elapsed}]"
-                    raw = f"{frame} {self._text}  {prog} {time_str}"
-                else:
-                    raw = f"{frame} {self._text} [{elapsed}]"
-                cols = shutil.get_terminal_size((100, 24)).columns
-                if len(raw) >= cols:
-                    raw = raw[: max(1, cols - 1)]
-                pad = max(0, self._last_len - len(raw))
-                self._last_len = len(raw)
+                cols = max(20, shutil.get_terminal_size((100, 24)).columns)
+                raw = self._format_spinner_line(frame, cols)
+                raw_w = display_width(raw)
+                pad = max(0, self._last_len - raw_w)
+                self._last_len = raw_w
                 rendered = f"{_ANSI_CYAN}{raw}{_ANSI_RESET}" if self._color else raw
                 try:
                     stream.write("\r" + rendered + (" " * pad))
@@ -1746,8 +1806,34 @@ class RunReporter:
             self._column_hints[str(k)] = list(vals)
         self._console_columns, self._console_widths = self._resolve_console_layout()
 
+    @staticmethod
+    def _is_numeric_column(col: Column) -> bool:
+        fmt = str(col.fmt or "").strip()
+        if fmt in {"int", "gib", "status"}:
+            return True
+        return fmt.startswith(".") and fmt.endswith("f")
+
+    @staticmethod
+    def _numeric_fmt_floor(col: Column) -> int:
+        fmt = str(col.fmt or "").strip()
+        if fmt == "gib":
+            return 6
+        if fmt.startswith(".") and fmt.endswith("f"):
+            try:
+                prec = int(fmt[1:-1])
+                return max(4, prec + 3)
+            except ValueError:
+                return 0
+        return 0
+
+    def _console_rule_width(self, min_w: int = 56, table_w: int = 0) -> int:
+        if not self.interactive:
+            return max(min_w, table_w)
+        term_cols = max(20, shutil.get_terminal_size((110, 24)).columns)
+        return min(term_cols, max(min(min_w, term_cols), table_w))
+
     def _resolve_console_layout(self) -> tuple[list[Column], list[int]]:
-        term_cols = shutil.get_terminal_size((110, 24)).columns
+        term_cols = max(20, shutil.get_terminal_size((110, 24)).columns)
 
         def _widths_for(cols: list[Column]) -> list[int]:
             out: list[int] = []
@@ -1762,9 +1848,15 @@ class RunReporter:
                         ),
                         default=0,
                     )
-                    w = max(hdr_w, hint_w)
+                    if c.fmt == "int":
+                        # Numeric cells are never truncated, so actual hinted int widths
+                        # avoid reserving excess padding on narrow terminals.
+                        w = max(hdr_w, hint_w)
+                    else:
+                        floor_w = max(c.min_width, hdr_w, self._numeric_fmt_floor(c))
+                        w = max(floor_w, hint_w)
                 else:
-                    w = max(c.min_width, hdr_w)
+                    w = max(c.min_width, hdr_w, self._numeric_fmt_floor(c))
                 if c.max_width is not None:
                     w = min(w, c.max_width)
                 out.append(w)
@@ -1772,6 +1864,30 @@ class RunReporter:
 
         def _total_width(ws: list[int], gap: int) -> int:
             return sum(ws) + gap * max(0, len(ws) - 1)
+
+        def _compact_priority(idx: int, col: Column, cols: list[Column]) -> int:
+            if idx == 0 or (idx == 1 and cols[0].key == "_row_num"):
+                return 100
+            if col.key in {"time_s", "elapsed", "status"}:
+                return 80
+            if col.key in {"model", "fold"}:
+                return 70
+            if col.key in {"rss_bytes", "mem_gib"}:
+                return 30
+            if col.key in {"snps", "n_snp", "sites", "nnz", "pcs"}:
+                return 55
+            if col.fmt == "int":
+                return 40
+            if self._is_numeric_column(col):
+                return 65
+            return 45
+
+        def _text_shrink_floor(col: Column) -> int:
+            if col.key == "model":
+                return max(6, min(col.min_width, 6))
+            if col.key == "fold":
+                return 5
+            return min(6, max(4, display_width(col.display_header)))
 
         base_cols = [
             c for c in self.columns if (not c.log_only) and (self.verbose or not c.verbose_only)
@@ -1781,10 +1897,70 @@ class RunReporter:
         gap = 2
         if _total_width(widths, gap) > term_cols:
             gap = 1
+
         if _total_width(widths, gap) > term_cols:
-            chosen = [c for c in base_cols if not c.optional]
-            widths = _widths_for(chosen)
-            gap = 2 if _total_width(widths, 2) <= term_cols else 1
+            # 1. Compress text columns first so core statistical/count columns stay visible,
+            #    while protecting Model (>=6) and Fold (>=5) from unreadable truncation.
+            while _total_width(widths, gap) > term_cols:
+                shrinkable = [
+                    i
+                    for i, c in enumerate(chosen)
+                    if c.fmt == "str"
+                    and c.key != "_row_num"
+                    and widths[i] > _text_shrink_floor(c)
+                ]
+                if not shrinkable:
+                    break
+                widest = max(shrinkable, key=lambda i: widths[i])
+                widths[widest] -= 1
+
+            # 2. Drop optional=True columns one by one (lowest priority / rightmost first),
+            #    stopping as soon as the table fits within term_cols.
+            while len(chosen) > 2 and _total_width(widths, gap) > term_cols:
+                opt_indices = [
+                    (i, _compact_priority(i, c, chosen))
+                    for i, c in enumerate(chosen)
+                    if c.optional and _compact_priority(i, c, chosen) < 100
+                ]
+                if not opt_indices:
+                    break
+                min_prio = min(p for _, p in opt_indices)
+                drop_idx = max(i for i, p in opt_indices if p == min_prio)
+                chosen.pop(drop_idx)
+                widths.pop(drop_idx)
+
+            # 3. If still overflowing, drop lowest-priority interior columns one by one.
+            while len(chosen) > 2 and _total_width(widths, gap) > term_cols:
+                droppable = [
+                    (i, _compact_priority(i, c, chosen))
+                    for i, c in enumerate(chosen)
+                    if _compact_priority(i, c, chosen) < 100
+                ]
+                if not droppable:
+                    break
+                min_prio = min(p for _, p in droppable)
+                drop_idx = max(i for i, p in droppable if p == min_prio)
+                chosen.pop(drop_idx)
+                widths.pop(drop_idx)
+
+        # Dynamically expand text columns when spare terminal width is available.
+        spare = term_cols - _total_width(widths, gap)
+        if spare > 0:
+            expandable = [
+                (i, c.max_width if c.max_width is not None else max(widths[i], 28))
+                for i, c in enumerate(chosen)
+                if c.fmt == "str" and c.key != "_row_num"
+            ]
+            while spare > 0:
+                grew = False
+                for i, cap in expandable:
+                    if widths[i] < cap and spare > 0:
+                        widths[i] += 1
+                        spare -= 1
+                        grew = True
+                if not grew:
+                    break
+
         self._console_sep = " " * gap
         return chosen, widths
 
@@ -1808,6 +1984,19 @@ class RunReporter:
             parts.append(raw if idx == last_idx else ljust_display(raw, width))
         return use_sep.join(parts)
 
+    @staticmethod
+    def _compact_fold_label(cell_str: str, limit: Optional[int]) -> str:
+        """Abbreviate `Fold N` -> `FN` on narrow terminals while preserving `Final`."""
+        if limit is None or display_width(cell_str) <= limit:
+            return cell_str
+        m = re.match(r"^[Ff]old\s+(\d+)(.*)$", cell_str.strip())
+        if m:
+            compact = f"F{m.group(1)}{m.group(2)}"
+            if display_width(compact) <= limit:
+                return compact
+            return truncate_display(compact, limit)
+        return truncate_display(cell_str, limit)
+
     def _format_row(
         self,
         values: dict[str, Any],
@@ -1823,11 +2012,14 @@ class RunReporter:
         last_idx = len(cols) - 1
         for idx, (col, width) in enumerate(zip(cols, widths)):
             cell_str = _format_cell(values.get(col.key), col.fmt, missing=col.missing)
-            if truncate:
+            if truncate and not self._is_numeric_column(col):
                 eff_limit = width if idx != last_idx else col.max_width
                 if col.max_width is not None and (eff_limit is None or col.max_width < eff_limit):
                     eff_limit = col.max_width
-                raw = truncate_display(cell_str, eff_limit)
+                if col.key == "fold":
+                    raw = self._compact_fold_label(cell_str, eff_limit)
+                else:
+                    raw = truncate_display(cell_str, eff_limit)
             else:
                 raw = cell_str
             padded = raw if idx == last_idx else ljust_display(raw, width)
@@ -1865,6 +2057,61 @@ class RunReporter:
         self._write_console(f"\n{title}")
         self._write_console(("─" * 56) if self.interactive else ("-" * 56))
 
+    @staticmethod
+    def _abbreviate_prep_message(message: str, max_w: int) -> str:
+        """Fit a console Preparation line within `max_w` cells via path/filename abbreviation."""
+        msg = str(message)
+        if max_w <= 0 or display_width(msg) <= max_w:
+            return msg
+
+        def _short_token(token: str, target_len: int) -> str:
+            if display_width(token) <= target_len:
+                return token
+            if "/" in token or "\\" in token:
+                sep = "/" if "/" in token else "\\"
+                base = token.rsplit(sep, 1)[-1]
+                cand = f"…{sep}{base}"
+                if display_width(cand) <= target_len:
+                    return cand
+                token = cand
+            if target_len <= 4:
+                return truncate_display(token, target_len)
+            keep_tail = max(4, min(10, target_len // 2))
+            keep_head = max(2, target_len - keep_tail - 1)
+            if len(token) > keep_head + keep_tail + 1:
+                return token[:keep_head] + "…" + token[-keep_tail:]
+            return truncate_display(token, target_len)
+
+        # Step 1: Shorten path-like or filename tokens (e.g. `/dir/sub/file.tsv` or `long_name.tsv`).
+        def _repl_path(match: re.Match[str]) -> str:
+            tok = match.group(0)
+            if "/" in tok or "\\" in tok:
+                sep = "/" if "/" in tok else "\\"
+                return f"…{sep}{tok.rsplit(sep, 1)[-1]}"
+            return tok
+
+        msg = re.sub(r"(?:~|\.{1,2}|[A-Za-z]:)?(?:[/\\][^/\s()\[\],;]+){2,}", _repl_path, msg)
+        if display_width(msg) <= max_w:
+            return msg
+
+        # Step 2: Middle-elide long filename-like tokens (with an extension) before final truncation.
+        excess = display_width(msg) - max_w
+        if excess > 0:
+            def _repl_filename(match: re.Match[str]) -> str:
+                nonlocal excess
+                tok = match.group(0)
+                if excess <= 0 or display_width(tok) <= 14:
+                    return tok
+                new_len = max(12, display_width(tok) - excess)
+                shortened = _short_token(tok, new_len)
+                excess -= max(0, display_width(tok) - display_width(shortened))
+                return shortened
+
+            msg = re.sub(r"[^\s()\[\],;]+\.[A-Za-z0-9_]{1,8}", _repl_filename, msg)
+        if display_width(msg) <= max_w:
+            return msg
+        return truncate_display(msg, max_w)
+
     def prep(
         self,
         message: str,
@@ -1877,7 +2124,9 @@ class RunReporter:
         if self.interactive:
             if self._spinner.is_running():
                 self._spinner.stop()
-            self._write_console(f"{_ANSI_GREEN}✔{_ANSI_RESET} {message}")
+            term_cols = max(20, shutil.get_terminal_size((110, 24)).columns)
+            disp_msg = self._abbreviate_prep_message(message, max(10, term_cols - 2))
+            self._write_console(f"{_ANSI_GREEN}✔{_ANSI_RESET} {disp_msg}")
         else:
             self._write_console(f"  INFO  {message}")
         self._write_log(f"  INFO  {log_message if log_message else message}")
@@ -1890,7 +2139,9 @@ class RunReporter:
         if self.interactive:
             if self._spinner.is_running():
                 self._spinner.stop()
-            self._write_console(f"{_ANSI_CYAN}ℹ{_ANSI_RESET} {message}")
+            term_cols = max(20, shutil.get_terminal_size((110, 24)).columns)
+            disp_msg = self._abbreviate_prep_message(message, max(10, term_cols - 2))
+            self._write_console(f"{_ANSI_CYAN}ℹ{_ANSI_RESET} {disp_msg}")
         else:
             self._write_console(f"  INFO  {message}")
         self._write_log(f"  INFO  {message}")
@@ -2144,7 +2395,7 @@ class RunReporter:
             title = f"{_ANSI_BOLD}{header_label}{_ANSI_RESET}"
             self._write_console(f"\n{title}")
             line_w = sum(self._console_widths) + len(self._console_sep) * max(0, len(self._console_widths) - 1)
-            rule = "─" * max(56, line_w)
+            rule = "─" * self._console_rule_width(56, line_w)
             self._write_console(rule)
             hdr_row = self._format_header_row(self._console_columns, self._console_widths)
             self._write_console(f"{_ANSI_DIM}{hdr_row}{_ANSI_RESET}")
@@ -2722,7 +2973,7 @@ class RunReporter:
         if self.interactive:
             if self._table_header_printed:
                 line_w = sum(self._console_widths) + len(self._console_sep) * max(0, len(self._console_widths) - 1)
-                rule = "─" * max(56, line_w)
+                rule = "─" * self._console_rule_width(56, line_w)
                 self._write_console(rule)
         elif self.tasks or self._task_phase_active:
             header_label = self._table_header_label()
@@ -2730,8 +2981,13 @@ class RunReporter:
             self._write_console("-" * 56)
             self._write_console(header_label)
             if self.tasks:
+                console_summary_cols = [
+                    c
+                    for c in self.columns
+                    if (not c.log_only) and (self.verbose or not c.verbose_only)
+                ]
                 table_text = self._render_plain_table(
-                    self.columns,
+                    console_summary_cols,
                     include_total=False,
                     widths_override=None,
                     sep_override=self._console_sep,
@@ -2744,7 +3000,7 @@ class RunReporter:
         if self._warnings:
             if self.interactive:
                 self._write_console(f"\n{_ANSI_BOLD}Warnings{_ANSI_RESET}")
-                self._write_console("─" * 56)
+                self._write_console("─" * self._console_rule_width(56))
                 for wmsg in self._warnings:
                     self._write_console(f"{_ANSI_YELLOW}!{_ANSI_RESET} {wmsg}")
             else:

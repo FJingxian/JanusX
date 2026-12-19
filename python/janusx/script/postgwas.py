@@ -16120,7 +16120,7 @@ def _run_postgwas_ldblock_only(args, logger: logging.Logger) -> None:
 def _build_postgwas_report_columns(args) -> list[Column]:
     cols: list[Column] = [
         Column("dataset", "Dataset", align="left", fmt="str", min_width=14, max_width=28),
-        Column("n_snp", "SNPs", align="right", fmt="int", min_width=9),
+        Column("n_snp", "SNPs", align="right", fmt="int", min_width=11),
     ]
     has_anno = bool(getattr(args, "anno", False)) and (getattr(args, "thr", None) is not None)
     has_plot = (
@@ -16138,6 +16138,7 @@ def _build_postgwas_report_columns(args) -> list[Column]:
     if has_anno:
         cols.append(Column("anno_s", "Anno", unit="s", align="right", fmt=".1f", min_width=7, optional=True, agg="sum"))
     cols.append(Column("time_s", "Time", unit="s", align="right", fmt=".1f", min_width=7, agg="sum"))
+    cols.append(Column("rss_bytes", "Mem", unit="GiB", align="right", fmt="gib", min_width=8, optional=False, agg="max"))
     return cols
 
 

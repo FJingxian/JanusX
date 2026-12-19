@@ -1987,6 +1987,7 @@ def build_sparse_grm_fused_stream_bed(
         memory_mb=block_target_mb,
         stage_timing=bool(stage_timing),
         logger=logger,
+        progress_callback=progress_callback,
     )
     if dense.shape != (int(n_samples), int(n_samples)):
         raise RuntimeError(
@@ -2122,7 +2123,7 @@ def build_sparse_grm_from_meta(
                     threads=max(1, int(threads)),
                     mmap_window_mb=int(mmap_window_mb_resolved),
                     progress_callback=_progress_cb,
-                    progress_every=max(1, int(chunk_size)),
+                    progress_every=1,
                 )
     finally:
         pass
@@ -2188,7 +2189,7 @@ def build_sparse_grm_dense_npy(
 
 
 def main(log: bool = True):
-    t_start = time.time()
+    t_start = time.monotonic()
 
     parser = CliArgumentParser(
         prog="jx grm",
@@ -2440,9 +2441,9 @@ def main(log: bool = True):
 
     grm_columns = [
         Column("task", "Task", align="left", min_width=14, max_width=26, optional=False),
-        Column("samples", "Samples", align="left", fmt="int", min_width=7, optional=False),
-        Column("snps", "SNPs", align="left", fmt="int", min_width=7, optional=True),
-        Column("nnz", "NNZ", align="left", fmt="int", min_width=7, optional=True),
+        Column("samples", "Samples", align="left", fmt="int", min_width=9, optional=False),
+        Column("snps", "SNPs", align="left", fmt="int", min_width=11, optional=True),
+        Column("nnz", "NNZ", align="left", fmt="int", min_width=11, optional=True),
         Column("time_s", "Time", unit="s", align="left", fmt=".1f", min_width=6, optional=False, agg="sum"),
         Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
     ]
@@ -2470,6 +2471,7 @@ def main(log: bool = True):
                 task_unit="tasks",
                 suppress_legacy_file_info=True,
                 run_start_ts=t_start,
+                progress_mode=getattr(args, "progress", None),
             )
             for msg in deferred_warnings:
                 reporter.warn(msg)
@@ -2513,6 +2515,7 @@ def main(log: bool = True):
             )
             method_tag = _infer_dense_grm_method_tag(gfile, args.method)
             sparse_prefix = f"{outprefix}.{method_tag}"
+            rep.set_column_hints({"samples": [int(n_samples)]})
             rep.begin_tasks()
             with rep.task("Sparse GRM") as task:
                 t_task = time.monotonic()
@@ -2615,6 +2618,7 @@ def main(log: bool = True):
                 args=(int(ibd_block_cols), int(n_samples_ibd), int(n_bins_ibd)),
             )
             ibd_task_label = "Sparse GRM (IBD)" if args.sparse is not None else "Dense GRM (IBD)"
+            rep.set_column_hints({"samples": [int(n_samples_ibd)], "snps": [int(n_bins_ibd)]})
             rep.begin_tasks()
             with rep.task(ibd_task_label) as task:
                 t_task = time.monotonic()
@@ -2728,6 +2732,7 @@ def main(log: bool = True):
         rep.prep(
             f"Loaded genotype: {genotype_src} (n={n_samples:,}, SNPs={int(n_snps):,}) [{inspect_elapsed:.1f}s]"
         )
+        rep.set_column_hints({"samples": [int(n_samples)], "snps": [int(n_snps)]})
 
         args.memory = _normalize_memory_gb(args.memory)
         memory_mb = _memory_gb_to_mb(args.memory)

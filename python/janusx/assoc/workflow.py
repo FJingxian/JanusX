@@ -1240,8 +1240,8 @@ def _cleanup_gwas_result_tmp(tmp_tsv: str) -> None:
 _GWAS_REPORT_COLUMNS: tuple[Column, ...] = (
     Column("trait", "Trait", align="left", fmt="str", min_width=10, max_width=24),
     Column("model", "Model", align="left", fmt="str", min_width=7, max_width=14),
-    Column("n_indv", "N_Indv", align="right", fmt="int", min_width=7),
-    Column("n_snp", "SNPs", align="right", fmt="int", min_width=10),
+    Column("n_indv", "N_Indv", align="right", fmt="int", min_width=9),
+    Column("n_snp", "SNPs", align="right", fmt="int", min_width=11),
     Column("pve", "PVE", align="right", fmt=".3f", min_width=6, missing="—"),
     Column("time_s", "Time", unit="s", align="right", fmt=".1f", min_width=7, agg="sum"),
     Column("rss_bytes", "Mem", unit="GiB", align="right", fmt="gib", min_width=8, agg="max"),

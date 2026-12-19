@@ -3939,15 +3939,15 @@ def _build_gs_report_columns(*, cv_enabled: bool = True) -> tuple[Column, ...]:
         cols.append(Column("fold", "Fold", align="left", min_width=6, max_width=10))
     cols.extend(
         [
-            Column("n_train", "N_Train", align="left", fmt="int", min_width=7),
-            Column("n_predict", "N_Target", align="left", fmt="int", min_width=8),
-            Column("snps", "SNPs", align="left", fmt="int", min_width=5),
+            Column("n_train", "N_Train", align="left", fmt="int", min_width=9),
+            Column("n_predict", "N_Target", align="left", fmt="int", min_width=9),
+            Column("snps", "SNPs", align="left", fmt="int", min_width=11),
         ]
     )
     if cv_enabled:
         cols.extend(
             [
-                Column("pearson", "CV-r", align="left", fmt=".3f", min_width=5),
+                Column("pearson", "CV-r", align="left", fmt=".3f", min_width=6),
                 Column("rmse", "CV-RMSE", align="left", fmt=".3f", min_width=7, log_only=True),
                 Column("r2", "CV-R2", align="left", fmt=".3f", min_width=6, log_only=True),
             ]

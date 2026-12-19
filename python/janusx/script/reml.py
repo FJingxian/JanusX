@@ -3437,8 +3437,8 @@ def main(argv: list[str] | None = None) -> None:
 
     reml_columns = [
         Column("trait", "Trait", align="left", min_width=10, max_width=24, optional=False),
-        Column("obs", "Obs", align="left", fmt="int", min_width=6, optional=False),
-        Column("lines", "Lines", align="left", fmt="int", min_width=6, optional=False),
+        Column("obs", "Obs", align="left", fmt="int", min_width=9, optional=False),
+        Column("lines", "Lines", align="left", fmt="int", min_width=9, optional=False),
         Column("H2", "H2", align="left", fmt=".3f", min_width=6, optional=False),
         Column("h2", "h2", align="left", fmt=".3f", min_width=6, optional=True),
         Column("time_s", "Time", unit="s", align="left", fmt=".1f", min_width=6, optional=False, agg="sum"),
@@ -3455,6 +3455,7 @@ def main(argv: list[str] | None = None) -> None:
         task_unit="traits",
         suppress_legacy_file_info=True,
         run_start_ts=t0,
+        progress_mode=getattr(args, "progress", None),
     )
     peak_rss_bytes: int | None = None
 
@@ -3483,6 +3484,13 @@ def main(argv: list[str] | None = None) -> None:
             reporter.warn(
                 "Sparse GRM has no sibling ID file; REML is assuming the phenotype unique-line order matches the Sparse GRM sample order."
             )
+        reporter.set_column_hints(
+            {
+                "trait": [str(t) for t in trait_cols],
+                "obs": [int(n_obs_total)],
+                "lines": [int(n_lines_total)],
+            }
+        )
         reporter.begin_tasks()
         blue_out = pd.DataFrame({line_col: unique_lines.to_numpy(dtype=object)})
         blup_out = pd.DataFrame({line_col: unique_lines.to_numpy(dtype=object)})

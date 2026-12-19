@@ -29,6 +29,9 @@ use serde_json::{json, Value};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 const OUTPUT_HEADER: &[&str] = &[
@@ -421,10 +424,161 @@ impl SiteSource for OpenedSource {
     }
 }
 
+const CT_INTERRUPTED_ERROR: &str = "CT scan interrupted by signal";
+const SIGNAL_CHECK_SITE_STRIDE: usize = 64;
+
+#[derive(Clone)]
+struct InterruptGuard {
+    main_thread_id: ThreadId,
+    cancelled: Arc<AtomicBool>,
+    py_err: Arc<Mutex<Option<PyErr>>>,
+}
+
+impl InterruptGuard {
+    fn new() -> Self {
+        Self {
+            main_thread_id: std::thread::current().id(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            py_err: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(CT_INTERRUPTED_ERROR.to_string());
+        }
+        if std::thread::current().id() == self.main_thread_id {
+            if let Err(err) = Python::attach(|py| py.check_signals()) {
+                if let Ok(mut guard) = self.py_err.lock() {
+                    if guard.is_none() {
+                        *guard = Some(err);
+                    }
+                }
+                self.cancelled.store(true, Ordering::Relaxed);
+                return Err(CT_INTERRUPTED_ERROR.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn check_py(&self) -> PyResult<()> {
+        if self.check().is_err() {
+            return Err(self
+                .take_py_err()
+                .unwrap_or_else(|| PyRuntimeError::new_err(CT_INTERRUPTED_ERROR)));
+        }
+        Ok(())
+    }
+
+    fn take_py_err(&self) -> Option<PyErr> {
+        self.py_err.lock().ok().and_then(|mut guard| guard.take())
+    }
+}
+
+struct InterruptibleSource {
+    inner: OpenedSource,
+    guard: InterruptGuard,
+    sites_polled: usize,
+}
+
+impl InterruptibleSource {
+    fn new(inner: OpenedSource, guard: InterruptGuard) -> Self {
+        Self {
+            inner,
+            guard,
+            sites_polled: 0,
+        }
+    }
+
+    fn summary(&self) -> Value {
+        self.inner.summary()
+    }
+
+    fn poll_interrupt(&mut self) -> Result<(), String> {
+        let count = self.sites_polled;
+        self.sites_polled = self.sites_polled.wrapping_add(1);
+        if count % SIGNAL_CHECK_SITE_STRIDE == 0 {
+            self.guard.check()?;
+        }
+        Ok(())
+    }
+}
+
+impl SiteSource for InterruptibleSource {
+    fn sample_ids(&self) -> &[String] {
+        self.inner.sample_ids()
+    }
+
+    fn prefetch_site_bytes_hint(&self) -> usize {
+        self.inner.prefetch_site_bytes_hint()
+    }
+
+    fn next_site(&mut self) -> Result<Option<crate::ct::input::Site>, String> {
+        self.poll_interrupt()?;
+        self.inner.next_site()
+    }
+
+    fn next_scanned_site(&mut self) -> Result<Option<crate::ct::input::ScannedSite>, String> {
+        self.poll_interrupt()?;
+        self.inner.next_scanned_site()
+    }
+}
+
 fn required_path<'a>(path: Option<&'a str>, label: &str) -> Result<&'a str, String> {
     path.map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| format!("{label} is required for this CT source"))
+}
+
+static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct StagedOutputs {
+    tsv_tmp: PathBuf,
+    json_tmp: PathBuf,
+    committed: bool,
+}
+
+impl StagedOutputs {
+    fn new(tsv_path: &Path, json_path: &Path) -> Self {
+        let pid = std::process::id();
+        let seq = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let suffix = format!("tmp.{pid}.{seq}");
+        let tsv_tmp = PathBuf::from(format!("{}.{suffix}", tsv_path.display()));
+        let json_tmp = PathBuf::from(format!("{}.{suffix}", json_path.display()));
+        Self {
+            tsv_tmp,
+            json_tmp,
+            committed: false,
+        }
+    }
+
+    fn commit(&mut self, tsv_path: &Path, json_path: &Path) -> Result<(), String> {
+        fs::rename(&self.tsv_tmp, tsv_path).map_err(|e| {
+            format!(
+                "publish CT TSV {} -> {}: {e}",
+                self.tsv_tmp.display(),
+                tsv_path.display()
+            )
+        })?;
+        fs::rename(&self.json_tmp, json_path).map_err(|e| {
+            format!(
+                "publish CT JSON {} -> {}: {e}",
+                self.json_tmp.display(),
+                json_path.display()
+            )
+        })?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedOutputs {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.tsv_tmp);
+            let _ = fs::remove_file(&self.json_tmp);
+        }
+    }
 }
 
 fn output_paths(prefix: &str, dxd: bool) -> Result<(PathBuf, PathBuf), String> {
@@ -1323,346 +1477,383 @@ pub(crate) fn ct_run<'py>(
             grm_values = Some(matrix_values(&grm_array));
         }
     }
-    let mut source = OpenedSource::open(
-        source_kind,
-        &sample_ids,
-        vcf_path,
-        hmp_path,
-        father_prefix,
-        mother_prefix,
-        cross_path,
-    )
-    .map_err(PyValueError::new_err)?;
-    if source.sample_ids() != sample_ids {
-        return Err(PyValueError::new_err(
-            "genotype source sample IDs do not exactly match CT aligned sample order",
-        ));
-    }
-    let input_prepare_duration = started.elapsed();
-    let global_null_started = Instant::now();
-    let global_null = fit_global_null(
-        &y_values,
-        &cov_values,
-        q_cov,
-        grm_values.as_deref(),
-        model_kind,
-        threads,
-    )
-    .map_err(rust_error)?;
-    let global_null_duration = global_null_started.elapsed();
-    let inference = match model_kind {
-        ModelKind::Lm => InferenceKind::LinearModel,
-        ModelKind::FvLmm => InferenceKind::FixedCovariance,
-    };
-    let design_c = make_fixed_design(&cov_values, n, q_cov);
-    let q_c = q_cov + 1;
-    let prepared_fit = prepare_conditional_fit(&y_values, &design_c, q_c, &global_null.metric)
+    let interrupt = InterruptGuard::new();
+    let (
+        tsv_path,
+        json_path,
+        eligible_hypotheses,
+        n_rows,
+        n_pwald1_testable,
+        n_pwald2_testable,
+        n_pwald_dd_testable,
+    ) = py.detach(|| -> PyResult<_> {
+        let opened_source = OpenedSource::open(
+            source_kind,
+            &sample_ids,
+            vcf_path,
+            hmp_path,
+            father_prefix,
+            mother_prefix,
+            cross_path,
+        )
+        .map_err(PyValueError::new_err)?;
+        if opened_source.sample_ids() != sample_ids {
+            return Err(PyValueError::new_err(
+                "genotype source sample IDs do not exactly match CT aligned sample order",
+            ));
+        }
+        interrupt.check_py()?;
+        let mut source = InterruptibleSource::new(opened_source, interrupt.clone());
+        let input_prepare_duration = started.elapsed();
+        let global_null_started = Instant::now();
+        let global_null = fit_global_null(
+            &y_values,
+            &cov_values,
+            q_cov,
+            grm_values.as_deref(),
+            model_kind,
+            threads,
+        )
         .map_err(rust_error)?;
-    let fit_pool = ThreadPoolBuilder::new()
-        .num_threads(threads.max(1))
-        .thread_name(|index| format!("ct-fit-{index}"))
-        .build()
-        .map_err(|error| rust_error(format!("create CT fit thread pool: {error}")))?;
-    let scan_config = ScanConfig {
-        window_bp,
-        core_bp,
-        topk,
-        threads,
-        snp_maf,
-        snp_geno,
-        profile_timings,
-        pair_qc: PairQcThresholds {
-            min_phase_minor_freq: phase_minor_freq,
-            max_unknown_rate: pair_geno,
-            min_cis,
-            min_trans,
-        },
-    };
-    let (tsv_path, json_path) = output_paths(output_prefix, dxd_mode).map_err(rust_error)?;
-    let tsv_file = File::create(&tsv_path).map_err(|e| {
-        PyRuntimeError::new_err(format!("create CT TSV {}: {e}", tsv_path.display()))
-    })?;
-    let mut writer = WriterBuilder::new()
-        .delimiter(b'\t')
-        .from_writer(BufWriter::new(tsv_file));
-    if dxd_mode {
-        write_dxd_tsv_header(&mut writer).map_err(rust_error)?;
-    } else {
-        write_tsv_header(&mut writer).map_err(rust_error)?;
-    }
+        interrupt.check_py()?;
+        let global_null_duration = global_null_started.elapsed();
+        let inference = match model_kind {
+            ModelKind::Lm => InferenceKind::LinearModel,
+            ModelKind::FvLmm => InferenceKind::FixedCovariance,
+        };
+        let design_c = make_fixed_design(&cov_values, n, q_cov);
+        let q_c = q_cov + 1;
+        let prepared_fit = prepare_conditional_fit(&y_values, &design_c, q_c, &global_null.metric)
+            .map_err(rust_error)?;
+        let fit_pool = ThreadPoolBuilder::new()
+            .num_threads(threads.max(1))
+            .thread_name(|index| format!("ct-fit-{index}"))
+            .build()
+            .map_err(|error| rust_error(format!("create CT fit thread pool: {error}")))?;
+        let scan_config = ScanConfig {
+            window_bp,
+            core_bp,
+            topk,
+            threads,
+            snp_maf,
+            snp_geno,
+            profile_timings,
+            pair_qc: PairQcThresholds {
+                min_phase_minor_freq: phase_minor_freq,
+                max_unknown_rate: pair_geno,
+                min_cis,
+                min_trans,
+            },
+        };
+        let (tsv_path, json_path) = output_paths(output_prefix, dxd_mode).map_err(rust_error)?;
+        let mut staged = StagedOutputs::new(&tsv_path, &json_path);
+        let tsv_file = File::create(&staged.tsv_tmp).map_err(|e| {
+            PyRuntimeError::new_err(format!("create CT TSV {}: {e}", staged.tsv_tmp.display()))
+        })?;
+        let mut writer = WriterBuilder::new()
+            .delimiter(b'\t')
+            .from_writer(BufWriter::new(tsv_file));
+        if dxd_mode {
+            write_dxd_tsv_header(&mut writer).map_err(rust_error)?;
+        } else {
+            write_tsv_header(&mut writer).map_err(rust_error)?;
+        }
 
-    let mut n_rows = 0usize;
-    let mut n_pwald1_testable = 0usize;
-    let mut n_pwald2_testable = 0usize;
-    let mut n_pwald_dd_testable = 0usize;
-    let mut candidate_profile = CandidateProfileStats::default();
-    let scan_started = Instant::now();
-    let scan_result = {
-        let mut process_batch = |cores: &[CoreCandidates]| {
-            let callback_started = profile_timings.then(Instant::now);
-            let callback_result = (|| -> Result<(), String> {
-                let parallel_fit_started = profile_timings.then(Instant::now);
-                let fitted_cores_result = fit_candidate_cores(
-                    cores,
-                    &prepared_fit,
-                    condition_mode,
-                    dxd_mode,
-                    &global_null.metric,
-                    inference,
-                    profile_timings,
-                    &fit_pool,
-                );
-                if let Some(started) = parallel_fit_started {
-                    candidate_profile.parallel_fit_wall += started.elapsed();
+        let mut n_rows = 0usize;
+        let mut n_pwald1_testable = 0usize;
+        let mut n_pwald2_testable = 0usize;
+        let mut n_pwald_dd_testable = 0usize;
+        let mut candidate_profile = CandidateProfileStats::default();
+        let scan_started = Instant::now();
+        let scan_result = {
+            let mut process_batch = |cores: &[CoreCandidates]| {
+                interrupt.check()?;
+                let callback_started = profile_timings.then(Instant::now);
+                let callback_result = (|| -> Result<(), String> {
+                    let parallel_fit_started = profile_timings.then(Instant::now);
+                    let fitted_cores_result = fit_candidate_cores(
+                        cores,
+                        &prepared_fit,
+                        condition_mode,
+                        dxd_mode,
+                        &global_null.metric,
+                        inference,
+                        profile_timings,
+                        &fit_pool,
+                    );
+                    if let Some(started) = parallel_fit_started {
+                        candidate_profile.parallel_fit_wall += started.elapsed();
+                    }
+                    for fitted_rows in fitted_cores_result? {
+                        interrupt.check()?;
+                        for (_, timing) in &fitted_rows {
+                            candidate_profile.candidates += 1;
+                            candidate_profile.candidate_work_thread += timing.elapsed;
+                            candidate_profile.design_build_thread += timing.design_build;
+                            candidate_profile.conditional_fit_thread.joint_design_whiten +=
+                                timing.conditional_fit.joint_design_whiten;
+                            candidate_profile.conditional_fit_thread.nuisance_projection +=
+                                timing.conditional_fit.nuisance_projection;
+                            candidate_profile.conditional_fit_thread.phase_test +=
+                                timing.conditional_fit.phase_test;
+                            candidate_profile.conditional_fit_thread.main_effects +=
+                                timing.conditional_fit.main_effects;
+                            candidate_profile.conditional_fit_thread.phase_effects +=
+                                timing.conditional_fit.phase_effects;
+                            candidate_profile
+                                .whitening_thread
+                                .add_assign(timing.whitening);
+                            candidate_profile.row_format_thread += timing.row_format;
+                        }
+                        let sort_started = profile_timings.then(Instant::now);
+                        let mut rows = fitted_rows
+                            .into_iter()
+                            .map(|(row, _)| row)
+                            .collect::<Vec<_>>();
+                        rows.sort_by(|left, right| {
+                            right
+                                .0
+                                .total_cmp(&left.0)
+                                .then_with(|| left.1.cmp(&right.1))
+                        });
+                        if let Some(started) = sort_started {
+                            candidate_profile.sort_wall += started.elapsed();
+                        }
+                        let write_started = profile_timings.then(Instant::now);
+                        for (_, _, fields, contrast_testable, joint_testable, dd_testable) in rows {
+                            writer
+                                .write_record(&fields)
+                                .map_err(|error| format!("write CT TSV row: {error}"))?;
+                            n_rows += 1;
+                            n_pwald1_testable += usize::from(contrast_testable);
+                            n_pwald2_testable += usize::from(joint_testable);
+                            n_pwald_dd_testable += usize::from(dd_testable);
+                        }
+                        if let Some(started) = write_started {
+                            candidate_profile.tsv_write_wall += started.elapsed();
+                        }
+                    }
+                    let core_flush_started = profile_timings.then(Instant::now);
+                    writer
+                        .flush()
+                        .map_err(|error| format!("flush CT TSV core: {error}"))?;
+                    if let Some(started) = core_flush_started {
+                        candidate_profile.core_flush_wall += started.elapsed();
+                    }
+                    Ok(())
+                })();
+                if let Some(callback_started) = callback_started {
+                    candidate_profile.callback_wall += callback_started.elapsed();
                 }
-                for fitted_rows in fitted_cores_result? {
-                    for (_, timing) in &fitted_rows {
-                        candidate_profile.candidates += 1;
-                        candidate_profile.candidate_work_thread += timing.elapsed;
-                        candidate_profile.design_build_thread += timing.design_build;
-                        candidate_profile.conditional_fit_thread.joint_design_whiten +=
-                            timing.conditional_fit.joint_design_whiten;
-                        candidate_profile.conditional_fit_thread.nuisance_projection +=
-                            timing.conditional_fit.nuisance_projection;
-                        candidate_profile.conditional_fit_thread.phase_test +=
-                            timing.conditional_fit.phase_test;
-                        candidate_profile.conditional_fit_thread.main_effects +=
-                            timing.conditional_fit.main_effects;
-                        candidate_profile.conditional_fit_thread.phase_effects +=
-                            timing.conditional_fit.phase_effects;
-                        candidate_profile
-                            .whitening_thread
-                            .add_assign(timing.whitening);
-                        candidate_profile.row_format_thread += timing.row_format;
-                    }
-                    let sort_started = profile_timings.then(Instant::now);
-                    let mut rows = fitted_rows
-                        .into_iter()
-                        .map(|(row, _)| row)
-                        .collect::<Vec<_>>();
-                    rows.sort_by(|left, right| {
-                        right
-                            .0
-                            .total_cmp(&left.0)
-                            .then_with(|| left.1.cmp(&right.1))
-                    });
-                    if let Some(started) = sort_started {
-                        candidate_profile.sort_wall += started.elapsed();
-                    }
-                    let write_started = profile_timings.then(Instant::now);
-                    for (_, _, fields, contrast_testable, joint_testable, dd_testable) in rows {
-                        writer
-                            .write_record(&fields)
-                            .map_err(|error| format!("write CT TSV row: {error}"))?;
-                        n_rows += 1;
-                        n_pwald1_testable += usize::from(contrast_testable);
-                        n_pwald2_testable += usize::from(joint_testable);
-                        n_pwald_dd_testable += usize::from(dd_testable);
-                    }
-                    if let Some(started) = write_started {
-                        candidate_profile.tsv_write_wall += started.elapsed();
-                    }
-                }
-                let core_flush_started = profile_timings.then(Instant::now);
-                writer
-                    .flush()
-                    .map_err(|error| format!("flush CT TSV core: {error}"))?;
-                if let Some(started) = core_flush_started {
-                    candidate_profile.core_flush_wall += started.elapsed();
+                callback_result
+            };
+            // A single Top50 core provides only two 192-RHS whitening jobs in
+            // add-dom mode. Accumulate consecutive cores so the same large solves
+            // can occupy the fit pool, without changing core ownership or TopK.
+            let batch_target = if global_null.metric.has_cholesky_factor() {
+                conditional_batch_target(n, threads, condition_mode)
+            } else {
+                1
+            };
+            let max_pending_cores = threads.saturating_mul(2).max(1);
+            let mut pending_cores = Vec::new();
+            let mut pending_candidates = 0usize;
+            let mut process_core = |core: CoreCandidates| {
+                interrupt.check()?;
+                pending_candidates = pending_candidates.saturating_add(core.candidates.len());
+                pending_cores.push(core);
+                if pending_candidates >= batch_target || pending_cores.len() >= max_pending_cores {
+                    process_batch(&pending_cores)?;
+                    pending_cores.clear();
+                    pending_candidates = 0;
                 }
                 Ok(())
-            })();
-            if let Some(callback_started) = callback_started {
-                candidate_profile.callback_wall += callback_started.elapsed();
-            }
-            callback_result
+            };
+            let result = match (model_kind, dxd_mode) {
+                (ModelKind::Lm, false) => scan_source_lm(
+                    &mut source,
+                    scan_config,
+                    &global_null.screen_residuals,
+                    &global_null.screen_covariate_basis,
+                    &mut process_core,
+                ),
+                (ModelKind::Lm, true) => scan_source_dxd_lm(
+                    &mut source,
+                    scan_config,
+                    &global_null.screen_residuals,
+                    &global_null.screen_covariate_basis,
+                    &mut process_core,
+                ),
+                (ModelKind::FvLmm, false) => {
+                    let context = FvLmmScanContext {
+                        fixed_effect_basis: &global_null.screen_covariate_basis,
+                        sigma_e2: global_null
+                            .sigma_e2
+                            .expect("FvLMM global null returns sigma_e2"),
+                    };
+                    scan_source_fvlmm(
+                        &mut source,
+                        scan_config,
+                        &global_null.screen_residuals,
+                        &context,
+                        &mut process_core,
+                    )
+                }
+                (ModelKind::FvLmm, true) => {
+                    let context = FvLmmScanContext {
+                        fixed_effect_basis: &global_null.screen_covariate_basis,
+                        sigma_e2: global_null
+                            .sigma_e2
+                            .expect("FvLMM global null returns sigma_e2"),
+                    };
+                    scan_source_dxd_fvlmm(
+                        &mut source,
+                        scan_config,
+                        &global_null.screen_residuals,
+                        &context,
+                        &mut process_core,
+                    )
+                }
+            };
+            drop(process_core);
+            result.and_then(|stats| {
+                interrupt.check()?;
+                if !pending_cores.is_empty() {
+                    process_batch(&pending_cores)?;
+                }
+                Ok(stats)
+            })
         };
-        // A single Top50 core provides only two 192-RHS whitening jobs in
-        // add-dom mode. Accumulate consecutive cores so the same large solves
-        // can occupy the fit pool, without changing core ownership or TopK.
-        let batch_target = if global_null.metric.has_cholesky_factor() {
-            conditional_batch_target(n, threads, condition_mode)
+        if let Some(py_err) = interrupt.take_py_err() {
+            drop(writer);
+            return Err(py_err);
+        }
+        let scan_duration = scan_started.elapsed();
+        let final_flush_started = profile_timings.then(Instant::now);
+        let scan_result = match writer.flush() {
+            Ok(()) => scan_result,
+            Err(error) => Err(format!("flush CT TSV: {error}")),
+        };
+        drop(writer);
+        let final_tsv_flush_duration = final_flush_started
+            .map(|flush_started| flush_started.elapsed())
+            .unwrap_or_default();
+        let source_summary = source.summary();
+        match scan_result {
+            Ok(scan_stats) => {
+                interrupt.check_py()?;
+                let timings = make_profile_timings(
+                    profile_timings,
+                    started.elapsed(),
+                    input_prepare_duration,
+                    global_null_duration,
+                    scan_duration,
+                    &candidate_profile,
+                    final_tsv_flush_duration,
+                    Some(&scan_stats),
+                );
+                let summary = build_summary(
+                    "complete",
+                    None,
+                    model_kind,
+                    condition_mode,
+                    dxd_mode,
+                    phenotype,
+                    source_summary,
+                    &sample_ids,
+                    window_bp,
+                    core_bp,
+                    topk,
+                    snp_maf,
+                    snp_geno,
+                    scan_config.pair_qc,
+                    alpha,
+                    threads,
+                    &global_null,
+                    Some(&scan_stats),
+                    n_rows,
+                    n_pwald1_testable,
+                    n_pwald2_testable,
+                    n_pwald_dd_testable,
+                    started.elapsed().as_secs_f64(),
+                    timings,
+                );
+                write_json(&staged.json_tmp, &summary).map_err(rust_error)?;
+                interrupt.check_py()?;
+                staged.commit(&tsv_path, &json_path).map_err(rust_error)?;
+                Ok((
+                    tsv_path,
+                    json_path,
+                    scan_stats.eligible_hypotheses,
+                    n_rows,
+                    n_pwald1_testable,
+                    n_pwald2_testable,
+                    n_pwald_dd_testable,
+                ))
+            }
+            Err(error) => {
+                let timings = make_profile_timings(
+                    profile_timings,
+                    started.elapsed(),
+                    input_prepare_duration,
+                    global_null_duration,
+                    scan_duration,
+                    &candidate_profile,
+                    final_tsv_flush_duration,
+                    None,
+                );
+                let failed = build_summary(
+                    "failed",
+                    Some(&error),
+                    model_kind,
+                    condition_mode,
+                    dxd_mode,
+                    phenotype,
+                    source_summary,
+                    &sample_ids,
+                    window_bp,
+                    core_bp,
+                    topk,
+                    snp_maf,
+                    snp_geno,
+                    scan_config.pair_qc,
+                    alpha,
+                    threads,
+                    &global_null,
+                    None,
+                    n_rows,
+                    n_pwald1_testable,
+                    n_pwald2_testable,
+                    n_pwald_dd_testable,
+                    started.elapsed().as_secs_f64(),
+                    timings,
+                );
+                write_json(&staged.json_tmp, &failed).map_err(rust_error)?;
+                staged.commit(&tsv_path, &json_path).map_err(rust_error)?;
+                Err(PyRuntimeError::new_err(format!(
+                    "CT scan failed; partial TSV and failed JSON written: {error}"
+                )))
+            }
+        }
+    })?;
+    let result = PyDict::new(py);
+    result.set_item("status", "complete")?;
+    result.set_item("tsv_path", tsv_path.to_string_lossy().as_ref())?;
+    result.set_item("json_path", json_path.to_string_lossy().as_ref())?;
+    result.set_item("M", eligible_hypotheses)?;
+    result.set_item("rows_written", n_rows)?;
+    result.set_item(
+        "testable_rows",
+        if dxd_mode {
+            n_pwald_dd_testable
         } else {
-            1
-        };
-        let max_pending_cores = threads.saturating_mul(2).max(1);
-        let mut pending_cores = Vec::new();
-        let mut pending_candidates = 0usize;
-        let mut process_core = |core: CoreCandidates| {
-            pending_candidates = pending_candidates.saturating_add(core.candidates.len());
-            pending_cores.push(core);
-            if pending_candidates >= batch_target || pending_cores.len() >= max_pending_cores {
-                process_batch(&pending_cores)?;
-                pending_cores.clear();
-                pending_candidates = 0;
-            }
-            Ok(())
-        };
-        let result = match (model_kind, dxd_mode) {
-            (ModelKind::Lm, false) => scan_source_lm(
-                &mut source,
-                scan_config,
-                &global_null.screen_residuals,
-                &global_null.screen_covariate_basis,
-                &mut process_core,
-            ),
-            (ModelKind::Lm, true) => scan_source_dxd_lm(
-                &mut source,
-                scan_config,
-                &global_null.screen_residuals,
-                &global_null.screen_covariate_basis,
-                &mut process_core,
-            ),
-            (ModelKind::FvLmm, false) => {
-                let context = FvLmmScanContext {
-                    fixed_effect_basis: &global_null.screen_covariate_basis,
-                    sigma_e2: global_null
-                        .sigma_e2
-                        .expect("FvLMM global null returns sigma_e2"),
-                };
-                scan_source_fvlmm(
-                    &mut source,
-                    scan_config,
-                    &global_null.screen_residuals,
-                    &context,
-                    &mut process_core,
-                )
-            }
-            (ModelKind::FvLmm, true) => {
-                let context = FvLmmScanContext {
-                    fixed_effect_basis: &global_null.screen_covariate_basis,
-                    sigma_e2: global_null
-                        .sigma_e2
-                        .expect("FvLMM global null returns sigma_e2"),
-                };
-                scan_source_dxd_fvlmm(
-                    &mut source,
-                    scan_config,
-                    &global_null.screen_residuals,
-                    &context,
-                    &mut process_core,
-                )
-            }
-        };
-        drop(process_core);
-        result.and_then(|stats| {
-            if !pending_cores.is_empty() {
-                process_batch(&pending_cores)?;
-            }
-            Ok(stats)
-        })
-    };
-    let scan_duration = scan_started.elapsed();
-    let final_flush_started = profile_timings.then(Instant::now);
-    let scan_result = match writer.flush() {
-        Ok(()) => scan_result,
-        Err(error) => Err(format!("flush CT TSV: {error}")),
-    };
-    let final_tsv_flush_duration = final_flush_started
-        .map(|flush_started| flush_started.elapsed())
-        .unwrap_or_default();
-    let source_summary = source.summary();
-    match scan_result {
-        Ok(scan_stats) => {
-            let timings = make_profile_timings(
-                profile_timings,
-                started.elapsed(),
-                input_prepare_duration,
-                global_null_duration,
-                scan_duration,
-                &candidate_profile,
-                final_tsv_flush_duration,
-                Some(&scan_stats),
-            );
-            let summary = build_summary(
-                "complete",
-                None,
-                model_kind,
-                condition_mode,
-                dxd_mode,
-                phenotype,
-                source_summary,
-                &sample_ids,
-                window_bp,
-                core_bp,
-                topk,
-                snp_maf,
-                snp_geno,
-                scan_config.pair_qc,
-                alpha,
-                threads,
-                &global_null,
-                Some(&scan_stats),
-                n_rows,
-                n_pwald1_testable,
-                n_pwald2_testable,
-                n_pwald_dd_testable,
-                started.elapsed().as_secs_f64(),
-                timings,
-            );
-            write_json(&json_path, &summary).map_err(rust_error)?;
-            let result = PyDict::new(py);
-            result.set_item("status", "complete")?;
-            result.set_item("tsv_path", tsv_path.to_string_lossy().as_ref())?;
-            result.set_item("json_path", json_path.to_string_lossy().as_ref())?;
-            result.set_item("M", scan_stats.eligible_hypotheses)?;
-            result.set_item("rows_written", n_rows)?;
-            result.set_item(
-                "testable_rows",
-                if dxd_mode {
-                    n_pwald_dd_testable
-                } else {
-                    n_pwald2_testable
-                },
-            )?;
-            result.set_item("pwald1_testable_rows", n_pwald1_testable)?;
-            result.set_item("pwald2_testable_rows", n_pwald2_testable)?;
-            result.set_item("pwald_dd_testable_rows", n_pwald_dd_testable)?;
-            Ok(result)
-        }
-        Err(error) => {
-            let timings = make_profile_timings(
-                profile_timings,
-                started.elapsed(),
-                input_prepare_duration,
-                global_null_duration,
-                scan_duration,
-                &candidate_profile,
-                final_tsv_flush_duration,
-                None,
-            );
-            let failed = build_summary(
-                "failed",
-                Some(&error),
-                model_kind,
-                condition_mode,
-                dxd_mode,
-                phenotype,
-                source_summary,
-                &sample_ids,
-                window_bp,
-                core_bp,
-                topk,
-                snp_maf,
-                snp_geno,
-                scan_config.pair_qc,
-                alpha,
-                threads,
-                &global_null,
-                None,
-                n_rows,
-                n_pwald1_testable,
-                n_pwald2_testable,
-                n_pwald_dd_testable,
-                started.elapsed().as_secs_f64(),
-                timings,
-            );
-            write_json(&json_path, &failed).map_err(rust_error)?;
-            Err(PyRuntimeError::new_err(format!(
-                "CT scan failed; partial TSV and failed JSON written: {error}"
-            )))
-        }
-    }
+            n_pwald2_testable
+        },
+    )?;
+    result.set_item("pwald1_testable_rows", n_pwald1_testable)?;
+    result.set_item("pwald2_testable_rows", n_pwald2_testable)?;
+    result.set_item("pwald_dd_testable_rows", n_pwald_dd_testable)?;
+    Ok(result)
 }
 
 pub(crate) fn register_py(module: &Bound<'_, PyModule>) -> PyResult<()> {
